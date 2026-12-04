@@ -14,7 +14,7 @@
     "credits"
   ],
   "properties": {
-    "schema_version": { "type": "string", "const": "1.0" },
+    "schema_version": { "type": "string", "pattern": "^1\\.(0|[1-9][0-9]*)$" },
     "station_id": { "type": "string", "minLength": 1 },
     "name": {
       "type": "object",
@@ -32,7 +32,20 @@
         "version": { "type": "string" }
       }
     },
-    "content_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "content_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "SHA-256 of canonical member hashes (optional in schema_version 1.0, required in 1.1+)."
+    },
+    "frame": {
+      "type": "string",
+      "enum": ["station-local-tp", "ecef-enu"],
+      "description": "Coordinate frame convention for 3D GLB vertices: 'station-local-tp' uses up_m = z_TP - anchor.elev_m, whereas 'ecef-enu' uses pure ellipsoidal ENU elevation."
+    },
+    "vertical_datum": {
+      "type": "string",
+      "description": "Vertical datum for z_m and anchor.elev_m (e.g. 'TP' for Tokyo Peil)."
+    },
     "anchor": {
       "type": "object",
       "description": "Local ENU origin used by all 3D GLB assets in this package.",
@@ -61,6 +74,18 @@
             }
           },
           "z_m": { "type": "number" },
+          "display_order": {
+            "type": "integer",
+            "description": "Explicit vertical sort tie-breaker when floors share an ordinal (e.g. M2F vs 2F); sort primarily by z_m."
+          },
+          "external_codes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "description": "Operator-specific display/wire floor codes mapped to this canonical level."
+          },
           "glb_path": { "type": "string" },
           "bbox_wgs84": {
             "type": "array",
@@ -100,9 +125,46 @@
       "type": "object",
       "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
     },
+    "portals": {
+      "type": "array",
+      "description": "Optional boundary portals linking adjacent station packages across shared concourses or transfers.",
+      "items": {
+        "type": "object",
+        "required": ["id", "level_id", "lon", "lat", "z_m"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "level_id": { "type": "string", "minLength": 1 },
+          "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+          "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+          "z_m": { "type": "number" },
+          "target_station_id": { "type": "string", "minLength": 1 },
+          "name": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "properties": {
+                  "ja": { "type": "string" },
+                  "en": { "type": "string" }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
     "credits": {
       "type": "array",
       "items": { "type": "string" }
     }
+  },
+  "if": {
+    "properties": {
+      "schema_version": { "type": "string", "pattern": "^1\\.[1-9][0-9]*$" }
+    },
+    "required": ["schema_version"]
+  },
+  "then": {
+    "required": ["content_hash"]
   }
 }

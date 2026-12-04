@@ -7,6 +7,7 @@ A `.knznav` file is a **standard ZIP archive** bundling a single station's 2D ma
 To support zero-copy `mmap` on mobile and HTTP `Range` streaming on web:
 - **JSON / GeoJSON / SVG entries:** `DEFLATE` compressed.
 - **Binary entries (`.glb`, `.pmtiles`, `.png`):** **`STORE` (uncompressed)** so native loaders can read byte ranges directly without extracting the archive to disk.
+- **64-byte alignment for `STORE` entries:** Every `STORE` entry's payload **must start on a 64-byte file offset boundary** (`payload_offset % 64 == 0`), achieved by padding the ZIP local file header's `extra` field (the same technique used by Android `zipalign`, extended to 64-byte cache-line alignment). This is **recommended in `schema_version: "1.0"` and required in `"1.1+"`** so quantized `int16` glTF 2.0 accessors and binary buffers can be read zero-copy directly from `mmap` pages without alignment faults or intermediate copies on ARM64 / x86_64.
 
 ```text
 <station_slug>.knznav
@@ -42,16 +43,23 @@ To support zero-copy `mmap` on mobile and HTTP `Range` streaming on web:
 
 Native mobile apps should not need PROJ or JGD2011 zone tables at runtime:
 
-- **2D IMDF (`imdf/*.geojson`) & Network (`network/graph.json`, `poi_index.json`):** Stored in **WGS84 (`EPSG:4326`)** `(lon, lat)` plus elevation `z_m` (metres above Tokyo Peil / local datum) — matching GPS, BLE, Wi-Fi RTT, and VPS indoor positioning natively.
+- **2D IMDF (`imdf/*.geojson`) & Network (`network/graph.json`, `poi_index.json`):** Stored in **WGS84 (`EPSG:4326`)** `(lon, lat)` plus elevation `z_m` (metres above Tokyo Peil / local datum, declared in `manifest.vertical_datum`, e.g. `"TP"`) — matching GPS, BLE, Wi-Fi RTT, and VPS indoor positioning natively.
 - **3D Meshes (`3d/**/*.glb`):** Stored in a **single local ENU (East-North-Up) metric frame** anchored at `manifest.anchor = { lon, lat, elev_m }`, with `tileset.json` carrying the exact ECEF 4×4 transform for globe viewers.
-- Converting between a user's `(lon, lat, elev_m)` and the 3D scene's `(east_m, north_m, up_m)` uses the closed-form zero-PROJ **WGS84 → ECEF → local ENU** transform anchored at `manifest.anchor` (sub-millimetre horizontal precision matching `tileset.json`, with `up_m = elev_m - anchor.elev_m` for station vertical alignment; see [backend-provider-contract.md](backend-provider-contract.md)).
+- **Vertical Frame Convention (`manifest.frame`):**
+  - `"station-local-tp"` *(default for station packages)*: horizontal `(east_m, north_m)` use the closed-form **WGS84 → ECEF → local ENU** transform anchored at `manifest.anchor`, while vertical `up_m = z_m - anchor.elev_m` keeps floor slabs flat against the station's vertical datum (`manifest.vertical_datum`, e.g. Tokyo Peil `"TP"`).
+  - `"ecef-enu"`: all three axes `(east_m, north_m, up_m)` use the pure ellipsoidal **WGS84 → ECEF → local ENU** transform matching `tileset.json`'s rigid ECEF 4×4 transform. Note that pure ellipsoidal ENU exhibits a **`~0.3 m` Earth-curvature drop at `2 km`** from `manifest.anchor` relative to `z_m - anchor.elev_m`; declaring `manifest.frame` explicitly prevents silent vertical drift between 3D floor meshes, route ribbons, and globe viewers.
+- **Frame-Specific Conversion Pipeline:** Converting between a user's `(lon, lat, z_m)` and the 3D scene's `(east_m, north_m, up_m)` depends on `manifest.frame` (zero PROJ required; see [backend-provider-contract.md](backend-provider-contract.md)):
+  - For **`"station-local-tp"`** *(default)*: compute horizontal `(east_m, north_m)` via the closed-form **WGS84 → ECEF → ENU** transform anchored at `manifest.anchor` (sub-millimetre horizontal precision matching `tileset.json`), and compute vertical **`up_m = z_m - anchor.elev_m`**.
+  - For **`"ecef-enu"`**: compute all three axes **`(east_m, north_m, up_m)`** via the ellipsoidal **WGS84 → ECEF → ENU** transform anchored at `manifest.anchor`.
 
 ## 3. Shared Identity Across 2D, 3D, and Routing
 
 Every feature carries the **same stable IMDF UUID**:
-- `level_id` links `imdf/level.geojson`, `manifest.floors[].level_id`, `3d/floors/<short>.glb`, and `network/graph.json` nodes.
+- `level_id` links `imdf/level.geojson`, `manifest.floors[].level_id`, `3d/floors/<short>.glb`, and `network/graph.json` nodes. For complex multi-operator hubs with mezzanines and split basements (e.g. `M2F` vs `2F`, or differing operator floor labels), `manifest.floors[]` optionally carries `display_order` (explicit vertical sort tie-breaker when floors share an `ordinal`, while sorting primarily by `z_m`) and `external_codes` (operator-specific display/wire floor codes mapped to the canonical level).
 - `unit_id` links `imdf/unit.geojson`, glTF feature IDs (`EXT_mesh_features` / per-unit node metadata in `.glb`), and `network/graph.json` edge/node `unit_id`.
+- `edges[].asset_id` (and deterministic `edges[].key` hash) binds walking-graph connectors (elevators, escalators, stairs, fare gates) to a **stable IMDF unit/opening UUID that survives package re-exports**, allowing live outage overlays (`overlay.json`) to mask broken elevators or closed gates deterministically without fragile numeric `edge.id` coupling.
 - `poi_id` / `amenity_id` links `imdf/amenity.geojson` and `network/poi_index.json` (which stores the pre-snapped `(edge_id, offset_t, nearest_node_id)`).
+- `manifest.portals[]` optionally declares boundary portals (`id`, `level_id`, `lon`, `lat`, `z_m`, `target_station_id?`, `name?`) to stitch adjacent station packages across shared concourses or underground passages.
 
 Result: tapping a unit in 3D, tapping a polygon in 2D, or picking a search result resolves to the exact same record with zero spatial lookup at tap time.
 
