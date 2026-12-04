@@ -10,6 +10,7 @@ Native 2D/3D indoor station navigation app plans, prototypes, and package contra
 2. **The Kanizu Export Contract** ([docs/kanizu-export-contract.md](docs/kanizu-export-contract.md)) — exact mapping from `dmalmq/kanizu` crates (`kanizu-core`, `kanizu-3d`, `kanizu-netgen`) into `.knznav`, including the **Export Size & Triangle Budget Gate** that prevents high-poly raw Revit meshes from bloating mobile packages.
 3. **Native App Architecture & Prototype Roadmap** ([docs/native-app-architecture.md](docs/native-app-architecture.md)) — shared Rust routing/package core (UniFFI + WASM), iOS/Android/Web-PWA 2D↔3D rendering strategy, indoor positioning alignment, and our weekend interactive UI prototype plan.
 4. **JSON Schemas** ([schemas/](schemas/)) — `manifest.v1.schema.json` and `graph.v1.schema.json` shared between the Kanizu exporter and native app loaders.
+5. **Dual-Source Backend & Provider Contract** ([docs/backend-provider-contract.md](docs/backend-provider-contract.md)) — unified `NavigationDataProvider` adapter boundary supporting offline `.knznav` packages (`KnzNavOfflineProvider`), the swappable online `v0200` station-guide API (`StationGuideApiProvider`), Hybrid Mode, and future `vNext` backends without changing UI or 3D rendering code.
 
 ## Design Principles
 
