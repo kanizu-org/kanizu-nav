@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { ConnectorPlan, FloorPlan, Rect, StationPlan } from '../data/plan.ts';
-import type { Station } from '../domain/types.ts';
+import type { ConnectorPlan, ElevatorPlan, FloorPlan, Rect, StationPlan } from '../data/plan.ts';
+import type { LevelId, Station } from '../domain/types.ts';
 import { disposeObject, type ConnectorNode, type FloorNode, type SceneContent } from './content.ts';
 import { SCENE, UNIT_COLOR, ZONE_COLOR } from './palette.ts';
 
@@ -296,7 +296,130 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
   return { levelId: plan.levelId, zM, group, local: true, fadeMaterials, pickables, unitMeshes, labelAnchor, covers };
 }
 
-function buildConnector(c: ConnectorPlan): ConnectorNode {
+function addElevatorDoor(bucket: Bucket, rect: Rect, door: ElevatorPlan['door'], z: number) {
+  const [x0, y0, x1, y1] = rect;
+  const w = 0.65;
+  const cx = (x0 + x1) / 2;
+  const cy = (y0 + y1) / 2;
+  if (door === 's') {
+    bucket.box(cx - w - 0.08, y0 - 0.04, z + 0.02, cx + w + 0.08, y0, z + 2.22, SCENE.shaftReveal);
+    bucket.box(cx - w, y0 - 0.07, z + 0.04, cx + w, y0 - 0.02, z + 2.15, SCENE.shaftDoor);
+  } else if (door === 'n') {
+    bucket.box(cx - w - 0.08, y1, z + 0.02, cx + w + 0.08, y1 + 0.04, z + 2.22, SCENE.shaftReveal);
+    bucket.box(cx - w, y1 + 0.02, z + 0.04, cx + w, y1 + 0.07, z + 2.15, SCENE.shaftDoor);
+  } else if (door === 'e') {
+    bucket.box(x1, cy - w - 0.08, z + 0.02, x1 + 0.04, cy + w + 0.08, z + 2.22, SCENE.shaftReveal);
+    bucket.box(x1 + 0.02, cy - w, z + 0.04, x1 + 0.07, cy + w, z + 2.15, SCENE.shaftDoor);
+  } else {
+    bucket.box(x0 - 0.04, cy - w - 0.08, z + 0.02, x0, cy + w + 0.08, z + 2.22, SCENE.shaftReveal);
+    bucket.box(x0 - 0.07, cy - w, z + 0.04, x0 - 0.02, cy + w, z + 2.15, SCENE.shaftDoor);
+  }
+}
+
+/**
+ * Split every elevator into per-stop base/door modules (lo = hi = stop_k) and adjacent-stop
+ * shaft segments (lo = stop_k, hi = stop_{k+1}) so 3D floor cutaways slice multi-stop shafts
+ * cleanly at intermediate floors while keeping each stop's door and highest-visible status cap.
+ */
+function buildElevator(c: ElevatorPlan, station: Station): ConnectorNode[] {
+  const [x0, y0, x1, y1] = c.rect;
+  const resolveLevelId = (z: number, idx: number, total: number): LevelId => {
+    if (c.stopLevelIds?.[idx]) return c.stopLevelIds[idx];
+    const match = station.floors.find((f) => Math.abs(f.zM - z) < 0.05);
+    if (match) return match.levelId;
+    return idx === 0 ? c.levels[0] : idx === total - 1 ? c.levels[1] : c.levels[0];
+  };
+  const rawStops = c.stopsZ.length
+    ? c.stopsZ.map((z, idx) => ({ z, levelId: resolveLevelId(z, idx, c.stopsZ.length) }))
+    : [
+        { z: c.z0, levelId: c.levels[0] },
+        { z: c.z1, levelId: c.levels[1] },
+      ];
+  const stops = rawStops.sort((a, b) => a.z - b.z);
+  const nodes: ConnectorNode[] = [];
+
+  for (let i = 0; i < stops.length; i++) {
+    const stop = stops[i];
+    const next = stops[i + 1];
+    const zBot = i === 0 ? stop.z - 0.3 : stop.z;
+    const stopTop = next ? Math.min(stop.z + 2.9, next.z) : stop.z + 2.9;
+
+    // 1. Per-stop cab/door enclosure (lo = hi = stop.levelId)
+    const group = new THREE.Group();
+    group.name = `connector:${c.id}:stop:${i}`;
+    const bucket = new Bucket();
+    bucket.box(x0, y0, zBot, x1, y1, stopTop, SCENE.shaft);
+    addElevatorDoor(bucket, c.rect, c.door, stop.z);
+    const mat = lambert();
+    const mesh = new THREE.Mesh(bucket.build(), mat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+
+    // Top rim + teal/blocked-red status cap; engine toggles visibility to the highest visible stop.
+    const capGroup = new THREE.Group();
+    capGroup.name = `cap:${c.id}:${i}`;
+    capGroup.userData.elevatorCap = true;
+    const baseGeo = new THREE.BoxGeometry(x1 - x0 + 0.12, 0.16, y1 - y0 + 0.12);
+    baseGeo.translate((x0 + x1) / 2, stopTop + 0.08, -(y0 + y1) / 2);
+    const baseMat = new THREE.MeshLambertMaterial({ color: SCENE.shaftCapBase });
+    const baseMesh = new THREE.Mesh(baseGeo, baseMat);
+    baseMesh.castShadow = true;
+    baseMesh.receiveShadow = true;
+    capGroup.add(baseMesh);
+
+    const capGeo = new THREE.BoxGeometry(x1 - x0 + 0.14, 0.2, y1 - y0 + 0.14);
+    capGeo.translate((x0 + x1) / 2, stopTop + 0.26, -(y0 + y1) / 2);
+    const capMat = new THREE.MeshLambertMaterial({ color: SCENE.shaftCap });
+    const capMesh = new THREE.Mesh(capGeo, capMat);
+    capMesh.castShadow = true;
+    capMesh.userData.elevatorStatusCap = true;
+    capGroup.add(capMesh);
+
+    capGroup.visible = i === stops.length - 1;
+    group.add(capGroup);
+
+    nodes.push({
+      id: c.id,
+      kind: 'elevator',
+      part: 'stop',
+      group,
+      fadeMaterials: [mat, baseMat, capMat],
+      loLevelId: stop.levelId,
+      hiLevelId: stop.levelId,
+      capGroup,
+      statusMaterial: capMat,
+    });
+
+    // 2. Adjacent-stop shaft segment bridging stop_i -> stop_{i+1}
+    if (next && next.z - stopTop > 1e-4) {
+      const segGroup = new THREE.Group();
+      segGroup.name = `connector:${c.id}:shaft:${i}-${i + 1}`;
+      const segBucket = new Bucket();
+      segBucket.box(x0, y0, stopTop, x1, y1, next.z, SCENE.shaft);
+      const segMat = lambert();
+      const segMesh = new THREE.Mesh(segBucket.build(), segMat);
+      segMesh.castShadow = true;
+      segMesh.receiveShadow = true;
+      segGroup.add(segMesh);
+      nodes.push({
+        id: c.id,
+        kind: 'elevator',
+        part: 'shaft',
+        group: segGroup,
+        fadeMaterials: [segMat],
+        loLevelId: stop.levelId,
+        hiLevelId: next.levelId,
+      });
+    }
+  }
+
+  return nodes;
+}
+
+function buildConnector(c: ConnectorPlan, station: Station): ConnectorNode[] {
+  if (c.kind === 'elevator') return buildElevator(c, station);
+
   const group = new THREE.Group();
   group.name = `connector:${c.id}`;
   const bucket = new Bucket();
@@ -310,69 +433,35 @@ function buildConnector(c: ConnectorPlan): ConnectorNode {
     hiLevelId: c.levels[1],
   };
 
-  if (c.kind === 'elevator') {
-    const [x0, y0, x1, y1] = c.rect;
-    const top = c.z1 + 2.9;
-    // Solid matte-white enclosure (#F7F7F4) with reveal (#6A727A) & door (#C6CED4).
-    bucket.box(x0, y0, c.z0 - 0.3, x1, y1, top, SCENE.shaft);
-    bucket.box(x0 - 0.06, y0 - 0.06, top, x1 + 0.06, y1 + 0.06, top + 0.16, SCENE.shaftCapBase);
-    for (const z of c.stopsZ) {
-      const w = 0.65;
-      const cx = (x0 + x1) / 2;
-      const cy = (y0 + y1) / 2;
-      if (c.door === 's') {
-        bucket.box(cx - w - 0.08, y0 - 0.04, z + 0.02, cx + w + 0.08, y0, z + 2.22, SCENE.shaftReveal);
-        bucket.box(cx - w, y0 - 0.07, z + 0.04, cx + w, y0 - 0.02, z + 2.15, SCENE.shaftDoor);
-      } else if (c.door === 'n') {
-        bucket.box(cx - w - 0.08, y1, z + 0.02, cx + w + 0.08, y1 + 0.04, z + 2.22, SCENE.shaftReveal);
-        bucket.box(cx - w, y1 + 0.02, z + 0.04, cx + w, y1 + 0.07, z + 2.15, SCENE.shaftDoor);
-      } else if (c.door === 'e') {
-        bucket.box(x1, cy - w - 0.08, z + 0.02, x1 + 0.04, cy + w + 0.08, z + 2.22, SCENE.shaftReveal);
-        bucket.box(x1 + 0.02, cy - w, z + 0.04, x1 + 0.07, cy + w, z + 2.15, SCENE.shaftDoor);
-      } else {
-        bucket.box(x0 - 0.04, cy - w - 0.08, z + 0.02, x0, cy + w + 0.08, z + 2.22, SCENE.shaftReveal);
-        bucket.box(x0 - 0.07, cy - w, z + 0.04, x0 - 0.02, cy + w, z + 2.15, SCENE.shaftDoor);
+  for (const f of c.flights) {
+    const rise = f.to[2] - f.from[2];
+    if (c.kind === 'stairs') {
+      const steps = Math.max(4, Math.round(Math.abs(rise) / 0.36));
+      for (let i = 0; i < steps; i++) {
+        const t0 = i / steps;
+        const t1 = (i + 1) / steps;
+        const top = f.from[2] + rise * t1;
+        const a: [number, number, number] = [f.from[0] + (f.to[0] - f.from[0]) * t0, f.from[1] + (f.to[1] - f.from[1]) * t0, top - 0.2];
+        const b: [number, number, number] = [f.from[0] + (f.to[0] - f.from[0]) * t1, f.from[1] + (f.to[1] - f.from[1]) * t1, top - 0.2];
+        bucket.beam(a, b, c.widthM, 0.4, SCENE.stair);
+      }
+      for (const side of [-1, 1]) bucket.beam(f.from, f.to, 0.1, 1.0, SCENE.stairSide, (side * c.widthM) / 2, 0.55);
+    } else {
+      // escalator: #5C646E steps, #EAECEA body, #2C3135 dark handrail
+      bucket.beam(f.from, f.to, c.widthM - 0.28, 0.5, SCENE.escalatorTread, 0, -0.2);
+      for (const side of [-1, 1]) {
+        bucket.beam(f.from, f.to, 0.12, 0.92, SCENE.escalatorSide, (side * (c.widthM - 0.16)) / 2, 0.36);
+        bucket.beam(f.from, f.to, 0.14, 0.12, SCENE.handrail, (side * (c.widthM - 0.16)) / 2, 0.88);
       }
     }
-    const capGeo = new THREE.BoxGeometry(x1 - x0 + 0.14, 0.2, y1 - y0 + 0.14);
-    capGeo.translate((x0 + x1) / 2, top + 0.26, -(y0 + y1) / 2);
-    const capMat = new THREE.MeshLambertMaterial({ color: SCENE.shaftCap });
-    const cap = new THREE.Mesh(capGeo, capMat);
-    cap.castShadow = true;
-    group.add(cap);
-    node.fadeMaterials.push(capMat);
-    node.statusMaterial = capMat;
-  } else {
-    for (const f of c.flights) {
-      const rise = f.to[2] - f.from[2];
-      if (c.kind === 'stairs') {
-        const steps = Math.max(4, Math.round(Math.abs(rise) / 0.36));
-        for (let i = 0; i < steps; i++) {
-          const t0 = i / steps;
-          const t1 = (i + 1) / steps;
-          const top = f.from[2] + rise * t1;
-          const a: [number, number, number] = [f.from[0] + (f.to[0] - f.from[0]) * t0, f.from[1] + (f.to[1] - f.from[1]) * t0, top - 0.2];
-          const b: [number, number, number] = [f.from[0] + (f.to[0] - f.from[0]) * t1, f.from[1] + (f.to[1] - f.from[1]) * t1, top - 0.2];
-          bucket.beam(a, b, c.widthM, 0.4, SCENE.stair);
-        }
-        for (const side of [-1, 1]) bucket.beam(f.from, f.to, 0.1, 1.0, SCENE.stairSide, (side * c.widthM) / 2, 0.55);
-      } else {
-        // escalator: #5C646E steps, #EAECEA body, #2C3135 dark handrail
-        bucket.beam(f.from, f.to, c.widthM - 0.28, 0.5, SCENE.escalatorTread, 0, -0.2);
-        for (const side of [-1, 1]) {
-          bucket.beam(f.from, f.to, 0.12, 0.92, SCENE.escalatorSide, (side * (c.widthM - 0.16)) / 2, 0.36);
-          bucket.beam(f.from, f.to, 0.14, 0.12, SCENE.handrail, (side * (c.widthM - 0.16)) / 2, 0.88);
-        }
-      }
-    }
-    for (const l of c.landings) bucket.box(l.rect[0], l.rect[1], l.z - 0.3, l.rect[2], l.rect[3], l.z, SCENE.stair);
   }
+  for (const l of c.landings) bucket.box(l.rect[0], l.rect[1], l.z - 0.3, l.rect[2], l.rect[3], l.z, SCENE.stair);
 
   const mesh = new THREE.Mesh(bucket.build(), mat);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   group.add(mesh);
-  return node;
+  return [node];
 }
 
 export function buildSyntheticScene(station: Station, plan: StationPlan): SceneContent {
@@ -391,10 +480,10 @@ export function buildSyntheticScene(station: Station, plan: StationPlan): SceneC
     return built;
   });
 
-  const connectors = plan.connectors.map((c) => {
-    const node = buildConnector(c);
-    circulation.add(node.group);
-    return node;
+  const connectors = plan.connectors.flatMap((c) => {
+    const nodes = buildConnector(c, station);
+    nodes.forEach((node) => circulation.add(node.group));
+    return nodes;
   });
 
   let selected: THREE.Mesh | null = null;

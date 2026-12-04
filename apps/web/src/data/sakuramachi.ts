@@ -231,6 +231,7 @@ class Builder {
       id,
       kind: 'elevator',
       levels: [LEVEL[sorted[0].level], LEVEL[sorted[sorted.length - 1].level]],
+      stopLevelIds: sorted.map((s) => LEVEL[s.level]),
       rect,
       z0: Z[sorted[0].level],
       z1: Z[sorted[sorted.length - 1].level],
@@ -951,8 +952,8 @@ function build() {
   });
   b.poi({
     key: 'kiosk-1f', unit: 'kiosk-1f', attach: 'f_w', category: 'shop', kind: KIND.kiosk, zone: 'unpaid',
-    name: l('エキナカ商店 みちくさ屋', 'Michikusaya Station Store'),
-    search: ['えきなかしょうてんみちくさや', 'michikusaya', 'kiosk', 'convenience', 'こんびに', 'コンビニ', '売店'],
+    name: l('構内商店 みちくさ屋', 'Michikusaya Station Store'),
+    search: ['こうないしょうてんみちくさや', 'michikusaya', 'kiosk', 'convenience', 'こんびに', 'コンビニ', '売店'],
     hours: h('05:30', '23:30'), tags: [TAG.cashless, TAG.early],
     priority: 4,
   });

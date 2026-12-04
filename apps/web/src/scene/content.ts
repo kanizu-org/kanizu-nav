@@ -23,12 +23,16 @@ export interface FloorNode {
 export interface ConnectorNode {
   id: string | null;
   kind: 'stairs' | 'escalator' | 'elevator' | 'other';
+  /** Split multi-stop elevator role: per-floor door module ('stop') vs inter-floor run ('shaft'). */
+  part?: 'stop' | 'shaft';
   group: THREE.Object3D;
   fadeMaterials: THREE.Material[];
   loLevelId: string | null;
   hiLevelId: string | null;
+  /** Elevator top cap assembly (rim + status block), shown only on the highest visible stop. */
+  capGroup?: THREE.Object3D;
   /** Elevator status cap, recoloured during an outage. */
-  statusMaterial?: THREE.MeshLambertMaterial;
+  statusMaterial?: THREE.MeshLambertMaterial | THREE.MeshStandardMaterial;
 }
 
 export interface SceneContent {
