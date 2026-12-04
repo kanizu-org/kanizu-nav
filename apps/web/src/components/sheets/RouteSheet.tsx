@@ -240,8 +240,11 @@ export function RouteBody() {
     const step = active.route.steps[i];
     const [a, b] = step.ptRange;
     const viewMode = useApp.getState().viewMode;
-    setActiveLevel(step.levelId);
-    const z = floorOf(station, step.levelId)?.zM ?? 0;
+    const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
+    let level = step.levelId;
+    if (viewMode === '3d' && step.toLevelId && zOf(step.toLevelId) > zOf(level)) level = step.toLevelId;
+    setActiveLevel(level);
+    const z = zOf(step.levelId);
     const pts = active.route.points.slice(a, b + 1).map((p) => ({ x: p.x, y: p.y, z: viewMode === '3d' ? p.z : z }));
     if (pts.length > 1) engineRef.current?.frame3(pts, { minSpan: 42, margin: 72 });
     else if (pts[0]) engineRef.current?.flyTo({ x: pts[0].x, y: pts[0].y, zM: pts[0].z, span: 46 });

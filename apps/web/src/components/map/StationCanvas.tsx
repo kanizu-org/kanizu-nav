@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { toast } from 'sonner';
 import { buildSyntheticScene } from '../../scene/buildSynthetic.ts';
 import { StationEngine, type PickResult, type RoutePt } from '../../scene/engine.ts';
@@ -147,6 +147,10 @@ export function StationCanvas() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sceneVersion]);
 
+  useLayoutEffect(() => {
+    engineRef.current?.setMode(viewMode);
+    engineRef.current?.setActiveLevel(activeLevel);
+  }, [viewMode, activeLevel]);
   useEffect(() => engineRef.current?.setMode(viewMode), [viewMode]);
   useEffect(() => engineRef.current?.setActiveLevel(activeLevel), [activeLevel, sceneVersion]);
   useEffect(() => engineRef.current?.setExplode(viewMode === '3d' ? explode : 1), [explode, viewMode]);
@@ -214,8 +218,8 @@ export function StationCanvas() {
     const { route } = active;
     const levels = route.summary.levels;
     if (s.viewMode === '3d') {
-      // Focus the highest floor of the journey: floors above the focus are not drawn when
-      // the stack is closed, so every floor the route touches stays on screen.
+      // Focus the highest floor of the journey: floors above the focus are cut away in 3D,
+      // so every floor the route touches stays on screen.
       const highest = [...levels].sort((a, b) => (floorOf(station, b)?.zM ?? 0) - (floorOf(station, a)?.zM ?? 0))[0];
       if (highest) s.setActiveLevel(highest);
       engine.frame3(route.points, { minSpan: 60 });

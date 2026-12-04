@@ -60,8 +60,6 @@ const MAX_TILT = 1.25;
 const MIN_SPAN = 14;
 const GLIDE = 5.2; // 1/s — exponential approach used for every programmatic camera move
 const FADE = 9;
-/** Below this spread the floors sit on top of each other, so anything above the active floor is hidden outright. */
-const STACKED_SPREAD = 1.12;
 
 interface Fader {
   cur: number;
@@ -261,16 +259,14 @@ export class StationEngine {
     if (z != null) this.goal.zM = z;
     if (this.framed?.opts.followLevel) this.frame3(this.framed.points, this.framed.opts);
     this.applyVisibilityGoals();
-    if (this.mode === '2d') this.rebuildRibbon();
+    this.rebuildRibbon();
     if (this.reducedMotion) this.cur.zM = this.goal.zM;
     this.dirty = true;
   }
 
   setExplode(k: number) {
-    const wasStacked = this.explode.goal < STACKED_SPREAD;
     this.explode.goal = k;
     if (this.reducedMotion) this.explode.cur = k;
-    if (wasStacked !== k < STACKED_SPREAD) this.applyVisibilityGoals();
     if (this.framed) this.frame3(this.framed.points, this.framed.opts);
     this.dirty = true;
   }
@@ -400,6 +396,13 @@ export class StationEngine {
     return this.content?.floors.find((f) => f.levelId === levelId)?.labelAnchor ?? null;
   }
 
+  /** Whether a floor is currently visible (its visibility goal is opaque). */
+  isLevelVisible(levelId: string): boolean {
+    if (!this.content) return false;
+    const floor = this.content.floors.find((f) => f.levelId === levelId);
+    return floor ? (this.floorFade.get(floor)?.goal ?? 0) > 0.5 : false;
+  }
+
   getAzimuth() {
     return this.cur.az;
   }
@@ -460,15 +463,14 @@ export class StationEngine {
   private applyVisibilityGoals() {
     if (!this.content || !this.activeLevel) return;
     const activeZ = this.levelZ.get(this.activeLevel) ?? 0;
-    const stacked = this.explode.goal < STACKED_SPREAD;
     for (const f of this.content.floors) {
       const fade = this.floorFade.get(f)!;
       const above = f.zM > activeZ + 0.01;
       // A floor is either there or not — never a haze. In plan view only the active floor
-      // shows. In 3D the active floor and everything below it are solid; floors above are
-      // removed while the stack is closed and return, solid, once it is spread apart.
+      // shows. In 3D the building cuts cleanly at the active floor: it and every floor below
+      // stay solid while anything strictly above it is removed regardless of spread factor.
       if (this.mode === '2d') fade.goal = f.levelId === this.activeLevel ? 1 : 0;
-      else fade.goal = above && stacked ? 0 : 1;
+      else fade.goal = above ? 0 : 1;
     }
     for (const c of this.content.connectors) {
       const fade = this.connFade.get(c)!;
@@ -476,7 +478,10 @@ export class StationEngine {
       const hi = c.hiLevelId ? (this.levelZ.get(c.hiLevelId) ?? Infinity) : Infinity;
       const touches = lo <= activeZ + 0.01 && hi >= activeZ - 0.01;
       if (this.mode === '2d') fade.goal = touches ? 1 : 0;
-      else fade.goal = lo > activeZ + 0.01 && stacked ? 0 : 1;
+      else {
+        const knownHi = c.hiLevelId ? this.levelZ.get(c.hiLevelId) : undefined;
+        fade.goal = (knownHi != null ? knownHi > activeZ + 0.01 : lo > activeZ + 0.01) ? 0 : 1;
+      }
     }
     this.shadowDirty = true;
   }
@@ -517,7 +522,44 @@ export class StationEngine {
     const pts = this.routePoints;
     if (!pts) return this.ribbon.setPaths([]);
     const lift = (p: RoutePt): RibbonPoint => ({ x: p.x, y: p.y, z: p.z * k + 0.6, d: p.d });
-    if (this.mode === '3d' || !this.activeLevel) return this.ribbon.setPaths([pts.map(lift)]);
+    if (!this.activeLevel) return this.ribbon.setPaths([pts.map(lift)]);
+
+    if (this.mode === '3d') {
+      let maxVisibleZ = this.levelZ.get(this.activeLevel) ?? Infinity;
+      if (this.content) {
+        let highest = -Infinity;
+        for (const f of this.content.floors) {
+          if ((this.floorFade.get(f)?.goal ?? 0) > 0.5) highest = Math.max(highest, f.zM);
+        }
+        if (highest !== -Infinity) maxVisibleZ = highest;
+      }
+      // Keep the 3D ribbon up to the cutaway plane: full multi-floor path when viewing
+      // the route's top floor, cleanly sliced with no floating flights when inspecting below.
+      const runs: RibbonPoint[][] = [];
+      let run: RibbonPoint[] | null = null;
+      for (let i = 1; i < pts.length; i++) {
+        const prev = pts[i - 1];
+        const p = pts[i];
+        const laZ = p.la != null ? this.levelZ.get(p.la) : undefined;
+        const lbZ = p.lb != null ? this.levelZ.get(p.lb) : undefined;
+        const hopGoesAbove = (laZ != null && laZ > maxVisibleZ + 0.01) || (lbZ != null && lbZ > maxVisibleZ + 0.01);
+        let on: boolean;
+        if (!hopGoesAbove) {
+          on = prev.z <= maxVisibleZ + 0.01 && p.z <= maxVisibleZ + 0.01;
+        } else {
+          const lowerZ = Math.min(laZ ?? Infinity, lbZ ?? Infinity);
+          on = lowerZ <= maxVisibleZ + 0.01 && Math.abs(prev.z - lowerZ) <= 0.05 && Math.abs(p.z - lowerZ) <= 0.05;
+        }
+        if (on) {
+          if (!run) runs.push((run = [lift(prev)]));
+          run.push(lift(p));
+        } else {
+          run = null;
+        }
+      }
+      return this.ribbon.setPaths(runs);
+    }
+
     // A plan shows one floor: keep only the stretches that touch it (including the
     // foot of any stair, escalator or lift that leaves it).
     const runs: RibbonPoint[][] = [];
@@ -886,7 +928,7 @@ export class StationEngine {
     this.raycaster.setFromCamera(ndc, this.camera);
     const targets: THREE.Object3D[] = [];
     this.floorFade.forEach((fade, floor) => {
-      if (fade.cur > 0.5) targets.push(...floor.pickables);
+      if (fade.goal > 0.5) targets.push(...floor.pickables);
     });
     const hits = this.raycaster.intersectObjects(targets, true);
     for (const hit of hits) {

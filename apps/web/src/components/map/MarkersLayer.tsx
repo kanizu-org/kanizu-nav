@@ -170,9 +170,9 @@ export function MarkersLayer() {
       return on;
     };
 
-    // 2 · The destination pin: always shown. Its name is placed after the route callouts (step 4).
+    // 2 · The destination pin: shown whenever its floor is visible. Its name is placed after the route callouts (step 4).
     const pin = s.pinPos;
-    const pinAt = place(pinRef.current, pin?.x ?? 0, pin?.y ?? 0, pin ? zOf(pin.levelId) : 0, 2.4, !!pin && (is3d || pin.levelId === s.activeLevel)) ? { x: out.x, y: out.y } : null;
+    const pinAt = place(pinRef.current, pin?.x ?? 0, pin?.y ?? 0, pin ? zOf(pin.levelId) : 0, 2.4, !!pin && engine.isLevelVisible(pin.levelId)) ? { x: out.x, y: out.y } : null;
     if (pinAt) taken.push({ x0: pinAt.x - 20, y0: pinAt.y - 48, x1: pinAt.x + 20, y1: pinAt.y + 4 });
 
     // 3 · You are here — only while there is a position to show.
@@ -180,9 +180,9 @@ export function MarkersLayer() {
     const ux0 = nav ? navState.x : (s.here?.x ?? 0);
     const uy0 = nav ? navState.y : (s.here?.y ?? 0);
     const uz0 = nav ? navState.z : (s.here?.z ?? 0);
-    // In plan view the dot belongs to one floor; in 3D it shows on any floor that is drawn.
+    // In plan view the dot belongs to one floor; in 3D it shows on any floor at or below the cutaway.
     const puckOnFloor = is3d
-      ? uz0 <= activeZ + 0.1 || engine.getExplode() > 1.12
+      ? uz0 <= activeZ + 0.1
       : (nav ? s.currentStep?.levelId : s.here?.levelId) === s.activeLevel;
     const puckShown = (nav || s.hasPosition) && puckOnFloor;
     if (place(puckRef.current, ux0, uy0, uz0, 1.2, (nav || !!s.here) && puckShown)) {
@@ -200,13 +200,13 @@ export function MarkersLayer() {
       }
     }
     const o = s.originPos;
-    if (place(originRef.current, o?.x ?? 0, o?.y ?? 0, o ? zOf(o.levelId) : 0, 1.2, !!o && (is3d || o.levelId === s.activeLevel))) taken.push(around(out.x, out.y, 12));
+    if (place(originRef.current, o?.x ?? 0, o?.y ?? 0, o ? zOf(o.levelId) : 0, 1.2, !!o && engine.isLevelVisible(o.levelId))) taken.push(around(out.x, out.y, 12));
 
-    // 4 · Floor-change callouts on the route ("↑ 2F"): always shown, above the connector
-    // unless something already stands there, then below it.
+    // 4 · Floor-change callouts on the route ("↑ 2F"): shown whenever their departure floor
+    // is visible, above the connector unless something already stands there, then below it.
     for (const hop of s.hops) {
       const el = hopEls.current.get(hop.key) ?? null;
-      if (!place(el, hop.x, hop.y, hop.z, 2.2, is3d || hop.step.levelId === s.activeLevel) || !el) continue;
+      if (!place(el, hop.x, hop.y, hop.z, 2.2, engine.isLevelVisible(hop.step.levelId)) || !el) continue;
       const half = ((el.firstElementChild as HTMLElement | null)?.offsetWidth || 64) / 2 + 3;
       const above: Box = { x0: out.x - half, y0: out.y - 42, x1: out.x + half, y1: out.y - 10 };
       const below: Box = { x0: out.x - half, y0: out.y + 10, x1: out.x + half, y1: out.y + 42 };
@@ -237,7 +237,7 @@ export function MarkersLayer() {
     for (const f of orderedSlabs) {
       const el = slabEls.current.get(f.levelId);
       if (!el) continue;
-      if (!showSlabs) {
+      if (!showSlabs || !engine.isLevelVisible(f.levelId)) {
         if (el.dataset.hidden !== 'true') el.dataset.hidden = 'true';
         continue;
       }
@@ -262,6 +262,10 @@ export function MarkersLayer() {
     for (const m of s.edgeMarkers) {
       const el = edgeEls.current.get(m.id);
       if (!el) continue;
+      if (!engine.isLevelVisible(m.levelId)) {
+        setTier(el, 'hidden');
+        continue;
+      }
       engine.project(m.x, m.y, zOf(m.levelId), 1.2, out);
       el.style.transform = `translate3d(${out.x.toFixed(1)}px, ${out.y.toFixed(1)}px, 0)`;
       const icon = around(out.x, out.y, 12);
@@ -281,6 +285,10 @@ export function MarkersLayer() {
     for (const p of s.markers) {
       const el = markerEls.current.get(p.id);
       if (!el) continue;
+      if (!engine.isLevelVisible(p.levelId)) {
+        setTier(el, 'hidden');
+        continue;
+      }
       const z = zOf(p.levelId);
       engine.project(p.x, p.y, z, p.unitId ? 3.4 : 1.4, out);
       el.style.transform = `translate3d(${out.x.toFixed(1)}px, ${out.y.toFixed(1)}px, 0)`;
