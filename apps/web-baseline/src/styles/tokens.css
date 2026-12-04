@@ -1,0 +1,227 @@
+/*
+ * Sta.Navi design tokens.
+ *
+ * Values are the design system's published variables, transcribed one-to-one:
+ * primitives first, then the semantic aliases every component reads.
+ * Nothing below is rounded, re-tinted or "close enough".
+ */
+:root {
+  /* ── Primitive / Mono ── */
+  --p-mono-000: #ffffff;
+  --p-mono-050: #f2f2f2;
+  --p-mono-100: #e5e5e5;
+  --p-mono-200: #cccccc;
+  --p-mono-300: #b2b2b2;
+  --p-mono-400: #999999;
+  --p-mono-500: #808080;
+  --p-mono-600: #666666;
+  --p-mono-700: #4d4d4d;
+  --p-mono-800: #333333;
+  --p-mono-900: #1a1a1a;
+  --p-mono-1000: #000000;
+
+  /* ── Primitive / Turquoise (brand) ── */
+  --p-turquoise-50: #f3f9f9;
+  --p-turquoise-100: #e7f2f3;
+  --p-turquoise-150: #ddebec;
+  --p-turquoise-200: #cfe5e6;
+  --p-turquoise-300: #b7d6da;
+  --p-turquoise-400: #9fc9cd;
+  --p-turquoise-500: #87bcc0;
+  --p-turquoise-600: #6eafb4;
+  --p-turquoise-700: #57a2a7;
+  --p-turquoise-800: #40939b;
+  --p-turquoise-900: #2b868e;
+  --p-turquoise-1000: #197982;
+  --p-turquoise-gray-700: #939fa1;
+  --p-turquoise-gray-1000: #657678;
+
+  /* ── Primitive / hues ── */
+  --p-dark-red-1000: #ca3e3b;
+  --p-red-1000: #d90000;
+  --p-red-600: #e86666;
+  --p-red-100: #fbe5e5;
+  --p-vermilion-1000: #e54a1a;
+  --p-vermilion-600: #ef9276;
+  --p-orange-1000: #e56313;
+  --p-light-orange-1000: #de8303;
+  --p-light-orange-100: #fcf3e6;
+  --p-yellow-1000: #d4b400;
+  --p-light-green-1000: #75b001;
+  --p-light-green-200: #ebf1cc;
+  --p-green-1000: #0c9127;
+  --p-green-200: #e4f5e8;
+  --p-smoke-green-300: #d0e1d4;
+  --p-dark-green-1000: #009235;
+  --p-dark-green-200: #dff2e7;
+  --p-blue-1000: #0082d9;
+  --p-blue-200: #d1e9f8;
+  --p-pale-blue-100: #e5eff7;
+  --p-pale-blue-50: #f2f7fb;
+  --p-medium-blue-1000: #4363bf;
+  --p-dark-blue-1000: #51618f;
+  --p-dark-blue-200: #dcdfe9;
+  --p-purple-1000: #7153a3;
+  --p-pink-1000: #fb4e73;
+  --p-pink-200: #fcd7e5;
+  --p-brown-1000: #865d4e;
+  --p-brown-200: #e7dfdc;
+
+  /* ── Text ── */
+  --text-primary: var(--p-mono-1000);
+  --text-secondary: var(--p-mono-800);
+  --text-tertiary: var(--p-mono-700);
+  --text-brand: var(--p-turquoise-1000);
+  --text-map-spot-selected: var(--p-vermilion-1000);
+  --text-danger: var(--p-red-1000);
+  --text-inverted: var(--p-mono-000);
+  --text-disabled: var(--p-mono-200);
+
+  /* ── Border ── */
+  --border-primary: var(--p-mono-100);
+  --border-secondary: var(--p-mono-200);
+  --border-tertiary: var(--p-mono-500);
+  --border-active: var(--p-turquoise-400);
+  --border-danger: var(--p-red-600);
+  --border-inverted: var(--p-mono-000);
+  --border-route-line: #0082d9cc;
+
+  /* ── Background ── */
+  --bg-primary: var(--p-mono-000);
+  --bg-secondary: var(--p-mono-050);
+  --bg-inverted: var(--p-mono-700);
+  --bg-brand-primary: var(--p-turquoise-100);
+  --bg-brand-inverted: var(--p-turquoise-1000);
+  --bg-header: #ffffffd9;
+  --bg-overlay: #33333399;
+
+  /* ── Label fill ── */
+  --fill-brand: var(--p-turquoise-1000);
+  --fill-brand-subtle: var(--p-turquoise-100);
+  --fill-surface: var(--p-mono-000);
+  --fill-surface-subtle: var(--p-mono-050);
+  --fill-disabled: var(--p-mono-100);
+
+  /* ── State ── */
+  --state-hover-brand: #b7d6da33;
+  --state-hover-neutral: #b2b2b226;
+  --state-hover-danger: #fbe5e566;
+
+  /* ── Icon ── */
+  --icon-primary: var(--p-mono-600);
+  --icon-secondary: var(--p-mono-400);
+  --icon-tertiary: var(--p-mono-200);
+  --icon-danger: var(--p-red-1000);
+  --icon-caution: var(--p-light-orange-1000);
+  --icon-disabled: var(--p-mono-200);
+  --icon-brand: var(--p-turquoise-900);
+  --icon-map-primary: var(--p-blue-1000);
+  --icon-map-secondary: var(--p-vermilion-1000);
+  --icon-map-tertiary: var(--p-turquoise-gray-1000);
+  --icon-map-border: var(--p-turquoise-gray-700);
+
+  /* ── Spot ── */
+  --spot-myspot: var(--p-yellow-1000);
+  --spot-toilet-man: var(--p-medium-blue-1000);
+  --spot-toilet-woman: var(--p-dark-red-1000);
+  --spot-like: var(--p-vermilion-600);
+  --spot-restaurant: var(--p-orange-1000);
+  --spot-shop: var(--p-light-orange-1000);
+  --spot-service: var(--p-purple-1000);
+  --spot-facility: var(--p-light-green-1000);
+  --spot-facility-bg: var(--p-light-green-200);
+  --spot-private-facility: var(--p-green-1000);
+  --spot-private-facility-bg: var(--p-green-200);
+  --spot-priority-facility: var(--p-pink-1000);
+  --spot-priority-facility-bg: var(--p-pink-200);
+  --spot-traffic: var(--p-dark-blue-1000);
+  --spot-traffic-bg: var(--p-dark-blue-200);
+  --spot-other: var(--p-brown-1000);
+  --spot-other-bg: var(--p-brown-200);
+
+  /* ── Availability (three states, never a percentage) ── */
+  --status-available: var(--p-turquoise-900);
+  --status-crowded: var(--p-light-orange-1000);
+  --status-full: var(--p-red-1000);
+
+  /* ── Map background ── */
+  --map-border: var(--p-turquoise-gray-1000);
+  --map-free-area: var(--p-mono-000);
+  --map-prohibited: var(--p-mono-050);
+  --map-paid-area: var(--p-pale-blue-50);
+  --map-paid-area-express: var(--p-pale-blue-100);
+  --map-facilities: var(--p-turquoise-150);
+  --map-road: var(--p-mono-100);
+  --map-expressway: var(--p-mono-300);
+  --map-railway: var(--p-turquoise-gray-700);
+  --map-greenery: var(--p-smoke-green-300);
+  --map-water: var(--p-blue-200);
+
+  /* ── Typography ── */
+  --font-base: 'Noto Sans JP', 'Hiragino Sans', 'Yu Gothic UI', 'Meiryo', system-ui, sans-serif;
+  --font-number: 'Roboto', 'Noto Sans JP', system-ui, sans-serif;
+  --fs-h1: 22px;
+  --fs-h2: 18px;
+  --fs-h2-pc: 20px;
+  --fs-h3: 16px;
+  --fs-h4: 14px;
+  --fs-h5: 12px;
+  --fs-body-l: 16px;
+  --fs-body-m: 14px;
+  --fs-body-s: 12px;
+  --fs-body-xs: 11px;
+  --lh-title: 1.3;
+  --lh-body: 1.5;
+  --lh-narrow: 1.3;
+  --lh-narrow-s: 1.2;
+  --lh-label: 1.05;
+
+  /* ── Spacing (Base/*) ── */
+  --base-1: 1px;
+  --base-2: 2px;
+  --base-4: 4px;
+  --base-6: 6px;
+  --base-8: 8px;
+  --base-12: 12px;
+  --base-16: 16px;
+  --base-20: 20px;
+  --base-24: 24px;
+  --base-32: 32px;
+  --base-40: 40px;
+  --wrapper-base: 16px;
+
+  /* ── Radius ── */
+  --r-2: 2px;
+  --r-4: 4px;
+  --r-8: 8px;
+  --r-12: 12px;
+  --r-16: 16px;
+  --r-24: 24px;
+  --r-pill: 999px;
+
+  /* ── Elevation ── */
+  --elevation-1: 0 0 8px 0 #00000033;
+  --elevation-2: 0 0 12px 0 #0000004d, 0 0 4px 0 #0000001a;
+  --elevation-3: 0 0 20px 0 #0000004d, 0 0 8px 0 #00000033;
+  /* the same two-layer shadow as it is authored on floating map controls */
+  --elevation-control: drop-shadow(0 0 2px rgb(0 0 0 / 0.1)) drop-shadow(0 0 6px rgb(0 0 0 / 0.3));
+  --elevation-toast: drop-shadow(0 0 4px rgb(0 0 0 / 0.2)) drop-shadow(0 0 10px rgb(0 0 0 / 0.3));
+
+  /* ── Sizes ── */
+  --btn-l: 48px;
+  --btn-m: 40px;
+  --btn-s: 32px;
+  --field-h: 48px;
+  --dialog-w: 300px;
+  --pc-panel-w: 360px;
+
+  /* ── Motion ── */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+
+  /* ── Synthetic line colours (this prototype's fictional lines) ── */
+  --line-aoba: #1e88d2;
+  --line-midorigaoka: #2a9652;
+  --line-express: #f15a22;
+}

@@ -1,0 +1,55 @@
+import { useEffect, useState } from 'react';
+import { Icon } from '../../icons/Icon.tsx';
+import { useT } from '../../i18n/index.ts';
+import { isPackageFile, openPackage } from '../../knznav/open.ts';
+
+/** Drop a `.knznav` anywhere on the app to load it. */
+export function DropOverlay() {
+  const { t } = useT();
+  const [active, setActive] = useState(false);
+
+  useEffect(() => {
+    let depth = 0;
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
+    const enter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth++;
+      setActive(true);
+    };
+    const over = (e: DragEvent) => {
+      if (hasFiles(e)) e.preventDefault();
+    };
+    const leave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setActive(false);
+    };
+    const drop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      setActive(false);
+      const file = Array.from(e.dataTransfer?.files ?? []).find(isPackageFile) ?? e.dataTransfer?.files[0];
+      if (file) void openPackage(file);
+    };
+    window.addEventListener('dragenter', enter);
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragenter', enter);
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+    };
+  }, []);
+
+  return (
+    <div className="drop" data-active={active} aria-hidden={!active}>
+      <div className="drop__card">
+        <Icon name="open_in_new" size={40} />
+        {t('dropHere')}
+      </div>
+    </div>
+  );
+}
