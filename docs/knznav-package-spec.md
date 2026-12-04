@@ -72,6 +72,14 @@ All `.glb` files in `3d/` are generated from Kanizu's clean architectural massin
 - **Per-floor split (`floors/*.glb` + `circulation.glb`):** Enables instant floor toggling, soloing, exploded-floor vertical spacing (`1.0×–2.5×`), and upper-slab ghosting without rebuilding meshes.
 - **Compression:** `KHR_mesh_quantization` required; `EXT_meshopt_compression` recommended.
 
+### Optional Low-Poly Instanced Prop Asset Pack (`EXT_mesh_gpu_instancing`)
+
+For identical repeating fixed-size station props, `.knznav` supports an optional low-poly shared-mesh glTF asset pack rendered via **`EXT_mesh_gpu_instancing`** (or shared glTF mesh references):
+- **Covered repeating props:** Ticket gate cabinet, ticket vending machine, modular coin-locker bay, platform bench, hanging signboard, and stylized train car.
+- **Strict mobile budget:** **`~150–400` triangles** and **`+3–10 KB` per shared mesh**, built to the same visual rules (calibrated vertex colors matching `Palette::StaNavi`, zero bitmap textures, pure `TRIANGLES`). Instancing across placements keeps hundreds of gates or coin-locker bays to a single instanced GPU draw call and negligible package overhead.
+- **Procedural architectural boundary:** All variable / parametric station geometry (walls, floor slabs, platforms, stairs, escalators, elevator shafts, and notched alcoves) remains **100% procedural from `kanizu-3d`**.
+- **Optional bundling:** Canonical prop meshes can either be embedded once in `.knznav` (under `3d/` or referenced via shared glTF mesh + `EXT_mesh_gpu_instancing`) or shipped in the `Sta.Navi` app binary (analogous to canonical facility icons).
+
 ## 5. Size Targets & Export Budget Gate
 
 ### Typical Package Size Targets
