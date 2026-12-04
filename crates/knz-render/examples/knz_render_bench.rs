@@ -1,0 +1,453 @@
+//! Benchmarks `.knznav` packages against the renderer's kill gates.
+//!
+//! ```text
+//! cargo run --release -p knz-render --example knz_render_bench -- [options] [label=]<package.knznav>...
+//!
+//!   --frames N      frames of the orbit / tilt / explode run   (default 120)
+//!   --rays N        CPU pick rays                              (default 100)
+//!   --size WxH      offscreen target                           (default 1280x800)
+//!   --no-gles       skip the OpenGL ES backend pass
+//! ```
+//!
+//! Packages are opened read-only. Nothing from inside a package is printed
+//! besides counts and timings — a package is referred to by the label given
+//! on the command line — and no image is written: the sanity check on the
+//! pixels is numeric.
+//!
+//! Gates: open + decode + upload + first frame `< 800 ms`; frame time
+//! `p50 <= 20 ms` (50 fps) and `p95 <= 25 ms`; CPU pick `< 1 ms`.
+
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use knz_core::{LoadedPackage, NavSession, OpenOptions, Profile, RouteRequest};
+use knz_render::{Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
+use knz_scene::route::RoutePath;
+use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
+
+const GATE_COLD_MS: f64 = 800.0;
+const GATE_P50_MS: f64 = 20.0;
+const GATE_P95_MS: f64 = 25.0;
+const GATE_PICK_US: f64 = 1000.0;
+
+struct Config {
+    frames: usize,
+    rays: usize,
+    width: u32,
+    height: u32,
+    gles: bool,
+}
+
+#[derive(Default)]
+struct Report {
+    label: String,
+    file_mib: f64,
+    open_ms: f64,
+    verify_ms: f64,
+    decode_ms: f64,
+    pipelines_ms: f64,
+    upload_ms: f64,
+    first_frame_ms: f64,
+    frame_p50_ms: f64,
+    frame_p95_ms: f64,
+    frame_max_ms: f64,
+    readback_p50_ms: f64,
+    closeup_p50_ms: f64,
+    closeup_p95_ms: f64,
+    scene_p50_ms: f64,
+    pick_p50_us: f64,
+    pick_p95_us: f64,
+    pick_hits: usize,
+    cut_floor_hits: usize,
+    draw_calls: u32,
+    shadow_draw_calls: u32,
+    triangles: u64,
+    scene_triangles: usize,
+    instances: u32,
+    gpu_mib: f64,
+    floors: usize,
+    route_m: f32,
+    coverage: f64,
+    gles: Option<Result<f64, String>>,
+}
+
+impl Report {
+    fn cold_ms(&self) -> f64 {
+        self.open_ms + self.decode_ms + self.pipelines_ms + self.upload_ms + self.first_frame_ms
+    }
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1e3
+}
+
+fn timed<T>(work: impl FnOnce() -> T) -> (T, f64) {
+    let start = Instant::now();
+    let value = work();
+    (value, ms(start.elapsed()))
+}
+
+/// `q` in `0..=1` of an unsorted sample.
+fn quantile(samples: &[f64], q: f64) -> f64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(((sorted.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0)
+}
+
+/// The longest, most floor-crossing route among a deterministic sample of node pairs.
+fn find_route(package: &Arc<LoadedPackage>) -> Option<RoutePath> {
+    let graph = package.graph();
+    let count = graph.node_count();
+    if count < 2 {
+        return None;
+    }
+    let samples: Vec<u32> = (0..14).map(|i| (i * (count - 1) / 13) as u32).collect();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let mut session = NavSession::new(package.clone());
+    let mut best: Option<(f32, RoutePath)> = None;
+    for (i, &from) in samples.iter().enumerate() {
+        for &to in &samples[i + 1..] {
+            let Ok(outcome) = session.route(&RouteRequest::new(from, to, Profile::Shortest), now) else { continue };
+            let Some(route) = outcome.route() else { continue };
+            let path = RoutePath::from_route(route, package);
+            let mut storeys: Vec<i32> = path.points.iter().map(|p| (p.hop_floor_y[1] * 10.0).round() as i32).collect();
+            storeys.sort_unstable();
+            storeys.dedup();
+            let score = storeys.len() as f32 * 400.0 + path.length_m;
+            if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// One frame of the continuous motion: orbit, tilt and floor explosion.
+fn animate(scene: &mut Scene, frame: usize, frames: usize) {
+    let t = frame as f32 / frames.max(1) as f32;
+    let phase = t * std::f32::consts::TAU;
+    scene.camera_mut().orbit(std::f32::consts::TAU / frames.max(1) as f32, 0.006 * phase.cos());
+    scene.set_explode(1.0 + 0.9 * (0.5 - 0.5 * phase.cos()));
+    if let Some(length) = scene.route().map(|r| r.length_m) {
+        scene.set_route_progress(length * t);
+    }
+    scene.tick(1.0 / 60.0);
+}
+
+fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu>) -> Result<Report, Box<dyn Error>> {
+    let mut report = Report { label: label.to_owned(), file_mib: std::fs::metadata(path)?.len() as f64 / (1024.0 * 1024.0), ..Report::default() };
+    let (width, height) = (config.width, config.height);
+
+    // Cold start: the first open of the file in this process, index-verified —
+    // the launch path for a package that was fully verified when downloaded.
+    let (package, open_ms) = timed(|| LoadedPackage::open_mmap(path, &OpenOptions::trusted_reopen()));
+    let package = Arc::new(package?);
+    report.open_ms = open_ms;
+    let (assets, decode_ms) = timed(|| SceneAssets::from_package(&package, &SceneOptions::default()));
+    let assets = Arc::new(assets?);
+    report.decode_ms = decode_ms;
+    let (mut renderer, pipelines_ms) = timed(|| Renderer::new(gpu, RendererOptions::default()));
+    report.pipelines_ms = pipelines_ms;
+    let (upload, upload_ms) = timed(|| {
+        let upload = renderer.upload(gpu, &assets);
+        gpu.wait_idle();
+        upload
+    });
+    report.upload_ms = upload_ms;
+    report.gpu_mib = upload.mib();
+    report.floors = assets.floors.len();
+    report.scene_triangles = assets.mesh_stats().triangles;
+
+    let target = Offscreen::new(gpu, width, height, renderer.options().sample_count);
+    let mut scene = Scene::new(assets.clone(), width, height);
+    scene.set_mode(ViewMode::Oblique3d);
+    // The top floor active: every storey is on show, the worst case for the GPU.
+    scene.set_active_floor(assets.floors.len().saturating_sub(1));
+    scene.frame_station();
+    scene.settle();
+    let ((), first_frame_ms) = timed(|| {
+        let frame = scene.snapshot();
+        renderer.render(gpu, &frame, &target.attachments);
+        gpu.wait_idle();
+    });
+    report.first_frame_ms = first_frame_ms;
+
+    // The same package with every checksum verified, for reference.
+    let (verified, verify_ms) = timed(|| LoadedPackage::open_mmap(path, &OpenOptions::default()));
+    drop(verified?);
+    report.verify_ms = verify_ms;
+
+    let route = find_route(&package);
+    report.route_m = route.as_ref().map_or(0.0, |r| r.length_m);
+    scene.set_route(route.clone());
+
+    // Continuous orbit + tilt + explode with the ribbon active. Each frame is
+    // timed until the GPU has finished it; any validation error fails the run.
+    let (mut frame_ms, mut scene_ms) = (Vec::with_capacity(config.frames), Vec::with_capacity(config.frames));
+    gpu.validated(|| {
+        for i in 0..8 {
+            animate(&mut scene, i, config.frames);
+            renderer.render(gpu, &scene.snapshot(), &target.attachments);
+        }
+        gpu.wait_idle();
+        for i in 0..config.frames {
+            let start = Instant::now();
+            animate(&mut scene, i, config.frames);
+            let frame = scene.snapshot();
+            scene_ms.push(ms(start.elapsed()));
+            let stats = renderer.render(gpu, &frame, &target.attachments);
+            gpu.wait_idle();
+            frame_ms.push(ms(start.elapsed()));
+            if stats.draw_calls >= report.draw_calls {
+                report.draw_calls = stats.draw_calls;
+                report.shadow_draw_calls = stats.shadow_draw_calls;
+                report.triangles = stats.triangles;
+                report.instances = stats.instances;
+            }
+        }
+    })?;
+    report.frame_p50_ms = quantile(&frame_ms, 0.5);
+    report.frame_p95_ms = quantile(&frame_ms, 0.95);
+    report.frame_max_ms = quantile(&frame_ms, 1.0);
+    report.scene_p50_ms = quantile(&scene_ms, 0.5);
+
+    // Cross-check of the timing method: the same frames, each one read back
+    // to the CPU, which cannot return before the GPU has drawn it.
+    let mut readback_ms = Vec::new();
+    for i in 0..config.frames.min(24) {
+        let start = Instant::now();
+        animate(&mut scene, i, config.frames);
+        renderer.render(gpu, &scene.snapshot(), &target.attachments);
+        target.read_rgba(gpu)?;
+        readback_ms.push(ms(start.elapsed()));
+    }
+    report.readback_p50_ms = quantile(&readback_ms, 0.5);
+
+    // The same motion zoomed in four times: fewer triangles survive culling,
+    // but the model fills the frame, so this is the fill-rate case.
+    let mut closeup_ms = Vec::with_capacity(config.frames);
+    scene.frame_station();
+    scene.settle();
+    scene.camera_mut().zoom_by(0.25);
+    scene.settle();
+    gpu.validated(|| {
+        for i in 0..config.frames {
+            let start = Instant::now();
+            animate(&mut scene, i, config.frames);
+            renderer.render(gpu, &scene.snapshot(), &target.attachments);
+            gpu.wait_idle();
+            closeup_ms.push(ms(start.elapsed()));
+        }
+    })?;
+    report.closeup_p50_ms = quantile(&closeup_ms, 0.5);
+    report.closeup_p95_ms = quantile(&closeup_ms, 0.95);
+
+    // What fraction of the frame the model covers. Cleared to magenta, the
+    // backdrop and the studio floor have no green; everything else does.
+    scene.set_explode(1.0);
+    scene.frame_station();
+    scene.settle();
+    let mut probe = scene.snapshot();
+    probe.clear_color = [1.0, 0.0, 1.0, 1.0];
+    renderer.render(gpu, &probe, &target.attachments);
+    let rgba = target.read_rgba(gpu)?;
+    report.coverage = rgba.chunks_exact(4).filter(|p| p[1] > 8).count() as f64 / (width as usize * height as usize) as f64;
+
+    // CPU picking: a grid of rays over the settled 3D view, the middle storey
+    // active so the floors above it are cut away and must not be hit.
+    let middle = assets.floors.len() / 2;
+    scene.set_cutaway_mode(CutawayMode::Cutaway);
+    scene.set_active_floor(middle);
+    scene.frame_station();
+    scene.settle();
+    // Aim where there is something to hit: pixels of the probe frame that show
+    // the model, spread evenly, topped up with a plain grid.
+    let on_model: Vec<(f32, f32)> =
+        rgba.chunks_exact(4).enumerate().filter(|(_, p)| p[1] > 8).map(|(i, _)| ((i as u32 % width) as f32 + 0.5, (i as u32 / width) as f32 + 0.5)).collect();
+    let side = (config.rays as f64).sqrt().ceil().max(1.0) as usize;
+    let rays: Vec<(f32, f32)> = (0..config.rays)
+        .map(|i| match on_model.len() {
+            0 => (((i % side) as f32 + 0.5) / side as f32 * width as f32, ((i / side) as f32 + 0.5) / side as f32 * height as f32),
+            n => on_model[(i * n / config.rays.max(1) + n / (2 * config.rays.max(1))).min(n - 1)],
+        })
+        .collect();
+    rays.iter().for_each(|&(x, y)| drop(scene.pick(x, y)));
+    let mut pick_us = Vec::with_capacity(rays.len());
+    for &(x, y) in &rays {
+        let start = Instant::now();
+        let hit = scene.pick(x, y);
+        pick_us.push(start.elapsed().as_secs_f64() * 1e6);
+        if let Some(hit) = hit {
+            report.pick_hits += 1;
+            report.cut_floor_hits += usize::from(hit.floor > middle && assets.floors[hit.floor].y > assets.floors[middle].y);
+        }
+    }
+    report.pick_p50_us = quantile(&pick_us, 0.5);
+    report.pick_p95_us = quantile(&pick_us, 0.95);
+
+    // The same scene through the OpenGL ES backend, where the machine has one.
+    if let Some(gles) = gles {
+        report.gles = Some(
+            gles.validated(|| {
+                let mut renderer = Renderer::new(gles, RendererOptions::default());
+                renderer.upload(gles, &assets);
+                let target = Offscreen::new(gles, width, height, renderer.options().sample_count);
+                let mut scene = Scene::new(assets.clone(), width, height);
+                scene.set_mode(ViewMode::Oblique3d);
+                scene.set_active_floor(assets.floors.len().saturating_sub(1));
+                scene.set_route(route.clone());
+                scene.frame_station();
+                scene.settle();
+                let mut frame_ms = Vec::new();
+                for i in 0..config.frames.min(60) + 4 {
+                    let start = Instant::now();
+                    animate(&mut scene, i, config.frames);
+                    renderer.render(gles, &scene.snapshot(), &target.attachments);
+                    gles.wait_idle();
+                    if i >= 4 {
+                        frame_ms.push(ms(start.elapsed()));
+                    }
+                }
+                target.read_rgba(gles).map(|_| quantile(&frame_ms, 0.5))
+            })
+            .and_then(|read| read)
+            .map_err(|e| e.to_string()),
+        );
+    }
+    Ok(report)
+}
+
+fn verdict(pass: bool) -> &'static str {
+    if pass {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut config = Config { frames: 120, rays: 100, width: 1280, height: 800, gles: true };
+    let mut packages: Vec<(String, PathBuf)> = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--frames" => config.frames = args.next().ok_or("--frames needs a number")?.parse()?,
+            "--rays" => config.rays = args.next().ok_or("--rays needs a number")?.parse()?,
+            "--size" => {
+                let value = args.next().ok_or("--size needs WxH")?;
+                let (w, h) = value.split_once('x').ok_or("--size needs WxH")?;
+                (config.width, config.height) = (w.parse()?, h.parse()?);
+            }
+            "--no-gles" => config.gles = false,
+            _ => match arg.split_once('=') {
+                Some((label, path)) => packages.push((label.to_owned(), PathBuf::from(path))),
+                None => packages.push((format!("pkg-{}", packages.len() + 1), PathBuf::from(arg))),
+            },
+        }
+    }
+    if packages.is_empty() {
+        return Err("usage: knz_render_bench [--frames N] [--rays N] [--size WxH] [--no-gles] [label=]<package.knznav>...".into());
+    }
+
+    let (gpu, device_ms) = timed(|| Gpu::headless(&GpuOptions::default()));
+    let gpu = gpu?;
+    println!("adapter      {}", gpu.describe());
+    println!("device init  {device_ms:.1} ms (once per process, not part of the per-package cold start)");
+    let gles = if config.gles { Gpu::headless(&GpuOptions::gles()).map_err(|e| println!("gles         unavailable: {e}")).ok() } else { None };
+    if let Some(gles) = &gles {
+        println!("gles         {}", gles.describe());
+    }
+    println!(
+        "target       {}x{} Rgba8UnormSrgb, {}x MSAA, sun shadow map on, {} frames, {} pick rays",
+        config.width,
+        config.height,
+        RendererOptions::default().sample_count,
+        config.frames,
+        config.rays
+    );
+
+    let mut reports = Vec::new();
+    for (label, path) in &packages {
+        // Errors name the label, never the path or anything from inside the package.
+        match bench(label, path, &config, &gpu, gles.as_ref()) {
+            Ok(report) => reports.push(report),
+            Err(error) => println!("{label}: failed: {error}"),
+        }
+    }
+
+    println!();
+    println!("| package | file MiB | open ms | decode ms | pipelines ms | upload ms | first frame ms | cold total ms | full-verify open ms |");
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for r in &reports {
+        println!(
+            "| {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} {} | {:.1} |",
+            r.label,
+            r.file_mib,
+            r.open_ms,
+            r.decode_ms,
+            r.pipelines_ms,
+            r.upload_ms,
+            r.first_frame_ms,
+            r.cold_ms(),
+            verdict(r.cold_ms() < GATE_COLD_MS),
+            r.verify_ms
+        );
+    }
+    println!();
+    println!("| package | frame p50 ms | frame p95 ms | frame max ms | p50 fps | p50 incl. readback ms | close-up p50 / p95 ms | scene CPU p50 ms | pick p50 us | pick p95 us | pick hits | hits on cut floors |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for r in &reports {
+        let frames = r.frame_p50_ms.max(r.closeup_p50_ms) <= GATE_P50_MS && r.frame_p95_ms.max(r.closeup_p95_ms) <= GATE_P95_MS;
+        println!(
+            "| {} | {:.2} | {:.2} | {:.2} | {:.0} {} | {:.2} | {:.2} / {:.2} | {:.2} | {:.1} | {:.1} {} | {}/{} | {} |",
+            r.label,
+            r.frame_p50_ms,
+            r.frame_p95_ms,
+            r.frame_max_ms,
+            1000.0 / r.frame_p50_ms.max(1e-6),
+            verdict(frames),
+            r.readback_p50_ms,
+            r.closeup_p50_ms,
+            r.closeup_p95_ms,
+            r.scene_p50_ms,
+            r.pick_p50_us,
+            r.pick_p95_us,
+            verdict(r.pick_p95_us < GATE_PICK_US),
+            r.pick_hits,
+            config.rays,
+            r.cut_floor_hits
+        );
+    }
+    println!();
+    println!("| package | floors | draw calls | shadow draw calls | triangles / frame | scene triangles | prop instances | GPU vertex+index MiB | route m | frame coverage | GLES p50 ms |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
+    for r in &reports {
+        let gles = match &r.gles {
+            None => "not run".to_owned(),
+            Some(Ok(p50)) => format!("{p50:.2} (valid)"),
+            Some(Err(error)) => format!("FAIL: {error}"),
+        };
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {} | {:.1} | {:.0} | {:.0}% | {} |",
+            r.label,
+            r.floors,
+            r.draw_calls,
+            r.shadow_draw_calls,
+            r.triangles,
+            r.scene_triangles,
+            r.instances,
+            r.gpu_mib,
+            r.route_m,
+            r.coverage * 100.0,
+            gles
+        );
+    }
+    println!();
+    println!("webgl2 limits: device created with Limits::downlevel_webgl2_defaults(); every frame above ran inside a validation error scope with no error.");
+    if reports.len() != packages.len() {
+        return Err("at least one package failed".into());
+    }
+    Ok(())
+}

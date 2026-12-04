@@ -1,0 +1,276 @@
+//! Headless rendering of the synthetic station on a real adapter, under
+//! WebGL2 limits and inside a validation error scope.
+//!
+//! Without any adapter the tests skip (and say so); set `KNZ_REQUIRE_GPU=1`
+//! to turn a missing adapter into a failure.
+
+use std::sync::Arc;
+
+use knz_core::LoadedPackage;
+use knz_render::{render_to_png, render_to_rgba, FrameStats, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
+use knz_scene::camera::{AZIMUTH_3D, TILT_3D};
+use knz_scene::testkit::{self, nodes, StationOptions};
+use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
+
+const W: u32 = 640;
+const H: u32 = 400;
+const BACKDROP: [u8; 3] = [0xf4, 0xf4, 0xf0];
+
+fn acquire(options: &GpuOptions) -> Option<Gpu> {
+    match Gpu::headless(options) {
+        Ok(gpu) => Some(gpu),
+        Err(error) => {
+            assert!(std::env::var_os("KNZ_REQUIRE_GPU").is_none(), "KNZ_REQUIRE_GPU is set but no adapter is usable: {error}");
+            eprintln!("skipped: {error}");
+            None
+        }
+    }
+}
+
+struct Bench {
+    gpu: Gpu,
+    package: Arc<LoadedPackage>,
+    assets: Arc<SceneAssets>,
+    renderer: Renderer,
+    target: Offscreen,
+}
+
+impl Bench {
+    fn new(station: &StationOptions, gpu_options: &GpuOptions) -> Option<Self> {
+        let gpu = acquire(gpu_options)?;
+        let package = testkit::open_station(station);
+        let assets = Arc::new(SceneAssets::from_package(&package, &SceneOptions::default()).expect("decode"));
+        let (renderer, target) = gpu
+            .validated(|| {
+                let mut renderer = Renderer::new(&gpu, RendererOptions::default());
+                renderer.upload(&gpu, &assets);
+                let target = Offscreen::new(&gpu, W, H, renderer.options().sample_count);
+                (renderer, target)
+            })
+            .expect("pipelines and upload are valid under WebGL2 limits");
+        Some(Self { gpu, package, assets, renderer, target })
+    }
+
+    fn scene(&self, mode: ViewMode, active_y: f32) -> Scene {
+        let mut scene = Scene::new(self.assets.clone(), W, H);
+        scene.set_mode(mode);
+        scene.set_active_floor(self.assets.floor_at(active_y).expect("floor"));
+        scene.frame_station();
+        scene.settle();
+        scene
+    }
+
+    /// Renders inside an error scope: any validation error fails the test.
+    fn shoot(&mut self, scene: &mut Scene) -> (Vec<u8>, FrameStats, FrameSnapshot) {
+        scene.settle();
+        let frame = scene.snapshot();
+        let (rgba, stats) =
+            self.gpu.validated(|| render_to_rgba(&self.gpu, &mut self.renderer, &frame, &self.target)).expect("no validation error").expect("readback");
+        assert_eq!(rgba.len(), (W * H * 4) as usize);
+        (rgba, stats, frame)
+    }
+}
+
+fn pixel(rgba: &[u8], x: u32, y: u32) -> [u8; 3] {
+    let at = ((y * W + x) * 4) as usize;
+    [rgba[at], rgba[at + 1], rgba[at + 2]]
+}
+
+fn near(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
+    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= tolerance)
+}
+
+fn count(rgba: &[u8], keep: impl Fn([u8; 3]) -> bool) -> usize {
+    rgba.chunks_exact(4).filter(|p| keep([p[0], p[1], p[2]])).count()
+}
+
+/// Pixels that differ by more than `threshold` on some channel.
+fn differing(a: &[u8], b: &[u8], threshold: u8) -> usize {
+    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > threshold)).count()
+}
+
+/// The ribbon's blue, including its antialiased blend into the white casing.
+fn is_route_blue(p: [u8; 3]) -> bool {
+    p[2] > 170 && p[2] > p[0].saturating_add(60) && p[2] > p[1].saturating_add(30)
+}
+
+#[test]
+fn the_device_is_held_to_webgl2_limits() {
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    let webgl2 = wgpu::Limits::downlevel_webgl2_defaults();
+    assert!(gpu.webgl2_limits);
+    assert_eq!(gpu.limits.max_storage_buffers_per_shader_stage, 0);
+    assert_eq!(gpu.limits.max_uniform_buffers_per_shader_stage, webgl2.max_uniform_buffers_per_shader_stage);
+    assert_eq!(gpu.limits.max_vertex_buffer_array_stride, webgl2.max_vertex_buffer_array_stride);
+    assert_eq!(gpu.limits.max_texture_dimension_2d, webgl2.max_texture_dimension_2d);
+    assert!(knz_scene::scene::SHADOW_MAP_TEXELS <= webgl2.max_texture_dimension_2d);
+}
+
+#[test]
+fn hero_frame_is_lit_on_an_alabaster_backdrop() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 11.0);
+    scene.set_explode(1.8);
+    scene.set_route(Some(testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+    scene.frame_station();
+    let (rgba, stats, frame) = bench.shoot(&mut scene);
+
+    for (x, y) in [(0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)] {
+        assert!(near(pixel(&rgba, x, y), BACKDROP, 1), "corner ({x}, {y}) is {:?}", pixel(&rgba, x, y));
+    }
+    let total = (W * H) as usize;
+    let model = count(&rgba, |p| !near(p, BACKDROP, 6));
+    assert!(model > total / 6, "only {model} of {total} pixels show the model");
+    // Sunlit warm ivory: bright, and warmer than it is blue.
+    let ivory = count(&rgba, |p| p[0] > 225 && p[1] > 215 && p[2] > 190 && p[0] > p[2] + 8);
+    assert!(ivory > total / 20, "{ivory} ivory pixels");
+    // Something is in shadow, and nothing is crushed to black.
+    assert!(count(&rgba, |p| p[0] < 200 && p[0] > 90 && p[0].abs_diff(p[2]) < 40) > 500);
+    let ribbon = count(&rgba, is_route_blue);
+    assert!(ribbon > 150, "{ribbon} pixels of route ribbon");
+
+    assert!(stats.draw_calls > 5 && stats.shadow_draw_calls > 0);
+    assert!(stats.triangles > 5_000);
+    assert_eq!(stats.instances as usize, bench.assets.props.instance_count());
+    assert!(frame.ghost.is_empty());
+}
+
+#[test]
+fn props_take_one_draw_call_per_catalog_id() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    for (mode, y) in [(ViewMode::Oblique3d, 11.0), (ViewMode::Oblique3d, 0.0), (ViewMode::Plan2d, 0.0)] {
+        let mut scene = bench.scene(mode, y);
+        let (_, with_props, frame) = bench.shoot(&mut scene);
+        let mut catalogs: Vec<_> = frame.props.iter().map(|p| p.catalog as usize).collect();
+        let draws = catalogs.len();
+        catalogs.sort_unstable();
+        catalogs.dedup();
+        assert_eq!(catalogs.len(), draws, "a catalog id was drawn twice");
+        assert!(draws >= 4, "{draws} prop batches");
+        // Massing, ground, and exactly one draw per batch.
+        let massing = (frame.opaque.len() + frame.glass.len() + 2 * frame.ghost.len()) as u32;
+        assert_eq!(with_props.draw_calls, massing + 1 + draws as u32);
+    }
+}
+
+#[test]
+fn cutaway_removes_upper_floors_and_xrays_the_route_below() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut full = bench.scene(ViewMode::Oblique3d, 11.0);
+    let (whole, whole_stats, _) = bench.shoot(&mut full);
+    let mut cut = bench.scene(ViewMode::Oblique3d, 0.0);
+    cut.camera_mut().fly_to(None, None, None, None, Some(AZIMUTH_3D), Some(TILT_3D));
+    let (bare, cut_stats, frame) = bench.shoot(&mut cut);
+    assert!(frame.ghost.is_empty());
+    assert!(cut_stats.triangles < whole_stats.triangles);
+    assert!(differing(&whole, &bare, 12) > 2_000);
+
+    // A route that dives to the basement: bold where it is in view, a faint
+    // tint where the active slab hides it.
+    cut.set_route(Some(testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
+    let (routed, routed_stats, _) = bench.shoot(&mut cut);
+    assert_eq!(routed_stats.draw_calls, cut_stats.draw_calls + 2, "x-ray pass + visible pass");
+    let (mut bold, mut tint) = (0, 0);
+    for (a, b) in bare.chunks_exact(4).zip(routed.chunks_exact(4)) {
+        let delta = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        if is_route_blue([b[0], b[1], b[2]]) {
+            bold += 1;
+        } else if (8..90).contains(&delta) && b[2] > b[0] {
+            tint += 1;
+        }
+    }
+    assert!(bold > 60, "{bold} pixels of visible ribbon");
+    assert!(tint > 150, "{tint} pixels of x-ray ribbon");
+}
+
+#[test]
+fn ghost_mode_blends_one_translucent_layer() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
+    let (cut, cut_stats, _) = bench.shoot(&mut scene);
+    scene.set_cutaway_mode(CutawayMode::Ghost);
+    let (ghosted, ghost_stats, frame) = bench.shoot(&mut scene);
+    assert!(!frame.ghost.is_empty());
+    // Prepass + colour pass per ghost item.
+    assert_eq!(ghost_stats.draw_calls, cut_stats.draw_calls + 2 * frame.ghost.len() as u32);
+    let changed = differing(&cut, &ghosted, 3);
+    assert!(changed > 3_000, "{changed} pixels changed");
+    // One layer at 20 % can move a pixel by at most ~20 % of the range plus
+    // rounding; stacked blending of overlapping walls and slabs would exceed it.
+    let alpha = bench.assets.palette.ghost_alpha;
+    let limit = (255.0 * alpha).ceil() as u8 + 26;
+    let over = cut.chunks_exact(4).zip(ghosted.chunks_exact(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > limit)).count();
+    assert!(over * 200 < changed, "{over} of {changed} changed pixels moved by more than one ghost layer");
+}
+
+#[test]
+fn selecting_a_unit_tints_it() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    let (plain, _, _) = bench.shoot(&mut scene);
+    assert!(scene.select_unit(Some(testkit::UNIT_TICKET_OFFICE)));
+    let (tinted, _, frame) = bench.shoot(&mut scene);
+    assert!(frame.highlight.is_some());
+    let changed = differing(&plain, &tinted, 6);
+    assert!((200..(W * H / 8) as usize).contains(&changed), "{changed} pixels changed");
+}
+
+#[test]
+fn one_renderer_serves_several_scenes() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut first = bench.scene(ViewMode::Plan2d, 0.0);
+    first.set_route(Some(testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::FOOD_COURT_2F)));
+    bench.shoot(&mut first);
+    // A second scene whose first ribbon has the same generation number.
+    let mut second = bench.scene(ViewMode::Plan2d, 0.0);
+    second.set_route(Some(testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
+    let (shared, _, _) = bench.shoot(&mut second);
+
+    let Some(mut fresh) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let (alone, _, _) = fresh.shoot(&mut second);
+    assert!(differing(&shared, &alone, 2) < 40, "the second scene was drawn with the first scene's ribbon");
+}
+
+#[test]
+fn legacy_package_with_baked_circulation_renders() {
+    let Some(mut bench) = Bench::new(&StationOptions::legacy(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 6.0);
+    scene.set_explode(1.5);
+    let (rgba, stats, frame) = bench.shoot(&mut scene);
+    assert!(frame.props.is_empty() && stats.instances == 0);
+    assert!(count(&rgba, |p| !near(p, BACKDROP, 6)) > (W * H / 8) as usize);
+    assert!(near(pixel(&rgba, 0, 0), BACKDROP, 1));
+}
+
+#[test]
+fn frames_export_as_png() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    let frame = scene.snapshot();
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("knz-render-tests").join("plan.png");
+    render_to_png(&bench.gpu, &mut bench.renderer, &frame, &bench.target, &path).expect("png");
+    let bytes = std::fs::read(&path).expect("file");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().expect("width")), W);
+    assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().expect("height")), H);
+}
+
+/// The same frame through the OpenGL ES backend, where the machine has one.
+#[test]
+fn the_gles_backend_renders_the_same_frame() {
+    let Some(mut gles) = Bench::new(&StationOptions::v1_2(), &GpuOptions::gles()) else { return };
+    eprintln!("GLES adapter: {}", gles.gpu.describe());
+    let mut scene = gles.scene(ViewMode::Oblique3d, 0.0);
+    scene.set_route(Some(testkit::plan_route(&gles.package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
+    let (rgba, _, _) = gles.shoot(&mut scene);
+    assert!(near(pixel(&rgba, 0, 0), BACKDROP, 1));
+    assert!(count(&rgba, |p| !near(p, BACKDROP, 6)) > (W * H / 8) as usize);
+    let ribbon = count(&rgba, is_route_blue);
+    assert!(ribbon > 60, "{ribbon} pixels of route ribbon");
+
+    // And it agrees with the primary backend, up to rasterisation differences.
+    let Some(mut primary) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let (reference, _, _) = primary.shoot(&mut scene);
+    let far_off = differing(&rgba, &reference, 40);
+    assert!(far_off < (W * H / 25) as usize, "{far_off} pixels disagree between backends");
+}

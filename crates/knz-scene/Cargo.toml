@@ -1,0 +1,21 @@
+[package]
+name = "knz-scene"
+description = "Sta.Navi GPU-agnostic scene engine: GLB/circulation decode, camera, floor cutaway, route ribbon, CPU picking, frame snapshots."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Synthetic GLB writer and multi-floor station fixtures (tests, examples, knz-render).
+testkit = ["knz-core/testkit"]
+
+[dependencies]
+knz-core = { path = "../knz-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+knz-scene = { path = ".", features = ["testkit"] }
+knz-core = { path = "../knz-core", features = ["testkit"] }

@@ -1,0 +1,1086 @@
+//! Synthetic 3D fixtures.
+//!
+//! A GLB writer that produces the exporter's layouts (`KHR_mesh_quantization`
+//! with separate or 20-byte interleaved views, or plain floats, with
+//! `EXT_structural_metadata` feature tables), and a four-storey invented
+//! station built with it. Tests, the benchmark's self-test and the reference
+//! renders use these instead of binary fixtures, so no real station data ever
+//! enters the repository.
+
+use std::collections::HashMap;
+
+use knz_core::testkit::{rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
+use serde_json::{json, Value};
+
+use crate::math::{vec3, Mat4, Vec3};
+use crate::mesh::{MaterialClass, SoupVertex, TriSoup, NO_FEATURE};
+use crate::palette::Palette;
+use crate::props::CATALOG_VERSION;
+
+/// How vertex data is laid out in the written GLB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlbEncoding {
+    /// `SHORT×3` / `BYTE×3` / `UNSIGNED_BYTE×4` / `UNSIGNED_SHORT`, one padded buffer view each.
+    Quantized,
+    /// The same attributes in one 20-byte interleaved view (v1.2 Layer C).
+    Interleaved,
+    /// `FLOAT` positions, normals and RGB colours in metres, no dequantisation node.
+    Float,
+}
+
+/// One mesh node. Geometry is authored in world space (glTF Y-up metres).
+#[derive(Debug, Clone, Default)]
+pub struct GlbNode {
+    /// The node's `extras` (`null` for none).
+    pub extras: Value,
+    pub soup: TriSoup,
+    /// `extras` of mesh-less child nodes: circulation feature `i` ↔ child `i`.
+    pub child_extras: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct GlbFeature {
+    id: String,
+    kind: &'static str,
+}
+
+/// Builds a GLB the way the exporter does: a Z-up → Y-up root, one
+/// dequantising mesh node per [`GlbNode`], one primitive per material.
+#[derive(Debug, Clone)]
+pub struct GlbAuthor {
+    pub encoding: GlbEncoding,
+    /// Write `UNSIGNED_INT` indices even when 16 bits would do.
+    pub wide_indices: bool,
+    pub nodes: Vec<GlbNode>,
+    features: Vec<GlbFeature>,
+}
+
+const MATERIALS: [(MaterialClass, &str); 6] = [
+    (MaterialClass::Matte, "matte"),
+    (MaterialClass::Paper, "paper"),
+    (MaterialClass::Glass, "glass"),
+    (MaterialClass::Metal, "metal"),
+    (MaterialClass::Ao, "ao"),
+    (MaterialClass::Edge, "edge"),
+];
+
+struct Buffers {
+    bin: Vec<u8>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+
+impl Buffers {
+    fn view(&mut self, bytes: &[u8], stride: Option<usize>) -> usize {
+        self.bin.resize(self.bin.len().next_multiple_of(4), 0);
+        let mut view = json!({ "buffer": 0, "byteOffset": self.bin.len(), "byteLength": bytes.len() });
+        if let Some(stride) = stride {
+            view["byteStride"] = json!(stride);
+        }
+        self.bin.extend_from_slice(bytes);
+        self.views.push(view);
+        self.views.len() - 1
+    }
+
+    fn accessor(&mut self, view: usize, offset: usize, component: u32, count: usize, kind: &str, normalized: bool) -> usize {
+        let mut accessor = json!({ "bufferView": view, "byteOffset": offset, "componentType": component, "count": count, "type": kind });
+        if normalized {
+            accessor["normalized"] = json!(true);
+        }
+        self.accessors.push(accessor);
+        self.accessors.len() - 1
+    }
+}
+
+/// Wraps a glTF JSON document and its binary chunk in a GLB container.
+pub fn glb_container(gltf: &Value, bin: &[u8]) -> Vec<u8> {
+    let mut json = serde_json::to_vec(gltf).expect("gltf json");
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut bin = bin.to_vec();
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    let total = 12 + 8 + json.len() + if bin.is_empty() { 0 } else { 8 + bin.len() };
+    let mut glb = Vec::with_capacity(total);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total as u32).to_le_bytes());
+    glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    glb.extend_from_slice(b"JSON");
+    glb.extend_from_slice(&json);
+    if !bin.is_empty() {
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+    }
+    glb
+}
+
+fn snorm16(v: f32) -> i16 {
+    (v.clamp(-1.0, 1.0) * 32_767.0).round() as i16
+}
+
+fn snorm8(v: f32) -> i8 {
+    (v.clamp(-1.0, 1.0) * 127.0).round() as i8
+}
+
+impl GlbAuthor {
+    pub fn new(encoding: GlbEncoding) -> Self {
+        Self { encoding, wide_indices: false, nodes: Vec::new(), features: Vec::new() }
+    }
+
+    /// Registers a feature and returns its id (`_FEATURE_ID_0`). `kind` is the
+    /// exporter's `kanizuKind` (`unit`, `wall`, `guard`, `flight`, `shaft`, …).
+    pub fn feature(&mut self, id: &str, kind: &'static str) -> u16 {
+        self.features.push(GlbFeature { id: id.to_owned(), kind });
+        (self.features.len() - 1) as u16
+    }
+
+    pub fn feature_count(&self) -> usize {
+        self.features.len()
+    }
+
+    pub fn node(&mut self, extras: Value, soup: TriSoup) -> &mut GlbNode {
+        self.nodes.push(GlbNode { extras, soup, child_extras: Vec::new() });
+        self.nodes.last_mut().expect("just pushed")
+    }
+
+    pub fn build(&self) -> Vec<u8> {
+        let mut buffers = Buffers { bin: Vec::new(), views: Vec::new(), accessors: Vec::new() };
+        let mut nodes = vec![json!({ "name": "root", "matrix": Mat4::Z_UP_TO_Y_UP.0, "children": [] })];
+        let mut meshes = Vec::new();
+        // World (x, y, z) → the exporter's Z-up frame (east, north, up).
+        let z_up = |p: Vec3| vec3(p.x, -p.z, p.y);
+
+        for node in &self.nodes {
+            let bounds = node.soup.bounds();
+            if bounds.is_empty() {
+                continue;
+            }
+            let center = z_up(bounds.center());
+            let e = bounds.extent();
+            let half = (e.x.max(e.y).max(e.z) * 0.5).max(1e-3);
+            let quantize = |p: Vec3| {
+                let q = (z_up(p) - center) * (1.0 / half);
+                [snorm16(q.x), snorm16(q.y), snorm16(q.z)]
+            };
+
+            let mut primitives = Vec::new();
+            for (material, (class, _)) in MATERIALS.iter().enumerate() {
+                let mut remap: HashMap<u32, u32> = HashMap::new();
+                let mut vertices: Vec<SoupVertex> = Vec::new();
+                let mut indices: Vec<u32> = Vec::new();
+                for tri in node.soup.triangles().filter(|t| node.soup.vertices[t[0] as usize].class == *class) {
+                    for i in tri {
+                        indices.push(*remap.entry(i).or_insert_with(|| {
+                            vertices.push(node.soup.vertices[i as usize]);
+                            (vertices.len() - 1) as u32
+                        }));
+                    }
+                }
+                if indices.is_empty() {
+                    continue;
+                }
+                let count = vertices.len();
+                let mut attributes = serde_json::Map::new();
+                match self.encoding {
+                    GlbEncoding::Quantized | GlbEncoding::Interleaved => {
+                        let record = |v: &SoupVertex| {
+                            let n = z_up(v.normal);
+                            let mut bytes = [0u8; 20];
+                            for (k, q) in quantize(v.position).into_iter().enumerate() {
+                                bytes[k * 2..k * 2 + 2].copy_from_slice(&q.to_le_bytes());
+                            }
+                            bytes[8..11].copy_from_slice(&[snorm8(n.x) as u8, snorm8(n.y) as u8, snorm8(n.z) as u8]);
+                            bytes[12..16].copy_from_slice(&v.color);
+                            bytes[16..18].copy_from_slice(&v.feature.to_le_bytes());
+                            bytes
+                        };
+                        let layout = [
+                            ("POSITION", 0, 8, 5122, "VEC3", true),
+                            ("NORMAL", 8, 4, 5120, "VEC3", true),
+                            ("COLOR_0", 12, 4, 5121, "VEC4", true),
+                            ("_FEATURE_ID_0", 16, 4, 5123, "SCALAR", false),
+                        ];
+                        if self.encoding == GlbEncoding::Interleaved {
+                            let bytes: Vec<u8> = vertices.iter().flat_map(record).collect();
+                            let view = buffers.view(&bytes, Some(20));
+                            for (name, offset, _, component, kind, normalized) in layout {
+                                attributes.insert(name.to_owned(), json!(buffers.accessor(view, offset, component, count, kind, normalized)));
+                            }
+                        } else {
+                            for (name, offset, size, component, kind, normalized) in layout {
+                                let bytes: Vec<u8> = vertices.iter().flat_map(|v| record(v)[offset..offset + size].to_vec()).collect();
+                                let view = buffers.view(&bytes, Some(size));
+                                attributes.insert(name.to_owned(), json!(buffers.accessor(view, 0, component, count, kind, normalized)));
+                            }
+                        }
+                    }
+                    GlbEncoding::Float => {
+                        let floats = |values: Vec<f32>| values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
+                        let position = buffers.view(&floats(vertices.iter().flat_map(|v| z_up(v.position).to_array()).collect()), None);
+                        let normal = buffers.view(&floats(vertices.iter().flat_map(|v| z_up(v.normal).to_array()).collect()), None);
+                        let color = buffers.view(
+                            &floats(
+                                vertices
+                                    .iter()
+                                    .flat_map(|v| [f32::from(v.color[0]) / 255.0, f32::from(v.color[1]) / 255.0, f32::from(v.color[2]) / 255.0])
+                                    .collect(),
+                            ),
+                            None,
+                        );
+                        let feature = buffers.view(&vertices.iter().flat_map(|v| v.feature.to_le_bytes()).collect::<Vec<u8>>(), None);
+                        attributes.insert("POSITION".to_owned(), json!(buffers.accessor(position, 0, 5126, count, "VEC3", false)));
+                        attributes.insert("NORMAL".to_owned(), json!(buffers.accessor(normal, 0, 5126, count, "VEC3", false)));
+                        attributes.insert("COLOR_0".to_owned(), json!(buffers.accessor(color, 0, 5126, count, "VEC3", false)));
+                        attributes.insert("_FEATURE_ID_0".to_owned(), json!(buffers.accessor(feature, 0, 5123, count, "SCALAR", false)));
+                    }
+                }
+                let index_accessor = if count <= 65_535 && !self.wide_indices {
+                    let view = buffers.view(&indices.iter().flat_map(|i| (*i as u16).to_le_bytes()).collect::<Vec<u8>>(), None);
+                    buffers.accessor(view, 0, 5123, indices.len(), "SCALAR", false)
+                } else {
+                    let view = buffers.view(&indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(), None);
+                    buffers.accessor(view, 0, 5125, indices.len(), "SCALAR", false)
+                };
+                primitives.push(json!({ "attributes": attributes, "indices": index_accessor, "material": material, "mode": 4 }));
+            }
+            if primitives.is_empty() {
+                continue;
+            }
+            meshes.push(json!({ "primitives": primitives }));
+            let index = nodes.len();
+            let children: Vec<usize> = (0..node.child_extras.len()).map(|k| index + 1 + k).collect();
+            let mut mesh_node = json!({ "mesh": meshes.len() - 1 });
+            if self.encoding != GlbEncoding::Float {
+                mesh_node["translation"] = json!(center.to_array());
+                mesh_node["scale"] = json!([half, half, half]);
+            }
+            if !node.extras.is_null() {
+                mesh_node["extras"] = node.extras.clone();
+            }
+            if !children.is_empty() {
+                mesh_node["children"] = json!(children);
+            }
+            nodes.push(mesh_node);
+            nodes.extend(node.child_extras.iter().map(|extras| json!({ "extras": extras })));
+            nodes[0]["children"].as_array_mut().expect("root children").push(json!(index));
+        }
+
+        let mut gltf = json!({
+            "asset": { "version": "2.0", "generator": "knz-scene testkit" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "materials": MATERIALS.iter().map(|(class, name)| match class {
+                MaterialClass::Glass => json!({ "name": name, "alphaMode": "BLEND", "doubleSided": true }),
+                MaterialClass::Edge => json!({ "name": name, "extensions": { "KHR_materials_unlit": {} } }),
+                _ => json!({ "name": name }),
+            }).collect::<Vec<_>>(),
+            "extensionsUsed": ["KHR_mesh_quantization", "KHR_materials_unlit", "EXT_mesh_features", "EXT_structural_metadata"],
+        });
+        if self.encoding != GlbEncoding::Float {
+            gltf["extensionsRequired"] = json!(["KHR_mesh_quantization"]);
+        }
+
+        if !self.features.is_empty() {
+            // Height range of every feature, in metres above the package datum.
+            let mut z_range = vec![(f32::INFINITY, f32::NEG_INFINITY); self.features.len()];
+            for v in self.nodes.iter().flat_map(|n| &n.soup.vertices) {
+                if let Some(range) = z_range.get_mut(usize::from(v.feature)) {
+                    *range = (range.0.min(v.position.y), range.1.max(v.position.y));
+                }
+            }
+            let mut strings = |texts: Vec<&str>| {
+                let mut offsets = vec![0u32];
+                let mut values = Vec::new();
+                for text in texts {
+                    values.extend_from_slice(text.as_bytes());
+                    offsets.push(values.len() as u32);
+                }
+                let values = buffers.view(&values, None);
+                let offsets = buffers.view(&offsets.iter().flat_map(|o| o.to_le_bytes()).collect::<Vec<u8>>(), None);
+                json!({ "values": values, "stringOffsets": offsets, "stringOffsetType": "UINT32" })
+            };
+            let ids = strings(self.features.iter().map(|f| f.id.as_str()).collect());
+            let kinds = strings(self.features.iter().map(|f| f.kind).collect());
+            let mut floats = |values: Vec<f32>| json!({ "values": buffers.view(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), None) });
+            let min_z = floats(z_range.iter().map(|r| if r.0.is_finite() { r.0 } else { 0.0 }).collect());
+            let max_z = floats(z_range.iter().map(|r| if r.1.is_finite() { r.1 } else { 0.0 }).collect());
+            gltf["extensions"] = json!({ "EXT_structural_metadata": {
+                "schema": { "classes": { "feature": { "properties": {
+                    "kanizuId": { "type": "STRING" }, "kanizuKind": { "type": "STRING" },
+                    "minZMeters": { "type": "SCALAR", "componentType": "FLOAT32" }, "maxZMeters": { "type": "SCALAR", "componentType": "FLOAT32" },
+                } } } },
+                "propertyTables": [{ "class": "feature", "count": self.features.len(), "properties": { "kanizuId": ids, "kanizuKind": kinds, "minZMeters": min_z, "maxZMeters": max_z } }],
+            } });
+        }
+        gltf["nodes"] = json!(nodes);
+        gltf["meshes"] = json!(meshes);
+        gltf["accessors"] = json!(buffers.accessors);
+        gltf["bufferViews"] = json!(buffers.views);
+        gltf["buffers"] = json!([{ "byteLength": buffers.bin.len().next_multiple_of(4) }]);
+        glb_container(&gltf, &buffers.bin)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The synthetic station
+// ---------------------------------------------------------------------------
+
+pub const LEVEL_B1: (&str, f64) = ("level-b1f", -6.0);
+pub const LEVEL_1F: (&str, f64) = ("level-1f", 0.0);
+pub const LEVEL_1F_ANNEX: (&str, f64) = ("level-1f-annex", 0.0);
+pub const LEVEL_2F: (&str, f64) = ("level-2f", 6.0);
+pub const LEVEL_3F: (&str, f64) = ("level-3f", 11.0);
+
+/// Graph nodes the fixtures' routes run between.
+pub mod nodes {
+    /// South-west street entrance, 1F.
+    pub const ENTRANCE: u64 = 100;
+    /// East end of the elevated platform, 3F.
+    pub const PLATFORM_3F: u64 = 304;
+    /// West end of the underground platform, B1F.
+    pub const PLATFORM_B1: u64 = 411;
+    /// Food court at the south end of the 2F east wing.
+    pub const FOOD_COURT_2F: u64 = 206;
+    /// Annex concourse (its own IMDF level on the 1F mesh).
+    pub const ANNEX: u64 = 151;
+}
+
+/// A unit that exists on 1F, for selection tests.
+pub const UNIT_TICKET_OFFICE: &str = "unit-1f-ticket-office";
+
+#[derive(Debug, Clone, Copy)]
+pub struct StationOptions {
+    /// `true`: v1.2 with `circulation_spec.json` and `instances.json`.
+    /// `false`: v1.1 with a baked `circulation.glb` (one monolithic shaft per elevator).
+    pub v1_2: bool,
+    pub encoding: GlbEncoding,
+    /// Ship `3d/context.glb` (railway tracks attached per floor).
+    pub context: bool,
+}
+
+impl StationOptions {
+    pub fn v1_2() -> Self {
+        Self { v1_2: true, encoding: GlbEncoding::Interleaved, context: true }
+    }
+
+    pub fn legacy() -> Self {
+        Self { v1_2: false, encoding: GlbEncoding::Quantized, context: true }
+    }
+}
+
+/// `[east0, north0, east1, north1]` in metres.
+type Rect = [f32; 4];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    North,
+    South,
+    East,
+    West,
+}
+
+const WALL_H: f32 = 2.9;
+const WALL_T: f32 = 0.28;
+const SLAB_T: f32 = 0.4;
+
+/// One storey under construction, authored in `(east, north)` metres.
+struct Plan<'a> {
+    palette: &'a Palette,
+    z: f32,
+    author: GlbAuthor,
+    soup: TriSoup,
+    /// `(rect, colour, feature)`; later zones paint over earlier ones.
+    zones: Vec<(Rect, [u8; 4], Option<u16>)>,
+    holes: Vec<Rect>,
+    wall_feature: u16,
+    guard_feature: u16,
+}
+
+impl<'a> Plan<'a> {
+    fn new(palette: &'a Palette, encoding: GlbEncoding, name: &str, z: f32) -> Self {
+        let mut author = GlbAuthor::new(encoding);
+        let wall_feature = author.feature(&format!("walls-{name}"), "wall");
+        let guard_feature = author.feature(&format!("guards-{name}"), "guard");
+        Self { palette, z, author, soup: TriSoup::new(), zones: Vec::new(), holes: Vec::new(), wall_feature, guard_feature }
+    }
+
+    fn p(&self, east: f32, north: f32, up: f32) -> Vec3 {
+        vec3(east, self.z + up, -north)
+    }
+
+    /// Paints floor. With `unit`, the area becomes a pickable feature.
+    fn zone(&mut self, rect: Rect, color: crate::palette::Srgb, unit: Option<&str>) {
+        let feature = unit.map(|id| self.author.feature(id, "unit"));
+        self.zones.push((rect, color.vertex(), feature));
+    }
+
+    fn hole(&mut self, rect: Rect) {
+        self.holes.push(rect);
+    }
+
+    /// An axis-aligned box standing on the slab.
+    fn block(&mut self, rect: Rect, base: f32, height: f32, side: [u8; 4], top: [u8; 4], class: MaterialClass) {
+        let (min, max) = (vec3(rect[0], self.z + base, -rect[3]), vec3(rect[2], self.z + base + height, -rect[1]));
+        self.soup.aabb(min, max, side, top, class);
+    }
+
+    /// A wall between two points on an axis, with a capped top and hairlines.
+    fn wall(&mut self, a: [f32; 2], b: [f32; 2], height: f32) {
+        let t = WALL_T * 0.5;
+        let rect = [a[0].min(b[0]) - t, a[1].min(b[1]) - t, a[0].max(b[0]) + t, a[1].max(b[1]) + t];
+        self.soup.feature = self.wall_feature;
+        let (side, cap, line) = (self.palette.wall.vertex(), self.palette.wall_cap.vertex(), self.palette.wall_line.vertex());
+        self.block(rect, 0.0, height, side, cap, MaterialClass::Paper);
+        // Hairlines along the two long edges of the cap.
+        let along_east = (rect[2] - rect[0]) >= (rect[3] - rect[1]);
+        let (w, lift) = (0.05, height + 0.006);
+        let strips = if along_east {
+            [[rect[0], rect[1], rect[2], rect[1] + w], [rect[0], rect[3] - w, rect[2], rect[3]]]
+        } else {
+            [[rect[0], rect[1], rect[0] + w, rect[3]], [rect[2] - w, rect[1], rect[2], rect[3]]]
+        };
+        for s in strips {
+            let (a, b, c, d) = (self.p(s[0], s[1], lift), self.p(s[2], s[1], lift), self.p(s[2], s[3], lift), self.p(s[0], s[3], lift));
+            self.soup.quad(a, b, c, d, line, MaterialClass::Edge);
+        }
+    }
+
+    /// A glass balustrade with a metal top rail.
+    fn glass(&mut self, a: [f32; 2], b: [f32; 2], height: f32) {
+        self.soup.feature = self.guard_feature;
+        let glass = self.palette.glass.vertex_alpha(110);
+        let (p0, p1, p2, p3) = (self.p(a[0], a[1], 0.0), self.p(b[0], b[1], 0.0), self.p(b[0], b[1], height), self.p(a[0], a[1], height));
+        self.soup.quad_two_sided(p0, p1, p2, p3, glass, MaterialClass::Glass);
+        let t = 0.05;
+        let rect = [a[0].min(b[0]) - t, a[1].min(b[1]) - t, a[0].max(b[0]) + t, a[1].max(b[1]) + t];
+        let rail = self.palette.rail.vertex();
+        self.block(rect, height, 0.07, rail, rail, MaterialClass::Metal);
+    }
+
+    /// A low metal fence (paid-zone boundary).
+    fn fence(&mut self, a: [f32; 2], b: [f32; 2]) {
+        self.soup.feature = self.guard_feature;
+        let t = 0.06;
+        let rect = [a[0].min(b[0]) - t, a[1].min(b[1]) - t, a[0].max(b[0]) + t, a[1].max(b[1]) + t];
+        let rail = self.palette.rail.vertex();
+        self.block(rect, 0.0, 1.05, rail, rail, MaterialClass::Metal);
+    }
+
+    /// A tenant: tinted floor, three walls and a front with a door gap.
+    fn room(&mut self, rect: Rect, color: crate::palette::Srgb, unit: &str, door: Side) {
+        self.zone(rect, color, Some(unit));
+        let [e0, n0, e1, n1] = rect;
+        let gap = 2.6f32;
+        for side in [Side::North, Side::South, Side::East, Side::West] {
+            let (a, b) = match side {
+                Side::North => ([e0, n1], [e1, n1]),
+                Side::South => ([e0, n0], [e1, n0]),
+                Side::East => ([e1, n0], [e1, n1]),
+                Side::West => ([e0, n0], [e0, n1]),
+            };
+            if side != door {
+                self.wall(a, b, WALL_H);
+                continue;
+            }
+            // Split the front around a centred doorway.
+            let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            let dir = [(b[0] - a[0]).signum(), (b[1] - a[1]).signum()];
+            let (left, right) = ([mid[0] - dir[0] * gap * 0.5, mid[1] - dir[1] * gap * 0.5], [mid[0] + dir[0] * gap * 0.5, mid[1] + dir[1] * gap * 0.5]);
+            self.wall(a, left, WALL_H);
+            self.wall(right, b, WALL_H);
+        }
+    }
+
+    /// Emits the slab (zones minus holes) and returns the finished GLB.
+    fn finish(mut self, ordinal: i32) -> Vec<u8> {
+        let (zones, holes, z) = (std::mem::take(&mut self.zones), std::mem::take(&mut self.holes), self.z);
+        let mut soup = std::mem::take(&mut self.soup);
+        let mut xs: Vec<f32> = zones.iter().map(|z| &z.0).chain(&holes).flat_map(|r| [r[0], r[2]]).collect();
+        let mut ns: Vec<f32> = zones.iter().map(|z| &z.0).chain(&holes).flat_map(|r| [r[1], r[3]]).collect();
+        for v in [&mut xs, &mut ns] {
+            v.sort_by(f32::total_cmp);
+            v.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        }
+        let inside = |r: &Rect, e: f32, n: f32| e > r[0] && e < r[2] && n > r[1] && n < r[3];
+        let cell = |i: usize, j: usize| -> Option<([u8; 4], u16)> {
+            let (e, n) = ((xs[i] + xs[i + 1]) * 0.5, (ns[j] + ns[j + 1]) * 0.5);
+            if holes.iter().any(|h| inside(h, e, n)) {
+                return None;
+            }
+            let mut found = None;
+            for (rect, color, feature) in &zones {
+                if inside(rect, e, n) {
+                    let (_, previous) = found.unwrap_or((*color, NO_FEATURE));
+                    found = Some((*color, feature.unwrap_or(previous)));
+                }
+            }
+            found
+        };
+        let p = |east: f32, north: f32, up: f32| vec3(east, z + up, -north);
+        let side = self.palette.slab_side.vertex();
+        let (cols, rows) = (xs.len().saturating_sub(1), ns.len().saturating_sub(1));
+        for i in 0..cols {
+            for j in 0..rows {
+                let Some((color, feature)) = cell(i, j) else { continue };
+                let (e0, e1, n0, n1) = (xs[i], xs[i + 1], ns[j], ns[j + 1]);
+                soup.feature = feature;
+                soup.quad(p(e0, n0, 0.0), p(e1, n0, 0.0), p(e1, n1, 0.0), p(e0, n1, 0.0), color, MaterialClass::Matte);
+                soup.feature = NO_FEATURE;
+                soup.quad(p(e0, n1, -SLAB_T), p(e1, n1, -SLAB_T), p(e1, n0, -SLAB_T), p(e0, n0, -SLAB_T), side, MaterialClass::Matte);
+                let open = |di: i32, dj: i32| {
+                    let (ni, nj) = (i as i32 + di, j as i32 + dj);
+                    ni < 0 || nj < 0 || ni >= cols as i32 || nj >= rows as i32 || cell(ni as usize, nj as usize).is_none()
+                };
+                let edges = [
+                    (-1, 0, [e0, n0], [e0, n1], vec3(-1.0, 0.0, 0.0)),
+                    (1, 0, [e1, n0], [e1, n1], vec3(1.0, 0.0, 0.0)),
+                    (0, -1, [e0, n0], [e1, n0], vec3(0.0, 0.0, 1.0)),
+                    (0, 1, [e0, n1], [e1, n1], vec3(0.0, 0.0, -1.0)),
+                ];
+                for (di, dj, a, b, out) in edges {
+                    if open(di, dj) {
+                        soup.quad_facing(
+                            p(a[0], a[1], -SLAB_T),
+                            p(b[0], b[1], -SLAB_T),
+                            p(b[0], b[1], 0.0),
+                            p(a[0], a[1], 0.0),
+                            out,
+                            side,
+                            MaterialClass::Matte,
+                        );
+                    }
+                }
+            }
+        }
+        self.author.node(json!({ "kanizu": { "ordinal": ordinal, "tpM": z } }), soup);
+        self.author.build()
+    }
+}
+
+// Holes the vertical circulation needs in the slab above it.
+const HOLE_STAIRS_A: Rect = [-5.0, 13.9, 9.0, 16.5];
+const HOLE_ESC_AB: Rect = [-27.0, 17.2, -13.0, 20.4];
+const HOLE_STAIRS_B: Rect = [-45.0, 30.7, -35.0, 33.3];
+const HOLE_ESC_C: Rect = [13.0, 31.3, 27.0, 32.7];
+const HOLE_STAIRS_C: Rect = [-36.0, -1.5, -24.0, 1.5];
+const HOLE_ESC_D: Rect = [22.5, -0.8, 37.5, 0.8];
+const SHAFT_A: Rect = [50.0, 30.0, 54.0, 34.0];
+const SHAFT_B: Rect = [-38.0, 18.0, -34.0, 22.0];
+
+fn floor_b1(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
+    let mut plan = Plan::new(p, encoding, "b1f", LEVEL_B1.1 as f32);
+    plan.zone([-42.0, -10.0, 60.0, 36.0], p.zone_free, Some("unit-b1f-concourse"));
+    plan.zone([-75.0, -24.0, 75.0, -10.0], p.zone_platform, Some("unit-b1f-platform"));
+    plan.zone([-75.0, -23.5, 75.0, -23.0], p.tactile, None);
+    plan.room([0.0, 25.0, 19.0, 35.8], p.unit_shop, "unit-b1f-bakery", Side::South);
+    plan.room([21.0, 25.0, 40.0, 35.8], p.unit_food, "unit-b1f-noodles", Side::South);
+    plan.room([-22.0, 26.0, -4.0, 35.8], p.unit_restroom, "unit-b1f-restroom", Side::South);
+    plan.wall([-42.0, -10.0], [-42.0, 36.0], WALL_H);
+    plan.wall([60.0, -10.0], [60.0, 36.0], WALL_H);
+    plan.wall([-42.0, 36.0], [-22.0, 36.0], WALL_H);
+    plan.wall([40.0, 36.0], [60.0, 36.0], WALL_H);
+    plan.wall([-75.0, -10.0], [-42.0, -10.0], WALL_H);
+    plan.wall([60.0, -10.0], [75.0, -10.0], WALL_H);
+    plan.finish(-1)
+}
+
+fn floor_1f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
+    let mut plan = Plan::new(p, encoding, "1f", LEVEL_1F.1 as f32);
+    plan.zone([-80.0, -40.0, 60.0, 40.0], p.zone_free, Some("unit-1f-concourse"));
+    plan.zone([60.0, -40.0, 80.0, 40.0], p.zone_outdoor, Some("unit-1f-annex"));
+    plan.zone([20.0, -22.0, 60.0, 22.0], p.zone_paid, Some("unit-1f-paid-concourse"));
+    for hole in [HOLE_STAIRS_C, HOLE_ESC_D, SHAFT_A, SHAFT_B] {
+        plan.hole(hole);
+    }
+    let tints = [p.unit_shop, p.unit_food, p.unit_service];
+    for i in 0..6 {
+        let e0 = -78.0 + 20.0 * i as f32;
+        plan.room([e0, 30.0, e0 + 19.0, 39.8], tints[i % 3], &format!("unit-1f-shop-{}", i + 1), Side::South);
+    }
+    plan.room([-30.0, -39.8, -10.0, -30.0], p.unit_info, UNIT_TICKET_OFFICE, Side::North);
+    plan.room([-8.0, -39.8, 8.0, -30.0], p.unit_restroom, "unit-1f-restroom", Side::North);
+    plan.room([10.0, -39.8, 24.0, -30.0], p.unit_locker, "unit-1f-lockers", Side::North);
+    // Perimeter: glazed west front, entrances on the south side.
+    plan.glass([-80.0, -40.0], [-80.0, 30.0], 2.6);
+    plan.wall([-80.0, -40.0], [-56.0, -40.0], WALL_H);
+    plan.wall([-44.0, -40.0], [-30.0, -40.0], WALL_H);
+    plan.wall([24.0, -40.0], [30.0, -40.0], WALL_H);
+    plan.wall([40.0, -40.0], [80.0, -40.0], WALL_H);
+    plan.wall([80.0, -40.0], [80.0, 40.0], WALL_H);
+    plan.wall([44.0, 40.0], [80.0, 40.0], WALL_H);
+    // Paid concourse behind the gate line at east = 20.
+    plan.fence([20.0, -22.0], [20.0, 1.6]);
+    plan.fence([20.0, 14.4], [20.0, 22.0]);
+    plan.fence([20.0, -22.0], [60.0, -22.0]);
+    plan.fence([20.0, 22.0], [60.0, 22.0]);
+    plan.fence([60.0, -22.0], [60.0, 22.0]);
+    plan.finish(0)
+}
+
+fn floor_2f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
+    let mut plan = Plan::new(p, encoding, "2f", LEVEL_2F.1 as f32);
+    plan.zone([-60.0, 10.0, 70.0, 40.0], p.zone_free, Some("unit-2f-gallery"));
+    plan.zone([30.0, -30.0, 70.0, 10.0], p.zone_free, Some("unit-2f-east-wing"));
+    for hole in [HOLE_STAIRS_A, HOLE_ESC_AB, SHAFT_A, SHAFT_B] {
+        plan.hole(hole);
+    }
+    plan.room([-28.0, 34.5, -9.0, 39.8], p.unit_shop, "unit-2f-books", Side::South);
+    plan.room([-7.0, 34.5, 10.0, 39.8], p.unit_food, "unit-2f-cafe", Side::South);
+    plan.room([30.0, 34.5, 46.0, 39.8], p.unit_service, "unit-2f-clinic", Side::South);
+    plan.room([56.0, -28.0, 69.8, -14.0], p.unit_food, "unit-2f-curry", Side::West);
+    plan.room([56.0, -12.0, 69.8, 2.0], p.unit_food, "unit-2f-sushi", Side::West);
+    plan.wall([70.0, -30.0], [70.0, 40.0], WALL_H);
+    plan.wall([46.0, 40.0], [70.0, 40.0], WALL_H);
+    plan.wall([-60.0, 40.0], [-28.0, 40.0], WALL_H);
+    // Balustrades along the open edges overlooking 1F.
+    plan.glass([-60.0, 10.0], [30.0, 10.0], 1.15);
+    plan.glass([30.0, -30.0], [30.0, 10.0], 1.15);
+    plan.glass([-60.0, 10.0], [-60.0, 40.0], 1.15);
+    plan.glass([30.0, -30.0], [70.0, -30.0], 1.15);
+    plan.finish(1)
+}
+
+fn floor_3f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
+    let mut plan = Plan::new(p, encoding, "3f", LEVEL_3F.1 as f32);
+    plan.zone([-70.0, 26.0, 70.0, 38.0], p.zone_platform, Some("unit-3f-platform"));
+    plan.zone([-70.0, 26.6, 70.0, 27.1], p.tactile, None);
+    plan.zone([-70.0, 36.9, 70.0, 37.4], p.tactile, None);
+    for hole in [HOLE_STAIRS_B, HOLE_ESC_C, SHAFT_A] {
+        plan.hole(hole);
+    }
+    plan.room([-12.0, 30.0, 2.0, 34.4], p.unit_info, "unit-3f-waiting-room", Side::East);
+    plan.finish(2)
+}
+
+/// A straight ballasted track along the east axis, centred on `north`.
+fn track(soup: &mut TriSoup, p: &Palette, east: [f32; 2], north: f32, z: f32, deck: bool) {
+    let bed_top = z - 1.1;
+    let block = |soup: &mut TriSoup, rect: Rect, base: f32, height: f32, color: crate::palette::Srgb, class: MaterialClass| {
+        soup.aabb(vec3(rect[0], base, -rect[3]), vec3(rect[2], base + height, -rect[1]), color.vertex(), color.vertex(), class);
+    };
+    if deck {
+        block(soup, [east[0], north - 2.6, east[1], north + 2.6], bed_top - 0.9, 0.6, p.coping, MaterialClass::Matte);
+    }
+    block(soup, [east[0], north - 2.3, east[1], north + 2.3], bed_top - 0.3, 0.3, p.ballast, MaterialClass::Matte);
+    let mut e = east[0] + 0.6;
+    while e < east[1] - 0.4 {
+        block(soup, [e, north - 1.25, e + 0.26, north + 1.25], bed_top, 0.1, p.sleeper, MaterialClass::Matte);
+        e += 1.3;
+    }
+    for offset in [-0.72, 0.72] {
+        block(soup, [east[0], north + offset - 0.04, east[1], north + offset + 0.04], bed_top + 0.1, 0.16, p.steel_rail, MaterialClass::Metal);
+    }
+}
+
+fn context_glb(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
+    let mut author = GlbAuthor::new(encoding);
+    let mut below = TriSoup::new();
+    track(&mut below, p, [-78.0, 78.0], -26.6, LEVEL_B1.1 as f32, false);
+    author.node(json!({ "kanizu": { "floor": -1, "kind": "track" } }), below);
+    let mut above = TriSoup::new();
+    track(&mut above, p, [-78.0, 78.0], 23.4, LEVEL_3F.1 as f32, true);
+    track(&mut above, p, [-78.0, 78.0], 40.6, LEVEL_3F.1 as f32, true);
+    author.node(json!({ "kanizu": { "floor": 2, "kind": "track" } }), above);
+    author.build()
+}
+
+/// `(asset id, bottom ordinal, top ordinal, start east, end east, north, half width, escalator)`.
+type Flight = (&'static str, i32, i32, f32, f32, f32, f32, bool);
+
+/// Every flight of the station runs east, rising with it.
+const FLIGHTS: [Flight; 7] = [
+    ("stairs-a", 0, 1, -5.0, 9.0, 15.2, 1.2, false),
+    ("stairs-b", 1, 2, -45.0, -35.0, 32.0, 1.2, false),
+    ("stairs-c", -1, 0, -36.0, -24.0, 0.0, 1.4, false),
+    ("esc-a", 0, 1, -27.0, -13.0, 18.0, 0.6, true),
+    ("esc-b", 0, 1, -27.0, -13.0, 19.6, 0.6, true),
+    ("esc-c", 1, 2, 13.0, 27.0, 32.0, 0.6, true),
+    ("esc-d", -1, 0, 22.5, 37.5, 0.0, 0.6, true),
+];
+
+fn ordinal_z(ordinal: i32) -> f32 {
+    [LEVEL_B1.1, LEVEL_1F.1, LEVEL_2F.1, LEVEL_3F.1][(ordinal + 1).clamp(0, 3) as usize] as f32
+}
+
+fn ring_of(r: Rect) -> Value {
+    json!([[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]])
+}
+
+/// v1.2 `3d/circulation_spec.json`.
+pub fn circulation_spec() -> Value {
+    let obb = |e0: f32, e1: f32, north: f32, hv: f32| json!({ "center": [(e0 + e1) * 0.5, north], "u": [1.0, 0.0], "v": [0.0, 1.0], "hu": (e1 - e0) * 0.5, "hv": hv });
+    let mut stairs = Vec::new();
+    let mut escalators = Vec::new();
+    for (id, from, to, e0, e1, north, hv, escalator) in FLIGHTS {
+        let (z0, z1) = (ordinal_z(from), ordinal_z(to));
+        if escalator {
+            let direction = match id {
+                "esc-b" => "down",
+                "esc-d" => "reversible",
+                _ => "up",
+            };
+            escalators.push(json!({ "asset_id": id, "unit_id": format!("unit-{id}"), "from_floor": from, "to_floor": to, "obb": obb(e0, e1, north, hv), "z0": z0, "z1": z1, "direction": direction }));
+        } else if id == "stairs-a" {
+            // Two runs around a mid landing.
+            let mid = (z0 + z1) * 0.5;
+            stairs.push(json!({
+                "asset_id": id, "unit_id": format!("unit-{id}"), "kind": "straight", "from_floor": from, "to_floor": to,
+                "runs": [
+                    { "obb": obb(e0, e0 + 6.0, north, hv), "z0": z0, "z1": mid, "steps": 18 },
+                    { "obb": obb(e1 - 6.0, e1, north, hv), "z0": mid, "z1": z1, "steps": 18 },
+                ],
+                "landings": [{ "ring": ring_of([e0 + 6.0, north - hv, e1 - 6.0, north + hv]), "z_m": mid }],
+            }));
+        } else {
+            let steps = ((z1 - z0) / 0.165).round() as u32;
+            stairs.push(json!({
+                "asset_id": id, "unit_id": format!("unit-{id}"), "kind": "straight", "from_floor": from, "to_floor": to,
+                "runs": [{ "obb": obb(e0, e1, north, hv), "z0": z0, "z1": z1, "steps": steps, "has_center_rail": id == "stairs-c" }],
+                "landings": [],
+            }));
+        }
+    }
+    let stop = |ordinal: i32, door: [f32; 2]| json!({ "floor_ordinal": ordinal, "z_m": ordinal_z(ordinal), "door_sides": [door] });
+    json!({
+        "schema_version": 1,
+        "coordinate_frame": "local_z_up_m",
+        "stairs": stairs,
+        "escalators": escalators,
+        "elevators": [
+            { "asset_id": "ev-a", "unit_id": "unit-ev-a", "footprint_ring": ring_of(SHAFT_A), "z_min": LEVEL_B1.1, "z_max": LEVEL_3F.1 + 2.7,
+              "stops": [stop(-1, [-1.0, 0.0]), stop(0, [-1.0, 0.0]), stop(1, [-1.0, 0.0]), stop(2, [-1.0, 0.0])] },
+            { "asset_id": "ev-b", "unit_id": "unit-ev-b", "footprint_ring": ring_of(SHAFT_B), "z_min": LEVEL_B1.1, "z_max": LEVEL_2F.1 + 2.7,
+              "stops": [stop(-1, [1.0, 0.0]), stop(0, [1.0, 0.0]), stop(1, [1.0, 0.0])] },
+        ],
+        "ramps": [
+            { "asset_id": "ramp-a", "from_floor": 0, "to_floor": 0, "obb": { "center": [-50.0, -44.0], "u": [0.0, 1.0], "v": [-1.0, 0.0], "hu": 4.0, "hv": 1.8 }, "z0": -0.8, "z1": 0.0 },
+        ],
+    })
+}
+
+/// Legacy baked `3d/circulation.glb`: one mesh, feature `i` ↔ child node `i`,
+/// each elevator a single shaft running the full height of the building.
+fn circulation_glb(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
+    let mut author = GlbAuthor::new(encoding);
+    let mut soup = TriSoup::new();
+    let mut children = Vec::new();
+    for (id, from, to, e0, e1, north, hv, escalator) in FLIGHTS {
+        soup.feature = author.feature(id, "flight");
+        let (z0, z1) = (ordinal_z(from), ordinal_z(to));
+        let (side, top) = if escalator { (p.escalator_side.vertex(), p.escalator_tread.vertex()) } else { (p.stair_side.vertex(), p.stair.vertex()) };
+        soup.boxed(
+            vec3(e0, z0 - 0.35, -(north - hv)),
+            vec3(e1 - e0, z1 - z0, 0.0),
+            vec3(0.0, 0.0, -2.0 * hv),
+            vec3(0.0, 0.35, 0.0),
+            side,
+            top,
+            MaterialClass::Matte,
+        );
+        children.push(json!({ "kanizu": { "kind": if escalator { "escalator" } else { "stairs" }, "fromOrdinal": from, "toOrdinal": to } }));
+    }
+    for (id, rect, served) in [("ev-a", SHAFT_A, vec![-1, 0, 1, 2]), ("ev-b", SHAFT_B, vec![-1, 0, 1])] {
+        soup.feature = author.feature(id, "shaft");
+        let top = ordinal_z(*served.last().expect("stops")) + 2.7;
+        let ring = [[rect[0], -rect[1]], [rect[2], -rect[1]], [rect[2], -rect[3]], [rect[0], -rect[3]]];
+        soup.prism(&ring, LEVEL_B1.1 as f32, top, p.shaft.vertex(), p.shaft_cap_base.vertex(), MaterialClass::Paper);
+        children.push(json!({ "kanizu": { "kind": "elevator", "servedOrdinals": served } }));
+    }
+    author.node(Value::Null, soup).child_extras = children;
+    author.build()
+}
+
+/// v1.2 `3d/instances.json` (`gltf_y_up_m`).
+pub fn prop_instances() -> Value {
+    let mut instances: Vec<Value> = Vec::new();
+    let mut put = |catalog: &str, level: (&str, f64), ordinal: i32, east: f32, north: f32, yaw: f32| {
+        instances.push(json!({ "catalog_id": catalog, "floor_ordinal": ordinal, "level_id": level.0, "position": [east, level.1, -north], "yaw_rad": yaw }));
+    };
+    let quarter = std::f32::consts::FRAC_PI_2;
+    // Gate line at east = 20.
+    for i in 0..7 {
+        let north = 2.2 + 1.9 * i as f32;
+        put("ticket_gate_cabinet", LEVEL_1F, 0, 20.0, north, 0.0);
+        if i < 6 {
+            put("ticket_gate_flapper_pair", LEVEL_1F, 0, 20.0, north + 0.95, 0.0);
+        }
+    }
+    for i in 0..5 {
+        put("ticket_machine", LEVEL_1F, 0, -27.0 + 1.4 * i as f32, -29.2, quarter);
+    }
+    put("fare_adjuster", LEVEL_1F, 0, 23.5, 17.0, quarter * 2.0);
+    put("fare_adjuster", LEVEL_1F, 0, 23.5, 18.2, quarter * 2.0);
+    put("coin_locker_bay_l", LEVEL_1F, 0, 12.5, -38.9, quarter);
+    put("coin_locker_bay_m", LEVEL_1F, 0, 16.0, -38.9, quarter);
+    put("coin_locker_bay_s", LEVEL_1F, 0, 18.6, -38.9, quarter);
+    put("coin_locker_kiosk", LEVEL_1F, 0, 21.5, -38.9, quarter);
+    for k in 0..9 {
+        let east = -64.0 + 16.0 * k as f32;
+        put("column_round", LEVEL_1F, 0, east, -16.0, 0.0);
+        put("column_round", LEVEL_1F, 0, east, 25.0, 0.0);
+    }
+    for k in 0..7 {
+        put("column_square", LEVEL_B1, -1, -60.0 + 20.0 * k as f32, -15.5, 0.0);
+    }
+    for k in 0..30 {
+        put("psd_module_5m", LEVEL_B1, -1, -72.5 + 5.0 * k as f32, -23.8, 0.0);
+    }
+    for k in 0..6 {
+        let east = -58.0 + 22.0 * k as f32;
+        put("bench", LEVEL_3F, 2, east, 35.4, -quarter);
+        put("bench", LEVEL_B1, -1, east, -12.2, quarter);
+    }
+    for (level, ordinal, east, north) in
+        [(LEVEL_1F, 0, -44.0, 8.0), (LEVEL_1F, 0, 6.0, 8.0), (LEVEL_2F, 1, 0.0, 24.0), (LEVEL_B1, -1, 10.0, -5.0), (LEVEL_3F, 2, 40.0, 30.5)]
+    {
+        put("signboard_hanging", level, ordinal, east, north, 0.0);
+    }
+    let mut train = |catalog: &str, level: (&str, f64), ordinal: i32, north: f32, first_east: f32, cars: usize| {
+        for car in 0..cars {
+            let east = first_east + 20.6 * car as f32;
+            instances.push(json!({ "catalog_id": catalog, "floor_ordinal": ordinal, "level_id": level.0, "position": [east, level.1 - 1.0, -north], "yaw_rad": 0.0, "variant": "synthetic" }));
+        }
+    };
+    train("train_car_commuter", LEVEL_B1, -1, -26.6, -51.5, 6);
+    train("train_car_express", LEVEL_3F, 2, 40.6, -30.0, 4);
+    train("train_car_commuter", LEVEL_3F, 2, 23.4, -62.0, 3);
+    json!({ "schema_version": 1, "asset_catalog_version": CATALOG_VERSION, "coordinate_frame": "gltf_y_up_m", "instances": instances })
+}
+
+/// A four-storey invented interchange: an underground platform (B1F), a
+/// gated concourse (1F, shared by an annex level), a shopping gallery (2F)
+/// and an elevated platform (3F), joined by three stairs, four escalators and
+/// two elevators (one stopping at every floor).
+pub fn synthetic_station(options: &StationOptions) -> Fixture {
+    let palette = Palette::STA_NAVI;
+    let p = &palette;
+    let mut g = GraphAuthor::new();
+    let wide = json!({ "width_m": 3.0, "indoor": true });
+    for (id, east, north, level, kind) in [
+        (100, -50.0, -38.0, LEVEL_1F, "entrance"),
+        (101, -50.0, 8.0, LEVEL_1F, "walk"),
+        (102, -30.0, 8.0, LEVEL_1F, "walk"),
+        (107, -18.0, 8.0, LEVEL_1F, "walk"),
+        (103, -7.0, 8.0, LEVEL_1F, "walk"),
+        (104, 16.0, 8.0, LEVEL_1F, "walk"),
+        (105, 24.0, 8.0, LEVEL_1F, "walk"),
+        (106, 44.0, 8.0, LEVEL_1F, "walk"),
+        (120, -29.0, 18.0, LEVEL_1F, "landing"),
+        (121, -7.0, 15.2, LEVEL_1F, "landing"),
+        (122, -22.0, 0.0, LEVEL_1F, "landing"),
+        (123, 40.0, 0.0, LEVEL_1F, "landing"),
+        (124, 48.0, 32.0, LEVEL_1F, "elevator"),
+        (125, -32.0, 20.0, LEVEL_1F, "elevator"),
+        (152, -7.0, -26.0, LEVEL_1F, "walk"),
+        (150, 70.0, -26.0, LEVEL_1F_ANNEX, "walk"),
+        (151, 70.0, 8.0, LEVEL_1F_ANNEX, "walk"),
+        (200, -47.0, 24.0, LEVEL_2F, "walk"),
+        (201, -32.0, 24.0, LEVEL_2F, "walk"),
+        (202, -10.0, 24.0, LEVEL_2F, "walk"),
+        (203, 11.0, 24.0, LEVEL_2F, "walk"),
+        (204, 48.0, 24.0, LEVEL_2F, "walk"),
+        (205, 50.0, 0.0, LEVEL_2F, "walk"),
+        (206, 50.0, -20.0, LEVEL_2F, "walk"),
+        (220, -10.0, 18.0, LEVEL_2F, "landing"),
+        (221, 11.0, 15.2, LEVEL_2F, "landing"),
+        (222, -47.0, 32.0, LEVEL_2F, "landing"),
+        (223, 11.0, 32.0, LEVEL_2F, "landing"),
+        (224, 48.0, 32.0, LEVEL_2F, "elevator"),
+        (225, -32.0, 20.0, LEVEL_2F, "elevator"),
+        (300, -60.0, 28.6, LEVEL_3F, "platform"),
+        (301, -33.0, 28.6, LEVEL_3F, "walk"),
+        (302, 29.0, 28.6, LEVEL_3F, "walk"),
+        (303, 48.0, 28.6, LEVEL_3F, "walk"),
+        (304, 62.0, 28.6, LEVEL_3F, "platform"),
+        (320, -33.0, 32.0, LEVEL_3F, "landing"),
+        (321, 29.0, 32.0, LEVEL_3F, "landing"),
+        (322, 48.0, 32.0, LEVEL_3F, "elevator"),
+        (400, -39.0, -5.0, LEVEL_B1, "walk"),
+        (401, 0.0, -5.0, LEVEL_B1, "walk"),
+        (402, 20.0, -5.0, LEVEL_B1, "walk"),
+        (403, 48.0, -5.0, LEVEL_B1, "walk"),
+        (404, -39.0, 10.0, LEVEL_B1, "walk"),
+        (410, 0.0, -17.0, LEVEL_B1, "platform"),
+        (411, -50.0, -17.0, LEVEL_B1, "platform"),
+        (412, 50.0, -17.0, LEVEL_B1, "platform"),
+        (420, -39.0, 0.0, LEVEL_B1, "landing"),
+        (421, 20.0, 0.0, LEVEL_B1, "landing"),
+        (422, 48.0, 32.0, LEVEL_B1, "elevator"),
+        (423, -32.0, 20.0, LEVEL_B1, "elevator"),
+    ] {
+        g.node(id, east, north, level, kind);
+    }
+    let walks = [
+        (100, 101),
+        (101, 102),
+        (102, 107),
+        (107, 103),
+        (103, 104),
+        (105, 106),
+        (102, 120),
+        (103, 121),
+        (107, 122),
+        (106, 123),
+        (106, 124),
+        (102, 125),
+        (103, 152),
+        (152, 150),
+        (150, 151),
+        (200, 201),
+        (201, 202),
+        (202, 203),
+        (203, 204),
+        (204, 205),
+        (205, 206),
+        (202, 220),
+        (203, 221),
+        (200, 222),
+        (203, 223),
+        (204, 224),
+        (201, 225),
+        (300, 301),
+        (301, 302),
+        (302, 303),
+        (303, 304),
+        (301, 320),
+        (302, 321),
+        (303, 322),
+        (400, 401),
+        (401, 402),
+        (402, 403),
+        (400, 420),
+        (420, 404),
+        (404, 423),
+        (402, 421),
+        (403, 422),
+        (401, 410),
+        (410, 411),
+        (410, 412),
+    ];
+    for (a, b) in walks {
+        g.edge(a, b, wide.clone());
+    }
+    g.edge(104, 105, json!({ "fare_gate": true, "asset_id": "gate-main", "width_m": 0.9, "name": { "ja": "中央改札", "en": "the Main Gate" } }));
+    let flight = |id: &str, escalator: bool, via: Value| {
+        let mut extra = json!({ "connector": if escalator { "escalator" } else { "stairs" }, "step_free": false, "asset_id": id, "unit_id": format!("unit-{id}"), "via_m": via });
+        if escalator {
+            extra["one_way"] = json!(true);
+        }
+        extra
+    };
+    g.edge(120, 220, flight("esc-a", true, json!([[-27.0, 18.0, 0.0], [-13.0, 18.0, 6.0]])));
+    g.edge(121, 221, flight("stairs-a", false, json!([[-5.0, 15.2, 0.0], [1.0, 15.2, 3.0], [3.0, 15.2, 3.0], [9.0, 15.2, 6.0]])));
+    g.edge(222, 320, flight("stairs-b", false, json!([[-45.0, 32.0, 6.0], [-35.0, 32.0, 11.0]])));
+    g.edge(223, 321, flight("esc-c", true, json!([[13.0, 32.0, 6.0], [27.0, 32.0, 11.0]])));
+    g.edge(420, 122, flight("stairs-c", false, json!([[-36.0, 0.0, -6.0], [-24.0, 0.0, 0.0]])));
+    g.edge(421, 123, flight("esc-d", true, json!([[22.5, 0.0, -6.0], [37.5, 0.0, 0.0]])));
+    let cab = |asset: &str| json!({ "connector": "elevator", "asset_id": asset, "unit_id": format!("unit-{asset}"), "width_m": 0.9 });
+    for (a, b) in [(422, 124), (124, 224), (224, 322), (422, 224), (124, 322), (422, 322)] {
+        g.edge(a, b, cab("ev-a"));
+    }
+    for (a, b) in [(423, 125), (125, 225), (423, 225)] {
+        g.edge(a, b, cab("ev-b"));
+    }
+
+    let l10n = |ja: &str, en: &str| json!({ "ja": ja, "en": en });
+    let pois = vec![
+        g.poi("poi-entrance-sw", l10n("南西口", "South-West Entrance"), "exit", LEVEL_1F, (-50.0, -38.0), 100),
+        g.poi("poi-ticket-office", l10n("きっぷうりば", "Ticket Office"), "ticketing", LEVEL_1F, (-20.0, -34.0), 152),
+        g.poi("poi-restroom-1f", l10n("お手洗い", "Restrooms"), "restroom", LEVEL_1F, (0.0, -34.0), 152),
+        g.poi("poi-lockers", l10n("コインロッカー", "Coin Lockers"), "coinlocker", LEVEL_1F, (17.0, -34.0), 152),
+        g.poi("poi-gate", l10n("中央改札", "Main Gate"), "faregate", LEVEL_1F, (20.0, 8.0), 104),
+        g.poi("poi-info", l10n("案内所", "Information"), "information", LEVEL_1F, (-40.0, 4.0), 101),
+        g.poi("poi-ev-a", l10n("エレベーター", "Elevator"), "elevator", LEVEL_1F, (48.0, 32.0), 124),
+        g.poi("poi-esc-a", l10n("エスカレーター", "Escalator"), "escalator", LEVEL_1F, (-29.0, 18.0), 120),
+        g.poi("poi-flowers", l10n("はなや", "Hanaya Flowers"), "room", LEVEL_1F, (-68.0, 35.0), 101),
+        g.poi("poi-kiosk", l10n("売店", "Kiosk"), "room", LEVEL_1F, (-48.0, 35.0), 101),
+        g.poi("poi-annex", l10n("別館", "Annex Hall"), "room", LEVEL_1F_ANNEX, (70.0, 8.0), 151),
+        g.poi("poi-books", l10n("ほんや", "Honya Books"), "room", LEVEL_2F, (-18.0, 37.0), 202),
+        g.poi("poi-cafe", l10n("カフェ そら", "Cafe Sora"), "room", LEVEL_2F, (1.0, 37.0), 203),
+        g.poi("poi-clinic", l10n("クリニック", "Clinic"), "firstaid", LEVEL_2F, (38.0, 37.0), 204),
+        g.poi("poi-curry", l10n("カレー", "Curry House"), "room", LEVEL_2F, (63.0, -21.0), 206),
+        g.poi("poi-sushi", l10n("すし", "Sushi Bar"), "room", LEVEL_2F, (63.0, -5.0), 205),
+        g.poi("poi-platform-3", l10n("３番線", "Platform 3"), "platform", LEVEL_3F, (62.0, 28.6), 304),
+        g.poi("poi-platform-4", l10n("４番線", "Platform 4"), "platform", LEVEL_3F, (-60.0, 28.6), 300),
+        g.poi("poi-waiting", l10n("待合室", "Waiting Room"), "information", LEVEL_3F, (-5.0, 32.0), 301),
+        g.poi("poi-platform-1", l10n("１番線", "Platform 1"), "platform", LEVEL_B1, (-50.0, -17.0), 411),
+        g.poi("poi-bakery", l10n("ぱんや", "Panya Bakery"), "room", LEVEL_B1, (9.5, 30.0), 401),
+        g.poi("poi-noodles", l10n("めんや", "Menya Noodles"), "room", LEVEL_B1, (30.5, 30.0), 402),
+        g.poi("poi-restroom-b1", l10n("お手洗い", "Restrooms"), "restroom", LEVEL_B1, (-13.0, 31.0), 404),
+    ];
+
+    let floor = |level: (&str, f64), ordinal: i32, short: &str, glb: &str| json!({ "level_id": level.0, "ordinal": ordinal, "short_name": short, "name": { "ja": short, "en": short }, "z_m": level.1, "glb_path": glb });
+    let mut floors = vec![
+        floor(LEVEL_3F, 2, "3F", "3d/floors/3f.glb"),
+        floor(LEVEL_2F, 1, "2F", "3d/floors/2f.glb"),
+        floor(LEVEL_1F, 0, "1F", "3d/floors/1f.glb"),
+        // The annex is its own IMDF level but shares the main building's 1F mesh.
+        floor(LEVEL_1F_ANNEX, 0, "1F", "3d/floors/1f.glb"),
+        floor(LEVEL_B1, -1, "B1F", "3d/floors/b1f.glb"),
+    ];
+    floors[2]["display_order"] = json!(0);
+    floors[3]["display_order"] = json!(1);
+
+    let mut entries = json!({ "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" });
+    let mut blobs = vec![
+        ("3d/floors/b1f.glb".to_owned(), floor_b1(p, options.encoding)),
+        ("3d/floors/1f.glb".to_owned(), floor_1f(p, options.encoding)),
+        ("3d/floors/2f.glb".to_owned(), floor_2f(p, options.encoding)),
+        ("3d/floors/3f.glb".to_owned(), floor_3f(p, options.encoding)),
+    ];
+    let mut texts = Vec::new();
+    if options.context {
+        entries["context_glb"] = json!("3d/context.glb");
+        blobs.push(("3d/context.glb".to_owned(), context_glb(p, options.encoding)));
+    }
+    let schema_version = if options.v1_2 { "1.2" } else { "1.1" };
+    let mut manifest = json!({
+        "schema_version": schema_version,
+        "station_id": "synthetic-interchange",
+        "name": { "ja": "サンプル総合駅", "en": "Sample Interchange" },
+        "generated_at": rfc3339(NOW_MS - 86_400_000),
+        "generator": { "tool": "kanizu", "version": "0.0.0-testkit" },
+        "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+        "frame": "station-local-tp",
+        "vertical_datum": "TP",
+        "floors": floors,
+        "credits": ["Synthetic fixture generated by knz-scene testkit"],
+    });
+    if options.v1_2 {
+        entries["circulation_spec"] = json!("3d/circulation_spec.json");
+        entries["prop_instances"] = json!("3d/instances.json");
+        manifest["asset_catalog_version"] = json!(CATALOG_VERSION);
+        texts.push(("3d/circulation_spec.json".to_owned(), serde_json::to_vec(&circulation_spec()).expect("spec json")));
+        texts.push(("3d/instances.json".to_owned(), serde_json::to_vec(&prop_instances()).expect("instances json")));
+    } else {
+        entries["circulation_glb"] = json!("3d/circulation.glb");
+        blobs.push(("3d/circulation.glb".to_owned(), circulation_glb(p, options.encoding)));
+    }
+    manifest["entries"] = entries;
+
+    Fixture {
+        manifest,
+        graph: g.graph(schema_version),
+        pois: json!({ "schema_version": schema_version, "pois": pois }),
+        blobs,
+        texts,
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    }
+}
+
+/// Opens [`synthetic_station`] as a loaded package.
+pub fn open_station(options: &StationOptions) -> std::sync::Arc<knz_core::LoadedPackage> {
+    let bytes = synthetic_station(options).build();
+    std::sync::Arc::new(knz_core::LoadedPackage::from_vec(bytes, &knz_core::OpenOptions::default()).expect("synthetic station opens"))
+}
+
+/// Plans a walking route between two graph node ids of a fixture.
+pub fn plan_route(pkg: &std::sync::Arc<knz_core::LoadedPackage>, from: u64, to: u64) -> crate::route::RoutePath {
+    let graph = pkg.graph();
+    let (from, to) = (graph.node_index(from as u32).expect("from node"), graph.node_index(to as u32).expect("to node"));
+    let mut session = knz_core::NavSession::new(pkg.clone());
+    let outcome = session.route(&knz_core::RouteRequest::new(from, to, knz_core::Profile::Shortest), NOW_MS).expect("route request");
+    crate::route::RoutePath::from_route(outcome.route().expect("a route exists"), pkg)
+}

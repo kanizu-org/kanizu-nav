@@ -1,0 +1,1110 @@
+//! GLB → [`MeshChunk`] decoder.
+//!
+//! Reads accessors straight out of the package's `STORE` slice (the `mmap`
+//! for native packages) and writes the shared 20-byte vertex once; nothing is
+//! staged in an intermediate scene graph. Covers what `.knznav` v1.0 – v1.2
+//! floors, context and circulation use:
+//!
+//! - `KHR_mesh_quantization`: `SHORT × 3` positions, `BYTE × 3` normals,
+//!   `UNSIGNED_BYTE × 4` colours, `UNSIGNED_SHORT` feature ids — separate
+//!   buffer views or one 20-byte interleaved view — plus plain `FLOAT` data.
+//! - `IDX16` / `IDX32` / unindexed primitives, re-chunked to `IDX16`.
+//! - Node hierarchies with `matrix` or TRS transforms (the exporter's Z-up →
+//!   Y-up root and per-mesh dequantisation node).
+//! - `EXT_structural_metadata` property tables (`kanizuId`, `kanizuKind`,
+//!   `minZMeters` / `maxZMeters`) keyed by `_FEATURE_ID_0`.
+//!
+//! `EXT_meshopt_compression` is recognised and refused with a typed error.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::error::SceneError;
+use crate::math::{vec3, Mat4, Vec3};
+use crate::mesh::{quantize_normal, quantize_snorm16, snorm_position, Band, Chunker, Layer, MaterialClass, MeshChunk, Vertex, LEVEL_EPS, NO_FEATURE};
+use crate::palette::Palette;
+
+#[derive(Deserialize, Default)]
+struct Gltf {
+    scene: Option<usize>,
+    #[serde(default)]
+    scenes: Vec<GltfScene>,
+    #[serde(default)]
+    nodes: Vec<Node>,
+    #[serde(default)]
+    meshes: Vec<Mesh>,
+    #[serde(default)]
+    accessors: Vec<Accessor>,
+    #[serde(default, rename = "bufferViews")]
+    buffer_views: Vec<BufferView>,
+    #[serde(default)]
+    materials: Vec<Material>,
+    #[serde(default, rename = "extensionsRequired")]
+    extensions_required: Vec<String>,
+    extensions: Option<TopExtensions>,
+}
+
+#[derive(Deserialize, Default)]
+struct GltfScene {
+    #[serde(default)]
+    nodes: Vec<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct Node {
+    #[serde(default)]
+    children: Vec<usize>,
+    mesh: Option<usize>,
+    matrix: Option<[f32; 16]>,
+    translation: Option<[f32; 3]>,
+    rotation: Option<[f32; 4]>,
+    scale: Option<[f32; 3]>,
+    extras: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct Mesh {
+    primitives: Vec<Primitive>,
+}
+
+#[derive(Deserialize)]
+struct Primitive {
+    attributes: HashMap<String, usize>,
+    indices: Option<usize>,
+    material: Option<usize>,
+    mode: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Accessor {
+    #[serde(rename = "bufferView")]
+    buffer_view: Option<usize>,
+    #[serde(default, rename = "byteOffset")]
+    byte_offset: usize,
+    #[serde(rename = "componentType")]
+    component_type: u32,
+    count: usize,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    normalized: bool,
+}
+
+#[derive(Deserialize)]
+struct BufferView {
+    #[serde(default)]
+    buffer: usize,
+    #[serde(default, rename = "byteOffset")]
+    byte_offset: usize,
+    #[serde(rename = "byteLength")]
+    byte_length: usize,
+    #[serde(rename = "byteStride")]
+    byte_stride: Option<usize>,
+    extensions: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct Material {
+    name: Option<String>,
+    #[serde(rename = "alphaMode")]
+    alpha_mode: Option<String>,
+    #[serde(rename = "pbrMetallicRoughness")]
+    pbr: Option<Pbr>,
+    extensions: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct Pbr {
+    #[serde(rename = "baseColorFactor")]
+    base_color_factor: Option<[f32; 4]>,
+}
+
+#[derive(Deserialize)]
+struct TopExtensions {
+    #[serde(rename = "EXT_structural_metadata")]
+    structural: Option<StructuralMetadata>,
+}
+
+#[derive(Deserialize)]
+struct StructuralMetadata {
+    #[serde(default, rename = "propertyTables")]
+    property_tables: Vec<PropertyTable>,
+}
+
+#[derive(Deserialize)]
+struct PropertyTable {
+    count: usize,
+    #[serde(default)]
+    properties: HashMap<String, Property>,
+}
+
+#[derive(Deserialize)]
+struct Property {
+    values: usize,
+    #[serde(rename = "stringOffsets")]
+    string_offsets: Option<usize>,
+    #[serde(rename = "stringOffsetType")]
+    string_offset_type: Option<String>,
+}
+
+const MESHOPT: &str = "EXT_meshopt_compression";
+const MODE_TRIANGLES: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comp {
+    I8,
+    U8,
+    I16,
+    U16,
+    U32,
+    F32,
+}
+
+impl Comp {
+    fn parse(code: u32) -> Option<Self> {
+        Some(match code {
+            5120 => Self::I8,
+            5121 => Self::U8,
+            5122 => Self::I16,
+            5123 => Self::U16,
+            5125 => Self::U32,
+            5126 => Self::F32,
+            _ => return None,
+        })
+    }
+
+    fn size(self) -> usize {
+        match self {
+            Self::I8 | Self::U8 => 1,
+            Self::I16 | Self::U16 => 2,
+            Self::U32 | Self::F32 => 4,
+        }
+    }
+}
+
+/// A bounds-checked window over one accessor's elements.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    data: &'a [u8],
+    stride: usize,
+    count: usize,
+    comp: Comp,
+    comps: usize,
+    normalized: bool,
+}
+
+impl<'a> View<'a> {
+    #[inline]
+    fn at(&self, i: usize) -> &'a [u8] {
+        &self.data[i * self.stride..]
+    }
+
+    /// Component `c` of element `i` as a float, honouring `normalized`.
+    fn f32(&self, i: usize, c: usize) -> f32 {
+        let b = &self.at(i)[c * self.comp.size()..];
+        match (self.comp, self.normalized) {
+            (Comp::F32, _) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            (Comp::I8, true) => (f32::from(b[0] as i8) / 127.0).max(-1.0),
+            (Comp::I8, false) => f32::from(b[0] as i8),
+            (Comp::U8, true) => f32::from(b[0]) / 255.0,
+            (Comp::U8, false) => f32::from(b[0]),
+            (Comp::I16, true) => (f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_767.0).max(-1.0),
+            (Comp::I16, false) => f32::from(i16::from_le_bytes([b[0], b[1]])),
+            (Comp::U16, true) => f32::from(u16::from_le_bytes([b[0], b[1]])) / 65_535.0,
+            (Comp::U16, false) => f32::from(u16::from_le_bytes([b[0], b[1]])),
+            (Comp::U32, _) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
+        }
+    }
+
+    fn u32(&self, i: usize) -> u32 {
+        let b = self.at(i);
+        match self.comp {
+            Comp::U8 | Comp::I8 => u32::from(b[0]),
+            Comp::U16 | Comp::I16 => u32::from(u16::from_le_bytes([b[0], b[1]])),
+            Comp::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            Comp::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]).max(0.0) as u32,
+        }
+    }
+}
+
+/// What a feature id stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FeatureKind {
+    /// A room, shop, walkway or other IMDF unit: pickable.
+    Unit,
+    Opening,
+    Wall,
+    Guard,
+    Gate,
+    /// A stair, escalator or moving-walkway flight.
+    Flight,
+    /// An elevator shaft.
+    Shaft,
+    #[default]
+    Other,
+}
+
+impl FeatureKind {
+    fn parse(kind: &str) -> Self {
+        match kind {
+            "unit" => Self::Unit,
+            "opening" => Self::Opening,
+            "wall" => Self::Wall,
+            "guard" => Self::Guard,
+            "gate" => Self::Gate,
+            "flight" => Self::Flight,
+            "shaft" => Self::Shaft,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Per-feature metadata of one GLB, indexed by `_FEATURE_ID_0`.
+#[derive(Debug, Clone, Default)]
+pub struct FeatureTable {
+    /// Stable ids (`unit_id` for units, `asset`/element id otherwise).
+    pub ids: Vec<Box<str>>,
+    pub kinds: Vec<FeatureKind>,
+}
+
+impl FeatureTable {
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn id(&self, feature: u32) -> Option<&str> {
+        self.ids.get(feature as usize).map(|s| &**s)
+    }
+
+    pub fn kind(&self, feature: u32) -> FeatureKind {
+        self.kinds.get(feature as usize).copied().unwrap_or_default()
+    }
+
+    pub fn find(&self, id: &str) -> Option<u32> {
+        self.ids.iter().position(|s| &**s == id).map(|i| i as u32)
+    }
+
+    fn intern(&mut self, id: &str, kind: FeatureKind) -> u32 {
+        if let Some(i) = self.find(id) {
+            return i;
+        }
+        self.ids.push(id.into());
+        self.kinds.push(kind);
+        (self.ids.len() - 1) as u32
+    }
+}
+
+/// A floor's elevation, for mapping circulation features to storeys.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloorRef {
+    pub ordinal: i32,
+    /// World `y` in metres at explode factor 1.
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Banding<'a> {
+    /// Visibility follows the owning floor (floors, context).
+    #[default]
+    None,
+    /// Legacy baked `circulation.glb`: every feature is assigned the storeys
+    /// it spans, and elevator shafts are sliced into storey-high segments so
+    /// a cutaway keeps the part of a shaft below the cut. `floors` is sorted
+    /// bottom-up.
+    Circulation { floors: &'a [FloorRef] },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeOptions<'a> {
+    pub banding: Banding<'a>,
+    /// Keep the triangles of pickable features for the CPU pick index.
+    pub collect_pick: bool,
+    pub palette: &'a Palette,
+}
+
+impl Default for DecodeOptions<'_> {
+    fn default() -> Self {
+        Self { banding: Banding::None, collect_pick: false, palette: &Palette::STA_NAVI }
+    }
+}
+
+/// Metadata of the mesh node a part came from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeTag {
+    /// `extras.kanizu.floor` (context tracks) or `extras.kanizu.ordinal` (floors).
+    pub floor_ordinal: Option<i32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MeshPart {
+    pub tag: NodeTag,
+    pub chunks: Vec<MeshChunk>,
+}
+
+/// Triangles of pickable features in a mesh node's quantised local space.
+#[derive(Debug, Clone, Default)]
+pub struct PickSoup {
+    /// Normalised local position → world (explode factor 1).
+    pub model: Mat4,
+    pub triangles: Vec<[[i16; 3]; 3]>,
+    /// Feature id of each triangle.
+    pub features: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedGlb {
+    pub parts: Vec<MeshPart>,
+    pub features: FeatureTable,
+    /// One entry per mesh node, when `collect_pick` was set.
+    pub pick: Vec<PickSoup>,
+    /// Source primitives that were not `TRIANGLES` and were skipped.
+    pub skipped_primitives: usize,
+}
+
+struct Reader<'a> {
+    entry: &'a str,
+    gltf: Gltf,
+    bin: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn parse(entry: &'a str, bytes: &'a [u8]) -> Result<Self, SceneError> {
+        let fail = |reason: &str| SceneError::glb(entry, reason);
+        let u32_at = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+            return Err(fail("missing glTF header"));
+        }
+        if u32_at(4) != Some(2) {
+            return Err(fail("not a glTF 2.0 binary"));
+        }
+        let total = u32_at(8).unwrap_or(0).min(bytes.len());
+        let json_len = u32_at(12).ok_or_else(|| fail("truncated JSON chunk header"))?;
+        if &bytes[16..20] != b"JSON" {
+            return Err(fail("first chunk is not JSON"));
+        }
+        let json_end = 20usize.checked_add(json_len).filter(|&e| e <= total).ok_or_else(|| fail("JSON chunk exceeds the file"))?;
+        let gltf: Gltf = serde_json::from_slice(&bytes[20..json_end]).map_err(|e| SceneError::glb(entry, format!("glTF JSON: {e}")))?;
+        let bin = match u32_at(json_end) {
+            Some(len) if bytes.get(json_end + 4..json_end + 8) == Some(b"BIN\0") => {
+                let start = json_end + 8;
+                let end = start.checked_add(len).filter(|&e| e <= total).ok_or_else(|| fail("BIN chunk exceeds the file"))?;
+                &bytes[start..end]
+            }
+            _ => &[][..],
+        };
+        if gltf.extensions_required.iter().any(|e| e == MESHOPT)
+            || gltf.buffer_views.iter().any(|v| v.extensions.as_ref().is_some_and(|e| e.get(MESHOPT).is_some()))
+        {
+            return Err(SceneError::UnsupportedExtension { entry: entry.to_owned(), extension: MESHOPT.to_owned() });
+        }
+        Ok(Self { entry, gltf, bin })
+    }
+
+    fn fail(&self, reason: impl Into<String>) -> SceneError {
+        SceneError::glb(self.entry, reason)
+    }
+
+    fn view_bytes(&self, index: usize) -> Result<(&'a [u8], Option<usize>), SceneError> {
+        let view = self.gltf.buffer_views.get(index).ok_or_else(|| self.fail("bufferView index out of range"))?;
+        if view.buffer != 0 {
+            return Err(self.fail("only the GLB-embedded buffer is supported"));
+        }
+        let end =
+            view.byte_offset.checked_add(view.byte_length).filter(|&e| e <= self.bin.len()).ok_or_else(|| self.fail("bufferView exceeds the BIN chunk"))?;
+        Ok((&self.bin[view.byte_offset..end], view.byte_stride))
+    }
+
+    fn accessor(&self, index: usize) -> Result<View<'a>, SceneError> {
+        let acc = self.gltf.accessors.get(index).ok_or_else(|| self.fail("accessor index out of range"))?;
+        let comp = Comp::parse(acc.component_type).ok_or_else(|| self.fail("unknown accessor componentType"))?;
+        let comps = match acc.kind.as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            _ => return Err(self.fail("unsupported accessor type")),
+        };
+        let size = comp.size() * comps;
+        let (bytes, stride) = match acc.buffer_view {
+            Some(view) => self.view_bytes(view)?,
+            None => return Err(self.fail("sparse / view-less accessors are not supported")),
+        };
+        let stride = stride.filter(|&s| s > 0).unwrap_or(size);
+        if stride < size {
+            return Err(self.fail("byteStride is smaller than the element"));
+        }
+        let data = bytes.get(acc.byte_offset..).ok_or_else(|| self.fail("accessor byteOffset exceeds its bufferView"))?;
+        if acc.count > 0 && (acc.count - 1).checked_mul(stride).and_then(|n| n.checked_add(size)).is_none_or(|need| need > data.len()) {
+            return Err(self.fail("accessor exceeds its bufferView"));
+        }
+        Ok(View { data, stride, count: acc.count, comp, comps, normalized: acc.normalized })
+    }
+
+    fn node_matrix(&self, node: &Node) -> Mat4 {
+        match node.matrix {
+            Some(m) => Mat4(m),
+            None => Mat4::from_trs(node.translation.unwrap_or([0.0; 3]), node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]), node.scale.unwrap_or([1.0; 3])),
+        }
+    }
+
+    /// `(node index, world matrix, inherited unit id)` of every mesh node, in scene order.
+    fn mesh_nodes(&self) -> Result<Vec<(usize, Mat4, Option<String>)>, SceneError> {
+        let roots: Vec<usize> = match self.gltf.scenes.get(self.gltf.scene.unwrap_or(0)) {
+            Some(scene) => scene.nodes.clone(),
+            None => (0..self.gltf.nodes.len()).collect(),
+        };
+        let mut out = Vec::new();
+        let mut stack: Vec<(usize, Mat4, Option<String>, u32)> = roots.into_iter().rev().map(|n| (n, Mat4::IDENTITY, None, 0)).collect();
+        let mut visited = 0usize;
+        while let Some((index, parent, unit, depth)) = stack.pop() {
+            let node = self.gltf.nodes.get(index).ok_or_else(|| self.fail("node index out of range"))?;
+            visited += 1;
+            if depth > 64 || visited > self.gltf.nodes.len().saturating_mul(2) + 16 {
+                return Err(self.fail("node hierarchy is cyclic or too deep"));
+            }
+            let world = parent * self.node_matrix(node);
+            let unit = node_unit_id(node).or(unit);
+            if node.mesh.is_some() {
+                out.push((index, world, unit.clone()));
+            }
+            for &child in node.children.iter().rev() {
+                stack.push((child, world, unit.clone(), depth + 1));
+            }
+        }
+        Ok(out)
+    }
+
+    fn strings(&self, table: &PropertyTable, name: &str) -> Result<Option<Vec<Box<str>>>, SceneError> {
+        let Some(prop) = table.properties.get(name) else { return Ok(None) };
+        let Some(offsets_view) = prop.string_offsets else { return Ok(None) };
+        let (values, _) = self.view_bytes(prop.values)?;
+        let (offsets, _) = self.view_bytes(offsets_view)?;
+        let width = match prop.string_offset_type.as_deref() {
+            Some("UINT8") => 1,
+            Some("UINT16") => 2,
+            Some("UINT64") => 8,
+            _ => 4,
+        };
+        if offsets.len() < (table.count + 1) * width {
+            return Err(self.fail("property table string offsets are truncated"));
+        }
+        let offset = |i: usize| {
+            let b = &offsets[i * width..(i + 1) * width];
+            let mut v = 0u64;
+            for (k, byte) in b.iter().enumerate() {
+                v |= u64::from(*byte) << (8 * k);
+            }
+            v as usize
+        };
+        let mut out = Vec::with_capacity(table.count);
+        for i in 0..table.count {
+            let (a, b) = (offset(i), offset(i + 1));
+            let bytes = values.get(a..b).ok_or_else(|| self.fail("property table string exceeds its values view"))?;
+            out.push(String::from_utf8_lossy(bytes).into_owned().into_boxed_str());
+        }
+        Ok(Some(out))
+    }
+
+    fn floats(&self, table: &PropertyTable, name: &str) -> Result<Option<Vec<f32>>, SceneError> {
+        let Some(prop) = table.properties.get(name) else { return Ok(None) };
+        let (values, _) = self.view_bytes(prop.values)?;
+        if values.len() < table.count * 4 {
+            return Ok(None);
+        }
+        Ok(Some(values.chunks_exact(4).take(table.count).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()))
+    }
+}
+
+fn kanizu(node: &Node) -> Option<&Value> {
+    node.extras.as_ref()?.get("kanizu")
+}
+
+fn node_unit_id(node: &Node) -> Option<String> {
+    let extras = node.extras.as_ref()?;
+    let pick = |v: &Value| ["unit_id", "unitId", "kanizuId"].iter().find_map(|k| v.get(*k)?.as_str().map(str::to_owned));
+    pick(extras).or_else(|| extras.get("kanizu").and_then(pick))
+}
+
+fn node_tag(node: &Node) -> NodeTag {
+    let ordinal = |key: &str| kanizu(node)?.get(key)?.as_i64().map(|v| v as i32);
+    NodeTag { floor_ordinal: ordinal("floor").or_else(|| ordinal("ordinal")) }
+}
+
+/// Storeys spanned by one circulation feature.
+#[derive(Debug, Clone, Copy)]
+enum Span {
+    /// Hidden as a whole once it rises above the cut.
+    Flight(Band),
+    /// Sliced per storey.
+    Shaft,
+}
+
+fn floor_y(floors: &[FloorRef], ordinal: i64) -> Option<f32> {
+    floors.iter().find(|f| i64::from(f.ordinal) == ordinal).map(|f| f.y)
+}
+
+/// The highest floor at or below `y` (the lowest floor when `y` is under all).
+fn floor_at_or_below(floors: &[FloorRef], y: f32) -> f32 {
+    floors.iter().rev().find(|f| f.y <= y + LEVEL_EPS).or(floors.first()).map_or(y, |f| f.y)
+}
+
+fn circulation_spans(
+    reader: &Reader<'_>,
+    mesh_node: usize,
+    feature_count: usize,
+    floors: &[FloorRef],
+    kinds: &[FeatureKind],
+    z_range: Option<(&[f32], &[f32])>,
+) -> Vec<Span> {
+    let children = &reader.gltf.nodes[mesh_node].children;
+    (0..feature_count)
+        .map(|f| {
+            let meta = children.get(f).and_then(|&c| reader.gltf.nodes.get(c)).and_then(kanizu);
+            if let Some(meta) = meta {
+                if meta.get("servedOrdinals").is_some() || meta.get("kind").and_then(Value::as_str) == Some("elevator") {
+                    return Span::Shaft;
+                }
+                let ord = |key: &str| meta.get(key).and_then(Value::as_i64).and_then(|o| floor_y(floors, o));
+                if let (Some(a), Some(b)) = (ord("fromOrdinal"), ord("toOrdinal")) {
+                    return Span::Flight(Band { lo_y: a.min(b), hi_y: a.max(b) });
+                }
+            }
+            if kinds.get(f) == Some(&FeatureKind::Shaft) {
+                return Span::Shaft;
+            }
+            // No authored span: infer it from the feature's height range. Anything
+            // under two metres tall is furniture standing on one floor.
+            match z_range {
+                Some((lo, hi)) if f < lo.len() && f < hi.len() => {
+                    let lo_y = floor_at_or_below(floors, lo[f] + 0.3);
+                    let hi_y = if hi[f] - lo[f] > 2.0 { floor_at_or_below(floors, hi[f] + 0.05).max(lo_y) } else { lo_y };
+                    Span::Flight(Band { lo_y, hi_y })
+                }
+                _ => Span::Flight(Band { lo_y: f32::NEG_INFINITY, hi_y: f32::NEG_INFINITY }),
+            }
+        })
+        .collect()
+}
+
+/// Decodes one GLB. `entry` only labels errors.
+pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Result<DecodedGlb, SceneError> {
+    let reader = Reader::parse(entry, bytes)?;
+    let mut out = DecodedGlb::default();
+
+    let table = reader.gltf.extensions.as_ref().and_then(|e| e.structural.as_ref()).and_then(|s| s.property_tables.first());
+    let mut z_min = None;
+    let mut z_max = None;
+    if let Some(table) = table {
+        let ids = reader.strings(table, "kanizuId")?;
+        let kinds = reader.strings(table, "kanizuKind")?;
+        out.features.ids = ids.unwrap_or_else(|| (0..table.count).map(|i| i.to_string().into_boxed_str()).collect());
+        out.features.kinds = match kinds {
+            Some(kinds) => kinds.iter().map(|k| FeatureKind::parse(k)).collect(),
+            None => vec![FeatureKind::Other; table.count],
+        };
+        z_min = reader.floats(table, "minZMeters")?;
+        z_max = reader.floats(table, "maxZMeters")?;
+    }
+    let authored_features = out.features.len();
+
+    for (node_index, world, unit) in reader.mesh_nodes()? {
+        let node = &reader.gltf.nodes[node_index];
+        let mesh = reader.gltf.meshes.get(node.mesh.unwrap_or(usize::MAX)).ok_or_else(|| reader.fail("mesh index out of range"))?;
+        let node_feature = match &unit {
+            Some(unit) if authored_features == 0 => Some(out.features.intern(unit, FeatureKind::Unit)),
+            _ => None,
+        };
+        let spans = match options.banding {
+            Banding::Circulation { floors } => {
+                Some((floors, circulation_spans(&reader, node_index, authored_features, floors, &out.features.kinds, z_min.as_deref().zip(z_max.as_deref()))))
+            }
+            Banding::None => None,
+        };
+
+        let mut prims: Vec<(MaterialClass, DecodedPrimitive)> = Vec::new();
+        for prim in &mesh.primitives {
+            if prim.mode.unwrap_or(MODE_TRIANGLES) != MODE_TRIANGLES {
+                out.skipped_primitives += 1;
+                continue;
+            }
+            let material = prim.material.and_then(|m| reader.gltf.materials.get(m));
+            let class = material.map_or(MaterialClass::Matte, |m| {
+                let unlit = m.extensions.as_ref().is_some_and(|e| e.get("KHR_materials_unlit").is_some());
+                MaterialClass::classify(m.name.as_deref(), m.alpha_mode.as_deref() == Some("BLEND"), unlit)
+            });
+            let base_color = material.and_then(|m| m.pbr.as_ref()).and_then(|p| p.base_color_factor).unwrap_or([1.0; 4]);
+            prims.push((class, decode_primitive(&reader, prim, class, base_color, node_feature)?));
+        }
+        // Opaque first so each chunk has at most one opaque and one glass run.
+        prims.sort_by_key(|(class, _)| class.layer());
+
+        // All primitives of a node share one model matrix, so they must share
+        // one quantisation frame too.
+        let frame = merged_frame(prims.iter().map(|(_, p)| p.frame));
+        for (_, prim) in &mut prims {
+            prim.requantise(frame);
+        }
+        // Banded meshes are regrouped by storey, so fold the primitives of a
+        // layer into one first: bands then sort across materials and a
+        // cutaway draws a single prefix of the index buffer.
+        if spans.is_some() {
+            let mut merged: Vec<(MaterialClass, DecodedPrimitive)> = Vec::new();
+            for (class, prim) in prims.drain(..) {
+                match merged.last_mut() {
+                    Some((last, into)) if last.layer() == class.layer() => {
+                        let base = into.vertices.len() as u32;
+                        into.vertices.extend(prim.vertices);
+                        into.indices.extend(prim.indices.iter().map(|i| i + base));
+                    }
+                    _ => merged.push((class, prim)),
+                }
+            }
+            prims = merged;
+        }
+        let model = world * frame.matrix();
+        let mut chunker = Chunker::new(model);
+        let mut pick = PickSoup { model, ..PickSoup::default() };
+
+        for (class, prim) in &mut prims {
+            let layer = class.layer();
+            match &spans {
+                None => {
+                    chunker.begin_group(layer, None);
+                    chunker.begin_source(prim.vertices.len());
+                    if !chunker.append_whole(&prim.vertices, prim.index_iter()) {
+                        chunker.begin_source(prim.vertices.len());
+                        for tri in prim.triangles() {
+                            chunker.triangle(&prim.vertices, tri);
+                        }
+                    }
+                }
+                Some((floors, spans)) => band_primitive(&mut chunker, prim, layer, floors, spans, &model, options.palette),
+            }
+            if options.collect_pick {
+                let pickable = |f: u16| f != NO_FEATURE && (authored_features == 0 || out.features.kind(u32::from(f)) == FeatureKind::Unit);
+                for [a, b, c] in prim.triangles() {
+                    let v = |i: u32| &prim.vertices[i as usize];
+                    let feature = v(a).feature[0];
+                    if pickable(feature) {
+                        let p = |i: u32| [v(i).position[0], v(i).position[1], v(i).position[2]];
+                        pick.triangles.push([p(a), p(b), p(c)]);
+                        pick.features.push(u32::from(feature));
+                    }
+                }
+            }
+        }
+        out.parts.push(MeshPart { tag: node_tag(node), chunks: chunker.finish() });
+        if options.collect_pick && !pick.triangles.is_empty() {
+            out.pick.push(pick);
+        }
+    }
+    Ok(out)
+}
+
+/// How a primitive's stored positions map to mesh-local units:
+/// `local = center + half * snorm`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Frame {
+    center: Vec3,
+    half: f32,
+}
+
+impl Frame {
+    const UNIT: Self = Self { center: Vec3::ZERO, half: 1.0 };
+
+    fn matrix(self) -> Mat4 {
+        Mat4::translation(self.center) * Mat4::scale(Vec3::splat(self.half))
+    }
+}
+
+fn merged_frame(mut frames: impl Iterator<Item = Frame>) -> Frame {
+    let Some(first) = frames.next() else { return Frame::UNIT };
+    let (mut lo, mut hi) = (first.center - Vec3::splat(first.half), first.center + Vec3::splat(first.half));
+    let mut same = true;
+    for f in frames {
+        same &= f == first;
+        lo = lo.min(f.center - Vec3::splat(f.half));
+        hi = hi.max(f.center + Vec3::splat(f.half));
+    }
+    if same {
+        return first;
+    }
+    let e = hi - lo;
+    Frame { center: (lo + hi) * 0.5, half: (e.x.max(e.y).max(e.z) * 0.5).max(1e-6) }
+}
+
+struct DecodedPrimitive {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    frame: Frame,
+}
+
+impl DecodedPrimitive {
+    fn index_iter(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        self.indices.iter().copied()
+    }
+
+    fn triangles(&self) -> impl Iterator<Item = [u32; 3]> + '_ {
+        let limit = self.vertices.len() as u32;
+        self.indices.chunks_exact(3).filter(move |t| t.iter().all(|&i| i < limit)).map(|t| [t[0], t[1], t[2]])
+    }
+
+    /// Re-expresses positions in another quantisation frame (no-op when equal).
+    fn requantise(&mut self, to: Frame) {
+        if self.frame == to {
+            return;
+        }
+        let from = self.frame;
+        let inv = 1.0 / to.half;
+        for v in &mut self.vertices {
+            let p = (from.center + snorm_position(v.position) * from.half - to.center) * inv;
+            v.position = [quantize_snorm16(p.x), quantize_snorm16(p.y), quantize_snorm16(p.z), 0];
+        }
+        self.frame = to;
+    }
+}
+
+fn decode_primitive(
+    reader: &Reader<'_>,
+    prim: &Primitive,
+    class: MaterialClass,
+    base_color: [f32; 4],
+    node_feature: Option<u32>,
+) -> Result<DecodedPrimitive, SceneError> {
+    let position = reader.accessor(*prim.attributes.get("POSITION").ok_or_else(|| reader.fail("primitive has no POSITION"))?)?;
+    if position.comps != 3 {
+        return Err(reader.fail("POSITION must be VEC3"));
+    }
+    let count = position.count;
+    let attribute = |name: &str| -> Result<Option<View<'_>>, SceneError> {
+        match prim.attributes.get(name) {
+            Some(&index) => {
+                let view = reader.accessor(index)?;
+                if view.count < count {
+                    return Err(reader.fail(format!("{name} has fewer elements than POSITION")));
+                }
+                Ok(Some(view))
+            }
+            None => Ok(None),
+        }
+    };
+    let normal = attribute("NORMAL")?.filter(|v| v.comps == 3);
+    let color = attribute("COLOR_0")?.filter(|v| v.comps >= 3);
+    let feature = attribute("_FEATURE_ID_0")?;
+
+    let default_feature = node_feature.map_or(NO_FEATURE, |f| f.min(u32::from(NO_FEATURE)) as u16);
+    let q8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let default_color = [q8(base_color[0]), q8(base_color[1]), q8(base_color[2]), q8(base_color[3])];
+    let mut vertices = vec![Vertex { position: [0; 4], normal: [0; 4], color: default_color, feature: [default_feature, class as u16] }; count];
+
+    // POSITION
+    let frame = if position.comp == Comp::I16 {
+        for (i, v) in vertices.iter_mut().enumerate() {
+            let b = position.at(i);
+            v.position = [i16::from_le_bytes([b[0], b[1]]), i16::from_le_bytes([b[2], b[3]]), i16::from_le_bytes([b[4], b[5]]), 0];
+        }
+        // Non-normalised SHORT stores integer units; the GPU always reads snorm.
+        Frame { center: Vec3::ZERO, half: if position.normalized { 1.0 } else { 32_767.0 } }
+    } else {
+        let read = |i: usize| vec3(position.f32(i, 0), position.f32(i, 1), position.f32(i, 2));
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for i in 0..count {
+            let p = read(i);
+            if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                return Err(reader.fail("POSITION contains a non-finite value"));
+            }
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let frame = if count == 0 {
+            Frame::UNIT
+        } else {
+            let e = hi - lo;
+            Frame { center: (lo + hi) * 0.5, half: (e.x.max(e.y).max(e.z) * 0.5).max(1e-6) }
+        };
+        let inv = 1.0 / frame.half;
+        for (i, v) in vertices.iter_mut().enumerate() {
+            let p = (read(i) - frame.center) * inv;
+            v.position = [quantize_snorm16(p.x), quantize_snorm16(p.y), quantize_snorm16(p.z), 0];
+        }
+        frame
+    };
+
+    // NORMAL
+    match normal {
+        Some(n) if n.comp == Comp::I8 && n.normalized => {
+            for (i, v) in vertices.iter_mut().enumerate() {
+                let b = n.at(i);
+                v.normal = [b[0] as i8, b[1] as i8, b[2] as i8, 0];
+            }
+        }
+        Some(n) => {
+            for (i, v) in vertices.iter_mut().enumerate() {
+                v.normal = quantize_normal(vec3(n.f32(i, 0), n.f32(i, 1), n.f32(i, 2)).normalize_or(vec3(0.0, 0.0, 1.0)));
+            }
+        }
+        None => {}
+    }
+
+    // COLOR_0 (linear RGB[A])
+    if let Some(c) = color {
+        if c.comp == Comp::U8 && c.normalized && c.comps == 4 {
+            for (i, v) in vertices.iter_mut().enumerate() {
+                let b = c.at(i);
+                v.color = [b[0], b[1], b[2], b[3]];
+            }
+        } else {
+            let float = View { normalized: c.normalized || c.comp == Comp::F32, ..c };
+            for (i, v) in vertices.iter_mut().enumerate() {
+                let a = if c.comps == 4 { float.f32(i, 3) } else { 1.0 };
+                v.color = [q8(float.f32(i, 0)), q8(float.f32(i, 1)), q8(float.f32(i, 2)), q8(a)];
+            }
+        }
+    }
+
+    // _FEATURE_ID_0
+    if let Some(f) = feature {
+        if f.comp == Comp::U16 {
+            for (i, v) in vertices.iter_mut().enumerate() {
+                let b = f.at(i);
+                v.feature[0] = u16::from_le_bytes([b[0], b[1]]);
+            }
+        } else {
+            for (i, v) in vertices.iter_mut().enumerate() {
+                v.feature[0] = f.u32(i).min(u32::from(NO_FEATURE)) as u16;
+            }
+        }
+    }
+
+    // Indices
+    let indices: Vec<u32> = match prim.indices {
+        Some(index) => {
+            let view = reader.accessor(index)?;
+            if view.comps != 1 || view.comp == Comp::F32 {
+                return Err(reader.fail("indices must be an unsigned integer SCALAR accessor"));
+            }
+            match view.comp {
+                Comp::U16 if view.stride == 2 => view.data[..view.count * 2].chunks_exact(2).map(|b| u32::from(u16::from_le_bytes([b[0], b[1]]))).collect(),
+                Comp::U32 if view.stride == 4 => view.data[..view.count * 4].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+                _ => (0..view.count).map(|i| view.u32(i)).collect(),
+            }
+        }
+        None => (0..count as u32).collect(),
+    };
+
+    let mut prim = DecodedPrimitive { vertices, indices, frame };
+    if normal.is_none() {
+        compute_normals(&mut prim);
+    }
+    Ok(prim)
+}
+
+/// Area-weighted vertex normals for sources that ship none.
+fn compute_normals(prim: &mut DecodedPrimitive) {
+    let mut acc = vec![Vec3::ZERO; prim.vertices.len()];
+    let tris: Vec<[u32; 3]> = prim.triangles().collect();
+    for [a, b, c] in tris {
+        let p = |i: u32| snorm_position(prim.vertices[i as usize].position);
+        let n = (p(b) - p(a)).cross(p(c) - p(a));
+        for i in [a, b, c] {
+            acc[i as usize] += n;
+        }
+    }
+    for (v, n) in prim.vertices.iter_mut().zip(acc) {
+        v.normal = quantize_normal(n.normalize_or(vec3(0.0, 0.0, 1.0)));
+    }
+}
+
+/// Routes a circulation primitive's triangles into storey bands, slicing
+/// elevator shafts at every floor plane they cross and capping each slice.
+fn band_primitive(chunker: &mut Chunker, prim: &mut DecodedPrimitive, layer: Layer, floors: &[FloorRef], spans: &[Span], model: &Mat4, palette: &Palette) {
+    let (row, d) = model.row_y();
+    let world_y = |v: &Vertex| row.dot(snorm_position(v.position)) + d;
+    let band_index = |y: f32| floors.iter().rposition(|f| f.y <= y + LEVEL_EPS).unwrap_or(0);
+
+    let mut groups: Vec<(Band, Vec<[u32; 3]>)> = Vec::new();
+    let mut slot: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut group_of = |band: Band, groups: &mut Vec<(Band, Vec<[u32; 3]>)>| -> usize {
+        *slot.entry((band.lo_y.to_bits(), band.hi_y.to_bits())).or_insert_with(|| {
+            groups.push((band, Vec::new()));
+            groups.len() - 1
+        })
+    };
+    // (feature, band) → cut points on the band's upper plane, for capping.
+    let mut caps: HashMap<(u16, usize), Vec<u32>> = HashMap::new();
+
+    let triangles: Vec<[u32; 3]> = prim.triangles().collect();
+    for tri in triangles {
+        let feature = prim.vertices[tri[0] as usize].feature[0];
+        match spans.get(usize::from(feature)).copied().unwrap_or(Span::Flight(Band { lo_y: f32::NEG_INFINITY, hi_y: f32::NEG_INFINITY })) {
+            Span::Flight(band) => {
+                let g = group_of(band, &mut groups);
+                groups[g].1.push(tri);
+            }
+            Span::Shaft if floors.is_empty() => {
+                let g = group_of(Band::storey(f32::NEG_INFINITY), &mut groups);
+                groups[g].1.push(tri);
+            }
+            Span::Shaft => {
+                let ys = tri.map(|i| world_y(&prim.vertices[i as usize]));
+                let lo = band_index(ys[0].min(ys[1]).min(ys[2]) + 2.0 * LEVEL_EPS);
+                let hi = band_index(ys[0].max(ys[1]).max(ys[2]) - 2.0 * LEVEL_EPS).max(lo);
+                if lo == hi {
+                    let g = group_of(Band::storey(floors[lo].y), &mut groups);
+                    groups[g].1.push(tri);
+                    continue;
+                }
+                for band in lo..=hi {
+                    let floor = if band == lo { f32::NEG_INFINITY } else { floors[band].y };
+                    let ceiling = if band == hi { f32::INFINITY } else { floors[band + 1].y };
+                    let polygon = clip_slab(&mut prim.vertices, tri, &world_y, floor, ceiling);
+                    if polygon.len() < 3 {
+                        continue;
+                    }
+                    let g = group_of(Band::storey(floors[band].y), &mut groups);
+                    for k in 1..polygon.len() - 1 {
+                        groups[g].1.push([polygon[0], polygon[k], polygon[k + 1]]);
+                    }
+                    if band != hi {
+                        let on_plane = polygon.iter().filter(|&&i| (world_y(&prim.vertices[i as usize]) - ceiling).abs() < 0.05);
+                        caps.entry((feature, band)).or_default().extend(on_plane);
+                    }
+                }
+            }
+        }
+    }
+
+    // Close every slice with a lid so a cut shaft reads as a solid block.
+    if layer == Layer::Opaque {
+        let up_local = vec3(row.x, row.y, row.z).normalize_or(vec3(0.0, 0.0, 1.0));
+        let normal = quantize_normal(up_local);
+        let color = palette.shaft_cap_base.vertex();
+        let mut cap_keys: Vec<_> = caps.keys().copied().collect();
+        cap_keys.sort_unstable();
+        for key in cap_keys {
+            let points = &caps[&key];
+            let world: Vec<[f32; 2]> = points
+                .iter()
+                .map(|&i| {
+                    let p = model.transform_point(snorm_position(prim.vertices[i as usize].position));
+                    [p.x, p.z]
+                })
+                .collect();
+            let hull = convex_hull(&world);
+            if hull.len() < 3 {
+                continue;
+            }
+            let lid: Vec<u32> = hull
+                .iter()
+                .map(|&h| {
+                    let src = prim.vertices[points[h] as usize];
+                    prim.vertices.push(Vertex { normal, color, feature: [key.0, MaterialClass::Matte as u16], ..src });
+                    (prim.vertices.len() - 1) as u32
+                })
+                .collect();
+            let g = group_of(Band::storey(floors[key.1].y), &mut groups);
+            // The hull is counter-clockwise in (x, z), which is clockwise seen
+            // from above: reverse the fan so the lid faces up.
+            for k in 1..lid.len() - 1 {
+                groups[g].1.push([lid[0], lid[k + 1], lid[k]]);
+            }
+        }
+    }
+
+    groups.sort_by(|a, b| a.0.hi_y.total_cmp(&b.0.hi_y).then(a.0.lo_y.total_cmp(&b.0.lo_y)));
+    chunker.begin_source(prim.vertices.len());
+    for (band, tris) in &groups {
+        chunker.begin_group(layer, Some(*band));
+        for tri in tris {
+            chunker.triangle(&prim.vertices, *tri);
+        }
+    }
+}
+
+/// Clips a triangle to `floor <= y <= ceiling`. New vertices are appended to
+/// `vertices`; the returned polygon keeps the triangle's winding.
+fn clip_slab(vertices: &mut Vec<Vertex>, tri: [u32; 3], world_y: &impl Fn(&Vertex) -> f32, floor: f32, ceiling: f32) -> Vec<u32> {
+    let mut polygon: Vec<u32> = tri.to_vec();
+    for (plane, keep_above) in [(floor, true), (ceiling, false)] {
+        if !plane.is_finite() || polygon.is_empty() {
+            continue;
+        }
+        let inside = |y: f32| if keep_above { y >= plane - 1e-4 } else { y <= plane + 1e-4 };
+        let mut next = Vec::with_capacity(polygon.len() + 2);
+        for k in 0..polygon.len() {
+            let (ia, ib) = (polygon[k], polygon[(k + 1) % polygon.len()]);
+            let (ya, yb) = (world_y(&vertices[ia as usize]), world_y(&vertices[ib as usize]));
+            if inside(ya) {
+                next.push(ia);
+            }
+            if inside(ya) != inside(yb) {
+                let t = ((plane - ya) / (yb - ya)).clamp(0.0, 1.0);
+                let (a, b) = (vertices[ia as usize], vertices[ib as usize]);
+                let lerp16 = |x: i16, y: i16| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as i16;
+                let lerp8 = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+                vertices.push(Vertex {
+                    position: [lerp16(a.position[0], b.position[0]), lerp16(a.position[1], b.position[1]), lerp16(a.position[2], b.position[2]), 0],
+                    normal: a.normal,
+                    color: [lerp8(a.color[0], b.color[0]), lerp8(a.color[1], b.color[1]), lerp8(a.color[2], b.color[2]), lerp8(a.color[3], b.color[3])],
+                    feature: a.feature,
+                });
+                next.push((vertices.len() - 1) as u32);
+            }
+        }
+        polygon = next;
+    }
+    polygon
+}
+
+/// Andrew's monotone chain; returns indices into `points`, counter-clockwise.
+fn convex_hull(points: &[[f32; 2]]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    order.sort_by(|&a, &b| points[a][0].total_cmp(&points[b][0]).then(points[a][1].total_cmp(&points[b][1])));
+    order.dedup_by(|a, b| (points[*a][0] - points[*b][0]).abs() < 1e-3 && (points[*a][1] - points[*b][1]).abs() < 1e-3);
+    if order.len() < 3 {
+        return order;
+    }
+    let cross = |o: usize, a: usize, b: usize| {
+        (points[a][0] - points[o][0]) * (points[b][1] - points[o][1]) - (points[a][1] - points[o][1]) * (points[b][0] - points[o][0])
+    };
+    let mut hull: Vec<usize> = Vec::with_capacity(order.len() * 2);
+    for pass in 0..2 {
+        let start = hull.len();
+        let iter: Box<dyn Iterator<Item = &usize>> = if pass == 0 { Box::new(order.iter()) } else { Box::new(order.iter().rev()) };
+        for &i in iter {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], i) <= 1e-6 {
+                hull.pop();
+            }
+            hull.push(i);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_truncated_and_foreign_containers() {
+        let opts = DecodeOptions::default();
+        assert!(matches!(decode_glb("x.glb", b"", &opts), Err(SceneError::Glb { .. })));
+        assert!(matches!(decode_glb("x.glb", b"glTF\x02\0\0\0\x14\0\0\0\xff\xff\xff\x7fJSON", &opts), Err(SceneError::Glb { .. })));
+        assert!(matches!(decode_glb("x.glb", &[0u8; 64], &opts), Err(SceneError::Glb { .. })));
+    }
+
+    #[test]
+    fn hull_of_a_square_with_interior_points() {
+        let pts = [[0.0, 0.0], [1.0, 0.0], [0.5, 0.5], [1.0, 1.0], [0.0, 1.0], [0.2, 0.7]];
+        let hull = convex_hull(&pts);
+        assert_eq!(hull.len(), 4);
+        assert!(!hull.contains(&2) && !hull.contains(&5));
+    }
+}

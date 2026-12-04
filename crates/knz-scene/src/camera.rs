@@ -1,0 +1,554 @@
+//! One camera for both 2D and 3D.
+//!
+//! There is no separate plan view: "2D" is the same rig straight overhead
+//! with an orthographic lens, "3D" tilts it and blends the lens to
+//! perspective while the focus plane keeps its on-screen size. Selection,
+//! route and floor focus therefore stay live through the transition, exactly
+//! like the web workbench's dolly-zoom rig.
+//!
+//! Every rig parameter is driven by a critically damped spring, so gestures
+//! and programmatic moves share one motion model and never overshoot.
+
+use crate::math::{spring_step, vec3, wrap_angle, Aabb, Mat4, Ray, Vec3};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ViewMode {
+    /// Top-down, north-up, orthographic.
+    Plan2d,
+    /// Oblique three-quarter perspective.
+    Oblique3d,
+}
+
+/// Tilt from vertical in the 3D preset, radians.
+pub const TILT_3D: f32 = 0.94;
+/// Bearing of the 3D preset: a three-quarter view.
+pub const AZIMUTH_3D: f32 = -0.52;
+pub const MAX_TILT: f32 = 1.25;
+pub const MIN_TILT_3D: f32 = 0.12;
+pub const MIN_SPAN_M: f32 = 14.0;
+/// Vertical field of view of the perspective lens.
+pub const FOV_Y_RAD: f32 = 34.0 * std::f32::consts::PI / 180.0;
+/// Spring stiffness (rad/s): ~0.45 s to settle.
+const OMEGA: f32 = 9.0;
+
+/// The camera's degrees of freedom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rig {
+    /// Focus point east, metres.
+    pub x: f32,
+    /// Focus point north, metres.
+    pub n: f32,
+    /// Focus elevation in real metres (before floor explosion).
+    pub y_m: f32,
+    /// Metres visible across the viewport height at the focus plane.
+    pub span: f32,
+    /// Bearing, radians; `0` looks north.
+    pub azimuth: f32,
+    /// Tilt from vertical, radians; `0` looks straight down.
+    pub tilt: f32,
+    /// `0` = orthographic, `1` = perspective.
+    pub lens: f32,
+}
+
+impl Rig {
+    const ZERO: Self = Self { x: 0.0, n: 0.0, y_m: 0.0, span: 0.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
+
+    fn fields(&mut self) -> [&mut f32; 7] {
+        [&mut self.x, &mut self.n, &mut self.y_m, &mut self.span, &mut self.azimuth, &mut self.tilt, &mut self.lens]
+    }
+
+    fn values(&self) -> [f32; 7] {
+        [self.x, self.n, self.y_m, self.span, self.azimuth, self.tilt, self.lens]
+    }
+}
+
+/// Everything a backend or a picker needs about the view for one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraSnapshot {
+    pub view: Mat4,
+    pub proj: Mat4,
+    pub view_proj: Mat4,
+    pub inv_view_proj: Mat4,
+    pub eye: Vec3,
+    pub target: Vec3,
+    /// Viewport size in pixels.
+    pub viewport: [f32; 2],
+    pub near: f32,
+    pub far: f32,
+    pub rig: Rig,
+}
+
+/// A point projected to the viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Projected {
+    /// Pixels from the left edge.
+    pub x: f32,
+    /// Pixels from the top edge.
+    pub y: f32,
+    /// Normalised depth `0..1` (smaller is nearer).
+    pub depth: f32,
+    /// In front of the near plane and before the far plane.
+    pub in_depth_range: bool,
+}
+
+impl CameraSnapshot {
+    pub fn project(&self, world: Vec3) -> Projected {
+        let [x, y, z, w] = self.view_proj.project(world);
+        let inv = if w.abs() > 1e-12 { 1.0 / w } else { 0.0 };
+        let depth = z * inv;
+        Projected {
+            x: (x * inv * 0.5 + 0.5) * self.viewport[0],
+            y: (0.5 - y * inv * 0.5) * self.viewport[1],
+            depth,
+            in_depth_range: w > 0.0 && (0.0..=1.0).contains(&depth),
+        }
+    }
+
+    /// The pick ray through a pixel. `t = 0` is on the near plane, `t = 1` on the far plane.
+    pub fn screen_ray(&self, px: f32, py: f32) -> Ray {
+        let ndc_x = px / self.viewport[0] * 2.0 - 1.0;
+        let ndc_y = 1.0 - py / self.viewport[1] * 2.0;
+        let near = self.inv_view_proj.transform_point_divide(vec3(ndc_x, ndc_y, 0.0));
+        let far = self.inv_view_proj.transform_point_divide(vec3(ndc_x, ndc_y, 1.0));
+        Ray::new(near, far - near)
+    }
+
+    pub fn metres_per_pixel(&self) -> f32 {
+        self.rig.span / self.viewport[1]
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameOptions {
+    /// Never zoom in further than this many metres across the viewport height.
+    pub min_span: Option<f32>,
+    /// Pixels kept free around the framed points.
+    pub margin_px: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Camera {
+    cur: Rig,
+    vel: Rig,
+    goal: Rig,
+    mode: ViewMode,
+    viewport: [f32; 2],
+    /// Station footprint `[x0, n0, x1, n1]` the focus point is kept near.
+    bounds: [f32; 4],
+    max_span: f32,
+    /// Centre and half-extent of the station (explode factor 1), for the clip planes.
+    scene_center: Vec3,
+    scene_half: Vec3,
+}
+
+impl Camera {
+    pub fn new(width: u32, height: u32) -> Self {
+        let rig = Rig { x: 0.0, n: 0.0, y_m: 0.0, span: 120.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
+        Self {
+            cur: rig,
+            vel: Rig::ZERO,
+            goal: rig,
+            mode: ViewMode::Plan2d,
+            viewport: [width.max(1) as f32, height.max(1) as f32],
+            bounds: [-50.0, -50.0, 50.0, 50.0],
+            max_span: 400.0,
+            scene_center: Vec3::ZERO,
+            scene_half: vec3(140.0, 20.0, 140.0),
+        }
+    }
+
+    pub fn set_viewport(&mut self, width: u32, height: u32) {
+        self.viewport = [width.max(1) as f32, height.max(1) as f32];
+    }
+
+    pub fn viewport(&self) -> [f32; 2] {
+        self.viewport
+    }
+
+    /// Adopts the station's world bounds: pan limits, zoom limit, clip range.
+    pub fn set_scene_bounds(&mut self, bounds: &Aabb) {
+        if bounds.is_empty() {
+            return;
+        }
+        // World z is -north.
+        self.bounds = [bounds.min.x, -bounds.max.z, bounds.max.x, -bounds.min.z];
+        let e = bounds.extent();
+        self.max_span = (e.x.max(e.z) * 2.4).max(400.0);
+        self.scene_center = (bounds.min + bounds.max) * 0.5;
+        self.scene_half = e * 0.5;
+    }
+
+    pub fn mode(&self) -> ViewMode {
+        self.mode
+    }
+
+    pub fn rig(&self) -> Rig {
+        self.cur
+    }
+
+    pub fn goal(&self) -> Rig {
+        self.goal
+    }
+
+    /// Switches between the plan and the oblique preset; the motion is animated.
+    pub fn set_mode(&mut self, mode: ViewMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        match mode {
+            ViewMode::Plan2d => {
+                self.goal.tilt = 0.0;
+                self.goal.lens = 0.0;
+                self.goal.azimuth = 0.0;
+            }
+            ViewMode::Oblique3d => {
+                self.goal.tilt = TILT_3D;
+                self.goal.lens = 1.0;
+                if self.cur.azimuth.abs() < 0.08 {
+                    self.goal.azimuth = AZIMUTH_3D;
+                }
+            }
+        }
+    }
+
+    fn clamp_span(&self, span: f32) -> f32 {
+        span.clamp(MIN_SPAN_M, self.max_span)
+    }
+
+    fn clamp_target(&mut self) {
+        let [x0, n0, x1, n1] = self.bounds;
+        let m = ((x1 - x0).max(n1 - n0) * 0.1).max(20.0);
+        self.goal.x = self.goal.x.clamp(x0 - m, x1 + m);
+        self.goal.n = self.goal.n.clamp(n0 - m, n1 + m);
+    }
+
+    /// Animates towards any subset of the rig.
+    pub fn fly_to(&mut self, x: Option<f32>, n: Option<f32>, y_m: Option<f32>, span: Option<f32>, azimuth: Option<f32>, tilt: Option<f32>) {
+        if let Some(v) = x {
+            self.goal.x = v;
+        }
+        if let Some(v) = n {
+            self.goal.n = v;
+        }
+        if let Some(v) = y_m {
+            self.goal.y_m = v;
+        }
+        if let Some(v) = span {
+            self.goal.span = self.clamp_span(v);
+        }
+        if let Some(v) = azimuth {
+            self.goal.azimuth = v;
+        }
+        if let Some(v) = tilt {
+            self.goal.tilt = v.clamp(0.0, MAX_TILT);
+        }
+    }
+
+    /// Follows a floor switch: the focus glides to the new floor's elevation.
+    pub fn set_focus_elevation(&mut self, y_m: f32) {
+        self.goal.y_m = y_m;
+    }
+
+    /// Frames world-space points (real metres, before explosion) from the
+    /// goal bearing and tilt. `explode` is the explosion factor to frame for.
+    pub fn frame_points(&mut self, points: &[Vec3], explode: f32, options: FrameOptions) {
+        if points.is_empty() {
+            return;
+        }
+        let (az, tilt) = (self.goal.azimuth, self.goal.tilt);
+        let (sin_a, cos_a) = az.sin_cos();
+        let (mut u_lo, mut u_hi, mut v_lo, mut v_hi) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        let mut bounds = Aabb::EMPTY;
+        for p in points {
+            let (east, north, up) = (p.x, -p.z, p.y);
+            let u = cos_a * east + sin_a * north;
+            let f = -sin_a * east + cos_a * north;
+            let v = f * tilt.cos() + up * explode * tilt.sin();
+            u_lo = u_lo.min(u);
+            u_hi = u_hi.max(u);
+            v_lo = v_lo.min(v);
+            v_hi = v_hi.max(v);
+            bounds.grow(vec3(east, north, up));
+        }
+        // Focus at the mid elevation, placed so the screen-space extent is centred.
+        let up = bounds.center().z;
+        let (u_mid, v_mid) = ((u_lo + u_hi) * 0.5, (v_lo + v_hi) * 0.5);
+        let f_mid = (v_mid - up * explode * tilt.sin()) / tilt.cos().max(0.2);
+        let (east, north) = (cos_a * u_mid - sin_a * f_mid, sin_a * u_mid + cos_a * f_mid);
+        let margin = options.margin_px.unwrap_or(56.0);
+        let free_h = (self.viewport[1] - margin * 2.0).max(120.0);
+        let free_w = (self.viewport[0] - margin * 2.0).max(120.0);
+        let span_v = (v_hi - v_lo) / free_h * self.viewport[1];
+        let span_h = (u_hi - u_lo) / free_w * self.viewport[1];
+        let min_span = options.min_span.unwrap_or(34.0);
+        self.fly_to(Some(east), Some(north), Some(up), Some(span_v.max(span_h).max(min_span)), None, None);
+        if self.mode != ViewMode::Oblique3d {
+            return;
+        }
+        // Perspective enlarges whatever is nearer than the focus, so the
+        // orthographic fit above is only a first guess: refine it against the
+        // real projection of the goal pose.
+        for _ in 0..4 {
+            let mut probe = self.clone();
+            probe.cur = probe.goal;
+            let snap = probe.snapshot(explode);
+            let (mut x0, mut x1, mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            for p in points {
+                let s = snap.project(vec3(p.x, p.y * explode, p.z));
+                x0 = x0.min(s.x);
+                x1 = x1.max(s.x);
+                y0 = y0.min(s.y);
+                y1 = y1.max(s.y);
+            }
+            if !(x0.is_finite() && y0.is_finite()) {
+                break;
+            }
+            let goal = self.goal;
+            let mpp = goal.span / self.viewport[1];
+            let du = ((x0 + x1) * 0.5 - self.viewport[0] * 0.5) * mpp;
+            let df = -((y0 + y1) * 0.5 - self.viewport[1] * 0.5) * mpp / tilt.cos().max(0.2);
+            let scale = ((x1 - x0) / free_w).max((y1 - y0) / free_h).clamp(0.25, 4.0);
+            self.fly_to(
+                Some(goal.x + cos_a * du - sin_a * df),
+                Some(goal.n + sin_a * du + cos_a * df),
+                None,
+                Some((goal.span * scale).max(min_span)),
+                None,
+                None,
+            );
+        }
+    }
+
+    /// Direct manipulation: rotate by `d_azimuth`, tilt by `d_tilt` (3D only).
+    pub fn orbit(&mut self, d_azimuth: f32, d_tilt: f32) {
+        self.cur.azimuth += d_azimuth;
+        self.goal.azimuth = self.cur.azimuth;
+        self.vel.azimuth = 0.0;
+        if self.mode == ViewMode::Oblique3d {
+            self.cur.tilt = (self.cur.tilt + d_tilt).clamp(MIN_TILT_3D, MAX_TILT);
+            self.goal.tilt = self.cur.tilt;
+            self.vel.tilt = 0.0;
+        }
+    }
+
+    /// Direct manipulation: drag the map by a screen-space delta in pixels.
+    pub fn pan_pixels(&mut self, dx: f32, dy: f32) {
+        let mpp = self.cur.span / self.viewport[1];
+        let (sin_a, cos_a) = self.cur.azimuth.sin_cos();
+        let forward = dy * mpp / self.cur.tilt.cos().max(0.35);
+        let right = -dx * mpp;
+        self.goal.x += right * cos_a - forward * sin_a;
+        self.goal.n += right * sin_a + forward * cos_a;
+        self.clamp_target();
+        self.cur.x = self.goal.x;
+        self.cur.n = self.goal.n;
+        self.vel.x = 0.0;
+        self.vel.n = 0.0;
+    }
+
+    /// Direct manipulation: zoom by `factor` (`< 1` zooms in) keeping the
+    /// ground point under pixel `(px, py)` fixed.
+    pub fn zoom_about(&mut self, factor: f32, px: f32, py: f32) {
+        let before = self.cur.span;
+        let after = self.clamp_span(before * factor);
+        if after == before {
+            return;
+        }
+        let (ox, oy) = (px - self.viewport[0] * 0.5, py - self.viewport[1] * 0.5);
+        let k = 1.0 - after / before;
+        self.cur.span = after;
+        self.goal.span = after;
+        self.vel.span = 0.0;
+        self.pan_pixels(-ox * k * (before / after), -oy * k * (before / after));
+    }
+
+    /// Animated zoom about the focus point.
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.goal.span = self.clamp_span(self.goal.span * factor);
+    }
+
+    pub fn reset_north(&mut self) {
+        self.cur.azimuth = wrap_angle(self.cur.azimuth);
+        self.goal.azimuth = if self.mode == ViewMode::Oblique3d { AZIMUTH_3D } else { 0.0 };
+    }
+
+    /// Jumps to the goal (reduced motion, first frame).
+    pub fn snap(&mut self) {
+        self.cur = self.goal;
+        self.vel = Rig::ZERO;
+    }
+
+    pub fn is_settled(&self) -> bool {
+        let (cur, goal, vel) = (self.cur.values(), self.goal.values(), self.vel.values());
+        (0..cur.len()).all(|i| (cur[i] - goal[i]).abs() < 1e-3 && vel[i].abs() < 1e-3)
+    }
+
+    /// Advances the springs. Returns true while the view is still moving.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        if self.is_settled() {
+            self.cur = self.goal;
+            self.vel = Rig::ZERO;
+            return false;
+        }
+        let dt = dt.clamp(0.0, 0.1);
+        // Rotate the short way round.
+        self.goal.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
+        let goal = self.goal;
+        let mut goal_fields = goal;
+        for ((c, v), g) in self.cur.fields().into_iter().zip(self.vel.fields()).zip(goal_fields.fields()) {
+            spring_step(c, v, *g, OMEGA, dt);
+        }
+        true
+    }
+
+    /// The view and projection for the current rig. `explode` lifts the focus
+    /// with its floor.
+    pub fn snapshot(&self, explode: f32) -> CameraSnapshot {
+        let c = &self.cur;
+        let aspect = self.viewport[0] / self.viewport[1];
+        let distance = c.span * 0.5 / (FOV_Y_RAD * 0.5).tan();
+        let focus_y = c.y_m * explode;
+        let (sin_t, cos_t) = c.tilt.sin_cos();
+        let (sin_a, cos_a) = c.azimuth.sin_cos();
+        let target = vec3(c.x, focus_y, -c.n);
+        let eye = vec3(c.x + distance * sin_t * sin_a, focus_y + distance * cos_t, -c.n + distance * sin_t * cos_a);
+        // "Up" on screen is the bearing direction, which keeps the view defined straight overhead.
+        let view = Mat4::look_at_rh(eye, target, vec3(-sin_a, 0.0, -cos_a));
+        // Clip planes hug the station's bounding sphere as seen from the eye:
+        // a whole-station view of a 700 m interchange keeps centimetre depth
+        // resolution, which a fixed 1 m near plane would not.
+        let k = explode.max(1.0);
+        let centre = vec3(self.scene_center.x, self.scene_center.y * k, self.scene_center.z);
+        let radius = vec3(self.scene_half.x, self.scene_half.y * k + 6.0, self.scene_half.z).length() * 1.08 + 4.0;
+        let to_scene = (eye - centre).length();
+        let near = (to_scene - radius).max(distance * 0.04).max(0.5);
+        let far = (to_scene + radius).max(near + 60.0);
+        let ortho = Mat4::orthographic_rh(c.span * 0.5 * aspect, c.span * 0.5, near, far);
+        let persp = Mat4::perspective_rh(FOV_Y_RAD, aspect, near, far);
+        let proj = ortho.lerp(persp, c.lens.clamp(0.0, 1.0));
+        let view_proj = proj * view;
+        CameraSnapshot { view, proj, view_proj, inv_view_proj: view_proj.inverse(), eye, target, viewport: self.viewport, near, far, rig: *c }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settle(camera: &mut Camera) {
+        for _ in 0..600 {
+            if !camera.tick(1.0 / 60.0) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn plan_view_is_north_up_and_orthographic() {
+        let mut camera = Camera::new(1280, 800);
+        camera.fly_to(Some(10.0), Some(20.0), None, Some(100.0), None, None);
+        camera.snap();
+        let snap = camera.snapshot(1.0);
+        // The focus is the viewport centre.
+        let centre = snap.project(vec3(10.0, 0.0, -20.0));
+        assert!((centre.x - 640.0).abs() < 0.01 && (centre.y - 400.0).abs() < 0.01, "{centre:?}");
+        // North is up, east is right, and 100 m span the height: 8 px per metre.
+        let north = snap.project(vec3(10.0, 0.0, -30.0));
+        let east = snap.project(vec3(20.0, 0.0, -20.0));
+        assert!((north.y - 320.0).abs() < 0.05 && (north.x - 640.0).abs() < 0.05, "{north:?}");
+        assert!((east.x - 720.0).abs() < 0.05 && (east.y - 400.0).abs() < 0.05, "{east:?}");
+        // Orthographic: elevation does not move a point on screen.
+        let raised = snap.project(vec3(20.0, 30.0, -20.0));
+        assert!((raised.x - east.x).abs() < 0.01 && (raised.y - east.y).abs() < 0.01);
+    }
+
+    #[test]
+    fn mode_switch_animates_tilt_and_lens_without_overshoot() {
+        let mut camera = Camera::new(1280, 800);
+        camera.snap();
+        camera.set_mode(ViewMode::Oblique3d);
+        let mut last_tilt = 0.0f32;
+        let mut frames = 0;
+        while camera.tick(1.0 / 60.0) {
+            let rig = camera.rig();
+            assert!(rig.tilt >= last_tilt - 1e-5 && rig.tilt <= TILT_3D + 1e-4, "tilt overshoots: {}", rig.tilt);
+            assert!((0.0..=1.0 + 1e-4).contains(&rig.lens));
+            last_tilt = rig.tilt;
+            frames += 1;
+            assert!(frames < 600, "camera never settles");
+        }
+        assert!(frames > 10, "the transition must be animated");
+        let rig = camera.rig();
+        assert!((rig.tilt - TILT_3D).abs() < 1e-3 && (rig.lens - 1.0).abs() < 1e-3 && (rig.azimuth - AZIMUTH_3D).abs() < 1e-3);
+        // The focus stays centred throughout a dolly-zoom.
+        let snap = camera.snapshot(1.0);
+        let centre = snap.project(snap.target);
+        assert!((centre.x - 640.0).abs() < 0.05 && (centre.y - 400.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn screen_ray_round_trips_through_project() {
+        let mut camera = Camera::new(1000, 700);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.fly_to(Some(5.0), Some(-8.0), Some(4.0), Some(90.0), Some(0.7), Some(1.0));
+        settle(&mut camera);
+        for lens_mode in [ViewMode::Oblique3d, ViewMode::Plan2d] {
+            camera.set_mode(lens_mode);
+            settle(&mut camera);
+            let snap = camera.snapshot(1.5);
+            let world = vec3(12.0, 3.0, 4.0);
+            let p = snap.project(world);
+            assert!(p.in_depth_range);
+            let ray = snap.screen_ray(p.x, p.y);
+            // The ray passes through the point.
+            let to = world - ray.origin;
+            let t = to.dot(ray.dir) / ray.dir.dot(ray.dir);
+            assert!((ray.at(t) - world).length() < 0.02, "{lens_mode:?}: miss by {}", (ray.at(t) - world).length());
+            assert!((0.0..=1.0).contains(&t));
+        }
+    }
+
+    #[test]
+    fn pan_follows_the_finger_at_any_bearing() {
+        let mut camera = Camera::new(800, 800);
+        camera.fly_to(None, None, None, Some(80.0), Some(1.2), None);
+        camera.snap();
+        let before = camera.snapshot(1.0);
+        let grabbed = vec3(3.0, 0.0, -4.0);
+        let start = before.project(grabbed);
+        camera.pan_pixels(37.0, -22.0);
+        let after = camera.snapshot(1.0).project(grabbed);
+        assert!((after.x - start.x - 37.0).abs() < 0.05 && (after.y - start.y + 22.0).abs() < 0.05, "{start:?} → {after:?}");
+    }
+
+    #[test]
+    fn zoom_keeps_the_point_under_the_cursor_and_respects_limits() {
+        let mut camera = Camera::new(800, 600);
+        camera.fly_to(None, None, None, Some(100.0), None, None);
+        camera.snap();
+        let (px, py) = (600.0, 150.0);
+        let ray = camera.snapshot(1.0).screen_ray(px, py);
+        let ground = ray.at(-ray.origin.y / ray.dir.y);
+        camera.zoom_about(0.5, px, py);
+        let after = camera.snapshot(1.0).project(ground);
+        assert!((after.x - px).abs() < 0.1 && (after.y - py).abs() < 0.1, "{after:?}");
+        assert!((camera.rig().span - 50.0).abs() < 1e-3);
+        camera.zoom_about(1e-6, 400.0, 300.0);
+        assert_eq!(camera.rig().span, MIN_SPAN_M);
+    }
+
+    #[test]
+    fn framing_fits_every_point_inside_the_margin() {
+        let mut camera = Camera::new(1280, 800);
+        camera.set_mode(ViewMode::Oblique3d);
+        let points = [vec3(-60.0, 0.0, 30.0), vec3(80.0, 10.0, -45.0), vec3(10.0, -5.0, 0.0)];
+        camera.frame_points(&points, 1.8, FrameOptions::default());
+        settle(&mut camera);
+        let snap = camera.snapshot(1.8);
+        for p in points {
+            let s = snap.project(vec3(p.x, p.y * 1.8, p.z));
+            assert!(s.x > 20.0 && s.x < 1260.0 && s.y > 20.0 && s.y < 780.0, "{s:?}");
+        }
+    }
+}
