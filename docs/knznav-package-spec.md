@@ -1,0 +1,85 @@
+# `.knznav` 3D Navigation Package Specification (v1 Draft)
+
+A `.knznav` file is a **standard ZIP archive** bundling a single station's 2D map, lightweight 3D station geometry, routing-ready indoor walking network, pre-snapped POIs, and icon assets for offline-first native apps (iOS, Android, Desktop, Web).
+
+## 1. Archive Layout & Compression Rules
+
+To support zero-copy `mmap` on mobile and HTTP `Range` streaming on web:
+- **JSON / GeoJSON / SVG entries:** `DEFLATE` compressed.
+- **Binary entries (`.glb`, `.pmtiles`, `.png`):** **`STORE` (uncompressed)** so native loaders can read byte ranges directly without extracting the archive to disk.
+
+```text
+<station_slug>.knznav
+├── manifest.json                 # Package metadata, anchor, floor table, checksums, credits
+├── imdf/                         # Standard Apple IMDF GeoJSON (WGS84, EPSG:4326)
+│   ├── manifest.json
+│   ├── venue.geojson
+│   ├── building.geojson
+│   ├── level.geojson
+│   ├── unit.geojson
+│   ├── opening.geojson
+│   ├── fixture.geojson
+│   ├── amenity.geojson
+│   ├── detail.geojson
+│   └── map.pmtiles               # Optional pre-baked MVT for instant 60 fps 2D rendering
+├── 3d/                           # 3D Tiles 1.1 referencing glTF 2.0 .glb directly (no legacy .b3dm)
+│   ├── tileset.json              # Root tileset with ECEF transform + per-floor bounding boxes
+│   ├── floors/
+│   │   ├── B1F.glb               # Quantized per-floor GLB (KHR_mesh_quantization + optional meshopt)
+│   │   ├── 1F.glb
+│   │   └── 2F.glb
+│   ├── circulation.glb           # Stairs, escalators, elevators (tagged with floor_lo / floor_hi)
+│   └── context.glb               # Optional tracks, tactile strips, surrounding background massing
+├── network/                      # Routing-ready graph & search index
+│   ├── graph.json                # Nodes + edges with cost, step_free, fare_gate, via polylines
+│   └── poi_index.json            # Pre-snapped searchable POIs bound to graph edges/nodes
+└── assets/                       # Optional station icon atlas (omitted if shipped in app binary)
+    ├── icons.json
+    └── sprite.png
+```
+
+## 2. Coordinate Reference System (Zero PROJ on Mobile)
+
+Native mobile apps should not need PROJ or JGD2011 zone tables at runtime:
+
+- **2D IMDF (`imdf/*.geojson`) & Network (`network/graph.json`, `poi_index.json`):** Stored in **WGS84 (`EPSG:4326`)** `(lon, lat)` plus elevation `z_m` (metres above Tokyo Peil / local datum) — matching GPS, BLE, Wi-Fi RTT, and VPS indoor positioning natively.
+- **3D Meshes (`3d/**/*.glb`):** Stored in a **single local ENU (East-North-Up) metric frame** anchored at `manifest.anchor = { lon, lat, elev_m }`, with `tileset.json` carrying the exact ECEF 4×4 transform for globe viewers.
+- Converting between a user's `(lon, lat)` and the 3D scene's `(east_m, north_m)` at station scale (`< 2 km`) is a 3-line local tangent approximation accurate to sub-millimetre precision.
+
+## 3. Shared Identity Across 2D, 3D, and Routing
+
+Every feature carries the **same stable IMDF UUID**:
+- `level_id` links `imdf/level.geojson`, `manifest.floors[].level_id`, `3d/floors/<short>.glb`, and `network/graph.json` nodes.
+- `unit_id` links `imdf/unit.geojson`, glTF feature IDs (`EXT_mesh_features` / per-unit node metadata in `.glb`), and `network/graph.json` edge/node `unit_id`.
+- `poi_id` / `amenity_id` links `imdf/amenity.geojson` and `network/poi_index.json` (which stores the pre-snapped `(edge_id, offset_t, nearest_node_id)`).
+
+Result: tapping a unit in 3D, tapping a polygon in 2D, or picking a search result resolves to the exact same record with zero spatial lookup at tap time.
+
+## 4. 3D Aesthetics & Lightweight Mesh Rules
+
+All `.glb` files in `3d/` are generated from Kanizu's clean architectural massing (never raw un-simplified BIM meshes):
+- **Pure `TRIANGLES` primitives** (no `LINES` primitives; wall top-cap hairlines emitted as thin unlit triangle strips).
+- **Zero bitmap textures** (calibrated daylight vertex colors across matte paper, metal, opaque floor contact-AO, edge, and guarded glass buckets).
+- **Mandatory 3D quality invariants:** zero fabricated furniture, solid matte-white elevator enclosures (no glass), zero rail/wall collisions, consistent co-bank stair slopes + persisted user `StairAssembly` / `StairOverride` fixes, slab-supported guard railings only, and symmetrical bidirectional ticket gates.
+- **Per-floor split (`floors/*.glb` + `circulation.glb`):** Enables instant floor toggling, soloing, exploded-floor vertical spacing (`1.0×–2.5×`), and upper-slab ghosting without rebuilding meshes.
+- **Compression:** `KHR_mesh_quantization` required; `EXT_meshopt_compression` recommended.
+
+## 5. Size Targets & Export Budget Gate
+
+### Typical Package Size Targets
+
+| Station Scale | 3D Tiles 1.1 (`.glb`) | 2D IMDF (deflated) | Network + POIs | Total `.knznav` |
+|---|---:|---:|---:|---:|
+| Local / Commuter | `80 – 200 KB` | `40 – 120 KB` | `20 – 60 KB` | **`~200 – 450 KB`** |
+| Major Interchange | `350 – 700 KB` | `150 – 350 KB` | `60 – 150 KB` | **`~0.7 – 1.3 MB`** |
+| Mega-Hub | `1.0 – 2.2 MB` | `0.5 – 1.2 MB` | `150 – 350 KB` | **`~1.8 – 3.8 MB`** |
+
+### Mandatory Export Size & Triangle Budget Gate (Enforced in `kanizu`)
+
+A single un-simplified Revit family (curved truss, MEP unit, dense railing) can silently add 500k triangles and blow up a 2 MB package to 30+ MB. Every `.knznav` export runs a pre-flight budget check:
+
+1. **Massing-only default:** Navigation packages build `3d/` strictly from Kanizu's clean massing pipeline; raw high-poly Revit meshes are excluded unless explicitly opted in.
+2. **Per-object triangle cap (default warning/blocker: `5,000` triangles):** Flags any single unit, fixture, or imported family exceeding the cap.
+3. **Per-floor `.glb` cap (default: `5 MB`) & total package cap (default: `10 MB`):** Flags oversized floor tiles before export completes.
+4. **Texture guard:** Flags any embedded raster texture (navigation massing is vertex-colored; optional texture cap if ever enabled).
+5. **Actionable diagnostics:** Lists top offending objects sorted by triangle count / KB with `(feature_id, floor, triangles, bytes)` and 1-click **Jump to feature**, **Replace with simplified massing**, or **Exclude from package**, plus a clean `3D / IMDF / Network / Assets / Total` size breakdown.

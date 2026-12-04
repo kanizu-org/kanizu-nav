@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dmalmq/kanizu-nav/schemas/graph.v1.schema.json",
+  "title": "Kanizu Navigation Walking Graph (v1)",
+  "type": "object",
+  "required": ["schema_version", "nodes", "edges"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "lon", "lat", "level_id", "z_m"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 0 },
+          "lon": { "type": "number", "minimum": -180, "maximum": 180 },
+          "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+          "level_id": { "type": "string" },
+          "z_m": { "type": "number" },
+          "unit_id": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["walk", "landing", "gate", "elevator", "entrance", "platform"]
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "from", "to", "cost_m", "step_free", "one_way"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 0 },
+          "from": { "type": "integer", "minimum": 0 },
+          "to": { "type": "integer", "minimum": 0 },
+          "cost_m": { "type": "number", "minimum": 0 },
+          "step_free": { "type": "boolean" },
+          "one_way": { "type": "boolean" },
+          "fare_gate": { "type": "boolean", "default": false },
+          "paid_zone": { "type": "boolean" },
+          "connector": {
+            "type": ["string", "null"],
+            "enum": [null, "stairs", "escalator", "elevator", "ramp", "moving_walkway"]
+          },
+          "unit_id": { "type": "string" },
+          "stair_assembly_id": { "type": "string" },
+          "via": {
+            "type": "array",
+            "description": "Intermediate [lon, lat, z_m] waypoints (e.g. L/U/T stair-landing turns).",
+            "items": {
+              "type": "array",
+              "items": { "type": "number" },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          }
+        }
+      }
+    }
+  }
+}
