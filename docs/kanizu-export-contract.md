@@ -24,7 +24,8 @@ Before `kanizu` emits a `.knznav` archive (via desktop **Export → 3D Navigatio
    - Every `poi_index.json` entry resolves to a reachable graph node/edge;
    - Saved acceptance routes (`Platform → Exit`, both `Fastest` and `StepFree`) pass when configured.
 2. **3D Massing Audit (`kanizu-3d::massing::audit`):**
-   - Zero non-triangle primitives, zero undeclared glTF extensions (`KHR_materials_unlit` / `KHR_mesh_quantization` declared cleanly);
+   - Zero non-triangle primitives, zero undeclared glTF extensions (`KHR_materials_unlit`, `KHR_mesh_quantization`, and—when instanced props are enabled—`EXT_mesh_gpu_instancing` declared cleanly per glTF extension rules);
+   - Optional instanced prop meshes are validated by `kanizu-3d::massing::audit` against the same zero-texture, pure-`TRIANGLES`, and triangle-budget rules (`150–400` triangles per shared prop mesh);
    - All 6 mandatory 3D aesthetic & structural checks pass (zero unsupported floating guards, zero glass elevator shafts, zero unresolved flipped stairs).
 3. **Export Size & Triangle Budget Gate:**
    - Per-object triangle count `<= 5,000` (configurable), per-floor `.glb <= 5 MB`, total archive `<= 10 MB`, zero unexpected large raster textures;

@@ -90,6 +90,8 @@ Maintaining two completely separate 3D rendering stacks (Metal/SceneKit on iOS a
   - Calibrated daylight vertex-colored massing (paper-matte surfaces, soft contact AO, crisp wall top-cap hairlines, zero bitmap textures on station architecture).
   - **Depth-prepass single-layer ghosting:** Upper floors above the active floor render via a depth prepass followed by single-layer translucent shading so overlapping interior walls do not produce muddy double-blended artifacts.
   - **2-pass mezzanine x-ray route ribbon:** Route ribbons render in two passes (occluded subtle x-ray pass behind slabs + full-contrast visible pass) so commuters always see where a multi-floor path dives beneath a mezzanine or rises through a stairwell.
+- **GPU-Instanced Repeating Props (`EXT_mesh_gpu_instancing`, Post-Block 3 Extension):**
+  - As a planned renderer extension sequenced **after Block 3's core 4-pipeline massing spike** (shipping alongside the Blender-crafted prop asset pack described in **ADR-06**), `knz-render` adds hardware GPU-instanced rendering for optional `EXT_mesh_gpu_instancing` repeating station props (ticket gate cabinets, ticket vending machines, modular coin-locker bays, platform benches, hanging signboards, and stylized train cars) alongside the procedural `kanizu-3d` architectural massing, keeping hundreds of identical placements to a single instanced draw call per prop under the same `Palette::StaNavi` vertex-colored pipeline.
 - **Hard Week-4 Kill Gate & Pre-Wired Plan B:**
   - At the end of Block 3 (Week-4 Renderer Spike), benchmark on representative **mid-range Android hardware** against three mandatory criteria:
     1. **`>= 50 fps p50`** during continuous 3D orbit/tilt + floor explosion with active route ribbon.
@@ -176,3 +178,7 @@ Execute delivery across **6 sequential-with-overlap blocks**, locking contracts 
 ### Consequences
 - High-risk unknowns (UI ergonomics in Block 1, Android GPU performance in Block 3, legacy coordinate alignment in Block 4) are retired early with objective, measurable gates.
 - Schema `v1.1` (`manifest.v1.schema.json` + `graph.v1.schema.json`) provides the stable contract bridging `dmalmq/kanizu` authoring with all 6 downstream blocks.
+
+### Future Asset Pipeline
+- **Blender-Crafted Low-Poly Instanced glTF Asset Pack:** Optional post-Block 3 roadmap track to sculpt canonical fixed-size repeating station props (ticket gate cabinet, ticket vending machine, modular coin-locker bay, platform bench, hanging signboard, and stylized train car) cleanly to the **`~150–400` triangle** / **`+3–10 KB` per shared mesh** budget using calibrated `Palette::StaNavi` vertex colors (zero bitmap textures, pure `TRIANGLES`), exported for `EXT_mesh_gpu_instancing` while variable station architecture remains 100% procedural in `kanizu-3d`.
+- **Blender MCP Authoring & Stakeholder Visuals Workflow:** Use a future **Blender MCP** workflow to author, budget-validate, and export the instanced glTF asset pack as well as render Cycles/Eevee stakeholder visuals from the same canonical station scenes.
