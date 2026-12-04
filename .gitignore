@@ -1,0 +1,41 @@
+# Local real-station packages & private assets (NEVER commit real station data)
+local-data/
+*.knznav
+!fixtures/synthetic/**/*.knznav
+
+# Local runtime configuration & secrets
+.env
+.env.local
+.env.*.local
+*.local.json
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Web / PWA
+node_modules/
+dist/
+.vite/
+
+# iOS (Xcode / Swift Package Manager)
+DerivedData/
+*.xcuserstate
+xcuserdata/
+.build/
+.swiftpm/
+
+# Android (Gradle)
+.gradle/
+/build/
+**/android/**/build/
+local.properties
+*.apk
+*.aab
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

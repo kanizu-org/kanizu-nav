@@ -1,6 +1,6 @@
 # kanizu-nav
 
-Native 2D/3D indoor station navigation app plans, prototypes, and package contract for stations authored and exported by [**`dmalmq/kanizu`**](https://github.com/dmalmq/kanizu).
+Native 2D/3D indoor station navigation app plans, prototypes, and package contract for stations authored and exported by [**`dmalmq/kanizu`**](https://github.com/dmalmq/kanizu). The user-facing native iOS/Android application is **`Sta.Navi` (ステナビ)**, while this repository remains `kanizu-nav` and the package format remains `.knznav`.
 
 ## Overview
 
@@ -18,3 +18,9 @@ Native 2D/3D indoor station navigation app plans, prototypes, and package contra
 - **One UUID across 2D, 3D, and Routing:** Tapping a room in 3D, tapping a polygon in 2D, or searching a facility resolves to the exact same IMDF `unit_id` / `amenity_id` and `level_id`.
 - **Fastest & Step-Free routing first:** Every edge encodes `step_free`, `fare_gate`, `one_way`, `connector`, and `via` multi-flight stair-landing polylines so barrier-free (`バリアフリー`) routing is a first-class native filter.
 - **Offline-first & instant load:** Binary `.glb` / `.pmtiles` entries are stored uncompressed (`STORE`) inside the ZIP for direct `mmap` on iOS/Android and HTTP Range requests on web, with SHA-256 checksums for reliable caching and delta updates.
+
+## Local Test Data & Privacy
+
+Local `.knznav` bundles exported from `kanizu` for development and testing belong in `local-data/`, which is gitignored along with all `*.knznav` files outside `fixtures/synthetic/`.
+Never commit real client or station names, proprietary CAD/BIM/station assets, staging or private API URLs, or credentials to this repository.
+Only synthetic, anonymized fixtures belong under version control (`fixtures/synthetic/`).
