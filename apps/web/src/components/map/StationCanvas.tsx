@@ -1,0 +1,290 @@
+import { useEffect, useRef } from 'react';
+import { toast } from 'sonner';
+import { buildSyntheticScene } from '../../scene/buildSynthetic.ts';
+import { StationEngine, type PickResult, type RoutePt } from '../../scene/engine.ts';
+import { engineRef } from '../../scene/engineRef.ts';
+import { floorOf, ROUTE_COLOR, useActiveRoute, useCategoryResults } from '../../state/derived.ts';
+import { DEMO_SPEED_MPS, navState, pointAt } from '../../state/nav.ts';
+import { useApp } from '../../state/store.ts';
+import { useReducedMotion } from '../../lib/useReducedMotion.ts';
+import { useT } from '../../i18n/index.ts';
+import { STR } from '../../i18n/strings.ts';
+
+/** Resolve a tap on the model to the same POI id that search and the lists use. */
+function handlePick(hit: PickResult | null) {
+  const s = useApp.getState();
+  if (s.mode === 'nav') return;
+  const { station } = s;
+
+  // Map-pick mode: resolve either a tapped POI or the nearest walkable node on the tapped floor.
+  if (s.mapPick) {
+    const target = s.mapPick;
+    const msg = STR[target === 'from' ? 'originSetToast' : 'destSetToast'][s.locale];
+    if (hit?.unitId) {
+      const poi = station.pois.find((p) => p.unitId === hit.unitId || p.id === hit.unitId);
+      if (poi) {
+        s.selectPoi(poi.id);
+        toast(msg);
+        return;
+      }
+    }
+    if (hit) {
+      const lvl = hit.levelId ?? s.activeLevel;
+      let bestNode = station.graph.nodes.find((n) => n.levelId === lvl) ?? station.graph.nodes[0];
+      let bestD = Infinity;
+      for (const n of station.graph.nodes) {
+        if (n.levelId !== lvl) continue;
+        const d = Math.hypot(n.x - hit.x, n.y - hit.y);
+        if (d < bestD) {
+          bestD = d;
+          bestNode = n;
+        }
+      }
+      if (bestNode) {
+        s.resolveMapPoint({ nodeId: bestNode.id, levelId: bestNode.levelId, x: bestNode.x, y: bestNode.y, z: bestNode.z });
+        toast(msg);
+        return;
+      }
+    }
+    return;
+  }
+
+  if (hit?.unitId) {
+    const poi = station.pois.find((p) => p.unitId === hit.unitId || p.id === hit.unitId);
+    if (poi) return s.selectPoi(poi.id);
+  }
+  if (hit && station.meta.source === 'knznav') {
+    // Packages without per-unit meshes: fall back to the nearest POI on the tapped floor.
+    let best: { id: string; d: number } | null = null;
+    for (const p of station.pois) {
+      if (hit.levelId && p.levelId !== hit.levelId) continue;
+      const d = Math.hypot(p.x - hit.x, p.y - hit.y);
+      if (d < 6 && (!best || d < best.d)) best = { id: p.id, d };
+    }
+    if (best) return s.selectPoi(best.id);
+  }
+  if (hit?.levelId && hit.levelId !== s.activeLevel && s.viewMode === '3d') return s.setActiveLevel(hit.levelId);
+  // Tapping empty floor steps back out of whatever was open.
+  if (s.opsOpen) s.setOpsOpen(false);
+  else if (s.mode === 'detail' || s.mode === 'search') s.back();
+  else if (s.mode === 'home' && s.detent !== 'peek') s.setDetent('peek');
+}
+
+export function StationCanvas() {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const { t } = useT();
+  const reduced = useReducedMotion();
+
+  const station = useApp((s) => s.station);
+  const plan = useApp((s) => s.plan);
+  const packageContent = useApp((s) => s.packageContent);
+  const sceneVersion = useApp((s) => s.sceneVersion);
+  const viewMode = useApp((s) => s.viewMode);
+  const activeLevel = useApp((s) => s.activeLevel);
+  const explode = useApp((s) => s.explode);
+  const blocked = useApp((s) => s.blocked);
+  const mode = useApp((s) => s.mode);
+  const selectedPoiId = useApp((s) => s.selectedPoiId);
+  const stepIndex = useApp((s) => s.stepIndex);
+  const playing = useApp((s) => s.playing);
+  const follow = useApp((s) => s.follow);
+  const category = useApp((s) => s.category);
+  const active = useActiveRoute();
+  const results = useCategoryResults();
+
+  // Engine lifetime = component lifetime.
+  useEffect(() => {
+    const engine = new StationEngine(hostRef.current!, {
+      onPick: handlePick,
+      onUserMove: () => {
+        const s = useApp.getState();
+        if (s.follow && s.mode === 'nav') s.setFollow(false);
+      },
+      onBearing: (az) => {
+        // Only re-render the compass when the heading changes visibly.
+        const s = useApp.getState();
+        if (Math.abs(s.bearing - az) > 0.01) s.setBearing(az);
+      },
+    });
+    engineRef.current = engine;
+    if (import.meta.env.DEV) (window as unknown as { __sn: unknown }).__sn = { store: useApp, engine };
+    return () => {
+      engineRef.current = null;
+      engine.dispose();
+    };
+  }, []);
+
+  useEffect(() => engineRef.current?.setReducedMotion(reduced), [reduced]);
+
+  // Geometry: the synthetic builder or a loaded package — same contract either way.
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const s = useApp.getState();
+    const content = packageContent ?? (plan ? buildSyntheticScene(station, plan) : null);
+    if (!content) return;
+    engine.setContent(content, station.floors, s.activeLevel);
+    const here = station.graph.nodes.find((n) => n.id === station.hereNodeId);
+    const [x0, n0, x1, n1] = content.bounds;
+    engine.flyTo({
+      x: here?.x ?? (x0 + x1) / 2,
+      y: here?.y ?? (n0 + n1) / 2,
+      zM: floorOf(station, s.activeLevel)?.zM ?? 0,
+      span: Math.min(150, Math.max(x1 - x0, n1 - n0) * 1.2),
+    });
+    // station/plan/packageContent always change together with sceneVersion
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sceneVersion]);
+
+  useEffect(() => engineRef.current?.setMode(viewMode), [viewMode]);
+  useEffect(() => engineRef.current?.setActiveLevel(activeLevel), [activeLevel, sceneVersion]);
+  useEffect(() => engineRef.current?.setExplode(viewMode === '3d' ? explode : 1), [explode, viewMode]);
+  useEffect(() => engineRef.current?.setBlocked(blocked), [blocked, sceneVersion]);
+
+  // Selection highlight on the model.
+  useEffect(() => {
+    const poi = selectedPoiId && (mode === 'detail' || mode === 'route') ? station.pois.find((p) => p.id === selectedPoiId) : null;
+    engineRef.current?.setSelectedUnit(poi?.unitId ?? null);
+  }, [selectedPoiId, mode, station, sceneVersion]);
+
+  // Route ribbon.
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (!active) {
+      engine.setRoute(null);
+      navState.active = false;
+      return;
+    }
+    const { route, tone } = active;
+    const pts: RoutePt[] = route.points.map((p, i) => {
+      const hop = route.path.hops[p.hop];
+      return { x: p.x, y: p.y, z: p.z, d: route.cumulative[i], la: hop.from.levelId, lb: hop.to.levelId };
+    });
+    engine.setRoute(pts, ROUTE_COLOR[tone]);
+    engine.setRouteProgress(-1);
+  }, [active, sceneVersion]);
+
+  /* ─────────────────────────── camera direction ─────────────────────────── */
+
+  // Detail: glide to the place.
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || mode !== 'detail' || !selectedPoiId) return;
+    const poi = station.pois.find((p) => p.id === selectedPoiId);
+    if (!poi) return;
+    engine.flyTo({ x: poi.x, y: poi.y, zM: floorOf(station, poi.levelId)?.zM ?? poi.z, span: Math.min(Math.max(engine.getSpan(), 46), 78) });
+  }, [mode, selectedPoiId, station]);
+
+  // Category: frame what the list shows on this floor; hop to the nearest floor that has any.
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || mode !== 'category' || !results.length) return;
+    const s = useApp.getState();
+    let level = s.activeLevel;
+    if (!results.some((p) => p.levelId === level)) {
+      level = results[0].levelId;
+      s.setActiveLevel(level);
+    }
+    const z = floorOf(station, level)?.zM ?? 0;
+    engine.frame3(
+      results.filter((p) => p.levelId === level).map((p) => ({ x: p.x, y: p.y, z })),
+      { minSpan: 70, margin: 64 },
+    );
+    // Re-frame when the category or its filters change, not on every floor switch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, category, results]);
+
+  // Route overview: whole journey in frame.
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || mode !== 'route' || !active) return;
+    const s = useApp.getState();
+    const { route } = active;
+    const levels = route.summary.levels;
+    if (s.viewMode === '3d') {
+      // Focus the lowest floor of the journey: everything above ghosts, so the ribbon is never hidden.
+      const lowest = [...levels].sort((a, b) => (floorOf(station, a)?.zM ?? 0) - (floorOf(station, b)?.zM ?? 0))[0];
+      if (lowest) s.setActiveLevel(lowest);
+      engine.frame3(route.points, { minSpan: 60 });
+    } else {
+      const level = route.steps[0].levelId;
+      s.setActiveLevel(level);
+      const z = floorOf(station, level)?.zM ?? 0;
+      engine.frame3(
+        route.points.map((p) => ({ x: p.x, y: p.y, z })),
+        { minSpan: 60 },
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, active, viewMode]);
+
+  // Guidance: each step focuses its floor and glides the camera to its stretch of the route.
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine || mode !== 'nav' || !active) return;
+    const s = useApp.getState();
+    const { route } = active;
+    const step = route.steps[Math.min(stepIndex, route.steps.length - 1)];
+    if (!step) return;
+    const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
+    let level = step.levelId;
+    if (s.viewMode === '3d' && step.toLevelId && zOf(step.toLevelId) < zOf(level)) level = step.toLevelId;
+    s.setActiveLevel(level);
+    if (!follow || playing) return;
+    const [a, b] = step.ptRange;
+    const pts = route.points.slice(a, b + 1);
+    if (step.kind === 'arrive' || pts.length < 2) {
+      const p = route.points[b];
+      engine.flyTo({ x: p.x, y: p.y, zM: p.z, span: s.viewMode === '3d' ? 84 : 56 });
+    } else if (s.viewMode === '3d') engine.frame3(pts, { minSpan: 96, margin: 72 }); // perspective needs more context
+    else engine.frame3(pts.map((p) => ({ x: p.x, y: p.y, z: zOf(level) })), { minSpan: 62, margin: 72 });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, active, stepIndex, follow, playing, viewMode]);
+
+  // Guidance runtime: the dot eases to the start of the current step, or walks on its own in demo mode.
+  useEffect(() => {
+    if (mode !== 'nav' || !active) {
+      navState.active = false;
+      engineRef.current?.setRouteProgress(-1);
+      return;
+    }
+    const { route } = active;
+    const total = route.cumulative[route.cumulative.length - 1] ?? 0;
+    navState.total = total;
+    // A new route (first start or a reroute) always begins where the traveller stands.
+    Object.assign(navState, { active: true, progress: 0, hasHeading: false, placed: false });
+    let raf = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick);
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      const s = useApp.getState();
+      const engine = engineRef.current;
+      if (!engine) return;
+      const i = Math.min(s.stepIndex, route.steps.length - 1);
+      const step = route.steps[i];
+      const before = navState.progress;
+      if (s.playing) {
+        navState.progress = Math.min(total, navState.progress + DEMO_SPEED_MPS * dt);
+        const stepEnd = route.cumulative[step.ptRange[1]];
+        if (navState.progress >= stepEnd - 0.01 && i < route.steps.length - 1) s.setStep(i + 1);
+        if (navState.progress >= total) s.setPlaying(false);
+      } else {
+        const target = route.cumulative[step.ptRange[0]];
+        const d = target - navState.progress;
+        navState.progress = Math.abs(d) < 0.05 || reduced ? target : navState.progress + d * (1 - Math.exp(-dt * 7));
+      }
+      if (navState.progress === before && navState.placed) return;
+      pointAt(route, navState.progress, navState);
+      navState.placed = true;
+      engine.setRouteProgress(navState.progress);
+      if (s.playing && s.follow) engine.flyTo({ x: navState.x, y: navState.y, zM: navState.z });
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [mode, active, reduced]);
+
+  return <div ref={hostRef} className="sn-canvas" aria-label={t('mapLabel')} />;
+}

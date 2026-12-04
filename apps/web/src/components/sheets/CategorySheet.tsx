@@ -1,0 +1,168 @@
+import { ArrowUpDown, Check, Pencil, Trash2, X } from 'lucide-react';
+import { useState } from 'react';
+import { toast } from 'sonner';
+import { countLabel, useT } from '../../i18n/index.ts';
+import { CATEGORY_LABEL } from '../../i18n/strings.ts';
+import { useCategoryResults, useCostOf } from '../../state/derived.ts';
+import { useApp, type SortKey } from '../../state/store.ts';
+import { Button } from '../ui/Button.tsx';
+import { Chip } from '../ui/Chip.tsx';
+import { IconButton } from '../ui/IconButton.tsx';
+import { PoiRow } from './PoiRow.tsx';
+
+export function CategoryHeader() {
+  const { t, locale } = useT();
+  const category = useApp((s) => s.category);
+  const filters = useApp((s) => s.filters);
+  const sort = useApp((s) => s.sort);
+  const { setFilter, setSort, goHome } = useApp.getState();
+  const results = useCategoryResults();
+  if (!category) return null;
+
+  const sorts: SortKey[] = category === 'locker' ? ['near', 'vacancy', 'name'] : ['near', 'name'];
+  const sortLabel = { near: t('sortNear'), name: t('sortName'), vacancy: t('sortVacancy') }[sort];
+  const hasHours = category === 'food' || category === 'shop' || category === 'info';
+  const hasAccess = category === 'restroom';
+
+  return (
+    <div className="pb-2.5">
+      <div className="flex items-center gap-2 pl-4 pr-2">
+        <h1 className="sn-h1 flex-1 sn-clamp-1">{category === 'saved' ? t('mySpots') : t(CATEGORY_LABEL[category])}</h1>
+        <span className="sn-sub sn-num" aria-live="polite">
+          {countLabel(results.length, locale)}
+        </span>
+        <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={goHome}>
+          <X size={18} strokeWidth={2.4} aria-hidden />
+        </IconButton>
+      </div>
+      <div className="sn-chips px-4 pt-2" role="group" aria-label={t('filters')} data-sheet-ignore>
+        <Chip flat icon={<ArrowUpDown size={14} strokeWidth={2.4} aria-hidden />} aria-label={`${t('sort')}: ${sortLabel}`} aria-pressed={undefined} onClick={() => setSort(sorts[(sorts.indexOf(sort) + 1) % sorts.length])}>
+          {sortLabel}
+        </Chip>
+        <Chip flat active={filters.thisFloor} onClick={() => setFilter('thisFloor', !filters.thisFloor)}>
+          {t('onThisFloor')}
+        </Chip>
+        {category === 'locker' && (
+          <Chip flat active={filters.vacant} onClick={() => setFilter('vacant', !filters.vacant)}>
+            {t('filterVacant')}
+          </Chip>
+        )}
+        {hasHours && (
+          <Chip flat active={filters.open} onClick={() => setFilter('open', !filters.open)}>
+            {t('filterOpen')}
+          </Chip>
+        )}
+        {hasAccess && (
+          <Chip flat active={filters.accessible} onClick={() => setFilter('accessible', !filters.accessible)}>
+            {t('filterAccessible')}
+          </Chip>
+        )}
+        <Chip flat active={filters.zone === 'unpaid'} onClick={() => setFilter('zone', filters.zone === 'unpaid' ? null : 'unpaid')}>
+          {t('unpaid')}
+        </Chip>
+        <Chip flat active={filters.zone === 'paid'} onClick={() => setFilter('zone', filters.zone === 'paid' ? null : 'paid')}>
+          {t('paid')}
+        </Chip>
+      </div>
+    </div>
+  );
+}
+
+export function CategoryBody() {
+  const { t, locale } = useT();
+  const category = useApp((s) => s.category);
+  const savedNames = useApp((s) => s.savedNames);
+  const { selectPoi, resetFilters, renameSaved, toggleSaved } = useApp.getState();
+  const results = useCategoryResults();
+  const costOf = useCostOf();
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+
+  if (!results.length)
+    return (
+      <div className="px-6 pt-8 text-center">
+        <p className="sn-row__title mb-3">{category === 'saved' ? t('mySpotsEmpty') : t('noMatchFilters')}</p>
+        {category !== 'saved' && (
+          <Button variant="soft" size="sm" onClick={resetFilters}>
+            {t('resetFilters')}
+          </Button>
+        )}
+      </div>
+    );
+
+  if (category === 'saved') {
+    return (
+      <div role="list">
+        {results.map((p) => {
+          const editing = editingId === p.id;
+          const commit = () => {
+            renameSaved(p.id, draft);
+            setEditingId(null);
+            toast(t('renamedToast'));
+          };
+          return (
+            <div key={p.id} className="sn-saved-row">
+              {editing ? (
+                <div className="px-4 py-2.5 flex items-center gap-2" data-sheet-ignore>
+                  <input
+                    className="sn-rename-input flex-1"
+                    type="text"
+                    value={draft}
+                    autoFocus
+                    placeholder={t('renamePlaceholder')}
+                    aria-label={t('rename')}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commit();
+                      if (e.key === 'Escape') setEditingId(null);
+                    }}
+                  />
+                  <IconButton label={t('done')} variant="soft" className="sn-icon-btn--sm" onClick={commit}>
+                    <Check size={17} strokeWidth={2.5} color="var(--sn-color-brand)" aria-hidden />
+                  </IconButton>
+                  <IconButton label={t('cancel')} variant="soft" className="sn-icon-btn--sm" onClick={() => setEditingId(null)}>
+                    <X size={17} strokeWidth={2.3} aria-hidden />
+                  </IconButton>
+                </div>
+              ) : (
+                <div className="flex items-center pr-2">
+                  <div className="flex-1 min-w-0">
+                    <PoiRow poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} />
+                  </div>
+                  <IconButton
+                    label={t('rename')}
+                    className="sn-icon-btn--sm"
+                    onClick={() => {
+                      setEditingId(p.id);
+                      setDraft(savedNames[p.id] ?? p.name[locale]);
+                    }}
+                  >
+                    <Pencil size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
+                  </IconButton>
+                  <IconButton
+                    label={t('removedToast')}
+                    className="sn-icon-btn--sm"
+                    onClick={() => {
+                      toggleSaved(p.id);
+                      toast(t('removedToast'));
+                    }}
+                  >
+                    <Trash2 size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
+                  </IconButton>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <div role="list">
+      {results.map((p) => (
+        <PoiRow key={p.id} poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} />
+      ))}
+    </div>
+  );
+}
