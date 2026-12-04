@@ -678,6 +678,16 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
   if (manifest.entries.context_glb) {
     const ctxScene = await parse(manifest.entries.context_glb);
     if (ctxScene) {
+      const seenTargetOrdinals = new Set(floorTargets.map((t) => t.ordinal));
+      const floorNodeById = new Map(floorNodes.map((n) => [n.levelId, n]));
+      for (const mf of manifest.floors) {
+        if (seenTargetOrdinals.has(mf.ordinal)) continue;
+        const node = floorNodeById.get(remapLevel(mf.level_id));
+        if (node) {
+          floorTargets.push({ node, ordinal: mf.ordinal, rawZM: mf.z_m });
+          seenTargetOrdinals.add(mf.ordinal);
+        }
+      }
       attachContextScene(ctxScene, root, floorTargets, prepare);
     }
   }
@@ -691,6 +701,11 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
       for (const f of floors) {
         if (!shortToId.has(f.shortName)) shortToId.set(f.shortName, f.levelId);
         if (!ordinalToId.has(f.ordinal)) ordinalToId.set(f.ordinal, f.levelId);
+      }
+      for (const mf of manifest.floors) {
+        const canonicalId = remapLevel(mf.level_id);
+        if (!shortToId.has(mf.short_name)) shortToId.set(mf.short_name, canonicalId);
+        if (!ordinalToId.has(mf.ordinal)) ordinalToId.set(mf.ordinal, canonicalId);
       }
       connectors.push(
         ...attachCirculationScene(scene, circulation, { levelIds, levelAlias, shortToId, ordinalToId }, prepare),

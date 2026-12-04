@@ -567,6 +567,21 @@ console.log('\n11. .knznav real-package loader helpers (dedup, context_glb, circ
       { name: 'unit-snake', mesh: 0, extras: { level_id: 'bldg-b-b2', unit_id: 'u-snake' } },
       { name: 'unit-camel', mesh: 0, extras: { levelId: 'bldg-c-b2', unitId: 'u-camel' } },
     ]);
+    const circGlb = makeMinimalGlb([
+      {
+        name: 'conn-short-alias',
+        mesh: 0,
+        extras: { connector: 'elevator', floor_lo: 'B2', floor_hi: 'MB2', connector_id: 'EV-ALIAS-SHORT' },
+      },
+      {
+        name: 'conn-ord-alias',
+        mesh: 0,
+        extras: { kanizu: { fromOrdinal: -1, toOrdinal: -2, kind: 'stairs' } },
+      },
+    ]);
+    const ctxGlb = makeMinimalGlb([
+      { name: 'ctx-alias-ord', mesh: 0, extras: { kanizu: { floor: -1 } } },
+    ]);
     const synManifest = {
       schema_version: '1.0',
       station_id: 'syn-root-paths',
@@ -575,12 +590,14 @@ console.log('\n11. .knznav real-package loader helpers (dedup, context_glb, circ
       anchor: { lon: 141.25, lat: 34.25, elev_m: 0 },
       floors: [
         { level_id: 'bldg-a-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: 'floors/b2f.glb' },
-        { level_id: 'bldg-b-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: './floors/b2f.glb' },
-        { level_id: 'bldg-c-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: 'floors/b2f.glb' },
+        { level_id: 'bldg-b-b2', ordinal: -2, short_name: 'B2', z_m: -9, glb_path: './floors/b2f.glb' },
+        { level_id: 'bldg-c-b2', ordinal: -1, short_name: 'MB2', z_m: -9, glb_path: 'floors/b2f.glb' },
       ],
       entries: {
         network_graph: 'graph.json',
         poi_index: './poi_index.json',
+        circulation_glb: './circulation.glb',
+        context_glb: './context.glb',
       },
       credits: ['Synthetic test'],
     };
@@ -606,6 +623,8 @@ console.log('\n11. .knznav real-package loader helpers (dedup, context_glb, circ
       './graph.json': strToU8(JSON.stringify(synGraph)),
       'poi_index.json': strToU8(JSON.stringify(synPois)),
       './floors/b2f.glb': [floorGlb, { level: 0 }],
+      './circulation.glb': [circGlb, { level: 0 }],
+      './context.glb': [ctxGlb, { level: 0 }],
       'imdf/unit.geojson': strToU8('not-needed-imdf-payload'),
       '3d/unreferenced.glb': strToU8('not-a-valid-glb-and-should-be-skipped'),
     });
@@ -619,6 +638,21 @@ console.log('\n11. .knznav real-package loader helpers (dedup, context_glb, circ
     }
     if (loaded.station.pois.length !== 1 || loaded.station.pois[0].levelId !== 'bldg-a-b2') {
       fail(`expected 1 POI on canonical levelId bldg-a-b2, got ${JSON.stringify(loaded.station.pois)}`);
+    }
+    const shortAliasConn = loaded.content.connectors.find((c) => c.id === 'EV-ALIAS-SHORT');
+    if (shortAliasConn?.loLevelId !== 'bldg-a-b2' || shortAliasConn?.hiLevelId !== 'bldg-a-b2') {
+      fail(
+        `connector referencing deduplicated short_name must resolve to bldg-a-b2, got ${JSON.stringify({ lo: shortAliasConn?.loLevelId, hi: shortAliasConn?.hiLevelId })}`,
+      );
+    }
+    const ordAliasConn = loaded.content.connectors.find((c) => c.kind === 'stairs');
+    if (ordAliasConn?.loLevelId !== 'bldg-a-b2' || ordAliasConn?.hiLevelId !== 'bldg-a-b2') {
+      fail(
+        `connector referencing deduplicated ordinal must resolve to bldg-a-b2, got ${JSON.stringify({ lo: ordAliasConn?.loLevelId, hi: ordAliasConn?.hiLevelId })}`,
+      );
+    }
+    if (!loaded.content.floors[0].group.getObjectByName('ctx-alias-ord')) {
+      fail('context mesh referencing deduplicated ordinal must attach to canonical floor group bldg-a-b2');
     }
     let foundSnake = false;
     let foundCamel = false;
