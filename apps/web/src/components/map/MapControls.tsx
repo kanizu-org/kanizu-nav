@@ -1,70 +1,141 @@
 import { Layers, LocateFixed, Navigation2 } from 'lucide-react';
-import type { Ref } from 'react';
+import { useEffect, useRef, useState, type Ref } from 'react';
+import { toast } from 'sonner';
 import { useT } from '../../i18n/index.ts';
 import { engineRef } from '../../scene/engineRef.ts';
 import { floorOf } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Slider } from '../ui/Slider.tsx';
+import { FloorRail } from './FloorRail.tsx';
 
-/** Floating controls that ride on top of the sheet (their transform is driven by the sheet's spring). */
-export function MapControls({ ref }: { ref: Ref<HTMLDivElement> }) {
+function useLocate() {
   const { t } = useT();
-  const viewMode = useApp((s) => s.viewMode);
-  const setViewMode = useApp((s) => s.setViewMode);
-  const explode = useApp((s) => s.explode);
-  const setExplode = useApp((s) => s.setExplode);
-  const bearing = useApp((s) => s.bearing);
-  const mode = useApp((s) => s.mode);
-  const follow = useApp((s) => s.follow);
-
-  const locate = () => {
+  return () => {
     const s = useApp.getState();
     if (s.mode === 'nav') return s.setFollow(true);
+    // No fix: say so rather than fly to a position we do not have.
+    if (!s.positionAvailable) return void toast(t('noPosition'));
     const node = s.station.graph.nodes.find((n) => n.id === s.hereNodeId);
     if (!node) return;
     s.setActiveLevel(node.levelId);
     engineRef.current?.flyTo({ x: node.x, y: node.y, zM: floorOf(s.station, node.levelId)?.zM ?? node.z, span: Math.min(engineRef.current.getSpan(), 80) });
   };
+}
 
-  const northUp = viewMode === '3d' ? Math.abs(bearing + 0.52) < 0.03 : Math.abs(bearing) < 0.03;
+function useNorthUp() {
+  const viewMode = useApp((s) => s.viewMode);
+  const bearing = useApp((s) => s.bearing);
+  return { bearing, northUp: viewMode === '3d' ? Math.abs(bearing + 0.52) < 0.03 : Math.abs(bearing) < 0.03 };
+}
+
+/**
+ * 2D / 3D and the floor spread as one control. The spread slider is one tap away rather
+ * than always open, so the resting control is a single compact pill.
+ */
+function ViewControl({ vertical = false }: { vertical?: boolean }) {
+  const { t } = useT();
+  const viewMode = useApp((s) => s.viewMode);
+  const setViewMode = useApp((s) => s.setViewMode);
+  const explode = useApp((s) => s.explode);
+  const setExplode = useApp((s) => s.setExplode);
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const is3d = viewMode === '3d';
+
+  useEffect(() => {
+    if (!is3d) setOpen(false);
+  }, [is3d]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  return (
+    <div ref={rootRef} className="sn-viewctl" data-vertical={vertical} data-open={open}>
+      <div className="sn-viewtoggle" role="radiogroup" aria-label={t('viewMode')} data-mode={viewMode}>
+        <span className="sn-viewtoggle__thumb" aria-hidden="true" />
+        <button type="button" role="radio" aria-checked={!is3d} aria-label={t('view2d')} onClick={() => setViewMode('2d')}>
+          2D
+        </button>
+        <button type="button" role="radio" aria-checked={is3d} aria-label={t('view3d')} onClick={() => setViewMode('3d')}>
+          3D
+        </button>
+      </div>
+      {is3d && (
+        <button type="button" className="sn-viewctl__spread" aria-expanded={open} aria-label={`${t('explodeOpen')} (${explode.toFixed(1)}×)`} onClick={() => setOpen(!open)}>
+          <Layers size={17} strokeWidth={2.2} aria-hidden />
+          <span className="sn-sign">{explode.toFixed(1)}×</span>
+        </button>
+      )}
+      {is3d && open && (
+        <div className="sn-viewctl__pop">
+          <Slider value={explode} min={1} max={2.2} step={0.05} onChange={setExplode} label={t('explode')} format={(v) => `${v.toFixed(1)}×`} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Desktop: every map control in one vertical cluster at the bottom-right —
+ * compass (only while the map is turned), floors, 2D / 3D, floor spread, locate.
+ */
+export function MapCluster() {
+  const { t } = useT();
+  const mode = useApp((s) => s.mode);
+  const follow = useApp((s) => s.follow);
+  const { bearing, northUp } = useNorthUp();
+  const locate = useLocate();
+  return (
+    <div className="sn-cluster sn-material" data-sn-obstacle>
+      {!northUp && (
+        <button type="button" className="sn-cluster__cell" aria-label={t('northUp')} onClick={() => engineRef.current?.resetNorth()}>
+          {/* the needle counter-rotates so it always points at true north */}
+          <Navigation2 size={19} strokeWidth={2.4} fill="var(--sn-color-dest)" color="var(--sn-color-dest)" style={{ transform: `rotate(${bearing}rad)` }} aria-hidden />
+        </button>
+      )}
+      <FloorRail embedded />
+      <ViewControl vertical />
+      <button type="button" className="sn-cluster__cell" aria-label={mode === 'nav' ? t('recenter') : t('locate')} onClick={locate}>
+        <LocateFixed size={20} strokeWidth={2.2} color={mode === 'nav' && !follow ? 'var(--sn-color-route)' : undefined} aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+/** Phone: the controls ride on top of the sheet (their transform is driven by the sheet's spring). */
+export function MapControls({ ref }: { ref: Ref<HTMLDivElement> }) {
+  const { t } = useT();
+  const mode = useApp((s) => s.mode);
+  const follow = useApp((s) => s.follow);
+  const { bearing, northUp } = useNorthUp();
+  const locate = useLocate();
 
   return (
     <div ref={ref} className="sn-ride">
-      <div className="sn-ride__left">
-        <IconButton
-          label={t('northUp')}
-          variant="float"
-          className="sn-compass"
-          data-hidden={northUp}
-          tabIndex={northUp ? -1 : 0}
-          onClick={() => engineRef.current?.resetNorth()}
-        >
+      <div className="sn-ride__left" data-sn-obstacle>
+        <IconButton label={t('northUp')} variant="float" className="sn-compass" data-hidden={northUp} tabIndex={northUp ? -1 : 0} onClick={() => engineRef.current?.resetNorth()}>
           {/* the needle counter-rotates so it always points at true north */}
           <Navigation2 size={20} strokeWidth={2.4} fill="var(--sn-color-dest)" color="var(--sn-color-dest)" style={{ transform: `rotate(${bearing}rad)` }} aria-hidden />
         </IconButton>
-        <IconButton label={mode === 'nav' ? t('recenter') : t('locate')} variant="float" onClick={locate}>
-          <LocateFixed size={21} strokeWidth={2.2} color={mode === 'nav' && !follow ? 'var(--sn-color-route)' : undefined} aria-hidden />
-        </IconButton>
-        <div className="flex items-end gap-2.5">
-          <div className="sn-viewtoggle" role="radiogroup" aria-label="2D / 3D" data-mode={viewMode}>
-            <span className="sn-viewtoggle__thumb" aria-hidden="true" />
-            <button type="button" role="radio" aria-checked={viewMode === '2d'} aria-label={t('view2d')} onClick={() => setViewMode('2d')}>
-              2D
-            </button>
-            <button type="button" role="radio" aria-checked={viewMode === '3d'} aria-label={t('view3d')} onClick={() => setViewMode('3d')}>
-              3D
-            </button>
-          </div>
-          {viewMode === '3d' && (
-            <div className="sn-explode">
-              <Layers size={18} strokeWidth={2.2} aria-hidden />
-              <Slider value={explode} min={1} max={2.2} step={0.05} onChange={setExplode} label={t('explode')} format={(v) => `${v.toFixed(1)}×`} />
-              <span className="sn-explode__value sn-num" aria-hidden="true">
-                {explode.toFixed(1)}×
-              </span>
-            </div>
-          )}
+        <div className="flex items-center gap-2">
+          <IconButton label={mode === 'nav' ? t('recenter') : t('locate')} variant="float" onClick={locate}>
+            <LocateFixed size={21} strokeWidth={2.2} color={mode === 'nav' && !follow ? 'var(--sn-color-route)' : undefined} aria-hidden />
+          </IconButton>
+          <ViewControl />
         </div>
       </div>
     </div>

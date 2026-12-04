@@ -1,0 +1,101 @@
+import { ChevronDown, ChevronLeft, ChevronRight, Menu } from 'lucide-react';
+import { useEffect, useRef, type ReactNode } from 'react';
+import { useT } from '../../i18n/index.ts';
+import { useApp } from '../../state/store.ts';
+import { OpsPanel, useElevatorStatus } from '../chrome/OpsPanel.tsx';
+import { Endpoints, EvStatus, MapPickBanner, NavBanner, useStationLabel } from '../chrome/TopBar.tsx';
+import { SheetSearchBar } from '../sheets/SheetSearchBar.tsx';
+import { IconButton } from '../ui/IconButton.tsx';
+
+/**
+ * Desktop (≥ 768px): one panel, flush to the top, left and bottom of the window, with a
+ * single hairline on its right. No floating card, no detents, no drag handle.
+ *
+ *   station · elevator status · language · menu
+ *   search field        — or the route endpoints, or the live guidance banner
+ *   the active view     — Home / Search / Category / Detail / Route / Guidance
+ *
+ * It collapses to nothing by sliding off the left edge (a transform, so nothing reflows);
+ * the map camera glides its left padding to match and the station stays centred.
+ */
+export function Sidebar({ header, body, contentKey }: { header: ReactNode; body: ReactNode; contentKey: string }) {
+  const { t, locale } = useT();
+  const mode = useApp((s) => s.mode);
+  const mapPick = useApp((s) => s.mapPick);
+  const collapsed = useApp((s) => s.sidebarCollapsed);
+  const opsOpen = useApp((s) => s.opsOpen);
+  const { setSidebarCollapsed, setOpsOpen, setLocale, setMenuOpen } = useApp.getState();
+  const { elevators, down } = useElevatorStatus();
+  const stationLabel = useStationLabel();
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  // A new view starts at its top.
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [contentKey]);
+
+  const homeView = mode === 'home';
+  const lead = mapPick ? <MapPickBanner /> : mode === 'nav' ? <NavBanner /> : mode === 'route' ? <Endpoints /> : mode === 'home' || mode === 'search' ? <SheetSearchBar /> : null;
+
+  return (
+    <aside className="sn-sidebar" data-collapsed={collapsed} data-sn-obstacle aria-label={t('sheetLabel')}>
+      <div className="sn-sidebar__panel" inert={collapsed}>
+        <header className="sn-sidebar__head">
+          <span className="sn-brandmark" aria-hidden="true" />
+          <span className="sn-sidebar__station truncate">{stationLabel}</span>
+          {elevators.length > 0 && (
+            <button
+              type="button"
+              className="sn-sidebar__status"
+              aria-expanded={opsOpen}
+              aria-controls="sn-sidebar-ops"
+              aria-label={`${down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk')} — ${t('opsDemo')}`}
+              onClick={() => setOpsOpen(!opsOpen)}
+            >
+              <EvStatus down={down.length} />
+              <ChevronDown size={13} strokeWidth={2.5} className="sn-chev" data-open={opsOpen} aria-hidden />
+            </button>
+          )}
+          <button type="button" className="sn-lang sn-hit" aria-label={t('switchLang')} onClick={() => setLocale(locale === 'ja' ? 'en' : 'ja')}>
+            {locale === 'ja' ? 'EN' : '日本語'}
+          </button>
+          <IconButton label={t('menu')} className="sn-icon-btn--sm" onClick={() => setMenuOpen(true)}>
+            <Menu size={20} strokeWidth={2.3} aria-hidden />
+          </IconButton>
+        </header>
+
+        {opsOpen && (
+          <div id="sn-sidebar-ops" className="sn-sidebar__ops sn-swap sn-swap--down">
+            <OpsPanel />
+          </div>
+        )}
+
+        {lead && <div className="sn-sidebar__lead">{lead}</div>}
+        {/* Home is a long browse view: its chips and platforms scroll with the list. Every other
+            view keeps its header (title, filters, the route summary and Start) pinned. */}
+        {!homeView && (
+          <div key={mode} className="sn-sidebar__fixed">
+            {header}
+          </div>
+        )}
+        <div ref={scrollRef} className="sn-sidebar__scroll">
+          <div key={mode} className="sn-swap">
+            {homeView && header}
+            {body}
+          </div>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        className="sn-sidebar__toggle"
+        data-sn-obstacle
+        aria-expanded={!collapsed}
+        aria-label={collapsed ? t('expandPanel') : t('collapsePanel')}
+        onClick={() => setSidebarCollapsed(!collapsed)}
+      >
+        {collapsed ? <ChevronRight size={16} strokeWidth={2.6} aria-hidden /> : <ChevronLeft size={16} strokeWidth={2.6} aria-hidden />}
+      </button>
+    </aside>
+  );
+}

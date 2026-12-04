@@ -1,13 +1,12 @@
-import { History, LocateFixed, MapPin, SearchX } from 'lucide-react';
+import { ChevronRight, History, MapPin, SearchX } from 'lucide-react';
 import { useMemo } from 'react';
 import { searchPois } from '../../domain/search.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
-import { CAT_COLOR, catInk, CategoryIcon } from '../../icons/index.tsx';
+import { CATEGORY_ORDER, CategoryIcon, PictoTile, WayMark } from '../../icons/index.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { useCostOf } from '../../state/derived.ts';
+import { useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
-import { CHIP_ORDER } from '../chrome/CategoryChips.tsx';
 import { Button } from '../ui/Button.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
@@ -42,6 +41,7 @@ export function SearchBody() {
   const recent = useApp((s) => s.recent);
   const { selectPoi, openCategory, setQuery, startMapPick } = useApp.getState();
   const costOf = useCostOf();
+  const hasPosition = useHasPosition();
   const hits = useSearchHits();
   const q = query.trim();
 
@@ -79,17 +79,27 @@ export function SearchBody() {
     );
   }
 
+  const mySpots = savedPois.length > 0 && (
+    <section className="mt-5">
+      <h2 className="sn-sec__title px-4">{t('mySpots')}</h2>
+      {savedPois.map((p) => (
+        <PoiRow key={p.id} poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={onSelect} />
+      ))}
+    </section>
+  );
+
   return (
     <>
-      {pick === 'from' && (
+      {/* "here" is only offered as a starting point while there is a position to start from */}
+      {pick === 'from' && hasPosition && (
         <button
           type="button"
           className="sn-row"
           onClick={() => useApp.setState({ routeFrom: 'here', pick: null, mode: 'route', detent: 'half', query: '' })}
         >
-          <span className="sn-row__icon" style={{ background: 'var(--sn-color-route)' }} aria-hidden="true">
-            <LocateFixed size={19} strokeWidth={2.3} />
-          </span>
+          <PictoTile tone="route" variant="outlined">
+            <WayMark name="origin" size={22} />
+          </PictoTile>
           <span className="sn-row__main">
             <span className="sn-row__title">{t('here')}</span>
           </span>
@@ -97,28 +107,29 @@ export function SearchBody() {
       )}
       {pick && (
         <button type="button" className="sn-row" onClick={() => startMapPick(pick)}>
-          <span className="sn-row__icon" style={{ background: 'var(--sn-color-brand)' }} aria-hidden="true">
-            <MapPin size={19} strokeWidth={2.3} />
-          </span>
+          <PictoTile variant="soft">
+            <MapPin size={20} strokeWidth={2.3} aria-hidden />
+          </PictoTile>
           <span className="sn-row__main">
             <span className="sn-row__title">{t('pickOnMap')}</span>
           </span>
         </button>
       )}
       {!pick && (
-        <section className="px-4 pt-1">
-          <div className="sn-catgrid">
-            {CHIP_ORDER.filter((c: CategoryId) => available.has(c)).map((c) => (
-              <button key={c} type="button" className="sn-cat" onClick={() => openCategory(c)}>
-                <span className="sn-cat__dot" style={{ background: CAT_COLOR[c], color: catInk(c) }}>
-                  <CategoryIcon category={c} size={19} />
-                </span>
-                {t(CATEGORY_LABEL[c])}
+        <ul className="sn-catlist" data-sheet-ignore>
+          {CATEGORY_ORDER.filter((c: CategoryId) => available.has(c)).map((c) => (
+            <li key={c}>
+              <button type="button" className="sn-catlist__item" onClick={() => openCategory(c)}>
+                <CategoryIcon category={c} size={22} />
+                <span className="flex-1 min-w-0 sn-clamp-1">{t(CATEGORY_LABEL[c])}</span>
+                <ChevronRight size={16} strokeWidth={2.2} aria-hidden className="sn-catlist__chev" />
               </button>
-            ))}
-          </div>
-        </section>
+            </li>
+          ))}
+        </ul>
       )}
+      {/* choosing where to start: your own places come first */}
+      {pick === 'from' && mySpots}
       {recentPois.length > 0 && (
         <section className="mt-5">
           <h2 className="sn-sec__title px-4">
@@ -132,14 +143,7 @@ export function SearchBody() {
           ))}
         </section>
       )}
-      {savedPois.length > 0 && (
-        <section className="mt-5">
-          <h2 className="sn-sec__title px-4">{t('mySpots')}</h2>
-          {savedPois.map((p) => (
-            <PoiRow key={p.id} poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={onSelect} />
-          ))}
-        </section>
-      )}
+      {pick !== 'from' && mySpots}
       <section className="mt-5">
         <h2 className="sn-sec__title px-4">{t('suggested')}</h2>
         {suggested.map((p) => (

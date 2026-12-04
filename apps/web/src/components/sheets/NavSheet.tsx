@@ -31,15 +31,15 @@ export function NavHeader() {
   return (
     <div className="px-4 pb-3.5">
       <div className="flex items-baseline gap-2.5">
-        <span className="sn-bigtime sn-num" style={{ color: arrived ? 'var(--sn-color-ok)' : undefined }}>
+        <span className="sn-bigtime sn-sign" style={{ color: arrived ? 'var(--sn-color-ok)' : undefined }}>
           {arrived ? t('arrived') : locale === 'ja' ? `${t('remaining')} ${minutes}分` : `${minutes} min`}
         </span>
         {!arrived && (
-          <span className="sn-sub sn-num">
+          <span className="sn-sub sn-sign">
             {formatMetres(total - done)} · {locale === 'ja' ? `${etaText} 着` : `arrive ${etaText}`}
           </span>
         )}
-        <span className="sn-sub sn-num ml-auto">
+        <span className="sn-sub sn-sign ml-auto">
           {i}/{last}
         </span>
       </div>
@@ -57,7 +57,7 @@ export function NavHeader() {
           {playing ? <Pause size={17} strokeWidth={2.4} fill="currentColor" aria-hidden /> : <Play size={17} strokeWidth={2.4} fill="currentColor" aria-hidden />}
           {playing ? t('pause') : t('demoWalk')}
         </Button>
-        <Button className="flex-1" variant={active.tone === 'stepfree' ? 'stepfree' : 'primary'} disabled={arrived} onClick={() => setStep(i + 1)}>
+        <Button className="flex-1" disabled={arrived} onClick={() => setStep(i + 1)}>
           {t('next')}
           <ChevronRight size={20} strokeWidth={2.6} aria-hidden />
         </Button>

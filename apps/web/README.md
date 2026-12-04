@@ -1,9 +1,10 @@
 # Sta.Navi (ステナビ) — web prototype
 
 A mobile-first, bilingual station navigation prototype: one continuous 2D↔3D
-Kanizu `Palette::StaNavi` daylight maquette model of a station, a thumb-zone
-bottom search bar inside a physics-based three-detent bottom sheet, and a real
-multi-floor router with a visible safety contract for step-free travel.
+sunlit maquette model of a station, a real multi-floor router with a visible
+safety contract for step-free travel, and two layouts over the same views — a
+thumb-zone search bar inside a three-detent bottom sheet on a phone, and a
+flush, collapsible sidebar from 768 px up.
 
 Everything on screen is **synthetic**. The fixture station, `桜町中央 /
 Sakuramachi Central`, its lines, platforms, tenants and locker counts are
@@ -27,18 +28,23 @@ npm run dev          # http://localhost:5183 — also served on your LAN for pho
 | `npm run preview` | Serves the production build |
 
 `?lang=en` or `?lang=ja` forces the language. `?poi=<uuid>` opens a place.
+`?gps=off` starts without a position fix.
 
 ## What to try
 
-1. **Search in the thumb zone & drag the sheet.** The top of the viewport stays
-   open for the sunlit map with only minimal corner chrome (station + live EV
-   status popover on top-left; `EN`/`日本語` + Menu on top-right). Tap the search
-   bar at the top of the bottom sheet to smoothly expand to `full` with instant
-   focus, recent searches, and live bilingual results.
-2. **Tap `3D`.** The same camera tilts and widens its lens (a dolly-zoom) with
-   calibrated Kanizu `Palette::StaNavi` maquette colours and floating 3D
-   floor-slab pills when exploded (`> 1.15×`). Drag the floor-spread slider from
-   1.0× to 2.2×; floors above the focused one turn into ghosts.
+1. **Search in the thumb zone & drag the sheet.** On a phone the top of the
+   viewport stays open for the map with only corner chrome (station + live EV
+   status on the left; `EN`/`日本語` + Menu on the right). Tap the search bar at
+   the top of the bottom sheet to expand to `full` with instant focus, recent
+   searches, and live bilingual results. Widen the window past 768 px: the same
+   views move into a full-height sidebar, and the floor rail, `2D/3D`, floor
+   spread and locate controls gather in one cluster at the bottom right. The
+   tab on the sidebar's edge collapses it and the camera re-centres the station.
+2. **Tap `3D`.** The same camera tilts and widens its lens (a dolly-zoom) onto
+   a sun-lit maquette: warm-ivory walls, rose-beige platforms, yellow tactile
+   strips and charcoal track beds. Tap the spread control next to `3D` and drag
+   from 1.0× to 2.2×. At 1.0× the floors above the focused one are not drawn;
+   spread apart, every floor is solid and labelled.
 3. **Search `といれ`, `locker`, `かいさつ`.** Kana, kanji, width and case are
    folded, in either interface language.
 4. **Route to a platform**, then switch between `最速 / バリアフリー /
@@ -50,7 +56,14 @@ npm run dev          # http://localhost:5183 — also served on your LAN for pho
    the planner shows **No step-free route** with staff assistance. It never
    falls back to stairs on its own; a stairs route appears only if the
    traveller asks for it, and it is drawn in amber with a warning.
-6. **Load a package.** Menu → `Load a .knznav package`, or drop the file
+6. **Turn positioning off.** Menu → Ops demo → `現在地の測位`, or `?gps=off`.
+   Walking minutes disappear everywhere, lists sort by name, and the route
+   planner asks for an origin: `現在地 / マップ上で指定 / マイスポット`.
+7. **Open a restroom, a coin locker and the cloakroom.** Restrooms show five
+   amenities (men, women, barrier-free, nappy changing, ostomate), absent ones
+   dimmed; lockers show vacancy per size as `○ △ ×` or `不明`; crowding is one
+   of three worded states.
+8. **Load a package.** Menu → `Load a .knznav package`, or drop the file
    anywhere. To try it without real data, use `Export this fixture as
    .knznav` and drop the exported file back in.
 
@@ -65,20 +78,46 @@ src/
     search.ts      Kana/width/case-folding bilingual search
   data/        The synthetic station: a declarative plan plus the walking graph built on it
   scene/       Three.js
-    engine.ts        One camera for 2D and 3D, gestures, floor ghosting, explode, picking
+    engine.ts        One camera for 2D and 3D, gestures, floor visibility, explode, picking
     buildSynthetic.ts  Plan → matte, vertex-coloured massing
+    palette.ts       The maquette's colours and sun
     routeRibbon.ts   Route tube with flowing chevrons, white casing and an x-ray pass
   knznav/      `.knznav` reader (fflate + GLTFLoader) and the fixture exporter
   state/       zustand store, derived routes and costs, per-frame guidance state
+  icons/
+    picto/       The app's own pictogram set (24 × 24 grid, one fill, no strokes)
+    index.tsx    Which pictogram a place or a route step gets, and how it is boxed
   components/
     ui/          Primitives: Button, IconButton, Chip, Pill, Segmented, Switch, Slider, Drawer, BottomSheet
-    map/         Canvas host, DOM markers, floor rail, floating controls
-    chrome/      Search bar / route card / maneuver banner, category chips, menu, drop overlay
-    sheets/      Home, Search, Category, Detail, Route, Guidance
+    map/         Canvas host, DOM markers and their declutter, floor rail, map controls
+    chrome/      Phone top bar, route endpoints, maneuver banner, ops panel, menu, drop overlay
+    layout/      The desktop sidebar
+    sheets/      Home, Search, Category, Detail, Route, Guidance — shared by sheet and sidebar
   styles/
     tokens.css   Design tokens as CSS custom properties
-    app.css      Mobile baseline and component styles, all in terms of tokens
+    app.css      Component styles, all in terms of tokens
+    fonts.ts     Self-hosted faces (M PLUS 2, Barlow), loaded as their own stylesheet
 ```
+
+### Pictograms and colour
+
+Facilities, route steps and map markers draw from `src/icons/picto`, a set made
+for this app in the manner of public-information symbols. Lucide is used only
+for interface chrome (close, search, chevrons, share, swap, menu).
+
+Colour carries meaning and nothing else: yellow with ink marks an exit, green
+marks barrier-free facilities and connectors, a line colour sits behind a
+track number, and everything else is ink. A filled tile is a connector that
+changes floor; an outlined tile stays on the same floor.
+
+### Map markers
+
+`components/map/MarkersLayer.tsx` lays out every label in one pass per frame.
+Chrome that floats over the map (`data-sn-obstacle`) claims its rectangle
+first, then the destination pin, the position dot, route floor-change
+callouts and floor labels. Places follow in priority order and degrade from
+pictogram with name, to pictogram, to a dot. Names are capped at twelve
+full-width characters.
 
 ### Design tokens
 
@@ -132,11 +171,12 @@ it, and otherwise the nearest POI on the tapped floor.
   snaps the camera, and freezes the route chevrons.
 - `prefers-contrast` and `prefers-reduced-transparency` swap the floating
   material for solid surfaces.
-- Status is never colour alone: crowding, vacancy and outages carry text.
+- Status is never colour alone: crowding, vacancy and outages carry text or a
+  shape (`○ △ ×`).
 
 ## Known limits
 
 - The prototype is light-only.
 - "You are here" is simulated; there is no positioning. `Demo walk` moves the
-  dot along the route.
+  dot along the route, and the Ops demo switch only hides the simulated fix.
 - Locker reservation, staff call and crowding are demo state, not services.

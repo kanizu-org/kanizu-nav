@@ -303,6 +303,7 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     <section
       ref={sheetRef}
       className="sn-sheet"
+      data-sn-obstacle
       aria-label={label}
       data-detent={detent}
       onPointerDown={onPointerDown}

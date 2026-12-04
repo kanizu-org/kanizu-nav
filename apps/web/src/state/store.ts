@@ -37,7 +37,8 @@ const persist = (key: string, value: unknown) => {
 };
 
 const fixture = sakuramachiCentral();
-const urlLang = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('lang') : null;
+const urlParams = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
+const urlLang = urlParams?.get('lang') ?? null;
 
 export interface MapPin {
   nodeId: number;
@@ -87,6 +88,11 @@ export interface AppState {
   playing: boolean;
   follow: boolean;
   hereNodeId: number;
+  /**
+   * False when the device has no position fix (deep underground, permission denied).
+   * Nothing may then claim a walking time "from here", and a route needs an explicit origin.
+   */
+  positionAvailable: boolean;
 
   blocked: string[];
   /** Set when an outage changed the route under the user. */
@@ -97,6 +103,10 @@ export interface AppState {
   reservations: Record<PoiId, LockerSize>;
   menuOpen: boolean;
   opsOpen: boolean;
+  /** Desktop only: the sidebar is slid away and the map has the whole window. */
+  sidebarCollapsed: boolean;
+  /** Phone only: the route endpoint editor is unfolded over the one-line summary. */
+  endpointsOpen: boolean;
 
   setLocale(l: Locale): void;
   setViewMode(m: ViewMode): void;
@@ -106,6 +116,9 @@ export interface AppState {
   setDetent(d: Detent): void;
   setMenuOpen(o: boolean): void;
   setOpsOpen(o: boolean): void;
+  setSidebarCollapsed(c: boolean): void;
+  setEndpointsOpen(o: boolean): void;
+  setPositionAvailable(v: boolean): void;
 
   goHome(): void;
   openSearch(pick?: 'from' | 'to' | null): void;
@@ -175,6 +188,7 @@ export const useApp = create<AppState>((set, get) => ({
   playing: false,
   follow: true,
   hereNodeId: fixture.station.hereNodeId,
+  positionAvailable: urlParams?.get('gps') !== 'off',
 
   blocked: [],
   rerouteNote: null,
@@ -184,6 +198,8 @@ export const useApp = create<AppState>((set, get) => ({
   reservations: {},
   menuOpen: false,
   opsOpen: false,
+  sidebarCollapsed: false,
+  endpointsOpen: false,
 
   setLocale(locale) {
     persist('locale', locale);
@@ -197,6 +213,9 @@ export const useApp = create<AppState>((set, get) => ({
   setDetent: (detent) => set({ detent }),
   setMenuOpen: (menuOpen) => set({ menuOpen, opsOpen: false }),
   setOpsOpen: (opsOpen) => set({ opsOpen }),
+  setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
+  setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),
+  setPositionAvailable: (positionAvailable) => set({ positionAvailable, rerouteNote: null }),
 
   goHome: () =>
     set({ mode: 'home', returnMode: 'home', detent: 'peek', query: '', category: null, selectedPoiId: null, pick: null, mapPick: null, filters: NO_FILTERS, playing: false }),
@@ -208,7 +227,7 @@ export const useApp = create<AppState>((set, get) => ({
     const target = s.mapPick;
     if (!target) return;
     const next = target === 'from' ? { routeFrom: 'map' as const } : { routeTo: 'map' as const };
-    set({ ...next, mapPin: pin, mapPick: null, mode: 'route', detent: 'half', rerouteNote: null, allowStairsPreview: false });
+    set({ ...next, mapPin: pin, mapPick: null, mode: 'route', detent: 'half', rerouteNote: null, allowStairsPreview: false, endpointsOpen: false });
   },
   setQuery: (query) => set({ query }),
   openCategory: (category) =>
@@ -227,7 +246,7 @@ export const useApp = create<AppState>((set, get) => ({
     const endpointTarget = s.mapPick ?? s.pick;
     if (endpointTarget) {
       const next = endpointTarget === 'from' ? { routeFrom: id } : { routeTo: id };
-      set({ ...next, recent: s.mode === 'search' ? recent : s.recent, pick: null, mapPick: null, mode: 'route', detent: 'half', query: '', rerouteNote: null, allowStairsPreview: false });
+      set({ ...next, recent: s.mode === 'search' ? recent : s.recent, pick: null, mapPick: null, mode: 'route', detent: 'half', query: '', rerouteNote: null, allowStairsPreview: false, endpointsOpen: false });
       return;
     }
     set({
@@ -270,6 +289,7 @@ export const useApp = create<AppState>((set, get) => ({
       rerouteNote: null,
       allowStairsPreview: false,
       opsOpen: false,
+      endpointsOpen: false,
     });
   },
   setProfile: (profile) => set({ profile, rerouteNote: null, allowStairsPreview: false }),
@@ -287,10 +307,16 @@ export const useApp = create<AppState>((set, get) => ({
 
   rerouteAround(connectorId, fromNodeId) {
     const s = get();
+    const node = s.station.graph.nodes.find((n) => n.id === fromNodeId);
+    // With a position fix the journey restarts from "here"; without one it restarts from
+    // the step the traveller said they are standing at, held as a pinned map point.
+    const restart =
+      s.positionAvailable || !node || s.routeTo === 'map'
+        ? { hereNodeId: fromNodeId, routeFrom: s.positionAvailable ? ('here' as const) : s.routeFrom }
+        : { mapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const };
     set({
+      ...restart,
       blocked: s.blocked.includes(connectorId) ? s.blocked : [...s.blocked, connectorId],
-      hereNodeId: fromNodeId,
-      routeFrom: 'here',
       stepIndex: 1,
       playing: false,
       rerouteNote: { blockedId: connectorId },
@@ -307,7 +333,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
   resetDemo() {
     const s = get();
-    set({ blocked: [], rerouteNote: null, reservations: {}, hereNodeId: s.station.hereNodeId, allowStairsPreview: false });
+    set({ blocked: [], rerouteNote: null, reservations: {}, hereNodeId: s.station.hereNodeId, allowStairsPreview: false, positionAvailable: true });
   },
   toggleSaved(id) {
     const s = get();

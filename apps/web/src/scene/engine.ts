@@ -45,6 +45,13 @@ interface Rig {
   fov: number; // degrees
 }
 
+export interface FrameOpts {
+  minSpan?: number;
+  margin?: number;
+  /** Keep the camera looking at the active floor instead of the middle of the framed points. */
+  followLevel?: boolean;
+}
+
 const VIEW = {
   '2d': { tilt: 0, fov: 9 },
   '3d': { tilt: 0.94, fov: 34 },
@@ -53,7 +60,8 @@ const MAX_TILT = 1.25;
 const MIN_SPAN = 14;
 const GLIDE = 5.2; // 1/s — exponential approach used for every programmatic camera move
 const FADE = 9;
-const GHOST = 0.07;
+/** Below this spread the floors sit on top of each other, so anything above the active floor is hidden outright. */
+const STACKED_SPREAD = 1.12;
 
 interface Fader {
   cur: number;
@@ -71,7 +79,7 @@ export class StationEngine {
   private raycaster = new THREE.Raycaster();
 
   private content: SceneContent | null = null;
-  private floorFade = new Map<FloorNode, Fader & { outline: Fader }>();
+  private floorFade = new Map<FloorNode, Fader>();
   private connFade = new Map<ConnectorNode, Fader>();
   private levelZ = new Map<string, number>();
 
@@ -87,7 +95,7 @@ export class StationEngine {
   private padLeft = 0;
   private padRight = 0;
   /** The last `frame3` request, re-applied when the chrome around the map changes size. */
-  private framed: { points: { x: number; y: number; z: number }[]; opts: { minSpan?: number; margin?: number } } | null = null;
+  private framed: { points: { x: number; y: number; z: number }[]; opts: FrameOpts } | null = null;
   private maxSpan = 400;
 
   private width = 1;
@@ -134,10 +142,12 @@ export class StationEngine {
 
     this.scene.background = new THREE.Color(PAPER);
 
-    // Calibrated Kanizu daylight studio rig: soft cool sky + warm directional sun.
-    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xe2dfd8, 2.05));
-    this.sun = new THREE.DirectionalLight(0xfff5e6, 0.96);
-    this.sun.position.set(-150, 300, 130);
+    // Sunlit maquette rig. The sun leads and the sky only fills, so every wall, tenant block
+    // and stair throws a crisp shadow onto its slab; together they add up to 1.0 on a
+    // horizontal surface, which keeps the ivory and rose-beige at their authored values.
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xe9e2d6, SKY_FILL));
+    this.sun = new THREE.DirectionalLight(0xfff3df, SUN);
+    this.sun.position.copy(SUN_OFFSET);
     this.sun.castShadow = true;
     const coarse = window.matchMedia('(pointer: coarse)').matches;
     this.sun.shadow.mapSize.set(coarse ? 2048 : 4096, coarse ? 2048 : 4096);
@@ -150,12 +160,13 @@ export class StationEngine {
     sc.far = 700;
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.35;
-    this.sun.shadow.radius = 4;
+    this.sun.shadow.radius = 1.5;
+    this.sun.shadow.intensity = 0.82;
     this.sun.target.position.set(0, 0, -14);
     this.scene.add(this.sun, this.sun.target);
 
-    // The alabaster studio ground only ever shows a soft contact shadow.
-    this.catcher = new THREE.Mesh(new THREE.PlaneGeometry(900, 900), new THREE.ShadowMaterial({ opacity: 0.11 }));
+    // The alabaster studio ground only ever shows the model's contact shadow.
+    this.catcher = new THREE.Mesh(new THREE.PlaneGeometry(900, 900), new THREE.ShadowMaterial({ opacity: 0.24 }));
     this.catcher.rotation.x = -Math.PI / 2;
     this.catcher.receiveShadow = true;
     this.scene.add(this.catcher);
@@ -195,7 +206,7 @@ export class StationEngine {
     this.connFade.clear();
     this.levelZ.clear();
     floors.forEach((f) => this.levelZ.set(f.levelId, f.zM));
-    content.floors.forEach((f) => this.floorFade.set(f, { cur: 0, goal: 0, outline: { cur: 0, goal: 0 } }));
+    content.floors.forEach((f) => this.floorFade.set(f, { cur: 0, goal: 0 }));
     content.connectors.forEach((c) => this.connFade.set(c, { cur: 0, goal: 0 }));
     this.scene.add(content.root);
     this.activeLevel = activeLevel;
@@ -209,7 +220,7 @@ export class StationEngine {
     sc.right = sc.top = r;
     sc.updateProjectionMatrix();
     this.sun.target.position.set(cx, 0, -cn);
-    this.sun.position.set(cx - 150, 300, -cn + 130);
+    this.sun.position.set(cx + SUN_OFFSET.x, SUN_OFFSET.y, -cn + SUN_OFFSET.z);
     this.maxSpan = Math.max(x1 - x0, n1 - n0) * 2.4;
 
     this.applyVisibilityGoals();
@@ -233,6 +244,8 @@ export class StationEngine {
     this.goal.az = mode === '3d' ? (Math.abs(this.cur.az) < 0.08 ? -0.52 : this.cur.az) : 0;
     this.applyVisibilityGoals();
     this.rebuildRibbon();
+    // A subject that was framed stays framed from the new angle.
+    if (this.framed) this.frame3(this.framed.points, this.framed.opts);
     if (this.reducedMotion) this.snap();
     this.dirty = true;
   }
@@ -246,6 +259,7 @@ export class StationEngine {
     this.activeLevel = levelId;
     const z = this.levelZ.get(levelId);
     if (z != null) this.goal.zM = z;
+    if (this.framed?.opts.followLevel) this.frame3(this.framed.points, this.framed.opts);
     this.applyVisibilityGoals();
     if (this.mode === '2d') this.rebuildRibbon();
     if (this.reducedMotion) this.cur.zM = this.goal.zM;
@@ -253,8 +267,11 @@ export class StationEngine {
   }
 
   setExplode(k: number) {
+    const wasStacked = this.explode.goal < STACKED_SPREAD;
     this.explode.goal = k;
     if (this.reducedMotion) this.explode.cur = k;
+    if (wasStacked !== k < STACKED_SPREAD) this.applyVisibilityGoals();
+    if (this.framed) this.frame3(this.framed.points, this.framed.opts);
     this.dirty = true;
   }
 
@@ -312,7 +329,7 @@ export class StationEngine {
   }
 
   /** Frame a set of ENU points (any floors) inside the unobstructed part of the viewport. */
-  frame3(points: { x: number; y: number; z: number }[], opts: { minSpan?: number; margin?: number } = {}) {
+  frame3(points: { x: number; y: number; z: number }[], opts: FrameOpts = {}) {
     if (!points.length) return;
     const k = this.explode.goal;
     const az = this.goal.az;
@@ -336,9 +353,18 @@ export class StationEngine {
     const xs = points.map((p) => p.x);
     const ns = points.map((p) => p.y);
     const zs = points.map((p) => p.z);
-    const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
-    const cn = (Math.min(...ns) + Math.max(...ns)) / 2;
-    const cz = (Math.min(...zs) + Math.max(...zs)) / 2;
+    let cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+    let cn = (Math.min(...ns) + Math.max(...ns)) / 2;
+    let cz = (Math.min(...zs) + Math.max(...zs)) / 2;
+    const levelZ = opts.followLevel && this.activeLevel ? this.levelZ.get(this.activeLevel) : undefined;
+    if (levelZ != null) {
+      // Look at the active floor, from the spot that still puts the subject mid-screen.
+      const u = (uMin + uMax) / 2;
+      const f = ((vMin + vMax) / 2 - levelZ * k * Math.sin(tilt)) / Math.cos(tilt);
+      cx = cosA * u - sinA * f;
+      cn = sinA * u + cosA * f;
+      cz = levelZ;
+    }
     const margin = opts.margin ?? 56;
     const freeH = Math.max(120, this.height - this.padTop - this.padBottom - margin * 2);
     const freeW = Math.max(120, this.width - this.padLeft - this.padRight - margin * 1.5);
@@ -395,6 +421,26 @@ export class StationEngine {
     return out;
   }
 
+  /**
+   * True when an opaque floor above stands between the camera and this point —
+   * a marker there would otherwise float on top of the slab that hides its place.
+   */
+  occluded(x: number, n: number, zM: number): boolean {
+    if (this.mode !== '3d' || !this.content) return false;
+    const k = this.explode.cur;
+    const py = zM * k + 1;
+    const cam = this.camera.position;
+    if (cam.y <= py) return false;
+    for (const f of this.content.floors) {
+      if (!f.covers || f.zM <= zM + 0.01) continue;
+      if ((this.floorFade.get(f)?.goal ?? 0) < 0.5) continue;
+      const t = (f.zM * k - py) / (cam.y - py);
+      if (t <= 0 || t >= 1) continue;
+      if (f.covers(x + (cam.x - x) * t, n + (-cam.z - n) * t)) return true;
+    }
+    return false;
+  }
+
   /** Metres per CSS pixel at the focus point. */
   metresPerPixel() {
     return this.cur.span / this.height;
@@ -414,17 +460,15 @@ export class StationEngine {
   private applyVisibilityGoals() {
     if (!this.content || !this.activeLevel) return;
     const activeZ = this.levelZ.get(this.activeLevel) ?? 0;
+    const stacked = this.explode.goal < STACKED_SPREAD;
     for (const f of this.content.floors) {
       const fade = this.floorFade.get(f)!;
       const above = f.zM > activeZ + 0.01;
-      if (this.mode === '2d') {
-        fade.goal = f.levelId === this.activeLevel ? 1 : 0;
-        fade.outline.goal = 0;
-      } else {
-        // Slabs above the focused floor become a ghost so the floor below is never hidden.
-        fade.goal = above ? GHOST : 1;
-        fade.outline.goal = above ? 0.3 : 0;
-      }
+      // A floor is either there or not — never a haze. In plan view only the active floor
+      // shows. In 3D the active floor and everything below it are solid; floors above are
+      // removed while the stack is closed and return, solid, once it is spread apart.
+      if (this.mode === '2d') fade.goal = f.levelId === this.activeLevel ? 1 : 0;
+      else fade.goal = above && stacked ? 0 : 1;
     }
     for (const c of this.content.connectors) {
       const fade = this.connFade.get(c)!;
@@ -432,7 +476,7 @@ export class StationEngine {
       const hi = c.hiLevelId ? (this.levelZ.get(c.hiLevelId) ?? Infinity) : Infinity;
       const touches = lo <= activeZ + 0.01 && hi >= activeZ - 0.01;
       if (this.mode === '2d') fade.goal = touches ? 1 : 0;
-      else fade.goal = lo > activeZ + 0.01 ? GHOST : 1;
+      else fade.goal = lo > activeZ + 0.01 && stacked ? 0 : 1;
     }
     this.shadowDirty = true;
   }
@@ -520,16 +564,8 @@ export class StationEngine {
     let lowest = Infinity;
     this.floorFade.forEach((fade, floor) => {
       const changed = step(fade);
-      const outlineChanged = step(fade.outline);
       if (changed || this.dirty) this.applyFade(floor.fadeMaterials, floor.group, fade.cur);
-      if (floor.outline && (outlineChanged || changed || this.dirty)) {
-        // The outline must survive the group fade, so it is driven on its own.
-        const mat = floor.outline.material as THREE.LineBasicMaterial;
-        mat.opacity = fade.outline.cur;
-        floor.outline.visible = fade.outline.cur > 0.01;
-        if (floor.outline.visible) floor.group.visible = true;
-      }
-      if (changed || outlineChanged) sceneChanged = true;
+      if (changed) sceneChanged = true;
       if (fade.goal > 0.5) lowest = Math.min(lowest, floor.group.position.y);
     });
     this.connFade.forEach((fade, conn) => {
@@ -871,6 +907,11 @@ export class StationEngine {
 
 const v3 = new THREE.Vector3();
 const ndc = new THREE.Vector2();
+
+/** Light balance: sky fill + sun × cos(elevation from zenith) ≈ π, i.e. 1.0 on level ground. */
+const SKY_FILL = 1.45;
+const SUN = 2.2;
+const SUN_OFFSET = new THREE.Vector3(-170, 260, 150);
 
 function wrapAngle(a: number) {
   while (a > Math.PI) a -= Math.PI * 2;

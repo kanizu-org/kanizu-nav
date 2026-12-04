@@ -115,7 +115,6 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
   group.name = `floor:${plan.levelId}`;
   const bucket = new Bucket();
   const slabM = plan.slabM ?? 0.45;
-  const outlineParts: THREE.BufferGeometry[] = [];
 
   // ── slab bodies ──
   const isPlatformSlab = plan.zones.some((z) => z.zone === 'platform');
@@ -137,7 +136,6 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
     const g = new THREE.ExtrudeGeometry(shape, { depth: slabM, bevelEnabled: false });
     g.rotateX(-Math.PI / 2);
     g.translate(0, -slabM, 0);
-    outlineParts.push(new THREE.EdgesGeometry(g, 30));
     bucket.add(g, isPlatformSlab ? SCENE.platformSide : SCENE.slabSide);
   }
   const labelAnchor: [number, number] = [Number.isFinite(minX) ? minX - 4 : -60, Number.isFinite(minY) ? minY + 4 : -24];
@@ -152,7 +150,7 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
     bucket.add(g, ZONE_COLOR[zone]);
   }
 
-  // ── tracks: Kanizu ballast bed (#5E5D5A), sleepers (#8C867C), bright steel rails (#D8DFE6), and platform coping (#E4E4E0) ──
+  // ── tracks: charcoal ballast bed, sleepers, dark running rails, and a pale platform coping ──
   for (const t of plan.tracks) {
     const top = -1.08;
     bucket.box(t.x0, t.y - 2.0, top - 0.36, t.x1, t.y + 2.0, top, SCENE.ballast);
@@ -182,6 +180,20 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
     bucket.box(Math.min(x0, x1) - w, Math.min(y0, y1) - w, 0.02, Math.max(x0, x1) + w, Math.max(y0, y1) + w, 0.055, SCENE.tactile);
   }
 
+  // ── wheelchair boarding marks, painted between the tactile strip and the platform edge ──
+  for (const [x, y] of plan.boarding ?? []) bucket.box(x - 0.8, y - 0.2, 0.02, x + 0.8, y + 0.2, 0.06, SCENE.boarding);
+
+  // ── moving walkways: a dark belt between two low balustrades ──
+  for (const w of plan.walkways ?? []) {
+    const a: [number, number, number] = [w.from[0], w.from[1], 0.07];
+    const b: [number, number, number] = [w.to[0], w.to[1], 0.07];
+    bucket.beam(a, b, w.widthM, 0.1, SCENE.walkwayBelt);
+    for (const side of [-1, 1]) {
+      bucket.beam(a, b, 0.12, 0.9, SCENE.walkwaySide, (side * (w.widthM + 0.12)) / 2, 0.4);
+      bucket.beam(a, b, 0.16, 0.1, SCENE.handrail, (side * (w.widthM + 0.12)) / 2, 0.9);
+    }
+  }
+
   // ── walls with warm-ivory body (#FBF7EF), top cap (#ECE8DF), and hairline (#868B8F) ──
   const wallLines: number[] = [];
   const wall = (x0: number, y0: number, x1: number, y1: number, h: number, t: number, body: number, cap: number) => {
@@ -189,7 +201,7 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
     const b: [number, number, number] = [x1, y1, h / 2];
     bucket.beam(a, b, t, h, body);
     bucket.beam([x0, y0, h + 0.03], [x1, y1, h + 0.03], t + 0.02, 0.06, cap);
-    // crisp top hairline matching Kanizu's architectural maquette look
+    // crisp top hairline, as on an architectural maquette
     wallLines.push(x0, h + 0.065, -y0, x1, h + 0.065, -y1);
   };
   for (const [x0, y0, x1, y1] of plan.walls) wall(x0, y0, x1, y1, 2.7, 0.34, SCENE.wall, SCENE.wallCap);
@@ -203,7 +215,7 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
   }
   for (const [x0, y0, x1, y1] of plan.rails) wall(x0, y0, x1, y1, 1.05, 0.1, SCENE.rail, SCENE.wallCap);
 
-  // ── ticket gates: Kanizu cabinet (#DCE1E5) + IC reader (#2E8FD6) + transit green accent (#1B9E4B) ──
+  // ── ticket gates: cabinet (#DCE1E5) + IC reader (#2E8FD6) + transit green accent (#1B9E4B) ──
   for (const g of plan.gates) {
     const n = Math.max(2, Math.floor(g.lengthM / 1.15) + 1);
     for (let i = 0; i < n; i++) {
@@ -276,13 +288,12 @@ function buildFloor(plan: FloorPlan, zM: number): FloorNode & { unitMeshes: Map<
   staticMesh.userData = { levelId: plan.levelId, floor: true };
   pickables.push(staticMesh);
 
-  const outlineMat = new THREE.LineBasicMaterial({ color: SCENE.outline, transparent: true, opacity: 0, depthWrite: false });
-  const outline = new THREE.LineSegments(mergeGeometries(outlineParts, false)!, outlineMat);
-  outlineParts.forEach((e) => e.dispose());
-  outline.visible = false;
-  group.add(outline);
+  // What this level hides from above: its slab, less the openings, plus the ballast beds beside it.
+  const covers = (x: number, y: number) =>
+    (plan.outlines.some((o) => pointInPolygon(x, y, o)) && !plan.holes.some((h) => x > h[0] && x < h[2] && y > h[1] && y < h[3])) ||
+    plan.tracks.some((t) => x > t.x0 && x < t.x1 && Math.abs(y - t.y) < 2);
 
-  return { levelId: plan.levelId, zM, group, local: true, fadeMaterials, outline, pickables, unitMeshes, labelAnchor };
+  return { levelId: plan.levelId, zM, group, local: true, fadeMaterials, pickables, unitMeshes, labelAnchor, covers };
 }
 
 function buildConnector(c: ConnectorPlan): ConnectorNode {
@@ -346,7 +357,7 @@ function buildConnector(c: ConnectorPlan): ConnectorNode {
         }
         for (const side of [-1, 1]) bucket.beam(f.from, f.to, 0.1, 1.0, SCENE.stairSide, (side * c.widthM) / 2, 0.55);
       } else {
-        // Kanizu escalator: #5C646E steps, #EAECEA body, #2C3135 dark handrail
+        // escalator: #5C646E steps, #EAECEA body, #2C3135 dark handrail
         bucket.beam(f.from, f.to, c.widthM - 0.28, 0.5, SCENE.escalatorTread, 0, -0.2);
         for (const side of [-1, 1]) {
           bucket.beam(f.from, f.to, 0.12, 0.92, SCENE.escalatorSide, (side * (c.widthM - 0.16)) / 2, 0.36);

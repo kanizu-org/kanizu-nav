@@ -11,16 +11,19 @@
 import type {
   CategoryId,
   CrowdLevel,
+  EdgeMarker,
   FareZone,
   Floor,
   Hours,
   L10n,
   Line,
   LockerInfo,
+  LuggageCounter,
   NavEdge,
   NavNode,
   NodeKind,
   Poi,
+  RestroomAmenities,
   Station,
 } from '../domain/types.ts';
 import type { ConnectorPlan, FloorPlan, RampConnectorPlan, Rect, StationPlan, UnitTone } from './plan.ts';
@@ -44,6 +47,8 @@ const ESCALATOR_FACTOR = 0.85;
 const ELEVATOR_ONE = 48;
 const ELEVATOR_TWO = 55;
 const GATE_DELAY = 3;
+/** A moving walkway carries you: it costs less walking time than its length. */
+const WALKWAY_FACTOR = 0.6;
 
 const l = (ja: string, en: string): L10n => ({ ja, en });
 
@@ -51,6 +56,7 @@ class Builder {
   nodes: NavNode[] = [];
   edges: NavEdge[] = [];
   pois: Poi[] = [];
+  edgeMarkers: EdgeMarker[] = [];
   private names = new Map<string, number>();
   private levelOf = new Map<number, LevelKey>();
   floors: Record<LevelKey, FloorPlan>;
@@ -127,6 +133,50 @@ class Builder {
       connector: null,
       name,
       icOnly: icOnly || undefined,
+    });
+  }
+
+  /** A moving walkway between two nodes on one floor: a connector that never changes level. */
+  walkway(id: string, a: string, b: string, widthM = 1.5) {
+    const na = this.nodes[this.id(a)];
+    const nb = this.nodes[this.id(b)];
+    const level = this.levelOf.get(na.id)!;
+    const len = Math.hypot(nb.x - na.x, nb.y - na.y);
+    const inset = Math.min(2.4, len * 0.2);
+    const ux = (nb.x - na.x) / len;
+    const uy = (nb.y - na.y) / len;
+    (this.floors[level].walkways ??= []).push({
+      id,
+      from: [na.x + ux * inset, na.y + uy * inset],
+      to: [nb.x - ux * inset, nb.y - uy * inset],
+      widthM,
+    });
+    this.push({
+      from: na.id,
+      to: nb.id,
+      costM: len * WALKWAY_FACTOR,
+      stepFree: true,
+      oneWay: false,
+      fareGate: false,
+      paidZone: false,
+      connector: 'moving_walkway',
+      connectorId: id,
+      name: l('動く歩道', 'the moving walkway'),
+    });
+  }
+
+  /** A platform-edge door position where a wheelchair user can board without assistance. */
+  boardingPoint(key: string, level: LevelKey, x: number, y: number, lineId: string) {
+    (this.floors[level].boarding ??= []).push([x, y]);
+    this.edgeMarkers.push({
+      id: seededUuid(`edge/${key}`),
+      kind: 'wheelchair-door',
+      levelId: LEVEL[level],
+      x,
+      y,
+      z: Z[level],
+      name: l('車椅子単独乗降口', 'Wheelchair boarding point'),
+      lineId,
     });
   }
 
@@ -239,6 +289,8 @@ class Builder {
     tags?: L10n[];
     description?: L10n;
     locker?: LockerInfo;
+    restroom?: RestroomAmenities;
+    counter?: LuggageCounter;
     lineId?: string;
     connectorId?: string;
     serves?: LevelKey[];
@@ -302,6 +354,8 @@ class Builder {
       tags: p.tags,
       description: p.description,
       locker: p.locker,
+      restroom: p.restroom,
+      counter: p.counter,
       lineId: p.lineId,
       connectorId: p.connectorId,
       serves: p.serves?.map((k) => LEVEL[k]),
@@ -516,7 +570,7 @@ function build() {
     b.chain(['m_st2', 'm_ev_a', 'm_c2', 'm_c3', 'm_ev_b'], PAID);
     b.walk('m_st2', 'm_c2', PAID);
     b.walk('m_c2', 'm_gx_out', PAID);
-    b.gate('m_gx_out', 'm_gx_in', l('新幹線のりかえ改札', 'Express Transfer Gate'));
+    b.gate('m_gx_out', 'm_gx_in', l('特急線のりかえ改札', 'Express Transfer Gate'));
     b.chain(['m_gx_in', 'x_a', 'x_st'], PAID);
     b.walk('x_a', 'x_ev', PAID);
     b.walk('x_a', 'x_b', PAID);
@@ -623,7 +677,9 @@ function build() {
     b.node('b_s2', 'B1F', -7, -20);
     b.node('b_g_out', 'B1F', 11, -3);
     b.node('b_g_in', 'B1F', 17, -3);
-    b.chain(['b_sw', 'b_w2', 'b_w', 'b_r1', 'b_r2', 'b_r3', 'b_r4', 'b_ne', 'b_p1', 'b_p2']);
+    b.chain(['b_sw', 'b_w2', 'b_w', 'b_r1', 'b_r2', 'b_r3', 'b_r4', 'b_ne', 'b_p1']);
+    // the long passage to the annex is a moving walkway
+    b.walkway('MW-1', 'b_p1', 'b_p2');
     b.walk('b_w', 'b_evc');
     b.chain(['b_w', 'b_c1', 'b_c2', 'b_c3', 'b_g_out']);
     b.walk('b_c1', 'b_r2');
@@ -648,6 +704,7 @@ function build() {
     b.unit('B1F', 'deli-koganeya', [-37, 24, -22, 31.7], 'food');
     b.unit('B1F', 'wagashi-tsukino', [-19, 24, -4, 31.7], 'shop');
     b.unit('B1F', 'ramen-shiomi', [-1, 24, 13.5, 31.7], 'food');
+    b.unit('B1F', 'cloak-b1', [15, 25.5, 22.5, 31.7], 'locker', 2.1);
     b.unit('B1F', 'wc-b1', [-37, -31.7, -22, -24], 'restroom');
     b.unit('B1F', 'miyage', [-17, -31.7, 3, -24], 'shop');
   }
@@ -859,8 +916,6 @@ function build() {
     counter: l('カウンター席', 'Counter seats'),
     gift: l('おみやげ', 'Gifts'),
     veg: l('ベジ対応', 'Vegetarian options'),
-    ostomate: l('オストメイト対応', 'Ostomate facilities'),
-    baby: l('おむつ替え台', 'Baby changing'),
     wheelchair: l('車いす対応', 'Wheelchair accessible'),
     large: l('大型対応', 'Fits large luggage'),
     ic: l('ICカード決済', 'IC card payment'),
@@ -882,7 +937,7 @@ function build() {
     key: 'bento-orizume', unit: 'bento-orizume', attach: 'f_e', category: 'food', kind: KIND.bento, zone: 'unpaid',
     name: l('駅弁 桜町折詰堂', 'Orizumedo Ekiben'),
     search: ['えきべんさくらまちおりづめどう', 'orizumedo', 'bento', 'べんとう', '弁当', 'ekiben'],
-    hours: h('06:00', '21:00', l('売り切れ次第終了', 'Closes early when sold out')), crowd: 2,
+    hours: h('06:00', '21:00', l('売り切れ次第終了', 'Closes early when sold out')), crowd: 1,
     tags: [TAG.takeout, TAG.early, TAG.cashless],
     description: l('地元食材の折詰弁当が毎朝30種ならぶ駅弁専門店。', 'Thirty kinds of boxed lunches made with local produce, fresh every morning.'),
     priority: 5,
@@ -944,7 +999,7 @@ function build() {
     hours: h('07:00', '21:00', l('ラストオーダー 20:30', 'Last order 20:30')), crowd: 0, seats: 58,
     tags: [TAG.outlet, TAG.wifi, TAG.stroller],
     description: l(
-      '新幹線のりかえ改札の手前、ホームを見下ろす中2階のティールーム。発車15分前から席でお知らせします。',
+      '特急線のりかえ改札の手前、ホームを見下ろす中2階のティールーム。発車15分前から席でお知らせします。',
       'A mezzanine tea room overlooking the platforms, just before the Express transfer gate. Staff will call your train 15 minutes before departure.',
     ),
     priority: 5,
@@ -960,7 +1015,7 @@ function build() {
     key: 'deli-koganeya', unit: 'deli-koganeya', attach: 'b_r2', category: 'food', kind: KIND.deli, zone: 'unpaid',
     name: l('惣菜 ひなた菜', 'Hinatana Deli'),
     search: ['そうざいひなたな', 'hinatana', 'deli', 'そうざい', 'bento', 'べんとう'],
-    hours: h('10:00', '21:00'), crowd: 2, tags: [TAG.takeout, TAG.cashless],
+    hours: h('10:00', '21:00'), crowd: 1, tags: [TAG.takeout, TAG.cashless],
     priority: 4,
   });
   b.poi({
@@ -974,7 +1029,7 @@ function build() {
     key: 'ramen-shiomi', unit: 'ramen-shiomi', attach: 'b_r4', category: 'food', kind: KIND.noodle, zone: 'unpaid',
     name: l('中華そば 汐見軒', 'Shiomiken Ramen'),
     search: ['ちゅうかそばしおみけん', 'shiomiken', 'ramen', 'らーめん', 'ラーメン', 'noodle'],
-    hours: h('11:00', '22:30', l('ラストオーダー 22:00', 'Last order 22:00')), crowd: 3, seats: 22, tags: [TAG.counter],
+    hours: h('11:00', '22:30', l('ラストオーダー 22:00', 'Last order 22:00')), crowd: 2, seats: 22, tags: [TAG.counter],
     description: l('煮干しと鶏の澄んだスープ。昼どきは行列になります。', 'Clear niboshi-and-chicken broth. Expect a queue at lunch.'),
     priority: 5,
   });
@@ -987,19 +1042,35 @@ function build() {
   });
 
   // — restrooms —
-  const wc = (key: string, unit: string, attach: string, ja: string, en: string, zone: FareZone, mp: boolean) =>
-    b.poi({
-      key, unit, attach, zone, category: 'restroom', kind: mp ? KIND.wcmp : KIND.wc, name: l(ja, en),
-      search: ['といれ', 'toilet', 'restroom', 'wc', 'お手洗い', 'おてあらい', '化粧室', 'bathroom', ...(mp ? ['たきのう', 'accessible', 'wheelchair', '車いす', 'バリアフリー', 'ostomate', 'baby'] : [])],
-      hours: allDay, accessible: mp, tags: mp ? [TAG.wheelchair, TAG.ostomate, TAG.baby] : [TAG.baby],
+  // `has` lists what the block offers, in sign order: men, women, barrier-free, diaper, ostomate.
+  const amenities = (has: string): RestroomAmenities => ({
+    men: has.includes('M'),
+    women: has.includes('W'),
+    accessible: has.includes('A'),
+    diaper: has.includes('D'),
+    ostomate: has.includes('O'),
+  });
+  const wc = (key: string, attach: string, ja: string, en: string, zone: FareZone, has: string, crowd: CrowdLevel) => {
+    const restroom = amenities(has);
+    const mp = restroom.accessible && restroom.ostomate;
+    return b.poi({
+      key, unit: key, attach, zone, category: 'restroom', kind: mp ? KIND.wcmp : KIND.wc, name: l(ja, en),
+      search: [
+        'といれ', 'toilet', 'restroom', 'wc', 'お手洗い', 'おてあらい', '化粧室', 'bathroom',
+        ...(restroom.accessible ? ['たきのう', 'accessible', 'wheelchair', '車いす', 'バリアフリー'] : []),
+        ...(restroom.diaper ? ['おむつ', 'おむつ替え', 'baby', 'diaper'] : []),
+        ...(restroom.ostomate ? ['おすとめいと', 'オストメイト', 'ostomate'] : []),
+      ],
+      hours: allDay, accessible: restroom.accessible, restroom, crowd,
       priority: mp ? 6 : 7,
     });
-  wc('wc-1f-free', 'wc-1f-free', 'f_a', 'トイレ（北口コンコース）', 'Restrooms — North Concourse', 'unpaid', false);
-  wc('wc-1f-free-mp', 'wc-1f-free-mp', 'f_a', '多機能トイレ（北口コンコース）', 'Multipurpose Restroom — North Concourse', 'unpaid', true);
-  wc('wc-1f-paid', 'wc-1f-paid', 'p_s4', 'トイレ（改札内 南）', 'Restrooms — Inside Gates, South', 'paid', false);
-  wc('wc-1f-paid-mp', 'wc-1f-paid-mp', 'p_s4', '多機能トイレ（改札内 南）', 'Multipurpose Restroom — Inside Gates', 'paid', true);
-  wc('wc-m2f', 'wc-m2f', 'm_c3', 'トイレ（中2階）', 'Restrooms — Mezzanine', 'paid', false);
-  wc('wc-b1', 'wc-b1', 'b_s1', 'トイレ（地下1階）', 'Restrooms — B1 Concourse', 'unpaid', false);
+  };
+  wc('wc-1f-free', 'f_a', 'トイレ（北口コンコース）', 'Restrooms — North Concourse', 'unpaid', 'MWD', 1);
+  wc('wc-1f-free-mp', 'f_a', '多機能トイレ（北口コンコース）', 'Multipurpose Restroom — North Concourse', 'unpaid', 'MWADO', 0);
+  wc('wc-1f-paid', 'p_s4', 'トイレ（改札内 南）', 'Restrooms — Inside Gates, South', 'paid', 'MWD', 0);
+  wc('wc-1f-paid-mp', 'p_s4', '多機能トイレ（改札内 南）', 'Multipurpose Restroom — Inside Gates', 'paid', 'MWADO', 2);
+  wc('wc-m2f', 'm_c3', 'トイレ（中2階）', 'Restrooms — Mezzanine', 'paid', 'MWAD', 0);
+  wc('wc-b1', 'b_s1', 'トイレ（地下1階）', 'Restrooms — B1 Concourse', 'unpaid', 'MW', 1);
 
   // — coin lockers —
   const ic = l('交通系IC・現金', 'IC card or cash');
@@ -1013,11 +1084,30 @@ function build() {
       rows: [
         { size: 'SS', priceYen: 400, free: 23, total: 40, dimsCm: '20×34×57' },
         { size: 'S', priceYen: 500, free: 12, total: 36, dimsCm: '32×34×57' },
-        { size: 'M', priceYen: 700, free: 2, total: 20, dimsCm: '55×34×57' },
+        { size: 'M', priceYen: 700, free: null, total: 20, dimsCm: '55×34×57' },
         { size: 'L', priceYen: 900, free: 0, total: 8, dimsCm: '84×34×57' },
+        { size: 'LW', priceYen: 1100, free: 1, total: 4, dimsCm: '84×64×57' },
       ],
     },
     priority: 7,
+  });
+  b.poi({
+    key: 'cloak-b1', unit: 'cloak-b1', attach: 'b_ne', category: 'locker', zone: 'unpaid',
+    kind: l('手荷物預かり所（クローク）', 'Staffed luggage counter'),
+    name: l('手荷物預かり クローク 地下1階', 'Luggage Counter (Cloak) — B1 East'),
+    search: ['てにもつあずかり', 'くろーく', 'クローク', 'cloak', 'luggage', 'baggage', '荷物', 'にもつ', '手荷物', 'あずかり', 'suitcase', 'スーツケース'],
+    hours: h('08:00', '20:00', l('当日中のお引き取り', 'Same-day collection only')), crowd: 0,
+    counter: {
+      priceYen: 800,
+      unit: l('1個・1日', 'per item, per day'),
+      note: l('ロッカーに入らない大きさの荷物もお預かりします。', 'Takes bags too large for any locker.'),
+    },
+    tags: [TAG.large, TAG.cashless],
+    description: l(
+      '係員がお預かりする有人カウンター。スーツケース、ベビーカー、楽器など大きな荷物に対応します。',
+      'A staffed counter that looks after suitcases, strollers, instruments and other oversized bags.',
+    ),
+    priority: 5,
   });
   b.poi({
     key: 'locker-1f-east', unit: 'locker-1f-east', attach: 'f_g', category: 'locker', kind: KIND.locker, zone: 'unpaid',
@@ -1085,9 +1175,9 @@ function build() {
   });
   b.poi({
     key: 'express-tickets', unit: 'express-tickets', attach: 'm_c3', category: 'info', kind: KIND.info, zone: 'paid',
-    name: l('新幹線きっぷうりば', 'Express Ticket Counter'),
-    search: ['しんかんせんきっぷうりば', 'express', 'ticket', 'きっぷ', 'shinkansen'],
-    hours: h('05:30', '22:30'), crowd: 2, priority: 4,
+    name: l('特急線きっぷうりば', 'Express Ticket Counter'),
+    search: ['とっきゅうせんきっぷうりば', 'express', 'ticket', 'きっぷ', 'とっきゅう', '特急'],
+    hours: h('05:30', '22:30'), crowd: 1, priority: 4,
   });
   b.poi({
     key: 'bus-office', unit: 'bus-office', attach: 'a_e', category: 'info', kind: l('バス案内・待合室', 'Bus tickets & waiting room'), zone: 'unpaid',
@@ -1107,7 +1197,7 @@ function build() {
     });
   gate('gate-central', '1F', -4, 12, 'g_c_out', '中央改札', 'Central Gate');
   gate('gate-east', '1F', 38, 12, 'g_e_out', '東改札', 'East Gate', true);
-  gate('gate-express', 'M2F', 32, -14, 'm_gx_out', '新幹線のりかえ改札', 'Express Transfer Gate');
+  gate('gate-express', 'M2F', 32, -14, 'm_gx_out', '特急線のりかえ改札', 'Express Transfer Gate');
   gate('gate-midorigaoka', 'B1F', 14, -3, 'b_g_out', '緑ヶ丘線改札', 'Midorigaoka Line Gate');
 
   // — elevators —
@@ -1122,7 +1212,7 @@ function build() {
   ev('EV-B', '1F', 'p_ev_b', 50, -1.5, 'paid', ['1F', 'M2F', '2F'], '青葉線ホーム 東', 'Aoba Line platform, east');
   ev('EV-C', '1F', 'l_evc', -56.5, 4.5, 'unpaid', ['B1F', '1F'], '西口・地下1階', 'West Exit & B1');
   ev('EV-D', 'B1F', 'b_evd', 20, 2.6, 'paid', ['B2F', 'B1F'], '緑ヶ丘線ホーム', 'Midorigaoka Line platform');
-  ev('EV-E', 'M2F', 'x_ev', 25.5, -22, 'paid', ['M2F', '2F'], '新幹線ホーム', 'Express platform');
+  ev('EV-E', 'M2F', 'x_ev', 25.5, -22, 'paid', ['M2F', '2F'], '特急線ホーム', 'Express platform');
 
   // — platforms —
   const plat = (key: string, level: LevelKey, x: number, y: number, at: string, lineId: string, ja: string, en: string) =>
@@ -1135,8 +1225,8 @@ function build() {
   plat('track-2', '2F', -12, -4.4, 'q_c', 'aoba', '青葉線 2番線（潮風浜方面）', 'Aoba Line Track 2 — for Shiokazehama');
   plat('track-3', 'B2F', -4, 4.2, 'c_c', 'midorigaoka', '緑ヶ丘線 3番線（若葉の森方面）', 'Midorigaoka Line Track 3 — for Wakabanomori');
   plat('track-4', 'B2F', -30, -4.2, 'c_w', 'midorigaoka', '緑ヶ丘線 4番線（空見台方面）', 'Midorigaoka Line Track 4 — for Soramidai');
-  plat('track-11', '2F', 9, -17.8, 'e_c', 'express', '新幹線 11番線（上り）', 'Express Track 11 — Inbound');
-  plat('track-12', '2F', -22, -26.4, 'e_w', 'express', '新幹線 12番線（下り）', 'Express Track 12 — Outbound');
+  plat('track-11', '2F', 9, -17.8, 'e_c', 'express', '特急線 11番線（上り）', 'Express Track 11 — Inbound');
+  plat('track-12', '2F', -22, -26.4, 'e_w', 'express', '特急線 12番線（下り）', 'Express Track 12 — Outbound');
 
   // — exits —
   const exit = (key: string, x: number, y: number, at: string, ja: string, en: string, extra: string[] = []) =>
@@ -1149,6 +1239,14 @@ function build() {
   exit('exit-east', 60, 22, 'f_eexit', '東口', 'East Exit', ['ひがしぐち', 'east']);
   exit('exit-south', -50, -32, 'l_sexit', '南口', 'South Exit', ['みなみぐち', 'south']);
 
+  // — wheelchair boarding points: one marked door position per platform edge —
+  b.boardingPoint('track-1', '2F', 40, 5.55, 'aoba');
+  b.boardingPoint('track-2', '2F', 24, -5.55, 'aoba');
+  b.boardingPoint('track-11', '2F', 24, -16.45, 'express');
+  b.boardingPoint('track-12', '2F', 14, -27.55, 'express');
+  b.boardingPoint('track-3', 'B2F', 14, 5.55, 'midorigaoka');
+  b.boardingPoint('track-4', 'B2F', -16, -5.55, 'midorigaoka');
+
   return b;
 }
 
@@ -1157,13 +1255,13 @@ const FLOORS: Floor[] = [
   { levelId: LEVEL.B1F, ordinal: -1, shortName: 'B1F', name: l('地下1階 地下コンコース', 'B1 · Underground concourse'), zM: Z.B1F },
   { levelId: LEVEL['1F'], ordinal: 0, shortName: '1F', name: l('1階 コンコース', '1F · Main concourse'), zM: Z['1F'] },
   { levelId: LEVEL.M2F, ordinal: 1, shortName: 'M2F', name: l('中2階 のりかえ通路', 'M2F · Transfer mezzanine'), zM: Z.M2F },
-  { levelId: LEVEL['2F'], ordinal: 2, shortName: '2F', name: l('2階 青葉線・新幹線ホーム', '2F · Aoba Line & Express platforms'), zM: Z['2F'] },
+  { levelId: LEVEL['2F'], ordinal: 2, shortName: '2F', name: l('2階 青葉線・特急線ホーム', '2F · Aoba Line & Express platforms'), zM: Z['2F'] },
 ];
 
 const LINES: Line[] = [
   { id: 'aoba', name: l('青葉線', 'Aoba Line'), color: LINE_COLORS.aoba, symbol: 'A' },
   { id: 'midorigaoka', name: l('緑ヶ丘線', 'Midorigaoka Line'), color: LINE_COLORS.midorigaoka, symbol: 'M' },
-  { id: 'express', name: l('新幹線', 'Express'), color: LINE_COLORS.express, symbol: 'E' },
+  { id: 'express', name: l('特急線', 'Express'), color: LINE_COLORS.express, symbol: 'E' },
 ];
 
 export interface SyntheticStation {
@@ -1187,6 +1285,7 @@ export function sakuramachiCentral(): SyntheticStation {
     graph: { nodes: b.nodes, edges: b.edges },
     pois: b.pois,
     lines: LINES,
+    edgeMarkers: b.edgeMarkers,
     hereNodeId: b.id('f_here'),
     defaultLevelId: LEVEL['1F'],
   };

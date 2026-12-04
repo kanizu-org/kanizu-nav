@@ -127,6 +127,18 @@ const annexIndoor = show('Bus Terminal Information', 'indoor');
 if (!annexFast?.summary.outdoorM) fail('fastest annex route should cross the plaza');
 if (annexIndoor?.summary.outdoorM) fail('indoor-priority annex route should stay under cover');
 
+// A moving walkway is a connector that stays on its floor: guidance must name it and must
+// not report a floor change for it.
+const walkway = graph.edges.find((e) => e.connector === 'moving_walkway');
+if (!walkway) fail('fixture should include a moving walkway');
+else {
+  const path = findRoute(graph, walkway.from, walkway.to, { profile: 'stepfree' });
+  const step = path && buildGuidance(station, path, here, here).steps.find((x) => x.kind === 'moving_walkway');
+  if (!step) fail('moving walkway should appear as its own guidance step');
+  else if (step.toLevelId) fail('moving walkway must not report a floor change');
+  else console.log(`  moving walkway                     ${walkway.connectorId ?? ''} · ${floorName(step.levelId)} · "${step.title.en}" — ${step.detail?.en ?? ''}`);
+}
+
 console.log('\n5. turn-by-turn sample (fastest → Track 1)');
 show('Track 1', 'fastest')?.steps.forEach((s, i) => {
   console.log(`  ${String(i).padStart(2)} ${s.kind.padEnd(9)} ${floorName(s.levelId).padEnd(4)} ${s.title.en}${s.icOnly ? ' [IC only]' : ''}${s.detail ? ` — ${s.detail.en}` : ''} (${Math.round(s.distanceM)} m)`);

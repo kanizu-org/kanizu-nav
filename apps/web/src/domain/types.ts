@@ -73,7 +73,8 @@ export type CategoryId =
 
 export type FareZone = 'paid' | 'unpaid';
 
-export type LockerSize = 'SS' | 'S' | 'M' | 'L';
+/** Coin-locker size classes; `LW` is the large-wide bay for suitcases and strollers. */
+export type LockerSize = 'SS' | 'S' | 'M' | 'L' | 'LW';
 export interface LockerRow {
   size: LockerSize;
   priceYen: number;
@@ -88,8 +89,25 @@ export interface LockerInfo {
   payment: L10n;
 }
 
-/** 0 = quiet … 3 = full. */
-export type CrowdLevel = 0 | 1 | 2 | 3;
+/** What a restroom block offers. The detail card shows all five, present or not. */
+export interface RestroomAmenities {
+  men: boolean;
+  women: boolean;
+  /** Barrier-free (wheelchair-accessible) stall. */
+  accessible: boolean;
+  diaper: boolean;
+  ostomate: boolean;
+}
+
+/** A staffed luggage counter (cloak): priced per item, open only while staffed. */
+export interface LuggageCounter {
+  priceYen: number;
+  unit: L10n;
+  note?: L10n;
+}
+
+/** 0 = quiet · 1 = a little busy · 2 = full. Three states, never a percentage. */
+export type CrowdLevel = 0 | 1 | 2;
 
 export interface Hours {
   open: string; // "07:00"
@@ -119,6 +137,8 @@ export interface Poi {
   tags?: L10n[];
   description?: L10n;
   locker?: LockerInfo;
+  restroom?: RestroomAmenities;
+  counter?: LuggageCounter;
   lineId?: string;
   /** For elevator POIs: the physical connector they stand for and the floors served. */
   connectorId?: string;
@@ -129,6 +149,21 @@ export interface Poi {
   outsideStation?: boolean;
   /** Higher = survives marker decluttering longer. */
   priority: number;
+}
+
+/**
+ * A fixed mark on a platform edge that is always worth showing, independent of search
+ * or category — today only the door position where a wheelchair user can board unaided.
+ */
+export interface EdgeMarker {
+  id: string;
+  kind: 'wheelchair-door';
+  levelId: LevelId;
+  x: number;
+  y: number;
+  z: number;
+  name: L10n;
+  lineId?: string;
 }
 
 export interface Line {
@@ -153,6 +188,7 @@ export interface Station {
   graph: NavGraph;
   pois: Poi[];
   lines: Line[];
+  edgeMarkers?: EdgeMarker[];
   /** Node the simulated "you are here" dot starts on. */
   hereNodeId: number;
   defaultLevelId: LevelId;

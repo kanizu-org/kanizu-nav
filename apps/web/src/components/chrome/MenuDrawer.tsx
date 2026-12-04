@@ -1,25 +1,22 @@
-import { Download, FileUp, RotateCcw, Undo2 } from 'lucide-react';
+import { Download, FileUp, Undo2 } from 'lucide-react';
 import { useRef } from 'react';
 import { useT } from '../../i18n/index.ts';
 import { openPackage } from '../../knznav/open.ts';
-import { floorShort } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
 import { Pill } from '../ui/Pill.tsx';
 import { Segmented } from '../ui/Segmented.tsx';
-import { Switch } from '../ui/Switch.tsx';
+import { OpsPanel } from './OpsPanel.tsx';
 
 export function MenuDrawer() {
   const { t, locale } = useT();
   const open = useApp((s) => s.menuOpen);
   const station = useApp((s) => s.station);
   const plan = useApp((s) => s.plan);
-  const blocked = useApp((s) => s.blocked);
   const loading = useApp((s) => s.loadingPackage);
-  const { setMenuOpen, setLocale, toggleBlocked, resetDemo, useSynthetic: backToSynthetic } = useApp.getState();
+  const { setMenuOpen, setLocale, useSynthetic: backToSynthetic } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
-  const elevators = station.pois.filter((p) => p.category === 'elevator' && p.connectorId);
   const synthetic = station.meta.source === 'synthetic';
 
   return (
@@ -41,10 +38,10 @@ export function MenuDrawer() {
 
         <section>
           <h3 className="sn-sec__title">{t('dataPackage')}</h3>
-          <div className="sn-card">
+          <div>
             <div className="flex items-center gap-2">
               <span className="sn-row__title flex-1 sn-clamp-2">{station.meta.name[locale]}</span>
-              <Pill tone={synthetic ? 'neutral' : 'route'}>{synthetic ? 'SYNTHETIC' : '.knznav'}</Pill>
+              <Pill tone={synthetic ? 'neutral' : 'ok'}>{synthetic ? 'SYNTHETIC' : '.knznav'}</Pill>
             </div>
             <p className="sn-sub m-0 mt-1">
               {synthetic ? t('synthetic') : `${station.floors.length} ${t('floor')} · ${station.pois.length} POI · ${station.graph.nodes.length} nodes`}
@@ -92,35 +89,10 @@ export function MenuDrawer() {
           </div>
         </section>
 
-        {elevators.length > 0 && (
-          <section>
-            <h3 className="sn-sec__title">
-              {t('opsDemo')}
-              <button type="button" className="sn-link" onClick={resetDemo}>
-                <RotateCcw size={13} strokeWidth={2.4} aria-hidden />
-                {t('resetDemo')}
-              </button>
-            </h3>
-            <p className="sn-sub m-0 mb-2">{t('opsHint')}</p>
-            <div className="sn-card py-1!">
-              {elevators.map((p) => {
-                const out = blocked.includes(p.connectorId!);
-                return (
-                  <div key={p.id} className="sn-opsrow">
-                    <span className="sn-statuscard__dot" data-tone={out ? 'danger' : 'ok'} aria-hidden="true" />
-                    <span className="flex-1 min-w-0">
-                      <span className="sn-row__title sn-num block">{p.connectorId}</span>
-                      <span className="sn-sub sn-num">
-                        {p.serves?.map((id) => floorShort(station, id)).join(' · ')} · {out ? t('outOfService') : t('inService')}
-                      </span>
-                    </span>
-                    <Switch checked={out} onChange={() => toggleBlocked(p.connectorId!)} label={`${p.connectorId} ${t('outOfService')}`} />
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
+        <section>
+          <h3 className="sn-sec__title">{t('opsDemo')}</h3>
+          <OpsPanel />
+        </section>
 
         <section>
           <h3 className="sn-sec__title">{t('credits')}</h3>

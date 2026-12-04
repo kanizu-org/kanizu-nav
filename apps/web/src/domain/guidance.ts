@@ -4,16 +4,16 @@ import { edgeLengthM, pathPolyline, type RouteHop, type RoutePath, type RoutePoi
 
 /**
  * Turns a raw path into the bilingual step list the guidance UI renders.
- * Mirrors what `kanizu-nav-core` will emit natively, so the UI only ever
- * consumes `RouteStep[]`.
+ * Mirrors what the native router will emit, so the UI only ever consumes `RouteStep[]`.
  */
 
-export type StepKind = 'start' | 'walk' | 'gate' | 'stairs' | 'escalator' | 'elevator' | 'ramp' | 'arrive';
+export type StepKind = 'start' | 'walk' | 'gate' | 'stairs' | 'escalator' | 'elevator' | 'ramp' | 'moving_walkway' | 'arrive';
 export type Turn = 'straight' | 'left' | 'right' | 'back';
 
 export interface RouteStep {
   kind: StepKind;
   levelId: LevelId;
+  /** Set only when the step changes floor. A connector that stays on its floor leaves it unset. */
   toLevelId?: LevelId;
   title: L10n;
   detail?: L10n;
@@ -257,8 +257,16 @@ export function buildGuidance(station: Station, path: RoutePath, destName: L10n,
     const to = lastHop.to.levelId;
     const up = lastHop.to.z > firstHop.from.z;
     const toName = floorName(to);
+    const changesFloor = from !== to;
     let title: L10n;
-    if (kind === 'elevator') {
+    if (!changesFloor) {
+      // A moving walkway or a level ramp: you ride or cross it, and stay on this floor.
+      const noun = e.name ?? connectorNoun[kind];
+      title =
+        kind === 'moving_walkway'
+          ? { ja: `${noun.ja}に乗る`, en: `Ride ${noun.en}` }
+          : { ja: `${noun.ja}を進む`, en: `Take ${noun.en}` };
+    } else if (kind === 'elevator') {
       const id = e.connectorId ?? '';
       title = {
         ja: `エレベーター${id ? ` ${id}` : ''}で${toName}へ`,
@@ -273,22 +281,24 @@ export function buildGuidance(station: Station, path: RoutePath, destName: L10n,
     }
     const uturn = hops.some((h) => h.edge.uturn);
     steps.push({
-      kind: kind === 'moving_walkway' ? 'walk' : kind,
+      kind,
       levelId: from,
-      toLevelId: to,
+      toLevelId: changesFloor ? to : undefined,
       title,
       detail: uturn
         ? { ja: '途中の踊り場で折り返します', en: 'U-turn at the mid-landing' }
-        : kind === 'elevator'
-          ? { ja: `${floorName(from)} → ${toName}`, en: `${floorName(from)} → ${toName}` }
-          : undefined,
+        : !changesFloor
+          ? { ja: '同じ階を進みます', en: 'Stays on this floor' }
+          : kind === 'elevator'
+            ? { ja: `${floorName(from)} → ${toName}`, en: `${floorName(from)} → ${toName}` }
+            : undefined,
       distanceM: hops.reduce((s, h) => s + edgeLengthM(h.edge, h.from, h.to), 0),
       cumulativeM: cumulative[b],
       seconds: secondsOf(hops),
       ptRange: [a, b],
       fromNodeId: firstHop.from.id,
       connectorId: e.connectorId,
-      direction: up ? 'up' : 'down',
+      direction: changesFloor ? (up ? 'up' : 'down') : undefined,
       uturn,
     });
     // A connector's exit heading: last horizontal segment, if any.

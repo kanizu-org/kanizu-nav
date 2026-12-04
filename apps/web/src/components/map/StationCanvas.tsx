@@ -10,6 +10,8 @@ import { useReducedMotion } from '../../lib/useReducedMotion.ts';
 import { useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 
+const WIDE = '(min-width: 768px)';
+
 /** Resolve a tap on the model to the same POI id that search and the lists use. */
 function handlePick(hit: PickResult | null) {
   const s = useApp.getState();
@@ -126,12 +128,21 @@ export function StationCanvas() {
     engine.setContent(content, station.floors, s.activeLevel);
     const here = station.graph.nodes.find((n) => n.id === station.hereNodeId);
     const [x0, n0, x1, n1] = content.bounds;
-    engine.flyTo({
-      x: here?.x ?? (x0 + x1) / 2,
-      y: here?.y ?? (n0 + n1) / 2,
-      zM: floorOf(station, s.activeLevel)?.zM ?? 0,
-      span: Math.min(150, Math.max(x1 - x0, n1 - n0) * 1.2),
-    });
+    if (window.matchMedia(WIDE).matches) {
+      // A wide window has room for the whole station: frame it, and keep it framed through
+      // 2D/3D switches and sidebar changes until the traveller moves the map themselves.
+      const zs = station.floors.map((f) => f.zM);
+      const corners = [Math.min(...zs), Math.max(...zs)].flatMap((z) => [x0, x1].flatMap((x) => [n0, n1].map((y) => ({ x, y, z }))));
+      engine.frame3(corners, { minSpan: 62, margin: 40, followLevel: true });
+    } else {
+      // A phone opens on where you are standing.
+      engine.flyTo({
+        x: here?.x ?? (x0 + x1) / 2,
+        y: here?.y ?? (n0 + n1) / 2,
+        zM: floorOf(station, s.activeLevel)?.zM ?? 0,
+        span: Math.min(150, Math.max(x1 - x0, n1 - n0) * 1.2),
+      });
+    }
     // station/plan/packageContent always change together with sceneVersion
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sceneVersion]);
@@ -203,9 +214,10 @@ export function StationCanvas() {
     const { route } = active;
     const levels = route.summary.levels;
     if (s.viewMode === '3d') {
-      // Focus the lowest floor of the journey: everything above ghosts, so the ribbon is never hidden.
-      const lowest = [...levels].sort((a, b) => (floorOf(station, a)?.zM ?? 0) - (floorOf(station, b)?.zM ?? 0))[0];
-      if (lowest) s.setActiveLevel(lowest);
+      // Focus the highest floor of the journey: floors above the focus are not drawn when
+      // the stack is closed, so every floor the route touches stays on screen.
+      const highest = [...levels].sort((a, b) => (floorOf(station, b)?.zM ?? 0) - (floorOf(station, a)?.zM ?? 0))[0];
+      if (highest) s.setActiveLevel(highest);
       engine.frame3(route.points, { minSpan: 60 });
     } else {
       const level = route.steps[0].levelId;
@@ -229,7 +241,7 @@ export function StationCanvas() {
     if (!step) return;
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
     let level = step.levelId;
-    if (s.viewMode === '3d' && step.toLevelId && zOf(step.toLevelId) < zOf(level)) level = step.toLevelId;
+    if (s.viewMode === '3d' && step.toLevelId && zOf(step.toLevelId) > zOf(level)) level = step.toLevelId;
     s.setActiveLevel(level);
     if (!follow || playing) return;
     const [a, b] = step.ptRange;

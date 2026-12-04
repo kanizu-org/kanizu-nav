@@ -5,8 +5,8 @@ import { useApp } from '../../state/store.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 
 /**
- * Thumb-zone search bar anchored at the top of the bottom sheet (Apple Maps / Google Maps pattern).
- * Stays mounted across `home` and `search` modes so tapping it expands the sheet to `full`
+ * The search field: at the top of the bottom sheet on a phone (inside thumb reach), at the
+ * top of the sidebar on desktop. Stays mounted across `home` and `search` modes so tapping it expands the sheet to `full`
  * with instant keyboard focus and zero visual jump.
  */
 export function SheetSearchBar() {

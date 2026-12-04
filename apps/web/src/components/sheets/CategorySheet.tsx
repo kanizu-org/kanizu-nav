@@ -3,8 +3,8 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { useCategoryResults, useCostOf } from '../../state/derived.ts';
-import { useApp, type SortKey } from '../../state/store.ts';
+import { effectiveSort, sortsFor, useCategoryResults, useCostOf, useHasPosition } from '../../state/derived.ts';
+import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
@@ -14,12 +14,14 @@ export function CategoryHeader() {
   const { t, locale } = useT();
   const category = useApp((s) => s.category);
   const filters = useApp((s) => s.filters);
-  const sort = useApp((s) => s.sort);
+  const storedSort = useApp((s) => s.sort);
+  const hasPosition = useHasPosition();
   const { setFilter, setSort, goHome } = useApp.getState();
   const results = useCategoryResults();
   if (!category) return null;
 
-  const sorts: SortKey[] = category === 'locker' ? ['near', 'vacancy', 'name'] : ['near', 'name'];
+  const sorts = sortsFor(category, hasPosition);
+  const sort = effectiveSort(storedSort, category, hasPosition);
   const sortLabel = { near: t('sortNear'), name: t('sortName'), vacancy: t('sortVacancy') }[sort];
   const hasHours = category === 'food' || category === 'shop' || category === 'info';
   const hasAccess = category === 'restroom';
@@ -28,7 +30,7 @@ export function CategoryHeader() {
     <div className="pb-2.5">
       <div className="flex items-center gap-2 pl-4 pr-2">
         <h1 className="sn-h1 flex-1 sn-clamp-1">{category === 'saved' ? t('mySpots') : t(CATEGORY_LABEL[category])}</h1>
-        <span className="sn-sub sn-num" aria-live="polite">
+        <span className="sn-sub sn-sign" aria-live="polite">
           {countLabel(results.length, locale)}
         </span>
         <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={goHome}>
@@ -36,31 +38,31 @@ export function CategoryHeader() {
         </IconButton>
       </div>
       <div className="sn-chips px-4 pt-2" role="group" aria-label={t('filters')} data-sheet-ignore>
-        <Chip flat icon={<ArrowUpDown size={14} strokeWidth={2.4} aria-hidden />} aria-label={`${t('sort')}: ${sortLabel}`} aria-pressed={undefined} onClick={() => setSort(sorts[(sorts.indexOf(sort) + 1) % sorts.length])}>
+        <Chip icon={<ArrowUpDown size={14} strokeWidth={2.4} aria-hidden />} aria-label={`${t('sort')}: ${sortLabel}`} aria-pressed={undefined} disabled={sorts.length < 2} onClick={() => setSort(sorts[(sorts.indexOf(sort) + 1) % sorts.length])}>
           {sortLabel}
         </Chip>
-        <Chip flat active={filters.thisFloor} onClick={() => setFilter('thisFloor', !filters.thisFloor)}>
+        <Chip active={filters.thisFloor} onClick={() => setFilter('thisFloor', !filters.thisFloor)}>
           {t('onThisFloor')}
         </Chip>
         {category === 'locker' && (
-          <Chip flat active={filters.vacant} onClick={() => setFilter('vacant', !filters.vacant)}>
+          <Chip active={filters.vacant} onClick={() => setFilter('vacant', !filters.vacant)}>
             {t('filterVacant')}
           </Chip>
         )}
         {hasHours && (
-          <Chip flat active={filters.open} onClick={() => setFilter('open', !filters.open)}>
+          <Chip active={filters.open} onClick={() => setFilter('open', !filters.open)}>
             {t('filterOpen')}
           </Chip>
         )}
         {hasAccess && (
-          <Chip flat active={filters.accessible} onClick={() => setFilter('accessible', !filters.accessible)}>
+          <Chip active={filters.accessible} onClick={() => setFilter('accessible', !filters.accessible)}>
             {t('filterAccessible')}
           </Chip>
         )}
-        <Chip flat active={filters.zone === 'unpaid'} onClick={() => setFilter('zone', filters.zone === 'unpaid' ? null : 'unpaid')}>
+        <Chip active={filters.zone === 'unpaid'} onClick={() => setFilter('zone', filters.zone === 'unpaid' ? null : 'unpaid')}>
           {t('unpaid')}
         </Chip>
-        <Chip flat active={filters.zone === 'paid'} onClick={() => setFilter('zone', filters.zone === 'paid' ? null : 'paid')}>
+        <Chip active={filters.zone === 'paid'} onClick={() => setFilter('zone', filters.zone === 'paid' ? null : 'paid')}>
           {t('paid')}
         </Chip>
       </div>

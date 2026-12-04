@@ -45,7 +45,7 @@ export function Segmented<V extends string>({
           <Toggle key={it.value} value={it.value} className="sn-seg__item" data-tone={it.tone} data-none={it.none} aria-label={it.ariaLabel}>
             {active && <motion.span layoutId={pillId} className="sn-seg__thumb" transition={SEG_SPRING} aria-hidden="true" />}
             <span className="sn-seg__label">{it.label}</span>
-            {it.detail != null && <span className="sn-seg__value sn-num">{it.detail}</span>}
+            {it.detail != null && <span className="sn-seg__value sn-sign">{it.detail}</span>}
           </Toggle>
         );
       })}

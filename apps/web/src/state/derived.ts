@@ -3,7 +3,7 @@ import { buildGuidance, type GuidedRoute } from '../domain/guidance.ts';
 import { lockerFree, openState } from '../domain/format.ts';
 import { costsFrom, findRoute } from '../domain/routing.ts';
 import type { L10n, Poi, RouteProfile, Station } from '../domain/types.ts';
-import { useApp, type CategoryKey, type Filters, type SortKey } from './store.ts';
+import { useApp, type CategoryKey, type Filters, type RouteEndpoint, type SortKey } from './store.ts';
 
 /* ───────────────────────────── walk costs ───────────────────────────── */
 
@@ -17,7 +17,26 @@ function getCosts(station: Station, from: number, blocked: string[]): Float64Arr
   return costs;
 }
 
-/** Walking cost in metres from "you are here" to a POI (Infinity when unreachable). */
+/** Whether the app knows where the traveller is. When it does not, no walking time is shown. */
+export function useHasPosition(): boolean {
+  return useApp((s) => s.positionAvailable);
+}
+
+/** An endpoint that cannot be resolved right now: unset, or "here" with no position fix. */
+const unresolved = (ep: RouteEndpoint | null, hasPosition: boolean) => !ep || (ep === 'here' && !hasPosition);
+
+/** Which end of the journey the planner still has to ask for. */
+export function useRouteNeeds(): { origin: boolean; destination: boolean } {
+  const routeFrom = useApp((s) => s.routeFrom);
+  const routeTo = useApp((s) => s.routeTo);
+  const hasPosition = useHasPosition();
+  return { origin: unresolved(routeFrom, hasPosition), destination: unresolved(routeTo, hasPosition) };
+}
+
+/**
+ * Walking cost in metres from "you are here" to a POI (Infinity when unreachable).
+ * Without a position fix it still orders lists consistently, but callers must not print it.
+ */
 export function useCostOf(): (poi: Poi) => number {
   const station = useApp((s) => s.station);
   const from = useApp((s) => s.hereNodeId);
@@ -96,8 +115,9 @@ export function useRouteSet(): RouteSet | null {
   const mapPin = useApp((s) => s.mapPin);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
+  const hasPosition = useHasPosition();
   return useMemo(() => {
-    if (!routeTo) return null;
+    if (unresolved(routeTo, hasPosition) || unresolved(routeFrom, hasPosition)) return null;
     const resolve = (ep: typeof routeFrom) => {
       if (ep === 'here') return { nodeId: hereNodeId, poi: null, name: HERE_NAME };
       if (ep === 'map' && mapPin) return { nodeId: mapPin.nodeId, poi: null, name: mapPinName(station, mapPin.levelId) };
@@ -105,10 +125,10 @@ export function useRouteSet(): RouteSet | null {
       return poi ? { nodeId: poi.nodeId, poi, name: poi.name } : null;
     };
     const fromR = resolve(routeFrom) ?? { nodeId: hereNodeId, poi: null, name: HERE_NAME };
-    const toR = resolve(routeTo);
+    const toR = resolve(routeTo!);
     if (!toR) return null;
     return getRouteSet(station, fromR.nodeId, fromR.poi, fromR.name, toR.nodeId, toR.poi, toR.name, blocked);
-  }, [station, routeTo, routeFrom, mapPin, hereNodeId, blocked]);
+  }, [station, routeTo, routeFrom, mapPin, hereNodeId, blocked, hasPosition]);
 }
 
 export type RouteTone = 'route' | 'stepfree' | 'stairs';
@@ -139,7 +159,7 @@ export function useActiveRoute(): ActiveRoute | null {
 
 export const ROUTE_COLOR: Record<RouteTone, { main: number; done: number; css: string }> = {
   route: { main: 0x1a73e8, done: 0x9abef2, css: 'var(--sn-color-route)' },
-  stepfree: { main: 0x0b7f6b, done: 0x9ccdc4, css: 'var(--sn-color-stepfree)' },
+  stepfree: { main: 0x17803f, done: 0xa5cfb4, css: 'var(--sn-color-stepfree)' },
   stairs: { main: 0xd07a00, done: 0xe6c48e, css: 'var(--sn-color-warn-fill)' },
 };
 
@@ -164,6 +184,17 @@ export function sortPois(pois: Poi[], sort: SortKey, costOf: (p: Poi) => number,
   return list;
 }
 
+/** "Nearest first" needs a position; without one the list falls back to name order. */
+export function sortsFor(category: CategoryKey | null, hasPosition: boolean): SortKey[] {
+  const sorts: SortKey[] = category === 'locker' ? ['near', 'vacancy', 'name'] : ['near', 'name'];
+  return hasPosition ? sorts : sorts.filter((s) => s !== 'near');
+}
+
+export function effectiveSort(sort: SortKey, category: CategoryKey | null, hasPosition: boolean): SortKey {
+  const sorts = sortsFor(category, hasPosition);
+  return sorts.includes(sort) ? sort : sorts[sorts.length - 1];
+}
+
 export function poisOfCategory(station: Station, category: CategoryKey, saved: string[]): Poi[] {
   if (category === 'saved') return saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
   return station.pois.filter((p) => p.category === category);
@@ -179,10 +210,12 @@ export function useCategoryResults(): Poi[] {
   const activeLevel = useApp((s) => s.activeLevel);
   const locale = useApp((s) => s.locale);
   const costOf = useCostOf();
+  const hasPosition = useHasPosition();
   return useMemo(() => {
     if (!category) return [];
-    return sortPois(applyFilters(poisOfCategory(station, category, saved), filters, activeLevel), sort, costOf, locale);
-  }, [station, category, filters, sort, saved, locale, costOf, activeLevel]);
+    const by = effectiveSort(sort, category, hasPosition);
+    return sortPois(applyFilters(poisOfCategory(station, category, saved), filters, activeLevel), by, costOf, locale);
+  }, [station, category, filters, sort, saved, locale, costOf, activeLevel, hasPosition]);
 }
 
 export function floorOf(station: Station, levelId: string) {

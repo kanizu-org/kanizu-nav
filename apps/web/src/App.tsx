@@ -1,11 +1,12 @@
 import { MotionConfig } from 'motion/react';
-import { useCallback, useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { Toaster } from 'sonner';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
 import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
 import { TopBar } from './components/chrome/TopBar.tsx';
+import { Sidebar } from './components/layout/Sidebar.tsx';
 import { FloorRail } from './components/map/FloorRail.tsx';
-import { MapControls } from './components/map/MapControls.tsx';
+import { MapCluster, MapControls } from './components/map/MapControls.tsx';
 import { MarkersLayer } from './components/map/MarkersLayer.tsx';
 import { StationCanvas } from './components/map/StationCanvas.tsx';
 import { CategoryBody, CategoryHeader } from './components/sheets/CategorySheet.tsx';
@@ -21,7 +22,8 @@ import { engineRef } from './scene/engineRef.ts';
 import { useActiveRoute } from './state/derived.ts';
 import { useApp, type SheetMode } from './state/store.ts';
 
-const WIDE = '(min-width: 820px)';
+/** One breakpoint: below it the phone layout (bottom sheet), from it up the desktop layout (sidebar). */
+const WIDE = '(min-width: 768px)';
 const wideQuery = typeof window !== 'undefined' ? window.matchMedia(WIDE) : null;
 function useWide() {
   return useSyncExternalStore(
@@ -34,12 +36,15 @@ function useWide() {
   );
 }
 
-/** Height of the minimal floating top chrome above the sheet at "full", per mode. */
-const TOP_INSET: Record<SheetMode, number> = { home: 64, search: 64, category: 64, detail: 64, route: 118, nav: 106 };
-/** How much of the top of the map is covered by chrome — the camera keeps subjects below it. */
+/** Phone: how much of the top of the map the chrome covers, per mode — the sheet stops below it and the camera keeps subjects under it. */
 const TOP_PAD: Record<SheetMode, number> = { home: 64, search: 64, category: 64, detail: 64, route: 118, nav: 106 };
+/** …and once a route exists the endpoints fold to one line. */
+const TOP_PAD_ROUTE_FOLDED = 72;
 
+/** Right-hand reserve for the floor rail (phone) or the control cluster (desktop). */
 const RAIL_PAD = 68;
+const CLUSTER_PAD = 84;
+const SIDEBAR_W = 392;
 
 const SHEETS: Record<SheetMode, { header: ReactNode; body: ReactNode }> = {
   home: { header: <HomeHeader />, body: <HomeBody /> },
@@ -59,6 +64,10 @@ export function App() {
   const contentKey = useApp((s) => `${s.mode}:${s.selectedPoiId ?? ''}:${s.category ?? ''}:${s.routeTo ?? ''}:${s.profile}`);
   const active = useActiveRoute();
   const wide = useWide();
+  const collapsed = useApp((s) => s.sidebarCollapsed);
+  const selectedPoiId = useApp((s) => s.selectedPoiId);
+  const endpointsOpen = useApp((s) => s.endpointsOpen);
+  const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
   const rideRef = useRef<HTMLDivElement>(null);
 
   // Guidance can never outlive its route: if an outage removes it, fall back to the planner,
@@ -94,14 +103,14 @@ export function App() {
     el.style.visibility = over >= 1 ? 'hidden' : 'visible';
   }, []);
 
+  // The camera keeps its subject clear of whatever covers the map. On desktop that is the
+  // sidebar: collapsing it glides the left padding to zero, so the station re-centres.
   const target = useRef({ visible: 180, half: 340 });
   const applyPadding = useCallback(() => {
-    const s = useApp.getState();
     const { visible, half } = target.current;
-    // right: the floor rail; left (wide screens): the sheet column
-    if (wideQuery?.matches) engineRef.current?.setPadding(64, 0, 456, RAIL_PAD);
-    else engineRef.current?.setPadding(TOP_PAD[s.mode], Math.min(visible, half), 0, RAIL_PAD);
-  }, []);
+    if (wide) engineRef.current?.setPadding(16, 16, collapsed ? 0 : SIDEBAR_W, CLUSTER_PAD);
+    else engineRef.current?.setPadding(topPad, Math.min(visible, half), 0, RAIL_PAD);
+  }, [wide, collapsed, topPad]);
   const onTarget = useCallback(
     (visible: number, m: SheetMetrics) => {
       target.current = { visible, half: m.half };
@@ -109,48 +118,59 @@ export function App() {
     },
     [applyPadding],
   );
-  useEffect(applyPadding, [applyPadding, mode, wide]);
+  useEffect(applyPadding, [applyPadding]);
+
+  // Anything that puts new content in the panel opens it again.
+  useEffect(() => {
+    if (useApp.getState().sidebarCollapsed) useApp.getState().setSidebarCollapsed(false);
+  }, [mode, selectedPoiId, mapPick]);
 
   const sheet = SHEETS[mode];
   const browseMode = mode === 'home' || mode === 'search';
 
-  const sheetHeader = browseMode ? (
-    <div>
-      <SheetSearchBar />
-      <div key={mode}>{sheet.header}</div>
-    </div>
-  ) : (
-    <div key={mode}>{sheet.header}</div>
-  );
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)}>
+      <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
         <StationCanvas />
         <MarkersLayer />
-        <FloorRail />
-        <MapControls ref={rideRef} />
-        <BottomSheet
-          detent={detent}
-          onDetentChange={setDetent}
-          topInset={TOP_INSET[mode]}
-          contentKey={contentKey}
-          label={t('sheetLabel')}
-          handleLabel={t('sheetHandle')}
-          header={sheetHeader}
-          onMove={onMove}
-          onTarget={onTarget}
-        >
-          <div key={mode} className="sn-swap">
-            {sheet.body}
-          </div>
-        </BottomSheet>
-        <TopBar />
+        {wide ? (
+          <>
+            <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />
+            <MapCluster />
+          </>
+        ) : (
+          <>
+            <FloorRail />
+            <MapControls ref={rideRef} />
+            <BottomSheet
+              detent={detent}
+              onDetentChange={setDetent}
+              topInset={topPad}
+              contentKey={contentKey}
+              label={t('sheetLabel')}
+              handleLabel={t('sheetHandle')}
+              header={
+                <div>
+                  {browseMode && <SheetSearchBar />}
+                  <div key={mode}>{sheet.header}</div>
+                </div>
+              }
+              onMove={onMove}
+              onTarget={onTarget}
+            >
+              <div key={mode} className="sn-swap">
+                {sheet.body}
+              </div>
+            </BottomSheet>
+            <TopBar />
+          </>
+        )}
         <MenuDrawer />
         <DropOverlay />
         <Toaster
           position="top-center"
-          offset={{ top: 'calc(env(safe-area-inset-top, 0px) + 66px)' }}
+          offset={{ top: 'calc(env(safe-area-inset-top, 0px) + 16px)' }}
           mobileOffset={{ top: 'calc(env(safe-area-inset-top, 0px) + 66px)' }}
           visibleToasts={2}
           duration={2600}

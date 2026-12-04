@@ -51,6 +51,10 @@ export interface FloorPlan {
   tracks: TrackPlan[];
   /** Tactile paving strip centre-lines. */
   tactile: [number, number, number, number][];
+  /** Moving walkways: a belt between two points on this floor. */
+  walkways?: { id: string; from: [number, number]; to: [number, number]; widthM: number }[];
+  /** Platform-edge boarding marks (wheelchair door positions), painted on the slab. */
+  boarding?: [number, number][];
   /** Slab thickness override; platforms read thicker. */
   slabM?: number;
 }

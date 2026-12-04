@@ -239,7 +239,6 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
       group: scene as THREE.Group,
       local: false,
       fadeMaterials: materials,
-      outline: null,
       pickables: meshes,
       labelAnchor,
     });

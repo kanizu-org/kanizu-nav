@@ -6,7 +6,6 @@ const button = cva('sn-btn', {
   variants: {
     variant: {
       primary: 'sn-btn--primary',
-      stepfree: 'sn-btn--stepfree',
       ink: 'sn-btn--ink',
       soft: 'sn-btn--soft',
       outline: 'sn-btn--outline',

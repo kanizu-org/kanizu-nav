@@ -1,12 +1,11 @@
 import { useMemo } from 'react';
 import { formatWalk } from '../../domain/format.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
-import { CAT_COLOR, catInk, CategoryIcon } from '../../icons/index.tsx';
+import { CATEGORY_ORDER, CategoryIcon, PoiTile } from '../../icons/index.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { floorShort, useCostOf } from '../../state/derived.ts';
+import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
-import { CHIP_ORDER } from '../chrome/CategoryChips.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
 import { PoiRow } from './PoiRow.tsx';
@@ -22,9 +21,9 @@ export function platformParts(p: Poi, locale: 'ja' | 'en') {
 }
 
 /**
- * Lives right beneath the Bottom Sheet Search Bar in `home` mode (thumb zone):
- *   1. Compact horizontal scrollable category pill chips
- *   2. Compact direction-based Platform Quick Cards
+ * Sits right under the search field in `home` mode:
+ *   1. the categories, as flat pictogram chips
+ *   2. the platforms, by direction, each on its line colour
  */
 export function HomeHeader() {
   const { t, locale } = useT();
@@ -32,46 +31,39 @@ export function HomeHeader() {
   const selectPoi = useApp((s) => s.selectPoi);
   const openCategory = useApp((s) => s.openCategory);
   const costOf = useCostOf();
+  const hasPosition = useHasPosition();
   const available = useMemo(() => new Set(station.pois.map((p) => p.category)), [station]);
-  const platforms = useMemo(
-    () => station.pois.filter((p) => p.category === 'platform').sort((a, b) => costOf(a) - costOf(b)),
-    [station, costOf],
-  );
+  const platforms = useMemo(() => {
+    const list = station.pois.filter((p) => p.category === 'platform');
+    // nearest first while we know where you are; by track number when we do not
+    return hasPosition ? list.sort((a, b) => costOf(a) - costOf(b)) : list.sort((a, b) => Number(platformParts(a, 'ja').track) - Number(platformParts(b, 'ja').track));
+  }, [station, costOf, hasPosition]);
 
   return (
     <div className="pb-2.5">
       <div className="sn-chips px-4 pb-2.5" role="group" aria-label={t('categories')} data-sheet-ignore>
-        {CHIP_ORDER.filter((c) => available.has(c)).map((c) => (
-          <Chip
-            key={c}
-            flat
-            className="sn-chip--thumb"
-            icon={<CategoryIcon category={c} size={13} />}
-            dotColor={CAT_COLOR[c]}
-            dotInk={catInk(c)}
-            onClick={() => openCategory(c)}
-          >
+        {CATEGORY_ORDER.filter((c) => available.has(c)).map((c) => (
+          <Chip key={c} icon={<CategoryIcon category={c} size={17} />} onClick={() => openCategory(c)}>
             {t(CATEGORY_LABEL[c])}
           </Chip>
         ))}
       </div>
 
       {platforms.length > 0 && (
-        <div className="sn-chips px-4" role="group" aria-label={t('platforms')} data-sheet-ignore>
+        <div className="sn-chips sn-linecards px-4" role="group" aria-label={t('platforms')} data-sheet-ignore>
           {platforms.map((p) => {
             const line = station.lines.find((l) => l.id === p.lineId);
-            const { track, direction } = platformParts(p, locale);
+            const { direction } = platformParts(p, locale);
             return (
               <button key={p.id} type="button" className="sn-linecard" onClick={() => selectPoi(p.id)} aria-label={p.name[locale]}>
-                <span className="sn-linebadge sn-num" style={{ color: line?.color ?? 'var(--sn-color-cat-platform)' }}>
-                  <span>{track || line?.symbol}</span>
-                </span>
+                <PoiTile poi={p} line={line} surface="list" size={34} />
                 <span className="min-w-0">
-                  <span className="block sn-row__title whitespace-nowrap">{direction}</span>
+                  {/* the card is a departure board: the destination alone, "for" is implied */}
+                  <span className="block sn-row__title truncate">{direction.replace(/^for\s+/, '')}</span>
                   <span className="flex items-center gap-1.5 sn-sub whitespace-nowrap">
                     <FloorTag>{floorShort(station, p.levelId)}</FloorTag>
-                    <span className="sn-num">{formatWalk(costOf(p), locale)}</span>
-                    {line && <span>· {line.name[locale]}</span>}
+                    {hasPosition && <span className="sn-sign">{formatWalk(costOf(p), locale)}</span>}
+                    {line && <span className="min-w-0 truncate">{line.name[locale]}</span>}
                   </span>
                 </span>
               </button>
@@ -94,11 +86,16 @@ export function HomeBody() {
   const selectPoi = useApp((s) => s.selectPoi);
   const openCategory = useApp((s) => s.openCategory);
   const costOf = useCostOf();
+  const hasPosition = useHasPosition();
 
-  const nearest = useMemo(
+  // One place per kind: the nearest while we have a position, the best-known one when we do not.
+  const picks = useMemo(
     () =>
-      NEAREST.map((c) => station.pois.filter((p) => p.category === c).sort((a, b) => costOf(a) - costOf(b))[0]).filter((p): p is Poi => !!p && Number.isFinite(costOf(p))),
-    [station, costOf],
+      NEAREST.map((c) => {
+        const list = station.pois.filter((p) => p.category === c && Number.isFinite(costOf(p)));
+        return hasPosition ? list.sort((a, b) => costOf(a) - costOf(b))[0] : list.sort((a, b) => b.priority - a.priority)[0];
+      }).filter((p): p is Poi => !!p),
+    [station, costOf, hasPosition],
   );
   const savedPois = saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
   const elevators = station.pois.filter((p) => p.category === 'elevator' && p.connectorId);
@@ -107,8 +104,8 @@ export function HomeBody() {
   return (
     <>
       <section className="pt-1">
-        <h2 className="sn-sec__title px-4">{t('nearby')}</h2>
-        {nearest.map((p) => (
+        <h2 className="sn-sec__title px-4">{hasPosition ? t('nearby') : t('nearbyNoGps')}</h2>
+        {picks.map((p) => (
           <PoiRow key={p.id} poi={p} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} />
         ))}
       </section>
@@ -130,16 +127,18 @@ export function HomeBody() {
       </section>
 
       {elevators.length > 0 && (
-        <section className="mt-5 px-4">
-          <h2 className="sn-sec__title">{t('facilityStatus')}</h2>
-          <button type="button" className="sn-card sn-statuscard" onClick={() => openCategory('elevator')}>
-            <span className="sn-statuscard__dot" data-tone={down.length ? 'danger' : 'ok'} aria-hidden="true" />
-            <span className="flex-1 min-w-0 text-left">
-              <span className="block sn-row__title">
-                {down.length ? `${down.map((p) => p.connectorId).join(' · ')} ${t('outOfService')}` : t('allElevatorsOk')}
-              </span>
+        <section className="mt-5">
+          <h2 className="sn-sec__title px-4">{t('facilityStatus')}</h2>
+          <button type="button" className="sn-row" onClick={() => openCategory('elevator')}>
+            <span className="sn-status-dot" data-tone={down.length ? 'danger' : 'ok'} aria-hidden="true" />
+            <span className="sn-row__main">
+              <span className="block sn-row__title">{down.length ? `${down.map((p) => p.connectorId).join(' · ')} ${t('outOfService')}` : t('allElevatorsOk')}</span>
               <span className="sn-sub">
-                {t('elevatorCount')} {elevators.length - down.length}/{elevators.length} {t('inService')}
+                {t('elevatorCount')}{' '}
+                <span className="sn-sign">
+                  {elevators.length - down.length}/{elevators.length}
+                </span>{' '}
+                {t('inService')}
               </span>
             </span>
           </button>

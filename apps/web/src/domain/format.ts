@@ -1,4 +1,4 @@
-import type { Hours, L10n, Locale, LockerInfo, Poi } from './types.ts';
+import type { Hours, L10n, Locale, LockerInfo, LockerRow, Poi } from './types.ts';
 import { WALK_SPEED_MPS } from './types.ts';
 
 export function walkMinutes(costM: number): number {
@@ -66,6 +66,16 @@ export function lockerFree(l: LockerInfo | undefined): number | null {
     }
   }
   return known ? sum : null;
+}
+
+/** One locker size at a glance: plenty, a few left (a quarter or less), none, or no live count. */
+export type LockerMark = 'ok' | 'few' | 'full' | 'unknown';
+
+export function lockerMark(row: Pick<LockerRow, 'free' | 'total'>, held = 0): LockerMark {
+  if (row.free == null) return 'unknown';
+  const free = Math.max(0, row.free - held);
+  if (free === 0) return 'full';
+  return free / row.total <= 0.25 ? 'few' : 'ok';
 }
 
 export function zoneLabel(poi: Pick<Poi, 'zone'>): L10n {

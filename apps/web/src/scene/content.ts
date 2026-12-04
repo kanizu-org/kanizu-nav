@@ -13,9 +13,9 @@ export interface FloorNode {
   /** true → modelled with y = 0 at the slab top; false → absolute elevations (GLB). */
   local: boolean;
   fadeMaterials: THREE.Material[];
-  /** Hairline slab outline shown while the floor is ghosted. */
-  outline: THREE.LineSegments | null;
   pickables: THREE.Object3D[];
+  /** Whether the slab covers this ENU point — lets the engine tell what an upper floor hides. */
+  covers?(x: number, y: number): boolean;
   /** ENU [x, y] edge point for floating 3D floor-slab pills. */
   labelAnchor: [number, number];
 }
