@@ -30,7 +30,7 @@ Before `kanizu` emits a `.knznav` archive (via desktop **Export → 3D Navigatio
    - Per-object triangle count `<= 5,000` (configurable), per-floor `.glb <= 5 MB`, total archive `<= 10 MB`, zero unexpected large raster textures;
    - Offenders reported with feature IDs & jump-to-map links before export completes.
 4. **Package Layout & `v1.1` Integrity Check:**
-   - All binary `STORE` entries (`.glb`, `.pmtiles`, `.png`) are **64-byte aligned** via ZIP local-header extra-field padding (recommended in `1.0`, **required in `1.1+`**) for zero-copy `mmap` reads on mobile.
+   - Every `STORE` entry (including `.glb`, `.pmtiles`, `.png`, and any other uncompressed ZIP member) must start on a **64-byte file offset boundary** (`payload_offset % 64 == 0`) via ZIP local-header extra-field padding (recommended in `1.0`, **required in `1.1+`**) for zero-copy `mmap` reads on mobile.
    - `manifest.json::content_hash` is populated (required in `1.1+`), and `frame` / `vertical_datum` match the exported 3D geometry convention (`"station-local-tp"` + `"TP"` by default).
    - Walking-graph connectors (elevators, escalators, stairs, fare gates) emit stable `asset_id` (and deterministic `key`), plus `fare_zone_id` and `indoor` attributes when authored in the station plan.
    - Output `manifest.json` and `network/graph.json` validate cleanly against [schemas/manifest.v1.schema.json](../schemas/manifest.v1.schema.json) and [schemas/graph.v1.schema.json](../schemas/graph.v1.schema.json).
@@ -40,12 +40,12 @@ Before `kanizu` emits a `.knznav` archive (via desktop **Export → 3D Navigatio
 
 ## 3. Versioning & Compatibility Policy
 
-- `manifest.json::schema_version` and `network/graph.json::schema_version` follow `1.x` semantic compatibility (`^1\.[0-9]+$`):
+- `manifest.json::schema_version` and `network/graph.json::schema_version` follow `1.x` semantic compatibility (`^1\.(0|[1-9][0-9]*)$`):
   - All existing `schema_version: "1.0"` packages remain 100% valid against `manifest.v1.schema.json` and `graph.v1.schema.json`.
   - Additive optional fields stay in `1.x` (native readers ignore unknown keys).
   - **`v1.1` additions (backward-compatible):**
     - `manifest.json`: requires `content_hash` (enforced via JSON Schema `if`/`then` for `schema_version` `1.1+`); adds optional `frame`, `vertical_datum`, `portals[]`, and per-floor `display_order` & `external_codes`.
     - `network/graph.json`: adds optional per-edge `asset_id`, `key`, `reversible`, `fare_zone_id`, `indoor`, `width_m`, and `door_hint`.
-    - ZIP archive: requires **64-byte alignment** for all `STORE` binary entries so quantized `int16` glTF accessors can be read zero-copy from `mmap` pages.
+    - ZIP archive: requires **64-byte alignment** (`payload_offset % 64 == 0`) on **every `STORE` entry** so quantized `int16` glTF accessors and other uncompressed buffers can be read zero-copy from `mmap` pages.
   - Breaking layout/field changes bump major (`"2.0"`).
 - Each `.knznav` carries `content_hash` (SHA-256 of canonical member hashes; optional in `1.0`, required in `1.1+`) so a backend CDN or app updater can check station freshness in one tiny index JSON (`catalog.json`) and download only stations that actually changed.

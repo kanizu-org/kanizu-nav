@@ -106,13 +106,14 @@ Maintaining two completely separate 3D rendering stacks (Metal/SceneKit on iOS a
 ## ADR-04 — CDN-Served Static Snapshots & `v0200 → vNext` Strangler Gateway
 
 ### Context
-The legacy `v0200` station-guide API uses form-encoded POST requests, `EPSG:3857` string coordinates, operator-specific `rflag` floor codes, and a caller `apiUserId` credential that must never be shipped in mobile binaries. Furthermore, direct mobile-to-upstream fan-out creates fragile runtime coupling during station rush-hour traffic spikes or upstream maintenance windows, and server-side routing exposes user indoor coordinates over the network.
+The legacy `v0200` station-guide API uses form-encoded POST requests, `EPSG:3857` string coordinates, operator-specific `rflag` floor codes, and a caller `apiUserId` credential that must never be shipped in production public mobile binaries. Furthermore, direct mobile-to-upstream fan-out creates fragile runtime coupling during station rush-hour traffic spikes or upstream maintenance windows, and server-side routing exposes user indoor coordinates over the network.
 
 ### Decision
 - **Strangler Gateway Stack (`nav-gateway`):**
   - Modular **Rust (`axum`) `nav-gateway`** service backed by **PostgreSQL** (alignment parameters, station metadata, publish audit log) and **zero-egress Object Storage + CDN**, accompanied by a **Next.js Ops Console** for previewing alignments, managing station rollouts, and publishing emergency facility overrides.
-- **Server-Side Credential Vaulting & Coordinate Normalization:**
-  - `apiUserId` and upstream endpoints are vaulted strictly server-side inside `nav-gateway` — mobile apps never talk directly to `v0200` and never embed upstream credentials.
+- **Server-Side Credential Vaulting, Feature-Flagged Direct Adapter & Coordinate Normalization:**
+  - **Production public apps always go through `nav-gateway`:** `apiUserId` and upstream `v0200` endpoints are vaulted strictly server-side inside `nav-gateway`, so public mobile/web app builds never talk directly to `v0200` and never embed upstream credentials.
+  - **Shared Rust `v0200` adapter (`docs/backend-provider-contract.md`):** The shared Rust `StationGuideApiProvider` (`v0200`) adapter described in [backend-provider-contract.md](backend-provider-contract.md)—which also backs `nav-gateway`'s upstream ingestion—remains available to clients **only behind an explicit feature flag** for **local dev/QA** or **operator-authorized private intranet deployments** (with runtime-injected config, never enabled in public app builds).
   - During ingestion, `nav-gateway` aligns upstream `v0200` facility/store coordinates into canonical `.knznav` WGS84/ENU space using a **per-station 2D Helmert transform verified by a `< 1 m` RMS CI gate**, with an **`rflag`-locked spatial snap fallback** (matching to the nearest canonical IMDF unit on the same floor) for legacy entries with low coordinate precision.
 - **CDN-Published Immutable Artifacts:**
   - `nav-gateway` publishes four clean static/semi-static artifacts directly to Object Storage/CDN:
@@ -126,7 +127,7 @@ The legacy `v0200` station-guide API uses form-encoded POST requests, `EPSG:3857
 
 ### Consequences
 - Horizontally scales to commuter rush-hour bursts at near-zero compute cost via CDN edge caching.
-- Eliminates credential leakage in mobile binaries and removes upstream latency from interactive routing.
+- Eliminates credential leakage in production public client builds and removes upstream latency from interactive routing.
 - Keeps user indoor location strictly on-device.
 
 ---
@@ -168,7 +169,7 @@ Execute delivery across **6 sequential-with-overlap blocks**, locking contracts 
 | **Block 1 — UI Workbench** | Mobile-first `React/TS` + `shadcn/ui` + CSS token prototype | Interactive search, POI chips, floor pill switcher, route bottom sheet, `Shortest`/`Fastest`/`StepFree` controls, bilingual `ja`/`en` flows, design-token parity | Multi-variant UI Arena evaluation against real `.knznav` synthetic/local fixtures; token spec frozen |
 | **Block 2 — `knz-core`** | Shared Rust package loader, graph router, POI search, FFI | Zero-copy 64-byte aligned `mmap` reader, `v1.0`/`v1.1` manifest+graph parser, local A* (`StepFreeBlockedByOutage`, `asset_id` masking, `fare_zone_id`, `indoor`), UniFFI + WASM bindings | Schema conformance tests, golden route & barrier-free safety test suite, `< 5 ms` FFI latency, `< 6 MB` staticlib budget check |
 | **Block 3 — `wgpu` Renderer Spike** | `knz-scene` + `knz-render` 2D/3D maquette renderer | `Palette::StaNavi` shading, depth-prepass single-layer ghosting, 2-pass mezzanine x-ray route ribbon, CPU R-tree `< 1 ms` picking, Android `GLES3` fallback | **Week-4 Kill Gate** on mid-range Android (`>= 50 fps p50`, `<= 25 ms p95`, `< 800 ms` cold open); Go on `wgpu` or execute Plan B (Metal + Filament on `knz-scene`) |
-| **Block 4 — `nav-gateway`** | Rust `axum` strangler gateway + CDN pipeline + Ops Console | Server-side `apiUserId` vaulting, per-station 2D Helmert alignment + `rflag`-locked snap fallback, signed `catalog.json`, `directory.json`, `overlay.json` (`valid_until`), Next.js Ops Console | `< 1 m` RMS Helmert CI gate, offline failover test under simulated upstream outage, zero secrets in client bundles |
+| **Block 4 — `nav-gateway`** | Rust `axum` strangler gateway + CDN pipeline + Ops Console | Server-side `apiUserId` vaulting, per-station 2D Helmert alignment + `rflag`-locked snap fallback, signed `catalog.json`, `directory.json`, `overlay.json` (`valid_until`), Next.js Ops Console | `< 1 m` RMS Helmert CI gate, offline failover test under simulated upstream outage, zero secrets in public client bundles |
 | **Block 5 — `knz-position`** | Tiered indoor positioning engine | Tier 0 manual/QR anchors, Tier 1 6-second train-piston barometer median filter + topology-locked HMM, Tier 2 BLE / Wi-Fi RTT / Apple Indoor provider trait | Recorded station walk & train-arrival pressure-spike replay benchmarks; zero false floor jumps under piston spikes |
 | **Block 6 — Native iOS/Android SDK + Accessibility Shell** | Production `SwiftUI` + `Jetpack Compose` layered SDKs | `KanizuNavCore`, `KanizuNavMap`, optional `KanizuNavUI`, `NSFileProtectionCompleteUntilFirstUserAuthentication`, `Arc` trip pinning, VoiceOver/TalkBack, Dynamic Type, App Clip build | `< 15 MB` iOS App Clip verification, background lock/resume `SIGBUS` stress test, full VoiceOver/TalkBack barrier-free walkthrough |
 
