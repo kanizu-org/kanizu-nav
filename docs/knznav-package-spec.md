@@ -44,7 +44,7 @@ Native mobile apps should not need PROJ or JGD2011 zone tables at runtime:
 
 - **2D IMDF (`imdf/*.geojson`) & Network (`network/graph.json`, `poi_index.json`):** Stored in **WGS84 (`EPSG:4326`)** `(lon, lat)` plus elevation `z_m` (metres above Tokyo Peil / local datum) — matching GPS, BLE, Wi-Fi RTT, and VPS indoor positioning natively.
 - **3D Meshes (`3d/**/*.glb`):** Stored in a **single local ENU (East-North-Up) metric frame** anchored at `manifest.anchor = { lon, lat, elev_m }`, with `tileset.json` carrying the exact ECEF 4×4 transform for globe viewers.
-- Converting between a user's `(lon, lat)` and the 3D scene's `(east_m, north_m)` at station scale (`< 2 km`) is a 3-line local tangent approximation accurate to sub-millimetre precision.
+- Converting between a user's `(lon, lat, elev_m)` and the 3D scene's `(east_m, north_m, up_m)` uses the closed-form zero-PROJ **WGS84 → ECEF → local ENU** transform anchored at `manifest.anchor` (sub-millimetre horizontal precision matching `tileset.json`, with `up_m = elev_m - anchor.elev_m` for station vertical alignment; see [backend-provider-contract.md](backend-provider-contract.md)).
 
 ## 3. Shared Identity Across 2D, 3D, and Routing
 
