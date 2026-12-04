@@ -7,10 +7,18 @@
  *     or escalators, and returns null when every elevator on the way is out.
  */
 import * as THREE from 'three';
+import { strToU8, zipSync } from 'fflate';
 import { sakuramachiCentral } from '../src/data/sakuramachi.ts';
 import { findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
-import { attachCirculationScene, attachContextScene, deduplicateFloors, mapPoiCategory } from '../src/knznav/loader.ts';
+import {
+  attachCirculationScene,
+  attachContextScene,
+  deduplicateFloors,
+  loadKnznav,
+  mapPoiCategory,
+  prepareSceneObject,
+} from '../src/knznav/loader.ts';
 import { graphV1Schema, manifestV1Schema } from '../src/knznav/schema.ts';
 import { makeEnuProjector } from '../src/lib/geo.ts';
 import { STR } from '../src/i18n/strings.ts';
@@ -490,7 +498,153 @@ console.log('\n11. .knznav real-package loader helpers (dedup, context_glb, circ
     fail('unspecified category with restroom.wheelchair icon_id must populate restroom flags');
   }
 
-  if (failures === beforeLoader) console.log('  ✓ floor deduplication, context_glb, circulation, and POI category mapping passed');
+  // 11e. prepareSceneObject() remaps aliased userData.level_id & userData.levelId on child nodes
+  {
+    const remap = (id: string) => dedup.levelAlias.get(id) ?? id;
+    const floorRoot = new THREE.Group();
+    floorRoot.userData.levelId = b2Canonical;
+    const subGroup = new THREE.Group();
+    subGroup.userData.level_id = 'bldg-b-b2';
+    const childMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    childMesh.userData = { level_id: 'bldg-b-b2', levelId: 'bldg-c-b2', unit_id: 'syn-unit-1' };
+    subGroup.add(childMesh);
+    floorRoot.add(subGroup);
+
+    const unitMeshes = new Map<string, THREE.Mesh[]>();
+    prepareSceneObject(floorRoot, unitMeshes, remap);
+    if (subGroup.userData.level_id !== b2Canonical) {
+      fail(`prepareSceneObject must remap group userData.level_id to ${b2Canonical}, got ${subGroup.userData.level_id}`);
+    }
+    if (childMesh.userData.level_id !== b2Canonical || childMesh.userData.levelId !== b2Canonical) {
+      fail(
+        `prepareSceneObject must remap mesh userData.level_id/levelId to ${b2Canonical}, got ${JSON.stringify(childMesh.userData)}`,
+      );
+    }
+    if (unitMeshes.get('syn-unit-1')?.length !== 1) {
+      fail('prepareSceneObject must index unit meshes');
+    }
+  }
+
+  // 11f. End-to-end loadKnznav() with root-level graph.json & poi_index.json, ./-prefixed entries,
+  //      skipped unreferenced files, and child GLB userData.level_id / levelId remapping
+  {
+    const makeMinimalGlb = (nodes: { name: string; mesh?: number; extras?: Record<string, unknown> }[]): Uint8Array => {
+      const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+      const binRaw = new Uint8Array(positions.buffer);
+      const binPad = (4 - (binRaw.byteLength % 4)) % 4;
+      const binChunkLen = binRaw.byteLength + binPad;
+      const gltfJson = JSON.stringify({
+        asset: { version: '2.0' },
+        scene: 0,
+        scenes: [{ nodes: nodes.map((_, i) => i) }],
+        nodes,
+        meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+        buffers: [{ byteLength: binRaw.byteLength }],
+        bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: binRaw.byteLength, target: 34962 }],
+        accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] }],
+      });
+      const jsonRaw = strToU8(gltfJson);
+      const jsonPad = (4 - (jsonRaw.byteLength % 4)) % 4;
+      const jsonChunkLen = jsonRaw.byteLength + jsonPad;
+      const totalLen = 12 + 8 + jsonChunkLen + 8 + binChunkLen;
+      const out = new Uint8Array(totalLen);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, 0x46546c67, true); // 'glTF'
+      dv.setUint32(4, 2, true);
+      dv.setUint32(8, totalLen, true);
+      dv.setUint32(12, jsonChunkLen, true);
+      dv.setUint32(16, 0x4e4f534a, true); // 'JSON'
+      out.set(jsonRaw, 20);
+      for (let i = 0; i < jsonPad; i++) out[20 + jsonRaw.byteLength + i] = 0x20;
+      const binOffset = 20 + jsonChunkLen;
+      dv.setUint32(binOffset, binChunkLen, true);
+      dv.setUint32(binOffset + 4, 0x004e4942, true); // 'BIN\0'
+      out.set(binRaw, binOffset + 8);
+      return out;
+    };
+
+    const floorGlb = makeMinimalGlb([
+      { name: 'unit-snake', mesh: 0, extras: { level_id: 'bldg-b-b2', unit_id: 'u-snake' } },
+      { name: 'unit-camel', mesh: 0, extras: { levelId: 'bldg-c-b2', unitId: 'u-camel' } },
+    ]);
+    const synManifest = {
+      schema_version: '1.0',
+      station_id: 'syn-root-paths',
+      name: { ja: '合成駅', en: 'Synthetic Hub' },
+      generated_at: '2026-12-04T00:00:00Z',
+      anchor: { lon: 141.25, lat: 34.25, elev_m: 0 },
+      floors: [
+        { level_id: 'bldg-a-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: 'floors/b2f.glb' },
+        { level_id: 'bldg-b-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: './floors/b2f.glb' },
+        { level_id: 'bldg-c-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: 'floors/b2f.glb' },
+      ],
+      entries: {
+        network_graph: 'graph.json',
+        poi_index: './poi_index.json',
+      },
+      credits: ['Synthetic test'],
+    };
+    const synGraph = {
+      schema_version: '1.0',
+      nodes: [
+        { id: 0, lon: 141.25, lat: 34.25, level_id: 'bldg-b-b2', z_m: -9, kind: 'entrance' },
+        { id: 1, lon: 141.2501, lat: 34.25, level_id: 'bldg-c-b2', z_m: -9, kind: 'walk' },
+      ],
+      edges: [{ id: 0, from: 0, to: 1, cost_m: 10, step_free: true, one_way: false }],
+    };
+    const synPois = [
+      {
+        poi_id: 'poi-syn-1',
+        name: { ja: 'コインロッカー', en: 'Coin Locker' },
+        category: 'coinlocker',
+        level_id: 'bldg-c-b2',
+        nearest_node_id: 1,
+      },
+    ];
+    const zipBytes = zipSync({
+      './manifest.json': strToU8(JSON.stringify(synManifest)),
+      './graph.json': strToU8(JSON.stringify(synGraph)),
+      'poi_index.json': strToU8(JSON.stringify(synPois)),
+      './floors/b2f.glb': [floorGlb, { level: 0 }],
+      'imdf/unit.geojson': strToU8('not-needed-imdf-payload'),
+      '3d/unreferenced.glb': strToU8('not-a-valid-glb-and-should-be-skipped'),
+    });
+    const zipBuf = zipBytes.buffer.slice(zipBytes.byteOffset, zipBytes.byteOffset + zipBytes.byteLength) as ArrayBuffer;
+    const loaded = await loadKnznav(zipBuf);
+    if (loaded.station.floors.length !== 1 || loaded.station.floors[0].levelId !== 'bldg-a-b2') {
+      fail(`expected 1 canonical floor bldg-a-b2 from synthetic .knznav, got ${JSON.stringify(loaded.station.floors)}`);
+    }
+    if (loaded.station.graph.nodes.some((n) => n.levelId !== 'bldg-a-b2')) {
+      fail('all graph nodes in synthetic .knznav must remap to canonical levelId');
+    }
+    if (loaded.station.pois.length !== 1 || loaded.station.pois[0].levelId !== 'bldg-a-b2') {
+      fail(`expected 1 POI on canonical levelId bldg-a-b2, got ${JSON.stringify(loaded.station.pois)}`);
+    }
+    let foundSnake = false;
+    let foundCamel = false;
+    loaded.content.floors[0].group.traverse((o) => {
+      if (o.name === 'unit-snake') {
+        foundSnake = true;
+        if (o.userData.level_id !== 'bldg-a-b2') {
+          fail(`GLB child unit-snake userData.level_id must remap to bldg-a-b2, got ${o.userData.level_id}`);
+        }
+      }
+      if (o.name === 'unit-camel') {
+        foundCamel = true;
+        if (o.userData.levelId !== 'bldg-a-b2') {
+          fail(`GLB child unit-camel userData.levelId must remap to bldg-a-b2, got ${o.userData.levelId}`);
+        }
+      }
+    });
+    if (!foundSnake || !foundCamel) {
+      fail(`expected both GLB child meshes (unit-snake, unit-camel) in loaded floor group`);
+    }
+    loaded.content.dispose();
+  }
+
+  if (failures === beforeLoader) {
+    console.log('  ✓ floor deduplication, context_glb, circulation, categories, manifest-driven unzip, and child levelId remapping passed');
+  }
 }
 
 console.log(failures ? `\n${failures} failure(s)\n` : '\nAll checks passed.\n');

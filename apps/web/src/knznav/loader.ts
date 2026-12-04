@@ -6,7 +6,7 @@
  * POI index into the package's local ENU frame, and hands each per-floor GLB to Three.js.
  */
 import * as THREE from 'three';
-import { unzip, strFromU8, type Unzipped } from 'fflate';
+import { unzip, strFromU8, type AsyncUnzipOptions, type Unzipped } from 'fflate';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { makeEnuProjector } from '../lib/geo.ts';
@@ -140,7 +140,8 @@ export function deduplicateFloors(
   const levelAlias = new Map<string, string>();
 
   for (const f of sorted) {
-    const key = `${f.glb_path}\0${Math.round(f.z_m * 1000)}`;
+    const glbPath = normZipPath(f.glb_path);
+    const key = `${glbPath}\0${Math.round(f.z_m * 1000)}`;
     const existing = byKey.get(key);
     if (existing) {
       levelAlias.set(f.level_id, existing.floor.levelId);
@@ -156,7 +157,7 @@ export function deduplicateFloors(
     };
     const entry: CanonicalFloorEntry = {
       floor,
-      glbPath: f.glb_path,
+      glbPath,
       rawZM: f.z_m,
       rawLevelIds: [f.level_id],
     };
@@ -378,26 +379,90 @@ export function attachCirculationScene(
   return connectors;
 }
 
-function unzipAsync(data: Uint8Array): Promise<Unzipped> {
+export function normZipPath(p: string): string {
+  return p.replace(/^(?:\.\/)+/, '');
+}
+
+function getEntry(files: Unzipped, path: string): Uint8Array | undefined {
+  return files[normZipPath(path)];
+}
+
+function unzipAsync(data: Uint8Array, opts: AsyncUnzipOptions): Promise<Unzipped> {
   return new Promise((resolve, reject) =>
-    unzip(
-      data,
-      {
-        filter: (file) => file.name === 'manifest.json' || file.name.startsWith('network/') || file.name.endsWith('.glb'),
-      },
-      (err, files) => (err ? reject(new Error(`Archive is not a valid ZIP/.knznav (${err.message})`)) : resolve(files)),
-    ),
+    unzip(data, opts, (err, files) => {
+      if (err) {
+        reject(new Error(`Archive is not a valid ZIP/.knznav (${err.message})`));
+        return;
+      }
+      const normalized: Unzipped = {};
+      for (const [key, value] of Object.entries(files)) {
+        normalized[normZipPath(key)] = value;
+      }
+      resolve(normalized);
+    }),
   );
 }
 
 function readJson(files: Unzipped, path: string): unknown {
-  const entry = files[path];
+  const entry = getEntry(files, path);
   if (!entry) throw new Error(`Missing required entry: ${path}`);
   try {
     return JSON.parse(strFromU8(entry));
   } catch {
     throw new Error(`Malformed JSON in ${path}`);
   }
+}
+
+export function prepareSceneObject(
+  scene: THREE.Object3D,
+  unitMeshes?: Map<string, THREE.Mesh[]>,
+  remapLevel?: (id: string) => string,
+): { materials: THREE.Material[]; meshes: THREE.Mesh[] } {
+  const cloned = new Map<THREE.Material, THREE.Material>();
+  const meshes: THREE.Mesh[] = [];
+  // Per-floor material instances so each floor can ghost independently.
+  const swap = (m: THREE.Material) => {
+    let c = cloned.get(m);
+    if (!c) {
+      c = m.clone();
+      c.userData.baseOpacity = m.opacity;
+      cloned.set(m, c);
+    }
+    return c;
+  };
+  scene.traverse((o) => {
+    if (remapLevel && o.userData) {
+      if (typeof o.userData.level_id === 'string') o.userData.level_id = remapLevel(o.userData.level_id);
+      if (typeof o.userData.levelId === 'string') o.userData.levelId = remapLevel(o.userData.levelId);
+    }
+    const line = o as THREE.Line;
+    if (line.isLine) {
+      // Edge lines fade with their floor but are never tap targets or shadow casters.
+      line.material = Array.isArray(line.material) ? line.material.map(swap) : swap(line.material);
+      line.userData.noShadow = true;
+      return;
+    }
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    meshes.push(mesh);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.material = Array.isArray(mesh.material) ? mesh.material.map(swap) : swap(mesh.material);
+    if (unitMeshes) {
+      let p: THREE.Object3D | null = mesh;
+      while (p) {
+        const unit = (p.userData.unit_id ?? p.userData.unitId) as string | undefined;
+        if (unit) {
+          const list = unitMeshes.get(unit) ?? [];
+          list.push(mesh);
+          unitMeshes.set(unit, list);
+          break;
+        }
+        p = p.parent;
+      }
+    }
+  });
+  return { materials: [...cloned.values()], meshes };
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
@@ -413,11 +478,14 @@ function l10n(v: unknown, fallback: string): L10n {
 export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackage> {
   const buffer = file instanceof ArrayBuffer ? file : await file.arrayBuffer();
   if (buffer.byteLength < 22) throw new Error('File is empty or truncated');
-  const files = await unzipAsync(new Uint8Array(buffer));
+  const bytes = new Uint8Array(buffer);
   const warnings: string[] = [];
 
-  /* ── manifest (v1.0 & v1.1 Zod validation) ── */
-  const rawManifest = readJson(files, 'manifest.json');
+  /* ── Step 1: extract & validate manifest.json only (v1.0 & v1.1 Zod validation) ── */
+  const manifestFiles = await unzipAsync(bytes, {
+    filter: (f) => normZipPath(f.name) === 'manifest.json',
+  });
+  const rawManifest = readJson(manifestFiles, 'manifest.json');
   const parsedManifest = manifestV1Schema.safeParse(rawManifest);
   if (!parsedManifest.success) {
     throw new Error(formatValidationError('manifest.json', parsedManifest.error));
@@ -429,6 +497,19 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
   const { floors, entries: canonicalFloors, levelAlias } = deduplicateFloors(manifest.floors, manifest.anchor.elev_m);
   const remapLevel = (id: string) => levelAlias.get(id) ?? id;
   const levelIds = new Set(floors.map((f) => f.levelId));
+
+  /* ── Step 2: extract only manifest-referenced entries (skip unused imdf/* and unreferenced GLBs) ── */
+  const neededPaths = new Set<string>([
+    normZipPath(manifest.entries.network_graph),
+    normZipPath(manifest.entries.poi_index),
+  ]);
+  if (manifest.entries.circulation_glb) neededPaths.add(normZipPath(manifest.entries.circulation_glb));
+  if (manifest.entries.context_glb) neededPaths.add(normZipPath(manifest.entries.context_glb));
+  for (const entry of canonicalFloors) neededPaths.add(normZipPath(entry.glbPath));
+
+  const files = await unzipAsync(bytes, {
+    filter: (f) => neededPaths.has(normZipPath(f.name)),
+  });
 
   /* ── walking graph (v1.0 & v1.1 Zod validation) ── */
   const rawGraph = readJson(files, manifest.entries.network_graph);
@@ -566,7 +647,7 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
   const gltf = new GLTFLoader();
   gltf.setMeshoptDecoder(MeshoptDecoder);
   const parse = async (path: string) => {
-    const entry = files[path];
+    const entry = getEntry(files, path);
     if (!entry) return null;
     // GLB entries are STOREd, so this slice is a straight byte-range copy.
     const ab = entry.buffer.slice(entry.byteOffset, entry.byteOffset + entry.byteLength) as ArrayBuffer;
@@ -578,47 +659,7 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
   root.add(circulation);
   const unitMeshes = new Map<string, THREE.Mesh[]>();
 
-  const prepare = (scene: THREE.Object3D): { materials: THREE.Material[]; meshes: THREE.Mesh[] } => {
-    const cloned = new Map<THREE.Material, THREE.Material>();
-    const meshes: THREE.Mesh[] = [];
-    // Per-floor material instances so each floor can ghost independently.
-    const swap = (m: THREE.Material) => {
-      let c = cloned.get(m);
-      if (!c) {
-        c = m.clone();
-        c.userData.baseOpacity = m.opacity;
-        cloned.set(m, c);
-      }
-      return c;
-    };
-    scene.traverse((o) => {
-      const line = o as THREE.Line;
-      if (line.isLine) {
-        // Edge lines fade with their floor but are never tap targets or shadow casters.
-        line.material = Array.isArray(line.material) ? line.material.map(swap) : swap(line.material);
-        line.userData.noShadow = true;
-        return;
-      }
-      const mesh = o as THREE.Mesh;
-      if (!mesh.isMesh) return;
-      meshes.push(mesh);
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      mesh.material = Array.isArray(mesh.material) ? mesh.material.map(swap) : swap(mesh.material);
-      let p: THREE.Object3D | null = mesh;
-      while (p) {
-        const unit = (p.userData.unit_id ?? p.userData.unitId) as string | undefined;
-        if (unit) {
-          const list = unitMeshes.get(unit) ?? [];
-          list.push(mesh);
-          unitMeshes.set(unit, list);
-          break;
-        }
-        p = p.parent;
-      }
-    });
-    return { materials: [...cloned.values()], meshes };
-  };
+  const prepare = (scene: THREE.Object3D) => prepareSceneObject(scene, unitMeshes, remapLevel);
 
   const floorNodes: FloorNode[] = [];
   const floorTargets: { node: FloorNode; ordinal: number; rawZM: number }[] = [];
