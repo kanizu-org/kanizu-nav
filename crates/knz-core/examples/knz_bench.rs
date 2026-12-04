@@ -136,6 +136,7 @@ struct Report {
     size_mib: f64,
     schema: String,
     counts: String,
+    connectors: String,
     load_full_ms: f64,
     load_index_ms: f64,
     load_none_ms: f64,
@@ -501,6 +502,17 @@ fn bench(source: &Source) -> Report {
         graph.assets().iter().filter(|a| a.connector.is_some()).count()
     );
 
+    let anonymous = graph.anonymous_connectors();
+    let elevators = || graph.assets().iter().enumerate().filter(|(_, a)| a.connector == Some(ConnectorKind::Elevator));
+    report.connectors = format!(
+        "{} elevators, {} of them with more than one segment (one wait per ride); {} connector/gate edges ({} elevator) in {} assets have no id a server overlay can target",
+        elevators().count(),
+        elevators().filter(|&(asset, _)| graph.asset_edges(asset as u32).len() > 1).count(),
+        anonymous.edges,
+        anonymous.elevator_edges,
+        anonymous.assets
+    );
+
     verify_meshes(&pkg, source, &mut report);
     let mut rng = Rng::new(0x5EED ^ graph.node_count() as u64);
     let pairs = multi_floor_pairs(&pkg, &mut rng);
@@ -541,6 +553,7 @@ fn main() {
         println!("## {} ({:.0} MiB)", report.label, report.size_mib);
         println!("- schema: {}", report.schema);
         println!("- graph: {}", report.counts);
+        println!("- connectors: {}", report.connectors);
         println!(
             "- open + index: {:.1} ms full verify, {:.1} ms index verify (trusted reopen), {:.1} ms no hashing",
             report.load_full_ms, report.load_index_ms, report.load_none_ms

@@ -77,9 +77,19 @@ KnzStatus knz_package_glb(const KnzPackage *package, const char *path, KnzSlice 
 KnzSession *knz_session_new(const KnzPackage *package);
 void knz_session_free(KnzSession *session);
 
+/* Stages a newer package for `session` without disturbing the trip in
+ * progress. `out` receives {"staged", "fence"}; "staged" is false when
+ * `package` is not a newer load than the session already has. Swap it in
+ * between trips with the "package.commit_staged" method. */
+KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage *package, KnzBuffer *out);
+
 /*
  * Methods (payload → result), all JSON:
  *   "session.fence"            —                                   → {package_generation, overlay_revision}
+ *   "package.commit_staged"    —                                   → {committed, fence}; on commit the fence moves to
+ *                                                                    the new package, the active guidance ends, the
+ *                                                                    traveller's own blocks carry over and the server
+ *                                                                    overlay must be applied again
  *   "overlay.apply"            server overlay.json, verbatim       → apply report + fence
  *   "overlay.status"           {now_unix_ms}                       → {freshness, stale, age_ms, ...}
  *   "asset.block"              {asset_id}                          → {asset_id, blocked, fence}

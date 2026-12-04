@@ -10,12 +10,17 @@
 //! already running finish on the package they started with, and the next
 //! session picks up the new one.
 //!
+//! A long-lived session takes an update without being rebuilt:
+//! [`NavSession::stage_package_update`] parks the new package beside the
+//! trip in progress, and [`NavSession::commit_staged_package`] swaps it in
+//! between trips.
+//!
 //! # Fencing
 //!
 //! Every result carries a [`Fence`] `(package_generation, overlay_revision)`.
 //! A consumer holding a result checks [`NavSession::is_current`] (or routes
-//! callbacks through a [`FenceGate`]) and drops anything computed against a
-//! package or overlay that has since been replaced.
+//! callbacks through a [`FenceTracker`]) and drops anything computed against
+//! a package or overlay that has since been replaced.
 
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -31,6 +36,8 @@ pub struct NavSession {
     pkg: Arc<LoadedPackage>,
     mask: GraphOverlayMask,
     scratch: RouteScratch,
+    /// A newer package waiting for the next session boundary.
+    staged: Option<Arc<LoadedPackage>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +71,59 @@ impl std::error::Error for DetourError {}
 impl NavSession {
     pub fn new(pkg: Arc<LoadedPackage>) -> Self {
         let mask = GraphOverlayMask::new(pkg.graph());
-        Self { pkg, mask, scratch: RouteScratch::new() }
+        Self { pkg, mask, scratch: RouteScratch::new(), staged: None }
+    }
+
+    /// Stages a package update that arrived while this session is in use.
+    ///
+    /// Nothing changes for the trip in progress: every answer keeps coming
+    /// from the pinned package until
+    /// [`commit_staged_package`](Self::commit_staged_package) runs. Staging
+    /// again replaces an update that was not committed yet.
+    ///
+    /// Returns false, and stages nothing, unless `pkg` is a newer load than
+    /// the pinned package and anything already staged. Installing an older
+    /// one would move the fence backwards.
+    pub fn stage_package_update(&mut self, pkg: Arc<LoadedPackage>) -> bool {
+        let newest = self.staged.as_ref().unwrap_or(&self.pkg).generation();
+        if pkg.generation() <= newest {
+            return false;
+        }
+        self.staged = Some(pkg);
+        true
+    }
+
+    pub fn has_staged_package(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// Swaps in the staged package and returns the session's new fence, or
+    /// `None` when nothing is staged. Call it between trips.
+    ///
+    /// The swap is one step for this session: the package, the overlay mask
+    /// and the search memory change together, and the returned fence is
+    /// newer than every fence issued before it, so answers still in flight
+    /// from the old package fail [`is_current`](Self::is_current) and are
+    /// dropped by a [`FenceTracker`]. Whoever still holds the old `Arc`
+    /// keeps its archive alive.
+    ///
+    /// Blocks the traveller reported carry over when the new package still
+    /// has an asset by that id; a block on an anonymous asset cannot be
+    /// matched and is dropped. Server overlay state does not carry over: it
+    /// was resolved against the old graph. Until the host applies
+    /// `overlay.json` again the overlay reads as missing and every outcome
+    /// carries the stale warning.
+    pub fn commit_staged_package(&mut self) -> Option<Fence> {
+        let next = self.staged.take()?;
+        let mut mask = GraphOverlayMask::new(next.graph());
+        let old = self.pkg.graph();
+        for asset in self.mask.blocked_assets().filter(|&asset| self.mask.is_user_blocked(asset) && !old.asset(asset).anonymous) {
+            mask.block_asset(next.graph(), &old.asset(asset).key);
+        }
+        self.pkg = next;
+        self.mask = mask;
+        self.scratch = RouteScratch::new();
+        Some(self.fence())
     }
 
     /// The package this session is pinned to.
@@ -170,23 +229,24 @@ impl NavSession {
     }
 }
 
-/// Admits results and callbacks in fence order and drops the rest.
+/// Accepts results and callbacks in fence order and drops the rest (ADR-02).
 ///
 /// Platform callbacks cross thread and language boundaries and can arrive
-/// late or out of order. Routing each one through `admit` guarantees the UI
+/// late or out of order. Routing each one through `accept` guarantees the UI
 /// never regresses to state computed against an older package or overlay.
 #[derive(Debug, Default)]
-pub struct FenceGate {
+pub struct FenceTracker {
     latest: Mutex<Option<Fence>>,
 }
 
-impl FenceGate {
+impl FenceTracker {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// True when `fence` is at least as new as everything admitted so far.
-    pub fn admit(&self, fence: Fence) -> bool {
+    /// True when `fence` is at least as new as everything accepted so far.
+    /// A stale fence returns false and leaves the tracker unchanged.
+    pub fn accept(&self, fence: Fence) -> bool {
         let mut latest = self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if latest.is_some_and(|seen| fence < seen) {
             return false;

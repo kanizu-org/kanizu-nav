@@ -685,7 +685,8 @@ impl Rng {
 
 /// A random multi-storey grid station: jittered concourse grids joined by
 /// elevators, stairs and one-way escalators, with random costs, widths,
-/// one-way corridors and non-step-free patches.
+/// one-way corridors and non-step-free patches. Two elevator shafts stop at
+/// every storey, so rides of several segments exist.
 pub fn random_station(seed: u64, storeys: usize, cols: usize, rows: usize) -> Fixture {
     let mut rng = Rng::new(seed);
     let mut g = GraphAuthor::new();
@@ -752,6 +753,13 @@ pub fn random_station(seed: u64, storeys: usize, cols: usize, rows: usize) -> Fi
             )
         })
         .collect();
+
+    for shaft in 0..2 {
+        let (col, row) = (rng.below(cols as u64) as usize, rng.below(rows as u64) as usize);
+        for s in 0..storeys.saturating_sub(1) {
+            g.edge(id(s, col, row), id(s + 1, col, row), json!({ "connector": "elevator", "asset_id": format!("shaft-{shaft}"), "width_m": 0.9 }));
+        }
+    }
 
     let floors: Vec<Value> = levels
         .iter()

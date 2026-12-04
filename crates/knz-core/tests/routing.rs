@@ -18,7 +18,7 @@ use knz_core::routing::{
     DEFAULT_STEP_FREE_WIDTH_M, OUTDOOR_PENALTY,
 };
 use knz_core::search::category::PoiCategory;
-use knz_core::session::{DetourError, FenceGate, NavSession, PackageSlot};
+use knz_core::session::{DetourError, FenceTracker, NavSession, PackageSlot};
 use knz_core::testkit::{demo_station, random_station, rfc3339, DemoOptions, Rng, NOW_MS};
 use serde_json::json;
 
@@ -314,6 +314,113 @@ fn golden_step_free_blocked_on_a_v1_0_package_with_derived_asset_ids() {
     assert_eq!(blocked.blocking_asset_ids, ["unit-ev-a-1f", "unit-ev-b"]);
     assert_eq!(blocked.affected_connectors.iter().map(|c| c.source).collect::<Vec<_>>(), [BlockSource::Server, BlockSource::User]);
     assert!(blocked.non_step_free_alternative_available);
+}
+
+/// ADR-05 defence in depth: a package that mislabels stairs or an escalator
+/// as step-free must not turn them into a wheelchair route.
+#[test]
+fn stairs_and_escalators_flagged_step_free_are_never_admitted() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        if edge["connector"] == json!("stairs") || edge["connector"] == json!("escalator") {
+            edge["step_free"] = json!(true);
+        }
+    }
+    let pkg = open(&fixture);
+    let graph = pkg.graph();
+    assert!(pkg.warnings().iter().any(|w| w.contains("4 stairs/escalator edge(s) are flagged step_free")), "{:?}", pkg.warnings());
+    for edge in graph.edges().iter().filter(|e| e.connector.is_some_and(ConnectorKind::has_steps)) {
+        assert!(!edge.step_free, "edge {} keeps its steps", edge.id);
+    }
+    // B1F is joined to the rest by elevator A and the mislabelled south stairs only.
+    let b1f = graph.node_level(node(&pkg, 302));
+    let core = graph.step_free_core();
+    assert!(core[node(&pkg, 100) as usize] && core[node(&pkg, 302) as usize]);
+
+    let mut session = fresh_session(&pkg);
+    let up = expect_route(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &up), ["ev-a"], "the mislabelled north stairs are shorter and still not taken");
+    assert_step_free_route_is_safe(&pkg, &session, &up);
+
+    // With every elevator out, the only ways up are the mislabelled ones.
+    session.block_asset("ev-a").unwrap();
+    session.block_asset("ev-b").unwrap();
+    let blocked = expect_blocked(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(blocked.blocking_asset_ids, ["ev-a", "ev-b"]);
+    assert!(blocked.non_step_free_alternative_available);
+    assert!(matches!(session.route(&request(&pkg, 302, 102, Profile::StepFree), NOW_MS).unwrap(), RouteOutcome::StepFreeBlockedByOutage(_)));
+    let reachable = session.costs_from(&RouteRequest::new(node(&pkg, 100), 0, Profile::StepFree)).unwrap();
+    for n in 0..graph.node_count() as NodeIdx {
+        assert!(reachable[n as usize].is_infinite() || graph.node_level(n) != b1f, "no step-free way down to B1F");
+    }
+
+    // Someone who can climb is still offered them, and told they are steps.
+    let walker = expect_route(session.route(&request(&pkg, 100, 201, Profile::Fastest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &walker), ["stairs-north"]);
+    assert!(!walker.step_free);
+}
+
+/// Demo station with elevator A reduced to floor-to-floor segments, the
+/// way multi-stop shafts are usually exported.
+fn segmented_shaft(options: &DemoOptions) -> knz_core::testkit::Fixture {
+    let mut fixture = demo_station(options);
+    fixture.graph["edges"].as_array_mut().unwrap().retain(|e| !(e["from"] == json!(310) && e["to"] == json!(210)));
+    fixture
+}
+
+#[test]
+fn a_three_stop_elevator_ride_waits_for_the_car_once() {
+    for options in [DemoOptions::v1_1(), DemoOptions::v1_0()] {
+        let pkg = open(&segmented_shaft(&options));
+        let model = *pkg.graph().time_model();
+        let (walk_s, wait_s) = (5.0 / f64::from(model.walk_mps), f64::from(model.elevator_overhead_s));
+        let mut session = fresh_session(&pkg);
+        for profile in [Profile::Fastest, Profile::StepFree] {
+            // B1F → 1F → 2F in one car, in both directions.
+            for (from, to, stops) in [(305, 205, [305, 310, 110, 210, 205]), (205, 305, [205, 210, 110, 310, 305])] {
+                let ride = expect_route(session.route(&request(&pkg, from, to, profile), NOW_MS).unwrap());
+                assert_eq!(node_ids(&pkg, &ride), stops);
+                assert_eq!(assets_used(&pkg, &ride).len(), 1, "one shaft");
+                let hops: Vec<f64> = ride.hops.iter().map(|h| f64::from(h.duration_s)).collect();
+                assert!(close(hops[1], 5.0 + wait_s) && close(hops[2], 5.0), "boarding is paid on the first segment only: {hops:?}");
+                assert!(close(ride.duration_s, 2.0 * walk_s + 10.0 + wait_s), "{}", ride.duration_s);
+                assert!(close(hops.iter().sum(), ride.duration_s));
+
+                let costs = session.costs_from(&request(&pkg, from, from, profile)).unwrap();
+                assert!(close(f64::from(costs[node(&pkg, to) as usize]), ride.duration_s), "the flood agrees with the route");
+            }
+            // Getting off at the middle stop and walking away ends the ride.
+            let short = expect_route(session.route(&request(&pkg, 305, 105, profile), NOW_MS).unwrap());
+            assert!(close(short.duration_s, 2.0 * walk_s + 5.0 + wait_s));
+        }
+        // Metres never depended on the wait; the time reported for them still pays it once.
+        let shortest = expect_route(session.route(&request(&pkg, 305, 205, Profile::Shortest), NOW_MS).unwrap());
+        assert!(close(shortest.distance_m, 20.0));
+        assert!(close(shortest.duration_s, 2.0 * walk_s + 10.0 + wait_s), "{}", shortest.duration_s);
+
+        // The guidance card for the ride carries the single wait.
+        let ride = expect_route(session.route(&request(&pkg, 305, 205, Profile::StepFree), NOW_MS).unwrap());
+        let guided = session.guide(&ride, &Labels::default());
+        let cards: Vec<_> = guided.steps.iter().filter(|s| s.asset_id.is_some()).collect();
+        assert!(close(cards.iter().map(|s| s.duration_s).sum(), 10.0 + wait_s), "{cards:?}");
+    }
+}
+
+#[test]
+fn changing_elevators_at_a_shared_stop_waits_again() {
+    // The 1F → 2F segment now belongs to a second elevator that shares the 1F stop.
+    let mut fixture = segmented_shaft(&DemoOptions::v1_1());
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        if edge["from"] == json!(110) && edge["to"] == json!(210) {
+            edge["asset_id"] = json!("ev-a-upper");
+        }
+    }
+    let pkg = open(&fixture);
+    let model = *pkg.graph().time_model();
+    let mut session = fresh_session(&pkg);
+    let transfer = expect_route(session.route(&request(&pkg, 305, 205, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &transfer), ["ev-a", "ev-a-upper"]);
+    assert!(close(transfer.duration_s, 2.0 * 5.0 / f64::from(model.walk_mps) + 10.0 + 2.0 * f64::from(model.elevator_overhead_s)));
 }
 
 #[test]
@@ -627,13 +734,13 @@ fn results_carry_a_monotonic_fence() {
     let guided = session.guide(&route, &Labels::default());
     assert_eq!(guided.fence, fences[3]);
 
-    // A gate in front of the UI drops results that arrive out of order.
-    let gate = FenceGate::new();
-    assert!(gate.admit(fences[1]));
-    assert!(gate.admit(fences[3]));
-    assert!(!gate.admit(fences[2]), "a result computed before the latest overlay change is dropped");
-    assert!(gate.admit(fences[3]), "the same state may be delivered again");
-    assert_eq!(gate.latest(), Some(fences[3]));
+    // A tracker in front of the UI drops results that arrive out of order.
+    let tracker = FenceTracker::new();
+    assert!(tracker.accept(fences[1]));
+    assert!(tracker.accept(fences[3]));
+    assert!(!tracker.accept(fences[2]), "a result computed before the latest overlay change is dropped");
+    assert!(tracker.accept(fences[3]), "the same state may be delivered again");
+    assert_eq!(tracker.latest(), Some(fences[3]));
 }
 
 #[test]
@@ -666,12 +773,70 @@ fn package_hot_swap_keeps_running_sessions_pinned() {
     let rerouted = expect_route(next.route(&request(&new, 100, 201, Profile::StepFree), NOW_MS).unwrap());
     assert_eq!(assets_used(&new, &rerouted), ["ev-b"]);
     assert!(rerouted.fence > again.fence);
-    let gate = FenceGate::new();
-    assert!(gate.admit(rerouted.fence) && !gate.admit(again.fence));
+    let tracker = FenceTracker::new();
+    assert!(tracker.accept(rerouted.fence) && !tracker.accept(again.fence));
 
     // A slow loader cannot reinstall the old generation over the new one.
     let stale = slot.swap(pinned.clone()).expect_err("older generation is refused");
     assert!(Arc::ptr_eq(&stale, &pinned) && Arc::ptr_eq(&slot.current(), &new));
+}
+
+/// ADR-02: an update downloaded mid-trip is staged, and swapped in between
+/// trips in one step that also retires every older fence.
+#[test]
+fn a_staged_package_swaps_in_at_a_session_boundary() {
+    let old = demo();
+    let mut session = fresh_session(&old);
+    let req = request(&old, 100, 201, Profile::StepFree);
+    session.block_asset("ev-b").unwrap();
+    let before = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!(assets_used(&old, &before), ["ev-a"]);
+    assert_eq!(session.commit_staged_package(), None, "nothing staged, nothing swapped");
+
+    // The update: elevator A no longer reaches 2F.
+    let mut updated = demo_station(&DemoOptions::v1_1());
+    updated.graph["edges"].as_array_mut().unwrap().retain(|e| !(e["asset_id"] == json!("ev-a") && e["to"] == json!(210)));
+    let new = open(&updated);
+
+    // Staging does not disturb the trip in progress.
+    assert!(session.stage_package_update(new.clone()));
+    assert!(session.has_staged_package());
+    assert!(Arc::ptr_eq(session.package(), &old));
+    assert!(session.is_current(before.fence));
+    let during = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!((during.fence, &during.hops), (before.fence, &before.hops));
+    // Neither the pinned package nor an older load can displace what is staged.
+    assert!(!session.stage_package_update(old.clone()));
+    assert!(!session.stage_package_update(new.clone()));
+
+    let swapped = session.commit_staged_package().expect("the staged package commits");
+    assert_eq!(swapped, session.fence());
+    assert_eq!(swapped.package_generation, new.generation());
+    assert!(swapped > before.fence && new.generation() > old.generation());
+    assert!(Arc::ptr_eq(session.package(), &new) && !session.has_staged_package());
+    assert_eq!(session.commit_staged_package(), None, "a commit happens once");
+    assert!(!session.is_current(before.fence));
+    assert!(old.glb("3d/floors/1f.glb").is_ok(), "holders of the old package keep its archive");
+
+    // The traveller's own report survives the swap; the server overlay must be fetched again.
+    let after = session.route(&req, NOW_MS).unwrap();
+    assert_eq!(session.overlay_status(NOW_MS).freshness, Freshness::Missing);
+    assert!(after.stale_overlay_warning());
+    let blocked = expect_blocked(after);
+    assert_eq!(blocked.blocking_asset_ids, ["ev-b"]);
+    assert_eq!(blocked.affected_connectors[0].source, BlockSource::User);
+    session.unblock_asset("ev-b").unwrap();
+    let rerouted = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!(assets_used(&new, &rerouted), ["ev-b"]);
+
+    // Callbacks that left before the swap arrive after it and are dropped.
+    let tracker = FenceTracker::new();
+    assert!(tracker.accept(before.fence));
+    assert!(tracker.accept(swapped));
+    assert!(!tracker.accept(before.fence), "a result from the replaced package is stale");
+    assert!(!tracker.accept(during.fence));
+    assert!(tracker.accept(rerouted.fence));
+    assert_eq!(tracker.latest(), Some(rerouted.fence));
 }
 
 #[test]
@@ -679,7 +844,7 @@ fn packages_and_sessions_cross_threads() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<LoadedPackage>();
     assert_send_sync::<PackageSlot>();
-    assert_send_sync::<FenceGate>();
+    assert_send_sync::<FenceTracker>();
     fn assert_send<T: Send>() {}
     assert_send::<NavSession>();
 
@@ -701,15 +866,45 @@ fn packages_and_sessions_cross_threads() {
 
 /// What the reference search may use and what it minimises. Written against
 /// the public graph model only; shares no code with the engine.
+///
+/// Elevator waits are modelled the long way round: the reference remembers
+/// *which* elevator the traveller arrived by, one state per node and asset,
+/// where the engine keeps a single bit per node.
 struct Reference<'a> {
     pkg: &'a LoadedPackage,
     mask: &'a GraphOverlayMask,
     multiplier: &'a HashMap<u32, f64>,
 }
 
+/// One permitted traversal of an edge.
+#[derive(Clone, Copy)]
+struct RefArc {
+    head: NodeIdx,
+    edge: u32,
+    weight: f64,
+    /// For an elevator under a time profile: its asset, and the share of
+    /// `weight` that is waiting to board.
+    ride: Option<(u32, f64)>,
+}
+
+impl RefArc {
+    /// Cost of this traversal for a traveller who reached `tail` by elevator `via`.
+    fn cost(&self, via: Option<u32>, sole_car_at_tail: Option<u32>) -> f64 {
+        match self.ride {
+            // Still in the same car, at a stop no other elevator serves: no second wait.
+            Some((asset, boarding)) if via == Some(asset) && sole_car_at_tail == Some(asset) => self.weight - boarding,
+            _ => self.weight,
+        }
+    }
+
+    fn arrives_by(&self) -> Option<u32> {
+        self.ride.map(|(asset, _)| asset)
+    }
+}
+
 impl Reference<'_> {
-    /// `(head, weight)` for every traversal of an edge `req` permits from `tail`.
-    fn arcs(&self, req: &RouteRequest, allowed_zones: &[bool]) -> Vec<Vec<(NodeIdx, u32, f64)>> {
+    /// Every traversal of an edge `req` permits, by tail node.
+    fn arcs(&self, req: &RouteRequest, allowed_zones: &[bool]) -> Vec<Vec<RefArc>> {
         let graph = self.pkg.graph();
         let mut out = vec![Vec::new(); graph.node_count()];
         let min_width = req.min_width_m.unwrap_or(if req.profile == Profile::StepFree { DEFAULT_STEP_FREE_WIDTH_M } else { 0.0 });
@@ -728,18 +923,32 @@ impl Reference<'_> {
                 Profile::Shortest => f64::from(edge.cost_m),
                 _ => f64::from(edge.time_s) * self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0),
             };
+            let mut boarding = f64::from(graph.time_model().elevator_overhead_s) * self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0);
             if edge.outdoor && req.prefer_indoor {
                 weight *= f64::from(OUTDOOR_PENALTY);
+                boarding *= f64::from(OUTDOOR_PENALTY);
             }
+            let ride = (req.profile != Profile::Shortest && edge.connector == Some(ConnectorKind::Elevator)).then_some((edge.asset, boarding));
             let flipped = asset_known && edge.reversible && self.mask.is_flipped(edge.asset);
             if !edge.one_way || !flipped {
-                out[edge.from as usize].push((edge.to, index as u32, weight));
+                out[edge.from as usize].push(RefArc { head: edge.to, edge: index as u32, weight, ride });
             }
             if !edge.one_way || flipped {
-                out[edge.to as usize].push((edge.from, index as u32, weight));
+                out[edge.to as usize].push(RefArc { head: edge.from, edge: index as u32, weight, ride });
             }
         }
         out
+    }
+
+    /// Per node: the elevator that stops there, when exactly one does.
+    fn sole_cars(&self) -> Vec<Option<u32>> {
+        let graph = self.pkg.graph();
+        let mut cars: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); graph.node_count()];
+        for edge in graph.edges().iter().filter(|e| e.connector == Some(ConnectorKind::Elevator)) {
+            cars[edge.from as usize].insert(edge.asset);
+            cars[edge.to as usize].insert(edge.asset);
+        }
+        cars.iter().map(|set| if set.len() == 1 { set.first().copied() } else { None }).collect()
     }
 
     fn allowed_zones(&self, req: &RouteRequest) -> Vec<bool> {
@@ -751,26 +960,31 @@ impl Reference<'_> {
         allowed
     }
 
-    /// Plain Dijkstra with an ordered-integer key (nanounits), no heuristic.
+    /// Plain Dijkstra with an ordered-integer key (nanounits), no heuristic,
+    /// over `(node, elevator arrived by)` states.
     fn best_cost(&self, req: &RouteRequest) -> Option<f64> {
         let arcs = self.arcs(req, &self.allowed_zones(req));
-        let mut best = vec![f64::INFINITY; arcs.len()];
+        let sole_cars = self.sole_cars();
+        let slots = self.pkg.graph().assets().len() + 1;
+        let state = |node: NodeIdx, via: Option<u32>| node as usize * slots + via.map_or(0, |asset| asset as usize + 1);
+        let mut best = vec![f64::INFINITY; arcs.len() * slots];
         let mut heap = BinaryHeap::new();
-        best[req.from as usize] = 0.0;
-        heap.push(Reverse((0u64, req.from)));
-        while let Some(Reverse((key, at))) = heap.pop() {
-            let cost = key as f64 / 1e6;
-            if cost > best[at as usize] + 1e-6 {
+        best[state(req.from, None)] = 0.0;
+        heap.push(Reverse((0u64, req.from, None)));
+        while let Some(Reverse((key, at, via))) = heap.pop() {
+            let here = best[state(at, via)];
+            if key as f64 / 1e6 > here + 1e-6 {
                 continue;
             }
             if at == req.to {
-                return Some(best[at as usize]);
+                return Some(here);
             }
-            for &(next, _, weight) in &arcs[at as usize] {
-                let candidate = best[at as usize] + weight;
-                if candidate < best[next as usize] {
-                    best[next as usize] = candidate;
-                    heap.push(Reverse(((candidate * 1e6) as u64, next)));
+            for arc in &arcs[at as usize] {
+                let candidate = here + arc.cost(via, sole_cars[at as usize]);
+                let next = state(arc.head, arc.arrives_by());
+                if candidate < best[next] {
+                    best[next] = candidate;
+                    heap.push(Reverse(((candidate * 1e6) as u64, arc.head, arc.arrives_by())));
                 }
             }
         }
@@ -781,26 +995,40 @@ impl Reference<'_> {
     /// that every hop is a traversal the reference model permits.
     fn cost_of(&self, req: &RouteRequest, route: &Route) -> f64 {
         let arcs = self.arcs(req, &self.allowed_zones(req));
-        let mut at = req.from;
+        let sole_cars = self.sole_cars();
+        let (mut at, mut via) = (req.from, None);
         let mut total = 0.0;
         for hop in &route.hops {
             assert_eq!(hop.from, at, "hops must chain");
-            let &(next, _, weight) = arcs[at as usize]
+            let arc = arcs[at as usize]
                 .iter()
-                .find(|(next, edge, _)| *next == hop.to && *edge == hop.edge)
+                .find(|arc| arc.head == hop.to && arc.edge == hop.edge)
                 .unwrap_or_else(|| panic!("engine used a traversal the reference forbids: edge index {} from {at}", hop.edge));
-            total += weight;
-            at = next;
+            let cost = arc.cost(via, sole_cars[at as usize]);
+            if req.profile != Profile::Shortest {
+                assert!(
+                    close(f64::from(hop.duration_s), cost / if graph_outdoor_penalised(self.pkg, req, hop.edge) { f64::from(OUTDOOR_PENALTY) } else { 1.0 }),
+                    "hop duration"
+                );
+            }
+            total += cost;
+            (at, via) = (arc.head, arc.arrives_by());
         }
         assert_eq!(at, req.to, "route must end at the destination");
         total
     }
 }
 
+/// `prefer_indoor` weights an outdoor edge in the objective, not in its reported duration.
+fn graph_outdoor_penalised(pkg: &LoadedPackage, req: &RouteRequest, edge: u32) -> bool {
+    req.prefer_indoor && pkg.graph().edge(edge).outdoor
+}
+
 #[test]
 fn astar_matches_an_independent_dijkstra_under_random_masks() {
     let mut checked_routes = 0;
     let mut checked_refusals = 0;
+    let mut multi_stop_rides = 0;
     for seed in 1..=6u64 {
         let pkg = open(&random_station(seed, 3 + (seed % 2) as usize, 7, 6));
         let graph = pkg.graph();
@@ -858,6 +1086,11 @@ fn astar_matches_an_independent_dijkstra_under_random_masks() {
                         assert_step_free_route_is_safe(&pkg, &session, route);
                     }
                     checked_routes += 1;
+                    let rides_on = |pair: &[knz_core::routing::RouteHop]| {
+                        let (a, b) = (graph.edge(pair[0].edge), graph.edge(pair[1].edge));
+                        a.connector == Some(ConnectorKind::Elevator) && b.connector == Some(ConnectorKind::Elevator) && a.asset == b.asset
+                    };
+                    multi_stop_rides += usize::from(req.profile != Profile::Shortest && route.hops.windows(2).any(rides_on));
 
                     // Determinism: a brand-new scratch buffer finds the identical hop list.
                     if fresh_scratch_checks < 40 {
@@ -872,6 +1105,7 @@ fn astar_matches_an_independent_dijkstra_under_random_masks() {
         }
     }
     assert!(checked_routes > 1_000 && checked_refusals > 50, "{checked_routes} routes, {checked_refusals} refusals");
+    assert!(multi_stop_rides > 50, "the fixtures must exercise rides of several segments ({multi_stop_rides})");
 }
 
 /// For every origin/destination pair and many outage sets: a step-free

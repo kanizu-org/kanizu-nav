@@ -30,3 +30,7 @@ knz-core = { path = ".", features = ["testkit"] }
 [[example]]
 name = "knz_bench"
 required-features = ["testkit"]
+
+[[example]]
+name = "knz_fixture"
+required-features = ["testkit"]

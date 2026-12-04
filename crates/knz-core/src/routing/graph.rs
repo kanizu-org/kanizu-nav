@@ -49,6 +49,11 @@ impl ConnectorKind {
             _ => Self::Other,
         }
     }
+
+    /// Stairs and escalators have steps whatever the package claims about them.
+    pub fn has_steps(self) -> bool {
+        matches!(self, Self::Stairs | Self::Escalator)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -87,7 +92,8 @@ pub struct TimeModel {
     pub escalator_boarding_s: f32,
     /// Vertical car speed, applied to the edge's `cost_m`.
     pub elevator_mps: f32,
-    /// Call, wait and door time charged once per elevator edge.
+    /// Call, wait and door time, charged once per continuous ride however
+    /// many stops the car passes.
     pub elevator_overhead_s: f32,
     pub ramp_mps: f32,
     pub moving_walkway_mps: f32,
@@ -123,6 +129,15 @@ impl TimeModel {
         };
         travel + if fare_gate { self.fare_gate_s } else { 0.0 }
     }
+
+    /// The share of [`edge_seconds`](Self::edge_seconds) spent waiting to
+    /// board, which a hop that continues a ride does not pay again.
+    pub fn boarding_seconds(&self, connector: Option<ConnectorKind>) -> f32 {
+        match connector {
+            Some(ConnectorKind::Elevator) => self.elevator_overhead_s,
+            _ => 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -148,9 +163,14 @@ pub struct Edge {
     pub from: NodeIdx,
     pub to: NodeIdx,
     pub cost_m: f32,
+    /// Seconds to cross the edge on its own, boarding included.
     pub time_s: f32,
+    /// The part of `time_s` that is waiting to board. A hop that continues
+    /// an elevator ride costs `time_s - boarding_s`.
+    pub boarding_s: f32,
     /// 3D polyline length through `via`, in the package frame.
     pub geom_len_m: f32,
+    /// Passable on wheels. Never true for stairs or escalators.
     pub step_free: bool,
     pub one_way: bool,
     /// One-way edge whose direction an overlay may flip.
@@ -183,6 +203,27 @@ pub struct Asset {
     pub level_hi: LevelIdx,
     /// True when `key` came from an authored `asset_id` / `connector_id`.
     pub authored: bool,
+    /// True when the package gives the asset no identity at all and `key` is
+    /// the derived `edge:<id>`. A session can still block it; a server
+    /// overlay has no id to name it by.
+    pub anonymous: bool,
+}
+
+/// Connectors and fare gates a server overlay cannot address.
+///
+/// Their edges carry no `asset_id`, `connector_id`, `stair_assembly_id`,
+/// `unit_id` or `key` — of their own or through the elevator shaft they
+/// belong to — so the only handle on them is a derived `edge:<id>` key that
+/// changes whenever the package is rebuilt. An outage on one of them reaches
+/// the router only through a traveller's one-tap report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct AnonymousConnectors {
+    /// Connector and fare-gate edges without an identity.
+    pub edges: usize,
+    /// How many of `edges` are elevators: the ones `StepFree` depends on.
+    pub elevator_edges: usize,
+    /// Assets those edges form.
+    pub assets: usize,
 }
 
 pub(crate) mod arc_flag {
@@ -195,9 +236,13 @@ pub(crate) mod arc_flag {
     /// Reversible one-way edge against its authored direction: usable only when flipped.
     pub const ONEWAY_CONTRA: u16 = 1 << 4;
     pub const ONEWAY_ANY: u16 = ONEWAY_FORWARD | ONEWAY_CONTRA;
+    /// An elevator arc into a stop that belongs to this elevator alone: the
+    /// traveller is still in the car there, and leaving by elevator again
+    /// continues the same ride.
+    pub const RIDE: u16 = 1 << 5;
 }
 
-/// Directed half-edge: everything the relaxation step reads, in 24 bytes.
+/// Directed half-edge: everything the relaxation step reads, in 28 bytes.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct HalfEdge {
@@ -206,10 +251,25 @@ pub(crate) struct HalfEdge {
     pub edge: EdgeIdx,
     pub len_m: f32,
     pub time_s: f32,
+    /// Share of `time_s` waived when the arc continues a ride.
+    pub board_s: f32,
     /// `+inf` when the package does not state a width.
     pub width_m: f32,
     pub zone: ZoneIdx,
     pub flags: u16,
+}
+
+impl HalfEdge {
+    /// Seconds to cross, before congestion. `riding` says the traveller
+    /// reached the tail inside this elevator's car.
+    #[inline(always)]
+    pub fn seconds(&self, riding: bool) -> f32 {
+        if riding {
+            self.time_s - self.board_s
+        } else {
+            self.time_s
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -234,7 +294,7 @@ impl Csr {
             offsets[i + 1] += offsets[i];
         }
         let mut cursor = offsets.clone();
-        let mut out = vec![HalfEdge { node: 0, edge: 0, len_m: 0.0, time_s: 0.0, width_m: 0.0, zone: 0, flags: 0 }; arcs.len()];
+        let mut out = vec![HalfEdge { node: 0, edge: 0, len_m: 0.0, time_s: 0.0, board_s: 0.0, width_m: 0.0, zone: 0, flags: 0 }; arcs.len()];
         for (tail, arc) in arcs {
             out[cursor[*tail as usize] as usize] = *arc;
             cursor[*tail as usize] += 1;
@@ -265,6 +325,7 @@ pub struct Graph {
     asset_edge_offsets: Vec<u32>,
     asset_edges: Vec<EdgeIdx>,
     asset_alias: HashMap<Box<str>, AssetIdx>,
+    anonymous: AnonymousConnectors,
     /// Lower bounds on cost per metre of straight-line 3D distance, measured
     /// on this graph in this frame. They make the A* heuristic admissible and
     /// consistent without assuming a coordinate scale.
@@ -392,7 +453,8 @@ impl Graph {
         let raw: RawGraph = serde_json::from_slice(bytes).map_err(|e| json_error(entry, &e))?;
         let schema_version = SchemaVersion::parse(entry, &raw.schema_version)?;
         let node_count = raw.nodes.len();
-        if node_count >= NO_ASSET as usize || raw.edges.len() >= NO_ASSET as usize {
+        // The search addresses two states per node in a `u32`.
+        if node_count >= (u32::MAX / 2) as usize || raw.edges.len() >= NO_ASSET as usize {
             return Err(PackageError::schema(entry, "graph too large"));
         }
 
@@ -445,6 +507,7 @@ impl Graph {
         let mut via_xyz = Vec::new();
         let mut via_lon_lat = Vec::new();
         let mut dangling = 0usize;
+        let mut mislabelled_steps = 0usize;
         for (i, e) in raw.edges.iter().enumerate() {
             let id = u32::try_from(e.id).map_err(|_| PackageError::schema(entry, format!("edges.{i}.id: exceeds u32")))?;
             if !e.cost_m.is_finite() || e.cost_m < 0.0 {
@@ -494,6 +557,11 @@ impl Graph {
             geom_len += dist3(prev, node_xyz[to as usize]);
 
             let connector = e.connector.as_deref().map(ConnectorKind::parse);
+            // ADR-05 defence in depth: a mislabelled staircase must not become
+            // a wheelchair route. Every step-free decision downstream — the
+            // search flag, reachability, POI accessibility — reads this value.
+            let has_steps = connector.is_some_and(ConnectorKind::has_steps);
+            mislabelled_steps += usize::from(e.step_free && has_steps);
             let fare_gate = e.fare_gate == Some(true);
             let cost_m = e.cost_m as f32;
             let non_empty = |s: &Option<Cow<str>>| s.as_deref().filter(|s| !s.is_empty()).map(Box::<str>::from);
@@ -509,8 +577,9 @@ impl Graph {
                 to,
                 cost_m,
                 time_s: time_model.edge_seconds(cost_m, connector, fare_gate),
+                boarding_s: time_model.boarding_seconds(connector),
                 geom_len_m: geom_len,
-                step_free: e.step_free,
+                step_free: e.step_free && !has_steps,
                 one_way: e.one_way,
                 reversible: e.one_way && e.reversible == Some(true),
                 fare_gate,
@@ -531,6 +600,9 @@ impl Graph {
         if dangling > 0 {
             warnings.push(format!("{dangling} edge(s) skipped: endpoint missing from nodes"));
         }
+        if mislabelled_steps > 0 {
+            warnings.push(format!("{mislabelled_steps} stairs/escalator edge(s) are flagged step_free; routed as stepped"));
+        }
 
         let mut edge_lookup: Vec<(u32, EdgeIdx)> = edges.iter().enumerate().map(|(i, e)| (e.id, i as EdgeIdx)).collect();
         edge_lookup.sort_unstable();
@@ -545,6 +617,35 @@ impl Graph {
                 warnings.push(format!("{unauthored} connector asset(s) lack an authored asset_id; using derived ids"));
             }
         }
+        let mut anonymous = AnonymousConnectors::default();
+        for (asset, info) in assets.iter().enumerate().filter(|(_, info)| info.anonymous) {
+            let members = (asset_edge_offsets[asset + 1] - asset_edge_offsets[asset]) as usize;
+            anonymous.assets += 1;
+            anonymous.edges += members;
+            if info.connector == Some(ConnectorKind::Elevator) {
+                anonymous.elevator_edges += members;
+            }
+        }
+        if anonymous.edges > 0 {
+            warnings.push(format!(
+                "{} connector/fare-gate edge(s) ({} elevator) in {} asset(s) have no asset_id, connector_id, stair_assembly_id or unit_id; \
+                 a server overlay cannot target them, only a session block by their derived edge:<id> key",
+                anonymous.edges, anonymous.elevator_edges, anonymous.assets
+            ));
+        }
+
+        // A stop every elevator edge of which belongs to one asset is inside
+        // that elevator: passing through it by elevator is one ride.
+        let mut car_at: Vec<AssetIdx> = vec![NO_ASSET; node_count];
+        let mut shared_stop = vec![false; node_count];
+        for e in edges.iter().filter(|e| e.connector == Some(ConnectorKind::Elevator)) {
+            for end in [e.from, e.to] {
+                let car = &mut car_at[end as usize];
+                shared_stop[end as usize] |= *car != NO_ASSET && *car != e.asset;
+                *car = e.asset;
+            }
+        }
+        let rides_through = |e: &Edge, node: NodeIdx| e.connector == Some(ConnectorKind::Elevator) && !shared_stop[node as usize];
 
         // A node belongs to the zone of its first incident non-gate edge.
         let mut node_zone = vec![UNPAID_ZONE; node_count];
@@ -568,9 +669,10 @@ impl Graph {
                 edge: i as EdgeIdx,
                 len_m: e.cost_m,
                 time_s: e.time_s,
+                board_s: e.boarding_s,
                 width_m: e.width_m.unwrap_or(f32::INFINITY),
                 zone: e.zone,
-                flags: base | flags,
+                flags: base | flags | if rides_through(e, node) { arc_flag::RIDE } else { 0 },
             };
             if e.one_way {
                 arcs.push((e.from, half(e.to, arc_flag::ONEWAY_FORWARD)));
@@ -584,14 +686,22 @@ impl Graph {
             let straight = f64::from(dist3(node_xyz[e.from as usize], node_xyz[e.to as usize]));
             if straight > 1e-6 {
                 h_scale_len = h_scale_len.min(f64::from(e.cost_m) / straight);
-                h_scale_time = h_scale_time.min(f64::from(e.time_s) / straight);
+                // The cheapest crossing is the one that continues a ride.
+                h_scale_time = h_scale_time.min(f64::from(e.time_s - e.boarding_s) / straight);
             }
         }
         // Shave one part in 10^6 so f32 coordinate rounding can never push the
         // heuristic above the true remaining cost.
         let finish = |scale: f64| if scale.is_finite() { (scale * (1.0 - 1e-6)).max(0.0) } else { 0.0 };
         let forward = Csr::build(node_count, &arcs);
-        let reversed: Vec<(NodeIdx, HalfEdge)> = arcs.iter().map(|&(tail, arc)| (arc.node, HalfEdge { node: tail, ..arc })).collect();
+        // Walked backwards, an arc arrives at its tail: the ride flag follows.
+        let reversed: Vec<(NodeIdx, HalfEdge)> = arcs
+            .iter()
+            .map(|&(tail, arc)| {
+                let ride = if rides_through(&edges[arc.edge as usize], tail) { arc_flag::RIDE } else { 0 };
+                (arc.node, HalfEdge { node: tail, flags: arc.flags & !arc_flag::RIDE | ride, ..arc })
+            })
+            .collect();
         let reverse = Csr::build(node_count, &reversed);
 
         Ok(Self {
@@ -614,6 +724,7 @@ impl Graph {
             asset_edge_offsets,
             asset_edges,
             asset_alias,
+            anonymous,
             h_scale_len: finish(h_scale_len),
             h_scale_time: finish(h_scale_time),
             time_model,
@@ -723,6 +834,11 @@ impl Graph {
         self.asset_alias.get(id).copied()
     }
 
+    /// Connectors and fare gates no server overlay can name.
+    pub fn anonymous_connectors(&self) -> AnonymousConnectors {
+        self.anonymous
+    }
+
     /// Marks the nodes of the largest area connected by step-free edges —
     /// the part of the station a wheelchair user can roam without help.
     pub fn step_free_core(&self) -> Vec<bool> {
@@ -799,16 +915,19 @@ fn assign_assets(
     let mut members: Vec<Vec<EdgeIdx>> = Vec::new();
     for i in 0..edges.len() {
         let e = &edges[i];
-        let key: Box<str> = if let Some(key) = &authored_key[i] {
-            key.clone()
+        let named: Option<Box<str>> = if let Some(key) = &authored_key[i] {
+            Some(key.clone())
         } else if e.connector == Some(ConnectorKind::Elevator) {
-            let root = shafts.find(i as u32);
-            shaft_key.get(&root).cloned().unwrap_or_else(|| format!("edge:{}", edges[root as usize].id).into())
+            shaft_key.get(&shafts.find(i as u32)).cloned()
         } else if e.connector.is_some() || e.fare_gate {
-            e.unit_id.clone().or_else(|| e.key.clone()).unwrap_or_else(|| format!("edge:{}", e.id).into())
+            e.unit_id.clone().or_else(|| e.key.clone())
         } else {
             continue;
         };
+        let anonymous = named.is_none();
+        // A shaft is one asset: its segments all take the root segment's key.
+        let key_edge = if e.connector == Some(ConnectorKind::Elevator) { shafts.find(i as u32) as usize } else { i };
+        let key = named.unwrap_or_else(|| format!("edge:{}", edges[key_edge].id).into());
         let asset = *alias.entry(key.clone()).or_insert_with(|| {
             assets.push(Asset {
                 key,
@@ -817,6 +936,7 @@ fn assign_assets(
                 level_lo: node_level[e.from as usize],
                 level_hi: node_level[e.from as usize],
                 authored: authored_key[i].is_some(),
+                anonymous,
             });
             members.push(Vec::new());
             (assets.len() - 1) as AssetIdx

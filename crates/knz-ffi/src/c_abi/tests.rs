@@ -100,6 +100,9 @@ fn package_info_and_zero_copy_meshes() {
     assert_eq!(floors.len(), 3);
     assert_eq!(floors[1]["level_ids"], json!(["level-1f", "level-1f-annex"]));
     assert!(h.info["assets"].as_array().unwrap().iter().any(|a| a["asset_id"] == "ev-a" && a["connector"] == "elevator"));
+    // Every connector in this package has an id a server overlay can name.
+    assert_eq!(h.info["anonymous_connectors"], json!({ "edges": 0, "elevator_edges": 0, "assets": 0 }));
+    assert!(h.info["assets"].as_array().unwrap().iter().all(|a| a["anonymous"] == false));
 
     for floor in floors {
         let glb = &floor["glb"];
@@ -316,6 +319,97 @@ fn errors_are_typed_and_never_unwind() {
     let mut out = empty();
     assert_eq!(unsafe { knz_package_open_bytes(h.bytes.as_ptr(), h.bytes.len(), KNZ_VERIFY_FULL, ptr::null_mut(), &mut out) }, KNZ_ERROR);
     assert_eq!(take(out)["code"], "invalid_argument");
+}
+
+/// A v1.0 export names its connectors by unit; the gate has none, and the
+/// host is told a server overlay cannot reach it.
+#[test]
+fn info_reports_connectors_a_server_overlay_cannot_target() {
+    let package = Package::from_vec(demo_station(&DemoOptions::v1_0()).build(), Verify::Full).unwrap();
+    let info = package.info();
+    assert_eq!(info["anonymous_connectors"], json!({ "edges": 1, "elevator_edges": 0, "assets": 1 }));
+    let anonymous: Vec<&Value> = info["assets"].as_array().unwrap().iter().filter(|a| a["anonymous"] == true).collect();
+    assert_eq!(anonymous.len(), 1);
+    assert!(anonymous[0]["fare_gate"] == true && anonymous[0]["asset_id"].as_str().unwrap().starts_with("edge:"));
+    assert!(info["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("server overlay cannot target")));
+}
+
+#[test]
+fn summary_and_floor_meshes_by_level() {
+    let bytes = demo_station(&DemoOptions::v1_1()).build();
+    let package = Package::from_vec(bytes.clone(), Verify::Full).unwrap();
+    let summary = package.summary();
+    assert_eq!((summary.station_id.as_str(), summary.schema_version.as_str()), ("demo-central", "1.1"));
+    assert_eq!((summary.name_ja.as_str(), summary.name_en.as_str()), ("デモ中央", "Demo Central"));
+    assert_eq!((summary.raw_floor_count, summary.dedup_floor_count), (4, 3), "the annex shares the 1F mesh");
+    assert_eq!((summary.node_count, summary.edge_count, summary.poi_count), (35, 43, 19));
+    assert!(summary.all_store_aligned_64);
+    assert!(!Package::from_vec(demo_station(&DemoOptions::v1_0()).build(), Verify::Full).unwrap().summary().all_store_aligned_64);
+
+    // Both 1F levels resolve to one mesh, at the offset the host can view in place.
+    let (main, annex) = (package.floor_glb("level-1f").unwrap(), package.floor_glb("level-1f-annex").unwrap());
+    assert_eq!((main.file_offset, main.bytes.len()), (annex.file_offset, annex.bytes.len()));
+    assert_eq!(main.bytes.as_ptr(), package.glb("3d/floors/1f.glb").unwrap().bytes.as_ptr());
+    assert_eq!(main.bytes, &bytes[main.file_offset as usize..main.file_offset as usize + main.bytes.len()]);
+    assert!(main.aligned && main.file_offset % 64 == 0);
+    assert_ne!(package.floor_glb("level-2f").unwrap().file_offset, main.file_offset);
+    assert_eq!(package.floor_glb("level-9f").unwrap_err().code, "unknown_level");
+}
+
+#[test]
+fn a_staged_package_commits_between_trips() {
+    let h = Handles::open();
+    let stage = |package: *const KnzPackage| {
+        let mut out = empty();
+        let status = unsafe { knz_session_stage_package(h.session, package, &mut out) };
+        (status, take(out))
+    };
+    let old_generation = unsafe { knz_package_generation(h.package) };
+    h.overlay(&[]);
+    let before = h.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!(before["fence"]["package_generation"].as_u64(), Some(old_generation));
+
+    // Nothing staged yet; the package already pinned is not an update.
+    assert_eq!(h.ok("package.commit_staged", Value::Null)["committed"], false);
+    let (status, refused) = stage(h.package);
+    assert_eq!((status, &refused["staged"]), (KNZ_OK, &json!(false)));
+    let (status, error) = stage(ptr::null());
+    assert_eq!((status, &error["code"]), (KNZ_ERROR, &json!("invalid_argument")));
+
+    // The update: elevator A no longer reaches 2F.
+    let mut updated = demo_station(&DemoOptions::v1_1());
+    updated.graph["edges"].as_array_mut().unwrap().retain(|e| !(e["asset_id"] == json!("ev-a") && e["to"] == json!(210)));
+    let bytes = updated.build();
+    let (mut update, mut out) = (ptr::null_mut(), empty());
+    assert_eq!(unsafe { knz_package_open_bytes(bytes.as_ptr(), bytes.len(), KNZ_VERIFY_FULL, &mut update, &mut out) }, KNZ_OK);
+    let new_generation = take(out)["generation"].as_u64().unwrap();
+
+    let (status, staged) = stage(update);
+    assert_eq!((status, &staged["staged"]), (KNZ_OK, &json!(true)));
+    assert_eq!(staged["fence"], before["fence"], "staging leaves the trip in progress alone");
+    // The session keeps the staged package alive without the handle.
+    unsafe { knz_package_free(update) };
+    let during = h.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!(during["fence"], before["fence"]);
+    assert_eq!(h.ok("track.update", json!({ "x": 0.0, "y": 0.0, "level_id": "level-1f" }))["route_is_current"], true);
+
+    let commit = h.ok("package.commit_staged", Value::Null);
+    assert_eq!(commit["committed"], true);
+    assert_eq!(commit["fence"], json!({ "package_generation": new_generation, "overlay_revision": 0 }));
+    assert!(new_generation > old_generation);
+    assert_eq!(h.ok("session.fence", Value::Null), commit["fence"]);
+    assert_eq!(h.ok("package.commit_staged", Value::Null)["committed"], false);
+    // The guidance belonged to the replaced package.
+    assert_eq!(h.err("track.update", json!({ "x": 0.0, "y": 0.0 })), "no_active_route");
+
+    // Routes now come from the update, flagged stale until the overlay is applied again.
+    let after = h.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!((&after["outcome"], &after["stale_overlay_warning"]), (&json!("route"), &json!(true)));
+    assert_eq!(after["fence"]["package_generation"].as_u64(), Some(new_generation));
+    let assets: Vec<&str> = after["guidance"]["steps"].as_array().unwrap().iter().filter_map(|s| s["asset_id"].as_str()).collect();
+    assert_eq!(assets, ["ev-b"]);
+    h.overlay(&[]);
+    assert_eq!(h.ok("route.plan", route_request(100, 201, "step_free"))["stale_overlay_warning"], false);
 }
 
 #[test]

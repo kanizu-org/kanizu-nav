@@ -20,6 +20,12 @@ strip = "debuginfo"
 [profile.release.package.knz-core]
 opt-level = 3
 
+# Full verification hashes every byte of the archive. Compiling the
+# compression function for speed makes it about three times faster and
+# costs about 4 kB of the size budget.
+[profile.release.package.sha2]
+opt-level = 3
+
 # Benchmarks and the real-package verification example run with full speed
 # optimisation of every crate.
 [profile.bench]

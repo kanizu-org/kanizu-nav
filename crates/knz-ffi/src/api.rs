@@ -20,7 +20,7 @@ use knz_core::package::{GlbSlice, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::NodeIdx;
 use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
-use knz_core::routing::{FarePolicy, Profile, RouteError, RouteOutcome, RouteRequest};
+use knz_core::routing::{FarePolicy, Fence, Profile, RouteError, RouteOutcome, RouteRequest};
 use knz_core::search::category::PoiCategory;
 use knz_core::search::{Near, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
@@ -111,6 +111,25 @@ fn options(verify: Verify) -> OpenOptions {
     OpenOptions { verify, ..OpenOptions::default() }
 }
 
+/// The headline facts about a package, typed for hosts that want them
+/// without parsing [`Package::info`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StationSummary {
+    pub station_id: String,
+    pub schema_version: String,
+    pub name_ja: String,
+    pub name_en: String,
+    /// Floors the manifest lists: one per building per storey.
+    pub raw_floor_count: u32,
+    /// Distinct floor meshes once buildings sharing a storey are merged.
+    pub dedup_floor_count: u32,
+    pub node_count: u32,
+    pub edge_count: u32,
+    pub poi_count: u32,
+    /// Every STORE entry starts on a 64-byte offset.
+    pub all_store_aligned_64: bool,
+}
+
 /// A loaded, immutable package. Cloning shares the same archive memory.
 #[derive(Clone)]
 pub struct Package {
@@ -140,6 +159,29 @@ impl Package {
     /// Zero-copy GLB bytes; valid for as long as any handle to this package lives.
     pub fn glb(&self, path: &str) -> Result<GlbSlice<'_>, ApiError> {
         Ok(self.core.glb(path)?)
+    }
+
+    /// The floor mesh of `level_id`. Levels sharing a storey share one mesh.
+    pub fn floor_glb(&self, level_id: &str) -> Result<GlbSlice<'_>, ApiError> {
+        Ok(self.core.floor_glb(level_of(&self.core, Some(level_id))?)?)
+    }
+
+    pub fn summary(&self) -> StationSummary {
+        let pkg = &self.core;
+        let (manifest, graph) = (pkg.manifest(), pkg.graph());
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        StationSummary {
+            station_id: manifest.station_id.clone(),
+            schema_version: format!("{}.{}", manifest.schema_version.major, manifest.schema_version.minor),
+            name_ja: manifest.name.ja.clone(),
+            name_en: manifest.name.en.clone(),
+            raw_floor_count: count(manifest.floors.len()),
+            dedup_floor_count: count(pkg.levels().distinct_floor_glbs()),
+            node_count: count(graph.node_count()),
+            edge_count: count(graph.edge_count()),
+            poi_count: count(pkg.pois().len()),
+            all_store_aligned_64: pkg.alignment().fully_aligned(),
+        }
     }
 
     fn mesh(&self, path: &str) -> Value {
@@ -198,7 +240,10 @@ impl Package {
                 "lower_level_id": level_id(asset.level_lo),
                 "upper_level_id": level_id(asset.level_hi),
                 "authored": asset.authored,
+                "anonymous": asset.anonymous,
             })).collect::<Vec<_>>(),
+            // Connectors a server overlay has no id to report outages by.
+            "anonymous_connectors": graph.anonymous_connectors(),
             "fare_zones": graph.zones().iter().skip(1).collect::<Vec<_>>(),
             "counts": { "nodes": graph.node_count(), "edges": graph.edge_count(), "pois": pkg.pois().len() },
             "alignment": pkg.alignment(),
@@ -442,8 +487,30 @@ impl Session {
         self.nav.package().clone()
     }
 
-    fn fence(&self) -> Value {
+    /// The fence a result computed right now would carry.
+    pub fn fence(&self) -> Fence {
+        self.nav.fence()
+    }
+
+    fn fence_json(&self) -> Value {
         to_value(&self.nav.fence())
+    }
+
+    /// Parks a package update beside the trip in progress; see
+    /// [`NavSession::stage_package_update`]. False when `package` is not
+    /// newer than what the session already has.
+    pub fn stage_package(&mut self, package: &Package) -> bool {
+        self.nav.stage_package_update(package.core.clone())
+    }
+
+    /// Swaps in the staged package between trips; see
+    /// [`NavSession::commit_staged_package`]. The active guidance belongs to
+    /// the package being replaced and ends with it.
+    pub fn commit_staged_package(&mut self) -> Option<Fence> {
+        let fence = self.nav.commit_staged_package()?;
+        self.guided = None;
+        self.tracker.reset();
+        Some(fence)
     }
 
     fn request(&self, call: &RouteCall) -> Result<RouteRequest, ApiError> {
@@ -568,7 +635,7 @@ impl Session {
                 out
             })
             .collect();
-        Ok(json!({ "fence": self.fence(), "hits": hits }))
+        Ok(json!({ "fence": self.fence_json(), "hits": hits }))
     }
 
     fn track(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
@@ -597,7 +664,7 @@ impl Session {
         let canonical = if block { self.nav.block_asset(&call.asset_id) } else { self.nav.unblock_asset(&call.asset_id) };
         let asset_id = canonical.ok_or_else(|| ApiError::new("unknown_asset", format!("asset {:?} is not in this package", call.asset_id)))?;
         let index = self.nav.package().graph().resolve_asset(&asset_id);
-        Ok(json!({ "asset_id": asset_id, "blocked": index.is_some_and(|a| self.nav.mask().is_blocked(a)), "fence": self.fence() }))
+        Ok(json!({ "asset_id": asset_id, "blocked": index.is_some_and(|a| self.nav.mask().is_blocked(a)), "fence": self.fence_json() }))
     }
 
     /// Dispatches one call. `payload` is the method's JSON request.
@@ -605,6 +672,7 @@ impl Session {
     /// | Method | Payload | Result |
     /// |---|---|---|
     /// | `session.fence` | — | `{package_generation, overlay_revision}` |
+    /// | `package.commit_staged` | — | `{committed, fence}`; ends the active guidance when it commits |
     /// | `overlay.apply` | the server's `overlay.json`, verbatim | apply report + `fence` |
     /// | `overlay.status` | `{now_unix_ms}` | freshness snapshot |
     /// | `asset.block` / `asset.unblock` | `{asset_id}` | `{asset_id, blocked, fence}` |
@@ -616,10 +684,14 @@ impl Session {
     /// | `track.reset` | — | `{}` |
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
         let out = match method {
-            "session.fence" => self.fence(),
+            "session.fence" => self.fence_json(),
+            "package.commit_staged" => {
+                let committed = self.commit_staged_package().is_some();
+                json!({ "committed": committed, "fence": self.fence_json() })
+            }
             "overlay.apply" => {
                 let mut report = to_value(&self.nav.apply_overlay_json(payload)?);
-                report["fence"] = self.fence();
+                report["fence"] = self.fence_json();
                 report
             }
             "overlay.status" => to_value(&self.nav.overlay_status(parse::<NowCall>(payload)?.now_unix_ms)),
@@ -627,7 +699,7 @@ impl Session {
             "asset.unblock" => self.asset(payload, false)?,
             "asset.clear_user_blocks" => {
                 self.nav.clear_user_blocks();
-                json!({ "fence": self.fence() })
+                json!({ "fence": self.fence_json() })
             }
             "route.plan" => self.route(payload)?,
             "route.reroute_avoiding" => self.reroute(payload)?,

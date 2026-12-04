@@ -259,6 +259,27 @@ pub unsafe extern "C" fn knz_session_new(package: *const KnzPackage) -> *mut Knz
     }
 }
 
+/// Stages `package` as an update for `session` without disturbing the trip
+/// in progress. `out` receives `{"staged", "fence"}`; `staged` is false when
+/// `package` is not a newer load than the session already has. Commit it
+/// between trips with the `"package.commit_staged"` method.
+///
+/// # Safety
+/// `session` and `package` must be live handles, `out` null or writable
+/// storage for one `KnzBuffer`.
+#[no_mangle]
+pub unsafe extern "C" fn knz_session_stage_package(session: *const KnzSession, package: *const KnzPackage, out: *mut KnzBuffer) -> KnzStatus {
+    guard(out, || {
+        // SAFETY: forwarded from this function's contract.
+        let session = unsafe { session.as_ref() }.ok_or_else(|| null_argument("session"))?;
+        // SAFETY: forwarded from this function's contract.
+        let package = unsafe { package.as_ref() }.ok_or_else(|| null_argument("package"))?;
+        let mut session = session.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let staged = session.stage_package(&package.0);
+        Ok(serde_json::json!({ "staged": staged, "fence": session.fence() }).to_string())
+    })
+}
+
 /// # Safety
 /// `session` must be null or a live handle, and must not be used afterwards.
 #[no_mangle]

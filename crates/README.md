@@ -12,8 +12,13 @@ cargo test --workspace                 # synthetic fixtures only; works offline
 cargo clippy --workspace --all-targets --all-features
 cargo build --release                  # libknz_ffi.a / libknz_ffi.so
 crates/knz-ffi/size-gate.sh            # ADR-01: stripped staticlib < 6 MB
+crates/knz-ffi/wasm-smoke.sh           # builds the WASM surface and drives it under Node
 wasm-pack build crates/knz-ffi --target web -- --no-default-features --features wasm
 ```
+
+`wasm-smoke.sh` runs against the synthetic demo station, which
+`cargo run -p knz-core --features testkit --example knz_fixture -- OUT.knznav`
+also writes to disk for a Swift or Kotlin harness.
 
 ## Benchmark and verification harness
 
@@ -46,9 +51,25 @@ The exit status is non-zero when a check fails or a gate is missed.
   is answered with a route that has no steps, or with a typed refusal
   (`StepFreeBlockedByOutage` naming the blocking assets, or `NoRoute`). The
   refusal may say that a stepped alternative exists; it never returns one.
+  Stairs and escalators are stepped whatever the package says: an edge of
+  either kind flagged `step_free` is loaded as stepped, with a warning.
+- **An elevator ride waits once.** The call-and-wait time is charged per
+  ride, not per floor passed. The search runs over `(node, riding)` states,
+  so A* stays exact; a stop shared by two elevators ends the ride.
+- **Connectors without an id are counted.** An edge with no `asset_id`,
+  `connector_id`, `stair_assembly_id`, `unit_id` or `key` gets a derived
+  `edge:<id>` key that a one-tap report can block but a server overlay
+  cannot name. `info.anonymous_connectors` and a load warning say how many.
+- **A session takes a package update between trips.** `stage_package_update`
+  parks a newer package beside the trip in progress; `commit_staged_package`
+  swaps it in with a newer fence, carries the traveller's own blocks over
+  and leaves the overlay stale until it is applied again. `FenceTracker`
+  drops callbacks whose fence is older than one already accepted.
 - **The core never reads a clock.** Callers pass `now_unix_ms`; an overlay
   older than ten minutes, expired or missing sets `stale_overlay_warning` on
   every outcome while its outages keep masking.
 - **One JSON bridge for every binding.** Requests and results cross the FFI as
   JSON through `Session::call(method, payload)`; mesh bytes cross as pointers
-  (C, wasm) or file offsets (UniFFI). Adding a method does not change the ABI.
+  (C, wasm) or file offsets (UniFFI, and `glbRange` / `floorGlbRange` on the
+  web, for views over the buffer the app fetched). Adding a method does not
+  change the ABI.

@@ -207,6 +207,73 @@ fn dangling_edges_and_undeclared_levels_degrade_to_warnings() {
 }
 
 /// Rewrites an archive member by member, without touching the manifest.
+/// Connectors nobody named keep working, and the package says so in a form
+/// a host can act on: a server overlay has no id to report their outages by.
+#[test]
+fn connectors_without_an_identity_are_counted_and_stay_blockable() {
+    assert_eq!(demo().graph().anonymous_connectors().edges, 0);
+    assert!(!demo().warnings().iter().any(|w| w.contains("server overlay cannot target")));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let strip = |edge: &mut serde_json::Value| {
+        for key in ["asset_id", "unit_id", "key"] {
+            edge.as_object_mut().unwrap().remove(key);
+        }
+    };
+    let mut anonymous_ids = Vec::new();
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        // Elevator B, the north stairs and the fare gate lose every identifier…
+        if [json!("ev-b"), json!("stairs-north"), json!("gate-central")].contains(&edge["asset_id"]) {
+            strip(edge);
+            anonymous_ids.push(edge["id"].as_u64().unwrap());
+        }
+        // …while the east stairs keep a unit id, which a server can still name.
+        if edge["asset_id"] == json!("stairs-east") {
+            edge.as_object_mut().unwrap().remove("asset_id");
+        }
+    }
+    let pkg = open(&fixture);
+    let graph = pkg.graph();
+    let report = graph.anonymous_connectors();
+    assert_eq!((report.edges, report.elevator_edges, report.assets), (3, 1, 3));
+    let warning = pkg.warnings().iter().find(|w| w.contains("server overlay cannot target")).expect("a load warning");
+    assert!(warning.starts_with("3 connector/fare-gate edge(s) (1 elevator) in 3 asset(s)"), "{warning}");
+    assert_eq!(serde_json::to_value(report).unwrap(), json!({ "edges": 3, "elevator_edges": 1, "assets": 3 }));
+
+    // Each keeps a stable-for-this-package fallback key a one-tap report can block.
+    for id in &anonymous_ids {
+        let key = format!("edge:{id}");
+        let asset = graph.asset(graph.resolve_asset(&key).expect("fallback key resolves"));
+        assert_eq!((&*asset.key, asset.authored, asset.anonymous), (key.as_str(), false, true));
+    }
+    let named = graph.asset(graph.resolve_asset("unit-stairs-east").unwrap());
+    assert!(!named.authored && !named.anonymous);
+    assert_eq!(graph.assets().iter().filter(|a| a.anonymous).count(), 3);
+    let mut session = knz_core::session::NavSession::new(pkg.clone());
+    assert!(session.block_asset(&format!("edge:{}", anonymous_ids[0])).is_some());
+
+    // A v1.0 export names connectors by unit; its fare gate has no unit to go by.
+    let v1_0 = demo_v1_0().graph().anonymous_connectors();
+    assert_eq!((v1_0.edges, v1_0.elevator_edges, v1_0.assets), (1, 0, 1));
+}
+
+/// One anonymous shaft is one asset, however many segments it has.
+#[test]
+fn an_unnamed_elevator_shaft_is_one_anonymous_asset() {
+    let mut fixture = demo_station(&DemoOptions::v1_0());
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        if edge["connector"] == json!("elevator") && edge["unit_id"].as_str().is_some_and(|unit| unit.starts_with("unit-ev-a")) {
+            edge.as_object_mut().unwrap().remove("unit_id");
+        }
+    }
+    let pkg = open(&fixture);
+    let report = pkg.graph().anonymous_connectors();
+    assert_eq!((report.edges, report.elevator_edges, report.assets), (4, 3, 2), "three shaft segments and the fare gate");
+    let shaft: Vec<_> = pkg.graph().assets().iter().filter(|a| a.anonymous && a.connector.is_some()).collect();
+    assert_eq!(shaft.len(), 1);
+    assert_eq!(pkg.graph().asset_edges(pkg.graph().resolve_asset(&shaft[0].key).unwrap()).len(), 3);
+}
+
 fn repack(sealed: &[u8], keep: impl Fn(&str) -> bool, extra_stored: &[(&str, &[u8])]) -> Vec<u8> {
     let archive = ArchiveIndex::parse(sealed, ZipLimits::default()).expect("sealed archive parses");
     let mut zip = ZipWriter::new().align_store(64);

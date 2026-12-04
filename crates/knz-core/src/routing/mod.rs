@@ -39,7 +39,7 @@ pub const MAX_STAFF_POIS: usize = 5;
 pub enum Profile {
     /// Minimises walked metres.
     Shortest,
-    /// Minimises seconds: connector speeds, elevator waits, gate penalties, congestion.
+    /// Minimises seconds: connector speeds, one elevator wait per ride, gate penalties, congestion.
     Fastest,
     /// `Fastest`, restricted to step-free edges wide enough for a wheelchair.
     StepFree,
@@ -94,7 +94,8 @@ pub struct RouteHop {
     pub reversed: bool,
     pub from: NodeIdx,
     pub to: NodeIdx,
-    /// Time-model seconds for this hop, including congestion.
+    /// Time-model seconds for this hop, including congestion. An elevator
+    /// hop that continues a ride carries no second wait.
     pub duration_s: f32,
 }
 
@@ -283,10 +284,13 @@ fn collect_route(graph: &Graph, mask: &GraphOverlayMask, scratch: &RouteScratch,
     let mut hops = Vec::new();
     let (mut distance_m, mut duration_s, mut outdoor_m) = (0.0f64, 0.0f64, 0.0f64);
     let (mut step_free, mut width_unverified) = (true, false);
+    // Whatever the search minimised, the reported time pays one wait per ride.
+    let mut riding = false;
     for (from, arc_index) in scratch.path_arcs(req.to) {
         let arc = graph.forward.arcs[arc_index as usize];
         let edge = graph.edge(arc.edge);
-        let hop_s = edge.time_s * mask.edge_multiplier[arc.edge as usize];
+        let hop_s = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
+        riding = arc.flags & arc_flag::RIDE != 0;
         hops.push(RouteHop { edge: arc.edge, reversed: arc.flags & arc_flag::REVERSED != 0, from, to: arc.node, duration_s: hop_s });
         distance_m += f64::from(edge.cost_m);
         duration_s += f64::from(hop_s);
@@ -498,7 +502,7 @@ pub fn costs_from(pkg: &LoadedPackage, mask: &GraphOverlayMask, scratch: &mut Ro
     set_allowed_zones(graph, scratch, &flood, req.fare_policy);
     search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, None);
     let mut costs = vec![f32::INFINITY; graph.node_count()];
-    for &node in scratch.settled() {
+    for node in scratch.settled() {
         costs[node as usize] = scratch.cost(node).unwrap_or(f64::INFINITY) as f32;
     }
     Ok(costs)
