@@ -1,0 +1,367 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dmalmq/kanizu-nav/schemas/circulation-spec.v1.schema.json",
+  "title": "Kanizu Navigation Parametric Circulation Specification (v1)",
+  "description": "Parametric vertical circulation geometry (stairs, escalators, elevators, ramps) for .knznav v1.2+ packages, replacing pre-baked circulation.glb for 100x-200x size reduction and native per-floor cutaway segment synthesis in knz-scene.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "coordinate_frame",
+    "stairs",
+    "escalators",
+    "elevators",
+    "ramps"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Schema major version for circulation_spec.json (locked to integer 1)."
+    },
+    "coordinate_frame": {
+      "type": "string",
+      "enum": ["local_z_up_m", "gltf_y_up_m"],
+      "default": "local_z_up_m",
+      "description": "Coordinate frame for 2D OBB/ring coordinates and elevations. Recommended 'local_z_up_m' (+X East, +Y North, +Z Up in local metres anchored at manifest.anchor, matching OBB [x, y] and z0/z1/z_m directly); 'gltf_y_up_m' uses glTF 2.0 right-handed Y-up metres (+X East, +Y Up, -Z North)."
+    },
+    "stairs": {
+      "type": "array",
+      "description": "Parametric stair flights, multi-flight assemblies, and irregular stair markers.",
+      "items": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "kind",
+          "from_floor",
+          "to_floor",
+          "runs",
+          "landings"
+        ],
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Deterministic asset identifier matching network/graph.json edges[].asset_id."
+          },
+          "unit_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional canonical IMDF unit UUID."
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["straight", "l", "u", "t", "assembly", "irregular"],
+            "description": "Stair configuration class. Irregular polygons may emit an empty runs array and delegate geometry to entries.circulation_fallback_glb."
+          },
+          "from_floor": {
+            "type": "integer",
+            "description": "Lower or origin floor ordinal (matches manifest.floors[].ordinal)."
+          },
+          "to_floor": {
+            "type": "integer",
+            "description": "Upper or destination floor ordinal (matches manifest.floors[].ordinal)."
+          },
+          "runs": {
+            "type": "array",
+            "description": "Ordered stair runs (flights) belonging to this stair asset.",
+            "items": {
+              "type": "object",
+              "required": ["obb", "z0", "z1", "steps"],
+              "properties": {
+                "obb": {
+                  "$ref": "#/$defs/obb2d",
+                  "description": "2D oriented bounding box of the flight with u pointing from z0 (-hu) to z1 (+hu)."
+                },
+                "z0": {
+                  "type": "number",
+                  "description": "Elevation in metres at the -u end of the run."
+                },
+                "z1": {
+                  "type": "number",
+                  "description": "Elevation in metres at the +u end of the run."
+                },
+                "steps": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Number of risers/treads in this run."
+                },
+                "suppress_pos_v": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "When true, omit the side cheek/guardrail along the +v edge (e.g. flush against an adjacent run or wall)."
+                },
+                "suppress_neg_v": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "When true, omit the side cheek/guardrail along the -v edge."
+                },
+                "has_center_rail": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "When true, synthesize a center handrail divider along the run centerline."
+                }
+              }
+            }
+          },
+          "landings": {
+            "type": "array",
+            "description": "Intermediate or turn landings belonging to this stair asset.",
+            "items": {
+              "type": "object",
+              "required": ["ring", "z_m"],
+              "properties": {
+                "ring": {
+                  "$ref": "#/$defs/ring2d",
+                  "description": "2D polygon ring of the landing slab."
+                },
+                "z_m": {
+                  "type": "number",
+                  "description": "Landing surface elevation in metres."
+                },
+                "branch_floor": {
+                  "type": "integer",
+                  "description": "Optional floor ordinal when this landing connects to a branching mezzanine or intermediate floor."
+                }
+              }
+            }
+          },
+          "outline_ring": {
+            "$ref": "#/$defs/ring2d",
+            "description": "Optional outer 2D footprint ring of the stair enclosure or irregular stair polygon."
+          }
+        }
+      }
+    },
+    "escalators": {
+      "type": "array",
+      "description": "Parametric escalator flights.",
+      "items": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "from_floor",
+          "to_floor",
+          "obb",
+          "z0",
+          "z1",
+          "direction"
+        ],
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Deterministic asset identifier matching network/graph.json edges[].asset_id."
+          },
+          "unit_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional canonical IMDF unit UUID."
+          },
+          "from_floor": {
+            "type": "integer",
+            "description": "Origin floor ordinal (matches manifest.floors[].ordinal)."
+          },
+          "to_floor": {
+            "type": "integer",
+            "description": "Destination floor ordinal (matches manifest.floors[].ordinal)."
+          },
+          "obb": {
+            "$ref": "#/$defs/obb2d",
+            "description": "2D oriented bounding box of the escalator truss with u pointing from z0 (-hu) to z1 (+hu)."
+          },
+          "z0": {
+            "type": "number",
+            "description": "Elevation in metres at the -u end of the escalator."
+          },
+          "z1": {
+            "type": "number",
+            "description": "Elevation in metres at the +u end of the escalator."
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["up", "down", "reversible"],
+            "description": "Nominal travel direction of the escalator."
+          },
+          "suppress_pos_v": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, suppress outer balustrade cladding along the +v side."
+          },
+          "suppress_neg_v": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, suppress outer balustrade cladding along the -v side."
+          }
+        }
+      }
+    },
+    "elevators": {
+      "type": "array",
+      "description": "Parametric solid matte-white elevator shafts and per-floor door stops (enables automatic per-floor cutaway slicing in knz-scene).",
+      "items": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "footprint_ring",
+          "z_min",
+          "z_max",
+          "stops"
+        ],
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Deterministic asset identifier matching network/graph.json edges[].asset_id and live overlay.json outage keys."
+          },
+          "unit_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional canonical IMDF unit UUID."
+          },
+          "footprint_ring": {
+            "$ref": "#/$defs/ring2d",
+            "description": "2D polygon footprint of the elevator shaft."
+          },
+          "z_min": {
+            "type": "number",
+            "description": "Minimum shaft base elevation in metres (must be <= z_max)."
+          },
+          "z_max": {
+            "type": "number",
+            "description": "Maximum shaft top elevation in metres (must be >= z_min)."
+          },
+          "stops": {
+            "type": "array",
+            "minItems": 1,
+            "description": "Floors served by this elevator shaft.",
+            "items": {
+              "type": "object",
+              "required": ["floor_ordinal", "z_m", "door_sides"],
+              "properties": {
+                "floor_ordinal": {
+                  "type": "integer",
+                  "description": "Floor ordinal served by this stop (matches manifest.floors[].ordinal)."
+                },
+                "level_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Optional canonical IMDF level UUID for this stop."
+                },
+                "z_m": {
+                  "type": "number",
+                  "description": "Stop landing elevation in metres."
+                },
+                "door_sides": {
+                  "type": "array",
+                  "description": "Outward 2D unit direction vectors [du, dv] indicating door opening sides on this floor (e.g. one vector for standard, two opposite vectors for pass-through).",
+                  "items": {
+                    "$ref": "#/$defs/vec2"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ramps": {
+      "type": "array",
+      "description": "Parametric barrier-free sloped ramps.",
+      "items": {
+        "type": "object",
+        "required": [
+          "asset_id",
+          "from_floor",
+          "to_floor",
+          "obb",
+          "z0",
+          "z1"
+        ],
+        "properties": {
+          "asset_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Deterministic asset identifier matching network/graph.json edges[].asset_id."
+          },
+          "unit_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional canonical IMDF unit UUID."
+          },
+          "from_floor": {
+            "type": "integer",
+            "description": "Origin floor ordinal (matches manifest.floors[].ordinal)."
+          },
+          "to_floor": {
+            "type": "integer",
+            "description": "Destination floor ordinal (matches manifest.floors[].ordinal)."
+          },
+          "obb": {
+            "$ref": "#/$defs/obb2d",
+            "description": "2D oriented bounding box of the ramp with u pointing from z0 (-hu) to z1 (+hu)."
+          },
+          "z0": {
+            "type": "number",
+            "description": "Elevation in metres at the -u end of the ramp."
+          },
+          "z1": {
+            "type": "number",
+            "description": "Elevation in metres at the +u end of the ramp."
+          },
+          "suppress_pos_v": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, omit side guardrail along the +v edge."
+          },
+          "suppress_neg_v": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, omit side guardrail along the -v edge."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec2": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "ring2d": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/vec2" },
+      "minItems": 3,
+      "description": "2D polygon ring [[x, y], ...] with at least 3 vertices."
+    },
+    "obb2d": {
+      "type": "object",
+      "required": ["center", "u", "v", "hu", "hv"],
+      "properties": {
+        "center": {
+          "$ref": "#/$defs/vec2",
+          "description": "2D center [x, y] in local metres."
+        },
+        "u": {
+          "$ref": "#/$defs/vec2",
+          "description": "2D unit longitudinal axis [ux, uy] along the run direction (from z0 to z1)."
+        },
+        "v": {
+          "$ref": "#/$defs/vec2",
+          "description": "2D unit transverse axis [vx, vy] perpendicular to u."
+        },
+        "hu": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Half-length along u in metres."
+        },
+        "hv": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Half-width along v in metres."
+        }
+      }
+    }
+  }
+}

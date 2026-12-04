@@ -103,11 +103,60 @@
         "imdf_manifest": { "type": "string" },
         "pmtiles_2d": { "type": "string" },
         "tileset_3d": { "type": "string" },
-        "circulation_glb": { "type": "string" },
-        "context_glb": { "type": "string" },
+        "circulation_glb": {
+          "type": "string",
+          "description": "Optional archive-relative path to legacy pre-baked circulation GLB (STORE, 64-byte aligned; superseded in v1.2 by circulation_spec)."
+        },
+        "circulation_spec": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional archive-relative path to parametric circulation specification JSON (e.g. '3d/circulation_spec.json', DEFLATE; v1.2+)."
+        },
+        "circulation_fallback_glb": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional archive-relative path to a tiny fallback GLB emitted only when irregular non-parametric circulation polygons exist (STORE, 64-byte aligned; v1.2+)."
+        },
+        "prop_instances": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional archive-relative path to instanced prop placements JSON (e.g. '3d/instances.json', DEFLATE; v1.2+). Requires top-level asset_catalog_version."
+        },
+        "context_glb": {
+          "type": "string",
+          "description": "Optional archive-relative path to surrounding background context/tracks GLB (e.g. '3d/context.glb', STORE, 64-byte aligned)."
+        },
         "network_graph": { "type": "string" },
         "poi_index": { "type": "string" },
         "icon_atlas": { "type": "string" }
+      }
+    },
+    "asset_catalog_version": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+-v[0-9]+$",
+      "description": "Identifier of the app-bundled shared prop asset catalog referenced by entries.prop_instances (e.g. 'stanavi-props-v1'). Required when entries.prop_instances is present (v1.2+)."
+    },
+    "mesh_encoding": {
+      "type": "object",
+      "description": "Optional GLB vertex and index encoding metadata for 3D payloads (v1.2+).",
+      "properties": {
+        "quantized": {
+          "type": "boolean",
+          "description": "True when GLB vertex attributes use KHR_mesh_quantization."
+        },
+        "meshopt_compression": {
+          "type": "boolean",
+          "description": "True when GLB bufferViews are compressed with EXT_meshopt_compression."
+        },
+        "index_16bit_chunks": {
+          "type": "boolean",
+          "description": "True when mesh primitives are partitioned to <= 65,535 vertices to use 16-bit (UNSIGNED_SHORT) indices."
+        },
+        "vertex_stride_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Interleaved vertex stride in bytes (e.g. 16 for POS i16x3 + NORM i8x3 + COL u8x4 + FID u16)."
+        }
       }
     },
     "budget_report": {
@@ -158,13 +207,31 @@
       "items": { "type": "string" }
     }
   },
-  "if": {
-    "properties": {
-      "schema_version": { "type": "string", "pattern": "^1\\.[1-9][0-9]*$" }
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": { "type": "string", "pattern": "^1\\.[1-9][0-9]*$" }
+        },
+        "required": ["schema_version"]
+      },
+      "then": {
+        "required": ["content_hash"]
+      }
     },
-    "required": ["schema_version"]
-  },
-  "then": {
-    "required": ["content_hash"]
-  }
+    {
+      "if": {
+        "properties": {
+          "entries": {
+            "type": "object",
+            "required": ["prop_instances"]
+          }
+        },
+        "required": ["entries"]
+      },
+      "then": {
+        "required": ["asset_catalog_version"]
+      }
+    }
+  ]
 }

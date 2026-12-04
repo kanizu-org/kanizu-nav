@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dmalmq/kanizu-nav/schemas/instances.v1.schema.json",
+  "title": "Kanizu Navigation Prop Instances (v1)",
+  "description": "Lightweight per-instance placement transforms referencing an app-bundled low-poly prop catalog (e.g. stanavi-props-v1) for 1-draw-call GPU instancing in .knznav v1.2+ packages.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "asset_catalog_version",
+    "coordinate_frame",
+    "instances"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Schema major version for instances.json (locked to integer 1)."
+    },
+    "asset_catalog_version": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+-v[0-9]+$",
+      "description": "Identifier of the prop asset catalog (e.g. 'stanavi-props-v1'). Must match manifest.json::asset_catalog_version."
+    },
+    "coordinate_frame": {
+      "type": "string",
+      "enum": ["gltf_y_up_m", "local_z_up_m"],
+      "default": "gltf_y_up_m",
+      "description": "Coordinate frame for instance positions and orientations. Recommended 'gltf_y_up_m' (+X East, +Y Up, -Z North) so placements align directly with 3d/floors/*.glb without a second frame conversion; yaw_rad is CCW around +Y up with 0 facing +X East."
+    },
+    "instances": {
+      "type": "array",
+      "description": "List of repeating station prop placements rendered via GPU instancing.",
+      "items": {
+        "type": "object",
+        "required": [
+          "catalog_id",
+          "floor_ordinal",
+          "level_id",
+          "position",
+          "yaw_rad"
+        ],
+        "properties": {
+          "catalog_id": {
+            "$ref": "#/$defs/catalog_id",
+            "description": "Canonical clean-room prop identifier from the locked stanavi-props-v1 catalog."
+          },
+          "floor_ordinal": {
+            "type": "integer",
+            "description": "Floor ordinal for cutaway/visibility grouping (matches manifest.floors[].ordinal)."
+          },
+          "level_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Canonical IMDF level UUID (matches manifest.floors[].level_id)."
+          },
+          "position": {
+            "$ref": "#/$defs/vec3",
+            "description": "3D placement origin [x, y, z] in metres in the declared coordinate_frame."
+          },
+          "yaw_rad": {
+            "type": "number",
+            "description": "Counter-clockwise yaw rotation in radians around the vertical up axis (+Y in gltf_y_up_m, +Z in local_z_up_m), with 0 facing +X East."
+          },
+          "scale": {
+            "$ref": "#/$defs/scale3",
+            "description": "Optional non-uniform scale [sx, sy, sz] (defaults to [1, 1, 1] when omitted)."
+          },
+          "unit_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional canonical IMDF unit UUID associated with this prop."
+          },
+          "asset_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional deterministic asset identifier linking interactive props (e.g. fare gates) to network/graph.json edges[].asset_id."
+          },
+          "variant": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional catalog visual variant tag (e.g. 'wide', 'ic_only', 'standard')."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "catalog_id": {
+      "type": "string",
+      "enum": [
+        "ticket_gate_cabinet",
+        "ticket_gate_flapper_pair",
+        "ticket_machine",
+        "fare_adjuster",
+        "coin_locker_bay_s",
+        "coin_locker_bay_m",
+        "coin_locker_bay_l",
+        "coin_locker_kiosk",
+        "psd_module_5m",
+        "column_round",
+        "column_square",
+        "bench",
+        "signboard_hanging",
+        "train_car_commuter",
+        "train_car_express"
+      ],
+      "description": "Locked 15-entry clean-room catalog ID set for stanavi-props-v1."
+    },
+    "vec3": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "scale3": {
+      "type": "array",
+      "items": { "type": "number", "exclusiveMinimum": 0 },
+      "minItems": 3,
+      "maxItems": 3
+    }
+  }
+}
