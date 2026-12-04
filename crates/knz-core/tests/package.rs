@@ -1,0 +1,720 @@
+//! `.knznav` reader: v1.0 / v1.1 parsing, zero-copy STORE slices, integrity
+//! verification and archive hardening. All inputs are synthetic.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{demo, demo_v1_0, node, open};
+use knz_core::geo::Frame;
+use knz_core::package::zip::{ArchiveIndex, Method, ZipLimits};
+use knz_core::package::{AlignmentPolicy, ContentHashCheck, LoadedPackage, OpenOptions, Verify};
+use knz_core::routing::spatial::LevelScope;
+use knz_core::testkit::{demo_station, fake_glb, Compression, DemoOptions, Fixture, RawEntry, ZipWriter};
+use knz_core::PackageError;
+use serde_json::json;
+
+fn try_open(fixture: &Fixture, options: &OpenOptions) -> Result<LoadedPackage, PackageError> {
+    LoadedPackage::from_bytes(fixture.build().into(), options)
+}
+
+fn error_code(result: Result<LoadedPackage, PackageError>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(e) => e.code(),
+    }
+}
+
+fn within(slice: &[u8], backing: &[u8]) -> bool {
+    let (start, end) = (slice.as_ptr() as usize, slice.as_ptr() as usize + slice.len());
+    let (lo, hi) = (backing.as_ptr() as usize, backing.as_ptr() as usize + backing.len());
+    lo <= start && end <= hi
+}
+
+// ---------------------------------------------------------------- parsing
+
+#[test]
+fn v1_1_package_parses_every_additive_field() {
+    let pkg = demo();
+    let manifest = pkg.manifest();
+    assert_eq!((manifest.schema_version.major, manifest.schema_version.minor), (1, 1));
+    assert!(manifest.schema_version.is_v1_1_plus());
+    assert_eq!(manifest.station_id, "demo-central");
+    assert_eq!((manifest.name.ja.as_str(), manifest.name.en.as_str()), ("デモ中央", "Demo Central"));
+    assert_eq!(manifest.frame, Frame::StationLocalTp);
+    assert_eq!(manifest.frame_declared.as_deref(), Some("station-local-tp"));
+    assert_eq!(manifest.vertical_datum.as_deref(), Some("TP"));
+    assert!(manifest.generated_at_unix_ms.is_some());
+    assert_eq!(manifest.entries.context_glb.as_deref(), Some("3d/context.glb"));
+
+    // Floors come back bottom-up; display_order breaks the tie on the shared storey.
+    let order: Vec<&str> = manifest.floors.iter().map(|f| f.level_id.as_str()).collect();
+    assert_eq!(order, ["level-b1f", "level-1f", "level-1f-annex", "level-2f"]);
+
+    let levels = pkg.levels();
+    assert_eq!(levels.by_external_code("operator-x", "02"), levels.index_of("level-2f"));
+    assert_eq!(levels.by_external_code("operator-x", "2"), levels.index_of("level-2f"));
+    assert_eq!(levels.by_external_code("operator-x", "01"), levels.index_of("level-1f"));
+    assert_eq!(levels.by_external_code("operator-y", "01"), None);
+
+    // The portal binds to the entrance node it sits on.
+    assert_eq!(manifest.portals.len(), 1);
+    assert_eq!(manifest.portals[0].target_station_id.as_deref(), Some("demo-west"));
+    assert_eq!(pkg.portal_nodes(), [Some(node(&pkg, 100))]);
+
+    let graph = pkg.graph();
+    assert_eq!(graph.node_count(), 35);
+    assert_eq!(graph.edge_count(), 43);
+    assert!(graph.arc_count() < graph.edge_count() * 2 + 1);
+    assert_eq!(graph.zones().iter().map(|z| &**z).collect::<Vec<_>>(), ["", "zone-b", "zone-a"]);
+
+    let ev_a = graph.asset(graph.resolve_asset("ev-a").expect("ev-a"));
+    assert!(ev_a.authored);
+    assert_eq!(graph.asset_edges(graph.resolve_asset("ev-a").unwrap()).len(), 3);
+    assert_eq!(levels.get(ev_a.level_lo).level_id, "level-b1f");
+    assert_eq!(levels.get(ev_a.level_hi).level_id, "level-2f");
+    // Unit ids and `edge:<id>` resolve to the same asset as the authored id.
+    assert_eq!(graph.resolve_asset("unit-ev-a-1f"), graph.resolve_asset("ev-a"));
+    let gate = common::edge_between(&pkg, 202, 240);
+    assert_eq!(graph.resolve_asset(&format!("edge:{}", graph.edge(gate).id)), graph.resolve_asset("gate-central"));
+
+    let escalator = graph.edge(common::edge_between(&pkg, 130, 230));
+    assert!(escalator.one_way && escalator.reversible && !escalator.step_free);
+    let cab = graph.edge(common::edge_between(&pkg, 110, 210));
+    assert!(cab.door_hint.is_some());
+    assert_eq!(cab.width_m, Some(0.9));
+    assert!(graph.edge(common::edge_between(&pkg, 100, 108)).outdoor);
+
+    // The POI snapped to a missing node is dropped, with a warning.
+    assert_eq!(pkg.pois().len(), 19);
+    assert!(pkg.pois().index_of("poi-orphan").is_none());
+    assert!(pkg.warnings().iter().any(|w| w.contains("POI")), "{:?}", pkg.warnings());
+
+    assert_eq!(pkg.verification().content_hash, ContentHashCheck::Verified);
+    assert!(pkg.verification().unlisted_entries.is_empty());
+    assert!(pkg.alignment().fully_aligned());
+    assert_eq!(pkg.alignment().stored_entries, 5);
+}
+
+#[test]
+fn v1_0_package_parses_without_additive_fields() {
+    let pkg = demo_v1_0();
+    let manifest = pkg.manifest();
+    assert_eq!((manifest.schema_version.major, manifest.schema_version.minor), (1, 0));
+    assert_eq!(manifest.frame, Frame::StationLocalTp);
+    assert_eq!(manifest.frame_declared, None);
+    assert_eq!(manifest.vertical_datum, None);
+    assert!(manifest.portals.is_empty());
+    assert!(pkg.context_glb().is_none());
+    assert_eq!(pkg.verification().content_hash, ContentHashCheck::Verified);
+
+    // 1.0 exporters do not align; that is reported, never refused.
+    assert!(!pkg.alignment().fully_aligned());
+    assert_eq!(pkg.alignment().misaligned.len(), pkg.alignment().stored_entries);
+
+    let graph = pkg.graph();
+    assert_eq!(graph.node_count(), 35);
+    // `paid_zone: true` collapses into the single legacy zone.
+    assert_eq!(graph.zones().iter().map(|z| &**z).collect::<Vec<_>>(), ["", "paid"]);
+
+    // No asset_id anywhere: identity is derived, and an elevator's cabs are
+    // grouped into one shaft so a single outage blocks every stop.
+    assert_eq!(graph.resolve_asset("ev-a"), None);
+    let shaft = graph.resolve_asset("unit-ev-a-1f").expect("derived shaft asset");
+    assert_eq!(graph.resolve_asset("unit-ev-a-b1f"), Some(shaft));
+    assert_eq!(graph.asset_edges(shaft).len(), 3);
+    assert!(!graph.asset(shaft).authored);
+    assert_ne!(graph.resolve_asset("unit-ev-b"), Some(shaft));
+    let gate = graph.edge(common::edge_between(&pkg, 202, 240));
+    assert_eq!(&*graph.asset(gate.asset).key, format!("edge:{}", gate.id));
+    assert!(!graph.edge(common::edge_between(&pkg, 130, 230)).reversible);
+}
+
+#[test]
+fn content_hash_is_optional_in_v1_0_and_required_in_v1_1() {
+    let mut legacy = demo_station(&DemoOptions::v1_0());
+    legacy.write_content_hash = false;
+    legacy.write_checksums = false;
+    let pkg = try_open(&legacy, &OpenOptions::default()).expect("1.0 without hashes opens");
+    assert_eq!(pkg.verification().content_hash, ContentHashCheck::Absent);
+    assert!(pkg.manifest().checksums.is_empty());
+
+    let mut current = demo_station(&DemoOptions::v1_1());
+    current.write_content_hash = false;
+    assert_eq!(error_code(try_open(&current, &OpenOptions::default())), "missing_content_hash");
+}
+
+#[test]
+fn ecef_enu_frame_agrees_with_the_local_tangent_plane() {
+    let local = demo();
+    let ecef = open(&demo_station(&DemoOptions { frame: Some("ecef-enu"), ..DemoOptions::v1_1() }));
+    assert_eq!(ecef.manifest().frame, Frame::EcefEnu);
+    for id in [100, 104, 151, 241, 310] {
+        let (a, b) = (local.graph().node_xyz(node(&local, id)), ecef.graph().node_xyz(node(&ecef, id)));
+        for axis in 0..3 {
+            assert!((a[axis] - b[axis]).abs() < 0.05, "node {id} axis {axis}: {a:?} vs {b:?}");
+        }
+    }
+    // Authored 120 m east of the anchor.
+    let far = ecef.graph().node_xyz(node(&ecef, 151));
+    assert!((far[0] - 120.0).abs() < 0.05 && far[1].abs() < 0.05, "{far:?}");
+}
+
+#[test]
+fn schema_violations_are_typed() {
+    let base = || demo_station(&DemoOptions::v1_1());
+    let code = |edit: &dyn Fn(&mut Fixture)| {
+        let mut fixture = base();
+        edit(&mut fixture);
+        error_code(try_open(&fixture, &OpenOptions::default()))
+    };
+    assert_eq!(code(&|f| f.manifest["schema_version"] = json!("2.0")), "unsupported_schema_version");
+    assert_eq!(code(&|f| f.manifest["schema_version"] = json!("one")), "unsupported_schema_version");
+    assert_eq!(code(&|f| f.manifest["frame"] = json!("mars-local")), "unsupported_frame");
+    assert_eq!(code(&|f| f.manifest["floors"] = json!([])), "schema_violation");
+    assert_eq!(code(&|f| f.manifest["anchor"]["lat"] = json!(123.0)), "schema_violation");
+    assert_eq!(code(&|f| f.graph["edges"][0]["cost_m"] = json!(-1.0)), "schema_violation");
+    assert_eq!(code(&|f| f.graph["nodes"][1]["id"] = f.graph["nodes"][0]["id"].clone()), "schema_violation");
+    // Well-formed JSON of the wrong shape is a schema violation…
+    assert_eq!(code(&|f| f.graph["nodes"][0]["lon"] = json!("east")), "schema_violation");
+    assert_eq!(code(&|f| f.graph = json!({ "schema_version": "1.1" })), "schema_violation");
+    assert_eq!(code(&|f| f.pois = json!({ "pois": 7 })), "schema_violation");
+
+    // …and JSON that does not parse at all is reported as such, naming the entry.
+    let cut = base().build_with(|name, bytes| {
+        if name == "network/graph.json" {
+            bytes.truncate(bytes.len() / 2);
+        }
+    });
+    match LoadedPackage::from_bytes(cut.into(), &OpenOptions { verify: Verify::None, ..OpenOptions::default() }) {
+        Err(PackageError::Json { entry, .. }) => assert_eq!(entry, "network/graph.json"),
+        other => panic!("expected Json, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn dangling_edges_and_undeclared_levels_degrade_to_warnings() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph["edges"][0]["to"] = json!(424_242);
+    fixture.graph["nodes"][0]["level_id"] = json!("level-mezzanine");
+    let pkg = open(&fixture);
+    assert_eq!(pkg.graph().edge_count(), 42);
+    assert!(pkg.warnings().iter().any(|w| w.contains("endpoint missing")));
+    assert!(pkg.warnings().iter().any(|w| w.contains("missing from manifest.floors")));
+    let mezzanine = pkg.levels().index_of("level-mezzanine").expect("interned");
+    assert!(!pkg.levels().get(mezzanine).in_manifest);
+    assert!(pkg.floor_glb(mezzanine).is_err());
+}
+
+/// Rewrites an archive member by member, without touching the manifest.
+/// Connectors nobody named keep working, and the package says so in a form
+/// a host can act on: a server overlay has no id to report their outages by.
+#[test]
+fn connectors_without_an_identity_are_counted_and_stay_blockable() {
+    assert_eq!(demo().graph().anonymous_connectors().edges, 0);
+    assert!(!demo().warnings().iter().any(|w| w.contains("server overlay cannot target")));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let strip = |edge: &mut serde_json::Value| {
+        for key in ["asset_id", "unit_id", "key"] {
+            edge.as_object_mut().unwrap().remove(key);
+        }
+    };
+    let mut anonymous_ids = Vec::new();
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        // Elevator B, the north stairs and the fare gate lose every identifier…
+        if [json!("ev-b"), json!("stairs-north"), json!("gate-central")].contains(&edge["asset_id"]) {
+            strip(edge);
+            anonymous_ids.push(edge["id"].as_u64().unwrap());
+        }
+        // …while the east stairs keep a unit id, which a server can still name.
+        if edge["asset_id"] == json!("stairs-east") {
+            edge.as_object_mut().unwrap().remove("asset_id");
+        }
+    }
+    let pkg = open(&fixture);
+    let graph = pkg.graph();
+    let report = graph.anonymous_connectors();
+    assert_eq!((report.edges, report.elevator_edges, report.assets), (3, 1, 3));
+    let warning = pkg.warnings().iter().find(|w| w.contains("server overlay cannot target")).expect("a load warning");
+    assert!(warning.starts_with("3 connector/fare-gate edge(s) (1 elevator) in 3 asset(s)"), "{warning}");
+    assert_eq!(serde_json::to_value(report).unwrap(), json!({ "edges": 3, "elevator_edges": 1, "assets": 3 }));
+
+    // Each keeps a stable-for-this-package fallback key a one-tap report can block.
+    for id in &anonymous_ids {
+        let key = format!("edge:{id}");
+        let asset = graph.asset(graph.resolve_asset(&key).expect("fallback key resolves"));
+        assert_eq!((&*asset.key, asset.authored, asset.anonymous), (key.as_str(), false, true));
+    }
+    let named = graph.asset(graph.resolve_asset("unit-stairs-east").unwrap());
+    assert!(!named.authored && !named.anonymous);
+    assert_eq!(graph.assets().iter().filter(|a| a.anonymous).count(), 3);
+    let mut session = knz_core::session::NavSession::new(pkg.clone());
+    assert!(session.block_asset(&format!("edge:{}", anonymous_ids[0])).is_some());
+
+    // A v1.0 export names connectors by unit; its fare gate has no unit to go by.
+    let v1_0 = demo_v1_0().graph().anonymous_connectors();
+    assert_eq!((v1_0.edges, v1_0.elevator_edges, v1_0.assets), (1, 0, 1));
+}
+
+/// One anonymous shaft is one asset, however many segments it has.
+#[test]
+fn an_unnamed_elevator_shaft_is_one_anonymous_asset() {
+    let mut fixture = demo_station(&DemoOptions::v1_0());
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        if edge["connector"] == json!("elevator") && edge["unit_id"].as_str().is_some_and(|unit| unit.starts_with("unit-ev-a")) {
+            edge.as_object_mut().unwrap().remove("unit_id");
+        }
+    }
+    let pkg = open(&fixture);
+    let report = pkg.graph().anonymous_connectors();
+    assert_eq!((report.edges, report.elevator_edges, report.assets), (4, 3, 2), "three shaft segments and the fare gate");
+    let shaft: Vec<_> = pkg.graph().assets().iter().filter(|a| a.anonymous && a.connector.is_some()).collect();
+    assert_eq!(shaft.len(), 1);
+    assert_eq!(pkg.graph().asset_edges(pkg.graph().resolve_asset(&shaft[0].key).unwrap()).len(), 3);
+}
+
+fn repack(sealed: &[u8], keep: impl Fn(&str) -> bool, extra_stored: &[(&str, &[u8])]) -> Vec<u8> {
+    let archive = ArchiveIndex::parse(sealed, ZipLimits::default()).expect("sealed archive parses");
+    let mut zip = ZipWriter::new().align_store(64);
+    for entry in archive.entries().iter().filter(|e| keep(&e.name)) {
+        let data = archive.read(sealed, &entry.name, u64::MAX).expect("member reads");
+        zip.add(&entry.name, &data, if entry.method == Method::Stored { Compression::Store } else { Compression::Deflate });
+    }
+    for (name, data) in extra_stored {
+        zip.add(name, data, Compression::Store);
+    }
+    zip.finish()
+}
+
+#[test]
+fn a_package_missing_a_required_member_is_refused() {
+    let sealed = demo_station(&DemoOptions::v1_1()).build();
+    for member in ["network/graph.json", "network/poi_index.json", "manifest.json"] {
+        let bytes = repack(&sealed, |name| name != member, &[]);
+        match LoadedPackage::from_bytes(bytes.into(), &OpenOptions::default()) {
+            Err(PackageError::MissingEntry(name)) => assert_eq!(name, member),
+            other => panic!("{member}: expected MissingEntry, got {:?}", other.map(|_| ())),
+        }
+    }
+}
+
+// --------------------------------------------------------------- zero-copy
+
+#[test]
+fn stored_glbs_are_zero_copy_slices_of_the_backing_buffer() {
+    let fixture = demo_station(&DemoOptions::v1_1());
+    let bytes: Arc<[u8]> = fixture.build().into();
+    let pkg = LoadedPackage::from_bytes(bytes.clone(), &OpenOptions::default()).expect("opens");
+    assert!(!pkg.is_memory_mapped());
+    // No copy on the way in either: the package holds the caller's allocation.
+    assert_eq!(pkg.bytes().as_ptr(), bytes.as_ptr());
+
+    for (path, expected) in &fixture.blobs {
+        let glb = pkg.glb(path).expect("glb");
+        assert_eq!(glb.bytes, &expected[..], "{path}");
+        assert!(within(glb.bytes, pkg.bytes()), "{path} must alias the archive");
+        assert_eq!(glb.file_offset, glb.bytes.as_ptr() as u64 - pkg.bytes().as_ptr() as u64);
+        assert!(glb.aligned && glb.file_offset % 64 == 0, "{path} at {}", glb.file_offset);
+        assert_eq!(glb.declared_len as usize, expected.len());
+    }
+    assert!(within(pkg.circulation_glb().expect("declared").expect("valid").bytes, pkg.bytes()));
+    assert!(within(pkg.context_glb().expect("declared").expect("valid").bytes, pkg.bytes()));
+
+    // JSON is DEFLATE: readable, but there is no slice to hand out.
+    assert!(matches!(pkg.stored("network/graph.json"), Err(PackageError::EntryNotStored { .. })));
+    assert!(pkg.read_text_entry("imdf/manifest.json").expect("inflates").starts_with(b"{"));
+    assert!(matches!(pkg.glb("3d/floors/9f.glb"), Err(PackageError::MissingEntry(_))));
+}
+
+#[test]
+fn buildings_sharing_a_storey_share_one_floor_mesh() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    assert_eq!(levels.len(), 4);
+    assert_eq!(levels.distinct_floor_glbs(), 3);
+
+    let (main, annex) = (levels.index_of("level-1f").unwrap(), levels.index_of("level-1f-annex").unwrap());
+    assert!(levels.same_floor(main, annex));
+    assert_eq!(levels.canonical(annex), main);
+    assert_eq!(levels.group_of(annex).members, [main, annex]);
+    assert!(!levels.same_floor(main, levels.index_of("level-2f").unwrap()));
+
+    let (a, b) = (pkg.floor_glb(main).unwrap(), pkg.floor_glb(annex).unwrap());
+    assert_eq!(a.bytes.as_ptr(), b.bytes.as_ptr());
+    assert_eq!(a.file_offset, b.file_offset);
+    assert_ne!(a.bytes.as_ptr(), pkg.floor_glb(levels.index_of("level-2f").unwrap()).unwrap().bytes.as_ptr());
+}
+
+#[test]
+fn from_slice_copies_once_and_then_serves_slices() {
+    let bytes = demo_station(&DemoOptions::v1_1()).build();
+    let pkg = LoadedPackage::from_slice(&bytes, &OpenOptions::default()).expect("opens");
+    assert!(within(pkg.glb("3d/floors/1f.glb").unwrap().bytes, pkg.bytes()));
+    assert_ne!(pkg.bytes().as_ptr(), bytes.as_ptr());
+
+    // An owned buffer is adopted as is.
+    let address = bytes.as_ptr();
+    let pkg = LoadedPackage::from_vec(bytes, &OpenOptions::default()).expect("opens");
+    assert_eq!(pkg.bytes().as_ptr(), address);
+    assert!(within(pkg.glb("3d/floors/1f.glb").unwrap().bytes, pkg.bytes()));
+}
+
+#[cfg(feature = "mmap")]
+#[test]
+fn mmap_backed_package_serves_slices_of_the_mapping() {
+    let bytes = demo_station(&DemoOptions::v1_1()).build();
+    let path = std::env::temp_dir().join(format!("knz-core-test-{}-{:p}.knznav", std::process::id(), &bytes));
+    std::fs::write(&path, &bytes).expect("write fixture");
+    let opened = LoadedPackage::open_mmap(&path, &OpenOptions::default());
+    std::fs::remove_file(&path).expect("remove fixture");
+    let pkg = opened.expect("opens");
+
+    assert!(pkg.is_memory_mapped());
+    assert_eq!(pkg.bytes(), &bytes[..]);
+    let glb = pkg.glb("3d/circulation.glb").expect("glb");
+    assert!(within(glb.bytes, pkg.bytes()));
+    assert_eq!(glb.bytes, &bytes[glb.file_offset as usize..glb.file_offset as usize + glb.bytes.len()]);
+
+    assert!(matches!(LoadedPackage::open_mmap(&path, &OpenOptions::default()), Err(PackageError::Io(_))));
+}
+
+#[test]
+fn invalid_glb_is_rejected_at_open() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.blobs[1].1[0..4].copy_from_slice(b"NOPE");
+    assert_eq!(error_code(try_open(&fixture, &OpenOptions::default())), "invalid_glb");
+
+    let mut truncated = demo_station(&DemoOptions::v1_1());
+    truncated.blobs[2].1.truncate(100);
+    assert_eq!(error_code(try_open(&truncated, &OpenOptions::default())), "invalid_glb");
+
+    // A missing mesh costs rendering, not navigation.
+    let mut missing = demo_station(&DemoOptions::v1_1());
+    missing.blobs.retain(|(name, _)| name != "3d/floors/b1f.glb");
+    let pkg = open(&missing);
+    assert!(pkg.warnings().iter().any(|w| w.contains("mesh missing")));
+    assert!(pkg.floor_glb(pkg.levels().index_of("level-b1f").unwrap()).is_err());
+}
+
+// --------------------------------------------------------------- alignment
+
+#[test]
+fn v1_1_requires_64_byte_store_alignment() {
+    let unaligned = demo_station(&DemoOptions { align_store: false, ..DemoOptions::v1_1() });
+    match try_open(&unaligned, &OpenOptions::default()) {
+        Err(PackageError::Misaligned { name, payload_offset }) => {
+            assert!(name.ends_with(".glb"));
+            assert_ne!(payload_offset % 64, 0);
+        }
+        other => panic!("expected Misaligned, got {:?}", other.map(|_| ())),
+    }
+
+    let lenient = OpenOptions { alignment: AlignmentPolicy::ReportOnly, ..OpenOptions::default() };
+    let pkg = try_open(&unaligned, &lenient).expect("report-only opens");
+    assert_eq!(pkg.alignment().aligned_entries, 0);
+    assert_eq!(pkg.alignment().misaligned.len(), 5);
+    assert!(!pkg.glb("3d/floors/1f.glb").unwrap().aligned);
+    assert!(pkg.warnings().iter().any(|w| w.contains("64-byte")));
+}
+
+// --------------------------------------------------------------- integrity
+
+#[test]
+fn tampered_members_fail_verification() {
+    let fixture = demo_station(&DemoOptions::v1_1());
+    let flip_last = |target: &'static str| {
+        move |name: &str, bytes: &mut Vec<u8>| {
+            if name == target {
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+        }
+    };
+    let open_with = |bytes: Vec<u8>, verify| LoadedPackage::from_bytes(bytes.into(), &OpenOptions { verify, ..OpenOptions::default() });
+
+    // A flipped mesh byte: caught by a full pass, invisible to an index-only reopen.
+    let mesh = fixture.build_with(flip_last("3d/floors/2f.glb"));
+    match open_with(mesh.clone(), Verify::Full) {
+        Err(PackageError::ChecksumMismatch { name, expected, actual }) => {
+            assert_eq!(name, "3d/floors/2f.glb");
+            assert_ne!(expected, actual);
+        }
+        other => panic!("expected ChecksumMismatch, got {:?}", other.map(|_| ())),
+    }
+    let reopened = open_with(mesh.clone(), Verify::Index).expect("index-only reopen");
+    assert_eq!(reopened.verification().content_hash, ContentHashCheck::Verified);
+    assert!(reopened.verification().entries_hashed < 5);
+    assert!(matches!(reopened.verify_full(), Err(PackageError::ChecksumMismatch { .. })));
+    assert!(open_with(mesh, Verify::None).is_ok());
+
+    // The graph is parsed, so even an index-only reopen hashes it.
+    let graph = fixture.build_with(|name, bytes| {
+        if name == "network/graph.json" {
+            let at = bytes.windows(8).position(|w| w == b"\"cost_m\"").expect("cost field") + 9;
+            bytes[at] = if bytes[at] == b'9' { b'8' } else { b'9' };
+        }
+    });
+    for verify in [Verify::Full, Verify::Index] {
+        assert!(matches!(open_with(graph.clone(), verify), Err(PackageError::ChecksumMismatch { .. })), "{verify:?}");
+    }
+    let unchecked = open_with(graph, Verify::None).expect("structural checks only");
+    assert_eq!(unchecked.verification().content_hash, ContentHashCheck::NotChecked);
+}
+
+#[test]
+fn content_hash_binds_the_checksum_table() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.write_content_hash = false;
+    fixture.manifest["content_hash"] = json!(format!("sha256:{}", "0".repeat(64)));
+    for verify in [Verify::Full, Verify::Index] {
+        let result = LoadedPackage::from_bytes(fixture.build().into(), &OpenOptions { verify, ..OpenOptions::default() });
+        assert!(matches!(result, Err(PackageError::ContentHashMismatch { .. })), "{verify:?}");
+    }
+
+    let healthy = demo();
+    let report = healthy.verify_full().expect("verifies");
+    assert_eq!(report.content_hash, ContentHashCheck::Verified);
+    assert_eq!(report.entries_hashed, 9);
+    assert_eq!(healthy.manifest().content_hash.as_deref(), Some(knz_core::package::content_hash_of(&healthy.manifest().checksums).as_str()));
+}
+
+#[test]
+fn members_outside_the_checksum_table_are_reported() {
+    let fixture = demo_station(&DemoOptions::v1_1());
+    let extra = fake_glb(128, 9);
+    // Appended after the manifest was sealed, so the table does not list it.
+    let bytes = repack(&fixture.build(), |_| true, &[("3d/extra.glb", &extra)]);
+    let pkg = LoadedPackage::from_bytes(bytes.into(), &OpenOptions::default()).expect("opens");
+    assert_eq!(pkg.verification().unlisted_entries, ["3d/extra.glb"]);
+    assert!(pkg.warnings().iter().any(|w| w.contains("no checksum")));
+}
+
+// ---------------------------------------------------------- zip hardening
+
+fn raw(name: &str, data: &[u8]) -> RawEntry {
+    RawEntry {
+        name: name.as_bytes().to_vec(),
+        local_name: None,
+        method: 0,
+        flags: 0,
+        payload: data.to_vec(),
+        declared_uncompressed: data.len() as u64,
+        crc32: crc32fast_hash(data),
+    }
+}
+
+fn crc32fast_hash(data: &[u8]) -> u32 {
+    // CRC-32 (IEEE), bitwise; the test crate does not depend on crc32fast.
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (!(crc & 1)).wrapping_add(1));
+        }
+    }
+    !crc
+}
+
+fn parse(bytes: &[u8]) -> Result<ArchiveIndex, PackageError> {
+    ArchiveIndex::parse(bytes, ZipLimits::default())
+}
+
+fn parse_code(bytes: &[u8]) -> &'static str {
+    parse(bytes).map_or_else(|e| e.code(), |_| "ok")
+}
+
+#[test]
+fn unsafe_entry_names_are_rejected() {
+    for name in ["../evil.json", "a/../../evil", "/etc/passwd", "C:/evil", "a\\..\\evil", "./a", "a//b", ".."] {
+        let mut zip = ZipWriter::new();
+        zip.add("manifest.json", b"{}", Compression::Deflate);
+        zip.add_raw(raw(name, b"payload"));
+        match parse(&zip.finish()) {
+            Err(PackageError::UnsafePath { name: reported, .. }) => assert_eq!(reported, name),
+            other => panic!("{name:?}: expected UnsafePath, got {:?}", other.map(|_| ())),
+        }
+    }
+    let mut zip = ZipWriter::new();
+    zip.add_raw(RawEntry { name: vec![b'a', 0xFF, 0xFE], ..raw("x", b"") });
+    assert_eq!(parse_code(&zip.finish()), "unsafe_path");
+    let mut zip = ZipWriter::new();
+    zip.add_raw(raw("a\0b", b""));
+    assert_eq!(parse_code(&zip.finish()), "unsafe_path");
+}
+
+#[test]
+fn duplicate_and_overlapping_entries_are_rejected() {
+    let mut zip = ZipWriter::new();
+    zip.add("a.json", b"one", Compression::Store);
+    zip.add("a.json", b"two", Compression::Store);
+    assert_eq!(parse_code(&zip.finish()), "duplicate_entry");
+
+    // An entry whose local header lives inside another entry's payload:
+    // the classic overlapping-file bomb.
+    let inner = {
+        let mut nested = ZipWriter::new();
+        nested.add("b.bin", &[7u8; 64], Compression::Store);
+        let bytes = nested.finish();
+        bytes[..30 + 5 + 64].to_vec()
+    };
+    let mut zip = ZipWriter::new();
+    zip.add("a.bin", &inner, Compression::Store);
+    zip.add("b.bin", &[7u8; 64], Compression::Store);
+    zip.redirect(1, 30 + 5);
+    match parse(&zip.finish()) {
+        Err(PackageError::OverlappingEntries { a, b }) => assert_eq!((a.as_str(), b.as_str()), ("a.bin", "b.bin")),
+        other => panic!("expected OverlappingEntries, got {:?}", other.map(|_| ())),
+    }
+
+    // A central record whose local header names another file.
+    let mut zip = ZipWriter::new();
+    zip.add("a.bin", b"aaaa", Compression::Store);
+    zip.add("b.bin", b"bbbb", Compression::Store);
+    zip.redirect(1, 0);
+    assert_eq!(parse_code(&zip.finish()), "unsupported_zip");
+}
+
+#[test]
+fn zip_bombs_are_capped() {
+    // Honest header, over the per-entry cap: refused before inflating a byte.
+    let megabyte = vec![0u8; 1 << 20];
+    let mut zip = ZipWriter::new();
+    zip.add("manifest.json", &megabyte, Compression::Deflate);
+    let bytes = zip.finish();
+    assert!(bytes.len() < 4_096, "fixture should be a tiny archive");
+    let archive = parse(&bytes).expect("structure is fine");
+    match archive.read(&bytes, "manifest.json", 64 << 10) {
+        Err(PackageError::EntryTooLarge { size, limit, .. }) => assert_eq!((size, limit), (1 << 20, 64 << 10)),
+        other => panic!("expected EntryTooLarge, got {:?}", other.map(|_| ())),
+    }
+    let tight = OpenOptions { max_json_bytes: 64 << 10, ..OpenOptions::default() };
+    assert_eq!(error_code(LoadedPackage::from_bytes(bytes.clone().into(), &tight)), "entry_too_large");
+
+    // Lying header: declares 10 bytes, inflates to a megabyte.
+    let mut zip = ZipWriter::new();
+    zip.add_raw(RawEntry { method: 8, payload: miniz_deflate(&megabyte), declared_uncompressed: 10, ..raw("manifest.json", &megabyte) });
+    let bytes = zip.finish();
+    let archive = parse(&bytes).expect("structure is fine");
+    assert!(matches!(archive.read(&bytes, "manifest.json", u64::MAX), Err(PackageError::EntryTooLarge { .. })));
+
+    // Declared sizes are summed across the archive.
+    let mut zip = ZipWriter::new();
+    for i in 0..8 {
+        zip.add(&format!("part-{i}.json"), &megabyte, Compression::Deflate);
+    }
+    let bytes = zip.finish();
+    let limits = ZipLimits { max_inflated_total: 4 << 20, ..ZipLimits::default() };
+    assert!(matches!(ArchiveIndex::parse(&bytes, limits), Err(PackageError::TotalSizeExceeded { .. })));
+    let limits = ZipLimits { max_inflated_entry: 1 << 19, ..ZipLimits::default() };
+    assert!(matches!(ArchiveIndex::parse(&bytes, limits), Err(PackageError::EntryTooLarge { .. })));
+
+    // An entry count no real package has.
+    let mut zip = ZipWriter::new();
+    zip.add("manifest.json", b"{}", Compression::Deflate);
+    assert_eq!(parse_code(&zip.finish_declaring(60_000)), "too_many_entries");
+}
+
+fn miniz_deflate(data: &[u8]) -> Vec<u8> {
+    // Reuse the fixture writer's compressor: build a one-entry archive and lift its payload.
+    let mut zip = ZipWriter::new();
+    zip.add("x", data, Compression::Deflate);
+    let bytes = zip.finish();
+    let archive = parse(&bytes).unwrap();
+    let entry = archive.get("x").unwrap();
+    bytes[entry.data_offset as usize..(entry.data_offset + entry.compressed_size) as usize].to_vec()
+}
+
+#[test]
+fn corrupt_and_unsupported_archives_are_typed() {
+    assert_eq!(parse_code(b""), "not_a_zip");
+    assert_eq!(parse_code(&[0x42; 4_096]), "not_a_zip");
+
+    let good = demo_station(&DemoOptions::v1_1()).build();
+    assert_eq!(parse_code(&good), "ok");
+    assert_eq!(parse_code(&good[..good.len() - 7]), "not_a_zip");
+    assert_eq!(parse_code(&good[200..]), "truncated");
+
+    // Bad CRC on a member the loader reads.
+    let mut zip = ZipWriter::new();
+    zip.add_raw(RawEntry { crc32: 0xDEAD_BEEF, ..raw("manifest.json", b"{}") });
+    let bytes = zip.finish();
+    assert!(matches!(parse(&bytes).unwrap().read(&bytes, "manifest.json", 1 << 20), Err(PackageError::CrcMismatch { .. })));
+
+    // Garbage where a DEFLATE stream should be.
+    let mut zip = ZipWriter::new();
+    zip.add_raw(RawEntry { method: 8, declared_uncompressed: 64, ..raw("manifest.json", &[0xFF; 32]) });
+    let bytes = zip.finish();
+    assert!(matches!(parse(&bytes).unwrap().read(&bytes, "manifest.json", 1 << 20), Err(PackageError::Inflate { .. })));
+
+    let mut zip = ZipWriter::new();
+    zip.add_raw(RawEntry { flags: 1, ..raw("secret.json", b"{}") });
+    assert_eq!(parse_code(&zip.finish()), "unsupported_zip");
+    let mut zip = ZipWriter::new();
+    zip.add_raw(RawEntry { method: 12, ..raw("bzip.json", b"{}") });
+    assert_eq!(parse_code(&zip.finish()), "unsupported_zip");
+
+    // A STORE entry cannot differ in size from its payload.
+    let mut zip = ZipWriter::new();
+    zip.add_raw(RawEntry { declared_uncompressed: 1 << 30, ..raw("big.bin", b"tiny") });
+    assert_eq!(parse_code(&zip.finish()), "entry_out_of_bounds");
+
+    // A header offset past the end of the file.
+    let mut zip = ZipWriter::new();
+    zip.add("a.bin", b"aaaa", Compression::Store);
+    zip.redirect(0, 1 << 20);
+    assert_eq!(parse_code(&zip.finish()), "entry_out_of_bounds");
+
+    assert_eq!(error_code(LoadedPackage::from_slice(b"not a package", &OpenOptions::default())), "not_a_zip");
+    let mut zip = ZipWriter::new();
+    zip.add("readme.txt", b"hello", Compression::Store);
+    assert_eq!(error_code(LoadedPackage::from_slice(&zip.finish(), &OpenOptions::default())), "missing_entry");
+}
+
+#[test]
+fn zip64_archives_are_supported() {
+    let mut zip = ZipWriter::new().align_store(64);
+    zip.add("manifest.json", br#"{"k":"v"}"#, Compression::Deflate);
+    zip.add("3d/a.glb", &fake_glb(300, 1), Compression::Store);
+    let bytes = zip.finish_zip64();
+    let archive = parse(&bytes).expect("zip64 parses");
+    assert_eq!(archive.entries().len(), 2);
+    assert_eq!(&*archive.read(&bytes, "manifest.json", 1 << 20).unwrap(), br#"{"k":"v"}"#);
+    let glb = archive.get("3d/a.glb").unwrap();
+    assert!(glb.is_store_aligned());
+    assert_eq!(archive.stored(&bytes, "3d/a.glb").unwrap(), &fake_glb(300, 1)[..]);
+}
+
+// ---------------------------------------------------------------- snapping
+
+#[test]
+fn snapping_by_frame_coordinates_and_by_wgs84() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    let (f1, annex, f2) = (levels.index_of("level-1f").unwrap(), levels.index_of("level-1f-annex").unwrap(), levels.index_of("level-2f").unwrap());
+
+    let snap = pkg.snap_xy(41.0, 1.5, f1, LevelScope::Floor, 10.0).expect("snaps");
+    assert_eq!(pkg.graph().node_id(snap.node), 102);
+    assert!((snap.distance_m - (1.0f32 + 1.5 * 1.5).sqrt()).abs() < 0.05);
+    // Same position, one storey up.
+    assert_eq!(pkg.graph().node_id(pkg.snap_xy(41.0, 1.5, f2, LevelScope::Floor, 10.0).unwrap().node), 202);
+
+    // The annex shares the storey: a fix reported on the annex level can snap
+    // to the main concourse, unless the caller asks for that exact level.
+    assert_eq!(pkg.graph().node_id(pkg.snap_xy(79.0, 0.0, annex, LevelScope::Floor, 30.0).unwrap().node), 104);
+    assert_eq!(pkg.graph().node_id(pkg.snap_xy(79.0, 0.0, annex, LevelScope::Exact, 30.0).unwrap().node), 150);
+
+    assert!(pkg.snap_xy(500.0, 500.0, f1, LevelScope::Floor, 25.0).is_none());
+    assert!(pkg.snap_xy(f32::NAN, 0.0, f1, LevelScope::Floor, 25.0).is_none());
+
+    let [lon, lat] = pkg.graph().node_lon_lat(node(&pkg, 241));
+    let snap = pkg.snap_lon_lat(lon + 1e-6, lat, f2, LevelScope::Floor, 5.0).expect("snaps");
+    assert_eq!(pkg.graph().node_id(snap.node), 241);
+    assert!(snap.distance_m < 0.2);
+
+    // Every node snaps to itself.
+    for index in 0..pkg.graph().node_count() as u32 {
+        let [x, y, _] = pkg.graph().node_xyz(index);
+        let snap = pkg.snap_xy(x, y, pkg.graph().node_level(index), LevelScope::Exact, 1.0).expect("self snap");
+        assert!(snap.distance_m < 1e-3);
+    }
+}

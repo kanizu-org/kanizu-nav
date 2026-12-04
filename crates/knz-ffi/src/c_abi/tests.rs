@@ -1,0 +1,480 @@
+//! Drives the C ABI exactly as a foreign caller would: raw pointers, JSON
+//! in, JSON out. Fixtures are synthetic.
+
+use std::ffi::CString;
+use std::ptr;
+
+use super::*;
+use knz_core::testkit::{demo_station, rfc3339, DemoOptions, NOW_MS};
+use serde_json::{json, Value};
+
+fn empty() -> KnzBuffer {
+    KnzBuffer { ptr: ptr::null_mut(), len: 0, cap: 0 }
+}
+
+/// Takes ownership of a buffer the library wrote and parses it.
+fn take(buffer: KnzBuffer) -> Value {
+    assert!(!buffer.ptr.is_null(), "the library always writes a result or an error");
+    let text = unsafe { std::slice::from_raw_parts(buffer.ptr, buffer.len) }.to_vec();
+    unsafe { knz_buffer_free(buffer) };
+    serde_json::from_slice(&text).expect("valid JSON")
+}
+
+struct Handles {
+    package: *mut KnzPackage,
+    session: *mut KnzSession,
+    info: Value,
+    bytes: Vec<u8>,
+}
+
+impl Handles {
+    fn open() -> Self {
+        let bytes = demo_station(&DemoOptions::v1_1()).build();
+        let (mut package, mut out) = (ptr::null_mut(), empty());
+        let status = unsafe { knz_package_open_bytes(bytes.as_ptr(), bytes.len(), KNZ_VERIFY_FULL, &mut package, &mut out) };
+        assert_eq!(status, KNZ_OK);
+        let info = take(out);
+        let session = unsafe { knz_session_new(package) };
+        assert!(!session.is_null());
+        Self { package, session, info, bytes }
+    }
+
+    fn call(&self, method: &str, payload: Value) -> (KnzStatus, Value) {
+        let method = CString::new(method).unwrap();
+        let payload = if payload.is_null() { Vec::new() } else { serde_json::to_vec(&payload).unwrap() };
+        let mut out = empty();
+        let status = unsafe { knz_session_call(self.session, method.as_ptr(), payload.as_ptr(), payload.len(), &mut out) };
+        (status, take(out))
+    }
+
+    fn ok(&self, method: &str, payload: Value) -> Value {
+        let (status, value) = self.call(method, payload);
+        assert_eq!(status, KNZ_OK, "{method}: {value}");
+        value
+    }
+
+    fn err(&self, method: &str, payload: Value) -> String {
+        let (status, value) = self.call(method, payload);
+        assert_eq!(status, KNZ_ERROR, "{method}: {value}");
+        assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()));
+        value["code"].as_str().expect("error code").to_owned()
+    }
+
+    fn overlay(&self, outages: &[&str]) -> Value {
+        self.ok(
+            "overlay.apply",
+            json!({
+                "station_id": "demo-central", "generated_at": rfc3339(NOW_MS - 30_000), "valid_until": rfc3339(NOW_MS + 600_000),
+                "outages": outages.iter().map(|id| json!({ "asset_id": id })).collect::<Vec<_>>(),
+            }),
+        )
+    }
+}
+
+impl Drop for Handles {
+    fn drop(&mut self) {
+        unsafe {
+            knz_session_free(self.session);
+            knz_package_free(self.package);
+        }
+    }
+}
+
+fn route_request(from: u32, to: u32, profile: &str) -> Value {
+    json!({ "from": { "node_id": from }, "to": { "node_id": to }, "profile": profile, "now_unix_ms": NOW_MS })
+}
+
+#[test]
+fn package_info_and_zero_copy_meshes() {
+    let h = Handles::open();
+    assert_eq!(knz_abi_version(), crate::ABI_VERSION);
+    assert_eq!(h.info["station_id"], "demo-central");
+    assert_eq!(h.info["schema_version"], "1.1");
+    assert_eq!(h.info["frame"], "station-local-tp");
+    assert_eq!(h.info["counts"], json!({ "nodes": 35, "edges": 43, "pois": 19 }));
+    assert_eq!(h.info["verification"]["content_hash"], "verified");
+    assert_eq!(h.info["generation"].as_u64(), Some(unsafe { knz_package_generation(h.package) }));
+    assert_eq!(h.info["levels"].as_array().unwrap().len(), 4);
+    // Four levels, three meshes: the annex shares the 1F mesh.
+    let floors = h.info["floors"].as_array().unwrap();
+    assert_eq!(floors.len(), 3);
+    assert_eq!(floors[1]["level_ids"], json!(["level-1f", "level-1f-annex"]));
+    assert!(h.info["assets"].as_array().unwrap().iter().any(|a| a["asset_id"] == "ev-a" && a["connector"] == "elevator"));
+    // Every connector in this package has an id a server overlay can name.
+    assert_eq!(h.info["anonymous_connectors"], json!({ "edges": 0, "elevator_edges": 0, "assets": 0 }));
+    assert!(h.info["assets"].as_array().unwrap().iter().all(|a| a["anonymous"] == false));
+
+    for floor in floors {
+        let glb = &floor["glb"];
+        let path = CString::new(glb["path"].as_str().unwrap()).unwrap();
+        let mut slice = KnzSlice { ptr: ptr::null(), len: 0, file_offset: 0, aligned: 0 };
+        assert_eq!(unsafe { knz_package_glb(h.package, path.as_ptr(), &mut slice, ptr::null_mut()) }, KNZ_OK);
+        assert_eq!((slice.len as u64, slice.file_offset), (glb["len"].as_u64().unwrap(), glb["file_offset"].as_u64().unwrap()));
+        assert_eq!(slice.aligned, 1);
+        // The slice is the archive's own bytes at that offset, not a copy made per call.
+        let view = unsafe { std::slice::from_raw_parts(slice.ptr, slice.len) };
+        assert_eq!(view, &h.bytes[slice.file_offset as usize..slice.file_offset as usize + slice.len]);
+        assert_eq!(&view[..4], b"glTF");
+        let mut again = KnzSlice { ptr: ptr::null(), len: 0, file_offset: 0, aligned: 0 };
+        unsafe { knz_package_glb(h.package, path.as_ptr(), &mut again, ptr::null_mut()) };
+        assert_eq!(again.ptr, slice.ptr);
+    }
+
+    let (mut slice, mut out) = (KnzSlice { ptr: ptr::null(), len: 0, file_offset: 0, aligned: 0 }, empty());
+    let missing = CString::new("3d/floors/9f.glb").unwrap();
+    assert_eq!(unsafe { knz_package_glb(h.package, missing.as_ptr(), &mut slice, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "missing_entry");
+
+    let mut out = empty();
+    let what = CString::new("pois").unwrap();
+    assert_eq!(unsafe { knz_package_describe(h.package, what.as_ptr(), &mut out) }, KNZ_OK);
+    let pois = take(out);
+    assert_eq!(pois.as_array().unwrap().len(), 19);
+    assert!(pois.as_array().unwrap().iter().any(|p| p["poi_id"] == "poi-platform-1" && p["fare_zone_id"] == "zone-a"));
+}
+
+#[test]
+fn step_free_safety_contract_over_the_wire() {
+    let h = Handles::open();
+    let request = route_request(100, 201, "step_free");
+
+    // Offline: a route, flagged as computed without fresh outage data.
+    let offline = h.ok("route.plan", request.clone());
+    assert_eq!(offline["outcome"], "route");
+    assert_eq!(offline["stale_overlay_warning"], true);
+    assert_eq!(offline["overlay"]["freshness"], "missing");
+
+    let report = h.overlay(&["ev-a"]);
+    assert_eq!((report["applied"].clone(), report["outages_applied"].clone()), (json!(true), json!(1)));
+    let detour = h.ok("route.plan", request.clone());
+    assert_eq!(detour["outcome"], "route");
+    assert_eq!(detour["stale_overlay_warning"], false);
+    assert_eq!(detour["step_free"], true);
+    assert_eq!(detour["fence"], report["fence"]);
+    let steps = detour["guidance"]["steps"].as_array().unwrap();
+    let ride = steps.iter().find(|s| s["maneuver"] == "take_elevator").expect("an elevator step");
+    assert_eq!(ride["asset_id"], "ev-b");
+    assert!(steps.iter().all(|s| s["maneuver"] != "take_stairs" && s["maneuver"] != "take_escalator"));
+
+    // One tap on that elevator card: nothing step-free is left, and the answer says so.
+    let index = steps.iter().position(|s| s["asset_id"] == "ev-b").unwrap();
+    let blocked = h.ok("route.reroute_avoiding", json!({ "step_index": index, "request": request }));
+    assert_eq!(blocked["outcome"], "step_free_blocked_by_outage");
+    // Replanned from the foot of elevator B, so B is the one on the preferred route and is listed first.
+    assert_eq!(blocked["blocking_asset_ids"], json!(["ev-b", "ev-a"]));
+    assert_eq!(blocked["affected_connectors"][0]["source"], "user");
+    assert_eq!(blocked["affected_connectors"][1]["source"], "server");
+    assert_eq!(blocked["staff_assistance_pois"][0]["poi_id"], "poi-ticket-office");
+    assert_eq!(blocked["non_step_free_alternative_available"], true);
+    assert!(blocked.get("hops").is_none() && blocked.get("guidance").is_none());
+    assert_eq!(blocked["origin_node_id"], 111);
+    assert_eq!(blocked["destination_node_id"], 201);
+
+    // The refusal ended guidance; there is nothing left to track or detour from.
+    assert_eq!(h.err("track.update", json!({ "x": 0.0, "y": 0.0 })), "no_active_route");
+    assert_eq!(h.err("route.reroute_avoiding", json!({ "step_index": 1, "request": request })), "no_active_route");
+
+    let cleared = h.ok("asset.unblock", json!({ "asset_id": "ev-b" }));
+    assert_eq!((cleared["asset_id"].clone(), cleared["blocked"].clone()), (json!("ev-b"), json!(false)));
+    assert_eq!(h.ok("asset.unblock", json!({ "asset_id": "ev-a" }))["blocked"], true, "a server outage outlives a user unblock");
+    assert_eq!(h.ok("route.plan", request)["outcome"], "route");
+
+    let status = h.ok("overlay.status", json!({ "now_unix_ms": NOW_MS + 11 * 60_000 }));
+    assert_eq!((status["stale"].clone(), status["freshness"].clone()), (json!(true), json!("expired")));
+}
+
+#[test]
+fn locations_search_and_tracking() {
+    let h = Handles::open();
+    h.overlay(&[]);
+
+    // Route between a coordinate fix and a POI, with custom labels.
+    let plan = h.ok(
+        "route.plan",
+        json!({
+            "from": { "x": 1.0, "y": 0.4, "level_id": "level-1f" },
+            "to": { "poi_id": "poi-platform-1" },
+            "profile": "step_free", "now_unix_ms": NOW_MS,
+            "labels": { "origin": { "ja": "西口", "en": "West Entrance" }, "destination": { "ja": "1番線" } },
+        }),
+    );
+    assert_eq!((plan["origin_node_id"].clone(), plan["destination_node_id"].clone()), (json!(100), json!(241)));
+    let steps = plan["guidance"]["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["instruction"]["en"], "Start from West Entrance");
+    assert_eq!(steps.last().unwrap()["instruction"], json!({ "ja": "1番線に到着", "en": "Arrive at 1番線" }));
+    assert!(steps.iter().any(|s| s["maneuver"] == "pass_ticket_gate" && s["gate_direction"] == "enter"));
+
+    // The same origin by longitude / latitude.
+    let lon_lat = h.info["anchor"].clone();
+    let by_wgs84 = h.ok(
+        "route.plan",
+        json!({ "from": { "lon": lon_lat["lon"], "lat": lon_lat["lat"], "level_id": "level-1f" }, "to": { "node_id": 241 }, "profile": "fastest", "now_unix_ms": NOW_MS, "guidance": false }),
+    );
+    assert_eq!(by_wgs84["origin_node_id"], 100);
+    assert!(by_wgs84.get("guidance").is_none());
+
+    // Tracking follows the guidance installed by the first plan… which the second, guidance-free plan left in place.
+    let progress = h.ok("track.update", json!({ "x": 30.0, "y": 1.0, "level_id": "level-1f", "accuracy_m": 3.0 }));
+    assert_eq!((progress["state"].clone(), progress["route_is_current"].clone()), (json!("on_route"), json!(true)));
+    assert!((progress["progress_m"].as_f64().unwrap() - 30.0).abs() < 0.01);
+    for _ in 0..2 {
+        assert_eq!(h.ok("track.update", json!({ "x": 5.0, "y": 60.0, "level_id": "level-1f" }))["state"], "drifting");
+    }
+    let lost = h.ok("track.update", json!({ "x": 5.0, "y": 60.0, "level_id": "level-1f" }));
+    assert_eq!((lost["state"].clone(), lost["reroute_recommended"].clone()), (json!("off_route"), json!(true)));
+    h.ok("asset.block", json!({ "asset_id": "esc-1" }));
+    assert_eq!(h.ok("track.update", json!({ "x": 30.0, "y": 0.0 }))["route_is_current"], false, "the overlay moved on under the route");
+    assert_eq!(h.ok("track.reset", Value::Null), json!({}));
+
+    // Search: script folding, filters, ranking by walking cost.
+    let ids = |result: &Value| result["hits"].as_array().unwrap().iter().map(|hit| hit["poi_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let restrooms = h.ok("search.query", json!({ "text": "ﾄｲﾚ" }));
+    assert_eq!(ids(&restrooms).len(), 3);
+    assert_eq!(restrooms["fence"], h.ok("session.fence", Value::Null));
+    assert_eq!(ids(&h.ok("search.query", json!({ "text": "toire", "accessible_only": true }))), ["poi-restroom-acc"]);
+    assert_eq!(ids(&h.ok("search.query", json!({ "category": "mothersroom" }))), ["poi-nursing"]);
+    assert_eq!(ids(&h.ok("search.query", json!({ "fare_zone_id": "zone-a", "category": "platform" }))), ["poi-platform-1"]);
+    let english = h.ok("search.query", json!({ "text": "lock", "locale": "en", "limit": 1 }));
+    assert_eq!(english["hits"][0]["match_range_utf16"], json!([5, 9]));
+    assert_eq!(english["hits"][0]["name"]["en"], "Coin Lockers");
+    let near = h.ok("search.query", json!({ "text": "トイレ", "near": { "at": { "node_id": 204 }, "radius_m": 10.0 } }));
+    assert_eq!(ids(&near), ["poi-restroom-acc"]);
+    let walking = h.ok("search.query", json!({ "text": "トイレ", "rank_by_walking": { "from": { "poi_id": "poi-info" }, "profile": "step_free" } }));
+    assert_eq!(ids(&walking)[0], "poi-restroom-acc");
+    let costs: Vec<f64> = walking["hits"].as_array().unwrap().iter().map(|hit| hit["distance"].as_f64().unwrap()).collect();
+    assert!(costs.windows(2).all(|w| w[0] <= w[1]));
+}
+
+#[test]
+fn errors_are_typed_and_never_unwind() {
+    let h = Handles::open();
+    assert_eq!(h.err("no.such.method", Value::Null), "unknown_method");
+    assert_eq!(h.err("route.plan", Value::Null), "invalid_request");
+    assert_eq!(h.err("route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 201 }, "profile": "step_free" })), "invalid_request");
+    assert_eq!(
+        h.err("route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 201 }, "profile": "teleport", "now_unix_ms": 0 })),
+        "invalid_request"
+    );
+    assert_eq!(h.err("route.plan", route_request(100, 7_777, "fastest")), "unknown_node");
+    assert_eq!(
+        h.err("route.plan", json!({ "from": { "poi_id": "poi-nope" }, "to": { "node_id": 201 }, "profile": "fastest", "now_unix_ms": 0 })),
+        "unknown_poi"
+    );
+    assert_eq!(
+        h.err(
+            "route.plan",
+            json!({ "from": { "x": 0.0, "y": 0.0, "level_id": "level-77f" }, "to": { "node_id": 201 }, "profile": "fastest", "now_unix_ms": 0 })
+        ),
+        "unknown_level"
+    );
+    assert_eq!(
+        h.err(
+            "route.plan",
+            json!({ "from": { "x": 900.0, "y": 900.0, "level_id": "level-1f" }, "to": { "node_id": 201 }, "profile": "fastest", "now_unix_ms": 0 })
+        ),
+        "no_node_nearby"
+    );
+    assert_eq!(h.err("route.plan", json!({ "from": { "x": 1.0 }, "to": { "node_id": 201 }, "profile": "fastest", "now_unix_ms": 0 })), "invalid_request");
+    assert_eq!(h.err("asset.block", json!({ "asset_id": "ev-zz" })), "unknown_asset");
+    assert_eq!(h.err("search.query", json!({ "category": "spaceport" })), "unknown_category");
+    assert_eq!(h.err("search.query", json!({ "text": "x", "surprise": 1 })), "invalid_request");
+    assert_eq!(h.err("overlay.apply", json!({ "station_id": "demo-elsewhere" })), "overlay_station_mismatch");
+    assert_eq!(h.err("overlay.apply", Value::Null), "overlay_malformed");
+    assert_eq!(h.err("route.reroute_avoiding", json!({ "request": route_request(100, 201, "step_free") })), "invalid_request");
+    assert_eq!(h.err("route.reroute_avoiding", json!({ "asset_id": "ev-zz", "request": route_request(100, 201, "step_free") })), "unknown_asset");
+
+    // Null and malformed arguments are reported, not dereferenced.
+    let method = CString::new("session.fence").unwrap();
+    let mut out = empty();
+    assert_eq!(unsafe { knz_session_call(ptr::null(), method.as_ptr(), ptr::null(), 0, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "invalid_argument");
+    let mut out = empty();
+    assert_eq!(unsafe { knz_session_call(h.session, ptr::null(), ptr::null(), 0, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "invalid_argument");
+    // A caller that does not want the JSON may pass no buffer at all.
+    assert_eq!(unsafe { knz_session_call(h.session, method.as_ptr(), ptr::null(), 0, ptr::null_mut()) }, KNZ_OK);
+    let not_utf8 = [0xFFu8, 0xFE, 0x00];
+    let mut out = empty();
+    assert_eq!(unsafe { knz_session_call(h.session, not_utf8.as_ptr().cast(), ptr::null(), 0, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "invalid_argument");
+
+    unsafe {
+        assert!(knz_session_new(ptr::null()).is_null());
+        assert!(knz_package_clone(ptr::null()).is_null());
+        assert_eq!(knz_package_generation(ptr::null()), 0);
+        knz_package_free(ptr::null_mut());
+        knz_session_free(ptr::null_mut());
+        knz_buffer_free(empty());
+    }
+
+    // Bad archives come back as typed errors with no handle.
+    let (mut package, mut out) = (ptr::null_mut(), empty());
+    let junk = b"definitely not a package";
+    assert_eq!(unsafe { knz_package_open_bytes(junk.as_ptr(), junk.len(), KNZ_VERIFY_FULL, &mut package, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "not_a_zip");
+    assert!(package.is_null());
+    let mut out = empty();
+    assert_eq!(unsafe { knz_package_open_bytes(h.bytes.as_ptr(), h.bytes.len(), 99, &mut package, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "invalid_argument");
+    let mut out = empty();
+    assert_eq!(unsafe { knz_package_open_bytes(h.bytes.as_ptr(), h.bytes.len(), KNZ_VERIFY_FULL, ptr::null_mut(), &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "invalid_argument");
+}
+
+/// A v1.0 export names its connectors by unit; the gate has none, and the
+/// host is told a server overlay cannot reach it.
+#[test]
+fn info_reports_connectors_a_server_overlay_cannot_target() {
+    let package = Package::from_vec(demo_station(&DemoOptions::v1_0()).build(), Verify::Full).unwrap();
+    let info = package.info();
+    assert_eq!(info["anonymous_connectors"], json!({ "edges": 1, "elevator_edges": 0, "assets": 1 }));
+    let anonymous: Vec<&Value> = info["assets"].as_array().unwrap().iter().filter(|a| a["anonymous"] == true).collect();
+    assert_eq!(anonymous.len(), 1);
+    assert!(anonymous[0]["fare_gate"] == true && anonymous[0]["asset_id"].as_str().unwrap().starts_with("edge:"));
+    assert!(info["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("server overlay cannot target")));
+}
+
+#[test]
+fn summary_and_floor_meshes_by_level() {
+    let bytes = demo_station(&DemoOptions::v1_1()).build();
+    let package = Package::from_vec(bytes.clone(), Verify::Full).unwrap();
+    let summary = package.summary();
+    assert_eq!((summary.station_id.as_str(), summary.schema_version.as_str()), ("demo-central", "1.1"));
+    assert_eq!((summary.name_ja.as_str(), summary.name_en.as_str()), ("デモ中央", "Demo Central"));
+    assert_eq!((summary.raw_floor_count, summary.dedup_floor_count), (4, 3), "the annex shares the 1F mesh");
+    assert_eq!((summary.node_count, summary.edge_count, summary.poi_count), (35, 43, 19));
+    assert!(summary.all_store_aligned_64);
+    assert!(!Package::from_vec(demo_station(&DemoOptions::v1_0()).build(), Verify::Full).unwrap().summary().all_store_aligned_64);
+
+    // Both 1F levels resolve to one mesh, at the offset the host can view in place.
+    let (main, annex) = (package.floor_glb("level-1f").unwrap(), package.floor_glb("level-1f-annex").unwrap());
+    assert_eq!((main.file_offset, main.bytes.len()), (annex.file_offset, annex.bytes.len()));
+    assert_eq!(main.bytes.as_ptr(), package.glb("3d/floors/1f.glb").unwrap().bytes.as_ptr());
+    assert_eq!(main.bytes, &bytes[main.file_offset as usize..main.file_offset as usize + main.bytes.len()]);
+    assert!(main.aligned && main.file_offset % 64 == 0);
+    assert_ne!(package.floor_glb("level-2f").unwrap().file_offset, main.file_offset);
+    assert_eq!(package.floor_glb("level-9f").unwrap_err().code, "unknown_level");
+}
+
+#[test]
+fn a_staged_package_commits_between_trips() {
+    let h = Handles::open();
+    let stage = |package: *const KnzPackage| {
+        let mut out = empty();
+        let status = unsafe { knz_session_stage_package(h.session, package, &mut out) };
+        (status, take(out))
+    };
+    let old_generation = unsafe { knz_package_generation(h.package) };
+    h.overlay(&[]);
+    let before = h.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!(before["fence"]["package_generation"].as_u64(), Some(old_generation));
+
+    // Nothing staged yet; the package already pinned is not an update.
+    assert_eq!(h.ok("package.commit_staged", Value::Null)["committed"], false);
+    let (status, refused) = stage(h.package);
+    assert_eq!((status, &refused["staged"]), (KNZ_OK, &json!(false)));
+    let (status, error) = stage(ptr::null());
+    assert_eq!((status, &error["code"]), (KNZ_ERROR, &json!("invalid_argument")));
+
+    // The update: elevator A no longer reaches 2F.
+    let mut updated = demo_station(&DemoOptions::v1_1());
+    updated.graph["edges"].as_array_mut().unwrap().retain(|e| !(e["asset_id"] == json!("ev-a") && e["to"] == json!(210)));
+    let bytes = updated.build();
+    let (mut update, mut out) = (ptr::null_mut(), empty());
+    assert_eq!(unsafe { knz_package_open_bytes(bytes.as_ptr(), bytes.len(), KNZ_VERIFY_FULL, &mut update, &mut out) }, KNZ_OK);
+    let new_generation = take(out)["generation"].as_u64().unwrap();
+
+    let (status, staged) = stage(update);
+    assert_eq!((status, &staged["staged"]), (KNZ_OK, &json!(true)));
+    assert_eq!(staged["fence"], before["fence"], "staging leaves the trip in progress alone");
+    // The session keeps the staged package alive without the handle.
+    unsafe { knz_package_free(update) };
+    let during = h.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!(during["fence"], before["fence"]);
+    assert_eq!(h.ok("track.update", json!({ "x": 0.0, "y": 0.0, "level_id": "level-1f" }))["route_is_current"], true);
+
+    let commit = h.ok("package.commit_staged", Value::Null);
+    assert_eq!(commit["committed"], true);
+    assert_eq!(commit["fence"], json!({ "package_generation": new_generation, "overlay_revision": 0 }));
+    assert!(new_generation > old_generation);
+    assert_eq!(h.ok("session.fence", Value::Null), commit["fence"]);
+    assert_eq!(h.ok("package.commit_staged", Value::Null)["committed"], false);
+    // The guidance belonged to the replaced package.
+    assert_eq!(h.err("track.update", json!({ "x": 0.0, "y": 0.0 })), "no_active_route");
+
+    // Routes now come from the update, flagged stale until the overlay is applied again.
+    let after = h.ok("route.plan", route_request(100, 201, "step_free"));
+    assert_eq!((&after["outcome"], &after["stale_overlay_warning"]), (&json!("route"), &json!(true)));
+    assert_eq!(after["fence"]["package_generation"].as_u64(), Some(new_generation));
+    let assets: Vec<&str> = after["guidance"]["steps"].as_array().unwrap().iter().filter_map(|s| s["asset_id"].as_str()).collect();
+    assert_eq!(assets, ["ev-b"]);
+    h.overlay(&[]);
+    assert_eq!(h.ok("route.plan", route_request(100, 201, "step_free"))["stale_overlay_warning"], false);
+}
+
+#[test]
+fn file_backed_package_outlives_its_handle_through_a_session() {
+    let bytes = demo_station(&DemoOptions::v1_1()).build();
+    let path = std::env::temp_dir().join(format!("knz-ffi-test-{}.knznav", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
+    let (mut package, mut out) = (ptr::null_mut(), empty());
+    let status = unsafe { knz_package_open(c_path.as_ptr(), KNZ_VERIFY_INDEX, &mut package, &mut out) };
+    std::fs::remove_file(&path).unwrap();
+    let info = take(out);
+    assert_eq!(status, KNZ_OK, "{info}");
+    assert_eq!((info["memory_mapped"].clone(), info["verification"]["mode"].clone()), (json!(true), json!("index")));
+
+    let clone = unsafe { knz_package_clone(package) };
+    assert_eq!(unsafe { knz_package_generation(clone) }, unsafe { knz_package_generation(package) });
+    let session = unsafe { knz_session_new(package) };
+
+    // Take a mesh view through the clone, then drop the original handle.
+    let mesh = CString::new("3d/circulation.glb").unwrap();
+    let mut slice = KnzSlice { ptr: ptr::null(), len: 0, file_offset: 0, aligned: 0 };
+    assert_eq!(unsafe { knz_package_glb(clone, mesh.as_ptr(), &mut slice, ptr::null_mut()) }, KNZ_OK);
+    unsafe { knz_package_free(package) };
+    let view = unsafe { std::slice::from_raw_parts(slice.ptr, slice.len) };
+    assert_eq!(view, &bytes[slice.file_offset as usize..slice.file_offset as usize + slice.len], "the mapping is still alive");
+
+    // The session pins the package too: it keeps routing with every handle gone.
+    unsafe { knz_package_free(clone) };
+    let method = CString::new("route.plan").unwrap();
+    let payload = serde_json::to_vec(&route_request(100, 201, "shortest")).unwrap();
+    let mut out = empty();
+    assert_eq!(unsafe { knz_session_call(session, method.as_ptr(), payload.as_ptr(), payload.len(), &mut out) }, KNZ_OK);
+    assert_eq!(take(out)["outcome"], "route");
+    unsafe { knz_session_free(session) };
+
+    let mut out = empty();
+    assert_eq!(unsafe { knz_package_open(c_path.as_ptr(), KNZ_VERIFY_FULL, &mut package, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "io");
+}
+
+#[test]
+fn sessions_are_callable_from_several_threads() {
+    let h = Handles::open();
+    struct Shared(*const KnzSession);
+    unsafe impl Send for Shared {}
+    unsafe impl Sync for Shared {}
+    let shared = std::sync::Arc::new(Shared(h.session));
+
+    let workers: Vec<_> = (0..4)
+        .map(|i| {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let method = CString::new(if i % 2 == 0 { "route.plan" } else { "search.query" }).unwrap();
+                let payload = serde_json::to_vec(&if i % 2 == 0 { route_request(100, 241, "step_free") } else { json!({ "text": "トイレ" }) }).unwrap();
+                for _ in 0..50 {
+                    let mut out = empty();
+                    assert_eq!(unsafe { knz_session_call(shared.0, method.as_ptr(), payload.as_ptr(), payload.len(), &mut out) }, KNZ_OK);
+                    take(out);
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}

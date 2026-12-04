@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = ["crates/knz-core", "crates/knz-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+# ADR-01 size gate: the combined `knz-ffi` staticlib must stay < 6 MB per
+# architecture. Size-optimise everything except the routing/search hot paths.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "debuginfo"
+
+[profile.release.package.knz-core]
+opt-level = 3
+
+# Full verification hashes every byte of the archive. Compiling the
+# compression function for speed makes it about three times faster and
+# costs about 4 kB of the size budget.
+[profile.release.package.sha2]
+opt-level = 3
+
+# Benchmarks and the real-package verification example run with full speed
+# optimisation of every crate.
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

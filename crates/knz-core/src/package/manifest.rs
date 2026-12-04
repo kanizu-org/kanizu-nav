@@ -1,0 +1,387 @@
+//! `manifest.json` (v1.0 + additive v1.1) → validated [`Manifest`].
+//!
+//! Mirrors `schemas/manifest.v1.schema.json`. Unknown keys are ignored
+//! (1.x is additive); missing required keys and out-of-range values are
+//! typed [`PackageError::Schema`] errors naming the offending field.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::PackageError;
+use crate::geo::{Anchor, Frame};
+use crate::time::{parse_rfc3339, UnixMillis};
+
+pub const MANIFEST_ENTRY: &str = "manifest.json";
+
+/// A bilingual string. `en` falls back to `ja` when the package omits it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct L10n {
+    pub ja: String,
+    pub en: String,
+}
+
+impl L10n {
+    pub fn new(ja: impl Into<String>, en: impl Into<String>) -> Self {
+        Self { ja: ja.into(), en: en.into() }
+    }
+
+    pub fn same(text: impl Into<String>) -> Self {
+        let ja = text.into();
+        Self { en: ja.clone(), ja }
+    }
+
+    pub fn get(&self, locale: Locale) -> &str {
+        match locale {
+            Locale::Ja => &self.ja,
+            Locale::En => &self.en,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Locale {
+    Ja,
+    En,
+}
+
+/// `{ "ja": …, "en": … }`, a bare string, or absent — as found across
+/// manifests, graph edges and POI indexes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RawL10n {
+    Text(String),
+    Pair { ja: Option<String>, en: Option<String> },
+}
+
+impl RawL10n {
+    /// Same fallback chain as the web loader: `ja ← en ← fallback`, `en ← ja`.
+    pub(crate) fn resolve(raw: Option<Self>, fallback: &str) -> L10n {
+        let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
+        match raw {
+            Some(Self::Text(text)) if !text.is_empty() => L10n::same(text),
+            Some(Self::Pair { ja, en }) => {
+                let en = non_empty(en);
+                let ja = non_empty(ja).or_else(|| en.clone()).unwrap_or_else(|| fallback.to_owned());
+                L10n { en: en.unwrap_or_else(|| ja.clone()), ja }
+            }
+            _ => L10n::same(fallback),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SchemaVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl SchemaVersion {
+    /// Accepts exactly the schema pattern `^1\.(0|[1-9][0-9]*)$`.
+    pub fn parse(entry: &str, raw: &str) -> Result<Self, PackageError> {
+        let unsupported = || PackageError::UnsupportedSchemaVersion { entry: entry.to_owned(), found: raw.to_owned() };
+        let minor = raw.strip_prefix("1.").ok_or_else(unsupported)?;
+        let canonical = minor == "0" || (!minor.starts_with('0') && !minor.is_empty());
+        if !canonical || !minor.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(unsupported());
+        }
+        Ok(Self { major: 1, minor: minor.parse().map_err(|_| unsupported())? })
+    }
+
+    /// v1.1 tightened three rules: `content_hash`, 64-byte STORE alignment,
+    /// and stable connector `asset_id`s.
+    pub fn is_v1_1_plus(self) -> bool {
+        self.minor >= 1
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Floor {
+    pub level_id: String,
+    pub ordinal: i32,
+    pub short_name: String,
+    pub name: L10n,
+    pub z_m: f64,
+    pub display_order: Option<i32>,
+    /// Operator namespace → that operator's wire/display codes for this level.
+    pub external_codes: BTreeMap<String, Vec<String>>,
+    pub glb_path: String,
+    pub bbox_wgs84: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Entries {
+    pub imdf_manifest: Option<String>,
+    pub pmtiles_2d: Option<String>,
+    pub tileset_3d: Option<String>,
+    pub circulation_glb: Option<String>,
+    pub context_glb: Option<String>,
+    pub network_graph: String,
+    pub poi_index: String,
+    pub icon_atlas: Option<String>,
+}
+
+/// Boundary portal stitching this package to an adjacent station package.
+#[derive(Debug, Clone, Serialize)]
+pub struct Portal {
+    pub id: String,
+    pub level_id: String,
+    pub lon: f64,
+    pub lat: f64,
+    pub z_m: f64,
+    pub target_station_id: Option<String>,
+    pub name: Option<L10n>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Manifest {
+    pub schema_version: SchemaVersion,
+    pub station_id: String,
+    pub name: L10n,
+    pub generated_at: Option<String>,
+    pub generated_at_unix_ms: Option<UnixMillis>,
+    /// `sha256:<64 hex>`; optional in 1.0, required in 1.1+.
+    pub content_hash: Option<String>,
+    pub frame: Frame,
+    /// The literal `manifest.frame`, when declared.
+    pub frame_declared: Option<String>,
+    pub vertical_datum: Option<String>,
+    pub anchor: Anchor,
+    /// Sorted bottom-up: `z_m`, then `display_order ?? ordinal`.
+    pub floors: Vec<Floor>,
+    pub entries: Entries,
+    /// Entry path → `sha256:<64 hex>`.
+    pub checksums: BTreeMap<String, String>,
+    pub portals: Vec<Portal>,
+    pub credits: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    schema_version: String,
+    station_id: String,
+    name: RawName,
+    generated_at: Option<String>,
+    content_hash: Option<String>,
+    frame: Option<String>,
+    vertical_datum: Option<String>,
+    anchor: RawAnchor,
+    floors: Vec<RawFloor>,
+    entries: RawEntries,
+    #[serde(default)]
+    checksums: BTreeMap<String, String>,
+    #[serde(default)]
+    portals: Vec<RawPortal>,
+    #[serde(default)]
+    credits: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawName {
+    ja: String,
+    en: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawAnchor {
+    lon: f64,
+    lat: f64,
+    elev_m: f64,
+}
+
+#[derive(Deserialize)]
+struct RawFloor {
+    level_id: String,
+    ordinal: i32,
+    short_name: String,
+    name: Option<RawL10n>,
+    z_m: f64,
+    display_order: Option<i32>,
+    #[serde(default)]
+    external_codes: BTreeMap<String, Vec<String>>,
+    glb_path: String,
+    bbox_wgs84: Option<[f64; 4]>,
+}
+
+#[derive(Deserialize)]
+struct RawEntries {
+    imdf_manifest: Option<String>,
+    pmtiles_2d: Option<String>,
+    tileset_3d: Option<String>,
+    circulation_glb: Option<String>,
+    context_glb: Option<String>,
+    network_graph: String,
+    poi_index: String,
+    icon_atlas: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawPortal {
+    id: String,
+    level_id: String,
+    lon: f64,
+    lat: f64,
+    z_m: f64,
+    target_station_id: Option<String>,
+    name: Option<RawL10n>,
+}
+
+pub(crate) fn is_sha256_tag(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn check_lon_lat(field: &str, lon: f64, lat: f64) -> Result<(), PackageError> {
+    if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+        return Err(PackageError::schema(MANIFEST_ENTRY, format!("{field}: lon/lat out of range")));
+    }
+    Ok(())
+}
+
+impl Manifest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, PackageError> {
+        let raw: RawManifest = serde_json::from_slice(bytes).map_err(|e| json_error(MANIFEST_ENTRY, &e))?;
+        let fail = |message: &str| Err(PackageError::schema(MANIFEST_ENTRY, message));
+
+        let schema_version = SchemaVersion::parse(MANIFEST_ENTRY, &raw.schema_version)?;
+        if raw.station_id.is_empty() {
+            return fail("station_id: must not be empty");
+        }
+        match &raw.content_hash {
+            Some(hash) if !is_sha256_tag(hash) => return fail("content_hash: must be \"sha256:<64 hex chars>\""),
+            None if schema_version.is_v1_1_plus() => return Err(PackageError::MissingContentHash),
+            _ => {}
+        }
+        if let Some((path, _)) = raw.checksums.iter().find(|(_, sum)| !is_sha256_tag(sum)) {
+            return Err(PackageError::schema(MANIFEST_ENTRY, format!("checksums.{path}: must be \"sha256:<64 hex chars>\"")));
+        }
+
+        check_lon_lat("anchor", raw.anchor.lon, raw.anchor.lat)?;
+        if !raw.anchor.elev_m.is_finite() {
+            return fail("anchor.elev_m: must be finite");
+        }
+        let frame = Frame::parse(raw.frame.as_deref())?;
+
+        if raw.floors.is_empty() {
+            return fail("floors: at least one floor is required");
+        }
+        let mut floors = Vec::with_capacity(raw.floors.len());
+        for (i, f) in raw.floors.into_iter().enumerate() {
+            if f.level_id.is_empty() || f.short_name.is_empty() || f.glb_path.is_empty() {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("floors.{i}: level_id, short_name and glb_path must not be empty")));
+            }
+            if !f.z_m.is_finite() {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("floors.{i}.z_m: must be finite")));
+            }
+            if floors.iter().any(|seen: &Floor| seen.level_id == f.level_id) {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("floors.{i}.level_id: duplicate level {}", f.level_id)));
+            }
+            floors.push(Floor {
+                name: RawL10n::resolve(f.name, &f.short_name),
+                level_id: f.level_id,
+                ordinal: f.ordinal,
+                short_name: f.short_name,
+                z_m: f.z_m,
+                display_order: f.display_order,
+                external_codes: f.external_codes,
+                glb_path: f.glb_path,
+                bbox_wgs84: f.bbox_wgs84,
+            });
+        }
+        // Primary key z_m; `display_order` (v1.1) breaks ties between floors
+        // sharing an ordinal (M2F vs 2F). The trailing keys only pin a total order.
+        floors.sort_by(|a, b| {
+            a.z_m
+                .total_cmp(&b.z_m)
+                .then_with(|| a.display_order.unwrap_or(a.ordinal).cmp(&b.display_order.unwrap_or(b.ordinal)))
+                .then_with(|| a.ordinal.cmp(&b.ordinal))
+                .then_with(|| a.level_id.cmp(&b.level_id))
+        });
+
+        if raw.entries.network_graph.is_empty() || raw.entries.poi_index.is_empty() {
+            return fail("entries: network_graph and poi_index must not be empty");
+        }
+
+        let mut portals = Vec::with_capacity(raw.portals.len());
+        for (i, p) in raw.portals.into_iter().enumerate() {
+            if p.id.is_empty() || p.level_id.is_empty() {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("portals.{i}: id and level_id must not be empty")));
+            }
+            check_lon_lat(&format!("portals.{i}"), p.lon, p.lat)?;
+            if !p.z_m.is_finite() {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("portals.{i}.z_m: must be finite")));
+            }
+            portals.push(Portal {
+                name: p.name.map(|n| RawL10n::resolve(Some(n), &p.id)),
+                id: p.id,
+                level_id: p.level_id,
+                lon: p.lon,
+                lat: p.lat,
+                z_m: p.z_m,
+                target_station_id: p.target_station_id,
+            });
+        }
+
+        let en = raw.name.en.filter(|s| !s.is_empty()).unwrap_or_else(|| raw.name.ja.clone());
+        Ok(Self {
+            schema_version,
+            name: L10n { ja: raw.name.ja, en },
+            station_id: raw.station_id,
+            generated_at_unix_ms: raw.generated_at.as_deref().and_then(parse_rfc3339),
+            generated_at: raw.generated_at,
+            content_hash: raw.content_hash,
+            frame,
+            frame_declared: raw.frame,
+            vertical_datum: raw.vertical_datum,
+            anchor: Anchor { lon: raw.anchor.lon, lat: raw.anchor.lat, elev_m: raw.anchor.elev_m },
+            floors,
+            entries: Entries {
+                imdf_manifest: raw.entries.imdf_manifest,
+                pmtiles_2d: raw.entries.pmtiles_2d,
+                tileset_3d: raw.entries.tileset_3d,
+                circulation_glb: raw.entries.circulation_glb,
+                context_glb: raw.entries.context_glb,
+                network_graph: raw.entries.network_graph,
+                poi_index: raw.entries.poi_index,
+                icon_atlas: raw.entries.icon_atlas,
+            },
+            checksums: raw.checksums,
+            portals,
+            credits: raw.credits,
+        })
+    }
+}
+
+/// serde's "missing field" / "invalid type" errors are schema violations;
+/// everything else is malformed JSON.
+pub(crate) fn json_error(entry: &str, e: &serde_json::Error) -> PackageError {
+    if e.is_data() {
+        PackageError::Schema { entry: entry.to_owned(), message: e.to_string() }
+    } else {
+        PackageError::Json { entry: entry.to_owned(), message: e.to_string() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_version_pattern() {
+        assert_eq!(SchemaVersion::parse("m", "1.0").unwrap(), SchemaVersion { major: 1, minor: 0 });
+        assert_eq!(SchemaVersion::parse("m", "1.12").unwrap().minor, 12);
+        for bad in ["2.0", "1", "1.", "1.01", "1.x", "v1.0", "1.0.0", ""] {
+            assert!(SchemaVersion::parse("m", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn l10n_fallback_chain() {
+        let pair = |ja: Option<&str>, en: Option<&str>| RawL10n::Pair { ja: ja.map(Into::into), en: en.map(Into::into) };
+        assert_eq!(RawL10n::resolve(Some(pair(Some("改札"), None)), "x"), L10n::new("改札", "改札"));
+        assert_eq!(RawL10n::resolve(Some(pair(None, Some("Gate"))), "x"), L10n::new("Gate", "Gate"));
+        assert_eq!(RawL10n::resolve(Some(pair(None, None)), "x"), L10n::same("x"));
+        assert_eq!(RawL10n::resolve(Some(RawL10n::Text("A".into())), "x"), L10n::same("A"));
+        assert_eq!(RawL10n::resolve(None, "x"), L10n::same("x"));
+    }
+}

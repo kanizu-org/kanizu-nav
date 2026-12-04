@@ -1,0 +1,324 @@
+//! Bilingual POI search over synthetic packages: script and width folding,
+//! romaji ↔ kana, kanji substrings, category vocabulary, filters, ranking.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{demo, fresh_session, node, open};
+use knz_core::package::manifest::Locale;
+use knz_core::package::LoadedPackage;
+use knz_core::routing::spatial::LevelScope;
+use knz_core::routing::{Profile, RouteRequest};
+use knz_core::search::category::PoiCategory;
+use knz_core::search::{Near, SearchHit, SearchQuery};
+use knz_core::testkit::{demo_station, DemoOptions, GraphAuthor, LEVEL_1F};
+use serde_json::json;
+
+fn run(pkg: &LoadedPackage, query: &SearchQuery) -> Vec<SearchHit> {
+    pkg.search_index().search(pkg.pois(), pkg.levels(), query)
+}
+
+fn ids(pkg: &LoadedPackage, hits: &[SearchHit]) -> Vec<String> {
+    hits.iter().map(|hit| pkg.pois().get(hit.poi).id.clone()).collect()
+}
+
+fn find(pkg: &LoadedPackage, text: &str) -> Vec<String> {
+    ids(pkg, &run(pkg, &SearchQuery::new(text)))
+}
+
+fn set(pkg: &LoadedPackage, text: &str) -> BTreeSet<String> {
+    find(pkg, text).into_iter().collect()
+}
+
+fn top(pkg: &LoadedPackage, text: &str) -> String {
+    find(pkg, text).into_iter().next().unwrap_or_else(|| panic!("{text:?} should match something"))
+}
+
+const RESTROOMS: [&str; 3] = ["poi-restroom-acc", "poi-restroom-f", "poi-restroom-m"];
+
+#[test]
+fn one_word_in_every_script_and_width() {
+    let pkg = demo();
+    let restrooms: BTreeSet<String> = RESTROOMS.iter().map(|s| s.to_string()).collect();
+    for query in
+        ["トイレ", "といれ", "ﾄｲﾚ", "ト イ レ", "toire", "TOIRE", "Ｔｏｉｒｅ", "toilet", "ＴＯＩＬＥＴ", "Restroom", "お手洗い", "化粧室", "wc", "bathroom"]
+    {
+        assert_eq!(set(&pkg, query), restrooms, "{query:?}");
+    }
+}
+
+#[test]
+fn romaji_and_kana_reach_each_other() {
+    let pkg = demo();
+    // Latin input → kana-only names.
+    assert_eq!(top(&pkg, "esukareta"), "poi-escalator");
+    assert_eq!(top(&pkg, "esukareetaa"), "poi-escalator");
+    assert_eq!(top(&pkg, "kippu"), "poi-ticket-office");
+    assert_eq!(top(&pkg, "kippuuriba"), "poi-ticket-office");
+    assert_eq!(top(&pkg, "basunoriba"), "poi-bus");
+    // Kana embedded in a kanji name is still reachable by its reading.
+    assert_eq!(set(&pkg, "toire"), RESTROOMS.iter().map(|s| s.to_string()).collect());
+    // Long-vowel spellings converge on the same reading.
+    assert_eq!(top(&pkg, "kohi"), "poi-cafe");
+    assert_eq!(top(&pkg, "koohii"), "poi-cafe");
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let author = GraphAuthor::new();
+    let pois = fixture.pois["pois"].as_array_mut().unwrap();
+    pois.push(author.poi("poi-latin", json!("Sakura Lounge"), "waitingroom", LEVEL_1F, (5.0, 5.0), 100));
+    pois.push(author.poi("poi-kana", json!({ "ja": "つつじしょくどう" }), "room", LEVEL_1F, (6.0, 5.0), 100));
+    let pkg = open(&fixture);
+    // Hepburn, Kunrei and mixed spellings of one reading.
+    for query in ["tsutsuji", "tutuzi", "tsutsujishokudou", "tutuzisyokudo", "Tsutsuji Shokudō", "ツツジ", "ﾂﾂｼﾞ"] {
+        assert_eq!(top(&pkg, query), "poi-kana", "{query:?}");
+    }
+    // Kana input → names that exist only in Latin script.
+    for query in ["さくら", "サクラ", "ｻｸﾗ", "sakura", "SAKURA"] {
+        assert_eq!(top(&pkg, query), "poi-latin", "{query:?}");
+    }
+    // Katakana ↔ hiragana on a mixed kanji/kana name.
+    assert_eq!(top(&pkg, "ぱん"), "poi-bakery");
+    assert_eq!(top(&pkg, "ﾊﾟﾝ工房"), "poi-bakery");
+    assert_eq!(top(&pkg, "パン工房　こむぎ"), "poi-bakery");
+    assert_eq!(top(&pkg, "コムギ"), "poi-bakery");
+    assert_eq!(top(&pkg, "みどり"), "poi-cafe");
+}
+
+#[test]
+fn kanji_prefix_and_substring() {
+    let pkg = demo();
+    assert_eq!(find(&pkg, "東口書店"), ["poi-books"]);
+    assert_eq!(find(&pkg, "東口"), ["poi-books"]);
+    assert_eq!(find(&pkg, "書店"), ["poi-books"]);
+    assert_eq!(find(&pkg, "授乳"), ["poi-nursing"]);
+    assert_eq!(find(&pkg, "救護"), ["poi-firstaid"]);
+    assert_eq!(top(&pkg, "改札"), "poi-gate");
+    assert_eq!(top(&pkg, "中央"), "poi-gate");
+    // Full-width and half-width digits are the same digit.
+    assert_eq!(find(&pkg, "1番線"), ["poi-platform-1"]);
+    assert_eq!(find(&pkg, "１番線ホーム"), ["poi-platform-1"]);
+    // A prefix outranks a mid-name hit of the same text.
+    let hits = run(&pkg, &SearchQuery::new("多機能"));
+    assert_eq!(ids(&pkg, &hits), ["poi-restroom-acc"]);
+    assert!(find(&pkg, "存在しない施設").is_empty());
+}
+
+#[test]
+fn english_names_and_keywords() {
+    let pkg = demo();
+    assert_eq!(top(&pkg, "coin locker"), "poi-locker");
+    assert_eq!(top(&pkg, "Lockers"), "poi-locker");
+    assert_eq!(top(&pkg, "ticket office"), "poi-ticket-office");
+    assert_eq!(top(&pkg, "nursing"), "poi-nursing");
+    assert_eq!(top(&pkg, "bakery"), "poi-bakery");
+    assert_eq!(top(&pkg, "Platform 1"), "poi-platform-1");
+    assert_eq!(top(&pkg, "annex"), "poi-annex-kiosk");
+    assert_eq!(top(&pkg, "information"), "poi-info");
+    // Search-only keywords.
+    assert_eq!(find(&pkg, "coffee"), ["poi-cafe"]);
+    assert_eq!(find(&pkg, "コーヒー"), ["poi-cafe"]);
+    // Typo tolerance: a dropped letter still lands.
+    assert_eq!(top(&pkg, "elevtor"), "poi-elevator-a");
+    assert_eq!(set(&pkg, "restrom"), RESTROOMS.iter().map(|s| s.to_string()).collect());
+    assert!(find(&pkg, "zzzz").is_empty());
+    assert!(find(&pkg, "qx").is_empty());
+}
+
+#[test]
+fn category_vocabulary_finds_pois_whose_names_do_not_say_it() {
+    let pkg = demo();
+    // Category words the POI names never contain.
+    assert_eq!(find(&pkg, "lift"), ["poi-elevator-a"]);
+    assert_eq!(find(&pkg, "荷物預かり"), ["poi-locker"]);
+    assert_eq!(find(&pkg, "cash machine"), ["poi-atm"]);
+    assert_eq!(find(&pkg, "ベビールーム"), ["poi-nursing"]);
+    assert_eq!(find(&pkg, "medical"), ["poi-firstaid"]);
+    assert_eq!(find(&pkg, "窓口"), ["poi-ticket-office"]);
+    assert_eq!(find(&pkg, "バス停"), ["poi-bus"]);
+    // Accessibility vocabulary selects POIs that assert wheelchair access.
+    let accessible: BTreeSet<String> = ["poi-restroom-acc", "poi-elevator-a"].iter().map(|s| s.to_string()).collect();
+    for query in ["車いす", "車椅子", "バリアフリー", "wheelchair", "barrier free"] {
+        assert_eq!(set(&pkg, query), accessible, "{query:?}");
+    }
+    assert_eq!(top(&pkg, "多目的トイレ"), "poi-restroom-acc");
+
+    // Raw category strings normalise to the closed set.
+    let category = |id: &str| pkg.pois().get(pkg.pois().index_of(id).unwrap()).category;
+    assert_eq!(category("poi-locker"), PoiCategory::Locker);
+    assert_eq!(category("poi-restroom-m"), PoiCategory::Restroom);
+    assert_eq!(category("poi-restroom-acc"), PoiCategory::Restroom);
+    assert_eq!(category("poi-nursing"), PoiCategory::NursingRoom);
+    assert_eq!(category("poi-ticket-office"), PoiCategory::Ticketing);
+    assert_eq!(category("poi-atm"), PoiCategory::Atm);
+    assert_eq!(category("poi-bus"), PoiCategory::Bus);
+    assert_eq!(category("poi-firstaid"), PoiCategory::FirstAid);
+    assert_eq!(category("poi-elevator-a"), PoiCategory::Elevator);
+    assert_eq!(category("poi-escalator"), PoiCategory::Escalator);
+    assert_eq!(category("poi-cafe"), PoiCategory::Room);
+    assert_eq!(category("poi-gate"), PoiCategory::Gate);
+    let accessible_restroom = pkg.pois().get(pkg.pois().index_of("poi-restroom-acc").unwrap());
+    assert!(accessible_restroom.accessible && accessible_restroom.category_raw == "restroom.wheelchair");
+    assert!(!pkg.pois().get(pkg.pois().index_of("poi-restroom-m").unwrap()).accessible);
+    assert_eq!(pkg.pois().staff_desks().len(), 3);
+}
+
+#[test]
+fn ranking_puts_name_matches_above_category_matches() {
+    let pkg = demo();
+    // The elevator is named exactly this; the accessible restroom only shares the category boost of nothing.
+    let hits = run(&pkg, &SearchQuery::new("エレベーター"));
+    assert_eq!(ids(&pkg, &hits)[0], "poi-elevator-a");
+    assert!(hits[0].score > 90.0);
+
+    // "ATM" is a name prefix and a category word: one POI, scored by the better of the two.
+    let hits = run(&pkg, &SearchQuery::new("ATM"));
+    assert_eq!(ids(&pkg, &hits), ["poi-atm"]);
+
+    // Scores never increase down the list within the default (no-distance) ordering's tiers.
+    let hits = run(&pkg, &SearchQuery::new("ト"));
+    assert!(hits.len() >= 3);
+    let tiers: Vec<i32> = hits.iter().map(|h| (h.score / 12.0).round() as i32).collect();
+    assert!(tiers.windows(2).all(|w| w[0] >= w[1]), "{tiers:?}");
+}
+
+#[test]
+fn filters_narrow_results() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    let (f1, f2, annex) = (levels.index_of("level-1f").unwrap(), levels.index_of("level-2f").unwrap(), levels.index_of("level-1f-annex").unwrap());
+
+    let on_2f = SearchQuery { level: Some(f2), ..SearchQuery::new("トイレ") };
+    assert_eq!(ids(&pkg, &run(&pkg, &on_2f)), ["poi-restroom-acc"]);
+    let accessible = SearchQuery { accessible_only: true, ..SearchQuery::new("toilet") };
+    assert_eq!(ids(&pkg, &run(&pkg, &accessible)), ["poi-restroom-acc"]);
+
+    // Browsing: no text, just filters.
+    let browse = |query: SearchQuery| ids(&pkg, &run(&pkg, &query)).into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(browse(SearchQuery { category: Some(PoiCategory::Restroom), ..SearchQuery::new("") }), RESTROOMS.iter().map(|s| s.to_string()).collect());
+    assert_eq!(browse(SearchQuery { category: Some(PoiCategory::Restroom), level: Some(f1), ..SearchQuery::new("  ") }).len(), 2);
+    assert_eq!(browse(SearchQuery { category: PoiCategory::parse("mothersroom"), ..SearchQuery::new("") }), ["poi-nursing".to_owned()].into());
+    assert!(run(&pkg, &SearchQuery::new("")).is_empty(), "no text and no filter lists nothing");
+
+    // Buildings sharing a storey are one floor to the traveller, unless asked for exactly.
+    let floor = browse(SearchQuery { level: Some(annex), ..SearchQuery::new("") });
+    assert!(floor.contains("poi-annex-kiosk") && floor.contains("poi-locker"));
+    assert_eq!(browse(SearchQuery { level: Some(annex), level_scope: LevelScope::Exact, ..SearchQuery::new("") }), ["poi-annex-kiosk".to_owned()].into());
+
+    // Fare zone: what is inside the paid area of zone A.
+    let zone_a = pkg.graph().zone_index("zone-a").unwrap();
+    assert_eq!(browse(SearchQuery { zone: Some(zone_a), ..SearchQuery::new("") }), ["poi-gate".to_owned(), "poi-platform-1".to_owned()].into());
+    assert!(run(&pkg, &SearchQuery { zone: Some(zone_a), ..SearchQuery::new("トイレ") }).is_empty());
+
+    // Voids and staff-only areas are not destinations.
+    assert!(find(&pkg, "吹き抜け").is_empty());
+    assert_eq!(ids(&pkg, &run(&pkg, &SearchQuery { include_hidden: true, ..SearchQuery::new("吹き抜け") })), ["poi-void"]);
+
+    assert_eq!(run(&pkg, &SearchQuery { limit: 2, ..SearchQuery::new("トイレ") }).len(), 2);
+    assert!(run(&pkg, &SearchQuery { limit: 0, ..SearchQuery::new("トイレ") }).is_empty());
+}
+
+#[test]
+fn step_free_filter_follows_the_graph() {
+    // Cut B1F off from every step-free link: its POIs drop out of step-free results.
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        if edge["from"] == json!(305) && edge["to"] == json!(310) {
+            edge["step_free"] = json!(false);
+        }
+    }
+    let pkg = open(&fixture);
+    let all = SearchQuery { level: pkg.levels().index_of("level-b1f"), ..SearchQuery::new("") };
+    assert_eq!(ids(&pkg, &run(&pkg, &all)).len(), 2);
+    assert!(run(&pkg, &SearchQuery { step_free_only: true, ..all.clone() }).is_empty());
+
+    let connected = demo();
+    let all = SearchQuery { level: connected.levels().index_of("level-b1f"), step_free_only: true, ..SearchQuery::new("") };
+    assert_eq!(run(&connected, &all).len(), 2);
+}
+
+#[test]
+fn proximity_ranks_by_straight_line_or_by_walking_cost() {
+    let pkg = demo();
+    let origin = node(&pkg, 100);
+    let here = pkg.graph().node_xyz(origin);
+
+    // Straight-line: nearest restroom first, each hit carrying its distance.
+    let near = SearchQuery { near: Some(Near { xyz: here, radius_m: None }), ..SearchQuery::new("トイレ") };
+    let hits = run(&pkg, &near);
+    assert_eq!(ids(&pkg, &hits), ["poi-restroom-m", "poi-restroom-f", "poi-restroom-acc"]);
+    let distances: Vec<f32> = hits.iter().map(|h| h.distance.unwrap()).collect();
+    assert!(distances.windows(2).all(|w| w[0] <= w[1]));
+    assert!((distances[0] - (60.0f32 * 60.0 + 9.0).sqrt()).abs() < 0.1);
+
+    // Radius cut.
+    let close_by = SearchQuery { near: Some(Near { xyz: here, radius_m: Some(61.0) }), ..SearchQuery::new("トイレ") };
+    assert_eq!(ids(&pkg, &run(&pkg, &close_by)), ["poi-restroom-m"]);
+    // The radius is a sphere: the café one storey up is 6 m away.
+    let nearby = SearchQuery { near: Some(Near { xyz: here, radius_m: Some(25.0) }), ..SearchQuery::new("") };
+    assert_eq!(ids(&pkg, &run(&pkg, &nearby)), ["poi-books", "poi-cafe", "poi-ticket-office", "poi-info", "poi-bakery"]);
+    let same_floor = SearchQuery { level: pkg.levels().index_of("level-1f"), ..nearby };
+    assert_eq!(ids(&pkg, &run(&pkg, &same_floor)), ["poi-books", "poi-ticket-office"]);
+
+    // Walking cost: directly overhead is far away on foot. From B1F the café
+    // at (0, 3) on 2F is closer in a straight line than the first-aid room,
+    // but two elevator rides further.
+    let mut session = fresh_session(&pkg);
+    let from = node(&pkg, 301);
+    let costs = session.costs_from(&RouteRequest::new(from, from, Profile::StepFree)).unwrap();
+    let ranked = SearchQuery { node_costs: Some(&costs), category: Some(PoiCategory::Room), ..SearchQuery::new("") };
+    let hits = run(&pkg, &ranked);
+    assert_eq!(ids(&pkg, &hits)[0], "poi-bakery");
+    assert!(hits.windows(2).all(|w| w[0].distance.unwrap() <= w[1].distance.unwrap()));
+    assert_eq!(hits[0].distance, Some(0.0));
+}
+
+#[test]
+fn match_ranges_index_the_displayed_name_in_utf16() {
+    let pkg = demo();
+    let hit = |query: SearchQuery, id: &str| run(&pkg, &query).into_iter().find(|h| pkg.pois().get(h.poi).id == id).expect("hit");
+
+    assert_eq!(hit(SearchQuery::new("トイレ"), "poi-restroom-m").match_range_utf16, Some((2, 5)));
+    assert_eq!(hit(SearchQuery { locale: Locale::En, ..SearchQuery::new("lock") }, "poi-locker").match_range_utf16, Some((5, 9)));
+    // Matched through romaji: there is no literal span to highlight.
+    assert_eq!(hit(SearchQuery::new("toire"), "poi-restroom-m").match_range_utf16, None);
+    // The English name is shown, the query was Japanese.
+    assert_eq!(hit(SearchQuery { locale: Locale::En, ..SearchQuery::new("コインロッカー") }, "poi-locker").match_range_utf16, None);
+}
+
+#[test]
+fn search_stays_fast_on_a_large_synthetic_index() {
+    // Not a benchmark (debug builds, shared CI): a guard against accidental
+    // quadratic behaviour. Release-mode numbers come from `knz_bench`.
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let author = GraphAuthor::new();
+    let stems = ["カフェ", "書店", "ベーカリー", "薬局", "コンビニ", "Bakery", "Books", "Pharmacy", "Gallery", "Kiosk"];
+    let pois = fixture.pois["pois"].as_array_mut().unwrap();
+    for i in 0..5_000 {
+        let name = json!({ "ja": format!("{}{}号店", stems[i % 5], i), "en": format!("{} No. {}", stems[5 + i % 5], i) });
+        pois.push(author.poi(
+            &format!("poi-bulk-{i}"),
+            name,
+            ["room", "restroom", "coinlocker", "atm"][i % 4],
+            LEVEL_1F,
+            ((i % 80) as f64, (i % 7) as f64),
+            100 + (i % 5) as u64,
+        ));
+    }
+    let pkg = open(&fixture);
+    assert!(pkg.pois().len() > 5_000);
+
+    let queries = ["トイレ", "toire", "カフェ12", "bakery no. 4", "ｺﾝﾋﾞﾆ", "yakkyoku", "書店", "locker", "zzzzzz", "か"];
+    let started = std::time::Instant::now();
+    let mut total_hits = 0;
+    for _ in 0..5 {
+        for query in queries {
+            total_hits += run(&pkg, &SearchQuery::new(query)).len();
+        }
+    }
+    let per_query = started.elapsed() / 50;
+    assert!(total_hits > 0);
+    assert!(per_query.as_millis() < 100, "search took {per_query:?} per query on 5k POIs (debug build)");
+    assert_eq!(top(&pkg, "カフェ1230号店"), "poi-bulk-1230");
+    assert_eq!(top(&pkg, "pharmacy no 4242"), "poi-bulk-4242");
+}
