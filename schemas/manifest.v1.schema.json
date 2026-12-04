@@ -154,8 +154,10 @@
         },
         "vertex_stride_bytes": {
           "type": "integer",
-          "minimum": 1,
-          "description": "Interleaved vertex stride in bytes (e.g. 16 for POS i16x3 + NORM i8x3 + COL u8x4 + FID u16)."
+          "minimum": 4,
+          "multipleOf": 4,
+          "examples": [20],
+          "description": "4-byte-aligned interleaved vertex stride in bytes per glTF 2.0 §3.6.2.4 and wgpu vertex layout rules (e.g. 20 for POSITION VEC3 SHORT + 2B pad [offset 0], NORMAL VEC3 BYTE + 1B pad [offset 8], COLOR_0 VEC4 UNSIGNED_BYTE [offset 12], _FEATURE_ID_0 SCALAR UNSIGNED_SHORT + 2B pad [offset 16])."
         }
       }
     },

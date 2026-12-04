@@ -82,11 +82,12 @@ Architectural station meshes (`3d/floors/*.glb`, `3d/context.glb`, optional `3d/
 To keep even complex multi-level mega-hubs compact for instant mobile downloads and zero-copy `mmap` loading, `v1.2` introduces three additive, independently adoptable optimization layers (prioritized C → B → A):
 
 #### Layer C (Priority 1 — 6×–8× MB Reduction): Meshopt Compression & 16-Bit Primitive Chunking
-- **`EXT_meshopt_compression` over 16-byte interleaved quantized streams:** Floor and context GLBs pack every vertex into a compact **16-byte interleaved stride**:
-  - `POSITION`: `i16 × 3` (6 bytes, quantized via `KHR_mesh_quantization`)
-  - `NORMAL`: `i8 × 3` (+ 1 byte padding = 4 bytes)
-  - `COLOR_0`: `u8 × 4` (4 bytes)
-  - `_FEATURE_ID_0`: `u16` (2 bytes)
+- **`EXT_meshopt_compression` over 20-byte 4-byte-aligned interleaved quantized streams:** Floor and context GLBs pack every vertex into a **20-byte 4-byte-aligned interleaved stride** (`bufferView.byteStride = 20`):
+  - Offset `0`: `POSITION` — `VEC3 SHORT` (`i16 × 3` + 2-byte zero pad = **8 bytes**, glTF `byteOffset: 0`, `wgpu::VertexFormat::Sint16x4` / `Snorm16x4`, quantized via `KHR_mesh_quantization`)
+  - Offset `8`: `NORMAL` — `VEC3 BYTE` (`i8 × 3` + 1-byte zero pad = **4 bytes**, glTF `byteOffset: 8`, `wgpu::VertexFormat::Snorm8x4`)
+  - Offset `12`: `COLOR_0` — `VEC4 UNSIGNED_BYTE` (`u8 × 4` = **4 bytes**, glTF `byteOffset: 12`, `wgpu::VertexFormat::Unorm8x4`)
+  - Offset `16`: `_FEATURE_ID_0` — `SCALAR UNSIGNED_SHORT` (`u16` + 2-byte zero pad = **4 bytes**, glTF `byteOffset: 16`, `wgpu::VertexFormat::Uint16x2` / `Uint32`)
+  - Every accessor satisfies glTF 2.0 §3.6.2.4 (`accessor.byteOffset % 4 == 0` and `bufferView.byteStride % 4 == 0`), passing Khronos `glTF-Validator` and direct `wgpu` vertex buffer binding, while `EXT_meshopt_compression` compresses the constant zero-pad lanes to near-zero overhead on disk.
 - **`<= 65,535`-vertex primitive chunking (`IDX16`):** Large floor meshes are partitioned into primitives of at most `65,535` vertices so index buffers stay 16-bit (`UNSIGNED_SHORT`), eliminating the ~20% `IDX32` (`UNSIGNED_INT`) overhead.
 - **64-byte `STORE` alignment:** Preserves zero-copy `mmap` buffer reads on ARM64 / x86_64.
 - **Manifest metadata (`manifest.mesh_encoding`):** Declares encoding flags for client pre-flight and telemetry:
@@ -95,16 +96,16 @@ To keep even complex multi-level mega-hubs compact for instant mobile downloads 
     "quantized": true,
     "meshopt_compression": true,
     "index_16bit_chunks": true,
-    "vertex_stride_bytes": 16
+    "vertex_stride_bytes": 20
   }
   ```
 
 #### Layer B (Priority 2 — 100×–200× Circulation Cut + Native 3D Floor Cutaways): Parametric Circulation (`3d/circulation_spec.json`)
 - **Parametric replacement for baked `circulation.glb`:** Replaces heavy pre-baked circulation geometry (`~30 MiB` on mega-hubs) with compact `DEFLATE`-compressed `3d/circulation_spec.json` (`~100–250 KB`, declared via `entries.circulation_spec` and validated against [circulation-spec.v1.schema.json](../schemas/circulation-spec.v1.schema.json)).
-- **Schema coverage (`schema_version: 1`, recommended `coordinate_frame: "local_z_up_m"`):**
+- **Schema coverage (`schema_version: 1`, locked `coordinate_frame: "local_z_up_m"`):** All `vec2` coordinates are `[x, y] = [+East, +North]` in metres relative to the tile origin (`manifest.anchor`) and all vertical scalars (`z0`/`z1`/`z_m`/`z_min`/`z_max`) are `+Up` in metres, matching `kanizu-3d`'s 2.5D footprints/OBBs with zero North/South sign-flip ambiguity; clients transform to glTF 2.0 right-handed Y-up via `(x, z, -y)`:
   - `stairs[]`: `{ asset_id, unit_id?, kind: "straight"|"l"|"u"|"t"|"assembly"|"irregular", from_floor, to_floor, runs: [{ obb: { center, u, v, hu, hv }, z0, z1, steps, suppress_pos_v?, suppress_neg_v?, has_center_rail? }], landings: [{ ring, z_m, branch_floor? }], outline_ring? }`
   - `escalators[]`: `{ asset_id, unit_id?, from_floor, to_floor, obb, z0, z1, direction: "up"|"down"|"reversible", suppress_pos_v?, suppress_neg_v? }`
-  - `elevators[]`: `{ asset_id, unit_id?, footprint_ring, z_min, z_max, stops: [{ floor_ordinal, level_id?, z_m, door_sides }] }`
+  - `elevators[]`: `{ asset_id, unit_id?, footprint_ring, z_min, z_max, stops: [{ floor_ordinal, level_id?, z_m, door_sides }] }` (where `door_sides` are outward horizontal unit vectors `[dx, dy]` in `local_z_up_m`)
   - `ramps[]`: `{ asset_id, unit_id?, from_floor, to_floor, obb, z0, z1, suppress_pos_v?, suppress_neg_v? }`
 - **Automatic per-floor cutaway segment generation in `knz-scene`:** Because `knz-scene` synthesizes stair flights, escalators, solid matte-white elevator shafts, and ramps directly from parametric spans (`from_floor`/`to_floor`, `z0`/`z1`, `stops[]`), it slices circulation geometry cleanly per active floor band and exploded-floor offset at runtime.
 - **Minimal irregular fallback (`entries.circulation_fallback_glb`):** Emitted (`STORE`, 64-byte aligned) **only** when a station contains irregular non-parametric circulation polygons (`kind: "irregular"`) that cannot be reconstructed cleanly from OBB runs.
@@ -124,7 +125,7 @@ To keep even complex multi-level mega-hubs compact for instant mobile downloads 
 
 ### Projected `.knznav` v1.2 Bundle Size Targets
 
-With **Layer C** (`EXT_meshopt_compression` + 16-byte stride + `IDX16` chunks), **Layer B** (`circulation_spec.json` replacing ~30 MiB baked circulation GLB), and **Layer A** (app-bundled `stanavi-props-v1` + `instances.json`), projected total `.knznav` bundle sizes across station complexity tiers are:
+With **Layer C** (`EXT_meshopt_compression` + 20-byte 4-byte-aligned stride + `IDX16` chunks), **Layer B** (`circulation_spec.json` replacing ~30 MiB baked circulation GLB), and **Layer A** (app-bundled `stanavi-props-v1` + `instances.json`), projected total `.knznav` bundle sizes across station complexity tiers are:
 
 | Station Scale | 3D Floors + Context (Layer C) | Circulation Spec + Instances (Layers B & A) | 2D IMDF + Network + POIs (deflated) | Projected v1.2 `.knznav` Total |
 |---|---:|---:|---:|---:|

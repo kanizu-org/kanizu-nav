@@ -20,9 +20,8 @@
     },
     "coordinate_frame": {
       "type": "string",
-      "enum": ["local_z_up_m", "gltf_y_up_m"],
-      "default": "local_z_up_m",
-      "description": "Coordinate frame for 2D OBB/ring coordinates and elevations. Recommended 'local_z_up_m' (+X East, +Y North, +Z Up in local metres anchored at manifest.anchor, matching OBB [x, y] and z0/z1/z_m directly); 'gltf_y_up_m' uses glTF 2.0 right-handed Y-up metres (+X East, +Y Up, -Z North)."
+      "const": "local_z_up_m",
+      "description": "Coordinate frame locked to 'local_z_up_m': all vec2 coordinates are [x, y] = [+East, +North] in metres relative to the tile/anchor origin (manifest.anchor) and all vertical scalars (z0, z1, z_m, z_min, z_max) are +Up in metres, matching kanizu-3d's 2.5D footprints and OBBs with zero North/South sign-flip ambiguity. Clients transform to glTF 2.0 right-handed Y-up via (x, z, -y)."
     },
     "stairs": {
       "type": "array",
@@ -253,7 +252,7 @@
                 },
                 "door_sides": {
                   "type": "array",
-                  "description": "Outward 2D unit direction vectors [du, dv] indicating door opening sides on this floor (e.g. one vector for standard, two opposite vectors for pass-through).",
+                  "description": "Outward horizontal unit vectors [dx, dy] in local_z_up_m (+East, +North) indicating door opening sides on this floor (e.g. one vector for standard, two opposite vectors for pass-through).",
                   "items": {
                     "$ref": "#/$defs/vec2"
                   }
@@ -327,7 +326,8 @@
       "type": "array",
       "items": { "type": "number" },
       "minItems": 2,
-      "maxItems": 2
+      "maxItems": 2,
+      "description": "2D horizontal vector or point [x, y] = [+East, +North] in metres in local_z_up_m."
     },
     "ring2d": {
       "type": "array",
