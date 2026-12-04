@@ -213,13 +213,24 @@ export class StationEngine {
     const cx = (x0 + x1) / 2;
     const cn = (n0 + n1) / 2;
     const r = Math.hypot(x1 - x0, n1 - n0) / 2 + 30;
+    const sunScale = Math.max(1, r / 200);
+    const sunX = SUN_OFFSET.x * sunScale;
+    const sunY = SUN_OFFSET.y * sunScale;
+    const sunZ = SUN_OFFSET.z * sunScale;
+    const sunDist = Math.hypot(sunX, sunY, sunZ);
     const sc = this.sun.shadow.camera;
     sc.left = sc.bottom = -r;
     sc.right = sc.top = r;
+    sc.near = Math.max(10, Math.min(50, sunDist - r * 1.5));
+    sc.far = Math.max(700, sunDist + r * 2);
     sc.updateProjectionMatrix();
     this.sun.target.position.set(cx, 0, -cn);
-    this.sun.position.set(cx + SUN_OFFSET.x, SUN_OFFSET.y, -cn + SUN_OFFSET.z);
-    this.maxSpan = Math.max(x1 - x0, n1 - n0) * 2.4;
+    this.sun.position.set(cx + sunX, sunY, -cn + sunZ);
+    this.catcher.position.x = cx;
+    this.catcher.position.z = -cn;
+    const catcherScale = Math.max(1, (r * 2.5) / 900);
+    this.catcher.scale.set(catcherScale, catcherScale, 1);
+    this.maxSpan = Math.max(400, Math.max(x1 - x0, n1 - n0) * 2.4);
 
     this.applyVisibilityGoals();
     // Start already faded-in on the active level rather than popping.
@@ -336,22 +347,31 @@ export class StationEngine {
     let uMax = -Infinity;
     let vMin = Infinity;
     let vMax = -Infinity;
+    let xMin = Infinity;
+    let xMax = -Infinity;
+    let nMin = Infinity;
+    let nMax = -Infinity;
+    let zMin = Infinity;
+    let zMax = -Infinity;
     for (const p of points) {
       const u = cosA * p.x + sinA * p.y;
       const f = -sinA * p.x + cosA * p.y;
       const v = f * Math.cos(tilt) + p.z * k * Math.sin(tilt);
-      uMin = Math.min(uMin, u);
-      uMax = Math.max(uMax, u);
-      vMin = Math.min(vMin, v);
-      vMax = Math.max(vMax, v);
+      if (u < uMin) uMin = u;
+      if (u > uMax) uMax = u;
+      if (v < vMin) vMin = v;
+      if (v > vMax) vMax = v;
+      if (p.x < xMin) xMin = p.x;
+      if (p.x > xMax) xMax = p.x;
+      if (p.y < nMin) nMin = p.y;
+      if (p.y > nMax) nMax = p.y;
+      if (p.z < zMin) zMin = p.z;
+      if (p.z > zMax) zMax = p.z;
     }
     // centre of the 3D bounding box
-    const xs = points.map((p) => p.x);
-    const ns = points.map((p) => p.y);
-    const zs = points.map((p) => p.z);
-    let cx = (Math.min(...xs) + Math.max(...xs)) / 2;
-    let cn = (Math.min(...ns) + Math.max(...ns)) / 2;
-    let cz = (Math.min(...zs) + Math.max(...zs)) / 2;
+    let cx = (xMin + xMax) / 2;
+    let cn = (nMin + nMax) / 2;
+    let cz = (zMin + zMax) / 2;
     const levelZ = opts.followLevel && this.activeLevel ? this.levelZ.get(this.activeLevel) : undefined;
     if (levelZ != null) {
       // Look at the active floor, from the spot that still puts the subject mid-screen.
@@ -751,8 +771,8 @@ export class StationEngine {
     cam.up.set(-Math.sin(c.az), 0, -Math.cos(c.az));
     cam.lookAt(c.x, ty, -c.n);
     cam.fov = c.fov;
-    cam.near = Math.max(1, d - 260);
-    cam.far = d + 320;
+    cam.near = Math.max(1, d - Math.max(260, c.span * 1.4));
+    cam.far = d + Math.max(320, c.span * 1.5, this.maxSpan * 0.5);
     cam.aspect = this.width / this.height;
     // Shift the principal point so the focus sits in the part of the map the sheet leaves free.
     cam.setViewOffset(this.width, this.height, this.padX.cur, this.pad.cur, this.width, this.height);
@@ -775,7 +795,7 @@ export class StationEngine {
 
   private clampTarget() {
     const [x0, n0, x1, n1] = this.getBounds();
-    const m = 20;
+    const m = Math.max(20, Math.max(x1 - x0, n1 - n0) * 0.1);
     this.goal.x = Math.min(x1 + m, Math.max(x0 - m, this.goal.x));
     this.goal.n = Math.min(n1 + m, Math.max(n0 - m, this.goal.n));
   }
