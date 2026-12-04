@@ -1,0 +1,177 @@
+# Sta.Navi Architecture Decision Records (ADRs)
+
+This document locks the core architectural decisions for **Sta.Navi (ステナビ)** (`kanizu-nav`), covering the client SDK layering, Rust/platform ownership boundary, 2D/3D rendering engine and kill gate, CDN-first strangler backend, safety-first barrier-free routing & indoor positioning, and the 6-block phased delivery roadmap.
+
+> **Related specifications:**
+> - [`.knznav` Package Specification](knznav-package-spec.md)
+> - [Kanizu → `kanizu-nav` Export Contract](kanizu-export-contract.md)
+> - [Dual-Source Backend & Provider Contract](backend-provider-contract.md)
+> - [Native App Architecture & Prototype Plan](native-app-architecture.md)
+
+---
+
+## Summary Table
+
+| ID | Decision | Status | Primary Gate / Invariant |
+|---|---|---|---|
+| **ADR-01** | Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`shadcn/ui` + CSS Tokens) over Shared Rust Core | **Accepted** | Combined `knz-ffi` staticlib `< 6 MB` (`< 15 MB` iOS App Clip ready) |
+| **ADR-02** | Platform Owns I/O & CJK Text Shaping; Rust Owns Compute | **Accepted** | Sync `< 5 ms` FFI (no `tokio` on mobile); `Arc`-pinned immutable `<sha256>.knznav` |
+| **ADR-03** | Unified Rust `wgpu` 2D/3D Indoor Renderer (`knz-scene` Split + Week-4 Kill Gate) | **Accepted** | `>= 50 fps p50`, `<= 25 ms p95`, `< 800 ms` cold open on mid-range Android; Plan B = Metal + Filament |
+| **ADR-04** | CDN-Served Static Snapshots & `v0200 → vNext` Strangler Gateway | **Accepted** | `< 1 m` RMS Helmert CI gate; zero per-user location upload; survives upstream API downtime |
+| **ADR-05** | Safety-First Barrier-Free Routing & Tiered Positioning | **Accepted** | Never silently route wheelchair users onto stairs (`StepFreeBlockedByOutage`); `> 10 min` stale badge |
+| **ADR-06** | 6-Block Phased Delivery & Arena Plan | **Accepted** | Incremental delivery across Blocks 1–6 with hard validation gates between blocks |
+
+---
+
+## ADR-01 — Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`shadcn/ui` + CSS Tokens) over Shared Rust Core
+
+### Context
+Sta.Navi must ship as both a polished standalone commuter app and an embeddable navigation SDK for third-party host apps (including transit apps and iOS App Clips), while also providing a fast web/mobile-PWA surface for design iteration and browser users. Re-implementing routing, spatial indexing, coordinate math, and package parsing separately in Swift, Kotlin, and TypeScript creates behavioral drift and double maintenance. Conversely, forcing a heavy cross-platform UI framework undermines native accessibility (VoiceOver, TalkBack, Dynamic Type), App Clip size limits, and host-app integration.
+
+### Decision
+- **UI Shells stay thin and idiomatic per platform:**
+  - **iOS:** `SwiftUI` (native sheets, haptics, Dynamic Type, VoiceOver).
+  - **Android:** `Jetpack Compose` (Material 3 sheets, TalkBack, predictive back).
+  - **Web / UI Workbench:** `React` + `TypeScript` using `shadcn/ui` primitives styled via shared semantic CSS design tokens (surface, ink, accent, accessibility status, elevation).
+- **Layered Embeddable SDK Packaging:**
+  1. `KanizuNavCore` — `.knznav` package reader, local A* router, bilingual POI search, guidance generator, and positioning state machine (headless; zero UI dependencies).
+  2. `KanizuNavMap` — 2D/3D interactive station map view, floor cutaway/explosion controls, route ribbon, and unit/POI picking.
+  3. `KanizuNavUI` *(optional)* — turnkey search bar, floor pill switcher, route bottom sheet, step-free toggle, and turn-by-turn cards that host apps can adopt or replace with their own UI.
+- **Single Combined Native Binary (`knz-ffi`):**
+  - Export all Rust subsystems through one combined `knz-ffi` static library (`XCFramework` on iOS, single JNI `.so` per ABI on Android, `wasm-bindgen` module on Web) to avoid duplicate Rust standard-library / allocator overhead across crates.
+  - **Hard binary size gate:** `< 6 MB` per architecture for `knz-ffi`, keeping total embeddable footprint comfortably **`< 15 MB` iOS App Clip ready**.
+
+### Consequences
+- Host apps can adopt only `KanizuNavCore` or `KanizuNavCore` + `KanizuNavMap` without pulling in opinionated UI components.
+- All routing rules, barrier-free invariants, and coordinate transforms execute identically across iOS, Android, and Web.
+- Binary size budgets are enforced continuously in CI on release builds (`lto = true`, `codegen-units = 1`, `opt-level = "z"` where appropriate).
+
+---
+
+## ADR-02 — Platform Owns I/O & CJK Text Shaping; Rust Owns Compute
+
+### Context
+Embedding an async runtime (`tokio`), TLS stack, HTTP client, and HarfBuzz/FreeType font stack inside a mobile Rust library bloats binary size, duplicates OS certificate stores and proxy settings, breaks platform power management, and degrades CJK typography and Dynamic Type scaling. Meanwhile, memory-mapped `.knznav` files on iOS can trigger background `SIGBUS` crashes if file protection revokes access while the device locks or if files are overwritten in place during an active trip.
+
+### Decision
+- **Sync, Pure-Compute Rust FFI (`< 5 ms` call budget):**
+  - **No `tokio` runtime on mobile.** Rust exposes fast synchronous compute APIs (routing, POI prefix/fuzzy search, map matching, scene state calculation, picking) completing within `< 5 ms` on target mobile CPUs; any slower work (initial package index load) runs on a caller-owned platform background queue.
+- **Platform Owns All Network & Disk I/O:**
+  - **iOS:** `URLSession` (honors system proxy, ATS, background downloads, and low-data mode).
+  - **Android:** `OkHttp` (honors system trust store, connection pooling, and metered-network controls).
+  - **Web:** `fetch` + Cache API / IndexedDB.
+- **Platform Owns CJK Text Shaping & Accessibility Typography:**
+  - **iOS:** `CoreText` / `SwiftUI` (exact Japanese/English line-breaking, ruby/vertical metrics, Dynamic Type scaling).
+  - **Android:** `StaticLayout` / Compose text layout.
+  - **Web:** Browser `Canvas` / DOM text layout.
+  - Rust returns structured label anchors, priority tiers, and localized strings; the platform rasterizes glyphs into a dynamic label atlas or renders native overlay labels.
+- **Crash-Safe Immutable Package Storage & Active-Trip Pinning:**
+  - Downloaded packages are written atomically to immutable content-addressed filenames: `<sha256>.knznav` (verified against `manifest.content_hash`). Never mutate or truncate an open `.knznav` file in place.
+  - **iOS File Protection:** Store `.knznav` archives with `NSFileProtectionCompleteUntilFirstUserAuthentication` so backgrounded `mmap` pages remain readable after screen lock, preventing background `SIGBUS` crashes.
+  - **Active-Trip `Arc` Pinning & Generation/Revision Fencing:** While a navigation session is active, the open package `mmap` handle is pinned via `Arc` in Rust. Package updates load into a new generation and swap atomically at session boundaries; every async/callback state emission carries a monotonic `(package_generation, overlay_revision)` fence so stale callbacks or out-of-order overlay refreshes are silently dropped.
+
+### Consequences
+- Dramatically smaller mobile binaries and zero TLS/cert maintenance burden.
+- Crisp Japanese/English typography respecting OS font scaling and accessibility settings.
+- Safe zero-copy `mmap` reads (paired with `v1.1` 64-byte `STORE` alignment) with zero `SIGBUS` or mid-trip corruption hazards.
+
+---
+
+## ADR-03 — Unified Rust `wgpu` 2D/3D Indoor Renderer (`knz-scene` Split + Week-4 Kill Gate)
+
+### Context
+Maintaining two completely separate 3D rendering stacks (Metal/SceneKit on iOS and Filament/Vulkan on Android) plus a third WebGL/Three.js stack risks visual divergence across platforms for sunlit architectural shading, floor cutaways, upper-slab ghosting, and multi-floor route ribbons. However, cross-platform GPU abstraction carries real risk on mid-range Android drivers (Vulkan driver bugs, cold pipeline compile times).
+
+### Decision
+- **Strict `knz-scene` / `knz-render` Split:**
+  - `knz-scene` (pure Rust, GPU-agnostic) owns camera state, floor visibility & explosion offsets, slab opacity transitions, route ribbon geometry generation, unit highlight state, and a **CPU R-tree spatial index for `< 1 ms` tap/pick queries** (avoiding GPU readback stalls).
+  - `knz-render` implements the unified Rust `wgpu` 2D/3D renderer consuming `knz-scene` frame snapshots across Metal (iOS), Vulkan (Android 12+), **`GLES3` fallback (Android pre-12 / blocklisted Vulkan drivers)**, and WebGPU/WebGL2 (Web).
+- **Sunlit Architectural Maquette Aesthetic (`Palette::StaNavi`):**
+  - Calibrated daylight vertex-colored massing (paper-matte surfaces, soft contact AO, crisp wall top-cap hairlines, zero bitmap textures on station architecture).
+  - **Depth-prepass single-layer ghosting:** Upper floors above the active floor render via a depth prepass followed by single-layer translucent shading so overlapping interior walls do not produce muddy double-blended artifacts.
+  - **2-pass mezzanine x-ray route ribbon:** Route ribbons render in two passes (occluded subtle x-ray pass behind slabs + full-contrast visible pass) so commuters always see where a multi-floor path dives beneath a mezzanine or rises through a stairwell.
+- **Hard Week-4 Kill Gate & Pre-Wired Plan B:**
+  - At the end of Block 3 (Week-4 Renderer Spike), benchmark on representative **mid-range Android hardware** against three mandatory criteria:
+    1. **`>= 50 fps p50`** during continuous 3D orbit/tilt + floor explosion with active route ribbon.
+    2. **`<= 25 ms p95`** frame time (no shader/driver hitching).
+    3. **`< 800 ms` cold open** from app launch to first interactive 3D frame.
+  - **Plan B (Pre-Wired Escape Hatch):** If `wgpu` misses the kill gate on mid-range Android, pivot cleanly to **native Metal (iOS) + Filament (Android)** consuming the **exact same `knz-scene` scene graph, camera, picking R-tree, and route mesh output** — zero rewrite of routing, UI, or scene logic.
+
+### Consequences
+- Single source of truth for station visual aesthetics and camera/floor behavior if `wgpu` passes the Week-4 gate.
+- Clean, bounded risk: the `knz-scene` boundary guarantees that executing Plan B discards only the thin GPU backend, never the scene engine or UX logic.
+
+---
+
+## ADR-04 — CDN-Served Static Snapshots & `v0200 → vNext` Strangler Gateway
+
+### Context
+The legacy `v0200` station-guide API uses form-encoded POST requests, `EPSG:3857` string coordinates, operator-specific `rflag` floor codes, and a caller `apiUserId` credential that must never be shipped in mobile binaries. Furthermore, direct mobile-to-upstream fan-out creates fragile runtime coupling during station rush-hour traffic spikes or upstream maintenance windows, and server-side routing exposes user indoor coordinates over the network.
+
+### Decision
+- **Strangler Gateway Stack (`nav-gateway`):**
+  - Modular **Rust (`axum`) `nav-gateway`** service backed by **PostgreSQL** (alignment parameters, station metadata, publish audit log) and **zero-egress Object Storage + CDN**, accompanied by a **Next.js Ops Console** for previewing alignments, managing station rollouts, and publishing emergency facility overrides.
+- **Server-Side Credential Vaulting & Coordinate Normalization:**
+  - `apiUserId` and upstream endpoints are vaulted strictly server-side inside `nav-gateway` — mobile apps never talk directly to `v0200` and never embed upstream credentials.
+  - During ingestion, `nav-gateway` aligns upstream `v0200` facility/store coordinates into canonical `.knznav` WGS84/ENU space using a **per-station 2D Helmert transform verified by a `< 1 m` RMS CI gate**, with an **`rflag`-locked spatial snap fallback** (matching to the nearest canonical IMDF unit on the same floor) for legacy entries with low coordinate precision.
+- **CDN-Published Immutable Artifacts:**
+  - `nav-gateway` publishes four clean static/semi-static artifacts directly to Object Storage/CDN:
+    1. **Immutable `<sha256>.knznav`** station packages (64-byte `STORE` aligned, long-lived `Cache-Control: immutable`).
+    2. **Signed `catalog.json`** (station list, package URLs, `content_hash`, versions, bounds, cryptographic signature).
+    3. **`directory.json`** (normalized bilingual stores, facilities, opening hours, categories — decoupled from `v0200` wire formats).
+    4. **`overlay.json`** (short-TTL live elevator/escalator outages keyed by stable `edges[].asset_id`, fare-gate status, train operation banners, and explicit `valid_until` timestamps).
+- **Resilience & Privacy by Design:**
+  - Because clients consume CDN snapshots and compute routes locally in `knz-core`, **Sta.Navi survives upstream API downtime** gracefully and performs **zero per-user location uploads** during search or routing.
+  - Replacing `v0200` with a future `vNext` upstream requires changing only the ingestion adapter inside `nav-gateway`; mobile clients and CDN contracts remain untouched.
+
+### Consequences
+- Horizontally scales to commuter rush-hour bursts at near-zero compute cost via CDN edge caching.
+- Eliminates credential leakage in mobile binaries and removes upstream latency from interactive routing.
+- Keeps user indoor location strictly on-device.
+
+---
+
+## ADR-05 — Safety-First Barrier-Free Routing & Tiered Positioning
+
+### Context
+For wheelchair users, strollers, and travelers with heavy luggage, an inaccurate barrier-free route (e.g., routing to an out-of-service elevator or silently inserting a flight of stairs) is a high-severity safety and trust failure. Similarly, indoor positioning in railway stations faces severe challenges: no GPS underground, rapid pressure spikes caused by trains entering tunnels (the "train piston effect"), and uneven hardware availability across stations.
+
+### Decision
+- **Local A* Authority & Honest Route Labeling:**
+  - On stations covered by a `.knznav` package, `knz-core`'s local A* engine is the routing authority (deterministic, offline-capable, `< 5 ms`, respecting `step_free`, `fare_zone_id`, `indoor`, `width_m`, `reversible`, and live `asset_id` outage masks).
+  - Route presets use honest, unambiguous labels: **`Shortest`** (distance-minimal) vs **`Fastest`** (time-weighted including vertical connector delays and transfer penalties) — never claiming "Fastest" when optimizing pure geometric distance.
+- **Safety-First Barrier-Free Invariants:**
+  - **Outage Freshness Warnings (`valid_until`):** Every `overlay.json` carries a `valid_until` timestamp. If live outage data is older than **`10 minutes`** (or offline), the UI displays an explicit **stale-status warning badge** on barrier-free routes so users know elevator status is unverified.
+  - **Zero Silent Stair Fallback:** When `StepFree` mode is active and all step-free paths are blocked by active elevator outages, the router **never silently falls back to stairs**. Instead, it returns a structured **`StepFreeBlockedByOutage`** result identifying the blocking `asset_id`(s) and surfaces a clear **station staff-assistance flow** (nearest staffed ticket office / intercom guidance + explicit opt-in comparison if the user chooses to inspect non-step-free alternatives).
+  - **1-Tap Offline "Elevator Blocked? Reroute":** Even with zero cellular connectivity underground, any commuter can tap **"Elevator Blocked? Reroute"** on an active step to locally mask that `asset_id` in session memory and immediately recompute a step-free detour (or trigger `StepFreeBlockedByOutage` if no detour exists).
+- **Tiered Indoor Positioning Rollout (`knz-position`):**
+  - **Tier 0 (Zero-Infra Launch):** Manual origin selection, platform/gate quick-pick, QR/NFC sign anchor scan, and step-by-step progress scrubbing — works on 100% of stations on Day 1 with zero hardware deployment.
+  - **Tier 1 (Smartphone Sensors + Station Topology):** Barometer floor-change detection hardened by a **6-second rolling median filter** (rejecting transient train-piston air-pressure waves in underground platforms) fused with pedestrian dead reckoning (PDR) inside a **topology-locked Hidden Markov Model (HMM)** constrained to the `.knznav` walking graph.
+  - **Tier 2 (Radio / Venue Infrastructure):** Pluggable fusion providers for **BLE beacons, Wi-Fi RTT (802.11mc/az), and Apple Indoor Positioning** feeding the same `(lon, lat, level_id, heading_deg, accuracy_m)` observation interface into `knz-position`.
+
+### Consequences
+- Barrier-free routing earns high commuter trust through explicit staleness transparency, local detour recovery, and strict refusal to silently route wheelchairs onto stairs.
+- Positioning delivers value immediately at launch (Tier 0) and upgrades seamlessly per station as barometer/HMM (Tier 1) and radio infrastructure (Tier 2) become available.
+
+---
+
+## ADR-06 — 6-Block Phased Delivery & Arena Plan
+
+### Context
+Delivering a full offline/online 3D station navigation platform involves independent risk areas (mobile UX ergonomics, Rust core correctness, cross-platform GPU performance on Android, legacy API alignment, sensor fusion, and native SDK packaging). Sequencing work into bounded blocks with concrete exit criteria—and using competitive multi-model arena builds where design/ergonomics matter most—prevents late integration surprises.
+
+### Decision
+Execute delivery across **6 sequential-with-overlap blocks**, locking contracts before downstream implementation:
+
+| Block | Scope | Primary Deliverables | Exit / Validation Gate |
+|---|---|---|---|
+| **Block 1 — UI Workbench** | Mobile-first `React/TS` + `shadcn/ui` + CSS token prototype | Interactive search, POI chips, floor pill switcher, route bottom sheet, `Shortest`/`Fastest`/`StepFree` controls, bilingual `ja`/`en` flows, design-token parity | Multi-variant UI Arena evaluation against real `.knznav` synthetic/local fixtures; token spec frozen |
+| **Block 2 — `knz-core`** | Shared Rust package loader, graph router, POI search, FFI | Zero-copy 64-byte aligned `mmap` reader, `v1.0`/`v1.1` manifest+graph parser, local A* (`StepFreeBlockedByOutage`, `asset_id` masking, `fare_zone_id`, `indoor`), UniFFI + WASM bindings | Schema conformance tests, golden route & barrier-free safety test suite, `< 5 ms` FFI latency, `< 6 MB` staticlib budget check |
+| **Block 3 — `wgpu` Renderer Spike** | `knz-scene` + `knz-render` 2D/3D maquette renderer | `Palette::StaNavi` shading, depth-prepass single-layer ghosting, 2-pass mezzanine x-ray route ribbon, CPU R-tree `< 1 ms` picking, Android `GLES3` fallback | **Week-4 Kill Gate** on mid-range Android (`>= 50 fps p50`, `<= 25 ms p95`, `< 800 ms` cold open); Go on `wgpu` or execute Plan B (Metal + Filament on `knz-scene`) |
+| **Block 4 — `nav-gateway`** | Rust `axum` strangler gateway + CDN pipeline + Ops Console | Server-side `apiUserId` vaulting, per-station 2D Helmert alignment + `rflag`-locked snap fallback, signed `catalog.json`, `directory.json`, `overlay.json` (`valid_until`), Next.js Ops Console | `< 1 m` RMS Helmert CI gate, offline failover test under simulated upstream outage, zero secrets in client bundles |
+| **Block 5 — `knz-position`** | Tiered indoor positioning engine | Tier 0 manual/QR anchors, Tier 1 6-second train-piston barometer median filter + topology-locked HMM, Tier 2 BLE / Wi-Fi RTT / Apple Indoor provider trait | Recorded station walk & train-arrival pressure-spike replay benchmarks; zero false floor jumps under piston spikes |
+| **Block 6 — Native iOS/Android SDK + Accessibility Shell** | Production `SwiftUI` + `Jetpack Compose` layered SDKs | `KanizuNavCore`, `KanizuNavMap`, optional `KanizuNavUI`, `NSFileProtectionCompleteUntilFirstUserAuthentication`, `Arc` trip pinning, VoiceOver/TalkBack, Dynamic Type, App Clip build | `< 15 MB` iOS App Clip verification, background lock/resume `SIGBUS` stress test, full VoiceOver/TalkBack barrier-free walkthrough |
+
+### Consequences
+- High-risk unknowns (UI ergonomics in Block 1, Android GPU performance in Block 3, legacy coordinate alignment in Block 4) are retired early with objective, measurable gates.
+- Schema `v1.1` (`manifest.v1.schema.json` + `graph.v1.schema.json`) provides the stable contract bridging `dmalmq/kanizu` authoring with all 6 downstream blocks.

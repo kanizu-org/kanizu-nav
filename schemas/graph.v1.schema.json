@@ -5,7 +5,7 @@
   "type": "object",
   "required": ["schema_version", "nodes", "edges"],
   "properties": {
-    "schema_version": { "type": "string", "const": "1.0" },
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+$" },
     "nodes": {
       "type": "array",
       "items": {
@@ -45,6 +45,40 @@
           },
           "unit_id": { "type": "string" },
           "stair_assembly_id": { "type": "string" },
+          "asset_id": {
+            "type": "string",
+            "description": "Stable IMDF unit/opening UUID for elevators, escalators, stairs, or fare gates (survives re-export for live outage masking)."
+          },
+          "key": {
+            "type": "string",
+            "description": "Deterministic edge key hash stable across exports."
+          },
+          "reversible": {
+            "type": "boolean",
+            "default": false,
+            "description": "True if connector direction can flip by time of day (e.g. peak-hour escalators)."
+          },
+          "fare_zone_id": {
+            "type": ["string", "null"],
+            "description": "Canonical fare-zone identifier generalizing boolean paid_zone for multi-operator paid concourses."
+          },
+          "indoor": {
+            "type": "boolean",
+            "description": "True if the edge is sheltered/indoor (supports indoor/weatherproof routing priority)."
+          },
+          "width_m": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Minimum clear corridor or door width in metres."
+          },
+          "door_hint": {
+            "type": "object",
+            "description": "Optional door orientation hints for entry and exit (e.g. pass-through elevators).",
+            "properties": {
+              "entry": { "type": "string", "enum": ["front", "rear", "left", "right"] },
+              "exit": { "type": "string", "enum": ["front", "rear", "left", "right"] }
+            }
+          },
           "via": {
             "type": "array",
             "description": "Intermediate [lon, lat, z_m] waypoints (e.g. L/U/T stair-landing turns).",
