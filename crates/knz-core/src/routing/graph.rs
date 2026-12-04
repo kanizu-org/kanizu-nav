@@ -1,0 +1,860 @@
+//! Compact CSR walking graph, built once at package load.
+//!
+//! `network/graph.json` uses sparse external node ids and string identifiers
+//! everywhere. Loading resolves all of that into dense indices so the search
+//! loop touches only flat arrays: no hashing, no string compares, no
+//! allocation per expanded node.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::PackageError;
+use crate::geo::EnuProjector;
+use crate::package::levels::{LevelIdx, Levels};
+use crate::package::manifest::{json_error, L10n, RawL10n, SchemaVersion};
+
+pub type NodeIdx = u32;
+pub type EdgeIdx = u32;
+pub type AssetIdx = u32;
+pub type ZoneIdx = u16;
+
+pub const NO_ASSET: AssetIdx = u32::MAX;
+/// Zone 0 is the unpaid concourse.
+pub const UNPAID_ZONE: ZoneIdx = 0;
+/// Zone name for v1.0 edges that only carry `paid_zone: true`.
+pub const LEGACY_PAID_ZONE: &str = "paid";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectorKind {
+    Stairs,
+    Escalator,
+    Elevator,
+    Ramp,
+    MovingWalkway,
+    /// A connector kind this reader predates. Routed on its `step_free` flag.
+    Other,
+}
+
+impl ConnectorKind {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "stairs" => Self::Stairs,
+            "escalator" => Self::Escalator,
+            "elevator" => Self::Elevator,
+            "ramp" => Self::Ramp,
+            "moving_walkway" => Self::MovingWalkway,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    Walk,
+    Landing,
+    Gate,
+    Elevator,
+    Entrance,
+    Platform,
+}
+
+impl NodeKind {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("landing") => Self::Landing,
+            Some("gate") => Self::Gate,
+            Some("elevator") => Self::Elevator,
+            Some("entrance") => Self::Entrance,
+            Some("platform") => Self::Platform,
+            _ => Self::Walk,
+        }
+    }
+}
+
+/// Seconds-per-metre and fixed delays behind the `Fastest` objective.
+///
+/// `Fastest` must not be a relabelled `Shortest`: vertical connectors and
+/// fare gates cost real time that distance does not show.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TimeModel {
+    pub walk_mps: f32,
+    pub stairs_mps: f32,
+    pub escalator_mps: f32,
+    pub escalator_boarding_s: f32,
+    /// Vertical car speed, applied to the edge's `cost_m`.
+    pub elevator_mps: f32,
+    /// Call, wait and door time charged once per elevator edge.
+    pub elevator_overhead_s: f32,
+    pub ramp_mps: f32,
+    pub moving_walkway_mps: f32,
+    /// Transfer penalty for passing a fare gate.
+    pub fare_gate_s: f32,
+}
+
+impl Default for TimeModel {
+    fn default() -> Self {
+        Self {
+            walk_mps: 1.25,
+            stairs_mps: 0.65,
+            escalator_mps: 0.5,
+            escalator_boarding_s: 3.0,
+            elevator_mps: 1.0,
+            elevator_overhead_s: 30.0,
+            ramp_mps: 1.0,
+            moving_walkway_mps: 1.9,
+            fare_gate_s: 5.0,
+        }
+    }
+}
+
+impl TimeModel {
+    pub fn edge_seconds(&self, cost_m: f32, connector: Option<ConnectorKind>, fare_gate: bool) -> f32 {
+        let travel = match connector {
+            None | Some(ConnectorKind::Other) => cost_m / self.walk_mps,
+            Some(ConnectorKind::Stairs) => cost_m / self.stairs_mps,
+            Some(ConnectorKind::Escalator) => cost_m / self.escalator_mps + self.escalator_boarding_s,
+            Some(ConnectorKind::Elevator) => cost_m / self.elevator_mps + self.elevator_overhead_s,
+            Some(ConnectorKind::Ramp) => cost_m / self.ramp_mps,
+            Some(ConnectorKind::MovingWalkway) => cost_m / self.moving_walkway_mps,
+        };
+        travel + if fare_gate { self.fare_gate_s } else { 0.0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorSide {
+    Front,
+    Rear,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DoorHint {
+    pub entry: Option<DoorSide>,
+    pub exit: Option<DoorSide>,
+}
+
+/// One authored (undirected or one-way) edge.
+#[derive(Debug, Clone)]
+pub struct Edge {
+    /// External `edges[].id`.
+    pub id: u32,
+    pub from: NodeIdx,
+    pub to: NodeIdx,
+    pub cost_m: f32,
+    pub time_s: f32,
+    /// 3D polyline length through `via`, in the package frame.
+    pub geom_len_m: f32,
+    pub step_free: bool,
+    pub one_way: bool,
+    /// One-way edge whose direction an overlay may flip.
+    pub reversible: bool,
+    pub fare_gate: bool,
+    pub outdoor: bool,
+    pub ic_only: bool,
+    pub connector: Option<ConnectorKind>,
+    pub zone: ZoneIdx,
+    pub asset: AssetIdx,
+    pub width_m: Option<f32>,
+    pub unit_id: Option<Box<str>>,
+    pub key: Option<Box<str>>,
+    pub name: Option<L10n>,
+    pub door_hint: Option<DoorHint>,
+    via_start: u32,
+    via_len: u32,
+}
+
+/// A physical thing an outage can take out: one elevator shaft, one
+/// escalator, one staircase, one fare gate.
+#[derive(Debug, Clone, Serialize)]
+pub struct Asset {
+    /// Canonical id. `asset_id` when authored; a stable fallback otherwise.
+    pub key: Box<str>,
+    pub connector: Option<ConnectorKind>,
+    pub fare_gate: bool,
+    /// Lowest and highest level the asset touches.
+    pub level_lo: LevelIdx,
+    pub level_hi: LevelIdx,
+    /// True when `key` came from an authored `asset_id` / `connector_id`.
+    pub authored: bool,
+}
+
+pub(crate) mod arc_flag {
+    pub const STEP_FREE: u16 = 1;
+    pub const OUTDOOR: u16 = 1 << 1;
+    /// Walks the edge `to → from`.
+    pub const REVERSED: u16 = 1 << 2;
+    /// One-way edge in its authored direction: usable unless flipped.
+    pub const ONEWAY_FORWARD: u16 = 1 << 3;
+    /// Reversible one-way edge against its authored direction: usable only when flipped.
+    pub const ONEWAY_CONTRA: u16 = 1 << 4;
+    pub const ONEWAY_ANY: u16 = ONEWAY_FORWARD | ONEWAY_CONTRA;
+}
+
+/// Directed half-edge: everything the relaxation step reads, in 24 bytes.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct HalfEdge {
+    /// Head node in the forward CSR, tail node in the reverse CSR.
+    pub node: NodeIdx,
+    pub edge: EdgeIdx,
+    pub len_m: f32,
+    pub time_s: f32,
+    /// `+inf` when the package does not state a width.
+    pub width_m: f32,
+    pub zone: ZoneIdx,
+    pub flags: u16,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Csr {
+    pub offsets: Vec<u32>,
+    pub arcs: Vec<HalfEdge>,
+}
+
+impl Csr {
+    #[inline]
+    pub fn out(&self, node: NodeIdx) -> &[HalfEdge] {
+        &self.arcs[self.offsets[node as usize] as usize..self.offsets[node as usize + 1] as usize]
+    }
+
+    /// `arcs` as `(tail, half_edge)` pairs; the result is grouped by tail in input order.
+    fn build(node_count: usize, arcs: &[(NodeIdx, HalfEdge)]) -> Self {
+        let mut offsets = vec![0u32; node_count + 1];
+        for (tail, _) in arcs {
+            offsets[*tail as usize + 1] += 1;
+        }
+        for i in 0..node_count {
+            offsets[i + 1] += offsets[i];
+        }
+        let mut cursor = offsets.clone();
+        let mut out = vec![HalfEdge { node: 0, edge: 0, len_m: 0.0, time_s: 0.0, width_m: 0.0, zone: 0, flags: 0 }; arcs.len()];
+        for (tail, arc) in arcs {
+            out[cursor[*tail as usize] as usize] = *arc;
+            cursor[*tail as usize] += 1;
+        }
+        Self { offsets, arcs: out }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Graph {
+    node_ids: Vec<u32>,
+    /// `(external id, dense index)`, sorted by id.
+    node_lookup: Vec<(u32, NodeIdx)>,
+    pub(crate) node_xyz: Vec<[f32; 3]>,
+    node_lon_lat: Vec<[f64; 2]>,
+    node_level: Vec<LevelIdx>,
+    node_kind: Vec<NodeKind>,
+    node_zone: Vec<ZoneIdx>,
+    node_unit: Vec<Option<Box<str>>>,
+    edges: Vec<Edge>,
+    edge_lookup: Vec<(u32, EdgeIdx)>,
+    via_xyz: Vec<[f32; 3]>,
+    via_lon_lat: Vec<[f64; 2]>,
+    pub(crate) forward: Csr,
+    pub(crate) reverse: Csr,
+    zones: Vec<Box<str>>,
+    assets: Vec<Asset>,
+    asset_edge_offsets: Vec<u32>,
+    asset_edges: Vec<EdgeIdx>,
+    asset_alias: HashMap<Box<str>, AssetIdx>,
+    /// Lower bounds on cost per metre of straight-line 3D distance, measured
+    /// on this graph in this frame. They make the A* heuristic admissible and
+    /// consistent without assuming a coordinate scale.
+    pub(crate) h_scale_len: f64,
+    pub(crate) h_scale_time: f64,
+    time_model: TimeModel,
+    schema_version: SchemaVersion,
+}
+
+#[derive(Deserialize)]
+struct RawGraph<'a> {
+    #[serde(borrow)]
+    schema_version: Cow<'a, str>,
+    #[serde(borrow)]
+    nodes: Vec<RawNode<'a>>,
+    #[serde(borrow)]
+    edges: Vec<RawEdge<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawNode<'a> {
+    id: u64,
+    lon: f64,
+    lat: f64,
+    #[serde(borrow)]
+    level_id: Cow<'a, str>,
+    z_m: f64,
+    #[serde(borrow)]
+    unit_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    kind: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct RawDoorHint<'a> {
+    #[serde(borrow)]
+    entry: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    exit: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct RawEdge<'a> {
+    id: u64,
+    from: u64,
+    to: u64,
+    cost_m: f64,
+    step_free: bool,
+    one_way: bool,
+    fare_gate: Option<bool>,
+    paid_zone: Option<bool>,
+    #[serde(borrow)]
+    connector: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    unit_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    stair_assembly_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    asset_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    key: Option<Cow<'a, str>>,
+    reversible: Option<bool>,
+    #[serde(borrow)]
+    fare_zone_id: Option<Cow<'a, str>>,
+    indoor: Option<bool>,
+    width_m: Option<f64>,
+    #[serde(borrow)]
+    door_hint: Option<RawDoorHint<'a>>,
+    via: Option<Vec<[f64; 3]>>,
+    // Presentation hints emitted by synthetic / preview packages.
+    outdoor: Option<bool>,
+    #[serde(borrow)]
+    connector_id: Option<Cow<'a, str>>,
+    name: Option<RawL10n>,
+    ic_only: Option<bool>,
+}
+
+fn door_side(raw: Option<&str>) -> Option<DoorSide> {
+    match raw? {
+        "front" => Some(DoorSide::Front),
+        "rear" => Some(DoorSide::Rear),
+        "left" => Some(DoorSide::Left),
+        "right" => Some(DoorSide::Right),
+        _ => None,
+    }
+}
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (dx, dy, dz) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]), f64::from(b[2] - a[2]));
+    (dx * dx + dy * dy + dz * dz).sqrt() as f32
+}
+
+struct UnionFind(Vec<u32>);
+
+impl UnionFind {
+    fn find(&mut self, mut x: u32) -> u32 {
+        while self.0[x as usize] != x {
+            self.0[x as usize] = self.0[self.0[x as usize] as usize];
+            x = self.0[x as usize];
+        }
+        x
+    }
+
+    fn union(&mut self, a: u32, b: u32) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        // The smaller index becomes the root, so group identity is input-order stable.
+        if ra != rb {
+            self.0[ra.max(rb) as usize] = ra.min(rb);
+        }
+    }
+}
+
+impl Graph {
+    /// Parses and indexes `network/graph.json`. Levels the manifest does not
+    /// declare are registered in `levels`; recoverable oddities are appended
+    /// to `warnings`.
+    pub(crate) fn build(
+        entry: &str,
+        bytes: &[u8],
+        projector: &EnuProjector,
+        levels: &mut Levels,
+        time_model: TimeModel,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self, PackageError> {
+        let raw: RawGraph = serde_json::from_slice(bytes).map_err(|e| json_error(entry, &e))?;
+        let schema_version = SchemaVersion::parse(entry, &raw.schema_version)?;
+        let node_count = raw.nodes.len();
+        if node_count >= NO_ASSET as usize || raw.edges.len() >= NO_ASSET as usize {
+            return Err(PackageError::schema(entry, "graph too large"));
+        }
+
+        let mut node_ids = Vec::with_capacity(node_count);
+        let mut node_xyz = Vec::with_capacity(node_count);
+        let mut node_lon_lat = Vec::with_capacity(node_count);
+        let mut node_level = Vec::with_capacity(node_count);
+        let mut node_kind = Vec::with_capacity(node_count);
+        let mut node_unit = Vec::with_capacity(node_count);
+        let mut undeclared_levels = 0usize;
+        for (i, n) in raw.nodes.iter().enumerate() {
+            let id = u32::try_from(n.id).map_err(|_| PackageError::schema(entry, format!("nodes.{i}.id: exceeds u32")))?;
+            if !(-180.0..=180.0).contains(&n.lon) || !(-90.0..=90.0).contains(&n.lat) || !n.z_m.is_finite() {
+                return Err(PackageError::schema(entry, format!("nodes.{i}: lon/lat out of range or z_m not finite")));
+            }
+            if n.level_id.is_empty() {
+                return Err(PackageError::schema(entry, format!("nodes.{i}.level_id: must not be empty")));
+            }
+            let known = levels.len();
+            let level = levels.intern(&n.level_id, n.z_m);
+            undeclared_levels += usize::from(levels.len() > known);
+            let [x, y, z] = projector.to_enu(n.lon, n.lat, n.z_m);
+            node_ids.push(id);
+            node_xyz.push([x as f32, y as f32, z as f32]);
+            node_lon_lat.push([n.lon, n.lat]);
+            node_level.push(level);
+            node_kind.push(NodeKind::parse(n.kind.as_deref()));
+            node_unit.push(n.unit_id.as_deref().filter(|s| !s.is_empty()).map(Box::from));
+        }
+        if undeclared_levels > 0 {
+            warnings.push(format!("{undeclared_levels} graph level(s) are missing from manifest.floors"));
+        }
+
+        let mut node_lookup: Vec<(u32, NodeIdx)> = node_ids.iter().enumerate().map(|(i, &id)| (id, i as NodeIdx)).collect();
+        node_lookup.sort_unstable();
+        if let Some(dup) = node_lookup.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(PackageError::schema(entry, format!("nodes: duplicate id {}", dup[0].0)));
+        }
+        let resolve = |id: u64| -> Option<NodeIdx> {
+            let id = u32::try_from(id).ok()?;
+            node_lookup.binary_search_by_key(&id, |&(id, _)| id).ok().map(|at| node_lookup[at].1)
+        };
+
+        let mut zones: Vec<Box<str>> = vec![Box::from("")];
+        let mut zone_index: HashMap<Box<str>, ZoneIdx> = HashMap::new();
+        let mut edges: Vec<Edge> = Vec::with_capacity(raw.edges.len());
+        // Authored identity (`asset_id` → `connector_id` → `stair_assembly_id`) per kept edge.
+        let mut authored_key: Vec<Option<Box<str>>> = Vec::with_capacity(raw.edges.len());
+        let mut extra_aliases: Vec<(EdgeIdx, Box<str>)> = Vec::new();
+        let mut via_xyz = Vec::new();
+        let mut via_lon_lat = Vec::new();
+        let mut dangling = 0usize;
+        for (i, e) in raw.edges.iter().enumerate() {
+            let id = u32::try_from(e.id).map_err(|_| PackageError::schema(entry, format!("edges.{i}.id: exceeds u32")))?;
+            if !e.cost_m.is_finite() || e.cost_m < 0.0 {
+                return Err(PackageError::schema(entry, format!("edges.{i}.cost_m: must be a finite non-negative number")));
+            }
+            if e.width_m.is_some_and(|w| !w.is_finite() || w < 0.0) {
+                return Err(PackageError::schema(entry, format!("edges.{i}.width_m: must be a finite non-negative number")));
+            }
+            let (Some(from), Some(to)) = (resolve(e.from), resolve(e.to)) else {
+                dangling += 1;
+                continue;
+            };
+
+            let zone_name = match e.fare_zone_id.as_deref().filter(|z| !z.is_empty()) {
+                Some(zone) => Some(zone),
+                None if e.paid_zone == Some(true) => Some(LEGACY_PAID_ZONE),
+                None => None,
+            };
+            let zone = match zone_name {
+                None => UNPAID_ZONE,
+                Some(name) => match zone_index.get(name) {
+                    Some(&zone) => zone,
+                    None => {
+                        let zone = ZoneIdx::try_from(zones.len()).map_err(|_| PackageError::schema(entry, "too many fare zones"))?;
+                        zones.push(Box::from(name));
+                        zone_index.insert(Box::from(name), zone);
+                        zone
+                    }
+                },
+            };
+
+            let via_start = via_xyz.len() as u32;
+            let mut geom_len = 0.0f32;
+            let mut prev = node_xyz[from as usize];
+            for (v, point) in e.via.iter().flatten().enumerate() {
+                let [lon, lat, z_m] = *point;
+                if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) || !z_m.is_finite() {
+                    return Err(PackageError::schema(entry, format!("edges.{i}.via.{v}: lon/lat out of range or z_m not finite")));
+                }
+                let [x, y, z] = projector.to_enu(lon, lat, z_m);
+                let p = [x as f32, y as f32, z as f32];
+                geom_len += dist3(prev, p);
+                prev = p;
+                via_xyz.push(p);
+                via_lon_lat.push([lon, lat]);
+            }
+            geom_len += dist3(prev, node_xyz[to as usize]);
+
+            let connector = e.connector.as_deref().map(ConnectorKind::parse);
+            let fare_gate = e.fare_gate == Some(true);
+            let cost_m = e.cost_m as f32;
+            let non_empty = |s: &Option<Cow<str>>| s.as_deref().filter(|s| !s.is_empty()).map(Box::<str>::from);
+            let edge_idx = edges.len() as EdgeIdx;
+            let authored = non_empty(&e.asset_id).or_else(|| non_empty(&e.connector_id)).or_else(|| non_empty(&e.stair_assembly_id));
+            for alias in [&e.asset_id, &e.connector_id, &e.stair_assembly_id, &e.key].into_iter().filter_map(non_empty) {
+                extra_aliases.push((edge_idx, alias));
+            }
+            authored_key.push(authored);
+            edges.push(Edge {
+                id,
+                from,
+                to,
+                cost_m,
+                time_s: time_model.edge_seconds(cost_m, connector, fare_gate),
+                geom_len_m: geom_len,
+                step_free: e.step_free,
+                one_way: e.one_way,
+                reversible: e.one_way && e.reversible == Some(true),
+                fare_gate,
+                outdoor: e.outdoor == Some(true) || e.indoor == Some(false),
+                ic_only: e.ic_only == Some(true),
+                connector,
+                zone,
+                asset: NO_ASSET,
+                width_m: e.width_m.map(|w| w as f32),
+                unit_id: non_empty(&e.unit_id),
+                key: non_empty(&e.key),
+                name: e.name.clone().map(|n| RawL10n::resolve(Some(n), "")).filter(|n| !n.ja.is_empty()),
+                door_hint: e.door_hint.as_ref().map(|h| DoorHint { entry: door_side(h.entry.as_deref()), exit: door_side(h.exit.as_deref()) }),
+                via_start,
+                via_len: via_xyz.len() as u32 - via_start,
+            });
+        }
+        if dangling > 0 {
+            warnings.push(format!("{dangling} edge(s) skipped: endpoint missing from nodes"));
+        }
+
+        let mut edge_lookup: Vec<(u32, EdgeIdx)> = edges.iter().enumerate().map(|(i, e)| (e.id, i as EdgeIdx)).collect();
+        edge_lookup.sort_unstable();
+        if let Some(dup) = edge_lookup.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(PackageError::schema(entry, format!("edges: duplicate id {}", dup[0].0)));
+        }
+
+        let (assets, asset_edge_offsets, asset_edges, asset_alias) = assign_assets(&mut edges, &authored_key, extra_aliases, &node_kind, &node_level, levels);
+        if schema_version.is_v1_1_plus() {
+            let unauthored = assets.iter().filter(|a| !a.authored && a.connector.is_some()).count();
+            if unauthored > 0 {
+                warnings.push(format!("{unauthored} connector asset(s) lack an authored asset_id; using derived ids"));
+            }
+        }
+
+        // A node belongs to the zone of its first incident non-gate edge.
+        let mut node_zone = vec![UNPAID_ZONE; node_count];
+        let mut zone_set = vec![false; node_count];
+        for e in edges.iter().filter(|e| !e.fare_gate) {
+            for end in [e.from, e.to] {
+                if !zone_set[end as usize] {
+                    zone_set[end as usize] = true;
+                    node_zone[end as usize] = e.zone;
+                }
+            }
+        }
+
+        let mut arcs: Vec<(NodeIdx, HalfEdge)> = Vec::with_capacity(edges.len() * 2);
+        let mut h_scale_len = f64::INFINITY;
+        let mut h_scale_time = f64::INFINITY;
+        for (i, e) in edges.iter().enumerate() {
+            let base = if e.step_free { arc_flag::STEP_FREE } else { 0 } | if e.outdoor { arc_flag::OUTDOOR } else { 0 };
+            let half = |node: NodeIdx, flags: u16| HalfEdge {
+                node,
+                edge: i as EdgeIdx,
+                len_m: e.cost_m,
+                time_s: e.time_s,
+                width_m: e.width_m.unwrap_or(f32::INFINITY),
+                zone: e.zone,
+                flags: base | flags,
+            };
+            if e.one_way {
+                arcs.push((e.from, half(e.to, arc_flag::ONEWAY_FORWARD)));
+                if e.reversible {
+                    arcs.push((e.to, half(e.from, arc_flag::REVERSED | arc_flag::ONEWAY_CONTRA)));
+                }
+            } else {
+                arcs.push((e.from, half(e.to, 0)));
+                arcs.push((e.to, half(e.from, arc_flag::REVERSED)));
+            }
+            let straight = f64::from(dist3(node_xyz[e.from as usize], node_xyz[e.to as usize]));
+            if straight > 1e-6 {
+                h_scale_len = h_scale_len.min(f64::from(e.cost_m) / straight);
+                h_scale_time = h_scale_time.min(f64::from(e.time_s) / straight);
+            }
+        }
+        // Shave one part in 10^6 so f32 coordinate rounding can never push the
+        // heuristic above the true remaining cost.
+        let finish = |scale: f64| if scale.is_finite() { (scale * (1.0 - 1e-6)).max(0.0) } else { 0.0 };
+        let forward = Csr::build(node_count, &arcs);
+        let reversed: Vec<(NodeIdx, HalfEdge)> = arcs.iter().map(|&(tail, arc)| (arc.node, HalfEdge { node: tail, ..arc })).collect();
+        let reverse = Csr::build(node_count, &reversed);
+
+        Ok(Self {
+            node_ids,
+            node_lookup,
+            node_xyz,
+            node_lon_lat,
+            node_level,
+            node_kind,
+            node_zone,
+            node_unit,
+            edges,
+            edge_lookup,
+            via_xyz,
+            via_lon_lat,
+            forward,
+            reverse,
+            zones,
+            assets,
+            asset_edge_offsets,
+            asset_edges,
+            asset_alias,
+            h_scale_len: finish(h_scale_len),
+            h_scale_time: finish(h_scale_time),
+            time_model,
+            schema_version,
+        })
+    }
+
+    pub fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.node_ids.len()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Directed half-edges in the search graph.
+    pub fn arc_count(&self) -> usize {
+        self.forward.arcs.len()
+    }
+
+    /// Dense index of an external `nodes[].id`. `O(log n)`; boundary use only.
+    pub fn node_index(&self, id: u32) -> Option<NodeIdx> {
+        self.node_lookup.binary_search_by_key(&id, |&(id, _)| id).ok().map(|at| self.node_lookup[at].1)
+    }
+
+    pub fn edge_index(&self, id: u32) -> Option<EdgeIdx> {
+        self.edge_lookup.binary_search_by_key(&id, |&(id, _)| id).ok().map(|at| self.edge_lookup[at].1)
+    }
+
+    pub fn node_id(&self, node: NodeIdx) -> u32 {
+        self.node_ids[node as usize]
+    }
+
+    /// `(east, north, up)` metres in the package frame.
+    pub fn node_xyz(&self, node: NodeIdx) -> [f32; 3] {
+        self.node_xyz[node as usize]
+    }
+
+    pub fn node_lon_lat(&self, node: NodeIdx) -> [f64; 2] {
+        self.node_lon_lat[node as usize]
+    }
+
+    pub fn node_level(&self, node: NodeIdx) -> LevelIdx {
+        self.node_level[node as usize]
+    }
+
+    pub fn node_kind(&self, node: NodeIdx) -> NodeKind {
+        self.node_kind[node as usize]
+    }
+
+    pub fn node_zone(&self, node: NodeIdx) -> ZoneIdx {
+        self.node_zone[node as usize]
+    }
+
+    pub fn node_unit_id(&self, node: NodeIdx) -> Option<&str> {
+        self.node_unit[node as usize].as_deref()
+    }
+
+    pub fn edge(&self, edge: EdgeIdx) -> &Edge {
+        &self.edges[edge as usize]
+    }
+
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    /// Intermediate waypoints in authored (`from → to`) order.
+    pub fn edge_via_xyz(&self, edge: EdgeIdx) -> &[[f32; 3]] {
+        let e = &self.edges[edge as usize];
+        &self.via_xyz[e.via_start as usize..(e.via_start + e.via_len) as usize]
+    }
+
+    pub fn edge_via_lon_lat(&self, edge: EdgeIdx) -> &[[f64; 2]] {
+        let e = &self.edges[edge as usize];
+        &self.via_lon_lat[e.via_start as usize..(e.via_start + e.via_len) as usize]
+    }
+
+    /// Fare zone names; index 0 (`""`) is the unpaid concourse.
+    pub fn zones(&self) -> &[Box<str>] {
+        &self.zones
+    }
+
+    pub fn zone_index(&self, name: &str) -> Option<ZoneIdx> {
+        self.zones.iter().position(|z| &**z == name).map(|i| i as ZoneIdx)
+    }
+
+    pub fn assets(&self) -> &[Asset] {
+        &self.assets
+    }
+
+    pub fn asset(&self, asset: AssetIdx) -> &Asset {
+        &self.assets[asset as usize]
+    }
+
+    pub fn asset_edges(&self, asset: AssetIdx) -> &[EdgeIdx] {
+        &self.asset_edges[self.asset_edge_offsets[asset as usize] as usize..self.asset_edge_offsets[asset as usize + 1] as usize]
+    }
+
+    /// Resolves any identifier an overlay or a tap may carry — `asset_id`,
+    /// `connector_id`, `stair_assembly_id`, a connector's `unit_id`, an edge
+    /// `key`, or the `edge:<id>` fallback — to its asset.
+    pub fn resolve_asset(&self, id: &str) -> Option<AssetIdx> {
+        self.asset_alias.get(id).copied()
+    }
+
+    /// Marks the nodes of the largest area connected by step-free edges —
+    /// the part of the station a wheelchair user can roam without help.
+    pub fn step_free_core(&self) -> Vec<bool> {
+        let n = self.node_count();
+        let mut sets = UnionFind((0..n as u32).collect());
+        for e in self.edges.iter().filter(|e| e.step_free) {
+            sets.union(e.from, e.to);
+        }
+        let mut size = vec![0u32; n];
+        for node in 0..n as u32 {
+            size[sets.find(node) as usize] += 1;
+        }
+        // Largest set; the lowest root wins a tie.
+        let core = (0..n).max_by_key(|&root| (size[root], std::cmp::Reverse(root)));
+        (0..n as u32).map(|node| Some(sets.find(node) as usize) == core).collect()
+    }
+
+    pub fn time_model(&self) -> &TimeModel {
+        &self.time_model
+    }
+}
+
+type AssetTables = (Vec<Asset>, Vec<u32>, Vec<EdgeIdx>, HashMap<Box<str>, AssetIdx>);
+
+/// Gives every connector and fare-gate edge an asset.
+///
+/// v1.1 packages author `asset_id`; that is authoritative. v1.0 packages do
+/// not, so the fallback has to reconstruct "one physical thing":
+/// - elevator edges linked through elevator nodes form one shaft, keyed by
+///   the smallest `unit_id` in the shaft — blocking any stop blocks the car;
+/// - other connectors and gates key on their own `unit_id`, then edge `key`,
+///   then `edge:<id>`.
+fn assign_assets(
+    edges: &mut [Edge],
+    authored_key: &[Option<Box<str>>],
+    extra_aliases: Vec<(EdgeIdx, Box<str>)>,
+    node_kind: &[NodeKind],
+    node_level: &[LevelIdx],
+    levels: &Levels,
+) -> AssetTables {
+    let mut shafts = UnionFind((0..edges.len() as u32).collect());
+    let mut car_at_node: HashMap<NodeIdx, u32> = HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        if authored_key[i].is_some() || e.connector != Some(ConnectorKind::Elevator) {
+            continue;
+        }
+        for end in [e.from, e.to] {
+            if node_kind[end as usize] == NodeKind::Elevator {
+                match car_at_node.get(&end) {
+                    Some(&other) => shafts.union(other, i as u32),
+                    None => {
+                        car_at_node.insert(end, i as u32);
+                    }
+                }
+            }
+        }
+    }
+    let mut shaft_key: HashMap<u32, Box<str>> = HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        if authored_key[i].is_some() || e.connector != Some(ConnectorKind::Elevator) {
+            continue;
+        }
+        let root = shafts.find(i as u32);
+        if let Some(unit) = &e.unit_id {
+            let best = shaft_key.entry(root).or_insert_with(|| unit.clone());
+            if **unit < **best {
+                *best = unit.clone();
+            }
+        }
+    }
+
+    let mut assets: Vec<Asset> = Vec::new();
+    let mut alias: HashMap<Box<str>, AssetIdx> = HashMap::new();
+    let mut members: Vec<Vec<EdgeIdx>> = Vec::new();
+    for i in 0..edges.len() {
+        let e = &edges[i];
+        let key: Box<str> = if let Some(key) = &authored_key[i] {
+            key.clone()
+        } else if e.connector == Some(ConnectorKind::Elevator) {
+            let root = shafts.find(i as u32);
+            shaft_key.get(&root).cloned().unwrap_or_else(|| format!("edge:{}", edges[root as usize].id).into())
+        } else if e.connector.is_some() || e.fare_gate {
+            e.unit_id.clone().or_else(|| e.key.clone()).unwrap_or_else(|| format!("edge:{}", e.id).into())
+        } else {
+            continue;
+        };
+        let asset = *alias.entry(key.clone()).or_insert_with(|| {
+            assets.push(Asset {
+                key,
+                connector: e.connector,
+                fare_gate: e.fare_gate,
+                level_lo: node_level[e.from as usize],
+                level_hi: node_level[e.from as usize],
+                authored: authored_key[i].is_some(),
+            });
+            members.push(Vec::new());
+            (assets.len() - 1) as AssetIdx
+        });
+        let info = &mut assets[asset as usize];
+        for end in [e.from, e.to] {
+            let level = node_level[end as usize];
+            if levels.get(level).z_m < levels.get(info.level_lo).z_m {
+                info.level_lo = level;
+            }
+            if levels.get(level).z_m > levels.get(info.level_hi).z_m {
+                info.level_hi = level;
+            }
+        }
+        members[asset as usize].push(i as EdgeIdx);
+        edges[i].asset = asset;
+    }
+
+    // Secondary identifiers never shadow a canonical key.
+    for (edge, name) in extra_aliases {
+        let asset = edges[edge as usize].asset;
+        if asset != NO_ASSET {
+            alias.entry(name).or_insert(asset);
+        }
+    }
+    for e in edges.iter().filter(|e| e.asset != NO_ASSET) {
+        if let Some(unit) = &e.unit_id {
+            alias.entry(unit.clone()).or_insert(e.asset);
+        }
+        alias.entry(format!("edge:{}", e.id).into()).or_insert(e.asset);
+    }
+
+    let mut offsets = Vec::with_capacity(assets.len() + 1);
+    let mut flat = Vec::new();
+    offsets.push(0);
+    for list in &members {
+        flat.extend_from_slice(list);
+        offsets.push(flat.len() as u32);
+    }
+    (assets, offsets, flat, alias)
+}

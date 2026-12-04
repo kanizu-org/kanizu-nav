@@ -1,0 +1,987 @@
+//! Routing: profiles, the live overlay mask, the step-free safety contract
+//! (ADR-05), one-tap offline reroute, fencing, and A* optimality against an
+//! independent Dijkstra. All inputs are synthetic.
+
+mod common;
+
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::sync::Arc;
+
+use common::{assets_used, demo, demo_v1_0, edge_between, expect_route, fresh_session, node, node_ids, open, overlay_json, request};
+use knz_core::guidance::Labels;
+use knz_core::package::{LoadedPackage, OpenOptions};
+use knz_core::routing::graph::{ConnectorKind, NodeIdx};
+use knz_core::routing::overlay::{Freshness, GraphOverlayMask, OverlayError, STALE_AFTER_MS};
+use knz_core::routing::{
+    plan, BlockSource, FarePolicy, Fence, NoRouteReason, Profile, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch, StepFreeBlocked,
+    DEFAULT_STEP_FREE_WIDTH_M, OUTDOOR_PENALTY,
+};
+use knz_core::search::category::PoiCategory;
+use knz_core::session::{DetourError, FenceGate, NavSession, PackageSlot};
+use knz_core::testkit::{demo_station, random_station, rfc3339, DemoOptions, Rng, NOW_MS};
+use serde_json::json;
+
+fn expect_blocked(outcome: RouteOutcome) -> StepFreeBlocked {
+    match outcome {
+        RouteOutcome::StepFreeBlockedByOutage(blocked) => blocked,
+        other => panic!("expected StepFreeBlockedByOutage, got {other:?}"),
+    }
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// The contract itself: a step-free answer never contains a step, a blocked
+/// asset, or a passage narrower than the wheelchair default.
+fn assert_step_free_route_is_safe(pkg: &LoadedPackage, session: &NavSession, route: &Route) {
+    let graph = pkg.graph();
+    assert!(route.step_free);
+    for hop in &route.hops {
+        let edge = graph.edge(hop.edge);
+        assert!(edge.step_free, "step-free route crosses a stepped edge {}", edge.id);
+        assert_ne!(edge.connector, Some(ConnectorKind::Stairs));
+        assert_ne!(edge.connector, Some(ConnectorKind::Escalator));
+        assert!(!session.mask().is_blocked(edge.asset) || edge.asset == knz_core::routing::graph::NO_ASSET, "route crosses blocked asset");
+        assert!(edge.width_m.is_none_or(|w| w >= DEFAULT_STEP_FREE_WIDTH_M));
+    }
+}
+
+// --------------------------------------------------------------- profiles
+
+#[test]
+fn profiles_choose_different_ways_up() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+
+    let shortest = expect_route(session.route(&request(&pkg, 100, 201, Profile::Shortest), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &shortest), [100, 101, 120, 220, 201]);
+    assert_eq!(assets_used(&pkg, &shortest), ["stairs-north"]);
+    assert!(!shortest.step_free);
+    assert!(close(shortest.distance_m, 20.0 + 5.0 + 2.0 * 31.25f64.sqrt() + 15.0));
+    assert!(!shortest.stale_overlay_warning);
+
+    let fastest = expect_route(session.route(&request(&pkg, 100, 201, Profile::Fastest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &fastest), ["stairs-north"]);
+    let model = pkg.graph().time_model();
+    let expected_s = 40.0 / f64::from(model.walk_mps) + 2.0 * 31.25f64.sqrt() / f64::from(model.stairs_mps);
+    assert!(close(fastest.duration_s, expected_s), "{} vs {expected_s}", fastest.duration_s);
+
+    let step_free = expect_route(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &step_free), [100, 101, 102, 105, 110, 210, 205, 202, 201]);
+    assert_eq!(assets_used(&pkg, &step_free), ["ev-a"]);
+    assert_step_free_route_is_safe(&pkg, &session, &step_free);
+    assert!(close(step_free.distance_m, 115.0));
+    assert!(!step_free.width_unverified);
+    assert_eq!(step_free.profile, Profile::StepFree);
+    assert_eq!((step_free.origin, step_free.destination), (node(&pkg, 100), node(&pkg, 201)));
+
+    // Hops chain, and their durations add up to the total.
+    for pair in step_free.hops.windows(2) {
+        assert_eq!(pair[0].to, pair[1].from);
+    }
+    assert!(close(step_free.hops.iter().map(|h| f64::from(h.duration_s)).sum(), step_free.duration_s));
+}
+
+#[test]
+fn trivial_and_invalid_requests() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    let here = expect_route(session.route(&request(&pkg, 102, 102, Profile::StepFree), NOW_MS).unwrap());
+    assert!(here.hops.is_empty());
+    assert_eq!(here.distance_m, 0.0);
+
+    let bogus = RouteRequest::new(node(&pkg, 100), 9_999, Profile::Shortest);
+    assert_eq!(session.route(&bogus, NOW_MS).unwrap_err(), RouteError::UnknownNode(9_999));
+    assert_eq!(session.costs_from(&RouteRequest::new(9_999, 0, Profile::Shortest)).unwrap_err(), RouteError::UnknownNode(9_999));
+}
+
+#[test]
+fn prefer_indoor_trades_distance_for_shelter() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    let direct = expect_route(session.route(&request(&pkg, 100, 108, Profile::Shortest), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &direct), [100, 108]);
+    assert!(close(direct.outdoor_m, direct.distance_m) && close(direct.distance_m, 3200f64.sqrt()));
+
+    let sheltered = RouteRequest { prefer_indoor: true, ..request(&pkg, 100, 108, Profile::Shortest) };
+    let sheltered = expect_route(session.route(&sheltered, NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &sheltered), [100, 101, 102, 108]);
+    assert_eq!(sheltered.outdoor_m, 0.0);
+    assert!(close(sheltered.distance_m, 80.0));
+
+    // A preference, not a prohibition: with the concourse cut, go outside.
+    session.block_asset("edge-plaza").expect_none("a walkway is not a blockable asset");
+    let mut cut = demo_station(&DemoOptions::v1_1());
+    let edges = cut.graph["edges"].as_array_mut().unwrap();
+    edges.retain(|e| !(e["from"] == json!(102) && e["to"] == json!(108)));
+    let cut = open(&cut);
+    let mut session = fresh_session(&cut);
+    let forced = RouteRequest { prefer_indoor: true, ..request(&cut, 100, 108, Profile::Fastest) };
+    assert_eq!(node_ids(&cut, &expect_route(session.route(&forced, NOW_MS).unwrap())), [100, 108]);
+}
+
+trait ExpectNone {
+    fn expect_none(self, why: &str);
+}
+
+impl<T: std::fmt::Debug> ExpectNone for Option<T> {
+    fn expect_none(self, why: &str) {
+        assert!(self.is_none(), "{why}: {self:?}");
+    }
+}
+
+#[test]
+fn width_constraint_applies_to_step_free_by_default() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    let narrow = edge_between(&pkg, 205, 204);
+
+    let walker = expect_route(session.route(&request(&pkg, 205, 204, Profile::Shortest), NOW_MS).unwrap());
+    assert_eq!(walker.hops.iter().map(|h| h.edge).collect::<Vec<_>>(), [narrow]);
+
+    let wheelchair = expect_route(session.route(&request(&pkg, 205, 204, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &wheelchair), [205, 202, 203, 204]);
+
+    let slim = RouteRequest { min_width_m: Some(0.5), ..request(&pkg, 205, 204, Profile::StepFree) };
+    assert_eq!(expect_route(session.route(&slim, NOW_MS).unwrap()).hops.len(), 1);
+
+    // Connectors that state no width pass, flagged; a stated width that is too small does not.
+    let wide_load = RouteRequest { min_width_m: Some(2.0), ..request(&pkg, 100, 204, Profile::Shortest) };
+    assert!(expect_route(session.route(&wide_load, NOW_MS).unwrap()).width_unverified);
+    let through_gate = RouteRequest { min_width_m: Some(2.0), ..request(&pkg, 100, 241, Profile::Shortest) };
+    match session.route(&through_gate, NOW_MS).unwrap() {
+        RouteOutcome::NoRoute(none) => assert_eq!(none.reason, NoRouteReason::ConstraintsUnsatisfiable),
+        other => panic!("expected NoRoute, got {other:?}"),
+    }
+
+    // 1.0 packages state no widths: the route is returned, flagged as unverified.
+    let legacy = demo_v1_0();
+    let mut session = fresh_session(&legacy);
+    let route = expect_route(session.route(&request(&legacy, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert!(route.width_unverified && route.step_free);
+}
+
+#[test]
+fn fare_zones_are_not_shortcuts() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    let graph = pkg.graph();
+    let zone_b = graph.zone_index("zone-b").unwrap();
+
+    let around = expect_route(session.route(&request(&pkg, 105, 109, Profile::Shortest), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &around), [105, 102, 103, 104, 109]);
+    assert!(around.hops.iter().all(|h| graph.edge(h.edge).zone != zone_b));
+
+    let through = RouteRequest { fare_policy: FarePolicy::Ignore, ..request(&pkg, 105, 109, Profile::Shortest) };
+    assert_eq!(node_ids(&pkg, &expect_route(session.route(&through, NOW_MS).unwrap())), [105, 170, 109]);
+
+    // A trip that ends inside a zone may enter it, through the gate.
+    let to_platform = expect_route(session.route(&request(&pkg, 100, 241, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &to_platform), ["ev-a", "gate-central"]);
+    assert_eq!(graph.node_zone(node(&pkg, 241)), graph.zone_index("zone-a").unwrap());
+    let from_platform = expect_route(session.route(&request(&pkg, 241, 100, Profile::Shortest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &from_platform), ["gate-central", "stairs-north"]);
+    // …and one that starts inside zone B may leave through it.
+    assert_eq!(node_ids(&pkg, &expect_route(session.route(&request(&pkg, 170, 109, Profile::Shortest), NOW_MS).unwrap())), [170, 109]);
+}
+
+#[test]
+fn no_route_reasons_distinguish_cause() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    // B1F loses its only step-free link, and an island appears.
+    for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+        if edge["from"] == json!(305) && edge["to"] == json!(310) {
+            edge["step_free"] = json!(false);
+        }
+    }
+    let mut island = fixture.graph["nodes"][0].clone();
+    island["id"] = json!(900);
+    fixture.graph["nodes"].as_array_mut().unwrap().push(island);
+    let pkg = open(&fixture);
+    let mut session = fresh_session(&pkg);
+
+    let reason = |session: &mut NavSession, from, to, profile| match session.route(&request(&pkg, from, to, profile), NOW_MS).unwrap() {
+        RouteOutcome::NoRoute(none) => {
+            assert!(none.blocking_asset_ids.is_empty());
+            none.reason
+        }
+        other => panic!("expected NoRoute, got {other:?}"),
+    };
+    assert_eq!(reason(&mut session, 100, 302, Profile::StepFree), NoRouteReason::StepFreeUnavailable);
+    assert_eq!(reason(&mut session, 100, 900, Profile::Shortest), NoRouteReason::Disconnected);
+    assert_eq!(reason(&mut session, 100, 900, Profile::StepFree), NoRouteReason::Disconnected);
+    assert!(session.route(&request(&pkg, 100, 302, Profile::Fastest), NOW_MS).unwrap().route().is_some());
+
+    // Every way up out of service: even walkers are told why.
+    for asset in ["stairs-north", "stairs-east", "esc-1", "ev-a", "ev-b"] {
+        session.block_asset(asset).expect("asset exists");
+    }
+    match session.route(&request(&pkg, 100, 201, Profile::Shortest), NOW_MS).unwrap() {
+        RouteOutcome::NoRoute(none) => {
+            assert_eq!(none.reason, NoRouteReason::BlockedByOutage);
+            assert_eq!(none.blocking_asset_ids.iter().collect::<BTreeSet<_>>().len(), 5);
+        }
+        other => panic!("expected NoRoute, got {other:?}"),
+    }
+}
+
+// ------------------------------------------------- overlay: outages, staleness
+
+#[test]
+fn server_outage_reroutes_step_free_to_the_other_elevator() {
+    let pkg = demo();
+    let mut session = NavSession::new(pkg.clone());
+    let report = session.apply_overlay_json(&overlay_json(30_000, 600_000, &["ev-a", "ev-unknown"])).unwrap();
+    assert!(report.applied);
+    assert_eq!(report.outages_applied, 1);
+    assert_eq!(report.unknown_ids, ["ev-unknown"]);
+
+    let route = expect_route(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &route), ["ev-b"]);
+    assert_eq!(node_ids(&pkg, &route), [100, 101, 102, 103, 104, 111, 211, 204, 203, 202, 201]);
+    assert_step_free_route_is_safe(&pkg, &session, &route);
+    assert!(!route.stale_overlay_warning);
+    assert_eq!(route.overlay.freshness, Freshness::Fresh);
+    assert_eq!(route.overlay.age_ms, Some(30_000));
+}
+
+/// ADR-05 golden case: both elevators out. The answer is a typed refusal
+/// carrying everything the UI needs — never a route with stairs.
+#[test]
+fn golden_step_free_blocked_by_outage() {
+    let pkg = demo();
+    let mut session = NavSession::new(pkg.clone());
+    session.apply_overlay_json(&overlay_json(30_000, 600_000, &["ev-b", "ev-a"])).unwrap();
+    let outcome = session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap();
+    assert!(outcome.route().is_none(), "a step-free request must not be answered with a route here");
+    let blocked = expect_blocked(outcome.clone());
+
+    assert_eq!(blocked.blocking_asset_ids, ["ev-a", "ev-b"]);
+    assert_eq!(blocked.fence, session.fence());
+    assert!(!blocked.stale_overlay_warning);
+    assert_eq!((blocked.origin, blocked.destination), (node(&pkg, 100), node(&pkg, 201)));
+
+    let [first, second] = &blocked.affected_connectors[..] else { panic!("two connectors: {:?}", blocked.affected_connectors) };
+    assert_eq!((first.asset_id.as_str(), first.connector, first.source), ("ev-a", Some(ConnectorKind::Elevator), BlockSource::Server));
+    assert_eq!((first.lower_level_id.as_str(), first.upper_level_id.as_str()), ("level-b1f", "level-2f"));
+    assert!(first.on_preferred_route, "ev-a carries the route that would be taken with nothing out of service");
+    assert_eq!((second.asset_id.as_str(), second.lower_level_id.as_str(), second.upper_level_id.as_str()), ("ev-b", "level-1f", "level-2f"));
+    assert!(!second.on_preferred_route);
+
+    // Staffed desks, nearest step-free-reachable first.
+    let desks: Vec<(&str, bool)> = blocked.staff_assistance_pois.iter().map(|d| (d.poi_id.as_str(), d.reachable_step_free)).collect();
+    assert_eq!(desks, [("poi-ticket-office", true), ("poi-info", false), ("poi-firstaid", false)]);
+    let desk = &blocked.staff_assistance_pois[0];
+    assert_eq!((desk.category, desk.level_id.as_str(), desk.node_id), (PoiCategory::Ticketing, "level-1f", 101));
+    assert_eq!((desk.name.ja.as_str(), desk.name.en.as_str()), ("きっぷうりば", "Ticket Office"));
+    assert!(close(desk.eta_s.unwrap(), 20.0 / f64::from(pkg.graph().time_model().walk_mps)));
+    assert!(blocked.staff_assistance_pois[1].eta_s.is_none());
+
+    // What the trip would have been, and the fact that stairs exist — reported, not offered.
+    assert!(close(blocked.unblocked_reference.distance_m, 115.0));
+    assert!(blocked.non_step_free_alternative_available);
+
+    // Wire shape consumed by the platform layers.
+    let wire = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(wire["outcome"], "step_free_blocked_by_outage");
+    assert_eq!(wire["blocking_asset_ids"], json!(["ev-a", "ev-b"]));
+    assert_eq!(wire["stale_overlay_warning"], json!(false));
+    assert_eq!(wire["affected_connectors"][0]["connector"], "elevator");
+    assert_eq!(wire["affected_connectors"][0]["source"], "server");
+    assert_eq!(wire["staff_assistance_pois"][0]["poi_id"], "poi-ticket-office");
+    assert_eq!(wire["non_step_free_alternative_available"], json!(true));
+    assert!(wire.get("hops").is_none());
+
+    // The same outage does not stop someone who can take stairs.
+    let walker = expect_route(session.route(&request(&pkg, 100, 201, Profile::Fastest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &walker), ["stairs-north"]);
+}
+
+#[test]
+fn golden_step_free_blocked_on_a_v1_0_package_with_derived_asset_ids() {
+    let pkg = demo_v1_0();
+    let mut session = NavSession::new(pkg.clone());
+    // The operator feed names one cab of the shaft; the whole shaft goes out.
+    session.apply_overlay_json(&overlay_json(30_000, 600_000, &["unit-ev-a-b1f"])).unwrap();
+    let detour = expect_route(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &detour), ["unit-ev-b"]);
+    assert!(matches!(session.route(&request(&pkg, 302, 102, Profile::StepFree), NOW_MS).unwrap(), RouteOutcome::StepFreeBlockedByOutage(_)));
+
+    assert_eq!(session.block_asset("unit-ev-b").as_deref(), Some("unit-ev-b"));
+    let blocked = expect_blocked(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(blocked.blocking_asset_ids, ["unit-ev-a-1f", "unit-ev-b"]);
+    assert_eq!(blocked.affected_connectors.iter().map(|c| c.source).collect::<Vec<_>>(), [BlockSource::Server, BlockSource::User]);
+    assert!(blocked.non_step_free_alternative_available);
+}
+
+#[test]
+fn stale_overlay_warning_follows_the_ten_minute_rule() {
+    let pkg = demo();
+    let req = request(&pkg, 100, 201, Profile::StepFree);
+    let outcome_with = |overlay: Option<Vec<u8>>, now| {
+        let mut session = NavSession::new(pkg.clone());
+        if let Some(json) = overlay {
+            session.apply_overlay_json(&json).unwrap();
+        }
+        session.route(&req, now).unwrap()
+    };
+    assert_eq!(STALE_AFTER_MS, 600_000);
+
+    // No overlay at all (offline, first launch).
+    let offline = expect_route(outcome_with(None, NOW_MS));
+    assert!(offline.stale_overlay_warning);
+    assert_eq!(offline.overlay.freshness, Freshness::Missing);
+
+    // Exactly ten minutes old is still fresh; one millisecond more is not.
+    let at_limit = expect_route(outcome_with(Some(overlay_json(STALE_AFTER_MS, 3_600_000, &[])), NOW_MS));
+    assert!(!at_limit.stale_overlay_warning);
+    assert_eq!(at_limit.overlay.age_ms, Some(STALE_AFTER_MS));
+    let over = expect_route(outcome_with(Some(overlay_json(STALE_AFTER_MS, 3_600_000, &[])), NOW_MS + 1));
+    assert!(over.stale_overlay_warning);
+    assert_eq!(over.overlay.freshness, Freshness::TooOld);
+    assert_eq!(over.overlay.age_ms, Some(STALE_AFTER_MS + 1));
+
+    // Past valid_until, however recently generated.
+    let expired = expect_route(outcome_with(Some(overlay_json(120_000, 60_000, &[])), NOW_MS));
+    assert!(expired.stale_overlay_warning);
+    assert_eq!(expired.overlay.freshness, Freshness::Expired);
+
+    // The same overlay ages into staleness as the clock moves, with no new call into the mask.
+    let json = overlay_json(60_000, 3_600_000, &[]);
+    assert!(!outcome_with(Some(json.clone()), NOW_MS).stale_overlay_warning());
+    assert!(outcome_with(Some(json), NOW_MS + STALE_AFTER_MS).stale_overlay_warning());
+
+    // Missing timestamps: age is unknowable, so it is not trusted.
+    for undated in [json!({ "outages": [] }), json!({ "generated_at": rfc3339(NOW_MS) }), json!({ "valid_until": rfc3339(NOW_MS + 60_000) })] {
+        let route = expect_route(outcome_with(Some(serde_json::to_vec(&undated).unwrap()), NOW_MS));
+        assert!(route.stale_overlay_warning);
+        assert_eq!(route.overlay.freshness, Freshness::Undated);
+    }
+}
+
+#[test]
+fn stale_overlay_keeps_masking_and_the_warning_survives_every_outcome() {
+    let pkg = demo();
+    let mut session = NavSession::new(pkg.clone());
+    // Twenty-five minutes old and expired — but it is the last thing we knew.
+    session.apply_overlay_json(&overlay_json(25 * 60_000, 15 * 60_000, &["ev-a", "ev-b"])).unwrap();
+    assert_eq!(session.overlay_status(NOW_MS).freshness, Freshness::Expired);
+
+    let blocked = expect_blocked(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert!(blocked.stale_overlay_warning, "the refusal must still say its outage data is stale");
+    assert_eq!(blocked.blocking_asset_ids, ["ev-a", "ev-b"]);
+    assert_eq!(serde_json::to_value(RouteOutcome::StepFreeBlockedByOutage(blocked)).unwrap()["stale_overlay_warning"], json!(true));
+
+    let walker = session.route(&request(&pkg, 100, 201, Profile::Shortest), NOW_MS).unwrap();
+    assert!(walker.stale_overlay_warning() && walker.route().is_some());
+
+    for asset in ["stairs-north", "stairs-east", "esc-1"] {
+        session.block_asset(asset).unwrap();
+    }
+    let none = session.route(&request(&pkg, 100, 201, Profile::Shortest), NOW_MS).unwrap();
+    assert!(matches!(none, RouteOutcome::NoRoute(_)) && none.stale_overlay_warning());
+}
+
+#[test]
+fn overlay_replacement_ordering_and_validation() {
+    let pkg = demo();
+    let mut session = NavSession::new(pkg.clone());
+    let graph = pkg.graph();
+    let (ev_a, ev_b) = (graph.resolve_asset("ev-a").unwrap(), graph.resolve_asset("ev-b").unwrap());
+
+    session.apply_overlay_json(&overlay_json(60_000, 600_000, &["ev-a"])).unwrap();
+    let fence = session.fence();
+    assert!(session.mask().is_server_blocked(ev_a));
+
+    // A CDN edge serves an older refresh afterwards: dropped, fence untouched.
+    let late = session.apply_overlay_json(&overlay_json(120_000, 600_000, &["ev-b"])).unwrap();
+    assert!(!late.applied);
+    assert_eq!(session.fence(), fence);
+    assert!(session.mask().is_server_blocked(ev_a) && !session.mask().is_server_blocked(ev_b));
+
+    // A newer one replaces the server state wholesale: ev-a is back, ev-b is out.
+    let newer = session.apply_overlay_json(&overlay_json(10_000, 600_000, &["ev-b"])).unwrap();
+    assert!(newer.applied);
+    assert!(session.fence() > fence);
+    assert!(!session.mask().is_blocked(ev_a) && session.mask().is_server_blocked(ev_b));
+
+    // Only an explicit all-clear unblocks; an unknown status is an outage.
+    let statuses = json!({
+        "station_id": "demo-central", "generated_at": rfc3339(NOW_MS), "valid_until": rfc3339(NOW_MS + 60_000),
+        "outages": [{ "asset_id": "ev-a", "status": "operational" }, { "asset_id": "ev-b", "status": "under_inspection" }, { "asset_id": "esc-1" }],
+    });
+    let report = session.apply_overlay_json(&serde_json::to_vec(&statuses).unwrap()).unwrap();
+    assert_eq!(report.outages_applied, 2);
+    assert!(!session.mask().is_blocked(ev_a) && session.mask().is_blocked(ev_b) && session.mask().is_blocked(graph.resolve_asset("esc-1").unwrap()));
+
+    let before = session.fence();
+    let foreign = json!({ "station_id": "demo-elsewhere", "generated_at": rfc3339(NOW_MS + 1), "valid_until": rfc3339(NOW_MS + 60_000), "outages": [] });
+    assert!(matches!(session.apply_overlay_json(&serde_json::to_vec(&foreign).unwrap()), Err(OverlayError::StationMismatch { .. })));
+    assert!(matches!(session.apply_overlay_json(b"{ not json"), Err(OverlayError::Json(_))));
+    assert!(matches!(session.apply_overlay_json(br#"{"generated_at":"yesterday"}"#), Err(OverlayError::Invalid(_))));
+    assert!(matches!(session.apply_overlay_json(br#"{"directions":[{"asset_id":"esc-1","direction":"sideways"}]}"#), Err(OverlayError::Invalid(_))));
+    assert!(matches!(session.apply_overlay_json(br#"{"congestion":[{"asset_id":"esc-1","multiplier":-2}]}"#), Err(OverlayError::Invalid(_))));
+    assert_eq!(session.fence(), before, "a rejected overlay changes nothing");
+}
+
+// ------------------------------------------------------ one-tap offline reroute
+
+#[test]
+fn one_tap_block_and_reroute_works_offline() {
+    let pkg = demo();
+    // No overlay was ever fetched: the device is offline.
+    let mut session = NavSession::new(pkg.clone());
+    let req = request(&pkg, 100, 201, Profile::StepFree);
+    let route = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert!(route.stale_overlay_warning);
+    let guided = session.guide(&route, &Labels::default());
+    let (index, step) = guided.steps.iter().enumerate().find(|(_, s)| s.asset_id.is_some()).expect("an elevator step");
+    assert_eq!(step.asset_id.as_deref(), Some("ev-a"));
+    assert_eq!(step.from_node_id, 110);
+
+    // "Elevator blocked? Reroute" — replans from the foot of the elevator.
+    let before = session.fence();
+    let detour = expect_route(session.reroute_avoiding_step(&guided, index, &req, NOW_MS).unwrap());
+    assert_eq!(detour.origin, node(&pkg, 110));
+    assert_eq!(assets_used(&pkg, &detour), ["ev-b"]);
+    assert_step_free_route_is_safe(&pkg, &session, &detour);
+    assert!(detour.stale_overlay_warning);
+    assert!(session.fence() > before && detour.fence == session.fence());
+    assert!(!session.is_current(guided.fence));
+    assert!(session.mask().is_user_blocked(pkg.graph().resolve_asset("ev-a").unwrap()));
+
+    // The old guidance is fenced off: a second tap on it cannot act on stale state.
+    assert!(matches!(session.reroute_avoiding_step(&guided, index, &req, NOW_MS), Err(DetourError::StaleRoute { .. })));
+
+    // The detour's elevator is blocked too: refusal, with both reports attributed to the user.
+    let guided = session.guide(&detour, &Labels::default());
+    let index = guided.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-b")).unwrap();
+    let blocked = expect_blocked(session.reroute_avoiding_step(&guided, index, &req, NOW_MS).unwrap());
+    assert_eq!(blocked.blocking_asset_ids.iter().collect::<BTreeSet<_>>(), ["ev-a".to_owned(), "ev-b".to_owned()].iter().collect());
+    assert!(blocked.affected_connectors.iter().all(|c| c.source == BlockSource::User));
+    assert!(blocked.stale_overlay_warning);
+
+    // Withdrawing a report restores the route.
+    assert_eq!(session.unblock_asset("ev-a").as_deref(), Some("ev-a"));
+    assert_eq!(assets_used(&pkg, &expect_route(session.route(&req, NOW_MS).unwrap())), ["ev-a"]);
+    session.clear_user_blocks();
+    assert_eq!(session.mask().blocked_assets().count(), 0);
+}
+
+#[test]
+fn detour_errors_and_block_idempotence() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    let req = request(&pkg, 100, 201, Profile::StepFree);
+    let route = expect_route(session.route(&req, NOW_MS).unwrap());
+    let guided = session.guide(&route, &Labels::default());
+
+    assert_eq!(session.reroute_avoiding_step(&guided, 0, &req, NOW_MS).unwrap_err(), DetourError::NoAssetOnStep);
+    assert_eq!(session.reroute_avoiding_step(&guided, 99, &req, NOW_MS).unwrap_err(), DetourError::StepOutOfRange(99));
+    assert_eq!(session.block_and_reroute("ev-zz", req.from, &req, NOW_MS).unwrap_err(), DetourError::UnknownAsset("ev-zz".into()));
+
+    // Blocking twice moves the fence once; unknown ids move nothing.
+    let start = session.fence();
+    assert_eq!(session.block_asset("ev-a").as_deref(), Some("ev-a"));
+    let once = session.fence();
+    assert_eq!(session.block_asset("unit-ev-a-1f").as_deref(), Some("ev-a"), "aliases resolve to the canonical id");
+    assert_eq!(session.fence(), once);
+    assert!(once > start);
+    assert!(session.block_asset("nope").is_none() && session.unblock_asset("nope").is_none());
+    assert_eq!(session.fence(), once);
+}
+
+#[test]
+fn a_traveller_cannot_overrule_a_server_outage() {
+    let pkg = demo();
+    let mut session = NavSession::new(pkg.clone());
+    session.apply_overlay_json(&overlay_json(1_000, 600_000, &["ev-a"])).unwrap();
+    session.block_asset("ev-a").unwrap();
+    session.block_asset("ev-b").unwrap();
+    let blocked = expect_blocked(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(blocked.affected_connectors.iter().map(|c| c.source).collect::<Vec<_>>(), [BlockSource::Both, BlockSource::User]);
+
+    session.unblock_asset("ev-a").unwrap();
+    session.unblock_asset("ev-b").unwrap();
+    let ev_a = pkg.graph().resolve_asset("ev-a").unwrap();
+    assert!(session.mask().is_blocked(ev_a) && !session.mask().is_user_blocked(ev_a));
+    assert_eq!(assets_used(&pkg, &expect_route(session.route(&request(&pkg, 100, 201, Profile::StepFree), NOW_MS).unwrap())), ["ev-b"]);
+
+    // A fresh server overlay does not erase what the traveller reported.
+    session.block_asset("ev-b").unwrap();
+    session.apply_overlay_json(&overlay_json(0, 600_000, &[])).unwrap();
+    assert!(!session.mask().is_blocked(ev_a));
+    assert!(session.mask().is_user_blocked(pkg.graph().resolve_asset("ev-b").unwrap()));
+}
+
+// --------------------------------------------- overlay: directions, congestion
+
+fn overlay_with(extra: serde_json::Value) -> Vec<u8> {
+    let mut overlay = json!({ "station_id": "demo-central", "generated_at": rfc3339(NOW_MS - 1_000), "valid_until": rfc3339(NOW_MS + 600_000) });
+    for (key, value) in extra.as_object().unwrap() {
+        overlay[key] = value.clone();
+    }
+    serde_json::to_vec(&overlay).unwrap()
+}
+
+#[test]
+fn reversible_escalator_direction_override() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    let escalator = edge_between(&pkg, 130, 230);
+    let uses_escalator = |route: &Route| route.hops.iter().any(|h| h.edge == escalator);
+
+    let up = expect_route(session.route(&request(&pkg, 130, 230, Profile::Shortest), NOW_MS).unwrap());
+    assert!(uses_escalator(&up) && !up.hops[0].reversed);
+    let down = expect_route(session.route(&request(&pkg, 230, 130, Profile::Shortest), NOW_MS).unwrap());
+    assert!(!uses_escalator(&down), "a one-way escalator is never ridden against its direction");
+    assert_eq!(assets_used(&pkg, &down), ["ev-b"]);
+
+    // Evening rush: the operator runs it downwards.
+    let report = session
+        .apply_overlay_json(&overlay_with(json!({ "directions": [
+            { "asset_id": "esc-1", "direction": "reverse" },
+            { "asset_id": "stairs-north", "direction": "reverse" },
+            { "asset_id": "esc-9", "direction": "reverse" },
+        ] })))
+        .unwrap();
+    assert_eq!(
+        (report.directions_applied, &report.not_reversible[..], &report.unknown_ids[..]),
+        (1, &["stairs-north".to_owned()][..], &["esc-9".to_owned()][..])
+    );
+    assert!(session.mask().is_flipped(pkg.graph().resolve_asset("esc-1").unwrap()));
+    let down = expect_route(session.route(&request(&pkg, 230, 130, Profile::Shortest), NOW_MS).unwrap());
+    assert!(uses_escalator(&down) && down.hops[0].reversed && down.hops.len() == 1);
+    assert!(!uses_escalator(&expect_route(session.route(&request(&pkg, 130, 230, Profile::Shortest), NOW_MS).unwrap())));
+
+    // The next overlay says nothing about it: back to the authored direction.
+    session
+        .apply_overlay_json(&overlay_with(json!({ "generated_at": rfc3339(NOW_MS), "directions": [{ "asset_id": "esc-1", "direction": "forward" }] })))
+        .unwrap();
+    assert!(uses_escalator(&expect_route(session.route(&request(&pkg, 130, 230, Profile::Shortest), NOW_MS).unwrap())));
+}
+
+#[test]
+fn congestion_slows_time_weighted_profiles_only() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    let req = request(&pkg, 100, 201, Profile::Fastest);
+    let calm = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &calm), ["stairs-north"]);
+
+    let report = session
+        .apply_overlay_json(&overlay_with(json!({ "congestion": [
+            { "asset_id": "stairs-north", "multiplier": 12.0 },
+            { "level_id": "level-9f", "multiplier": 2.0 },
+        ] })))
+        .unwrap();
+    assert_eq!((report.congestion_applied, report.unknown_ids.len()), (1, 1));
+    let crowded = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_ne!(assets_used(&pkg, &crowded), ["stairs-north"]);
+    assert!(crowded.duration_s > calm.duration_s);
+    // Distance is not time: the shortest path still takes the crowded stairs, and says how long that takes.
+    let shortest = expect_route(session.route(&request(&pkg, 100, 201, Profile::Shortest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &shortest), ["stairs-north"]);
+    assert!(shortest.duration_s > crowded.duration_s);
+
+    // Level congestion slows walking on that level, not the connectors leaving it.
+    session
+        .apply_overlay_json(&overlay_with(json!({ "generated_at": rfc3339(NOW_MS), "congestion": [{ "level_id": "level-1f", "multiplier": 2.0 }] })))
+        .unwrap();
+    let slowed = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &slowed), node_ids(&pkg, &calm));
+    let walk_1f_s = 25.0 / f64::from(pkg.graph().time_model().walk_mps);
+    assert!(close(slowed.duration_s, calm.duration_s + walk_1f_s), "{} vs {}", slowed.duration_s, calm.duration_s + walk_1f_s);
+
+    // Edge-key congestion, clamped to the supported range.
+    session
+        .apply_overlay_json(&overlay_with(json!({ "generated_at": rfc3339(NOW_MS + 1), "congestion": [{ "edge_key": "edge-plaza", "multiplier": 1e9 }] })))
+        .unwrap();
+    let plaza = expect_route(session.route(&request(&pkg, 100, 108, Profile::Fastest), NOW_MS).unwrap());
+    assert_eq!(node_ids(&pkg, &plaza), [100, 101, 102, 108]);
+}
+
+// -------------------------------------------------------------- fencing
+
+#[test]
+fn results_carry_a_monotonic_fence() {
+    let pkg = demo();
+    let mut session = NavSession::new(pkg.clone());
+    let req = request(&pkg, 100, 201, Profile::StepFree);
+    let first = session.route(&req, NOW_MS).unwrap();
+    assert_eq!(first.fence(), Fence { package_generation: pkg.generation(), overlay_revision: 0 });
+    assert!(session.is_current(first.fence()));
+
+    let mut fences = vec![first.fence()];
+    session.apply_overlay_json(&overlay_json(0, 600_000, &[])).unwrap();
+    fences.push(session.route(&req, NOW_MS).unwrap().fence());
+    session.block_asset("ev-a").unwrap();
+    fences.push(session.route(&req, NOW_MS).unwrap().fence());
+    session.unblock_asset("ev-a").unwrap();
+    fences.push(session.route(&req, NOW_MS).unwrap().fence());
+    assert!(fences.windows(2).all(|w| w[0] < w[1]), "{fences:?}");
+    assert!(!session.is_current(fences[0]) && session.is_current(fences[3]));
+    let route = expect_route(session.route(&req, NOW_MS).unwrap());
+    let guided = session.guide(&route, &Labels::default());
+    assert_eq!(guided.fence, fences[3]);
+
+    // A gate in front of the UI drops results that arrive out of order.
+    let gate = FenceGate::new();
+    assert!(gate.admit(fences[1]));
+    assert!(gate.admit(fences[3]));
+    assert!(!gate.admit(fences[2]), "a result computed before the latest overlay change is dropped");
+    assert!(gate.admit(fences[3]), "the same state may be delivered again");
+    assert_eq!(gate.latest(), Some(fences[3]));
+}
+
+#[test]
+fn package_hot_swap_keeps_running_sessions_pinned() {
+    let old = demo();
+    let slot = PackageSlot::new(old.clone());
+    let mut session = NavSession::new(slot.current());
+    let req = request(&old, 100, 201, Profile::StepFree);
+    let before = session.route(&req, NOW_MS).unwrap();
+
+    // An update arrives: a new package where elevator A no longer reaches 2F.
+    let mut updated = demo_station(&DemoOptions::v1_1());
+    updated.graph["edges"].as_array_mut().unwrap().retain(|e| !(e["asset_id"] == json!("ev-a") && e["to"] == json!(210)));
+    let new = open(&updated);
+    assert!(new.generation() > old.generation());
+    let replaced = slot.swap(new.clone()).expect("newer generation installs");
+    assert!(Arc::ptr_eq(&replaced, &old));
+    assert!(Arc::ptr_eq(&slot.current(), &new));
+
+    // The running session still answers from the package it pinned…
+    drop((replaced, old));
+    let pinned = session.package().clone();
+    let again = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!(assets_used(&pinned, &again), ["ev-a"]);
+    assert_eq!(again.fence.package_generation, before.fence().package_generation);
+    assert!(pinned.glb("3d/floors/1f.glb").is_ok(), "its archive memory is still alive");
+
+    // …and the next session sees the new one, with a strictly newer fence.
+    let mut next = NavSession::new(slot.current());
+    let rerouted = expect_route(next.route(&request(&new, 100, 201, Profile::StepFree), NOW_MS).unwrap());
+    assert_eq!(assets_used(&new, &rerouted), ["ev-b"]);
+    assert!(rerouted.fence > again.fence);
+    let gate = FenceGate::new();
+    assert!(gate.admit(rerouted.fence) && !gate.admit(again.fence));
+
+    // A slow loader cannot reinstall the old generation over the new one.
+    let stale = slot.swap(pinned.clone()).expect_err("older generation is refused");
+    assert!(Arc::ptr_eq(&stale, &pinned) && Arc::ptr_eq(&slot.current(), &new));
+}
+
+#[test]
+fn packages_and_sessions_cross_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<LoadedPackage>();
+    assert_send_sync::<PackageSlot>();
+    assert_send_sync::<FenceGate>();
+    fn assert_send<T: Send>() {}
+    assert_send::<NavSession>();
+
+    let pkg = demo();
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let pkg = pkg.clone();
+            std::thread::spawn(move || {
+                let mut session = NavSession::new(pkg.clone());
+                node_ids(&pkg, &expect_route(session.route(&request(&pkg, 100, 241, Profile::StepFree), NOW_MS).unwrap()))
+            })
+        })
+        .collect();
+    let routes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(routes.windows(2).all(|w| w[0] == w[1]));
+}
+
+// ------------------------------------------ optimality against a reference
+
+/// What the reference search may use and what it minimises. Written against
+/// the public graph model only; shares no code with the engine.
+struct Reference<'a> {
+    pkg: &'a LoadedPackage,
+    mask: &'a GraphOverlayMask,
+    multiplier: &'a HashMap<u32, f64>,
+}
+
+impl Reference<'_> {
+    /// `(head, weight)` for every traversal of an edge `req` permits from `tail`.
+    fn arcs(&self, req: &RouteRequest, allowed_zones: &[bool]) -> Vec<Vec<(NodeIdx, u32, f64)>> {
+        let graph = self.pkg.graph();
+        let mut out = vec![Vec::new(); graph.node_count()];
+        let min_width = req.min_width_m.unwrap_or(if req.profile == Profile::StepFree { DEFAULT_STEP_FREE_WIDTH_M } else { 0.0 });
+        for (index, edge) in graph.edges().iter().enumerate() {
+            let asset_known = edge.asset != knz_core::routing::graph::NO_ASSET;
+            if asset_known && self.mask.is_blocked(edge.asset) {
+                continue;
+            }
+            if req.profile == Profile::StepFree && !edge.step_free {
+                continue;
+            }
+            if edge.width_m.is_some_and(|w| w < min_width) || !allowed_zones[edge.zone as usize] {
+                continue;
+            }
+            let mut weight = match req.profile {
+                Profile::Shortest => f64::from(edge.cost_m),
+                _ => f64::from(edge.time_s) * self.multiplier.get(&(index as u32)).copied().unwrap_or(1.0),
+            };
+            if edge.outdoor && req.prefer_indoor {
+                weight *= f64::from(OUTDOOR_PENALTY);
+            }
+            let flipped = asset_known && edge.reversible && self.mask.is_flipped(edge.asset);
+            if !edge.one_way || !flipped {
+                out[edge.from as usize].push((edge.to, index as u32, weight));
+            }
+            if !edge.one_way || flipped {
+                out[edge.to as usize].push((edge.from, index as u32, weight));
+            }
+        }
+        out
+    }
+
+    fn allowed_zones(&self, req: &RouteRequest) -> Vec<bool> {
+        let graph = self.pkg.graph();
+        let mut allowed = vec![req.fare_policy == FarePolicy::Ignore; graph.zones().len()];
+        for zone in [0, graph.node_zone(req.from), graph.node_zone(req.to)] {
+            allowed[zone as usize] = true;
+        }
+        allowed
+    }
+
+    /// Plain Dijkstra with an ordered-integer key (nanounits), no heuristic.
+    fn best_cost(&self, req: &RouteRequest) -> Option<f64> {
+        let arcs = self.arcs(req, &self.allowed_zones(req));
+        let mut best = vec![f64::INFINITY; arcs.len()];
+        let mut heap = BinaryHeap::new();
+        best[req.from as usize] = 0.0;
+        heap.push(Reverse((0u64, req.from)));
+        while let Some(Reverse((key, at))) = heap.pop() {
+            let cost = key as f64 / 1e6;
+            if cost > best[at as usize] + 1e-6 {
+                continue;
+            }
+            if at == req.to {
+                return Some(best[at as usize]);
+            }
+            for &(next, _, weight) in &arcs[at as usize] {
+                let candidate = best[at as usize] + weight;
+                if candidate < best[next as usize] {
+                    best[next as usize] = candidate;
+                    heap.push(Reverse(((candidate * 1e6) as u64, next)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Objective value of a route the engine returned, checking on the way
+    /// that every hop is a traversal the reference model permits.
+    fn cost_of(&self, req: &RouteRequest, route: &Route) -> f64 {
+        let arcs = self.arcs(req, &self.allowed_zones(req));
+        let mut at = req.from;
+        let mut total = 0.0;
+        for hop in &route.hops {
+            assert_eq!(hop.from, at, "hops must chain");
+            let &(next, _, weight) = arcs[at as usize]
+                .iter()
+                .find(|(next, edge, _)| *next == hop.to && *edge == hop.edge)
+                .unwrap_or_else(|| panic!("engine used a traversal the reference forbids: edge index {} from {at}", hop.edge));
+            total += weight;
+            at = next;
+        }
+        assert_eq!(at, req.to, "route must end at the destination");
+        total
+    }
+}
+
+#[test]
+fn astar_matches_an_independent_dijkstra_under_random_masks() {
+    let mut checked_routes = 0;
+    let mut checked_refusals = 0;
+    for seed in 1..=6u64 {
+        let pkg = open(&random_station(seed, 3 + (seed % 2) as usize, 7, 6));
+        let graph = pkg.graph();
+        let mut rng = Rng::new(seed ^ 0xA5A5);
+        let mut session = NavSession::new(pkg.clone());
+
+        // A random overlay: outages, flipped escalators, congestion on both sides of 1.0.
+        let connectors: Vec<&str> = graph.assets().iter().filter(|a| a.connector.is_some()).map(|a| &*a.key).collect();
+        let outages: Vec<&str> = connectors.iter().copied().filter(|_| rng.chance(0.2)).collect();
+        let directions: Vec<serde_json::Value> = connectors
+            .iter()
+            .filter(|id| graph.asset_edges(graph.resolve_asset(id).unwrap()).iter().any(|&e| graph.edge(e).reversible) && rng.chance(0.5))
+            .map(|id| json!({ "asset_id": id, "direction": "reverse" }))
+            .collect();
+        let mut multiplier = HashMap::new();
+        let mut congestion = Vec::new();
+        for (index, edge) in graph.edges().iter().enumerate() {
+            if let (Some(key), true) = (edge.key.as_deref(), rng.chance(0.25)) {
+                let factor = [0.25f32, 0.5, 1.5, 3.0, 8.0][rng.below(5) as usize];
+                multiplier.insert(index as u32, f64::from(factor));
+                congestion.push(json!({ "edge_key": key, "multiplier": factor }));
+            }
+        }
+        let overlay = json!({
+            "station_id": pkg.manifest().station_id, "generated_at": rfc3339(NOW_MS), "valid_until": rfc3339(NOW_MS + 60_000),
+            "outages": outages.iter().map(|id| json!({ "asset_id": id })).collect::<Vec<_>>(),
+            "directions": directions, "congestion": congestion,
+        });
+        let report = session.apply_overlay_json(&serde_json::to_vec(&overlay).unwrap()).unwrap();
+        assert!(report.unknown_ids.is_empty() && report.not_reversible.is_empty(), "{report:?}");
+        for id in connectors.iter().filter(|_| rng.chance(0.05)) {
+            session.block_asset(id).unwrap();
+        }
+
+        let mut fresh_scratch_checks = 0;
+        for _ in 0..400 {
+            let req = RouteRequest {
+                prefer_indoor: rng.chance(0.3),
+                min_width_m: [None, None, Some(1.2), Some(0.0)][rng.below(4) as usize],
+                ..RouteRequest::new(
+                    rng.below(graph.node_count() as u64) as NodeIdx,
+                    rng.below(graph.node_count() as u64) as NodeIdx,
+                    [Profile::Shortest, Profile::Fastest, Profile::StepFree][rng.below(3) as usize],
+                )
+            };
+            let outcome = session.route(&req, NOW_MS).unwrap();
+            let reference = Reference { pkg: &pkg, mask: session.mask(), multiplier: &multiplier };
+            let expected = reference.best_cost(&req);
+            match (&outcome, expected) {
+                (RouteOutcome::Route(route), Some(best)) => {
+                    let got = reference.cost_of(&req, route);
+                    assert!(close(got, best), "seed {seed} {req:?}: engine {got} vs reference {best}");
+                    // (An explicit narrower width is the caller's override of the wheelchair default.)
+                    if req.profile == Profile::StepFree && req.min_width_m != Some(0.0) {
+                        assert_step_free_route_is_safe(&pkg, &session, route);
+                    }
+                    checked_routes += 1;
+
+                    // Determinism: a brand-new scratch buffer finds the identical hop list.
+                    if fresh_scratch_checks < 40 {
+                        fresh_scratch_checks += 1;
+                        let again = plan(&pkg, session.mask(), &mut RouteScratch::new(), &req, NOW_MS).unwrap();
+                        assert_eq!(again.route().unwrap().hops, route.hops);
+                    }
+                }
+                (RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_), None) => checked_refusals += 1,
+                (outcome, expected) => panic!("seed {seed} {req:?}: engine {outcome:?} but reference says {expected:?}"),
+            }
+        }
+    }
+    assert!(checked_routes > 1_000 && checked_refusals > 50, "{checked_routes} routes, {checked_refusals} refusals");
+}
+
+/// For every origin/destination pair and many outage sets: a step-free
+/// request is answered with a safe route exactly when one exists, and
+/// otherwise with a refusal that names assets whose repair restores it.
+#[test]
+fn step_free_contract_holds_for_every_pair_under_random_outages() {
+    let mut refusals = 0;
+    for seed in 0..8u64 {
+        let pkg = if seed == 0 { demo() } else { open(&random_station(100 + seed, 3, 5, 4)) };
+        let graph = pkg.graph();
+        let mut rng = Rng::new(seed + 7);
+        let connectors: Vec<String> = graph.assets().iter().filter(|a| a.connector == Some(ConnectorKind::Elevator)).map(|a| a.key.to_string()).collect();
+        let no_congestion = HashMap::new();
+
+        for round in 0..6 {
+            let mut session = fresh_session_for(&pkg);
+            let down: Vec<&String> = connectors.iter().filter(|_| round > 0 && rng.chance(0.2 * f64::from(round))).collect();
+            for id in &down {
+                session.block_asset(id).unwrap();
+            }
+            let unblocked = GraphOverlayMask::new(graph);
+            for from in 0..graph.node_count() as NodeIdx {
+                for to in 0..graph.node_count() as NodeIdx {
+                    let req = RouteRequest::new(from, to, Profile::StepFree);
+                    let outcome = session.route(&req, NOW_MS).unwrap();
+                    let now = Reference { pkg: &pkg, mask: session.mask(), multiplier: &no_congestion };
+                    let ideal = Reference { pkg: &pkg, mask: &unblocked, multiplier: &no_congestion };
+                    match (outcome, now.best_cost(&req), ideal.best_cost(&req)) {
+                        (RouteOutcome::Route(route), Some(best), _) => {
+                            assert_step_free_route_is_safe(&pkg, &session, &route);
+                            assert!(close(now.cost_of(&req, &route), best));
+                        }
+                        (RouteOutcome::StepFreeBlockedByOutage(blocked), None, Some(ideal_cost)) => {
+                            refusals += 1;
+                            assert!(!blocked.blocking_asset_ids.is_empty());
+                            assert!(blocked.blocking_asset_ids.iter().all(|id| down.contains(&id)), "only assets that are down are blamed");
+                            assert!(close(blocked.unblocked_reference.duration_s, ideal_cost));
+                            assert!(blocked.affected_connectors.iter().any(|c| c.on_preferred_route));
+                            // Repairing exactly the named assets restores a step-free route.
+                            if refusals % 37 == 0 {
+                                let mut repaired = fresh_session_for(&pkg);
+                                for id in down.iter().filter(|id| !blocked.blocking_asset_ids.contains(id)) {
+                                    repaired.block_asset(id).unwrap();
+                                }
+                                assert!(repaired.route(&req, NOW_MS).unwrap().route().is_some());
+                            }
+                        }
+                        (RouteOutcome::NoRoute(none), None, None) => {
+                            assert!(matches!(
+                                none.reason,
+                                NoRouteReason::StepFreeUnavailable | NoRouteReason::Disconnected | NoRouteReason::ConstraintsUnsatisfiable
+                            ));
+                        }
+                        (outcome, now, ideal) => panic!("seed {seed} {req:?}: {outcome:?} vs reference now={now:?} ideal={ideal:?}"),
+                    }
+                }
+            }
+        }
+    }
+    assert!(refusals > 200, "the outage rounds must actually exercise the refusal path ({refusals})");
+}
+
+fn fresh_session_for(pkg: &Arc<LoadedPackage>) -> NavSession {
+    let mut session = NavSession::new(pkg.clone());
+    let overlay = json!({ "station_id": pkg.manifest().station_id, "generated_at": rfc3339(NOW_MS), "valid_until": rfc3339(NOW_MS + 60_000) });
+    session.apply_overlay_json(&serde_json::to_vec(&overlay).unwrap()).unwrap();
+    session
+}
+
+#[test]
+fn one_to_all_costs_agree_with_point_to_point_routes() {
+    let pkg = demo();
+    let mut session = fresh_session(&pkg);
+    session.block_asset("ev-b").unwrap();
+    for profile in [Profile::Shortest, Profile::Fastest, Profile::StepFree] {
+        let origin = node(&pkg, 100);
+        let costs = session.costs_from(&RouteRequest::new(origin, origin, profile)).unwrap();
+        assert_eq!(costs.len(), pkg.graph().node_count());
+        assert_eq!(costs[origin as usize], 0.0);
+        for to in 0..pkg.graph().node_count() as NodeIdx {
+            let req = RouteRequest::new(origin, to, profile);
+            let in_unrelated_zone = pkg.graph().node_zone(to) != 0;
+            let cost = f64::from(costs[to as usize]);
+            match session.route(&req, NOW_MS).unwrap() {
+                RouteOutcome::Route(route) => {
+                    let expected = if profile == Profile::Shortest { route.distance_m } else { route.duration_s };
+                    if in_unrelated_zone {
+                        // The flood may not walk inside a zone the origin is outside of.
+                        assert!(cost.is_infinite() || cost >= expected * (1.0 - 1e-3));
+                    } else {
+                        assert!(close(cost, expected), "{profile:?} → {to}: {cost} vs {expected}");
+                    }
+                }
+                _ => assert!(cost.is_infinite()),
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_time_model_changes_fastest_but_not_shortest() {
+    let fixture = demo_station(&DemoOptions::v1_1());
+    let mut options = OpenOptions::default();
+    options.time_model.elevator_overhead_s = 0.0;
+    options.time_model.stairs_mps = 0.05;
+    let pkg = Arc::new(LoadedPackage::from_bytes(fixture.build().into(), &options).unwrap());
+    let mut session = fresh_session(&pkg);
+    let fastest = expect_route(session.route(&request(&pkg, 100, 201, Profile::Fastest), NOW_MS).unwrap());
+    assert_ne!(assets_used(&pkg, &fastest), ["stairs-north"]);
+    let shortest = expect_route(session.route(&request(&pkg, 100, 201, Profile::Shortest), NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &shortest), ["stairs-north"]);
+}

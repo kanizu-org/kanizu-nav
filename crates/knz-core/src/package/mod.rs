@@ -1,0 +1,585 @@
+//! `.knznav` v1.0 / v1.1 reader.
+//!
+//! A [`LoadedPackage`] is immutable once built and is shared as
+//! `Arc<LoadedPackage>`: a navigation session pins the archive (and its
+//! `mmap`) for as long as a trip is active, and a package update is a new
+//! `LoadedPackage` with a new generation swapped in at a session boundary.
+//!
+//! The backing bytes are either a read-only file mapping (native) or an
+//! `Arc<[u8]>` (WASM, tests). STORE entries — every `.glb` — are served as
+//! subslices of that backing; a 130 MiB archive is never copied to the heap.
+
+pub mod levels;
+pub mod manifest;
+pub mod poi;
+pub mod zip;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::error::PackageError;
+use crate::geo::EnuProjector;
+use crate::routing::graph::{Graph, NodeIdx, TimeModel};
+use crate::routing::spatial::{LevelScope, SpatialIndex};
+use crate::search::SearchIndex;
+use levels::{LevelIdx, Levels};
+use manifest::{Manifest, MANIFEST_ENTRY};
+use poi::PoiTable;
+use zip::{ArchiveIndex, Method, ZipLimits};
+
+/// Portals farther than this from any node on their level stay unbound.
+const PORTAL_SNAP_RADIUS_M: f32 = 50.0;
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// How much of the archive to hash while opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verify {
+    /// Hash every member: `content_hash` and all per-entry checksums.
+    /// Touches every page of the archive; use when a package first arrives.
+    #[default]
+    Full,
+    /// Check `content_hash` against the manifest's checksum table and hash
+    /// only the entries the loader parses. For reopening a file that was
+    /// fully verified when it was stored under its content-addressed name.
+    Index,
+    /// Structural checks and CRC-32 only.
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlignmentPolicy {
+    /// Refuse `schema_version` 1.1+ archives with a STORE payload off a
+    /// 64-byte boundary, as the spec requires. 1.0 archives are only reported.
+    #[default]
+    RequireForV1_1,
+    /// Never refuse; see [`LoadedPackage::alignment`].
+    ReportOnly,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OpenOptions {
+    pub verify: Verify,
+    pub alignment: AlignmentPolicy,
+    pub limits: ZipLimits,
+    /// Cap on any single JSON / GeoJSON entry after decompression.
+    pub max_json_bytes: u64,
+    pub time_model: TimeModel,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self {
+            verify: Verify::Full,
+            alignment: AlignmentPolicy::default(),
+            limits: ZipLimits::default(),
+            max_json_bytes: 64 << 20,
+            time_model: TimeModel::default(),
+        }
+    }
+}
+
+impl OpenOptions {
+    /// Options for reopening an archive already verified at download time.
+    pub fn trusted_reopen() -> Self {
+        Self { verify: Verify::Index, ..Self::default() }
+    }
+}
+
+enum Backing {
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+    #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
+    Mapped(memmap2::Mmap),
+}
+
+impl Backing {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+            #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
+            Self::Mapped(map) => map,
+        }
+    }
+}
+
+/// 64-byte alignment of STORE payloads (required in 1.1+, recommended in 1.0).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AlignmentReport {
+    pub stored_entries: usize,
+    pub aligned_entries: usize,
+    pub misaligned: Vec<String>,
+}
+
+impl AlignmentReport {
+    pub fn fully_aligned(&self) -> bool {
+        self.misaligned.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentHashCheck {
+    Verified,
+    /// The manifest has no `content_hash` (allowed in 1.0).
+    Absent,
+    /// Present, but verification was skipped or needs [`Verify::Full`].
+    NotChecked,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerificationReport {
+    pub mode: Verify,
+    pub content_hash: ContentHashCheck,
+    pub entries_hashed: usize,
+    pub bytes_hashed: u64,
+    /// Archive members the manifest's checksum table does not cover.
+    pub unlisted_entries: Vec<String>,
+}
+
+/// A zero-copy view of one GLB inside the archive.
+#[derive(Debug, Clone, Copy)]
+pub struct GlbSlice<'a> {
+    pub bytes: &'a [u8],
+    /// Offset of `bytes` in the archive file.
+    pub file_offset: u64,
+    /// `file_offset % 64 == 0`.
+    pub aligned: bool,
+    /// Total length the GLB header declares.
+    pub declared_len: u32,
+}
+
+pub struct LoadedPackage {
+    backing: Backing,
+    archive: ArchiveIndex,
+    manifest: Manifest,
+    levels: Levels,
+    graph: Graph,
+    pois: PoiTable,
+    search: SearchIndex,
+    spatial: SpatialIndex,
+    projector: EnuProjector,
+    portal_nodes: Vec<Option<NodeIdx>>,
+    alignment: AlignmentReport,
+    verification: VerificationReport,
+    warnings: Vec<String>,
+    generation: u64,
+    max_json_bytes: u64,
+}
+
+impl std::fmt::Debug for LoadedPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedPackage")
+            .field("station_id", &self.manifest.station_id)
+            .field("generation", &self.generation)
+            .field("bytes", &self.backing.bytes().len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn sha256_tag(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut tag = String::with_capacity(7 + 64);
+    tag.push_str("sha256:");
+    for byte in digest {
+        tag.push(char::from_digit(u32::from(byte >> 4), 16).expect("nibble"));
+        tag.push(char::from_digit(u32::from(byte & 0xf), 16).expect("nibble"));
+    }
+    tag
+}
+
+/// `content_hash` = SHA-256 over one `"<path>:sha256:<hex>\n"` line per
+/// member, sorted by path. `manifest.json` is not a member: it carries the hash.
+pub fn content_hash_of(checksums: &BTreeMap<String, String>) -> String {
+    let mut canonical = String::new();
+    for (path, sum) in checksums {
+        canonical.push_str(path);
+        canonical.push(':');
+        canonical.push_str(sum);
+        canonical.push('\n');
+    }
+    sha256_tag(canonical.as_bytes())
+}
+
+/// Hashes members on demand and remembers which ones are done.
+struct Verifier<'a> {
+    mode: Verify,
+    data: &'a [u8],
+    archive: &'a ArchiveIndex,
+    max_json_bytes: u64,
+    hashed: Vec<String>,
+    bytes_hashed: u64,
+}
+
+impl<'a> Verifier<'a> {
+    fn check(&mut self, name: &str, bytes: &[u8], expected: Option<&String>) -> Result<String, PackageError> {
+        let actual = sha256_tag(bytes);
+        self.bytes_hashed += bytes.len() as u64;
+        self.hashed.push(name.to_owned());
+        match expected {
+            Some(expected) if *expected != actual => Err(PackageError::ChecksumMismatch { name: name.to_owned(), expected: expected.clone(), actual }),
+            _ => Ok(actual),
+        }
+    }
+
+    /// Reads a JSON member, hashing it when the manifest lists a checksum.
+    fn read_json(&mut self, name: &str, checksums: &BTreeMap<String, String>) -> Result<std::borrow::Cow<'a, [u8]>, PackageError> {
+        let bytes = self.archive.read(self.data, name, self.max_json_bytes)?;
+        if self.mode != Verify::None {
+            if let Some(expected) = checksums.get(name) {
+                self.check(name, &bytes, Some(expected))?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Hashes every member not hashed yet; returns the full path → hash table.
+    fn hash_remaining(&mut self, checksums: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, PackageError> {
+        if let Some(missing) = checksums.keys().find(|path| self.archive.get(path).is_none()) {
+            return Err(PackageError::MissingEntry(missing.clone()));
+        }
+        let mut actual = BTreeMap::new();
+        for entry in self.archive.entries().iter().filter(|e| !e.is_dir() && e.name != MANIFEST_ENTRY) {
+            if self.hashed.contains(&entry.name) {
+                // Already matched against the manifest's value.
+                if let Some(sum) = checksums.get(&entry.name) {
+                    actual.insert(entry.name.clone(), sum.clone());
+                    continue;
+                }
+            }
+            let sum = match entry.method {
+                Method::Stored => {
+                    let bytes = self.archive.stored(self.data, &entry.name)?;
+                    self.check(&entry.name, bytes, checksums.get(&entry.name))?
+                }
+                Method::Deflated => {
+                    let bytes = self.archive.read(self.data, &entry.name, u64::MAX)?;
+                    self.check(&entry.name, &bytes, checksums.get(&entry.name))?
+                }
+            };
+            actual.insert(entry.name.clone(), sum);
+        }
+        Ok(actual)
+    }
+}
+
+impl LoadedPackage {
+    /// Maps `path` read-only and opens it.
+    ///
+    /// The caller must uphold ADR-02's storage contract: package files are
+    /// immutable and content-addressed, never truncated or rewritten in place
+    /// while open.
+    #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
+    pub fn open_mmap(path: impl AsRef<std::path::Path>, options: &OpenOptions) -> Result<Self, PackageError> {
+        let file = std::fs::File::open(path)?;
+        // SAFETY: the mapping is read-only and private to this handle. Its
+        // contents stay valid as long as nothing truncates or rewrites the
+        // file, which the immutable `<sha256>.knznav` storage contract
+        // guarantees; the map lives exactly as long as the `LoadedPackage`
+        // that hands out slices of it.
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        Self::load(Backing::Mapped(map), options)
+    }
+
+    /// Opens an archive held in shared memory without copying it.
+    pub fn from_bytes(bytes: Arc<[u8]>, options: &OpenOptions) -> Result<Self, PackageError> {
+        Self::load(Backing::Shared(bytes), options)
+    }
+
+    /// Opens an archive the caller hands over, without copying it. For
+    /// hosts that already hold the bytes in an owned buffer (a WASM fetch,
+    /// a copy made at an FFI boundary).
+    pub fn from_vec(bytes: Vec<u8>, options: &OpenOptions) -> Result<Self, PackageError> {
+        Self::load(Backing::Owned(bytes), options)
+    }
+
+    /// Opens an archive from a borrowed buffer. The buffer is copied once so
+    /// the package can outlive it; prefer [`from_bytes`](Self::from_bytes) or
+    /// [`open_mmap`](Self::open_mmap) for large archives.
+    pub fn from_slice(bytes: &[u8], options: &OpenOptions) -> Result<Self, PackageError> {
+        Self::load(Backing::Shared(Arc::from(bytes)), options)
+    }
+
+    fn load(backing: Backing, options: &OpenOptions) -> Result<Self, PackageError> {
+        let data = backing.bytes();
+        let archive = ArchiveIndex::parse(data, options.limits)?;
+        let mut verifier =
+            Verifier { mode: options.verify, data, archive: &archive, max_json_bytes: options.max_json_bytes, hashed: Vec::new(), bytes_hashed: 0 };
+        let mut warnings = Vec::new();
+
+        let manifest = Manifest::parse(&archive.read(data, MANIFEST_ENTRY, options.max_json_bytes)?)?;
+        let checksums = &manifest.checksums;
+
+        let mut alignment = AlignmentReport::default();
+        for entry in archive.entries().iter().filter(|e| e.method == Method::Stored && !e.is_dir()) {
+            alignment.stored_entries += 1;
+            if entry.is_store_aligned() {
+                alignment.aligned_entries += 1;
+            } else if manifest.schema_version.is_v1_1_plus() && options.alignment == AlignmentPolicy::RequireForV1_1 {
+                return Err(PackageError::Misaligned { name: entry.name.clone(), payload_offset: entry.data_offset });
+            } else {
+                alignment.misaligned.push(entry.name.clone());
+            }
+        }
+        if !alignment.fully_aligned() {
+            warnings.push(format!("{} STORE entr(ies) are not 64-byte aligned", alignment.misaligned.len()));
+        }
+
+        let mut levels = Levels::from_floors(&manifest.floors);
+        let projector = EnuProjector::new(manifest.anchor, manifest.frame);
+        let graph = {
+            let bytes = verifier.read_json(&manifest.entries.network_graph, checksums)?;
+            Graph::build(&manifest.entries.network_graph, &bytes, &projector, &mut levels, options.time_model, &mut warnings)?
+        };
+        let pois = {
+            let bytes = verifier.read_json(&manifest.entries.poi_index, checksums)?;
+            PoiTable::build(&manifest.entries.poi_index, &bytes, &graph, &levels, &projector, &mut warnings)?
+        };
+
+        // Mesh references must resolve to zero-copy GLBs; a missing mesh
+        // degrades rendering but not routing, so it is a warning.
+        let mut meshes: Vec<&str> = levels.groups().iter().map(|g| g.glb_path.as_str()).filter(|p| !p.is_empty()).collect();
+        meshes.extend(manifest.entries.circulation_glb.as_deref());
+        meshes.extend(manifest.entries.context_glb.as_deref());
+        for path in meshes {
+            match archive.get(path) {
+                None => warnings.push(format!("mesh missing from archive: {path}")),
+                Some(entry) if entry.method != Method::Stored => warnings.push(format!("mesh is compressed, no zero-copy access: {path}")),
+                Some(_) => {
+                    glb_slice(&archive, data, path)?;
+                }
+            }
+        }
+
+        let mut content_hash = match &manifest.content_hash {
+            None => ContentHashCheck::Absent,
+            Some(_) => ContentHashCheck::NotChecked,
+        };
+        let mut unlisted_entries: Vec<String> = Vec::new();
+        if options.verify != Verify::None {
+            let table = if options.verify == Verify::Full {
+                let actual = verifier.hash_remaining(checksums)?;
+                unlisted_entries = actual.keys().filter(|path| !checksums.contains_key(*path)).cloned().collect();
+                // The manifest's table is what the exporter hashed; every
+                // row of it was just checked against the archive.
+                Some(if checksums.is_empty() { actual } else { checksums.clone() })
+            } else {
+                (!checksums.is_empty()).then(|| checksums.clone())
+            };
+            if let (Some(expected), Some(table)) = (&manifest.content_hash, table) {
+                let actual = content_hash_of(&table);
+                if *expected != actual {
+                    return Err(PackageError::ContentHashMismatch { expected: expected.clone(), actual });
+                }
+                content_hash = ContentHashCheck::Verified;
+            }
+        }
+        if !unlisted_entries.is_empty() && !checksums.is_empty() {
+            warnings.push(format!("{} archive member(s) have no checksum in the manifest", unlisted_entries.len()));
+        }
+        let verification = VerificationReport {
+            mode: options.verify,
+            content_hash,
+            entries_hashed: verifier.hashed.len(),
+            bytes_hashed: verifier.bytes_hashed,
+            unlisted_entries,
+        };
+
+        let search = SearchIndex::build(&pois);
+        let spatial = SpatialIndex::build(&graph, &levels);
+        let portal_nodes = manifest
+            .portals
+            .iter()
+            .map(|portal| {
+                let level = levels.index_of(&portal.level_id)?;
+                let [x, y, _] = projector.to_enu(portal.lon, portal.lat, portal.z_m);
+                spatial.nearest(&graph, &levels, (x as f32, y as f32), level, LevelScope::Floor, PORTAL_SNAP_RADIUS_M).map(|snap| snap.node)
+            })
+            .collect::<Vec<_>>();
+        let unbound = portal_nodes.iter().filter(|n| n.is_none()).count();
+        if unbound > 0 {
+            warnings.push(format!("{unbound} portal(s) could not be bound to a graph node"));
+        }
+
+        Ok(Self {
+            archive,
+            manifest,
+            levels,
+            graph,
+            pois,
+            search,
+            spatial,
+            projector,
+            portal_nodes,
+            alignment,
+            verification,
+            warnings,
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            max_json_bytes: options.max_json_bytes,
+            backing,
+        })
+    }
+
+    /// Process-unique, monotonically increasing load counter: the first half
+    /// of every result [`Fence`](crate::routing::Fence).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The whole archive, as mapped or shared.
+    pub fn bytes(&self) -> &[u8] {
+        self.backing.bytes()
+    }
+
+    /// True when the archive is a file mapping rather than heap memory.
+    pub fn is_memory_mapped(&self) -> bool {
+        match self.backing {
+            Backing::Shared(_) | Backing::Owned(_) => false,
+            #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
+            Backing::Mapped(_) => true,
+        }
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    pub fn levels(&self) -> &Levels {
+        &self.levels
+    }
+
+    pub fn graph(&self) -> &Graph {
+        &self.graph
+    }
+
+    pub fn pois(&self) -> &PoiTable {
+        &self.pois
+    }
+
+    pub fn search_index(&self) -> &SearchIndex {
+        &self.search
+    }
+
+    pub fn archive(&self) -> &ArchiveIndex {
+        &self.archive
+    }
+
+    pub fn projector(&self) -> &EnuProjector {
+        &self.projector
+    }
+
+    pub fn alignment(&self) -> &AlignmentReport {
+        &self.alignment
+    }
+
+    pub fn verification(&self) -> &VerificationReport {
+        &self.verification
+    }
+
+    /// Recoverable oddities found while loading.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Graph node each `manifest.portals[]` entry is bound to, in manifest order.
+    pub fn portal_nodes(&self) -> &[Option<NodeIdx>] {
+        &self.portal_nodes
+    }
+
+    /// Zero-copy view of a STORE-compressed GLB. The slice points into the
+    /// archive's backing memory and lives as long as this package.
+    pub fn glb(&self, path: &str) -> Result<GlbSlice<'_>, PackageError> {
+        glb_slice(&self.archive, self.backing.bytes(), path)
+    }
+
+    /// The floor mesh for `level`; levels sharing a storey return the same slice.
+    pub fn floor_glb(&self, level: LevelIdx) -> Result<GlbSlice<'_>, PackageError> {
+        let path = &self.levels.group_of(level).glb_path;
+        if path.is_empty() {
+            return Err(PackageError::MissingEntry(format!("floor mesh for level {}", self.levels.get(level).level_id)));
+        }
+        self.glb(path)
+    }
+
+    pub fn circulation_glb(&self) -> Option<Result<GlbSlice<'_>, PackageError>> {
+        self.manifest.entries.circulation_glb.as_deref().map(|path| self.glb(path))
+    }
+
+    pub fn context_glb(&self) -> Option<Result<GlbSlice<'_>, PackageError>> {
+        self.manifest.entries.context_glb.as_deref().map(|path| self.glb(path))
+    }
+
+    /// Zero-copy bytes of any STORE entry (`.pmtiles`, `.png`, …).
+    pub fn stored(&self, path: &str) -> Result<&[u8], PackageError> {
+        self.archive.stored(self.backing.bytes(), path)
+    }
+
+    /// Bytes of a JSON / GeoJSON / SVG entry, inflated under the size cap.
+    pub fn read_text_entry(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, PackageError> {
+        self.archive.read(self.backing.bytes(), path, self.max_json_bytes)
+    }
+
+    /// Hashes every member against the manifest: `content_hash` and all
+    /// per-entry checksums. What [`Verify::Full`] does at open time.
+    pub fn verify_full(&self) -> Result<VerificationReport, PackageError> {
+        let data = self.backing.bytes();
+        let checksums = &self.manifest.checksums;
+        let mut verifier =
+            Verifier { mode: Verify::Full, data, archive: &self.archive, max_json_bytes: self.max_json_bytes, hashed: Vec::new(), bytes_hashed: 0 };
+        let actual = verifier.hash_remaining(checksums)?;
+        let content_hash = match &self.manifest.content_hash {
+            None => ContentHashCheck::Absent,
+            Some(expected) => {
+                let computed = content_hash_of(if checksums.is_empty() { &actual } else { checksums });
+                if *expected != computed {
+                    return Err(PackageError::ContentHashMismatch { expected: expected.clone(), actual: computed });
+                }
+                ContentHashCheck::Verified
+            }
+        };
+        Ok(VerificationReport {
+            mode: Verify::Full,
+            content_hash,
+            entries_hashed: verifier.hashed.len(),
+            bytes_hashed: verifier.bytes_hashed,
+            unlisted_entries: actual.keys().filter(|path| !checksums.contains_key(*path)).cloned().collect(),
+        })
+    }
+
+    /// Nearest graph node to a point in the package frame.
+    pub fn snap_xy(&self, x: f32, y: f32, level: LevelIdx, scope: LevelScope, max_distance_m: f32) -> Option<crate::routing::spatial::Snap> {
+        self.spatial.nearest(&self.graph, &self.levels, (x, y), level, scope, max_distance_m)
+    }
+
+    /// Nearest graph node to a WGS84 position.
+    pub fn snap_lon_lat(&self, lon: f64, lat: f64, level: LevelIdx, scope: LevelScope, max_distance_m: f32) -> Option<crate::routing::spatial::Snap> {
+        let [x, y, _] = self.projector.to_enu(lon, lat, self.levels.get(level).z_m);
+        self.snap_xy(x as f32, y as f32, level, scope, max_distance_m)
+    }
+}
+
+fn glb_slice<'a>(archive: &ArchiveIndex, data: &'a [u8], path: &str) -> Result<GlbSlice<'a>, PackageError> {
+    let bytes = archive.stored(data, path)?;
+    let invalid = |reason| PackageError::InvalidGlb { name: path.to_owned(), reason };
+    if bytes.len() < 12 {
+        return Err(invalid("shorter than the 12-byte GLB header"));
+    }
+    if &bytes[0..4] != b"glTF" {
+        return Err(invalid("missing glTF magic"));
+    }
+    if u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) != 2 {
+        return Err(invalid("not a glTF 2.0 binary"));
+    }
+    let declared_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if declared_len as usize > bytes.len() || declared_len < 12 {
+        return Err(invalid("declared length disagrees with the entry size"));
+    }
+    let file_offset = archive.get(path).map_or(0, |e| e.data_offset);
+    Ok(GlbSlice { bytes, file_offset, aligned: file_offset % zip::STORE_ALIGNMENT == 0, declared_len })
+}

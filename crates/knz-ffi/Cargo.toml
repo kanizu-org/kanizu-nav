@@ -1,0 +1,33 @@
+[package]
+name = "knz-ffi"
+description = "Sta.Navi combined FFI library: C ABI, UniFFI and wasm-bindgen surfaces over knz-core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+# staticlib → iOS XCFramework, cdylib → Android .so / WASM.
+# No `rlib`: Cargo skips LTO for a library that also emits one, which
+# quadruples the static library. Rust callers depend on `knz-core` instead.
+crate-type = ["staticlib", "cdylib"]
+
+[features]
+default = ["c-abi"]
+# Hand-written C ABI (`include/knz_ffi.h`). No code generator, no extra dependency.
+c-abi = []
+# Swift / Kotlin bindings (ADR-01). Scaffolding comes from proc-macros; no UDL, no build script.
+uniffi = ["dep:uniffi"]
+# JS bindings for the web target. Build with `wasm-pack build crates/knz-ffi -- --no-default-features --features wasm`.
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+knz-core = { path = "../knz-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uniffi = { version = "0.33", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[dev-dependencies]
+knz-core = { path = "../knz-core", features = ["testkit"] }
+serde_json = "1"
