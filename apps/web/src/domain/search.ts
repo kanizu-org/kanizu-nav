@@ -90,8 +90,13 @@ export function searchPois(pois: Poi[], query: string, locale: Locale, distanceO
   hits.sort((a, b) => {
     const tier = Math.round(b.score / 12) - Math.round(a.score / 12);
     if (tier !== 0) return tier;
-    // within the same relevance tier, closer wins
-    return (distanceOf?.(a.poi) ?? 0) - (distanceOf?.(b.poi) ?? 0);
+    // within the same relevance tier, closer wins (guarding Infinity - Infinity = NaN)
+    const da = distanceOf?.(a.poi) ?? 0;
+    const db = distanceOf?.(b.poi) ?? 0;
+    if (da === db) return b.score - a.score;
+    if (!Number.isFinite(da)) return !Number.isFinite(db) ? b.score - a.score : 1;
+    if (!Number.isFinite(db)) return -1;
+    return da - db;
   });
   return hits;
 }

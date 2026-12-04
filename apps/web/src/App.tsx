@@ -84,8 +84,11 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
       const s = useApp.getState();
-      if (e.key !== 'Escape' || s.menuOpen || s.opsOpen || (s.mode === 'home' && !s.mapPick) || (e.target as HTMLElement).tagName === 'INPUT') return;
+      if (s.menuOpen || (e.target as HTMLElement).tagName === 'INPUT') return;
+      if (s.opsOpen) return s.setOpsOpen(false);
+      if (s.mode === 'home' && !s.mapPick) return;
       s.back();
     };
     window.addEventListener('keydown', onKey);
@@ -118,6 +121,9 @@ export function App() {
     },
     [applyPadding],
   );
+  const onSettle = useCallback(() => {
+    window.dispatchEvent(new Event('sn:sheet-settle'));
+  }, []);
   useEffect(applyPadding, [applyPadding]);
 
   // Anything that puts new content in the panel opens it again.
@@ -158,6 +164,7 @@ export function App() {
               }
               onMove={onMove}
               onTarget={onTarget}
+              onSettle={onSettle}
             >
               <div key={mode} className="sn-swap">
                 {sheet.body}

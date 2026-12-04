@@ -4,7 +4,7 @@ import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PoiTile } from '../../icons/index.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
+import { compareCost, floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
@@ -36,7 +36,7 @@ export function HomeHeader() {
   const platforms = useMemo(() => {
     const list = station.pois.filter((p) => p.category === 'platform');
     // nearest first while we know where you are; by track number when we do not
-    return hasPosition ? list.sort((a, b) => costOf(a) - costOf(b)) : list.sort((a, b) => Number(platformParts(a, 'ja').track) - Number(platformParts(b, 'ja').track));
+    return hasPosition ? list.sort((a, b) => compareCost(costOf(a), costOf(b))) : list.sort((a, b) => Number(platformParts(a, 'ja').track) - Number(platformParts(b, 'ja').track));
   }, [station, costOf, hasPosition]);
 
   return (

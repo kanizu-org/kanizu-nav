@@ -5,7 +5,7 @@ import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
 import { useT } from '../../i18n/index.ts';
 import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../state/derived.ts';
-import { useApp, type RouteEndpoint } from '../../state/store.ts';
+import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Pill } from '../ui/Pill.tsx';
 import { OpsPanel, useElevatorStatus } from './OpsPanel.tsx';
@@ -130,19 +130,20 @@ function useEndpointNames() {
   const station = useApp((s) => s.station);
   const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
-  const mapPin = useApp((s) => s.mapPin);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const toMapPin = useApp((s) => s.toMapPin);
   const hasPosition = useHasPosition();
-  const resolve = (ep: RouteEndpoint | null): { full: string; short: string } | null => {
+  const resolve = (ep: RouteEndpoint | null, pin: MapPinData | null): { full: string; short: string } | null => {
     if (!ep) return null;
     if (ep === 'here') return hasPosition ? { full: HERE_NAME[locale], short: HERE_NAME[locale] } : null;
     if (ep === 'map') {
-      const name = mapPin ? mapPinName(station, mapPin.levelId)[locale] : null;
+      const name = pin ? mapPinName(station, pin.levelId)[locale] : null;
       return name ? { full: name, short: name } : null;
     }
     const poi = station.pois.find((p) => p.id === ep);
     return poi ? { full: poi.name[locale], short: markerLabel(poi, locale) } : null;
   };
-  return { from: resolve(routeFrom), to: resolve(routeTo), routeTo };
+  return { from: resolve(routeFrom, fromMapPin), to: resolve(routeTo, toMapPin), routeTo };
 }
 
 /**
@@ -226,7 +227,7 @@ export function NavBanner() {
   const { steps } = active.route;
   const step = steps[Math.min(stepIndex, steps.length - 1)];
   const next = steps[stepIndex + 1];
-  const tone = step.kind === 'arrive' ? 'arrive' : active.tone === 'stepfree' ? 'stepfree' : 'route';
+  const tone = step.kind === 'arrive' ? 'arrive' : active.tone;
   return (
     <div className="sn-banner" data-tone={tone} role="status" aria-live="polite">
       <StepIcon step={step} size={34} />

@@ -77,7 +77,8 @@ export interface AppState {
   pick: 'from' | 'to' | null;
   /** Non-null while the user is tapping the map to pick a route endpoint. */
   mapPick: 'from' | 'to' | null;
-  mapPin: MapPin | null;
+  fromMapPin: MapPin | null;
+  toMapPin: MapPin | null;
 
   routeFrom: RouteEndpoint;
   routeTo: RouteEndpoint | null;
@@ -178,7 +179,8 @@ export const useApp = create<AppState>((set, get) => ({
   selectedPoiId: null,
   pick: null,
   mapPick: null,
-  mapPin: null,
+  fromMapPin: null,
+  toMapPin: null,
 
   routeFrom: 'here',
   routeTo: null,
@@ -226,8 +228,11 @@ export const useApp = create<AppState>((set, get) => ({
     const s = get();
     const target = s.mapPick;
     if (!target) return;
-    const next = target === 'from' ? { routeFrom: 'map' as const } : { routeTo: 'map' as const };
-    set({ ...next, mapPin: pin, mapPick: null, mode: 'route', detent: 'half', rerouteNote: null, allowStairsPreview: false, endpointsOpen: false });
+    const next =
+      target === 'from'
+        ? { routeFrom: 'map' as const, fromMapPin: pin }
+        : { routeTo: 'map' as const, toMapPin: pin };
+    set({ ...next, mapPick: null, mode: 'route', detent: 'half', rerouteNote: null, allowStairsPreview: false, endpointsOpen: false });
   },
   setQuery: (query) => set({ query }),
   openCategory: (category) =>
@@ -245,7 +250,10 @@ export const useApp = create<AppState>((set, get) => ({
     // Tapping a POI while picking an endpoint on the map or in search resolves straight into the planner.
     const endpointTarget = s.mapPick ?? s.pick;
     if (endpointTarget) {
-      const next = endpointTarget === 'from' ? { routeFrom: id } : { routeTo: id };
+      const next =
+        endpointTarget === 'from'
+          ? { routeFrom: id, ...(s.routeTo === id ? { routeTo: null } : {}) }
+          : { routeTo: id, ...(s.routeFrom === id ? { routeFrom: 'here' as const } : {}) };
       set({ ...next, recent: s.mode === 'search' ? recent : s.recent, pick: null, mapPick: null, mode: 'route', detent: 'half', query: '', rerouteNote: null, allowStairsPreview: false, endpointsOpen: false });
       return;
     }
@@ -295,8 +303,18 @@ export const useApp = create<AppState>((set, get) => ({
   setProfile: (profile) => set({ profile, rerouteNote: null, allowStairsPreview: false }),
   swapEndpoints() {
     const s = get();
-    if (!s.routeTo || s.routeFrom === s.routeTo) return;
-    set({ routeFrom: s.routeTo, routeTo: s.routeFrom, rerouteNote: null, allowStairsPreview: false });
+    if (!s.routeTo) return;
+    if (s.routeFrom === s.routeTo) {
+      if (s.routeFrom !== 'map' || !s.fromMapPin || !s.toMapPin || s.fromMapPin.nodeId === s.toMapPin.nodeId) return;
+    }
+    set({
+      routeFrom: s.routeTo,
+      routeTo: s.routeFrom,
+      fromMapPin: s.toMapPin,
+      toMapPin: s.fromMapPin,
+      rerouteNote: null,
+      allowStairsPreview: false,
+    });
   },
   setAllowStairsPreview: (allowStairsPreview) => set({ allowStairsPreview }),
   startNav: () => set({ mode: 'nav', detent: 'peek', stepIndex: 1, follow: true, playing: false }),
@@ -311,15 +329,16 @@ export const useApp = create<AppState>((set, get) => ({
     // With a position fix the journey restarts from "here"; without one it restarts from
     // the step the traveller said they are standing at, held as a pinned map point.
     const restart =
-      s.positionAvailable || !node || s.routeTo === 'map'
-        ? { hereNodeId: fromNodeId, routeFrom: s.positionAvailable ? ('here' as const) : s.routeFrom }
-        : { mapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const };
+      !s.positionAvailable && node
+        ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
+        : { hereNodeId: fromNodeId, routeFrom: s.positionAvailable ? ('here' as const) : s.routeFrom };
     set({
       ...restart,
       blocked: s.blocked.includes(connectorId) ? s.blocked : [...s.blocked, connectorId],
       stepIndex: 1,
       playing: false,
       rerouteNote: { blockedId: connectorId },
+      allowStairsPreview: false,
     });
   },
 
@@ -329,6 +348,7 @@ export const useApp = create<AppState>((set, get) => ({
     set({
       blocked: on ? [...s.blocked, id] : s.blocked.filter((b) => b !== id),
       rerouteNote: on ? { blockedId: id } : null,
+      allowStairsPreview: false,
     });
   },
   resetDemo() {
@@ -376,6 +396,9 @@ export const useApp = create<AppState>((set, get) => ({
       selectedPoiId: null,
       routeTo: null,
       routeFrom: 'here',
+      fromMapPin: null,
+      toMapPin: null,
+      allowStairsPreview: false,
       category: null,
       query: '',
       blocked: [],
@@ -397,6 +420,9 @@ export const useApp = create<AppState>((set, get) => ({
       selectedPoiId: null,
       routeTo: null,
       routeFrom: 'here',
+      fromMapPin: null,
+      toMapPin: null,
+      allowStairsPreview: false,
       category: null,
       query: '',
       blocked: [],

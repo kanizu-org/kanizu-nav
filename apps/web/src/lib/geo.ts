@@ -22,7 +22,9 @@ export function wgs84ToEcef(lonDeg: number, latDeg: number, h: number): [number,
   return [(n + h) * cosPhi * Math.cos(lam), (n + h) * cosPhi * Math.sin(lam), (n * (1 - E2) + h) * sinPhi];
 }
 
-export function makeEnuProjector(anchor: Anchor) {
+export type EnuFrame = 'station-local-tp' | 'ecef-enu';
+
+export function makeEnuProjector(anchor: Anchor, frame: EnuFrame = 'station-local-tp') {
   const lam0 = (anchor.lon * Math.PI) / 180;
   const phi0 = (anchor.lat * Math.PI) / 180;
   const sinLam0 = Math.sin(lam0);
@@ -30,7 +32,10 @@ export function makeEnuProjector(anchor: Anchor) {
   const sinPhi0 = Math.sin(phi0);
   const cosPhi0 = Math.cos(phi0);
   const [x0, y0, z0] = wgs84ToEcef(anchor.lon, anchor.lat, anchor.elev_m);
-  /** Returns [east_m, north_m, up_m]; `up` follows station datum, not the ECEF tangent drop. */
+  /**
+   * Returns [east_m, north_m, up_m].
+   * Default `'station-local-tp'` preserves `zM - anchor.elev_m`; `'ecef-enu'` uses ellipsoidal ENU `up`.
+   */
   return (lon: number, lat: number, zM: number): [number, number, number] => {
     const [x, y, z] = wgs84ToEcef(lon, lat, zM);
     const dx = x - x0;
@@ -38,6 +43,7 @@ export function makeEnuProjector(anchor: Anchor) {
     const dz = z - z0;
     const east = -sinLam0 * dx + cosLam0 * dy;
     const north = -sinPhi0 * cosLam0 * dx - sinPhi0 * sinLam0 * dy + cosPhi0 * dz;
-    return [east, north, zM - anchor.elev_m];
+    const up = frame === 'ecef-enu' ? cosPhi0 * cosLam0 * dx + cosPhi0 * sinLam0 * dy + sinPhi0 * dz : zM - anchor.elev_m;
+    return [east, north, up];
   };
 }

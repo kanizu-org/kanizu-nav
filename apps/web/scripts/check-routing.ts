@@ -7,11 +7,15 @@
  *     or escalators, and returns null when every elevator on the way is out.
  */
 import { sakuramachiCentral } from '../src/data/sakuramachi.ts';
-import { findRoute } from '../src/domain/routing.ts';
+import { findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
+import { searchPois } from '../src/domain/search.ts';
 import { graphV1Schema, manifestV1Schema } from '../src/knznav/schema.ts';
+import { makeEnuProjector } from '../src/lib/geo.ts';
+import { compareCost, sortPois } from '../src/state/derived.ts';
+import { useApp } from '../src/state/store.ts';
 import type { Rect } from '../src/data/plan.ts';
-import type { RouteProfile } from '../src/domain/types.ts';
+import type { NavGraph, RouteProfile } from '../src/domain/types.ts';
 
 const { station, plan } = sakuramachiCentral();
 const { graph } = station;
@@ -195,10 +199,122 @@ if (
 ) {
   fail('v1.1 graph with additive fields should pass zod validation');
 }
-if (graphV1Schema.safeParse({ nodes: [], edges: [{ id: 0, from: 0, to: 1, cost_m: -5, step_free: true, one_way: false }] }).success) {
+if (manifestV1Schema.safeParse({ ...baseManifest, schema_version: undefined }).success) fail('manifest without schema_version must fail');
+if (manifestV1Schema.safeParse({ ...baseManifest, schema_version: '2.0' }).success) fail('manifest with schema_version 2.0 must fail');
+if (manifestV1Schema.safeParse({ ...baseManifest, schema_version: '1.01' }).success) fail('manifest with leading-zero minor version must fail');
+if (graphV1Schema.safeParse({ nodes: [], edges: [] }).success) fail('graph without schema_version must fail');
+if (graphV1Schema.safeParse({ schema_version: '2.0', nodes: [], edges: [] }).success) fail('graph with schema_version 2.0 must fail');
+if (graphV1Schema.safeParse({ schema_version: '1.0', nodes: [], edges: [{ id: 0, from: 0, to: 1, cost_m: -5, step_free: true, one_way: false }] }).success) {
   fail('negative edge cost_m must fail');
 }
 if (!failures) console.log('  ✓ v1.0 & v1.1 manifest/graph schemas validated');
+
+console.log('\n7. graph-derived A* heuristic admissibility');
+{
+  const beforeAstar = failures;
+  const emptyIdx = indexGraph({ nodes: [], edges: [] });
+  if (emptyIdx.hScale !== 0) fail(`empty graph hScale should be 0, got ${emptyIdx.hScale}`);
+
+  // A graph where an edge costs 0.1 * dist3D: a hard-coded 0.6 heuristic over-estimates
+  // and picks the suboptimal direct edge (cost 50) instead of 0→2→1 (cost 25).
+  const lowCostGraph: NavGraph = {
+    nodes: [
+      { id: 0, x: 0, y: 0, z: 0, levelId: '1F', kind: 'walk' },
+      { id: 1, x: 100, y: 0, z: 0, levelId: '1F', kind: 'walk' },
+      { id: 2, x: -50, y: 0, z: 0, levelId: '1F', kind: 'walk' },
+    ],
+    edges: [
+      { id: 0, from: 0, to: 1, costM: 50, stepFree: true, oneWay: false, fareGate: false, connector: null },
+      { id: 1, from: 0, to: 2, costM: 10, stepFree: true, oneWay: false, fareGate: false, connector: null },
+      { id: 2, from: 2, to: 1, costM: 15, stepFree: true, oneWay: false, fareGate: false, connector: null },
+    ],
+  };
+  const idx = indexGraph(lowCostGraph);
+  if (Math.abs(idx.hScale - 0.1) > 1e-9) fail(`expected hScale 0.1, got ${idx.hScale}`);
+  const opt = findRoute(lowCostGraph, 0, 1, { profile: 'fastest' });
+  if (!opt || opt.costM !== 25 || opt.hops.length !== 2) {
+    fail(`expected optimal path cost 25 in 2 hops, got ${opt ? `cost ${opt.costM} in ${opt.hops.length} hops` : 'null'}`);
+  }
+  if (failures === beforeAstar) console.log('  ✓ admissible hScale keeps A* optimal on low-cost graphs');
+}
+
+console.log('\n8. ENU frames (station-local-tp vs ecef-enu)');
+{
+  const beforeEnu = failures;
+  const anchor = { lon: 141.25, lat: 34.25, elev_m: 12 };
+  const tp = makeEnuProjector(anchor, 'station-local-tp');
+  const ecef = makeEnuProjector(anchor, 'ecef-enu');
+
+  const [e0, n0, u0Tp] = tp(anchor.lon, anchor.lat, 22);
+  const [e1, n1, u0Ecef] = ecef(anchor.lon, anchor.lat, 22);
+  if (Math.hypot(e0, n0) > 1e-6 || Math.abs(u0Tp - 10) > 1e-6) fail('station-local-tp at anchor height mismatch');
+  if (Math.hypot(e1, n1) > 1e-6 || Math.abs(u0Ecef - 10) > 1e-6) fail('ecef-enu at anchor height mismatch');
+
+  // ~9.2 km east at constant height: station-local-tp keeps up=0, ecef-enu reflects ellipsoid drop (~-6.6 m).
+  const [eastTp, northTp, upTp] = tp(anchor.lon + 0.1, anchor.lat, anchor.elev_m);
+  const [eastEcef, northEcef, upEcef] = ecef(anchor.lon + 0.1, anchor.lat, anchor.elev_m);
+  const horizDistSq = eastEcef * eastEcef + northEcef * northEcef;
+  const approxDrop = -horizDistSq / (2 * 6378137);
+  if (Math.abs(upTp) > 1e-9) fail(`station-local-tp expected up=0, got ${upTp}`);
+  if (Math.abs(eastTp - eastEcef) > 1e-6 || Math.abs(northTp - northEcef) > 1e-6) fail('east/north should match between frames');
+  if (upEcef >= -1 || Math.abs(upEcef - approxDrop) > 0.25) fail(`ecef-enu expected up ≈ ${approxDrop.toFixed(2)} m, got ${upEcef.toFixed(2)} m`);
+  if (failures === beforeEnu) console.log(`  ✓ station-local-tp (up=${upTp.toFixed(3)} m) vs ecef-enu (up=${upEcef.toFixed(2)} m at 9.2 km)`);
+}
+
+console.log('\n9. map-origin + map-dest, swap, rerouteAround & Infinity comparators');
+{
+  const beforeStore = failures;
+  const nA = graph.nodes[0];
+  const nB = graph.nodes[Math.min(5, graph.nodes.length - 1)];
+  const pinA = { nodeId: nA.id, levelId: nA.levelId, x: nA.x, y: nA.y, z: nA.z };
+  const pinB = { nodeId: nB.id, levelId: nB.levelId, x: nB.x, y: nB.y, z: nB.z };
+
+  useApp.getState().resetDemo();
+  useApp.getState().startMapPick('from');
+  useApp.getState().resolveMapPoint(pinA);
+  useApp.getState().startMapPick('to');
+  useApp.getState().resolveMapPoint(pinB);
+
+  let s = useApp.getState();
+  if (s.routeFrom !== 'map' || s.routeTo !== 'map') fail('expected map→map endpoints');
+  if (s.fromMapPin?.nodeId !== pinA.nodeId || s.toMapPin?.nodeId !== pinB.nodeId) fail('fromMapPin and toMapPin should remain independent');
+
+  useApp.getState().swapEndpoints();
+  s = useApp.getState();
+  if (s.fromMapPin?.nodeId !== pinB.nodeId || s.toMapPin?.nodeId !== pinA.nodeId) fail('swapEndpoints should swap fromMapPin and toMapPin');
+
+  // No-GPS rerouteAround while routeTo === 'map' must set fromMapPin without clobbering toMapPin and reset allowStairsPreview
+  useApp.setState({ positionAvailable: false, allowStairsPreview: true });
+  const nC = graph.nodes[Math.min(10, graph.nodes.length - 1)];
+  useApp.getState().rerouteAround('EV-A', nC.id);
+  s = useApp.getState();
+  if (s.routeFrom !== 'map' || s.fromMapPin?.nodeId !== nC.id) fail('No-GPS rerouteAround should pin fromMapPin');
+  if (s.toMapPin?.nodeId !== pinA.nodeId) fail('No-GPS rerouteAround must preserve toMapPin');
+  if (s.allowStairsPreview) fail('rerouteAround must reset allowStairsPreview');
+
+  useApp.setState({ allowStairsPreview: true });
+  useApp.getState().toggleBlocked('EV-B');
+  if (useApp.getState().allowStairsPreview) fail('toggleBlocked must reset allowStairsPreview');
+
+  // selectPoi endpoint picking guard when from === to
+  const firstPoi = station.pois[0];
+  useApp.setState({ routeFrom: firstPoi.id, routeTo: null, pick: 'to', mode: 'search' });
+  useApp.getState().selectPoi(firstPoi.id);
+  s = useApp.getState();
+  if (s.routeFrom === s.routeTo) fail('selectPoi endpoint picking must not leave from === to');
+
+  // Infinity-safe cost comparators
+  if (compareCost(Infinity, Infinity) !== 0 || compareCost(10, Infinity) >= 0 || compareCost(Infinity, 10) <= 0) {
+    fail('compareCost must guard Infinity without NaN');
+  }
+  const sortedInf = sortPois(station.pois.slice(0, 5), 'near', () => Infinity, 'en');
+  const searchedInf = searchPois(station.pois, 'Track', 'en', () => Infinity);
+  if (sortedInf.length !== 5 || searchedInf.length === 0) fail('Infinity cost sorting/searching failed');
+
+  useApp.getState().resetDemo();
+  useApp.getState().goHome();
+  if (failures === beforeStore) console.log('  ✓ map pins, swap, rerouteAround, safety resets, and Infinity comparators passed');
+}
 
 console.log(failures ? `\n${failures} failure(s)\n` : '\nAll checks passed.\n');
 process.exit(failures ? 1 : 0);

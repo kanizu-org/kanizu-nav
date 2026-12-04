@@ -144,7 +144,7 @@ export function DetailHeader() {
       )}
 
       <div className="flex items-center gap-2 mt-3.5">
-        <Button className="flex-1" onClick={() => planRoute(poi.id)} disabled={!Number.isFinite(cost)}>
+        <Button className="flex-1" onClick={() => planRoute(poi.id)} disabled={hasPosition && !Number.isFinite(cost)}>
           <Navigation size={18} strokeWidth={2.4} fill="currentColor" aria-hidden />
           {t('goHere')}
           {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}

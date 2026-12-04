@@ -3,7 +3,7 @@ import { buildGuidance, type GuidedRoute } from '../domain/guidance.ts';
 import { lockerFree, openState } from '../domain/format.ts';
 import { costsFrom, findRoute } from '../domain/routing.ts';
 import type { L10n, Poi, RouteProfile, Station } from '../domain/types.ts';
-import { useApp, type CategoryKey, type Filters, type RouteEndpoint, type SortKey } from './store.ts';
+import { useApp, type CategoryKey, type Filters, type MapPin, type RouteEndpoint, type SortKey } from './store.ts';
 
 /* ───────────────────────────── walk costs ───────────────────────────── */
 
@@ -22,15 +22,18 @@ export function useHasPosition(): boolean {
   return useApp((s) => s.positionAvailable);
 }
 
-/** An endpoint that cannot be resolved right now: unset, or "here" with no position fix. */
-const unresolved = (ep: RouteEndpoint | null, hasPosition: boolean) => !ep || (ep === 'here' && !hasPosition);
+/** An endpoint that cannot be resolved right now: unset, "here" with no fix, or "map" with no pin. */
+const unresolved = (ep: RouteEndpoint | null, hasPosition: boolean, pin: MapPin | null) =>
+  !ep || (ep === 'here' && !hasPosition) || (ep === 'map' && !pin);
 
 /** Which end of the journey the planner still has to ask for. */
 export function useRouteNeeds(): { origin: boolean; destination: boolean } {
   const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const toMapPin = useApp((s) => s.toMapPin);
   const hasPosition = useHasPosition();
-  return { origin: unresolved(routeFrom, hasPosition), destination: unresolved(routeTo, hasPosition) };
+  return { origin: unresolved(routeFrom, hasPosition, fromMapPin), destination: unresolved(routeTo, hasPosition, toMapPin) };
 }
 
 /**
@@ -112,23 +115,24 @@ export function useRouteSet(): RouteSet | null {
   const station = useApp((s) => s.station);
   const routeTo = useApp((s) => s.routeTo);
   const routeFrom = useApp((s) => s.routeFrom);
-  const mapPin = useApp((s) => s.mapPin);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const toMapPin = useApp((s) => s.toMapPin);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
   const hasPosition = useHasPosition();
   return useMemo(() => {
-    if (unresolved(routeTo, hasPosition) || unresolved(routeFrom, hasPosition)) return null;
-    const resolve = (ep: typeof routeFrom) => {
+    if (unresolved(routeTo, hasPosition, toMapPin) || unresolved(routeFrom, hasPosition, fromMapPin)) return null;
+    const resolve = (ep: RouteEndpoint, pin: MapPin | null) => {
       if (ep === 'here') return { nodeId: hereNodeId, poi: null, name: HERE_NAME };
-      if (ep === 'map' && mapPin) return { nodeId: mapPin.nodeId, poi: null, name: mapPinName(station, mapPin.levelId) };
+      if (ep === 'map') return pin ? { nodeId: pin.nodeId, poi: null, name: mapPinName(station, pin.levelId) } : null;
       const poi = station.pois.find((p) => p.id === ep) ?? null;
       return poi ? { nodeId: poi.nodeId, poi, name: poi.name } : null;
     };
-    const fromR = resolve(routeFrom) ?? { nodeId: hereNodeId, poi: null, name: HERE_NAME };
-    const toR = resolve(routeTo!);
-    if (!toR) return null;
+    const fromR = resolve(routeFrom, fromMapPin);
+    const toR = resolve(routeTo!, toMapPin);
+    if (!fromR || !toR) return null;
     return getRouteSet(station, fromR.nodeId, fromR.poi, fromR.name, toR.nodeId, toR.poi, toR.name, blocked);
-  }, [station, routeTo, routeFrom, mapPin, hereNodeId, blocked, hasPosition]);
+  }, [station, routeTo, routeFrom, fromMapPin, toMapPin, hereNodeId, blocked, hasPosition]);
 }
 
 export type RouteTone = 'route' | 'stepfree' | 'stairs';
@@ -176,11 +180,18 @@ export function applyFilters(pois: Poi[], f: Filters, activeLevel: string, now =
   });
 }
 
+export function compareCost(a: number, b: number): number {
+  if (a === b) return 0;
+  if (!Number.isFinite(a)) return !Number.isFinite(b) ? 0 : 1;
+  if (!Number.isFinite(b)) return -1;
+  return a - b;
+}
+
 export function sortPois(pois: Poi[], sort: SortKey, costOf: (p: Poi) => number, locale: 'ja' | 'en'): Poi[] {
   const list = [...pois];
   if (sort === 'name') list.sort((a, b) => a.name[locale].localeCompare(b.name[locale], locale));
-  else if (sort === 'vacancy') list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || costOf(a) - costOf(b));
-  else list.sort((a, b) => costOf(a) - costOf(b));
+  else if (sort === 'vacancy') list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || compareCost(costOf(a), costOf(b)));
+  else list.sort((a, b) => compareCost(costOf(a), costOf(b)));
   return list;
 }
 
@@ -242,7 +253,10 @@ export function useRerouteInfo(active: ActiveRoute | null): { blockedId: string;
       blocked: new Set(blocked.filter((b) => b !== note.blockedId)),
     });
     if (!without?.hops.some((h) => h.edge.connectorId === note.blockedId)) return null;
-    const via = active.route.summary.connectors.find((c) => c.kind === 'elevator' && c.connectorId)?.connectorId;
+    const prevElevators = new Set(
+      without.hops.filter((h) => h.edge.connector === 'elevator' && h.edge.connectorId).map((h) => h.edge.connectorId!),
+    );
+    const via = active.route.summary.connectors.find((c) => c.kind === 'elevator' && c.connectorId && !prevElevators.has(c.connectorId))?.connectorId;
     return { blockedId: note.blockedId, via };
   }, [note, active, set, blocked, station]);
 }

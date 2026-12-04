@@ -59,8 +59,10 @@ export function MarkersLayer() {
   const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
   const mapPick = useApp((s) => s.mapPick);
-  const mapPin = useApp((s) => s.mapPin);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const toMapPin = useApp((s) => s.toMapPin);
   const hereNodeId = useApp((s) => s.hereNodeId);
+  const stepIndex = useApp((s) => s.stepIndex);
   const blocked = useApp((s) => s.blocked);
   const hasPosition = useHasPosition();
   const { selectPoi, setActiveLevel, setFollow } = useApp.getState();
@@ -79,19 +81,19 @@ export function MarkersLayer() {
 
   const pinPos = useMemo(() => {
     if (pinPoi) return { x: pinPoi.x, y: pinPoi.y, levelId: pinPoi.levelId, label: markerLabel(pinPoi, locale), id: pinPoi.id };
-    if (routing && routeTo === 'map' && mapPin) {
-      return { x: mapPin.x, y: mapPin.y, levelId: mapPin.levelId, label: mapPinName(station, mapPin.levelId)[locale], id: 'map-dest' };
+    if (routing && routeTo === 'map' && toMapPin) {
+      return { x: toMapPin.x, y: toMapPin.y, levelId: toMapPin.levelId, label: mapPinName(station, toMapPin.levelId)[locale], id: 'map-dest' };
     }
     return null;
-  }, [pinPoi, routing, routeTo, mapPin, station, locale]);
+  }, [pinPoi, routing, routeTo, toMapPin, station, locale]);
 
   const originPos = useMemo(() => {
     if (!routing || !active) return null;
     if (routeFrom === 'here') return null;
-    if (routeFrom === 'map' && mapPin) return { x: mapPin.x, y: mapPin.y, levelId: mapPin.levelId };
+    if (routeFrom === 'map' && fromMapPin) return { x: fromMapPin.x, y: fromMapPin.y, levelId: fromMapPin.levelId };
     const p = station.pois.find((x) => x.id === routeFrom);
     return p ? { x: p.x, y: p.y, levelId: p.levelId } : null;
-  }, [routing, active, routeFrom, mapPin, station]);
+  }, [routing, active, routeFrom, fromMapPin, station]);
 
   const markers = useMemo(() => {
     if (routing) return [];
@@ -115,6 +117,7 @@ export function MarkersLayer() {
 
   const here = useMemo(() => station.graph.nodes.find((n) => n.id === hereNodeId) ?? null, [station, hereNodeId]);
   const floorsDesc = useMemo(() => [...station.floors].sort((a, b) => b.zM - a.zM), [station]);
+  const currentStep = active ? active.route.steps[Math.min(stepIndex, active.route.steps.length - 1)] : null;
 
   const markerEls = useRef(new Map<string, HTMLButtonElement>());
   const edgeEls = useRef(new Map<string, HTMLButtonElement>());
@@ -128,8 +131,8 @@ export function MarkersLayer() {
   const originRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
 
-  const scene = useRef({ markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode });
-  scene.current = { markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode };
+  const scene = useRef({ markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode, currentStep });
+  scene.current = { markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode, currentStep };
 
   const update = useCallback(() => {
     const engine = engineRef.current;
@@ -178,8 +181,11 @@ export function MarkersLayer() {
     const uy0 = nav ? navState.y : (s.here?.y ?? 0);
     const uz0 = nav ? navState.z : (s.here?.z ?? 0);
     // In plan view the dot belongs to one floor; in 3D it shows on any floor that is drawn.
-    const puckShown = nav || (s.hasPosition && (is3d ? uz0 <= activeZ + 0.1 || engine.getExplode() > 1.12 : s.here?.levelId === s.activeLevel));
-    if (place(puckRef.current, ux0, uy0, uz0, 1.2, !!s.here && puckShown)) {
+    const puckOnFloor = is3d
+      ? uz0 <= activeZ + 0.1 || engine.getExplode() > 1.12
+      : (nav ? s.currentStep?.levelId : s.here?.levelId) === s.activeLevel;
+    const puckShown = (nav || s.hasPosition) && puckOnFloor;
+    if (place(puckRef.current, ux0, uy0, uz0, 1.2, (nav || !!s.here) && puckShown)) {
       const ux = out.x;
       const uy = out.y;
       taken.push(around(ux, uy, 14));
@@ -324,10 +330,12 @@ export function MarkersLayer() {
       raf = requestAnimationFrame(update);
     };
     window.addEventListener('resize', kick);
+    window.addEventListener('sn:sheet-settle', kick);
     document.addEventListener('transitionend', kick);
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', kick);
+      window.removeEventListener('sn:sheet-settle', kick);
       document.removeEventListener('transitionend', kick);
     };
   }, [update]);

@@ -619,6 +619,8 @@ button {
   transition: background-color var(--sn-dur-base) ease;
 }
 .sn-banner[data-tone='stepfree'] { background: var(--sn-color-stepfree); }
+.sn-banner[data-tone='stairs'] { background: var(--sn-color-warn-fill); color: var(--sn-color-ink); }
+.sn-banner[data-tone='stairs'] .sn-banner__detail .sn-pill { background: rgb(21 24 28 / 0.14); }
 .sn-banner[data-tone='arrive'] { background: var(--sn-color-ink); }
 .sn-banner__title { font: var(--sn-text-title); font-size: 1.1875rem; letter-spacing: var(--sn-tracking-title); }
 .sn-banner__detail { font: var(--sn-text-caption); opacity: 0.9; margin-top: 2px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

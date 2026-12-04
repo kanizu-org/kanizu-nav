@@ -29,6 +29,8 @@ export interface BottomSheetProps {
   onMove?(visible: number, m: SheetMetrics): void;
   /** Where the sheet is heading — the map pads its camera to this without waiting for the spring. */
   onTarget?(visible: number, m: SheetMetrics): void;
+  /** Called once the sheet spring comes to rest at its target detent. */
+  onSettle?(): void;
 }
 
 /**
@@ -43,7 +45,7 @@ export interface BottomSheetProps {
  *  scroll   at "full" the body scrolls natively; a downward pull from scrollTop 0 hands the
  *           gesture back to the sheet. Below "full" the body never scrolls — it drags.
  */
-export function BottomSheet({ detent, onDetentChange, topInset, header, children, contentKey, label, handleLabel, onMove, onTarget }: BottomSheetProps) {
+export function BottomSheet({ detent, onDetentChange, topInset, header, children, contentKey, label, handleLabel, onMove, onTarget, onSettle }: BottomSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
   const grabRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -52,8 +54,8 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
 
   const metrics = useRef<SheetMetrics>({ peek: 160, half: 340, full: 600, viewport: 800 });
   const detentRef = useRef(detent);
-  const cb = useRef({ onMove, onTarget, onDetentChange });
-  cb.current = { onMove, onTarget, onDetentChange };
+  const cb = useRef({ onMove, onTarget, onDetentChange, onSettle });
+  cb.current = { onMove, onTarget, onDetentChange, onSettle };
   const release = useRef<{ velocity: number } | null>(null);
   const first = useRef(true);
 
@@ -79,11 +81,16 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     if (first.current) {
       first.current = false;
       s.set(target);
+      cb.current.onSettle?.();
       return;
     }
-    if (Math.abs(s.value - target) < 0.5 && !rel) return s.set(target);
+    if (Math.abs(s.value - target) < 0.5 && !rel) {
+      s.set(target);
+      cb.current.onSettle?.();
+      return;
+    }
     const config = prefersReducedMotion() ? SPRING.reduced : rel && Math.abs(rel.velocity) > 500 ? SPRING.flick : SPRING.settle;
-    s.to(target, { velocity: rel?.velocity ?? 0, config });
+    s.to(target, { velocity: rel?.velocity ?? 0, config, onRest: () => cb.current.onSettle?.() });
   }, []);
 
   const measure = useCallback(() => {

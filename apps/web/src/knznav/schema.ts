@@ -144,7 +144,7 @@ const graphEdgeSchema = z.object({
 });
 
 export const graphV1Schema = z.object({
-  schema_version: z.string().regex(SCHEMA_VERSION_RE, 'must be 1.x').optional(),
+  schema_version: z.string().regex(SCHEMA_VERSION_RE, 'must be 1.x (e.g. "1.0" or "1.1")'),
   nodes: z.array(graphNodeSchema),
   edges: z.array(graphEdgeSchema),
 });

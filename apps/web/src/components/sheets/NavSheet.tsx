@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Pause, Play } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Pause, Play, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { formatMetres } from '../../domain/format.ts';
 import type { RouteStep } from '../../domain/guidance.ts';
@@ -70,7 +70,7 @@ export function NavBody() {
   const { t, locale } = useT();
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
-  const { setStep, rerouteAround } = useApp.getState();
+  const { setStep, rerouteAround, setAllowStairsPreview } = useApp.getState();
   if (!active) return null;
 
   const reroute = (step: RouteStep) => {
@@ -80,8 +80,19 @@ export function NavBody() {
 
   return (
     <div className="grid gap-2">
-      <div className="px-4 empty:hidden">
+      <div className="px-4 grid gap-2 empty:hidden">
         <RerouteNotice active={active} />
+        {active.stairsPreview && (
+          <div className="sn-notice sn-notice--warn" role="alert">
+            <TriangleAlert size={20} strokeWidth={2.3} aria-hidden />
+            <span>
+              <b>{t('stairsWarning')}</b>
+              <button type="button" className="sn-link block mt-1" onClick={() => setAllowStairsPreview(false)}>
+                {t('backToStepFree')}
+              </button>
+            </span>
+          </div>
+        )}
       </div>
       <section>
         <h2 className="sn-sec__title px-4 mt-1">{t('stepList')}</h2>

@@ -73,7 +73,7 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
     throw new Error(formatValidationError('manifest.json', parsedManifest.error));
   }
   const manifest = parsedManifest.data;
-  const toEnu = makeEnuProjector(manifest.anchor);
+  const toEnu = makeEnuProjector(manifest.anchor, manifest.frame);
 
   // Sort primarily by z_m, using display_order (v1.1) and ordinal as tie-breakers.
   const floors: Floor[] = [...manifest.floors]
@@ -130,6 +130,32 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
   const rawPois = readJson(files, manifest.entries.poi_index);
   const poiList: Json[] = Array.isArray(rawPois) ? (rawPois as Json[]) : (((rawPois as Json)?.pois ?? (rawPois as Json)?.items ?? []) as Json[]);
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const floorOrder = new Map(floors.map((f, idx) => [f.levelId, idx]));
+  const sortLevelIds = (ids: Iterable<string>) =>
+    [...new Set(ids)].sort((a, b) => (floorOrder.get(a) ?? Number.MAX_SAFE_INTEGER) - (floorOrder.get(b) ?? Number.MAX_SAFE_INTEGER));
+
+  const elevatorEdgesByNode = new Map<number, NavEdge[]>();
+  const levelsByConnectorId = new Map<string, Set<string>>();
+  for (const e of edges) {
+    if (e.connector !== 'elevator') continue;
+    for (const end of [e.from, e.to]) {
+      const list = elevatorEdgesByNode.get(end) ?? [];
+      list.push(e);
+      elevatorEdgesByNode.set(end, list);
+    }
+    if (e.connectorId) {
+      let lvls = levelsByConnectorId.get(e.connectorId);
+      if (!lvls) {
+        lvls = new Set<string>();
+        levelsByConnectorId.set(e.connectorId, lvls);
+      }
+      const fromLvl = nodeById.get(e.from)?.levelId;
+      const toLvl = nodeById.get(e.to)?.levelId;
+      if (fromLvl) lvls.add(fromLvl);
+      if (toLvl) lvls.add(toLvl);
+    }
+  }
+
   const pois: Poi[] = [];
   for (const p of poiList) {
     if (!p || typeof p !== 'object') continue;
@@ -146,6 +172,17 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
     const rawCat = (str(p.category) ?? 'info').toLowerCase();
     const category = CATEGORY_MAP[rawCat] ?? 'info';
     const levelId = str(p.level_id) ?? node.levelId;
+    const incidentElev = category === 'elevator' ? elevatorEdgesByNode.get(nodeId) : undefined;
+    const connectorId = str(p.connector_id) ?? str(p.asset_id) ?? str(p.connectorId) ?? incidentElev?.find((e) => e.connectorId)?.connectorId;
+    const rawServes = Array.isArray(p.serves) ? p.serves.filter((v): v is string => typeof v === 'string' && v.length > 0) : undefined;
+    const derivedServes =
+      connectorId && levelsByConnectorId.has(connectorId)
+        ? sortLevelIds(levelsByConnectorId.get(connectorId)!)
+        : incidentElev?.length
+          ? sortLevelIds(incidentElev.flatMap((e) => [nodeById.get(e.from)?.levelId, nodeById.get(e.to)?.levelId].filter((v): v is string => !!v)))
+          : undefined;
+    const serves = rawServes?.length ? rawServes : derivedServes?.length ? derivedServes : undefined;
+    const accessible = typeof p.accessible === 'boolean' ? p.accessible : category === 'elevator' ? true : undefined;
     pois.push({
       id,
       category,
@@ -158,6 +195,9 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
       nodeId,
       unitId: str(p.unit_id),
       zone: p.paid_zone === true ? 'paid' : 'unpaid',
+      connectorId,
+      serves,
+      accessible,
       outsideStation: category === 'exit' || undefined,
       priority: num(p.priority) ?? 3,
     });
