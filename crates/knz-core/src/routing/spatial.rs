@@ -26,12 +26,17 @@ pub struct Snap {
     pub distance_m: f32,
 }
 
+/// Upper bound on the cells of one floor's grid. Node count does not bound
+/// the extent: two nodes a continent apart would otherwise ask for billions
+/// of 64 m cells.
+const MAX_GRID_CELLS: f64 = 65_536.0;
+
 #[derive(Debug, Clone, Default)]
 struct Grid {
     min: [f32; 2],
     cell_m: f32,
-    cols: u32,
-    rows: u32,
+    cols: usize,
+    rows: usize,
     offsets: Vec<u32>,
     nodes: Vec<NodeIdx>,
 }
@@ -49,23 +54,31 @@ impl Grid {
                 max[axis] = max[axis].max(p[axis]);
             }
         }
-        let (width, height) = ((max[0] - min[0]).max(1.0), (max[1] - min[1]).max(1.0));
+        // f64, so neither the extent nor its area can overflow.
+        let extent = |axis: usize| (f64::from(max[axis]) - f64::from(min[axis])).max(1.0);
+        let (width, height) = (extent(0), extent(1));
+        let area = width * height;
         // About two nodes per occupied cell on average.
-        let cell_m = (width * height * 2.0 / members.len() as f32).sqrt().clamp(2.0, 64.0);
-        let cols = (width / cell_m) as u32 + 1;
-        let rows = (height / cell_m) as u32 + 1;
+        let dense = (area * 2.0 / members.len() as f64).sqrt().clamp(2.0, 64.0);
+        // `(w/c + 1)(h/c + 1) = wh/c² + (w + h)/c + 1`: holding the first two
+        // terms to a quarter of the budget each keeps the product under it,
+        // including for a floor that is one long line.
+        let cell_m = dense.max(2.0 * (area / MAX_GRID_CELLS).sqrt()).max(4.0 * (width + height) / MAX_GRID_CELLS) as f32;
+        let cols = (width / f64::from(cell_m)) as usize + 1;
+        let rows = (height / f64::from(cell_m)) as usize + 1;
+        let cells = cols.checked_mul(rows).filter(|&cells| cells as f64 <= MAX_GRID_CELLS).expect("cell size bounds the grid");
 
-        let mut grid = Self { min, cell_m, cols, rows, offsets: vec![0; (cols * rows) as usize + 1], nodes: vec![0; members.len()] };
+        let mut grid = Self { min, cell_m, cols, rows, offsets: vec![0; cells + 1], nodes: vec![0; members.len()] };
         let cell_of = |grid: &Self, node: NodeIdx| {
             let p = graph.node_xyz(node);
             let (cx, cy) = grid.cell(p[0], p[1]);
-            (cy * grid.cols + cx) as usize
+            cy * grid.cols + cx
         };
         for &node in members {
             let cell = cell_of(&grid, node);
             grid.offsets[cell + 1] += 1;
         }
-        for i in 0..(cols * rows) as usize {
+        for i in 0..cells {
             grid.offsets[i + 1] += grid.offsets[i];
         }
         let mut cursor = grid.offsets.clone();
@@ -78,8 +91,8 @@ impl Grid {
     }
 
     /// Cell containing `(x, y)`, clamped to the grid.
-    fn cell(&self, x: f32, y: f32) -> (u32, u32) {
-        let clamp = |v: f32, n: u32| (v / self.cell_m).floor().clamp(0.0, (n - 1) as f32) as u32;
+    fn cell(&self, x: f32, y: f32) -> (usize, usize) {
+        let clamp = |v: f32, n: usize| ((v / self.cell_m).floor().max(0.0) as usize).min(n - 1);
         (clamp(x - self.min[0], self.cols), clamp(y - self.min[1], self.rows))
     }
 
@@ -105,7 +118,7 @@ impl Grid {
                     if !on_ring {
                         continue;
                     }
-                    let cell = (gy * self.cols + gx) as usize;
+                    let cell = gy * self.cols + gx;
                     for &node in &self.nodes[self.offsets[cell] as usize..self.offsets[cell + 1] as usize] {
                         if !accept(node) {
                             continue;

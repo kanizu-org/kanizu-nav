@@ -72,6 +72,9 @@ pub struct Progress {
     pub reroute_recommended: bool,
 }
 
+/// Two candidate matches this close in lateral distance count as tied.
+const TIE_M: f32 = 1e-3;
+
 #[derive(Debug, Clone)]
 pub struct RouteTracker {
     config: TrackerConfig,
@@ -96,14 +99,23 @@ impl RouteTracker {
 
         // Closest point over all segments on the observed floor, ahead of
         // (or just behind) the last matched position.
-        let mut best: Option<(f32, f64, [f32; 3])> = None;
+        let on_floor = |level: LevelIdx| fix.level.is_some_and(|observed| levels.same_floor(observed, level));
+        let mut best: Option<(f32, bool, f64, [f32; 3])> = None;
         let mut best_any_floor = f32::INFINITY;
         for i in 1..route.points.len() {
             let (p, q) = (route.points[i - 1], route.points[i]);
             let (ax, ay) = (p.xyz[0], p.xyz[1]);
             let (dx, dy) = (q.xyz[0] - ax, q.xyz[1] - ay);
             let len_sq = dx * dx + dy * dy;
-            let t = if len_sq > 1e-9 { (((fix.x - ax) * dx + (fix.y - ay) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if len_sq > 1e-9 {
+                (((fix.x - ax) * dx + (fix.y - ay) * dy) / len_sq).clamp(0.0, 1.0)
+            } else if on_floor(q.level) && !on_floor(p.level) {
+                // A vertical ride has no horizontal extent to project onto:
+                // the observed storey says which end the traveller is at.
+                1.0
+            } else {
+                0.0
+            };
             let matched = [ax + dx * t, ay + dy * t, p.xyz[2] + (q.xyz[2] - p.xyz[2]) * t];
             let distance = (fix.x - matched[0]).hypot(fix.y - matched[1]);
             best_any_floor = best_any_floor.min(distance);
@@ -112,16 +124,20 @@ impl RouteTracker {
             if !(floor_matches(p.level) || floor_matches(q.level)) || along < self.progress_m - self.config.backtrack_m {
                 continue;
             }
-            if best.is_none_or(|(d, ..)| distance < d) {
-                best = Some((distance, along, matched));
+            // Passes stacked over each other tie on distance; the one whose
+            // matched end is on the observed storey is where the traveller is.
+            let level_match = on_floor(if t < 0.5 { p.level } else { q.level });
+            let better = |(d, m, ..): (f32, bool, f64, [f32; 3])| if (distance - d).abs() <= TIE_M && level_match != m { level_match } else { distance < d };
+            if best.is_none_or(better) {
+                best = Some((distance, level_match, along, matched));
             }
         }
 
         let tolerance = self.config.off_route_m.max(fix.accuracy_m.unwrap_or(0.0) * self.config.accuracy_factor);
         let wrong_floor = best.is_none() && best_any_floor.is_finite();
-        let (distance, along, matched) = best.unwrap_or_else(|| {
+        let (distance, _, along, matched) = best.unwrap_or_else(|| {
             let start = route.points.first().map_or([0.0; 3], |p| p.xyz);
-            (f32::INFINITY, self.progress_m, start)
+            (f32::INFINITY, false, self.progress_m, start)
         });
         let on_route = distance <= tolerance;
         if on_route {

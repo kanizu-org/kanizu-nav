@@ -628,7 +628,7 @@ impl Graph {
         }
         if anonymous.edges > 0 {
             warnings.push(format!(
-                "{} connector/fare-gate edge(s) ({} elevator) in {} asset(s) have no asset_id, connector_id, stair_assembly_id or unit_id; \
+                "{} connector/fare-gate edge(s) ({} elevator) in {} asset(s) have no asset_id, connector_id, stair_assembly_id, unit_id or key; \
                  a server overlay cannot target them, only a session block by their derived edge:<id> key",
                 anonymous.edges, anonymous.elevator_edges, anonymous.assets
             ));
@@ -868,7 +868,8 @@ type AssetTables = (Vec<Asset>, Vec<u32>, Vec<EdgeIdx>, HashMap<Box<str>, AssetI
 /// v1.1 packages author `asset_id`; that is authoritative. v1.0 packages do
 /// not, so the fallback has to reconstruct "one physical thing":
 /// - elevator edges linked through elevator nodes form one shaft, keyed by
-///   the smallest `unit_id` in the shaft — blocking any stop blocks the car;
+///   the smallest `unit_id` in the shaft, else its smallest edge `key`, else
+///   `edge:<id>` — blocking any stop blocks the car;
 /// - other connectors and gates key on their own `unit_id`, then edge `key`,
 ///   then `edge:<id>`.
 fn assign_assets(
@@ -909,6 +910,22 @@ fn assign_assets(
             }
         }
     }
+    // A shaft with no `unit_id` anywhere is still nameable by an edge `key`,
+    // which survives a package update where `edge:<id>` does not.
+    let mut shaft_edge_key: HashMap<u32, Box<str>> = HashMap::new();
+    for (i, e) in edges.iter().enumerate() {
+        if authored_key[i].is_some() || e.connector != Some(ConnectorKind::Elevator) {
+            continue;
+        }
+        let root = shafts.find(i as u32);
+        if let (false, Some(key)) = (shaft_key.contains_key(&root), &e.key) {
+            let best = shaft_edge_key.entry(root).or_insert_with(|| key.clone());
+            if **key < **best {
+                *best = key.clone();
+            }
+        }
+    }
+    shaft_key.extend(shaft_edge_key);
 
     let mut assets: Vec<Asset> = Vec::new();
     let mut alias: HashMap<Box<str>, AssetIdx> = HashMap::new();

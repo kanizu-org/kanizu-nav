@@ -401,11 +401,11 @@ impl GraphOverlayMask {
         let Some(server) = self.server else {
             return OverlayStatus { freshness: Freshness::Missing, stale: true, generated_at_unix_ms: None, valid_until_unix_ms: None, age_ms: None };
         };
-        let age_ms = server.generated_at.map(|generated| now_unix_ms - generated);
+        let age_ms = server.generated_at.map(|generated| now_unix_ms.saturating_sub(generated));
         let freshness = match (server.generated_at, server.valid_until) {
             (None, _) | (_, None) => Freshness::Undated,
             (_, Some(until)) if now_unix_ms > until => Freshness::Expired,
-            (Some(generated), _) if now_unix_ms - generated > STALE_AFTER_MS => Freshness::TooOld,
+            (Some(generated), _) if now_unix_ms.saturating_sub(generated) > STALE_AFTER_MS => Freshness::TooOld,
             _ => Freshness::Fresh,
         };
         OverlayStatus {

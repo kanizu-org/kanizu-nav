@@ -839,6 +839,84 @@ fn a_staged_package_swaps_in_at_a_session_boundary() {
     assert_eq!(tracker.latest(), Some(rerouted.fence));
 }
 
+/// An elevator nobody gave an `asset_id` or a `unit_id` is still one named
+/// asset when its segments carry an edge `key` — and a name, unlike
+/// `edge:<id>`, is something a traveller's report can follow into the next
+/// package.
+#[test]
+fn a_key_only_elevator_shaft_is_named_and_its_block_survives_a_package_swap() {
+    let key_only = |edge_id_shift: u64| {
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        let mut keys = [Some("shaft-a-2"), None, Some("shaft-a-1")].into_iter();
+        for edge in fixture.graph["edges"].as_array_mut().unwrap() {
+            edge["id"] = json!(edge["id"].as_u64().unwrap() + edge_id_shift);
+            if edge["asset_id"] == json!("ev-a") {
+                let fields = edge.as_object_mut().unwrap();
+                fields.remove("asset_id");
+                fields.remove("unit_id");
+                if let Some(key) = keys.next().unwrap() {
+                    fields.insert("key".into(), json!(key));
+                }
+            }
+        }
+        open(&fixture)
+    };
+    let old = key_only(0);
+    let graph = old.graph();
+    let shaft = graph.resolve_asset("shaft-a-1").expect("the key names the shaft");
+    assert_eq!(graph.resolve_asset("shaft-a-2"), Some(shaft));
+    assert_eq!((&*graph.asset(shaft).key, graph.asset(shaft).authored, graph.asset(shaft).anonymous), ("shaft-a-1", false, false));
+    assert_eq!(graph.asset_edges(shaft).len(), 3, "the keyless segment rides with the shaft");
+    assert_eq!(graph.anonymous_connectors().elevator_edges, 0);
+    assert!(!old.warnings().iter().any(|w| w.contains("server overlay cannot target")));
+
+    let mut session = fresh_session(&old);
+    let req = request(&old, 100, 201, Profile::StepFree);
+    assert_eq!(assets_used(&old, &expect_route(session.route(&req, NOW_MS).unwrap())), ["shaft-a-1"]);
+    assert_eq!(session.block_asset("shaft-a-2").as_deref(), Some("shaft-a-1"));
+
+    // Every edge id changes in the update, so `edge:<id>` could not carry the report over.
+    let new = key_only(5_000);
+    assert!(session.stage_package_update(new.clone()));
+    session.commit_staged_package().expect("the staged package commits");
+    let shaft = new.graph().resolve_asset("shaft-a-1").unwrap();
+    assert!(session.mask().is_user_blocked(shaft));
+    assert_eq!(assets_used(&new, &expect_route(session.route(&req, NOW_MS).unwrap())), ["ev-b"]);
+}
+
+/// Extent, not node count, used to size the snapping grid: two nodes a
+/// continent apart asked for billions of cells.
+#[test]
+fn snapping_grid_stays_bounded_for_nodes_thousands_of_km_apart() {
+    let mut g = knz_core::testkit::GraphAuthor::new();
+    g.node(1, 0.0, 0.0, knz_core::testkit::LEVEL_1F, "walk");
+    g.node(2, 4_000_000.0, 3_000_000.0, knz_core::testkit::LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let scope = knz_core::routing::spatial::LevelScope::Floor;
+    let [a, b] = [1, 2].map(|id| pkg.graph().node_xyz(node(&pkg, id)));
+    assert!((a[0] - b[0]).hypot(a[1] - b[1]) > 3_000_000.0, "{a:?} {b:?}");
+    for (id, p) in [(1, a), (2, b)] {
+        let snap = pkg.snap_xy(p[0], p[1], f1, scope, 1.0).expect("snaps onto the node itself");
+        assert_eq!((pkg.graph().node_id(snap.node), snap.distance_m), (id, 0.0));
+        let snap = pkg.snap_xy(p[0] + 300.0, p[1] - 400.0, f1, scope, 600.0).expect("snaps from 500 m away");
+        assert_eq!(pkg.graph().node_id(snap.node), id);
+        assert!((snap.distance_m - 500.0).abs() < 2.0, "{}", snap.distance_m);
+        assert!(pkg.snap_xy(p[0] + 300.0, p[1] - 400.0, f1, scope, 400.0).is_none());
+    }
+    // An unbounded query from far outside the grid still terminates on the nearer node.
+    let snap = pkg.snap_xy(b[0] * 1.5, b[1] * 1.5, f1, scope, f32::INFINITY).unwrap();
+    assert_eq!(pkg.graph().node_id(snap.node), 2);
+    let snap = pkg.snap_xy(b[0] * 0.25, b[1] * 0.25, f1, scope, f32::INFINITY).unwrap();
+    assert_eq!(pkg.graph().node_id(snap.node), 1);
+}
+
 #[test]
 fn packages_and_sessions_cross_threads() {
     fn assert_send_sync<T: Send + Sync>() {}

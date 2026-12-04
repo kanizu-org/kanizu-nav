@@ -328,6 +328,89 @@ fn tracker_follows_progress_and_recommends_reroute_only_after_sustained_drift() 
     assert_eq!(guided.steps[p.step_index].maneuver, Maneuver::Continue);
 }
 
+/// A walk to an elevator, a 6 m ride straight up, and a walk on from the
+/// upper stop; beside it, stairs whose upper corridor doubles back over
+/// their foot.
+fn vertical_ride() -> std::sync::Arc<LoadedPackage> {
+    const UP: (&str, f64) = (LEVEL_2F.0, 6.0);
+    let mut g = GraphAuthor::new();
+    for (id, x, y, level, kind) in [
+        (1, 0.0, 0.0, LEVEL_1F, "walk"),
+        (2, 20.0, 0.0, LEVEL_1F, "elevator"),
+        (3, 20.0, 0.0, UP, "elevator"),
+        (4, 20.0, 15.0, UP, "walk"),
+        (5, 40.0, -10.0, LEVEL_1F, "walk"),
+        (6, 40.0, 0.0, LEVEL_1F, "walk"),
+        (7, 50.0, 0.0, UP, "walk"),
+        (8, 30.0, 0.0, UP, "walk"),
+    ] {
+        g.node(id, x, y, level, kind);
+    }
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "connector": "elevator", "asset_id": "ev-x" }));
+    g.edge(3, 4, json!({}));
+    g.edge(5, 6, json!({}));
+    g.edge(6, 7, json!({ "connector": "stairs", "step_free": false, "asset_id": "stairs-x" }));
+    g.edge(7, 8, json!({}));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    open(&fixture)
+}
+
+#[test]
+fn tracker_finishes_a_vertical_ride_on_the_observed_floor() {
+    let pkg = vertical_ride();
+    let levels = pkg.levels();
+    let (f1, f2) = (levels.index_of("level-1f"), levels.index_of("level-2f"));
+    let config = TrackerConfig::default();
+    assert!(config.arrival_m < 6.0, "the ride is longer than the arrival radius");
+
+    // The trip ends at the upper elevator stop.
+    let guided = guide(&pkg, &request(&pkg, 1, 3, Profile::StepFree), &Labels::default());
+    assert!((guided.summary.distance_m - 26.0).abs() < 0.01);
+    let mut tracker = RouteTracker::new(config);
+    let p = tracker.update(&guided, levels, fix(20.0, 0.0, f1));
+    assert_eq!(p.state, TrackState::OnRoute, "at the foot of the shaft the ride is still ahead");
+    assert!((p.progress_m - 20.0).abs() < 0.01 && (p.remaining_m - 6.0).abs() < 0.01);
+    let p = tracker.update(&guided, levels, fix(20.0, 0.0, None));
+    assert!((p.progress_m - 20.0).abs() < 0.01, "a level-less fix does not claim the ride");
+    let p = tracker.update(&guided, levels, fix(20.0, 0.0, f2));
+    assert_eq!(p.state, TrackState::Arrived);
+    assert!((p.progress_m - 26.0).abs() < 0.01 && p.remaining_m < 0.01 && p.distance_from_route_m < 0.01);
+    assert!((p.matched_xyz[2] - 6.0).abs() < 1e-3, "{:?}", p.matched_xyz);
+    assert!(!p.wrong_floor);
+
+    // The trip continues along the upper floor.
+    let guided = guide(&pkg, &request(&pkg, 1, 4, Profile::StepFree), &Labels::default());
+    let mut tracker = RouteTracker::new(config);
+    let p = tracker.update(&guided, levels, fix(20.0, 0.0, f1));
+    assert!((p.progress_m - 20.0).abs() < 0.01);
+    assert_eq!(guided.steps[p.step_index].asset_id.as_deref(), Some("ev-x"));
+    let p = tracker.update(&guided, levels, fix(20.0, 0.0, f2));
+    assert_eq!(p.state, TrackState::OnRoute);
+    assert!((p.progress_m - 26.0).abs() < 0.01, "stepping out upstairs completes the ride: {}", p.progress_m);
+    assert!(guided.steps[p.step_index].asset_id.is_none() && guided.steps[p.step_index].maneuver != Maneuver::Arrive);
+    let p = tracker.update(&guided, levels, fix(20.5, 7.0, f2));
+    assert_eq!(p.state, TrackState::OnRoute);
+    assert!((p.progress_m - 33.0).abs() < 0.01);
+    assert_eq!(tracker.update(&guided, levels, fix(20.0, 14.0, f2)).state, TrackState::Arrived);
+
+    // Upstairs, directly over the foot of the stairs: both passes are at
+    // distance zero, and the storey decides between them.
+    let guided = guide(&pkg, &request(&pkg, 5, 8, Profile::Fastest), &Labels::default());
+    let stairs_m = 136f64.sqrt();
+    let mut tracker = RouteTracker::new(config);
+    let p = tracker.update(&guided, levels, fix(40.0, 0.0, f1));
+    assert!((p.progress_m - 10.0).abs() < 0.01);
+    let p = tracker.update(&guided, levels, fix(40.0, 0.0, f2));
+    assert_eq!(p.state, TrackState::OnRoute);
+    assert!((p.progress_m - (20.0 + stairs_m)).abs() < 0.01, "{}", p.progress_m);
+    assert!((p.matched_xyz[2] - 6.0).abs() < 1e-3);
+}
+
 #[test]
 fn off_route_fix_snaps_to_a_node_and_replans() {
     let pkg = demo();
