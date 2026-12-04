@@ -1,7 +1,7 @@
 # Local real-station packages & private assets (NEVER commit real station data)
 local-data/
 *.knznav
-!fixtures/synthetic/*.knznav
+!fixtures/synthetic/**/*.knznav
 
 # Local runtime configuration & secrets
 .env
@@ -27,7 +27,8 @@ xcuserdata/
 
 # Android (Gradle)
 .gradle/
-build/
+/build/
+**/android/**/build/
 local.properties
 *.apk
 *.aab
