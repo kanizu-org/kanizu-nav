@@ -77,6 +77,8 @@ export interface ElevatorPlan {
   id: string;
   kind: 'elevator';
   levels: [LevelId, LevelId];
+  /** Level ID of every landing the car stops at, matching `stopsZ` order. */
+  stopLevelIds?: LevelId[];
   rect: Rect;
   z0: number;
   z1: number;

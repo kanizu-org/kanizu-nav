@@ -29,10 +29,10 @@ function enuToWgs84(x: number, y: number): [number, number] {
 
 const CATEGORY_OUT = { restroom: 'toilet', locker: 'coin_locker', elevator: 'elevator', gate: 'ticket_gate', food: 'food', shop: 'shop', platform: 'platform', exit: 'exit', info: 'info' } as const;
 
-async function toGlb(object: THREE.Object3D): Promise<Uint8Array> {
+async function toGlb(object: THREE.Object3D, onlyVisible = true): Promise<Uint8Array> {
   const scene = new THREE.Scene();
   scene.add(object);
-  const out = await new GLTFExporter().parseAsync(scene, { binary: true });
+  const out = await new GLTFExporter().parseAsync(scene, { binary: true, onlyVisible });
   return new Uint8Array(out as ArrayBuffer);
 }
 
@@ -115,9 +115,15 @@ export async function exportSyntheticPackage(station: Station, plan: StationPlan
       files[`floors/${short}.glb`] = [await toGlb(floor.group), { level: 0 }];
     }
     for (const c of content.connectors) {
-      c.group.userData = { connector_id: c.id, connector: c.kind, floor_lo: c.loLevelId, floor_hi: c.hiLevelId };
+      c.group.userData = {
+        connector_id: c.id,
+        connector: c.kind,
+        ...(c.part ? { connector_part: c.part } : {}),
+        floor_lo: c.loLevelId,
+        floor_hi: c.hiLevelId,
+      };
     }
-    files['circulation.glb'] = [await toGlb(content.circulation), { level: 0 }];
+    files['circulation.glb'] = [await toGlb(content.circulation, false), { level: 0 }];
     return zipSync(files, { level: 6 });
   } finally {
     content.dispose();

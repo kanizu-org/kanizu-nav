@@ -474,16 +474,51 @@ export class StationEngine {
     }
     for (const c of this.content.connectors) {
       const fade = this.connFade.get(c)!;
-      const lo = c.loLevelId ? (this.levelZ.get(c.loLevelId) ?? -Infinity) : -Infinity;
-      const hi = c.hiLevelId ? (this.levelZ.get(c.hiLevelId) ?? Infinity) : Infinity;
+      const rawLo = c.loLevelId ? this.levelZ.get(c.loLevelId) : undefined;
+      const rawHi = c.hiLevelId ? this.levelZ.get(c.hiLevelId) : undefined;
+      const knownLo = rawLo != null && rawHi != null ? Math.min(rawLo, rawHi) : rawLo;
+      const knownHi = rawLo != null && rawHi != null ? Math.max(rawLo, rawHi) : rawHi;
+      const lo = knownLo ?? -Infinity;
+      const hi = knownHi ?? Infinity;
       const touches = lo <= activeZ + 0.01 && hi >= activeZ - 0.01;
-      if (this.mode === '2d') fade.goal = touches ? 1 : 0;
-      else {
-        const knownHi = c.hiLevelId ? this.levelZ.get(c.hiLevelId) : undefined;
-        fade.goal = (knownHi != null ? knownHi > activeZ + 0.01 : lo > activeZ + 0.01) ? 0 : 1;
+      if (this.mode === '2d') {
+        // In 2D plan view, split elevators render only their active-floor stop module so
+        // upper inter-floor shaft segments never hide the active floor's door or status cap.
+        fade.goal = c.kind === 'elevator' && c.part === 'shaft' ? 0 : touches ? 1 : 0;
+      } else {
+        // Split elevator stops/segments cut cleanly at activeZ; monolithic imported GLB
+        // elevators spanning across activeZ (lo < activeZ < hi) stay visible so mid-floor
+        // shafts never vanish on intermediate floors.
+        const spansActive =
+          c.kind === 'elevator' &&
+          !c.part &&
+          knownLo != null &&
+          knownHi != null &&
+          knownLo < activeZ - 0.01 &&
+          knownHi > activeZ + 0.01;
+        const above = knownHi != null ? knownHi > activeZ + 0.01 : lo > activeZ + 0.01;
+        fade.goal = spansActive || !above ? 1 : 0;
       }
     }
+    this.updateElevatorCaps();
     this.shadowDirty = true;
+  }
+
+  /** Keep each split elevator's cap visible only on its highest visible stop. */
+  private updateElevatorCaps() {
+    if (!this.content) return;
+    const highest = new Map<string, { conn: ConnectorNode; z: number }>();
+    for (const c of this.content.connectors) {
+      if (!c.capGroup || !c.id) continue;
+      if ((this.connFade.get(c)?.goal ?? 0) <= 0.5) continue;
+      const z = c.hiLevelId ? (this.levelZ.get(c.hiLevelId) ?? -Infinity) : -Infinity;
+      const prev = highest.get(c.id);
+      if (!prev || z > prev.z) highest.set(c.id, { conn: c, z });
+    }
+    for (const c of this.content.connectors) {
+      if (!c.capGroup) continue;
+      c.capGroup.visible = c.id != null ? highest.get(c.id)?.conn === c : (this.connFade.get(c)?.goal ?? 0) > 0.5;
+    }
   }
 
   private updateConnectorStatus() {

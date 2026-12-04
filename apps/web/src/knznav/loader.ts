@@ -296,13 +296,28 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
         const { materials } = prepare(part);
         circulation.add(part);
         const kind = str(part.userData.connector) ?? str(part.userData.kind);
+        const rawPart = str(part.userData.connector_part);
+        const connPart = rawPart === 'stop' || rawPart === 'shaft' ? rawPart : undefined;
+        let capGroup: THREE.Object3D | undefined;
+        let statusMaterial: THREE.MeshLambertMaterial | THREE.MeshStandardMaterial | undefined;
+        part.traverse((o) => {
+          if (o.userData.elevatorCap) capGroup = o;
+          const mesh = o as THREE.Mesh;
+          if (mesh.isMesh && o.userData.elevatorStatusCap && !Array.isArray(mesh.material)) {
+            const mat = mesh.material;
+            if (mat instanceof THREE.MeshLambertMaterial || mat instanceof THREE.MeshStandardMaterial) statusMaterial = mat;
+          }
+        });
         connectors.push({
           id: str(part.userData.connector_id) ?? str(part.userData.asset_id) ?? str(part.userData.stair_assembly_id) ?? null,
           kind: kind === 'stairs' || kind === 'escalator' || kind === 'elevator' ? kind : 'other',
+          part: connPart,
           group: part,
           fadeMaterials: materials,
           loLevelId: resolve(part.userData.floor_lo),
           hiLevelId: resolve(part.userData.floor_hi),
+          capGroup,
+          statusMaterial,
         });
       }
     }
