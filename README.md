@@ -12,6 +12,7 @@ Native 2D/3D indoor station navigation app plans, prototypes, and package contra
 4. **JSON Schemas** ([schemas/](schemas/)) — `manifest.v1.schema.json` and `graph.v1.schema.json` shared between the Kanizu exporter and native app loaders.
 5. **Dual-Source Backend & Provider Contract** ([docs/backend-provider-contract.md](docs/backend-provider-contract.md)) — unified `NavigationDataProvider` adapter boundary supporting offline `.knznav` packages (`KnzNavOfflineProvider`), the swappable online `v0200` station-guide API (`StationGuideApiProvider`), Hybrid Mode, and future `vNext` backends without changing UI or 3D rendering code.
 6. **Architecture Decision Records & Delivery Roadmap** ([docs/architecture-decisions.md](docs/architecture-decisions.md)) — locked Sta.Navi ADRs covering thin native/web UI over shared Rust core (`< 6 MB` FFI), platform-owned I/O & CJK text shaping, unified `wgpu` 2D/3D renderer (`knz-scene` split + Week-4 kill gate), CDN-first strangler gateway, safety-first barrier-free routing & tiered positioning, and the 6-block phased delivery plan.
+7. **Interactive Web Prototype** ([apps/web/README.md](apps/web/README.md)) — mobile-first bilingual `Sta.Navi` (ステナビ) prototype with thumb-zone bottom search bar, Kanizu `Palette::StaNavi` daylight 2D/3D maquette, `.knznav` v1.0/v1.1 drop-in loader with Zod validation, and live step-free outage rerouting.
 
 ## Design Principles
 

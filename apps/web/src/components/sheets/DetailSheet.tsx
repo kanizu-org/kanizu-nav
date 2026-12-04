@@ -1,0 +1,384 @@
+import { Check, ExternalLink, Navigation, Pencil, Share2, Star, X } from 'lucide-react';
+import { useState } from 'react';
+import { toast } from 'sonner';
+import { clock, formatWalk, lockerFree, lockerMark, openState, yen } from '../../domain/format.ts';
+import type { Poi } from '../../domain/types.ts';
+import { Picto } from '../../icons/index.tsx';
+import { useT } from '../../i18n/index.ts';
+import { CROWD_LABEL } from '../../i18n/strings.ts';
+import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
+import { useApp } from '../../state/store.ts';
+import { Button } from '../ui/Button.tsx';
+import { IconButton } from '../ui/IconButton.tsx';
+import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
+import { Switch } from '../ui/Switch.tsx';
+import { AmenityRow, LockerStrip, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
+import { PoiBadge } from './PoiRow.tsx';
+
+function useSelected(): Poi | undefined {
+  return useApp((s) => (s.selectedPoiId ? s.station.pois.find((p) => p.id === s.selectedPoiId) : undefined));
+}
+
+export function DetailHeader() {
+  const { t, locale } = useT();
+  const poi = useSelected();
+  const station = useApp((s) => s.station);
+  const isSaved = useApp((s) => (poi ? s.saved.includes(poi.id) : false));
+  const alias = useApp((s) => (poi ? s.savedNames[poi.id] : undefined));
+  const blocked = useApp((s) => (poi?.connectorId ? s.blocked.includes(poi.connectorId) : false));
+  const { back, planRoute, toggleSaved, renameSaved } = useApp.getState();
+  const costOf = useCostOf();
+  const hasPosition = useHasPosition();
+  const [renaming, setRenaming] = useState(false);
+  const [draft, setDraft] = useState('');
+
+  if (!poi) return null;
+  const cost = costOf(poi);
+  const open = openState(poi.hours);
+  const free = lockerFree(poi.locker);
+
+  const share = async () => {
+    const url = `${location.origin}${location.pathname}?poi=${poi.id}`;
+    try {
+      if (navigator.share) await navigator.share({ title: poi.name[locale], url });
+      else {
+        await navigator.clipboard.writeText(url);
+        toast(t('shareCopied'));
+      }
+    } catch {
+      /* the share sheet was dismissed */
+    }
+  };
+
+  const commitRename = () => {
+    renameSaved(poi.id, draft);
+    setRenaming(false);
+    toast(t('renamedToast'));
+  };
+
+  return (
+    <div className="px-4 pb-3.5 sn-swap">
+      <div className="flex items-start gap-3">
+        <PoiBadge poi={poi} size={44} surface="map" />
+        <div className="flex-1 min-w-0">
+          <h1 className="sn-h1 sn-clamp-2">{alias ?? poi.name[locale]}</h1>
+          <p className="sn-sub m-0 mt-0.5">
+            {alias && alias !== poi.name[locale] ? `${poi.name[locale]} · ` : ''}
+            {t(poi.kind)}
+          </p>
+        </div>
+        <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={back}>
+          <X size={18} strokeWidth={2.4} aria-hidden />
+        </IconButton>
+      </div>
+
+      {isSaved && renaming && (
+        <div className="flex items-center gap-1.5 mt-2.5" data-sheet-ignore>
+          <input
+            className="sn-rename-input flex-1"
+            type="text"
+            value={draft}
+            autoFocus
+            placeholder={t('renamePlaceholder')}
+            aria-label={t('rename')}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') commitRename();
+              if (e.key === 'Escape') setRenaming(false);
+            }}
+          />
+          <IconButton label={t('done')} variant="soft" className="sn-icon-btn--sm" onClick={commitRename}>
+            <Check size={17} strokeWidth={2.5} color="var(--sn-color-brand)" aria-hidden />
+          </IconButton>
+          <IconButton label={t('cancel')} variant="soft" className="sn-icon-btn--sm" onClick={() => setRenaming(false)}>
+            <X size={17} strokeWidth={2.3} aria-hidden />
+          </IconButton>
+        </div>
+      )}
+
+      {/* where it is, in the order a person asks: which floor → which side of the gates → is it usable */}
+      <p className="sn-meta mt-2.5">
+        <FloorTag>{floorShort(station, poi.levelId)}</FloorTag>
+        <span className="sn-meta__item">{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>
+        {open && !open.allDay && (
+          <span className="sn-meta__item" data-tone={open.open ? 'ok' : 'muted'}>
+            {t(open.label)}
+          </span>
+        )}
+        {free != null && (
+          <span className="sn-meta__item" data-tone={free > 0 ? 'ok' : 'danger'}>
+            {free > 0 ? (
+              <>
+                {t('free')} <span className="sn-sign">{free}</span>
+              </>
+            ) : (
+              t('full')
+            )}
+          </span>
+        )}
+        {poi.icOnly && <span className="sn-meta__item">{t('icOnly')}</span>}
+        {poi.accessible && (
+          <span className="sn-meta__item" data-tone="stepfree">
+            <Picto name="toilet-accessible" size={14} />
+            {t('filterAccessible')}
+          </span>
+        )}
+      </p>
+      {(blocked || (isSaved && !renaming)) && (
+        <div className="flex items-center gap-3 mt-2">
+          {blocked && <Pill tone="danger">{t('outOfService')}</Pill>}
+          {isSaved && !renaming && (
+            <button
+              type="button"
+              className="sn-link"
+              onClick={() => {
+                setDraft(alias ?? poi.name[locale]);
+                setRenaming(true);
+              }}
+            >
+              <Pencil size={12} strokeWidth={2.4} aria-hidden />
+              {t('rename')}
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="flex items-center gap-2 mt-3.5">
+        <Button className="flex-1" onClick={() => planRoute(poi.id)} disabled={hasPosition && !Number.isFinite(cost)}>
+          <Navigation size={18} strokeWidth={2.4} fill="currentColor" aria-hidden />
+          {t('goHere')}
+          {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
+        </Button>
+        <IconButton
+          label={isSaved ? t('saved') : t('save')}
+          variant="soft"
+          aria-pressed={isSaved}
+          data-on={isSaved}
+          onClick={() => {
+            const on = toggleSaved(poi.id);
+            if (!on) setRenaming(false);
+            toast(on ? t('savedToast') : t('removedToast'));
+          }}
+        >
+          <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />
+        </IconButton>
+        <IconButton label={t('share')} variant="soft" onClick={share}>
+          <Share2 size={19} strokeWidth={2.2} aria-hidden />
+        </IconButton>
+      </div>
+    </div>
+  );
+}
+
+function LockerTable({ poi }: { poi: Poi }) {
+  const { t } = useT();
+  const reservation = useApp((s) => s.reservations[poi.id]);
+  const setReservation = useApp((s) => s.setReservation);
+  const locker = poi.locker!;
+  return (
+    <section className="px-4">
+      <h2 className="sn-sec__title">
+        {t('lockerSizes')}
+        <span>{t('crowdUpdated')}</span>
+      </h2>
+      <LockerStrip rows={locker.rows} held={reservation} className="sn-lstrip--lead" />
+      <div className="sn-locker">
+        {locker.rows.map((r) => {
+          const held = reservation === r.size;
+          const mark = lockerMark(r, held ? 1 : 0);
+          const free = r.free == null ? null : Math.max(0, r.free - (held ? 1 : 0));
+          return (
+            <div key={r.size} className="sn-locker__row">
+              <span className="sn-locker__size sn-sign">{r.size}</span>
+              <span className="sn-locker__spec">
+                <span className="sn-row__title sn-sign">{yen(r.priceYen)}</span>
+                <span className="sn-sub sn-sign">{r.dimsCm} cm</span>
+              </span>
+              <span className="sn-locker__state" data-mark={mark}>
+                {mark !== 'unknown' && <MarkGlyph mark={mark} />}
+                {free == null || free === 0 ? (
+                  <span>{t(MARK_LABEL[mark])}</span>
+                ) : (
+                  <span className="sn-sign">
+                    <b>{free}</b>
+                    <small>/{r.total}</small>
+                    <span className="sr-only">{t(MARK_LABEL[mark])}</span>
+                  </span>
+                )}
+              </span>
+              {locker.reservable && (
+                <Button
+                  size="sm"
+                  variant={held ? 'primary' : 'outline'}
+                  disabled={!held && !free}
+                  aria-pressed={held}
+                  onClick={() => {
+                    setReservation(poi.id, held ? null : r.size);
+                    toast(held ? t('reserveCancelled') : `${r.size}${t('reservedToast')}`);
+                  }}
+                >
+                  {held ? t('reserved') : t('reserve')}
+                </Button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <MarkLegend />
+      <p className="sn-sub mt-1.5 mb-0">
+        {t('payment')}: {t(locker.payment)} · {locker.reservable ? t('reservableNote') : t('notReservable')}
+      </p>
+    </section>
+  );
+}
+
+export function DetailBody() {
+  const { t, locale } = useT();
+  const poi = useSelected();
+  const station = useApp((s) => s.station);
+  const blocked = useApp((s) => (poi?.connectorId ? s.blocked.includes(poi.connectorId) : false));
+  const toggleBlocked = useApp((s) => s.toggleBlocked);
+  if (!poi) return null;
+  const line = poi.lineId ? station.lines.find((l) => l.id === poi.lineId) : undefined;
+  const open = openState(poi.hours);
+
+  return (
+    <div className="grid gap-5">
+      {poi.restroom && (
+        <section className="px-4">
+          <h2 className="sn-sec__title">{t('amenities')}</h2>
+          <AmenityRow amenities={poi.restroom} />
+        </section>
+      )}
+
+      {poi.locker && <LockerTable poi={poi} />}
+
+      {poi.counter && poi.hours && (
+        <section className="px-4">
+          <h2 className="sn-sec__title">{t('staffedCounter')}</h2>
+          <dl className="sn-kv m-0">
+            <dt>{t('hours')}</dt>
+            <dd className="sn-sign">
+              {clock(poi.hours.open, locale)} – {clock(poi.hours.close, locale)}
+            </dd>
+            <dt>{t('counterFee')}</dt>
+            <dd>
+              <span className="sn-sign">{yen(poi.counter.priceYen)}</span> · {t(poi.counter.unit)}
+            </dd>
+          </dl>
+          {poi.counter.note && <p className="sn-sub mt-2 mb-0">{t(poi.counter.note)}</p>}
+        </section>
+      )}
+
+      {poi.crowd != null && (
+        <section className="px-4">
+          <h2 className="sn-sec__title">
+            {t('crowd')}
+            <span>{t('crowdUpdated')}</span>
+          </h2>
+          <div className="flex items-baseline gap-3">
+            <CrowdIndicator level={poi.crowd} label={t(CROWD_LABEL[poi.crowd])} className="sn-crowd--lead" />
+            {poi.seats != null && (
+              <span className="sn-sub">
+                <span className="sn-sign">{poi.seats}</span> {t('seats')}
+              </span>
+            )}
+          </div>
+        </section>
+      )}
+
+      {poi.category === 'elevator' && poi.connectorId && (
+        <section className="px-4">
+          <h2 className="sn-sec__title">{t('facilityStatus')}</h2>
+          <div className="sn-statusline">
+            <span className="sn-status-dot" data-tone={blocked ? 'danger' : 'ok'} aria-hidden="true" />
+            <div className="flex-1 min-w-0">
+              <div className="sn-row__title">{blocked ? t('outOfService') : t('inService')}</div>
+              <div className="sn-sub">
+                {t('serves')}: <span className="sn-sign">{poi.serves?.map((id) => floorShort(station, id)).join(' · ')}</span>
+              </div>
+            </div>
+            {/* discreet ops hook: lets a demo take this lift out of service from where it stands */}
+            <span className="sn-sub">{t('opsDemoShort')}</span>
+            <Switch checked={blocked} onChange={() => toggleBlocked(poi.connectorId!)} label={`${poi.connectorId} ${t('outOfService')}`} />
+          </div>
+        </section>
+      )}
+
+      {poi.icOnly && (
+        <section className="px-4">
+          <div className="sn-notice">
+            <Picto name="gate-ic" size={22} />
+            <span>{t('icOnlyNote')}</span>
+          </div>
+        </section>
+      )}
+
+      {poi.description && (
+        <section className="px-4">
+          <h2 className="sn-sec__title">{t('about')}</h2>
+          <p className="m-0" style={{ font: 'var(--sn-text-body)' }}>
+            {t(poi.description)}
+          </p>
+        </section>
+      )}
+
+      {poi.tags && poi.tags.length > 0 && (
+        <section className="px-4">
+          <p className="sn-sub m-0">{poi.tags.map((tag) => tag[locale]).join(' · ')}</p>
+        </section>
+      )}
+
+      <section className="px-4">
+        <dl className="sn-kv m-0">
+          {line && (
+            <>
+              <dt>{t('line')}</dt>
+              <dd className="flex items-center gap-2">
+                <span className="sn-linemark sn-sign" style={{ background: line.color }}>
+                  {line.symbol}
+                </span>
+                {line.name[locale]}
+              </dd>
+            </>
+          )}
+          <dt>{t('floor')}</dt>
+          <dd>
+            {t(station.floors.find((f) => f.levelId === poi.levelId)?.name ?? { ja: '', en: '' })} · {poi.zone === 'paid' ? t('paid') : t('unpaid')}
+          </dd>
+          {poi.hours && !poi.counter && (
+            <>
+              <dt>{t('hours')}</dt>
+              <dd className="sn-sign">
+                {open?.allDay ? t('firstToLast') : `${clock(poi.hours.open, locale)} – ${clock(poi.hours.close, locale)}`}
+                {poi.hours.note && <span className="sn-sub">· {t(poi.hours.note)}</span>}
+              </dd>
+            </>
+          )}
+        </dl>
+        <div className="grid gap-2 mt-4">
+          <Button
+            variant="soft"
+            block
+            onClick={() => {
+              useApp.setState({ routeFrom: poi.id, routeTo: null });
+              useApp.getState().openSearch('to');
+            }}
+          >
+            {t('startHere')}
+          </Button>
+          {poi.outsideStation && (
+            <Button
+              variant="outline"
+              block
+              onClick={() => toast(t('externalMapToast'))}
+            >
+              <ExternalLink size={16} strokeWidth={2.3} aria-hidden />
+              {t('openExternalMap')}
+            </Button>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

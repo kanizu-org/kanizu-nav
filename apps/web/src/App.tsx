@@ -1,0 +1,189 @@
+import { MotionConfig } from 'motion/react';
+import { useCallback, useEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { Toaster } from 'sonner';
+import { DropOverlay } from './components/chrome/DropOverlay.tsx';
+import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
+import { TopBar } from './components/chrome/TopBar.tsx';
+import { Sidebar } from './components/layout/Sidebar.tsx';
+import { FloorRail } from './components/map/FloorRail.tsx';
+import { MapCluster, MapControls } from './components/map/MapControls.tsx';
+import { MarkersLayer } from './components/map/MarkersLayer.tsx';
+import { StationCanvas } from './components/map/StationCanvas.tsx';
+import { CategoryBody, CategoryHeader } from './components/sheets/CategorySheet.tsx';
+import { DetailBody, DetailHeader } from './components/sheets/DetailSheet.tsx';
+import { HomeBody, HomeHeader } from './components/sheets/HomeSheet.tsx';
+import { NavBody, NavHeader } from './components/sheets/NavSheet.tsx';
+import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
+import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
+import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
+import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
+import { useT } from './i18n/index.ts';
+import { engineRef } from './scene/engineRef.ts';
+import { useActiveRoute } from './state/derived.ts';
+import { useApp, type SheetMode } from './state/store.ts';
+
+/** One breakpoint: below it the phone layout (bottom sheet), from it up the desktop layout (sidebar). */
+const WIDE = '(min-width: 768px)';
+const wideQuery = typeof window !== 'undefined' ? window.matchMedia(WIDE) : null;
+function useWide() {
+  return useSyncExternalStore(
+    (cb) => {
+      wideQuery?.addEventListener('change', cb);
+      return () => wideQuery?.removeEventListener('change', cb);
+    },
+    () => wideQuery?.matches ?? false,
+    () => false,
+  );
+}
+
+/** Phone: how much of the top of the map the chrome covers, per mode — the sheet stops below it and the camera keeps subjects under it. */
+const TOP_PAD: Record<SheetMode, number> = { home: 64, search: 64, category: 64, detail: 64, route: 118, nav: 106 };
+/** …and once a route exists the endpoints fold to one line. */
+const TOP_PAD_ROUTE_FOLDED = 72;
+
+/** Right-hand reserve for the floor rail (phone) or the control cluster (desktop). */
+const RAIL_PAD = 68;
+const CLUSTER_PAD = 84;
+const SIDEBAR_W = 392;
+
+const SHEETS: Record<SheetMode, { header: ReactNode; body: ReactNode }> = {
+  home: { header: <HomeHeader />, body: <HomeBody /> },
+  search: { header: <SearchHeader />, body: <SearchBody /> },
+  category: { header: <CategoryHeader />, body: <CategoryBody /> },
+  detail: { header: <DetailHeader />, body: <DetailBody /> },
+  route: { header: <RouteHeader />, body: <RouteBody /> },
+  nav: { header: <NavHeader />, body: <NavBody /> },
+};
+
+export function App() {
+  const { t } = useT();
+  const mode = useApp((s) => s.mode);
+  const detent = useApp((s) => s.detent);
+  const mapPick = useApp((s) => s.mapPick);
+  const setDetent = useApp((s) => s.setDetent);
+  const contentKey = useApp((s) => `${s.mode}:${s.selectedPoiId ?? ''}:${s.category ?? ''}:${s.routeTo ?? ''}:${s.profile}`);
+  const active = useActiveRoute();
+  const wide = useWide();
+  const collapsed = useApp((s) => s.sidebarCollapsed);
+  const selectedPoiId = useApp((s) => s.selectedPoiId);
+  const endpointsOpen = useApp((s) => s.endpointsOpen);
+  const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
+  const rideRef = useRef<HTMLDivElement>(null);
+
+  // Guidance can never outlive its route: if an outage removes it, fall back to the planner,
+  // which explains why — it never quietly swaps in a different kind of route.
+  useEffect(() => {
+    if (mode === 'nav' && !active) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
+  }, [mode, active]);
+
+  // Deep link: ?poi=<uuid> opens that place — the same id the model, search and routing use.
+  useEffect(() => {
+    const id = new URLSearchParams(location.search).get('poi');
+    if (id) useApp.getState().selectPoi(id);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      const s = useApp.getState();
+      if (s.menuOpen || (e.target as HTMLElement).tagName === 'INPUT') return;
+      if (s.opsOpen) return s.setOpsOpen(false);
+      if (s.mode === 'home' && !s.mapPick) return;
+      s.back();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Linked motion: the floating controls ride the sheet from the same per-frame value —
+  // they never run a transition of their own that could drift out of step.
+  const onMove = useCallback((visible: number, m: SheetMetrics) => {
+    const el = rideRef.current;
+    if (!el) return;
+    const over = Math.min(1, Math.max(0, (visible - m.half) / 64));
+    el.style.transform = `translate3d(0, ${-Math.min(visible, m.half + 64).toFixed(1)}px, 0)`;
+    el.style.opacity = (1 - over).toFixed(3);
+    el.style.visibility = over >= 1 ? 'hidden' : 'visible';
+  }, []);
+
+  // The camera keeps its subject clear of whatever covers the map. On desktop that is the
+  // sidebar: collapsing it glides the left padding to zero, so the station re-centres.
+  const target = useRef({ visible: 180, half: 340 });
+  const applyPadding = useCallback(() => {
+    const { visible, half } = target.current;
+    if (wide) engineRef.current?.setPadding(16, 16, collapsed ? 0 : SIDEBAR_W, CLUSTER_PAD);
+    else engineRef.current?.setPadding(topPad, Math.min(visible, half), 0, RAIL_PAD);
+  }, [wide, collapsed, topPad]);
+  const onTarget = useCallback(
+    (visible: number, m: SheetMetrics) => {
+      target.current = { visible, half: m.half };
+      applyPadding();
+    },
+    [applyPadding],
+  );
+  const onSettle = useCallback(() => {
+    window.dispatchEvent(new Event('sn:sheet-settle'));
+  }, []);
+  useEffect(applyPadding, [applyPadding]);
+
+  // Anything that puts new content in the panel opens it again.
+  useEffect(() => {
+    if (useApp.getState().sidebarCollapsed) useApp.getState().setSidebarCollapsed(false);
+  }, [mode, selectedPoiId, mapPick]);
+
+  const sheet = SHEETS[mode];
+  const browseMode = mode === 'home' || mode === 'search';
+
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
+        <StationCanvas />
+        <MarkersLayer />
+        {wide ? (
+          <>
+            <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />
+            <MapCluster />
+          </>
+        ) : (
+          <>
+            <FloorRail />
+            <MapControls ref={rideRef} />
+            <BottomSheet
+              detent={detent}
+              onDetentChange={setDetent}
+              topInset={topPad}
+              contentKey={contentKey}
+              label={t('sheetLabel')}
+              handleLabel={t('sheetHandle')}
+              header={
+                <div>
+                  {browseMode && <SheetSearchBar />}
+                  <div key={mode}>{sheet.header}</div>
+                </div>
+              }
+              onMove={onMove}
+              onTarget={onTarget}
+              onSettle={onSettle}
+            >
+              <div key={mode} className="sn-swap">
+                {sheet.body}
+              </div>
+            </BottomSheet>
+            <TopBar />
+          </>
+        )}
+        <MenuDrawer />
+        <DropOverlay />
+        <Toaster
+          position="top-center"
+          offset={{ top: 'calc(env(safe-area-inset-top, 0px) + 16px)' }}
+          mobileOffset={{ top: 'calc(env(safe-area-inset-top, 0px) + 66px)' }}
+          visibleToasts={2}
+          duration={2600}
+          toastOptions={{ classNames: { toast: 'sn-toast' } }}
+        />
+      </div>
+    </MotionConfig>
+  );
+}
