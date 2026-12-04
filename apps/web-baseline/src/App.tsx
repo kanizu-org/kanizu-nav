@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
 import { AreaTitle, QuickLinks, SearchBar } from './components/chrome/Header.tsx';
 import { NavCard } from './components/chrome/NavCard.tsx';
@@ -57,17 +57,22 @@ function SpLayout() {
   const resultsFor = useApp((s) => s.resultsFor);
   const content = useContent(mode);
   const hdrRef = useRef<HTMLElement>(null);
-  const hdrH = useRef(0);
+  const [hdrHeight, setHdrHeight] = useState(142);
+  const hdrHRef = useRef(142);
   const target = useRef(0);
 
-  const pad = useCallback(() => engineRef.current?.setPadding(hdrH.current, target.current, 0, 0), []);
+  const pad = useCallback(() => engineRef.current?.setPadding(hdrHRef.current, target.current, 0, 0), []);
 
   useLayoutEffect(() => {
     const el = hdrRef.current;
     if (!el) return;
     const read = () => {
-      hdrH.current = el.offsetHeight;
-      document.documentElement.style.setProperty('--hdr-h', `${hdrH.current}px`);
+      const h = el.offsetHeight;
+      if (h > 0) {
+        hdrHRef.current = h;
+        setHdrHeight((prev) => (prev === h ? prev : h));
+      }
+      document.documentElement.style.setProperty('--hdr-h', `${h}px`);
       pad();
       announceLayout();
     };
@@ -112,7 +117,7 @@ function SpLayout() {
       <BottomSheet
         detent={detent}
         onDetentChange={useApp.getState().setDetent}
-        topInset={hdrH.current ? hdrH.current + 8 : 150}
+        topInset={hdrHeight + 8}
         header={content.header}
         peekBody={content.peekBody}
         contentKey={`${mode}:${selectedPoiId ?? ''}:${resultsFor ? JSON.stringify(resultsFor) : ''}`}

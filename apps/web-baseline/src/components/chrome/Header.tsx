@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { chipOf, QUICK_CHIPS, QUICK_CHIPS_PC } from '../../domain/taxonomy.ts';
 import { Icon } from '../../icons/Icon.tsx';
 import { useT } from '../../i18n/index.ts';
@@ -47,6 +47,10 @@ export function SearchBar() {
   const mode = useApp((s) => s.mode);
   const resting = useRestingValue();
   const { focusSearch, blurSearch, setQuery, showResults, openCategories, goHome } = useApp.getState();
+
+  useEffect(() => {
+    if (searching) inputRef.current?.focus();
+  }, [searching, pick]);
 
   const value = searching ? query : resting;
   const submit = () => {
@@ -97,7 +101,7 @@ export function SearchBar() {
           }}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') submit();
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) submit();
             else if (e.key === 'Escape') {
               inputRef.current?.blur();
               blurSearch();

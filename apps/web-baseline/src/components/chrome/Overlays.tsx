@@ -128,6 +128,7 @@ export function Dialogs() {
   if (dialog.kind === 'no-gps') {
     const s = useApp.getState();
     const routing = s.mode === 'route';
+    const target = dialog.which ?? 'from';
     return (
       <Shell
         title={t('noGpsTitle')}
@@ -140,7 +141,7 @@ export function Dialogs() {
                 size="l"
                 onClick={() => {
                   close();
-                  startMapPick('from');
+                  startMapPick(target);
                 }}
               >
                 {t('pickOnMap')}
@@ -149,11 +150,11 @@ export function Dialogs() {
                 size="l"
                 onClick={() => {
                   close();
-                  if (!s.routeTo) planRoute(s.selectedPoiId ?? 'here');
-                  focusSearch('from');
+                  if (!s.routeTo && target === 'from') planRoute(s.selectedPoiId ?? 'here');
+                  focusSearch(target);
                 }}
               >
-                {t('enterOrigin')}
+                {t(target === 'to' ? 'enterDest' : 'enterOrigin')}
               </Button>
             </>
           ) : (

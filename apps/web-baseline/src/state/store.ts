@@ -28,7 +28,7 @@ export type Dialog =
   | { kind: 'myspot-add'; poiId: PoiId }
   | { kind: 'myspot-rename'; poiId: PoiId }
   | { kind: 'myspot-limit' }
-  | { kind: 'no-gps' }
+  | { kind: 'no-gps'; which?: 'from' | 'to' }
   | { kind: 'external'; title: string }
   | { kind: 'about' }
   | { kind: 'area' }
@@ -39,7 +39,7 @@ export const MYSPOT_LIMIT = 20;
 
 const persisted = <T,>(key: string, fallback: T): T => {
   try {
-    const raw = localStorage.getItem(`stanavi-fenrir:${key}`);
+    const raw = localStorage.getItem(`stanavi-baseline:${key}`);
     return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
     return fallback;
@@ -47,7 +47,7 @@ const persisted = <T,>(key: string, fallback: T): T => {
 };
 const persist = (key: string, value: unknown) => {
   try {
-    localStorage.setItem(`stanavi-fenrir:${key}`, JSON.stringify(value));
+    localStorage.setItem(`stanavi-baseline:${key}`, JSON.stringify(value));
   } catch {
     /* private mode: preferences simply do not persist */
   }
@@ -88,6 +88,8 @@ export interface AppState {
   screen: Screen;
   /** The search field has focus: suggestions replace the sheet. */
   searching: boolean;
+  /** When true and the query is empty, SearchPanel lists saved My Spots. */
+  searchSaved: boolean;
   query: string;
   /** Non-null while search is choosing a route endpoint. */
   pick: 'from' | 'to' | null;
@@ -99,7 +101,8 @@ export interface AppState {
   detailFromList: boolean;
   /** Non-null while the user is tapping the map to pick a route endpoint. */
   mapPick: 'from' | 'to' | null;
-  mapPin: MapPin | null;
+  fromMapPin: MapPin | null;
+  toMapPin: MapPin | null;
 
   routeFrom: RouteEndpoint;
   routeTo: RouteEndpoint | null;
@@ -143,7 +146,8 @@ export interface AppState {
 
   goHome(): void;
   openCategories(): void;
-  focusSearch(pick?: 'from' | 'to' | null): void;
+  focusSearch(pick?: 'from' | 'to' | null, showSaved?: boolean): void;
+  setSearchSaved(v: boolean): void;
   blurSearch(): void;
   setQuery(q: string): void;
   showResults(r: ResultsFor): void;
@@ -175,7 +179,7 @@ export interface AppState {
   useSynthetic(): void;
 }
 
-const routeReset = { stepIndex: null, mapPick: null, pick: null, searching: false, query: '' } as const;
+const routeReset = { stepIndex: null, mapPick: null, pick: null, searching: false, searchSaved: false, query: '' } as const;
 
 export const useApp = create<AppState>((set, get) => ({
   locale: urlLang === 'en' || urlLang === 'ja' ? urlLang : persisted<Locale>('locale', 'ja'),
@@ -194,6 +198,7 @@ export const useApp = create<AppState>((set, get) => ({
   detent: 'peek',
   screen: null,
   searching: false,
+  searchSaved: false,
   query: '',
   pick: null,
   resultsFor: null,
@@ -202,7 +207,8 @@ export const useApp = create<AppState>((set, get) => ({
   selectedPoiId: null,
   detailFromList: false,
   mapPick: null,
-  mapPin: null,
+  fromMapPin: null,
+  toMapPin: null,
 
   routeFrom: 'here',
   routeTo: null,
@@ -232,7 +238,7 @@ export const useApp = create<AppState>((set, get) => ({
   setActiveLevel: (activeLevel) => set({ activeLevel }),
   setBearing: (bearing) => set({ bearing }),
   setDetent: (detent) => set({ detent }),
-  setScreen: (screen) => set({ screen, searching: false }),
+  setScreen: (screen) => set({ screen, searching: false, searchSaved: false }),
   setPanelCollapsed: (panelCollapsed) => set({ panelCollapsed }),
   setPositionAvailable: (positionAvailable) => set({ positionAvailable }),
   setNotify: (key, v) => set({ [key]: v } as Pick<AppState, typeof key>),
@@ -241,10 +247,12 @@ export const useApp = create<AppState>((set, get) => ({
   clearToast: (id) => set((s) => (s.toast?.id === id ? { toast: null } : s)),
 
   goHome: () =>
-    set({ mode: 'home', detent: 'peek', searching: false, query: '', pick: null, resultsFor: null, selectedPoiId: null, detailFromList: false, mapPick: null, filters: NO_FILTERS, stepIndex: null }),
-  openCategories: () => set({ mode: 'categories', detent: 'half', searching: false, query: '', pick: null, selectedPoiId: null, panelCollapsed: false }),
-  focusSearch: (pick = null) => set((s) => ({ searching: true, pick, query: pick ? '' : s.query, mapPick: null, panelCollapsed: false })),
-  blurSearch: () => set((s) => ({ searching: false, pick: null, query: s.mode === 'home' || s.mode === 'categories' ? '' : s.query })),
+    set({ mode: 'home', detent: 'peek', searching: false, searchSaved: false, query: '', pick: null, resultsFor: null, selectedPoiId: null, detailFromList: false, mapPick: null, filters: NO_FILTERS, stepIndex: null }),
+  openCategories: () => set({ mode: 'categories', detent: 'half', searching: false, searchSaved: false, query: '', pick: null, selectedPoiId: null, panelCollapsed: false }),
+  focusSearch: (pick = null, showSaved = false) =>
+    set((s) => ({ searching: true, pick, searchSaved: showSaved, query: pick ? '' : s.query, mapPick: null, panelCollapsed: false })),
+  setSearchSaved: (searchSaved) => set({ searchSaved }),
+  blurSearch: () => set((s) => ({ searching: false, searchSaved: false, pick: null, query: s.mode === 'home' || s.mode === 'categories' ? '' : s.query })),
   setQuery: (query) => set({ query }),
   showResults: (resultsFor) =>
     set({
@@ -252,6 +260,7 @@ export const useApp = create<AppState>((set, get) => ({
       resultsFor,
       detent: 'half',
       searching: false,
+      searchSaved: false,
       pick: null,
       query: resultsFor.type === 'keyword' ? resultsFor.q : '',
       selectedPoiId: null,
@@ -277,6 +286,7 @@ export const useApp = create<AppState>((set, get) => ({
       detailFromList: s.mode === 'results' || (s.mode === 'detail' && s.detailFromList),
       detent: 'half',
       searching: false,
+      searchSaved: false,
       screen: null,
       activeLevel: poi.levelId,
       panelCollapsed: false,
@@ -301,10 +311,13 @@ export const useApp = create<AppState>((set, get) => ({
 
   planRoute(to, from = 'here') {
     const s = get();
+    const nextFrom = from === to ? 'here' : from;
     set({
       ...routeReset,
       routeTo: to,
-      routeFrom: from === to ? 'here' : from,
+      routeFrom: nextFrom,
+      fromMapPin: nextFrom === 'map' ? s.fromMapPin : null,
+      toMapPin: to === 'map' ? s.toMapPin : null,
       selectedPoiId: to !== 'here' && to !== 'map' ? to : s.selectedPoiId,
       mode: 'route',
       detent: 'peek',
@@ -316,19 +329,33 @@ export const useApp = create<AppState>((set, get) => ({
     const s = get();
     const other = which === 'from' ? s.routeTo : s.routeFrom;
     // Picking the place already at the other end swaps the two instead of routing a place to itself.
-    const next = which === 'from' ? { routeFrom: ep, routeTo: other === ep ? s.routeFrom : s.routeTo } : { routeTo: ep, routeFrom: other === ep ? (s.routeTo ?? 'here') : s.routeFrom };
+    const samePlace = ep !== 'map' && other === ep;
+    const next =
+      which === 'from'
+        ? samePlace
+          ? { routeFrom: ep, routeTo: s.routeFrom, fromMapPin: null, toMapPin: s.routeFrom === 'map' ? s.fromMapPin : null }
+          : { routeFrom: ep, routeTo: s.routeTo, fromMapPin: ep === 'map' ? s.fromMapPin : null, toMapPin: s.toMapPin }
+        : samePlace
+          ? { routeTo: ep, routeFrom: s.routeTo ?? 'here', toMapPin: null, fromMapPin: s.routeTo === 'map' ? s.toMapPin : null }
+          : { routeTo: ep, routeFrom: s.routeFrom, toMapPin: ep === 'map' ? s.toMapPin : null, fromMapPin: s.fromMapPin };
     set({ ...routeReset, ...next, mode: 'route', detent: 'peek' });
   },
   startMapPick: (target) => set({ ...routeReset, mapPick: target, mode: 'route', detent: 'peek' }),
   resolveMapPoint(pin) {
     const target = get().mapPick;
     if (!target) return;
-    set({ ...routeReset, mapPin: pin, ...(target === 'from' ? { routeFrom: 'map' as const } : { routeTo: 'map' as const }), mode: 'route', detent: 'peek' });
+    set({
+      ...routeReset,
+      ...(target === 'from' ? { routeFrom: 'map' as const, fromMapPin: pin } : { routeTo: 'map' as const, toMapPin: pin }),
+      mode: 'route',
+      detent: 'peek',
+    });
   },
   swapEndpoints() {
     const s = get();
-    if (!s.routeTo || s.routeFrom === s.routeTo) return;
-    set({ routeFrom: s.routeTo, routeTo: s.routeFrom, stepIndex: null });
+    if (!s.routeTo) return;
+    if (s.routeFrom === s.routeTo && s.routeFrom !== 'map') return;
+    set({ routeFrom: s.routeTo, routeTo: s.routeFrom, fromMapPin: s.toMapPin, toMapPin: s.fromMapPin, stepIndex: null });
   },
   setStepFree: (stepFree) => set({ stepFree, stepIndex: null }),
   setIndoor: (indoor) => set({ indoor, stepIndex: null }),
@@ -336,7 +363,7 @@ export const useApp = create<AppState>((set, get) => ({
   closeRoute() {
     const s = get();
     const dest = s.routeTo && s.routeTo !== 'here' && s.routeTo !== 'map' ? s.routeTo : null;
-    set({ ...routeReset, routeTo: null, routeFrom: 'here', mapPin: null });
+    set({ ...routeReset, routeTo: null, routeFrom: 'here', fromMapPin: null, toMapPin: null });
     if (dest && s.station.pois.some((p) => p.id === dest)) set({ mode: 'detail', selectedPoiId: dest, detent: 'half' });
     else get().goHome();
   },
@@ -393,12 +420,14 @@ export const useApp = create<AppState>((set, get) => ({
       detent: 'peek',
       screen: null,
       searching: false,
+      searchSaved: false,
       query: '',
       resultsFor: null,
       selectedPoiId: null,
       routeTo: null,
       routeFrom: 'here',
-      mapPin: null,
+      fromMapPin: null,
+      toMapPin: null,
       mapPick: null,
       stepIndex: null,
       blocked: [],
@@ -417,12 +446,14 @@ export const useApp = create<AppState>((set, get) => ({
       detent: 'peek',
       screen: null,
       searching: false,
+      searchSaved: false,
       query: '',
       resultsFor: null,
       selectedPoiId: null,
       routeTo: null,
       routeFrom: 'here',
-      mapPin: null,
+      fromMapPin: null,
+      toMapPin: null,
       mapPick: null,
       stepIndex: null,
       blocked: [],

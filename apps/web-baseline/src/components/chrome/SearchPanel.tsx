@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { zoneLabel } from '../../domain/format.ts';
 import { normalize, searchPois } from '../../domain/search.ts';
 import { CHIP_GROUPS, MYSPOT_CHIP, SIGHTS_CHIP, type Chip as CategoryChip } from '../../domain/taxonomy.ts';
@@ -21,8 +21,8 @@ export function SearchPanel() {
   const savedNames = useApp((s) => s.savedNames);
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
-  const [showSaved, setShowSaved] = useState(false);
-  const { showResults, selectPoi, openCategories, setEndpoint, startMapPick, openDialog } = useApp.getState();
+  const showSaved = useApp((s) => s.searchSaved);
+  const { showResults, selectPoi, openCategories, setEndpoint, startMapPick, openDialog, setSearchSaved } = useApp.getState();
 
   const q = normalize(query);
   const keywords = useMemo(
@@ -43,14 +43,14 @@ export function SearchPanel() {
               size="s"
               icon="navi_fill"
               className="btn--here"
-              onClick={() => (hasPosition ? setEndpoint(pick, 'here') : openDialog({ kind: 'no-gps' }))}
+              onClick={() => (hasPosition ? setEndpoint(pick, 'here') : openDialog({ kind: 'no-gps', which: pick }))}
             >
               {t('here')}
             </Button>
             <Button variant="secondary" size="s" onClick={() => startMapPick(pick)}>
               {t('pickOnMap')}
             </Button>
-            <Button variant="secondary" size="s" icon="myspot_fill" className="btn--myspot" aria-pressed={showSaved} onClick={() => setShowSaved((v) => !v)}>
+            <Button variant="secondary" size="s" icon="myspot_fill" className="btn--myspot" aria-pressed={showSaved} onClick={() => setSearchSaved(!showSaved)}>
               {t(MYSPOT_CHIP.label)}
             </Button>
           </>

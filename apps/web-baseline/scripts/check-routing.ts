@@ -7,11 +7,14 @@
  *     or escalators, and returns null when every elevator on the way is out.
  */
 import { sakuramachiCentral } from '../src/data/sakuramachi.ts';
-import { findRoute } from '../src/domain/routing.ts';
+import { findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
 import { graphV1Schema, manifestV1Schema } from '../src/knznav/schema.ts';
+import { makeEnuProjector } from '../src/lib/geo.ts';
+import { STR } from '../src/i18n/strings.ts';
+import { useApp } from '../src/state/store.ts';
 import type { Rect } from '../src/data/plan.ts';
-import type { RouteProfile } from '../src/domain/types.ts';
+import type { NavGraph, RouteProfile } from '../src/domain/types.ts';
 
 const { station, plan } = sakuramachiCentral();
 const { graph } = station;
@@ -195,10 +198,103 @@ if (
 ) {
   fail('v1.1 graph with additive fields should pass zod validation');
 }
-if (graphV1Schema.safeParse({ nodes: [], edges: [{ id: 0, from: 0, to: 1, cost_m: -5, step_free: true, one_way: false }] }).success) {
+if (
+  graphV1Schema.safeParse({
+    schema_version: '1.0',
+    nodes: [],
+    edges: [{ id: 0, from: 0, to: 1, cost_m: -5, step_free: true, one_way: false }],
+  }).success
+) {
   fail('negative edge cost_m must fail');
 }
+if (graphV1Schema.safeParse({ nodes: [], edges: [] }).success) {
+  fail('graph without schema_version must fail');
+}
+if (graphV1Schema.safeParse({ schema_version: '2.0', nodes: [], edges: [] }).success) {
+  fail('graph with schema_version 2.0 must fail');
+}
 if (!failures) console.log('  ✓ v1.0 & v1.1 manifest/graph schemas validated');
+
+console.log('\n7. A* admissibility on low-cost edges');
+{
+  // Direct edge 0→2 has geometric length 100 m and cost 80.
+  // Two-hop shortcut 0→1→2 detours laterally (dist 0→1 = 100 m, 1→2 = 100 m) with cost 20 + 20 = 40.
+  // A hardcoded 0.6 heuristic at node 1 evaluates h(1) = 60, making f(1) = 20 + 60 = 80 (tie/suboptimal if 0→2 is 75);
+  // with cost(0→2) = 55 and shortcut 0→1(cost 15) + 1→2(cost 15) = 30, H_SCALE=0.6 gives f(1) = 15 + 60 = 75 > 55 and picks the suboptimal direct edge!
+  const lowCostGraph: NavGraph = {
+    nodes: [
+      { id: 0, x: 0, y: 0, z: 0, levelId: 'L1', kind: 'walk' },
+      { id: 1, x: 50, y: 86.60254, z: 0, levelId: 'L1', kind: 'walk' },
+      { id: 2, x: 100, y: 0, z: 0, levelId: 'L1', kind: 'walk' },
+    ],
+    edges: [
+      { id: 0, from: 0, to: 2, costM: 55, stepFree: true, oneWay: false, fareGate: false, connector: null },
+      { id: 1, from: 0, to: 1, costM: 15, stepFree: true, oneWay: false, fareGate: false, connector: 'moving_walkway' },
+      { id: 2, from: 1, to: 2, costM: 15, stepFree: true, oneWay: false, fareGate: false, connector: 'moving_walkway' },
+    ],
+  };
+  const { hScale } = indexGraph(lowCostGraph);
+  if (hScale > 0.15 + 1e-6) fail(`expected graph-derived hScale <= 0.15, got ${hScale}`);
+  const best = findRoute(lowCostGraph, 0, 2, { profile: 'fastest' });
+  if (!best || Math.abs(best.costM - 30) > 1e-6) fail(`A* missed optimal low-cost path: got cost=${best?.costM}`);
+  else console.log(`  ✓ hScale=${hScale.toFixed(3)} found optimal cost=${best.costM}`);
+}
+
+console.log('\n8. coordinate frame projection (station-local-tp vs ecef-enu)');
+{
+  const anchor = { lon: 141.25, lat: 34.25, elev_m: 12 };
+  const tp = makeEnuProjector(anchor, 'station-local-tp');
+  const ecef = makeEnuProjector(anchor, 'ecef-enu');
+  // ~2 km north of anchor at the same elevation
+  const dLat = (2000 / 111000);
+  const [e1, n1, u1] = tp(anchor.lon, anchor.lat + dLat, anchor.elev_m);
+  const [e2, n2, u2] = ecef(anchor.lon, anchor.lat + dLat, anchor.elev_m);
+  if (Math.abs(u1) > 1e-9) fail(`station-local-tp up should be 0 at anchor elevation, got ${u1}`);
+  if (Math.abs(e1 - e2) > 1e-6 || Math.abs(n1 - n2) > 1e-6) fail('east/north must match between station-local-tp and ecef-enu');
+  if (!(u2 < -0.25 && u2 > -0.4)) fail(`ecef-enu up at ~2 km north should reflect Earth curvature (~-0.31 m), got ${u2}`);
+  else console.log(`  ✓ station-local-tp up=${u1.toFixed(4)} m · ecef-enu up=${u2.toFixed(4)} m`);
+}
+
+console.log('\n9. map→map pin endpoints & swap');
+{
+  const s = useApp.getState();
+  const nA = graph.nodes[0];
+  const nB = graph.nodes[graph.nodes.length - 1];
+  const pinA = { nodeId: nA.id, levelId: nA.levelId, x: nA.x, y: nA.y, z: nA.z };
+  const pinB = { nodeId: nB.id, levelId: nB.levelId, x: nB.x, y: nB.y, z: nB.z };
+  s.startMapPick('from');
+  s.resolveMapPoint(pinA);
+  s.startMapPick('to');
+  s.resolveMapPoint(pinB);
+  const afterPick = useApp.getState();
+  if (afterPick.routeFrom !== 'map' || afterPick.routeTo !== 'map') fail('expected both endpoints to be map');
+  if (afterPick.fromMapPin?.nodeId !== pinA.nodeId || afterPick.toMapPin?.nodeId !== pinB.nodeId) fail('picking destination overwrote origin map pin');
+  const path = findRoute(graph, afterPick.fromMapPin!.nodeId, afterPick.toMapPin!.nodeId, { profile: 'fastest' });
+  if (!path || !path.hops.length) fail('map→map endpoints should produce a non-empty route');
+  afterPick.swapEndpoints();
+  const afterSwap = useApp.getState();
+  if (afterSwap.fromMapPin?.nodeId !== pinB.nodeId || afterSwap.toMapPin?.nodeId !== pinA.nodeId) fail('swapEndpoints failed to swap map pins');
+  // Selecting the POI currently at the opposite end must carry the map pin across the swap.
+  const somePoi = station.pois[0].id;
+  afterSwap.setEndpoint('to', somePoi);
+  afterSwap.setEndpoint('from', somePoi);
+  const afterCross = useApp.getState();
+  if (afterCross.routeFrom !== somePoi || afterCross.routeTo !== 'map' || afterCross.toMapPin?.nodeId !== pinB.nodeId || afterCross.fromMapPin !== null) {
+    fail('setEndpoint cross-swap failed to move map pin to opposite end');
+  } else {
+    console.log('  ✓ map→map pins preserved, routed, and swapped cleanly');
+  }
+  afterCross.closeRoute();
+}
+
+console.log('\n10. detour English copy');
+{
+  const withVia = STR.detourVia.en.replace('{blocked}', 'EV-A').replace('{via}', 'EV-B');
+  const withoutVia = STR.detourOther.en.replace('{blocked}', 'EV-A');
+  if (withVia !== 'Elevator EV-A is out of service, so EV-B is used instead.') fail(`unexpected detourVia EN: ${withVia}`);
+  if (withoutVia !== 'Elevator EV-A is out of service, so this route takes another way.') fail(`unexpected detourOther EN: ${withoutVia}`);
+  else console.log(`  ✓ "${withVia}" / "${withoutVia}"`);
+}
 
 console.log(failures ? `\n${failures} failure(s)\n` : '\nAll checks passed.\n');
 process.exit(failures ? 1 : 0);

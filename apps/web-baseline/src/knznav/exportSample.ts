@@ -100,6 +100,9 @@ export async function exportSyntheticPackage(station: Station, plan: StationPlan
         nearest_node_id: p.nodeId,
         unit_id: p.unitId,
         paid_zone: p.zone === 'paid',
+        connector_id: p.connectorId,
+        serves: p.serves,
+        accessible: p.accessible,
         priority: p.priority,
       };
     });

@@ -67,9 +67,11 @@ export function MarkersLayer() {
   const explode = useApp((s) => s.explode);
   const activeLevel = useApp((s) => s.activeLevel);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
+  const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
   const mapPick = useApp((s) => s.mapPick);
-  const mapPin = useApp((s) => s.mapPin);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const toMapPin = useApp((s) => s.toMapPin);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
   const savedNames = useApp((s) => s.savedNames);
@@ -90,16 +92,20 @@ export function MarkersLayer() {
 
   const pinPos = useMemo(() => {
     if (pinPoi) return { x: pinPoi.x, y: pinPoi.y, levelId: pinPoi.levelId, label: capLabel(spotName(pinPoi, savedNames, locale), 14), id: pinPoi.id, icon: routing ? null : spotIcon(pinPoi) };
-    if (routing && routeTo === 'map' && mapPin) return { x: mapPin.x, y: mapPin.y, levelId: mapPin.levelId, label: mapPinName(station, mapPin.levelId)[locale], id: 'map-dest', icon: null };
+    if (routing && routeTo === 'map' && toMapPin) return { x: toMapPin.x, y: toMapPin.y, levelId: toMapPin.levelId, label: mapPinName(station, toMapPin.levelId)[locale], id: 'map-dest', icon: null };
     return null;
-  }, [pinPoi, routing, routeTo, mapPin, station, locale, savedNames]);
+  }, [pinPoi, routing, routeTo, toMapPin, station, locale, savedNames]);
 
   /** Where the journey starts, when that is not simply the blue dot. */
   const originPos = useMemo(() => {
-    if (!routing || !route) return null;
-    const p = route.points[0];
-    return { x: p.x, y: p.y, levelId: route.steps[0].levelId };
-  }, [routing, route]);
+    if (!routing) return null;
+    if (route) {
+      const p = route.points[0];
+      return { x: p.x, y: p.y, levelId: route.steps[0].levelId };
+    }
+    if (routeFrom === 'map' && fromMapPin) return { x: fromMapPin.x, y: fromMapPin.y, levelId: fromMapPin.levelId };
+    return null;
+  }, [routing, route, routeFrom, fromMapPin]);
 
   const searched = mode === 'results';
   const markers = useMemo(() => {

@@ -163,13 +163,13 @@ export function OriginChips({ which = 'from' }: { which?: 'from' | 'to' }) {
   const { setEndpoint, startMapPick, focusSearch, openDialog } = useApp.getState();
   return (
     <div className="originchips" data-sheet-ignore>
-      <Button variant="secondary" size="s" icon="navi_fill" className="btn--here" onClick={() => (hasPosition ? setEndpoint(which, 'here') : openDialog({ kind: 'no-gps' }))}>
+      <Button variant="secondary" size="s" icon="navi_fill" className="btn--here" onClick={() => (hasPosition ? setEndpoint(which, 'here') : openDialog({ kind: 'no-gps', which }))}>
         {t('here')}
       </Button>
       <Button variant="secondary" size="s" onClick={() => startMapPick(which)}>
         {t('pickOnMap')}
       </Button>
-      <Button variant="secondary" size="s" icon="myspot_fill" className="btn--myspot" onClick={() => focusSearch(which)}>
+      <Button variant="secondary" size="s" icon="myspot_fill" className="btn--myspot" onClick={() => focusSearch(which, true)}>
         {t('mySpots')}
       </Button>
     </div>
@@ -202,7 +202,7 @@ export function RouteBody() {
           <Icon name="info" size={20} />
           <span>{t(needs.origin ? 'needOrigin' : 'needDest')}</span>
         </p>
-        <OriginChips which={needs.origin ? 'from' : 'to'} />
+        {!needs.origin && <OriginChips which="to" />}
       </div>
     );
   }
@@ -243,10 +243,7 @@ export function RouteBody() {
         <p className="alert alert--caution" role="status">
           <Icon name="warning" size={20} />
           <span>
-            {t('detourA')}
-            {planned.detour.blockedId}
-            {t('detourB')}
-            {planned.detour.via ? `${planned.detour.via}${t('detourC')}` : t('detourD')}
+            {(planned.detour.via ? t('detourVia').replace('{via}', planned.detour.via) : t('detourOther')).replace('{blocked}', planned.detour.blockedId)}
             <button type="button" className="alert__link" onClick={() => toggleBlocked(planned.detour!.blockedId)}>
               {t('detourUndo')}
             </button>

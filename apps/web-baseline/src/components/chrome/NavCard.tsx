@@ -1,7 +1,7 @@
 import { Icon } from '../../icons/Icon.tsx';
 import { useT } from '../../i18n/index.ts';
 import { HERE_NAME, mapPinName, spotName, useHasPosition } from '../../state/derived.ts';
-import { useApp, type RouteEndpoint } from '../../state/store.ts';
+import { useApp, type MapPin, type RouteEndpoint } from '../../state/store.ts';
 import { IconButton } from '../ui/kit.tsx';
 import { GoalPin, OriginChips } from '../sheets/RouteSheet.tsx';
 
@@ -11,21 +11,22 @@ export function NavCard() {
   const station = useApp((s) => s.station);
   const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
-  const mapPin = useApp((s) => s.mapPin);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const toMapPin = useApp((s) => s.toMapPin);
   const mapPick = useApp((s) => s.mapPick);
   const savedNames = useApp((s) => s.savedNames);
   const hasPosition = useHasPosition();
   const { focusSearch, swapEndpoints } = useApp.getState();
 
-  const nameOf = (ep: RouteEndpoint | null): string | null => {
+  const nameOf = (ep: RouteEndpoint | null, pin: MapPin | null): string | null => {
     if (!ep) return null;
     if (ep === 'here') return hasPosition ? t(HERE_NAME) : null;
-    if (ep === 'map') return mapPin ? t(mapPinName(station, mapPin.levelId)) : null;
+    if (ep === 'map') return pin ? t(mapPinName(station, pin.levelId)) : null;
     const poi = station.pois.find((p) => p.id === ep);
     return poi ? spotName(poi, savedNames, locale) : null;
   };
-  const from = nameOf(routeFrom);
-  const to = nameOf(routeTo);
+  const from = nameOf(routeFrom, fromMapPin);
+  const to = nameOf(routeTo, toMapPin);
   const fromIsHere = routeFrom === 'here' && hasPosition;
 
   return (

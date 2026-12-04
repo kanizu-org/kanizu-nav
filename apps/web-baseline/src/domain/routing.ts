@@ -42,7 +42,7 @@ interface Adj {
   reversed: boolean;
 }
 
-const adjacencyCache = new WeakMap<NavGraph, { adj: Adj[][]; byId: Map<number, NavNode> }>();
+const adjacencyCache = new WeakMap<NavGraph, { adj: Adj[][]; byId: Map<number, NavNode>; hScale: number }>();
 
 export function indexGraph(graph: NavGraph) {
   let hit = adjacencyCache.get(graph);
@@ -54,12 +54,22 @@ export function indexGraph(graph: NavGraph) {
     if (n.id > maxId) maxId = n.id;
   }
   const adj: Adj[][] = Array.from({ length: maxId + 1 }, () => []);
+  let minRatio = Infinity;
   for (const e of graph.edges) {
-    if (!byId.has(e.from) || !byId.has(e.to)) continue;
+    const a = byId.get(e.from);
+    const b = byId.get(e.to);
+    if (!a || !b) continue;
     adj[e.from].push({ edge: e, to: e.to, reversed: false });
     if (!e.oneWay) adj[e.to].push({ edge: e, to: e.from, reversed: true });
+    const dist3D = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+    if (dist3D > 1e-6) {
+      const ratio = e.costM / dist3D;
+      if (ratio < minRatio) minRatio = ratio;
+    }
   }
-  hit = { adj, byId };
+  // Admissible lower bound derived from the graph's cheapest cost-per-metre edge.
+  const hScale = Number.isFinite(minRatio) ? Math.max(0, Math.min(1, minRatio)) : 0;
+  hit = { adj, byId, hScale };
   adjacencyCache.set(graph, hit);
   return hit;
 }
@@ -132,14 +142,8 @@ class MinHeap {
   }
 }
 
-/**
- * Admissible lower bound. Connector costs in an exported graph are time-weighted,
- * so plain distance can over-estimate (a fast escalator); 0.6 keeps A* optimal.
- */
-const H_SCALE = 0.6;
-
 export function findRoute(graph: NavGraph, fromId: number, toId: number, opts: RouteOptions): RoutePath | null {
-  const { adj, byId } = indexGraph(graph);
+  const { adj, byId, hScale } = indexGraph(graph);
   const goal = byId.get(toId);
   const start = byId.get(fromId);
   if (!goal || !start) return null;
@@ -148,7 +152,7 @@ export function findRoute(graph: NavGraph, fromId: number, toId: number, opts: R
   const prev = new Int32Array(adj.length).fill(-1);
   const prevAdj: (Adj | undefined)[] = new Array(adj.length);
   const closed = new Uint8Array(adj.length);
-  const h = (n: NavNode) => Math.hypot(n.x - goal.x, n.y - goal.y, n.z - goal.z) * H_SCALE;
+  const h = (n: NavNode) => Math.hypot(n.x - goal.x, n.y - goal.y, n.z - goal.z) * hScale;
 
   const open = new MinHeap();
   g[fromId] = 0;
