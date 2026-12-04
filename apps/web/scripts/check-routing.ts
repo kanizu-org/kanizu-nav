@@ -6,11 +6,14 @@
  *  3. the safety contract: a step-free request never returns a path with stairs
  *     or escalators, and returns null when every elevator on the way is out.
  */
+import * as THREE from 'three';
 import { sakuramachiCentral } from '../src/data/sakuramachi.ts';
 import { findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
 import { searchPois } from '../src/domain/search.ts';
+import { attachCirculationScene, attachContextScene, deduplicateFloors, mapPoiCategory } from '../src/knznav/loader.ts';
 import { graphV1Schema, manifestV1Schema } from '../src/knznav/schema.ts';
+import type { FloorNode } from '../src/scene/content.ts';
 import { makeEnuProjector } from '../src/lib/geo.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
 import { useApp } from '../src/state/store.ts';
@@ -314,6 +317,200 @@ console.log('\n9. map-origin + map-dest, swap, rerouteAround & Infinity comparat
   useApp.getState().resetDemo();
   useApp.getState().goHome();
   if (failures === beforeStore) console.log('  ✓ map pins, swap, rerouteAround, safety resets, and Infinity comparators passed');
+}
+
+console.log('\n10. .knznav real-package loader helpers (dedup, context_glb, circulation, categories)');
+{
+  const beforeLoader = failures;
+
+  // 10a. Multi-building shared floor GLB deduplication + levelAlias
+  const dedup = deduplicateFloors(
+    [
+      { level_id: 'bldg-a-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: '3d/floors/b2f.glb' },
+      { level_id: 'bldg-b-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: '3d/floors/b2f.glb' },
+      { level_id: 'bldg-c-b2', ordinal: -2, short_name: 'B2F', z_m: -9, glb_path: '3d/floors/b2f.glb' },
+      { level_id: 'bldg-a-b1', ordinal: -1, short_name: 'B1F', z_m: -4.5, glb_path: '3d/floors/b1f.glb' },
+      { level_id: 'bldg-b-b1', ordinal: -1, short_name: 'B1F', z_m: -4.5, glb_path: '3d/floors/b1f.glb' },
+      { level_id: 'bldg-a-1f', ordinal: 0, short_name: '1F', z_m: 0, glb_path: '3d/floors/1f.glb' },
+    ],
+    0,
+  );
+  if (dedup.floors.length !== 3 || dedup.entries.length !== 3) {
+    fail(`expected 3 deduplicated floors, got ${dedup.floors.length}`);
+  }
+  const b2Canonical = dedup.levelAlias.get('bldg-a-b2');
+  if (!b2Canonical || dedup.levelAlias.get('bldg-b-b2') !== b2Canonical || dedup.levelAlias.get('bldg-c-b2') !== b2Canonical) {
+    fail('all shared B2F building level IDs must alias to one canonical levelId');
+  }
+  const b1Canonical = dedup.levelAlias.get('bldg-a-b1');
+  if (!b1Canonical || dedup.levelAlias.get('bldg-b-b1') !== b1Canonical) {
+    fail('all shared B1F building level IDs must alias to one canonical levelId');
+  }
+
+  // 10b. context_glb attachment (ordinal + z fallback + untagged → root) preserving Z-up→Y-up
+  const zUpToYUp = new THREE.Matrix4().fromArray([1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
+  const root = new THREE.Group();
+  const makeFloorNode = (levelId: string, zM: number): FloorNode => {
+    const group = new THREE.Group();
+    root.add(group);
+    return { levelId, zM, group, local: false, fadeMaterials: [], pickables: [], labelAnchor: [0, 0] };
+  };
+  const b2Node = makeFloorNode(b2Canonical!, -9);
+  const b1Node = makeFloorNode(b1Canonical!, -4.5);
+  const f1Node = makeFloorNode('bldg-a-1f', 0);
+
+  const ctxScene = new THREE.Group();
+  const ctxStation = new THREE.Group();
+  ctxStation.applyMatrix4(zUpToYUp);
+  ctxScene.add(ctxStation);
+
+  const trackB2 = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  trackB2.position.set(10, 20, -9.8); // Z-up: x=10, y=20 (north), z=-9.8 (up) → Y-up: (10, -9.8, -20)
+  trackB2.userData = { kanizu: { floor: -2, z: -9.8 } };
+  ctxStation.add(trackB2);
+
+  const trackB1ByZ = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  trackB1ByZ.position.set(5, -4, -5.2);
+  trackB1ByZ.userData = { kanizu: { z: -5.2 } };
+  ctxStation.add(trackB1ByZ);
+
+  const untaggedCtx = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  untaggedCtx.position.set(0, 12, 3);
+  ctxStation.add(untaggedCtx);
+
+  const simplePrepare = (obj: THREE.Object3D) => {
+    const materials: THREE.Material[] = [];
+    const meshes: THREE.Mesh[] = [];
+    obj.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh) return;
+      meshes.push(m);
+      const mat = (m.material as THREE.Material).clone();
+      m.material = mat;
+      materials.push(mat);
+    });
+    return { materials, meshes };
+  };
+
+  const ctxRes = attachContextScene(
+    ctxScene,
+    root,
+    [
+      { node: b2Node, ordinal: -2, rawZM: -9 },
+      { node: b1Node, ordinal: -1, rawZM: -4.5 },
+      { node: f1Node, ordinal: 0, rawZM: 0 },
+    ],
+    simplePrepare,
+  );
+  if (ctxRes.attachedToFloor !== 2 || ctxRes.attachedToRoot !== 1) {
+    fail(`expected 2 floor-attached + 1 root-attached context meshes, got ${JSON.stringify(ctxRes)}`);
+  }
+  if (trackB2.parent !== b2Node.group || b2Node.fadeMaterials.length !== 1) {
+    fail('trackB2 must attach to B2F floor group and add its material to fadeMaterials');
+  }
+  if (trackB1ByZ.parent !== b1Node.group || b1Node.fadeMaterials.length !== 1) {
+    fail('trackB1ByZ must match B1F by z and add its material to fadeMaterials');
+  }
+  if (untaggedCtx.parent !== root) {
+    fail('untagged context mesh must attach to root');
+  }
+  root.updateMatrixWorld(true);
+  const wPos = new THREE.Vector3().setFromMatrixPosition(trackB2.matrixWorld);
+  if (Math.abs(wPos.x - 10) > 1e-4 || Math.abs(wPos.y - -9.8) > 1e-4 || Math.abs(wPos.z - -20) > 1e-4) {
+    fail(`context track lost Z-up→Y-up transform: got (${wPos.x.toFixed(2)}, ${wPos.y.toFixed(2)}, ${wPos.z.toFixed(2)})`);
+  }
+
+  // 10c. circulation_glb: batched mesh + split per-connector mesh with kanizu ordinals
+  const circCtx = {
+    levelIds: new Set(dedup.floors.map((f) => f.levelId)),
+    levelAlias: dedup.levelAlias,
+    shortToId: new Map(dedup.floors.map((f) => [f.shortName, f.levelId])),
+    ordinalToId: new Map(dedup.floors.map((f) => [f.ordinal, f.levelId])),
+  };
+  const circBatchedGroup = new THREE.Group();
+  const batchedScene = new THREE.Group();
+  const batchedStation = new THREE.Group();
+  batchedStation.applyMatrix4(zUpToYUp);
+  const batchedHolder = new THREE.Group();
+  const batchedPrim = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  batchedPrim.position.set(2, 6, -4.5);
+  const metaEmpty = new THREE.Object3D();
+  metaEmpty.userData = { kanizu: { fromOrdinal: -2, toOrdinal: -1, kind: 'stairs' } };
+  batchedHolder.add(batchedPrim, metaEmpty);
+  batchedStation.add(batchedHolder);
+  batchedScene.add(batchedStation);
+  const batchedConns = attachCirculationScene(batchedScene, circBatchedGroup, circCtx, simplePrepare);
+  if (batchedConns.length !== 1 || batchedConns[0].loLevelId !== null || batchedConns[0].hiLevelId !== null) {
+    fail(`batched circulation should yield 1 connector with null levels, got ${batchedConns.length}`);
+  }
+  circBatchedGroup.updateMatrixWorld(true);
+  const bPos = new THREE.Vector3().setFromMatrixPosition(batchedPrim.matrixWorld);
+  if (Math.abs(bPos.x - 2) > 1e-4 || Math.abs(bPos.y - -4.5) > 1e-4 || Math.abs(bPos.z - -6) > 1e-4) {
+    fail(`batched circulation lost Z-up→Y-up transform: got (${bPos.x.toFixed(2)}, ${bPos.y.toFixed(2)}, ${bPos.z.toFixed(2)})`);
+  }
+
+  const circSplitGroup = new THREE.Group();
+  const splitScene = new THREE.Group();
+  const splitStation = new THREE.Group();
+  splitStation.applyMatrix4(zUpToYUp);
+  const stairPart = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  stairPart.position.set(3, 8, -7);
+  stairPart.userData = { kanizu: { fromOrdinal: -1, toOrdinal: -2, kind: 'stairs' } };
+  const elevPart = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  elevPart.userData = { connector: 'elevator', floor_lo: 'bldg-b-b2', floor_hi: '1F', connector_id: 'EV-SYN-1' };
+  splitStation.add(stairPart, elevPart);
+  splitScene.add(splitStation);
+  const splitConns = attachCirculationScene(splitScene, circSplitGroup, circCtx, simplePrepare);
+  if (splitConns.length !== 2) fail(`expected 2 split connectors, got ${splitConns.length}`);
+  const sConn = splitConns.find((c) => c.kind === 'stairs');
+  const eConn = splitConns.find((c) => c.kind === 'elevator');
+  if (sConn?.loLevelId !== b2Canonical || sConn?.hiLevelId !== b1Canonical) {
+    fail(`kanizu ordinal connector should resolve lo=${b2Canonical}, hi=${b1Canonical}; got ${sConn?.loLevelId}/${sConn?.hiLevelId}`);
+  }
+  if (eConn?.loLevelId !== b2Canonical || eConn?.hiLevelId !== 'bldg-a-1f' || eConn?.id !== 'EV-SYN-1') {
+    fail(`aliased floor_lo/short_name connector failed: got ${JSON.stringify({ id: eConn?.id, lo: eConn?.loLevelId, hi: eConn?.hiLevelId })}`);
+  }
+  circSplitGroup.updateMatrixWorld(true);
+  const sPos = new THREE.Vector3().setFromMatrixPosition(stairPart.matrixWorld);
+  if (Math.abs(sPos.x - 3) > 1e-4 || Math.abs(sPos.y - -7) > 1e-4 || Math.abs(sPos.z - -8) > 1e-4) {
+    fail(`split circulation lost Z-up→Y-up transform: got (${sPos.x.toFixed(2)}, ${sPos.y.toFixed(2)}, ${sPos.z.toFixed(2)})`);
+  }
+
+  // 10d. Expanded CATEGORY_MAP, restroom sub-category flags & icon_id fallback
+  if (mapPoiCategory('coinlocker').category !== 'locker') fail('coinlocker must map to locker');
+  if (mapPoiCategory('faregate').category !== 'gate') fail('faregate must map to gate');
+  if (mapPoiCategory('ticketing').category !== 'info') fail('ticketing must map to info');
+  if (mapPoiCategory('atm').category !== 'info') fail('atm must map to info');
+  if (mapPoiCategory('firstaid').category !== 'info') fail('firstaid must map to info');
+  if (mapPoiCategory('bus').category !== 'platform') fail('bus must map to platform');
+  if (mapPoiCategory('foodservice').category !== 'food') fail('foodservice must map to food');
+  if (mapPoiCategory('room').category !== 'shop') fail('room must map to shop');
+  if (mapPoiCategory('convenience').category !== 'shop') fail('convenience must map to shop');
+
+  const wc = mapPoiCategory('restroom.wheelchair');
+  if (wc.category !== 'restroom' || !wc.restroom?.accessible || !wc.accessibleHint) {
+    fail('restroom.wheelchair must map to restroom with accessible flag');
+  }
+  const male = mapPoiCategory('restroom.male');
+  if (male.category !== 'restroom' || !male.restroom?.men || male.restroom.women) {
+    fail('restroom.male must set men=true, women=false');
+  }
+  const female = mapPoiCategory('restroom.female');
+  if (female.category !== 'restroom' || !female.restroom?.women || female.restroom.men) {
+    fail('restroom.female must set women=true, men=false');
+  }
+  const mothers = mapPoiCategory('mothersroom');
+  if (mothers.category !== 'restroom' || !mothers.restroom?.diaper) {
+    fail('mothersroom must map to restroom with diaper=true');
+  }
+  const iconFallback = mapPoiCategory('unspecified', 'coinlocker');
+  if (iconFallback.category !== 'locker') fail('unspecified category must fall back to icon_id');
+  const iconRestroom = mapPoiCategory('unspecified', 'restroom.wheelchair');
+  if (iconRestroom.category !== 'restroom' || !iconRestroom.restroom?.accessible) {
+    fail('unspecified category with restroom.wheelchair icon_id must populate restroom flags');
+  }
+
+  if (failures === beforeLoader) console.log('  ✓ floor deduplication, context_glb, circulation, and POI category mapping passed');
 }
 
 console.log(failures ? `\n${failures} failure(s)\n` : '\nAll checks passed.\n');
