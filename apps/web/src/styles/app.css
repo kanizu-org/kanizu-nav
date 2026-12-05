@@ -129,7 +129,7 @@ button {
   position: fixed;
   inset: 0;
   height: 100dvh; /* tracks the visible viewport as browser chrome shows / hides */
-  overflow: hidden;
+  overflow: clip;
   background: var(--sn-color-paper);
 }
 
@@ -178,7 +178,7 @@ button {
 .sn-btn--outline:active { background: var(--sn-color-surface-sunken); }
 .sn-btn--danger { background: var(--sn-color-danger-soft); color: var(--sn-color-danger); }
 .sn-btn--stepfree {
-  min-height: 42px;
+  min-height: var(--sn-hit);
   background: var(--sn-color-stepfree-soft);
   color: var(--sn-color-stepfree);
   box-shadow: inset 0 0 0 1.25px color-mix(in srgb, var(--sn-color-stepfree) 26%, transparent);
@@ -291,6 +291,19 @@ button {
 .sn-chip:active { transform: scale(0.96); }
 .sn-chip[data-active='true'] { background: var(--sn-color-brand); color: var(--sn-color-on-accent); box-shadow: none; }
 .sn-chip[disabled] { color: var(--sn-color-ink-3); pointer-events: none; }
+.sn-chip__badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: var(--sn-radius-full);
+  background: var(--sn-color-brand-soft);
+  color: var(--sn-color-brand);
+  font-size: 0.71875rem;
+  font-weight: 700;
+  line-height: 1;
+}
 
 .sn-chips {
   display: flex;
@@ -1717,6 +1730,24 @@ button {
 }
 .sn-marklegend > span { display: inline-flex; align-items: center; gap: 5px; }
 
+.sn-locker-status-meta {
+  gap: 6px;
+}
+.sn-locker-status-meta__count {
+  font-weight: 700;
+  color: var(--sn-color-ink-2);
+}
+.sn-locker-payments {
+  display: grid;
+  gap: 6px;
+}
+.sn-locker-payments__label {
+  font: var(--sn-text-micro);
+  font-size: 0.71875rem;
+  letter-spacing: var(--sn-tracking-micro);
+  color: var(--sn-color-ink-3);
+}
+
 .sn-statusline { display: flex; align-items: center; gap: 12px; min-height: 48px; }
 
 /* platforms on the home view */
@@ -1939,8 +1970,51 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 .sn-noroute__body { margin: 4px 0 0; font: var(--sn-text-callout); font-weight: 400; }
 .sn-noroute__hint { margin: 0; text-align: center; font: var(--sn-text-caption); }
 
-/* My Spots inline rename */
+/* My Spots inline rename & quick route */
 .sn-saved-row + .sn-saved-row { box-shadow: inset 0 1px 0 var(--sn-color-line); }
+.sn-saved-row__inner {
+  display: flex;
+  align-items: center;
+  padding-right: 10px;
+}
+.sn-saved-row .sn-row {
+  padding-right: 8px;
+}
+.sn-saved-row__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.sn-saved-route {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0 10px;
+  margin-right: 2px;
+  border-radius: var(--sn-radius-full);
+  background: var(--sn-color-brand-soft);
+  color: var(--sn-color-brand);
+  font: var(--sn-text-micro);
+  font-size: 0.75rem;
+  white-space: nowrap;
+  transition: transform var(--sn-dur-press) var(--sn-ease-out), background-color var(--sn-dur-fast) ease;
+}
+.sn-saved-route::before {
+  content: '';
+  position: absolute;
+  inset: -5px -2px;
+}
+.sn-saved-route:active {
+  transform: scale(0.95);
+  background: color-mix(in srgb, var(--sn-color-brand) 20%, var(--sn-color-surface));
+}
+.sn-saved-route[disabled] {
+  opacity: 0.4;
+  pointer-events: none;
+}
 .sn-rename-input {
   min-width: 0;
   height: 38px;
@@ -2117,12 +2191,12 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 @media (hover: hover) and (pointer: fine) {
   .sn-btn--primary:hover { background: var(--sn-color-brand-press); }
   .sn-btn--stepfree:hover { background: color-mix(in srgb, var(--sn-color-stepfree) 16%, var(--sn-color-surface)); }
-  .sn-store-hero__close:hover { background: var(--sn-color-surface); }
   .sn-demo-bundle:hover { background: var(--sn-color-paper-deep); }
+  .sn-saved-route:hover { background: color-mix(in srgb, var(--sn-color-brand) 18%, var(--sn-color-surface)); }
   .sn-btn--soft:hover,
   .sn-icon-btn--soft:hover { background: var(--sn-color-paper-deep); }
   .sn-btn--outline:hover,
-  .sn-icon-btn:not(.sn-icon-btn--soft):hover,
+  .sn-icon-btn:not(.sn-icon-btn--soft):not(.sn-store-hero__close):hover,
   .sn-row:hover,
   .sn-chip:not([data-active='true']):hover,
   .sn-linecard:hover,
@@ -2133,6 +2207,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   .sn-sidebar__status:hover,
   .sn-sidebar__toggle:hover,
   button.sn-step:hover { background: var(--sn-color-surface-sunken); }
+  .sn-icon-btn.sn-store-hero__close:hover { background: var(--sn-color-surface); }
   .sn-step[data-current='true']:hover { background: var(--sn-tone-soft); }
   .sn-sidebar__toggle:hover { color: var(--sn-color-ink); }
   .sn-link:hover { text-decoration-color: currentColor; }
@@ -2167,5 +2242,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   .sn-linecard:active,
   .sn-rail__cell:active,
   .sn-cluster__cell:active,
-  .sn-seg__item:active { transform: none; }
+  .sn-seg__item:active,
+  .sn-demo-bundle:active,
+  .sn-saved-route:active { transform: none; }
 }

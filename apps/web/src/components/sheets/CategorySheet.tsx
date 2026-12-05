@@ -1,4 +1,4 @@
-import { ArrowUpDown, Check, Pencil, Trash2, X } from 'lucide-react';
+import { ArrowUpDown, Check, Navigation, Pencil, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { countLabel, useT } from '../../i18n/index.ts';
@@ -74,9 +74,10 @@ export function CategoryBody() {
   const { t, locale } = useT();
   const category = useApp((s) => s.category);
   const savedNames = useApp((s) => s.savedNames);
-  const { selectPoi, resetFilters, renameSaved, toggleSaved } = useApp.getState();
+  const { selectPoi, planRoute, resetFilters, renameSaved, toggleSaved } = useApp.getState();
   const results = useCategoryResults();
   const costOf = useCostOf();
+  const hasPosition = useHasPosition();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
 
@@ -97,6 +98,8 @@ export function CategoryBody() {
       <div role="list">
         {results.map((p) => {
           const editing = editingId === p.id;
+          const cost = costOf(p);
+          const routeDisabled = hasPosition && !Number.isFinite(cost);
           const commit = () => {
             renameSaved(p.id, draft);
             setEditingId(null);
@@ -127,30 +130,42 @@ export function CategoryBody() {
                   </IconButton>
                 </div>
               ) : (
-                <div className="flex items-center pr-2">
+                <div className="sn-saved-row__inner">
                   <div className="flex-1 min-w-0">
-                    <PoiRow poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} />
+                    <PoiRow poi={p} alias={savedNames[p.id]} cost={cost} inlineTime onSelect={(x) => selectPoi(x.id)} />
                   </div>
-                  <IconButton
-                    label={t('rename')}
-                    className="sn-icon-btn--sm"
-                    onClick={() => {
-                      setEditingId(p.id);
-                      setDraft(savedNames[p.id] ?? p.name[locale]);
-                    }}
-                  >
-                    <Pencil size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
-                  </IconButton>
-                  <IconButton
-                    label={t('removedToast')}
-                    className="sn-icon-btn--sm"
-                    onClick={() => {
-                      toggleSaved(p.id);
-                      toast(t('removedToast'));
-                    }}
-                  >
-                    <Trash2 size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
-                  </IconButton>
+                  <div className="sn-saved-row__actions">
+                    <button
+                      type="button"
+                      className="sn-saved-route"
+                      disabled={routeDisabled}
+                      aria-label={`${t('routeAction')}: ${savedNames[p.id] ?? p.name[locale]}`}
+                      onClick={() => planRoute(p.id)}
+                    >
+                      <Navigation size={14} strokeWidth={2.4} fill="currentColor" aria-hidden />
+                      <span>{t('routeAction')}</span>
+                    </button>
+                    <IconButton
+                      label={t('rename')}
+                      className="sn-icon-btn--sm"
+                      onClick={() => {
+                        setEditingId(p.id);
+                        setDraft(savedNames[p.id] ?? p.name[locale]);
+                      }}
+                    >
+                      <Pencil size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
+                    </IconButton>
+                    <IconButton
+                      label={t('removedToast')}
+                      className="sn-icon-btn--sm"
+                      onClick={() => {
+                        toggleSaved(p.id);
+                        toast(t('removedToast'));
+                      }}
+                    >
+                      <Trash2 size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
+                    </IconButton>
+                  </div>
                 </div>
               )}
             </div>

@@ -56,6 +56,9 @@ const SHEETS: Record<SheetMode, { header: ReactNode; body: ReactNode }> = {
   nav: { header: <NavHeader />, body: <NavBody /> },
 };
 
+/** Guard so React `<StrictMode>` double-mount only processes initial `?bundle=`/`?poi=` deep links once. */
+let handledStartupSearch: string | null = null;
+
 export function App() {
   const { t } = useT();
   const mode = useApp((s) => s.mode);
@@ -84,9 +87,13 @@ export function App() {
 
   // Deep links: ?bundle=<slug> (dev/preview local .knznav) and ?poi=<uuid>.
   useEffect(() => {
-    const params = new URLSearchParams(location.search);
+    const search = location.search;
+    if (!search || handledStartupSearch === search) return;
+    const params = new URLSearchParams(search);
     const bundle = params.get('bundle');
     const poiId = params.get('poi');
+    if (!bundle && !poiId) return;
+    handledStartupSearch = search;
     if (bundle) {
       void openDemoBundle(bundle).then((ok) => {
         if (ok && poiId) useApp.getState().selectPoi(poiId);

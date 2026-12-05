@@ -73,8 +73,8 @@ export type CategoryId =
 
 export type FareZone = 'paid' | 'unpaid';
 
-/** Coin-locker size classes; `LW` is the large-wide bay for suitcases and strollers. */
-export type LockerSize = 'SS' | 'S' | 'M' | 'L' | 'LW';
+/** Coin-locker size classes; `LW` is the large-wide bay and `XL` is extra-large for suitcases and strollers. */
+export type LockerSize = 'SS' | 'S' | 'M' | 'L' | 'LW' | 'XL';
 export interface LockerRow {
   size: LockerSize;
   priceYen: number;
@@ -87,6 +87,8 @@ export interface LockerInfo {
   rows: LockerRow[];
   reservable: boolean;
   payment: L10n;
+  /** Optional structured operator-neutral payment tags (e.g. 'Transit IC', 'Cashless', 'Cash'). */
+  paymentMethods?: string[];
 }
 
 /** What a restroom block offers. The detail card shows all five, present or not. */

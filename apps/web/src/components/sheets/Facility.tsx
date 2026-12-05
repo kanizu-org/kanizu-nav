@@ -65,7 +65,7 @@ export function MarkGlyph({ mark, size = 14 }: { mark: Exclude<LockerMark, 'unkn
   );
 }
 
-/** Space by size on one line: SS ○ · S ○ · M 不明 · L × · LW △. */
+/** Space by size on one line: SS ○ · S ○ · M 不明 · L × · XL ○. */
 export function LockerStrip({ rows, held, className }: { rows: LockerRow[]; held?: LockerSize; className?: string }) {
   const { t } = useT();
   return (

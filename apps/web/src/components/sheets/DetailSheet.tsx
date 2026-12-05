@@ -1,12 +1,13 @@
 import { Check, Clock, ExternalLink, Navigation, Pencil, Share2, Star, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { formatStoreTag, isStepFreeTag, matchStoreProfile, type StoreProfile } from '../../data/storePages.ts';
+import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
+import { formatStoreTag, isStepFreeTag, matchStoreProfile, resolveHeroImageUrl, type StoreProfile } from '../../data/storePages.ts';
 import { clock, formatWalk, lockerFree, lockerMark, openState, yen } from '../../domain/format.ts';
 import type { Poi } from '../../domain/types.ts';
 import { Picto } from '../../icons/index.tsx';
 import { useT } from '../../i18n/index.ts';
-import { CROWD_LABEL } from '../../i18n/strings.ts';
+import { CROWD_LABEL, type StrKey } from '../../i18n/strings.ts';
 import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
@@ -25,6 +26,13 @@ function useMatchedStore(poi: Poi | undefined): StoreProfile | undefined {
   return useMemo(() => (poi ? matchStoreProfile(poi, storeProfiles) : undefined), [poi, storeProfiles]);
 }
 
+const LOCKER_STATUS_PILL: Record<LockerBankStatus, { label: StrKey; tone: 'ok' | 'warn' | 'danger' | 'neutral' }> = {
+  available: { label: 'lockerStatusAvailable', tone: 'ok' },
+  few: { label: 'lockerStatusFew', tone: 'warn' },
+  full: { label: 'lockerStatusFull', tone: 'danger' },
+  unknown: { label: 'lockerStatusUnknown', tone: 'neutral' },
+};
+
 function StoreHero({
   poi,
   store,
@@ -38,7 +46,7 @@ function StoreHero({
   closeLabel: string;
   onClose(): void;
 }) {
-  const src = store.hero_image;
+  const src = resolveHeroImageUrl(store.hero_image);
   const imgRef = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
@@ -84,6 +92,7 @@ export function DetailHeader() {
   const station = useApp((s) => s.station);
   const isSaved = useApp((s) => (poi ? s.saved.includes(poi.id) : false));
   const alias = useApp((s) => (poi ? s.savedNames[poi.id] : undefined));
+  const reservation = useApp((s) => (poi ? s.reservations[poi.id] : undefined));
   const blocked = useApp((s) => (poi?.connectorId ? s.blocked.includes(poi.connectorId) : false));
   const { back, planRoute, setProfile, toggleSaved, renameSaved } = useApp.getState();
   const costOf = useCostOf();
@@ -91,10 +100,17 @@ export function DetailHeader() {
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState('');
 
+  useEffect(() => {
+    setRenaming(false);
+  }, [poi?.id]);
+
   if (!poi) return null;
   const cost = costOf(poi);
   const open = openState(poi.hours);
-  const free = lockerFree(poi.locker);
+  const rawFree = lockerFree(poi.locker);
+  const heldRow = reservation && poi.locker ? poi.locker.rows.find((r) => r.size === reservation) : undefined;
+  const free = rawFree == null ? null : Math.max(0, rawFree - (heldRow && heldRow.free != null && heldRow.free > 0 ? 1 : 0));
+  const bankStatus = poi.locker ? lockerBankStatus(poi.locker, reservation) : null;
 
   const displayName = store ? (locale === 'ja' ? store.display_name_ja : store.display_name_en) : poi.name[locale];
 
@@ -125,7 +141,7 @@ export function DetailHeader() {
 
     return (
       <div className="sn-store-header sn-swap">
-        <StoreHero poi={poi} store={store} badge={badge} closeLabel={t('close')} onClose={back} />
+        <StoreHero key={store.hero_image ?? 'none'} poi={poi} store={store} badge={badge} closeLabel={t('close')} onClose={back} />
 
         <div className="px-4 pt-3.5 pb-3.5">
           <div className="min-w-0">
@@ -199,7 +215,14 @@ export function DetailHeader() {
 
           <div className="grid gap-2 mt-3.5">
             <div className="flex items-center gap-2">
-              <Button className="flex-1" onClick={() => planRoute(poi.id)} disabled={routeDisabled}>
+              <Button
+                className="flex-1"
+                onClick={() => {
+                  setProfile('fastest');
+                  planRoute(poi.id);
+                }}
+                disabled={routeDisabled}
+              >
                 <Navigation size={18} strokeWidth={2.4} fill="currentColor" aria-hidden />
                 {t('routeHere')}
                 {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
@@ -281,7 +304,7 @@ export function DetailHeader() {
       )}
 
       {/* where it is, in the order a person asks: which floor → which side of the gates → is it usable */}
-      <p className="sn-meta mt-2.5">
+      <div className="sn-meta mt-2.5">
         <FloorTag>{floorShort(station, poi.levelId)}</FloorTag>
         <span className="sn-meta__item">{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>
         {open && !open.allDay && (
@@ -289,14 +312,13 @@ export function DetailHeader() {
             {t(open.label)}
           </span>
         )}
-        {free != null && (
-          <span className="sn-meta__item" data-tone={free > 0 ? 'ok' : 'danger'}>
-            {free > 0 ? (
-              <>
-                {t('free')} <span className="sn-sign">{free}</span>
-              </>
-            ) : (
-              t('full')
+        {bankStatus && (
+          <span className="sn-meta__item sn-locker-status-meta">
+            <Pill tone={LOCKER_STATUS_PILL[bankStatus].tone}>{t(LOCKER_STATUS_PILL[bankStatus].label)}</Pill>
+            {free != null && free > 0 && (
+              <span className="sn-sign sn-locker-status-meta__count">
+                {t('free')} {free}
+              </span>
             )}
           </span>
         )}
@@ -307,7 +329,7 @@ export function DetailHeader() {
             {t('filterAccessible')}
           </span>
         )}
-      </p>
+      </div>
       {(blocked || (isSaved && !renaming)) && (
         <div className="flex items-center gap-3 mt-2">
           {blocked && <Pill tone="danger">{t('outOfService')}</Pill>}
@@ -327,38 +349,62 @@ export function DetailHeader() {
         </div>
       )}
 
-      <div className="flex items-center gap-2 mt-3.5">
-        <Button className="flex-1" onClick={() => planRoute(poi.id)} disabled={hasPosition && !Number.isFinite(cost)}>
-          <Navigation size={18} strokeWidth={2.4} fill="currentColor" aria-hidden />
-          {t('goHere')}
-          {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
-        </Button>
-        <IconButton
-          label={isSaved ? t('saved') : t('save')}
-          variant="soft"
-          aria-pressed={isSaved}
-          data-on={isSaved}
-          onClick={() => {
-            const on = toggleSaved(poi.id);
-            if (!on) setRenaming(false);
-            toast(on ? t('savedToast') : t('removedToast'));
-          }}
-        >
-          <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />
-        </IconButton>
-        <IconButton label={t('share')} variant="soft" onClick={share}>
-          <Share2 size={19} strokeWidth={2.2} aria-hidden />
-        </IconButton>
+      <div className="grid gap-2 mt-3.5">
+        <div className="flex items-center gap-2">
+          <Button
+            className="flex-1"
+            onClick={() => {
+              if (poi.locker) setProfile('fastest');
+              planRoute(poi.id);
+            }}
+            disabled={hasPosition && !Number.isFinite(cost)}
+          >
+            <Navigation size={18} strokeWidth={2.4} fill="currentColor" aria-hidden />
+            {poi.locker ? t('routeHere') : t('goHere')}
+            {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
+          </Button>
+          <IconButton
+            label={isSaved ? t('saved') : t('save')}
+            variant="soft"
+            aria-pressed={isSaved}
+            data-on={isSaved}
+            onClick={() => {
+              const on = toggleSaved(poi.id);
+              if (!on) setRenaming(false);
+              toast(on ? t('savedToast') : t('removedToast'));
+            }}
+          >
+            <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />
+          </IconButton>
+          <IconButton label={t('share')} variant="soft" onClick={share}>
+            <Share2 size={19} strokeWidth={2.2} aria-hidden />
+          </IconButton>
+        </div>
+        {poi.locker && (
+          <button
+            type="button"
+            className="sn-btn sn-btn--stepfree sn-btn--block"
+            disabled={hasPosition && !Number.isFinite(cost)}
+            onClick={() => {
+              setProfile('stepfree');
+              planRoute(poi.id);
+            }}
+          >
+            <Picto name="toilet-accessible" size={16} />
+            <span>{t('stepFreeRoute')}</span>
+          </button>
+        )}
       </div>
     </div>
   );
 }
 
 function LockerTable({ poi }: { poi: Poi }) {
-  const { t } = useT();
+  const { t, locale } = useT();
   const reservation = useApp((s) => s.reservations[poi.id]);
   const setReservation = useApp((s) => s.setReservation);
   const locker = poi.locker!;
+  const paymentBadges = extractLockerPaymentMethods(locker);
   return (
     <section className="px-4">
       <h2 className="sn-sec__title">
@@ -409,9 +455,19 @@ function LockerTable({ poi }: { poi: Poi }) {
         })}
       </div>
       <MarkLegend />
-      <p className="sn-sub mt-1.5 mb-0">
-        {t('payment')}: {t(locker.payment)} · {locker.reservable ? t('reservableNote') : t('notReservable')}
-      </p>
+      {paymentBadges.length > 0 && (
+        <div className="sn-locker-payments mt-3">
+          <span className="sn-locker-payments__label">{t('paymentMethods')}</span>
+          <ul className="sn-store-tags">
+            {paymentBadges.map((method) => (
+              <li key={method} className="sn-store-tag">
+                <span>{formatStoreTag(method, locale)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      <p className="sn-sub mt-2 mb-0">{locker.reservable ? t('reservableNote') : t('notReservable')}</p>
     </section>
   );
 }

@@ -84,6 +84,7 @@ export const STR = {
 
   // detail
   route: { ja: '経路', en: 'Route' },
+  routeAction: { ja: '案内', en: 'Route' },
   goHere: { ja: 'ここへ行く', en: 'Directions' },
   routeHere: { ja: 'ここへ行く', en: 'Route here' },
   stepFreeRoute: { ja: '段差なしルート', en: 'Step-free' },
@@ -112,6 +113,10 @@ export const STR = {
   full: { ja: '満杯', en: 'Full' },
   unknown: { ja: '不明', en: 'Unknown' },
   lockerSizes: { ja: 'サイズ別の空き', en: 'Space by size' },
+  lockerStatusAvailable: { ja: '空きあり', en: 'Available' },
+  lockerStatusFew: { ja: '残りわずか', en: 'Few left' },
+  lockerStatusFull: { ja: '満車', en: 'Full' },
+  lockerStatusUnknown: { ja: '空き不明', en: 'Unknown' },
   markOk: { ja: '空きあり', en: 'Space available' },
   markFew: { ja: '残りわずか', en: 'Few left' },
   markFull: { ja: '満杯', en: 'Full' },
@@ -134,6 +139,7 @@ export const STR = {
   notReservable: { ja: 'このロッカーは予約できません', en: 'This bank cannot be reserved' },
   reservableNote: { ja: '予約すると30分間お取り置きします（デモ）', en: 'Reserving holds a locker for 30 minutes (demo)' },
   payment: { ja: '支払い', en: 'Payment' },
+  paymentMethods: { ja: '対応決済', en: 'Payment methods' },
   size: { ja: 'サイズ', en: 'Size' },
   icOnly: { ja: 'IC専用', en: 'IC only' },
   icOnlyNote: { ja: 'ICカード専用の改札です。きっぷ・現金精算は中央改札をご利用ください。', en: 'IC cards only. For paper tickets or fare adjustment, use the Central Gate.' },

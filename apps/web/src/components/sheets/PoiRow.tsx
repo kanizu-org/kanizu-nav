@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import { matchStoreProfile } from '../../data/storePages.ts';
+import { matchStoreProfile, resolveHeroImageUrl } from '../../data/storePages.ts';
 import { formatMetres, formatWalk, lockerFree, openState, yen } from '../../domain/format.ts';
 import type { Poi } from '../../domain/types.ts';
 import { PoiTile } from '../../icons/index.tsx';
@@ -63,12 +63,14 @@ export function PoiRow({
   alias,
   cost,
   range,
+  inlineTime = false,
   onSelect,
 }: {
   poi: Poi;
   alias?: string;
   cost: number;
   range?: [number, number] | null;
+  inlineTime?: boolean;
   onSelect(poi: Poi): void;
 }) {
   const { t, locale } = useT();
@@ -77,24 +79,26 @@ export function PoiRow({
   const store = useMemo(() => matchStoreProfile(poi, storeProfiles), [poi, storeProfiles]);
   const hasPosition = useHasPosition();
   const official = poi.name[locale];
+  const heroSrc = resolveHeroImageUrl(store?.hero_image);
   const storeBadge = store ? (locale === 'ja' ? (store.category_badge_ja ?? store.category_badge) : store.category_badge) : null;
 
   return (
     <button type="button" className="sn-row" onClick={() => onSelect(poi)}>
-      {store?.hero_image ? <StoreThumb key={store.hero_image} poi={poi} src={store.hero_image} /> : <PoiBadge poi={poi} />}
+      {heroSrc ? <StoreThumb key={heroSrc} poi={poi} src={heroSrc} /> : <PoiBadge poi={poi} />}
       <span className="sn-row__main">
         <span className="sn-row__title sn-clamp-2">{alias ? alias : highlight(official, range)}</span>
         {alias && alias !== official && <span className="sn-sub sn-clamp-1 block">{official}</span>}
         <span className="sn-row__meta">
           <FloorTag>{store?.floor_label || floorShort(station, poi.levelId)}</FloorTag>
           <span>{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>
+          {inlineTime && hasPosition && Number.isFinite(cost) && <span className="sn-sign">{formatWalk(cost, locale)}</span>}
           {storeBadge ? <span className="sn-row__store-badge">{storeBadge}</span> : <PoiStatus poi={poi} />}
         </span>
         {poi.restroom && <AmenityStrip amenities={poi.restroom} />}
         {poi.locker && <LockerStrip rows={poi.locker.rows} />}
       </span>
       {/* a walking time is only ever shown from a known position */}
-      {hasPosition && (
+      {!inlineTime && hasPosition && (
         <span className="sn-row__time sn-sign">
           {formatWalk(cost, locale)}
           {Number.isFinite(cost) && <small>{formatMetres(cost)}</small>}

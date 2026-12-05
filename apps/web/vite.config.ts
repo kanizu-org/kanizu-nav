@@ -9,6 +9,7 @@ import { defineConfig, type Connect, type Plugin } from 'vite';
 const DEMO_STORES_PREFIX = '/__demo-stores/';
 const DEMO_BUNDLES_PREFIX = '/__demo-bundles/';
 const BUNDLE_FILE_RE = /^[a-z0-9][a-z0-9._-]*\.knznav$/;
+const OPTIONAL_SIDECAR_JSON_RE = /^[a-z0-9][a-z0-9._-]*(?:\.lockers)?\.json$/i;
 
 const STORE_MIME: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
@@ -40,6 +41,7 @@ function resolveContainedFile(baseDir: string, relPath: string): { filePath: str
 function send404(res: ServerResponse) {
   res.statusCode = 404;
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'no-store');
   res.end('Not Found');
 }
@@ -80,17 +82,31 @@ function createDemoSidecarMiddleware(): Connect.NextHandleFunction {
       if (!mime) return send404(res);
 
       const resolved = resolveContainedFile(demoStoresDir, relPath);
-      if (!resolved) return send404(res);
+      if (!resolved) {
+        if (OPTIONAL_SIDECAR_JSON_RE.test(relPath)) {
+          res.statusCode = 204;
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end();
+          return;
+        }
+        return send404(res);
+      }
 
       res.statusCode = 200;
       res.setHeader('Content-Type', mime);
       res.setHeader('Content-Length', String(resolved.stat.size));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (ext === '.svg') {
+        res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+      }
       res.setHeader('Cache-Control', 'no-store');
       if (method === 'HEAD') {
         res.end();
         return;
       }
       const stream = fs.createReadStream(resolved.filePath);
+      res.on('close', () => stream.destroy());
       stream.on('error', () => {
         if (!res.headersSent) send404(res);
         else res.end();
@@ -124,6 +140,7 @@ function createDemoSidecarMiddleware(): Connect.NextHandleFunction {
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Content-Length', String(Buffer.byteLength(body)));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');
       res.end(method === 'HEAD' ? undefined : body);
       return;
@@ -137,12 +154,14 @@ function createDemoSidecarMiddleware(): Connect.NextHandleFunction {
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Length', String(resolved.stat.size));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     if (method === 'HEAD') {
       res.end();
       return;
     }
     const stream = fs.createReadStream(resolved.filePath);
+    res.on('close', () => stream.destroy());
     stream.on('error', () => {
       if (!res.headersSent) send404(res);
       else res.end();

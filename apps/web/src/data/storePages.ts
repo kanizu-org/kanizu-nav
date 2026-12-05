@@ -46,17 +46,17 @@ export function resolveHeroImageUrl(heroImage?: string | null): string | undefin
 
   if (SAFE_DATA_IMAGE_RE.test(trimmed)) return trimmed;
 
-  if (/^https?:\/\//i.test(trimmed)) {
+  if (/^https:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.href;
+      if (parsed.protocol === 'https:') return parsed.href;
     } catch {
       return undefined;
     }
     return undefined;
   }
 
-  // Reject any other explicit URI scheme (javascript:, vbscript:, file:, data:text/html, …)
+  // Reject any other explicit URI scheme (http:, javascript:, vbscript:, file:, data:text/html, …)
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return undefined;
 
   let rel: string;
@@ -69,17 +69,29 @@ export function resolveHeroImageUrl(heroImage?: string | null): string | undefin
   }
 
   if (!rel) return undefined;
-  const segments = rel.split('/');
-  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.includes('..'))) return undefined;
-  return `${DEMO_STORES_PREFIX}${segments.map((s) => encodeURIComponent(decodeSafe(s))).join('/')}`;
-}
-
-function decodeSafe(segment: string): string {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return segment;
+  const rawSegments = rel.split('/');
+  const encodedSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg) return undefined;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return undefined;
+    }
+    if (
+      !decoded ||
+      decoded === '.' ||
+      decoded === '..' ||
+      decoded.includes('/') ||
+      decoded.includes('\\') ||
+      decoded.includes('\0')
+    ) {
+      return undefined;
+    }
+    encodedSegments.push(encodeURIComponent(decoded));
   }
+  return `${DEMO_STORES_PREFIX}${encodedSegments.join('/')}`;
 }
 
 function svgUri(svg: string): string {
@@ -136,7 +148,7 @@ const HERO_TODAISHA_COFFEE = svgUri(`
   <rect x="278" y="220" width="92" height="74" rx="6" fill="#2b2520"/>
   <rect x="290" y="232" width="68" height="26" rx="4" fill="#463d35"/>
   <circle cx="308" cy="245" r="5" fill="#d9a15b"/><circle cx="340" cy="245" r="5" fill="#0f6d72"/>
-  <!-- Glass server & V60 dripper -->
+  <!-- Glass server & pour-over dripper -->
   <path d="M432 232h48l-13 24h-22l-13-24Z" fill="#f7f4ee" stroke="#2d2620" stroke-width="2.5"/>
   <path d="M437 256h38l8 38h-54l8-38Z" fill="#5e361c" fill-opacity="0.88" stroke="#2d2620" stroke-width="2.5"/>
   <!-- Rising steam ribbons -->
@@ -307,7 +319,7 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
       '北口コンコースの自然光が差し込む自家焙煎コーヒースタンド。1杯ずつ丁寧に抽出するハンドドリップと季節の焼き菓子を用意しています。電源つきのカウンター席と、ベビーカーや車いすのまま利用できる段差のないテーブル席を備えています。',
     description_en:
       'A sunlit house-roast coffee bar on the north concourse serving hand-poured single-origin brews and seasonal bakes. Features powered counter seats and wide, step-free tables built for strollers and wheelchairs.',
-    tags: ['Step-free', 'Wi-Fi', 'IC / Suica', 'Takeout', 'Power outlets'],
+    tags: ['Step-free', 'Wi-Fi', 'Transit IC', 'Takeout', 'Power outlets'],
   },
   {
     poi_id: seededUuid('poi/bento-orizume'),
@@ -325,7 +337,7 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
       '旬の地元食材を詰めた折詰弁当が毎朝30種ならぶ駅弁専門店。特急列車での移動や手土産に喜ばれる季節限定の二段重や、温かい出汁と楽しめる特製むすびも人気です。',
     description_en:
       'A specialty ekiben shop stocking thirty seasonal boxed lunches each morning using regional ingredients. Known for limited two-tier cedar boxes tailored for express train journeys.',
-    tags: ['Takeout', 'IC / Suica', 'Step-free', 'Tax-free'],
+    tags: ['Takeout', 'Transit IC', 'Step-free', 'Tax-free'],
   },
   {
     poi_id: seededUuid('poi/cafe-harunire'),
@@ -365,7 +377,7 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
       '職人が毎朝仕上げる季節の上生菓子と、日持ちする最中・羊羹の詰め合わせを揃える和菓子処。手提げ袋やのし掛けにも対応し、出張や帰省の手土産選びに立ち寄りやすい一軒です。',
     description_en:
       'An artisanal wagashi shop offering fresh seasonal confections crafted each morning alongside gift-boxed monaka and yokan. Gift wrapping is available for travel and business visits.',
-    tags: ['Tax-free', 'IC / Suica', 'Takeout', 'Step-free'],
+    tags: ['Tax-free', 'Transit IC', 'Takeout', 'Step-free'],
   },
 ];
 
@@ -384,7 +396,7 @@ export function matchStoreProfile(poi: Poi, stores: readonly StoreProfile[]): St
   if (!stores.length) return undefined;
 
   for (const s of stores) {
-    if (s.poi_id === poi.id) return s;
+    if (s.poi_id && s.poi_id === poi.id) return s;
   }
 
   const poiNames = new Set<string>();
@@ -453,7 +465,7 @@ export async function fetchStoreSidecar(stationId: string): Promise<StoreProfile
       cache: 'no-store',
       headers: { Accept: 'application/json' },
     });
-    if (!res.ok) return [];
+    if (!res.ok || res.status === 204) return [];
     const ct = res.headers.get('content-type') ?? '';
     if (ct && !ct.toLowerCase().includes('json')) return [];
     const data = (await res.json()) as Partial<StoreSidecarFile> | null;
@@ -474,9 +486,11 @@ const TAG_MAP: Record<string, { ja: string; en: string }> = {
   wifi: { ja: 'Wi-Fi', en: 'Wi-Fi' },
   'tax-free': { ja: '免税', en: 'Tax-free' },
   '免税': { ja: '免税', en: 'Tax-free' },
-  'ic / suica': { ja: '交通系IC', en: 'IC / Suica' },
-  'ic card': { ja: '交通系IC', en: 'IC / Suica' },
-  '交通系ic': { ja: '交通系IC', en: 'IC / Suica' },
+  'transit ic': { ja: '交通系IC', en: 'Transit IC' },
+  'ic card': { ja: '交通系IC', en: 'Transit IC' },
+  '交通系ic': { ja: '交通系IC', en: 'Transit IC' },
+  cash: { ja: '現金', en: 'Cash' },
+  '現金': { ja: '現金', en: 'Cash' },
   takeout: { ja: 'テイクアウト', en: 'Takeout' },
   'テイクアウト': { ja: 'テイクアウト', en: 'Takeout' },
   reservations: { ja: '予約可', en: 'Reservations' },

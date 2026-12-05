@@ -1,6 +1,6 @@
-import { Download, FileUp, Package, Undo2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { useT } from '../../i18n/index.ts';
+import { ChevronRight, Download, FileUp, Package, Star, Undo2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { countLabel, useT } from '../../i18n/index.ts';
 import { listDemoBundles, openDemoBundle, openPackage, type DemoBundleEntry } from '../../knznav/open.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
@@ -20,12 +20,17 @@ export function MenuDrawer() {
   const open = useApp((s) => s.menuOpen);
   const stylePreset = useApp((s) => s.stylePreset);
   const station = useApp((s) => s.station);
+  const saved = useApp((s) => s.saved);
   const plan = useApp((s) => s.plan);
   const loading = useApp((s) => s.loadingPackage);
-  const { setMenuOpen, setLocale, setStylePreset, useSynthetic: backToSynthetic } = useApp.getState();
+  const { setMenuOpen, setLocale, setStylePreset, openCategory, useSynthetic: backToSynthetic } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
   const synthetic = station.meta.source === 'synthetic';
   const [demoBundles, setDemoBundles] = useState<DemoBundleEntry[]>([]);
+  const savedCount = useMemo(() => {
+    const ids = new Set(station.pois.map((p) => p.id));
+    return saved.filter((id) => ids.has(id)).length;
+  }, [station, saved]);
 
   useEffect(() => {
     if (!open) return;
@@ -67,6 +72,34 @@ export function MenuDrawer() {
               { value: 'reference', label: t('styleReference') },
             ]}
           />
+        </section>
+
+        <section>
+          <h3 className="sn-sec__title">{t('mySpots')}</h3>
+          <button
+            type="button"
+            className="sn-demo-bundle"
+            onClick={() => {
+              setMenuOpen(false);
+              openCategory('saved');
+            }}
+          >
+            <Star
+              size={17}
+              strokeWidth={2.2}
+              fill={savedCount > 0 ? 'var(--sn-color-star)' : 'none'}
+              color={savedCount > 0 ? 'var(--sn-color-star)' : 'var(--sn-color-brand)'}
+              className="flex-none"
+              aria-hidden
+            />
+            <span className="sn-demo-bundle__main">
+              <span className="sn-demo-bundle__slug truncate">{t('mySpots')}</span>
+              <span className="sn-sub sn-sign">
+                {savedCount > 0 ? countLabel(savedCount, locale) : t('mySpotsEmpty')}
+              </span>
+            </span>
+            <ChevronRight size={17} strokeWidth={2.2} color="var(--sn-color-ink-3)" className="flex-none" aria-hidden />
+          </button>
         </section>
 
         <section>
