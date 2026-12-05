@@ -138,7 +138,7 @@ fun StaNaviApp(vm: StationViewModel) {
             MapOverlay(frame, catalog, lang, Modifier.fillMaxSize())
 
             Column(
-                Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(horizontal = SnSpace.s3, vertical = SnSpace.s2).onSizeChanged { topPx = it.height },
+                Modifier.align(Alignment.TopCenter).fillMaxWidth().onSizeChanged { topPx = it.height }.statusBarsPadding().padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
                 verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
             ) {
                 if (nav != null) {
@@ -162,7 +162,7 @@ fun StaNaviApp(vm: StationViewModel) {
 
             if (info != null && phase !is Phase.Search) {
                 Column(
-                    Modifier.align(Alignment.TopEnd).padding(top = with(density) { topPx.toDp() } + SnSpace.s2, end = SnSpace.s3),
+                    Modifier.align(Alignment.TopEnd).padding(top = with(density) { topPx.toDp() }, end = SnSpace.s3),
                     verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
                     horizontalAlignment = Alignment.End,
                 ) {

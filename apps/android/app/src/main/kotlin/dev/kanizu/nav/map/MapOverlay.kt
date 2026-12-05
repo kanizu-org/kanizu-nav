@@ -8,7 +8,6 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -33,35 +32,46 @@ import kotlin.math.min
 @Composable
 fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier: Modifier = Modifier) {
     val measurer = rememberTextMeasurer(cacheSize = 256)
-    val layouts = remember(catalog, lang) { HashMap<Int, TextLayoutResult>() }
+    val layouts = remember(catalog, lang) { HashMap<Int, Pair<TextLayoutResult, TextLayoutResult?>>() }
     Canvas(modifier) {
         frame ?: return@Canvas
         for (label in frame.labels.asReversed()) {
             val info = catalog.getOrNull(label.labelId) ?: continue
             val text = info.name?.get(lang)?.takeIf { it.isNotBlank() } ?: continue
-            val layout = layouts.getOrPut(label.labelId * 4 + (if (label.selected) 1 else 0) + (if (label.floorTag) 2 else 0)) {
-                measurer.measure(text, styleFor(label))
+            val (fill, halo) = layouts.getOrPut(label.labelId * 4 + (if (label.selected) 1 else 0) + (if (label.floorTag) 2 else 0)) {
+                val style = styleFor(label)
+                if (label.floorTag) {
+                    measurer.measure(text, style.copy(color = SnColor.onAccent)) to null
+                } else {
+                    val ink = if (label.selected) SnColor.brandInk else if (label.tier == 0) SnColor.ink else SnColor.ink2
+                    // A paper halo keeps the name legible over any slab colour.
+                    measurer.measure(text, style.copy(color = ink)) to
+                        measurer.measure(text, style.copy(color = SnColor.paper))
+                }
             }
             val at = Offset(pt(label.xPt), pt(label.yPt))
-            val topLeft = Offset(at.x - layout.size.width / 2f, at.y - layout.size.height / 2f)
+            val topLeft = Offset(at.x - fill.size.width / 2f, at.y - fill.size.height / 2f)
             if (label.floorTag) {
                 val pad = Offset(8.dp.toPx(), 3.dp.toPx())
                 drawRoundRect(
                     color = SnColor.ink,
                     topLeft = topLeft - pad,
-                    size = Size(layout.size.width + pad.x * 2, layout.size.height + pad.y * 2),
+                    size = Size(fill.size.width + pad.x * 2, fill.size.height + pad.y * 2),
                     cornerRadius = CornerRadius(6.dp.toPx()),
                 )
-                drawText(layout, color = SnColor.onAccent, topLeft = topLeft)
-            } else {
-                // A paper halo keeps the name legible over any slab colour.
-                drawText(layout, color = SnColor.paper, topLeft = topLeft, drawStyle = Stroke(width = 3.5.dp.toPx(), join = StrokeJoin.Round))
-                drawText(layout, color = if (label.selected) SnColor.brandInk else if (label.tier == 0) SnColor.ink else SnColor.ink2, topLeft = topLeft)
             }
+            // The halo: the name in paper, nudged a point and a half round all eight ways.
+            halo?.let { h ->
+                val r = 1.5.dp.toPx()
+                for ((dx, dy) in HALO) drawText(h, topLeft = topLeft + Offset(dx * r, dy * r))
+            }
+            drawText(fill, topLeft = topLeft)
         }
         frame.position?.let { drawPosition(it) }
     }
 }
+
+private val HALO = listOf(-1f to -1f, 0f to -1f, 1f to -1f, -1f to 0f, 1f to 0f, -1f to 1f, 0f to 1f, 1f to 1f)
 
 private fun styleFor(label: MapFrame.LabelAnchor): TextStyle = when {
     label.floorTag -> TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold)
