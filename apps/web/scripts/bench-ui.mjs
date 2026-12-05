@@ -286,6 +286,7 @@ const RX = {
   exportFixture: /(Export this fixture as \.knznav|合成駅を \.knznav で書き出す)/,
   backToSynthetic: /(Back to the synthetic station|合成駅に戻す)/,
   loaded: /( loaded|を読み込みました)$/,
+  loadFailed: /(Could not load package|読み込めませんでした)/,
 };
 const STAIR_WORDS = /(escalator|stairs|エスカレーター|階段)/i;
 
@@ -500,6 +501,9 @@ class Scenario {
     this.agg = { deltas: [], longTasks: 0, lat: [], peakHeap: 0, hasMemory: false };
     this.durationOverride = null;
     this.extra = [];
+    // Local package slugs never reach the scorecard, the summary or the log: every detail, note and
+    // console error passes through redact(). BM-11 adds its --bundles-dir slugs as pkg-1, pkg-2, …
+    this.secrets = opts.bundle !== 'synthetic' ? [[opts.bundle, 'start-pkg']] : [];
   }
 
   url(params = {}) {
@@ -523,18 +527,49 @@ class Scenario {
     }
     const page = await this.context.newPage();
     page.on('console', (m) => {
-      if (m.type() === 'error') this.consoleErrors.push(m.text().slice(0, 300));
+      if (m.type() === 'error') this.consoleErrors.push(this.redact(m.text()).slice(0, 300));
     });
-    page.on('pageerror', (e) => this.consoleErrors.push(`pageerror: ${String(e.message).slice(0, 300)}`));
+    page.on('pageerror', (e) => this.consoleErrors.push(this.redact(`pageerror: ${String(e.message).slice(0, 300)}`)));
     this.page = page;
     return page;
+  }
+
+  /** Replace every local slug with its anonymous label, and drop demo-bundle URL tails. */
+  redact(text) {
+    let out = String(text).replace(/(__demo-bundles\/)[^\s"')]+/g, '$1…');
+    for (const [secret, label] of [...this.secrets].sort((a, b) => b[0].length - a[0].length)) out = out.split(secret).join(label);
+    return out;
+  }
+
+  /**
+   * Wait for the interactive map. The store starts on the synthetic station and a ?bundle= deep link
+   * loads asynchronously, so with a non-synthetic package also wait for its "loaded" (or failure)
+   * toast, then for the map again. Resolves with performance.now() at interactive.
+   */
+  async ready(page, timeout = 30000, pkg = this.opts.bundle !== 'synthetic') {
+    let t = await waitInteractive(page, Math.max(timeout, pkg ? 60000 : 0));
+    if (!pkg) return t;
+    const outcome = await page
+      .waitForFunction(
+        ([ok, bad]) => {
+          const text = document.body?.innerText ?? '';
+          return new RegExp(bad).test(text) ? 'failed' : new RegExp(ok, 'm').test(text) ? 'loaded' : false;
+        },
+        [RX.loaded.source, RX.loadFailed.source],
+        { timeout: 60000, polling: 100 },
+      )
+      .then((h) => h.jsonValue())
+      .catch(() => 'timeout');
+    if (outcome !== 'loaded') throw new Error(`the starting package did not load (${outcome})`);
+    t = await waitInteractive(page, 60000);
+    return t;
   }
 
   /** Fresh context, navigate, wait for the interactive map, then start the measurement window. */
   async open(params = {}, contextOverrides = {}) {
     const page = await this.newPage(contextOverrides);
     await page.goto(this.url(params), { waitUntil: 'domcontentloaded' });
-    await waitInteractive(page);
+    await this.ready(page);
     await nextPaint(page);
     await page.evaluate(() => window.__bench.reset());
     return page;
@@ -558,15 +593,15 @@ class Scenario {
   async check(label, fn) {
     try {
       const detail = await fn();
-      this.checks.push({ label, status: 'pass', detail: detail ?? null });
+      this.checks.push({ label, status: 'pass', detail: detail == null ? null : this.redact(detail) });
     } catch (e) {
-      if (e instanceof SkipError) this.checks.push({ label, status: 'skipped', detail: e.message });
-      else this.checks.push({ label, status: 'fail', detail: String(e?.message ?? e).split('\n')[0].slice(0, 240) });
+      if (e instanceof SkipError) this.checks.push({ label, status: 'skipped', detail: this.redact(e.message) });
+      else this.checks.push({ label, status: 'fail', detail: this.redact(String(e?.message ?? e).split('\n')[0]).slice(0, 240) });
     }
   }
 
   note(s) {
-    this.extra.push(s);
+    this.extra.push(this.redact(s));
   }
 }
 
@@ -583,7 +618,7 @@ const SCENARIOS = [
       let t2d = null;
       let t3d = null;
       await s.check('interactive 2D map (canvas + search)', async () => {
-        t2d = await waitInteractive(page);
+        t2d = await s.ready(page);
         return `${Math.round(t2d)} ms`;
       });
       await s.check('switch to 3D and paint', async () => {
@@ -742,19 +777,30 @@ const SCENARIOS = [
         if (!group) skip('no route planner');
         const swap = await find(page.getByRole('button', { name: RX.swap }), 2000);
         if (!swap) skip('no swap control');
-        const summary = page.locator('.sn-endsum__line').first();
-        const labels = new Set();
+        // Phone folds the endpoints into one summary line; desktop shows the from/to rows. The text is
+        // compared only, never reported (it names station places).
+        const endpoints = () =>
+          page.evaluate(() => {
+            const line = document.querySelector('.sn-endsum__line');
+            if (line) return line.getAttribute('aria-label');
+            const rows = [...document.querySelectorAll('.sn-endpoints__row')].map((r) => r.textContent?.trim() ?? '');
+            return rows.length ? rows.join(' | ') : null;
+          });
         const cycle = [RX.pStepFree, RX.pFastest, RX.pIndoor];
+        let changed = 0;
         for (let i = 0; i < 6; i++) {
+          const before = await endpoints();
+          if (before == null) throw new Error('no endpoint summary or from/to rows shown');
           await swap.click();
           await nextPaint(page);
-          if (await summary.count()) labels.add(await summary.getAttribute('aria-label'));
+          const after = await endpoints();
+          if (after === before) throw new Error(`swap ${i + 1} left the endpoints unchanged`);
+          changed++;
           const rx = cycle[i % 3];
           await setProfile(page, group, rx);
           if (rx === RX.pStepFree) leaks += await stairSteps(page);
         }
-        if ((await summary.count()) && labels.size < 2) throw new Error('endpoint summary never changed');
-        return `${labels.size} distinct endpoint summaries`;
+        return `${changed}/6 swaps changed the endpoints`;
       });
       await s.check('0 stair/escalator leaks under Step-free', async () => {
         if (!group) skip('no route planner');
@@ -798,7 +844,8 @@ const SCENARIOS = [
         const notice = await find(page.getByRole('status').filter({ hasText: RX.rerouted }), 3000);
         const noRoute = notice ? null : await find(page.getByText(RX.noRoute), 1000);
         if (!notice && !noRoute) throw new Error('neither a reroute notice nor a no-route card appeared');
-        return notice ? (await notice.innerText()).trim().replace(/\s+/g, ' ').slice(0, 80) : 'went straight to no-route';
+        // The notice names station elements; report only that it appeared.
+        return notice ? 'reroute notice shown' : 'went straight to no-route';
       });
       await s.check('Demo Walk runs for 3 s, then rewinds', async () => {
         // #19 auto-walk on main; a pre-#19 Demo walk button or a visible Pause on baseline builds.
@@ -1039,7 +1086,7 @@ const SCENARIOS = [
         if (savedCount < 1) skip('nothing saved');
         await s.segment();
         await page.reload({ waitUntil: 'domcontentloaded' });
-        await waitInteractive(page);
+        await s.ready(page);
         await page.evaluate(() => window.__bench.reset());
         const rows = await openMySpots();
         const n = await rows.count();
@@ -1184,15 +1231,30 @@ const SCENARIOS = [
         const b = { x: g.x + g.width / 2, y: g.y + 8, id: 2 };
         const tp = (p) => ({ x: p.x, y: p.y, id: p.id, radiusX: 4, radiusY: 4, force: 1 });
         const send = (type, pts) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pts.map(tp) });
+        // Map markers are DOM buttons pinned to map positions, so their screen shift is the map's.
+        const markers = () =>
+          page.evaluate(() => [...document.querySelectorAll('.sn-marker')].slice(0, 12).map((m) => {
+            const r = m.getBoundingClientRect();
+            return [r.x, r.y];
+          }));
         const before = await page.locator('.sn-sheet').getAttribute('data-detent');
         await send('touchStart', [a]);
         await send('touchStart', [a, b]);
+        const m0 = await markers();
+        if (!m0.length) throw new Error('no map markers to track the pan');
+        const ax0 = a.x;
         for (let k = 0; k < 24; k++) {
           a.x += 6;
           a.y += k % 2 ? 2 : -2;
           b.y -= 12;
           await send('touchMove', [a, b]);
         }
+        // Still two fingers down: the map must have followed finger A (+144 px right).
+        await page.waitForTimeout(100);
+        const m1 = await markers();
+        const shifts = m0.map(([x], i) => (m1[i] ? m1[i][0] - x : 0)).sort((p, q) => p - q);
+        const panX = shifts[Math.floor(shifts.length / 2)];
+        const fingerX = a.x - ax0;
         await send('touchEnd', [a]);
         for (let k = 0; k < 10; k++) {
           a.x -= 8;
@@ -1202,8 +1264,9 @@ const SCENARIOS = [
         await page.waitForTimeout(500);
         const after = await page.locator('.sn-sheet').getAttribute('data-detent');
         await cdp.detach();
+        if (!(panX >= 0.5 * fingerX)) throw new Error(`map moved ${Math.round(panX)} px while finger A moved ${fingerX} px with both fingers down`);
         if (before === after) throw new Error(`sheet stayed "${after}" while the map was panned`);
-        return `sheet ${before} → ${after} while panning`;
+        return `sheet ${before} → ${after}; map panned ${Math.round(panX)} px of the finger's ${fingerX} px with both fingers down`;
       });
       await s.check('orbit drag while the sheet spring is in flight', async () => {
         if (!hasSheet) {
@@ -1359,6 +1422,7 @@ const SCENARIOS = [
       if (dir && !bundles.length) s.note(`--bundles-dir has no *.knznav files; using the synthetic fallback`);
       if (bundles.length) {
         const slugs = bundles.map((f) => f.slice(0, -7));
+        slugs.forEach((slug, i) => s.secrets.push([slug, `pkg-${i + 1}`]));
         // Bundle bodies the page actually received, and the ones whose request the page aborted.
         const served = [];
         const aborted = [];
@@ -1513,10 +1577,8 @@ const SCENARIOS = [
           await s.segment();
           const slug = bundles[0].slice(0, -7);
           await page.goto(s.url({ bundle: slug }), { waitUntil: 'domcontentloaded' });
-          await waitInteractive(page, 60000);
+          await s.ready(page, 60000, true);
           await page.evaluate(() => window.__bench.reset());
-          const toast = await find(page.getByText(RX.loaded), 30000);
-          if (!toast) throw new Error('no "loaded" confirmation');
           return 'loaded';
         });
         return;
@@ -1530,7 +1592,7 @@ const SCENARIOS = [
           await s.segment();
           const t0 = Date.now();
           await page.reload({ waitUntil: 'commit' });
-          await waitInteractive(page);
+          await s.ready(page);
           reloads.push(Date.now() - t0);
           await page.evaluate(() => window.__bench.reset());
         }
@@ -1541,7 +1603,7 @@ const SCENARIOS = [
           await s.segment();
           await page.goto(s.url({ r: `a${i}` }), { waitUntil: 'commit' });
           await page.goto(s.url({ r: `b${i}` }), { waitUntil: 'commit' });
-          await waitInteractive(page);
+          await s.ready(page);
           await page.evaluate(() => window.__bench.reset());
         }
         return 'each superseding load reached interactive';
@@ -1997,8 +2059,8 @@ async function runBench(o) {
       try {
         await def.run(s);
       } catch (e) {
-        if (e instanceof SkipError) s.checks.push({ label: 'scenario', status: 'skipped', detail: e.message });
-        else s.checks.push({ label: 'scenario crashed', status: 'fail', detail: String(e?.message ?? e).split('\n')[0].slice(0, 240) });
+        if (e instanceof SkipError) s.checks.push({ label: 'scenario', status: 'skipped', detail: s.redact(e.message) });
+        else s.checks.push({ label: 'scenario crashed', status: 'fail', detail: s.redact(String(e?.message ?? e).split('\n')[0]).slice(0, 240) });
       }
       const wall = performance.now() - t0;
       if (s.page) await s.segment();

@@ -112,7 +112,7 @@ Each scenario starts from a fresh app state (web: a new browser context with emp
 | --- | --- |
 | Plan a route | The route planner opens with a profile selector. |
 | 15 profile toggles | Each tapped profile becomes the selected one. |
-| Endpoint swap ×6 | The endpoint summary changes between swaps. |
+| Endpoint swap ×6 | Every swap changes the shown endpoints: the folded summary line on phone, the from/to rows on desktop. The endpoint text is compared, never reported. |
 | 0 stair leaks under Step-free | No step in any Step-free route uses stairs or an escalator. `notes` also records how many such steps the Fastest route had, which shows that the check can detect them. |
 
 ### BM-05 — Active turn-by-turn nav + Demo Walk + live elevator outage
@@ -125,7 +125,7 @@ Each scenario starts from a fresh app state (web: a new browser context with emp
 | Sub-check | Passes when |
 | --- | --- |
 | Start Step-free guidance | The guidance sheet opens and shows route progress (or, on builds from before auto-walk, a Demo walk or Pause button). |
-| Live elevator reroute | A reroute notice names the new elevator, or the planner shows the no-route card. |
+| Live elevator reroute | A reroute notice appears, or the planner shows the no-route card. The notice text is not reported. |
 | Demo Walk | The traveller advances, on every playback path: route progress grows by at least 0.25 m over 3 s, read from the guidance progress bar (the scrubber only when no bar is shown, so one source is used before and after), or, when only the "i/n" step counter is shown, the step advances within 15 s. Skipped when guidance has already arrived and no Demo walk button is shown. |
 | NoRouteCard, never stairs | The no-step-free-route card appears, offering staff assistance, and no stairs route is shown. |
 
@@ -189,7 +189,7 @@ Run 20 operations, cycling through these five in order:
 
 | Sub-check | Passes when |
 | --- | --- |
-| Pan + sheet drag | The sheet's detent changes while the map is being panned. Skipped on layouts with no bottom sheet. |
+| Pan + sheet drag | While both fingers are down, the map follows the panning finger (map markers shift right by at least half the finger's 144 px), and the sheet's detent changes. Skipped on layouts with no bottom sheet. |
 | Orbit during spring | The map rotates while the sheet springs. Sampled every frame from pointerdown to pointerup, starting north-up with the bearing settled, with the drag beginning on the canvas. Counting only the frames from the first to the last sheet-transform change, the bearing turns on at least 2 of them, at no less than 0.7 times its turn rate after the spring, and the compass shows afterwards. Each retry (at most 3) starts north-up again. Desktop has no sheet: the bearing turns on at least 2 frames with the sidebar collapsed. |
 
 ### BM-11 — Multi-station package switching & mid-flight cancellation
@@ -334,7 +334,7 @@ node scripts/bench-ui.mjs --scenarios BM-11 --bundles-dir ~/knznav-bundles
 | `--viewport mobile\|desktop` | `mobile` | See §1.4. |
 | `--scenarios <ids>` | all | Comma-separated IDs. |
 | `--lang en\|ja` | `en` | Starting language. |
-| `--bundle <slug>` | `synthetic` | Starting package. `synthetic` means the built-in fixture with no deep link. Any other slug opens `?bundle=<slug>`. |
+| `--bundle <slug>` | `synthetic` | Starting package. `synthetic` means the built-in fixture with no deep link. Any other slug opens `?bundle=<slug>`, and each scenario starts only after that package's "loaded" confirmation (a load failure fails the scenario). |
 | `--bundles-dir <dir>` | none | Local bundles for `BM-11`. |
 | `--out <file>`, `--md <file>` | none | Write the JSON scorecard or the Markdown summary. |
 | `--gpu` | off | Use the host GPU instead of SwiftShader. |
@@ -394,5 +394,5 @@ Block 6 compares three shells (Native SwiftUI + Compose, Expo, NitroUI) on the s
 ## 6. Clean-room rules
 
 - The suite uses only the synthetic fixture and generic queries (`といれ`, `locker`, `かいさつ`, …). Tracked files contain no real station, operator, store or agency names, and no private paths.
-- Local bundles are read from a directory passed on the command line and served to the page in memory. They are never copied into the repository, `dist/` or a scorecard. Only their slugs and sizes appear in requests, and slugs are not written to the scorecard.
+- Local bundles are read from a directory passed on the command line and served to the page in memory. They are never copied into the repository, `dist/` or a scorecard. Only their slugs and sizes appear in requests. The harness replaces every slug with an anonymous label (`pkg-1`, `pkg-2`, …, and `start-pkg` for `--bundle`) in every check detail, note, failure message and console error before it reaches the scorecard, the Markdown summary or the log, and it never copies toast or station-name text.
 - Scorecards contain only metrics and sub-check labels. Store them outside the repository (for example in `/tmp` or as CI artifacts).
