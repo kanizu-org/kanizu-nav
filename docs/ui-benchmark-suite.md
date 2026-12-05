@@ -119,14 +119,14 @@ Each scenario starts from a fresh app state (web: a new browser context with emp
 
 1. Plan a Step-free route to the first platform and start guidance.
 2. On the first elevator step, press "Elevator blocked? Reroute".
-3. Let Demo Walk run for 3 s: start it with Demo walk / Replay / Resume if a control is shown, otherwise measure the running auto-walk. Pause if a Pause control is shown. Tap the first step to rewind.
+3. Let Demo Walk run for 3 s. On current builds this is the auto-walk that starts with guidance; the Demo controls drawer stays shut. Builds from before auto-walk show a Demo walk button, which the harness presses. Pause if a Pause control is shown. Tap the first step to rewind.
 4. Keep rerouting around each elevator on the route until none is left.
 
 | Sub-check | Passes when |
 | --- | --- |
 | Start Step-free guidance | The guidance sheet opens with Demo Walk available. |
 | Live elevator reroute | A reroute notice names the new elevator, or the planner shows the no-route card. |
-| Demo Walk | The traveller advances, on every playback path: route progress (scrubber or progress bar) grows by at least 0.25 m over 3 s, or, when only the "i/n" step counter is shown, the step advances within 15 s. Skipped when guidance has already arrived and no Replay control is shown. |
+| Demo Walk | The traveller advances, on every playback path: route progress grows by at least 0.25 m over 3 s, read from the guidance progress bar (the scrubber only when no bar is shown, so one source is used before and after), or, when only the "i/n" step counter is shown, the step advances within 15 s. Skipped when guidance has already arrived and no Demo walk button is shown. |
 | NoRouteCard, never stairs | The no-step-free-route card appears, offering staff assistance, and no stairs route is shown. |
 
 ### BM-06 — Rapid Store Page switching (×10 hops)
@@ -185,12 +185,12 @@ Run 20 operations, cycling through these five in order:
 
 1. Switch to 3D.
 2. Use two touch points in the same input frames: one pans the map, the other drags the sheet handle up. Then release the sheet and keep panning with the remaining touch point.
-3. Start a sheet spring, then orbit the map (Shift + drag) and zoom with the wheel while the spring is running.
+3. Start orbiting the map (Shift + drag, about one move per frame), start a sheet spring with the handle's arrow key while the drag continues, keep dragging past the end of the spring, then zoom with the wheel.
 
 | Sub-check | Passes when |
 | --- | --- |
 | Pan + sheet drag | The sheet's detent changes while the map is being panned. Skipped on layouts with no bottom sheet. |
-| Orbit during spring | Starting north-up, a Shift + drag that begins on the canvas while the sheet transform is still moving (desktop: with the sidebar collapsed) turns the map: the compass appears. |
+| Orbit during spring | The map rotates while the sheet springs. Sampled every frame from pointerdown to pointerup, starting north-up, with the drag beginning on the canvas: the bearing turns on at least 2 frames while the sheet transform is moving, at no less than half its turn rate after the spring, and the compass shows afterwards. Each retry (at most 3) starts north-up again. Desktop has no sheet: the bearing turns on at least 2 frames with the sidebar collapsed. |
 
 ### BM-11 — Multi-station package switching & mid-flight cancellation
 

@@ -260,11 +260,11 @@ const RX = {
   pIndoor: /^(Indoor|屋内)/,
   swap: /^(Swap start and destination|出発地と目的地を入れ替え)$/,
   start: /^(Start|案内開始)$/,
-  // "Demo walk" is the pre-#19 guidance-sheet button (kept for --target baselines); #19 starts the
-  // walk automatically and puts Replay / Resume in the Demo controls drawer.
-  demoWalk: /^(Demo walk|デモ歩行|Replay|もう一度|Resume|再開)$/,
+  // The pre-#19 guidance-sheet button (kept for --target baselines). #19 starts the walk
+  // automatically; its Replay / Resume / Pause live in the Demo controls drawer, which BM-05 leaves shut.
+  demoWalk: /^(Demo walk|デモ歩行)$/,
   pause: /^(Pause|一時停止)$/,
-  walkControl: /^(Demo walk|デモ歩行|Replay|もう一度|Resume|再開|Pause|一時停止)$/,
+  walkControl: /^(Demo walk|デモ歩行|Pause|一時停止)$/,
   northUp: /^(Reset to north|北を上に戻す)$/,
   elevatorBlocked: /(Elevator blocked\? Reroute|エレベーターが使えない)/,
   rerouted: /(rerouted|経路に変更しました)/i,
@@ -412,14 +412,12 @@ async function toggleView(page, to) {
 }
 
 /**
- * Guidance progress, or null when none is shown. `metres` is true for the scrubber (0.1 m) and the
- * read-only progress bar (#19 auto-walk; its fill width is a 2-decimal percent of the route, finer
- * than the whole-metre aria-valuenow); the "i/n" step counter is coarse.
+ * Guidance progress, or null when none is shown. The HUD progress bar comes first, so a reading never
+ * switches source while guidance is visible (its fill width is a 2-decimal percent of the route,
+ * finer than the whole-metre aria-valuenow); then the scrubber (0.1 m); the "i/n" step counter is coarse.
  */
 const walkProgress = (page) =>
   page.evaluate(() => {
-    const r = document.querySelector('.sn-scrubber__input, input[type="range"][aria-label="Route progress"], input[type="range"][aria-label="経路の進み具合"]');
-    if (r) return { v: Number(r.value), metres: true, src: 'scrubber', end: Number(r.value) >= Number(r.max) };
     const bar = document.querySelector('.sn-nav-progress[role="progressbar"]');
     if (bar?.hasAttribute('aria-valuenow')) {
       const fill = parseFloat(bar.querySelector('.sn-nav-progress__fill')?.style.width ?? '');
@@ -428,6 +426,8 @@ const walkProgress = (page) =>
       const end = Number(bar.getAttribute('aria-valuenow')) >= max;
       return { v: Math.round(v * 100) / 100, metres: true, src: 'progress bar', end };
     }
+    const r = document.querySelector('.sn-scrubber__input, input[type="range"][aria-label="Route progress"], input[type="range"][aria-label="経路の進み具合"]');
+    if (r) return { v: Number(r.value), metres: true, src: 'scrubber', end: Number(r.value) >= Number(r.max) };
     for (const el of document.querySelectorAll('.sn-sub')) {
       const m = /^(\d+)\/(\d+)$/.exec(el.textContent?.trim() ?? '');
       if (m) return { v: Number(m[1]), metres: false, src: 'step counter', end: m[1] === m[2] };
@@ -798,21 +798,21 @@ const SCENARIOS = [
         return notice ? (await notice.innerText()).trim().replace(/\s+/g, ' ').slice(0, 80) : 'went straight to no-route';
       });
       await s.check('Demo Walk runs for 3 s, then rewinds', async () => {
-        // A start button (pre-#19 Demo walk, or Replay / Resume), a running walk (Pause shown), or #19
-        // auto-walk. Every path must show the traveller advancing: >= 0.25 m on a metre signal over
-        // 3 s (a 1x walk covers ~4 m, less on a slow software renderer because frame dt is capped), or
-        // a step advance within 15 s when only the coarse "i/n" counter is shown.
+        // #19 auto-walk on main; a pre-#19 Demo walk button or a visible Pause on baseline builds.
+        // Every path must show the traveller advancing: >= 0.25 m on a metre signal over 3 s (a 1x
+        // walk covers ~4 m, less on a slow software renderer because frame dt is capped), or a step
+        // advance within 15 s when only the coarse "i/n" counter is shown.
         const walk = await find(page.getByRole('button', { name: RX.demoWalk }), 1500);
         const running = walk ? null : await find(page.getByRole('button', { name: RX.pause }), 500);
         if (walk) {
           await walk.click();
-          // Replay zeroes progress; let the reset reach the DOM before taking the baseline.
+          // Starting a walk may reset progress; let that reach the DOM before taking the baseline.
           await page.waitForTimeout(300);
           await nextPaint(page);
         }
         const before = await walkProgress(page);
         if (!before) skip('no walk progress shown (guidance closed)');
-        if (before.end && !walk) skip(`guidance already arrived (${before.src} at the end) and no Replay control is shown`);
+        if (before.end && !walk) skip(`guidance already arrived (${before.src} at the end) and no Demo walk control is shown`);
         let after = before;
         if (before.metres) {
           await page.waitForTimeout(3000);
@@ -1203,57 +1203,98 @@ const SCENARIOS = [
         return `sheet ${before} → ${after} while panning`;
       });
       await s.check('orbit drag while the sheet spring is in flight', async () => {
-        // Start north-up so a visible compass afterwards proves the drag turned the map.
-        let c0 = await compassState(page);
-        if (c0.shown) {
-          await page.getByRole('button', { name: RX.northUp }).first().click();
-          for (const t0 = Date.now(); Date.now() - t0 < 3000 && c0.shown; ) {
-            await page.waitForTimeout(100);
-            c0 = await compassState(page);
-          }
-          if (c0.shown) throw new Error('Reset to north did not bring the map back to north-up');
-        }
         if (!hasSheet) {
           const c = await find(page.getByRole('button', { name: RX.collapse }), 800);
           if (c) await c.click();
         }
         const handle = page.locator('.sn-sheet__handle[role="slider"]');
         const detent = () => page.locator('.sn-sheet').getAttribute('data-detent');
-        // Each attempt starts a fresh sheet spring (the handle owns the detent keys), then drags at
-        // once. The pointerdown records what it hit and the sheet transform at that moment and two
-        // frames later: the attempt counts only if it started on the canvas (markers are DOM buttons
-        // that drift over it) and the transform was still moving. At most 3 attempts.
+        // Every attempt starts north-up, so a rejected attempt cannot leave the compass showing.
+        const northUp = async () => {
+          let c = await compassState(page);
+          if (!c.shown) return c;
+          await page.getByRole('button', { name: RX.northUp }).first().click();
+          for (const t0 = Date.now(); Date.now() - t0 < 3000 && c.shown; ) {
+            await page.waitForTimeout(100);
+            c = await compassState(page);
+          }
+          if (c.shown) throw new Error('Reset to north did not bring the map back to north-up');
+          return c;
+        };
+        // Each attempt starts a fresh sheet spring (the handle owns the detent keys) and drags at once.
+        // From pointerdown to pointerup a rAF sampler records the sheet transform and compass needle
+        // each frame. The spring window runs up to the last frame where the sheet moved; the drag feeds
+        // moves at a steady rate throughout. With a sheet, the attempt counts only if the drag started
+        // on the canvas (markers are DOM buttons that drift over it), the bearing turned on at least 2
+        // frames inside the spring window, and its turn rate there is at least half the rate after.
+        // Without a sheet (desktop), at least 2 frames must turn it. At most 3 attempts, each north-up.
         let ok = null;
         let last = '';
+        let c0 = null;
         for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+          c0 = await northUp();
           const p0 = await canvasPoint(page, 0.25, 0.3);
           if (!p0) throw new Error('no exposed canvas area to orbit');
           const { x, y } = p0;
+          await page.mouse.move(x, y);
           await page.evaluate(() => {
             window.__benchDown = null;
+            const needle = () => {
+              const b = [...document.querySelectorAll('button')].find((el) => /^(Reset to north|北を上に戻す)$/.test(el.getAttribute('aria-label') ?? ''));
+              const m = b && /rotate\(([-\d.e]+)rad\)/.exec(b.querySelector('svg')?.style.transform ?? '');
+              return m ? Number(m[1]) : null;
+            };
             addEventListener('pointerdown', (e) => {
               const sheet = document.querySelector('.sn-sheet');
-              const d = (window.__benchDown = { canvas: e.target instanceof HTMLCanvasElement, t0: sheet?.style.transform ?? '', t1: null });
-              requestAnimationFrame(() => requestAnimationFrame(() => (d.t1 = sheet?.style.transform ?? '')));
+              const d = (window.__benchDown = { canvas: e.target instanceof HTMLCanvasElement, frames: [], done: false });
+              let up = false;
+              addEventListener('pointerup', () => (up = true), { capture: true, once: true });
+              const sample = () => {
+                d.frames.push({ t: sheet?.style.transform ?? '', r: needle() });
+                if (up || d.frames.length > 600) d.done = true;
+                else requestAnimationFrame(sample);
+              };
+              sample();
             }, { capture: true, once: true });
           });
           const from = hasSheet ? await detent() : null;
-          if (hasSheet) {
-            await handle.focus();
-            await page.keyboard.press(from === 'peek' ? 'ArrowUp' : 'ArrowDown');
-          }
           await page.keyboard.down('Shift');
-          await page.mouse.move(x, y);
           await page.mouse.down();
-          for (let k = 0; k < 30; k++) await page.mouse.move(x + k * 6, y + Math.sin(k / 4) * 20);
+          // The orbit is already moving when the spring starts, and keeps moving about once per frame
+          // until well after the 0.36 s spring. Focusing the handle does not end the pointer drag.
+          for (let k = 1; k <= 30; k++) {
+            await page.mouse.move(x + k * 6, y + Math.sin(k / 4) * 20);
+            if (k === 2 && hasSheet) {
+              await handle.focus();
+              await page.keyboard.press(from === 'peek' ? 'ArrowUp' : 'ArrowDown');
+            }
+            await page.waitForTimeout(16);
+          }
           await page.mouse.up();
           await page.keyboard.up('Shift');
+          await page.waitForFunction(() => !window.__benchDown || window.__benchDown.done, null, { timeout: 3000 }).catch(() => {});
           const d = await page.evaluate(() => window.__benchDown);
+          const onCanvas = d?.canvas === true;
           const to = hasSheet ? await detent() : null;
-          if (!d?.canvas) last = 'the drag started on an overlay, not the canvas';
+          // Frame interval i is in the spring window up to the last interval where the sheet moved.
+          const f = d?.frames ?? [];
+          let springEnd = 0;
+          const turned = [];
+          for (let i = 1; i < f.length; i++) {
+            if (f[i].t !== f[i - 1].t) springEnd = i;
+            turned[i] = f[i - 1].r != null && f[i].r != null && Math.abs(f[i].r - f[i - 1].r) > 1e-4;
+          }
+          const turnsIn = turned.slice(1, springEnd + 1).filter(Boolean).length;
+          const turnsOut = turned.slice(springEnd + 1).filter(Boolean).length;
+          const turning = turnsIn + turnsOut;
+          const rateIn = springEnd ? turnsIn / springEnd : 0;
+          const rateOut = f.length - 1 > springEnd ? turnsOut / (f.length - 1 - springEnd) : 0;
+          const tally = `${turnsIn} bearing turns in ${springEnd} spring frames, ${turnsOut} in ${f.length - 1 - springEnd} after`;
+          if (!onCanvas) last = 'the drag started on an overlay, not the canvas';
           else if (hasSheet && to === from) last = `the handle key did not move the sheet (still "${to}")`;
-          else if (hasSheet && (!d.t1 || d.t0 === d.t1)) last = `the sheet spring was not in flight when the drag started (transform ${d.t0 || 'none'})`;
-          else ok = { from, to };
+          else if (hasSheet && (turnsIn < 2 || rateIn < 0.5 * rateOut)) last = `orbit moves did not turn the map during the sheet spring (${tally})`;
+          else if (!hasSheet && turning < 2) last = `the bearing did not turn during the drag (${turning} turning frames)`;
+          else ok = { from, to, tally };
         }
         if (!ok) throw new Error(`no valid orbit drag in 3 attempts: ${last}`);
         for (let k = 0; k < 4; k++) await page.mouse.wheel(0, k % 2 ? 160 : -160);
@@ -1264,8 +1305,8 @@ const SCENARIOS = [
           if (e) await e.click();
         }
         if (!c1.shown) throw new Error('bearing unchanged after the orbit drag (map still north-up, compass hidden)');
-        const turn = c0.rad != null && c1.rad != null ? ` (${c0.rad.toFixed(2)} → ${c1.rad.toFixed(2)} rad)` : '';
-        const where = hasSheet ? `sheet ${ok.from} → ${ok.to} with the spring in flight` : 'sidebar collapsed';
+        const turn = c0?.rad != null && c1.rad != null ? ` (${c0.rad.toFixed(2)} → ${c1.rad.toFixed(2)} rad)` : '';
+        const where = hasSheet ? `sheet ${ok.from} → ${ok.to}, ${ok.tally}` : 'sidebar collapsed';
         return `${where}; bearing changed, compass shown${turn}`;
       });
     },
