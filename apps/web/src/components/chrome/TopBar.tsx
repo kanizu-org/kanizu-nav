@@ -8,7 +8,8 @@ import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../sta
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Pill } from '../ui/Pill.tsx';
-import { OpsPanel, useElevatorStatus } from './OpsPanel.tsx';
+import { DemoWalkPanel } from './DemoWalkPanel.tsx';
+import { OpsPanel, StationSwitcher, useElevatorStatus } from './OpsPanel.tsx';
 
 export function useStationLabel() {
   const { locale } = useT();
@@ -40,10 +41,20 @@ export function EvStatus({ down }: { down: number }) {
 function CornerChrome() {
   const { t, locale } = useT();
   const opsOpen = useApp((s) => s.opsOpen);
+  const demoBundles = useApp((s) => s.demoBundles);
   const { setLocale, setMenuOpen, setOpsOpen } = useApp.getState();
   const popoverRef = useRef<HTMLDivElement>(null);
   const { elevators, down } = useElevatorStatus();
   const stationLabel = useStationLabel();
+  const hasStations = demoBundles.length > 0;
+  const stationAriaParts = [stationLabel];
+  if (elevators.length > 0) {
+    stationAriaParts.push(down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk'));
+  }
+  if (hasStations) {
+    stationAriaParts.push(t('switchStation'));
+  }
+  const stationAriaLabel = stationAriaParts.join(' · ');
 
   useEffect(() => {
     if (!opsOpen) return;
@@ -69,7 +80,7 @@ function CornerChrome() {
           className="sn-station-pill sn-material sn-hit"
           aria-expanded={opsOpen}
           aria-haspopup="dialog"
-          aria-label={`${stationLabel} · ${down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk')}`}
+          aria-label={stationAriaLabel}
           onClick={() => setOpsOpen(!opsOpen)}
         >
           <span className="sn-brandmark" aria-hidden="true" />
@@ -78,20 +89,32 @@ function CornerChrome() {
             <>
               <span className="sn-station-pill__sep" aria-hidden="true" />
               <EvStatus down={down.length} />
-              <ChevronDown size={13} strokeWidth={2.5} className="sn-chev" data-open={opsOpen} aria-hidden />
             </>
+          )}
+          {(elevators.length > 0 || hasStations) && (
+            <ChevronDown size={13} strokeWidth={2.5} className="sn-chev" data-open={opsOpen} aria-hidden />
           )}
         </button>
 
         {opsOpen && (
-          <div className="sn-ops-popover sn-swap sn-swap--down" role="dialog" aria-label={t('opsDemo')}>
+          <div className="sn-ops-popover sn-swap sn-swap--down" role="dialog" aria-label={hasStations ? t('switchStation') : t('opsDemo')}>
             <div className="flex items-center justify-between gap-2 pb-1.5">
-              <div className="sn-row__title">{t('opsDemo')}</div>
+              <div className="sn-row__title">{hasStations ? t('switchStation') : t('opsDemo')}</div>
               <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={() => setOpsOpen(false)}>
                 <X size={16} strokeWidth={2.4} aria-hidden />
               </IconButton>
             </div>
+            {hasStations && (
+              <>
+                <StationSwitcher onSelect={() => setOpsOpen(false)} />
+                <div className="sn-popover-sep" aria-hidden="true" />
+                <div className="sn-sec__title mb-1">{t('opsDemo')}</div>
+              </>
+            )}
             <OpsPanel />
+            <div className="sn-popover-sep" aria-hidden="true" />
+            <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
+            <DemoWalkPanel onAction={() => setOpsOpen(false)} />
           </div>
         )}
       </div>
@@ -117,7 +140,9 @@ export function MapPickBanner() {
   return (
     <div className="sn-pick-banner sn-swap sn-swap--down" role="status" aria-live="polite">
       <MapPin size={19} strokeWidth={2.4} aria-hidden className="flex-none" />
-      <span className="flex-1 min-w-0 sn-clamp-2">{mapPick === 'from' ? t('pickOriginPrompt') : t('pickDestPrompt')}</span>
+      <span className="flex-1 min-w-0 sn-clamp-2">
+        {mapPick === 'teleport' ? t('pickTeleportPrompt') : mapPick === 'from' ? t('pickOriginPrompt') : t('pickDestPrompt')}
+      </span>
       <button type="button" className="sn-pick-banner__cancel sn-hit" onClick={cancelMapPick}>
         {t('cancel')}
       </button>

@@ -1,4 +1,4 @@
-import { Check, Clock, CornerUpRight, ExternalLink, Pencil, Share, Star, X } from 'lucide-react';
+import { Check, Clock, CornerUpRight, ExternalLink, MapPin, Pencil, Share, Star, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
@@ -572,16 +572,29 @@ export function DetailBody() {
             )}
           </dl>
           <div className="grid gap-2 mt-4">
-            <Button
-              variant="soft"
-              block
-              onClick={() => {
-                useApp.setState({ routeFrom: poi.id, routeTo: null });
-                useApp.getState().openSearch('to');
-              }}
-            >
-              {t('startHere')}
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="soft"
+                className="flex-1"
+                onClick={() => {
+                  useApp.setState({ routeFrom: poi.id, routeTo: null });
+                  useApp.getState().openSearch('to');
+                }}
+              >
+                {t('startHere')}
+              </Button>
+              <Button
+                variant="soft"
+                className="flex-1"
+                onClick={() => {
+                  useApp.getState().teleportHere(poi.nodeId);
+                  toast(t('teleportedToast'));
+                }}
+              >
+                <MapPin size={15} strokeWidth={2.3} aria-hidden />
+                {t('teleportHere')}
+              </Button>
+            </div>
             {poi.outsideStation && (
               <Button variant="soft" block onClick={() => toast(t('externalMapToast'))}>
                 <ExternalLink size={16} strokeWidth={2.3} aria-hidden />
@@ -709,16 +722,29 @@ export function DetailBody() {
           )}
         </dl>
         <div className="grid gap-2 mt-4">
-          <Button
-            variant="soft"
-            block
-            onClick={() => {
-              useApp.setState({ routeFrom: poi.id, routeTo: null });
-              useApp.getState().openSearch('to');
-            }}
-          >
-            {t('startHere')}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="soft"
+              className="flex-1"
+              onClick={() => {
+                useApp.setState({ routeFrom: poi.id, routeTo: null });
+                useApp.getState().openSearch('to');
+              }}
+            >
+              {t('startHere')}
+            </Button>
+            <Button
+              variant="soft"
+              className="flex-1"
+              onClick={() => {
+                useApp.getState().teleportHere(poi.nodeId);
+                toast(t('teleportedToast'));
+              }}
+            >
+              <MapPin size={15} strokeWidth={2.3} aria-hidden />
+              {t('teleportHere')}
+            </Button>
+          </div>
           {poi.outsideStation && (
             <Button
               variant="soft"

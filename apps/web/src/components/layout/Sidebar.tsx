@@ -2,7 +2,8 @@ import { ChevronDown, ChevronLeft, ChevronRight, Menu } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useT } from '../../i18n/index.ts';
 import { useApp } from '../../state/store.ts';
-import { OpsPanel, useElevatorStatus } from '../chrome/OpsPanel.tsx';
+import { DemoWalkPanel } from '../chrome/DemoWalkPanel.tsx';
+import { OpsPanel, StationSwitcher, useElevatorStatus } from '../chrome/OpsPanel.tsx';
 import { Endpoints, EvStatus, MapPickBanner, NavBanner, useStationLabel } from '../chrome/TopBar.tsx';
 import { SheetSearchBar } from '../sheets/SheetSearchBar.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
@@ -24,9 +25,11 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
   const mapPick = useApp((s) => s.mapPick);
   const collapsed = useApp((s) => s.sidebarCollapsed);
   const opsOpen = useApp((s) => s.opsOpen);
+  const demoBundles = useApp((s) => s.demoBundles);
   const { setSidebarCollapsed, setOpsOpen, setLocale, setMenuOpen } = useApp.getState();
   const { elevators, down } = useElevatorStatus();
   const stationLabel = useStationLabel();
+  const hasStations = demoBundles.length > 0;
   const scrollRef = useRef<HTMLDivElement>(null);
 
   // A new view starts at its top.
@@ -41,8 +44,20 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
     <aside className="sn-sidebar" data-collapsed={collapsed} data-sn-obstacle aria-label={t('sheetLabel')}>
       <div className="sn-sidebar__panel" inert={collapsed}>
         <header className="sn-sidebar__head">
-          <span className="sn-brandmark" aria-hidden="true" />
-          <span className="sn-sidebar__station truncate">{stationLabel}</span>
+          <button
+            type="button"
+            className="sn-sidebar__station-btn"
+            aria-expanded={opsOpen}
+            aria-controls="sn-sidebar-ops"
+            aria-label={hasStations ? `${stationLabel} — ${t('switchStation')}` : `${stationLabel} — ${t('opsDemo')}`}
+            onClick={() => setOpsOpen(!opsOpen)}
+          >
+            <span className="sn-brandmark" aria-hidden="true" />
+            <span className="sn-sidebar__station truncate">{stationLabel}</span>
+            {hasStations && elevators.length === 0 && (
+              <ChevronDown size={13} strokeWidth={2.5} className="sn-chev" data-open={opsOpen} aria-hidden />
+            )}
+          </button>
           {elevators.length > 0 && (
             <button
               type="button"
@@ -66,7 +81,18 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
 
         {opsOpen && (
           <div id="sn-sidebar-ops" className="sn-sidebar__ops sn-swap sn-swap--down">
+            {hasStations && (
+              <>
+                <div className="sn-sec__title mb-1.5">{t('switchStation')}</div>
+                <StationSwitcher onSelect={() => setOpsOpen(false)} />
+                <div className="sn-popover-sep" aria-hidden="true" />
+                <div className="sn-sec__title mb-1">{t('opsDemo')}</div>
+              </>
+            )}
             <OpsPanel />
+            <div className="sn-popover-sep" aria-hidden="true" />
+            <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
+            <DemoWalkPanel onAction={() => setOpsOpen(false)} />
           </div>
         )}
 

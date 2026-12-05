@@ -4,8 +4,10 @@ import { sakuramachiCentral } from '../data/sakuramachi.ts';
 import type { StationPlan } from '../data/plan.ts';
 import { fetchStoreSidecar, resolveHeroImageUrl, SYNTHETIC_STORE_PROFILES, type StoreProfile } from '../data/storePages.ts';
 import type { CategoryId, Locale, LockerSize, PoiId, RouteProfile, Station } from '../domain/types.ts';
+import type { DemoBundleEntry } from '../knznav/open.ts';
 import type { SceneContent } from '../scene/content.ts';
 import type { ViewMode } from '../scene/engine.ts';
+import { cancelPendingOffRoute, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
@@ -60,6 +62,13 @@ export interface MapPin {
 
 export type RouteEndpoint = 'here' | 'map' | PoiId;
 
+export interface NavEndpointsSnapshot {
+  routeFrom: RouteEndpoint;
+  routeTo: RouteEndpoint | null;
+  fromMapPin: MapPin | null;
+  toMapPin: MapPin | null;
+}
+
 export interface AppState {
   locale: Locale;
   stylePreset: StylePreset;
@@ -70,8 +79,16 @@ export interface AppState {
   storeProfiles: StoreProfile[];
   sceneVersion: number;
   loadingPackage: boolean;
+  /** Dev/preview local `.knznav` bundles discovered dynamically at runtime (empty in production). */
+  demoBundles: DemoBundleEntry[];
+  /** Currently loaded dev bundle slug, or null when on the synthetic station or a dropped file. */
+  activeBundleSlug: string | null;
 
   viewMode: ViewMode;
+  /** Prior 2D/3D preference saved upon entering Route Preview so exiting restores it cleanly. */
+  preRouteViewMode: ViewMode | null;
+  /** True once the user manually toggles 2D/3D while in Route Preview or Nav. */
+  routeViewModeOverridden: boolean;
   explode: number;
   activeLevel: string;
   bearing: number;
@@ -87,20 +104,31 @@ export interface AppState {
   selectedPoiId: PoiId | null;
   /** Non-null while search is choosing a route endpoint. */
   pick: 'from' | 'to' | null;
-  /** Non-null while the user is tapping the map to pick a route endpoint. */
-  mapPick: 'from' | 'to' | null;
+  /** Non-null while the user is tapping the map to pick a route endpoint or teleport starting point. */
+  mapPick: 'from' | 'to' | 'teleport' | null;
   fromMapPin: MapPin | null;
   toMapPin: MapPin | null;
 
   routeFrom: RouteEndpoint;
   routeTo: RouteEndpoint | null;
+  /** Route endpoints captured on `startNav()` so `endNav()` restores the planned route after mid-nav reroutes. */
+  preNavEndpoints: NavEndpointsSnapshot | null;
   profile: RouteProfile;
   /** Explicit, user-requested view of a non-step-free alternative. */
   allowStairsPreview: boolean;
   stepIndex: number;
   playing: boolean;
+  /** Automatically begin Demo Walk when tapping Start (default true in demo/dev mode). */
+  autoDemoWalk: boolean;
+  demoSpeed: DemoWalkSpeed;
   follow: boolean;
+  /** In 3D active navigation, orient camera azimuth behind walking direction when following. */
+  headingUp: boolean;
+  /** In active navigation, temporarily pull back to show the full route overview (North-Up). */
+  navOverview: boolean;
   hereNodeId: number;
+  /** Baseline starting point (station default or user-teleported node) restored when ending nav or clearing a route. */
+  baseHereNodeId: number;
   /**
    * False when the device has no position fix (deep underground, permission denied).
    * Nothing may then claim a walking time "from here", and a route needs an explicit origin.
@@ -136,9 +164,11 @@ export interface AppState {
 
   goHome(): void;
   openSearch(pick?: 'from' | 'to' | null): void;
-  startMapPick(target: 'from' | 'to'): void;
+  startMapPick(target: 'from' | 'to' | 'teleport'): void;
   cancelMapPick(): void;
   resolveMapPoint(pin: MapPin): void;
+  teleportHere(nodeId: number): void;
+  resetHere(): void;
   setQuery(q: string): void;
   openCategory(c: CategoryKey): void;
   setFilter<K extends keyof Filters>(k: K, v: Filters[K]): void;
@@ -148,6 +178,7 @@ export interface AppState {
   back(): void;
 
   planRoute(to: RouteEndpoint, from?: RouteEndpoint): void;
+  clearRoute(): void;
   setProfile(p: RouteProfile): void;
   swapEndpoints(): void;
   setAllowStairsPreview(v: boolean): void;
@@ -155,8 +186,13 @@ export interface AppState {
   endNav(): void;
   setStep(i: number): void;
   setPlaying(p: boolean): void;
+  setAutoDemoWalk(v: boolean): void;
+  setDemoSpeed(speed: DemoWalkSpeed): void;
   setFollow(f: boolean): void;
+  setHeadingUp(h: boolean): void;
+  setNavOverview(v: boolean): void;
   rerouteAround(connectorId: string, fromNodeId: number): void;
+  rerouteFromNode(fromNodeId: number): void;
 
   toggleBlocked(id: string): void;
   resetDemo(): void;
@@ -167,9 +203,23 @@ export interface AppState {
   setReservation(poiId: PoiId, size: LockerSize | null): void;
 
   setLoadingPackage(v: boolean): void;
+  setDemoBundles(bundles: DemoBundleEntry[]): void;
   setStoreProfiles(profiles: StoreProfile[]): void;
-  usePackage(station: Station, content: SceneContent): void;
+  usePackage(station: Station, content: SceneContent, bundleSlug?: string | null): void;
   useSynthetic(): void;
+}
+
+function enterRouteView(s: AppState): Pick<AppState, 'viewMode' | 'preRouteViewMode' | 'routeViewModeOverridden'> {
+  const alreadyRouting = s.preRouteViewMode !== null;
+  const preRouteViewMode = alreadyRouting ? s.preRouteViewMode : s.viewMode;
+  const routeViewModeOverridden = alreadyRouting ? s.routeViewModeOverridden : false;
+  const viewMode = routeViewModeOverridden ? s.viewMode : '3d';
+  return { viewMode, preRouteViewMode, routeViewModeOverridden };
+}
+
+function exitRouteView(s: AppState): Pick<AppState, 'viewMode' | 'preRouteViewMode' | 'routeViewModeOverridden'> {
+  const viewMode = s.preRouteViewMode != null && !s.routeViewModeOverridden ? s.preRouteViewMode : s.viewMode;
+  return { viewMode, preRouteViewMode: null, routeViewModeOverridden: false };
 }
 
 export const useApp = create<AppState>((set, get) => ({
@@ -181,8 +231,12 @@ export const useApp = create<AppState>((set, get) => ({
   storeProfiles: SYNTHETIC_STORE_PROFILES,
   sceneVersion: 0,
   loadingPackage: false,
+  demoBundles: [],
+  activeBundleSlug: null,
 
   viewMode: '2d',
+  preRouteViewMode: null,
+  routeViewModeOverridden: false,
   explode: 1.6,
   activeLevel: fixture.station.defaultLevelId,
   bearing: 0,
@@ -202,12 +256,18 @@ export const useApp = create<AppState>((set, get) => ({
 
   routeFrom: 'here',
   routeTo: null,
+  preNavEndpoints: null,
   profile: 'fastest',
   allowStairsPreview: false,
   stepIndex: 0,
   playing: false,
+  autoDemoWalk: true,
+  demoSpeed: 1,
   follow: true,
+  headingUp: true,
+  navOverview: false,
   hereNodeId: fixture.station.hereNodeId,
+  baseHereNodeId: fixture.station.hereNodeId,
   positionAvailable: urlParams?.get('gps') !== 'off',
 
   blocked: [],
@@ -231,7 +291,11 @@ export const useApp = create<AppState>((set, get) => ({
     if (typeof document !== 'undefined') document.documentElement.dataset.style = stylePreset;
     set({ stylePreset });
   },
-  setViewMode: (viewMode) => set({ viewMode }),
+  setViewMode(viewMode) {
+    const s = get();
+    const routeViewModeOverridden = s.preRouteViewMode !== null ? true : s.routeViewModeOverridden;
+    set({ viewMode, routeViewModeOverridden });
+  },
   setExplode: (explode) => set({ explode }),
   setActiveLevel: (activeLevel) => set({ activeLevel }),
   setBearing: (bearing) => set({ bearing }),
@@ -242,24 +306,155 @@ export const useApp = create<AppState>((set, get) => ({
   setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),
   setPositionAvailable: (positionAvailable) => set({ positionAvailable, rerouteNote: null }),
 
-  goHome: () =>
-    set({ mode: 'home', returnMode: 'home', detent: 'peek', query: '', category: null, selectedPoiId: null, pick: null, mapPick: null, filters: NO_FILTERS, playing: false }),
-  openSearch: (pick = null) => set({ mode: 'search', detent: 'full', query: '', pick, mapPick: null, opsOpen: false }),
-  startMapPick: (target) => set({ mapPick: target, pick: null, mode: 'route', detent: 'peek', query: '', opsOpen: false }),
-  cancelMapPick: () => set({ mapPick: null, detent: 'half' }),
+  goHome: () => {
+    cancelPendingOffRoute();
+    const s = get();
+    set({
+      ...exitRouteView(s),
+      mode: 'home',
+      returnMode: 'home',
+      detent: 'peek',
+      query: '',
+      category: null,
+      selectedPoiId: null,
+      pick: null,
+      mapPick: null,
+      filters: NO_FILTERS,
+      playing: false,
+      navOverview: false,
+      preNavEndpoints: null,
+      hereNodeId: s.baseHereNodeId,
+    });
+  },
+  openSearch: (pick = null) => {
+    const s = get();
+    if (pick === null) cancelPendingOffRoute();
+    set({
+      ...(pick === null ? { ...exitRouteView(s), playing: false, navOverview: false, preNavEndpoints: null } : {}),
+      mode: 'search',
+      detent: 'full',
+      query: '',
+      pick,
+      mapPick: null,
+      opsOpen: false,
+    });
+  },
+  startMapPick(target) {
+    const s = get();
+    if (target === 'teleport') {
+      cancelPendingOffRoute();
+      set({
+        mapPick: 'teleport',
+        pick: null,
+        detent: 'peek',
+        query: '',
+        menuOpen: false,
+        opsOpen: false,
+        ...(s.mode === 'nav' ? { playing: false, navOverview: false } : {}),
+      });
+      return;
+    }
+    set({ mapPick: target, pick: null, mode: 'route', detent: 'peek', query: '', opsOpen: false });
+  },
+  cancelMapPick() {
+    const s = get();
+    set({ mapPick: null, detent: s.mode === 'home' ? 'peek' : 'half' });
+  },
   resolveMapPoint(pin) {
     const s = get();
     const target = s.mapPick;
     if (!target) return;
+    if (target === 'teleport') {
+      s.teleportHere(pin.nodeId);
+      return;
+    }
     const next =
       target === 'from'
         ? { routeFrom: 'map' as const, fromMapPin: pin }
         : { routeTo: 'map' as const, toMapPin: pin };
-    set({ ...next, mapPick: null, mode: 'route', detent: 'half', rerouteNote: null, allowStairsPreview: false, endpointsOpen: false });
+    set({
+      ...enterRouteView(s),
+      ...next,
+      mapPick: null,
+      mode: 'route',
+      detent: 'half',
+      rerouteNote: null,
+      allowStairsPreview: false,
+      endpointsOpen: false,
+    });
+  },
+  teleportHere(nodeId) {
+    const s = get();
+    const node = s.station.graph.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    cancelPendingOffRoute();
+    const wasNav = s.mode === 'nav';
+    set({
+      hereNodeId: node.id,
+      baseHereNodeId: node.id,
+      activeLevel: node.levelId,
+      positionAvailable: true,
+      mapPick: null,
+      rerouteNote: null,
+      preNavEndpoints: null,
+      ...(s.routeTo !== 'here' ? { routeFrom: 'here' as const, fromMapPin: null } : {}),
+      ...(wasNav
+        ? {
+            mode: 'route',
+            detent: 'half',
+            playing: false,
+            navOverview: false,
+            stepIndex: 0,
+            viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
+          }
+        : {}),
+    });
+  },
+  resetHere() {
+    const s = get();
+    const defaultNode = s.station.graph.nodes.find((n) => n.id === s.station.hereNodeId);
+    cancelPendingOffRoute();
+    const wasNav = s.mode === 'nav';
+    set({
+      hereNodeId: s.station.hereNodeId,
+      baseHereNodeId: s.station.hereNodeId,
+      activeLevel: defaultNode?.levelId ?? s.station.defaultLevelId,
+      mapPick: null,
+      rerouteNote: null,
+      preNavEndpoints: null,
+      ...(wasNav
+        ? {
+            mode: 'route',
+            detent: 'half',
+            playing: false,
+            navOverview: false,
+            stepIndex: 0,
+            viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
+          }
+        : {}),
+    });
   },
   setQuery: (query) => set({ query }),
-  openCategory: (category) =>
-    set({ mode: 'category', returnMode: 'category', category, detent: 'half', query: '', selectedPoiId: null, mapPick: null, filters: NO_FILTERS, sort: 'near', opsOpen: false }),
+  openCategory: (category) => {
+    cancelPendingOffRoute();
+    const s = get();
+    set({
+      ...exitRouteView(s),
+      mode: 'category',
+      returnMode: 'category',
+      category,
+      detent: 'half',
+      query: '',
+      selectedPoiId: null,
+      mapPick: null,
+      filters: NO_FILTERS,
+      sort: 'near',
+      playing: false,
+      navOverview: false,
+      preNavEndpoints: null,
+      opsOpen: false,
+    });
+  },
   setFilter: (k, v) => set((s) => ({ filters: { ...s.filters, [k]: v } })),
   resetFilters: () => set({ filters: NO_FILTERS }),
   setSort: (sort) => set({ sort }),
@@ -270,6 +465,10 @@ export const useApp = create<AppState>((set, get) => ({
     if (!poi) return;
     const recent = [id, ...s.recent.filter((x) => x !== id)].slice(0, 6);
     if (s.mode === 'search') persist('recent', recent);
+    if (s.mapPick === 'teleport') {
+      s.teleportHere(poi.nodeId);
+      return;
+    }
     // Tapping a POI while picking an endpoint on the map or in search resolves straight into the planner.
     const endpointTarget = s.mapPick ?? s.pick;
     if (endpointTarget) {
@@ -277,27 +476,46 @@ export const useApp = create<AppState>((set, get) => ({
         endpointTarget === 'from'
           ? { routeFrom: id, ...(s.routeTo === id ? { routeTo: null } : {}) }
           : { routeTo: id, ...(s.routeFrom === id ? { routeFrom: 'here' as const } : {}) };
-      set({ ...next, recent: s.mode === 'search' ? recent : s.recent, pick: null, mapPick: null, mode: 'route', detent: 'half', query: '', rerouteNote: null, allowStairsPreview: false, endpointsOpen: false });
+      set({
+        ...enterRouteView(s),
+        ...next,
+        recent: s.mode === 'search' ? recent : s.recent,
+        pick: null,
+        mapPick: null,
+        mode: 'route',
+        detent: 'half',
+        query: '',
+        rerouteNote: null,
+        allowStairsPreview: false,
+        endpointsOpen: false,
+      });
       return;
     }
+    cancelPendingOffRoute();
     set({
+      ...exitRouteView(s),
       selectedPoiId: id,
       recent: s.mode === 'search' ? recent : s.recent,
       mode: 'detail',
       returnMode: s.mode === 'category' ? 'category' : s.mode === 'detail' ? s.returnMode : 'home',
       detent: 'half',
       activeLevel: opts?.keepLevel ? s.activeLevel : poi.levelId,
+      playing: false,
+      navOverview: false,
+      preNavEndpoints: null,
       opsOpen: false,
     });
   },
 
   back() {
     const s = get();
-    if (s.mapPick) return set({ mapPick: null, detent: 'half' });
+    if (s.mapPick) return s.cancelMapPick();
     if (s.mode === 'nav') return s.endNav();
     if (s.mode === 'search' && s.pick) return set({ mode: 'route', pick: null, detent: 'half', query: '' });
     if (s.mode === 'route') {
-      return s.selectedPoiId ? set({ mode: 'detail', detent: 'half', rerouteNote: null }) : s.goHome();
+      return s.selectedPoiId
+        ? set({ ...exitRouteView(s), mode: 'detail', detent: 'half', rerouteNote: null })
+        : s.goHome();
     }
     if (s.mode === 'detail' && s.returnMode === 'category' && s.category) {
       return set({ mode: 'category', detent: 'half', selectedPoiId: null });
@@ -309,17 +527,41 @@ export const useApp = create<AppState>((set, get) => ({
     const s = get();
     const sel = to !== 'here' && to !== 'map' ? to : s.selectedPoiId;
     set({
+      ...enterRouteView(s),
       routeTo: to,
       routeFrom: from === to ? 'here' : from,
       selectedPoiId: sel,
       mode: 'route',
       detent: 'half',
       mapPick: null,
+      preNavEndpoints: null,
       stepIndex: 0,
       playing: false,
       rerouteNote: null,
       allowStairsPreview: false,
       opsOpen: false,
+      endpointsOpen: false,
+    });
+  },
+  clearRoute() {
+    cancelPendingOffRoute();
+    const s = get();
+    set({
+      ...exitRouteView(s),
+      routeTo: null,
+      routeFrom: 'here',
+      fromMapPin: null,
+      toMapPin: null,
+      preNavEndpoints: null,
+      mapPick: null,
+      mode: s.selectedPoiId ? 'detail' : 'home',
+      detent: s.selectedPoiId ? 'half' : 'peek',
+      stepIndex: 0,
+      playing: false,
+      navOverview: false,
+      hereNodeId: s.baseHereNodeId,
+      rerouteNote: null,
+      allowStairsPreview: false,
       endpointsOpen: false,
     });
   },
@@ -340,15 +582,60 @@ export const useApp = create<AppState>((set, get) => ({
     });
   },
   setAllowStairsPreview: (allowStairsPreview) => set({ allowStairsPreview }),
-  startNav: () => set({ mode: 'nav', detent: 'peek', stepIndex: 1, follow: true, playing: false }),
-  endNav: () => set({ mode: 'route', detent: 'half', playing: false, stepIndex: 0, hereNodeId: get().station.hereNodeId }),
-  setStep: (stepIndex) => set({ stepIndex, follow: true }),
-  setPlaying: (playing) => set({ playing, follow: playing ? true : get().follow }),
-  setFollow: (follow) => set({ follow }),
+  startNav: () => {
+    cancelPendingOffRoute();
+    const s = get();
+    set({
+      mode: 'nav',
+      detent: 'peek',
+      stepIndex: 1,
+      follow: true,
+      headingUp: true,
+      navOverview: false,
+      playing: s.autoDemoWalk,
+      mapPick: null,
+      opsOpen: false,
+      preNavEndpoints: {
+        routeFrom: s.routeFrom,
+        routeTo: s.routeTo,
+        fromMapPin: s.fromMapPin,
+        toMapPin: s.toMapPin,
+      },
+    });
+  },
+  endNav: () => {
+    cancelPendingOffRoute();
+    const s = get();
+    set({
+      ...(s.preNavEndpoints ?? {}),
+      preNavEndpoints: null,
+      mode: 'route',
+      detent: 'half',
+      playing: false,
+      navOverview: false,
+      mapPick: null,
+      stepIndex: 0,
+      hereNodeId: s.baseHereNodeId,
+      viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
+    });
+  },
+  setStep: (stepIndex) => set({ stepIndex, follow: true, navOverview: false }),
+  setPlaying: (playing) => set((s) => ({ playing, follow: playing && !s.navOverview ? true : s.follow })),
+  setAutoDemoWalk: (autoDemoWalk) => set({ autoDemoWalk }),
+  setDemoSpeed: (demoSpeed) => set({ demoSpeed }),
+  setFollow: (follow) => set((s) => ({ follow, navOverview: follow ? false : s.navOverview })),
+  setHeadingUp: (headingUp) => set((s) => ({ headingUp, navOverview: headingUp ? false : s.navOverview })),
+  setNavOverview: (navOverview) =>
+    set(navOverview ? { navOverview: true, follow: false, headingUp: false } : { navOverview: false, follow: true, headingUp: true }),
 
   rerouteAround(connectorId, fromNodeId) {
+    cancelPendingOffRoute();
     const s = get();
     const node = s.station.graph.nodes.find((n) => n.id === fromNodeId);
+    const priorHere = s.routeTo === 'here' ? s.station.graph.nodes.find((n) => n.id === s.hereNodeId) : undefined;
+    const preserveDest = priorHere
+      ? { toMapPin: { nodeId: priorHere.id, levelId: priorHere.levelId, x: priorHere.x, y: priorHere.y, z: priorHere.z }, routeTo: 'map' as const }
+      : {};
     // With a position fix the journey restarts from "here"; without one it restarts from
     // the step the traveller said they are standing at, held as a pinned map point.
     const restart =
@@ -356,11 +643,36 @@ export const useApp = create<AppState>((set, get) => ({
         ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
         : { hereNodeId: fromNodeId, routeFrom: s.positionAvailable ? ('here' as const) : s.routeFrom };
     set({
+      ...preserveDest,
       ...restart,
       blocked: s.blocked.includes(connectorId) ? s.blocked : [...s.blocked, connectorId],
       stepIndex: 1,
-      playing: false,
+      playing: s.mode === 'nav' && s.playing,
+      navOverview: false,
       rerouteNote: { blockedId: connectorId },
+      allowStairsPreview: false,
+    });
+  },
+  rerouteFromNode(fromNodeId) {
+    cancelPendingOffRoute();
+    const s = get();
+    const node = s.station.graph.nodes.find((n) => n.id === fromNodeId);
+    if (!node) return;
+    const priorHere = s.routeTo === 'here' ? s.station.graph.nodes.find((n) => n.id === s.hereNodeId) : undefined;
+    const preserveDest = priorHere
+      ? { toMapPin: { nodeId: priorHere.id, levelId: priorHere.levelId, x: priorHere.x, y: priorHere.y, z: priorHere.z }, routeTo: 'map' as const }
+      : {};
+    const restart = !s.positionAvailable
+      ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
+      : { hereNodeId: fromNodeId, routeFrom: 'here' as const };
+    set({
+      ...preserveDest,
+      ...restart,
+      stepIndex: 1,
+      playing: s.mode === 'nav' && s.autoDemoWalk,
+      follow: true,
+      navOverview: false,
+      activeLevel: node.levelId,
       allowStairsPreview: false,
     });
   },
@@ -375,8 +687,17 @@ export const useApp = create<AppState>((set, get) => ({
     });
   },
   resetDemo() {
+    cancelPendingOffRoute();
     const s = get();
-    set({ blocked: [], rerouteNote: null, reservations: {}, hereNodeId: s.station.hereNodeId, allowStairsPreview: false, positionAvailable: true });
+    set({
+      blocked: [],
+      rerouteNote: null,
+      reservations: {},
+      hereNodeId: s.station.hereNodeId,
+      baseHereNodeId: s.station.hereNodeId,
+      allowStairsPreview: false,
+      positionAvailable: true,
+    });
   },
   toggleSaved(id) {
     const s = get();
@@ -414,6 +735,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   setLoadingPackage: (loadingPackage) => set({ loadingPackage }),
+  setDemoBundles: (demoBundles) => set({ demoBundles }),
   setStoreProfiles: (storeProfiles) =>
     set({
       storeProfiles: storeProfiles.map((p) => ({
@@ -421,32 +743,43 @@ export const useApp = create<AppState>((set, get) => ({
         hero_image: resolveHeroImageUrl(p.hero_image),
       })),
     }),
-  usePackage(station, content) {
+  usePackage(station, content, bundleSlug = null) {
+    cancelPendingOffRoute();
+    const s = get();
     const hydratedStation = station.meta.source === 'knznav' ? hydrateStationLockers(station) : station;
     const fallbackProfiles = hydratedStation.meta.id === fixture.station.meta.id ? SYNTHETIC_STORE_PROFILES : [];
-    const nextSceneVersion = get().sceneVersion + 1;
+    const nextSceneVersion = s.sceneVersion + 1;
     set({
+      ...exitRouteView(s),
       station: hydratedStation,
       plan: null,
       packageContent: content,
       storeProfiles: fallbackProfiles,
       sceneVersion: nextSceneVersion,
+      activeBundleSlug: bundleSlug,
       activeLevel: hydratedStation.defaultLevelId,
       hereNodeId: hydratedStation.hereNodeId,
+      baseHereNodeId: hydratedStation.hereNodeId,
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,
+      pick: null,
+      mapPick: null,
       routeTo: null,
       routeFrom: 'here',
       fromMapPin: null,
       toMapPin: null,
+      preNavEndpoints: null,
       allowStairsPreview: false,
       category: null,
       query: '',
       blocked: [],
       rerouteNote: null,
+      playing: false,
+      navOverview: false,
       loadingPackage: false,
       menuOpen: false,
+      opsOpen: false,
     });
     if (typeof window !== 'undefined') {
       void fetchStoreSidecar(hydratedStation.meta.id).then((profiles) => {
@@ -464,28 +797,38 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
   useSynthetic() {
+    cancelPendingOffRoute();
     cancelPackageLoads();
     set((s) => ({
+      ...exitRouteView(s),
       station: fixture.station,
       plan: fixture.plan,
       packageContent: null,
       storeProfiles: SYNTHETIC_STORE_PROFILES,
       sceneVersion: s.sceneVersion + 1,
+      activeBundleSlug: null,
       activeLevel: fixture.station.defaultLevelId,
       hereNodeId: fixture.station.hereNodeId,
+      baseHereNodeId: fixture.station.hereNodeId,
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,
+      pick: null,
+      mapPick: null,
       routeTo: null,
       routeFrom: 'here',
       fromMapPin: null,
       toMapPin: null,
+      preNavEndpoints: null,
       allowStairsPreview: false,
       category: null,
       query: '',
       blocked: [],
       rerouteNote: null,
+      playing: false,
+      navOverview: false,
       loadingPackage: false,
+      opsOpen: false,
     }));
   },
 }));

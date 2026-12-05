@@ -18,9 +18,10 @@ import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
 import { useT } from './i18n/index.ts';
-import { openDemoBundle } from './knznav/open.ts';
+import { listDemoBundles, openDemoBundle } from './knznav/open.ts';
 import { engineRef } from './scene/engineRef.ts';
 import { useActiveRoute } from './state/derived.ts';
+import { DEMO_SPEED_MULTIPLIERS, navState } from './state/nav.ts';
 import { useApp, type SheetMode } from './state/store.ts';
 
 /** One breakpoint: below it the phone layout (bottom sheet), from it up the desktop layout (sidebar). */
@@ -56,8 +57,8 @@ const SHEETS: Record<SheetMode, { header: ReactNode; body: ReactNode }> = {
   nav: { header: <NavHeader />, body: <NavBody /> },
 };
 
-/** Guard so React `<StrictMode>` double-mount only processes initial `?bundle=`/`?poi=` deep links once. */
-let handledStartupSearch: string | null = null;
+/** Guard so React `<StrictMode>` double-mount only processes startup discovery & deep links once. */
+let handledStartupSearch: string | undefined;
 
 export function App() {
   const { t } = useT();
@@ -87,32 +88,78 @@ export function App() {
     if (mode === 'nav' && !active) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
   }, [mode, active]);
 
-  // Deep links: ?bundle=<slug> (dev/preview local .knznav) and ?poi=<uuid>.
+  // Startup bundle discovery, auto-preload (dev/preview), and deep links (?bundle=<slug|synthetic>, ?poi=<uuid>).
   useEffect(() => {
     const search = location.search;
-    if (!search || handledStartupSearch === search) return;
+    if (handledStartupSearch === search) return;
+    handledStartupSearch = search;
     const params = new URLSearchParams(search);
     const bundle = params.get('bundle');
     const poiId = params.get('poi');
-    if (!bundle && !poiId) return;
-    handledStartupSearch = search;
-    if (bundle) {
-      void openDemoBundle(bundle).then((ok) => {
-        if (ok && poiId) useApp.getState().selectPoi(poiId);
-      });
-    } else if (poiId) {
-      useApp.getState().selectPoi(poiId);
+
+    if (bundle === 'synthetic') {
+      // Explicit synthetic fixture: still populate available local bundles for the TopBar switcher.
+      void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
+      if (poiId) useApp.getState().selectPoi(poiId);
+      return;
     }
+
+    if (bundle) {
+      void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
+      void openDemoBundle(bundle).then(() => {
+        if (poiId) useApp.getState().selectPoi(poiId);
+      });
+      return;
+    }
+
+    void listDemoBundles().then((bundles) => {
+      const s = useApp.getState();
+      s.setDemoBundles(bundles);
+      if (bundles.length > 0 && !s.loadingPackage && s.station.meta.source === 'synthetic' && s.mode === 'home' && !s.query) {
+        void openDemoBundle(bundles[0].slug, { silent: true }).then(() => {
+          if (poiId) useApp.getState().selectPoi(poiId);
+        });
+      } else if (poiId) {
+        s.selectPoi(poiId);
+      }
+    });
   }, []);
 
   useEffect(() => {
+    const isEditable = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
       const s = useApp.getState();
-      if (s.menuOpen || (e.target as HTMLElement).tagName === 'INPUT') return;
-      if (s.opsOpen) return s.setOpsOpen(false);
-      if (s.mode === 'home' && !s.mapPick) return;
-      s.back();
+      if (e.key === 'Escape') {
+        if (s.menuOpen || isEditable(e.target)) return;
+        if (s.opsOpen) return s.setOpsOpen(false);
+        if (s.mode === 'home' && !s.mapPick) return;
+        s.back();
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey || isEditable(e.target)) return;
+      if (e.defaultPrevented || e.repeat) return;
+      if (e.key === ' ' && s.mode === 'nav') {
+        const el = e.target instanceof HTMLElement ? e.target : null;
+        if (
+          el?.closest(
+            'button, a, summary, [role="button"], [role="switch"], [role="radio"], [role="slider"], [role="tab"], [role="menuitem"]',
+          )
+        ) {
+          return;
+        }
+        e.preventDefault();
+        if (!s.playing && navState.total > 0 && navState.progress >= navState.total - 0.05) return;
+        s.setPlaying(!s.playing);
+      } else if (e.key === '[' || e.key === ']') {
+        const idx = DEMO_SPEED_MULTIPLIERS.indexOf(s.demoSpeed);
+        if (idx < 0) return;
+        const nextIdx = e.key === '[' ? Math.max(0, idx - 1) : Math.min(DEMO_SPEED_MULTIPLIERS.length - 1, idx + 1);
+        if (nextIdx !== idx) s.setDemoSpeed(DEMO_SPEED_MULTIPLIERS[nextIdx]);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

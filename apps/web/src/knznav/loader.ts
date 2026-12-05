@@ -549,6 +549,70 @@ function l10n(v: unknown, fallback: string): L10n {
   return { ja, en: str(o.en) ?? ja };
 }
 
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
+}
+
+function nearestNodeTo(nodes: readonly NavNode[], x: number, y: number): NavNode | undefined {
+  let best: NavNode | undefined;
+  let bestD = Infinity;
+  for (const n of nodes) {
+    const d = Math.hypot(n.x - x, n.y - y);
+    if (d < bestD) {
+      bestD = d;
+      best = n;
+    }
+  }
+  return best;
+}
+
+/**
+ * Pick a clean default starting node inside the central concourse on `groundLevelId`.
+ * Prefers an `entrance` node; otherwise picks a non-`platform` ground-floor node nearest a central
+ * `gate` or `info` POI, falling back to the median `(x, y)` of POIs (or nodes) on that floor
+ * so distant outlier nodes at `nodes[0]` or train platform nodes are never chosen when concourse nodes exist.
+ */
+export function pickDefaultHereNode(
+  nodes: readonly NavNode[],
+  pois: readonly Poi[],
+  groundLevelId: string,
+): NavNode | undefined {
+  const groundNodes = nodes.filter((n) => n.levelId === groundLevelId);
+  if (groundNodes.length === 0) return nodes.find((n) => n.kind !== 'platform') ?? nodes[0];
+
+  const entrance = groundNodes.find((n) => n.kind === 'entrance');
+  if (entrance) return entrance;
+
+  const nonPlatform = groundNodes.filter((n) => n.kind !== 'platform');
+  const candidates = nonPlatform.length > 0 ? nonPlatform : groundNodes;
+
+  const groundPois = pois.filter((p) => p.levelId === groundLevelId);
+  if (groundPois.length > 0) {
+    const medX = median(groundPois.map((p) => p.x));
+    const medY = median(groundPois.map((p) => p.y));
+    const gatePois = groundPois.filter((p) => p.category === 'gate');
+    const infoPois = groundPois.filter((p) => p.category === 'info');
+    const anchors = gatePois.length > 0 ? gatePois : infoPois;
+    if (anchors.length > 0) {
+      let bestAnchor = anchors[0];
+      let bestAnchorD = Infinity;
+      for (const a of anchors) {
+        const d = Math.hypot(a.x - medX, a.y - medY);
+        if (d < bestAnchorD) {
+          bestAnchorD = d;
+          bestAnchor = a;
+        }
+      }
+      return nearestNodeTo(candidates, bestAnchor.x, bestAnchor.y);
+    }
+    return nearestNodeTo(candidates, medX, medY);
+  }
+
+  return nearestNodeTo(candidates, median(candidates.map((n) => n.x)), median(candidates.map((n) => n.y)));
+}
+
 export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackage> {
   const buffer = file instanceof ArrayBuffer ? file : await file.arrayBuffer();
   if (buffer.byteLength < 22) throw new Error('File is empty or truncated');
@@ -834,10 +898,7 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
       : [-50, -50, 50, 50];
 
   const ground = floors.reduce((best, f) => (Math.abs(f.ordinal) < Math.abs(best.ordinal) ? f : best), floors[0]);
-  const here =
-    nodes.find((n) => n.levelId === ground.levelId && n.kind === 'entrance') ??
-    nodes.find((n) => n.levelId === ground.levelId) ??
-    nodes[0];
+  const here = pickDefaultHereNode(nodes, pois, ground.levelId);
 
   const selected: { mesh: THREE.Mesh; color: THREE.Color }[] = [];
   const content: SceneContent = {
