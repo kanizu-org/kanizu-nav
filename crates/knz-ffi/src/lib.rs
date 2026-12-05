@@ -11,6 +11,8 @@
 //! starts a thread, opens a socket or reads a clock: downloads, timers and
 //! text rendering stay on the platform side of the boundary (ADR-02).
 
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod api;
 mod position;
 

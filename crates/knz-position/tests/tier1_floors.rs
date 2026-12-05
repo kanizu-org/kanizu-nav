@@ -185,3 +185,96 @@ fn irregular_sampling_bursting_on_piston_waves_never_changes_floor() {
         assert!((m.floor_accuracy - 1.0).abs() < 1e-6, "seed {seed}: {}", m.floor_accuracy);
     }
 }
+
+/// Replays `scenario` and returns the metrics, the reseed count, and every
+/// estimate after `after_ms` as (time, level id, floor confidence).
+fn replay_traced(
+    pkg: &std::sync::Arc<knz_core::LoadedPackage>,
+    scenario: &Scenario,
+    config: EngineConfig,
+    after_ms: i64,
+) -> (ReplayMetrics, u32, Vec<(i64, String, f32)>) {
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), config);
+    let mut trace = Vec::new();
+    let m = replay(
+        &mut engine,
+        &mask,
+        scenario,
+        500,
+        |work| work(),
+        |_, e| {
+            if e.timestamp_ms > after_ms {
+                trace.push((e.timestamp_ms, e.level_id.clone(), e.floor_confidence));
+            }
+        },
+    );
+    (m, engine.stats().divergence_reseeds, trace)
+}
+
+/// Short-counted steps down the stairs and along the platform leave the beam
+/// well over `branch_radius_m` of walking short of the elevator the
+/// traveller then rides. The barometer confirms the climb, but no state can
+/// branch to it, and the beam's mass even flees back up the stairs. The
+/// engine must notice the divergence, reseed at the vertical connectors that
+/// reach the barometer's height, and report the arrival floor.
+#[test]
+fn stair_drift_then_an_elevator_ride_recovers_through_a_divergence_reseed() {
+    let pkg = sim::load(&sim::synthetic_station());
+    for (to, level) in [(F1, sim::LEVEL_1F.0), (F2, sim::LEVEL_2F.0)] {
+        let config = SimConfig { step_length_bias: -0.6, heading_noise_deg: 4.0, ..SimConfig::default() };
+        let mut b = ScenarioBuilder::new(&pkg, config, sim::node(&pkg, corridor_b(B1F, 11)));
+        b.wait(5_000);
+        b.walk_ids(&[landing(B1F, sim::STAIRS_B2_B1), landing(B2F, sim::STAIRS_B2_B1), corridor_a(B2F, 11)]);
+        b.walk_ids(&[corridor_a(B2F, 10), corridor_a(B2F, 9), corridor_a(B2F, 8), corridor_a(B2F, 7), corridor_a(B2F, 6), landing(B2F, EV_MAIN)]);
+        let ride = b.now_ms();
+        b.ride_id(landing(to, EV_MAIN), ConnectorKind::Elevator);
+        b.wait(20_000);
+        let scenario = b.finish();
+
+        let (stuck, reseeds, _) = replay_traced(&pkg, &scenario, EngineConfig { divergence_ms: i64::MAX, ..EngineConfig::default() }, ride);
+        assert_eq!(reseeds, 0);
+        assert_eq!(stuck.missed_transitions, 1, "{level}: the drift must reproduce the stuck lock: {:?}", stuck.floor_trace);
+
+        let (m, reseeds, trace) = replay_traced(&pkg, &scenario, EngineConfig::default(), ride);
+        assert_eq!(reseeds, 1, "{level}: one reseed per confirmed transition");
+        assert_eq!(m.missed_transitions, 0, "{level}: {:?}", m.floor_trace);
+        assert_eq!(m.false_floor_jumps, 0, "{level}: {:?}", m.floor_trace);
+        assert_eq!(m.floor_trace.last().map(|&(_, g)| g), Some(group(&pkg, corridor_a(to, 0))), "{level}");
+        let last = trace.last().expect("estimates after the ride");
+        assert_eq!(last.1, level);
+        assert!(last.2 > 0.9, "{level}: confident once the beam agrees with the barometer: {last:?}");
+    }
+}
+
+/// Drift along a corridor with no connector in branch reach keeps a fully
+/// confident lock on the boarding floor through the ride. With no connector
+/// able to explain the climb either, the lock stays put but stops claiming
+/// certainty once the divergence has lasted `divergence_ms`.
+#[test]
+fn a_climb_no_state_can_follow_caps_floor_confidence() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let config = SimConfig { step_length_bias: -0.6, heading_noise_deg: 4.0, ..SimConfig::default() };
+    let mut b = ScenarioBuilder::new(&pkg, config, sim::node(&pkg, corridor_b(B2F, 0)));
+    b.wait(5_000);
+    let walk: Vec<u32> = (1..=6).map(|i| corridor_b(B2F, i)).chain([corridor_a(B2F, 6), landing(B2F, EV_MAIN)]).collect();
+    b.walk_ids(&walk);
+    let ride = b.now_ms();
+    b.ride_id(landing(F1, EV_MAIN), ConnectorKind::Elevator);
+    let arrived = b.now_ms();
+    b.wait(20_000);
+    let scenario = b.finish();
+
+    let defaults = EngineConfig::default();
+    let (m, reseeds, trace) = replay_traced(&pkg, &scenario, EngineConfig { divergence_max_connectors: 0, ..EngineConfig::default() }, ride);
+    assert_eq!(reseeds, 0);
+    assert_eq!(m.false_floor_jumps, 0, "{:?}", m.floor_trace);
+    assert!(trace.iter().all(|(_, level, _)| level == sim::LEVEL_B2F.0), "the lock never jumps without a state to carry it");
+    assert!(trace.iter().any(|&(_, _, c)| c > 0.99), "confident before the divergence: {trace:?}");
+    let doubting: Vec<f32> = trace.iter().filter(|&&(t, _, _)| t >= arrived + defaults.divergence_ms).map(|&(_, _, c)| c).collect();
+    assert!(!doubting.is_empty() && doubting.iter().all(|&c| c <= defaults.diverged_floor_confidence + 1e-6), "{trace:?}");
+
+    // The same walk with the reseed enabled reaches 1F.
+    let (m, reseeds, _) = replay_traced(&pkg, &scenario, defaults, ride);
+    assert_eq!((reseeds, m.missed_transitions, m.false_floor_jumps), (1, 0, 0), "{:?}", m.floor_trace);
+}

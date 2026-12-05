@@ -39,10 +39,10 @@ impl Clock for ManualClock {
     }
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` for a Unix-millisecond instant. Sub-second
-/// precision is dropped: every consumer compares at second granularity.
+/// `YYYY-MM-DDTHH:MM:SS.sssZ` for a Unix-millisecond instant. Milliseconds
+/// are kept: two overlays published within one second must still order.
 pub fn rfc3339(unix_ms: UnixMillis) -> String {
-    let secs = unix_ms.div_euclid(1_000);
+    let (secs, millis) = (unix_ms.div_euclid(1_000), unix_ms.rem_euclid(1_000));
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil-from-days in the proleptic Gregorian calendar.
     let z = days + 719_468;
@@ -54,7 +54,7 @@ pub fn rfc3339(unix_ms: UnixMillis) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3_600, rem % 3_600 / 60, rem % 60)
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z", rem / 3_600, rem % 3_600 / 60, rem % 60)
 }
 
 #[cfg(test)]
@@ -64,9 +64,10 @@ mod tests {
     /// The gateway writes timestamps; `knz-core` reads them. They must agree.
     #[test]
     fn rfc3339_round_trips_through_the_core_parser() {
-        for ms in [0, 951_868_800_000, 1_796_372_171_000, 1_893_456_000_000, 4_102_444_799_000] {
+        for ms in [0, 951_868_800_000, 1_796_372_171_000, 1_796_372_171_999, 1_893_456_000_001, 4_102_444_799_000, -1] {
             assert_eq!(knz_core::time::parse_rfc3339(&rfc3339(ms)), Some(ms), "{ms}");
         }
-        assert_eq!(rfc3339(1_796_372_171_999), "2026-12-04T08:16:11Z");
+        assert_eq!(rfc3339(1_796_372_171_999), "2026-12-04T08:16:11.999Z");
+        assert_eq!(rfc3339(1_796_372_171_000), "2026-12-04T08:16:11.000Z");
     }
 }

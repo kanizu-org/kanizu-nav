@@ -162,7 +162,7 @@ async fn overlay_is_bound_to_its_station_and_its_ttl() {
         knz_core::time::parse_rfc3339(overlay["generated_at"].as_str().unwrap()).unwrap(),
         knz_core::time::parse_rfc3339(overlay["valid_until"].as_str().unwrap()).unwrap(),
     );
-    assert_eq!(generated, h.clock.now_ms());
+    assert!((h.clock.now_ms()..h.clock.now_ms() + 100).contains(&generated), "stamped now, nudged past earlier publishes in the same millisecond");
     assert!(valid_until - generated <= knz_core::routing::overlay::STALE_AFTER_MS, "the gateway never claims validity past knz-core's own staleness limit");
 
     session.apply_overlay_json(&bytes).unwrap();
@@ -182,6 +182,44 @@ async fn overlay_is_bound_to_its_station_and_its_ttl() {
     h.gateway.refresh_all().await;
     let expired: Value = serde_json::from_slice(&overlay_bytes(&h, SAKURAMACHI_CENTRAL).await).unwrap();
     assert!(expired["outages"].as_array().unwrap().is_empty(), "the override lapsed with its TTL");
+}
+
+/// S-1: overlays published within the same millisecond still order, and a
+/// client handed them out of order keeps the newer one.
+#[tokio::test]
+async fn overlays_published_in_the_same_instant_never_let_the_older_one_win() {
+    let h = Harness::start().await;
+    let pkg = download_package(&h, SAKURAMACHI_CENTRAL).await;
+    let stamp = |doc: &Value| (knz_core::time::parse_rfc3339(doc["generated_at"].as_str().unwrap()).unwrap(), doc["overlay_seq"].as_u64().unwrap());
+
+    // The clock does not move between the two publishes.
+    let older_bytes = overlay_bytes(&h, SAKURAMACHI_CENTRAL).await;
+    put_out_of_service(&h, "ev-a", "Door fault").await;
+    let newer_bytes = overlay_bytes(&h, SAKURAMACHI_CENTRAL).await;
+    let (older, newer): (Value, Value) = (serde_json::from_slice(&older_bytes).unwrap(), serde_json::from_slice(&newer_bytes).unwrap());
+    let (older_at, older_seq) = stamp(&older);
+    let (newer_at, newer_seq) = stamp(&newer);
+    assert!(newer_at > older_at && newer_seq > older_seq, "{older_at}/{older_seq} then {newer_at}/{newer_seq}");
+    assert!(older["generated_at"].as_str().unwrap().ends_with('Z') && older["generated_at"].as_str().unwrap().contains('.'), "milliseconds are published");
+
+    let ev_a = pkg.graph().resolve_asset("ev-a").unwrap();
+    let mut session = NavSession::new(pkg.clone());
+    assert!(session.apply_overlay_json(&newer_bytes).unwrap().applied);
+    assert!(!session.apply_overlay_json(&older_bytes).unwrap().applied, "the CDN served the older overlay last");
+    assert!(session.mask().is_server_blocked(ev_a));
+
+    // A gateway restarted on the same store continues the sequence.
+    let restarted = nav_gateway::gateway::Gateway::new(
+        h.repo.clone(),
+        h.store.clone(),
+        nav_gateway::signing::CatalogSigner::ephemeral(),
+        h.clock.clone(),
+        nav_gateway::config::PipelineConfig::default(),
+    );
+    let after_restart = restarted.republish_overlay(SAKURAMACHI_CENTRAL).await.unwrap();
+    let after_at = knz_core::time::parse_rfc3339(&after_restart.generated_at).unwrap();
+    assert!(after_at > newer_at && after_restart.overlay_seq > Some(newer_seq));
+    assert!(session.apply_overlay_json(&serde_json::to_vec(&after_restart).unwrap()).unwrap().applied);
 }
 
 #[tokio::test]

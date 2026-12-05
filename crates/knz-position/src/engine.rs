@@ -17,6 +17,19 @@
 //! A train-piston wave therefore has to beat both the barometer filter and
 //! the topology to move the lock, and the barometer filter alone is built
 //! to stop it.
+//!
+//! # Barometer divergence
+//!
+//! PDR drift can leave every state further from the connector the
+//! traveller actually took than the HMM's branch radius. The barometer then
+//! confirms a storey change that no state can follow. When the best state
+//! stays more than `branch_gate_m` off the barometric height for
+//! `divergence_ms` after a confirmed transition, the engine reseeds once at
+//! the far ends of the nearest vertical connectors leaving the locked
+//! storey that reach that height (or, if none does, leaving the beam's own
+//! storey), and reports a reduced floor confidence until the beam agrees
+//! with the barometer again. The floor lock still moves only through the
+//! usual mass and barometer checks.
 
 use std::sync::Arc;
 
@@ -89,6 +102,23 @@ pub struct EngineConfig {
     /// (0 disables it); the learned scale stays within `stride_scale_range`.
     pub stride_calibration_gain: f32,
     pub stride_scale_range: (f32, f32),
+    /// An input this far ahead of the newest one is held back until a
+    /// second input confirms the new timeline: one bad timestamp never
+    /// moves the input clock, a genuine resume after a pause costs one input.
+    pub max_forward_jump_ms: i64,
+    /// How long the best state may stay off a confirmed barometric
+    /// transition before the engine reseeds at the connectors that reach it.
+    pub divergence_ms: i64,
+    /// Horizontal-distance scale of the divergence reseed's weights: wide,
+    /// because the beam is lost exactly when its position has drifted.
+    pub divergence_sigma_m: f32,
+    /// Log-penalty on the reseeded states.
+    pub divergence_penalty: f32,
+    /// Connector feet the reseed may seed from, nearest first.
+    pub divergence_max_connectors: usize,
+    /// Ceiling on the reported floor confidence while the beam disagrees
+    /// with a confirmed barometric transition.
+    pub diverged_floor_confidence: f32,
 }
 
 impl Default for EngineConfig {
@@ -115,6 +145,12 @@ impl Default for EngineConfig {
             anchor_sigma_m: 1.0,
             stride_calibration_gain: 0.2,
             stride_scale_range: (0.6, 1.5),
+            max_forward_jump_ms: 30_000,
+            divergence_ms: 3_000,
+            divergence_sigma_m: 60.0,
+            divergence_penalty: 3.0,
+            divergence_max_connectors: 2,
+            diverged_floor_confidence: 0.4,
         }
     }
 }
@@ -155,6 +191,25 @@ pub struct EngineStats {
     pub radio_relocalized: u32,
     pub spikes_rejected: u32,
     pub dropped_out_of_order: u32,
+    /// Inputs held back because their timestamp jumped far ahead of the
+    /// newest one and nothing confirmed the new timeline.
+    pub dropped_clock_jumps: u32,
+    /// Divergence reseeds: the barometer confirmed a storey change no state could follow.
+    pub divergence_reseeds: u32,
+}
+
+/// A confirmed barometric transition the beam has not followed yet.
+#[derive(Debug, Clone, Copy, Default)]
+struct Divergence {
+    /// When the best state was first seen off the barometric height, in an
+    /// unbroken run of barometer updates.
+    mismatch_since_ms: Option<i64>,
+    /// The last barometer update checked. A longer pause (a quarantine)
+    /// restarts the run: the beam gets the update after it to branch.
+    last_check_ms: Option<i64>,
+    /// The mismatch has lasted `divergence_ms`.
+    diverged: bool,
+    reseeded: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +252,9 @@ pub struct PositionEngine {
     switch_candidate: Option<(GroupIdx, u32)>,
     seq: u64,
     newest_ms: Option<i64>,
+    /// A far-ahead timestamp waiting for a second input to confirm it.
+    pending_jump_ms: Option<i64>,
+    divergence: Option<Divergence>,
     last_step_ms: Option<i64>,
     heading: Option<f32>,
     walked_since_fix_m: f32,
@@ -231,6 +289,8 @@ impl PositionEngine {
             switch_candidate: None,
             seq: 0,
             newest_ms: None,
+            pending_jump_ms: None,
+            divergence: None,
             last_step_ms: None,
             heading: None,
             walked_since_fix_m: 0.0,
@@ -313,6 +373,8 @@ impl PositionEngine {
     pub fn reset(&mut self) {
         self.hmm.clear();
         self.newest_ms = None;
+        self.pending_jump_ms = None;
+        self.divergence = None;
         self.last_step_ms = None;
         self.last_drift_ms = None;
         self.heading = None;
@@ -337,13 +399,31 @@ impl PositionEngine {
         self.gate.sync(self.pkg.graph(), mask);
     }
 
-    /// Admits an input by timestamp; drops one far older than the newest seen.
+    /// Admits an input by timestamp; drops one far older than the newest
+    /// seen. One far ahead of it is held back until the next input confirms
+    /// the jump, so a single absurd timestamp cannot latch the input clock
+    /// and leave every later sensor input "out of order".
     fn admit(&mut self, timestamp_ms: i64) -> bool {
-        if self.newest_ms.is_some_and(|newest| timestamp_ms < newest.saturating_sub(self.config.reorder_tolerance_ms)) {
+        let Some(newest) = self.newest_ms else {
+            self.newest_ms = Some(timestamp_ms);
+            return true;
+        };
+        let tolerance = self.config.reorder_tolerance_ms;
+        if timestamp_ms < newest.saturating_sub(tolerance) {
             self.stats.dropped_out_of_order += 1;
             return false;
         }
-        self.newest_ms = Some(self.newest_ms.map_or(timestamp_ms, |newest| newest.max(timestamp_ms)));
+        let jump = self.config.max_forward_jump_ms;
+        if timestamp_ms > newest.saturating_add(jump) {
+            let confirmed = self.pending_jump_ms.is_some_and(|p| timestamp_ms >= p.saturating_sub(tolerance) && timestamp_ms <= p.saturating_add(jump));
+            if !confirmed {
+                self.pending_jump_ms = Some(timestamp_ms);
+                self.stats.dropped_clock_jumps += 1;
+                return false;
+            }
+        }
+        self.pending_jump_ms = None;
+        self.newest_ms = Some(newest.max(timestamp_ms));
         true
     }
 
@@ -380,6 +460,7 @@ impl PositionEngine {
         };
         self.locked = Some(group);
         self.switch_candidate = None;
+        self.divergence = None;
         self.walked_since_fix_m = 0.0;
         self.streak = None;
         let pressure = pressure_hpa.filter(|&p| plausible_hpa(p)).or_else(|| self.baro.recent_hpa(timestamp_ms, CALIBRATION_MAX_AGE_MS));
@@ -605,6 +686,9 @@ impl PositionEngine {
         if self.hmm.is_empty() {
             return None;
         }
+        if out.transition_confirmed {
+            self.divergence = Some(Divergence::default());
+        }
         let due = out.transition_confirmed
             || out.piston_spike_rejected
             || self.last_baro_hmm_ms.is_none_or(|t| sample.timestamp_ms.saturating_sub(t) >= self.config.baro_update_ms);
@@ -614,6 +698,10 @@ impl PositionEngine {
         // until the filter decides.
         if let (true, false, Some(z)) = (due, out.quarantined, self.baro_height()) {
             self.hmm.altitude(ctx(&self.pkg, &self.topo, &self.gate), z, self.config.baro_sigma_m, true);
+            if self.check_divergence(sample.timestamp_ms, z) {
+                // Score the reseeded states against the same reading.
+                self.hmm.altitude(ctx(&self.pkg, &self.topo, &self.gate), z, self.config.baro_sigma_m, false);
+            }
             self.last_baro_hmm_ms = Some(sample.timestamp_ms);
             self.update_floor_lock();
             self.adapt_drift(sample.timestamp_ms, z);
@@ -675,6 +763,55 @@ impl PositionEngine {
         } else {
             self.switch_candidate = None;
         }
+    }
+
+    /// After a confirmed transition, and after the altitude update has
+    /// let the beam branch: has the best state followed the barometer to
+    /// `z_baro`? If it has stayed more than `branch_gate_m` away through
+    /// `divergence_ms` of consecutive updates, reseed once at the vertical
+    /// connectors leaving the locked storey that reach that height. Returns
+    /// true when states were added; the caller scores them.
+    fn check_divergence(&mut self, timestamp_ms: i64, z_baro: f32) -> bool {
+        let Some(mut divergence) = self.divergence else { return false };
+        let c = ctx(&self.pkg, &self.topo, &self.gate);
+        let Some(best) = self.hmm.hypotheses().first().map(|h| c.pos(h.edge, h.t)) else { return false };
+        if (best[2] - z_baro).abs() <= self.config.hmm.branch_gate_m {
+            self.divergence = None;
+            return false;
+        }
+        let paused = divergence.last_check_ms.is_some_and(|last| timestamp_ms.saturating_sub(last) > 2 * self.config.baro_update_ms);
+        divergence.last_check_ms = Some(timestamp_ms);
+        if paused {
+            divergence.mismatch_since_ms = None;
+        }
+        let since = *divergence.mismatch_since_ms.get_or_insert(timestamp_ms);
+        let mut reseeded = false;
+        if timestamp_ms.saturating_sub(since) >= self.config.divergence_ms {
+            divergence.diverged = true;
+            if !divergence.reseeded {
+                // The traveller boarded on the locked storey: seed from its
+                // connectors nearest its states, or nearest the beam when
+                // the beam has fled it entirely (back up the flight it came
+                // down, say). Failing that, from the beam's own storey.
+                let best = self.summary(None);
+                let on_locked = self.locked.and_then(|locked| self.summary(Some(locked)).filter(|s| s.group == locked));
+                let origins = [self.locked.zip(on_locked.as_ref().or(best.as_ref())).map(|(g, s)| (g, s.xyz)), best.map(|s| (s.group, s.xyz))];
+                let cfg = &self.config;
+                let (sigma, penalty, connectors) = (cfg.divergence_sigma_m, cfg.divergence_penalty, cfg.divergence_max_connectors);
+                for (group, xyz) in origins.into_iter().flatten() {
+                    if self.hmm.reseed_vertical(c, group, [xyz[0], xyz[1]], z_baro, sigma, penalty, connectors) > 0 {
+                        reseeded = true;
+                        break;
+                    }
+                }
+                // A reseed that found no connector reaching the barometer's
+                // height is retried on the next update.
+                divergence.reseeded = reseeded;
+                self.stats.divergence_reseeds += u32::from(reseeded);
+            }
+        }
+        self.divergence = Some(divergence);
+        reseeded
     }
 
     /// Re-references the barometer toward the locked storey's height while
@@ -902,7 +1039,12 @@ impl PositionEngine {
                     level: Some(level),
                     floor_short_name: levels.groups()[s.group as usize].short_name.clone(),
                     floor_locked: self.locked == Some(s.group),
-                    floor_confidence: s.group_mass,
+                    // The barometer says the traveller left a storey the beam is still on.
+                    floor_confidence: if self.divergence.is_some_and(|d| d.diverged) {
+                        s.group_mass.min(self.config.diverged_floor_confidence)
+                    } else {
+                        s.group_mass
+                    },
                     node_id: graph.node_id(node),
                     edge_id: interior.then(|| graph.edge(s.edge).id),
                     accuracy_m: accuracy,

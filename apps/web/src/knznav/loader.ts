@@ -12,6 +12,7 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { makeEnuProjector } from '../lib/geo.ts';
 import type { CategoryId, ConnectorKind, Floor, L10n, NavEdge, NavNode, NodeKind, Poi, RestroomAmenities, Station } from '../domain/types.ts';
 import { disposeObject, type ConnectorNode, type FloorNode, type SceneContent } from '../scene/content.ts';
+import { SCENE } from '../scene/palette.ts';
 import { formatValidationError, graphV1Schema, manifestV1Schema, type ManifestV1 } from './schema.ts';
 
 export interface LoadedPackage {
@@ -267,6 +268,67 @@ function hasConnectorMeta(obj: THREE.Object3D): boolean {
   return !!(kz && (kz.fromOrdinal != null || kz.toOrdinal != null || kz.kind != null));
 }
 
+const MARKER_COLOR = { stairs: SCENE.stairSide, escalator: SCENE.escalatorTread, elevator: SCENE.shaftDoor } as const;
+const MARKER_RADIUS_M = 0.35;
+
+/**
+ * A slim beam along each vertical connector's graph edges, one connector per
+ * `connectorId` (or per edge when it has none). v1.2 packages describe circulation
+ * parametrically (`circulation_spec`) and may ship no pre-baked circulation mesh;
+ * the markers keep connectors visible, fadeable and blockable until the browser
+ * builds that geometry itself.
+ */
+export function synthesizeConnectorMarkers(nodes: NavNode[], edges: NavEdge[], circulation: THREE.Group): ConnectorNode[] {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const runs = new Map<string, { kind: keyof typeof MARKER_COLOR; id: string | null; paths: [number, number, number][][]; levels: NavNode[] }>();
+  for (const e of edges) {
+    if (e.connector !== 'stairs' && e.connector !== 'escalator' && e.connector !== 'elevator') continue;
+    const a = byId.get(e.from);
+    const b = byId.get(e.to);
+    if (!a || !b || a.levelId === b.levelId) continue;
+    const key = e.connectorId ?? `edge:${e.id}`;
+    const run = runs.get(key) ?? { kind: e.connector, id: e.connectorId ?? null, paths: [], levels: [] };
+    run.paths.push([[a.x, a.y, a.z], ...(e.via ?? []), [b.x, b.y, b.z]]);
+    run.levels.push(a, b);
+    runs.set(key, run);
+  }
+  const unit = new THREE.CylinderGeometry(MARKER_RADIUS_M, MARKER_RADIUS_M, 1, 6);
+  const up = new THREE.Vector3(0, 1, 0);
+  const connectors: ConnectorNode[] = [];
+  for (const [key, run] of runs) {
+    const group = new THREE.Group();
+    group.name = `connector:${key}`;
+    const material = new THREE.MeshLambertMaterial({ color: MARKER_COLOR[run.kind] });
+    for (const path of run.paths) {
+      for (let i = 1; i < path.length; i++) {
+        // ENU (east, north, up) → scene (+X east, +Y up, −Z north).
+        const p0 = new THREE.Vector3(path[i - 1][0], path[i - 1][2], -path[i - 1][1]);
+        const p1 = new THREE.Vector3(path[i][0], path[i][2], -path[i][1]);
+        const dir = p1.clone().sub(p0);
+        const len = dir.length();
+        if (len < 1e-3) continue;
+        const mesh = new THREE.Mesh(unit, material);
+        mesh.position.copy(p0).add(p1).multiplyScalar(0.5);
+        mesh.quaternion.setFromUnitVectors(up, dir.divideScalar(len));
+        mesh.scale.set(1, len, 1);
+        group.add(mesh);
+      }
+    }
+    if (!group.children.length) continue;
+    circulation.add(group);
+    const byZ = [...run.levels].sort((m, n) => m.z - n.z);
+    connectors.push({
+      id: run.id,
+      kind: run.kind,
+      group,
+      fadeMaterials: [material],
+      loLevelId: byZ[0].levelId,
+      hiLevelId: byZ[byZ.length - 1].levelId,
+    });
+  }
+  return connectors;
+}
+
 export function attachCirculationScene(
   circScene: THREE.Object3D,
   circulation: THREE.Group,
@@ -503,7 +565,9 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
     normZipPath(manifest.entries.network_graph),
     normZipPath(manifest.entries.poi_index),
   ]);
-  if (manifest.entries.circulation_glb) neededPaths.add(normZipPath(manifest.entries.circulation_glb));
+  // v1.2 bundles may carry only a small fallback mesh for irregular circulation polygons.
+  const circulationGlb = manifest.entries.circulation_glb ?? manifest.entries.circulation_fallback_glb;
+  if (circulationGlb) neededPaths.add(normZipPath(circulationGlb));
   if (manifest.entries.context_glb) neededPaths.add(normZipPath(manifest.entries.context_glb));
   for (const entry of canonicalFloors) neededPaths.add(normZipPath(entry.glbPath));
 
@@ -536,7 +600,9 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
     from: e.from,
     to: e.to,
     costM: e.cost_m,
-    stepFree: e.step_free,
+    // A stair or escalator is never step-free, whatever the export says.
+    stepFree: e.step_free && e.connector !== 'stairs' && e.connector !== 'escalator',
+    widthM: e.width_m,
     oneWay: e.one_way,
     fareGate: e.fare_gate === true,
     paidZone: typeof e.paid_zone === 'boolean' ? e.paid_zone : e.fare_zone_id ? true : undefined,
@@ -707,8 +773,8 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
   }
 
   const connectors: ConnectorNode[] = [];
-  if (manifest.entries.circulation_glb) {
-    const scene = await parse(manifest.entries.circulation_glb);
+  if (circulationGlb) {
+    const scene = await parse(circulationGlb);
     if (scene) {
       const shortToId = new Map<string, string>();
       const ordinalToId = new Map<number, string>();
@@ -725,6 +791,9 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
         ...attachCirculationScene(scene, circulation, { levelIds, levelAlias, shortToId, ordinalToId }, prepare),
       );
     }
+  }
+  if (!manifest.entries.circulation_glb && !connectors.some((c) => c.kind !== 'other')) {
+    connectors.push(...synthesizeConnectorMarkers(nodes, edges, circulation));
   }
   if (!floorNodes.length) throw new Error('Package contains no floor meshes');
 

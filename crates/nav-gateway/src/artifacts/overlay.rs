@@ -1,6 +1,7 @@
 //! `overlay.json`: short-lived live state laid over a station package.
 //!
-//! The first six members are exactly what `knz_core::routing::overlay`
+//! `station_id`, `generated_at`, `overlay_seq`, `valid_until`, `outages`,
+//! `directions` and `congestion` are exactly what `knz_core::routing::overlay`
 //! parses. The rest (`operation_banners`, `upstream`, the per-outage reason
 //! and times) are for the UI; `knz-core` ignores members it does not know.
 
@@ -67,7 +68,13 @@ pub struct UpstreamFreshness {
 pub struct OverlayDoc {
     pub schema_version: u32,
     pub station_id: String,
+    /// Millisecond precision, and strictly increasing per station.
     pub generated_at: String,
+    /// Strictly increasing per station. Clients order overlays by it before
+    /// `generated_at`, so a CDN serving refreshes out of order never lets an
+    /// older overlay win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_seq: Option<u64>,
     pub valid_until: String,
     pub outages: Vec<OutageEntry>,
     pub directions: Vec<DirectionEntry>,
@@ -85,13 +92,14 @@ pub struct Banners<'a> {
     pub stale: bool,
 }
 
-/// Builds the overlay for one station from its overrides in force at `now_ms`.
+/// Builds the overlay for one station from its overrides in force at `now_ms`,
+/// stamped `generated_at = now_ms` and `overlay_seq = seq`.
 ///
 /// When several overrides address the same target, the safest one wins for
 /// outages (any `out_of_service` beats an all-clear: avoiding a working
 /// elevator costs a detour, trusting a broken one strands a wheelchair
 /// user) and the newest one wins for directions and crowding.
-pub fn build(station_id: &str, now_ms: UnixMillis, ttl_ms: i64, overrides: &[EmergencyOverride], banners: Option<Banners<'_>>) -> OverlayDoc {
+pub fn build(station_id: &str, now_ms: UnixMillis, seq: u64, ttl_ms: i64, overrides: &[EmergencyOverride], banners: Option<Banners<'_>>) -> OverlayDoc {
     let mut active: Vec<&EmergencyOverride> = overrides.iter().filter(|o| o.station_id == station_id && o.is_active(now_ms)).collect();
     active.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
 
@@ -155,6 +163,7 @@ pub fn build(station_id: &str, now_ms: UnixMillis, ttl_ms: i64, overrides: &[Eme
         schema_version: SCHEMA_VERSION,
         station_id: station_id.to_owned(),
         generated_at: rfc3339(now_ms),
+        overlay_seq: Some(seq),
         valid_until: rfc3339(now_ms + ttl_ms),
         outages: outages.into_values().collect(),
         directions: directions.into_values().collect(),
@@ -198,10 +207,11 @@ mod tests {
             ovr("o3", -800, OverrideKind::Congestion { level_id: "level-1f".into(), multiplier: 1.6 }),
             outage("o4", -700, "ev-b", OutageStatus::Operational),
         ];
-        let doc = build("sakuramachi-central", NOW, 300_000, &overrides, None);
+        let doc = build("sakuramachi-central", NOW, 1, 300_000, &overrides, None);
         let parsed = Overlay::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
         assert_eq!(parsed.station_id.as_deref(), Some("sakuramachi-central"));
         assert_eq!((parsed.generated_at_unix_ms, parsed.valid_until_unix_ms), (Some(NOW), Some(NOW + 300_000)));
+        assert_eq!(parsed.overlay_seq, Some(1));
         assert_eq!(parsed.outages, ["ev-a"], "an explicit all-clear is not an outage");
         assert_eq!(parsed.directions, [("esc-1".to_owned(), true)]);
         assert_eq!(parsed.congestion.len(), 1);
@@ -218,7 +228,7 @@ mod tests {
         let mut foreign = outage("o3", -1_000, "ev-c", OutageStatus::OutOfService);
         foreign.station_id = "aoba-north".into();
         let live = outage("o4", -1_000, "esc-1", OutageStatus::OutOfService);
-        let doc = build("sakuramachi-central", NOW, 300_000, &[cleared, expired, foreign, live], None);
+        let doc = build("sakuramachi-central", NOW, 1, 300_000, &[cleared, expired, foreign, live], None);
         assert_eq!(doc.outages.iter().map(|o| o.asset_id.as_str()).collect::<Vec<_>>(), ["esc-1"]);
         assert_eq!(doc.outages[0].until, rfc3339(NOW - 1_000 + 3_600_000));
     }
@@ -226,7 +236,7 @@ mod tests {
     #[test]
     fn an_outage_beats_an_all_clear_whichever_came_first() {
         for (first, second) in [(OutageStatus::OutOfService, OutageStatus::Operational), (OutageStatus::Operational, OutageStatus::OutOfService)] {
-            let doc = build("sakuramachi-central", NOW, 300_000, &[outage("o1", -2_000, "ev-a", first), outage("o2", -1_000, "ev-a", second)], None);
+            let doc = build("sakuramachi-central", NOW, 1, 300_000, &[outage("o1", -2_000, "ev-a", first), outage("o2", -1_000, "ev-a", second)], None);
             assert_eq!(doc.outages.len(), 1);
             assert_eq!(doc.outages[0].status, "out_of_service", "{first:?} then {second:?}");
         }
@@ -240,7 +250,7 @@ mod tests {
             ovr("c1", -2_000, OverrideKind::Congestion { level_id: "level-1f".into(), multiplier: 3.0 }),
             ovr("c2", -1_000, OverrideKind::Congestion { level_id: "level-1f".into(), multiplier: 1.5 }),
         ];
-        let doc = build("sakuramachi-central", NOW, 300_000, &overrides, None);
+        let doc = build("sakuramachi-central", NOW, 1, 300_000, &overrides, None);
         assert_eq!(doc.directions.iter().map(|d| d.direction.as_str()).collect::<Vec<_>>(), ["forward"]);
         assert_eq!(doc.congestion.iter().map(|c| c.multiplier).collect::<Vec<_>>(), [1.5]);
     }
@@ -255,13 +265,13 @@ mod tests {
             message: L10n::new("信号確認のため遅れています", "Delays due to a signal check"),
             updated_at: None,
         }];
-        let live = build("sakuramachi-central", NOW, 300_000, &[], Some(Banners { operations: &operations, as_of_ms: NOW - 30_000, stale: false }));
+        let live = build("sakuramachi-central", NOW, 1, 300_000, &[], Some(Banners { operations: &operations, as_of_ms: NOW - 30_000, stale: false }));
         assert_eq!((live.operation_banners.len(), live.upstream.banners.as_str()), (1, "live"));
-        let stale = build("sakuramachi-central", NOW, 300_000, &[], Some(Banners { operations: &operations, as_of_ms: NOW - 900_000, stale: true }));
+        let stale = build("sakuramachi-central", NOW, 1, 300_000, &[], Some(Banners { operations: &operations, as_of_ms: NOW - 900_000, stale: true }));
         assert_eq!(stale.upstream.banners, "last_known_good");
         assert_eq!(stale.upstream.as_of.as_deref(), Some(rfc3339(NOW - 900_000).as_str()));
         assert_eq!(stale.generated_at, rfc3339(NOW), "outage freshness is the gateway's own, not the upstream's");
-        assert_eq!(build("sakuramachi-central", NOW, 300_000, &[], None).upstream.banners, "none");
+        assert_eq!(build("sakuramachi-central", NOW, 1, 300_000, &[], None).upstream.banners, "none");
         assert_eq!(serde_json::to_value(&live).unwrap()["operation_banners"][0]["status"], "delayed");
     }
 }

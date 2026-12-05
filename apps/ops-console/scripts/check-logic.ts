@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 
 import { auditDetails, auditSummary } from '../src/lib/audit-describe.ts';
 import { activeOutages } from '../src/lib/overrides.ts';
+import { proxiedContentType } from '../src/lib/server/content-type.ts';
 import { isPlainToken } from '../src/lib/server/gateway-env.ts';
 import { translate, type Lang } from '../src/lib/strings.ts';
 import type { AuditEntry, EmergencyOverride } from '../src/lib/types.ts';
@@ -121,6 +122,18 @@ check('only a plain token is forwarded to the gateway', () => {
   }
   // The ones that would otherwise throw out of the proxy as a 500.
   for (const fatal of ['line\nbreak', 'トークン', 'nul\0']) assert.throws(() => new Headers().set('authorization', `Bearer ${fatal}`), TypeError);
+});
+
+// ── Proxied content types ──────────────────────────────────────────────
+check('the proxy relays data types and never a renderable document', () => {
+  assert.equal(proxiedContentType(null), null);
+  assert.deepEqual(proxiedContentType('application/json'), { contentType: 'application/json; charset=utf-8', attachment: false });
+  assert.deepEqual(proxiedContentType('Application/Problem+JSON; charset=UTF-8'), { contentType: 'application/problem+json; charset=utf-8', attachment: false });
+  assert.deepEqual(proxiedContentType('application/vnd.kanizu.knznav+zip'), { contentType: 'application/vnd.kanizu.knznav+zip', attachment: false });
+  assert.deepEqual(proxiedContentType('text/plain'), { contentType: 'text/plain; charset=utf-8', attachment: false });
+  for (const dangerous of ['text/html', 'TEXT/HTML; charset=utf-8', 'image/svg+xml', 'application/xhtml+xml', 'text/xml', 'application/javascript', 'text/html;x=application/json', '']) {
+    assert.deepEqual(proxiedContentType(dangerous), { contentType: 'application/octet-stream', attachment: true }, dangerous);
+  }
 });
 
 console.log(`console logic holds: ${checked} checks`);

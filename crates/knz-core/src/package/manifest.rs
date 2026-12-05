@@ -1,4 +1,4 @@
-//! `manifest.json` (v1.0 + additive v1.1) → validated [`Manifest`].
+//! `manifest.json` (v1.0 + additive v1.1 and v1.2) → validated [`Manifest`].
 //!
 //! Mirrors `schemas/manifest.v1.schema.json`. Unknown keys are ignored
 //! (1.x is additive); missing required keys and out-of-range values are
@@ -115,11 +115,32 @@ pub struct Entries {
     pub imdf_manifest: Option<String>,
     pub pmtiles_2d: Option<String>,
     pub tileset_3d: Option<String>,
+    /// Pre-baked circulation mesh (v1.0 / v1.1; superseded by `circulation_spec`).
     pub circulation_glb: Option<String>,
+    /// v1.2: parametric circulation specification JSON.
+    pub circulation_spec: Option<String>,
+    /// v1.2: mesh for the circulation polygons the spec cannot describe.
+    pub circulation_fallback_glb: Option<String>,
+    /// v1.2: instanced prop placements. Always comes with
+    /// [`Manifest::asset_catalog_version`].
+    pub prop_instances: Option<String>,
     pub context_glb: Option<String>,
     pub network_graph: String,
     pub poi_index: String,
     pub icon_atlas: Option<String>,
+}
+
+/// v1.2 GLB vertex and index encoding metadata. Every member is optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MeshEncoding {
+    /// Vertex attributes use `KHR_mesh_quantization`.
+    pub quantized: Option<bool>,
+    /// Buffer views use `EXT_meshopt_compression`.
+    pub meshopt_compression: Option<bool>,
+    /// Primitives are split to at most 65,535 vertices for 16-bit indices.
+    pub index_16bit_chunks: Option<bool>,
+    /// Interleaved vertex stride; a positive multiple of 4.
+    pub vertex_stride_bytes: Option<u64>,
 }
 
 /// Boundary portal stitching this package to an adjacent station package.
@@ -151,6 +172,11 @@ pub struct Manifest {
     /// Sorted bottom-up: `z_m`, then `display_order ?? ordinal`.
     pub floors: Vec<Floor>,
     pub entries: Entries,
+    /// v1.2: the app-bundled prop catalog `entries.prop_instances` draws
+    /// from, e.g. `stanavi-props-v1`.
+    pub asset_catalog_version: Option<String>,
+    /// v1.2: how the package's GLB payloads are encoded.
+    pub mesh_encoding: Option<MeshEncoding>,
     /// Entry path → `sha256:<64 hex>`.
     pub checksums: BTreeMap<String, String>,
     pub portals: Vec<Portal>,
@@ -169,6 +195,8 @@ struct RawManifest {
     anchor: RawAnchor,
     floors: Vec<RawFloor>,
     entries: RawEntries,
+    asset_catalog_version: Option<String>,
+    mesh_encoding: Option<MeshEncoding>,
     #[serde(default)]
     checksums: BTreeMap<String, String>,
     #[serde(default)]
@@ -210,6 +238,9 @@ struct RawEntries {
     pmtiles_2d: Option<String>,
     tileset_3d: Option<String>,
     circulation_glb: Option<String>,
+    circulation_spec: Option<String>,
+    circulation_fallback_glb: Option<String>,
+    prop_instances: Option<String>,
     context_glb: Option<String>,
     network_graph: String,
     poi_index: String,
@@ -229,6 +260,14 @@ struct RawPortal {
 
 pub(crate) fn is_sha256_tag(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// `^[a-z0-9-]+-v[0-9]+$`.
+fn is_catalog_version(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits = b.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    let Some(name) = b.len().checked_sub(digits + 2).map(|n| &b[..n]) else { return false };
+    digits > 0 && b[name.len()..].starts_with(b"-v") && !name.is_empty() && name.iter().all(|&c| matches!(c, b'a'..=b'z' | b'0'..=b'9' | b'-'))
 }
 
 fn check_lon_lat(field: &str, lon: f64, lat: f64) -> Result<(), PackageError> {
@@ -273,9 +312,6 @@ impl Manifest {
             if !f.z_m.is_finite() {
                 return Err(PackageError::schema(MANIFEST_ENTRY, format!("floors.{i}.z_m: must be finite")));
             }
-            if floors.iter().any(|seen: &Floor| seen.level_id == f.level_id) {
-                return Err(PackageError::schema(MANIFEST_ENTRY, format!("floors.{i}.level_id: duplicate level {}", f.level_id)));
-            }
             floors.push(Floor {
                 name: RawL10n::resolve(f.name, &f.short_name),
                 level_id: f.level_id,
@@ -300,6 +336,25 @@ impl Manifest {
 
         if raw.entries.network_graph.is_empty() || raw.entries.poi_index.is_empty() {
             return fail("entries: network_graph and poi_index must not be empty");
+        }
+        for (field, path) in [
+            ("circulation_spec", &raw.entries.circulation_spec),
+            ("circulation_fallback_glb", &raw.entries.circulation_fallback_glb),
+            ("prop_instances", &raw.entries.prop_instances),
+        ] {
+            if path.as_deref() == Some("") {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("entries.{field}: must not be empty")));
+            }
+        }
+        match (&raw.entries.prop_instances, &raw.asset_catalog_version) {
+            (Some(_), None) => return fail("asset_catalog_version: required when entries.prop_instances is present"),
+            (_, Some(version)) if !is_catalog_version(version) => return fail("asset_catalog_version: must match ^[a-z0-9-]+-v[0-9]+$"),
+            _ => {}
+        }
+        if let Some(stride) = raw.mesh_encoding.and_then(|m| m.vertex_stride_bytes) {
+            if stride < 4 || stride % 4 != 0 {
+                return fail("mesh_encoding.vertex_stride_bytes: must be a positive multiple of 4");
+            }
         }
 
         let mut portals = Vec::with_capacity(raw.portals.len());
@@ -340,15 +395,47 @@ impl Manifest {
                 pmtiles_2d: raw.entries.pmtiles_2d,
                 tileset_3d: raw.entries.tileset_3d,
                 circulation_glb: raw.entries.circulation_glb,
+                circulation_spec: raw.entries.circulation_spec,
+                circulation_fallback_glb: raw.entries.circulation_fallback_glb,
+                prop_instances: raw.entries.prop_instances,
                 context_glb: raw.entries.context_glb,
                 network_graph: raw.entries.network_graph,
                 poi_index: raw.entries.poi_index,
                 icon_atlas: raw.entries.icon_atlas,
             },
+            asset_catalog_version: raw.asset_catalog_version,
+            mesh_encoding: raw.mesh_encoding,
             checksums: raw.checksums,
             portals,
             credits: raw.credits,
         })
+    }
+}
+
+impl Manifest {
+    /// Every archive member this manifest points at: the graph, the POI
+    /// index, each floor mesh and every optional entry. A floor mesh shared
+    /// by several levels appears once per level.
+    pub fn referenced_paths(&self) -> Vec<&str> {
+        let e = &self.entries;
+        let mut paths = vec![e.network_graph.as_str(), e.poi_index.as_str()];
+        paths.extend(self.floors.iter().map(|f| f.glb_path.as_str()));
+        paths.extend(
+            [
+                &e.imdf_manifest,
+                &e.pmtiles_2d,
+                &e.tileset_3d,
+                &e.circulation_glb,
+                &e.circulation_spec,
+                &e.circulation_fallback_glb,
+                &e.prop_instances,
+                &e.context_glb,
+                &e.icon_atlas,
+            ]
+            .into_iter()
+            .filter_map(|p| p.as_deref()),
+        );
+        paths
     }
 }
 
@@ -372,6 +459,16 @@ mod tests {
         assert_eq!(SchemaVersion::parse("m", "1.12").unwrap().minor, 12);
         for bad in ["2.0", "1", "1.", "1.01", "1.x", "v1.0", "1.0.0", ""] {
             assert!(SchemaVersion::parse("m", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn catalog_version_pattern() {
+        for good in ["stanavi-props-v1", "a-v0", "x-1-v12", "a--v3"] {
+            assert!(is_catalog_version(good), "{good}");
+        }
+        for bad in ["stanavi-props", "-v1", "Stanavi-v1", "props-v", "props-v1a", "props_v1", ""] {
+            assert!(!is_catalog_version(bad), "{bad}");
         }
     }
 

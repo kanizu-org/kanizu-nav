@@ -65,6 +65,16 @@ pub enum PackageError {
         expected: String,
         actual: String,
     },
+    /// A checksummed package references a member its checksum table omits,
+    /// so verification could not vouch for it.
+    UnchecksummedEntry {
+        name: String,
+    },
+    /// Full verification of a checksummed package found members its
+    /// checksum table does not list.
+    UnlistedEntries {
+        names: Vec<String>,
+    },
     /// `schema_version` 1.1+ requires `content_hash`.
     MissingContentHash,
     UnsupportedSchemaVersion {
@@ -90,6 +100,10 @@ pub enum PackageError {
         name: String,
         reason: &'static str,
     },
+    /// The manifest and graph declare more levels than a `u16` index holds.
+    TooManyLevels {
+        limit: usize,
+    },
 }
 
 impl PackageError {
@@ -113,6 +127,8 @@ impl PackageError {
             Self::CrcMismatch { .. } => "crc_mismatch",
             Self::ChecksumMismatch { .. } => "checksum_mismatch",
             Self::ContentHashMismatch { .. } => "content_hash_mismatch",
+            Self::UnchecksummedEntry { .. } => "unchecksummed_entry",
+            Self::UnlistedEntries { .. } => "unlisted_entries",
             Self::MissingContentHash => "missing_content_hash",
             Self::UnsupportedSchemaVersion { .. } => "unsupported_schema_version",
             Self::Json { .. } => "malformed_json",
@@ -120,6 +136,7 @@ impl PackageError {
             Self::UnsupportedFrame(_) => "unsupported_frame",
             Self::Misaligned { .. } => "misaligned_store_entry",
             Self::InvalidGlb { .. } => "invalid_glb",
+            Self::TooManyLevels { .. } => "too_many_levels",
         }
     }
 
@@ -156,6 +173,8 @@ impl fmt::Display for PackageError {
             Self::ContentHashMismatch { expected, actual } => {
                 write!(f, "content_hash mismatch: manifest says {expected}, archive is {actual}")
             }
+            Self::UnchecksummedEntry { name } => write!(f, "{name:?} is referenced by the manifest but has no checksum"),
+            Self::UnlistedEntries { names } => write!(f, "{} archive member(s) are not in the checksum table: {}", names.len(), names.join(", ")),
             Self::MissingContentHash => write!(f, "content_hash is required for schema_version 1.1+"),
             Self::UnsupportedSchemaVersion { entry, found } => {
                 write!(f, "{entry}: unsupported schema_version {found:?} (this reader supports 1.x)")
@@ -167,6 +186,7 @@ impl fmt::Display for PackageError {
                 write!(f, "STORE entry {name:?} starts at offset {payload_offset}, not on a 64-byte boundary (required in 1.1+)")
             }
             Self::InvalidGlb { name, reason } => write!(f, "{name:?} is not a valid GLB: {reason}"),
+            Self::TooManyLevels { limit } => write!(f, "package declares more than {limit} levels"),
         }
     }
 }

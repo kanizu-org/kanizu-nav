@@ -17,7 +17,13 @@
 //!   storey away, states branch onto vertical connectors within a short
 //!   walking distance (multi-source Dijkstra over flat, open edges) —
 //!   connector entry respects outages and escalator direction. This is the
-//!   only way a state changes storey.
+//!   only way a state changes storey in normal operation.
+//! - **Divergence reseed.** When the barometer has confirmed a storey change
+//!   that no state could follow (PDR drift left every state further than
+//!   `branch_radius_m` from the connector taken), the engine calls
+//!   [`Hmm::reseed_vertical`] once: states appear at the far ends of the
+//!   vertical connectors leaving the locked storey that reach the observed
+//!   height, weighted by horizontal distance.
 //! - **Radio** (Tier 2). A Gaussian position likelihood plus an optional
 //!   wrong-floor penalty.
 //!
@@ -544,6 +550,61 @@ impl Hmm {
         }
         self.hyps.append(&mut born);
         self.next = born;
+    }
+
+    /// Divergence recovery: adds states at the far ends of the vertical
+    /// connectors that start on storey `from` and climb or descend to
+    /// `z_obs` (within `branch_gate_m`), each weighted
+    /// `max - d² / 2σ² - penalty` by its foot's horizontal distance `d`
+    /// from `xy`. Only the `max_connectors` nearest feet that reach `z_obs`
+    /// seed: on a storey of look-alike corridors, far seeds that survive
+    /// the reseed later win on PDR alone. Shafts are followed through
+    /// intermediate stops, and entry honours outages and escalator
+    /// direction like any branch.
+    ///
+    /// The new states are not normalised: follow with
+    /// [`altitude`](Self::altitude), whose height likelihood is what lets
+    /// them outweigh the stranded beam. Returns how many states were added.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reseed_vertical(&mut self, ctx: Ctx, from: GroupIdx, xy: [f32; 2], z_obs: f32, sigma_m: f32, penalty: f32, max_connectors: usize) -> usize {
+        let gate_m = self.config.branch_gate_m;
+        let top = if self.hyps.is_empty() { 0.0 } else { self.max_logw() };
+        let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
+        let mut born = std::mem::take(&mut self.next);
+        born.clear();
+        // Connector feet on the locked storey, nearest first.
+        let mut feet: Vec<(f32, NodeIdx)> = (0..ctx.graph.node_count() as NodeIdx)
+            .filter(|&node| ctx.topo.node_group[node as usize] == from && ctx.topo.incident(node).iter().any(|&(edge, _)| ctx.topo.motion(edge).vertical()))
+            .map(|node| {
+                let p = ctx.graph.node_xyz(node);
+                ((p[0] - xy[0]).powi(2) + (p[1] - xy[1]).powi(2), node)
+            })
+            .collect();
+        let mut used = 0usize;
+        // Nearest first. Selection, not a sort: few feet are ever taken.
+        while used < max_connectors {
+            let Some(i) = (0..feet.len()).min_by(|&a, &b| feet[a].0.total_cmp(&feet[b].0).then_with(|| feet[a].1.cmp(&feet[b].1))) else { break };
+            let (d2, node) = feet.swap_remove(i);
+            let start = born.len();
+            chain(ctx, node, None, z_obs, top - d2 * inv - penalty, gate_m, 0, &mut born);
+            // Only connectors whose far end is at the observed height: not a
+            // shaft's intermediate stops, not the middle of a longer flight.
+            let mut keep = start;
+            for i in start..born.len() {
+                let e = ctx.graph.edge(born[i].edge);
+                let end_gap = (ctx.graph.node_xyz(e.from)[2] - z_obs).abs().min((ctx.graph.node_xyz(e.to)[2] - z_obs).abs());
+                if end_gap <= gate_m && (ctx.pos(born[i].edge, born[i].t)[2] - z_obs).abs() <= gate_m {
+                    born[keep] = born[i];
+                    keep += 1;
+                }
+            }
+            born.truncate(keep);
+            used += usize::from(keep > start);
+        }
+        let added = born.len();
+        self.hyps.append(&mut born);
+        self.next = born;
+        added
     }
 
     fn relax(&mut self, node: NodeIdx, d: f32, source: u32, epoch: u32) {

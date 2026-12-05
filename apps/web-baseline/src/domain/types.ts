@@ -43,6 +43,8 @@ export interface NavEdge {
   fareGate: boolean;
   paidZone?: boolean;
   connector: ConnectorKind | null;
+  /** Clear walking width, when the package records one. Step-free routing needs 0.8 m. */
+  widthM?: number;
   /** Intermediate [x, y, z] ENU waypoints (stair landings, shaft travel). */
   via?: [number, number, number][];
   /** Additive v1.x fields — readers ignore them when absent. */

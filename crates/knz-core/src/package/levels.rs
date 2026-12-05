@@ -10,10 +10,23 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::manifest::{Floor, L10n};
+use super::manifest::{Floor, L10n, MANIFEST_ENTRY};
+use crate::error::PackageError;
 
 pub type LevelIdx = u16;
 pub type GroupIdx = u16;
+
+/// Most levels, and so most floor groups, one package may hold: indices are `u16`.
+pub const MAX_LEVELS: usize = u16::MAX as usize;
+
+/// The index the next of `len` levels or groups gets, or an error once the
+/// `u16` index space is used up.
+fn next_index(len: usize) -> Result<u16, PackageError> {
+    if len >= MAX_LEVELS {
+        return Err(PackageError::TooManyLevels { limit: MAX_LEVELS });
+    }
+    Ok(len as u16)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Level {
@@ -48,24 +61,32 @@ pub struct Levels {
 }
 
 impl Levels {
-    /// `floors` must already be in display order (bottom-up).
-    pub(crate) fn from_floors(floors: &[Floor]) -> Self {
+    /// `floors` must already be in display order (bottom-up). Each
+    /// `level_id` may appear once.
+    pub(crate) fn from_floors(floors: &[Floor]) -> Result<Self, PackageError> {
         let mut this = Self::default();
         let mut group_by_glb: HashMap<&str, GroupIdx> = HashMap::new();
         for floor in floors {
-            let level = this.levels.len() as LevelIdx;
-            let group = *group_by_glb.entry(floor.glb_path.as_str()).or_insert_with(|| {
-                this.groups.push(FloorGroup {
-                    glb_path: floor.glb_path.clone(),
-                    canonical_level: level,
-                    members: Vec::new(),
-                    short_name: floor.short_name.clone(),
-                    z_m: floor.z_m,
-                });
-                (this.groups.len() - 1) as GroupIdx
-            });
+            let level = next_index(this.levels.len())?;
+            let group = match group_by_glb.get(floor.glb_path.as_str()) {
+                Some(&group) => group,
+                None => {
+                    let group = next_index(this.groups.len())?;
+                    this.groups.push(FloorGroup {
+                        glb_path: floor.glb_path.clone(),
+                        canonical_level: level,
+                        members: Vec::new(),
+                        short_name: floor.short_name.clone(),
+                        z_m: floor.z_m,
+                    });
+                    group_by_glb.insert(floor.glb_path.as_str(), group);
+                    group
+                }
+            };
             this.groups[group as usize].members.push(level);
-            this.by_id.insert(floor.level_id.clone(), level);
+            if this.by_id.insert(floor.level_id.clone(), level).is_some() {
+                return Err(PackageError::schema(MANIFEST_ENTRY, format!("floors: duplicate level {}", floor.level_id)));
+            }
             for (namespace, codes) in &floor.external_codes {
                 for code in codes {
                     this.by_external_code.entry((namespace.clone(), code.clone())).or_insert(level);
@@ -81,22 +102,22 @@ impl Levels {
                 in_manifest: true,
             });
         }
-        this
+        Ok(this)
     }
 
     /// Index of `level_id`, registering a mesh-less level when the graph
     /// references one the manifest does not declare.
-    pub(crate) fn intern(&mut self, level_id: &str, z_m: f64) -> LevelIdx {
+    pub(crate) fn intern(&mut self, level_id: &str, z_m: f64) -> Result<LevelIdx, PackageError> {
         if let Some(&level) = self.by_id.get(level_id) {
-            return level;
+            return Ok(level);
         }
-        let level = self.levels.len() as LevelIdx;
-        let group = self.groups.len() as GroupIdx;
+        let level = next_index(self.levels.len())?;
+        let group = next_index(self.groups.len())?;
         let short_name: String = level_id.chars().take(8).collect();
         self.groups.push(FloorGroup { glb_path: String::new(), canonical_level: level, members: vec![level], short_name: short_name.clone(), z_m });
         self.levels.push(Level { level_id: level_id.to_owned(), name: L10n::same(short_name.clone()), short_name, ordinal: 0, z_m, group, in_manifest: false });
         self.by_id.insert(level_id.to_owned(), level);
-        level
+        Ok(level)
     }
 
     pub fn len(&self) -> usize {
@@ -146,5 +167,49 @@ impl Levels {
     /// Number of floor GLBs a renderer must load after deduplication.
     pub fn distinct_floor_glbs(&self) -> usize {
         self.groups.iter().filter(|g| !g.glb_path.is_empty()).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn floor(i: usize) -> Floor {
+        Floor {
+            level_id: format!("l{i}"),
+            ordinal: i as i32,
+            short_name: format!("{i}F"),
+            name: L10n::same(format!("{i}F")),
+            z_m: i as f64,
+            display_order: None,
+            external_codes: Default::default(),
+            glb_path: format!("3d/{i}.glb"),
+            bbox_wgs84: None,
+        }
+    }
+
+    #[test]
+    fn level_and_group_counts_are_bounded_by_the_u16_index() {
+        let floors: Vec<Floor> = (0..MAX_LEVELS + 1).map(floor).collect();
+        assert!(matches!(Levels::from_floors(&floors), Err(PackageError::TooManyLevels { limit: MAX_LEVELS })), "65,536 levels are refused, not truncated");
+
+        let mut levels = Levels::from_floors(&floors[..MAX_LEVELS]).expect("65,535 levels fit");
+        assert_eq!((levels.len(), levels.groups().len()), (MAX_LEVELS, MAX_LEVELS));
+        assert_eq!(levels.index_of("l65534"), Some(u16::MAX - 1));
+        assert_eq!(levels.intern("l7", 0.0).unwrap(), 7, "a known level still resolves");
+        assert!(matches!(levels.intern("graph-only", 0.0), Err(PackageError::TooManyLevels { .. })), "a graph-only level past the limit is refused");
+
+        // Shared meshes: many levels, few groups.
+        let shared: Vec<Floor> = (0..MAX_LEVELS + 1).map(|i| Floor { glb_path: "3d/shared.glb".into(), ..floor(i) }).collect();
+        assert!(matches!(Levels::from_floors(&shared), Err(PackageError::TooManyLevels { .. })));
+    }
+
+    #[test]
+    fn a_level_id_declared_twice_is_refused() {
+        let floors = [floor(0), floor(1), Floor { glb_path: "3d/other.glb".into(), ..floor(0) }];
+        match Levels::from_floors(&floors) {
+            Err(err @ PackageError::Schema { .. }) => assert!(err.to_string().contains("duplicate level l0"), "{err}"),
+            other => panic!("expected a schema error, got {:?}", other.map(|l| l.len())),
+        }
     }
 }

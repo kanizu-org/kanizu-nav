@@ -336,6 +336,44 @@ fn a_fix_after_a_barometer_pause_calibrates_on_the_next_live_sample() {
     assert!(last.floor_locked && (last.baro.unwrap().altitude_m.unwrap() - z_2f).abs() < 0.1);
 }
 
+/// A single input stamped far in the future (a bad RTC read, a corrupt
+/// sample) must not latch the input clock: every honest input after it
+/// would be "out of order" for ever. A genuine resume after a long gap
+/// shows up as consecutive inputs past the jump and is accepted.
+#[test]
+fn one_far_future_timestamp_cannot_wedge_the_input_clock() {
+    let (pkg, mask, mut engine) = setup();
+    let step = |timestamp_ms| PdrStep { timestamp_ms, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 };
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 1_000);
+    let mut last = engine.on_step(&mask, step(1_500)).unwrap();
+
+    let far = 1_500 + 365 * 86_400_000;
+    let held = engine.on_barometer(&mask, BaroSample { timestamp_ms: far, pressure_hpa: 1_000.0 }).unwrap();
+    assert_eq!(held.seq, last.seq, "the far-future sample changes nothing");
+    assert_eq!(engine.stats().dropped_clock_jumps, 1);
+
+    // Honest inputs keep flowing; none is dropped as out of order.
+    for k in 1..=20 {
+        let out = engine.on_step(&mask, step(2_000 + k * 500)).unwrap();
+        assert!(out.seq > last.seq && out.timestamp_ms == 2_000 + k * 500, "{out:?}");
+        last = out;
+    }
+    assert_eq!(engine.stats().dropped_out_of_order, 0);
+
+    // The phone really was asleep for an hour: the first input after the gap
+    // is held, the second confirms it, and the clock moves on.
+    let resume = 12_000 + 3_600_000;
+    let first = engine.on_step(&mask, step(resume)).unwrap();
+    assert_eq!(first.seq, last.seq);
+    let second = engine.on_step(&mask, step(resume + 600)).unwrap();
+    assert!(second.seq > last.seq && second.timestamp_ms == resume + 600, "{second:?}");
+    let third = engine.on_barometer(&mask, BaroSample { timestamp_ms: resume + 700, pressure_hpa: 1_000.0 }).unwrap();
+    assert_eq!(third.timestamp_ms, resume + 700);
+    let stale = engine.on_step(&mask, step(12_500)).unwrap();
+    assert_eq!(stale.seq, third.seq, "pre-gap inputs are now out of order");
+    assert_eq!(engine.stats().dropped_out_of_order, 1);
+}
+
 // --- Scrubbing ----------------------------------------------------------------------
 
 /// The synthetic station with 2F corridor A's first six segments replaced

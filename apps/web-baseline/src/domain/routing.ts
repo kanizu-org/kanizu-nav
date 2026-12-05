@@ -75,14 +75,24 @@ export function indexGraph(graph: NavGraph) {
 }
 
 /** Cost of an edge under a profile, or `Infinity` when the profile forbids it. */
+/** Narrowest passage a wheelchair or pushchair can use (ISO 21542 clear width). */
+export const STEP_FREE_MIN_WIDTH_M = 0.8;
+
 export function edgeCost(edge: NavEdge, opts: RouteOptions): number {
   if (edge.connectorId && opts.blocked?.has(edge.connectorId)) return Infinity;
-  if (opts.profile === 'stepfree' && !edge.stepFree) return Infinity;
+  if (opts.profile === 'stepfree' && (!edge.stepFree || (edge.widthM != null && edge.widthM < STEP_FREE_MIN_WIDTH_M))) return Infinity;
   if ((opts.profile === 'indoor' || opts.indoor) && edge.outdoor) return edge.costM * OUTDOOR_PENALTY;
   return edge.costM;
 }
 
-export function edgeLengthM(edge: NavEdge, from: NavNode, to: NavNode): number {
+/**
+ * Length of `edge` including its `via` waypoints. `via` runs from `edge.from` to
+ * `edge.to`, so a hop that traverses the edge backwards is measured in canonical order.
+ */
+export function edgeLengthM(edge: NavEdge, hopFrom: NavNode, hopTo: NavNode): number {
+  const reversed = hopFrom.id === edge.to && hopFrom.id !== edge.from;
+  const from = reversed ? hopTo : hopFrom;
+  const to = reversed ? hopFrom : hopTo;
   let len = 0;
   let px = from.x;
   let py = from.y;
