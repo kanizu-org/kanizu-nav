@@ -20,7 +20,9 @@ class StationControllerTest {
     private var clock = 1_000L
     /** The map host: counts the frames the controller asks for. */
     private var renders = 0
-    private val controller = StationController(session, requestRender = { renders++ }) { clock }.also {
+    /** How many session and map calls had been made at each frame asked for. */
+    private val renderedAt = mutableListOf<Pair<Int, Int>>()
+    private val controller = StationController(session, requestRender = { renders++; renderedAt += session.calls.size to map.calls.size }) { clock }.also {
         it.map = map
         it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.Ja)
     }
@@ -95,9 +97,9 @@ class StationControllerTest {
         assertEquals(Phase.Browse, controller.state.value.phase)
         assertEquals(1, session.count("route.clear"))
         assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
-        // End undoes heading-up even when the map was already in 2D: north, flat, then re-frame.
+        // End undoes heading-up even when the map was already in 2D: the traveller's storey, north, flat, then re-frame.
         assertEquals(
-            listOf("map.set_mode", "map.fly_to", "map.frame_station"),
+            listOf("map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
             map.calls.drop(beforeEnd).map { it.first }.filter { it.startsWith("map.") },
         )
         assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
@@ -199,12 +201,87 @@ class StationControllerTest {
     @Test
     fun a_route_change_in_the_session_alone_still_redraws() {
         controller.directions(cafe)
-        // route.clear goes to the session, which the map mirrors: the frame must be asked for all the same.
-        renders = 0
+        // route.clear goes to the session, which the map mirrors: a frame is asked for before any map call.
         val mapCalls = map.calls.size
+        renderedAt.clear()
         controller.openSearch()
-        assertEquals(mapCalls, map.calls.size)
-        assertTrue(renders > 0)
+        val cleared = session.calls.indexOfLast { it.first == "route.clear" } + 1
+        assertTrue(renderedAt.contains(cleared to mapCalls))
+    }
+
+    @Test
+    fun opening_search_from_a_preview_puts_the_map_back_in_plan() {
+        controller.directions(cafe)
+        assertEquals("oblique_3d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+        val beforeSearch = map.calls.size
+        controller.openSearch()
+        // The same plain station view a trip ends on: the traveller's storey, flat, north up, framed whole.
+        assertEquals(
+            listOf("map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
+            map.calls.drop(beforeSearch).map { it.first },
+        )
+        assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+        assertEquals(0.0, map.last("map.fly_to")!!["tilt_rad"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
+        // Cancelling the search changes the view no further.
+        val afterSearch = map.calls.size
+        controller.back()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertEquals(afterSearch, map.calls.size)
+    }
+
+    @Test
+    fun opening_search_outside_a_preview_leaves_the_map_alone() {
+        // A 3D view the user chose in the station view survives a search.
+        val before = map.calls.size
+        controller.openSearch()
+        assertEquals(before, map.calls.size)
+    }
+
+    @Test
+    fun backing_out_of_a_preview_puts_the_map_back_in_plan_before_focusing_the_destination() {
+        controller.directions(cafe)
+        val before = map.calls.size
+        controller.back()
+        assertTrue(controller.state.value.phase is Phase.Detail)
+        assertEquals(
+            listOf("map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station", "map.focus_poi"),
+            map.calls.drop(before).map { it.first },
+        )
+        assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun replaying_after_arrival_follows_the_traveller_again_even_if_the_map_was_left_on_another_storey() {
+        controller.directions(cafe)
+        controller.startNav()
+        controller.setPlaying(true)
+        repeat(10_000) { if (!(controller.state.value.phase as Phase.Navigating).arrived) controller.tick(1.0) }
+        assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
+        val before = map.calls.size
+        controller.setPlaying(true)
+        assertTrue(map.calls.drop(before).any { it.first == "map.set_floor" })
+    }
+
+    @Test
+    fun a_trip_that_changes_storey_ends_on_the_travellers_storey_even_when_the_map_stopped_following() {
+        session.turnToB1f = true
+        controller.directions(cafe)
+        controller.startNav()
+        // The whole route for the rest of the trip: nothing follows the traveller down to B1F.
+        controller.setFollowing(false)
+        repeat(400) { controller.tick(0.25) }
+        assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
+        assertEquals("level-1f", map.last("map.set_floor")!!["level_id"]!!.jsonPrimitive.content)
+
+        val beforeEnd = map.calls.size
+        controller.endNav()
+        val here = controller.state.value.here!!
+        assertEquals("B1F", here.floorShortName)
+        // The map is framed on the storey the "you are here" pill names, before the framing reads it.
+        val ending = map.calls.drop(beforeEnd)
+        assertEquals(here.levelId, ending.last { it.first == "map.set_floor" }.second!!["level_id"]!!.jsonPrimitive.content)
+        assertTrue(ending.indexOfFirst { it.first == "map.set_floor" } < ending.indexOfFirst { it.first == "map.frame_station" })
     }
 
     @Test
