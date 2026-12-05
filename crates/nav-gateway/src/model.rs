@@ -1,0 +1,321 @@
+//! Domain types shared by the repository, the publish pipeline and the admin API.
+//!
+//! Nothing here carries an upstream credential or endpoint: those live only
+//! in [`crate::config`] and never reach a serialisable type.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::clock::UnixMillis;
+use crate::helmert::HelmertParams;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct L10n {
+    pub ja: String,
+    pub en: String,
+}
+
+impl L10n {
+    pub fn new(ja: impl Into<String>, en: impl Into<String>) -> Self {
+        Self { ja: ja.into(), en: en.into() }
+    }
+}
+
+/// Station ids appear in URLs and object-store keys: lowercase, digits and
+/// hyphens only, so one can never name a path outside its own prefix.
+pub fn is_valid_station_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=63).contains(&bytes.len()) && bytes[0].is_ascii_alphanumeric() && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+pub fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The immutable `.knznav` package a station currently rolls out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PackageRef {
+    /// SHA-256 of the archive bytes; also its content-addressed file name.
+    pub sha256: String,
+    /// `manifest.content_hash`, when the package declares one.
+    pub content_hash: Option<String>,
+    pub size_bytes: u64,
+    pub schema_version: String,
+    pub generated_at: Option<String>,
+    pub ingested_at_ms: UnixMillis,
+    /// `manifest.anchor` as `[lon, lat, elev_m]`.
+    pub anchor: [f64; 3],
+    /// `[west, south, east, north]` of the walking graph, degrees.
+    pub bounds: [f64; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Station {
+    pub id: String,
+    pub name: L10n,
+    /// Upstream floor code → `manifest.floors[].level_id` (contract §2.3).
+    #[serde(default)]
+    pub floor_map: BTreeMap<String, String>,
+    /// Upstream operator fare-flag (`"2"`, `"3"`) → the package's `fare_zone_id`.
+    #[serde(default)]
+    pub fare_zone_map: BTreeMap<String, String>,
+    pub package: Option<PackageRef>,
+    pub created_at_ms: UnixMillis,
+    pub updated_at_ms: UnixMillis,
+}
+
+/// The same place seen by the upstream feed and by the canonical package.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlPoint {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Upstream `EPSG:3857` metres.
+    pub source_x: f64,
+    pub source_y: f64,
+    /// Canonical WGS84 degrees, read off the `.knznav` package.
+    pub target_lon: f64,
+    pub target_lat: f64,
+    /// A disabled point is kept on record and left out of the solve.
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+/// A Helmert alignment that passed the RMS gate and was saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedAlignment {
+    pub station_id: String,
+    /// Starts at 1 and grows by one per save.
+    pub version: u32,
+    pub control_points: Vec<ControlPoint>,
+    pub params: HelmertParams,
+    pub rms_m: f64,
+    pub max_residual_m: f64,
+    pub saved_at_ms: UnixMillis,
+    pub saved_by: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutageStatus {
+    OutOfService,
+    /// An explicit all-clear. The only status that unblocks an asset in `knz-core`.
+    Operational,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowDirection {
+    Forward,
+    Reverse,
+}
+
+/// What an emergency override changes in `overlay.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OverrideKind {
+    /// An elevator, escalator, staircase or fare gate, by `edges[].asset_id`.
+    Outage { asset_id: String, status: OutageStatus },
+    /// Running direction of a reversible escalator.
+    Direction { asset_id: String, direction: FlowDirection },
+    /// Crowding on one level: walking there costs `multiplier` times as much.
+    Congestion { level_id: String, multiplier: f32 },
+}
+
+impl OverrideKind {
+    /// The asset or level this override addresses.
+    pub fn target(&self) -> &str {
+        match self {
+            Self::Outage { asset_id, .. } | Self::Direction { asset_id, .. } => asset_id,
+            Self::Congestion { level_id, .. } => level_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmergencyOverride {
+    pub id: String,
+    pub station_id: String,
+    #[serde(flatten)]
+    pub kind: OverrideKind,
+    /// Shown to riders in `overlay.json`.
+    pub reason: String,
+    /// The authenticated operator, never a self-declared name.
+    pub actor: String,
+    pub created_at_ms: UnixMillis,
+    pub expires_at_ms: UnixMillis,
+    pub cleared_at_ms: Option<UnixMillis>,
+    pub cleared_by: Option<String>,
+}
+
+impl EmergencyOverride {
+    pub fn is_active(&self, now_ms: UnixMillis) -> bool {
+        self.cleared_at_ms.is_none() && now_ms < self.expires_at_ms
+    }
+}
+
+/// One row of the append-only audit log.
+///
+/// `hash` covers `prev_hash` and every other field, so editing or removing a
+/// row breaks the chain from that row onward (see [`crate::repo::chain_hash`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub at_ms: UnixMillis,
+    pub actor: String,
+    /// Dotted verb: `publish.succeeded`, `override.created`, …
+    pub action: String,
+    pub station_id: Option<String>,
+    pub detail: Value,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewAudit {
+    pub at_ms: UnixMillis,
+    pub actor: String,
+    pub action: String,
+    pub station_id: Option<String>,
+    pub detail: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AuditFilter {
+    pub station_id: Option<String>,
+    /// Matches `action` itself and anything under it: `override` matches `override.created`.
+    pub action: Option<String>,
+    pub actor: Option<String>,
+    /// Only entries with a smaller `seq`; for paging backwards.
+    pub before_seq: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+impl AuditFilter {
+    pub fn matches(&self, entry: &AuditEntry) -> bool {
+        self.station_id.as_ref().is_none_or(|id| entry.station_id.as_ref() == Some(id))
+            && self.action.as_ref().is_none_or(|a| entry.action == *a || entry.action.strip_prefix(a.as_str()).is_some_and(|rest| rest.starts_with('.')))
+            && self.actor.as_ref().is_none_or(|actor| entry.actor == *actor)
+            && self.before_seq.is_none_or(|seq| entry.seq < seq)
+    }
+}
+
+/// How one upstream record was placed in the canonical frame.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapAuditRow {
+    pub entity_id: String,
+    pub name: String,
+    pub floor_code: String,
+    pub level_id: Option<String>,
+    /// The upstream fare flag as received, for the operator's eyes only.
+    pub rflag: Option<i32>,
+    /// Coordinate resolution the upstream record declared, metres.
+    pub precision_m: Option<f64>,
+    pub outcome: SnapOutcome,
+    /// What the record snapped to, and how far it moved.
+    pub target_id: Option<String>,
+    pub distance_m: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapOutcome {
+    /// Precise coordinates: the Helmert position stands.
+    Helmert,
+    /// Low precision: moved onto the nearest canonical target on its own floor.
+    Snapped,
+    /// Low precision, and no target on its floor and fare side within reach.
+    /// The Helmert position stands and the record is flagged.
+    NoTargetInReach,
+    /// The floor code maps to no level, so nothing could be locked to.
+    FloorUnresolved,
+    /// Outside the station; placed by its own WGS84 coordinate.
+    External,
+    /// The upstream record has no usable coordinate.
+    Unplaced,
+}
+
+/// What the last successful publish of a station produced.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Publication {
+    pub station_id: String,
+    pub published_at_ms: UnixMillis,
+    pub actor: String,
+    pub package_sha256: String,
+    pub alignment_version: u32,
+    pub alignment_rms_m: f64,
+    pub directory_sha256: String,
+    pub facility_count: usize,
+    pub store_count: usize,
+    /// When the upstream data in this directory was fetched.
+    pub upstream_as_of_ms: UnixMillis,
+    /// True when the upstream was down and the last-known-good snapshot was used.
+    pub upstream_stale: bool,
+    pub snap_audit: Vec<SnapAuditRow>,
+    pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn station_ids_cannot_escape_their_prefix() {
+        for good in ["sakuramachi-central", "aoba-north", "a", "st-01"] {
+            assert!(is_valid_station_id(good), "{good}");
+        }
+        for bad in ["", "../etc", "a/b", "Aoba", "-lead", "a.b", "a b", "駅", &"x".repeat(64)] {
+            assert!(!is_valid_station_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn overrides_expire_and_clear() {
+        let mut ovr = EmergencyOverride {
+            id: "ovr-1".into(),
+            station_id: "aoba-north".into(),
+            kind: OverrideKind::Outage { asset_id: "ev-a".into(), status: OutageStatus::OutOfService },
+            reason: "inspection".into(),
+            actor: "ops".into(),
+            created_at_ms: 1_000,
+            expires_at_ms: 2_000,
+            cleared_at_ms: None,
+            cleared_by: None,
+        };
+        assert!(ovr.is_active(1_999));
+        assert!(!ovr.is_active(2_000));
+        ovr.cleared_at_ms = Some(1_500);
+        assert!(!ovr.is_active(1_600));
+        let wire = serde_json::to_value(&ovr).unwrap();
+        assert_eq!(wire["kind"], "outage");
+        assert_eq!(wire["asset_id"], "ev-a");
+        assert_eq!(serde_json::from_value::<EmergencyOverride>(wire).unwrap(), ovr);
+    }
+
+    #[test]
+    fn audit_filter_matches_action_families() {
+        let entry = AuditEntry {
+            seq: 5,
+            at_ms: 0,
+            actor: "mika".into(),
+            action: "override.created".into(),
+            station_id: Some("aoba-north".into()),
+            detail: Value::Null,
+            prev_hash: String::new(),
+            hash: String::new(),
+        };
+        let filter = |action: &str| AuditFilter { action: Some(action.into()), ..AuditFilter::default() };
+        assert!(filter("override").matches(&entry));
+        assert!(filter("override.created").matches(&entry));
+        assert!(!filter("over").matches(&entry));
+        assert!(!filter("publish").matches(&entry));
+        assert!(!AuditFilter { before_seq: Some(5), ..AuditFilter::default() }.matches(&entry));
+        assert!(!AuditFilter { station_id: Some("other".into()), ..AuditFilter::default() }.matches(&entry));
+    }
+}

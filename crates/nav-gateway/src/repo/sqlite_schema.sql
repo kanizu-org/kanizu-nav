@@ -1,0 +1,87 @@
+-- SQLite mirror of `migrations/*.sql`, for zero-infrastructure local runs.
+-- Same tables and columns; timestamps are Unix milliseconds and JSON is text.
+-- `repo::tests::sqlite_schema_mirrors_the_postgres_migrations` fails when
+-- the two drift apart.
+
+CREATE TABLE IF NOT EXISTS stations (
+    id            TEXT    PRIMARY KEY,
+    name_ja       TEXT    NOT NULL,
+    name_en       TEXT    NOT NULL,
+    floor_map     TEXT    NOT NULL DEFAULT '{}',
+    fare_zone_map TEXT    NOT NULL DEFAULT '{}',
+    package       TEXT,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS upstream_snapshots (
+    station_id    TEXT    PRIMARY KEY REFERENCES stations (id) ON DELETE CASCADE,
+    provider      TEXT    NOT NULL,
+    fetched_at    INTEGER NOT NULL,
+    operations_at INTEGER NOT NULL,
+    data          TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS helmert_alignments (
+    station_id     TEXT    NOT NULL REFERENCES stations (id) ON DELETE CASCADE,
+    version        INTEGER NOT NULL CHECK (version >= 1),
+    control_points TEXT    NOT NULL,
+    tx_m           REAL    NOT NULL,
+    ty_m           REAL    NOT NULL,
+    scale          REAL    NOT NULL CHECK (scale > 0),
+    rotation_rad   REAL    NOT NULL,
+    rms_m          REAL    NOT NULL CHECK (rms_m >= 0 AND rms_m < 1.0),
+    max_residual_m REAL    NOT NULL CHECK (max_residual_m >= 0),
+    saved_at       INTEGER NOT NULL,
+    saved_by       TEXT    NOT NULL,
+    PRIMARY KEY (station_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS emergency_overrides (
+    id         TEXT    PRIMARY KEY,
+    station_id TEXT    NOT NULL REFERENCES stations (id) ON DELETE CASCADE,
+    kind       TEXT    NOT NULL CHECK (kind IN ('outage', 'direction', 'congestion')),
+    target_id  TEXT    NOT NULL,
+    payload    TEXT    NOT NULL,
+    reason     TEXT    NOT NULL,
+    actor      TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    cleared_at INTEGER,
+    cleared_by TEXT,
+    CHECK (expires_at > created_at),
+    CHECK ((cleared_at IS NULL) = (cleared_by IS NULL))
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    seq        INTEGER PRIMARY KEY CHECK (seq >= 1),
+    at         INTEGER NOT NULL,
+    actor      TEXT    NOT NULL,
+    action     TEXT    NOT NULL,
+    station_id TEXT,
+    detail     TEXT    NOT NULL,
+    prev_hash  TEXT    NOT NULL,
+    hash       TEXT    NOT NULL UNIQUE
+);
+
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS publications (
+    station_id        TEXT    NOT NULL REFERENCES stations (id) ON DELETE CASCADE,
+    published_at      INTEGER NOT NULL,
+    actor             TEXT    NOT NULL,
+    package_sha256    TEXT    NOT NULL,
+    alignment_version INTEGER NOT NULL,
+    alignment_rms_m   REAL    NOT NULL CHECK (alignment_rms_m < 1.0),
+    directory_sha256  TEXT    NOT NULL,
+    report            TEXT    NOT NULL,
+    PRIMARY KEY (station_id, published_at)
+);

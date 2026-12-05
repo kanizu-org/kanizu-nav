@@ -1,0 +1,393 @@
+//! Persistence behind one trait.
+//!
+//! Production runs on PostgreSQL (`migrations/*.sql` is the schema of
+//! record). [`MemoryRepository`] and [`SqliteRepository`] implement the same
+//! contract with no external service, so the test suites and a laptop run
+//! the real pipeline. A PostgreSQL implementation is one more `impl
+//! Repository`; the trait is async so it can sit on a connection pool.
+
+mod memory;
+mod sqlite;
+
+use async_trait::async_trait;
+use serde_json::json;
+
+pub use memory::MemoryRepository;
+pub use sqlite::SqliteRepository;
+
+use crate::clock::UnixMillis;
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, Publication, SavedAlignment, Station};
+use crate::signing::canonical_json;
+use crate::upstream::UpstreamSnapshot;
+use crate::{helmert, sha256_hex};
+
+/// `prev_hash` of the first audit entry.
+pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[derive(Debug, thiserror::Error)]
+pub enum RepoError {
+    #[error("alignment for {station_id} has RMS {rms_m:.3} m; the gate is {gate} m", gate = helmert::RMS_GATE_M)]
+    AlignmentFailsGate { station_id: String, rms_m: f64 },
+    #[error("storage backend failed: {0}")]
+    Backend(String),
+}
+
+pub type RepoResult<T> = Result<T, RepoError>;
+
+/// An alignment about to be saved; the repository assigns its version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewAlignment {
+    pub station_id: String,
+    pub control_points: Vec<crate::model::ControlPoint>,
+    pub params: helmert::HelmertParams,
+    pub rms_m: f64,
+    pub max_residual_m: f64,
+    pub saved_at_ms: UnixMillis,
+    pub saved_by: String,
+}
+
+#[async_trait]
+pub trait Repository: Send + Sync {
+    async fn upsert_station(&self, station: &Station) -> RepoResult<()>;
+    async fn station(&self, id: &str) -> RepoResult<Option<Station>>;
+    /// Ordered by id.
+    async fn stations(&self) -> RepoResult<Vec<Station>>;
+
+    /// Saves a new version. Refuses an alignment at or over the RMS gate:
+    /// the store itself never holds one that could not be published.
+    async fn save_alignment(&self, alignment: NewAlignment) -> RepoResult<SavedAlignment>;
+    /// The latest saved version.
+    async fn alignment(&self, station_id: &str) -> RepoResult<Option<SavedAlignment>>;
+
+    async fn insert_override(&self, ovr: &EmergencyOverride) -> RepoResult<()>;
+    /// Stamps an override cleared. `None` when it does not exist in this
+    /// station or was cleared already.
+    async fn clear_override(&self, station_id: &str, id: &str, at_ms: UnixMillis, by: &str) -> RepoResult<Option<EmergencyOverride>>;
+    /// Every override of the station, newest first, cleared and expired included.
+    async fn overrides(&self, station_id: &str) -> RepoResult<Vec<EmergencyOverride>>;
+
+    async fn put_upstream_snapshot(&self, station_id: &str, snapshot: &UpstreamSnapshot) -> RepoResult<()>;
+    async fn upstream_snapshot(&self, station_id: &str) -> RepoResult<Option<UpstreamSnapshot>>;
+
+    async fn record_publication(&self, publication: &Publication) -> RepoResult<()>;
+    /// The most recent publication.
+    async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
+
+    /// Appends to the audit log, assigning `seq` and chaining the hash.
+    async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry>;
+    /// Matching entries, newest first.
+    async fn audit(&self, filter: &AuditFilter) -> RepoResult<Vec<AuditEntry>>;
+}
+
+/// The hash that seals one audit entry onto its predecessor.
+pub fn chain_hash(prev_hash: &str, seq: u64, entry: &NewAudit) -> String {
+    let body =
+        json!({ "seq": seq, "at_ms": entry.at_ms, "actor": entry.actor, "action": entry.action, "station_id": entry.station_id, "detail": entry.detail });
+    // Audit details are written by this crate and hold no fractional numbers;
+    // should one appear, its textual form is hashed instead of failing the write.
+    let canonical = canonical_json(&body).unwrap_or_else(|_| body.to_string().into_bytes());
+    let mut sealed = prev_hash.as_bytes().to_vec();
+    sealed.push(b'\n');
+    sealed.extend(canonical);
+    sha256_hex(&sealed)
+}
+
+fn seal(prev: Option<&AuditEntry>, entry: NewAudit) -> AuditEntry {
+    let (seq, prev_hash) = prev.map_or((1, GENESIS_HASH.to_owned()), |p| (p.seq + 1, p.hash.clone()));
+    let hash = chain_hash(&prev_hash, seq, &entry);
+    AuditEntry { seq, at_ms: entry.at_ms, actor: entry.actor, action: entry.action, station_id: entry.station_id, detail: entry.detail, prev_hash, hash }
+}
+
+/// Position of the first entry that breaks the chain, if any. `entries` is
+/// the whole log in any order.
+pub fn first_broken_link(entries: &[AuditEntry]) -> Option<u64> {
+    let mut ordered: Vec<&AuditEntry> = entries.iter().collect();
+    ordered.sort_unstable_by_key(|e| e.seq);
+    let mut prev_hash = GENESIS_HASH.to_owned();
+    for (index, entry) in ordered.into_iter().enumerate() {
+        let expected_seq = index as u64 + 1;
+        let unsealed = NewAudit {
+            at_ms: entry.at_ms,
+            actor: entry.actor.clone(),
+            action: entry.action.clone(),
+            station_id: entry.station_id.clone(),
+            detail: entry.detail.clone(),
+        };
+        if entry.seq != expected_seq || entry.prev_hash != prev_hash || entry.hash != chain_hash(&prev_hash, entry.seq, &unsealed) {
+            return Some(expected_seq);
+        }
+        prev_hash.clone_from(&entry.hash);
+    }
+    None
+}
+
+fn check_gate(alignment: &NewAlignment) -> RepoResult<()> {
+    // `!(x < gate)` also catches NaN.
+    if !(alignment.rms_m >= 0.0 && alignment.rms_m < helmert::RMS_GATE_M) {
+        return Err(RepoError::AlignmentFailsGate { station_id: alignment.station_id.clone(), rms_m: alignment.rms_m });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
+    use crate::model::{ControlPoint, L10n, OutageStatus, OverrideKind, SnapAuditRow, SnapOutcome};
+    use crate::upstream::UpstreamData;
+
+    fn station(id: &str) -> Station {
+        Station {
+            id: id.into(),
+            name: L10n::new("青葉北", "Aoba North"),
+            floor_map: BTreeMap::from([("F1".to_owned(), "level-1f".to_owned())]),
+            fare_zone_map: BTreeMap::new(),
+            package: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    fn alignment(station_id: &str, rms_m: f64) -> NewAlignment {
+        NewAlignment {
+            station_id: station_id.into(),
+            control_points: vec![ControlPoint {
+                id: "cp-1".into(),
+                label: Some("gate".into()),
+                source_x: 1.5,
+                source_y: 2.5,
+                target_lon: 10.0,
+                target_lat: 45.0,
+                enabled: true,
+            }],
+            params: helmert::HelmertParams { tx_m: 1.0, ty_m: -2.0, scale: 1.0005, rotation_rad: 0.01 },
+            rms_m,
+            max_residual_m: rms_m * 1.5,
+            saved_at_ms: 2_000,
+            saved_by: "mika".into(),
+        }
+    }
+
+    fn outage(id: &str, station_id: &str, created_at_ms: UnixMillis) -> EmergencyOverride {
+        EmergencyOverride {
+            id: id.into(),
+            station_id: station_id.into(),
+            kind: OverrideKind::Outage { asset_id: "ev-a".into(), status: OutageStatus::OutOfService },
+            reason: "点検 / inspection".into(),
+            actor: "mika".into(),
+            created_at_ms,
+            expires_at_ms: created_at_ms + 60_000,
+            cleared_at_ms: None,
+            cleared_by: None,
+        }
+    }
+
+    fn audit(action: &str, station_id: Option<&str>) -> NewAudit {
+        NewAudit {
+            at_ms: 5_000,
+            actor: "mika".into(),
+            action: action.into(),
+            station_id: station_id.map(str::to_owned),
+            detail: json!({ "n": 1, "why": "テスト" }),
+        }
+    }
+
+    /// The behaviour every `Repository` must share.
+    async fn contract(repo: &dyn Repository) {
+        // Stations.
+        assert!(repo.station("aoba-north").await.unwrap().is_none());
+        repo.upsert_station(&station("sakuramachi-central")).await.unwrap();
+        repo.upsert_station(&station("aoba-north")).await.unwrap();
+        let mut renamed = station("aoba-north");
+        renamed.name.en = "Aoba North Station".into();
+        renamed.updated_at_ms = 9_000;
+        repo.upsert_station(&renamed).await.unwrap();
+        assert_eq!(repo.station("aoba-north").await.unwrap().unwrap(), renamed);
+        assert_eq!(repo.stations().await.unwrap().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["aoba-north", "sakuramachi-central"]);
+
+        // Alignments: versions count up per station; the gate holds at the storage layer.
+        assert!(repo.alignment("aoba-north").await.unwrap().is_none());
+        assert_eq!(repo.save_alignment(alignment("aoba-north", 0.31)).await.unwrap().version, 1);
+        let second = repo.save_alignment(alignment("aoba-north", 0.12)).await.unwrap();
+        assert_eq!((second.version, second.rms_m), (2, 0.12));
+        assert_eq!(repo.save_alignment(alignment("sakuramachi-central", 0.5)).await.unwrap().version, 1);
+        assert_eq!(repo.alignment("aoba-north").await.unwrap().unwrap(), second);
+        for failing in [1.0, 1.7, f64::NAN, -0.1] {
+            assert!(matches!(repo.save_alignment(alignment("aoba-north", failing)).await, Err(RepoError::AlignmentFailsGate { .. })), "{failing}");
+        }
+        assert_eq!(repo.alignment("aoba-north").await.unwrap().unwrap().version, 2, "a refused save leaves the last good version current");
+
+        // Overrides: newest first, cleared once, scoped to their station.
+        repo.insert_override(&outage("ovr-1", "aoba-north", 10_000)).await.unwrap();
+        repo.insert_override(&outage("ovr-2", "aoba-north", 20_000)).await.unwrap();
+        repo.insert_override(&outage("ovr-3", "sakuramachi-central", 30_000)).await.unwrap();
+        assert_eq!(repo.overrides("aoba-north").await.unwrap().iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["ovr-2", "ovr-1"]);
+        assert!(repo.clear_override("sakuramachi-central", "ovr-1", 25_000, "ken").await.unwrap().is_none(), "wrong station");
+        let cleared = repo.clear_override("aoba-north", "ovr-1", 25_000, "ken").await.unwrap().unwrap();
+        assert_eq!((cleared.cleared_at_ms, cleared.cleared_by.as_deref()), (Some(25_000), Some("ken")));
+        assert!(repo.clear_override("aoba-north", "ovr-1", 26_000, "ken").await.unwrap().is_none(), "already cleared");
+        assert_eq!(repo.overrides("aoba-north").await.unwrap()[1], cleared);
+
+        // Last-known-good upstream snapshot.
+        assert!(repo.upstream_snapshot("aoba-north").await.unwrap().is_none());
+        let mut snapshot = UpstreamSnapshot { provider: "v0200".into(), fetched_at_ms: 40_000, operations_at_ms: 40_000, data: UpstreamData::default() };
+        repo.put_upstream_snapshot("aoba-north", &snapshot).await.unwrap();
+        snapshot.operations_at_ms = 41_000;
+        snapshot.data.warnings.push("one record repaired".into());
+        repo.put_upstream_snapshot("aoba-north", &snapshot).await.unwrap();
+        assert_eq!(repo.upstream_snapshot("aoba-north").await.unwrap().unwrap(), snapshot);
+
+        // Publications.
+        assert!(repo.publication("aoba-north").await.unwrap().is_none());
+        let mut publication = Publication {
+            station_id: "aoba-north".into(),
+            published_at_ms: 50_000,
+            actor: "mika".into(),
+            package_sha256: "ab".repeat(32),
+            alignment_version: 2,
+            alignment_rms_m: 0.12,
+            directory_sha256: "cd".repeat(32),
+            facility_count: 12,
+            store_count: 4,
+            upstream_as_of_ms: 40_000,
+            upstream_stale: false,
+            snap_audit: vec![SnapAuditRow {
+                entity_id: "F-01".into(),
+                name: "コインロッカー".into(),
+                floor_code: "F1".into(),
+                level_id: Some("level-1f".into()),
+                rflag: Some(0),
+                precision_m: Some(1.0),
+                outcome: SnapOutcome::Snapped,
+                target_id: Some("node:104".into()),
+                distance_m: Some(0.75),
+            }],
+            warnings: vec![],
+        };
+        repo.record_publication(&publication).await.unwrap();
+        publication.published_at_ms = 60_000;
+        publication.upstream_stale = true;
+        repo.record_publication(&publication).await.unwrap();
+        assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
+
+        // Audit log: sequential, chained, filterable, newest first.
+        let first = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
+        let second = repo.append_audit(audit("override.created", Some("aoba-north"))).await.unwrap();
+        let third = repo.append_audit(audit("override.cleared", Some("sakuramachi-central"))).await.unwrap();
+        assert_eq!((first.seq, second.seq, third.seq), (1, 2, 3));
+        assert_eq!((first.prev_hash.as_str(), &second.prev_hash, &third.prev_hash), (GENESIS_HASH, &first.hash, &second.hash));
+        let all = repo.audit(&AuditFilter::default()).await.unwrap();
+        assert_eq!(all, [third.clone(), second.clone(), first.clone()]);
+        assert_eq!(first_broken_link(&all), None);
+        let by = |filter: AuditFilter| async move { repo.audit(&filter).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>() };
+        assert_eq!(by(AuditFilter { action: Some("override".into()), ..AuditFilter::default() }).await, [3, 2]);
+        assert_eq!(by(AuditFilter { station_id: Some("aoba-north".into()), ..AuditFilter::default() }).await, [2, 1]);
+        assert_eq!(by(AuditFilter { limit: Some(1), ..AuditFilter::default() }).await, [3]);
+        assert_eq!(by(AuditFilter { before_seq: Some(3), limit: Some(1), ..AuditFilter::default() }).await, [2]);
+        assert_eq!(by(AuditFilter { actor: Some("nobody".into()), ..AuditFilter::default() }).await, [] as [u64; 0]);
+    }
+
+    #[tokio::test]
+    async fn memory_repository_contract() {
+        contract(&MemoryRepository::new()).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_repository_contract() {
+        contract(&SqliteRepository::in_memory().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_repository_survives_a_restart() {
+        let path = std::env::temp_dir().join(format!("nav-gateway-repo-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let repo = SqliteRepository::open(&path).unwrap();
+            repo.upsert_station(&station("aoba-north")).await.unwrap();
+            repo.append_audit(audit("station.created", Some("aoba-north"))).await.unwrap();
+        }
+        let repo = SqliteRepository::open(&path).unwrap();
+        assert_eq!(repo.station("aoba-north").await.unwrap().unwrap(), station("aoba-north"));
+        let next = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
+        assert_eq!(next.seq, 2, "the chain continues from what is on disk");
+        assert_eq!(first_broken_link(&repo.audit(&AuditFilter::default()).await.unwrap()), None);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sqlite_audit_log_cannot_be_rewritten_and_the_gate_is_in_the_schema() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        repo.upsert_station(&station("aoba-north")).await.unwrap();
+        repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
+        for statement in ["UPDATE audit_log SET actor = 'someone-else'", "DELETE FROM audit_log"] {
+            let error = repo.execute_raw(statement).unwrap_err();
+            assert!(error.contains("append-only"), "{statement}: {error}");
+        }
+        assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap().len(), 1);
+        // Bypassing the application check, the CHECK constraint still refuses a failing alignment.
+        let error = repo.execute_raw("INSERT INTO helmert_alignments VALUES ('aoba-north', 1, '[]', 0, 0, 1, 0, 1.4, 2.0, 0, 'rogue')").unwrap_err();
+        assert!(error.contains("CHECK"), "{error}");
+    }
+
+    #[test]
+    fn tampering_with_any_entry_breaks_the_chain() {
+        let mut log = Vec::new();
+        for action in ["publish.succeeded", "override.created", "override.cleared", "publish.succeeded"] {
+            let entry = seal(log.last(), audit(action, Some("aoba-north")));
+            log.push(entry);
+        }
+        assert_eq!(first_broken_link(&log), None);
+
+        let mut edited = log.clone();
+        edited[1].detail = json!({ "n": 2, "why": "テスト" });
+        assert_eq!(first_broken_link(&edited), Some(2));
+        let mut reattributed = log.clone();
+        reattributed[2].actor = "someone-else".into();
+        assert_eq!(first_broken_link(&reattributed), Some(3));
+        let mut removed = log.clone();
+        removed.remove(1);
+        assert_eq!(first_broken_link(&removed), Some(2));
+        let mut truncated_head = log.clone();
+        truncated_head.remove(0);
+        assert_eq!(first_broken_link(&truncated_head), Some(1));
+    }
+
+    /// `CREATE TABLE name (` … `);` → table → column names.
+    fn tables(sql: &str) -> BTreeMap<String, BTreeSet<String>> {
+        let mut tables = BTreeMap::new();
+        let mut current: Option<String> = None;
+        for line in sql.lines().map(str::trim) {
+            if let Some(rest) = line.strip_prefix("CREATE TABLE ") {
+                current = Some(rest.trim_start_matches("IF NOT EXISTS ").trim_end_matches('(').trim().to_owned());
+            } else if line.starts_with(')') {
+                current = None;
+            } else if let Some(table) = &current {
+                let word = line.split_whitespace().next().unwrap_or("");
+                if !word.is_empty() && !word.starts_with("--") && !["CHECK", "PRIMARY", "FOREIGN", "UNIQUE", "CONSTRAINT"].contains(&word) {
+                    tables.entry(table.clone()).or_insert_with(BTreeSet::new).insert(word.to_owned());
+                }
+            }
+        }
+        tables
+    }
+
+    #[test]
+    fn sqlite_schema_mirrors_the_postgres_migrations() {
+        let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        assert_eq!(names.len(), 5);
+        let postgres: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
+        let (postgres, sqlite) = (tables(&postgres), tables(include_str!("sqlite_schema.sql")));
+        assert_eq!(
+            postgres.keys().collect::<Vec<_>>(),
+            ["audit_log", "emergency_overrides", "helmert_alignments", "publications", "stations", "upstream_snapshots"]
+        );
+        assert_eq!(postgres, sqlite);
+        // The credentials that must stay out of the database really are out of it.
+        let all_columns: Vec<&String> = postgres.values().flatten().collect();
+        for forbidden in ["api_user_id", "base_url", "token", "secret", "signing_key"] {
+            assert!(all_columns.iter().all(|column| !column.contains(forbidden)), "a column named like {forbidden}");
+        }
+    }
+}

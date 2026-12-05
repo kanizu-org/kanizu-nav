@@ -1,0 +1,1388 @@
+{
+ "captured_at_ms": 1796435582491,
+ "session": {
+  "actor": "demo-operator",
+  "signing_key": {
+   "algorithm": "ed25519",
+   "key_id": "f9e4ba1af14ea5e8",
+   "public_key": "b08ffbfe0938d8851af8965038d9a156eab7d80bba9ceffc3cace3838bb36829"
+  }
+ },
+ "stations": {
+  "catalog": {
+   "error": null,
+   "etag": "\"e4c8e9cebe127a6fa8a964dfb115847d68b1b47e5594c1d90e523689b7b292ed\"",
+   "generated_at": "2026-12-05T01:53:01Z",
+   "key": {
+    "algorithm": "ed25519",
+    "key_id": "f9e4ba1af14ea5e8",
+    "public_key": "b08ffbfe0938d8851af8965038d9a156eab7d80bba9ceffc3cace3838bb36829"
+   },
+   "published": true,
+   "signature_valid": true,
+   "station_count": 2
+  },
+  "stations": [
+   {
+    "active_overrides": 0,
+    "alignment": {
+     "control_points": 6,
+     "max_residual_m": 0.6052991883621953,
+     "rms_m": 0.42615630299300505,
+     "saved_at_ms": 1796435581866,
+     "saved_by": "demo-operator",
+     "version": 1
+    },
+    "last_known_good_at_ms": 1796435581866,
+    "publication": {
+     "actor": "demo-operator",
+     "alignment_rms_m": 0.42615630299300505,
+     "alignment_version": 1,
+     "directory_sha256": "a19aa90831235a66c6f398c4a57616d4cfd1ec0574a7e6a0a6a35f9b3a7fb602",
+     "facility_count": 10,
+     "package_sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
+     "published_at_ms": 1796435581866,
+     "snap_audit": [],
+     "station_id": "aoba-north",
+     "store_count": 3,
+     "upstream_as_of_ms": 1796435581866,
+     "upstream_stale": false,
+     "warnings": [
+      "floor code F1 is not in the station's floor map; matched 1F by name",
+      "floor code F2 is not in the station's floor map; matched 2F by name"
+     ]
+    },
+    "station": {
+     "created_at_ms": 1796435581866,
+     "fare_zone_map": {},
+     "floor_map": {},
+     "id": "aoba-north",
+     "name": {
+      "en": "Aoba North",
+      "ja": "青葉北"
+     },
+     "package": {
+      "anchor": [
+       10.02,
+       45,
+       0
+      ],
+      "bounds": [
+       10.019983624893024,
+       44.999989831204374,
+       10.020530239228547,
+       45.00028540126663
+      ],
+      "content_hash": "sha256:b08a5827a7dc9c840ee8a282425ca9f709ac88b31dd59fc2acc41e586e86c27b",
+      "generated_at": "2030-01-01T00:00:00Z",
+      "ingested_at_ms": 1796435581866,
+      "schema_version": "1.1",
+      "sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
+      "size_bytes": 5123
+     },
+     "updated_at_ms": 1796435581866
+    },
+    "upstream": {
+     "consecutive_failures": 0,
+     "last_attempt_at_ms": 1796435581866,
+     "last_error": null,
+     "last_error_message": null,
+     "last_success_at_ms": 1796435581866,
+     "status": "ok"
+    },
+    "upstream_provider": "v0200"
+   },
+   {
+    "active_overrides": 1,
+    "alignment": {
+     "control_points": 7,
+     "max_residual_m": 0.2108593710353692,
+     "rms_m": 0.15670797547785031,
+     "saved_at_ms": 1796435581850,
+     "saved_by": "demo-operator",
+     "version": 1
+    },
+    "last_known_good_at_ms": 1796435581850,
+    "publication": {
+     "actor": "demo-operator",
+     "alignment_rms_m": 0.15670797547785031,
+     "alignment_version": 1,
+     "directory_sha256": "2c5fb314cfd45419809b0d276414c7f74b2f664be791415e5d7ed1cda173cbc7",
+     "facility_count": 18,
+     "package_sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
+     "published_at_ms": 1796435581850,
+     "snap_audit": [
+      {
+       "distance_m": 1.267,
+       "entity_id": "FAC-9001",
+       "floor_code": "B1",
+       "level_id": "level-b1f",
+       "name": "Coin Lockers (legacy record)",
+       "outcome": "snapped",
+       "precision_m": 1,
+       "rflag": 0,
+       "target_id": "node:310"
+      },
+      {
+       "distance_m": null,
+       "entity_id": "FAC-9002",
+       "floor_code": "B1",
+       "level_id": "level-b1f",
+       "name": "Temporary Information Counter",
+       "outcome": "no_target_in_reach",
+       "precision_m": 1,
+       "rflag": 0,
+       "target_id": null
+      },
+      {
+       "distance_m": null,
+       "entity_id": "FAC-9003",
+       "floor_code": "M9",
+       "level_id": null,
+       "name": "Waiting Corner",
+       "outcome": "floor_unresolved",
+       "precision_m": 0.01,
+       "rflag": 0,
+       "target_id": null
+      },
+      {
+       "distance_m": 1.986,
+       "entity_id": "SHP-9001",
+       "floor_code": "F1",
+       "level_id": "level-1f",
+       "name": "Ekinaka Deli",
+       "outcome": "snapped",
+       "precision_m": 1,
+       "rflag": 2,
+       "target_id": "node:170"
+      },
+      {
+       "distance_m": 1.479,
+       "entity_id": "SHP-9002",
+       "floor_code": "F1",
+       "level_id": "level-1f-annex",
+       "name": "Annex Stationery",
+       "outcome": "snapped",
+       "precision_m": 1,
+       "rflag": 0,
+       "target_id": "unit:unit-annex-kiosk"
+      }
+     ],
+     "station_id": "sakuramachi-central",
+     "store_count": 7,
+     "upstream_as_of_ms": 1796435581850,
+     "upstream_stale": false,
+     "warnings": [
+      "1 record(s) have a floor code that maps to no level",
+      "1 record(s) are low-precision with nothing to snap to on their floor and fare side"
+     ]
+    },
+    "station": {
+     "created_at_ms": 1796435581849,
+     "fare_zone_map": {
+      "2": "zone-b"
+     },
+     "floor_map": {
+      "B1": "level-b1f",
+      "F1": "level-1f",
+      "F2": "level-2f"
+     },
+     "id": "sakuramachi-central",
+     "name": {
+      "en": "Sakuramachi Central",
+      "ja": "桜町中央"
+     },
+     "package": {
+      "anchor": [
+       10,
+       45,
+       0
+      ],
+      "bounds": [
+       10,
+       44.99964006694637,
+       10.001521938069638,
+       45.00026994979022
+      ],
+      "content_hash": "sha256:96fc3cc78f4a64bbed8ccdbe7a500234ea04f540ff82518551a2bd6b25c3d377",
+      "generated_at": "2029-12-31T00:00:00Z",
+      "ingested_at_ms": 1796435581849,
+      "schema_version": "1.1",
+      "sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
+      "size_bytes": 14335
+     },
+     "updated_at_ms": 1796435581850
+    },
+    "upstream": {
+     "consecutive_failures": 0,
+     "last_attempt_at_ms": 1796435581850,
+     "last_error": null,
+     "last_error_message": null,
+     "last_success_at_ms": 1796435581850,
+     "status": "ok"
+    },
+    "upstream_provider": "v0200"
+   }
+  ]
+ },
+ "details": {
+  "aoba-north": {
+   "active_overrides": 0,
+   "alignment": {
+    "control_points": 6,
+    "max_residual_m": 0.6052991883621953,
+    "rms_m": 0.42615630299300505,
+    "saved_at_ms": 1796435581866,
+    "saved_by": "demo-operator",
+    "version": 1
+   },
+   "assets": [
+    {
+     "asset_id": "ev-1",
+     "from_floor": "1F",
+     "kind": "elevator",
+     "reversible": false,
+     "step_free": true,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "ev-3",
+     "from_floor": "1F",
+     "kind": "elevator",
+     "reversible": false,
+     "step_free": true,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "shaft-0",
+     "from_floor": "1F",
+     "kind": "elevator",
+     "reversible": false,
+     "step_free": true,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "shaft-1",
+     "from_floor": "1F",
+     "kind": "elevator",
+     "reversible": false,
+     "step_free": true,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "es-2",
+     "from_floor": "1F",
+     "kind": "escalator",
+     "reversible": true,
+     "step_free": false,
+     "to_floor": "2F"
+    }
+   ],
+   "last_known_good_at_ms": 1796435581866,
+   "levels": [
+    {
+     "level_id": "level-1",
+     "ordinal": 1,
+     "short_name": "2F"
+    },
+    {
+     "level_id": "level-0",
+     "ordinal": 0,
+     "short_name": "1F"
+    }
+   ],
+   "publication": {
+    "actor": "demo-operator",
+    "alignment_rms_m": 0.42615630299300505,
+    "alignment_version": 1,
+    "directory_sha256": "a19aa90831235a66c6f398c4a57616d4cfd1ec0574a7e6a0a6a35f9b3a7fb602",
+    "facility_count": 10,
+    "package_sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
+    "published_at_ms": 1796435581866,
+    "snap_audit": [],
+    "station_id": "aoba-north",
+    "store_count": 3,
+    "upstream_as_of_ms": 1796435581866,
+    "upstream_stale": false,
+    "warnings": [
+     "floor code F1 is not in the station's floor map; matched 1F by name",
+     "floor code F2 is not in the station's floor map; matched 2F by name"
+    ]
+   },
+   "station": {
+    "created_at_ms": 1796435581866,
+    "fare_zone_map": {},
+    "floor_map": {},
+    "id": "aoba-north",
+    "name": {
+     "en": "Aoba North",
+     "ja": "青葉北"
+    },
+    "package": {
+     "anchor": [
+      10.02,
+      45,
+      0
+     ],
+     "bounds": [
+      10.019983624893024,
+      44.999989831204374,
+      10.020530239228547,
+      45.00028540126663
+     ],
+     "content_hash": "sha256:b08a5827a7dc9c840ee8a282425ca9f709ac88b31dd59fc2acc41e586e86c27b",
+     "generated_at": "2030-01-01T00:00:00Z",
+     "ingested_at_ms": 1796435581866,
+     "schema_version": "1.1",
+     "sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
+     "size_bytes": 5123
+    },
+    "updated_at_ms": 1796435581866
+   },
+   "upstream": {
+    "consecutive_failures": 0,
+    "last_attempt_at_ms": 1796435581866,
+    "last_error": null,
+    "last_error_message": null,
+    "last_success_at_ms": 1796435581866,
+    "status": "ok"
+   },
+   "upstream_provider": "v0200"
+  },
+  "sakuramachi-central": {
+   "active_overrides": 1,
+   "alignment": {
+    "control_points": 7,
+    "max_residual_m": 0.2108593710353692,
+    "rms_m": 0.15670797547785031,
+    "saved_at_ms": 1796435581850,
+    "saved_by": "demo-operator",
+    "version": 1
+   },
+   "assets": [
+    {
+     "asset_id": "ev-a",
+     "from_floor": "B1F",
+     "kind": "elevator",
+     "reversible": false,
+     "step_free": true,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "ev-b",
+     "from_floor": "1F",
+     "kind": "elevator",
+     "reversible": false,
+     "step_free": true,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "esc-1",
+     "from_floor": "1F",
+     "kind": "escalator",
+     "reversible": true,
+     "step_free": false,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "gate-central",
+     "from_floor": "2F",
+     "kind": "fare_gate",
+     "reversible": false,
+     "step_free": true,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "stairs-east",
+     "from_floor": "1F",
+     "kind": "stairs",
+     "reversible": false,
+     "step_free": false,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "stairs-north",
+     "from_floor": "1F",
+     "kind": "stairs",
+     "reversible": false,
+     "step_free": false,
+     "to_floor": "2F"
+    },
+    {
+     "asset_id": "stairs-south",
+     "from_floor": "B1F",
+     "kind": "stairs",
+     "reversible": false,
+     "step_free": false,
+     "to_floor": "1F"
+    }
+   ],
+   "last_known_good_at_ms": 1796435581850,
+   "levels": [
+    {
+     "level_id": "level-2f",
+     "ordinal": 1,
+     "short_name": "2F"
+    },
+    {
+     "level_id": "level-1f",
+     "ordinal": 0,
+     "short_name": "1F"
+    },
+    {
+     "level_id": "level-1f-annex",
+     "ordinal": 0,
+     "short_name": "1F"
+    },
+    {
+     "level_id": "level-b1f",
+     "ordinal": -1,
+     "short_name": "B1F"
+    }
+   ],
+   "publication": {
+    "actor": "demo-operator",
+    "alignment_rms_m": 0.15670797547785031,
+    "alignment_version": 1,
+    "directory_sha256": "2c5fb314cfd45419809b0d276414c7f74b2f664be791415e5d7ed1cda173cbc7",
+    "facility_count": 18,
+    "package_sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
+    "published_at_ms": 1796435581850,
+    "snap_audit": [
+     {
+      "distance_m": 1.267,
+      "entity_id": "FAC-9001",
+      "floor_code": "B1",
+      "level_id": "level-b1f",
+      "name": "Coin Lockers (legacy record)",
+      "outcome": "snapped",
+      "precision_m": 1,
+      "rflag": 0,
+      "target_id": "node:310"
+     },
+     {
+      "distance_m": null,
+      "entity_id": "FAC-9002",
+      "floor_code": "B1",
+      "level_id": "level-b1f",
+      "name": "Temporary Information Counter",
+      "outcome": "no_target_in_reach",
+      "precision_m": 1,
+      "rflag": 0,
+      "target_id": null
+     },
+     {
+      "distance_m": null,
+      "entity_id": "FAC-9003",
+      "floor_code": "M9",
+      "level_id": null,
+      "name": "Waiting Corner",
+      "outcome": "floor_unresolved",
+      "precision_m": 0.01,
+      "rflag": 0,
+      "target_id": null
+     },
+     {
+      "distance_m": 1.986,
+      "entity_id": "SHP-9001",
+      "floor_code": "F1",
+      "level_id": "level-1f",
+      "name": "Ekinaka Deli",
+      "outcome": "snapped",
+      "precision_m": 1,
+      "rflag": 2,
+      "target_id": "node:170"
+     },
+     {
+      "distance_m": 1.479,
+      "entity_id": "SHP-9002",
+      "floor_code": "F1",
+      "level_id": "level-1f-annex",
+      "name": "Annex Stationery",
+      "outcome": "snapped",
+      "precision_m": 1,
+      "rflag": 0,
+      "target_id": "unit:unit-annex-kiosk"
+     }
+    ],
+    "station_id": "sakuramachi-central",
+    "store_count": 7,
+    "upstream_as_of_ms": 1796435581850,
+    "upstream_stale": false,
+    "warnings": [
+     "1 record(s) have a floor code that maps to no level",
+     "1 record(s) are low-precision with nothing to snap to on their floor and fare side"
+    ]
+   },
+   "station": {
+    "created_at_ms": 1796435581849,
+    "fare_zone_map": {
+     "2": "zone-b"
+    },
+    "floor_map": {
+     "B1": "level-b1f",
+     "F1": "level-1f",
+     "F2": "level-2f"
+    },
+    "id": "sakuramachi-central",
+    "name": {
+     "en": "Sakuramachi Central",
+     "ja": "桜町中央"
+    },
+    "package": {
+     "anchor": [
+      10,
+      45,
+      0
+     ],
+     "bounds": [
+      10,
+      44.99964006694637,
+      10.001521938069638,
+      45.00026994979022
+     ],
+     "content_hash": "sha256:96fc3cc78f4a64bbed8ccdbe7a500234ea04f540ff82518551a2bd6b25c3d377",
+     "generated_at": "2029-12-31T00:00:00Z",
+     "ingested_at_ms": 1796435581849,
+     "schema_version": "1.1",
+     "sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
+     "size_bytes": 14335
+    },
+    "updated_at_ms": 1796435581850
+   },
+   "upstream": {
+    "consecutive_failures": 0,
+    "last_attempt_at_ms": 1796435581850,
+    "last_error": null,
+    "last_error_message": null,
+    "last_success_at_ms": 1796435581850,
+    "status": "ok"
+   },
+   "upstream_provider": "v0200"
+  }
+ },
+ "alignments": {
+  "aoba-north": {
+   "report": {
+    "gate_m": 1,
+    "max_residual_m": 0.6052991883621953,
+    "params": {
+     "rotation_rad": -0.033990199233730506,
+     "scale": 1.0030678217671019,
+     "tx_m": -1.6801578251067326,
+     "ty_m": 4.966554852579273
+    },
+    "passes_gate": true,
+    "points": [
+     {
+      "aligned_enu": [
+       1.3887649986969093,
+       1.5137449339892086
+      ],
+      "enabled": true,
+      "id": "cp-01",
+      "label": "South-west corner, 1F",
+      "residual": {
+       "east_m": -0.45885766223441604,
+       "norm_m": 0.4952670744669105,
+       "north_m": -0.18638433641209984
+      },
+      "source_enu": [
+       3.174749713012241,
+       -3.3362871891592736
+      ],
+      "target_enu": [
+       1.8476226609313253,
+       1.7001292704013085
+      ]
+     },
+     {
+      "aligned_enu": [
+       40.92118092986039,
+       1.529953978780299
+      ],
+      "enabled": true,
+      "id": "cp-02",
+      "label": "South-east corner, 1F",
+      "residual": {
+       "east_m": 0.22894927999241332,
+       "norm_m": 0.6052991883621953,
+       "north_m": 0.5603296660207167
+      },
+      "source_enu": [
+       42.56294447383564,
+       -1.9807899619548208
+      ],
+      "target_enu": [
+       40.69223164986798,
+       0.9696243127595823
+      ]
+     },
+     {
+      "aligned_enu": [
+       -0.8591305111405417,
+       30.319370774842653
+      ],
+      "enabled": true,
+      "id": "cp-03",
+      "label": "North-west corner, 1F",
+      "residual": {
+       "east_m": 0.09040752751288805,
+       "norm_m": 0.22305831207137486,
+       "north_m": -0.20391539802853842
+      },
+      "source_enu": [
+       -0.04090277783114704,
+       25.28849277172143
+      ],
+      "target_enu": [
+       -0.9495380386534298,
+       30.52328617287119
+      ]
+     },
+     {
+      "aligned_enu": [
+       39.11962220108114,
+       28.832558562685776
+      ],
+      "enabled": true,
+      "id": "cp-04",
+      "label": "North-east corner, 1F",
+      "residual": {
+       "east_m": -0.01627001570666664,
+       "norm_m": 0.4266452370804721,
+       "north_m": -0.42633489760088494
+      },
+      "source_enu": [
+       39.84292858543094,
+       25.16155291167235
+      ],
+      "target_enu": [
+       39.13589221678781,
+       29.25889346028666
+      ]
+     },
+     {
+      "aligned_enu": [
+       19.50555021560178,
+       10.19312547852542
+      ],
+      "enabled": true,
+      "id": "cp-05",
+      "label": "Concourse centre, 2F",
+      "residual": {
+       "east_m": -0.15309845804222988,
+       "norm_m": 0.3779349554856432,
+       "north_m": 0.34553681818733395
+      },
+      "source_enu": [
+       20.931638431363638,
+       5.925341592947518
+      ],
+      "target_enu": [
+       19.65864867364401,
+       9.847588660338086
+      ]
+     },
+     {
+      "aligned_enu": [
+       38.75519990249048,
+       29.40465204797843
+      ],
+      "enabled": true,
+      "id": "cp-06",
+      "label": "North-east corner, 2F",
+      "residual": {
+       "east_m": 0.30886932847802484,
+       "norm_m": 0.32150052179667216,
+       "north_m": -0.08923185216651319
+      },
+      "source_enu": [
+       39.46044833507391,
+       25.719220722380697
+      ],
+      "target_enu": [
+       38.44633057401246,
+       29.493883900144944
+      ]
+     }
+    ],
+    "rms_m": 0.42615630299300505,
+    "rotation_deg": -1.9474949609015628,
+    "used_points": 6,
+    "warnings": []
+   },
+   "saved": {
+    "control_points": [
+     {
+      "enabled": true,
+      "id": "cp-01",
+      "label": "South-west corner, 1F",
+      "source_x": 1115425.78,
+      "source_y": 5621516.76,
+      "target_lat": 45.00001529831556,
+      "target_lon": 10.020023433066784
+     },
+     {
+      "enabled": true,
+      "id": "cp-02",
+      "label": "South-east corner, 1F",
+      "source_x": 1115481.39,
+      "source_y": 5621518.68,
+      "target_lat": 45.000008723829886,
+      "target_lon": 10.020516092215711
+     },
+     {
+      "enabled": true,
+      "id": "cp-03",
+      "label": "North-west corner, 1F",
+      "source_x": 1115421.24,
+      "source_y": 5621557.31,
+      "target_lat": 45.0002746584827,
+      "target_lon": 10.019987957125052
+     },
+     {
+      "enabled": true,
+      "id": "cp-04",
+      "label": "North-east corner, 1F",
+      "source_x": 1115477.55,
+      "source_y": 5621557.13,
+      "target_lat": 45.00026327998702,
+      "target_lon": 10.020496355641939
+     },
+     {
+      "enabled": true,
+      "id": "cp-05",
+      "label": "Concourse centre, 2F",
+      "source_x": 1115450.85,
+      "source_y": 5621529.88,
+      "target_lat": 45.00008861154358,
+      "target_lon": 10.020249327432756
+     },
+     {
+      "enabled": true,
+      "id": "cp-06",
+      "label": "North-east corner, 2F",
+      "source_x": 1115477.01,
+      "source_y": 5621557.92,
+      "target_lat": 45.00026539454525,
+      "target_lon": 10.020487610035527
+     }
+    ],
+    "max_residual_m": 0.6052991883621953,
+    "params": {
+     "rotation_rad": -0.033990199233730506,
+     "scale": 1.0030678217671019,
+     "tx_m": -1.6801578251067326,
+     "ty_m": 4.966554852579273
+    },
+    "rms_m": 0.42615630299300505,
+    "saved_at_ms": 1796435581866,
+    "saved_by": "demo-operator",
+    "station_id": "aoba-north",
+    "version": 1
+   },
+   "snap_audit": []
+  },
+  "sakuramachi-central": {
+   "report": {
+    "gate_m": 1,
+    "max_residual_m": 0.2108593710353692,
+    "params": {
+     "rotation_rad": 0.00995064322539103,
+     "scale": 0.9989403996464727,
+     "tx_m": 3.5261686113786865,
+     "ty_m": -2.0751374769593283
+    },
+    "passes_gate": true,
+    "points": [
+     {
+      "aligned_enu": [
+       -0.05199747092097029,
+       -0.01360971025703428
+      ],
+      "enabled": true,
+      "id": "cp-01",
+      "label": "West entrance threshold",
+      "residual": {
+       "east_m": -0.05199747092097029,
+       "norm_m": 0.05374905762390235,
+       "north_m": -0.01360971025703428
+      },
+      "source_enu": [
+       -3.5612492493479735,
+       2.099254543520008
+      ],
+      "target_enu": [
+       0,
+       0
+      ]
+     },
+     {
+      "aligned_enu": [
+       80.15197071648493,
+       -0.018972380201706773
+      ],
+      "enabled": true,
+      "id": "cp-02",
+      "label": "Concourse, east end",
+      "residual": {
+       "east_m": 0.15197072058592198,
+       "norm_m": 0.15321327457856507,
+       "north_m": -0.019473253238285526
+      },
+      "source_enu": [
+       76.72376492908322,
+       1.2949720186328213
+      ],
+      "target_enu": [
+       79.999999995899,
+       0.0005008730365787528
+      ]
+     },
+     {
+      "aligned_enu": [
+       39.919002645726614,
+       -39.805295840646245
+      ],
+      "enabled": true,
+      "id": "cp-03",
+      "label": "South entrance",
+      "residual": {
+       "east_m": -0.08124778956377554,
+       "norm_m": 0.2108593710353692,
+       "north_m": 0.19457767355077493
+      },
+      "source_enu": [
+       36.05380179760573,
+       -38.130820009338855
+      ],
+      "target_enu": [
+       40.00025043529039,
+       -39.99987351419702
+      ]
+     },
+     {
+      "aligned_enu": [
+       120.0014578627852,
+       0.11019525572932398
+      ],
+      "enabled": true,
+      "id": "cp-04",
+      "label": "Annex kiosk corner",
+      "residual": {
+       "east_m": 0.0014578768919761842,
+       "norm_m": 0.1090780339190258,
+       "north_m": 0.10906829089431991
+      },
+      "source_enu": [
+       116.61483310698245,
+       1.0273281787066955
+      ],
+      "target_enu": [
+       119.99999998589323,
+       0.001126964835004074
+      ]
+     },
+     {
+      "aligned_enu": [
+       40.13646183062294,
+       25.05429762223194
+      ],
+      "enabled": true,
+      "id": "cp-05",
+      "label": "Elevator A door, 1F",
+      "residual": {
+       "east_m": 0.13661835448899495,
+       "norm_m": 0.14696656319746457,
+       "north_m": 0.05417191075450134
+      },
+      "source_enu": [
+       36.91754946772201,
+       26.792191056384056
+      ],
+      "target_enu": [
+       39.99984347613395,
+       25.000125711477438
+      ]
+     },
+     {
+      "aligned_enu": [
+       39.886131660844825,
+       -20.15862619216918
+      ],
+      "enabled": true,
+      "id": "cp-06",
+      "label": "Platform 1 centre line",
+      "residual": {
+       "east_m": -0.1139935568333712,
+       "norm_m": 0.1954396123158628,
+       "north_m": -0.15875172774698143
+      },
+      "source_enu": [
+       36.21659871380174,
+       -18.46395691615505
+      ],
+      "target_enu": [
+       40.000125217678196,
+       -19.9998744644222
+      ]
+     },
+     {
+      "aligned_enu": [
+       44.95698055817206,
+       29.834176006949193
+      ],
+      "enabled": true,
+      "id": "cp-07",
+      "label": "East stairs, upper landing",
+      "residual": {
+       "east_m": -0.04280813464869482,
+       "norm_m": 0.17141456690929355,
+       "north_m": -0.16598318395729095
+      },
+      "source_enu": [
+       41.79055506269847,
+       31.528885334997582
+      ],
+      "target_enu": [
+       44.99978869282076,
+       30.000159190906484
+      ]
+     },
+     {
+      "aligned_enu": [
+       24.656010750143242,
+       12.841276968918963
+      ],
+      "enabled": false,
+      "id": "cp-08",
+      "label": "Pillar C-4 (mis-surveyed, excluded)",
+      "residual": {
+       "east_m": 4.656057707151035,
+       "norm_m": 5.132162743217868,
+       "north_m": -2.1587545137307753
+      },
+      "source_enu": [
+       21.299790793341256,
+       14.721022325004798
+      ],
+      "target_enu": [
+       19.999953042992207,
+       15.000031482649739
+      ]
+     }
+    ],
+    "rms_m": 0.15670797547785031,
+    "rotation_deg": 0.5701298602553508,
+    "used_points": 7,
+    "warnings": []
+   },
+   "saved": {
+    "control_points": [
+     {
+      "enabled": true,
+      "id": "cp-01",
+      "label": "West entrance threshold",
+      "source_x": 1113189.88,
+      "source_y": 5621524.46,
+      "target_lat": 45,
+      "target_lon": 10
+     },
+     {
+      "enabled": true,
+      "id": "cp-02",
+      "label": "Concourse, east end",
+      "source_x": 1113303.23,
+      "source_y": 5621523.32,
+      "target_lat": 45,
+      "target_lon": 10.001014625379758
+     },
+     {
+      "enabled": true,
+      "id": "cp-03",
+      "label": "South entrance",
+      "source_x": 1113245.81,
+      "source_y": 5621467.47,
+      "target_lat": 44.99964006694637,
+      "target_lon": 10.00050731268988
+     },
+     {
+      "enabled": true,
+      "id": "cp-04",
+      "label": "Annex kiosk corner",
+      "source_x": 1113359.55,
+      "source_y": 5621522.94,
+      "target_lat": 45,
+      "target_lon": 10.001521938069638
+     },
+     {
+      "enabled": true,
+      "id": "cp-05",
+      "label": "Elevator A door, 1F",
+      "source_x": 1113247.03,
+      "source_y": 5621559.44,
+      "target_lat": 45.00022495815852,
+      "target_lon": 10.00050731268988
+     },
+     {
+      "enabled": true,
+      "id": "cp-06",
+      "label": "Platform 1 centre line",
+      "source_x": 1113246.04,
+      "source_y": 5621495.33,
+      "target_lat": 44.999820033473185,
+      "target_lon": 10.00050731268988
+     },
+     {
+      "enabled": true,
+      "id": "cp-07",
+      "label": "East stairs, upper landing",
+      "source_x": 1113253.91,
+      "source_y": 5621566.15,
+      "target_lat": 45.00026994979022,
+      "target_lon": 10.000570726776115
+     },
+     {
+      "enabled": false,
+      "id": "cp-08",
+      "label": "Pillar C-4 (mis-surveyed, excluded)",
+      "source_x": 1113224.98,
+      "source_y": 5621542.340000001,
+      "target_lat": 45.00013497489511,
+      "target_lon": 10.00025365634494
+     }
+    ],
+    "max_residual_m": 0.2108593710353692,
+    "params": {
+     "rotation_rad": 0.00995064322539103,
+     "scale": 0.9989403996464727,
+     "tx_m": 3.5261686113786865,
+     "ty_m": -2.0751374769593283
+    },
+    "rms_m": 0.15670797547785031,
+    "saved_at_ms": 1796435581850,
+    "saved_by": "demo-operator",
+    "station_id": "sakuramachi-central",
+    "version": 1
+   },
+   "snap_audit": [
+    {
+     "distance_m": 1.267,
+     "entity_id": "FAC-9001",
+     "floor_code": "B1",
+     "level_id": "level-b1f",
+     "name": "Coin Lockers (legacy record)",
+     "outcome": "snapped",
+     "precision_m": 1,
+     "rflag": 0,
+     "target_id": "node:310"
+    },
+    {
+     "distance_m": null,
+     "entity_id": "FAC-9002",
+     "floor_code": "B1",
+     "level_id": "level-b1f",
+     "name": "Temporary Information Counter",
+     "outcome": "no_target_in_reach",
+     "precision_m": 1,
+     "rflag": 0,
+     "target_id": null
+    },
+    {
+     "distance_m": null,
+     "entity_id": "FAC-9003",
+     "floor_code": "M9",
+     "level_id": null,
+     "name": "Waiting Corner",
+     "outcome": "floor_unresolved",
+     "precision_m": 0.01,
+     "rflag": 0,
+     "target_id": null
+    },
+    {
+     "distance_m": 1.986,
+     "entity_id": "SHP-9001",
+     "floor_code": "F1",
+     "level_id": "level-1f",
+     "name": "Ekinaka Deli",
+     "outcome": "snapped",
+     "precision_m": 1,
+     "rflag": 2,
+     "target_id": "node:170"
+    },
+    {
+     "distance_m": 1.479,
+     "entity_id": "SHP-9002",
+     "floor_code": "F1",
+     "level_id": "level-1f-annex",
+     "name": "Annex Stationery",
+     "outcome": "snapped",
+     "precision_m": 1,
+     "rflag": 0,
+     "target_id": "unit:unit-annex-kiosk"
+    }
+   ]
+  }
+ },
+ "overrides": {
+  "aoba-north": [],
+  "sakuramachi-central": [
+   {
+    "actor": "demo-operator",
+    "asset_id": "ev-b",
+    "cleared_at_ms": null,
+    "cleared_by": null,
+    "created_at_ms": 1796435581864,
+    "expires_at_ms": 1796457181864,
+    "id": "ovr-5ad37012957d",
+    "kind": "outage",
+    "reason": "Door sensor fault reported by station staff",
+    "station_id": "sakuramachi-central",
+    "status": "out_of_service"
+   }
+  ]
+ },
+ "overlays": {
+  "aoba-north": {
+   "schema_version": 1,
+   "station_id": "aoba-north",
+   "generated_at": "2026-12-05T01:53:01Z",
+   "valid_until": "2026-12-05T01:58:01Z",
+   "outages": [],
+   "directions": [],
+   "congestion": [],
+   "operation_banners": [
+    {
+     "line_code": "AB",
+     "line_name": {
+      "ja": "青葉線",
+      "en": "Aoba Line"
+     },
+     "status": "normal",
+     "status_label": {
+      "ja": "平常運転",
+      "en": "Normal"
+     },
+     "message": {
+      "ja": "平常どおり運転しています",
+      "en": "Trains are running normally"
+     },
+     "updated_at": "2030-01-01 08:55"
+    },
+    {
+     "line_code": "MD",
+     "line_name": {
+      "ja": "緑が丘線",
+      "en": "Midorigaoka Line"
+     },
+     "status": "delayed",
+     "status_label": {
+      "ja": "遅延",
+      "en": "Delayed"
+     },
+     "message": {
+      "ja": "信号確認のため 10分程度の遅れが出ています",
+      "en": "Delays of about 10 minutes due to a signal check"
+     },
+     "updated_at": "2030-01-01 08:55"
+    }
+   ],
+   "upstream": {
+    "banners": "live",
+    "as_of": "2026-12-05T01:53:01Z"
+   }
+  },
+  "sakuramachi-central": {
+   "schema_version": 1,
+   "station_id": "sakuramachi-central",
+   "generated_at": "2026-12-05T01:53:01Z",
+   "valid_until": "2026-12-05T01:58:01Z",
+   "outages": [
+    {
+     "asset_id": "ev-b",
+     "status": "out_of_service",
+     "reason": "Door sensor fault reported by station staff",
+     "since": "2026-12-05T01:53:01Z",
+     "until": "2026-12-05T07:53:01Z",
+     "source": "ops_override"
+    }
+   ],
+   "directions": [],
+   "congestion": [],
+   "operation_banners": [
+    {
+     "line_code": "AB",
+     "line_name": {
+      "ja": "青葉線",
+      "en": "Aoba Line"
+     },
+     "status": "normal",
+     "status_label": {
+      "ja": "平常運転",
+      "en": "Normal"
+     },
+     "message": {
+      "ja": "平常どおり運転しています",
+      "en": "Trains are running normally"
+     },
+     "updated_at": "2030-01-01 08:55"
+    },
+    {
+     "line_code": "MD",
+     "line_name": {
+      "ja": "緑が丘線",
+      "en": "Midorigaoka Line"
+     },
+     "status": "delayed",
+     "status_label": {
+      "ja": "遅延",
+      "en": "Delayed"
+     },
+     "message": {
+      "ja": "信号確認のため 10分程度の遅れが出ています",
+      "en": "Delays of about 10 minutes due to a signal check"
+     },
+     "updated_at": "2030-01-01 08:55"
+    }
+   ],
+   "upstream": {
+    "banners": "live",
+    "as_of": "2026-12-05T01:53:01Z"
+   }
+  }
+ },
+ "audit": [
+  {
+   "action": "publish.succeeded",
+   "actor": "demo-operator",
+   "at_ms": 1796435581871,
+   "detail": {
+    "alignment_version": 1,
+    "directory_sha256": "a19aa90831235a66c6f398c4a57616d4cfd1ec0574a7e6a0a6a35f9b3a7fb602",
+    "facilities": 10,
+    "package_sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
+    "rms_mm": 426,
+    "snapped": 0,
+    "stores": 3,
+    "upstream": "live"
+   },
+   "hash": "3dabf29a7209ac8004f8d488ad01bcb421eadd4246a212feeb73eb08d7a4f773",
+   "prev_hash": "93c95b6c6e9fc9a3aaaa7e4577ad1d8648e9108b657c2336f95497e1848a3b70",
+   "seq": 8,
+   "station_id": "aoba-north"
+  },
+  {
+   "action": "alignment.saved",
+   "actor": "demo-operator",
+   "at_ms": 1796435581866,
+   "detail": {
+    "max_residual_mm": 605,
+    "points": 6,
+    "rms_mm": 426,
+    "version": 1
+   },
+   "hash": "93c95b6c6e9fc9a3aaaa7e4577ad1d8648e9108b657c2336f95497e1848a3b70",
+   "prev_hash": "167380de5cecad9fb10c6c1908c786f0aee59843e1526ba67df240857d5331d3",
+   "seq": 7,
+   "station_id": "aoba-north"
+  },
+  {
+   "action": "package.ingested",
+   "actor": "demo-operator",
+   "at_ms": 1796435581866,
+   "detail": {
+    "replaces": null,
+    "sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
+    "size_bytes": 5123
+   },
+   "hash": "167380de5cecad9fb10c6c1908c786f0aee59843e1526ba67df240857d5331d3",
+   "prev_hash": "81080289b6e042dceee020c6a1d31a286fd12be7e48104fcdc88a0155e630629",
+   "seq": 6,
+   "station_id": "aoba-north"
+  },
+  {
+   "action": "override.created",
+   "actor": "demo-operator",
+   "at_ms": 1796435581864,
+   "detail": {
+    "asset_id": "ev-b",
+    "kind": "outage",
+    "override_id": "ovr-5ad37012957d",
+    "reason": "Door sensor fault reported by station staff",
+    "status": "out_of_service",
+    "ttl_seconds": 21600
+   },
+   "hash": "81080289b6e042dceee020c6a1d31a286fd12be7e48104fcdc88a0155e630629",
+   "prev_hash": "7ca5c60b51be367f2caea5a987e8540eddc5c5ae3386f8353df15034bba57ccc",
+   "seq": 5,
+   "station_id": "sakuramachi-central"
+  },
+  {
+   "action": "publish.succeeded",
+   "actor": "demo-operator",
+   "at_ms": 1796435581858,
+   "detail": {
+    "alignment_version": 1,
+    "directory_sha256": "2c5fb314cfd45419809b0d276414c7f74b2f664be791415e5d7ed1cda173cbc7",
+    "facilities": 18,
+    "package_sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
+    "rms_mm": 157,
+    "snapped": 3,
+    "stores": 7,
+    "upstream": "live"
+   },
+   "hash": "7ca5c60b51be367f2caea5a987e8540eddc5c5ae3386f8353df15034bba57ccc",
+   "prev_hash": "bb00b6437fd7a33722af7838c907c2823e7b9d0cc81d845765fc420129f2048f",
+   "seq": 4,
+   "station_id": "sakuramachi-central"
+  },
+  {
+   "action": "alignment.saved",
+   "actor": "demo-operator",
+   "at_ms": 1796435581850,
+   "detail": {
+    "max_residual_mm": 211,
+    "points": 7,
+    "rms_mm": 157,
+    "version": 1
+   },
+   "hash": "bb00b6437fd7a33722af7838c907c2823e7b9d0cc81d845765fc420129f2048f",
+   "prev_hash": "62b22ea409f369c2f4afcc8128ca700b3f4b16f8342949b24c79109071a0b8e6",
+   "seq": 3,
+   "station_id": "sakuramachi-central"
+  },
+  {
+   "action": "station.maps_updated",
+   "actor": "demo-operator",
+   "at_ms": 1796435581850,
+   "detail": {
+    "fare_zones": 1,
+    "floor_codes": 3
+   },
+   "hash": "62b22ea409f369c2f4afcc8128ca700b3f4b16f8342949b24c79109071a0b8e6",
+   "prev_hash": "5fc6181f2da75db6cbb513b39784792950a131f5ca499ddbfad75810eba93925",
+   "seq": 2,
+   "station_id": "sakuramachi-central"
+  },
+  {
+   "action": "package.ingested",
+   "actor": "demo-operator",
+   "at_ms": 1796435581850,
+   "detail": {
+    "replaces": null,
+    "sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
+    "size_bytes": 14335
+   },
+   "hash": "5fc6181f2da75db6cbb513b39784792950a131f5ca499ddbfad75810eba93925",
+   "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+   "seq": 1,
+   "station_id": "sakuramachi-central"
+  }
+ ],
+ "catalog": {
+  "text": "{\n  \"catalog\": {\n    \"generated_at\": \"2026-12-05T01:53:01Z\",\n    \"schema_version\": 1,\n    \"stations\": [\n      {\n        \"anchor_e7\": [\n          100200000,\n          450000000\n        ],\n        \"bounds_e7\": [\n          100199836,\n          449999898,\n          100205302,\n          450002854\n        ],\n        \"directory_url\": \"stations/aoba-north/directory.json\",\n        \"name\": {\n          \"en\": \"Aoba North\",\n          \"ja\": \"青葉北\"\n        },\n        \"overlay_url\": \"stations/aoba-north/overlay.json\",\n        \"package\": {\n          \"content_hash\": \"sha256:b08a5827a7dc9c840ee8a282425ca9f709ac88b31dd59fc2acc41e586e86c27b\",\n          \"generated_at\": \"2030-01-01T00:00:00Z\",\n          \"schema_version\": \"1.1\",\n          \"sha256\": \"469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66\",\n          \"size_bytes\": 5123,\n          \"url\": \"packages/469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66.knznav\"\n        },\n        \"published_at\": \"2026-12-05T01:53:01Z\",\n        \"station_id\": \"aoba-north\"\n      },\n      {\n        \"anchor_e7\": [\n          100000000,\n          450000000\n        ],\n        \"bounds_e7\": [\n          100000000,\n          449996401,\n          100015219,\n          450002699\n        ],\n        \"directory_url\": \"stations/sakuramachi-central/directory.json\",\n        \"name\": {\n          \"en\": \"Sakuramachi Central\",\n          \"ja\": \"桜町中央\"\n        },\n        \"overlay_url\": \"stations/sakuramachi-central/overlay.json\",\n        \"package\": {\n          \"content_hash\": \"sha256:96fc3cc78f4a64bbed8ccdbe7a500234ea04f540ff82518551a2bd6b25c3d377\",\n          \"generated_at\": \"2029-12-31T00:00:00Z\",\n          \"schema_version\": \"1.1\",\n          \"sha256\": \"a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868\",\n          \"size_bytes\": 14335,\n          \"url\": \"packages/a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868.knznav\"\n        },\n        \"published_at\": \"2026-12-05T01:53:01Z\",\n        \"station_id\": \"sakuramachi-central\"\n      }\n    ]\n  },\n  \"signature\": {\n    \"algorithm\": \"ed25519\",\n    \"key_id\": \"f9e4ba1af14ea5e8\",\n    \"value\": \"1c03999c8e16c6093195fbc2076412cc3b9365191f6b9b69cc34eeb2b6e7c9d6187c3c46d7a2fe640c8fc2168eb7746e4a0f79c196c44a45f546fa53e77c3e03\"\n  }\n}",
+  "etag": "\"e4c8e9cebe127a6fa8a964dfb115847d68b1b47e5594c1d90e523689b7b292ed\"",
+  "cacheControl": "public, max-age=60, stale-while-revalidate=300, stale-if-error=86400"
+ }
+}

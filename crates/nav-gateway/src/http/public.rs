@@ -1,0 +1,80 @@
+//! The public surface: a health probe and the four CDN artifacts.
+//!
+//! Every route is a `GET` of a static object. There is no route that accepts
+//! a body, a query or a position: a client computes its routes on the device
+//! and has nothing to send here (ADR-04, ADR-05).
+
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+
+use super::{ApiError, AppState};
+use crate::store::ArtifactKey;
+
+/// `(method, path)` of everything reachable without a token.
+pub const ROUTES: [&str; 5] =
+    ["/healthz", "/cdn/catalog.json", "/cdn/stations/{station_id}/directory.json", "/cdn/stations/{station_id}/overlay.json", "/cdn/packages/{file}"];
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(ROUTES[0], get(healthz))
+        .route(ROUTES[1], get(catalog))
+        .route(ROUTES[2], get(directory))
+        .route(ROUTES[3], get(overlay))
+        .route(ROUTES[4], get(package))
+}
+
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    // Liveness plus the one thing an operator's probe wants to know. The
+    // gateway is healthy while degraded: that is the point of it.
+    ([(header::CACHE_CONTROL, "no-store")], Json(json!({ "status": "ok", "upstream": state.gateway.overall_upstream_status() })))
+}
+
+/// `If-None-Match` lists entity tags; `*` matches anything.
+fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').map(|tag| tag.trim().trim_start_matches("W/")).any(|tag| tag == "*" || tag == etag))
+}
+
+async fn serve(state: &AppState, key: Option<ArtifactKey>, headers: &HeaderMap) -> Response {
+    let Some(key) = key else {
+        return ApiError::not_found("no such artifact").into_response();
+    };
+    let artifact = match state.gateway.store().get(&key).await {
+        Ok(Some(artifact)) => artifact,
+        Ok(None) => return ApiError::not_found("no such artifact").into_response(),
+        Err(error) => {
+            tracing::error!(%error, path = key.path(), "snapshot store read failed");
+            return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the gateway could not read the artifact").into_response();
+        }
+    };
+    let caching = [
+        (header::CACHE_CONTROL, HeaderValue::from_static(key.cache_control())),
+        (header::ETAG, HeaderValue::from_str(&artifact.etag).unwrap_or_else(|_| HeaderValue::from_static("\"\""))),
+    ];
+    if matches_etag(headers, &artifact.etag) {
+        return (StatusCode::NOT_MODIFIED, caching).into_response();
+    }
+    (caching, [(header::CONTENT_TYPE, key.content_type()), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], artifact.bytes).into_response()
+}
+
+async fn catalog(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve(&state, Some(ArtifactKey::Catalog), &headers).await
+}
+
+async fn directory(State(state): State<AppState>, Path(station_id): Path<String>, headers: HeaderMap) -> Response {
+    serve(&state, ArtifactKey::directory(&station_id), &headers).await
+}
+
+async fn overlay(State(state): State<AppState>, Path(station_id): Path<String>, headers: HeaderMap) -> Response {
+    serve(&state, ArtifactKey::overlay(&station_id), &headers).await
+}
+
+async fn package(State(state): State<AppState>, Path(file): Path<String>, headers: HeaderMap) -> Response {
+    serve(&state, file.strip_suffix(".knznav").and_then(ArtifactKey::package), &headers).await
+}
