@@ -585,7 +585,7 @@ impl Gateway {
         let snapshot = self.repo.upstream_snapshot(station_id).await?;
         let stale = self.upstream_health(station_id).status == HealthStatus::Degraded;
         let banners = snapshot.as_ref().map(|s| Banners { operations: &s.data.operations, as_of_ms: s.operations_at_ms, stale });
-        let doc = overlay::build(station_id, stamp.generated_at_ms, stamp.seq, self.config.overlay_ttl.as_millis() as i64, &overrides, banners);
+        let doc = overlay::build(station_id, now_ms, stamp, self.config.overlay_ttl.as_millis() as i64, &overrides, banners);
         // The stamp is recorded before the bytes go out: a failed store write
         // then only skips a number, while the reverse order could reissue one.
         self.repo.put_overlay_stamp(station_id, stamp).await?;

@@ -271,6 +271,40 @@ async fn overlay_seq_survives_a_restart_onto_an_empty_store() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// S-1: after the clock steps back by more than an override's TTL, the
+/// overlay's `generated_at` stays ahead of the wall clock to keep the order,
+/// but a fresh override is still judged against the wall clock: an elevator
+/// reported out of service a moment ago is in the published overlay.
+#[tokio::test]
+async fn an_override_created_after_a_backward_clock_step_is_published() {
+    let h = Harness::start().await;
+    let pkg = download_package(&h, SAKURAMACHI_CENTRAL).await;
+    let before: Value = serde_json::from_slice(&overlay_bytes(&h, SAKURAMACHI_CENTRAL).await).unwrap();
+    let before_at = knz_core::time::parse_rfc3339(before["generated_at"].as_str().unwrap()).unwrap();
+    let before_seq = before["overlay_seq"].as_u64().unwrap();
+
+    // Two hours back: further than the override's one-hour TTL.
+    h.clock.advance_ms(-2 * 60 * 60 * 1_000);
+    let now = h.clock.now_ms();
+    put_out_of_service(&h, "ev-a", "Door fault").await;
+
+    let bytes = overlay_bytes(&h, SAKURAMACHI_CENTRAL).await;
+    let after: Value = serde_json::from_slice(&bytes).unwrap();
+    let outages = after["outages"].as_array().unwrap();
+    assert_eq!(outages.len(), 1, "the new override is in force: {after}");
+    assert_eq!(outages[0]["asset_id"], "ev-a");
+    assert_eq!(outages[0]["status"], "out_of_service");
+    assert!(after["overlay_seq"].as_u64().unwrap() > before_seq, "overlay_seq still increments");
+    assert!(knz_core::time::parse_rfc3339(after["generated_at"].as_str().unwrap()).unwrap() > before_at, "generated_at still moves forward");
+    let valid_until = knz_core::time::parse_rfc3339(after["valid_until"].as_str().unwrap()).unwrap();
+    let ttl_ms = nav_gateway::config::PipelineConfig::default().overlay_ttl.as_millis() as i64;
+    assert_eq!(valid_until, now + ttl_ms, "validity runs from the wall clock, not the nudged stamp");
+
+    let mut session = NavSession::new(pkg.clone());
+    assert!(session.apply_overlay_json(&bytes).unwrap().applied);
+    assert!(session.mask().is_server_blocked(pkg.graph().resolve_asset("ev-a").unwrap()));
+}
+
 #[tokio::test]
 async fn overrides_are_validated_against_the_package() {
     let h = Harness::start().await;
