@@ -38,9 +38,7 @@ import kotlinx.coroutines.delay
 @Composable
 fun TopBar(lang: Lang, stationName: String, onMenu: () -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
-        Box(Modifier.material(RoundedCornerShape(50))) {
-            GlyphButton("☰", Str.menu.get(lang), onClick = onMenu)
-        }
+        MenuButton(lang, onMenu)
         Column(
             Modifier
                 .weight(1f)
@@ -51,6 +49,14 @@ fun TopBar(lang: Lang, stationName: String, onMenu: () -> Unit, onSearch: () -> 
             Text("⌕  " + Str.searchPlaceholder.get(lang), style = SnText.body, color = SnColor.ink2, maxLines = 1)
             Text(stationName, style = SnText.caption, color = SnColor.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+    }
+}
+
+/** The round ☰ that opens the menu drawer: in the top bar, and beside the nav banner while navigating. */
+@Composable
+fun MenuButton(lang: Lang, onMenu: () -> Unit, modifier: Modifier = Modifier) {
+    Box(modifier.material(RoundedCornerShape(50))) {
+        GlyphButton("☰", Str.menu.get(lang), onClick = onMenu)
     }
 }
 

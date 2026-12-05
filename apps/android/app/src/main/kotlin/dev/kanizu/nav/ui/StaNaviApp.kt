@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -141,13 +142,18 @@ fun StaNaviApp(vm: StationViewModel) {
                 Modifier.align(Alignment.TopCenter).fillMaxWidth().onSizeChanged { topPx = it.height }.statusBarsPadding().padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
                 verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
             ) {
+                val openMenu = { scope.launch { drawer.open() }; Unit }
                 if (nav != null) {
                     val guidance = nav.plan.guidance
                     val stepIndex = guidance?.let { RouteGeometry.stepAt(it, nav.walk.progressM) } ?: 0
                     val step = guidance?.steps?.getOrNull(stepIndex)
-                    NavBanner(step, (step?.cumulativeM ?: 0.0) - nav.walk.progressM, nav.arrived, nav.destination, lang)
+                    // The menu stays where the top bar had it: the demo walk's pause and resume live in the drawer.
+                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                        MenuButton(lang, onMenu = openMenu)
+                        NavBanner(step, (step?.cumulativeM ?: 0.0) - nav.walk.progressM, nav.arrived, nav.destination, lang, Modifier.weight(1f))
+                    }
                 } else {
-                    TopBar(lang, info?.name?.get(lang).orEmpty(), onMenu = { scope.launch { drawer.open() } }, onSearch = { controller?.openSearch() })
+                    TopBar(lang, info?.name?.get(lang).orEmpty(), onMenu = openMenu, onSearch = { controller?.openSearch() })
                 }
                 if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
                 error?.let {

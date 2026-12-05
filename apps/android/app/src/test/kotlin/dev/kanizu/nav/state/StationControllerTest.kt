@@ -18,7 +18,9 @@ class StationControllerTest {
     private val session = FakeSession()
     private val map = FakeMap()
     private var clock = 1_000L
-    private val controller = StationController(session) { clock }.also {
+    /** The map host: counts the frames the controller asks for. */
+    private var renders = 0
+    private val controller = StationController(session, requestRender = { renders++ }) { clock }.also {
         it.map = map
         it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.Ja)
     }
@@ -165,5 +167,71 @@ class StationControllerTest {
         assertEquals(listOf("poi-cafe"), (controller.state.value.phase as Phase.Search).results.map { it.poiId })
         controller.setQuery("")
         assertNull(session.calls.drop(session.calls.indexOfLast { it.first == "search.query" } + 1).firstOrNull { it.first == "search.query" })
+    }
+
+    /** Asserts that [action] asked the host for at least one frame after its last map or mirrored session call. */
+    private fun assertRedraws(what: String, action: () -> Unit) {
+        renders = 0
+        val callsBefore = map.calls.size + session.calls.size
+        action()
+        assertTrue("$what made calls", map.calls.size + session.calls.size > callsBefore)
+        assertTrue("$what requests a frame", renders > 0)
+    }
+
+    @Test
+    fun every_map_change_wakes_the_render_loop() {
+        assertRedraws("a floor change") { controller.setFloor(0) }
+        assertRedraws("2D/3D") { controller.setMapMode(true) }
+        assertRedraws("selecting a place") { controller.selectPoi("poi-cafe") }
+        assertRedraws("directions") { controller.directions(cafe) }
+        assertRedraws("a profile switch") { controller.setProfile(RouteProfile.StepFree) }
+        assertRedraws("starting navigation") { controller.startNav() }
+        assertRedraws("a walk step") { controller.tick(0.2) }
+        assertRedraws("the overview") { controller.setFollowing(false) }
+        assertRedraws("ending navigation") { controller.endNav() }
+        assertRedraws("moving the start point") { controller.resetHome() }
+        // A search touches neither the route nor the map: nothing to redraw.
+        renders = 0
+        controller.setQuery("caf")
+        assertEquals(0, renders)
+    }
+
+    @Test
+    fun a_route_change_in_the_session_alone_still_redraws() {
+        controller.directions(cafe)
+        // route.clear goes to the session, which the map mirrors: the frame must be asked for all the same.
+        renders = 0
+        val mapCalls = map.calls.size
+        controller.openSearch()
+        assertEquals(mapCalls, map.calls.size)
+        assertTrue(renders > 0)
+    }
+
+    @Test
+    fun opening_search_from_a_preview_drops_the_previewed_route() {
+        controller.directions(cafe)
+        controller.openSearch()
+        assertEquals(1, session.count("route.clear"))
+        assertTrue(controller.state.value.phase is Phase.Search)
+        controller.back()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        // Search from anywhere else has no route to drop.
+        controller.openSearch()
+        assertEquals(1, session.count("route.clear"))
+    }
+
+    @Test
+    fun a_zero_length_route_arrives_at_once() {
+        val exit = controller.state.value.pois.first { it.poiId == "poi-exit" }
+        controller.directions(exit)
+        controller.startNav()
+        val nav = controller.state.value.phase as Phase.Navigating
+        assertEquals(0.0, nav.walk.totalM, 0.0)
+        assertTrue(nav.arrived)
+        // The walk clock stops instead of ticking forever on a trip that never moves.
+        controller.tick(0.2)
+        assertFalse((controller.state.value.phase as Phase.Navigating).walk.playing)
+        controller.endNav()
+        assertEquals(Phase.Browse, controller.state.value.phase)
     }
 }

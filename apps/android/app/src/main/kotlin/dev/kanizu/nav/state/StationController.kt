@@ -77,9 +77,14 @@ data class Toast(val id: Int, val text: L10n)
  * goes through two [JsonCaller]s, so it runs against fakes in unit tests.
  * Call it from one thread (the UI thread); session calls take well under the
  * 5 ms the core is held to.
+ *
+ * The map draws nothing new once it settles until asked, so every map call and
+ * every session call the map mirrors (the route, the traveller) ends in
+ * [requestRender]: see [mapCall] and [mirrored].
  */
 class StationController(
     private val session: JsonCaller,
+    private val requestRender: () -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val _state = MutableStateFlow(UiState())
@@ -108,7 +113,11 @@ class StationController(
 
     // ── Browse, search, detail ───────────────────────────────────────────
 
-    fun openSearch() = setQuery("")
+    /** Leaving a route preview for search drops the previewed route, as the web app does. */
+    fun openSearch() {
+        if (state.value.phase is Phase.Preview) clearRoute()
+        setQuery("")
+    }
 
     fun setQuery(query: String) {
         val s = state.value
@@ -138,15 +147,11 @@ class StationController(
     fun onMapTap(xPt: Float, yPt: Float) {
         val s = state.value
         if (s.phase is Phase.Navigating || s.phase is Phase.Preview) return
-        val pick = map?.let { m ->
-            runCatching {
-                decode<PickResult>(m.call("map.pick", buildJsonObject {
-                    put("x_pt", xPt)
-                    put("y_pt", yPt)
-                    put("select", !s.teleportArmed)
-                }.toString()))
-            }.getOrNull()
-        } ?: return
+        val pick = mapCall("map.pick", buildJsonObject {
+            put("x_pt", xPt)
+            put("y_pt", yPt)
+            put("select", !s.teleportArmed)
+        })?.let { runCatching { decode<PickResult>(it) }.getOrNull() } ?: return
         val hit = pick.hit
         if (s.teleportArmed) {
             if (hit == null) return
@@ -225,7 +230,7 @@ class StationController(
             put("now_unix_ms", now())
             put("guidance", guidance)
         }
-        return runCatching { decode<RoutePlan>(session.call("route.plan", payload.toString())) }.getOrNull()
+        return runCatching { decode<RoutePlan>(mirrored("route.plan", payload)) }.getOrNull()
     }
 
     private fun JsonObjectBuilder.origin(s: UiState) {
@@ -313,10 +318,10 @@ class StationController(
 
     private fun scrub(progressM: Double) {
         val result = runCatching {
-            decode<PositionResult>(session.call("position.scrub", buildJsonObject {
+            decode<PositionResult>(mirrored("position.scrub", buildJsonObject {
                 put("progress_m", progressM)
                 put("timestamp_ms", timestamp())
-            }.toString()))
+            }))
         }.getOrNull() ?: return
         _state.update { s ->
             val phase = s.phase as? Phase.Navigating
@@ -353,7 +358,9 @@ class StationController(
         mapCall("map.set_floor", buildJsonObject { put("floor", floor) })
     }
 
-    fun setMapMode(threeD: Boolean) = mapCall("map.set_mode", buildJsonObject { put("mode", if (threeD) "oblique_3d" else "plan_2d") })
+    fun setMapMode(threeD: Boolean) {
+        mapCall("map.set_mode", buildJsonObject { put("mode", if (threeD) "oblique_3d" else "plan_2d") })
+    }
 
     // ── The demo traveller ───────────────────────────────────────────────
 
@@ -367,10 +374,10 @@ class StationController(
     /** Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does. */
     private fun pinAt(at: JsonObject): Boolean {
         val result = runCatching {
-            decode<PositionResult>(session.call("position.pin", buildJsonObject {
+            decode<PositionResult>(mirrored("position.pin", buildJsonObject {
                 put("at", at)
                 put("timestamp_ms", timestamp())
-            }.toString()))
+            }))
         }.getOrNull() ?: return false
         _state.update { it.copy(here = result.estimate ?: it.here) }
         return result.estimate != null
@@ -385,12 +392,17 @@ class StationController(
     private fun toast(text: L10n) = _state.update { it.copy(toast = Toast(++toastId, text)) }
 
     private fun clearRoute() {
-        runCatching { session.call("route.clear", "") }
+        runCatching { mirrored("route.clear", null) }
     }
 
-    private fun mapCall(method: String, payload: JsonObject?) {
-        val m = map ?: return
-        runCatching { m.call(method, payload?.toString() ?: "") }
+    /** A session call whose effect the map shows (the route, the traveller's position). */
+    private fun mirrored(method: String, payload: JsonObject?): String =
+        session.call(method, payload?.toString() ?: "").also { requestRender() }
+
+    /** Best-effort: returns null when there is no map or the call failed. */
+    private fun mapCall(method: String, payload: JsonObject?): String? {
+        val m = map ?: return null
+        return runCatching { m.call(method, payload?.toString() ?: "") }.getOrNull().also { requestRender() }
     }
 
     private inline fun <reified T> decode(json: String): T = KnzJson.decodeFromString(json)

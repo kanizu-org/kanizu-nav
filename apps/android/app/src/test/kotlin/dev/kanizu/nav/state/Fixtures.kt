@@ -35,6 +35,15 @@ const val POIS_JSON = """
  {"poi_id":"poi-staff","name":{"ja":"事務室","en":"Office"},"category":"room","level_id":"level-1f","hidden":true}]
 """
 
+/** What `route.plan` guides when the destination is the traveller's own node: start and arrive, no distance. */
+const val ZERO_LENGTH_GUIDANCE_JSON = """
+{"cumulative_m":[0.0],
+ "points":[{"level":1,"xyz":[0.0,0.0,0.0]}],
+ "steps":[
+  {"instruction":{"ja":"現在地から出発","en":"Start from your location"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"}]}
+"""
+
 fun estimateJson(x: Double, y: Double, seq: Long) =
     """{"xyz":[$x,$y,0.0],"level_id":"level-1f","floor_short_name":"1F","seq":$seq,"accuracy_m":1.5,"tier":"manual"}"""
 
@@ -51,9 +60,12 @@ class FakeSession(var stepFreeRefused: Boolean = false) : JsonCaller {
             "route.plan" -> {
                 val profile = body!!["profile"]!!.jsonPrimitive.content
                 val guided = body["guidance"]?.jsonPrimitive?.content != "false"
+                // The traveller starts at the exit, so a route there has no length.
+                val toExit = body["to"]!!.jsonObject["poi_id"]?.jsonPrimitive?.content == "poi-exit"
+                val (distance, guidance) = if (toExit) 0.0 to ZERO_LENGTH_GUIDANCE_JSON else 70.0 to GUIDANCE_JSON
                 when {
                     profile == "step_free" && stepFreeRefused -> """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"""
-                    else -> """{"outcome":"route","distance_m":70.0,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"}${if (guided) ",\"guidance\":$GUIDANCE_JSON" else ""}}"""
+                    else -> """{"outcome":"route","distance_m":$distance,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"}${if (guided) ",\"guidance\":$guidance" else ""}}"""
                 }
             }
             "position.scrub" -> {

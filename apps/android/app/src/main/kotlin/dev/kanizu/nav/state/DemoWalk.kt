@@ -11,11 +11,13 @@ data class DemoWalk(
     val playing: Boolean = false,
     val speed: Float = 1f,
 ) {
-    val arrived: Boolean get() = totalM > 0 && progressM >= totalM
+    /** At the end of the route. A zero-length route (the destination is where the traveller stands) starts there. */
+    val arrived: Boolean get() = progressM >= totalM
 
     /** Moves on by `dtS` seconds when playing; stops at the destination. */
     fun advance(dtS: Double): DemoWalk {
-        if (!playing || arrived || dtS <= 0 || !dtS.isFinite()) return this
+        if (arrived) return if (playing) copy(playing = false) else this
+        if (!playing || dtS <= 0 || !dtS.isFinite()) return this
         val next = (progressM + WALK_MPS * speed * dtS.coerceAtMost(MAX_STEP_S)).coerceAtMost(totalM)
         return copy(progressM = next, playing = next < totalM)
     }

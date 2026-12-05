@@ -33,14 +33,23 @@ import java.util.Locale
  * Owns the native handles of the station on show — package, session, map —
  * and the [MapHost] that draws it. A package switch builds the new set off the
  * main thread (opening verifies every byte, and the map decodes the meshes),
- * then swaps it in on the main thread and frees the old one there.
+ * then swaps it in on the main thread and frees the old one there. The latest
+ * pick wins: a set built for a superseded or cancelled pick is freed unused.
  */
 class StationViewModel(app: Application) : AndroidViewModel(app) {
     val mapHost = MapHost()
 
-    private class Loaded(val entry: PackageEntry, val pkg: KnzPackage, val session: KnzSession, val map: KnzMap, val catalog: List<LabelInfo>, val controller: StationController)
+    private class Loaded(val entry: PackageEntry, val pkg: KnzPackage, val session: KnzSession, val map: KnzMap, val catalog: List<LabelInfo>, val controller: StationController) : AutoCloseable {
+        /** Frees a set the host never took. Once installed, the host owns [map] and the rest is freed in [install]'s order. */
+        override fun close() {
+            map.close()
+            session.close()
+            pkg.close()
+        }
+    }
 
     private var loaded: Loaded? = null
+    private val loads = LatestLoad<Loaded>(viewModelScope, Dispatchers.Default)
 
     private val _controller = MutableStateFlow<StationController?>(null)
     val controller: StateFlow<StationController?> = _controller
@@ -80,26 +89,29 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun open(entry: PackageEntry) {
-        viewModelScope.launch {
-            val next = runCatching { withContext(Dispatchers.Default) { build(entry) } }
-                .onFailure { Log.e(TAG, "cannot open ${entry.title}", it) }
-                .getOrElse {
-                    _error.value = it.message
-                    return@launch
-                }
-            val old = loaded
-            loaded = next
-            // The old map is detached and freed by the host before anything of the old set goes.
-            mapHost.setMap(next.map)
-            old?.let {
-                it.session.close()
-                it.pkg.close()
-            }
-            _catalog.value = next.catalog
-            _current.value = entry
-            _error.value = null
-            _controller.value = next.controller
+        loads.start(
+            build = { build(entry) },
+            install = ::install,
+            failed = {
+                Log.e(TAG, "cannot open ${entry.title}", it)
+                _error.value = it.message
+            },
+        )
+    }
+
+    private fun install(next: Loaded) {
+        val old = loaded
+        loaded = next
+        // The old map is detached and freed by the host before anything of the old set goes.
+        mapHost.setMap(next.map)
+        old?.let {
+            it.session.close()
+            it.pkg.close()
         }
+        _catalog.value = next.catalog
+        _current.value = next.entry
+        _error.value = null
+        _controller.value = next.controller
     }
 
     private fun build(entry: PackageEntry): Loaded {
@@ -113,7 +125,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
             val catalog = KnzJson.decodeFromString<LabelCatalog>(map.call("map.labels_catalog", "")).labels
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")
-            val controller = StationController(session).also {
+            val controller = StationController(session, requestRender = mapHost::requestRender).also {
                 it.map = map
                 it.load(info, pois, lang)
             }
@@ -160,25 +172,28 @@ object Packages {
 
     /**
      * Copies the fixtures out of the APK (a package is memory-mapped from a
-     * file), replacing any copy not stamped with the installed APK's update time.
+     * file), replacing any copy whose sidecar stamp is not the installed APK's
+     * update time. A sidecar file, not the copy's mtime: filesystems round or
+     * refuse mtimes, and a mismatch would recopy on every launch.
      */
     private fun installBundled(context: Context): List<File> {
         val names = context.assets.list(FIXTURES).orEmpty().filter { it.endsWith(".knznav") }.sorted()
         val dir = File(context.filesDir, FIXTURES).apply { mkdirs() }
-        val installed = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
         return names.map { name ->
             val target = File(dir, name)
-            if (!target.exists() || target.lastModified() != installed) {
+            val stamp = File(dir, "$name.stamp")
+            if (!target.exists() || runCatching { stamp.readText() }.getOrNull() != installed) {
                 // A unique temp file and an atomic move keep concurrent refreshes from tripping over each other.
                 val tmp = File.createTempFile(name, ".tmp", dir)
                 try {
                     context.assets.open("$FIXTURES/$name").use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                    // Stamp the copy with the APK's install time so clock changes can't cause recopies or stale copies.
-                    tmp.setLastModified(installed)
                     Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
                 } finally {
                     tmp.delete()
                 }
+                // Stamped only once the copy is in place: a crash in between recopies rather than trusting a stale file.
+                stamp.writeText(installed)
             }
             target
         }

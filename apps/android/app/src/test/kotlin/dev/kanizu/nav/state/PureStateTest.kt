@@ -22,6 +22,16 @@ class DemoWalkTest {
     }
 
     @Test
+    fun a_zero_length_walk_has_arrived_and_stops_playing() {
+        val walk = DemoWalk(totalM = 0.0, playing = true)
+        assertTrue(walk.arrived)
+        val next = walk.advance(0.1)
+        assertTrue(next.arrived)
+        assertFalse(next.playing)
+        assertEquals(next, next.advance(0.1))
+    }
+
+    @Test
     fun paused_late_or_broken_frames_do_not_move_the_traveller_far() {
         val paused = DemoWalk(totalM = 100.0, playing = false)
         assertEquals(paused, paused.advance(1.0))
