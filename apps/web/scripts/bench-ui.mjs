@@ -326,7 +326,7 @@ async function waitInteractive(page, timeout = 30000) {
 async function expandSheet(page, to = 'full') {
   const sheet = page.locator('.sn-sheet');
   if (!(await sheet.count())) return false;
-  const handle = page.locator('.sn-sheet__handle');
+  const handle = page.locator('.sn-sheet__handle[role="slider"]');
   for (let i = 0; i < 3 && (await sheet.getAttribute('data-detent')) !== to; i++) {
     await handle.focus();
     await page.keyboard.press(to === 'peek' ? 'ArrowDown' : 'ArrowUp');
@@ -408,24 +408,30 @@ async function toggleView(page, to) {
   return checked == null || checked === 'true';
 }
 
-/** Which view the map shows now, or null when the target has no 2D/3D control. */
 /**
- * Guidance progress as a number, or null when none is shown: the scrubber value (main), the
- * read-only progress bar's aria-valuenow (#19 auto-walk), else the "i/n" step counter.
+ * Guidance progress, or null when none is shown. `metres` is true for the scrubber (0.1 m) and the
+ * read-only progress bar (#19 auto-walk; its fill width is a 2-decimal percent of the route, finer
+ * than the whole-metre aria-valuenow); the "i/n" step counter is coarse.
  */
 const walkProgress = (page) =>
   page.evaluate(() => {
     const r = document.querySelector('.sn-scrubber__input, input[type="range"][aria-label="Route progress"], input[type="range"][aria-label="経路の進み具合"]');
-    if (r) return Number(r.value);
+    if (r) return { v: Number(r.value), metres: true, src: 'scrubber' };
     const bar = document.querySelector('.sn-nav-progress[role="progressbar"]');
-    if (bar?.hasAttribute('aria-valuenow')) return Number(bar.getAttribute('aria-valuenow'));
+    if (bar?.hasAttribute('aria-valuenow')) {
+      const fill = parseFloat(bar.querySelector('.sn-nav-progress__fill')?.style.width ?? '');
+      const max = Number(bar.getAttribute('aria-valuemax'));
+      const v = Number.isFinite(fill) && max > 0 ? (fill / 100) * max : Number(bar.getAttribute('aria-valuenow'));
+      return { v: Math.round(v * 100) / 100, metres: true, src: 'progress bar' };
+    }
     for (const el of document.querySelectorAll('.sn-sub')) {
       const m = /^(\d+)\/(\d+)$/.exec(el.textContent?.trim() ?? '');
-      if (m) return Number(m[1]);
+      if (m) return { v: Number(m[1]), metres: false, src: 'step counter' };
     }
     return null;
   });
 
+/** Which view the map shows now, or null when the target has no 2D/3D control. */
 async function currentView(page) {
   const radio = page.getByRole('radio', { name: RX.view3d }).first();
   if (await radio.count()) return (await radio.getAttribute('aria-checked')) === 'true' ? '3d' : '2d';
@@ -758,7 +764,7 @@ const SCENARIOS = [
         if (!start) skip('no Start button');
         await start.click();
         const ctl = await find(page.getByRole('button', { name: RX.walkControl }), 4000);
-        if (!ctl && (await walkProgress(page)) == null) throw new Error('guidance sheet did not open');
+        if (!ctl && !(await walkProgress(page))) throw new Error('guidance sheet did not open');
         navOn = true;
       });
       const reroute = async () => {
@@ -780,17 +786,31 @@ const SCENARIOS = [
       });
       await s.check('Demo Walk runs for 3 s, then rewinds', async () => {
         // Pre-#19: a Demo walk button on the guidance sheet. Post-#19: the walk may already be running
-        // (Pause shown) or auto-walk with the player controls in the menu — then require visible progress.
+        // (Pause shown) or auto-walk with the player controls in the menu. Every path must show the
+        // traveller advancing: >= 0.25 m on a metre signal over 3 s (a 1x walk covers ~4 m, less on a
+        // slow software renderer because frame dt is capped), or a step advance within 15 s when only
+        // the coarse "i/n" counter is shown.
         const walk = await find(page.getByRole('button', { name: RX.demoWalk }), 1500);
         const running = walk ? null : await find(page.getByRole('button', { name: RX.pause }), 500);
-        const before = await walkProgress(page);
-        if (!walk && !running && before == null) skip('no Demo walk control or walk progress (guidance ended)');
+        if (!walk && !running && !(await walkProgress(page))) skip('no Demo walk control or walk progress (guidance ended)');
         if (walk) await walk.click();
-        await page.waitForTimeout(3000);
-        if (!walk && !running) {
-          const after = await walkProgress(page);
-          if (after == null || !(after > before)) throw new Error(`auto-walk progress did not advance (${before} → ${after})`);
+        const before = await walkProgress(page);
+        if (!before) throw new Error('no guidance progress signal to measure the walk against');
+        let after = before;
+        if (before.metres) {
+          await page.waitForTimeout(3000);
+          after = await walkProgress(page);
+          if (!after || after.src !== before.src || !(after.v - before.v >= 0.25)) {
+            throw new Error(`traveller did not advance over 3 s (${before.src} ${before.v} → ${after ? `${after.src} ${after.v}` : 'gone'})`);
+          }
+        } else {
+          for (const t0 = Date.now(); Date.now() - t0 < 15000 && after && after.v <= before.v; ) {
+            await page.waitForTimeout(250);
+            after = await walkProgress(page);
+          }
+          if (!after || !(after.v > before.v)) throw new Error(`step counter did not advance in 15 s (${before.v} → ${after?.v ?? 'gone'})`);
         }
+        const advanced = `${before.src} ${before.v} → ${after.v}`;
         const pause = await find(page.getByRole('button', { name: RX.pause }), 500);
         if (pause) await pause.click();
         // Tapping the first step rewinds guidance, so the remaining elevator steps can be rerouted again.
@@ -801,8 +821,8 @@ const SCENARIOS = [
           await first.click();
           await nextPaint(page);
         }
-        const how = walk ? 'walked' : running ? 'already walking' : 'auto-walk advanced';
-        return pause ? `${how}, paused, rewound` : `${how} to the end`;
+        const how = walk ? 'walked' : running ? 'already walking' : 'auto-walk';
+        return `${how} (${advanced})${pause ? ', paused, rewound' : ''}`;
       });
       await s.check('reroute until no elevator is left → NoRouteCard, never stairs', async () => {
         if (!navOn) skip('guidance not running');
@@ -1166,26 +1186,38 @@ const SCENARIOS = [
         return `sheet ${before} → ${after} while panning`;
       });
       await s.check('orbit drag while the sheet spring is in flight', async () => {
-        const p0 = await canvasPoint(page, 0.25, 0.3);
-        if (!p0) throw new Error('no exposed canvas area to orbit');
-        const { x, y } = p0;
         let detentFrom = null;
         if (hasSheet) {
           // The handle (inside .sn-sheet__grab) owns tabIndex and the detent keys; start a spring
           // with the key that can move from the current detent, then orbit through it.
           detentFrom = await page.locator('.sn-sheet').getAttribute('data-detent');
-          await page.locator('.sn-sheet__handle').focus();
+          await page.locator('.sn-sheet__handle[role="slider"]').focus();
           await page.keyboard.press(detentFrom === 'peek' ? 'ArrowUp' : 'ArrowDown');
         } else {
           const c = await find(page.getByRole('button', { name: RX.collapse }), 800);
           if (c) await c.click();
         }
-        await page.keyboard.down('Shift');
-        await page.mouse.move(x, y);
-        await page.mouse.down();
-        for (let k = 0; k < 30; k++) await page.mouse.move(x + k * 6, y + Math.sin(k / 4) * 20);
-        await page.mouse.up();
-        await page.keyboard.up('Shift');
+        // Markers are DOM buttons over the canvas and still drift while the map settles from the pan
+        // above, so a picked point can be covered by the time the button goes down. Record what the
+        // pointerdown actually hit and re-drag (at most 3 times) until the drag starts on the canvas.
+        let onCanvas = false;
+        for (let attempt = 0; attempt < 3 && !onCanvas; attempt++) {
+          const p0 = await canvasPoint(page, 0.25, 0.3);
+          if (!p0) throw new Error('no exposed canvas area to orbit');
+          const { x, y } = p0;
+          await page.evaluate(() => {
+            window.__benchDownOnCanvas = null;
+            addEventListener('pointerdown', (e) => (window.__benchDownOnCanvas = e.target instanceof HTMLCanvasElement), { capture: true, once: true });
+          });
+          await page.keyboard.down('Shift');
+          await page.mouse.move(x, y);
+          await page.mouse.down();
+          for (let k = 0; k < 30; k++) await page.mouse.move(x + k * 6, y + Math.sin(k / 4) * 20);
+          await page.mouse.up();
+          await page.keyboard.up('Shift');
+          onCanvas = await page.evaluate(() => window.__benchDownOnCanvas === true);
+        }
+        if (!onCanvas) throw new Error('3 orbit drags in a row started on an overlay, not the canvas');
         for (let k = 0; k < 4; k++) await page.mouse.wheel(0, k % 2 ? 160 : -160);
         await page.waitForTimeout(700);
         if (!hasSheet) {

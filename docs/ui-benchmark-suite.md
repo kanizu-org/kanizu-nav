@@ -126,7 +126,7 @@ Each scenario starts from a fresh app state (web: a new browser context with emp
 | --- | --- |
 | Start Step-free guidance | The guidance sheet opens with Demo Walk available. |
 | Live elevator reroute | A reroute notice names the new elevator, or the planner shows the no-route card. |
-| Demo Walk | Demo Walk runs and pauses. |
+| Demo Walk | The traveller advances (route progress grows by at least 0.25 m over 3 s, whether the walk was started by a button or auto-walk), then pauses. |
 | NoRouteCard, never stairs | The no-step-free-route card appears, offering staff assistance, and no stairs route is shown. |
 
 ### BM-06 — Rapid Store Page switching (×10 hops)
