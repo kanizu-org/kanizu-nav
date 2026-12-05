@@ -36,7 +36,8 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
     val layouts = remember(catalog, lang) { HashMap<Int, Pair<TextLayoutResult, TextLayoutResult?>>() }
     Canvas(modifier) {
         frame ?: return@Canvas
-        val dot = frame.position?.let { Offset(pt(it.xPt), pt(it.yPt)) }
+        // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
+        val dot = frame.position?.takeIf { it.onScreen && it.floorShown }?.let { Offset(pt(it.xPt), pt(it.yPt)) }
         val dotClearance = DOT_CLEARANCE_PT.dp.toPx()
         for (label in frame.labels.asReversed()) {
             val info = catalog.getOrNull(label.labelId) ?: continue
@@ -57,7 +58,8 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
             // The drawn box: the floor tag's plate, or the text with its halo.
             val pad = if (label.floorTag) Offset(8.dp.toPx(), 3.dp.toPx()) else Offset(1.5.dp.toPx(), 1.5.dp.toPx())
             // The library places labels without knowing where the dot is: a name under the puck yields to it.
-            if (dot != null && boxNearPoint(at.x, at.y, fill.size.width / 2f + pad.x, fill.size.height / 2f + pad.y, dot.x, dot.y, dotClearance)) continue
+            // The selected name stays: it is the one the user picked, often the destination they are arriving at.
+            if (dot != null && !label.selected && boxNearPoint(at.x, at.y, fill.size.width / 2f + pad.x, fill.size.height / 2f + pad.y, dot.x, dot.y, dotClearance)) continue
             if (label.floorTag) {
                 drawRoundRect(
                     color = SnColor.ink,

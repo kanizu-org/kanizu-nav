@@ -231,6 +231,39 @@ class StationControllerTest {
     }
 
     @Test
+    fun opening_search_outside_a_preview_leaves_the_map_alone() {
+        // A 3D view the user chose in the station view survives a search.
+        val before = map.calls.size
+        controller.openSearch()
+        assertEquals(before, map.calls.size)
+    }
+
+    @Test
+    fun backing_out_of_a_preview_puts_the_map_back_in_plan_before_focusing_the_destination() {
+        controller.directions(cafe)
+        val before = map.calls.size
+        controller.back()
+        assertTrue(controller.state.value.phase is Phase.Detail)
+        assertEquals(
+            listOf("map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station", "map.focus_poi"),
+            map.calls.drop(before).map { it.first },
+        )
+        assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun replaying_after_arrival_follows_the_traveller_again_even_if_the_map_was_left_on_another_storey() {
+        controller.directions(cafe)
+        controller.startNav()
+        controller.setPlaying(true)
+        repeat(10_000) { if (!(controller.state.value.phase as Phase.Navigating).arrived) controller.tick(1.0) }
+        assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
+        val before = map.calls.size
+        controller.setPlaying(true)
+        assertTrue(map.calls.drop(before).any { it.first == "map.set_floor" })
+    }
+
+    @Test
     fun a_trip_that_changes_storey_ends_on_the_travellers_storey_even_when_the_map_stopped_following() {
         session.turnToB1f = true
         controller.directions(cafe)

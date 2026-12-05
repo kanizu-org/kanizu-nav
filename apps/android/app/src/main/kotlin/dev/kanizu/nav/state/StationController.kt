@@ -185,6 +185,7 @@ class StationController(
             is Phase.Search, is Phase.Detail -> _state.update { it.copy(phase = Phase.Browse) }
             is Phase.Preview -> {
                 clearRoute()
+                showStationPlan()
                 mapCall("map.focus_poi", buildJsonObject {
                     put("poi_id", phase.destination.poiId)
                     put("select", true)
@@ -276,7 +277,11 @@ class StationController(
         val replay = playing && phase.walk.arrived
         val walk = if (replay) phase.walk.copy(progressM = 0.0, playing = true) else phase.walk.copy(playing = playing)
         _state.update { it.copy(phase = phase.copy(walk = walk, following = phase.following || replay)) }
-        if (replay) scrub(0.0)
+        if (replay) {
+            // The map may have been left on another storey since arrival: follow from scratch.
+            followedLevel = null
+            scrub(0.0)
+        }
     }
 
     fun setSpeed(speed: Float) {
