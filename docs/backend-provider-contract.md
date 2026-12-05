@@ -40,7 +40,7 @@ To keep UI components and 2D/3D map renderers completely independent of where st
 ### Operating Modes
 
 1. **`KnzNavOfflineProvider` (Standalone Offline):**
-   - Backed entirely by a local `.knznav` package ([knznav-package-spec.md](knznav-package-spec.md)) via `kanizu-nav-core`.
+   - Backed entirely by a local `.knznav` package ([knznav-package-spec.md](knznav-package-spec.md)) via `knz-core` / `knz-ffi`.
    - Supplies lightweight 3D Tiles 1.1 / quantized `.glb` floor & circulation meshes, 2D IMDF GeoJSON / PMTiles, embedded walking graph, sub-millisecond local A* routing (**Fastest** & **Step-Free**), and bilingual pre-snapped POI search with zero network requirement.
 2. **`StationGuideApiProvider` (Swappable Online `v0200` REST Adapter):**
    - Implements the `v0200` station-guide HTTP API: stores, facilities, unified keyword search, rich facility/store details with opening hours, live occupancy/availability links, train operation info, map markers/labels, 2D XYZ raster tiles, and server-computed `Route/getRoute` (2D) & `Route/getRoute3d` (3D).
@@ -592,7 +592,7 @@ Computes an indoor multi-floor walking route between `start` and `goal`, split i
 ```
 
 > [!TIP]
-> When rendering a `Route/getRoute3d` polyline inside a `.knznav` 3D cutaway scene, each `[x, y, z]` vertex converts directly via the zero-PROJ `EPSG:3857 → WGS84 → ECEF → ENU` pipeline in Section 2.2, and `transportation` (`"1"`, `"2"`, `"3"`) maps directly to `kanizu-nav-core`'s turn-by-turn vertical icons (`stairs`, `escalator`, `elevator`).
+> When rendering a `Route/getRoute3d` polyline inside a `.knznav` 3D cutaway scene, each `[x, y, z]` vertex converts directly via the zero-PROJ `EPSG:3857 → WGS84 → ECEF → ENU` pipeline in Section 2.2, and `transportation` (`"1"`, `"2"`, `"3"`) maps directly to `knz-core`'s turn-by-turn vertical icons (`stairs`, `escalator`, `elevator`).
 
 ---
 
@@ -639,8 +639,8 @@ Serves pre-rendered 2D floor plan PNG tiles for standard slippy-map viewports.
 |---|---|---|
 | **3D Station Geometry** | Loaded locally from `.knznav` (`3d/floors/*.glb`, `circulation.glb`) | Loaded locally from `.knznav` |
 | **2D Floor Plan** | `.knznav` IMDF/PMTiles or `v0200` `/{floor}/{z}/{y}/{x}.png` | `.knznav` IMDF/PMTiles |
-| **POI & Store Search** | `FacilityList/getSearchList` / `getStoreList` (incl. live occupancy/availability links) / `getFacilityList` | `kanizu-nav-core` bilingual `poi_index.json` search |
+| **POI & Store Search** | `FacilityList/getSearchList` / `getStoreList` (incl. live occupancy/availability links) / `getFacilityList` | `knz-core` / `knz-ffi` bilingual `poi_index.json` search |
 | **Entity Details** | `FacilityList/getDetail` (+ opening hours) | `.knznav` IMDF + `poi_index.json` metadata |
 | **Live Availability Links** | `FacilityList/getStoreList` (`<availability_url_field>`) | Gracefully omitted when offline |
-| **Multi-Floor Routing** | Configurable: `Route/getRoute3d` (server) or `kanizu-nav-core` A* (local) | Automatic failover to `kanizu-nav-core` local A* |
+| **Multi-Floor Routing** | Configurable: `Route/getRoute3d` (server) or `knz-core` A* (local) | Automatic failover to `knz-core` / `knz-ffi` local A* |
 | **Train Operation Info** | `OperationInfo/getOperationInfoList` (polled / pull-to-refresh) | Last cached snapshot with stale timestamp badge |

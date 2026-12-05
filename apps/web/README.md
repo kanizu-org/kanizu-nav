@@ -47,7 +47,7 @@ npm run dev          # http://localhost:5183 — also served on your LAN for pho
    spread apart, every floor is solid and labelled.
 3. **Search `といれ`, `locker`, `かいさつ`.** Kana, kanji, width and case are
    folded, in either interface language.
-4. **Route to a platform**, then switch between `最速 / バリアフリー /
+4. **Route to a platform**, then switch between `最速 / 段差なし /
    屋内経路優先`. Route to `バスターミナル 案内所` to see indoor priority choose
    the underground passage over the plaza.
 5. **Break an elevator.** In guidance, press `エレベーターが使えない？ 迂回する`

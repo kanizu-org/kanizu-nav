@@ -21,7 +21,7 @@ const CARDS: Card[] = [
   {
     id: 'open',
     title: { ja: '地下1階 のれん横丁', en: 'B1 Noren Alley' },
-    caption: { ja: '駅ナカグルメ 4店舗が並ぶ食の小路', en: 'Four places to eat, one short alley' },
+    caption: { ja: '駅構内グルメ 4店舗が並ぶ食の小路', en: 'Four places to eat, one short alley' },
     chip: 'food-all',
     art: (
       <svg viewBox="0 0 192 128" preserveAspectRatio="xMidYMid slice">

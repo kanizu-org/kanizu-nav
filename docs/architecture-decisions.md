@@ -6,7 +6,7 @@ This document locks the core architectural decisions for **Sta.Navi (ステナ�
 > - [`.knznav` Package Specification](knznav-package-spec.md)
 > - [Kanizu → `kanizu-nav` Export Contract](kanizu-export-contract.md)
 > - [Dual-Source Backend & Provider Contract](backend-provider-contract.md)
-> - [Native App Architecture & Prototype Plan](native-app-architecture.md)
+> - [Native App Architecture (Historical Overview)](native-app-architecture.md) *(superseded by this document)*
 
 ---
 
@@ -14,7 +14,7 @@ This document locks the core architectural decisions for **Sta.Navi (ステナ�
 
 | ID | Decision | Status | Primary Gate / Invariant |
 |---|---|---|---|
-| **ADR-01** | Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`shadcn/ui` + CSS Tokens) over Shared Rust Core | **Accepted** | Combined `knz-ffi` staticlib `< 6 MB` (`< 15 MB` iOS App Clip ready) |
+| **ADR-01** | Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`@base-ui/react` + CSS Tokens) over Shared Rust Core | **Accepted** | Combined `knz-ffi` staticlib `< 6 MB` (`< 15 MB` iOS App Clip ready) |
 | **ADR-02** | Platform Owns I/O & CJK Text Shaping; Rust Owns Compute | **Accepted** | Sync `< 5 ms` FFI (no `tokio` on mobile); `Arc`-pinned immutable `<sha256>.knznav` |
 | **ADR-03** | Unified Rust `wgpu` 2D/3D Indoor Renderer (`knz-scene` Split + Week-4 Kill Gate) | **Accepted** | `>= 50 fps p50`, `<= 25 ms p95`, `< 800 ms` cold open on mid-range Android; Plan B = Metal + Filament |
 | **ADR-04** | CDN-Served Static Snapshots & `v0200 → vNext` Strangler Gateway | **Accepted** | `< 1 m` RMS Helmert CI gate; zero per-user location upload; survives upstream API downtime |
@@ -23,7 +23,7 @@ This document locks the core architectural decisions for **Sta.Navi (ステナ�
 
 ---
 
-## ADR-01 — Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`shadcn/ui` + CSS Tokens) over Shared Rust Core
+## ADR-01 — Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`@base-ui/react` + CSS Tokens) over Shared Rust Core
 
 ### Context
 Sta.Navi must ship as both a polished standalone commuter app and an embeddable navigation SDK for third-party host apps (including transit apps and iOS App Clips), while also providing a fast web/mobile-PWA surface for design iteration and browser users. Re-implementing routing, spatial indexing, coordinate math, and package parsing separately in Swift, Kotlin, and TypeScript creates behavioral drift and double maintenance. Conversely, forcing a heavy cross-platform UI framework undermines native accessibility (VoiceOver, TalkBack, Dynamic Type), App Clip size limits, and host-app integration.
@@ -32,7 +32,7 @@ Sta.Navi must ship as both a polished standalone commuter app and an embeddable 
 - **UI Shells stay thin and idiomatic per platform:**
   - **iOS:** `SwiftUI` (native sheets, haptics, Dynamic Type, VoiceOver).
   - **Android:** `Jetpack Compose` (Material 3 sheets, TalkBack, predictive back).
-  - **Web / UI Workbench:** `React` + `TypeScript` using `shadcn/ui` primitives styled via shared semantic CSS design tokens (surface, ink, accent, accessibility status, elevation).
+  - **Web / UI Workbench (`apps/web`):** `React` + `TypeScript` using `@base-ui/react` accessible primitives styled via shared semantic CSS design tokens (surface, ink, accent, accessibility status, elevation).
 - **Layered Embeddable SDK Packaging:**
   1. `KanizuNavCore` — `.knznav` package reader, local A* router, bilingual POI search, guidance generator, and positioning state machine (headless; zero UI dependencies).
   2. `KanizuNavMap` — 2D/3D interactive station map view, floor cutaway/explosion controls, route ribbon, and unit/POI picking.
@@ -84,7 +84,7 @@ Maintaining two completely separate 3D rendering stacks (Metal/SceneKit on iOS a
 
 ### Decision
 - **Strict `knz-scene` / `knz-render` Split:**
-  - `knz-scene` (pure Rust, GPU-agnostic) owns camera state, floor visibility & explosion offsets, slab opacity transitions, route ribbon geometry generation, unit highlight state, and a **CPU R-tree spatial index for `< 1 ms` tap/pick queries** (avoiding GPU readback stalls).
+  - `knz-scene` (pure Rust, GPU-agnostic) owns camera state, floor visibility & explosion offsets, slab opacity transitions, route ribbon geometry generation, unit highlight state, and a **CPU BVH spatial index for `< 1 ms` tap/pick queries** (avoiding GPU readback stalls).
   - `knz-render` implements the unified Rust `wgpu` 2D/3D renderer consuming `knz-scene` frame snapshots across Metal (iOS), Vulkan (Android 12+), **`GLES3` fallback (Android pre-12 / blocklisted Vulkan drivers)**, and WebGPU/WebGL2 (Web).
 - **Sunlit Architectural Maquette Aesthetic (`Palette::StaNavi`):**
   - Calibrated daylight vertex-colored massing (paper-matte surfaces, soft contact AO, crisp wall top-cap hairlines, zero bitmap textures on station architecture).
@@ -99,7 +99,7 @@ Maintaining two completely separate 3D rendering stacks (Metal/SceneKit on iOS a
     1. **`>= 50 fps p50`** during continuous 3D orbit/tilt + floor explosion with active route ribbon.
     2. **`<= 25 ms p95`** frame time (no shader/driver hitching).
     3. **`< 800 ms` cold open** from app launch to first interactive 3D frame.
-  - **Plan B (Pre-Wired Escape Hatch):** If `wgpu` misses the kill gate on mid-range Android, pivot cleanly to **native Metal (iOS) + Filament (Android)** consuming the **exact same `knz-scene` scene graph, camera, picking R-tree, and route mesh output** — zero rewrite of routing, UI, or scene logic.
+  - **Plan B (Pre-Wired Escape Hatch):** If `wgpu` misses the kill gate on mid-range Android, pivot cleanly to **native Metal (iOS) + Filament (Android)** consuming the **exact same `knz-scene` scene graph, camera, CPU BVH picking index, and route mesh output** — zero rewrite of routing, UI, or scene logic.
 
 ### Consequences
 - Single source of truth for station visual aesthetics and camera/floor behavior if `wgpu` passes the Week-4 gate.
@@ -110,15 +110,15 @@ Maintaining two completely separate 3D rendering stacks (Metal/SceneKit on iOS a
 ## ADR-04 — CDN-Served Static Snapshots & `v0200 → vNext` Strangler Gateway
 
 ### Context
-The legacy `v0200` station-guide API uses form-encoded POST requests, `EPSG:3857` string coordinates, operator-specific `rflag` floor codes, and a caller `apiUserId` credential that must never be shipped in production public mobile binaries. Furthermore, direct mobile-to-upstream fan-out creates fragile runtime coupling during station rush-hour traffic spikes or upstream maintenance windows, and server-side routing exposes user indoor coordinates over the network.
+The legacy `v0200` station-guide API uses form-encoded POST requests, `EPSG:3857` string coordinates, station-defined `floor` codes alongside fare-zone `rflag` flags (paid/unpaid/operator zones), and a caller `apiUserId` credential that must never be shipped in production public mobile binaries. Furthermore, direct mobile-to-upstream fan-out creates fragile runtime coupling during station rush-hour traffic spikes or upstream maintenance windows, and server-side routing exposes user indoor coordinates over the network.
 
 ### Decision
 - **Strangler Gateway Stack (`nav-gateway`):**
-  - Modular **Rust (`axum`) `nav-gateway`** service backed by **PostgreSQL** (alignment parameters, station metadata, publish audit log) and **zero-egress Object Storage + CDN**, accompanied by a **Next.js Ops Console** for previewing alignments, managing station rollouts, and publishing emergency facility overrides.
+  - Modular **Rust (`axum`) `nav-gateway`** service backed by a pluggable `Repository` trait (shipping embedded **SQLite** and **in-memory** repositories alongside column-parity **PostgreSQL** SQL migrations in `crates/nav-gateway/migrations/` for alignment parameters, station metadata, emergency overrides, and hash-chained publish audit logs) and **zero-egress Object Storage + CDN**, accompanied by a **Next.js Ops Console** (`apps/ops-console`) for previewing alignments, managing station rollouts, and publishing emergency facility overrides.
 - **Server-Side Credential Vaulting, Feature-Flagged Direct Adapter & Coordinate Normalization:**
   - **Production public apps always go through `nav-gateway`:** `apiUserId` and upstream `v0200` endpoints are vaulted strictly server-side inside `nav-gateway`, so public mobile/web app builds never talk directly to `v0200` and never embed upstream credentials.
   - **Shared Rust `v0200` adapter (`docs/backend-provider-contract.md`):** The shared Rust `StationGuideApiProvider` (`v0200`) adapter described in [backend-provider-contract.md](backend-provider-contract.md)—which also backs `nav-gateway`'s upstream ingestion—remains available to clients **only behind an explicit feature flag** for **local dev/QA** or **operator-authorized private intranet deployments** (with runtime-injected config, never enabled in public app builds).
-  - During ingestion, `nav-gateway` aligns upstream `v0200` facility/store coordinates into canonical `.knznav` WGS84/ENU space using a **per-station 2D Helmert transform verified by a `< 1 m` RMS CI gate**, with an **`rflag`-locked spatial snap fallback** (matching to the nearest canonical IMDF unit on the same floor) for legacy entries with low coordinate precision.
+  - During ingestion, `nav-gateway` aligns upstream `v0200` facility/store coordinates into canonical `.knznav` WGS84/ENU space using a **per-station 2D Helmert transform verified by a `< 1 m` RMS CI gate**, with a **floor- and `rflag`-locked spatial snap fallback** (matching to the nearest canonical IMDF unit or walking-graph node on the same `floor` and fare zone `rflag`—where floor comes from `floor` and `rflag` is the fare-zone flag) for legacy entries with low coordinate precision.
 - **CDN-Published Immutable Artifacts:**
   - `nav-gateway` publishes four clean static/semi-static artifacts directly to Object Storage/CDN:
     1. **Immutable `<sha256>.knznav`** station packages (64-byte `STORE` aligned, long-lived `Cache-Control: immutable`).
@@ -170,10 +170,10 @@ Execute delivery across **6 sequential-with-overlap blocks**, locking contracts 
 
 | Block | Scope | Primary Deliverables | Exit / Validation Gate |
 |---|---|---|---|
-| **Block 1 — UI Workbench** | Mobile-first `React/TS` + `shadcn/ui` + CSS token prototype | Interactive search, POI chips, floor pill switcher, route bottom sheet, `Shortest`/`Fastest`/`StepFree` controls, bilingual `ja`/`en` flows, design-token parity | Multi-variant UI Arena evaluation against real `.knznav` synthetic/local fixtures; token spec frozen |
+| **Block 1 — UI Workbench** | Mobile-first `React/TS` + `@base-ui/react` + CSS token prototype | Interactive search, POI chips, floor pill switcher, route bottom sheet, `Shortest`/`Fastest`/`StepFree` controls, bilingual `ja`/`en` flows, design-token parity | Multi-variant UI Arena evaluation against real `.knznav` synthetic/local fixtures; token spec frozen |
 | **Block 2 — `knz-core`** | Shared Rust package loader, graph router, POI search, FFI | Zero-copy 64-byte aligned `mmap` reader, `v1.0`/`v1.1`/`v1.2` manifest, graph, `circulation_spec.json`, and `instances.json` parsers, local A* (`StepFreeBlockedByOutage`, deterministic `asset_id` masking, `fare_zone_id`, `indoor`), UniFFI + WASM bindings | Schema conformance tests across all 4 `v1` schemas, golden route & barrier-free safety test suite, `< 5 ms` FFI latency, `< 6 MB` staticlib budget check |
-| **Block 3 — `wgpu` Renderer Spike** | `knz-scene` + `knz-render` 2D/3D maquette renderer | `Palette::StaNavi` shading, Layer C (`EXT_meshopt_compression` + 20-byte 4-byte-aligned stride + `IDX16` chunks), Layer B (`knz-scene` parametric `circulation_spec.json` synthesis + native per-floor cutaway segments), depth-prepass single-layer ghosting, 2-pass mezzanine x-ray route ribbon, CPU R-tree `< 1 ms` picking, Android `GLES3` fallback | **Week-4 Kill Gate** on mid-range Android (`>= 50 fps p50`, `<= 25 ms p95`, `< 800 ms` cold open); Go on `wgpu` or execute Plan B (Metal + Filament on `knz-scene`) |
-| **Block 4 — `nav-gateway`** | Rust `axum` strangler gateway + CDN pipeline + Ops Console | Server-side `apiUserId` vaulting, per-station 2D Helmert alignment + `rflag`-locked snap fallback, signed `catalog.json`, `directory.json`, `overlay.json` (`valid_until`), Next.js Ops Console | `< 1 m` RMS Helmert CI gate, offline failover test under simulated upstream outage, zero secrets in public client bundles |
+| **Block 3 — `wgpu` Renderer Spike** | `knz-scene` + `knz-render` 2D/3D maquette renderer | `Palette::StaNavi` shading, Layer C (`EXT_meshopt_compression` + 20-byte 4-byte-aligned stride + `IDX16` chunks), Layer B (`knz-scene` parametric `circulation_spec.json` synthesis + native per-floor cutaway segments), depth-prepass single-layer ghosting, 2-pass mezzanine x-ray route ribbon, CPU BVH `< 1 ms` picking, Android `GLES3` fallback | **Week-4 Kill Gate** on mid-range Android (`>= 50 fps p50`, `<= 25 ms p95`, `< 800 ms` cold open); Go on `wgpu` or execute Plan B (Metal + Filament on `knz-scene`) |
+| **Block 4 — `nav-gateway`** | Rust `axum` strangler gateway + CDN pipeline + Ops Console | Server-side `apiUserId` vaulting, SQLite/in-memory `Repository` + PostgreSQL SQL migrations, per-station 2D Helmert alignment + floor- and `rflag`-locked snap fallback, signed `catalog.json`, `directory.json`, `overlay.json` (`valid_until`), Next.js Ops Console | `< 1 m` RMS Helmert CI gate, offline failover test under simulated upstream outage, zero secrets in public client bundles |
 | **Block 5 — `knz-position`** | Tiered indoor positioning engine | Tier 0 manual/QR anchors, Tier 1 6-second train-piston barometer median filter + topology-locked HMM, Tier 2 BLE / Wi-Fi RTT / Apple Indoor provider trait | Recorded station walk & train-arrival pressure-spike replay benchmarks; zero false floor jumps under piston spikes |
 | **Block 6 — Native iOS/Android SDK + Accessibility Shell** | Production `SwiftUI` + `Jetpack Compose` layered SDKs | `KanizuNavCore`, `KanizuNavMap`, optional `KanizuNavUI`, `NSFileProtectionCompleteUntilFirstUserAuthentication`, `Arc` trip pinning, VoiceOver/TalkBack, Dynamic Type, App Clip build | `< 15 MB` iOS App Clip verification, background lock/resume `SIGBUS` stress test, full VoiceOver/TalkBack barrier-free walkthrough |
 

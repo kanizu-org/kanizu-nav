@@ -151,4 +151,4 @@ cargo test -p nav-gateway
 | `failover` | 503, timeout and unreachable upstream: last-known-good keeps serving |
 | `secret_leak` | `apiUserId` and the upstream URL appear nowhere |
 | `public_surface` | Five `GET` routes, no upload endpoints, admin auth, CORS |
-| `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |
+| `workspace_isolation` | `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` pull in no async runtime, HTTP, SQL or TLS crate |

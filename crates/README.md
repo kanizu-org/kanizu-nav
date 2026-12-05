@@ -1,7 +1,7 @@
 # Sta.Navi shared Rust workspace
 
-Block 2 is the shared core, Block 3 the renderer on top of it, Block 5
-the positioning engine beside it.
+Block 2 is the shared core, Block 3 the renderer on top of it, Block 4
+the strangler gateway & CDN publisher, and Block 5 the positioning engine beside it.
 
 | Crate | Role |
 |---|---|
@@ -10,6 +10,7 @@ the positioning engine beside it.
 | `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder with a native `EXT_meshopt_compression` decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon with origin / destination pins, CPU picking, label anchors with slab occlusion. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency, no C or C++, no `unsafe`. |
 | `knz-position` | Tiered indoor positioning (Block 5, ADR-05): Tier 0 manual pin, platform / gate quick-pick, QR / NFC sign anchors (prefix forms and `knznav://anchor?…` / `stanavi://anchor?…` URIs) with barometer calibration, route scrubbing; Tier 1 train-piston-hardened barometer filter (time-weighted 6 s median, so irregular burst sampling cannot bias it) and a topology-locked HMM over the CSR graph and the live overlay mask, fed by PDR steps; Tier 2 radio fusion (BLE, Wi-Fi RTT with a dual-start range solver and area-equivalent accuracy, Apple Indoor, GNSS) behind Mahalanobis and wrong-floor gates. Every input carries the caller's timestamp; every estimate carries the fence and a sequence number. Pure compute, no clock, no `unsafe`; builds for `wasm32-unknown-unknown`. Exposed through `knz-ffi` as `position.*`; while guidance is active every fresh estimate also returns `route_progress` (`PositionEstimate::to_tracker_observation()` feeds the session's `RouteTracker`). |
 | `knz-render` | wgpu backend (Block 3): turns `SceneAssets` + `FrameSnapshot` into the sunlit maquette. Runs inside WebGL2 downlevel limits; headless PNG export. |
+| `nav-gateway` | Strangler gateway & CDN publisher (Block 4, ADR-04): `axum` service fronting legacy `v0200` upstreams, per-station 2D Helmert alignment (`< 1 m` RMS gate) with floor- and `rflag`-locked snap fallback, Ed25519-signed `catalog.json`, `directory.json`, `overlay.json`, emergency overrides, SQLite/in-memory repositories + PostgreSQL SQL migrations, and hash-chained audit log. Strictly isolated from the 5 client crates (`workspace_isolation`). See [nav-gateway/README.md](nav-gateway/README.md). |
 
 ## Core commands
 
