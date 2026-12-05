@@ -1,0 +1,85 @@
+package dev.kanizu.nav.state
+
+import dev.kanizu.nav.core.JsonCaller
+import dev.kanizu.nav.core.KnzJson
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+/**
+ * A straight-then-turn route on 1F of an invented station: 30 m north, then
+ * 40 m east. Shaped like what `route.plan` returns, trimmed to what the shell reads.
+ */
+const val GUIDANCE_JSON = """
+{"cumulative_m":[0.0,30.0,30.0,70.0],
+ "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[0.0,30.0,0.0]},{"level":1,"xyz":[0.0,30.0,0.0]},{"level":1,"xyz":[40.0,30.0,0.0]}],
+ "steps":[
+  {"instruction":{"ja":"現在地から出発","en":"Start from your location"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+  {"instruction":{"ja":"30m進む","en":"Walk 30 m"},"maneuver":"continue","distance_m":30.0,"cumulative_m":30.0,"level_id":"level-1f"},
+  {"instruction":{"ja":"右に曲がり40m進む","en":"Turn right, walk 40 m"},"maneuver":"turn","distance_m":40.0,"cumulative_m":70.0,"level_id":"level-1f"},
+  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":70.0,"level_id":"level-1f"}]}
+"""
+
+const val PACKAGE_INFO_JSON = """
+{"station_id":"synthetic","name":{"ja":"テスト駅","en":"Test Station"},"generation":1,"schema_version":"1.2",
+ "levels":[{"level_id":"level-b1f","floor":0,"name":{"ja":"B1F","en":"B1F"},"short_name":"B1F","ordinal":-1,"z_m":-6.0},
+           {"level_id":"level-1f","floor":1,"name":{"ja":"1F","en":"1F"},"short_name":"1F","ordinal":0,"z_m":0.0}],
+ "floors":[{"canonical_level_id":"level-b1f","level_ids":["level-b1f"],"short_name":"B1F","z_m":-6.0},
+           {"canonical_level_id":"level-1f","level_ids":["level-1f"],"short_name":"1F","z_m":0.0}],
+ "some_future_field":{"ignored":true}}
+"""
+
+const val POIS_JSON = """
+[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","node_id":3,"xyz":[40.0,30.0,0.0],"step_free_reachable":true},
+ {"poi_id":"poi-exit","name":{"ja":"南口","en":"South Exit"},"category":"exit","level_id":"level-1f","node_id":1,"xyz":[0.0,0.0,0.0],"step_free_reachable":true},
+ {"poi_id":"poi-staff","name":{"ja":"事務室","en":"Office"},"category":"room","level_id":"level-1f","hidden":true}]
+"""
+
+fun estimateJson(x: Double, y: Double, seq: Long) =
+    """{"xyz":[$x,$y,0.0],"level_id":"level-1f","floor_short_name":"1F","seq":$seq,"accuracy_m":1.5,"tier":"manual"}"""
+
+/** Answers session methods like the core does for the route above; records every call. */
+class FakeSession(var stepFreeRefused: Boolean = false) : JsonCaller {
+    val calls = mutableListOf<Pair<String, JsonObject?>>()
+    private var seq = 0L
+
+    override fun call(method: String, payload: String): String {
+        val body = payload.takeIf { it.isNotBlank() }?.let { KnzJson.parseToJsonElement(it).jsonObject }
+        calls += method to body
+        return when (method) {
+            "position.pin" -> """{"estimate":${estimateJson(0.0, 0.0, ++seq)}}"""
+            "route.plan" -> {
+                val profile = body!!["profile"]!!.jsonPrimitive.content
+                val guided = body["guidance"]?.jsonPrimitive?.content != "false"
+                when {
+                    profile == "step_free" && stepFreeRefused -> """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"""
+                    else -> """{"outcome":"route","distance_m":70.0,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"}${if (guided) ",\"guidance\":$GUIDANCE_JSON" else ""}}"""
+                }
+            }
+            "position.scrub" -> {
+                val p = body!!["progress_m"]!!.jsonPrimitive.content.toDouble()
+                val (x, y) = if (p <= 30) 0.0 to p else (p - 30) to 30.0
+                """{"estimate":${estimateJson(x, y, ++seq)},"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":1,"state":"on_route","matched_xyz":[$x,$y,0.0]}}"""
+            }
+            "search.query" -> """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","score":80.0}]}"""
+            "route.clear" -> """{"fence":{"package_generation":1,"overlay_revision":0}}"""
+            else -> error("unexpected session method $method")
+        }
+    }
+
+    fun count(method: String) = calls.count { it.first == method }
+}
+
+/** Records map calls; answers picks with [pickJson]. */
+class FakeMap(var pickJson: String = """{"hit":null}""") : JsonCaller {
+    val calls = mutableListOf<Pair<String, JsonObject?>>()
+
+    override fun call(method: String, payload: String): String {
+        calls += method to payload.takeIf { it.isNotBlank() }?.let { KnzJson.parseToJsonElement(it).jsonObject }
+        return if (method == "map.pick") pickJson else """{"active_floor":1,"level_id":"level-1f","mode":"plan_2d"}"""
+    }
+
+    fun last(method: String) = calls.lastOrNull { it.first == method }?.second
+
+    fun count(method: String) = calls.count { it.first == method }
+}

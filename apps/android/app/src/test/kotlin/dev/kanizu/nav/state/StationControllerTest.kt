@@ -1,0 +1,161 @@
+package dev.kanizu.nav.state
+
+import dev.kanizu.nav.core.KnzJson
+import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.PackageInfo
+import dev.kanizu.nav.core.Poi
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.PI
+
+class StationControllerTest {
+    private val session = FakeSession()
+    private val map = FakeMap()
+    private var clock = 1_000L
+    private val controller = StationController(session) { clock }.also {
+        it.map = map
+        it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.Ja)
+    }
+    private val cafe get() = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+
+    @Test
+    fun loading_pins_the_traveller_at_an_exit_and_hides_hidden_pois() {
+        val s = controller.state.value
+        assertEquals("poi-exit", s.homePoiId)
+        assertEquals(listOf("poi-cafe", "poi-exit"), s.pois.map { it.poiId })
+        assertEquals("poi-exit", session.calls.single { it.first == "position.pin" }.second!!["at"]!!.let { KnzJson.encodeToString(kotlinx.serialization.json.JsonElement.serializer(), it) }.let { Regex("poi-exit").find(it)?.value })
+        assertNotNull(s.here)
+    }
+
+    @Test
+    fun directions_preview_both_profiles_then_draw_the_chosen_one() {
+        controller.directions(cafe)
+        val plans = session.calls.filter { it.first == "route.plan" }.map { it.second!! }
+        // Two previews without guidance, then the chosen profile as the active route.
+        assertEquals(listOf("false", "false", "true"), plans.map { it["guidance"]!!.jsonPrimitive.content })
+        assertEquals("shortest", plans.last()["profile"]!!.jsonPrimitive.content)
+        // From where the traveller stands, not from a POI.
+        assertEquals("level-1f", plans.last()["from"]!!.let { (it as kotlinx.serialization.json.JsonObject)["level_id"]!!.jsonPrimitive.content })
+        val phase = controller.state.value.phase as Phase.Preview
+        assertTrue(phase.selected!!.isRoute)
+        assertNotNull(phase.selected!!.guidance)
+        assertEquals(setOf(RouteProfile.Shortest, RouteProfile.StepFree), phase.options.keys)
+        assertEquals(1, map.count("map.frame_route"))
+    }
+
+    @Test
+    fun a_refused_step_free_route_is_shown_as_refused_and_cannot_be_started() {
+        session.stepFreeRefused = true
+        controller.directions(cafe)
+        val framedBefore = map.count("map.frame_route")
+        controller.setProfile(RouteProfile.StepFree)
+        val phase = controller.state.value.phase as Phase.Preview
+        assertEquals("step_free_blocked_by_outage", phase.selected!!.outcome)
+        assertEquals("no stepped route is framed in its place", framedBefore, map.count("map.frame_route"))
+        controller.startNav()
+        assertTrue(controller.state.value.phase is Phase.Preview)
+    }
+
+    @Test
+    fun navigation_walks_follows_heading_up_and_ends_cleanly() {
+        controller.directions(cafe)
+        controller.startNav()
+        val nav = controller.state.value.phase as Phase.Navigating
+        assertTrue("auto-walk is on by default", nav.walk.playing)
+        assertEquals(70.0, nav.walk.totalM, 1e-9)
+        assertEquals("oblique_3d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+        // Heading north at the start: north is up.
+        assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
+
+        repeat(200) { controller.tick(0.2) } // 40 s at 1.3 m/s: round the corner, heading east
+        val walking = controller.state.value.phase as Phase.Navigating
+        assertTrue(walking.walk.progressM > 30)
+        assertEquals(-PI / 2, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-6)
+        assertEquals(walking.walk.progressM, walking.progress!!.progressM, 1e-9)
+
+        controller.onUserGesture()
+        assertFalse((controller.state.value.phase as Phase.Navigating).following)
+        val flights = map.calls.count { it.first == "map.fly_to" }
+        controller.tick(0.2)
+        assertEquals("no camera moves while the user holds the map", flights, map.calls.count { it.first == "map.fly_to" })
+
+        repeat(100) { controller.tick(0.25) }
+        assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
+
+        controller.endNav()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertEquals(1, session.count("route.clear"))
+        assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+        // The traveller stays where the walk ended.
+        assertEquals(40.0, controller.state.value.here!!.xyz[0], 1e-9)
+    }
+
+    @Test
+    fun overview_frames_the_route_and_heading_up_resumes_following() {
+        controller.directions(cafe)
+        controller.startNav()
+        controller.setFollowing(false)
+        assertEquals("once for the preview, once for the overview", 2, map.count("map.frame_route"))
+        controller.setFollowing(true)
+        assertTrue((controller.state.value.phase as Phase.Navigating).following)
+        assertEquals("level-1f", map.last("map.set_floor")!!["level_id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun backing_out_of_a_preview_clears_the_route_and_returns_to_the_place() {
+        controller.directions(cafe)
+        assertTrue(controller.back())
+        assertEquals(Phase.Detail(cafe), controller.state.value.phase)
+        assertEquals(1, session.count("route.clear"))
+        assertTrue(controller.back())
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertFalse(controller.back())
+    }
+
+    @Test
+    fun a_tap_selects_a_poi_or_moves_the_traveller_when_armed() {
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"""
+        controller.onMapTap(100f, 200f)
+        assertEquals(Phase.Detail(cafe), controller.state.value.phase)
+        assertEquals(true, map.last("map.pick")!!["select"]!!.jsonPrimitive.content.toBoolean())
+
+        controller.back()
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[12.0,5.0,0.0]}}"""
+        controller.armTeleport()
+        val pins = session.count("position.pin")
+        controller.onMapTap(10f, 20f)
+        assertEquals(false, map.last("map.pick")!!["select"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals(pins + 1, session.count("position.pin"))
+        val at = session.calls.last { it.first == "position.pin" }.second!!["at"] as kotlinx.serialization.json.JsonObject
+        assertEquals(12.0, at["x"]!!.jsonPrimitive.double, 1e-9)
+        assertFalse(controller.state.value.teleportArmed)
+        assertNotNull(controller.state.value.toast)
+        assertEquals(Phase.Browse, controller.state.value.phase)
+    }
+
+    @Test
+    fun positioning_timestamps_never_go_backwards() {
+        clock = 500 // the wall clock stepped back
+        controller.resetHome()
+        controller.resetHome()
+        val stamps = session.calls.filter { it.first == "position.pin" }.map { it.second!!["timestamp_ms"]!!.jsonPrimitive.content.toLong() }
+        assertEquals(stamps.sorted().distinct(), stamps)
+    }
+
+    @Test
+    fun search_queries_the_core_in_the_reading_language() {
+        controller.setLang(Lang.En)
+        controller.setQuery("caf")
+        val query = session.calls.last { it.first == "search.query" }.second!!
+        assertEquals("en", query["locale"]!!.jsonPrimitive.content)
+        assertEquals(listOf("poi-cafe"), (controller.state.value.phase as Phase.Search).results.map { it.poiId })
+        controller.setQuery("")
+        assertNull(session.calls.drop(session.calls.indexOfLast { it.first == "search.query" } + 1).firstOrNull { it.first == "search.query" })
+    }
+}

@@ -1,0 +1,182 @@
+package dev.kanizu.nav.core
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+/** The JSON settings every knz result is read with: unknown fields are ignored, as the ABI may grow. */
+val KnzJson = Json {
+    ignoreUnknownKeys = true
+    explicitNulls = false
+    coerceInputValues = true
+}
+
+/** A bilingual string from a package. */
+@Serializable
+data class L10n(val ja: String = "", val en: String = "") {
+    fun get(lang: Lang): String = when (lang) {
+        Lang.Ja -> ja.ifBlank { en }
+        Lang.En -> en.ifBlank { ja }
+    }
+
+    /** The other language, shown under the first as a subtitle; null when it says the same thing. */
+    fun other(lang: Lang): String? = get(if (lang == Lang.Ja) Lang.En else Lang.Ja).takeIf { it != get(lang) }
+}
+
+enum class Lang(val code: String) { Ja("ja"), En("en") }
+
+@Serializable
+data class Fence(
+    @SerialName("package_generation") val packageGeneration: Long = 0,
+    @SerialName("overlay_revision") val overlayRevision: Long = 0,
+)
+
+// ── Package ────────────────────────────────────────────────────────────────
+
+@Serializable
+data class PackageInfo(
+    @SerialName("station_id") val stationId: String = "",
+    val name: L10n = L10n(),
+    val generation: Long = 0,
+    @SerialName("schema_version") val schemaVersion: String = "",
+    val levels: List<Level> = emptyList(),
+    val floors: List<FloorGroup> = emptyList(),
+)
+
+@Serializable
+data class Level(
+    @SerialName("level_id") val levelId: String,
+    val floor: Int? = null,
+    val name: L10n = L10n(),
+    @SerialName("short_name") val shortName: String = "",
+    val ordinal: Int = 0,
+    @SerialName("z_m") val zM: Double = 0.0,
+)
+
+/** One drawn storey; several IMDF levels may share it. Its index in [PackageInfo.floors] is the map's floor index. */
+@Serializable
+data class FloorGroup(
+    @SerialName("canonical_level_id") val canonicalLevelId: String,
+    @SerialName("level_ids") val levelIds: List<String> = emptyList(),
+    @SerialName("short_name") val shortName: String = "",
+    @SerialName("z_m") val zM: Double = 0.0,
+)
+
+@Serializable
+data class Poi(
+    @SerialName("poi_id") val poiId: String,
+    val name: L10n = L10n(),
+    val category: String = "",
+    @SerialName("level_id") val levelId: String = "",
+    @SerialName("node_id") val nodeId: Long? = null,
+    val xyz: List<Double> = emptyList(),
+    val accessible: Boolean = false,
+    @SerialName("step_free_reachable") val stepFreeReachable: Boolean = false,
+    val hidden: Boolean = false,
+)
+
+@Serializable
+data class SearchResult(val hits: List<Poi> = emptyList())
+
+// ── Routing and guidance ───────────────────────────────────────────────────
+
+@Serializable
+data class RoutePlan(
+    val outcome: String,
+    @SerialName("distance_m") val distanceM: Double = 0.0,
+    @SerialName("duration_s") val durationS: Double = 0.0,
+    val profile: String = "",
+    @SerialName("step_free") val stepFree: Boolean = false,
+    @SerialName("stale_overlay_warning") val staleOverlayWarning: Boolean = false,
+    val guidance: Guidance? = null,
+    val fence: Fence = Fence(),
+) {
+    val isRoute: Boolean get() = outcome == "route"
+}
+
+@Serializable
+data class Guidance(
+    @SerialName("cumulative_m") val cumulativeM: List<Double> = emptyList(),
+    val points: List<GuidePoint> = emptyList(),
+    val steps: List<GuideStep> = emptyList(),
+) {
+    val totalM: Double get() = cumulativeM.lastOrNull() ?: 0.0
+}
+
+@Serializable
+data class GuidePoint(val level: Int = 0, val xyz: List<Double> = emptyList())
+
+@Serializable
+data class GuideStep(
+    val instruction: L10n = L10n(),
+    val maneuver: String = "",
+    @SerialName("distance_m") val distanceM: Double = 0.0,
+    @SerialName("duration_s") val durationS: Double = 0.0,
+    @SerialName("cumulative_m") val cumulativeM: Double = 0.0,
+    @SerialName("level_id") val levelId: String? = null,
+    @SerialName("step_free") val stepFree: Boolean = true,
+)
+
+@Serializable
+data class RouteProgress(
+    @SerialName("progress_m") val progressM: Double = 0.0,
+    @SerialName("remaining_m") val remainingM: Double = 0.0,
+    @SerialName("remaining_s") val remainingS: Double = 0.0,
+    @SerialName("step_index") val stepIndex: Int = 0,
+    val state: String = "",
+    @SerialName("matched_xyz") val matchedXyz: List<Double> = emptyList(),
+)
+
+// ── Positioning ────────────────────────────────────────────────────────────
+
+@Serializable
+data class Estimate(
+    val xyz: List<Double> = emptyList(),
+    @SerialName("level_id") val levelId: String? = null,
+    @SerialName("floor_short_name") val floorShortName: String? = null,
+    val seq: Long = 0,
+    @SerialName("accuracy_m") val accuracyM: Double = 0.0,
+    val tier: String = "",
+)
+
+@Serializable
+data class PositionResult(
+    val estimate: Estimate? = null,
+    @SerialName("route_progress") val routeProgress: RouteProgress? = null,
+)
+
+// ── Map ────────────────────────────────────────────────────────────────────
+
+@Serializable
+data class MapView(
+    @SerialName("active_floor") val activeFloor: Int = 0,
+    @SerialName("level_id") val levelId: String? = null,
+    val mode: String = "plan_2d",
+)
+
+@Serializable
+data class LabelInfo(
+    @SerialName("label_id") val labelId: Int,
+    val kind: String = "poi",
+    val floor: Int = 0,
+    @SerialName("level_id") val levelId: String? = null,
+    val tier: Int = 2,
+    val name: L10n? = null,
+    @SerialName("poi_id") val poiId: String? = null,
+    val category: String? = null,
+)
+
+@Serializable
+data class LabelCatalog(val labels: List<LabelInfo> = emptyList())
+
+@Serializable
+data class PickResult(val hit: PickHit? = null)
+
+@Serializable
+data class PickHit(
+    val floor: Int = 0,
+    @SerialName("level_id") val levelId: String? = null,
+    @SerialName("unit_id") val unitId: String? = null,
+    @SerialName("poi_id") val poiId: String? = null,
+    val enu: List<Double> = emptyList(),
+)

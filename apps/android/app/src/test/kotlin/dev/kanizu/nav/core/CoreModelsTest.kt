@@ -1,0 +1,72 @@
+package dev.kanizu.nav.core
+
+import dev.kanizu.nav.state.GUIDANCE_JSON
+import dev.kanizu.nav.state.PACKAGE_INFO_JSON
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class CoreModelsTest {
+    @Test
+    fun package_info_and_guidance_parse_and_ignore_fields_they_do_not_know() {
+        val info = KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON)
+        assertEquals("Test Station", info.name.get(Lang.En))
+        assertEquals(listOf("B1F", "1F"), info.floors.map { it.shortName })
+        val plan = KnzJson.decodeFromString<RoutePlan>("""{"outcome":"route","distance_m":70,"duration_s":60,"guidance":$GUIDANCE_JSON}""")
+        assertTrue(plan.isRoute)
+        assertEquals(70.0, plan.guidance!!.totalM, 1e-9)
+        assertEquals("右に曲がり40m進む", plan.guidance!!.steps[2].instruction.get(Lang.Ja))
+    }
+
+    @Test
+    fun l10n_falls_back_and_names_the_other_language() {
+        val both = L10n("改札", "Gate")
+        assertEquals("Gate", both.other(Lang.Ja))
+        assertNull(L10n("1F", "1F").other(Lang.Ja))
+        assertEquals("only", L10n("", "only").get(Lang.Ja))
+    }
+
+    @Test
+    fun a_frame_is_read_at_the_offsets_of_knz_ffi_h() {
+        val b = ByteBuffer.allocate(MapFrame.FRAME_BYTES + 2 * MapFrame.LABEL_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        b.putInt(0, 72)
+        b.put(4, MapFrame.PACING_SLOW.toByte())
+        b.put(5, 3)
+        b.put(6, MapFrame.VIEW_OBLIQUE_3D.toByte())
+        b.put(7, MapFrame.SURFACE_PRESENTED.toByte())
+        b.putInt(8, 2)
+        b.putInt(12, 5)
+        b.putLong(16, 7L)
+        b.putInt(32, 40)
+        b.put(36, (MapFrame.POSITION_PRESENT or MapFrame.POSITION_FLOOR_SHOWN or MapFrame.POSITION_HAS_HEADING).toByte())
+        b.put(38, 0xff.toByte())
+        b.putFloat(40, 120.5f)
+        b.putFloat(44, 300.25f)
+        b.putFloat(52, 1.5f)
+        b.putLong(64, 42L)
+        for (i in 0 until 2) {
+            val at = 72 + i * 20
+            b.putShort(at, 20)
+            b.put(at + 2, i.toByte())
+            b.put(at + 3, (if (i == 1) MapFrame.LABEL_SELECTED else 0).toByte())
+            b.putInt(at + 4, 10 + i)
+            b.putFloat(at + 8, 1f + i)
+            b.putFloat(at + 12, 2f + i)
+        }
+        val frame = MapFrame.read(b)
+        assertEquals(MapFrame.PACING_SLOW, frame.pacing)
+        assertEquals(3, frame.activeFloor)
+        assertEquals(7L, frame.packageGeneration)
+        val p = frame.position!!
+        assertEquals(255, p.floor)
+        assertEquals(120.5f, p.xPt)
+        assertEquals(1.5f, p.headingScreenRad)
+        assertEquals(42L, p.seq)
+        assertTrue(p.floorShown)
+        assertEquals(listOf(10, 11), frame.labels.map { it.labelId })
+        assertTrue(frame.labels[1].selected)
+    }
+}

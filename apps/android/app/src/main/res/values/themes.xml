@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Paper backdrop (sn-color-paper) behind the edge-to-edge Compose UI. -->
+    <style name="Theme.StaNavi" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/sn_paper</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+    <color name="sn_paper">#F4F4F0</color>
+    <color name="sn_brand">#0F6D72</color>
+</resources>

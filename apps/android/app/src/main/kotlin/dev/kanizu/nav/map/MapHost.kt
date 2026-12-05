@@ -1,0 +1,223 @@
+package dev.kanizu.nav.map
+
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Choreographer
+import android.view.Surface
+import android.view.SurfaceHolder
+import dev.kanizu.nav.core.FrameBuffer
+import dev.kanizu.nav.core.KnzException
+import dev.kanizu.nav.core.KnzMap
+import dev.kanizu.nav.core.MapFrame
+import dev.kanizu.nav.core.Viewport
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Binds a [KnzMap] to a SurfaceView's surface and drives its frames.
+ *
+ * Threads:
+ * - The UI thread owns the surface: attach in `surfaceChanged`, detach in
+ *   `surfaceDestroyed` (synchronous: the GPU is idle and the window released
+ *   before the callback returns), suspend in `onPause`, and swapping or
+ *   freeing the map. Gestures are sent from it too.
+ * - A render thread runs a Choreographer of its own and calls
+ *   `knz_map_render_frame`, paced by what the frame reports: every vsync while
+ *   something animates, 30 fps while route chevrons flow, nothing when idle
+ *   until [requestRender].
+ *
+ * [lock] is held around each frame and around taking the map away, so a map
+ * is never freed while the render thread is inside it. Detaching does not take
+ * it: the library serialises a map's calls itself, and a frame after a detach
+ * is simply skipped.
+ */
+class MapHost : SurfaceHolder.Callback {
+    private val thread = HandlerThread("knz-render").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val lock = Any()
+    private val frameBuffer = FrameBuffer(MAX_LABELS)
+
+    @Volatile private var map: KnzMap? = null
+    @Volatile private var paused = false
+
+    // UI thread
+    private var surface: Surface? = null
+    private var widthPx = 0
+    private var heightPx = 0
+    private var attached = false
+    /** The map last framed on its first attach: a map shows the whole station when it first appears. */
+    private var framed: KnzMap? = null
+    private var padding = floatArrayOf(0f, 0f, 0f, 0f)
+    var density = 1f
+
+    // Render thread
+    private lateinit var choreographer: Choreographer
+    private var scheduled = false
+    private var lastFrameNanos = 0L
+    private val frameCallback = Choreographer.FrameCallback { nanos ->
+        scheduled = false
+        drawFrame(nanos)
+    }
+
+    private val _frames = MutableStateFlow<MapFrame?>(null)
+
+    /** The latest frame's labels and position, for the overlay. Updated from the render thread. */
+    val frames: StateFlow<MapFrame?> = _frames.asStateFlow()
+
+    /** Called on the UI thread when attaching a surface fails (no usable GPU, a refused viewport). */
+    var onError: (KnzException) -> Unit = {}
+
+    init {
+        handler.post { choreographer = Choreographer.getInstance() }
+    }
+
+    /** Replaces the map (on a package switch); the old one is detached and freed here. UI thread. */
+    fun setMap(next: KnzMap?) {
+        val old: KnzMap?
+        synchronized(lock) {
+            old = map
+            map = next
+        }
+        old?.close()
+        if (framed === old) framed = null
+        attached = false
+        _frames.value = null
+        surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+        requestRender()
+    }
+
+    /** The points the chrome covers at each edge; framing fits the rest. UI thread. */
+    fun setPadding(top: Float, right: Float, bottom: Float, left: Float) {
+        val next = floatArrayOf(top, right, bottom, left)
+        if (next.contentEquals(padding)) return
+        padding = next
+        if (attached) {
+            runCatching { map?.setViewport(viewport()) }.onFailure { Log.w(TAG, "set_viewport", it) }
+            requestRender()
+        }
+    }
+
+    fun gesture(cxPt: Float, cyPt: Float, panDxPt: Float, panDyPt: Float, zoom: Float, dAzimuthRad: Float, dTiltRad: Float) {
+        map?.gesture(cxPt, cyPt, panDxPt, panDyPt, zoom, dAzimuthRad, dTiltRad)
+        requestRender()
+    }
+
+    /** Wakes the frame loop after anything that may change the picture. Any thread. */
+    fun requestRender() {
+        handler.post { schedule() }
+    }
+
+    /** Activity.onPause: returns once the GPU is idle. */
+    fun onPause() {
+        paused = true
+        map?.setSuspended(true)
+    }
+
+    fun onResume() {
+        paused = false
+        map?.setSuspended(false)
+        requestRender()
+    }
+
+    /** Frees the map and stops the render thread. UI thread, once. */
+    fun release() {
+        setMap(null)
+        thread.quitSafely()
+        thread.join(1_000)
+    }
+
+    // ── SurfaceHolder.Callback (UI thread) ───────────────────────────────
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        surface = holder.surface
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        surface = holder.surface
+        widthPx = width
+        heightPx = height
+        if (!attached) {
+            attach(holder.surface)
+        } else {
+            runCatching { map?.setViewport(viewport()) }.onFailure { Log.w(TAG, "set_viewport", it) }
+        }
+        requestRender()
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        // Before returning: Android frees the window as soon as this callback is done.
+        map?.detach()
+        attached = false
+        surface = null
+    }
+
+    private fun attach(surface: Surface) {
+        val m = map ?: return
+        try {
+            m.attach(surface, viewport())
+            attached = true
+            if (framed !== m) {
+                framed = m
+                runCatching { m.call("map.frame_station", "") }
+            }
+            Log.i(TAG, "attached ${widthPx}x$heightPx @ $density")
+        } catch (e: KnzException) {
+            Log.e(TAG, "attach failed", e)
+            onError(e)
+        }
+    }
+
+    private fun viewport() = Viewport(widthPx, heightPx, density, padding[0], padding[1], padding[2], padding[3])
+
+    // ── Render thread ────────────────────────────────────────────────────
+
+    private fun schedule() {
+        if (scheduled || paused || !::choreographer.isInitialized) return
+        scheduled = true
+        choreographer.postFrameCallback(frameCallback)
+    }
+
+    private fun drawFrame(nanos: Long) {
+        val dt = if (lastFrameNanos == 0L) 1f / 60f else ((nanos - lastFrameNanos) / 1e9f).coerceIn(0f, 0.1f)
+        lastFrameNanos = nanos
+        val frame = synchronized(lock) {
+            val m = map ?: return
+            try {
+                m.renderFrame(dt, frameBuffer)
+                MapFrame.read(frameBuffer.buffer)
+            } catch (e: KnzException) {
+                Log.e(TAG, "render_frame", e)
+                null
+            }
+        } ?: return
+        if (frame != _frames.value) _frames.value = frame
+        when {
+            frame.surfaceStatus == MapFrame.SURFACE_LOST -> {
+                // The window went away under the swapchain: attach it again on the UI thread.
+                Handler(android.os.Looper.getMainLooper()).post {
+                    map?.detach()
+                    attached = false
+                    surface?.takeIf { it.isValid }?.let { attach(it) }
+                    requestRender()
+                }
+            }
+            frame.pacing == MapFrame.PACING_FULL -> schedule()
+            frame.pacing == MapFrame.PACING_SLOW -> {
+                scheduled = true
+                choreographer.postFrameCallbackDelayed(frameCallback, SLOW_FRAME_DELAY_MS)
+            }
+            // Idle: nothing moves. The next requestRender starts the clock afresh.
+            else -> lastFrameNanos = 0L
+        }
+    }
+
+    companion object {
+        private const val TAG = "KnzMapHost"
+        /** Room for every label a busy view shows; the library keeps the most important first. */
+        const val MAX_LABELS = 96
+        /** About every other vsync at 60 Hz: the 30 fps KNZ_PACING_SLOW asks for. */
+        private const val SLOW_FRAME_DELAY_MS = 17L
+    }
+}
