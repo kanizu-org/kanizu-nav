@@ -21,6 +21,8 @@ export interface BottomSheetProps {
   /** Always visible. Its natural height *is* the peek detent, so peek never clips content. */
   header: ReactNode;
   children: ReactNode;
+  /** Float only the drag handle over the top of the scroll viewport (used when a rich hero header scrolls with the body). */
+  overlayGrab?: boolean;
   /** Changes when the content is replaced — scroll position resets. */
   contentKey: string;
   label: string;
@@ -45,7 +47,7 @@ export interface BottomSheetProps {
  *  scroll   at "full" the body scrolls natively; a downward pull from scrollTop 0 hands the
  *           gesture back to the sheet. Below "full" the body never scrolls — it drags.
  */
-export function BottomSheet({ detent, onDetentChange, topInset, header, children, contentKey, label, handleLabel, onMove, onTarget, onSettle }: BottomSheetProps) {
+export function BottomSheet({ detent, onDetentChange, topInset, header, children, overlayGrab = false, contentKey, label, handleLabel, onMove, onTarget, onSettle }: BottomSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
   const grabRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -93,6 +95,23 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     s.to(target, { velocity: rel?.velocity ?? 0, config, onRest: () => cb.current.onSettle?.() });
   }, []);
 
+  const isAtFull = useCallback(() => {
+    const m = metrics.current;
+    return detentRef.current === 'full' || m[detentRef.current] >= m.full - 1;
+  }, []);
+
+  const syncScrollable = useCallback(() => {
+    const el = sheetRef.current;
+    if (!el) return;
+    const scrollable = isAtFull();
+    el.dataset.scrollable = String(scrollable);
+    if (!scrollable && scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+      el.dataset.scrolled = 'false';
+      el.dataset.scrolledDeep = 'false';
+    }
+  }, [isAtFull]);
+
   const measure = useCallback(() => {
     const el = sheetRef.current;
     const grab = grabRef.current;
@@ -100,14 +119,23 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     const viewport = (el.offsetParent as HTMLElement | null)?.clientHeight ?? window.innerHeight;
     const safe = probeRef.current?.offsetHeight ?? 0;
     const full = Math.max(240, viewport - topInset - (topProbeRef.current?.offsetHeight ?? 0));
-    const peek = Math.min(full, grab.offsetHeight + safe);
-    const half = Math.min(full, Math.max(peek + 96, Math.min(Math.round(viewport * 0.47), viewport - 372)));
+    const peek = overlayGrab
+      ? Math.min(full, Math.min(210, Math.round(full * 0.45)) + safe)
+      : Math.min(full, grab.offsetHeight + safe);
+    const half = overlayGrab
+      ? full <= 380
+        ? full
+        : Math.min(full, Math.max(peek + 96, Math.round(viewport * 0.62)))
+      : Math.min(full, Math.max(peek + 96, Math.min(Math.round(viewport * 0.47), viewport - 372)));
     const prev = metrics.current;
-    if (prev.peek === peek && prev.half === half && prev.full === full && prev.viewport === viewport) return false;
-    metrics.current = { peek, half, full, viewport };
-    el.style.height = `${full}px`;
-    return true;
-  }, [topInset]);
+    const changed = prev.peek !== peek || prev.half !== half || prev.full !== full || prev.viewport !== viewport;
+    if (changed) {
+      metrics.current = { peek, half, full, viewport };
+      el.style.height = `${full}px`;
+    }
+    syncScrollable();
+    return changed;
+  }, [topInset, overlayGrab, syncScrollable]);
 
   // Geometry: header height, viewport, top inset.
   useLayoutEffect(() => {
@@ -125,14 +153,17 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     detentRef.current = detent;
     const el = sheetRef.current;
     if (el) el.dataset.detent = detent;
-    if (detent !== 'full' && scrollRef.current) scrollRef.current.scrollTop = 0;
+    syncScrollable();
     settle();
-  }, [detent, settle]);
+  }, [detent, settle, syncScrollable]);
 
   useLayoutEffect(() => {
     const sc = scrollRef.current;
     if (sc) sc.scrollTop = 0;
-    if (sheetRef.current) sheetRef.current.dataset.scrolled = 'false';
+    if (sheetRef.current) {
+      sheetRef.current.dataset.scrolled = 'false';
+      sheetRef.current.dataset.scrolledDeep = 'false';
+    }
   }, [contentKey]);
 
   /* ───────────────────────────── dragging ───────────────────────────── */
@@ -183,7 +214,8 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     // An ordinary swipe moves one stop; only a hard fling may skip the middle one.
     const from = ORDER.indexOf(d.from);
     const to = ORDER.indexOf(best);
-    if (Math.abs(to - from) > 1 && Math.abs(velocity) < 1700) best = ORDER[from + Math.sign(to - from)];
+    const hasMiddle = m.half > m.peek + 1 && m.half < m.full - 1;
+    if (hasMiddle && Math.abs(to - from) > 1 && Math.abs(velocity) < 1700) best = ORDER[from + Math.sign(to - from)];
     release.current = { velocity };
     if (best !== detentRef.current) cb.current.onDetentChange(best);
     else settle();
@@ -212,7 +244,7 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     const target = e.target as HTMLElement;
     if (target.closest('[data-sheet-ignore]')) return;
     const inGrab = grabRef.current!.contains(target);
-    if (!inGrab && detentRef.current === 'full') return; // native scroll / touch hand-off owns this
+    if (!inGrab && isAtFull()) return; // native scroll / touch hand-off owns this
     drag.current = { startY: e.clientY, startVisible: spring.current!.value, active: false, id: e.pointerId, from: detentRef.current };
     if (spring.current!.animating) {
       begin(e.clientY);
@@ -244,7 +276,7 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     let t0: { x: number; y: number; decided: 'sheet' | 'scroll' | null } | null = null;
     const start = (e: TouchEvent) => {
       t0 = null;
-      if (detentRef.current !== 'full' || e.touches.length !== 1) return;
+      if (!isAtFull() || e.touches.length !== 1) return;
       if ((e.target as HTMLElement).closest('[data-sheet-ignore]')) return;
       t0 = { x: e.touches[0].clientX, y: e.touches[0].clientY, decided: null };
     };
@@ -273,10 +305,11 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
     };
     const onScroll = () => {
       el.dataset.scrolled = String(sc.scrollTop > 2);
+      el.dataset.scrolledDeep = String(sc.scrollTop > 160);
     };
     // Desktop: the wheel opens a part-open sheet before it scrolls it.
     const onWheel = (e: WheelEvent) => {
-      if (detentRef.current === 'full' || e.deltaY < 12) return;
+      if (isAtFull() || e.deltaY < 12) return;
       cb.current.onDetentChange('full');
     };
     sc.addEventListener('touchstart', start, { passive: true });
@@ -293,15 +326,16 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
       sc.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', onWheel);
     };
-  }, []);
+  }, [isAtFull]);
 
   useEffect(() => () => spring.current?.stop(), []);
 
   const onHandleKey = (e: KeyboardEvent) => {
     const i = ORDER.indexOf(detentRef.current);
-    if (e.key === 'ArrowUp' && i < 2) onDetentChange(ORDER[i + 1]);
-    else if (e.key === 'ArrowDown' && i > 0) onDetentChange(ORDER[i - 1]);
-    else if (e.key === 'Enter' || e.key === ' ') onDetentChange(ORDER[(i + 1) % 3]);
+    const hasMiddle = metrics.current.half > metrics.current.peek + 1 && metrics.current.half < metrics.current.full - 1;
+    if (e.key === 'ArrowUp' && i < 2) onDetentChange(!hasMiddle && i === 0 ? 'full' : ORDER[i + 1]);
+    else if (e.key === 'ArrowDown' && i > 0) onDetentChange(!hasMiddle && i === 2 ? 'peek' : ORDER[i - 1]);
+    else if (e.key === 'Enter' || e.key === ' ') onDetentChange(!hasMiddle ? (detentRef.current === 'peek' ? 'full' : 'peek') : ORDER[(i + 1) % 3]);
     else return;
     e.preventDefault();
   };
@@ -313,6 +347,7 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
       data-sn-obstacle
       aria-label={label}
       data-detent={detent}
+      data-overlay-grab={overlayGrab || undefined}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}

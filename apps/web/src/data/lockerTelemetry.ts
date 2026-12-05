@@ -9,7 +9,7 @@
  *
  * All payment labels and dimensions are strictly operator-neutral.
  */
-import type { L10n, LockerInfo, LockerRow, LockerSize, Station } from '../domain/types.ts';
+import type { L10n, Locale, LockerInfo, LockerRow, LockerSize, Station } from '../domain/types.ts';
 
 export type LockerBankStatus = 'available' | 'few' | 'full' | 'unknown';
 
@@ -176,7 +176,7 @@ export function lockerBankStatus(locker: LockerInfo | undefined, held?: LockerSi
 }
 
 /** Extract operator-neutral payment badge keys from a `LockerInfo`. */
-export function extractLockerPaymentMethods(locker: LockerInfo): string[] {
+export function extractLockerPaymentMethods(locker: LockerInfo, locale: Locale = 'ja'): string[] {
   if (locker.paymentMethods && locker.paymentMethods.length > 0) {
     return locker.paymentMethods;
   }
@@ -191,7 +191,9 @@ export function extractLockerPaymentMethods(locker: LockerInfo): string[] {
   if (combined.includes('現金') || /\bcash\b/.test(combined)) {
     badges.push('Cash');
   }
-  return badges.length > 0 ? badges : [locker.payment.en || locker.payment.ja].filter(Boolean);
+  if (badges.length > 0) return badges;
+  const fallback = locale === 'en' ? (locker.payment.en || locker.payment.ja) : (locker.payment.ja || locker.payment.en);
+  return fallback ? [fallback] : [];
 }
 
 function sanitizeLockerRow(raw: unknown): LockerRow | null {

@@ -26,6 +26,11 @@ function useMatchedStore(poi: Poi | undefined): StoreProfile | undefined {
   return useMemo(() => (poi ? matchStoreProfile(poi, storeProfiles) : undefined), [poi, storeProfiles]);
 }
 
+export function useSelectedStoreProfile(): StoreProfile | undefined {
+  const poi = useSelected();
+  return useMatchedStore(poi);
+}
+
 const LOCKER_STATUS_PILL: Record<LockerBankStatus, { label: StrKey; tone: 'ok' | 'warn' | 'danger' | 'neutral' }> = {
   available: { label: 'lockerStatusAvailable', tone: 'ok' },
   few: { label: 'lockerStatusFew', tone: 'warn' },
@@ -264,7 +269,7 @@ export function DetailHeader() {
   }
 
   return (
-    <div className="px-4 pb-3.5 sn-swap">
+    <div className="sn-detail-header px-4 pb-3.5 sn-swap">
       <div className="flex items-start gap-3">
         <PoiBadge poi={poi} size={44} surface="map" />
         <div className="flex-1 min-w-0">
@@ -404,7 +409,7 @@ function LockerTable({ poi }: { poi: Poi }) {
   const reservation = useApp((s) => s.reservations[poi.id]);
   const setReservation = useApp((s) => s.setReservation);
   const locker = poi.locker!;
-  const paymentBadges = extractLockerPaymentMethods(locker);
+  const paymentBadges = extractLockerPaymentMethods(locker, locale);
   return (
     <section className="px-4">
       <h2 className="sn-sec__title">

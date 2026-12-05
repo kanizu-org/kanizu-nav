@@ -893,6 +893,17 @@ console.log('\n12. Coin Locker telemetry synthesis, hydration & monotonic packag
   if (!payMethods.includes('Transit IC')) {
     fail(`synthesized locker must include operator-neutral Transit IC payment method, got ${JSON.stringify(payMethods)}`);
   }
+  const customPayLocker = {
+    reservable: false,
+    payment: { ja: 'QRコード決済', en: 'QR Code Pay' },
+    rows: [{ size: 'S' as const, priceYen: 300, free: 2, total: 6, dimsCm: '35×35×57' }],
+  };
+  if (extractLockerPaymentMethods(customPayLocker, 'ja')[0] !== 'QRコード決済') {
+    fail('extractLockerPaymentMethods fallback must respect ja locale');
+  }
+  if (extractLockerPaymentMethods(customPayLocker, 'en')[0] !== 'QR Code Pay') {
+    fail('extractLockerPaymentMethods fallback must respect en locale');
+  }
 
   // Bank status reflects full / few / available and active reservation
   if (

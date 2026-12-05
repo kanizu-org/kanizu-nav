@@ -1282,17 +1282,31 @@ button {
   touch-action: none; /* the sheet owns every drag that starts on its header */
   cursor: grab;
 }
-.sn-sheet__grab:has(.sn-store-header) .sn-sheet__handle {
+.sn-sheet[data-overlay-grab='true'] .sn-sheet__grab {
   position: absolute;
   top: 0;
   left: 50%;
-  width: 72px;
+  width: 84px;
+  height: 24px;
   transform: translateX(-50%);
-  z-index: 4;
+  z-index: 6;
 }
-.sn-sheet__grab:has(.sn-store-header) .sn-sheet__handle::after {
-  background: rgb(255 255 255 / 0.88);
-  box-shadow: 0 1px 4px rgb(21 24 28 / 0.35);
+.sn-sheet[data-overlay-grab='true'] .sn-sheet__handle {
+  height: 24px;
+}
+.sn-sheet[data-overlay-grab='true'] .sn-sheet__handle::after {
+  background: rgb(255 255 255 / 0.9);
+  box-shadow: 0 1px 4px rgb(21 24 28 / 0.38);
+}
+.sn-sheet[data-overlay-grab='true'][data-scrolled-deep='true'] .sn-sheet__handle::after {
+  background: rgb(21 24 28 / 0.34);
+  box-shadow: 0 0 0 3px rgb(255 255 255 / 0.85), 0 1px 4px rgb(21 24 28 / 0.14);
+}
+.sn-sheet[data-overlay-grab='true'] .sn-sheet__edge {
+  display: none;
+}
+.sn-sheet[data-overlay-grab='true'] .sn-sheet__scroll {
+  border-radius: var(--sn-radius-sheet) var(--sn-radius-sheet) 0 0;
 }
 .sn-sheet__grab:active { cursor: grabbing; }
 .sn-sheet__handle {
@@ -1324,7 +1338,8 @@ button {
   overscroll-behavior: contain; /* … and never chains into the page */
   padding-bottom: calc(var(--sn-safe-bottom) + 20px);
 }
-.sn-sheet[data-detent='full'] .sn-sheet__scroll {
+.sn-sheet[data-detent='full'] .sn-sheet__scroll,
+.sn-sheet[data-scrollable='true'] .sn-sheet__scroll {
   overflow-y: auto;
   touch-action: pan-y; /* at "full" the body scrolls natively */
   -webkit-overflow-scrolling: touch;
@@ -1393,7 +1408,6 @@ button {
 .sn-sidebar__lead { flex: none; padding-top: 12px; }
 .sn-sidebar__lead > :not(.sn-sheet-search-wrap) { margin: 0 16px 12px; }
 .sn-sidebar__fixed { flex: none; padding-top: 14px; }
-.sn-sidebar__fixed:has(.sn-store-header) { padding-top: 0; }
 .sn-sidebar__lead + .sn-sidebar__fixed { padding-top: 0; }
 .sn-sidebar__scroll {
   flex: 1;
@@ -1402,6 +1416,20 @@ button {
   overscroll-behavior: contain;
   padding: 12px 0 calc(var(--sn-safe-bottom) + 24px);
   border-top: 1px solid var(--sn-color-line);
+}
+.sn-sidebar__head + .sn-sidebar__scroll,
+.sn-sidebar__ops + .sn-sidebar__scroll {
+  border-top: 0;
+}
+.sn-sidebar__scroll:has(.sn-store-header) {
+  padding-top: 0;
+  border-top: 0;
+}
+.sn-sidebar__scroll .sn-store-header,
+.sn-sidebar__scroll .sn-detail-header,
+.sn-sheet__scroll .sn-store-header {
+  border-bottom: 1px solid var(--sn-color-line);
+  margin-bottom: 12px;
 }
 /* the cards that float over the map on a phone sit flat inside the panel */
 .sn-sidebar .sn-endpoints,

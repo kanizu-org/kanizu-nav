@@ -34,7 +34,7 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
     scrollRef.current?.scrollTo({ top: 0 });
   }, [contentKey]);
 
-  const homeView = mode === 'home';
+  const scrollingHeader = mode === 'home' || mode === 'detail';
   const lead = mapPick ? <MapPickBanner /> : mode === 'nav' ? <NavBanner /> : mode === 'route' ? <Endpoints /> : mode === 'home' || mode === 'search' ? <SheetSearchBar /> : null;
 
   return (
@@ -71,16 +71,16 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
         )}
 
         {lead && <div className="sn-sidebar__lead">{lead}</div>}
-        {/* Home is a long browse view: its chips and platforms scroll with the list. Every other
-            view keeps its header (title, filters, the route summary and Start) pinned. */}
-        {!homeView && (
+        {/* Home and Detail scroll their headers with the body so rich hero photos and CTAs
+            never clip on short windows. Every other view keeps its header pinned. */}
+        {!scrollingHeader && (
           <div key={mode} className="sn-sidebar__fixed">
             {header}
           </div>
         )}
         <div ref={scrollRef} className="sn-sidebar__scroll">
           <div key={mode} className="sn-swap">
-            {homeView && header}
+            {scrollingHeader && header}
             {body}
           </div>
         </div>

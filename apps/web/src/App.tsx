@@ -10,7 +10,7 @@ import { MapCluster, MapControls } from './components/map/MapControls.tsx';
 import { MarkersLayer } from './components/map/MarkersLayer.tsx';
 import { StationCanvas } from './components/map/StationCanvas.tsx';
 import { CategoryBody, CategoryHeader } from './components/sheets/CategorySheet.tsx';
-import { DetailBody, DetailHeader } from './components/sheets/DetailSheet.tsx';
+import { DetailBody, DetailHeader, useSelectedStoreProfile } from './components/sheets/DetailSheet.tsx';
 import { HomeBody, HomeHeader } from './components/sheets/HomeSheet.tsx';
 import { NavBody, NavHeader } from './components/sheets/NavSheet.tsx';
 import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
@@ -72,6 +72,8 @@ export function App() {
   const selectedPoiId = useApp((s) => s.selectedPoiId);
   const endpointsOpen = useApp((s) => s.endpointsOpen);
   const stylePreset = useApp((s) => s.stylePreset);
+  const selectedStore = useSelectedStoreProfile();
+  const isStoreDetail = mode === 'detail' && Boolean(selectedStore);
   const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
   const rideRef = useRef<HTMLDivElement>(null);
 
@@ -121,7 +123,10 @@ export function App() {
   const onMove = useCallback((visible: number, m: SheetMetrics) => {
     const el = rideRef.current;
     if (!el) return;
-    const over = Math.min(1, Math.max(0, (visible - m.half) / 64));
+    const fullOpen = m.half >= m.full - 1;
+    const over = fullOpen
+      ? Math.min(1, Math.max(0, (visible - (m.full - 64)) / 64))
+      : Math.min(1, Math.max(0, (visible - m.half) / 64));
     el.style.transform = `translate3d(0, ${-Math.min(visible, m.half + 64).toFixed(1)}px, 0)`;
     el.style.opacity = (1 - over).toFixed(3);
     el.style.visibility = over >= 1 ? 'hidden' : 'visible';
@@ -174,20 +179,24 @@ export function App() {
               detent={detent}
               onDetentChange={setDetent}
               topInset={topPad}
+              overlayGrab={isStoreDetail}
               contentKey={contentKey}
               label={t('sheetLabel')}
               handleLabel={t('sheetHandle')}
               header={
-                <div>
-                  {browseMode && <SheetSearchBar />}
-                  <div key={mode}>{sheet.header}</div>
-                </div>
+                isStoreDetail ? null : (
+                  <div>
+                    {browseMode && <SheetSearchBar />}
+                    <div key={mode}>{sheet.header}</div>
+                  </div>
+                )
               }
               onMove={onMove}
               onTarget={onTarget}
               onSettle={onSettle}
             >
               <div key={mode} className="sn-swap">
+                {isStoreDetail && sheet.header}
                 {sheet.body}
               </div>
             </BottomSheet>
