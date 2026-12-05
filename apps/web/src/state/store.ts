@@ -9,6 +9,7 @@ export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'n
 export type Detent = 'peek' | 'half' | 'full';
 export type CategoryKey = CategoryId | 'saved';
 export type SortKey = 'near' | 'name' | 'vacancy';
+export type StylePreset = 'evolved' | 'reference';
 
 export interface Filters {
   thisFloor: boolean;
@@ -39,6 +40,13 @@ const persist = (key: string, value: unknown) => {
 const fixture = sakuramachiCentral();
 const urlParams = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
 const urlLang = urlParams?.get('lang') ?? null;
+const urlStyle = urlParams?.get('style') ?? null;
+
+const initialStylePreset = (): StylePreset => {
+  if (urlStyle === 'reference' || urlStyle === 'evolved') return urlStyle;
+  const saved = persisted<string>('stylePreset', 'evolved');
+  return saved === 'reference' ? 'reference' : 'evolved';
+};
 
 export interface MapPin {
   nodeId: number;
@@ -52,6 +60,7 @@ export type RouteEndpoint = 'here' | 'map' | PoiId;
 
 export interface AppState {
   locale: Locale;
+  stylePreset: StylePreset;
   station: Station;
   /** Declarative plan for the synthetic station; null when a package supplies GLBs. */
   plan: StationPlan | null;
@@ -110,6 +119,7 @@ export interface AppState {
   endpointsOpen: boolean;
 
   setLocale(l: Locale): void;
+  setStylePreset(s: StylePreset): void;
   setViewMode(m: ViewMode): void;
   setExplode(k: number): void;
   setActiveLevel(id: string): void;
@@ -158,6 +168,7 @@ export interface AppState {
 
 export const useApp = create<AppState>((set, get) => ({
   locale: urlLang === 'en' || urlLang === 'ja' ? urlLang : persisted<Locale>('locale', 'ja'),
+  stylePreset: initialStylePreset(),
   station: fixture.station,
   plan: fixture.plan,
   packageContent: null,
@@ -205,8 +216,13 @@ export const useApp = create<AppState>((set, get) => ({
 
   setLocale(locale) {
     persist('locale', locale);
-    document.documentElement.lang = locale;
+    if (typeof document !== 'undefined') document.documentElement.lang = locale;
     set({ locale });
+  },
+  setStylePreset(stylePreset) {
+    persist('stylePreset', stylePreset);
+    if (typeof document !== 'undefined') document.documentElement.dataset.style = stylePreset;
+    set({ stylePreset });
   },
   setViewMode: (viewMode) => set({ viewMode }),
   setExplode: (explode) => set({ explode }),
@@ -431,4 +447,8 @@ export const useApp = create<AppState>((set, get) => ({
   },
 }));
 
-if (typeof document !== 'undefined') document.documentElement.lang = useApp.getState().locale;
+if (typeof document !== 'undefined') {
+  const s = useApp.getState();
+  document.documentElement.lang = s.locale;
+  document.documentElement.dataset.style = s.stylePreset;
+}
