@@ -129,7 +129,9 @@ position and is listed in the snap audit instead.
 ## Storage
 
 `migrations/*.sql` is the PostgreSQL schema: stations, Helmert alignments,
-emergency overrides, publications and the audit log. The crate ships two
+emergency overrides, publications, the audit log, and the last overlay stamp
+`(generated_at, overlay_seq)` per station, so a restarted gateway continues the
+overlay sequence even onto an empty snapshot store. The crate ships two
 repositories behind the `Repository` trait, an in-memory one and an embedded
 SQLite one, so it runs with no infrastructure. A unit test keeps the SQLite
 schema and the PostgreSQL migrations column-for-column in step. The migrations

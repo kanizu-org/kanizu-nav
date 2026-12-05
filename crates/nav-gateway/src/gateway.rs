@@ -31,8 +31,8 @@ use crate::artifacts::{catalog, directory, overlay};
 use crate::clock::{Clock, UnixMillis};
 use crate::config::PipelineConfig;
 use crate::model::{
-    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, NewAudit, OverrideKind, Publication, SavedAlignment, SnapOutcome,
-    Station,
+    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment,
+    SnapOutcome, Station,
 };
 use crate::package::{AssetInfo, LevelInfo, StationPackage};
 use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
@@ -188,6 +188,10 @@ pub struct Gateway {
     /// Serialises every write to the snapshot store, so two publishes can
     /// never interleave their artifacts.
     publish_lock: tokio::sync::Mutex<()>,
+    /// Last `(generated_at, overlay_seq)` published per station. Seeded from
+    /// the later of the repository's stamp and the stored `overlay.json`, so
+    /// the order survives a restart even onto an empty snapshot store.
+    overlay_stamps: Mutex<HashMap<String, OverlayStamp>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -212,6 +216,7 @@ impl Gateway {
             health: Mutex::default(),
             packages: Mutex::default(),
             publish_lock: tokio::sync::Mutex::new(()),
+            overlay_stamps: Mutex::default(),
         }
     }
 
@@ -555,14 +560,37 @@ impl Gateway {
 
     // ------------------------------------------------------------- overlay
 
+    /// The last overlay stamp for `station_id`: from memory, else the later
+    /// of the repository's record and the `overlay.json` already in the store.
+    async fn last_overlay_stamp(&self, station_id: &str, key: &ArtifactKey) -> Result<Option<OverlayStamp>> {
+        if let Some(stamp) = lock(&self.overlay_stamps).get(station_id) {
+            return Ok(Some(*stamp));
+        }
+        let recorded = self.repo.overlay_stamp(station_id).await?;
+        let stored = match self.store.get(key).await? {
+            Some(stored) => serde_json::from_slice::<Value>(&stored.bytes).ok().and_then(|doc| {
+                let generated_at_ms = doc["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339)?;
+                Some(OverlayStamp { generated_at_ms, seq: doc["overlay_seq"].as_u64().unwrap_or(0) })
+            }),
+            None => None,
+        };
+        Ok(OverlayStamp::latest(recorded, stored))
+    }
+
+    /// Callers hold `publish_lock`: stamps are read and advanced in one step.
     async fn write_overlay(&self, station_id: &str, now_ms: UnixMillis) -> Result<overlay::OverlayDoc> {
+        let key = ArtifactKey::overlay(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
+        let stamp = OverlayStamp::next(self.last_overlay_stamp(station_id, &key).await?, now_ms);
         let overrides = self.repo.overrides(station_id).await?;
         let snapshot = self.repo.upstream_snapshot(station_id).await?;
         let stale = self.upstream_health(station_id).status == HealthStatus::Degraded;
         let banners = snapshot.as_ref().map(|s| Banners { operations: &s.data.operations, as_of_ms: s.operations_at_ms, stale });
-        let doc = overlay::build(station_id, now_ms, self.config.overlay_ttl.as_millis() as i64, &overrides, banners);
-        let key = ArtifactKey::overlay(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
+        let doc = overlay::build(station_id, now_ms, stamp, self.config.overlay_ttl.as_millis() as i64, &overrides, banners);
+        // The stamp is recorded before the bytes go out: a failed store write
+        // then only skips a number, while the reverse order could reissue one.
+        self.repo.put_overlay_stamp(station_id, stamp).await?;
         self.store.put(&key, serde_json::to_vec(&doc).expect("overlay serialises").into()).await?;
+        lock(&self.overlay_stamps).insert(station_id.to_owned(), stamp);
         Ok(doc)
     }
 
@@ -759,5 +787,21 @@ impl Gateway {
         let limit = filter.limit.unwrap_or(200).min(1_000);
         let entries = self.repo.audit(&AuditFilter { limit: Some(limit), ..filter.clone() }).await?;
         Ok(AuditPage { entries, chain_intact: first_broken_seq.is_none(), first_broken_seq, total: all.len() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::OverlayStamp;
+
+    #[test]
+    fn overlay_stamps_strictly_increase_even_when_the_clock_stalls_or_steps_back() {
+        let first = OverlayStamp::next(None, 5_000);
+        assert_eq!(first, OverlayStamp { generated_at_ms: 5_000, seq: 1 });
+        let same_instant = OverlayStamp::next(Some(first), 5_000);
+        assert_eq!(same_instant, OverlayStamp { generated_at_ms: 5_001, seq: 2 });
+        let stepped_back = OverlayStamp::next(Some(same_instant), 4_000);
+        assert_eq!(stepped_back, OverlayStamp { generated_at_ms: 5_002, seq: 3 });
+        assert_eq!(OverlayStamp::next(Some(stepped_back), 60_000), OverlayStamp { generated_at_ms: 60_000, seq: 4 });
     }
 }

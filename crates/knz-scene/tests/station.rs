@@ -129,10 +129,14 @@ fn legacy_station_reads_the_baked_circulation() {
 }
 
 /// The v1.2 station with its manifest and members edited before it is packed.
-fn edited_station(edit: impl FnOnce(&mut knz_core::testkit::Fixture)) -> Result<SceneAssets, knz_scene::SceneError> {
+fn open_edited(edit: impl FnOnce(&mut knz_core::testkit::Fixture)) -> Result<knz_core::LoadedPackage, knz_core::PackageError> {
     let mut fixture = synthetic_station(&StationOptions::v1_2());
     edit(&mut fixture);
-    let pkg = knz_core::LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("edited station opens");
+    knz_core::LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default())
+}
+
+fn edited_station(edit: impl FnOnce(&mut knz_core::testkit::Fixture)) -> Result<SceneAssets, knz_scene::SceneError> {
+    let pkg = open_edited(edit).expect("edited station opens");
     SceneAssets::from_package(&pkg, &SceneOptions::default())
 }
 
@@ -209,9 +213,12 @@ fn prop_instances_need_the_supported_catalog_named_by_the_manifest() {
     };
     assert!(edited_station(|_| {}).is_ok());
 
-    // `entries.prop_instances` without the top-level catalog version.
-    match edited_station(|f| drop(f.manifest.as_object_mut().unwrap().remove("asset_catalog_version"))) {
-        Err(SceneError::Schema { entry, message }) => assert!(entry == "manifest.json" && message.contains("asset_catalog_version"), "{entry}: {message}"),
+    // `entries.prop_instances` without the top-level catalog version: the
+    // package itself is refused, before any scene is built.
+    match open_edited(|f| drop(f.manifest.as_object_mut().unwrap().remove("asset_catalog_version"))) {
+        Err(knz_core::PackageError::Schema { entry, message }) => {
+            assert!(entry == "manifest.json" && message.contains("asset_catalog_version"), "{entry}: {message}")
+        }
         other => panic!("a missing manifest catalog version must be a schema error, got {:?}", other.map(|_| ())),
     }
     // A catalog this build does not bundle, even when manifest and instances agree on it.
@@ -232,8 +239,8 @@ fn prop_instances_need_the_supported_catalog_named_by_the_manifest() {
     for edit in [(|f| f.manifest["asset_catalog_version"] = 7.into()) as fn(&mut knz_core::testkit::Fixture), |f| {
         f.manifest["entries"]["circulation_spec"] = serde_json::json!(["3d/circulation_spec.json"])
     }] {
-        match edited_station(edit) {
-            Err(SceneError::Schema { entry, .. }) => assert_eq!(entry, "manifest.json"),
+        match open_edited(edit) {
+            Err(knz_core::PackageError::Schema { entry, .. }) => assert_eq!(entry, "manifest.json"),
             other => panic!("a malformed manifest field must be a schema error, got {:?}", other.map(|_| ())),
         }
     }

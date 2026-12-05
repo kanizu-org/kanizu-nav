@@ -479,14 +479,87 @@ fn content_hash_binds_the_checksum_table() {
 }
 
 #[test]
-fn members_outside_the_checksum_table_are_reported() {
+fn members_outside_the_checksum_table_fail_full_verification() {
     let fixture = demo_station(&DemoOptions::v1_1());
     let extra = fake_glb(128, 9);
     // Appended after the manifest was sealed, so the table does not list it.
     let bytes = repack(&fixture.build(), |_| true, &[("3d/extra.glb", &extra)]);
-    let pkg = LoadedPackage::from_bytes(bytes.into(), &OpenOptions::default()).expect("opens");
-    assert_eq!(pkg.verification().unlisted_entries, ["3d/extra.glb"]);
-    assert!(pkg.warnings().iter().any(|w| w.contains("no checksum")));
+    match LoadedPackage::from_bytes(bytes.clone().into(), &OpenOptions::default()) {
+        Err(PackageError::UnlistedEntries { names }) => assert_eq!(names, ["3d/extra.glb"]),
+        other => panic!("expected UnlistedEntries, got {:?}", other.map(|_| ())),
+    }
+    // An index-only open does not hash the archive, so it cannot see the
+    // member; a later full pass does.
+    let pkg = LoadedPackage::from_bytes(bytes.into(), &OpenOptions { verify: Verify::Index, ..OpenOptions::default() }).expect("index-only open");
+    assert!(matches!(pkg.verify_full(), Err(PackageError::UnlistedEntries { .. })));
+}
+
+#[test]
+fn a_referenced_member_without_a_checksum_row_fails_verification() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.write_checksums = false;
+    fixture.write_content_hash = false;
+    let sealed = demo_station(&DemoOptions::v1_1()).build();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&LoadedPackage::from_bytes(sealed.into(), &OpenOptions::default()).unwrap().read_text_entry("manifest.json").unwrap()).unwrap();
+    // The exporter forgot the floor mesh's row and hashed the table without it.
+    let mut checksums = manifest["checksums"].as_object().unwrap().clone();
+    checksums.remove("3d/floors/2f.glb").expect("the floor mesh is checksummed");
+    let table: std::collections::BTreeMap<String, String> = checksums.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned())).collect();
+    fixture.manifest["checksums"] = json!(table);
+    fixture.manifest["content_hash"] = json!(knz_core::package::content_hash_of(&table));
+
+    for verify in [Verify::Full, Verify::Index] {
+        match try_open(&fixture, &OpenOptions { verify, ..OpenOptions::default() }) {
+            Err(PackageError::UnchecksummedEntry { name }) => assert_eq!(name, "3d/floors/2f.glb", "{verify:?}"),
+            other => panic!("{verify:?}: expected UnchecksummedEntry, got {:?}", other.map(|_| ())),
+        }
+    }
+    // Structural checks only: the package opens and claims nothing.
+    let unchecked = try_open(&fixture, &OpenOptions { verify: Verify::None, ..OpenOptions::default() }).expect("opens unverified");
+    assert_eq!(unchecked.verification().content_hash, ContentHashCheck::NotChecked);
+    assert!(matches!(unchecked.verify_full(), Err(PackageError::UnchecksummedEntry { .. })));
+}
+
+#[test]
+fn v1_2_manifest_entries_are_parsed_and_validated() {
+    let v1_2 = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        fixture.manifest["schema_version"] = json!("1.2");
+        fixture.manifest["entries"]["circulation_spec"] = json!("3d/circulation_spec.json");
+        fixture.manifest["entries"]["circulation_fallback_glb"] = json!("3d/circulation_fallback.glb");
+        fixture.manifest["entries"]["prop_instances"] = json!("3d/instances.json");
+        fixture.manifest["asset_catalog_version"] = json!("stanavi-props-v1");
+        fixture.manifest["mesh_encoding"] = json!({ "quantized": true, "meshopt_compression": true, "index_16bit_chunks": true, "vertex_stride_bytes": 20 });
+        edit(&mut fixture.manifest);
+        try_open(&fixture, &OpenOptions { verify: Verify::None, ..OpenOptions::default() })
+    };
+
+    let pkg = v1_2(&|_| {}).expect("v1.2 opens");
+    let manifest = pkg.manifest();
+    assert_eq!(manifest.entries.circulation_spec.as_deref(), Some("3d/circulation_spec.json"));
+    assert_eq!(manifest.entries.circulation_fallback_glb.as_deref(), Some("3d/circulation_fallback.glb"));
+    assert_eq!(manifest.entries.prop_instances.as_deref(), Some("3d/instances.json"));
+    assert_eq!(manifest.asset_catalog_version.as_deref(), Some("stanavi-props-v1"));
+    let encoding = manifest.mesh_encoding.expect("mesh_encoding");
+    assert_eq!((encoding.quantized, encoding.vertex_stride_bytes), (Some(true), Some(20)));
+    assert!(manifest.referenced_paths().contains(&"3d/instances.json"));
+
+    for (edit, why) in [
+        ((|m: &mut serde_json::Value| drop(m.as_object_mut().unwrap().remove("asset_catalog_version"))) as fn(&mut serde_json::Value), "asset_catalog_version"),
+        (|m| m["asset_catalog_version"] = json!("Props V1"), "asset_catalog_version"),
+        (|m| m["entries"]["circulation_spec"] = json!(""), "circulation_spec"),
+        (|m| m["mesh_encoding"]["vertex_stride_bytes"] = json!(18), "vertex_stride_bytes"),
+    ] {
+        match v1_2(&edit) {
+            Err(PackageError::Schema { entry, message }) => assert!(entry == "manifest.json" && message.contains(why), "{why}: {message}"),
+            other => panic!("{why}: expected a schema error, got {:?}", other.map(|_| ())),
+        }
+    }
+    // Without prop placements the catalog version is optional.
+    let mut no_props = demo_station(&DemoOptions::v1_1());
+    no_props.manifest["entries"]["circulation_spec"] = json!("3d/circulation_spec.json");
+    assert!(try_open(&no_props, &OpenOptions { verify: Verify::None, ..OpenOptions::default() }).unwrap().manifest().asset_catalog_version.is_none());
 }
 
 // ---------------------------------------------------------- zip hardening

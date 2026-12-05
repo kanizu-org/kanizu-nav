@@ -226,8 +226,10 @@ impl Camera {
         self.goal.n = self.goal.n.clamp(n0 - m, n1 + m);
     }
 
-    /// Animates towards any subset of the rig.
+    /// Animates towards any subset of the rig. A non-finite value is ignored.
     pub fn fly_to(&mut self, x: Option<f32>, n: Option<f32>, y_m: Option<f32>, span: Option<f32>, azimuth: Option<f32>, tilt: Option<f32>) {
+        let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
+        let (x, n, y_m, span, azimuth, tilt) = (finite(x), finite(n), finite(y_m), finite(span), finite(azimuth), finite(tilt));
         if let Some(v) = x {
             self.goal.x = v;
         }
@@ -325,7 +327,10 @@ impl Camera {
 
     /// Direct manipulation: rotate by `d_azimuth`, tilt by `d_tilt` (3D only).
     pub fn orbit(&mut self, d_azimuth: f32, d_tilt: f32) {
-        self.cur.azimuth += d_azimuth;
+        if !d_azimuth.is_finite() || !d_tilt.is_finite() {
+            return;
+        }
+        self.cur.azimuth = wrap_angle(self.cur.azimuth + d_azimuth);
         self.goal.azimuth = self.cur.azimuth;
         self.vel.azimuth = 0.0;
         if self.mode == ViewMode::Oblique3d {
@@ -474,6 +479,25 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn non_finite_and_huge_angles_never_hang_or_poison_the_rig() {
+        let mut camera = Camera::new(1280, 800);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.snap();
+        let before = camera.goal();
+        camera.fly_to(Some(f32::NAN), Some(f32::INFINITY), None, Some(f32::NAN), Some(f32::NEG_INFINITY), Some(f32::NAN));
+        camera.orbit(f32::INFINITY, 0.1);
+        camera.orbit(0.1, f32::NAN);
+        assert_eq!(camera.goal(), before, "non-finite input is a no-op");
+
+        // Large finite bearings used to loop 2^26+ times in `wrap_angle`.
+        camera.fly_to(None, None, None, None, Some(1e30), None);
+        camera.orbit(-1e30, 0.0);
+        settle(&mut camera);
+        let rig = camera.rig();
+        assert!(rig.azimuth.is_finite() && rig.tilt.is_finite() && rig.span.is_finite(), "{rig:?}");
     }
 
     #[test]

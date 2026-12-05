@@ -17,7 +17,7 @@
 //! escalators) with a train-piston wave every `--train-every-ms`, and
 //! reports per-tick latency, false floor jumps, floor-lock accuracy and
 //! position RMSE. The process exits non-zero when a tick's p95 exceeds
-//! 5 ms or any false floor jump occurs.
+//! 5 ms, any false floor jump occurs or any storey change is missed.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -232,12 +232,12 @@ fn main() -> ExitCode {
             t.rejected,
             t.waves,
         );
-        ok &= p95 < TICK_BUDGET_US && t.false_jumps == 0;
+        ok &= p95 < TICK_BUDGET_US && t.false_jumps == 0 && t.missed == 0;
     }
     if ok {
         ExitCode::SUCCESS
     } else {
-        eprintln!("gate missed: tick p95 must stay under {TICK_BUDGET_US} µs with zero false floor jumps");
+        eprintln!("gate failed: tick p95 must stay under {TICK_BUDGET_US} µs with zero false floor jumps and zero missed storey changes");
         ExitCode::FAILURE
     }
 }

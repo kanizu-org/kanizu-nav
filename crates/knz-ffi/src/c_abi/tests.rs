@@ -334,6 +334,26 @@ fn info_reports_connectors_a_server_overlay_cannot_target() {
     assert!(info["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("server overlay cannot target")));
 }
 
+/// v1.2 manifest entries reach the host through `info`.
+#[test]
+fn info_reports_v1_2_manifest_entries() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.manifest["schema_version"] = json!("1.2");
+    fixture.manifest["entries"]["circulation_spec"] = json!("3d/circulation_spec.json");
+    fixture.manifest["entries"]["prop_instances"] = json!("3d/instances.json");
+    fixture.manifest["asset_catalog_version"] = json!("stanavi-props-v1");
+    fixture.manifest["mesh_encoding"] = json!({ "quantized": true, "vertex_stride_bytes": 20 });
+    let info = Package::from_vec(fixture.build(), Verify::Full).unwrap().info();
+    assert_eq!(info["schema_version"], "1.2");
+    assert_eq!((&info["circulation_spec"], &info["prop_instances"]), (&json!("3d/circulation_spec.json"), &json!("3d/instances.json")));
+    assert_eq!(info["asset_catalog_version"], "stanavi-props-v1");
+    assert_eq!(info["mesh_encoding"]["vertex_stride_bytes"], 20);
+    assert!(info["circulation_fallback_glb"].is_null());
+
+    let v1_1 = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap().info();
+    assert!(v1_1["circulation_spec"].is_null() && v1_1["asset_catalog_version"].is_null() && v1_1["mesh_encoding"].is_null());
+}
+
 #[test]
 fn summary_and_floor_meshes_by_level() {
     let bytes = demo_station(&DemoOptions::v1_1()).build();

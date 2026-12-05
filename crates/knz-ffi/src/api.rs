@@ -226,6 +226,11 @@ impl Package {
                 "glb": (!group.glb_path.is_empty()).then(|| self.mesh(&group.glb_path)),
             })).collect::<Vec<_>>(),
             "circulation_glb": manifest.entries.circulation_glb.as_deref().map(|path| self.mesh(path)),
+            "circulation_spec": manifest.entries.circulation_spec,
+            "circulation_fallback_glb": manifest.entries.circulation_fallback_glb.as_deref().map(|path| self.mesh(path)),
+            "prop_instances": manifest.entries.prop_instances,
+            "asset_catalog_version": manifest.asset_catalog_version,
+            "mesh_encoding": manifest.mesh_encoding,
             "context_glb": manifest.entries.context_glb.as_deref().map(|path| self.mesh(path)),
             "portals": manifest.portals.iter().zip(pkg.portal_nodes()).map(|(portal, node)| json!({
                 "id": portal.id,

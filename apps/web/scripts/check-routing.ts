@@ -22,7 +22,7 @@ import {
   SYNTHETIC_STORE_PROFILES,
   type StoreProfile,
 } from '../src/data/storePages.ts';
-import { findRoute, indexGraph } from '../src/domain/routing.ts';
+import { edgeCost, edgeLengthM, findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
 import { searchPois } from '../src/domain/search.ts';
 import {
@@ -167,12 +167,66 @@ else {
   else console.log(`  moving walkway                     ${walkway.connectorId ?? ''} · ${floorName(step.levelId)} · "${step.title.en}" — ${step.detail?.en ?? ''}`);
 }
 
+console.log('\n4b. step-free width and connector-length contract');
+{
+  const beforeS3 = failures;
+  const edge = (id: number, from: number, to: number, costM: number, extra: Partial<NavGraph['edges'][number]> = {}) => ({
+    id,
+    from,
+    to,
+    costM,
+    stepFree: true,
+    oneWay: false,
+    fareGate: false,
+    connector: null,
+    ...extra,
+  });
+
+  // (b) A 0.7 m squeeze is shorter, but a wheelchair cannot pass it.
+  const narrow: NavGraph = {
+    nodes: [
+      { id: 0, x: 0, y: 0, z: 0, levelId: '1F', kind: 'walk' },
+      { id: 1, x: 10, y: 0, z: 0, levelId: '1F', kind: 'walk' },
+      { id: 2, x: 5, y: 5, z: 0, levelId: '1F', kind: 'walk' },
+    ],
+    edges: [edge(0, 0, 1, 10, { widthM: 0.7 }), edge(1, 0, 2, 7.5, { widthM: 1.2 }), edge(2, 2, 1, 7.5)],
+  };
+  const fast = findRoute(narrow, 0, 1, { profile: 'fastest' });
+  const wide = findRoute(narrow, 0, 1, { profile: 'stepfree' });
+  if (fast?.hops.length !== 1) fail('fastest should take the 0.7 m passage');
+  if (!wide || wide.hops.some((h) => h.edge.id === 0)) fail('step-free must avoid a passage narrower than 0.8 m');
+  narrow.edges[0].widthM = 0.8;
+  if (findRoute(narrow, 0, 1, { profile: 'stepfree' })?.hops.length !== 1) fail('a 0.8 m passage is wide enough for step-free');
+
+  // (c) A stair flight with three canonical-order waypoints, walked downhill (to → from).
+  const flight: NavGraph = {
+    nodes: [
+      { id: 10, x: 0, y: 0, z: 0, levelId: '1F', kind: 'landing' },
+      { id: 11, x: 4, y: 0, z: 3, levelId: '2F', kind: 'landing' },
+    ],
+    edges: [edge(5, 10, 11, 7, { connector: 'stairs', stepFree: false, via: [[2, 0, 0], [2, 0, 3], [3, 0, 3]] })],
+  };
+  const [lower, upper] = flight.nodes;
+  const exact = 2 + 3 + 1 + 1;
+  const down = findRoute(flight, 11, 10, { profile: 'fastest' });
+  if (!down || !down.hops[0].reversed) fail('expected one reversed stair hop');
+  else {
+    const hop = down.hops[0];
+    const measured = edgeLengthM(hop.edge, hop.from, hop.to);
+    if (Math.abs(measured - exact) > 1e-9) fail(`reversed via hop should measure ${exact} m, got ${measured}`);
+    const guided = buildGuidance(station, down, here, here).steps.reduce((sum, st) => sum + st.distanceM, 0);
+    if (Math.abs(guided - exact) > 1e-9) fail(`guidance should report ${exact} m down the flight, got ${guided}`);
+  }
+  if (Math.abs(edgeLengthM(flight.edges[0], lower, upper) - exact) > 1e-9) fail('forward via hop length changed');
+  if (failures === beforeS3) console.log(`  ✓ step-free avoids < 0.8 m passages; a reversed via stair hop measures ${exact} m`);
+}
+
 console.log('\n5. turn-by-turn sample (fastest → Track 1)');
 show('Track 1', 'fastest')?.steps.forEach((s, i) => {
   console.log(`  ${String(i).padStart(2)} ${s.kind.padEnd(9)} ${floorName(s.levelId).padEnd(4)} ${s.title.en}${s.icOnly ? ' [IC only]' : ''}${s.detail ? ` — ${s.detail.en}` : ''} (${Math.round(s.distanceM)} m)`);
 });
 
-console.log('\n6. .knznav zod schema validation (v1.0 & v1.1)');
+console.log('\n6. .knznav zod schema validation (v1.0, v1.1 & v1.2)');
 const baseManifest = {
   schema_version: '1.0',
   station_id: 'sakuramachi-central',
@@ -231,7 +285,27 @@ if (graphV1Schema.safeParse({ schema_version: '2.0', nodes: [], edges: [] }).suc
 if (graphV1Schema.safeParse({ schema_version: '1.0', nodes: [], edges: [{ id: 0, from: 0, to: 1, cost_m: -5, step_free: true, one_way: false }] }).success) {
   fail('negative edge cost_m must fail');
 }
-if (!failures) console.log('  ✓ v1.0 & v1.1 manifest/graph schemas validated');
+const v12Manifest = {
+  ...baseManifest,
+  schema_version: '1.2',
+  content_hash: `sha256:${'b'.repeat(64)}`,
+  entries: {
+    ...baseManifest.entries,
+    circulation_spec: '3d/circulation.json',
+    circulation_fallback_glb: '3d/circulation_fallback.glb',
+    prop_instances: '3d/instances.json',
+  },
+  asset_catalog_version: 'synthetic-props-v1',
+  mesh_encoding: { quantized: true, meshopt_compression: true, index_16bit_chunks: true, vertex_stride_bytes: 20 },
+};
+const v12 = manifestV1Schema.safeParse(v12Manifest);
+if (!v12.success || v12.data.entries.circulation_spec !== '3d/circulation.json' || v12.data.mesh_encoding?.vertex_stride_bytes !== 20) {
+  fail('v1.2 manifest with circulation_spec, prop_instances and mesh_encoding should pass and keep its fields');
+}
+if (manifestV1Schema.safeParse({ ...v12Manifest, asset_catalog_version: undefined }).success) fail('prop_instances without asset_catalog_version must fail');
+if (manifestV1Schema.safeParse({ ...v12Manifest, asset_catalog_version: 'Props_V1' }).success) fail('malformed asset_catalog_version must fail');
+if (manifestV1Schema.safeParse({ ...v12Manifest, mesh_encoding: { vertex_stride_bytes: 18 } }).success) fail('vertex_stride_bytes must be a multiple of 4');
+if (!failures) console.log('  ✓ v1.0, v1.1 & v1.2 manifest/graph schemas validated');
 
 console.log('\n7. graph-derived A* heuristic admissibility');
 {
@@ -707,10 +781,106 @@ console.log('\n10. .knznav real-package loader helpers (dedup, context_glb, circ
       fail(`expected both GLB child meshes (unit-snake, unit-camel) in loaded floor group`);
     }
     loaded.content.dispose();
+
+    // v1.2: no pre-baked circulation_glb. Connectors come from the graph (and a stair the
+    // export mislabels step-free never reaches a step-free route), or from the fallback GLB.
+    const v12Graph = {
+      schema_version: '1.2',
+      nodes: [
+        { id: 0, lon: 141.25, lat: 34.25, level_id: 'lvl-1f', z_m: 0, kind: 'entrance' },
+        { id: 1, lon: 141.25, lat: 34.2501, level_id: 'lvl-2f', z_m: 5, kind: 'walk' },
+        { id: 2, lon: 141.2502, lat: 34.25, level_id: 'lvl-1f', z_m: 0, kind: 'elevator' },
+        { id: 3, lon: 141.2502, lat: 34.2501, level_id: 'lvl-2f', z_m: 5, kind: 'elevator' },
+      ],
+      edges: [
+        { id: 0, from: 0, to: 1, cost_m: 12, step_free: true, one_way: false, connector: 'stairs', asset_id: 'ST-1', via: [[141.25, 34.25005, 2.5]] },
+        { id: 1, from: 0, to: 2, cost_m: 18, step_free: true, one_way: false },
+        { id: 2, from: 2, to: 3, cost_m: 30, step_free: true, one_way: false, connector: 'elevator', asset_id: 'EV-1' },
+        { id: 3, from: 3, to: 1, cost_m: 18, step_free: true, one_way: false },
+      ],
+    };
+    const v12Zip = (entries: Record<string, string>, extra: Record<string, Uint8Array | [Uint8Array, { level: 0 }]>) => {
+      const manifest = {
+        schema_version: '1.2',
+        station_id: 'syn-v12',
+        name: { ja: '合成駅', en: 'Synthetic Hub' },
+        content_hash: `sha256:${'c'.repeat(64)}`,
+        anchor: { lon: 141.25, lat: 34.25, elev_m: 0 },
+        floors: [
+          { level_id: 'lvl-1f', ordinal: 0, short_name: '1F', z_m: 0, glb_path: '3d/floors/1f.glb' },
+          { level_id: 'lvl-2f', ordinal: 1, short_name: '2F', z_m: 5, glb_path: '3d/floors/2f.glb' },
+        ],
+        entries: { network_graph: 'network/graph.json', poi_index: 'network/poi_index.json', ...entries },
+        asset_catalog_version: 'synthetic-props-v1',
+        mesh_encoding: { quantized: true, vertex_stride_bytes: 20 },
+      };
+      const bytes = zipSync({
+        'manifest.json': strToU8(JSON.stringify(manifest)),
+        'network/graph.json': strToU8(JSON.stringify(v12Graph)),
+        'network/poi_index.json': strToU8('[]'),
+        '3d/floors/1f.glb': [floorGlb, { level: 0 }],
+        '3d/floors/2f.glb': [floorGlb, { level: 0 }],
+        '3d/circulation.json': strToU8('{"schema_version":"1.0","assemblies":[]}'),
+        '3d/instances.json': strToU8('{"instances":[]}'),
+        ...extra,
+      });
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    };
+    const specOnly = await loadKnznav(v12Zip({ circulation_spec: '3d/circulation.json', prop_instances: '3d/instances.json' }, {}));
+    const markers = specOnly.content.connectors;
+    const ev = markers.find((c) => c.id === 'EV-1');
+    const st = markers.find((c) => c.id === 'ST-1');
+    if (markers.length !== 2 || ev?.kind !== 'elevator' || st?.kind !== 'stairs') {
+      fail(`v1.2 bundle without circulation_glb must synthesize one marker per vertical connector, got ${JSON.stringify(markers.map((c) => [c.id, c.kind]))}`);
+    }
+    if (ev?.loLevelId !== 'lvl-1f' || ev?.hiLevelId !== 'lvl-2f' || st?.group.children.length !== 2) {
+      fail('connector markers must span their levels and follow the edge via points');
+    }
+    if (specOnly.station.graph.edges.find((e) => e.connectorId === 'ST-1')?.stepFree !== false) fail('a stair labelled step_free must load as not step-free');
+    const v12Fast = findRoute(specOnly.station.graph, 0, 1, { profile: 'fastest' });
+    const v12StepFree = findRoute(specOnly.station.graph, 0, 1, { profile: 'stepfree' });
+    if (!v12Fast?.hops.some((h) => h.edge.connectorId === 'ST-1')) fail('fastest should still climb the stairs');
+    if (!v12StepFree || v12StepFree.hops.some((h) => h.edge.connector === 'stairs') || !v12StepFree.hops.some((h) => h.edge.connectorId === 'EV-1')) {
+      fail('a mislabelled stair must never appear on a step-free route');
+    }
+    specOnly.content.dispose();
+
+    const withFallback = await loadKnznav(
+      v12Zip({ circulation_spec: '3d/circulation.json', circulation_fallback_glb: '3d/circulation_fallback.glb' }, { '3d/circulation_fallback.glb': [circGlb, { level: 0 }] }),
+    );
+    // The fallback mesh loads, and the graph connectors it does not bake keep their markers.
+    const fromGlb = withFallback.content.connectors;
+    const marker = (id: string) => fromGlb.find((c) => c.id === id && c.group.name === `connector:${id}`);
+    if (!fromGlb.some((c) => c.id === 'EV-ALIAS-SHORT') || marker('EV-1')?.kind !== 'elevator' || marker('ST-1')?.kind !== 'stairs') {
+      fail(`circulation_fallback_glb must load alongside markers for every connector it lacks, got ${JSON.stringify(fromGlb.map((c) => [c.id, c.kind]))}`);
+    }
+    withFallback.content.dispose();
+
+    // One irregular stair baked in the fallback replaces only its own marker.
+    const stairGlb = makeMinimalGlb([
+      { name: 'irregular-stair', mesh: 0, extras: { connector: 'stairs', floor_lo: '1F', floor_hi: '2F', connector_id: 'ST-1' } },
+    ]);
+    const partial = await loadKnznav(
+      v12Zip({ circulation_spec: '3d/circulation.json', circulation_fallback_glb: '3d/circulation_fallback.glb' }, { '3d/circulation_fallback.glb': [stairGlb, { level: 0 }] }),
+    );
+    const partialConnectors = partial.content.connectors;
+    const stairs = partialConnectors.filter((c) => c.id === 'ST-1');
+    const elevators = partialConnectors.filter((c) => c.id === 'EV-1');
+    if (stairs.length !== 1 || stairs[0].group.name === 'connector:ST-1' || elevators.length !== 1 || elevators[0].group.name !== 'connector:EV-1') {
+      fail(`a fallback stair must hide only its own marker, got ${JSON.stringify(partialConnectors.map((c) => [c.id, c.kind, c.group.name]))}`);
+    }
+    partial.content.dispose();
+
+    // Step-free routing refuses stairs and escalators even on a graph whose edges claim otherwise.
+    const claimsStepFree = { id: 9, from: 0, to: 1, costM: 10, stepFree: true, oneWay: false, fareGate: false } as const;
+    for (const connector of ['stairs', 'escalator'] as const) {
+      if (edgeCost({ ...claimsStepFree, connector }, { profile: 'stepfree' }) !== Infinity) fail(`edgeCost must refuse a "step-free" ${connector} under stepfree`);
+    }
+    if (edgeCost({ ...claimsStepFree, connector: 'elevator' }, { profile: 'stepfree' }) !== 10) fail('edgeCost must still admit a step-free elevator');
   }
 
   if (failures === beforeLoader) {
-    console.log('  ✓ floor deduplication, context_glb, circulation, categories, manifest-driven unzip, and child levelId remapping passed');
+    console.log('  ✓ floor deduplication, context_glb, circulation (incl. v1.2 fallback & graph markers), categories, manifest-driven unzip, and child levelId remapping passed');
   }
 }
 
