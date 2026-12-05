@@ -9,6 +9,19 @@
 import * as THREE from 'three';
 import { strToU8, zipSync } from 'fflate';
 import { sakuramachiCentral } from '../src/data/sakuramachi.ts';
+import {
+  extractLockerPaymentMethods,
+  hydrateStationLockers,
+  lockerBankStatus,
+  synthesizeLockerInfo,
+} from '../src/data/lockerTelemetry.ts';
+import {
+  formatStoreTag,
+  matchStoreProfile,
+  resolveHeroImageUrl,
+  SYNTHETIC_STORE_PROFILES,
+  type StoreProfile,
+} from '../src/data/storePages.ts';
 import { findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
 import { searchPois } from '../src/domain/search.ts';
@@ -24,7 +37,7 @@ import { graphV1Schema, manifestV1Schema } from '../src/knznav/schema.ts';
 import type { FloorNode } from '../src/scene/content.ts';
 import { makeEnuProjector } from '../src/lib/geo.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
-import { useApp } from '../src/state/store.ts';
+import { beginPackageLoad, finishPackageLoad, isCurrentPackageLoad, useApp } from '../src/state/store.ts';
 import type { Rect } from '../src/data/plan.ts';
 import type { NavGraph, RouteProfile } from '../src/domain/types.ts';
 
@@ -698,6 +711,280 @@ console.log('\n10. .knznav real-package loader helpers (dedup, context_glb, circ
 
   if (failures === beforeLoader) {
     console.log('  ✓ floor deduplication, context_glb, circulation, categories, manifest-driven unzip, and child levelId remapping passed');
+  }
+}
+
+console.log('\n11. Store Pages matching, safe hero_image URL resolution, and synthetic fixtures');
+{
+  const beforeStores = failures;
+
+  // 11a. Every built-in synthetic StoreProfile resolves to a synthetic Sakuramachi POI by exact poi_id
+  if (SYNTHETIC_STORE_PROFILES.length < 3) {
+    fail(`expected at least 3 synthetic store profiles, got ${SYNTHETIC_STORE_PROFILES.length}`);
+  }
+  for (const sp of SYNTHETIC_STORE_PROFILES) {
+    const targetPoi = station.pois.find((p) => p.id === sp.poi_id);
+    if (!targetPoi) {
+      fail(`synthetic store profile ${sp.display_name_en} (${sp.poi_id}) does not match any Sakuramachi POI`);
+    } else if (matchStoreProfile(targetPoi, SYNTHETIC_STORE_PROFILES)?.poi_id !== sp.poi_id) {
+      fail(`matchStoreProfile failed exact poi_id lookup for ${sp.display_name_en}`);
+    }
+  }
+  if (useApp.getState().storeProfiles.length !== SYNTHETIC_STORE_PROFILES.length) {
+    fail('Zustand store must pre-populate storeProfiles with synthetic profiles');
+  }
+
+  // 11b. Exact poi_id priority + NFKC-normalized case-insensitive name fallback + unmatched returns undefined
+  const samplePoi = station.pois.find((p) => p.name.en === 'Todaisha Coffee')!;
+  const unmatchedPoi = station.pois.find((p) => p.category === 'restroom')!;
+  const customStores: StoreProfile[] = [
+    {
+      poi_id: 'other-id-1',
+      match_names: ['  ＴＯＤＡＩＳＨＡ　ｃｏｆｆｅｅ  '],
+      display_name_ja: '別名カフェ',
+      display_name_en: 'Alias Cafe',
+      category_badge: 'Cafe',
+      description_ja: '説明',
+      description_en: 'Desc',
+    },
+    {
+      poi_id: samplePoi.id,
+      display_name_ja: '厳密一致カフェ',
+      display_name_en: 'Exact Match Cafe',
+      category_badge: 'Cafe',
+      description_ja: '説明',
+      description_en: 'Desc',
+    },
+  ];
+  const exactHit = matchStoreProfile(samplePoi, customStores);
+  if (exactHit?.display_name_en !== 'Exact Match Cafe') {
+    fail(`exact poi_id match must take precedence over name fallback; got ${exactHit?.display_name_en}`);
+  }
+  const fallbackHit = matchStoreProfile(samplePoi, [customStores[0]]);
+  if (fallbackHit?.display_name_en !== 'Alias Cafe') {
+    fail(`NFKC case-insensitive match_names fallback failed; got ${fallbackHit?.display_name_en}`);
+  }
+  const displayFallback = matchStoreProfile(
+    { ...samplePoi, id: 'non-existent-id', name: { ja: '　珈琲　灯台舎 ', en: 'Unrelated Name' } },
+    SYNTHETIC_STORE_PROFILES,
+  );
+  if (displayFallback?.display_name_ja !== '珈琲 灯台舎') {
+    fail(`NFKC display_name_ja fallback failed; got ${displayFallback?.display_name_ja}`);
+  }
+  if (matchStoreProfile(unmatchedPoi, SYNTHETIC_STORE_PROFILES) !== undefined) {
+    fail('unmatched restroom POI must return undefined from matchStoreProfile');
+  }
+  if (
+    matchStoreProfile(
+      { ...unmatchedPoi, id: '' },
+      [
+        {
+          poi_id: '',
+          display_name_ja: '空ID',
+          display_name_en: 'Empty ID',
+          category_badge: 'Shop',
+          description_ja: '説明',
+          description_en: 'Desc',
+        },
+      ],
+    ) !== undefined
+  ) {
+    fail('empty poi_id must not falsely match empty poi.id');
+  }
+
+  // 11c. Safe hero_image URL resolution (relative, prefixed, data:image, https only, rejecting traversal & encoded bypasses)
+  if (resolveHeroImageUrl('images/cafe.jpg') !== '/__demo-stores/images/cafe.jpg') {
+    fail(`relative hero_image resolution failed: ${resolveHeroImageUrl('images/cafe.jpg')}`);
+  }
+  if (resolveHeroImageUrl('./images/sub/hero.webp') !== '/__demo-stores/images/sub/hero.webp') {
+    fail(`dot-relative hero_image resolution failed: ${resolveHeroImageUrl('./images/sub/hero.webp')}`);
+  }
+  if (resolveHeroImageUrl('/__demo-stores/images/a.png') !== '/__demo-stores/images/a.png') {
+    fail('already-prefixed /__demo-stores/ path should resolve cleanly');
+  }
+  if (!resolveHeroImageUrl('data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E')?.startsWith('data:image/svg+xml')) {
+    fail('data:image/svg+xml URI should be allowed');
+  }
+  if (resolveHeroImageUrl('https://example.com/hero.jpg') !== 'https://example.com/hero.jpg') {
+    fail('https hero_image URL should be allowed');
+  }
+  for (const unsafe of [
+    '../secret.json',
+    'images/../../etc/passwd',
+    '/__demo-stores/../secret.json',
+    '%2e%2e/secret.json',
+    '/__demo-stores/%2e%2e/secret.json',
+    'http://127.0.0.1/x.jpg',
+    'images/%2fetc/passwd',
+    'images/%5csecret.jpg',
+    'images/foo%00bar.jpg',
+    'images/%zz.jpg',
+    '/etc/passwd',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'images\\foo.jpg',
+    '   ',
+  ]) {
+    if (resolveHeroImageUrl(unsafe) !== undefined) {
+      fail(`unsafe hero_image value "${unsafe}" must return undefined`);
+    }
+  }
+
+  // setStoreProfiles must sanitize hero_image before storing
+  useApp.getState().setStoreProfiles([
+    {
+      poi_id: 'san-test-1',
+      display_name_ja: '検証店舗',
+      display_name_en: 'Sanitize Test',
+      category_badge: 'Shop',
+      hero_image: '%2e%2e/secret.json',
+      description_ja: '説明',
+      description_en: 'Desc',
+    },
+  ]);
+  if (useApp.getState().storeProfiles[0]?.hero_image !== undefined) {
+    fail('setStoreProfiles must sanitize unsafe hero_image values to undefined');
+  }
+  useApp.getState().setStoreProfiles(SYNTHETIC_STORE_PROFILES);
+
+  // 11d. Bilingual operator-neutral amenity tag formatting + passthrough
+  if (formatStoreTag('Step-free', 'ja') !== '段差なし' || formatStoreTag('Tax-free', 'ja') !== '免税') {
+    fail('known amenity tags must localize in Japanese');
+  }
+  if (
+    formatStoreTag('Transit IC', 'ja') !== '交通系IC' ||
+    formatStoreTag('交通系IC', 'en') !== 'Transit IC' ||
+    formatStoreTag('Cashless', 'ja') !== 'キャッシュレス' ||
+    formatStoreTag('Cash', 'ja') !== '現金' ||
+    formatStoreTag('Custom Tag', 'ja') !== 'Custom Tag'
+  ) {
+    fail('operator-neutral payment tag localization or custom tag passthrough failed');
+  }
+
+  if (failures === beforeStores) {
+    console.log('  ✓ StoreProfile matching, safe hero_image URL resolution, synthetic fixtures, and tag formatting passed');
+  }
+}
+
+console.log('\n12. Coin Locker telemetry synthesis, hydration & monotonic package load guard');
+{
+  const beforeLockers = failures;
+
+  // 12a. Deterministic S/M/L/XL synthesis
+  const a1 = synthesizeLockerInfo('syn-locker-01');
+  const a2 = synthesizeLockerInfo('syn-locker-01');
+  if (JSON.stringify(a1) !== JSON.stringify(a2)) {
+    fail('synthesizeLockerInfo must be deterministic for the same poiId');
+  }
+  const sizes = a1.rows.map((r) => r.size).join(',');
+  if (sizes !== 'S,M,L,XL') {
+    fail(`expected S,M,L,XL rows from synthesizeLockerInfo, got ${sizes}`);
+  }
+  const prices = a1.rows.map((r) => r.priceYen).join(',');
+  if (prices !== '300,500,700,900') {
+    fail(`expected yen rates 300,500,700,900, got ${prices}`);
+  }
+  for (const r of a1.rows) {
+    if (r.free == null || r.free < 0 || r.free > r.total || !r.dimsCm) {
+      fail(`invalid synthesized locker row: ${JSON.stringify(r)}`);
+    }
+  }
+  const payMethods = extractLockerPaymentMethods(a1);
+  if (!payMethods.includes('Transit IC')) {
+    fail(`synthesized locker must include operator-neutral Transit IC payment method, got ${JSON.stringify(payMethods)}`);
+  }
+  const customPayLocker = {
+    reservable: false,
+    payment: { ja: 'QRコード決済', en: 'QR Code Pay' },
+    rows: [{ size: 'S' as const, priceYen: 300, free: 2, total: 6, dimsCm: '35×35×57' }],
+  };
+  if (extractLockerPaymentMethods(customPayLocker, 'ja')[0] !== 'QRコード決済') {
+    fail('extractLockerPaymentMethods fallback must respect ja locale');
+  }
+  if (extractLockerPaymentMethods(customPayLocker, 'en')[0] !== 'QR Code Pay') {
+    fail('extractLockerPaymentMethods fallback must respect en locale');
+  }
+
+  // Bank status reflects full / few / available and active reservation
+  if (
+    lockerBankStatus({
+      reservable: true,
+      payment: { ja: '交通系IC', en: 'Transit IC' },
+      rows: [{ size: 'S', priceYen: 300, free: 1, total: 10, dimsCm: '35×35×57' }],
+    }) !== 'few'
+  ) {
+    fail('lockerBankStatus should report "few" when <=25% free');
+  }
+  if (
+    lockerBankStatus(
+      {
+        reservable: true,
+        payment: { ja: '交通系IC', en: 'Transit IC' },
+        rows: [{ size: 'S', priceYen: 300, free: 1, total: 10, dimsCm: '35×35×57' }],
+      },
+      'S',
+    ) !== 'full'
+  ) {
+    fail('lockerBankStatus must account for held reservation and report "full"');
+  }
+
+  // 12b. hydrateStationLockers leaves synthetic station untouched and hydrates .knznav lockers cleanly
+  if (hydrateStationLockers(station) !== station) {
+    fail('hydrateStationLockers must never mutate the synthetic station');
+  }
+  const knzStation = {
+    ...station,
+    meta: { ...station.meta, id: 'syn-knz-hub', source: 'knznav' as const },
+    pois: [
+      { ...station.pois[0], id: 'knz-locker-1', category: 'locker' as const, locker: undefined, counter: undefined },
+      { ...station.pois[0], id: 'knz-locker-2', category: 'locker' as const, locker: undefined, counter: undefined },
+      { ...station.pois[0], id: 'knz-shop-1', category: 'shop' as const, locker: undefined, counter: undefined },
+    ],
+  };
+  const hydrated = hydrateStationLockers(knzStation);
+  if (knzStation.pois[0].locker !== undefined) {
+    fail('hydrateStationLockers must not mutate input station POIs in place');
+  }
+  if (hydrated.pois[0].locker?.rows.length !== 4 || hydrated.pois[1].locker?.rows.length !== 4) {
+    fail('hydrateStationLockers must synthesize S/M/L/XL locker info for .knznav locker POIs');
+  }
+  if (hydrated.pois[2].locker !== undefined) {
+    fail('hydrateStationLockers must not attach locker info to non-locker POIs');
+  }
+  const overrideInfo = {
+    reservable: true,
+    payment: { ja: '交通系IC・キャッシュレス', en: 'Transit IC · Cashless' },
+    paymentMethods: ['Transit IC', 'Cashless'],
+    rows: [{ size: 'XL' as const, priceYen: 900, free: 2, total: 4, dimsCm: '113×35×57' }],
+  };
+  const withOverride = hydrateStationLockers(hydrated, new Map([['knz-locker-1', overrideInfo]]));
+  if (withOverride.pois[0].locker?.rows.length !== 1 || withOverride.pois[0].locker.rows[0].size !== 'XL') {
+    fail('hydrateStationLockers must apply sidecar overrides when provided');
+  }
+
+  // 12c. Monotonic package load guard (superseding load & useSynthetic cancellation)
+  const t1 = beginPackageLoad();
+  if (!useApp.getState().loadingPackage || !isCurrentPackageLoad(t1.gen) || t1.signal.aborted) {
+    fail('beginPackageLoad must immediately set loadingPackage=true with an active signal');
+  }
+  const t2 = beginPackageLoad();
+  if (isCurrentPackageLoad(t1.gen) || !t1.signal.aborted) {
+    fail('newer beginPackageLoad must abort and supersede prior in-flight load');
+  }
+  if (!isCurrentPackageLoad(t2.gen) || t2.signal.aborted) {
+    fail('latest package load ticket must stay active');
+  }
+  finishPackageLoad(t1.gen);
+  if (!useApp.getState().loadingPackage) {
+    fail('stale finishPackageLoad must not clear loadingPackage while newer load is active');
+  }
+  useApp.getState().useSynthetic();
+  if (isCurrentPackageLoad(t2.gen) || !t2.signal.aborted || useApp.getState().loadingPackage) {
+    fail('useSynthetic must abort any in-flight package load and clear loadingPackage');
+  }
+
+  if (failures === beforeLockers) {
+    console.log('  ✓ Coin Locker telemetry synthesis, sidecar hydration, and monotonic load guard passed');
   }
 }
 

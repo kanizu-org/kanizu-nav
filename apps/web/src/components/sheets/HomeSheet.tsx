@@ -1,3 +1,4 @@
+import { Star } from 'lucide-react';
 import { useMemo } from 'react';
 import { formatWalk } from '../../domain/format.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
@@ -28,11 +29,16 @@ export function platformParts(p: Poi, locale: 'ja' | 'en') {
 export function HomeHeader() {
   const { t, locale } = useT();
   const station = useApp((s) => s.station);
+  const saved = useApp((s) => s.saved);
   const selectPoi = useApp((s) => s.selectPoi);
   const openCategory = useApp((s) => s.openCategory);
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
   const available = useMemo(() => new Set(station.pois.map((p) => p.category)), [station]);
+  const savedCount = useMemo(() => {
+    const ids = new Set(station.pois.map((p) => p.id));
+    return saved.filter((id) => ids.has(id)).length;
+  }, [station, saved]);
   const platforms = useMemo(() => {
     const list = station.pois.filter((p) => p.category === 'platform');
     // nearest first while we know where you are; by track number when we do not
@@ -42,6 +48,21 @@ export function HomeHeader() {
   return (
     <div className="pb-2.5">
       <div className="sn-chips px-4 pb-2.5" role="group" aria-label={t('categories')} data-sheet-ignore>
+        <Chip
+          icon={
+            <Star
+              size={16}
+              strokeWidth={2.3}
+              fill={savedCount > 0 ? 'var(--sn-color-star)' : 'none'}
+              color={savedCount > 0 ? 'var(--sn-color-star)' : 'currentColor'}
+              aria-hidden
+            />
+          }
+          onClick={() => openCategory('saved')}
+        >
+          <span>{t('mySpots')}</span>
+          {savedCount > 0 && <span className="sn-chip__badge sn-sign">{savedCount}</span>}
+        </Chip>
         {CATEGORY_ORDER.filter((c) => available.has(c)).map((c) => (
           <Chip key={c} icon={<CategoryIcon category={c} size={17} />} onClick={() => openCategory(c)}>
             {t(CATEGORY_LABEL[c])}

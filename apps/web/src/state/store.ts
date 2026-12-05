@@ -1,6 +1,8 @@
 import { create } from 'zustand';
+import { defaultLockerTelemetryProvider, hydrateStationLockers } from '../data/lockerTelemetry.ts';
 import { sakuramachiCentral } from '../data/sakuramachi.ts';
 import type { StationPlan } from '../data/plan.ts';
+import { fetchStoreSidecar, resolveHeroImageUrl, SYNTHETIC_STORE_PROFILES, type StoreProfile } from '../data/storePages.ts';
 import type { CategoryId, Locale, LockerSize, PoiId, RouteProfile, Station } from '../domain/types.ts';
 import type { SceneContent } from '../scene/content.ts';
 import type { ViewMode } from '../scene/engine.ts';
@@ -65,6 +67,7 @@ export interface AppState {
   /** Declarative plan for the synthetic station; null when a package supplies GLBs. */
   plan: StationPlan | null;
   packageContent: SceneContent | null;
+  storeProfiles: StoreProfile[];
   sceneVersion: number;
   loadingPackage: boolean;
 
@@ -162,6 +165,7 @@ export interface AppState {
   setReservation(poiId: PoiId, size: LockerSize | null): void;
 
   setLoadingPackage(v: boolean): void;
+  setStoreProfiles(profiles: StoreProfile[]): void;
   usePackage(station: Station, content: SceneContent): void;
   useSynthetic(): void;
 }
@@ -172,6 +176,7 @@ export const useApp = create<AppState>((set, get) => ({
   station: fixture.station,
   plan: fixture.plan,
   packageContent: null,
+  storeProfiles: SYNTHETIC_STORE_PROFILES,
   sceneVersion: 0,
   loadingPackage: false,
 
@@ -399,14 +404,25 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   setLoadingPackage: (loadingPackage) => set({ loadingPackage }),
+  setStoreProfiles: (storeProfiles) =>
+    set({
+      storeProfiles: storeProfiles.map((p) => ({
+        ...p,
+        hero_image: resolveHeroImageUrl(p.hero_image),
+      })),
+    }),
   usePackage(station, content) {
-    set((s) => ({
-      station,
+    const hydratedStation = station.meta.source === 'knznav' ? hydrateStationLockers(station) : station;
+    const fallbackProfiles = hydratedStation.meta.id === fixture.station.meta.id ? SYNTHETIC_STORE_PROFILES : [];
+    const nextSceneVersion = get().sceneVersion + 1;
+    set({
+      station: hydratedStation,
       plan: null,
       packageContent: content,
-      sceneVersion: s.sceneVersion + 1,
-      activeLevel: station.defaultLevelId,
-      hereNodeId: station.hereNodeId,
+      storeProfiles: fallbackProfiles,
+      sceneVersion: nextSceneVersion,
+      activeLevel: hydratedStation.defaultLevelId,
+      hereNodeId: hydratedStation.hereNodeId,
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,
@@ -421,13 +437,29 @@ export const useApp = create<AppState>((set, get) => ({
       rerouteNote: null,
       loadingPackage: false,
       menuOpen: false,
-    }));
+    });
+    if (typeof window !== 'undefined') {
+      void fetchStoreSidecar(hydratedStation.meta.id).then((profiles) => {
+        if (get().sceneVersion !== nextSceneVersion) return;
+        if (profiles.length > 0) get().setStoreProfiles(profiles);
+      });
+      if (hydratedStation.meta.source === 'knznav') {
+        void defaultLockerTelemetryProvider.fetchStationLockers(hydratedStation.meta.id).then((overrides) => {
+          if (get().sceneVersion !== nextSceneVersion || overrides.size === 0) return;
+          set((s) =>
+            s.sceneVersion === nextSceneVersion ? { station: hydrateStationLockers(s.station, overrides) } : s,
+          );
+        });
+      }
+    }
   },
   useSynthetic() {
+    cancelPackageLoads();
     set((s) => ({
       station: fixture.station,
       plan: fixture.plan,
       packageContent: null,
+      storeProfiles: SYNTHETIC_STORE_PROFILES,
       sceneVersion: s.sceneVersion + 1,
       activeLevel: fixture.station.defaultLevelId,
       hereNodeId: fixture.station.hereNodeId,
@@ -443,9 +475,49 @@ export const useApp = create<AppState>((set, get) => ({
       query: '',
       blocked: [],
       rerouteNote: null,
+      loadingPackage: false,
     }));
   },
 }));
+
+/* ────────────────────── monotonic package load guard ────────────────────── */
+
+let packageLoadGeneration = 0;
+let activeLoadController: AbortController | null = null;
+
+export interface PackageLoadTicket {
+  gen: number;
+  signal: AbortSignal;
+}
+
+/** Start a new package load, aborting and superseding any in-flight load immediately. */
+export function beginPackageLoad(): PackageLoadTicket {
+  activeLoadController?.abort();
+  const controller = new AbortController();
+  activeLoadController = controller;
+  const gen = ++packageLoadGeneration;
+  useApp.setState({ loadingPackage: true });
+  return { gen, signal: controller.signal };
+}
+
+export function isCurrentPackageLoad(gen: number): boolean {
+  return gen === packageLoadGeneration;
+}
+
+export function finishPackageLoad(gen: number): void {
+  if (gen !== packageLoadGeneration) return;
+  activeLoadController = null;
+  useApp.setState({ loadingPackage: false });
+}
+
+export function cancelPackageLoads(): void {
+  packageLoadGeneration++;
+  activeLoadController?.abort();
+  activeLoadController = null;
+  if (useApp.getState().loadingPackage) {
+    useApp.setState({ loadingPackage: false });
+  }
+}
 
 if (typeof document !== 'undefined') {
   const s = useApp.getState();
