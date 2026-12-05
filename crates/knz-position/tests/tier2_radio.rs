@@ -1,0 +1,174 @@
+//! Tier 2: radio fusion, recovery from PDR drift, and outlier rejection.
+
+use knz_core::routing::overlay::GraphOverlayMask;
+use knz_position::radio::{to_lon_lat, AppleIndoorFix, AppleIndoorProvider, GnssFix, GnssProvider, PositioningProvider, RttAccessPoint, RttRange, RttScan};
+use knz_position::sim::{self, corridor_a, corridor_b, replay, ReplayMetrics, ScenarioBuilder, SimConfig};
+use knz_position::types::RadioVerdict;
+use knz_position::{BaroSample, EngineConfig, PositionEngine, RadioObservation, RadioSource};
+
+const F1: usize = 2;
+
+/// 1F: corridor A end to end, across, and back along corridor B, with a
+/// PDR that overestimates every step by 35 % and drifts its heading.
+fn run_walk(with_ble: bool) -> ReplayMetrics {
+    let pkg = sim::load(&sim::synthetic_station());
+    let config = SimConfig { seed: 3, step_length_bias: 0.35, heading_bias_deg: 6.0, heading_noise_deg: 12.0, ..SimConfig::default() };
+    let mut b = ScenarioBuilder::new(&pkg, config, sim::node(&pkg, corridor_a(F1, 0)));
+    b.wait(3_000);
+    let mut ids: Vec<u32> = (1..=12).map(|i| corridor_a(F1, i)).collect();
+    ids.extend((0..=12).rev().map(|i| corridor_b(F1, i)));
+    b.walk_ids(&ids);
+    b.wait(3_000);
+    let beacons = sim::beacon_grid(&pkg);
+    if with_ble {
+        let end = b.now_ms();
+        b.ble_scans(&beacons, 30_000, end, 2_000, 3.0);
+    }
+    let scenario = b.finish();
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    assert_eq!(engine.set_ble_beacons(&beacons), beacons.len());
+    let m = replay(&mut engine, &mask, &scenario, 500, |w| w(), |_, _| {});
+    eprintln!("ble={with_ble}: rmse {:.2} max {:.2} stride {:.2} stats {:?}", m.rmse_m, m.max_error_m, engine.stride_scale(), engine.stats());
+    m
+}
+
+#[test]
+fn ble_recovers_from_pdr_drift() {
+    let dead_reckoning = run_walk(false);
+    let fused = run_walk(true);
+    assert!(dead_reckoning.max_error_m > 15.0, "the drift scenario must actually drift: {}", dead_reckoning.max_error_m);
+    assert!(fused.rmse_m < dead_reckoning.rmse_m / 3.0, "{} vs {}", fused.rmse_m, dead_reckoning.rmse_m);
+    assert!(fused.rmse_m < 4.0, "{}", fused.rmse_m);
+    assert_eq!(fused.false_floor_jumps, 0);
+}
+
+fn standing(pkg_floor_node: u32, seconds: i64) -> (std::sync::Arc<knz_core::LoadedPackage>, GraphOverlayMask, PositionEngine, i64) {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let node = sim::node(&pkg, pkg_floor_node);
+    let z = pkg.graph().node_xyz(node)[2];
+    let p = knz_position::baro::pressure_at_height(1_008.0, z);
+    engine.scan_anchor(&mask, &format!("node:{pkg_floor_node}"), 0, Some(p)).unwrap();
+    for t in 1..=seconds * 10 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t * 100, pressure_hpa: p });
+    }
+    (pkg, mask, engine, seconds * 1_000)
+}
+
+#[test]
+fn an_80_m_underground_gnss_bounce_is_rejected() {
+    let (pkg, mask, mut engine, now) = standing(corridor_a(0, 5), 10);
+    let before = engine.estimate().unwrap().xyz;
+    for k in 0..6 {
+        let [lon, lat] = to_lon_lat(&pkg, 50.0 + 80.0, 0.0);
+        let fix = GnssFix { timestamp_ms: now + k * 1_000, lon, lat, horizontal_accuracy_m: 10.0, course_deg: None };
+        let estimate = engine.on_provider(&mask, &GnssProvider, &fix).unwrap();
+        let radio = estimate.radio.unwrap();
+        assert_eq!(radio.verdict, RadioVerdict::Outlier, "fix {k}: {radio:?}");
+        assert!(radio.mahalanobis_d2 > 13.8);
+        assert!((estimate.xyz[0] - before[0]).hypot(estimate.xyz[1] - before[1]) < 0.5);
+        assert_eq!(estimate.level_id, sim::LEVEL_B2F.0);
+    }
+    assert_eq!(engine.stats().radio_relocalized, 0, "GNSS never relocalises indoors");
+}
+
+#[test]
+fn a_wrong_floor_radio_glitch_is_rejected() {
+    let (pkg, mask, mut engine, now) = standing(corridor_a(F1, 5), 10);
+    let [lon, lat] = to_lon_lat(&pkg, 50.0, 0.0);
+    // Apple Indoor reporting CLFloor.level 1 (= 2F) right above us.
+    let fix = AppleIndoorFix { timestamp_ms: now, lon, lat, horizontal_accuracy_m: 3.0, floor_level: Some(1), course_deg: None };
+    let observation = AppleIndoorProvider.decode(&pkg, &fix).unwrap();
+    assert_eq!(observation.level_id.as_deref(), Some(sim::LEVEL_2F.0));
+    let estimate = engine.on_radio(&mask, &observation).unwrap();
+    assert_eq!(estimate.radio.unwrap().verdict, RadioVerdict::WrongFloor);
+    assert_eq!(estimate.floor_short_name, "1F");
+
+    // BLE claiming 2F, repeatedly.
+    for k in 1..=6 {
+        let glitch = RadioObservation {
+            timestamp_ms: now + k * 500,
+            lon,
+            lat,
+            level_id: Some(sim::LEVEL_2F.0.into()),
+            heading_deg: None,
+            accuracy_m: 2.0,
+            source: RadioSource::BleBeacon,
+        };
+        let estimate = engine.on_radio(&mask, &glitch).unwrap();
+        assert_eq!(estimate.radio.unwrap().verdict, RadioVerdict::WrongFloor);
+        assert_eq!(estimate.floor_short_name, "1F");
+    }
+    // The same fix on the right floor is accepted.
+    let good = RadioObservation {
+        timestamp_ms: now + 5_000,
+        lon,
+        lat,
+        level_id: Some(sim::LEVEL_1F.0.into()),
+        heading_deg: None,
+        accuracy_m: 2.0,
+        source: RadioSource::BleBeacon,
+    };
+    assert_eq!(engine.on_radio(&mask, &good).unwrap().radio.unwrap().verdict, RadioVerdict::Accepted);
+}
+
+#[test]
+fn consistent_radio_outliers_relocalise() {
+    let (pkg, mask, mut engine, now) = standing(corridor_a(F1, 1), 3);
+    let [lon, lat] = to_lon_lat(&pkg, 110.0, 20.0);
+    let mut verdicts = Vec::new();
+    for k in 0..5 {
+        let fix = RadioObservation {
+            timestamp_ms: now + k * 1_000,
+            lon,
+            lat,
+            level_id: Some(sim::LEVEL_1F.0.into()),
+            heading_deg: None,
+            accuracy_m: 2.0,
+            source: RadioSource::WifiRtt,
+        };
+        verdicts.push(engine.on_radio(&mask, &fix).unwrap().radio.unwrap().verdict);
+    }
+    assert_eq!(verdicts[..3], [RadioVerdict::Outlier; 3]);
+    assert_eq!(verdicts[3], RadioVerdict::Relocalized);
+    let estimate = engine.estimate().unwrap();
+    assert!((estimate.xyz[0] - 110.0).hypot(estimate.xyz[1] - 20.0) < 3.0, "{:?}", estimate.xyz);
+}
+
+#[test]
+fn wifi_rtt_ranging_fix() {
+    let (pkg, mask, mut engine, now) = standing(corridor_a(F1, 4), 2);
+    let aps: Vec<RttAccessPoint> = [(0.0f32, -3.0f32), (60.0, -3.0), (30.0, 23.0), (90.0, 23.0)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| {
+            let [lon, lat] = to_lon_lat(&pkg, x, y);
+            RttAccessPoint { id: format!("ap-{i}"), lon, lat, level_id: sim::LEVEL_1F.0.into() }
+        })
+        .collect();
+    engine.set_rtt_access_points(&aps);
+    // The traveller is at (43, 0); their pin said (40, 0).
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 4)), now - 100);
+    let truth = [43.0f32, 0.0];
+    let ranges = [(0.0f32, -3.0f32), (60.0, -3.0), (30.0, 23.0), (90.0, 23.0)]
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| RttRange { id: format!("ap-{i}"), range_m: (truth[0] - x).hypot(truth[1] - y) + 0.2 * (i as f32 - 1.5), range_std_m: 0.5 })
+        .collect();
+    let estimate = engine.on_rtt_scan(&mask, &RttScan { timestamp_ms: now, ranges }).unwrap();
+    assert_eq!(estimate.radio.unwrap().verdict, RadioVerdict::Accepted);
+    assert!((estimate.xyz[0] - truth[0]).abs() < 1.0, "{:?}", estimate.xyz);
+}
+
+#[test]
+fn apple_indoor_and_gnss_decoders() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let fix = AppleIndoorFix { timestamp_ms: 1, lon: 10.0, lat: 45.0, horizontal_accuracy_m: 4.0, floor_level: Some(-2), course_deg: Some(-1.0) };
+    let o = AppleIndoorProvider.decode(&pkg, &fix).unwrap();
+    assert_eq!((o.level_id.as_deref(), o.heading_deg, o.source), (Some(sim::LEVEL_B2F.0), None, RadioSource::AppleIndoor));
+    assert!(AppleIndoorProvider.decode(&pkg, &AppleIndoorFix { horizontal_accuracy_m: -1.0, ..fix.clone() }).is_none());
+    let g = GnssProvider.decode(&pkg, &GnssFix { timestamp_ms: 2, lon: 10.0, lat: 45.0, horizontal_accuracy_m: 5.0, course_deg: Some(30.0) }).unwrap();
+    assert_eq!((g.level_id, g.heading_deg), (None, Some(30.0)));
+}

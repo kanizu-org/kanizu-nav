@@ -1,0 +1,187 @@
+//! Tier 1: train-piston stress and true multi-floor transitions on the
+//! synthetic underground station.
+
+use knz_core::routing::graph::ConnectorKind;
+use knz_core::routing::overlay::GraphOverlayMask;
+use knz_position::sim::{self, corridor_a, corridor_b, landing, replay, ReplayMetrics, Scenario, ScenarioBuilder, SimConfig, SimEvent};
+use knz_position::sim::{ESC_1F_2F_UP, EV_MAIN, STAIRS_B1_1F};
+use knz_position::{EngineConfig, PositionEngine};
+
+const B2F: usize = 0;
+const B1F: usize = 1;
+const F1: usize = 2;
+const F2: usize = 3;
+
+fn run(scenario: &Scenario) -> ReplayMetrics {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg, EngineConfig::default());
+    let metrics = replay(&mut engine, &mask, scenario, 500, |work| work(), |_, _| {});
+    eprintln!("{metrics:#?}");
+    metrics
+}
+
+fn group(pkg: &knz_core::LoadedPackage, id: u32) -> u16 {
+    sim::group_of(pkg, sim::node(pkg, id))
+}
+
+/// Waiting and walking on the platform while trains come and go: five-plus
+/// waves of ±0.8–2.5 hPa lasting 1–4 s, singles and back-to-back doubles.
+#[test]
+fn platform_under_train_piston_waves_never_changes_floor() {
+    let pkg = sim::load(&sim::synthetic_station());
+    for seed in 1..=6u64 {
+        let mut b = ScenarioBuilder::new(&pkg, SimConfig { seed, ..SimConfig::default() }, sim::node(&pkg, corridor_a(B2F, 4)));
+        b.wait(20_000);
+        let walk: Vec<u32> = (4..=11).chain((5..=10).rev()).map(|i| corridor_a(B2F, i)).collect();
+        b.walk_ids(&walk);
+        // Loiter at the foot of the stairs and beside the elevator: the
+        // worst place for a wave to look like a climb.
+        b.walk_ids(&[corridor_a(B2F, 11), landing(B2F, sim::STAIRS_B2_B1)]).wait(25_000);
+        b.walk_ids(&[corridor_a(B2F, 11), corridor_a(B2F, 6), landing(B2F, EV_MAIN)]).wait(25_000);
+        let end = b.now_ms();
+        // Explicit worst cases first, then a train every 9 s.
+        b.spike(5_000, 4_000, 2.5).spike(9_200, 4_000, -2.5);
+        b.spike(13_500, 3_500, 1.8).spike(13_900, 3_000, 1.6);
+        let injected = b.trains(18_000, end - 5_000, 9_000);
+        assert!(injected >= 5);
+        let scenario = b.finish();
+        let m = run(&scenario);
+        assert_eq!(m.false_floor_jumps, 0, "seed {seed}: {:?}", m.floor_trace);
+        assert!(m.floor_trace.is_empty(), "seed {seed}: {:?}", m.floor_trace);
+        assert!(m.spikes_rejected >= 5, "seed {seed}: only {} waves rejected", m.spikes_rejected);
+        assert!((m.floor_accuracy - 1.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn three_stop_elevator_b2f_1f_2f() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mut b = ScenarioBuilder::new(&pkg, SimConfig::default(), sim::node(&pkg, corridor_a(B2F, 3)));
+    b.wait(5_000);
+    b.walk_ids(&[corridor_a(B2F, 4), corridor_a(B2F, 5), corridor_a(B2F, 6), landing(B2F, EV_MAIN)]);
+    b.ride_id(landing(F1, EV_MAIN), ConnectorKind::Elevator);
+    // Doors open on 1F; nobody gets out.
+    b.wait(6_000);
+    b.ride_id(landing(F2, EV_MAIN), ConnectorKind::Elevator);
+    b.walk_ids(&[corridor_a(F2, 6), corridor_a(F2, 7), corridor_a(F2, 8), corridor_a(F2, 9)]);
+    b.wait(10_000);
+    let end = b.now_ms();
+    b.trains(2_000, 20_000, 7_000);
+    let _ = end;
+    let scenario = b.finish();
+    let m = run(&scenario);
+    assert_eq!(m.false_floor_jumps, 0, "{:?}", m.floor_trace);
+    let floors: Vec<u16> = m.floor_trace.iter().map(|&(_, g)| g).collect();
+    assert_eq!(floors, vec![group(&pkg, corridor_a(F1, 0)), group(&pkg, corridor_a(F2, 0))], "B2F → 1F → 2F with no bounce");
+    assert_eq!(m.missed_transitions, 0);
+    assert!(m.transition_latency_ms.iter().all(|&l| l <= 6_000), "{:?}", m.transition_latency_ms);
+    assert!(m.floor_accuracy > 0.97, "{}", m.floor_accuracy);
+}
+
+#[test]
+fn stairs_b1f_to_1f() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mut b = ScenarioBuilder::new(&pkg, SimConfig::default(), sim::node(&pkg, corridor_a(B1F, 5)));
+    b.wait(5_000);
+    b.walk_ids(&[corridor_a(B1F, 6), corridor_a(B1F, 7), corridor_a(B1F, 8), corridor_a(B1F, 9), landing(B1F, STAIRS_B1_1F), landing(F1, STAIRS_B1_1F)]);
+    b.walk_ids(&[corridor_b(F1, 9), corridor_b(F1, 10), corridor_b(F1, 11), corridor_b(F1, 12)]);
+    b.wait(10_000);
+    let scenario = b.finish();
+    let m = run(&scenario);
+    assert_eq!(m.false_floor_jumps, 0, "{:?}", m.floor_trace);
+    assert_eq!(m.floor_trace.iter().map(|&(_, g)| g).collect::<Vec<_>>(), vec![group(&pkg, corridor_a(F1, 0))]);
+    assert!(m.transition_latency_ms.iter().all(|&l| l <= 6_000), "{:?}", m.transition_latency_ms);
+    assert!(m.rmse_m < 4.0, "{}", m.rmse_m);
+}
+
+#[test]
+fn escalator_1f_to_2f() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mut b = ScenarioBuilder::new(&pkg, SimConfig::default(), sim::node(&pkg, corridor_a(F1, 0)));
+    b.wait(5_000);
+    b.walk_ids(&[corridor_a(F1, 1), corridor_a(F1, 2), corridor_a(F1, 3), landing(F1, ESC_1F_2F_UP)]);
+    b.ride_id(landing(F2, ESC_1F_2F_UP), ConnectorKind::Escalator);
+    b.walk_ids(&[corridor_b(F2, 3), corridor_b(F2, 4), corridor_b(F2, 5), corridor_b(F2, 6)]);
+    b.wait(10_000);
+    let scenario = b.finish();
+    let m = run(&scenario);
+    assert_eq!(m.false_floor_jumps, 0, "{:?}", m.floor_trace);
+    assert_eq!(m.floor_trace.iter().map(|&(_, g)| g).collect::<Vec<_>>(), vec![group(&pkg, corridor_a(F2, 0))]);
+    assert!(m.transition_latency_ms.iter().all(|&l| l <= 6_000), "{:?}", m.transition_latency_ms);
+}
+
+/// A train every 4–8 s for minutes on end (far busier than any real
+/// platform), singles and doubles, while loitering at the stairs and the
+/// elevator: still not one storey change.
+#[test]
+fn relentless_trains_never_change_floor() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let (mut injected, mut rejected) = (0, 0);
+    for seed in 1..=20u64 {
+        let mut b = ScenarioBuilder::new(&pkg, SimConfig { seed: 100 + seed, ..SimConfig::default() }, sim::node(&pkg, corridor_a(B2F, 4)));
+        b.wait(20_000);
+        let walk: Vec<u32> = (4..=11).chain((5..=10).rev()).map(|i| corridor_a(B2F, i)).collect();
+        b.walk_ids(&walk);
+        b.walk_ids(&[corridor_a(B2F, 11), landing(B2F, sim::STAIRS_B2_B1)]).wait(25_000);
+        b.walk_ids(&[corridor_a(B2F, 11), corridor_a(B2F, 6), landing(B2F, EV_MAIN)]).wait(25_000);
+        let end = b.now_ms();
+        b.trains(3_000, end, 4_000 + (seed as i64 % 5) * 1_000);
+        let m = run_quiet(&b.finish());
+        assert_eq!(m.false_floor_jumps, 0, "seed {seed}: {:?}", m.floor_trace);
+        assert!(m.floor_trace.is_empty(), "seed {seed}: {:?}", m.floor_trace);
+        injected += m.spikes_injected;
+        rejected += m.spikes_rejected as usize;
+    }
+    eprintln!("{rejected} of {injected} waves rejected outright (the rest merged with a neighbour)");
+    assert!(injected > 1_000);
+}
+
+fn run_quiet(scenario: &Scenario) -> ReplayMetrics {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg, EngineConfig::default());
+    replay(&mut engine, &mask, scenario, 500, |work| work(), |_, _| {})
+}
+
+/// Phones do not sample evenly: 1 Hz while calm, a 10 Hz burst when the
+/// sensor hub feels something. Here every burst lands on a 2.5 s ±2.0 hPa
+/// piston wave, so by sample count the wave dominates the 6 s window; the
+/// time-weighted median still holds the floor.
+#[test]
+fn irregular_sampling_bursting_on_piston_waves_never_changes_floor() {
+    let pkg = sim::load(&sim::synthetic_station());
+    for seed in 1..=6u64 {
+        let mut b = ScenarioBuilder::new(&pkg, SimConfig { seed: 300 + seed, ..SimConfig::default() }, sim::node(&pkg, corridor_a(B2F, 4)));
+        b.wait(15_000);
+        b.walk_ids(&[
+            corridor_a(B2F, 5),
+            corridor_a(B2F, 6),
+            corridor_a(B2F, 7),
+            corridor_a(B2F, 8),
+            corridor_a(B2F, 9),
+            corridor_a(B2F, 10),
+            corridor_a(B2F, 11),
+        ]);
+        b.walk_ids(&[landing(B2F, sim::STAIRS_B2_B1)]).wait(20_000);
+        b.walk_ids(&[corridor_a(B2F, 11), corridor_a(B2F, 6), landing(B2F, EV_MAIN)]).wait(20_000);
+        let end = b.now_ms();
+        let mut waves = Vec::new();
+        let mut t = 4_000;
+        while t + 2_500 < end {
+            // The train pushes the air in, then drags it out.
+            b.spike(t, 1_250, 2.0).spike(t + 1_250, 1_250, -2.0);
+            waves.push(t - 300..t + 2_800);
+            t += 8_000 + (seed as i64 % 3) * 1_000;
+        }
+        let mut scenario = b.finish();
+        scenario.events.retain(|event| match event {
+            SimEvent::Baro(sample) => sample.timestamp_ms % 1_000 == 0 || waves.iter().any(|w| w.contains(&sample.timestamp_ms)),
+            _ => true,
+        });
+        let m = run_quiet(&scenario);
+        assert_eq!(m.false_floor_jumps, 0, "seed {seed}: {:?}", m.floor_trace);
+        assert!(m.floor_trace.is_empty(), "seed {seed}: {:?}", m.floor_trace);
+        assert!((m.floor_accuracy - 1.0).abs() < 1e-6, "seed {seed}: {}", m.floor_accuracy);
+    }
+}

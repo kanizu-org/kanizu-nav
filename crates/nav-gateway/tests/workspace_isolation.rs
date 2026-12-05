@@ -1,4 +1,4 @@
-//! ADR-01 / ADR-02: `knz-core`, `knz-ffi`, `knz-scene` and `knz-render` ship
+//! ADR-01 / ADR-02: `knz-core`, `knz-ffi`, `knz-position`, `knz-scene` and `knz-render` ship
 //! inside every client. Adding a server crate to the workspace must not put
 //! an async runtime, an HTTP stack, TLS or a database into any of them.
 //!
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-const CLIENT_CRATES: [&str; 4] = ["knz-core", "knz-ffi", "knz-scene", "knz-render"];
+const CLIENT_CRATES: [&str; 5] = ["knz-core", "knz-ffi", "knz-position", "knz-scene", "knz-render"];
 
 /// Exact crate names, and prefixes ending in `-`, that must not appear.
 const BANNED: [&str; 24] = [
@@ -103,7 +103,10 @@ fn client_crates_stay_free_of_async_network_and_database_code() {
         let alone = resolved_graph(&workspace, &["--package", name]);
         for (how, graph) in [("built on its own", &alone), ("built with the whole workspace", &unified)] {
             let dependencies = closure(graph, name);
-            assert!(graph.contains_key(name) && (name != "knz-ffi" || dependencies.contains("knz-core")), "{name} is missing from the graph");
+            assert!(
+                graph.contains_key(name) && (name != "knz-ffi" || (dependencies.contains("knz-core") && dependencies.contains("knz-position"))),
+                "{name} is missing from the graph"
+            );
             let offenders: Vec<&String> = dependencies.iter().filter(|dependency| is_banned(dependency)).collect();
             assert!(offenders.is_empty(), "{name}, {how}, reaches {offenders:?} — ADR-01/ADR-02 forbid server dependencies in client crates");
         }

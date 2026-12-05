@@ -12,6 +12,7 @@
 //! text rendering stay on the platform side of the boundary (ADR-02).
 
 pub mod api;
+mod position;
 
 #[cfg(feature = "c-abi")]
 pub mod c_abi;
