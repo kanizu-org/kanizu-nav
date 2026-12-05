@@ -158,6 +158,13 @@ mod tests {
 
         call(&mut session, "position.reset", json!({}));
         assert!(bridge.read().estimate.is_none());
+
+        // Backing out of the trip takes the route off the map, and leaves nothing to track.
+        let cleared = call(&mut session, "route.clear", json!({}));
+        assert_eq!(cleared["fence"], json!(session.fence()));
+        assert!(bridge.read().route.is_none());
+        let scrub = session.call("position.scrub", json!({ "progress_m": 1.0, "timestamp_ms": 2_000 }).to_string().as_bytes());
+        assert_eq!(scrub.unwrap_err().code, "no_active_route");
     }
 
     #[test]

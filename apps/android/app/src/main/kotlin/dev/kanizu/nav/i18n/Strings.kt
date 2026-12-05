@@ -1,0 +1,115 @@
+package dev.kanizu.nav.i18n
+
+import dev.kanizu.nav.core.L10n
+import dev.kanizu.nav.core.Lang
+
+/**
+ * UI copy, ja and en for every key. Taken verbatim from the web prototype's
+ * `apps/web/src/i18n/strings.ts` wherever the key exists there, so the two
+ * shells say the same thing; keys marked `// android` are new to this shell.
+ */
+object Str {
+    val appName = L10n("ステナビ", "Sta.Navi")
+    val searchPlaceholder = L10n("店・設備・のりばを検索", "Search this station")
+    val back = L10n("戻る", "Back")
+    val close = L10n("閉じる", "Close")
+    val menu = L10n("メニュー", "Menu")
+    val language = L10n("言語", "Language")
+    val switchLang = L10n("Switch to English", "日本語に切り替え")
+    val here = L10n("現在地", "Current location")
+    val youAreHere = L10n("現在地", "You are here")
+    val min = L10n("分", "min")
+    val lessThanMin = L10n("1分未満", "< 1 min")
+    val floors = L10n("フロア切り替え", "Floor switcher")
+    val noResults = L10n("見つかりませんでした", "Nothing found")
+    val noResultsHint = L10n(
+        "ひらがな・英語でも検索できます。「といれ」「locker」「かいさつ」など。",
+        "Try another word — kana and English both work: \"toilet\", \"locker\", \"といれ\".",
+    )
+    val goHere = L10n("ここへ行く", "Directions")
+    val startHere = L10n("ここから出発", "Start from here")
+    val stepFreeAccess = L10n("段差なしで行けます", "Step-free access")
+    val from = L10n("出発", "From")
+    val to = L10n("到着", "To")
+    val profile = L10n("経路の種類", "Route type")
+    val shortest = L10n("最短", "Shortest") // android: the core's "shortest" profile
+    val stepFree = L10n("段差なし", "Step-free")
+    val start = L10n("案内開始", "Start")
+    val stepList = L10n("経路の詳細", "Step by step")
+    val noStairs = L10n("階段・エスカレーターなし", "No stairs or escalators")
+    val noRouteTitle = L10n("段差のない経路がありません", "No step-free route")
+    val noRouteBody = L10n(
+        "この経路で使えるエレベーターがすべて運転休止中です。階段を使う経路へ自動で切り替えることはありません。",
+        "Every elevator on this journey is out of service. We will never switch you to stairs automatically.",
+    )
+    val noRouteHelp = L10n("駅係員がお手伝いします", "Station staff can help")
+    val noRouteGeneric = L10n("この条件で通れる経路が見つかりません。", "No route satisfies this profile.")
+    val remaining = L10n("残り", "Left")
+    val end = L10n("終了", "End")
+    val done = L10n("完了", "Done")
+    val overview = L10n("全体", "Overview")
+    val headingUp = L10n("進行方向", "Heading-up")
+    val routeProgress = L10n("経路の進み具合", "Route progress")
+    val arrived = L10n("到着しました", "You have arrived")
+    val arrivedShort = L10n("到着", "Arrived")
+    val demoWalkSimulator = L10n("デモ歩行シミュレーター", "Demo Walk Simulator")
+    val demoWalkHint = L10n(
+        "案内中の自動歩行・速度・ルート外れやEV休止を再現します。",
+        "Simulate live walking, speed, off-route rerouting, and elevator outages.",
+    )
+    val autoDemoWalk = L10n("案内開始時に自動歩行", "Auto-walk on start")
+    val demoWalkStartHint = L10n("案内開始後に再生・シーク・再現ツールが使えます。", "Start navigation to use playback, scrubbing, and simulation tools.")
+    val pause = L10n("一時停止", "Pause")
+    val resume = L10n("再開", "Resume")
+    val replay = L10n("もう一度", "Replay")
+    val walkSpeed = L10n("歩行速度", "Walk speed")
+    val moveStartPoint = L10n("地図で現在地を移動", "Move starting point")
+    val resetStartPoint = L10n("元の位置に戻す", "Reset")
+    val pickTeleportPrompt = L10n("マップ上の施設または通路をタップして現在地を移動", "Tap a facility or spot on the map to move your location")
+    val teleportedToast = L10n("現在地を移動しました", "Starting point moved")
+    val startPointResetToast = L10n("現在地を元の位置に戻しました", "Starting point reset")
+    val view3d = L10n("3D表示に切り替え", "Switch to 3D")
+    val view2d = L10n("2D表示に切り替え", "Switch to 2D")
+    val recenter = L10n("現在地に戻る", "Re-centre")
+    val dataPackage = L10n("駅データ", "Station data")
+    val synthetic = L10n("合成データ（実在の駅ではありません）", "Synthetic fixture (not a real station)")
+    val loadFailed = L10n("読み込めませんでした", "Could not load package")
+    val switchStation = L10n("駅を切替", "Switch station")
+    val loading = L10n("読み込み中…", "Loading…")
+    val floorCountUnit = L10n("フロア", "floors")
+    val prototypeNote = L10n("ステナビ 試作版 · 表示内容はすべてデモです", "Sta.Navi prototype · all content is demo data")
+    val bundled = L10n("同梱（合成）", "Bundled (synthetic)") // android
+    val onDevice = L10n("端末内", "On this device") // android
+    val pushHint = L10n( // android
+        "adb push で .knznav をアプリのフォルダに置くと、ここに表示されます。",
+        "adb push a .knznav into the app's files folder and it appears here.",
+    )
+    val cancel = L10n("キャンセル", "Cancel")
+    val coreInfo = L10n("コアライブラリ", "Core library") // android
+}
+
+/** Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them. */
+fun categoryLabel(category: String): L10n = when (category) {
+    "restroom", "toilet" -> L10n("トイレ", "Restrooms")
+    "locker", "coinlocker" -> L10n("コインロッカー", "Coin lockers")
+    "elevator" -> L10n("エレベーター", "Elevators")
+    "escalator" -> L10n("エスカレーター", "Escalator")
+    "stairs" -> L10n("階段", "Stairs")
+    "gate", "faregate" -> L10n("改札", "Ticket gates")
+    "food", "restaurant", "cafe" -> L10n("カフェ・食事", "Cafes & food")
+    "platform" -> L10n("のりば", "Platforms")
+    "exit", "entrance" -> L10n("出口", "Exits")
+    "shop", "retail" -> L10n("ショップ", "Shops")
+    "info", "information", "ticketing" -> L10n("案内・きっぷ", "Info & tickets")
+    "firstaid" -> L10n("救護", "First aid")
+    else -> L10n("施設", "Place")
+}
+
+/** All keys of [Str], for the completeness test. */
+internal fun allStrings(): List<Pair<String, L10n>> =
+    Str::class.java.declaredFields.filter { it.type == L10n::class.java }.map { f ->
+        f.isAccessible = true
+        f.name to f.get(Str) as L10n
+    }
+
+fun L10n.t(lang: Lang): String = get(lang)

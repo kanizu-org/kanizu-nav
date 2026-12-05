@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- In-app copy lives in dev.kanizu.nav.ui.Strings (ja/en, switchable at runtime); this is the launcher label only. -->
+    <string name="app_name">Sta.Navi</string>
+</resources>

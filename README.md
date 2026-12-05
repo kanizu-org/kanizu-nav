@@ -26,6 +26,7 @@ Native 2D/3D indoor station navigation architecture, Rust workspace, web prototy
    - [`apps/web`](apps/web/README.md) — evolved mobile-first bilingual `Sta.Navi` (ステナビ) prototype (`React` + `@base-ui/react` + Three.js 2D/3D maquette, `.knznav` loader, live step-free outage rerouting, and Store Pages)
    - [`apps/web-baseline`](apps/web-baseline/README.md) — design-faithful baseline interactive prototype (`React` + Three.js 2D/3D maquette and `.knznav` loader)
    - [`apps/ops-console`](apps/ops-console/README.md) — Next.js Ops Console for `nav-gateway` rollouts, Helmert alignment review, emergency facility overrides, and audit log inspection
+8. **Android shell (`apps/android`)** — [Block 6 gate B6.0](apps/android/README.md): Kotlin + Jetpack Compose over `knz-ffi` (C ABI, feature `render`) through a thin JNI shim; the Native/Android leg of the Block 6 shell comparison.
 
 ## Design Principles
 

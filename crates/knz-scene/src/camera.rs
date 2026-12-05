@@ -314,7 +314,10 @@ impl Camera {
         span.clamp(MIN_SPAN_M, self.max_span)
     }
 
-    fn clamp_target(&mut self) {
+    /// Pulls the goal focus back inside the station (plus a margin). Internal
+    /// framing may aim past that margin on purpose (to clear a bottom sheet),
+    /// so only untrusted callers such as the C ABI apply this after `fly_to`.
+    pub fn clamp_target(&mut self) {
         let [x0, n0, x1, n1] = self.bounds;
         let m = ((x1 - x0).max(n1 - n0) * 0.1).max(20.0);
         self.goal.x = self.goal.x.clamp(x0 - m, x1 + m);
@@ -801,6 +804,32 @@ mod tests {
         for p in points {
             let s = snap.project(vec3(p.x, p.y * 1.8, p.z));
             assert!(s.x > 20.0 && s.x < 1260.0 && s.y > 20.0 && s.y < 780.0, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn framing_a_route_on_the_station_edge_clears_a_tall_sheet() {
+        // A 300 x 200 m station with a 150 m route along its south edge. Clearing a tall
+        // sheet aims the focus well south of the station, past the pan margin.
+        let bounds = Aabb { min: vec3(-150.0, -10.0, -100.0), max: vec3(150.0, 20.0, 100.0) };
+        let points = [vec3(-75.0, 0.0, 98.0), vec3(0.0, 0.0, 99.0), vec3(75.0, 0.0, 98.0)];
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            for sheet in [300.0, 422.0, 600.0] {
+                let mut camera = Camera::new(390, 844);
+                camera.set_scene_bounds(&bounds);
+                assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(47.0, 0.0, sheet, 0.0)));
+                camera.set_mode(mode);
+                camera.frame_points(&points, 1.0, FrameOptions { min_span: None, margin_pt: Some(16.0) });
+                settle(&mut camera);
+                let snap = camera.snapshot(1.0);
+                for p in points {
+                    let s = snap.project(p);
+                    assert!(
+                        s.x > 0.0 && s.x < 390.0 && s.y > 47.0 && s.y < 844.0 - sheet,
+                        "{mode:?}, {sheet} pt sheet: {s:?} is off-screen or under the chrome"
+                    );
+                }
+            }
         }
     }
 

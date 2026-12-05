@@ -134,6 +134,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                              ends the active guidance. "guidance": false plans a preview and leaves the
  *                              trip in progress alone, whether the preview finds a route or is refused.
  *   "route.reroute_avoiding"   {asset_id | step_index, request}    → as "route.plan"
+ *   "route.clear"              —                                   → {fence}  ends the active guidance; its route
+ *                                                                    leaves every map of the session
  *   "search.query"             {text?, locale?, level_id?, category?, step_free_only?,
  *                               accessible_only?, fare_zone_id?, near?, rank_by_walking?, limit?}
  *                              → {fence, hits: [...]}
@@ -393,6 +395,12 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.frame_station"      —                                     → view   fit the station into the unpadded area
  *   "map.frame_route"        —                                     → {framed}  false without an active route
  *   "map.focus_poi"          {poi_id, select?}                     → {focused}  switches storey and centres the POI
+ *   "map.fly_to"             {east?, north?, span_m?, azimuth_rad?, tilt_rad?}
+ *                            → view   eases the camera towards any subset of its goal: the focus point
+ *                            (station metres east and north), the metres shown across the view's
+ *                            height, the bearing (0 looks north; heading h degrees clockwise from north
+ *                            is straight up at azimuth_rad = -h·π/180) and the tilt (3D). For a host
+ *                            that follows the traveller, heading-up or north-up.
  *   "map.labels_catalog"     —                                     → {package_generation, labels: [{label_id,
  *                                                                     kind: "poi" | "floor", floor, level_id, tier,
  *                                                                     name: {ja, en}, poi_id?, category?, icon_id?,

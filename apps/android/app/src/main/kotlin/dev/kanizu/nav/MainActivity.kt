@@ -1,0 +1,46 @@
+package dev.kanizu.nav
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
+import dev.kanizu.nav.ui.SnColor
+import dev.kanizu.nav.ui.StaNaviApp
+
+class MainActivity : ComponentActivity() {
+    private val vm: StationViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = SnColor.brand,
+                    onPrimary = SnColor.onAccent,
+                    background = SnColor.paper,
+                    surface = SnColor.surface,
+                    onSurface = SnColor.ink,
+                ),
+            ) {
+                StaNaviApp(vm)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.mapHost.onResume()
+        // Pick up packages pushed with adb while the app was away.
+        vm.refreshPackages()
+    }
+
+    override fun onPause() {
+        // Returns once the GPU is idle: nothing is drawn while the app is not in front.
+        vm.mapHost.onPause()
+        super.onPause()
+    }
+}
