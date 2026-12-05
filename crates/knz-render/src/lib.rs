@@ -25,6 +25,8 @@
 //! and [`Gpu::headless`] requests exactly those limits by default, so a
 //! frame that renders here without a validation error renders on WebGL2.
 
+#![forbid(unsafe_code)]
+
 mod gpu;
 pub mod png;
 mod renderer;

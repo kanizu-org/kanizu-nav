@@ -5,6 +5,8 @@
 //! staged in an intermediate scene graph. Covers what `.knznav` v1.0 – v1.2
 //! floors, context and circulation use:
 //!
+//! - `EXT_meshopt_compression` (v1.2 Layer C): compressed buffer views are
+//!   inflated once by [`crate::meshopt`] and read like any other view.
 //! - `KHR_mesh_quantization`: `SHORT × 3` positions, `BYTE × 3` normals,
 //!   `UNSIGNED_BYTE × 4` colours, `UNSIGNED_SHORT` feature ids — separate
 //!   buffer views or one 20-byte interleaved view — plus plain `FLOAT` data.
@@ -14,7 +16,8 @@
 //! - `EXT_structural_metadata` property tables (`kanizuId`, `kanizuKind`,
 //!   `minZMeters` / `maxZMeters`) keyed by `_FEATURE_ID_0`.
 //!
-//! `EXT_meshopt_compression` is recognised and refused with a typed error.
+//! A GLB that requires a compression scheme this decoder lacks is refused
+//! with a typed error instead of being read as garbage.
 
 use std::collections::HashMap;
 
@@ -24,6 +27,7 @@ use serde_json::Value;
 use crate::error::SceneError;
 use crate::math::{vec3, Mat4, Vec3};
 use crate::mesh::{quantize_normal, quantize_snorm16, snorm_position, Band, Chunker, Layer, MaterialClass, MeshChunk, Vertex, LEVEL_EPS, NO_FEATURE};
+use crate::meshopt;
 use crate::palette::Palette;
 
 #[derive(Deserialize, Default)]
@@ -102,7 +106,31 @@ struct BufferView {
     byte_length: usize,
     #[serde(rename = "byteStride")]
     byte_stride: Option<usize>,
-    extensions: Option<Value>,
+    extensions: Option<ViewExtensions>,
+}
+
+#[derive(Deserialize)]
+struct ViewExtensions {
+    #[serde(rename = "EXT_meshopt_compression")]
+    meshopt: Option<CompressedView>,
+}
+
+/// Where a buffer view's compressed bytes are and how to inflate them. The
+/// view's own `buffer` / `byteOffset` then describe a fallback buffer that a
+/// GLB does not carry.
+#[derive(Deserialize)]
+struct CompressedView {
+    #[serde(default)]
+    buffer: usize,
+    #[serde(default, rename = "byteOffset")]
+    byte_offset: usize,
+    #[serde(rename = "byteLength")]
+    byte_length: usize,
+    #[serde(rename = "byteStride")]
+    byte_stride: usize,
+    count: usize,
+    mode: String,
+    filter: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -149,7 +177,8 @@ struct Property {
     string_offset_type: Option<String>,
 }
 
-const MESHOPT: &str = "EXT_meshopt_compression";
+/// Required extensions that change how buffers are stored, and that this decoder does not read.
+const UNSUPPORTED_COMPRESSION: [&str; 2] = ["KHR_draco_mesh_compression", "KHR_meshopt_compression"];
 const MODE_TRIANGLES: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +400,36 @@ struct Reader<'a> {
     entry: &'a str,
     gltf: Gltf,
     bin: &'a [u8],
+    /// The inflated bytes of every compressed buffer view, by view index.
+    inflated: Vec<Option<Vec<u8>>>,
+}
+
+/// Inflates the `EXT_meshopt_compression` views of a GLB. Together they may
+/// inflate to at most `budget` bytes, however many views share the file.
+fn inflate_views(entry: &str, views: &[BufferView], bin: &[u8], mut budget: usize) -> Result<Vec<Option<Vec<u8>>>, SceneError> {
+    views
+        .iter()
+        .enumerate()
+        .map(|(index, view)| {
+            let Some(packed) = view.extensions.as_ref().and_then(|e| e.meshopt.as_ref()) else { return Ok(None) };
+            let fail = |reason: &dyn std::fmt::Display| SceneError::glb(entry, format!("bufferView {index}: {reason}"));
+            if packed.buffer != 0 {
+                return Err(fail(&"compressed data must be in the GLB-embedded buffer"));
+            }
+            let source = packed
+                .byte_offset
+                .checked_add(packed.byte_length)
+                .and_then(|end| bin.get(packed.byte_offset..end))
+                .ok_or_else(|| fail(&"compressed data exceeds the BIN chunk"))?;
+            if packed.count.checked_mul(packed.byte_stride) != Some(view.byte_length) {
+                return Err(fail(&"meshopt count × byteStride must equal the view's byteLength"));
+            }
+            budget = budget.checked_sub(view.byte_length).ok_or_else(|| fail(&meshopt::MeshoptError::TooLarge))?;
+            let mode = meshopt::Mode::parse(&packed.mode).map_err(|e| fail(&e))?;
+            let filter = meshopt::Filter::parse(packed.filter.as_deref()).map_err(|e| fail(&e))?;
+            meshopt::decode(source, packed.count, packed.byte_stride, mode, filter).map(Some).map_err(|e| fail(&e))
+        })
+        .collect()
 }
 
 impl<'a> Reader<'a> {
@@ -398,20 +457,22 @@ impl<'a> Reader<'a> {
             }
             _ => &[][..],
         };
-        if gltf.extensions_required.iter().any(|e| e == MESHOPT)
-            || gltf.buffer_views.iter().any(|v| v.extensions.as_ref().is_some_and(|e| e.get(MESHOPT).is_some()))
-        {
-            return Err(SceneError::UnsupportedExtension { entry: entry.to_owned(), extension: MESHOPT.to_owned() });
+        if let Some(extension) = gltf.extensions_required.iter().find(|e| UNSUPPORTED_COMPRESSION.contains(&e.as_str())) {
+            return Err(SceneError::UnsupportedExtension { entry: entry.to_owned(), extension: extension.clone() });
         }
-        Ok(Self { entry, gltf, bin })
+        let inflated = inflate_views(entry, &gltf.buffer_views, bin, meshopt::MAX_DECODED_BYTES)?;
+        Ok(Self { entry, gltf, bin, inflated })
     }
 
     fn fail(&self, reason: impl Into<String>) -> SceneError {
         SceneError::glb(self.entry, reason)
     }
 
-    fn view_bytes(&self, index: usize) -> Result<(&'a [u8], Option<usize>), SceneError> {
+    fn view_bytes(&self, index: usize) -> Result<(&[u8], Option<usize>), SceneError> {
         let view = self.gltf.buffer_views.get(index).ok_or_else(|| self.fail("bufferView index out of range"))?;
+        if let Some(bytes) = &self.inflated[index] {
+            return Ok((bytes, view.byte_stride));
+        }
         if view.buffer != 0 {
             return Err(self.fail("only the GLB-embedded buffer is supported"));
         }
@@ -420,7 +481,7 @@ impl<'a> Reader<'a> {
         Ok((&self.bin[view.byte_offset..end], view.byte_stride))
     }
 
-    fn accessor(&self, index: usize) -> Result<View<'a>, SceneError> {
+    fn accessor(&self, index: usize) -> Result<View<'_>, SceneError> {
         let acc = self.gltf.accessors.get(index).ok_or_else(|| self.fail("accessor index out of range"))?;
         let comp = Comp::parse(acc.component_type).ok_or_else(|| self.fail("unknown accessor componentType"))?;
         let comps = match acc.kind.as_str() {
@@ -1098,6 +1159,25 @@ mod tests {
         assert!(matches!(decode_glb("x.glb", b"", &opts), Err(SceneError::Glb { .. })));
         assert!(matches!(decode_glb("x.glb", b"glTF\x02\0\0\0\x14\0\0\0\xff\xff\xff\x7fJSON", &opts), Err(SceneError::Glb { .. })));
         assert!(matches!(decode_glb("x.glb", &[0u8; 64], &opts), Err(SceneError::Glb { .. })));
+    }
+
+    #[test]
+    fn compressed_views_share_one_inflation_budget() {
+        // Three views of 40 zero bytes each, every one a valid 57-byte stream.
+        let stream = meshopt::encode::attributes(&[0u8; 40], 20);
+        let bin: Vec<u8> = stream.iter().copied().cycle().take(stream.len() * 3).collect();
+        let views: Vec<BufferView> = (0..3)
+            .map(|i| {
+                let packed = serde_json::json!({ "buffer": 0, "byteOffset": i * stream.len(), "byteLength": stream.len(), "byteStride": 20, "count": 2, "mode": "ATTRIBUTES" });
+                serde_json::from_value(serde_json::json!({ "buffer": 1, "byteLength": 40, "extensions": { "EXT_meshopt_compression": packed } })).unwrap()
+            })
+            .collect();
+        let inflated = inflate_views("x.glb", &views, &bin, 120).unwrap();
+        assert!(inflated.iter().all(|v| v.as_deref() == Some(&[0u8; 40][..])));
+        match inflate_views("x.glb", &views, &bin, 119) {
+            Err(SceneError::Glb { reason, .. }) => assert!(reason.starts_with("bufferView 2:") && reason.contains("exceeds"), "{reason}"),
+            other => panic!("expected the third view to exhaust the budget, got {other:?}"),
+        }
     }
 
     #[test]

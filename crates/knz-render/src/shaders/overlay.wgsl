@@ -1,4 +1,4 @@
-// Route ribbon (two passes) and the studio-floor shadow catcher.
+// Route ribbon with its endpoint pins (two passes) and the studio-floor shadow catcher.
 //
 // `Globals` is the block of mesh.wgsl, member for member.
 
@@ -17,6 +17,8 @@ struct Globals {
     route_casing: vec4<f32>,
     params: vec4<f32>,
     ground: vec4<f32>,
+    pin_origin: vec4<f32>,
+    pin_destination: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -27,7 +29,8 @@ struct RouteIn {
     @location(0) position: vec3<f32>,
     // Real metres walked from the origin.
     @location(1) along: f32,
-    // -1 .. 1 across the ribbon.
+    // -1 .. 1 across the ribbon. On an endpoint pin: 2 (centre) .. 3 (rim),
+    // positive for the origin and negative for the destination.
     @location(2) across: f32,
 };
 
@@ -46,8 +49,13 @@ fn vs_route(in: RouteIn) -> RouteVaryings {
     return out;
 }
 
+fn pin_tint(across: f32) -> vec3<f32> {
+    return select(globals.pin_destination.rgb, globals.pin_origin.rgb, across > 0.0);
+}
+
 // Pass 2: the ribbon where it is in view. White casing, blue core, chevrons
-// flowing towards the destination, the walked part subdued.
+// flowing towards the destination, the walked part subdued. A pin is a disc
+// of its end's colour inside a casing rim, with a casing dot at its centre.
 @fragment
 fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     let edge = abs(in.across);
@@ -61,7 +69,12 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     let chevron = smoothstep(0.0, aa_along, phase) * (1.0 - smoothstep(0.17, 0.17 + aa_along, phase));
     body = mix(body, vec3<f32>(1.0, 1.0, 1.0), chevron * core * ahead * 0.62);
     let color = mix(globals.route_casing.rgb, body, core);
-    return vec4<f32>(color, 1.0);
+
+    let radius = edge - 2.0;
+    let disc = 1.0 - smoothstep(0.78 - aa, 0.78 + aa, radius);
+    let dot = 1.0 - smoothstep(0.26 - aa, 0.26 + aa, radius);
+    let pin = mix(globals.route_casing.rgb, mix(pin_tint(in.across), globals.route_casing.rgb, dot), disc);
+    return vec4<f32>(select(color, pin, edge > 1.5), 1.0);
 }
 
 // Pass 1: the ribbon where a slab or wall hides it, as a faint tint.
@@ -69,9 +82,10 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
 fn fs_route_xray(in: RouteVaryings) -> @location(0) vec4<f32> {
     let edge = abs(in.across);
     let aa = max(fwidth(in.across), 0.0001) * 1.25;
-    let body = 1.0 - smoothstep(0.86 - aa, 0.86 + aa, edge);
+    let is_pin = edge > 1.5;
+    let body = select(1.0 - smoothstep(0.86 - aa, 0.86 + aa, edge), 1.0, is_pin);
     let ahead = step(globals.route_done.w, in.along);
-    let color = mix(globals.route_done.rgb, globals.route_color.rgb, ahead);
+    let color = select(mix(globals.route_done.rgb, globals.route_color.rgb, ahead), pin_tint(in.across), is_pin);
     return vec4<f32>(color, globals.route_color.w * body);
 }
 

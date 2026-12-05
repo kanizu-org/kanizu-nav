@@ -17,7 +17,7 @@ use knz_core::package::levels::LevelIdx;
 
 use crate::assets::SceneAssets;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode};
-use crate::labels::{project_labels, LabelAnchor, LabelOptions};
+use crate::labels::{project_labels, LabelAnchor, LabelOptions, Occluder};
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
 use crate::palette::LightRig;
@@ -128,6 +128,10 @@ pub struct RouteFrame {
     pub color: [f32; 3],
     pub done_color: [f32; 3],
     pub casing_color: [f32; 3],
+    /// Colour of the origin pin.
+    pub origin_color: [f32; 3],
+    /// Colour of the destination pin.
+    pub destination_color: [f32; 3],
     /// Opacity of the occluded (x-ray) pass.
     pub xray_alpha: f32,
 }
@@ -665,6 +669,8 @@ impl Scene {
                 color: palette.route.linear(),
                 done_color: palette.route_done.linear(),
                 casing_color: palette.route_casing.linear(),
+                origin_color: palette.route_origin.linear(),
+                destination_color: palette.route_destination.linear(),
                 xray_alpha: palette.route_xray_alpha,
             }),
             highlight: self.selected.map(|(floor, feature)| Highlight { floor, feature, color: palette.selected.linear() }),
@@ -691,12 +697,17 @@ impl Scene {
     }
 
     /// Label anchors for the current view; parallel to [`SceneAssets::labels`].
-    /// Floor tags only appear in 3D, where storeys are stacked.
+    /// Floor tags only appear in 3D, where storeys are stacked. A label under
+    /// the slab of a solid storey above it comes back
+    /// [`occluded`](LabelAnchor::occluded); cut-away and ghosted storeys hide nothing.
     pub fn labels(&self, options: &LabelOptions) -> Vec<LabelAnchor> {
         let camera = self.camera.snapshot(self.explode.cur);
         let k = self.explode.cur;
+        let floors = &self.assets.floors;
+        let slabs: Vec<Occluder<'_>> =
+            floors.iter().enumerate().filter(|(i, _)| self.is_floor_shown(*i)).map(|(_, f)| Occluder { mask: &f.slab, y: f.y * k }).collect();
         let mut anchors =
-            project_labels(&self.assets.labels, &camera, |floor| self.is_floor_shown(floor).then(|| self.assets.floors[floor].y * (k - 1.0)), options);
+            project_labels(&self.assets.labels, &camera, |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)), &slabs, options);
         if self.camera.mode() == ViewMode::Plan2d {
             for anchor in anchors.iter_mut().filter(|a| matches!(a.kind, crate::labels::LabelKind::Floor(_))) {
                 anchor.visible = false;

@@ -6,7 +6,7 @@ Block 2 is the shared core, Block 3 the renderer on top of it.
 |---|---|
 | `knz-core` | Pure-compute, synchronous core: `.knznav` reader, CSR graph + overlay mask + A*, bilingual POI search, guidance and route tracking. No async runtime, no network, no text shaping, no clock. |
 | `knz-ffi` | The one native library clients link: C ABI (default), UniFFI (`--features uniffi`), wasm-bindgen (`--features wasm`). All three are shells over one JSON bridge. |
-| `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon, CPU picking, label anchors. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency. |
+| `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder with a native `EXT_meshopt_compression` decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon with origin / destination pins, CPU picking, label anchors with slab occlusion. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency, no C or C++, no `unsafe`. |
 | `knz-render` | wgpu backend (Block 3): turns `SceneAssets` + `FrameSnapshot` into the sunlit maquette. Runs inside WebGL2 downlevel limits; headless PNG export. |
 
 ## Core commands
@@ -129,14 +129,38 @@ ghosting, explode, picking, labels and the ribbon never touch a GPU type.
   tint, then where it is in view (`LessEqual`, biased towards the camera)
   with its casing and travelling chevrons. Above the cutaway plane it is
   not built at all.
+- **Route ends are pins in the ribbon mesh.** A green puck stands on the
+  origin and a red one on the destination, in the same two draws as the
+  ribbon (`|across| >= 2` marks a pin vertex, its sign the end). An end on
+  a cut-away storey, or on another storey than the plan's, gets no pin.
+- **Labels know about the slab above them.** Every storey carries a plan
+  bitmap of its opaque geometry, atria and wells left open. A POI anchor
+  whose sight line crosses a solid cell of a storey that is on show comes
+  back `occluded` rather than `visible`; cut-away and ghosted storeys hide
+  nothing, and floor tags are exempt.
+- **Normals cross a transform through its cofactor matrix.**
+  `KHR_mesh_quantization` nodes scale each axis differently and explode
+  stretches circulation; `Mat4::normal_matrix` is the inverse-transpose
+  built from cross products, so there is no division by a flattened axis,
+  and the shaders re-normalise.
 - **Props are one draw call per catalog id**, placed by a per-instance
   vertex buffer; explode lifts them in the vertex shader.
 - **WebGL2 is the floor, not a port.** Uniform buffers only, per-draw data
-  through one dynamic-offset block, a buffer slice per mesh instead of base
-  vertex / first instance, index-only index buffers. The device is created
-  with `Limits::downlevel_webgl2_defaults()` on every backend.
+  through one dynamic-offset block, index-only index buffers. Every indexed
+  draw goes through one helper that passes base vertex `0` and first
+  instance `0`: a chunk or an instance run is bound as a byte-offset slice
+  of its buffer instead. The device is created with
+  `Limits::downlevel_webgl2_defaults()` on every backend.
 - **Picking is a CPU BVH** over unit footprints; hidden and ghosted floors
   are skipped, and no GPU readback is involved.
-- **Not implemented:** `EXT_meshopt_compression` is recognised and refused
-  with a typed `SceneError::UnsupportedExtension`; label text is the
-  platform's to draw from the projected anchors.
+- **Compressed meshes decode in Rust.** `knz_scene::meshopt` reads
+  `EXT_meshopt_compression` buffer views (`ATTRIBUTES`, `TRIANGLES` and
+  `INDICES` modes, `OCTAHEDRAL` / `QUATERNION` / `EXPONENTIAL` filters) with
+  every read bounds-checked and the inflated size capped per view and per
+  GLB, so a hostile stream is a `SceneError::Glb`, never a panic or an
+  unbounded allocation. Its tests replay streams from the reference encoder.
+- **No `unsafe`.** Both crates are `#![forbid(unsafe_code)]`; GPU byte views
+  of the vertex structs go through `bytemuck`.
+- **Not implemented:** Draco and `KHR_meshopt_compression` are refused with
+  a typed `SceneError::UnsupportedExtension`; label text is the platform's
+  to draw from the projected anchors.

@@ -114,6 +114,10 @@ pub struct Palette {
     pub route: Srgb,
     pub route_done: Srgb,
     pub route_casing: Srgb,
+    /// The puck where the route starts.
+    pub route_origin: Srgb,
+    /// The puck where the route ends.
+    pub route_destination: Srgb,
     /// Opacity of the occluded (x-ray) route pass.
     pub route_xray_alpha: f32,
     /// Opacity of a ghosted upper floor.
@@ -168,6 +172,8 @@ impl Palette {
         route: Srgb(0x1d5fe0),
         route_done: Srgb(0x9db6e8),
         route_casing: Srgb(0xffffff),
+        route_origin: Srgb(0x17803f),
+        route_destination: Srgb(0xd63826),
         route_xray_alpha: 0.32,
         ghost_alpha: 0.2,
         light: LightRig {

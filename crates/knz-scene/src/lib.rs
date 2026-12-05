@@ -5,7 +5,8 @@
 //!
 //! | Module | Role |
 //! |---|---|
-//! | [`glb`] | Zero-copy GLB decoder (`KHR_mesh_quantization`, `IDX16`/`IDX32`, feature tables) → 20-byte vertices |
+//! | [`glb`] | Zero-copy GLB decoder (`KHR_mesh_quantization`, `EXT_meshopt_compression`, `IDX16`/`IDX32`, feature tables) → 20-byte vertices |
+//! | [`meshopt`] | Pure-Rust `EXT_meshopt_compression` bitstream decoder (attributes, triangles, indices, filters) |
 //! | [`circulation`] | v1.2 `circulation_spec.json` → stairs, escalators, ramps, multi-stop elevator shafts |
 //! | [`props`] | v1.2 `instances.json` → per-`catalog_id` instance batches (`stanavi-props-v1`) |
 //! | [`assets`] | Package → immutable [`SceneAssets`] (shared-`glb_path` dedup, per-floor context tracks) |
@@ -33,6 +34,8 @@
 //! World space is glTF's: right-handed, `+Y` up, metres, with the package
 //! frame's `(east, north, up)` at `(x, y, -z)`.
 
+#![forbid(unsafe_code)]
+
 pub mod assets;
 pub mod camera;
 pub mod circulation;
@@ -41,6 +44,7 @@ pub mod glb;
 pub mod labels;
 pub mod math;
 pub mod mesh;
+pub mod meshopt;
 pub mod palette;
 pub mod pick;
 pub mod props;

@@ -2,8 +2,8 @@
 //!
 //! A GLB writer that produces the exporter's layouts (`KHR_mesh_quantization`
 //! with separate or 20-byte interleaved views, or plain floats, with
-//! `EXT_structural_metadata` feature tables), and a four-storey invented
-//! station built with it. Tests, the benchmark's self-test and the reference
+//! `EXT_structural_metadata` feature tables, optionally under
+//! `EXT_meshopt_compression`), and a four-storey invented station built with it. Tests, the benchmark's self-test and the reference
 //! renders use these instead of binary fixtures, so no real station data ever
 //! enters the repository.
 
@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use crate::math::{vec3, Mat4, Vec3};
 use crate::mesh::{MaterialClass, SoupVertex, TriSoup, NO_FEATURE};
+use crate::meshopt::encode;
 use crate::palette::Palette;
 use crate::props::CATALOG_VERSION;
 
@@ -51,6 +52,8 @@ pub struct GlbAuthor {
     pub encoding: GlbEncoding,
     /// Write `UNSIGNED_INT` indices even when 16 bits would do.
     pub wide_indices: bool,
+    /// Compress vertex and index buffer views with `EXT_meshopt_compression` (v1.2 Layer C).
+    pub meshopt: bool,
     pub nodes: Vec<GlbNode>,
     features: Vec<GlbFeature>,
 }
@@ -68,6 +71,9 @@ struct Buffers {
     bin: Vec<u8>,
     views: Vec<Value>,
     accessors: Vec<Value>,
+    meshopt: bool,
+    /// Size of the fallback buffer that compressed views nominally occupy.
+    fallback_len: usize,
 }
 
 impl Buffers {
@@ -80,6 +86,49 @@ impl Buffers {
         self.bin.extend_from_slice(bytes);
         self.views.push(view);
         self.views.len() - 1
+    }
+
+    /// A view whose bytes live compressed in the binary chunk; `stream` inflates to `byte_length` bytes.
+    fn compressed_view(&mut self, stream: &[u8], byte_length: usize, element: usize, mode: &str, stride: Option<usize>) -> usize {
+        let index = self.view(stream, None);
+        let packed = std::mem::take(&mut self.views[index]);
+        let mut view = json!({
+            "buffer": 1,
+            "byteOffset": self.fallback_len,
+            "byteLength": byte_length,
+            "extensions": { "EXT_meshopt_compression": {
+                "buffer": 0, "byteOffset": packed["byteOffset"], "byteLength": packed["byteLength"],
+                "byteStride": element, "count": byte_length / element, "mode": mode,
+            } },
+        });
+        if let Some(stride) = stride {
+            view["byteStride"] = json!(stride);
+        }
+        self.fallback_len += byte_length.next_multiple_of(4);
+        self.views[index] = view;
+        index
+    }
+
+    /// Vertex data of `element`-byte elements; `stride` is the view's `byteStride`, if it declares one.
+    fn vertex_view(&mut self, bytes: &[u8], element: usize, stride: Option<usize>) -> usize {
+        if self.meshopt && element % 4 == 0 {
+            self.compressed_view(&encode::attributes(bytes, element), bytes.len(), element, "ATTRIBUTES", stride)
+        } else {
+            self.view(bytes, stride)
+        }
+    }
+
+    /// A triangle list as `UNSIGNED_SHORT` or `UNSIGNED_INT` indices; returns its accessor.
+    fn index_accessor(&mut self, indices: &[u32], wide: bool) -> usize {
+        let (size, component) = if wide { (4, 5125) } else { (2, 5123) };
+        let view = if self.meshopt {
+            self.compressed_view(&encode::triangles(indices), indices.len() * size, size, "TRIANGLES", None)
+        } else if wide {
+            self.view(&indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(), None)
+        } else {
+            self.view(&indices.iter().flat_map(|i| (*i as u16).to_le_bytes()).collect::<Vec<u8>>(), None)
+        };
+        self.accessor(view, 0, component, indices.len(), "SCALAR", false)
     }
 
     fn accessor(&mut self, view: usize, offset: usize, component: u32, count: usize, kind: &str, normalized: bool) -> usize {
@@ -124,7 +173,7 @@ fn snorm8(v: f32) -> i8 {
 
 impl GlbAuthor {
     pub fn new(encoding: GlbEncoding) -> Self {
-        Self { encoding, wide_indices: false, nodes: Vec::new(), features: Vec::new() }
+        Self { encoding, wide_indices: false, meshopt: false, nodes: Vec::new(), features: Vec::new() }
     }
 
     /// Registers a feature and returns its id (`_FEATURE_ID_0`). `kind` is the
@@ -144,7 +193,7 @@ impl GlbAuthor {
     }
 
     pub fn build(&self) -> Vec<u8> {
-        let mut buffers = Buffers { bin: Vec::new(), views: Vec::new(), accessors: Vec::new() };
+        let mut buffers = Buffers { bin: Vec::new(), views: Vec::new(), accessors: Vec::new(), meshopt: self.meshopt, fallback_len: 0 };
         let mut nodes = vec![json!({ "name": "root", "matrix": Mat4::Z_UP_TO_Y_UP.0, "children": [] })];
         let mut meshes = Vec::new();
         // World (x, y, z) → the exporter's Z-up frame (east, north, up).
@@ -202,29 +251,30 @@ impl GlbAuthor {
                         ];
                         if self.encoding == GlbEncoding::Interleaved {
                             let bytes: Vec<u8> = vertices.iter().flat_map(record).collect();
-                            let view = buffers.view(&bytes, Some(20));
+                            let view = buffers.vertex_view(&bytes, 20, Some(20));
                             for (name, offset, _, component, kind, normalized) in layout {
                                 attributes.insert(name.to_owned(), json!(buffers.accessor(view, offset, component, count, kind, normalized)));
                             }
                         } else {
                             for (name, offset, size, component, kind, normalized) in layout {
                                 let bytes: Vec<u8> = vertices.iter().flat_map(|v| record(v)[offset..offset + size].to_vec()).collect();
-                                let view = buffers.view(&bytes, Some(size));
+                                let view = buffers.vertex_view(&bytes, size, Some(size));
                                 attributes.insert(name.to_owned(), json!(buffers.accessor(view, 0, component, count, kind, normalized)));
                             }
                         }
                     }
                     GlbEncoding::Float => {
                         let floats = |values: Vec<f32>| values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<u8>>();
-                        let position = buffers.view(&floats(vertices.iter().flat_map(|v| z_up(v.position).to_array()).collect()), None);
-                        let normal = buffers.view(&floats(vertices.iter().flat_map(|v| z_up(v.normal).to_array()).collect()), None);
-                        let color = buffers.view(
+                        let position = buffers.vertex_view(&floats(vertices.iter().flat_map(|v| z_up(v.position).to_array()).collect()), 12, None);
+                        let normal = buffers.vertex_view(&floats(vertices.iter().flat_map(|v| z_up(v.normal).to_array()).collect()), 12, None);
+                        let color = buffers.vertex_view(
                             &floats(
                                 vertices
                                     .iter()
                                     .flat_map(|v| [f32::from(v.color[0]) / 255.0, f32::from(v.color[1]) / 255.0, f32::from(v.color[2]) / 255.0])
                                     .collect(),
                             ),
+                            12,
                             None,
                         );
                         let feature = buffers.view(&vertices.iter().flat_map(|v| v.feature.to_le_bytes()).collect::<Vec<u8>>(), None);
@@ -234,13 +284,7 @@ impl GlbAuthor {
                         attributes.insert("_FEATURE_ID_0".to_owned(), json!(buffers.accessor(feature, 0, 5123, count, "SCALAR", false)));
                     }
                 }
-                let index_accessor = if count <= 65_535 && !self.wide_indices {
-                    let view = buffers.view(&indices.iter().flat_map(|i| (*i as u16).to_le_bytes()).collect::<Vec<u8>>(), None);
-                    buffers.accessor(view, 0, 5123, indices.len(), "SCALAR", false)
-                } else {
-                    let view = buffers.view(&indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(), None);
-                    buffers.accessor(view, 0, 5125, indices.len(), "SCALAR", false)
-                };
+                let index_accessor = buffers.index_accessor(&indices, count > 65_535 || self.wide_indices);
                 primitives.push(json!({ "attributes": attributes, "indices": index_accessor, "material": material, "mode": 4 }));
             }
             if primitives.is_empty() {
@@ -276,8 +320,16 @@ impl GlbAuthor {
             }).collect::<Vec<_>>(),
             "extensionsUsed": ["KHR_mesh_quantization", "KHR_materials_unlit", "EXT_mesh_features", "EXT_structural_metadata"],
         });
+        let mut required = Vec::new();
         if self.encoding != GlbEncoding::Float {
-            gltf["extensionsRequired"] = json!(["KHR_mesh_quantization"]);
+            required.push("KHR_mesh_quantization");
+        }
+        if self.meshopt {
+            required.push("EXT_meshopt_compression");
+            gltf["extensionsUsed"].as_array_mut().expect("extensionsUsed").push(json!("EXT_meshopt_compression"));
+        }
+        if !required.is_empty() {
+            gltf["extensionsRequired"] = json!(required);
         }
 
         if !self.features.is_empty() {
@@ -317,6 +369,11 @@ impl GlbAuthor {
         gltf["accessors"] = json!(buffers.accessors);
         gltf["bufferViews"] = json!(buffers.views);
         gltf["buffers"] = json!([{ "byteLength": buffers.bin.len().next_multiple_of(4) }]);
+        if self.meshopt {
+            // The uncompressed bytes exist only for readers without the extension; a GLB does not carry them.
+            let fallback = json!({ "byteLength": buffers.fallback_len, "extensions": { "EXT_meshopt_compression": { "fallback": true } } });
+            gltf["buffers"].as_array_mut().expect("buffers").push(fallback);
+        }
         glb_container(&gltf, &buffers.bin)
     }
 }
@@ -354,17 +411,25 @@ pub struct StationOptions {
     /// `false`: v1.1 with a baked `circulation.glb` (one monolithic shaft per elevator).
     pub v1_2: bool,
     pub encoding: GlbEncoding,
+    /// Compress every GLB's vertex and index views with `EXT_meshopt_compression`.
+    pub meshopt: bool,
     /// Ship `3d/context.glb` (railway tracks attached per floor).
     pub context: bool,
 }
 
 impl StationOptions {
+    /// v1.2 with all three size layers: parametric circulation, instanced
+    /// props, and meshopt-compressed 20-byte interleaved meshes.
     pub fn v1_2() -> Self {
-        Self { v1_2: true, encoding: GlbEncoding::Interleaved, context: true }
+        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true }
     }
 
     pub fn legacy() -> Self {
-        Self { v1_2: false, encoding: GlbEncoding::Quantized, context: true }
+        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true }
+    }
+
+    fn author(&self) -> GlbAuthor {
+        GlbAuthor { meshopt: self.meshopt, ..GlbAuthor::new(self.encoding) }
     }
 }
 
@@ -397,8 +462,8 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    fn new(palette: &'a Palette, encoding: GlbEncoding, name: &str, z: f32) -> Self {
-        let mut author = GlbAuthor::new(encoding);
+    fn new(palette: &'a Palette, options: &StationOptions, name: &str, z: f32) -> Self {
+        let mut author = options.author();
         let wall_feature = author.feature(&format!("walls-{name}"), "wall");
         let guard_feature = author.feature(&format!("guards-{name}"), "guard");
         Self { palette, z, author, soup: TriSoup::new(), zones: Vec::new(), holes: Vec::new(), wall_feature, guard_feature }
@@ -567,8 +632,8 @@ const HOLE_ESC_D: Rect = [22.5, -0.8, 37.5, 0.8];
 const SHAFT_A: Rect = [50.0, 30.0, 54.0, 34.0];
 const SHAFT_B: Rect = [-38.0, 18.0, -34.0, 22.0];
 
-fn floor_b1(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
-    let mut plan = Plan::new(p, encoding, "b1f", LEVEL_B1.1 as f32);
+fn floor_b1(p: &Palette, options: &StationOptions) -> Vec<u8> {
+    let mut plan = Plan::new(p, options, "b1f", LEVEL_B1.1 as f32);
     plan.zone([-42.0, -10.0, 60.0, 36.0], p.zone_free, Some("unit-b1f-concourse"));
     plan.zone([-75.0, -24.0, 75.0, -10.0], p.zone_platform, Some("unit-b1f-platform"));
     plan.zone([-75.0, -23.5, 75.0, -23.0], p.tactile, None);
@@ -584,8 +649,8 @@ fn floor_b1(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
     plan.finish(-1)
 }
 
-fn floor_1f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
-    let mut plan = Plan::new(p, encoding, "1f", LEVEL_1F.1 as f32);
+fn floor_1f(p: &Palette, options: &StationOptions) -> Vec<u8> {
+    let mut plan = Plan::new(p, options, "1f", LEVEL_1F.1 as f32);
     plan.zone([-80.0, -40.0, 60.0, 40.0], p.zone_free, Some("unit-1f-concourse"));
     plan.zone([60.0, -40.0, 80.0, 40.0], p.zone_outdoor, Some("unit-1f-annex"));
     plan.zone([20.0, -22.0, 60.0, 22.0], p.zone_paid, Some("unit-1f-paid-concourse"));
@@ -617,8 +682,8 @@ fn floor_1f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
     plan.finish(0)
 }
 
-fn floor_2f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
-    let mut plan = Plan::new(p, encoding, "2f", LEVEL_2F.1 as f32);
+fn floor_2f(p: &Palette, options: &StationOptions) -> Vec<u8> {
+    let mut plan = Plan::new(p, options, "2f", LEVEL_2F.1 as f32);
     plan.zone([-60.0, 10.0, 70.0, 40.0], p.zone_free, Some("unit-2f-gallery"));
     plan.zone([30.0, -30.0, 70.0, 10.0], p.zone_free, Some("unit-2f-east-wing"));
     for hole in [HOLE_STAIRS_A, HOLE_ESC_AB, SHAFT_A, SHAFT_B] {
@@ -640,8 +705,8 @@ fn floor_2f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
     plan.finish(1)
 }
 
-fn floor_3f(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
-    let mut plan = Plan::new(p, encoding, "3f", LEVEL_3F.1 as f32);
+fn floor_3f(p: &Palette, options: &StationOptions) -> Vec<u8> {
+    let mut plan = Plan::new(p, options, "3f", LEVEL_3F.1 as f32);
     plan.zone([-70.0, 26.0, 70.0, 38.0], p.zone_platform, Some("unit-3f-platform"));
     plan.zone([-70.0, 26.6, 70.0, 27.1], p.tactile, None);
     plan.zone([-70.0, 36.9, 70.0, 37.4], p.tactile, None);
@@ -672,8 +737,8 @@ fn track(soup: &mut TriSoup, p: &Palette, east: [f32; 2], north: f32, z: f32, de
     }
 }
 
-fn context_glb(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
-    let mut author = GlbAuthor::new(encoding);
+fn context_glb(p: &Palette, options: &StationOptions) -> Vec<u8> {
+    let mut author = options.author();
     let mut below = TriSoup::new();
     track(&mut below, p, [-78.0, 78.0], -26.6, LEVEL_B1.1 as f32, false);
     author.node(json!({ "kanizu": { "floor": -1, "kind": "track" } }), below);
@@ -760,8 +825,8 @@ pub fn circulation_spec() -> Value {
 
 /// Legacy baked `3d/circulation.glb`: one mesh, feature `i` ↔ child node `i`,
 /// each elevator a single shaft running the full height of the building.
-fn circulation_glb(p: &Palette, encoding: GlbEncoding) -> Vec<u8> {
-    let mut author = GlbAuthor::new(encoding);
+fn circulation_glb(p: &Palette, options: &StationOptions) -> Vec<u8> {
+    let mut author = options.author();
     let mut soup = TriSoup::new();
     let mut children = Vec::new();
     for (id, from, to, e0, e1, north, hv, escalator) in FLIGHTS {
@@ -1023,15 +1088,15 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
 
     let mut entries = json!({ "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" });
     let mut blobs = vec![
-        ("3d/floors/b1f.glb".to_owned(), floor_b1(p, options.encoding)),
-        ("3d/floors/1f.glb".to_owned(), floor_1f(p, options.encoding)),
-        ("3d/floors/2f.glb".to_owned(), floor_2f(p, options.encoding)),
-        ("3d/floors/3f.glb".to_owned(), floor_3f(p, options.encoding)),
+        ("3d/floors/b1f.glb".to_owned(), floor_b1(p, options)),
+        ("3d/floors/1f.glb".to_owned(), floor_1f(p, options)),
+        ("3d/floors/2f.glb".to_owned(), floor_2f(p, options)),
+        ("3d/floors/3f.glb".to_owned(), floor_3f(p, options)),
     ];
     let mut texts = Vec::new();
     if options.context {
         entries["context_glb"] = json!("3d/context.glb");
-        blobs.push(("3d/context.glb".to_owned(), context_glb(p, options.encoding)));
+        blobs.push(("3d/context.glb".to_owned(), context_glb(p, options)));
     }
     let schema_version = if options.v1_2 { "1.2" } else { "1.1" };
     let mut manifest = json!({
@@ -1054,7 +1119,7 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         texts.push(("3d/instances.json".to_owned(), serde_json::to_vec(&prop_instances()).expect("instances json")));
     } else {
         entries["circulation_glb"] = json!("3d/circulation.glb");
-        blobs.push(("3d/circulation.glb".to_owned(), circulation_glb(p, options.encoding)));
+        blobs.push(("3d/circulation.glb".to_owned(), circulation_glb(p, options)));
     }
     manifest["entries"] = entries;
 

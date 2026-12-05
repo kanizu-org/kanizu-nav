@@ -294,11 +294,33 @@ impl Mat4 {
         Self(inv)
     }
 
-    /// Inverse-transpose of the upper 3×3, for transforming normals under
-    /// non-uniform scale (exploded circulation), padded to a 4×4.
+    /// The matrix that carries normals: the inverse-transpose of the upper
+    /// 3×3, padded to a 4×4.
+    ///
+    /// A per-axis dequantisation scale (`KHR_mesh_quantization` nodes) or a
+    /// floor explosion squashes tangents by `S` and so has to stretch normals
+    /// by `S⁻¹`; transforming them with the model matrix itself would tilt
+    /// every slanted face towards the long axis. The result is built as the
+    /// cofactor matrix — the cross products of the model's columns, which is
+    /// `det(M) · M⁻ᵀ` — so there is no division to blow up on a flattened
+    /// axis: a slab squashed to zero height still gets a vertical normal. The
+    /// sign of the determinant is folded back in so a mirrored node keeps its
+    /// normals pointing out of the surface.
+    ///
+    /// Only the direction is meaningful. The matrix is scaled so its largest
+    /// element is ±1 and callers (the shaders included) re-normalise.
     pub fn normal_matrix(&self) -> Self {
-        let inv = self.inverse().0;
-        Self([inv[0], inv[4], inv[8], 0.0, inv[1], inv[5], inv[9], 0.0, inv[2], inv[6], inv[10], 0.0, 0.0, 0.0, 0.0, 1.0])
+        let m = &self.0;
+        let (a, b, c) = (vec3(m[0], m[1], m[2]), vec3(m[4], m[5], m[6]), vec3(m[8], m[9], m[10]));
+        let columns = [b.cross(c), c.cross(a), a.cross(b)];
+        let peak = columns.iter().fold(0.0f32, |peak, v| peak.max(v.x.abs()).max(v.y.abs()).max(v.z.abs()));
+        if !(peak > 0.0 && peak.is_finite()) {
+            // Rank one or less: no surface survives the transform, any normal will do.
+            return Self::IDENTITY;
+        }
+        let k = if a.dot(columns[0]) < 0.0 { -1.0 / peak } else { 1.0 / peak };
+        let [x, y, z] = columns.map(|v| v * k);
+        Self([x.x, x.y, x.z, 0.0, y.x, y.y, y.z, 0.0, z.x, z.y, z.z, 0.0, 0.0, 0.0, 0.0, 1.0])
     }
 }
 
@@ -498,6 +520,58 @@ mod tests {
         let p = vec3(0.3, -1.2, 5.0);
         let q = m.inverse().transform_point(m.transform_point(p));
         assert!((q - p).length() < 1e-4, "{q:?}");
+    }
+
+    fn carried_normal(m: &Mat4, n: Vec3) -> Vec3 {
+        m.normal_matrix().transform_vector(n).normalize_or(Vec3::ZERO)
+    }
+
+    #[test]
+    fn normals_follow_the_inverse_transpose_under_per_axis_scale() {
+        // A 45° ramp stretched four times along x gets four times shallower,
+        // so its normal swings towards y: (1, 1, 0) → (1/4, 1, 0).
+        let stretch = Mat4::scale(vec3(4.0, 1.0, 1.0));
+        let n = carried_normal(&stretch, vec3(1.0, 1.0, 0.0));
+        let want = vec3(1.0, 4.0, 0.0) * (1.0 / 17.0f32.sqrt());
+        assert!((n - want).length() < 1e-6, "{n:?}");
+        // The model matrix itself would have tilted it the other way.
+        let naive = stretch.transform_vector(vec3(1.0, 1.0, 0.0)).normalize_or(Vec3::ZERO);
+        assert!((naive - vec3(4.0, 1.0, 0.0) * (1.0 / 17.0f32.sqrt())).length() < 1e-6 && n.dot(naive) < 0.5);
+
+        // A dequantisation-like transform: rotation, translation and a scale
+        // that differs by orders of magnitude per axis.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let m = Mat4::translation(vec3(120.0, -8.0, 31.0)) * Mat4::Z_UP_TO_Y_UP * Mat4::from_trs([3.0, 4.0, 5.0], [0.0, 0.0, half, half], [310.0, 2.5, 0.04]);
+        for (t1, t2) in [(vec3(1.0, 0.0, 0.3), vec3(0.0, 1.0, -0.7)), (vec3(0.2, 1.0, 0.0), vec3(-0.5, 0.1, 1.0)), (vec3(1.0, 1.0, 1.0), vec3(1.0, -1.0, 0.25))]
+        {
+            let local = t1.cross(t2).normalize_or(Vec3::ZERO);
+            let (w1, w2) = (m.transform_vector(t1), m.transform_vector(t2));
+            let want = w1.cross(w2).normalize_or(Vec3::ZERO);
+            let n = carried_normal(&m, local);
+            assert!((n.length() - 1.0).abs() < 1e-5);
+            assert!((n - want).length() < 1e-4, "{n:?} vs {want:?}");
+            assert!(n.dot(w1.normalize_or(Vec3::ZERO)).abs() < 1e-4 && n.dot(w2.normalize_or(Vec3::ZERO)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn normals_survive_mirrored_and_flattened_transforms() {
+        // A mirror flips handedness: the cross product of the carried
+        // tangents now points inwards, the carried normal must not.
+        let mirror = Mat4::scale(vec3(-2.0, 3.0, 5.0));
+        assert!((carried_normal(&mirror, vec3(1.0, 0.0, 0.0)) - vec3(-1.0, 0.0, 0.0)).length() < 1e-6);
+        assert!((carried_normal(&mirror, vec3(0.0, 1.0, 0.0)) - vec3(0.0, 1.0, 0.0)).length() < 1e-6);
+        // Fully collapsed floors (explosion scale 0) are flat: every face points up or down.
+        let flat = Mat4::explode_y(0.0, 12.0);
+        assert_eq!(carried_normal(&flat, vec3(0.6, 0.8, 0.0)), vec3(0.0, 1.0, 0.0));
+        assert_eq!(carried_normal(&flat, vec3(0.0, -0.6, 0.8)), vec3(0.0, -1.0, 0.0));
+        // Nothing to carry a normal on: fall back to the identity instead of NaNs.
+        assert_eq!(Mat4::scale(vec3(1.0, 0.0, 0.0)).normal_matrix(), Mat4::IDENTITY);
+        // Magnitudes far outside the unit range stay finite and exact in direction.
+        for s in [1e-9f32, 1e9] {
+            let n = carried_normal(&Mat4::scale(vec3(s, 4.0 * s, s)), vec3(1.0, 1.0, 0.0));
+            assert!((n - vec3(4.0, 1.0, 0.0) * (1.0 / 17.0f32.sqrt())).length() < 1e-6, "{s}: {n:?}");
+        }
     }
 
     #[test]

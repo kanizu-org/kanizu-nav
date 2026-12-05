@@ -30,6 +30,10 @@ struct Globals {
     params: vec4<f32>,
     // x, y = centre (world x, z), z = half extent, w = world y.
     ground: vec4<f32>,
+    // rgb = origin pin colour.
+    pin_origin: vec4<f32>,
+    // rgb = destination pin colour.
+    pin_destination: vec4<f32>,
 };
 
 struct Draw {

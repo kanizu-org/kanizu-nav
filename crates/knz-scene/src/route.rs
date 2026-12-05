@@ -11,10 +11,15 @@
 //! - The route is **sliced at the cutaway plane**: a hop that climbs above
 //!   the highest visible floor is dropped whole, so inspecting a lower floor
 //!   never leaves a flight floating in mid-air.
+//! - Each end of the route that stands on a floor in view gets a **pin**: a
+//!   low puck in the origin or destination colour. An end on a cut-away
+//!   floor (or, in plan, on another storey) gets none, so a pin never marks
+//!   a spot the view does not show.
 //!
 //! Each vertex carries the real walked distance and its position across the
 //! ribbon; backends animate direction chevrons and the "walked so far" tint
-//! from those two numbers and the constants in [`RibbonMesh`].
+//! from those two numbers and the constants in [`RibbonMesh`]. Pin vertices
+//! ride in the same mesh and are told apart by `|across| >= 2`.
 
 use knz_core::package::LoadedPackage;
 use knz_core::routing::Route;
@@ -92,17 +97,56 @@ pub struct RibbonParams {
     pub width_m: f32,
     /// Height of the ribbon above the walking surface.
     pub lift_m: f32,
+    /// Radius of the origin / destination pucks.
+    pub pin_radius_m: f32,
+    /// Height of a puck's top face above the ribbon.
+    pub pin_height_m: f32,
 }
 
 impl RibbonParams {
     pub fn new(mode: ViewMode, explode: f32, active_y: f32, max_visible_y: f32) -> Self {
-        Self { mode, explode, active_y, max_visible_y, width_m: 1.1, lift_m: 0.35 }
+        Self { mode, explode, active_y, max_visible_y, width_m: 1.1, lift_m: 0.35, pin_radius_m: 1.6, pin_height_m: 0.3 }
     }
 }
 
-/// 20 bytes: position `f32 × 3`, walked distance `f32`, across `f32` (`-1..1`).
+/// Which end of the route a pin marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinKind {
+    Origin,
+    Destination,
+}
+
+impl PinKind {
+    /// Sign of `across` on the pin's vertices: how a shader tells the ends apart.
+    pub fn across_sign(self) -> f32 {
+        match self {
+            Self::Origin => 1.0,
+            Self::Destination => -1.0,
+        }
+    }
+}
+
+/// `|across|` at the centre of a pin's top face.
+pub const PIN_ACROSS_CENTER: f32 = 2.0;
+/// `|across|` on a pin's rim and down its side.
+pub const PIN_ACROSS_RIM: f32 = 3.0;
+
+/// A pin that is part of the current ribbon mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoutePin {
+    pub kind: PinKind,
+    /// Centre of the top face, in exploded world space.
+    pub position: Vec3,
+    pub radius_m: f32,
+}
+
+/// 20 bytes: position `f32 × 3`, walked distance `f32`, across `f32`.
+///
+/// `across` runs `-1..1` over the width of the ribbon. On a pin its magnitude
+/// runs from [`PIN_ACROSS_CENTER`] to [`PIN_ACROSS_RIM`] and its sign is
+/// [`PinKind::across_sign`].
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RibbonVertex {
     pub position: [f32; 3],
     pub along_m: f32,
@@ -114,9 +158,7 @@ const _: () = assert!(std::mem::size_of::<RibbonVertex>() == RIBBON_VERTEX_STRID
 
 impl RibbonVertex {
     pub fn as_bytes(vertices: &[Self]) -> &[u8] {
-        // SAFETY: `RibbonVertex` is `repr(C)` and made of five `f32`s: no
-        // padding, every byte initialised; the length is exact.
-        unsafe { std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(vertices)) }
+        bytemuck::cast_slice(vertices)
     }
 }
 
@@ -127,6 +169,8 @@ pub struct RibbonMesh {
     pub indices: Vec<u32>,
     /// Number of disjoint visible stretches.
     pub runs: usize,
+    /// The route ends that are in view; their pucks follow the ribbon in the mesh.
+    pub pins: Vec<RoutePin>,
     /// Total route length (visible or not), for progress mapping.
     pub length_m: f32,
     pub width_m: f32,
@@ -138,8 +182,7 @@ pub struct RibbonMesh {
 
 impl RibbonMesh {
     pub fn index_bytes(&self) -> &[u8] {
-        // SAFETY: `u32` has no padding; the length is exact.
-        unsafe { std::slice::from_raw_parts(self.indices.as_ptr().cast::<u8>(), std::mem::size_of_val(self.indices.as_slice())) }
+        bytemuck::cast_slice(&self.indices)
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -160,9 +203,39 @@ pub struct RunPoint {
     pub along_m: f32,
 }
 
+/// A route point at ribbon height in the exploded world.
+fn lifted(p: &RoutePoint, params: &RibbonParams) -> RunPoint {
+    RunPoint { position: vec3(p.enu[0], p.enu[2] * params.explode + params.lift_m, -p.enu[1]), along_m: p.dist_m }
+}
+
+/// The ends of `path` that stand on a floor the current view shows, origin first.
+///
+/// An end is judged by the floor it is on, not by the hop it belongs to: the
+/// origin at the foot of a stair that climbs out of view is still in view.
+pub fn visible_pins(path: &RoutePath, params: &RibbonParams) -> Vec<RoutePin> {
+    let (Some(first), Some(last)) = (path.points.first(), path.points.last()) else { return Vec::new() };
+    if path.points.len() < 2 {
+        return Vec::new();
+    }
+    let cut = params.max_visible_y + LEVEL_EPS;
+    let in_view = |point: &RoutePoint, floor_y: f32| match params.mode {
+        ViewMode::Oblique3d => floor_y <= cut && point.enu[2] <= cut,
+        ViewMode::Plan2d => (floor_y - params.active_y).abs() <= LEVEL_EPS,
+    };
+    [(PinKind::Origin, first, first.hop_floor_y[0]), (PinKind::Destination, last, last.hop_floor_y[1])]
+        .into_iter()
+        .filter(|(_, point, floor_y)| in_view(point, *floor_y))
+        .map(|(kind, point, _)| RoutePin {
+            kind,
+            position: lifted(point, params).position + vec3(0.0, params.pin_height_m, 0.0),
+            radius_m: params.pin_radius_m,
+        })
+        .collect()
+}
+
 /// The stretches of `path` that the current view shows.
 pub fn visible_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint>> {
-    let lift = |p: &RoutePoint| RunPoint { position: vec3(p.enu[0], p.enu[2] * params.explode + params.lift_m, -p.enu[1]), along_m: p.dist_m };
+    let lift = |p: &RoutePoint| lifted(p, params);
     let cut = params.max_visible_y + LEVEL_EPS;
     let mut runs: Vec<Vec<RunPoint>> = Vec::new();
     let mut open = false;
@@ -313,7 +386,30 @@ impl Builder {
         }
         self.flat(&points[start..]);
     }
+
+    /// A puck: an up-facing disc at `pin.position` and a skirt down to `foot_y`.
+    fn pin(&mut self, pin: &RoutePin, along: f32, foot_y: f32) {
+        let sign = pin.kind.across_sign();
+        let centre = self.vertex(pin.position, along, sign * PIN_ACROSS_CENTER);
+        let first = self.vertices.len() as u32;
+        for s in 0..PIN_SEGMENTS {
+            let angle = s as f32 / PIN_SEGMENTS as f32 * std::f32::consts::TAU;
+            let rim = pin.position + vec3(angle.cos(), 0.0, angle.sin()) * pin.radius_m;
+            self.vertex(rim, along, sign * PIN_ACROSS_RIM);
+            self.vertex(vec3(rim.x, foot_y, rim.z), along, sign * PIN_ACROSS_RIM);
+        }
+        for s in 0..PIN_SEGMENTS {
+            let (a, b) = (first + 2 * s, first + 2 * ((s + 1) % PIN_SEGMENTS));
+            // The skirt facing out, then the wedge of the top face.
+            self.indices.extend([a, b, b + 1, a, b + 1, a + 1, centre, b, a]);
+        }
+    }
 }
+
+/// Sides of a pin's rim.
+const PIN_SEGMENTS: u32 = 24;
+/// A pin's skirt stops this far above the walking surface.
+const PIN_FOOT_M: f32 = 0.03;
 
 /// Builds the ribbon for the current view state.
 pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
@@ -322,10 +418,20 @@ pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
     for run in &runs {
         builder.run(run);
     }
+    // Pins last: where depth is not written (the x-ray pass) they draw over the ribbon's end.
+    let pins = visible_pins(path, params);
+    for pin in &pins {
+        let (along, top) = match pin.kind {
+            PinKind::Origin => (0.0, pin.position.y),
+            PinKind::Destination => (path.length_m, pin.position.y),
+        };
+        builder.pin(pin, along, top - params.pin_height_m - params.lift_m + PIN_FOOT_M);
+    }
     RibbonMesh {
         vertices: builder.vertices,
         indices: builder.indices,
         runs: runs.len(),
+        pins,
         length_m: path.length_m,
         width_m: params.width_m,
         chevron_spacing_m: 3.2,
@@ -367,6 +473,121 @@ mod tests {
         RibbonParams::new(mode, 1.0, active, max)
     }
 
+    fn is_pin(v: &RibbonVertex) -> bool {
+        v.across.abs() >= PIN_ACROSS_CENTER
+    }
+
+    /// Bounds of the ribbon proper, without the pins.
+    fn ribbon_bounds(mesh: &RibbonMesh) -> Aabb {
+        let mut b = Aabb::EMPTY;
+        mesh.vertices.iter().filter(|v| !is_pin(v)).for_each(|v| b.grow(v.position.into()));
+        b
+    }
+
+    fn kinds(mesh: &RibbonMesh) -> Vec<PinKind> {
+        mesh.pins.iter().map(|p| p.kind).collect()
+    }
+
+    #[test]
+    fn pins_stand_on_both_ends_of_a_route_in_full_view() {
+        let path = path();
+        let p = params(ViewMode::Oblique3d, 10.0, 10.0);
+        let mesh = build_ribbon(&path, &p);
+        assert_eq!(kinds(&mesh), [PinKind::Origin, PinKind::Destination]);
+        let (origin, destination) = (mesh.pins[0], mesh.pins[1]);
+        assert_eq!(origin.position, vec3(0.0, p.lift_m + p.pin_height_m, 0.0));
+        assert_eq!(destination.position, vec3(60.0, 10.0 + p.lift_m + p.pin_height_m, -15.0));
+
+        for (pin, sign, along) in [(origin, 1.0, 0.0), (destination, -1.0, path.length_m)] {
+            let own: Vec<&RibbonVertex> = mesh.vertices.iter().filter(|v| is_pin(v) && v.across.signum() == sign).collect();
+            assert_eq!(own.len(), 1 + 2 * PIN_SEGMENTS as usize);
+            assert!(own.iter().all(|v| v.along_m == along));
+            // One centre, the rest on a circle of the pin's radius: on the top face or at the foot of the skirt.
+            assert_eq!(own.iter().filter(|v| v.across.abs() == PIN_ACROSS_CENTER).count(), 1);
+            for v in own.iter().filter(|v| v.across.abs() == PIN_ACROSS_RIM) {
+                let d = Vec3::from(v.position) - pin.position;
+                assert!(((d.x * d.x + d.z * d.z).sqrt() - pin.radius_m).abs() < 1e-4);
+                let foot = -(p.pin_height_m + p.lift_m) + PIN_FOOT_M;
+                assert!(d.y.abs() < 1e-5 || (d.y - foot).abs() < 1e-5, "{d:?}");
+            }
+        }
+        // The top faces look up, the skirts look outwards; nothing is degenerate.
+        let v = |i: u32| &mesh.vertices[i as usize];
+        let mut wedges = 0;
+        for t in mesh.indices.chunks_exact(3).filter(|t| t.iter().all(|&i| is_pin(v(i)))) {
+            let (a, b, c) = (Vec3::from(v(t[0]).position), Vec3::from(v(t[1]).position), Vec3::from(v(t[2]).position));
+            let normal = (b - a).cross(c - a);
+            assert!(normal.length() > 1e-4);
+            let pin = if v(t[0]).across > 0.0 { origin } else { destination };
+            if t.iter().any(|&i| v(i).across.abs() == PIN_ACROSS_CENTER) {
+                wedges += 1;
+                assert!(normal.y > 0.0 && normal.x.abs() < 1e-5 && normal.z.abs() < 1e-5);
+            } else {
+                let out = (a + b + c) * (1.0 / 3.0) - pin.position;
+                assert!(normal.y.abs() < 1e-5 && normal.dot(vec3(out.x, 0.0, out.z)) > 0.0);
+            }
+        }
+        assert_eq!(wedges, 2 * PIN_SEGMENTS);
+        assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.vertices.len()));
+    }
+
+    #[test]
+    fn a_pin_on_a_cut_away_floor_is_not_drawn() {
+        let path = path();
+        // Cut at 1F: the destination on 3F is gone, with every vertex of its puck.
+        let mesh = build_ribbon(&path, &params(ViewMode::Oblique3d, 0.0, 0.0));
+        assert_eq!(kinds(&mesh), [PinKind::Origin]);
+        assert!(mesh.vertices.iter().all(|v| v.across > -PIN_ACROSS_CENTER));
+        // Cut at 2F: still no destination; the origin a storey below stays.
+        assert_eq!(kinds(&build_ribbon(&path, &params(ViewMode::Oblique3d, 5.0, 5.0))), [PinKind::Origin]);
+        // A ghosted view looks at 1F but keeps every floor on show.
+        assert_eq!(kinds(&build_ribbon(&path, &params(ViewMode::Oblique3d, 0.0, 10.0))), [PinKind::Origin, PinKind::Destination]);
+
+        // A walk that starts on 3F and rides down: cutting at 1F leaves only its destination.
+        let hops: [([f32; 3], f32, [f32; 2]); 4] = [
+            ([0.0, 0.0, 10.0], 0.0, [10.0, 10.0]),
+            ([5.0, 0.0, 10.0], 5.0, [10.0, 10.0]),
+            ([5.0, 0.0, 0.0], 15.0, [10.0, 0.0]),
+            ([15.0, 0.0, 0.0], 25.0, [0.0, 0.0]),
+        ];
+        let down = RoutePath { points: hops.iter().map(|&(enu, dist_m, hop_floor_y)| RoutePoint { enu, dist_m, hop_floor_y }).collect(), length_m: 25.0 };
+        let mesh = build_ribbon(&down, &params(ViewMode::Oblique3d, 0.0, 0.0));
+        assert_eq!(kinds(&mesh), [PinKind::Destination]);
+        assert!(mesh.vertices.iter().all(|v| v.across < PIN_ACROSS_CENTER));
+        assert!(mesh.bounds().max.y < 1.0, "nothing of the 3F origin is left: {:?}", mesh.bounds());
+    }
+
+    #[test]
+    fn a_plan_pins_only_the_ends_on_its_own_floor() {
+        let path = path();
+        assert_eq!(kinds(&build_ribbon(&path, &params(ViewMode::Plan2d, 0.0, 0.0))), [PinKind::Origin]);
+        assert_eq!(kinds(&build_ribbon(&path, &params(ViewMode::Plan2d, 5.0, 5.0))), []);
+        assert_eq!(kinds(&build_ribbon(&path, &params(ViewMode::Plan2d, 10.0, 10.0))), [PinKind::Destination]);
+    }
+
+    #[test]
+    fn an_end_at_the_foot_of_a_hidden_climb_keeps_its_pin_and_pins_follow_the_explosion() {
+        // The walk starts on the stairs' first tread: no stretch of ribbon is left on 1F.
+        let climb = RoutePath {
+            points: vec![
+                RoutePoint { enu: [0.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0; 2] },
+                RoutePoint { enu: [0.0, 6.0, 5.0], dist_m: 7.81, hop_floor_y: [0.0, 5.0] },
+            ],
+            length_m: 7.81,
+        };
+        let mesh = build_ribbon(&climb, &params(ViewMode::Oblique3d, 0.0, 0.0));
+        assert_eq!((mesh.runs, kinds(&mesh)), (0, vec![PinKind::Origin]));
+        assert_eq!(mesh.triangle_count(), 3 * PIN_SEGMENTS as usize);
+
+        let mut p = params(ViewMode::Oblique3d, 10.0, 10.0);
+        p.explode = 2.0;
+        let mesh = build_ribbon(&path(), &p);
+        assert_eq!(mesh.pins[1].position.y, 20.0 + p.lift_m + p.pin_height_m);
+        // A route that goes nowhere has no ends to tell apart.
+        let still = RoutePath { points: vec![RoutePoint { enu: [0.0; 3], dist_m: 0.0, hop_floor_y: [0.0; 2] }], length_m: 0.0 };
+        assert!(build_ribbon(&still, &p).pins.is_empty() && build_ribbon(&RoutePath::default(), &p).vertices.is_empty());
+    }
+
     #[test]
     fn full_route_is_one_run_when_the_top_floor_is_shown() {
         let path = path();
@@ -385,7 +606,8 @@ mod tests {
         // Looking at 1F: nothing may rise above the 1F plane (plus the ribbon lift).
         let p1 = params(ViewMode::Oblique3d, 0.0, 0.0);
         let mesh = build_ribbon(&path, &p1);
-        assert!(mesh.bounds().max.y <= p1.lift_m + 1e-3, "ribbon floats at y = {}", mesh.bounds().max.y);
+        assert!(ribbon_bounds(&mesh).max.y <= p1.lift_m + 1e-3, "ribbon floats at y = {}", ribbon_bounds(&mesh).max.y);
+        assert!(mesh.bounds().max.y <= p1.lift_m + p1.pin_height_m + 1e-3, "the origin pin is the tallest thing left");
         assert_eq!(mesh.runs, 1);
         // The level run-up to the foot of the stairs is kept.
         let last = visible_runs(&path, &p1)[0].last().copied().unwrap();
@@ -421,7 +643,7 @@ mod tests {
         let mut p = params(ViewMode::Oblique3d, 10.0, 10.0);
         p.explode = 2.0;
         let mesh = build_ribbon(&path, &p);
-        assert!((mesh.bounds().max.y - (20.0 + p.lift_m)).abs() < 1e-3);
+        assert!((ribbon_bounds(&mesh).max.y - (20.0 + p.lift_m)).abs() < 1e-3);
         let max_along = mesh.vertices.iter().map(|v| v.along_m).fold(0.0f32, f32::max);
         assert!((max_along - path.length_m).abs() < 1e-3);
     }
@@ -437,12 +659,14 @@ mod tests {
         };
         let p = params(ViewMode::Oblique3d, 0.0, 0.0);
         let mesh = build_ribbon(&path, &p);
-        assert_eq!((mesh.vertices.len(), mesh.triangle_count()), (4, 2));
-        for t in mesh.indices.chunks_exact(3) {
+        // The ribbon comes first in the mesh; the two pins follow.
+        assert_eq!(mesh.vertices.iter().position(is_pin), Some(4));
+        for t in mesh.indices[..6].chunks_exact(3) {
             let v = |i: u32| Vec3::from(mesh.vertices[i as usize].position);
-            assert!((v(t[1]) - v(t[0])).cross(v(t[2]) - v(t[0])).y > 0.0);
+            assert!(t.iter().all(|&i| i < 4) && (v(t[1]) - v(t[0])).cross(v(t[2]) - v(t[0])).y > 0.0);
         }
-        let b = mesh.bounds();
+        assert_eq!(mesh.triangle_count(), 2 + 2 * 3 * PIN_SEGMENTS as usize);
+        let b = ribbon_bounds(&mesh);
         assert!((b.max.z - b.min.z - p.width_m).abs() < 1e-4);
         assert!(mesh.vertices.iter().any(|v| v.across == 1.0) && mesh.vertices.iter().any(|v| v.across == -1.0));
     }
@@ -459,7 +683,7 @@ mod tests {
         };
         let mesh = build_ribbon(&path, &params(ViewMode::Oblique3d, 5.0, 5.0));
         // Upright ribbons have horizontal extent in both x and z around the shaft.
-        let shaft: Vec<Vec3> = mesh.vertices.iter().map(|v| Vec3::from(v.position)).filter(|p| p.y > 1.5).collect();
+        let shaft: Vec<Vec3> = mesh.vertices.iter().filter(|v| !is_pin(v)).map(|v| Vec3::from(v.position)).filter(|p| p.y > 1.5).collect();
         let mut b = Aabb::EMPTY;
         shaft.iter().for_each(|p| b.grow(*p));
         assert!(b.extent().x > 0.9 && b.extent().z > 0.9 && b.max.y > 5.0, "{b:?}");

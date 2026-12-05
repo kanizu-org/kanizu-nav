@@ -82,6 +82,65 @@ fn every_layout_decodes_to_the_same_normalised_mesh() {
     }
 }
 
+/// `KHR_mesh_quantization` exporters put a different scale on every axis of
+/// the dequantisation node; normals have to go through its inverse-transpose.
+#[test]
+fn normals_cross_a_per_axis_dequantisation_scale_through_the_inverse_transpose() {
+    // A quad on the plane `y = z` of the quantised cube, 8-byte position and 4-byte normal strides.
+    let corners: [[i16; 3]; 4] = [[-32767, -32767, -32767], [32767, -32767, -32767], [32767, 32767, 32767], [-32767, 32767, 32767]];
+    let mut bin = Vec::new();
+    for c in corners {
+        bin.extend(c.iter().flat_map(|v| v.to_le_bytes()));
+        bin.extend([0, 0]);
+    }
+    // Perpendicular to that plane in mesh-local space: (0, 1, -1) / √2.
+    for _ in corners {
+        bin.extend([0i8, 90, -90, 0].map(|v| v as u8));
+    }
+    bin.extend([0u16, 2, 1, 0, 3, 2].iter().flat_map(|v| v.to_le_bytes()));
+    let turn = std::f32::consts::FRAC_1_SQRT_2;
+    let gltf = json!({
+        "asset": { "version": "2.0" },
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        // A quarter turn about +Y after a 50 × 2 × 10 m dequantisation scale.
+        "nodes": [{ "mesh": 0, "translation": [10.0, 3.0, -4.0], "rotation": [0.0, turn, 0.0, turn], "scale": [50.0, 2.0, 10.0] }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2 }] }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 32, "byteStride": 8 },
+            { "buffer": 0, "byteOffset": 32, "byteLength": 16, "byteStride": 4 },
+            { "buffer": 0, "byteOffset": 48, "byteLength": 12 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5122, "normalized": true, "count": 4, "type": "VEC3" },
+            { "bufferView": 1, "componentType": 5120, "normalized": true, "count": 4, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR" }
+        ]
+    });
+    let decoded = decode_glb("3d/floors/ramp.glb", &glb_container(&gltf, &bin), &DecodeOptions::default()).unwrap();
+    let chunk = &decoded.parts[0].chunks[0];
+    let world: Vec<(Vec3, Vec3)> = world_vertices(chunk).map(|(position, normal, ..)| (position, normal)).collect();
+    assert_eq!(world.len(), 4);
+    // The corner at (+1, +1, +1) lands at T + R · (50, 2, 10).
+    assert!(world.iter().any(|(p, _)| (*p - vec3(20.0, 5.0, -54.0)).length() < 0.01), "{world:?}");
+    // The world-space ramp runs 100 m × (4 m up over 20 m): its normal is (-1, 5, 0) / √26.
+    let want = vec3(-1.0, 5.0, 0.0) * (1.0 / 26.0f32.sqrt());
+    let p = |i: u16| world[usize::from(i)].0;
+    for tri in chunk.indices.chunks_exact(3) {
+        let face = (p(tri[1]) - p(tri[0])).cross(p(tri[2]) - p(tri[0])).normalize_or(Vec3::ZERO);
+        assert!((face - want).length() < 1e-3, "the winding survives the transform: {face:?}");
+    }
+    for (_, normal) in &world {
+        assert!((*normal - want).length() < 1e-4, "{normal:?}");
+    }
+    // The model matrix alone would have leaned the normal along the long axis instead.
+    let naive = chunk.model.transform_vector(vec3(0.0, 1.0, -1.0)).normalize_or(Vec3::ZERO);
+    assert!((naive - vec3(-5.0, 1.0, 0.0) * (1.0 / 26.0f32.sqrt())).length() < 1e-4 && naive.dot(want) < 0.4, "{naive:?}");
+}
+
 #[test]
 fn interleaved_layout_is_one_twenty_byte_view() {
     let gltf = json_chunk(&sample(GlbEncoding::Interleaved).build());
@@ -151,17 +210,115 @@ fn only_units_enter_the_pick_soup() {
     assert!(without.pick.is_empty());
 }
 
+fn bin_chunk(glb: &[u8]) -> &[u8] {
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    &glb[20 + json_len + 8..]
+}
+
+fn packed(encoding: GlbEncoding) -> Vec<u8> {
+    let mut author = sample(encoding);
+    author.meshopt = true;
+    author.build()
+}
+
 #[test]
-fn meshopt_compression_is_refused_with_a_typed_error() {
-    let required = glb_container(&json!({ "asset": { "version": "2.0" }, "extensionsRequired": ["EXT_meshopt_compression"] }), &[]);
-    let on_view = glb_container(
-        &json!({ "asset": { "version": "2.0" }, "bufferViews": [{ "buffer": 1, "byteLength": 8, "extensions": { "EXT_meshopt_compression": { "buffer": 0, "byteLength": 4, "count": 2, "byteStride": 4, "mode": "ATTRIBUTES" } } }] }),
-        &[0; 4],
-    );
-    for glb in [required, on_view] {
+fn meshopt_compressed_layouts_decode_to_the_same_mesh_as_plain_ones() {
+    for encoding in [GlbEncoding::Quantized, GlbEncoding::Interleaved, GlbEncoding::Float] {
+        let glb = packed(encoding);
+        let gltf = json_chunk(&glb);
+        assert!(gltf["extensionsRequired"].as_array().unwrap().contains(&json!("EXT_meshopt_compression")));
+        // Vertex and index views are compressed; the feature-table strings stay plain.
+        let views = gltf["bufferViews"].as_array().unwrap();
+        let modes: Vec<&str> = views.iter().filter_map(|v| v["extensions"]["EXT_meshopt_compression"]["mode"].as_str()).collect();
+        assert!(modes.contains(&"ATTRIBUTES") && modes.contains(&"TRIANGLES"), "{encoding:?}: {modes:?}");
+        assert!(modes.len() < views.len(), "{encoding:?}");
+        assert_eq!(gltf["buffers"][1]["extensions"]["EXT_meshopt_compression"]["fallback"], true);
+
+        let options = DecodeOptions { collect_pick: true, ..DecodeOptions::default() };
+        let inflated = decode_glb("3d/floors/packed.glb", &glb, &options).unwrap();
+        let plain = decode_glb("3d/floors/plain.glb", &sample(encoding).build(), &options).unwrap();
+        assert_eq!(inflated.features.ids, plain.features.ids);
+        assert_eq!(inflated.parts.len(), plain.parts.len());
+        for (a, b) in inflated.parts.iter().zip(&plain.parts) {
+            assert_eq!(a.tag, b.tag);
+            assert_eq!(a.chunks.len(), b.chunks.len());
+            for (a, b) in a.chunks.iter().zip(&b.chunks) {
+                assert_eq!((&a.vertices, &a.indices, &a.groups, a.model), (&b.vertices, &b.indices, &b.groups, b.model), "{encoding:?}");
+            }
+        }
+        assert_eq!(inflated.pick[0].triangles, plain.pick[0].triangles);
+    }
+}
+
+#[test]
+fn malformed_meshopt_views_are_errors_not_panics() {
+    let glb = packed(GlbEncoding::Interleaved);
+    let gltf = json_chunk(&glb);
+    let bin = bin_chunk(&glb);
+    let first = gltf["bufferViews"].as_array().unwrap().iter().position(|v| !v["extensions"].is_null()).unwrap();
+    let stream = &gltf["bufferViews"][first]["extensions"]["EXT_meshopt_compression"];
+    let (offset, length) = (stream["byteOffset"].as_u64().unwrap() as usize, stream["byteLength"].as_u64().unwrap() as usize);
+    let decode = |gltf: &Value, bin: &[u8]| decode_glb("3d/floors/packed.glb", &glb_container(gltf, bin), &DecodeOptions::default());
+    let reason = |result: Result<_, SceneError>| match result {
+        Err(SceneError::Glb { entry, reason }) => {
+            assert_eq!(entry, "3d/floors/packed.glb");
+            reason
+        }
+        Err(other) => panic!("expected a GLB error, got {other}"),
+        Ok(_) => panic!("a malformed view decoded"),
+    };
+    assert!(decode(&gltf, bin).is_ok());
+
+    let edit = |key: &str, value: Value| {
+        let mut bad = gltf.clone();
+        bad["bufferViews"][first]["extensions"]["EXT_meshopt_compression"][key] = value;
+        bad
+    };
+    // The declared layout has to describe the view it inflates to.
+    assert!(reason(decode(&edit("count", json!(7)), bin)).contains("count × byteStride"));
+    assert!(reason(decode(&edit("byteStride", json!(16)), bin)).contains("count × byteStride"));
+    assert!(reason(decode(&edit("mode", json!("POINTS")), bin)).contains("unknown mode"));
+    assert!(reason(decode(&edit("filter", json!("COLOR")), bin)).contains("unknown filter"));
+    assert!(reason(decode(&edit("mode", json!("TRIANGLES")), bin)).contains("byteStride must be 2 or 4"));
+    assert!(reason(decode(&edit("filter", json!("QUATERNION")), bin)).contains("QUATERNION"));
+    // The stream has to be inside the embedded buffer, and whole.
+    assert!(reason(decode(&edit("buffer", json!(1)), bin)).contains("GLB-embedded buffer"));
+    assert!(reason(decode(&edit("byteOffset", json!(bin.len())), bin)).contains("exceeds the BIN chunk"));
+    assert!(reason(decode(&edit("byteLength", json!(usize::MAX)), bin)).contains("exceeds the BIN chunk"));
+    assert!(reason(decode(&edit("byteLength", json!(length - 9)), bin)).contains("meshopt: stream is"));
+    // A missing field is a JSON error, not a default.
+    let mut partial = gltf.clone();
+    partial["bufferViews"][first]["extensions"]["EXT_meshopt_compression"].as_object_mut().unwrap().remove("count");
+    assert!(reason(decode(&partial, bin)).contains("glTF JSON"));
+
+    // A view that claims to inflate past the budget is refused before any work.
+    let mut huge = gltf.clone();
+    huge["bufferViews"][first]["byteLength"] = json!(20u64 << 40);
+    huge["bufferViews"][first]["extensions"]["EXT_meshopt_compression"]["count"] = json!(1u64 << 40);
+    assert!(reason(decode(&huge, bin)).contains("exceeds"));
+
+    // Damage anywhere in the stream: an error or a mesh, never a panic.
+    let mut state = 0x9e37_79b9u32;
+    for _ in 0..2_000 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let mut damaged = bin.to_vec();
+        damaged[offset + state as usize % length] ^= 1 << (state >> 29);
+        let _ = decode(&gltf, &damaged);
+    }
+    for cut in [0, 1, offset, offset + length / 2, offset + length - 1] {
+        assert!(decode(&gltf, &bin[..cut]).is_err(), "BIN cut to {cut} bytes");
+    }
+}
+
+#[test]
+fn compression_this_decoder_lacks_is_refused_with_a_typed_error() {
+    for extension in ["KHR_draco_mesh_compression", "KHR_meshopt_compression"] {
+        let glb = glb_container(&json!({ "asset": { "version": "2.0" }, "extensionsRequired": ["KHR_mesh_quantization", extension] }), &[]);
         match decode_glb("3d/floors/packed.glb", &glb, &DecodeOptions::default()) {
-            Err(SceneError::UnsupportedExtension { entry, extension }) => {
-                assert_eq!((entry.as_str(), extension.as_str()), ("3d/floors/packed.glb", "EXT_meshopt_compression"))
+            Err(SceneError::UnsupportedExtension { entry, extension: refused }) => {
+                assert_eq!((entry.as_str(), refused.as_str()), ("3d/floors/packed.glb", extension))
             }
             other => panic!("expected a typed refusal, got {other:?}"),
         }

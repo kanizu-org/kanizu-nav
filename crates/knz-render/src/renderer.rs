@@ -23,7 +23,7 @@ pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrg
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 320;
+const GLOBALS_BYTES: u64 = 352;
 const SHADOW_GLOBALS_BYTES: u64 = 80;
 const DRAW_BYTES: u64 = 144;
 /// One per-draw slot: `DRAW_BYTES` rounded up to the 256-byte offset alignment
@@ -31,6 +31,34 @@ const DRAW_BYTES: u64 = 144;
 const DRAW_SLOT: u64 = 256;
 /// Mesh data is packed into buffers of about this size.
 const PAGE_BYTES: u64 = 16 << 20;
+
+/// Base vertex of every indexed draw. WebGL2 and GLES 3.0 have no
+/// `glDrawElementsBaseVertex`, so a chunk is never addressed by adding to its
+/// indices: its vertices are bound as their own buffer slice (a byte offset)
+/// and its `IDX16` indices count from zero inside that slice.
+const BASE_VERTEX: i32 = 0;
+/// First instance of every draw, for the same reason (`baseInstance` is
+/// missing too): an instance run is bound as a slice of its batch.
+const FIRST_INSTANCE: u32 = 0;
+
+/// The one place this crate issues an indexed draw.
+fn draw_indexed(pass: &mut wgpu::RenderPass<'_>, indices: std::ops::Range<u32>, instances: u32) {
+    pass.draw_indexed(indices, BASE_VERTEX, FIRST_INSTANCE..instances);
+}
+
+/// Reserves `bytes` in the last page of `sizes`, opening a new page when it
+/// would overflow, and returns `(page, byte offset)`. Offsets are 4-byte
+/// aligned so every chunk can be bound as a slice of its page.
+fn place(sizes: &mut Vec<u64>, bytes: u64) -> (usize, u64) {
+    let bytes = bytes.next_multiple_of(4);
+    if sizes.last().is_none_or(|&used| used > 0 && used + bytes > PAGE_BYTES) {
+        sizes.push(0);
+    }
+    let page = sizes.len() - 1;
+    let offset = sizes[page];
+    sizes[page] += bytes;
+    (page, offset)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RendererOptions {
@@ -451,20 +479,10 @@ impl Renderer {
         let prop_chunks: &[MeshChunk] = assets.prop_catalog.as_ref().map_or(&[], |c| &c.meshes);
         let chunks: Vec<&MeshChunk> = assets.meshes.iter().chain(prop_chunks).collect();
 
-        // Plan: pack chunks into pages, each chunk at a 4-byte-aligned offset
-        // so it can be bound as its own slice (no base vertex needed).
+        // Plan: pack chunks into pages, each chunk at its own byte offset so
+        // it is bound as a slice and drawn with `BASE_VERTEX`.
         let mut slots = Vec::with_capacity(chunks.len());
         let (mut vertex_sizes, mut index_sizes) = (vec![0u64], vec![0u64]);
-        let place = |sizes: &mut Vec<u64>, bytes: u64| -> (usize, u64) {
-            let bytes = bytes.next_multiple_of(4);
-            if *sizes.last().expect("one page") > 0 && *sizes.last().expect("one page") + bytes > PAGE_BYTES {
-                sizes.push(0);
-            }
-            let page = sizes.len() - 1;
-            let offset = sizes[page];
-            sizes[page] += bytes;
-            (page, offset)
-        };
         for chunk in &chunks {
             let (vertex_bytes, index_bytes) = (chunk.vertex_bytes() as u64, chunk.index_bytes() as u64);
             let (vertex_page, vertex_offset) = place(&mut vertex_sizes, vertex_bytes);
@@ -538,14 +556,15 @@ impl Renderer {
         let per_metre = 1.0 / frame.shadow.depth_range_m.max(1.0);
         let eye = frame.camera.eye;
         let v3 = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
-        let (route, done, casing, params) = match &frame.route {
+        let (route, done, casing, params, pins) = match &frame.route {
             Some(r) => (
                 v3(r.color, r.xray_alpha),
                 v3(r.done_color, r.progress_m),
                 v3(r.casing_color, r.mesh.chevron_spacing_m),
                 [r.mesh.chevron_speed_mps, frame.shadow.strength, frame.shadow.plan_ink, per_metre],
+                [v3(r.origin_color, 0.0), v3(r.destination_color, 0.0)],
             ),
-            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], [0.0, frame.shadow.strength, frame.shadow.plan_ink, per_metre]),
+            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], [0.0, frame.shadow.strength, frame.shadow.plan_ink, per_metre], [[0.0; 4]; 2]),
         };
         let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, 0.42));
         let backdrop = frame.clear_color;
@@ -569,6 +588,8 @@ impl Renderer {
             casing,
             params,
             ground,
+            pins[0],
+            pins[1],
         ] {
             floats(&mut self.scratch, &block);
         }
@@ -676,7 +697,7 @@ impl Renderer {
                     bound = item.mesh as usize;
                 }
                 pass.set_bind_group(1, &self.draws_bind, &offset(base + i));
-                pass.draw_indexed(item.first_index..item.first_index + item.index_count, 0, 0..1);
+                draw_indexed(pass, item.first_index..item.first_index + item.index_count, 1);
                 triangles += u64::from(item.index_count / 3);
             }
             (items.len() as u32, triangles)
@@ -696,7 +717,7 @@ impl Renderer {
                     wgpu::IndexFormat::Uint16,
                 );
                 pass.set_bind_group(1, &self.draws_bind, &offset(prop_base + i));
-                pass.draw_indexed(0..mesh.index_count, 0, 0..count);
+                draw_indexed(pass, 0..mesh.index_count, count);
                 triangles += u64::from(mesh.index_count / 3) * u64::from(count);
                 instances += count;
             }
@@ -772,9 +793,9 @@ impl Renderer {
                 pass.set_vertex_buffer(0, route.vertices.slice(..));
                 pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_pipeline(&self.pipelines.route_xray);
-                pass.draw_indexed(0..route.index_count, 0, 0..1);
+                draw_indexed(&mut pass, 0..route.index_count, 1);
                 pass.set_pipeline(&self.pipelines.route_visible);
-                pass.draw_indexed(0..route.index_count, 0, 0..1);
+                draw_indexed(&mut pass, 0..route.index_count, 1);
                 count((2, triangles * 2));
             }
             if ghost > 0 {
@@ -863,4 +884,49 @@ pub fn render_to_png(
     let (rgba, stats) = render_to_rgba(gpu, renderer, frame, target)?;
     crate::png::write_rgba(path, target.attachments.width, target.attachments.height, &rgba)?;
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WebGL2 has neither a base vertex nor a first instance. Both stay zero
+    /// by construction: there is one indexed draw call in the crate and it
+    /// takes them from constants.
+    #[test]
+    fn every_indexed_draw_uses_base_vertex_zero_and_first_instance_zero() {
+        assert_eq!((BASE_VERTEX, FIRST_INSTANCE), (0, 0));
+        let call = concat!(".draw_", "indexed(");
+        let source = include_str!("renderer.rs");
+        assert_eq!(source.matches(call).count(), 1, "indexed draws go through `draw_indexed`");
+        assert!(source.contains(concat!("pass.draw_", "indexed(indices, BASE_VERTEX, FIRST_INSTANCE..instances);")));
+        for other in [include_str!("gpu.rs"), include_str!("lib.rs"), include_str!("png.rs")] {
+            assert!(!other.contains(call) && !other.contains(concat!("multi_draw_", "indexed")));
+        }
+        // Indirect draws carry a base vertex in their argument buffer.
+        assert!(!source.contains(concat!("_indexed_", "indirect")));
+    }
+
+    /// What replaces the base vertex: every chunk gets a byte offset of its
+    /// own, aligned for any vertex attribute, in a page it does not share
+    /// bytes with.
+    #[test]
+    fn chunks_are_placed_at_aligned_non_overlapping_byte_offsets() {
+        let chunk = 65_535 * VERTEX_STRIDE as u64;
+        let sizes_in = [20, 6, chunk, 2, chunk, PAGE_BYTES - 4, 8, PAGE_BYTES + 40, 12];
+        let mut sizes = vec![0u64];
+        let mut placed: Vec<(usize, u64, u64)> = Vec::new();
+        for bytes in sizes_in {
+            let (page, offset) = place(&mut sizes, bytes);
+            assert_eq!(offset % 4, 0);
+            assert!(placed.iter().all(|&(p, o, b)| p != page || o + b <= offset), "{bytes} bytes overlap an earlier chunk");
+            placed.push((page, offset, bytes));
+        }
+        // A page only exceeds its budget for a single oversized chunk.
+        for (page, &used) in sizes.iter().enumerate() {
+            assert!(used <= PAGE_BYTES || placed.iter().filter(|p| p.0 == page).count() == 1, "page {page}: {used}");
+        }
+        assert_eq!(placed.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 0, 0, 0, 0, 1, 2, 3, 4]);
+        assert_eq!(place(&mut Vec::new(), 10), (0, 0));
+    }
 }

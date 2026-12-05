@@ -659,6 +659,7 @@ dependencies = [
 name = "knz-scene"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "knz-core",
  "knz-scene",
  "serde",

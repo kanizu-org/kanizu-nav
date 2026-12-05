@@ -122,7 +122,7 @@ fn hero_frame_is_lit_on_an_alabaster_backdrop() {
     let model = count(&rgba, |p| !near(p, BACKDROP, 6));
     assert!(model > total / 6, "only {model} of {total} pixels show the model");
     // Sunlit warm ivory: bright, and warmer than it is blue.
-    let ivory = count(&rgba, |p| p[0] > 225 && p[1] > 215 && p[2] > 190 && p[0] > p[2] + 8);
+    let ivory = count(&rgba, |p| p[0] > 225 && p[1] > 215 && p[2] > 190 && p[0] > p[2].saturating_add(8));
     assert!(ivory > total / 20, "{ivory} ivory pixels");
     // Something is in shadow, and nothing is crushed to black.
     assert!(count(&rgba, |p| p[0] < 200 && p[0] > 90 && p[0].abs_diff(p[2]) < 40) > 500);
@@ -181,6 +181,43 @@ fn cutaway_removes_upper_floors_and_xrays_the_route_below() {
     }
     assert!(bold > 60, "{bold} pixels of visible ribbon");
     assert!(tint > 150, "{tint} pixels of x-ray ribbon");
+}
+
+#[test]
+fn route_pins_mark_only_the_ends_on_a_floor_in_view() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let palette = bench.assets.palette;
+    let (origin, destination) = (palette.route_origin.rgb8(), palette.route_destination.rgb8());
+    // Pixels the route turned into `colour`.
+    let painted = |bare: &[u8], routed: &[u8], colour: [u8; 3]| {
+        bare.chunks_exact(4).zip(routed.chunks_exact(4)).filter(|(a, b)| near([b[0], b[1], b[2]], colour, 24) && !near([a[0], a[1], a[2]], colour, 24)).count()
+    };
+    let route = testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_3F);
+    // `(view, floor elevation, origin pin expected, destination pin expected)`
+    for (mode, floor_y, wants) in [(ViewMode::Plan2d, 0.0, [true, false]), (ViewMode::Plan2d, 11.0, [false, true]), (ViewMode::Oblique3d, 0.0, [true, false])] {
+        let mut scene = bench.scene(mode, floor_y);
+        scene.set_route(Some(route.clone()));
+        let pins = scene.snapshot().route.expect("route").mesh.pins.clone();
+        assert_eq!(pins.len(), 1, "{mode:?} at {floor_y}: {pins:?}");
+        // Close in on the one pin there is: 30 m of floor across the frame's height.
+        let at = pins[0].position;
+        scene.camera_mut().fly_to(Some(at.x), Some(-at.z), None, Some(30.0), None, None);
+        let (routed, routed_stats, _) = bench.shoot(&mut scene);
+        scene.set_route(None);
+        let (bare, bare_stats, _) = bench.shoot(&mut scene);
+
+        // The pins ride in the ribbon's two draws.
+        assert_eq!(routed_stats.draw_calls, bare_stats.draw_calls + 2);
+        for (colour, wanted, name) in [(origin, wants[0], "origin"), (destination, wants[1], "destination")] {
+            let pixels = painted(&bare, &routed, colour);
+            if !wanted {
+                assert!(pixels < 3, "{mode:?} at {floor_y}: {pixels} {name} pixels for a pin that is out of view");
+            } else if mode == ViewMode::Plan2d {
+                // Seen from straight above nothing can stand in front of a puck.
+                assert!(pixels > 300, "{mode:?} at {floor_y}: only {pixels} {name} pixels");
+            }
+        }
+    }
 }
 
 #[test]

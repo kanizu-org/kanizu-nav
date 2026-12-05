@@ -15,9 +15,9 @@ use serde::Deserialize;
 use crate::circulation::{synthesize, CirculationSpec};
 use crate::error::SceneError;
 use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, PickSoup};
-use crate::labels::{tier_of, LabelKind, LabelSource};
+use crate::labels::{tier_of, LabelKind, LabelSource, SlabMask};
 use crate::math::{vec3, Aabb, Vec3};
-use crate::mesh::{MeshChunk, MeshStats, LEVEL_EPS};
+use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS};
 use crate::palette::Palette;
 use crate::pick::PickIndex;
 use crate::props::{PropCatalog, PropInstances};
@@ -56,6 +56,28 @@ pub struct FloorAsset {
     /// Feature metadata of the floor GLB.
     pub features: FeatureTable,
     pub bounds: Aabb,
+    /// Where the floor GLB's opaque geometry is solid in plan: what hides
+    /// the labels of the storeys below while this one is on show.
+    pub slab: SlabMask,
+}
+
+/// The plan footprint of a floor's opaque triangles. Glass does not hide a label.
+fn slab_mask(chunks: &[MeshChunk]) -> SlabMask {
+    let mut bounds = Aabb::EMPTY;
+    chunks.iter().for_each(|c| bounds.union(&c.bounds));
+    let mut mask = SlabMask::new(&bounds);
+    for chunk in chunks {
+        let world: Vec<Vec3> = (0..chunk.vertices.len()).map(|i| chunk.world_position(i)).collect();
+        for group in chunk.groups.iter().filter(|g| g.layer == Layer::Opaque) {
+            let indices = chunk.indices.get(group.start as usize..(group.start + group.count) as usize).unwrap_or(&[]);
+            for t in indices.chunks_exact(3) {
+                if let (Some(&a), Some(&b), Some(&c)) = (world.get(usize::from(t[0])), world.get(usize::from(t[1])), world.get(usize::from(t[2]))) {
+                    mask.add_triangle(a, b, c);
+                }
+            }
+        }
+    }
+    mask
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -172,6 +194,7 @@ impl SceneAssets {
                 context: Vec::new(),
                 features: FeatureTable::default(),
                 bounds: Aabb::EMPTY,
+                slab: SlabMask::default(),
             })
             .collect();
         floors.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -243,6 +266,10 @@ impl SceneAssets {
                 }
             }
         }
+
+        // Slab footprints, from the floor GLBs alone: tracks and trains are not storeys.
+        let slabs = run_jobs(floors.len(), options.parallel, |i| slab_mask(&meshes[floors[i].meshes.start as usize..floors[i].meshes.end as usize]));
+        floors.iter_mut().zip(slabs).for_each(|(floor, slab)| floor.slab = slab);
 
         // Context nodes carry the ordinal of the floor whose tracks they are.
         for part in context_parts {

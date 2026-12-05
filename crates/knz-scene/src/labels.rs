@@ -6,12 +6,22 @@
 //! the frame's camera, restricted to floors that are on show, gated by a
 //! zoom-dependent tier, and thinned with a screen-space collision pass in
 //! priority order.
+//!
+//! A label on a storey that is on show can still be out of sight: in the
+//! three-quarter view the opaque slab of the storey above covers most of it.
+//! Each floor therefore carries a [`SlabMask`] — its opaque geometry seen in
+//! plan, as a bitmap with the atria and stair wells left open — and a POI
+//! anchor whose sight line to the viewer crosses a solid cell of a shown
+//! storey above it is reported as [`occluded`](LabelAnchor::occluded) instead
+//! of floating over a slab that hides its subject. Cut-away and ghosted
+//! storeys never occlude: cutting the building open is how those labels come
+//! back. Floor tags are exempt; they are the handles of the stack itself.
 
 use knz_core::package::poi::PoiIdx;
 use knz_core::search::category::PoiCategory;
 
 use crate::camera::CameraSnapshot;
-use crate::math::Vec3;
+use crate::math::{Aabb, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LabelKind {
@@ -84,8 +94,120 @@ pub struct LabelAnchor {
     /// Normalised depth, for platform-side ordering.
     pub depth: f32,
     pub tier: u8,
-    /// Draw it: on a shown floor, on screen, tier allowed, and not out-prioritised.
+    /// Draw it: on a shown floor, on screen, tier allowed, not under a slab,
+    /// and not out-prioritised.
     pub visible: bool,
+    /// On a shown floor and on screen, but hidden under the opaque slab of a
+    /// storey above. Never `visible`, and it reserves no space on screen.
+    pub occluded: bool,
+}
+
+/// Where a storey's opaque geometry is solid, seen in plan: a bitmap over
+/// its footprint, with atria, stair wells and light wells left open.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SlabMask {
+    /// World `(x, z)` of the outer corner of cell `(0, 0)`.
+    origin: [f32; 2],
+    /// Cells per metre.
+    scale: f32,
+    cols: usize,
+    rows: usize,
+    bits: Vec<u64>,
+}
+
+impl SlabMask {
+    /// The finest cell, in metres; large storeys get coarser ones.
+    const MIN_CELL_M: f32 = 0.5;
+    /// Upper bound on the cells of one mask (8 KiB of bits) …
+    const MAX_CELLS: f32 = 65_536.0;
+    /// … and on its cells along one side, so a sliver of a storey cannot ask for more.
+    const MAX_SIDE: f32 = 4_096.0;
+
+    /// An empty mask over the plan extent of `bounds`.
+    pub fn new(bounds: &Aabb) -> Self {
+        let extent = bounds.extent();
+        if bounds.is_empty() || !(extent.x.is_finite() && extent.z.is_finite()) {
+            return Self::default();
+        }
+        let cell = (extent.x * extent.z / Self::MAX_CELLS).sqrt().max(extent.x.max(extent.z) / Self::MAX_SIDE).max(Self::MIN_CELL_M);
+        let (cols, rows) = ((extent.x / cell).ceil().max(1.0) as usize, (extent.z / cell).ceil().max(1.0) as usize);
+        Self { origin: [bounds.min.x, bounds.min.z], scale: 1.0 / cell, cols, rows, bits: vec![0; (cols * rows).div_ceil(64)] }
+    }
+
+    /// Marks the cells whose centre lies under the triangle. Upright
+    /// triangles (walls) cover nothing; the winding does not matter.
+    pub fn add_triangle(&mut self, a: Vec3, b: Vec3, c: Vec3) {
+        if self.bits.is_empty() {
+            return;
+        }
+        // In cell units, with cell centres at integer coordinates.
+        let cells = |p: Vec3| [(p.x - self.origin[0]) * self.scale - 0.5, (p.z - self.origin[1]) * self.scale - 0.5];
+        let (a, b, c) = (cells(a), cells(b), cells(c));
+        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        if area.is_nan() || area.abs() <= 1e-6 {
+            return;
+        }
+        let span = |lo: f32, hi: f32, limit: usize| (lo.ceil().max(0.0) as usize, (hi.floor().min(limit as f32 - 1.0) + 1.0).max(0.0) as usize);
+        let (c0, c1) = span(a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]), self.cols);
+        let (r0, r1) = span(a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]), self.rows);
+        // Edge functions, oriented so the inside is non-negative.
+        let sign = area.signum();
+        let edge = |p: [f32; 2], q: [f32; 2], x: f32, y: f32| ((q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0])) * sign;
+        for row in r0..r1 {
+            for col in c0..c1 {
+                let (x, y) = (col as f32, row as f32);
+                if edge(a, b, x, y) >= 0.0 && edge(b, c, x, y) >= 0.0 && edge(c, a, x, y) >= 0.0 {
+                    let cell = row * self.cols + col;
+                    self.bits[cell / 64] |= 1 << (cell % 64);
+                }
+            }
+        }
+    }
+
+    /// True when the storey is solid above (or below) world `(x, z)`.
+    pub fn covers(&self, x: f32, z: f32) -> bool {
+        let (col, row) = (((x - self.origin[0]) * self.scale).floor(), ((z - self.origin[1]) * self.scale).floor());
+        if !(col >= 0.0 && row >= 0.0 && col < self.cols as f32 && row < self.rows as f32) {
+            return false;
+        }
+        let cell = row as usize * self.cols + col as usize;
+        self.bits[cell / 64] >> (cell % 64) & 1 == 1
+    }
+
+    /// Solid plan area, in square metres.
+    pub fn area_m2(&self) -> f32 {
+        let cells: u32 = self.bits.iter().map(|w| w.count_ones()).sum();
+        if cells == 0 {
+            return 0.0;
+        }
+        cells as f32 / (self.scale * self.scale)
+    }
+}
+
+/// An opaque storey that can come between a label and the viewer.
+#[derive(Debug, Clone, Copy)]
+pub struct Occluder<'a> {
+    pub mask: &'a SlabMask,
+    /// World `y` of the slab in the exploded scene.
+    pub y: f32,
+}
+
+/// A slab has to be this far above an anchor to hide it: the anchor's own
+/// floor, and a kerb or a platform edge beside it, never do.
+const OCCLUDER_CLEARANCE_M: f32 = 0.05;
+
+/// True when the straight line from `anchor` to the viewer passes through a solid cell of a slab above it.
+fn is_occluded(anchor: Vec3, viewer: Vec3, occluders: &[Occluder<'_>]) -> bool {
+    let sight = viewer - anchor;
+    occluders.iter().any(|slab| {
+        let rise = slab.y - anchor.y;
+        // Only slabs between the two: above the anchor, below the viewer.
+        if rise <= OCCLUDER_CLEARANCE_M || sight.y <= rise {
+            return false;
+        }
+        let t = rise / sight.y;
+        slab.mask.covers(anchor.x + sight.x * t, anchor.z + sight.z * t)
+    })
 }
 
 /// Uniform grid of accepted boxes for the collision pass.
@@ -132,12 +254,14 @@ impl Grid {
 
 /// Projects and declutters. `floor_state(floor)` returns `Some(y_offset)` —
 /// the floor's world offset under the current explosion — when the floor is
-/// on show, `None` when it is cut away or ghosted. The output is parallel to
-/// `sources`.
+/// on show, `None` when it is cut away or ghosted. `occluders` are the slabs
+/// of the storeys on show; an anchor under one of them is marked
+/// [`occluded`](LabelAnchor::occluded). The output is parallel to `sources`.
 pub fn project_labels(
     sources: &[LabelSource],
     camera: &CameraSnapshot,
     floor_state: impl Fn(usize) -> Option<f32>,
+    occluders: &[Occluder<'_>],
     options: &LabelOptions,
 ) -> Vec<LabelAnchor> {
     let mpp = camera.metres_per_pixel();
@@ -152,14 +276,23 @@ pub fn project_labels(
     let mut anchors: Vec<LabelAnchor> = Vec::with_capacity(sources.len());
     let mut candidates: Vec<usize> = Vec::new();
     for (i, source) in sources.iter().enumerate() {
-        let mut anchor = LabelAnchor { kind: source.kind, x: 0.0, y: 0.0, depth: 1.0, tier: source.tier, visible: false };
+        let mut anchor = LabelAnchor { kind: source.kind, x: 0.0, y: 0.0, depth: 1.0, tier: source.tier, visible: false, occluded: false };
         if let Some(y_offset) = floor_state(source.floor) {
-            let p = camera.project(source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 });
+            let world = source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 };
+            let p = camera.project(world);
             anchor.x = p.x;
             anchor.y = p.y;
             anchor.depth = p.depth;
             if source.tier <= max_tier && p.in_depth_range && p.x >= 0.0 && p.x <= w && p.y >= 0.0 && p.y <= h {
-                candidates.push(i);
+                // A floor tag names its storey from the slab's corner and stays up while the
+                // storey is on show; a POI label is only worth drawing if its subject can be seen.
+                // The viewer's end of the sight line is the pixel's point on the near plane,
+                // which holds for the plan's parallel rays as for a perspective.
+                let hideable = matches!(source.kind, LabelKind::Poi(_)) && !occluders.is_empty();
+                anchor.occluded = hideable && is_occluded(world, camera.screen_ray(p.x, p.y).origin, occluders);
+                if !anchor.occluded {
+                    candidates.push(i);
+                }
             }
         }
         anchors.push(anchor);
@@ -197,7 +330,7 @@ mod tests {
         // 80 m across 800 px: 10 px per metre.
         let cam = camera(80.0);
         let sources = [source(0, 10.0, 5.0, 0, 0, 1.0), source(1, -20.0, 0.0, 1, 0, 1.0)];
-        let anchors = project_labels(&sources, &cam, |f| (f == 0).then_some(0.0), &LabelOptions::default());
+        let anchors = project_labels(&sources, &cam, |f| (f == 0).then_some(0.0), &[], &LabelOptions::default());
         assert!(anchors[0].visible && (anchors[0].x - 600.0).abs() < 0.1 && (anchors[0].y - 350.0).abs() < 0.1, "{:?}", anchors[0]);
         assert!(!anchors[1].visible, "a label on a cut-away floor must not show");
     }
@@ -215,7 +348,7 @@ mod tests {
             source(3, 30.0, 20.0, 0, 1, 0.5),
         ];
         let options = LabelOptions { tier1_max_mpp: 1.0, ..LabelOptions::default() };
-        let anchors = project_labels(&sources, &cam, |_| Some(0.0), &options);
+        let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
         assert_eq!(anchors.iter().map(|a| a.visible).collect::<Vec<_>>(), vec![false, true, false, true]);
     }
 
@@ -223,16 +356,118 @@ mod tests {
     fn tiers_open_up_with_zoom() {
         let sources = [source(0, 0.0, 0.0, 0, 0, 1.0), source(1, 20.0, 10.0, 0, 1, 1.0), source(2, -20.0, -10.0, 0, 2, 1.0)];
         let visible =
-            |span: f32| project_labels(&sources, &camera(span), |_| Some(0.0), &LabelOptions::default()).iter().map(|a| a.visible).collect::<Vec<_>>();
+            |span: f32| project_labels(&sources, &camera(span), |_| Some(0.0), &[], &LabelOptions::default()).iter().map(|a| a.visible).collect::<Vec<_>>();
         assert_eq!(visible(600.0), vec![true, false, false]); // 0.75 m/px
         assert_eq!(visible(300.0), vec![true, true, false]); // 0.375 m/px
         assert_eq!(visible(120.0), vec![true, true, true]); // 0.15 m/px
     }
 
+    /// A 40 × 20 m slab centred on the origin with a 6 × 6 m well around `(10, 0)`.
+    fn slab_with_a_well() -> SlabMask {
+        let mut mask = SlabMask::new(&Aabb { min: vec3(-20.0, 4.0, -10.0), max: vec3(20.0, 5.0, 10.0) });
+        let mut quad = |x0: f32, z0: f32, x1: f32, z1: f32| {
+            let (a, b, c, d) = (vec3(x0, 5.0, z0), vec3(x1, 5.0, z0), vec3(x1, 5.0, z1), vec3(x0, 5.0, z1));
+            mask.add_triangle(a, b, c);
+            // The other winding, as an exporter's underside would have it.
+            mask.add_triangle(a, d, c);
+        };
+        quad(-20.0, -10.0, 7.0, 10.0);
+        quad(13.0, -10.0, 20.0, 10.0);
+        quad(7.0, -10.0, 13.0, -3.0);
+        quad(7.0, 3.0, 13.0, 10.0);
+        // A wall around the well: upright, so it covers nothing.
+        mask.add_triangle(vec3(7.0, 5.0, -3.0), vec3(13.0, 5.0, -3.0), vec3(13.0, 8.0, -3.0));
+        mask
+    }
+
+    #[test]
+    fn a_slab_mask_is_solid_under_the_slab_and_open_in_its_wells() {
+        let mask = slab_with_a_well();
+        assert!((mask.area_m2() - (800.0 - 36.0)).abs() < 12.0, "{} m²", mask.area_m2());
+        for (x, z) in [(0.0, 0.0), (-19.6, -9.6), (19.6, 9.6), (6.4, 0.0), (13.6, 0.0), (10.0, -3.6), (10.0, 3.6)] {
+            assert!(mask.covers(x, z), "({x}, {z}) is under the slab");
+        }
+        for (x, z) in [(10.0, 0.0), (7.6, -2.4), (12.4, 2.4), (-20.6, 0.0), (20.6, 0.0), (0.0, -10.6), (0.0, 10.6), (f32::NAN, 0.0), (1.0e9, 0.0)] {
+            assert!(!mask.covers(x, z), "({x}, {z}) is open");
+        }
+        // No geometry, no extent, or geometry outside the extent: nothing is covered, nothing panics.
+        let mut empty = SlabMask::new(&Aabb::EMPTY);
+        empty.add_triangle(vec3(0.0, 0.0, 0.0), vec3(9.0, 0.0, 0.0), vec3(0.0, 0.0, 9.0));
+        assert!(!empty.covers(1.0, 1.0) && empty.area_m2() == 0.0 && !SlabMask::default().covers(0.0, 0.0));
+        let mut far = SlabMask::new(&Aabb { min: vec3(0.0, 0.0, 0.0), max: vec3(4.0, 0.0, 4.0) });
+        far.add_triangle(vec3(-900.0, 0.0, -900.0), vec3(-800.0, 0.0, -900.0), vec3(-900.0, 0.0, -800.0));
+        far.add_triangle(vec3(f32::NAN, 0.0, 0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0));
+        assert_eq!(far.area_m2(), 0.0);
+        // A storey the size of a city block still fits the cell budget.
+        let mut huge = SlabMask::new(&Aabb { min: vec3(0.0, 0.0, 0.0), max: vec3(900.0, 0.0, 700.0) });
+        huge.add_triangle(vec3(0.0, 0.0, 0.0), vec3(900.0, 0.0, 0.0), vec3(0.0, 0.0, 700.0));
+        assert!(huge.bits.len() * 64 <= 66_000 && (huge.area_m2() - 315_000.0).abs() < 3_000.0);
+        assert!(huge.covers(100.0, 100.0) && !huge.covers(800.0, 600.0));
+        // So does a hostile sliver a thousand kilometres long.
+        let sliver = SlabMask::new(&Aabb { min: vec3(0.0, 0.0, 0.0), max: vec3(1.0e6, 0.0, 0.001) });
+        assert!(sliver.bits.len() * 64 <= 4_160 && sliver.cols * sliver.rows <= 4_096);
+    }
+
+    #[test]
+    fn labels_under_an_opaque_upper_slab_are_occluded_until_it_is_cut_away() {
+        let mask = slab_with_a_well();
+        let slab = [Occluder { mask: &mask, y: 5.0 }];
+        let options = LabelOptions { tier1_max_mpp: 1.0, tier2_max_mpp: 1.0, box_px: [20.0, 10.0], ..LabelOptions::default() };
+        let sources = [
+            // Ground floor, under the middle of the slab.
+            source(0, -6.0, 0.0, 0, 0, 1.0),
+            // Ground floor, at the bottom of the well.
+            source(1, 10.0, 0.0, 0, 0, 1.0),
+            // Ground floor, out in the open beside the building.
+            source(2, 0.0, -24.0, 0, 0, 1.0),
+            // On the slab itself.
+            LabelSource { position: vec3(-12.0, 5.0, 6.0), ..source(3, 0.0, 0.0, 1, 0, 1.0) },
+        ];
+        let floors = |f: usize| Some([0.0, 0.0][f]);
+        let flags = |anchors: &[LabelAnchor]| anchors.iter().map(|a| (a.visible, a.occluded)).collect::<Vec<_>>();
+
+        // Straight down, sight lines are vertical: only the label under solid slab is lost.
+        let plan = camera(80.0);
+        let under = project_labels(&sources, &plan, floors, &slab, &options);
+        assert_eq!(flags(&under), [(false, true), (true, false), (true, false), (true, false)]);
+        // With the upper storey cut away (it is no longer an occluder) the label is back, at the same pixel.
+        let cut = project_labels(&sources, &plan, floors, &[], &options);
+        assert_eq!(flags(&cut), [(true, false); 4]);
+        assert_eq!((under[0].x, under[0].y), (cut[0].x, cut[0].y));
+
+        // Three-quarter view: sight lines lean towards the viewer, and so does what a slab hides.
+        let mut rig = Camera::new(1000, 800);
+        rig.set_mode(crate::camera::ViewMode::Oblique3d);
+        rig.fly_to(Some(0.0), Some(0.0), None, Some(80.0), None, None);
+        rig.snap();
+        let oblique = rig.snapshot(1.0);
+        let anchors = project_labels(&sources, &oblique, floors, &slab, &options);
+        assert!(anchors[0].occluded && !anchors[0].visible, "{:?}", anchors[0]);
+        assert_eq!(flags(&anchors[2..]), [(true, false), (true, false)]);
+        // Each verdict agrees with walking the sight line by hand.
+        for (source, anchor) in sources.iter().zip(&anchors) {
+            let world = source.position + vec3(0.0, options.lift_m, 0.0);
+            let towards = oblique.screen_ray(anchor.x, anchor.y).origin - world;
+            let t = (5.0 - world.y) / towards.y;
+            let crosses = world.y < 5.0 && mask.covers(world.x + towards.x * t, world.z + towards.z * t);
+            assert_eq!(anchor.occluded, crosses, "{:?}", source.kind);
+        }
+        // An occluded label claims no room: a lower-priority neighbour beside it survives.
+        let crowded = [source(0, -6.0, 0.0, 0, 0, 9.0), LabelSource { position: vec3(-5.9, 5.0, 0.1), ..source(1, 0.0, 0.0, 1, 0, 1.0) }];
+        let both = project_labels(&crowded, &plan, floors, &slab, &LabelOptions::default());
+        assert_eq!(flags(&both), [(false, true), (true, false)]);
+        // A floor tag under the same slab stays up: it is the handle of its storey.
+        let tag = [LabelSource { kind: LabelKind::Floor(0), ..sources[0] }];
+        assert_eq!(flags(&project_labels(&tag, &plan, floors, &slab, &options)), [(true, false)]);
+        // A slab below the anchor, or level with it, hides nothing.
+        let low = [Occluder { mask: &mask, y: -3.0 }, Occluder { mask: &mask, y: options.lift_m }];
+        assert_eq!(flags(&project_labels(&sources[..1], &plan, floors, &low, &options)), [(true, false)]);
+    }
+
     #[test]
     fn off_screen_anchors_are_not_visible() {
         let cam = camera(80.0);
-        let anchors = project_labels(&[source(0, 500.0, 0.0, 0, 0, 1.0)], &cam, |_| Some(0.0), &LabelOptions::default());
+        let anchors = project_labels(&[source(0, 500.0, 0.0, 0, 0, 1.0)], &cam, |_| Some(0.0), &[], &LabelOptions::default());
         assert!(!anchors[0].visible);
     }
 }

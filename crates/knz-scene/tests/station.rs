@@ -8,6 +8,7 @@ use knz_scene::labels::{LabelKind, LabelOptions};
 use knz_scene::math::Vec3;
 use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
+use knz_scene::route::PinKind;
 use knz_scene::scene::{FloorState, NO_HIGHLIGHT};
 use knz_scene::testkit::{nodes, open_station, plan_route, StationOptions, UNIT_TICKET_OFFICE};
 use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
@@ -84,6 +85,36 @@ fn v1_2_station_dedups_shared_meshes_and_attaches_context_per_floor() {
     assert_eq!(assets.find_unit(UNIT_TICKET_OFFICE).map(|(floor, _)| floor), Some(F1));
     let stats = assets.mesh_stats();
     assert!(stats.triangles > 5_000 && stats.vertex_bytes == stats.vertices * 20, "{stats:?}");
+}
+
+/// v1.2 Layer C: every GLB of the default station ships its vertex and index
+/// views meshopt-compressed, and decodes to exactly the uncompressed meshes.
+#[test]
+fn meshopt_compressed_station_decodes_to_the_same_scene_as_the_plain_one() {
+    let packed_options = StationOptions::v1_2();
+    let plain_options = StationOptions { meshopt: false, ..packed_options };
+    let (packed_pkg, plain_pkg) = (open_station(&packed_options), open_station(&plain_options));
+    let mut glbs = 0;
+    for group in packed_pkg.levels().groups().iter().filter(|g| !g.glb_path.is_empty()) {
+        let (packed, plain) = (packed_pkg.glb(&group.glb_path).unwrap(), plain_pkg.glb(&group.glb_path).unwrap());
+        let json_len = u32::from_le_bytes(packed.bytes[12..16].try_into().unwrap()) as usize;
+        let gltf: serde_json::Value = serde_json::from_slice(&packed.bytes[20..20 + json_len]).unwrap();
+        assert!(gltf["extensionsRequired"].as_array().unwrap().iter().any(|e| e == "EXT_meshopt_compression"), "{}", group.glb_path);
+        assert!(packed.declared_len < plain.declared_len, "{}: {} vs {} bytes", group.glb_path, packed.declared_len, plain.declared_len);
+        glbs += 1;
+    }
+    assert_eq!(glbs, 4, "one mesh per storey");
+
+    let (packed, plain) = (assets(&packed_options), assets(&plain_options));
+    assert!(packed.warnings.is_empty(), "{:?}", packed.warnings);
+    assert_eq!(packed.meshes.len(), plain.meshes.len());
+    for (a, b) in packed.meshes.iter().zip(&plain.meshes) {
+        assert_eq!((&a.vertices, &a.indices, &a.groups, a.model, a.bounds), (&b.vertices, &b.indices, &b.groups, b.model, b.bounds));
+    }
+    assert_eq!(packed.mesh_stats().triangles, plain.mesh_stats().triangles);
+    for (a, b) in packed.floors.iter().zip(&plain.floors) {
+        assert_eq!((&a.meshes, &a.context, &a.slab), (&b.meshes, &b.context, &b.slab));
+    }
 }
 
 #[test]
@@ -255,6 +286,14 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     scene.set_route(Some(route));
     let whole = scene.snapshot().route.expect("a route frame");
     assert!(whole.mesh.triangle_count() > 50 && whole.mesh.bounds().max.y > 11.0);
+    // Both ends are in view: a green origin pin on 1F, a red destination pin on the 3F platform.
+    let pins = |frame: &knz_scene::scene::RouteFrame| frame.mesh.pins.iter().map(|p| (p.kind, p.position.y.floor())).collect::<Vec<_>>();
+    assert_eq!(pins(&whole), [(PinKind::Origin, 0.0), (PinKind::Destination, 11.0)]);
+    let palette = scene.assets().palette;
+    assert_eq!((whole.origin_color, whole.destination_color), (palette.route_origin.linear(), palette.route_destination.linear()));
+    let [origin, destination] = [palette.route_origin.rgb8(), palette.route_destination.rgb8()];
+    assert!(origin[1] > origin[0] + 60 && origin[1] > origin[2] + 40, "the origin reads green: {origin:?}");
+    assert!(destination[0] > destination[1] + 100 && destination[0] > destination[2] + 100, "the destination reads red: {destination:?}");
     assert_eq!(scene.snapshot().route.unwrap().generation, whole.generation, "an unchanged view reuses the ribbon");
 
     // Cut at 1F: the part that climbs to 2F and beyond is gone, not left floating.
@@ -263,6 +302,7 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     let cut = scene.snapshot().route.unwrap();
     assert!(cut.generation > whole.generation);
     assert!(cut.mesh.bounds().max.y < 1.0, "{:?}", cut.mesh.bounds());
+    assert_eq!(pins(&cut), [(PinKind::Origin, 0.0)], "the destination's storey is cut away, and its pin with it");
     assert!(cut.mesh.triangle_count() > 8 && cut.mesh.triangle_count() < whole.mesh.triangle_count());
 
     // Spread floors: the ribbon follows the exploded elevations.
@@ -271,6 +311,7 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     scene.settle();
     let spread = scene.snapshot().route.unwrap();
     assert!(spread.mesh.bounds().max.y > 22.0);
+    assert_eq!(pins(&spread), [(PinKind::Origin, 0.0), (PinKind::Destination, 22.0)]);
     assert_eq!((spread.color, spread.xray_alpha), (scene.assets().palette.route.linear(), scene.assets().palette.route_xray_alpha));
 
     // Along-route metres are real metres whatever the spread.
@@ -396,6 +437,69 @@ fn label_anchors_follow_floor_visibility_and_declutter() {
     scene.set_mode(ViewMode::Plan2d);
     scene.settle();
     assert!(scene.labels(&LabelOptions::default()).iter().all(|a| !(matches!(a.kind, LabelKind::Floor(_)) && a.visible)));
+}
+
+#[test]
+fn labels_under_an_upper_slab_are_occluded_until_the_slab_is_cut_away() {
+    let options = LabelOptions { tier1_max_mpp: f32::MAX, tier2_max_mpp: f32::MAX, ..LabelOptions::default() };
+    let mut scene = scene_3d(&StationOptions::v1_2(), F3);
+    let assets = scene.assets().clone();
+    // Every storey has a footprint, and the concourse slabs are far larger than a label.
+    for floor in &assets.floors {
+        assert!(floor.slab.area_m2() > 400.0, "{}: {} m²", floor.short_name, floor.slab.area_m2());
+    }
+
+    // The whole stack on show: POIs under the upper slabs are out of sight.
+    let stacked = scene.labels(&options);
+    let hidden: Vec<usize> = (0..stacked.len()).filter(|&i| stacked[i].occluded).collect();
+    assert!(hidden.len() >= 3, "only {} labels are under a slab", hidden.len());
+    for &i in &hidden {
+        let (anchor, source) = (&stacked[i], &assets.labels[i]);
+        assert!(!anchor.visible && matches!(anchor.kind, LabelKind::Poi(_)), "{anchor:?}");
+        assert!(source.floor < F3, "nothing is above the top storey");
+        // The verdict is the geometry's: straight above the anchor's crossing point, an upper slab is solid.
+        let camera = scene.snapshot().camera;
+        let world = source.position + Vec3 { x: 0.0, y: options.lift_m, z: 0.0 };
+        let towards = camera.screen_ray(anchor.x, anchor.y).origin - world;
+        let covered = assets.floors[source.floor + 1..].iter().any(|upper| {
+            let t = (upper.y - world.y) / towards.y;
+            t > 0.0 && t < 1.0 && upper.slab.covers(world.x + towards.x * t, world.z + towards.z * t)
+        });
+        assert!(covered, "{anchor:?} is not under any slab");
+    }
+    assert!(stacked.iter().zip(&assets.labels).any(|(a, s)| a.visible && s.floor == F3), "the top storey keeps its labels");
+    // Floor tags are never hidden: they are how a covered storey is reached.
+    assert!(stacked.iter().filter(|a| matches!(a.kind, LabelKind::Floor(_))).all(|a| a.visible && !a.occluded));
+
+    // Cut the building at each hidden label's own storey: nothing is above it any more.
+    for &i in &hidden {
+        let floor = assets.labels[i].floor;
+        scene.set_active_floor(floor);
+        scene.settle();
+        let anchors = scene.labels(&options);
+        assert!(!anchors[i].occluded, "{:?} is still occluded with {} active", anchors[i], assets.floors[floor].short_name);
+        // No storey above the cut contributes a label or hides one on the active storey.
+        for (anchor, source) in anchors.iter().zip(&assets.labels) {
+            assert!(source.floor <= floor || !(anchor.visible || anchor.occluded));
+            assert!(source.floor != floor || !anchor.occluded);
+        }
+        // A hidden label was only ever out of sight, not out of the running.
+        let alone = knz_scene::labels::project_labels(&assets.labels[i..=i], &scene.snapshot().camera, |_| Some(0.0), &[], &options);
+        assert!(alone[0].visible);
+    }
+
+    // Ghosted upper storeys are see-through: they hide no label on the active one.
+    scene.set_active_floor(F1);
+    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.settle();
+    let ghosted = scene.labels(&options);
+    assert!(ghosted.iter().zip(&assets.labels).all(|(a, s)| s.floor != F1 || !a.occluded));
+    // The basement under the solid ground floor is another matter.
+    assert!(ghosted.iter().zip(&assets.labels).any(|(a, s)| s.floor == B1 && a.occluded));
+    // A plan shows one storey: nothing is stacked on it.
+    scene.set_mode(ViewMode::Plan2d);
+    scene.settle();
+    assert!(scene.labels(&options).iter().all(|a| !a.occluded));
 }
 
 #[test]

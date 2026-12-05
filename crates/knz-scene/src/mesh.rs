@@ -16,10 +16,14 @@
 //! feature id carries the [`MaterialClass`], so a whole floor draws in one
 //! call per layer with no texture or material bind.
 
+use bytemuck::{Pod, Zeroable};
+
 use crate::math::{vec3, Aabb, Mat4, Vec3};
 
+/// `Pod`: the derive proves at compile time that the layout has no padding,
+/// which is what lets [`Vertex::as_bytes`] hand the slice to a GPU as is.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
 pub struct Vertex {
     /// Signed-normalised position; `w` is zero padding.
     pub position: [i16; 4],
@@ -44,17 +48,13 @@ pub const NO_FEATURE: u16 = u16::MAX;
 impl Vertex {
     /// The vertex buffer bytes, ready for a GPU upload.
     pub fn as_bytes(vertices: &[Self]) -> &[u8] {
-        // SAFETY: `Vertex` is `repr(C)` with fields of 8 + 4 + 4 + 4 bytes and
-        // alignment 2, so it has no padding and every bit pattern of its 20
-        // bytes is initialised; `u8` has alignment 1 and the length is exact.
-        unsafe { std::slice::from_raw_parts(vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(vertices)) }
+        bytemuck::cast_slice(vertices)
     }
 }
 
 /// Index buffer bytes (`IDX16`, little-endian on every supported target).
 pub fn index_bytes(indices: &[u16]) -> &[u8] {
-    // SAFETY: `u16` has no padding and any bit pattern is a valid `u8` sequence.
-    unsafe { std::slice::from_raw_parts(indices.as_ptr().cast::<u8>(), std::mem::size_of_val(indices)) }
+    bytemuck::cast_slice(indices)
 }
 
 /// Shading bucket of a vertex (the exporter's material names).

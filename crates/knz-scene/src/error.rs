@@ -6,9 +6,11 @@ use std::fmt;
 pub enum SceneError {
     /// The package itself could not be read.
     Package(knz_core::PackageError),
-    /// A GLB container or its glTF JSON is malformed.
+    /// A GLB container, its glTF JSON or one of its (possibly
+    /// meshopt-compressed) buffer views is malformed.
     Glb { entry: String, reason: String },
-    /// The GLB requires a glTF extension this decoder does not implement.
+    /// The GLB requires a glTF extension this decoder does not implement
+    /// (Draco, `KHR_meshopt_compression`).
     UnsupportedExtension { entry: String, extension: String },
     /// A v1.2 JSON member (`circulation_spec`, `instances`) violates its schema.
     Schema { entry: String, message: String },
