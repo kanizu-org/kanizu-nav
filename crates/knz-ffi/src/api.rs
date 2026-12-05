@@ -20,7 +20,7 @@ use knz_core::package::{GlbSlice, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::NodeIdx;
 use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
-use knz_core::routing::{FarePolicy, Fence, Profile, RouteError, RouteOutcome, RouteRequest};
+use knz_core::routing::{FarePolicy, Fence, Profile, Route, RouteError, RouteOutcome, RouteRequest};
 use knz_core::search::category::PoiCategory;
 use knz_core::search::{Near, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
@@ -28,6 +28,8 @@ use knz_core::PackageError;
 use knz_position::{EngineConfig, PositionEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::bridge::{BridgeEstimate, MapBridge, MapBridgeState};
 
 /// How far a free position may be from the walkable network and still snap.
 const DEFAULT_SNAP_RADIUS_M: f32 = 30.0;
@@ -84,6 +86,21 @@ impl From<RouteError> for ApiError {
     }
 }
 
+#[cfg(feature = "render")]
+impl From<knz_scene::SceneError> for ApiError {
+    fn from(error: knz_scene::SceneError) -> Self {
+        use knz_scene::SceneError as E;
+        let code = match &error {
+            E::Package(inner) => inner.code(),
+            E::Glb { .. } => "scene_glb_malformed",
+            E::UnsupportedExtension { .. } => "scene_unsupported_extension",
+            E::Schema { .. } => "scene_schema_invalid",
+            E::UnsupportedCatalog { .. } => "scene_unsupported_catalog",
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
 impl From<DetourError> for ApiError {
     fn from(error: DetourError) -> Self {
         let code = match error {
@@ -131,22 +148,43 @@ pub struct StationSummary {
     pub all_store_aligned_64: bool,
 }
 
-/// A loaded, immutable package. Cloning shares the same archive memory.
+/// A loaded, immutable package. Cloning shares the same archive memory —
+/// and, with the `render` feature, the same decoded scene.
 #[derive(Clone)]
 pub struct Package {
     core: Arc<LoadedPackage>,
+    /// Decoded once, on the first map of this package; every later map
+    /// (a view recreated on rotation, a second surface) reuses it.
+    #[cfg(feature = "render")]
+    scene: Arc<std::sync::OnceLock<Result<Arc<knz_scene::SceneAssets>, ApiError>>>,
 }
 
 impl Package {
+    fn adopt(core: LoadedPackage) -> Self {
+        Self {
+            core: Arc::new(core),
+            #[cfg(feature = "render")]
+            scene: Arc::default(),
+        }
+    }
+
     /// Memory-maps the file at `path`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(path: &str, verify: Verify) -> Result<Self, ApiError> {
-        Ok(Self { core: Arc::new(LoadedPackage::open_mmap(path, &options(verify))?) })
+        Ok(Self::adopt(LoadedPackage::open_mmap(path, &options(verify))?))
     }
 
     /// Adopts an archive already in memory.
     pub fn from_vec(bytes: Vec<u8>, verify: Verify) -> Result<Self, ApiError> {
-        Ok(Self { core: Arc::new(LoadedPackage::from_vec(bytes, &options(verify))?) })
+        Ok(Self::adopt(LoadedPackage::from_vec(bytes, &options(verify))?))
+    }
+
+    /// The package's meshes, pick index and label sources, decoded on first
+    /// use from the archive memory already mapped and shared from then on.
+    /// A package that cannot be decoded fails the same way every time.
+    #[cfg(feature = "render")]
+    pub fn scene_assets(&self) -> Result<Arc<knz_scene::SceneAssets>, ApiError> {
+        self.scene.get_or_init(|| Ok(Arc::new(knz_scene::SceneAssets::from_package(&self.core, &knz_scene::SceneOptions::default())?))).clone()
     }
 
     pub fn core(&self) -> &Arc<LoadedPackage> {
@@ -492,17 +530,50 @@ pub(crate) fn progress_json(nav: &NavSession, guided: &GuidedRoute, tracker: &mu
 pub struct Session {
     nav: NavSession,
     guided: Option<GuidedRoute>,
+    /// The route `guided` was built from: what a map draws. Set and cleared with it.
+    route: Option<Arc<Route>>,
     tracker: RouteTracker,
     /// Built on the first `position.*` call (`O(nodes + edges)`).
     position: Option<PositionEngine>,
     /// Last estimate sequence number of engines this session has dropped:
     /// a rebuilt engine continues from it, so `seq` never repeats.
     position_seq: u64,
+    bridge: MapBridge,
 }
 
 impl Session {
     pub fn new(package: &Package) -> Self {
-        Self { nav: NavSession::new(package.core.clone()), guided: None, tracker: RouteTracker::new(TrackerConfig::default()), position: None, position_seq: 0 }
+        let nav = NavSession::new(package.core.clone());
+        let bridge = MapBridge::new(nav.fence());
+        Self { nav, guided: None, route: None, tracker: RouteTracker::new(TrackerConfig::default()), position: None, position_seq: 0, bridge }
+    }
+
+    /// The cell this session publishes its drawable state to. A map holds a
+    /// clone and never touches the session itself.
+    pub fn bridge(&self) -> MapBridge {
+        self.bridge.clone()
+    }
+
+    /// Brings the bridge up to date with the session.
+    fn publish(&self) {
+        let fence = self.nav.fence();
+        let blocked_assets = {
+            let current = self.bridge.read();
+            // The blocked set changes only with the fence.
+            (current.fence == fence).then(|| current.blocked_assets.clone())
+        }
+        .unwrap_or_else(|| {
+            let graph = self.nav.package().graph();
+            self.nav.mask().blocked_assets().map(|asset| graph.asset(asset).key.clone()).collect()
+        });
+        self.bridge.publish(MapBridgeState {
+            revision: 0,
+            fence,
+            route: self.route.clone(),
+            route_progress_m: if self.route.is_some() { self.tracker.progress_m() as f32 } else { 0.0 },
+            estimate: self.position.as_ref().and_then(PositionEngine::estimate).map(BridgeEstimate::from),
+            blocked_assets,
+        });
     }
 
     fn pkg(&self) -> Arc<LoadedPackage> {
@@ -531,11 +602,13 @@ impl Session {
     pub fn commit_staged_package(&mut self) -> Option<Fence> {
         let fence = self.nav.commit_staged_package()?;
         self.guided = None;
+        self.route = None;
         self.tracker.reset();
         // Positions and anchors belong to the old graph; the traveller re-fixes.
         if let Some(engine) = self.position.take() {
             self.position_seq = engine.seq();
         }
+        self.publish();
         Some(fence)
     }
 
@@ -549,7 +622,8 @@ impl Session {
         })
     }
 
-    /// Serialises an outcome, and for a route installs it as the active guidance.
+    /// Serialises an outcome. With `call.guidance` a route becomes the active
+    /// guidance and a refusal ends it; without, the outcome is only reported.
     fn finish(&mut self, outcome: RouteOutcome, call: RouteCall) -> Value {
         let pkg = self.pkg();
         let graph = pkg.graph();
@@ -571,11 +645,14 @@ impl Session {
                 let guided = self.nav.guide(&route, &labels);
                 out["guidance"] = to_value(&guided);
                 self.guided = Some(guided);
+                // Kept, not consumed: the map draws the ribbon from the route itself.
+                self.route = Some(Arc::new(route));
                 self.tracker.reset();
             }
             // A refusal ends the active guidance: there is nothing safe to follow.
-            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) => self.guided = None,
-            RouteOutcome::Route(_) => {}
+            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) if call.guidance => (self.guided, self.route) = (None, None),
+            // Planned without guidance (a preview): the trip in progress carries on, whatever the preview found.
+            RouteOutcome::Route(_) | RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) => {}
         }
         out
     }
@@ -704,7 +781,16 @@ impl Session {
     /// | `track.update` | `{x, y \| lon, lat, level_id?, accuracy_m?}` | progress along the active guidance |
     /// | `track.reset` | — | `{}` |
     /// | `position.*` | see [`crate::position::call`] | `{estimate, …}` |
+    ///
+    /// Whatever the outcome, the session's [`bridge`](Self::bridge) is
+    /// brought up to date before the call returns.
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
+        let result = self.dispatch(method, payload);
+        self.publish();
+        result
+    }
+
+    fn dispatch(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
         let out = match method {
             "session.fence" => self.fence_json(),
             "package.commit_staged" => {

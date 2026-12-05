@@ -14,10 +14,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use knz_core::package::levels::LevelIdx;
+use knz_core::package::poi::PoiIdx;
 
 use crate::assets::SceneAssets;
-use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode};
-use crate::labels::{project_labels_where, LabelAnchor, LabelKind, LabelOptions, Occluder};
+use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
+use crate::labels::{
+    project_labels_where, project_visible_labels_where, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Occluder, VisibleLabel,
+};
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
 use crate::palette::LightRig;
@@ -187,20 +190,75 @@ impl FrameSnapshot {
     }
 }
 
-/// A resolved tap.
+/// A resolved tap: a unit polygon, a POI label, or both.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickResult {
     /// Index into [`SceneAssets::floors`].
     pub floor: usize,
     /// Canonical level of that storey.
     pub level: LevelIdx,
-    pub feature: u32,
+    /// The unit polygon the tap means. When a POI label was hit, the unit
+    /// that POI names — `None` for a point POI — and never the polygon that
+    /// merely lies under the finger; otherwise the polygon under the tap.
+    pub feature: Option<u32>,
     /// The feature's stable id (`unit_id`).
     pub unit_id: Option<String>,
+    /// The POI the tap means: the nearest visible POI label within reach,
+    /// else the POI that names the unit under the tap.
+    pub poi_id: Option<String>,
     /// Hit position in the exploded world the user is looking at.
     pub world: Vec3,
     /// Hit position in the package frame `(east, north, up)`, real metres.
     pub enu: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickOptions {
+    /// A visible POI label this close to the tap is hit, in logical points
+    /// (22 pt is half of a 44 pt touch target).
+    pub hit_radius_pt: f32,
+    /// How the labels on screen were decluttered: only a label that is drawn can be tapped.
+    pub labels: LabelOptions,
+}
+
+impl Default for PickOptions {
+    fn default() -> Self {
+        Self { hit_radius_pt: 22.0, labels: LabelOptions::default() }
+    }
+}
+
+/// Where the traveller is, in the package frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UserPosition {
+    /// `(east, north, up)` in real metres.
+    pub enu: [f32; 3],
+    pub level: Option<LevelIdx>,
+    /// 1-sigma horizontal uncertainty.
+    pub accuracy_m: f32,
+    /// Compass heading: `0` is north, `90` east.
+    pub heading_deg: Option<f32>,
+}
+
+/// The traveller's position projected for one frame: where the platform
+/// draws its blue dot, accuracy disc and heading wedge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionAnchor {
+    /// Points from the left edge.
+    pub x: f32,
+    /// Points from the top edge.
+    pub y: f32,
+    /// Normalised depth, for platform-side ordering.
+    pub depth: f32,
+    /// Radius of the accuracy disc at the anchor, in points.
+    pub accuracy_radius_pt: f32,
+    /// Heading on screen: radians clockwise from straight up.
+    pub heading_screen_rad: Option<f32>,
+    /// The storey the position is on, when it has a mesh.
+    pub floor: Option<usize>,
+    /// That storey is on show; false when it is cut away, ghosted or unknown.
+    pub floor_shown: bool,
+    /// Inside the viewport and the depth range.
+    pub on_screen: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -221,6 +279,7 @@ struct RibbonKey {
 pub struct Scene {
     assets: Arc<SceneAssets>,
     camera: Camera,
+    viewport: Viewport,
     active: usize,
     cutaway: CutawayMode,
     explode: Fade,
@@ -236,7 +295,8 @@ pub struct Scene {
 
 impl Scene {
     /// Starts in plan view on the ground floor (ordinal 0, else the lowest),
-    /// framed on the whole station.
+    /// framed on the whole station. `width` × `height` are logical points at
+    /// one pixel per point; [`set_viewport`](Self::set_viewport) says otherwise.
     pub fn new(assets: Arc<SceneAssets>, width: u32, height: u32) -> Self {
         let active = assets.floors.iter().position(|f| f.ordinal == 0).unwrap_or(0);
         let mut camera = Camera::new(width, height);
@@ -245,6 +305,7 @@ impl Scene {
         let mut scene = Self {
             assets,
             camera,
+            viewport: Viewport::new(width, height),
             active,
             cutaway: CutawayMode::Cutaway,
             explode: Fade { cur: 1.0, goal: 1.0 },
@@ -302,8 +363,25 @@ impl Scene {
         self.reduced_motion = reduced;
     }
 
-    pub fn set_viewport(&mut self, width: u32, height: u32) {
-        self.camera.set_viewport(width, height);
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    /// Adopts a new size, density and padding. The view itself stays put:
+    /// call [`frame_station`](Self::frame_station) or
+    /// [`frame_route`](Self::frame_route) to fit it to the new free area. An
+    /// invalid viewport (see [`Viewport::is_valid`]) changes nothing and
+    /// returns false.
+    pub fn set_viewport(&mut self, viewport: Viewport) -> bool {
+        if !self.camera.set_viewport(viewport) {
+            return false;
+        }
+        self.viewport = viewport;
+        true
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
     }
 
     pub fn set_mode(&mut self, mode: ViewMode) {
@@ -344,6 +422,11 @@ impl Scene {
     pub fn select_unit(&mut self, unit_id: Option<&str>) -> bool {
         self.selected = unit_id.and_then(|id| self.assets.find_unit(id));
         self.selected.is_some() == unit_id.is_some()
+    }
+
+    /// The highlighted unit, as `(floor, feature)`.
+    pub fn selection(&self) -> Option<(usize, u32)> {
+        self.selected
     }
 
     pub fn select_feature(&mut self, floor: usize, feature: u32) {
@@ -388,8 +471,20 @@ impl Scene {
     pub fn frame_route(&mut self) {
         if let Some(route) = &self.route {
             let points: Vec<Vec3> = route.points.iter().map(|p| Vec3::from_enu(p.enu)).collect();
-            self.camera.frame_points(&points, self.explode.goal, FrameOptions { min_span: Some(40.0), margin_px: Some(72.0) });
+            self.camera.frame_points(&points, self.explode.goal, FrameOptions { min_span: Some(40.0), margin_pt: Some(72.0) });
         }
+    }
+
+    /// Switches to a POI's storey and centres it in the free area of the
+    /// viewport, close enough to read its neighbours. False when the POI has
+    /// no label source: hidden, unknown, or on a storey without a mesh.
+    pub fn focus_poi(&mut self, poi: PoiIdx) -> bool {
+        let Some(source) = self.assets.labels.iter().find(|s| s.kind == LabelKind::Poi(poi)).copied() else {
+            return false;
+        };
+        self.set_active_floor(source.floor);
+        self.camera.frame_points(&[source.position], self.explode.goal, FrameOptions { min_span: Some(60.0), margin_pt: None });
+        true
     }
 
     /// Target opacity of every storey for the current mode and active floor.
@@ -424,14 +519,20 @@ impl Scene {
         self.fades.iter_mut().for_each(|f| f.cur = f.goal);
     }
 
-    /// Advances time. Returns true while anything is still animating.
+    /// True while the route chevrons flow: a route is set and motion is not reduced.
+    pub fn route_flows(&self) -> bool {
+        self.route.is_some() && !self.reduced_motion
+    }
+
+    /// Advances time. Returns true while anything is still animating. Under
+    /// reduced motion nothing eases and the chevron clock stands still.
     pub fn tick(&mut self, dt: f32) -> bool {
-        let dt = dt.clamp(0.0, 0.1);
-        self.time_s += f64::from(dt);
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         if self.reduced_motion {
             self.settle();
             return false;
         }
+        self.time_s += f64::from(dt);
         let mut moving = self.camera.tick(dt);
         let approach = |fade: &mut Fade, rate: f32, eps: f32| -> bool {
             if fade.cur == fade.goal {
@@ -677,22 +778,117 @@ impl Scene {
         }
     }
 
-    /// Resolves a tap at pixel `(px, py)` against the storeys that are on
-    /// show. Cut-away and ghosted floors are never hit.
+    /// Resolves a tap at `(px, py)`, in logical points, with the default
+    /// [`PickOptions`]. See [`pick_with`](Self::pick_with).
     pub fn pick(&self, px: f32, py: f32) -> Option<PickResult> {
+        self.pick_with(px, py, &PickOptions::default())
+    }
+
+    /// Resolves a tap at `(px, py)`, in logical points, against the storeys
+    /// that are on show. Cut-away and ghosted floors are never hit.
+    ///
+    /// A visible POI label within reach of the tap wins: point POIs (exits,
+    /// gates, lockers) have no polygon of their own. The result then names
+    /// that POI's own unit, or none — a label reaches over its neighbours,
+    /// and the concourse under a gate's label is not what was tapped.
+    /// Otherwise the unit polygon under the tap answers, with the POI that
+    /// names it.
+    pub fn pick_with(&self, px: f32, py: f32, options: &PickOptions) -> Option<PickResult> {
+        if !(px.is_finite() && py.is_finite()) {
+            return None;
+        }
         let camera = self.camera.snapshot(self.explode.cur);
         let ray = camera.screen_ray(px, py);
         let visible = (0..self.assets.floors.len()).filter(|&i| self.is_floor_shown(i)).map(|i| (i, self.floor_offset(i)));
-        let hit = self.assets.pick.pick(&ray, visible)?;
-        let floor = &self.assets.floors[hit.floor];
-        let world = ray.at(hit.t);
-        Some(PickResult {
-            floor: hit.floor,
-            level: floor.level,
-            feature: hit.feature,
-            unit_id: floor.features.id(hit.feature).map(str::to_owned),
-            world,
-            enu: [world.x, -world.z, world.y - self.floor_offset(hit.floor)],
+        let unit = self.assets.pick.pick(&ray, visible).map(|hit| {
+            let floor = &self.assets.floors[hit.floor];
+            let world = ray.at(hit.t);
+            PickResult {
+                floor: hit.floor,
+                level: floor.level,
+                feature: Some(hit.feature),
+                unit_id: floor.features.id(hit.feature).map(str::to_owned),
+                poi_id: self.assets.unit_pois.get(&(hit.floor, hit.feature)).and_then(|&poi| self.assets.poi_ids.get(poi as usize)).cloned(),
+                world,
+                enu: [world.x, -world.z, world.y - self.floor_offset(hit.floor)],
+            }
+        });
+        let Some((source, poi, poi_id)) = self.label_under(px, py, options) else { return unit };
+        // The label's POI decides the unit, not the polygon the finger happens to be over.
+        let own = self.assets.poi_units.get(poi as usize).copied().flatten();
+        let (feature, unit_id) = match own {
+            Some((floor, feature)) => (Some(feature), self.assets.floors[floor].features.id(feature).map(str::to_owned)),
+            None => (None, None),
+        };
+        match unit {
+            // The finger is on the label's storey: keep where it landed.
+            Some(unit) if unit.floor == source.floor => Some(PickResult { feature, unit_id, poi_id: Some(poi_id), ..unit }),
+            _ => {
+                let floor = &self.assets.floors[source.floor];
+                let p = source.position;
+                Some(PickResult {
+                    floor: source.floor,
+                    level: floor.level,
+                    feature,
+                    unit_id,
+                    poi_id: Some(poi_id),
+                    world: p + vec3(0.0, self.floor_offset(source.floor), 0.0),
+                    enu: [p.x, -p.z, p.y],
+                })
+            }
+        }
+    }
+
+    /// The visible POI label nearest `(px, py)` within the hit radius: its source, its POI and the POI's id.
+    fn label_under(&self, px: f32, py: f32, options: &PickOptions) -> Option<(LabelSource, PoiIdx, String)> {
+        let (mut scratch, mut labels) = (LabelScratch::default(), Vec::new());
+        self.visible_labels(&options.labels, &mut scratch, &mut labels);
+        let reach = options.hit_radius_pt * options.hit_radius_pt;
+        labels
+            .iter()
+            .filter_map(|label| {
+                let source = self.assets.labels[label.source as usize];
+                let LabelKind::Poi(poi) = source.kind else { return None };
+                let d2 = (label.x - px).powi(2) + (label.y - py).powi(2);
+                (d2 <= reach).then_some((d2, source, poi))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .and_then(|(_, source, poi)| Some((source, poi, self.assets.poi_ids.get(poi as usize)?.clone())))
+    }
+
+    /// Projects the traveller's position for the current view. `None` for a
+    /// position that is not finite.
+    pub fn project_position(&self, position: &UserPosition) -> Option<PositionAnchor> {
+        let [east, north, up] = position.enu;
+        if !(east.is_finite() && north.is_finite() && up.is_finite()) {
+            return None;
+        }
+        let k = self.explode.cur;
+        let camera = self.camera.snapshot(k);
+        // Elevations spread with the storeys, as the circulation and the ribbon do.
+        let world = |east: f32, north: f32| vec3(east, up * k, -north);
+        let centre = camera.project(world(east, north));
+        let [w, h] = camera.viewport;
+        // One metre to the right on screen: the bearing's east and north components.
+        let (sin_a, cos_a) = camera.rig.azimuth.sin_cos();
+        let aside = camera.project(world(east + cos_a, north + sin_a));
+        let pt_per_m = ((aside.x - centre.x).powi(2) + (aside.y - centre.y).powi(2)).sqrt();
+        let accuracy_m = if position.accuracy_m.is_finite() { position.accuracy_m.max(0.0) } else { 0.0 };
+        let heading_screen_rad = position.heading_deg.filter(|h| h.is_finite()).map(|heading| {
+            let (sin_h, cos_h) = heading.to_radians().sin_cos();
+            let ahead = camera.project(world(east + sin_h, north + cos_h));
+            (ahead.x - centre.x).atan2(centre.y - ahead.y)
+        });
+        let floor = position.level.and_then(|level| self.assets.floor_of_level(level));
+        Some(PositionAnchor {
+            x: centre.x,
+            y: centre.y,
+            depth: centre.depth,
+            accuracy_radius_pt: accuracy_m * pt_per_m,
+            heading_screen_rad,
+            floor,
+            floor_shown: floor.is_some_and(|f| self.is_floor_shown(f)),
+            on_screen: centre.in_depth_range && centre.x >= 0.0 && centre.x <= w && centre.y >= 0.0 && centre.y <= h,
         })
     }
 
@@ -704,18 +900,45 @@ impl Scene {
         let camera = self.camera.snapshot(self.explode.cur);
         let k = self.explode.cur;
         let floors = &self.assets.floors;
-        let slabs: Vec<Occluder<'_>> =
-            floors.iter().enumerate().filter(|(i, _)| self.is_floor_shown(*i)).map(|(_, f)| Occluder { mask: &f.slab, y: f.y * k }).collect();
         // Left out before the collision pass: a tag that is not drawn must not claim the corner it sits on.
         let floor_tags = self.camera.mode() == ViewMode::Oblique3d;
         project_labels_where(
             &self.assets.labels,
             &camera,
             |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
-            &slabs,
+            &self.slabs(),
             options,
             |source| floor_tags || !matches!(source.kind, LabelKind::Floor(_)),
         )
+    }
+
+    /// The labels [`labels`](Self::labels) marks visible, and only those,
+    /// into `out`: lowest tier first, then highest priority, so truncating
+    /// `out` keeps the most important. `source` indexes
+    /// [`SceneAssets::labels`]. This is the per-frame path: a station with
+    /// thousands of POIs costs one projection each and returns the few dozen
+    /// that are drawn.
+    pub fn visible_labels(&self, options: &LabelOptions, scratch: &mut LabelScratch, out: &mut Vec<VisibleLabel>) {
+        let camera = self.camera.snapshot(self.explode.cur);
+        let k = self.explode.cur;
+        let floors = &self.assets.floors;
+        let floor_tags = self.camera.mode() == ViewMode::Oblique3d;
+        project_visible_labels_where(
+            &self.assets.labels,
+            &camera,
+            |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
+            &self.slabs(),
+            options,
+            |source| floor_tags || !matches!(source.kind, LabelKind::Floor(_)),
+            scratch,
+            out,
+        );
+    }
+
+    /// The slabs of the storeys on show, as label occluders.
+    fn slabs(&self) -> Vec<Occluder<'_>> {
+        let k = self.explode.cur;
+        self.assets.floors.iter().enumerate().filter(|(i, _)| self.is_floor_shown(*i)).map(|(_, f)| Occluder { mask: &f.slab, y: f.y * k }).collect()
     }
 }
 

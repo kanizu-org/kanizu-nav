@@ -2,24 +2,30 @@
 
 Block 2 is the shared core, Block 3 the renderer on top of it, Block 4
 the strangler gateway & CDN publisher, and Block 5 the positioning engine beside it.
+The native map view the Block 6 shells embed, `KnzMap`, is the renderer behind
+the same C ABI as the core ([below](#the-map-view-behind-the-c-abi-knzmap)).
 
 | Crate | Role |
 |---|---|
 | `knz-core` | Pure-compute, synchronous core: `.knznav` reader, CSR graph + overlay mask + A*, bilingual POI search, guidance and route tracking. No async runtime, no network, no text shaping, no clock. |
-| `knz-ffi` | The one native library clients link: C ABI (default), UniFFI (`--features uniffi`), wasm-bindgen (`--features wasm`). All three are shells over one JSON bridge. |
-| `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder with a native `EXT_meshopt_compression` decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon with origin / destination pins, CPU picking, label anchors with slab occlusion. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency, no C or C++, no `unsafe`. |
+| `knz-ffi` | The one native library clients link: C ABI (default), UniFFI (`--features uniffi`), wasm-bindgen (`--features wasm`). All three are shells over one JSON bridge. `--features render` adds `knz_map_*` to the C ABI: the map view over a `CAMetalLayer` or an `ANativeWindow`, linking `knz-scene` and `knz-render` into the same library. |
+| `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder with a native `EXT_meshopt_compression` decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon with origin / destination pins, CPU picking of units and POI labels, label anchors with slab occlusion, the traveller's position anchor. Works in logical points: a `Viewport` carries physical pixels, a scale factor and the padding other UI covers. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency, no C or C++, no `unsafe`. |
 | `knz-position` | Tiered indoor positioning (Block 5, ADR-05): Tier 0 manual pin, platform / gate quick-pick, QR / NFC sign anchors (prefix forms and `knznav://anchor?…` / `stanavi://anchor?…` URIs) with barometer calibration, route scrubbing; Tier 1 train-piston-hardened barometer filter (time-weighted 6 s median, so irregular burst sampling cannot bias it) and a topology-locked HMM over the CSR graph and the live overlay mask, fed by PDR steps; Tier 2 radio fusion (BLE, Wi-Fi RTT with a dual-start range solver and area-equivalent accuracy, Apple Indoor, GNSS) behind Mahalanobis and wrong-floor gates. Every input carries the caller's timestamp; every estimate carries the fence and a sequence number. Pure compute, no clock, no `unsafe`; builds for `wasm32-unknown-unknown`. Exposed through `knz-ffi` as `position.*`; while guidance is active every fresh estimate also returns `route_progress` (`PositionEstimate::to_tracker_observation()` feeds the session's `RouteTracker`). |
-| `knz-render` | wgpu backend (Block 3): turns `SceneAssets` + `FrameSnapshot` into the sunlit maquette. Runs inside WebGL2 downlevel limits; headless PNG export. |
+| `knz-render` | wgpu backend (Block 3): turns `SceneAssets` + `FrameSnapshot` into the sunlit maquette, offscreen (headless PNG export) or through a `SurfacePresenter` to a swapchain the host owns, in whatever colour format that swapchain speaks. Runs inside WebGL2 downlevel limits. No `unsafe`. |
 | `nav-gateway` | Strangler gateway & CDN publisher (Block 4, ADR-04): `axum` service fronting legacy `v0200` upstreams, per-station 2D Helmert alignment (`< 1 m` RMS gate) with floor- and `rflag`-locked snap fallback, Ed25519-signed `catalog.json`, `directory.json`, `overlay.json`, emergency overrides, SQLite/in-memory repositories + PostgreSQL SQL migrations, and hash-chained audit log. Strictly isolated from the 5 client crates (`workspace_isolation`). See [nav-gateway/README.md](nav-gateway/README.md). |
 
 ## Core commands
 
 ```sh
 cargo test --workspace                 # synthetic fixtures only; works offline
-cargo clippy --workspace --all-targets --all-features
+cargo test -p knz-ffi --features render   # + the KnzMap C ABI, driven without a GPU
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p knz-ffi --features render --all-targets -- -D warnings
 cargo build --release                  # libknz_ffi.a / libknz_ffi.so
-crates/knz-ffi/size-gate.sh            # ADR-01: stripped staticlib < 6 MB
+crates/knz-ffi/size-gate.sh            # ADR-01: linked size, core <= 2.0 MB, core + render < 6.0 MB
+crates/knz-ffi/symbol-parity.sh        # exported knz_* symbols == include/knz_ffi.h
 crates/knz-ffi/wasm-smoke.sh           # builds the WASM surface and drives it under Node
+cargo check -p knz-ffi --features render --target aarch64-linux-android   # and aarch64-apple-ios
 wasm-pack build crates/knz-ffi --target web -- --no-default-features --features wasm
 ```
 
@@ -119,6 +125,73 @@ it on a GPU. Two plain-data types cross the boundary:
 A Metal or Filament backend replaces `knz-render` and nothing else: cutaway,
 ghosting, explode, picking, labels and the ribbon never touch a GPU type.
 
+## The map view behind the C ABI (`KnzMap`)
+
+`knz-ffi --features render` exports `knz_map_*` (declared in
+`include/knz_ffi.h` under `KNZ_FFI_RENDER`): one map per view, drawing a
+package to a surface the host owns and mirroring one session.
+
+```
+host view ──CAMetalLayer* / ANativeWindow*──▶ knz-ffi (c_abi::map)   the only unsafe: raw handle → wgpu::Surface
+                                                │ wgpu::Surface
+                                                ▼
+KnzSession ──publish──▶ MapBridge ──read──▶ Map ─▶ knz-scene (points) ─▶ knz-render SurfacePresenter ─▶ swapchain
+ (Mutex<Session>)      (RwLock, words)     (own Mutex)
+```
+
+- **One library, shared memory.** A map takes the `Arc<LoadedPackage>` of
+  the package handle it is given, and the package caches its decoded
+  `SceneAssets`: the first map of a package pays the decode, every later
+  one (a view recreated on rotation) reuses it.
+- **The session is never locked by a frame.** `Session::call` ends by
+  publishing what a map draws — the route under guidance, metres walked,
+  the latest position estimate, the blocked assets, the fence — into a
+  `MapBridge`. `knz_map_render_frame` copies from it under a read lock held
+  for a few words. A route being planned cannot delay a frame, and a frame
+  cannot delay a sensor batch. The planned `Route` is kept (shared, not
+  copied) rather than consumed by guidance, so the ribbon is built from it.
+- **Points, not pixels.** `KnzViewport` carries the drawable size in
+  pixels, the scale factor and the logical padding other UI covers. Labels,
+  zoom tiers, framing, gestures and taps are in points and come out the
+  same at 1×, 2× and 3×; `map.frame_route` fits the route into what a
+  half-height bottom sheet leaves free.
+- **Text stays with the platform.** Each frame writes the labels on show —
+  and nothing else — into a caller-owned buffer of 20-byte `KnzLabelAnchor`
+  records, most important first, so a short buffer keeps the landmarks.
+  `map.labels_catalog` maps `label_id` to names, category and icon once.
+  `KnzFrameOut.position` is the blue dot: screen position, accuracy radius,
+  heading, and whether its storey is on show.
+- **Lifecycle is synchronous where the OS demands it.**
+  `knz_map_set_suspended(1)` and `knz_map_detach_surface` wait for the GPU
+  to go idle before they return, the latter then drops the swapchain: iOS
+  kills an app that draws in the background, and Android frees the window
+  when `surfaceDestroyed` returns. Detach is idempotent; device, pipelines
+  and uploaded meshes survive it.
+- **A frame says how soon it wants another.** `pacing` is 0 (idle: pause
+  the display link), 1 (only route chevrons flow: 30 fps) or 2 (camera or
+  storeys animating). Under reduced motion the chevron clock stands still.
+- **The swapchain's format, not ours.** `Renderer::new` takes the colour
+  format. An sRGB format is used as is (`Bgra8UnormSrgb` on Metal renders
+  the same pixels as `Rgba8UnormSrgb`); a linear-only surface gets an sRGB
+  view, or, where the backend has none, sRGB encoding in the fragment
+  shaders. Multisample colour is discarded after the resolve, which keeps
+  it in tile memory on mobile GPUs.
+- **The ABI defends itself** (version 2). Growable structs lead with
+  `struct_size`; out-parameters are zeroed on entry; a null pointer with a
+  length, or a payload above the cap, is refused before a byte is read;
+  a label buffer is size-checked before it is zeroed, bytewise, and need
+  not be aligned. Non-finite gesture and time values are ignored, as is a
+  gesture whose finite values would overflow the view; a viewport outside
+  0.05–64 px/pt or 65 536 pt a side is refused, which also bounds the label
+  grid. An attach that fails for any reason leaves the map with no surface,
+  the previous one included. Panics stop at the boundary.
+
+Not in this layer yet (Block 6 proper): fling momentum, a compass-heading
+fast path, tinting of out-of-service connectors from the bridge's blocked
+list, and measured label sizes from the platform's text stack. Presenting to
+a real `CAMetalLayer` / `ANativeWindow` is compiled for both targets and
+exercised without a surface in tests; its first on-device run is Gate B6.0.
+
 ## Renderer design notes
 
 - **Visibility is index ranges, not shader branches.** Circulation is cut
@@ -163,7 +236,8 @@ ghosting, explode, picking, labels and the ribbon never touch a GPU type.
   GLB, so a hostile stream is a `SceneError::Glb`, never a panic or an
   unbounded allocation. Its tests replay streams from the reference encoder.
 - **No `unsafe`.** Both crates are `#![forbid(unsafe_code)]`; GPU byte views
-  of the vertex structs go through `bytemuck`.
+  of the vertex structs go through `bytemuck`, and a surface arrives from
+  the embedder already made.
 - **Not implemented:** Draco and `KHR_meshopt_compression` are refused with
   a typed `SceneError::UnsupportedExtension`; label text is the platform's
   to draw from the projected anchors.

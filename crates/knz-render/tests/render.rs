@@ -7,11 +7,12 @@
 use std::sync::Arc;
 
 use knz_core::LoadedPackage;
-use knz_render::{render_to_png, render_to_rgba, FrameStats, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
+use knz_render::{render_to_png, render_to_rgba, FrameStats, FrameStatus, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions, SurfacePresenter};
 use knz_scene::camera::{AZIMUTH_3D, TILT_3D};
 use knz_scene::testkit::{self, nodes, StationOptions};
 use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
 
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const W: u32 = 640;
 const H: u32 = 400;
 const BACKDROP: [u8; 3] = [0xf4, 0xf4, 0xf0];
@@ -40,15 +41,24 @@ impl Bench {
         let gpu = acquire(gpu_options)?;
         let package = testkit::open_station(station);
         let assets = Arc::new(SceneAssets::from_package(&package, &SceneOptions::default()).expect("decode"));
-        let (renderer, target) = gpu
-            .validated(|| {
-                let mut renderer = Renderer::new(&gpu, RendererOptions::default());
-                renderer.upload(&gpu, &assets);
-                let target = Offscreen::new(&gpu, W, H, renderer.options().sample_count);
-                (renderer, target)
-            })
-            .expect("pipelines and upload are valid under WebGL2 limits");
+        let (renderer, target) = Self::pipeline(&gpu, &assets, FORMAT);
         Some(Self { gpu, package, assets, renderer, target })
+    }
+
+    fn pipeline(gpu: &Gpu, assets: &SceneAssets, format: wgpu::TextureFormat) -> (Renderer, Offscreen) {
+        gpu.validated(|| {
+            let mut renderer = Renderer::new(gpu, format, RendererOptions::default());
+            renderer.upload(gpu, assets);
+            let target = Offscreen::new(gpu, W, H, format, renderer.options().sample_count);
+            (renderer, target)
+        })
+        .expect("pipelines and upload are valid under WebGL2 limits")
+    }
+
+    /// Rebuilds the renderer and its target for another colour format, on the same device.
+    fn retarget(&mut self, format: wgpu::TextureFormat) {
+        (self.renderer, self.target) = Self::pipeline(&self.gpu, &self.assets, format);
+        assert_eq!(self.renderer.format(), format);
     }
 
     fn scene(&self, mode: ViewMode, active_y: f32) -> Scene {
@@ -133,6 +143,68 @@ fn hero_frame_is_lit_on_an_alabaster_backdrop() {
     assert!(stats.triangles > 5_000);
     assert_eq!(stats.instances as usize, bench.assets.props.instance_count());
     assert!(frame.ghost.is_empty());
+}
+
+/// The hero view with a route, once per colour format, all on one device.
+fn hero_in<const N: usize>(formats: [wgpu::TextureFormat; N]) -> Option<[Vec<u8>; N]> {
+    let mut bench = Bench::new(&StationOptions::v1_2(), &GpuOptions::default())?;
+    let mut scene = bench.scene(ViewMode::Oblique3d, 11.0);
+    scene.set_explode(1.8);
+    scene.set_route(Some(testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+    scene.frame_station();
+    Some(formats.map(|format| {
+        bench.retarget(format);
+        bench.shoot(&mut scene).0
+    }))
+}
+
+#[test]
+fn a_bgra_swapchain_format_shows_the_same_frame_as_rgba() {
+    let Some([rgba, bgra]) = hero_in([wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Bgra8UnormSrgb]) else { return };
+    assert!(count(&rgba, is_route_blue) > 150, "the reference frame shows the route");
+    // Same shaders, same blending, same encoding: only the byte order in memory differs.
+    assert_eq!(differing(&rgba, &bgra, 0), 0, "a CAMetalLayer's format changes no pixel");
+}
+
+#[test]
+fn a_linear_target_is_encoded_by_the_shader() {
+    let Some([srgb, linear]) = hero_in([wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm]) else { return };
+    for (x, y) in [(0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)] {
+        assert!(near(pixel(&linear, x, y), BACKDROP, 1), "the clear colour is encoded too: {:?}", pixel(&linear, x, y));
+    }
+    // Opaque surfaces match to rounding. Antialiased edges and translucent
+    // layers blend encoded values instead of linear light, so they may drift.
+    let total = (W * H) as usize;
+    let off = differing(&srgb, &linear, 2);
+    assert!(off < total / 12, "{off} of {total} pixels differ: an unencoded frame would differ nearly everywhere");
+    assert!(differing(&srgb, &linear, 48) < total / 200, "no pixel is far off");
+    assert!(count(&linear, is_route_blue) > 150, "the route keeps its colour");
+}
+
+#[test]
+fn a_presenter_without_a_surface_skips_frames_and_detaches_any_number_of_times() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 11.0);
+    let frame = scene.snapshot();
+    let mut presenter = SurfacePresenter::new();
+    let mut draw = |presenter: &mut SurfacePresenter| {
+        let (status, stats) = bench.gpu.validated(|| presenter.render_to_surface(&bench.gpu, &mut bench.renderer, &frame)).expect("no validation error");
+        assert_eq!(stats.draw_calls, 0, "a skipped frame submits nothing");
+        status
+    };
+    assert_eq!(draw(&mut presenter), FrameStatus::Skipped);
+
+    // The host may tear down, resize and background a view in any order.
+    presenter.detach_surface(&bench.gpu);
+    presenter.detach_surface(&bench.gpu);
+    presenter.resize(&bench.gpu, 1170, 2532).expect("resizing nothing is not an error");
+    presenter.set_suspended(&bench.gpu, true);
+    presenter.set_suspended(&bench.gpu, true);
+    assert!(presenter.is_suspended() && !presenter.is_attached());
+    assert_eq!(draw(&mut presenter), FrameStatus::Skipped);
+    presenter.set_suspended(&bench.gpu, false);
+    assert_eq!(draw(&mut presenter), FrameStatus::Skipped);
+    assert_eq!(presenter.format(), None);
 }
 
 #[test]

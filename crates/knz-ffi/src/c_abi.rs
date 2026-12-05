@@ -6,7 +6,14 @@
 //!   into `out`: the result on `KNZ_OK`, `{"code", "message"}` otherwise.
 //!   The caller releases it with [`knz_buffer_free`].
 //! * Handles are opaque. A package handle is reference-counted and safe to
-//!   use from any thread; a session handle serialises its own calls.
+//!   use from any thread; a session handle serialises its own calls, and so
+//!   does a map handle, on a lock of its own.
+//! * Every out-parameter is zeroed before anything else happens, so on any
+//!   failure the caller holds nulls and zeroes, never stale or uninitialised
+//!   memory: freeing or ignoring them is always safe.
+//! * Sizes are checked before a byte is read: a payload above
+//!   [`KNZ_MAX_CALL_BYTES`] or an archive above [`KNZ_MAX_PACKAGE_BYTES`] is
+//!   refused, as is a null pointer with a non-zero length.
 //! * Panics never cross the boundary: they are caught and reported as
 //!   `KNZ_PANIC`.
 
@@ -28,6 +35,12 @@ pub const KNZ_VERIFY_FULL: u32 = 0;
 pub const KNZ_VERIFY_INDEX: u32 = 1;
 pub const KNZ_VERIFY_NONE: u32 = 2;
 
+/// Largest archive [`knz_package_open_bytes`] copies. Larger packages are
+/// opened from disk with [`knz_package_open`], which maps them.
+pub const KNZ_MAX_PACKAGE_BYTES: usize = 512 << 20;
+/// Largest JSON payload a `*_call` function reads.
+pub const KNZ_MAX_CALL_BYTES: usize = 16 << 20;
+
 /// An owned byte buffer allocated by this library.
 #[repr(C)]
 pub struct KnzBuffer {
@@ -37,6 +50,8 @@ pub struct KnzBuffer {
 }
 
 impl KnzBuffer {
+    const EMPTY: Self = Self { ptr: std::ptr::null_mut(), len: 0, cap: 0 };
+
     fn from_string(text: String) -> Self {
         let mut bytes = std::mem::ManuallyDrop::new(text.into_bytes());
         Self { ptr: bytes.as_mut_ptr(), len: bytes.len(), cap: bytes.capacity() }
@@ -58,24 +73,79 @@ pub struct KnzSlice {
 pub struct KnzPackage(Package);
 
 /// Opaque session handle.
-pub struct KnzSession(Mutex<Session>);
+pub struct KnzSession {
+    session: Mutex<Session>,
+    /// What the session publishes for maps, reachable without `session`'s lock.
+    #[cfg(feature = "render")]
+    bridge: crate::bridge::MapBridge,
+}
+
+impl KnzSession {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Session> {
+        // A panic in an earlier call poisons the lock but not the data model:
+        // every mutation is applied before results are built.
+        self.session.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Zeroes an out-parameter the caller handed in, if it handed one in.
+fn clear<T>(out: *mut T, zero: T) {
+    if !out.is_null() {
+        // SAFETY: non-null, and writable storage for one `T` per each function's contract.
+        // `write` does not read or drop what was there, which may be uninitialised.
+        unsafe { out.write(zero) };
+    }
+}
 
 fn write(out: *mut KnzBuffer, text: String) {
-    if !out.is_null() {
-        // SAFETY: the caller passed a valid, writable `KnzBuffer` slot (see each function's contract).
-        unsafe { out.write(KnzBuffer::from_string(text)) };
-    }
+    clear(out, KnzBuffer::from_string(text));
+}
+
+fn panicked() -> ApiError {
+    ApiError::new("panic", "internal error in knz-ffi")
 }
 
 /// Runs `body`, converting its result — or a panic — into a status and JSON.
 fn guard(out: *mut KnzBuffer, body: impl FnOnce() -> Result<String, ApiError>) -> KnzStatus {
+    clear(out, KnzBuffer::EMPTY);
     let (status, text) = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(json)) => (KNZ_OK, json),
         Ok(Err(error)) => (KNZ_ERROR, error.to_json()),
-        Err(_) => (KNZ_PANIC, ApiError::new("panic", "internal error in knz-core").to_json()),
+        Err(_) => (KNZ_PANIC, panicked().to_json()),
     };
     write(out, text);
     status
+}
+
+/// Like [`guard`] for a call whose result is not JSON: `out` is written only on failure.
+fn guard_quiet(out: *mut KnzBuffer, body: impl FnOnce() -> Result<(), ApiError>) -> KnzStatus {
+    clear(out, KnzBuffer::EMPTY);
+    let (status, error) = match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(Ok(())) => return KNZ_OK,
+        Ok(Err(error)) => (KNZ_ERROR, error),
+        Err(_) => (KNZ_PANIC, panicked()),
+    };
+    write(out, error.to_json());
+    status
+}
+
+/// A caller's `(pointer, length)` as a slice: empty for a zero length, an
+/// error for a null pointer with a non-zero length or a length above `max`.
+///
+/// # Safety
+/// A non-null `data` is valid for reads of `len` bytes for `'a`.
+unsafe fn bytes_arg<'a>(data: *const u8, len: usize, max: usize, name: &str) -> Result<&'a [u8], ApiError> {
+    if len > max {
+        return Err(ApiError::new("payload_too_large", format!("{name} is {len} bytes; the limit is {max}")));
+    }
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if data.is_null() {
+        return Err(ApiError::new("invalid_argument", format!("{name} is null but its length is {len}")));
+    }
+    // SAFETY: non-null and valid for `len` bytes per this function's contract.
+    Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
 fn null_argument(name: &str) -> ApiError {
@@ -128,6 +198,7 @@ pub extern "C" fn knz_abi_version() -> u32 {
 #[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub unsafe extern "C" fn knz_package_open(path: *const c_char, verify: u32, out_package: *mut *mut KnzPackage, out: *mut KnzBuffer) -> KnzStatus {
+    clear(out_package, std::ptr::null_mut());
     guard(out, || {
         // SAFETY: forwarded from this function's contract.
         let path = unsafe { str_arg(path, "path") }?;
@@ -136,20 +207,26 @@ pub unsafe extern "C" fn knz_package_open(path: *const c_char, verify: u32, out_
 }
 
 /// Opens a package from memory. The bytes are copied once; the caller keeps
-/// ownership of `data`. Prefer [`knz_package_open`] for files on disk.
+/// ownership of `data`. Prefer [`knz_package_open`] for files on disk. An
+/// archive above [`KNZ_MAX_PACKAGE_BYTES`] is refused before it is copied.
 ///
 /// # Safety
 /// `data` must be valid for reads of `len` bytes. `out_package` and `out`
 /// as for [`knz_package_open`].
 #[no_mangle]
 pub unsafe extern "C" fn knz_package_open_bytes(data: *const u8, len: usize, verify: u32, out_package: *mut *mut KnzPackage, out: *mut KnzBuffer) -> KnzStatus {
+    clear(out_package, std::ptr::null_mut());
     guard(out, || {
         if data.is_null() {
             return Err(null_argument("data"));
         }
+        if out_package.is_null() {
+            return Err(null_argument("out_package"));
+        }
+        let verify = verify_arg(verify)?;
         // SAFETY: `data` is valid for `len` bytes per this function's contract.
-        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-        hand_out(Package::from_vec(bytes, verify_arg(verify)?)?, out_package)
+        let bytes = unsafe { bytes_arg(data, len, KNZ_MAX_PACKAGE_BYTES, "data") }?.to_vec();
+        hand_out(Package::from_vec(bytes, verify)?, out_package)
     })
 }
 
@@ -218,7 +295,8 @@ pub unsafe extern "C" fn knz_package_describe(package: *const KnzPackage, what: 
 /// storage for one `KnzBuffer`.
 #[no_mangle]
 pub unsafe extern "C" fn knz_package_glb(package: *const KnzPackage, path: *const c_char, out_slice: *mut KnzSlice, out: *mut KnzBuffer) -> KnzStatus {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), ApiError> {
+    clear(out_slice, KnzSlice { ptr: std::ptr::null(), len: 0, file_offset: 0, aligned: 0 });
+    guard_quiet(out, || {
         // SAFETY: forwarded from this function's contract.
         let package = unsafe { package.as_ref() }.ok_or_else(|| null_argument("package"))?;
         if out_slice.is_null() {
@@ -230,18 +308,7 @@ pub unsafe extern "C" fn knz_package_glb(package: *const KnzPackage, path: *cons
         // SAFETY: non-null, and writable per this function's contract.
         unsafe { out_slice.write(slice) };
         Ok(())
-    }));
-    match result {
-        Ok(Ok(())) => KNZ_OK,
-        Ok(Err(error)) => {
-            write(out, error.to_json());
-            KNZ_ERROR
-        }
-        Err(_) => {
-            write(out, ApiError::new("panic", "internal error in knz-core").to_json());
-            KNZ_PANIC
-        }
-    }
+    })
 }
 
 /// Starts a navigation session pinned to `package`. The session keeps the
@@ -254,7 +321,14 @@ pub unsafe extern "C" fn knz_package_glb(package: *const KnzPackage, path: *cons
 pub unsafe extern "C" fn knz_session_new(package: *const KnzPackage) -> *mut KnzSession {
     // SAFETY: null or live per this function's contract.
     match unsafe { package.as_ref() } {
-        Some(package) => Box::into_raw(Box::new(KnzSession(Mutex::new(Session::new(&package.0))))),
+        Some(package) => {
+            let session = Session::new(&package.0);
+            Box::into_raw(Box::new(KnzSession {
+                #[cfg(feature = "render")]
+                bridge: session.bridge(),
+                session: Mutex::new(session),
+            }))
+        }
         None => std::ptr::null_mut(),
     }
 }
@@ -274,7 +348,7 @@ pub unsafe extern "C" fn knz_session_stage_package(session: *const KnzSession, p
         let session = unsafe { session.as_ref() }.ok_or_else(|| null_argument("session"))?;
         // SAFETY: forwarded from this function's contract.
         let package = unsafe { package.as_ref() }.ok_or_else(|| null_argument("package"))?;
-        let mut session = session.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut session = session.lock();
         let staged = session.stage_package(&package.0);
         Ok(serde_json::json!({ "staged": staged, "fence": session.fence() }).to_string())
     })
@@ -292,7 +366,9 @@ pub unsafe extern "C" fn knz_session_free(session: *mut KnzSession) {
 
 /// Invokes `method` with a JSON `payload` (may be null when `payload_len` is
 /// zero). Methods and their payloads are listed on
-/// [`Session::call`](crate::api::Session::call) and in the header.
+/// [`Session::call`](crate::api::Session::call) and in the header. A null
+/// `payload` with a non-zero length, or a payload above
+/// [`KNZ_MAX_CALL_BYTES`], is refused without being read.
 ///
 /// # Safety
 /// `session` must be a live handle, `method` a NUL-terminated string,
@@ -311,16 +387,9 @@ pub unsafe extern "C" fn knz_session_call(
         let session = unsafe { session.as_ref() }.ok_or_else(|| null_argument("session"))?;
         // SAFETY: forwarded from this function's contract.
         let method = unsafe { str_arg(method, "method") }?;
-        let payload = if payload.is_null() || payload_len == 0 {
-            &[][..]
-        } else {
-            // SAFETY: valid for `payload_len` bytes per this function's contract.
-            unsafe { std::slice::from_raw_parts(payload, payload_len) }
-        };
-        // A panic in an earlier call poisons the lock but not the data model:
-        // every mutation is applied before results are built.
-        let mut session = session.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        session.call(method, payload)
+        // SAFETY: valid for `payload_len` bytes per this function's contract.
+        let payload = unsafe { bytes_arg(payload, payload_len, KNZ_MAX_CALL_BYTES, "payload") }?;
+        session.lock().call(method, payload)
     })
 }
 
@@ -336,6 +405,9 @@ pub unsafe extern "C" fn knz_buffer_free(buffer: KnzBuffer) {
         drop(unsafe { Vec::from_raw_parts(buffer.ptr, buffer.len, buffer.cap) });
     }
 }
+
+#[cfg(feature = "render")]
+pub mod map;
 
 #[cfg(test)]
 mod tests;

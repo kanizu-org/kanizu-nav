@@ -5,15 +5,27 @@
 //! | [`c_abi`] | `c-abi` (default) | anything with a C FFI; header in `include/knz_ffi.h` |
 //! | [`uniffi_api`] | `uniffi` | Swift (staticlib in an XCFramework) and Kotlin (cdylib) |
 //! | [`wasm`] | `wasm` | the web client, via `wasm-pack` |
+//! | `c_abi::map` | `render` | the native map view: `knz_map_*` over a `CAMetalLayer` or an `ANativeWindow` |
 //!
-//! All three are thin shells over [`api`], which speaks JSON for requests
-//! and results and hands out mesh bytes as zero-copy slices. Nothing here
-//! starts a thread, opens a socket or reads a clock: downloads, timers and
-//! text rendering stay on the platform side of the boundary (ADR-02).
+//! The first three are thin shells over [`api`], which speaks JSON for
+//! requests and results and hands out mesh bytes as zero-copy slices.
+//! Nothing in them starts a thread, opens a socket or reads a clock:
+//! downloads, timers and text rendering stay on the platform side of the
+//! boundary (ADR-02).
+//!
+//! `render` links `knz-scene` and `knz-render` into the same library, so a
+//! map shares the package memory and the session state of the code above
+//! rather than a second copy of either. It is the one part that does use
+//! threads: decoding a package's meshes fans out over a few scoped workers
+//! that are joined before the call returns, and the GPU driver keeps its
+//! own. A session reaches its maps through [`bridge`], never the reverse.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod api;
+pub mod bridge;
+#[cfg(feature = "render")]
+pub mod map;
 mod position;
 
 #[cfg(feature = "c-abi")]
@@ -29,4 +41,8 @@ uniffi::setup_scaffolding!();
 pub mod wasm;
 
 /// Bumped on any incompatible change to a binding surface or to the JSON it carries.
-pub const ABI_VERSION: u32 = 1;
+///
+/// * 2 — every C struct that may grow leads with `struct_size`; out-parameters
+///   are zeroed on entry; a null payload with a non-zero length is an error;
+///   `knz_map_*` (feature `render`).
+pub const ABI_VERSION: u32 = 2;

@@ -2,7 +2,7 @@
 //!
 //! ADR-02: Rust never shapes text. It answers *where* a label goes and
 //! *whether it survives decluttering*; the platform (CoreText, Compose, the
-//! DOM) draws the glyphs at the returned pixel. Anchors are projected through
+//! DOM) draws the glyphs at the returned point. Anchors are projected through
 //! the frame's camera, restricted to floors that are on show, gated by a
 //! zoom-dependent tier, and thinned with a screen-space collision pass in
 //! priority order.
@@ -67,11 +67,11 @@ pub fn tier_of(category: PoiCategory) -> u8 {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LabelOptions {
-    /// Collision box the platform reserves per label, in pixels, centred on the anchor.
-    pub box_px: [f32; 2],
-    /// Tier 1 appears below this many metres per pixel.
+    /// Collision box the platform reserves per label, in logical points, centred on the anchor.
+    pub box_pt: [f32; 2],
+    /// Tier 1 appears below this many metres per logical point.
     pub tier1_max_mpp: f32,
-    /// Tier 2 appears below this many metres per pixel.
+    /// Tier 2 appears below this many metres per logical point.
     pub tier2_max_mpp: f32,
     /// Lift of the anchor above its floor, metres.
     pub lift_m: f32,
@@ -79,7 +79,7 @@ pub struct LabelOptions {
 
 impl Default for LabelOptions {
     fn default() -> Self {
-        Self { box_px: [112.0, 26.0], tier1_max_mpp: 0.45, tier2_max_mpp: 0.2, lift_m: 1.2 }
+        Self { box_pt: [112.0, 26.0], tier1_max_mpp: 0.45, tier2_max_mpp: 0.2, lift_m: 1.2 }
     }
 }
 
@@ -87,9 +87,9 @@ impl Default for LabelOptions {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LabelAnchor {
     pub kind: LabelKind,
-    /// Pixels from the left edge.
+    /// Points from the left edge.
     pub x: f32,
-    /// Pixels from the top edge.
+    /// Points from the top edge.
     pub y: f32,
     /// Normalised depth, for platform-side ordering.
     pub depth: f32,
@@ -211,6 +211,7 @@ fn is_occluded(anchor: Vec3, viewer: Vec3, occluders: &[Occluder<'_>]) -> bool {
 }
 
 /// Uniform grid of accepted boxes for the collision pass.
+#[derive(Debug, Clone, Default)]
 struct Grid {
     cell: f32,
     cols: usize,
@@ -219,11 +220,28 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(viewport: [f32; 2], box_px: [f32; 2]) -> Self {
-        let cell = box_px[0].max(box_px[1]).max(8.0);
-        let cols = (viewport[0] / cell).ceil().max(1.0) as usize;
-        let rows = (viewport[1] / cell).ceil().max(1.0) as usize;
-        Self { cell, cols, rows, cells: vec![Vec::new(); cols * rows] }
+    /// Upper bound on the cells of the grid, as for [`SlabMask`]: a viewport
+    /// of any size costs a bounded allocation, in coarser cells.
+    const MAX_CELLS: usize = 65_536;
+
+    /// Empties the grid and sizes it for `viewport`, keeping its allocations.
+    /// A cell is as large as a label box, and larger where the viewport
+    /// would otherwise need more than [`MAX_CELLS`](Self::MAX_CELLS) of them.
+    fn reset(&mut self, viewport: [f32; 2], box_pt: [f32; 2]) {
+        // A side that is not a positive finite number has nothing on it to keep apart.
+        let side = |points: f32| if points.is_finite() { points.max(1.0) } else { 1.0 };
+        let (width, height) = (side(viewport[0]), side(viewport[1]));
+        let dims = |cell: f32| ((width / cell).ceil().max(1.0) as usize, (height / cell).ceil().max(1.0) as usize);
+        let mut cell = box_pt[0].max(box_pt[1]).max(8.0).max((width * height / Self::MAX_CELLS as f32).sqrt());
+        let (mut cols, mut rows) = dims(cell);
+        // Rounding each side up can overshoot the bound the square root aimed at; doubling ends at one cell.
+        while cols.saturating_mul(rows) > Self::MAX_CELLS {
+            cell *= 2.0;
+            (cols, rows) = dims(cell);
+        }
+        (self.cell, self.cols, self.rows) = (cell, cols, rows);
+        self.cells.iter_mut().for_each(Vec::clear);
+        self.cells.resize_with(cols * rows, Vec::new);
     }
 
     fn span(&self, lo: f32, hi: f32, limit: usize) -> (usize, usize) {
@@ -252,6 +270,80 @@ impl Grid {
     }
 }
 
+/// Buffers the label pass reuses from frame to frame.
+#[derive(Debug, Clone, Default)]
+pub struct LabelScratch {
+    /// `(source, x, y, depth)` of every label that takes part in the collision pass.
+    candidates: Vec<(usize, f32, f32, f32)>,
+    grid: Grid,
+}
+
+/// A label that survived decluttering this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibleLabel {
+    /// Index of its [`LabelSource`].
+    pub source: u32,
+    /// Points from the left edge.
+    pub x: f32,
+    /// Points from the top edge.
+    pub y: f32,
+    /// Normalised depth, for platform-side ordering.
+    pub depth: f32,
+    pub tier: u8,
+}
+
+fn max_tier(camera: &CameraSnapshot, options: &LabelOptions) -> u8 {
+    let mpp = camera.metres_per_point();
+    if mpp <= options.tier2_max_mpp {
+        2
+    } else if mpp <= options.tier1_max_mpp {
+        1
+    } else {
+        0
+    }
+}
+
+/// Where one source lands, when its floor is on show.
+struct Placed {
+    x: f32,
+    y: f32,
+    depth: f32,
+    /// Takes part in the collision pass.
+    candidate: bool,
+    occluded: bool,
+}
+
+fn place(
+    source: &LabelSource,
+    camera: &CameraSnapshot,
+    floor_state: &impl Fn(usize) -> Option<f32>,
+    occluders: &[Occluder<'_>],
+    options: &LabelOptions,
+    max_tier: u8,
+    wanted: &impl Fn(&LabelSource) -> bool,
+) -> Option<Placed> {
+    let y_offset = floor_state(source.floor)?;
+    let [w, h] = camera.viewport;
+    let world = source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 };
+    let p = camera.project(world);
+    let mut placed = Placed { x: p.x, y: p.y, depth: p.depth, candidate: false, occluded: false };
+    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= 0.0 && p.x <= w && p.y >= 0.0 && p.y <= h {
+        // A floor tag names its storey from the slab's corner and stays up while the
+        // storey is on show; a POI label is only worth drawing if its subject can be seen.
+        // The viewer's end of the sight line is the anchor's point on the near plane,
+        // which holds for the plan's parallel rays as for a perspective.
+        let hideable = matches!(source.kind, LabelKind::Poi(_)) && !occluders.is_empty();
+        placed.occluded = hideable && is_occluded(world, camera.screen_ray(p.x, p.y).origin, occluders);
+        placed.candidate = !placed.occluded;
+    }
+    Some(placed)
+}
+
+/// Landmarks claim their space first; ties go to the authored priority, then to stable order.
+fn claim_order(sources: &[LabelSource], a: usize, b: usize) -> std::cmp::Ordering {
+    sources[a].tier.cmp(&sources[b].tier).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
+}
+
 /// Projects and declutters. `floor_state(floor)` returns `Some(y_offset)` —
 /// the floor's world offset under the current explosion — when the floor is
 /// on show, `None` when it is cut away or ghosted. `occluders` are the slabs
@@ -268,7 +360,7 @@ pub fn project_labels(
 }
 
 /// [`project_labels`] over the sources `wanted` accepts. A source it turns
-/// down still gets its pixel, but is never `visible` and takes no part in the
+/// down still gets its point, but is never `visible` and takes no part in the
 /// collision pass, so it cannot push a wanted label off the screen.
 pub(crate) fn project_labels_where(
     sources: &[LabelSource],
@@ -278,43 +370,23 @@ pub(crate) fn project_labels_where(
     options: &LabelOptions,
     wanted: impl Fn(&LabelSource) -> bool,
 ) -> Vec<LabelAnchor> {
-    let mpp = camera.metres_per_pixel();
-    let max_tier = if mpp <= options.tier2_max_mpp {
-        2
-    } else if mpp <= options.tier1_max_mpp {
-        1
-    } else {
-        0
-    };
-    let [w, h] = camera.viewport;
+    let max_tier = max_tier(camera, options);
     let mut anchors: Vec<LabelAnchor> = Vec::with_capacity(sources.len());
     let mut candidates: Vec<usize> = Vec::new();
     for (i, source) in sources.iter().enumerate() {
         let mut anchor = LabelAnchor { kind: source.kind, x: 0.0, y: 0.0, depth: 1.0, tier: source.tier, visible: false, occluded: false };
-        if let Some(y_offset) = floor_state(source.floor) {
-            let world = source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 };
-            let p = camera.project(world);
-            anchor.x = p.x;
-            anchor.y = p.y;
-            anchor.depth = p.depth;
-            if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= 0.0 && p.x <= w && p.y >= 0.0 && p.y <= h {
-                // A floor tag names its storey from the slab's corner and stays up while the
-                // storey is on show; a POI label is only worth drawing if its subject can be seen.
-                // The viewer's end of the sight line is the pixel's point on the near plane,
-                // which holds for the plan's parallel rays as for a perspective.
-                let hideable = matches!(source.kind, LabelKind::Poi(_)) && !occluders.is_empty();
-                anchor.occluded = hideable && is_occluded(world, camera.screen_ray(p.x, p.y).origin, occluders);
-                if !anchor.occluded {
-                    candidates.push(i);
-                }
+        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted) {
+            (anchor.x, anchor.y, anchor.depth, anchor.occluded) = (placed.x, placed.y, placed.depth, placed.occluded);
+            if placed.candidate {
+                candidates.push(i);
             }
         }
         anchors.push(anchor);
     }
-    // Landmarks claim their space first; ties go to the authored priority, then to stable order.
-    candidates.sort_by(|&a, &b| sources[a].tier.cmp(&sources[b].tier).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b)));
-    let mut grid = Grid::new(camera.viewport, options.box_px);
-    let (hw, hh) = (options.box_px[0] * 0.5, options.box_px[1] * 0.5);
+    candidates.sort_by(|&a, &b| claim_order(sources, a, b));
+    let mut grid = Grid::default();
+    grid.reset(camera.viewport, options.box_pt);
+    let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
     for i in candidates {
         let a = &mut anchors[i];
         a.visible = grid.try_insert([a.x - hw, a.y - hh, a.x + hw, a.y + hh]);
@@ -322,11 +394,100 @@ pub(crate) fn project_labels_where(
     anchors
 }
 
+/// The labels [`project_labels_where`] would mark visible, and nothing else:
+/// `out` is cleared and filled in claim order — lowest tier first, then
+/// highest priority — so a caller with room for only some of them keeps the
+/// most important by truncating. Nothing proportional to the number of
+/// sources is allocated or returned; `scratch` keeps its buffers between frames.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_visible_labels_where(
+    sources: &[LabelSource],
+    camera: &CameraSnapshot,
+    floor_state: impl Fn(usize) -> Option<f32>,
+    occluders: &[Occluder<'_>],
+    options: &LabelOptions,
+    wanted: impl Fn(&LabelSource) -> bool,
+    scratch: &mut LabelScratch,
+    out: &mut Vec<VisibleLabel>,
+) {
+    out.clear();
+    let max_tier = max_tier(camera, options);
+    let LabelScratch { candidates, grid } = scratch;
+    candidates.clear();
+    for (i, source) in sources.iter().enumerate() {
+        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted).filter(|p| p.candidate) {
+            candidates.push((i, placed.x, placed.y, placed.depth));
+        }
+    }
+    candidates.sort_unstable_by(|a, b| claim_order(sources, a.0, b.0));
+    grid.reset(camera.viewport, options.box_pt);
+    let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
+    for &(i, x, y, depth) in candidates.iter() {
+        if grid.try_insert([x - hw, y - hh, x + hw, y + hh]) {
+            out.push(VisibleLabel { source: i as u32, x, y, depth, tier: sources[i].tier });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::camera::Camera;
     use crate::math::vec3;
+
+    #[test]
+    fn the_collision_grid_is_bounded_whatever_the_viewport() {
+        let mut grid = Grid::default();
+        let box_pt = LabelOptions::default().box_pt;
+        // A phone: one cell per label box, as ever.
+        grid.reset([390.0, 844.0], box_pt);
+        assert_eq!((grid.cell, grid.cols, grid.rows, grid.cells.len()), (112.0, 4, 8, 32));
+        for viewport in [
+            [65_536.0, 65_536.0],
+            [65_000.0, 65_000.0],
+            [8.0e5, 6.0e5],
+            [4.3e9, 844.0],
+            [1.0e38, 1.0e38],
+            [f32::MAX, f32::MAX],
+            [f32::INFINITY, 844.0],
+            [f32::NAN, f32::NAN],
+            [-5.0, 0.0],
+        ] {
+            grid.reset(viewport, box_pt);
+            assert!(grid.cols >= 1 && grid.rows >= 1 && grid.cols * grid.rows <= Grid::MAX_CELLS, "{viewport:?}: {} × {}", grid.cols, grid.rows);
+            assert_eq!(grid.cells.len(), grid.cols * grid.rows, "{viewport:?}");
+            assert!(grid.cell >= 112.0, "{viewport:?}: cell {}", grid.cell);
+            // Boxes anywhere, off the grid included, are placed without a panic; a second on the same spot collides.
+            assert!(grid.try_insert([10.0, 10.0, 122.0, 36.0]), "{viewport:?}");
+            assert!(!grid.try_insert([20.0, 12.0, 132.0, 38.0]), "{viewport:?}");
+            assert!(grid.try_insert([3.0e38, 3.0e38, f32::INFINITY, f32::INFINITY]) || viewport[0].is_nan() || viewport[0] <= 0.0, "{viewport:?}");
+            let _ = grid.try_insert([f32::NAN, f32::NAN, f32::NAN, f32::NAN]);
+        }
+        // Box sizes that are not sizes fall back to the 8 pt floor or to one cell.
+        for box_pt in [[f32::NAN, f32::NAN], [0.0, 0.0], [-3.0, f32::NEG_INFINITY], [f32::INFINITY, 26.0]] {
+            grid.reset([65_536.0, 65_536.0], box_pt);
+            assert!(grid.cols * grid.rows <= Grid::MAX_CELLS && grid.cells.len() == grid.cols * grid.rows, "{box_pt:?}");
+        }
+        // Back on a phone the grid is fine again: the bound coarsens cells, it does not stick.
+        grid.reset([390.0, 844.0], box_pt);
+        assert_eq!((grid.cell, grid.cells.len()), (112.0, 32));
+    }
+
+    #[test]
+    fn a_viewport_of_absurd_size_declutters_without_an_absurd_allocation() {
+        // What a snapshot would hold if a huge viewport ever reached one.
+        let mut cam = camera(80.0);
+        let sources = [source(0, 0.0, 0.0, 0, 0, 1.0), source(1, 2.0, 0.0, 0, 0, 0.5), source(2, 30.0, 20.0, 0, 0, 0.5)];
+        for viewport in [[4.0e9, 4.0e9], [f32::MAX, 844.0], [f32::INFINITY, f32::INFINITY]] {
+            cam.viewport = viewport;
+            let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default());
+            assert_eq!(anchors.len(), sources.len());
+            let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default(), |_| true, &mut scratch, &mut visible);
+            assert!(scratch.grid.cells.len() <= Grid::MAX_CELLS, "{viewport:?}");
+            assert_eq!(visible.len(), anchors.iter().filter(|a| a.visible).count(), "{viewport:?}");
+        }
+    }
 
     fn camera(span: f32) -> CameraSnapshot {
         let mut camera = Camera::new(1000, 800);
@@ -340,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_to_pixels_and_hides_cut_away_floors() {
+    fn projects_to_points_and_hides_cut_away_floors() {
         // 80 m across 800 px: 10 px per metre.
         let cam = camera(80.0);
         let sources = [source(0, 10.0, 5.0, 0, 0, 1.0), source(1, -20.0, 0.0, 1, 0, 1.0)];
@@ -426,7 +587,7 @@ mod tests {
     fn labels_under_an_opaque_upper_slab_are_occluded_until_it_is_cut_away() {
         let mask = slab_with_a_well();
         let slab = [Occluder { mask: &mask, y: 5.0 }];
-        let options = LabelOptions { tier1_max_mpp: 1.0, tier2_max_mpp: 1.0, box_px: [20.0, 10.0], ..LabelOptions::default() };
+        let options = LabelOptions { tier1_max_mpp: 1.0, tier2_max_mpp: 1.0, box_pt: [20.0, 10.0], ..LabelOptions::default() };
         let sources = [
             // Ground floor, under the middle of the slab.
             source(0, -6.0, 0.0, 0, 0, 1.0),
@@ -483,5 +644,28 @@ mod tests {
         let cam = camera(80.0);
         let anchors = project_labels(&[source(0, 500.0, 0.0, 0, 0, 1.0)], &cam, |_| Some(0.0), &[], &LabelOptions::default());
         assert!(!anchors[0].visible);
+    }
+
+    #[test]
+    fn the_visible_only_pass_agrees_with_the_full_pass_and_orders_by_priority() {
+        let cam = camera(80.0);
+        // A 30 × 20 lattice, 4 m apart, tiers and priorities scrambled: most of it collides or is off screen.
+        let sources: Vec<LabelSource> =
+            (0..600u32).map(|i| source(i, (i % 30) as f32 * 4.0 - 60.0, (i / 30) as f32 * 4.0 - 40.0, 0, (i % 3) as u8, (i * 7 % 13) as f32)).collect();
+        let options = LabelOptions { tier1_max_mpp: 1.0, tier2_max_mpp: 1.0, ..LabelOptions::default() };
+        let full = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
+        let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+        for _ in 0..2 {
+            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, &mut scratch, &mut visible);
+            let mut expected: Vec<usize> = (0..sources.len()).filter(|&i| full[i].visible).collect();
+            assert!(expected.len() > 20 && expected.len() < sources.len() / 2, "{} visible", expected.len());
+            expected.sort_by(|&a, &b| claim_order(&sources, a, b));
+            assert_eq!(visible.iter().map(|v| v.source as usize).collect::<Vec<_>>(), expected);
+            for label in &visible {
+                let anchor = full[label.source as usize];
+                assert_eq!((label.x, label.y, label.depth, label.tier), (anchor.x, anchor.y, anchor.depth, anchor.tier));
+            }
+            assert!(visible.windows(2).all(|w| w[0].tier <= w[1].tier), "lowest tier first");
+        }
     }
 }

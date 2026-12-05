@@ -49,6 +49,14 @@ fn vs_route(in: RouteIn) -> RouteVaryings {
     return out;
 }
 
+// What reaches the target. An sRGB target encodes linear light in hardware;
+// a linear one (backdrop.w = 1) stores what it is given, so it is encoded here.
+fn display(color: vec3<f32>) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    let encoded = select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+    return mix(color, encoded, globals.backdrop.w);
+}
+
 fn pin_tint(across: f32) -> vec3<f32> {
     return select(globals.pin_destination.rgb, globals.pin_origin.rgb, across > 0.0);
 }
@@ -74,7 +82,7 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     let disc = 1.0 - smoothstep(0.78 - aa, 0.78 + aa, radius);
     let dot = 1.0 - smoothstep(0.26 - aa, 0.26 + aa, radius);
     let pin = mix(globals.route_casing.rgb, mix(pin_tint(in.across), globals.route_casing.rgb, dot), disc);
-    return vec4<f32>(select(color, pin, edge > 1.5), 1.0);
+    return vec4<f32>(display(select(color, pin, edge > 1.5)), 1.0);
 }
 
 // Pass 1: the ribbon where a slab or wall hides it, as a faint tint.
@@ -86,7 +94,7 @@ fn fs_route_xray(in: RouteVaryings) -> @location(0) vec4<f32> {
     let body = select(1.0 - smoothstep(0.86 - aa, 0.86 + aa, edge), 1.0, is_pin);
     let ahead = step(globals.route_done.w, in.along);
     let color = select(mix(globals.route_done.rgb, globals.route_color.rgb, ahead), pin_tint(in.across), is_pin);
-    return vec4<f32>(color, globals.route_color.w * body);
+    return vec4<f32>(display(color), globals.route_color.w * body);
 }
 
 struct GroundVaryings {
@@ -126,5 +134,5 @@ fn ground_visibility(world: vec3<f32>) -> f32 {
 fn fs_ground(in: GroundVaryings) -> @location(0) vec4<f32> {
     let visibility = ground_visibility(in.world);
     let shade = 1.0 - globals.sun_color.w * globals.params.y * (1.0 - visibility);
-    return vec4<f32>(globals.backdrop.rgb * shade, 1.0);
+    return vec4<f32>(display(globals.backdrop.rgb * shade), 1.0);
 }

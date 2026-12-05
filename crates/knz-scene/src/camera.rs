@@ -33,6 +33,12 @@ pub const FOV_Y_RAD: f32 = 34.0 * std::f32::consts::PI / 180.0;
 const GRAZING_SLOPE: f32 = 0.02;
 /// Spring stiffness (rad/s): ~0.45 s to settle.
 const OMEGA: f32 = 9.0;
+/// The smallest and the largest pinch factor one [`Camera::gesture`] step
+/// may carry. The whole zoom range of a station is a few hundred to one, so
+/// a factor outside this is not a pinch, and near the ends of `f32` it has
+/// no finite reciprocal.
+pub const MIN_ZOOM_STEP: f32 = 1.0e-4;
+pub const MAX_ZOOM_STEP: f32 = 1.0e4;
 
 /// The camera's degrees of freedom.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,6 +71,74 @@ impl Rig {
     }
 }
 
+/// The drawable area a station is shown in.
+///
+/// A swapchain is sized in physical pixels; everything a person points at or
+/// reads — gestures, taps, label boxes, framing margins, zoom tiers — is in
+/// logical points (`pt` on iOS, `dp` on Android), so the same station looks
+/// and behaves the same at 1×, 2× and 3×. The four paddings are the points
+/// covered by chrome on each edge (a status bar, a bottom sheet): framing
+/// keeps its subject inside what is left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub width_px: u32,
+    pub height_px: u32,
+    /// Physical pixels per logical point.
+    pub scale_factor: f32,
+    pub pad_top_pt: f32,
+    pub pad_right_pt: f32,
+    pub pad_bottom_pt: f32,
+    pub pad_left_pt: f32,
+}
+
+impl Viewport {
+    /// The coarsest density taken: 20 logical points to the pixel.
+    pub const MIN_SCALE_FACTOR: f32 = 0.05;
+    /// The finest density taken; phones ship at 1 to 4.
+    pub const MAX_SCALE_FACTOR: f32 = 64.0;
+    /// The longest side taken, and the widest padding, in logical points.
+    /// Everything sized by the view — the label grid, the framing margins —
+    /// is bounded by it.
+    pub const MAX_SIZE_PT: f32 = 65_536.0;
+
+    /// `width_px` × `height_px` at one pixel per point, with no padding.
+    pub fn new(width_px: u32, height_px: u32) -> Self {
+        Self { width_px, height_px, scale_factor: 1.0, pad_top_pt: 0.0, pad_right_pt: 0.0, pad_bottom_pt: 0.0, pad_left_pt: 0.0 }
+    }
+
+    pub fn with_scale_factor(self, scale_factor: f32) -> Self {
+        Self { scale_factor, ..self }
+    }
+
+    pub fn with_padding_pt(self, top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        Self { pad_top_pt: top, pad_right_pt: right, pad_bottom_pt: bottom, pad_left_pt: left, ..self }
+    }
+
+    /// A scale within [`MIN_SCALE_FACTOR`](Self::MIN_SCALE_FACTOR) to
+    /// [`MAX_SCALE_FACTOR`](Self::MAX_SCALE_FACTOR), a size of at most
+    /// [`MAX_SIZE_PT`](Self::MAX_SIZE_PT) points a side, and paddings from
+    /// zero to that many points. A zero width or height is valid (a view
+    /// before layout) and counts as one pixel. Anything else — a NaN, a
+    /// density of `1e-38`, four thousand million pixels across — would turn
+    /// into non-finite view matrices or an allocation sized by the caller.
+    pub fn is_valid(&self) -> bool {
+        // `contains` is false for a NaN.
+        (Self::MIN_SCALE_FACTOR..=Self::MAX_SCALE_FACTOR).contains(&self.scale_factor)
+            && self.size_pt().iter().all(|side| side.is_finite() && *side <= Self::MAX_SIZE_PT)
+            && self.padding_pt().iter().all(|pad| (0.0..=Self::MAX_SIZE_PT).contains(pad))
+    }
+
+    /// Size in logical points.
+    pub fn size_pt(&self) -> [f32; 2] {
+        [self.width_px.max(1) as f32 / self.scale_factor, self.height_px.max(1) as f32 / self.scale_factor]
+    }
+
+    /// `[top, right, bottom, left]`.
+    pub fn padding_pt(&self) -> [f32; 4] {
+        [self.pad_top_pt, self.pad_right_pt, self.pad_bottom_pt, self.pad_left_pt]
+    }
+}
+
 /// Everything a backend or a picker needs about the view for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraSnapshot {
@@ -74,7 +148,7 @@ pub struct CameraSnapshot {
     pub inv_view_proj: Mat4,
     pub eye: Vec3,
     pub target: Vec3,
-    /// Viewport size in pixels.
+    /// Viewport size in logical points.
     pub viewport: [f32; 2],
     pub near: f32,
     pub far: f32,
@@ -84,9 +158,9 @@ pub struct CameraSnapshot {
 /// A point projected to the viewport.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Projected {
-    /// Pixels from the left edge.
+    /// Points from the left edge.
     pub x: f32,
-    /// Pixels from the top edge.
+    /// Points from the top edge.
     pub y: f32,
     /// Normalised depth `0..1` (smaller is nearer).
     pub depth: f32,
@@ -107,7 +181,7 @@ impl CameraSnapshot {
         }
     }
 
-    /// The pick ray through a pixel. `t = 0` is on the near plane, `t = 1` on the far plane.
+    /// The pick ray through a point of the viewport. `t = 0` is on the near plane, `t = 1` on the far plane.
     pub fn screen_ray(&self, px: f32, py: f32) -> Ray {
         let ndc_x = px / self.viewport[0] * 2.0 - 1.0;
         let ndc_y = 1.0 - py / self.viewport[1] * 2.0;
@@ -116,7 +190,8 @@ impl CameraSnapshot {
         Ray::new(near, far - near)
     }
 
-    pub fn metres_per_pixel(&self) -> f32 {
+    /// Metres one logical point covers at the focus plane.
+    pub fn metres_per_point(&self) -> f32 {
         self.rig.span / self.viewport[1]
     }
 }
@@ -125,8 +200,8 @@ impl CameraSnapshot {
 pub struct FrameOptions {
     /// Never zoom in further than this many metres across the viewport height.
     pub min_span: Option<f32>,
-    /// Pixels kept free around the framed points.
-    pub margin_px: Option<f32>,
+    /// Points kept free around the framed points, inside the viewport padding.
+    pub margin_pt: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +210,10 @@ pub struct Camera {
     vel: Rig,
     goal: Rig,
     mode: ViewMode,
+    /// Logical points.
     viewport: [f32; 2],
+    /// Points covered by chrome: `[top, right, bottom, left]`.
+    padding: [f32; 4],
     /// Station footprint `[x0, n0, x1, n1]` the focus point is kept near.
     bounds: [f32; 4],
     max_span: f32,
@@ -145,6 +223,7 @@ pub struct Camera {
 }
 
 impl Camera {
+    /// A camera over `width` × `height` logical points.
     pub fn new(width: u32, height: u32) -> Self {
         let rig = Rig { x: 0.0, n: 0.0, y_m: 0.0, span: 120.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
         Self {
@@ -153,6 +232,7 @@ impl Camera {
             goal: rig,
             mode: ViewMode::Plan2d,
             viewport: [width.max(1) as f32, height.max(1) as f32],
+            padding: [0.0; 4],
             bounds: [-50.0, -50.0, 50.0, 50.0],
             max_span: 400.0,
             scene_center: Vec3::ZERO,
@@ -160,12 +240,27 @@ impl Camera {
         }
     }
 
-    pub fn set_viewport(&mut self, width: u32, height: u32) {
-        self.viewport = [width.max(1) as f32, height.max(1) as f32];
+    /// Adopts the size in points and the padding. An invalid viewport
+    /// (see [`Viewport::is_valid`]) changes nothing and returns false.
+    pub fn set_viewport(&mut self, viewport: Viewport) -> bool {
+        if !viewport.is_valid() {
+            return false;
+        }
+        self.viewport = viewport.size_pt();
+        self.padding = viewport.padding_pt();
+        true
     }
 
+    /// Size in logical points.
     pub fn viewport(&self) -> [f32; 2] {
         self.viewport
+    }
+
+    /// Centre of the area the padding leaves free, as an offset from the
+    /// viewport centre in points.
+    fn free_centre_offset(&self) -> [f32; 2] {
+        let [top, right, bottom, left] = self.padding;
+        [(left - right) * 0.5, (top - bottom) * 0.5]
     }
 
     /// Adopts the station's world bounds: pan limits, zoom limit, clip range.
@@ -276,24 +371,31 @@ impl Camera {
             v_hi = v_hi.max(v);
             bounds.grow(vec3(east, north, up));
         }
-        // Focus at the mid elevation, placed so the screen-space extent is centred.
+        // Focus at the mid elevation, placed so the screen-space extent is
+        // centred in the area the padding leaves free.
         let up = bounds.center().z;
         let (u_mid, v_mid) = ((u_lo + u_hi) * 0.5, (v_lo + v_hi) * 0.5);
-        let f_mid = (v_mid - up * explode * tilt.sin()) / tilt.cos().max(0.2);
-        let (east, north) = (cos_a * u_mid - sin_a * f_mid, sin_a * u_mid + cos_a * f_mid);
-        let margin = options.margin_px.unwrap_or(56.0);
-        let free_h = (self.viewport[1] - margin * 2.0).max(120.0);
-        let free_w = (self.viewport[0] - margin * 2.0).max(120.0);
+        let margin = options.margin_pt.unwrap_or(56.0);
+        let [top, right, bottom, left] = self.padding;
+        let free_h = (self.viewport[1] - top - bottom - margin * 2.0).max(120.0);
+        let free_w = (self.viewport[0] - left - right - margin * 2.0).max(120.0);
+        let [off_x, off_y] = self.free_centre_offset();
         let span_v = (v_hi - v_lo) / free_h * self.viewport[1];
         let span_h = (u_hi - u_lo) / free_w * self.viewport[1];
         let min_span = options.min_span.unwrap_or(34.0);
-        self.fly_to(Some(east), Some(north), Some(up), Some(span_v.max(span_h).max(min_span)), None, None);
+        let span = self.clamp_span(span_v.max(span_h).max(min_span));
+        let mpp = span / self.viewport[1];
+        let f_mid = (v_mid + off_y * mpp - up * explode * tilt.sin()) / tilt.cos().max(0.2);
+        let u_focus = u_mid - off_x * mpp;
+        let (east, north) = (cos_a * u_focus - sin_a * f_mid, sin_a * u_focus + cos_a * f_mid);
+        self.fly_to(Some(east), Some(north), Some(up), Some(span), None, None);
         if self.mode != ViewMode::Oblique3d {
             return;
         }
         // Perspective enlarges whatever is nearer than the focus, so the
         // orthographic fit above is only a first guess: refine it against the
         // real projection of the goal pose.
+        let (centre_x, centre_y) = (self.viewport[0] * 0.5 + off_x, self.viewport[1] * 0.5 + off_y);
         for _ in 0..4 {
             let mut probe = self.clone();
             probe.cur = probe.goal;
@@ -311,8 +413,8 @@ impl Camera {
             }
             let goal = self.goal;
             let mpp = goal.span / self.viewport[1];
-            let du = ((x0 + x1) * 0.5 - self.viewport[0] * 0.5) * mpp;
-            let df = -((y0 + y1) * 0.5 - self.viewport[1] * 0.5) * mpp / tilt.cos().max(0.2);
+            let du = ((x0 + x1) * 0.5 - centre_x) * mpp;
+            let df = -((y0 + y1) * 0.5 - centre_y) * mpp / tilt.cos().max(0.2);
             let scale = ((x1 - x0) / free_w).max((y1 - y0) / free_h).clamp(0.25, 4.0);
             self.fly_to(
                 Some(goal.x + cos_a * du - sin_a * df),
@@ -340,8 +442,57 @@ impl Camera {
         }
     }
 
-    /// Direct manipulation: drag the map by a screen-space delta in pixels.
-    pub fn pan_pixels(&mut self, dx: f32, dy: f32) {
+    /// Runs one step of direct manipulation and keeps what it did only if
+    /// every value of the rig came out finite. A finite input can still
+    /// overflow on the way (a drag of `3e38` points, times metres per point):
+    /// such a step is undone whole, and the view stays where it was.
+    fn checked(&mut self, step: impl FnOnce(&mut Self)) {
+        let before = (self.cur, self.vel, self.goal);
+        step(self);
+        let finite = |rig: &Rig| rig.values().iter().all(|v| v.is_finite());
+        if !(finite(&self.cur) && finite(&self.vel) && finite(&self.goal)) {
+            (self.cur, self.vel, self.goal) = before;
+        }
+    }
+
+    /// One step of a touch gesture, all of it in logical points and radians:
+    /// drag by `(pan_dx, pan_dy)`, pinch by `zoom` about the centroid
+    /// `(cx, cy)` (`> 1` zooms in, `1` leaves the zoom alone), twist by
+    /// `d_azimuth` and tilt by `d_tilt`. A step is ignored whole when any
+    /// value is not finite, when `zoom` is outside
+    /// [`MIN_ZOOM_STEP`]`..=`[`MAX_ZOOM_STEP`], or when applying it would
+    /// leave the rig with a value that is not finite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gesture(&mut self, cx: f32, cy: f32, pan_dx: f32, pan_dy: f32, zoom: f32, d_azimuth: f32, d_tilt: f32) {
+        // The range also keeps `1.0 / zoom` finite: a subnormal zoom has no reciprocal.
+        if ![cx, cy, pan_dx, pan_dy, zoom, d_azimuth, d_tilt].iter().all(|v| v.is_finite()) || !(MIN_ZOOM_STEP..=MAX_ZOOM_STEP).contains(&zoom) {
+            return;
+        }
+        self.checked(|camera| {
+            // The unchecked halves: one that goes wrong must take the whole step with it, not only itself.
+            if pan_dx != 0.0 || pan_dy != 0.0 {
+                camera.pan_unchecked(pan_dx, pan_dy);
+            }
+            if zoom != 1.0 {
+                camera.zoom_unchecked(1.0 / zoom, cx, cy);
+            }
+            if d_azimuth != 0.0 || d_tilt != 0.0 {
+                camera.orbit(d_azimuth, d_tilt);
+            }
+        });
+    }
+
+    /// Direct manipulation: drag the map by a screen-space delta in points.
+    /// A delta that is not finite, or too large to place the focus at a
+    /// finite point, is ignored.
+    pub fn pan_points(&mut self, dx: f32, dy: f32) {
+        if !(dx.is_finite() && dy.is_finite()) {
+            return;
+        }
+        self.checked(|camera| camera.pan_unchecked(dx, dy));
+    }
+
+    fn pan_unchecked(&mut self, dx: f32, dy: f32) {
         let mpp = self.cur.span / self.viewport[1];
         let (sin_a, cos_a) = self.cur.azimuth.sin_cos();
         let forward = dy * mpp / self.cur.tilt.cos().max(0.35);
@@ -355,7 +506,7 @@ impl Camera {
         self.vel.n = 0.0;
     }
 
-    /// Where the pick ray through pixel `(px, py)` meets the focus plane, as
+    /// Where the pick ray through point `(px, py)` meets the focus plane, as
     /// `(east, north)`. `None` when the ray runs along the plane or away from
     /// it (a cursor at or above the horizon).
     fn focus_plane_point(&self, px: f32, py: f32) -> Option<[f32; 2]> {
@@ -369,8 +520,18 @@ impl Camera {
     }
 
     /// Direct manipulation: zoom by `factor` (`< 1` zooms in) keeping the
-    /// focus-plane point under pixel `(px, py)` fixed, whatever the lens.
+    /// focus-plane point under `(px, py)` fixed, whatever the lens. The span
+    /// stays within its limits whatever the factor; a factor that is not
+    /// positive and finite, or a cursor too far off to keep the focus at a
+    /// finite point, is ignored.
     pub fn zoom_about(&mut self, factor: f32, px: f32, py: f32) {
+        if !(factor.is_finite() && factor > 0.0 && px.is_finite() && py.is_finite()) {
+            return;
+        }
+        self.checked(|camera| camera.zoom_unchecked(factor, px, py));
+    }
+
+    fn zoom_unchecked(&mut self, factor: f32, px: f32, py: f32) {
         let before = self.cur.span;
         let after = self.clamp_span(before * factor);
         if after == before {
@@ -395,7 +556,7 @@ impl Camera {
             None => {
                 let (ox, oy) = (px - self.viewport[0] * 0.5, py - self.viewport[1] * 0.5);
                 let k = 1.0 - after / before;
-                self.pan_pixels(-ox * k * (before / after), -oy * k * (before / after));
+                self.pan_unchecked(-ox * k * (before / after), -oy * k * (before / after));
             }
         }
     }
@@ -573,7 +734,7 @@ mod tests {
         let before = camera.snapshot(1.0);
         let grabbed = vec3(3.0, 0.0, -4.0);
         let start = before.project(grabbed);
-        camera.pan_pixels(37.0, -22.0);
+        camera.pan_points(37.0, -22.0);
         let after = camera.snapshot(1.0).project(grabbed);
         assert!((after.x - start.x - 37.0).abs() < 0.05 && (after.y - start.y + 22.0).abs() < 0.05, "{start:?} → {after:?}");
     }
@@ -640,6 +801,194 @@ mod tests {
         for p in points {
             let s = snap.project(vec3(p.x, p.y * 1.8, p.z));
             assert!(s.x > 20.0 && s.x < 1260.0 && s.y > 20.0 && s.y < 780.0, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn framing_keeps_every_point_above_a_half_height_bottom_sheet() {
+        let points = [vec3(-60.0, 0.0, 30.0), vec3(80.0, 10.0, -45.0), vec3(10.0, -5.0, 0.0)];
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = Camera::new(390, 844);
+            // A status bar on top, a route sheet over the lower half.
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(47.0, 0.0, 422.0, 0.0)));
+            camera.set_mode(mode);
+            camera.frame_points(&points, 1.4, FrameOptions { min_span: None, margin_pt: Some(16.0) });
+            settle(&mut camera);
+            let snap = camera.snapshot(1.4);
+            let (mut top, mut bottom, mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            for p in points {
+                let s = snap.project(vec3(p.x, p.y * 1.4, p.z));
+                assert!(s.x > 8.0 && s.x < 382.0 && s.y > 47.0 + 8.0 && s.y < 422.0 - 8.0, "{mode:?}: {s:?} is under the chrome");
+                (top, bottom, left, right) = (top.min(s.y), bottom.max(s.y), left.min(s.x), right.max(s.x));
+            }
+            // Centred in the free area, not in the viewport.
+            assert!(((top + bottom) * 0.5 - (47.0 + 422.0) * 0.5).abs() < 6.0, "{mode:?}: vertical centre {}", (top + bottom) * 0.5);
+            assert!(((left + right) * 0.5 - 195.0).abs() < 6.0, "{mode:?}: horizontal centre {}", (left + right) * 0.5);
+        }
+    }
+
+    #[test]
+    fn a_denser_screen_changes_nothing_measured_in_points() {
+        let rig = |viewport: Viewport| {
+            let mut camera = Camera::new(1, 1);
+            assert!(camera.set_viewport(viewport));
+            camera.set_mode(ViewMode::Oblique3d);
+            camera.frame_points(&[vec3(-60.0, 0.0, 30.0), vec3(80.0, 10.0, -45.0)], 1.0, FrameOptions::default());
+            camera.snap();
+            camera.gesture(120.0, 300.0, 14.0, -9.0, 1.25, 0.2, -0.1);
+            camera
+        };
+        let (one, three) = (rig(Viewport::new(393, 852)), rig(Viewport::new(1179, 2556).with_scale_factor(3.0)));
+        assert_eq!(one.viewport(), three.viewport());
+        assert_eq!(one.rig(), three.rig());
+        let (a, b) = (one.snapshot(1.0), three.snapshot(1.0));
+        assert_eq!(a.metres_per_point(), b.metres_per_point());
+        assert_eq!(a.project(vec3(10.0, 3.0, -4.0)), b.project(vec3(10.0, 3.0, -4.0)));
+    }
+
+    #[test]
+    fn invalid_viewports_and_non_finite_gestures_are_no_ops() {
+        let mut camera = Camera::new(800, 600);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.snap();
+        for bad in [
+            Viewport::new(800, 600).with_scale_factor(f32::NAN),
+            Viewport::new(800, 600).with_scale_factor(0.0),
+            Viewport::new(800, 600).with_scale_factor(f32::INFINITY),
+            Viewport::new(800, 600).with_padding_pt(0.0, f32::NAN, 0.0, 0.0),
+            Viewport::new(800, 600).with_padding_pt(-1.0, 0.0, 0.0, 0.0),
+        ] {
+            assert!(!camera.set_viewport(bad), "{bad:?}");
+        }
+        assert_eq!(camera.viewport(), [800.0, 600.0]);
+        // A zero-sized view (before layout) is a one-point viewport, never a division by zero.
+        assert!(camera.set_viewport(Viewport::new(0, 0).with_scale_factor(2.0)));
+        assert_eq!(camera.viewport(), [0.5, 0.5]);
+        assert!(camera.set_viewport(Viewport::new(800, 600)));
+
+        let before = (camera.rig(), camera.goal());
+        for i in 0..7 {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut args = [400.0, 300.0, 5.0, 5.0, 1.1, 0.1, 0.1];
+                args[i] = bad;
+                camera.gesture(args[0], args[1], args[2], args[3], args[4], args[5], args[6]);
+            }
+        }
+        camera.gesture(400.0, 300.0, 5.0, 5.0, 0.0, 0.1, 0.1);
+        camera.gesture(400.0, 300.0, 5.0, 5.0, -2.0, 0.1, 0.1);
+        assert_eq!((camera.rig(), camera.goal()), before, "a bad step is ignored whole");
+        // The identity step moves nothing either; a real one does.
+        camera.gesture(400.0, 300.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        assert_eq!((camera.rig(), camera.goal()), before);
+        camera.gesture(400.0, 300.0, 12.0, 0.0, 2.0, 0.3, 0.0);
+        let after = camera.rig();
+        assert!((after.span - before.0.span * 0.5).abs() < 1e-3 && (after.azimuth - before.0.azimuth - 0.3).abs() < 1e-4, "{after:?}");
+    }
+
+    #[test]
+    fn extreme_finite_viewports_are_refused_before_they_size_anything() {
+        let mut camera = Camera::new(800, 600);
+        for bad in [
+            // 1e38 points a pixel: the size in points overflows to infinity.
+            Viewport::new(800, 600).with_scale_factor(1e-38),
+            // Finite, and 800 000 points across.
+            Viewport::new(800, 600).with_scale_factor(1e-3),
+            Viewport::new(800, 600).with_scale_factor(0.049),
+            Viewport::new(800, 600).with_scale_factor(64.5),
+            Viewport::new(800, 600).with_scale_factor(-1.0),
+            Viewport::new(800, 600).with_scale_factor(f32::MIN_POSITIVE),
+            // Four thousand million pixels, at any density on offer.
+            Viewport::new(u32::MAX, 600),
+            Viewport::new(800, u32::MAX).with_scale_factor(64.0),
+            Viewport::new(65_537, 600),
+            Viewport::new(800, 600).with_padding_pt(0.0, 0.0, 3e38, 0.0),
+            Viewport::new(800, 600).with_padding_pt(0.0, 65_537.0, 0.0, 0.0),
+        ] {
+            assert!(!bad.is_valid(), "{bad:?}");
+            assert!(!camera.set_viewport(bad), "{bad:?}");
+            assert_eq!(camera.viewport(), [800.0, 600.0], "{bad:?} changed nothing");
+        }
+        // The ends of the range are in it, and what they give is finite.
+        for good in [
+            Viewport::new(3_276, 3_276).with_scale_factor(Viewport::MIN_SCALE_FACTOR),
+            Viewport::new(65_536, 65_536),
+            Viewport::new(1, 1).with_scale_factor(Viewport::MAX_SCALE_FACTOR),
+            Viewport::new(0, 0).with_scale_factor(Viewport::MAX_SCALE_FACTOR),
+            Viewport::new(800, 600).with_padding_pt(65_536.0, 65_536.0, 65_536.0, 65_536.0),
+        ] {
+            assert!(camera.set_viewport(good), "{good:?}");
+            assert!(camera.viewport().iter().all(|side| side.is_finite() && *side > 0.0 && *side <= Viewport::MAX_SIZE_PT), "{:?}", camera.viewport());
+            camera.frame_points(&[vec3(-60.0, 0.0, 30.0), vec3(80.0, 10.0, -45.0)], 1.0, FrameOptions::default());
+            camera.snap();
+            let snap = camera.snapshot(1.0);
+            assert!(snap.rig.values().iter().all(|v| v.is_finite()), "{good:?}: {:?}", snap.rig);
+            assert!(snap.view_proj.project(vec3(1.0, 2.0, 3.0)).iter().all(|v| v.is_finite()), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn extreme_finite_gestures_never_leave_the_rig_non_finite() {
+        let finite = |camera: &Camera| {
+            let (rig, goal) = (camera.rig(), camera.goal());
+            assert!(rig.values().iter().chain(goal.values().iter()).all(|v| v.is_finite()), "{rig:?} → {goal:?}");
+            let snap = camera.snapshot(1.5);
+            let p = snap.project(vec3(3.0, 1.0, -4.0));
+            assert!(p.x.is_finite() && p.y.is_finite() && p.depth.is_finite(), "{p:?}");
+        };
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = Camera::new(390, 844);
+            camera.set_mode(mode);
+            camera.snap();
+            let before = (camera.rig(), camera.goal());
+            // A zoom with no finite reciprocal, and ones far outside any pinch: ignored whole, pan included.
+            for zoom in [1e-40, f32::MIN_POSITIVE, 1e-38, 9.9e-5, 1.01e4, 3e38, f32::MAX] {
+                camera.gesture(195.0, 422.0, 5.0, 5.0, zoom, 0.1, 0.1);
+                assert_eq!((camera.rig(), camera.goal()), before, "{mode:?}: zoom {zoom:e}");
+            }
+            // A drag across the galaxy: where it is still a number of metres it stops at the edge of the station.
+            for (dx, dy) in [(3e38, 0.0), (0.0, -3e38), (3e38, 3e38), (f32::MAX, f32::MIN)] {
+                let mut dragged = camera.clone();
+                dragged.gesture(195.0, 422.0, dx, dy, 1.0, 0.2, 0.0);
+                dragged.pan_points(dx, dy);
+                finite(&dragged);
+                let (rig, [x0, n0, x1, n1]) = (dragged.rig(), dragged.bounds);
+                assert!(rig.x >= x0 - 20.0 && rig.x <= x1 + 20.0 && rig.n >= n0 - 20.0 && rig.n <= n1 + 20.0, "{mode:?}: pan ({dx:e}, {dy:e}) → {rig:?}");
+            }
+            // On a view of a few points a metre is many of them, and the same drag overflows on the way
+            // to metres (∞ east, ∞ north, and their difference): undone whole, the twist it came with too.
+            let mut small = camera.clone();
+            assert!(small.set_viewport(Viewport::new(40, 40)));
+            let held = (small.rig(), small.goal());
+            small.gesture(20.0, 20.0, 3e38, 3e38, 1.0, 0.2, 0.0);
+            assert_eq!((small.rig(), small.goal()), held, "{mode:?}: an overflowing step is ignored whole");
+            small.pan_points(3e38, 3e38);
+            small.gesture(20.0, 20.0, f32::MAX, f32::MAX, 2.0, 0.0, 0.1);
+            finite(&small);
+            assert_eq!((small.rig(), small.goal()), held, "{mode:?}");
+            // A centroid light-years off the screen: the zoom may land or not, the rig stays finite.
+            for (cx, cy) in [(3e38, 422.0), (195.0, -3e38), (f32::MAX, f32::MAX)] {
+                camera.gesture(cx, cy, 0.0, 0.0, 1.5, 0.0, 0.0);
+                camera.zoom_about(0.7, cx, cy);
+                finite(&camera);
+            }
+            // Large but representable drags clamp to the station; the ends of the zoom range clamp to the span limits.
+            camera.gesture(195.0, 422.0, 1e30, -1e30, 1.0, 0.0, 0.0);
+            finite(&camera);
+            camera.gesture(195.0, 422.0, 0.0, 0.0, MAX_ZOOM_STEP, 0.0, 0.0);
+            assert_eq!(camera.rig().span, MIN_SPAN_M);
+            camera.gesture(195.0, 422.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
+            assert_eq!(camera.rig().span, camera.max_span);
+            finite(&camera);
+            for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+                let held = (camera.rig(), camera.goal());
+                camera.zoom_about(bad, 195.0, 422.0);
+                camera.zoom_about(0.5, bad * 0.0 + f32::NAN, 422.0);
+                camera.pan_points(f32::NAN, 1.0);
+                camera.pan_points(1.0, f32::INFINITY);
+                assert_eq!((camera.rig(), camera.goal()), held);
+            }
+            settle(&mut camera);
+            finite(&camera);
         }
     }
 }

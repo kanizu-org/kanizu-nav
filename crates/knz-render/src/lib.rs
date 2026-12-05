@@ -24,15 +24,21 @@
 //! buffers only, no base vertex or first instance, index-only index buffers —
 //! and [`Gpu::headless`] requests exactly those limits by default, so a
 //! frame that renders here without a validation error renders on WebGL2.
+//!
+//! A frame goes to an [`Offscreen`] target (tests, tools) or, through a
+//! [`SurfacePresenter`], to a swapchain the host owns. The colour format is
+//! the target's, not this crate's: a [`Renderer`] is built for
+//! `Rgba8UnormSrgb`, `Bgra8UnormSrgb` or whatever else the surface speaks.
 
 #![forbid(unsafe_code)]
 
 mod gpu;
 pub mod png;
 mod renderer;
+mod surface;
 
 pub use gpu::{Gpu, GpuOptions, RenderError};
 pub use renderer::{
-    render_to_png, render_to_rgba, Attachments, FrameStats, Offscreen, Renderer, RendererOptions, UploadStats, COLOR_FORMAT, MESH_WGSL, OVERLAY_WGSL, SHADERS,
-    SHADOW_WGSL,
+    render_to_png, render_to_rgba, Attachments, FrameStats, Offscreen, Renderer, RendererOptions, UploadStats, MESH_WGSL, OVERLAY_WGSL, SHADERS, SHADOW_WGSL,
 };
+pub use surface::{FrameStatus, SurfacePresenter};

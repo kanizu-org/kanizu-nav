@@ -14,6 +14,8 @@ use knz_scene::camera::{AZIMUTH_3D, TILT_3D};
 use knz_scene::testkit::{self, nodes, StationOptions};
 use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
 
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut out = None;
     let mut station = StationOptions::v1_2();
@@ -39,10 +41,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let gpu = Gpu::headless(&GpuOptions::default())?;
     println!("adapter: {}", gpu.describe());
-    let mut renderer = Renderer::new(&gpu, RendererOptions::default());
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
     let upload = renderer.upload(&gpu, &assets);
     println!("uploaded {} meshes, {:.2} MiB", upload.meshes, upload.mib());
-    let target = Offscreen::new(&gpu, width, height, renderer.options().sample_count);
+    let target = Offscreen::new(&gpu, width, height, FORMAT, renderer.options().sample_count);
 
     let mut shoot = |name: &str, scene: &mut Scene| -> Result<FrameStats, Box<dyn Error>> {
         scene.settle();

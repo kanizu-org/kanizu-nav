@@ -14,7 +14,7 @@ This document locks the core architectural decisions for **Sta.Navi (ステナ�
 
 | ID | Decision | Status | Primary Gate / Invariant |
 |---|---|---|---|
-| **ADR-01** | Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`@base-ui/react` + CSS Tokens) over Shared Rust Core | **Accepted** | Combined `knz-ffi` staticlib `< 6 MB` (`< 15 MB` iOS App Clip ready) |
+| **ADR-01** | Thin Native UI (`SwiftUI` + `Jetpack Compose`) + `React/TS` Web (`@base-ui/react` + CSS Tokens) over Shared Rust Core | **Accepted** | Linked `knz-ffi` library: core `<= 2.0 MB`, core + renderer `< 6.0 MB` (`< 15 MB` iOS App Clip ready) |
 | **ADR-02** | Platform Owns I/O & CJK Text Shaping; Rust Owns Compute | **Accepted** | Sync `< 5 ms` FFI (no `tokio` on mobile); `Arc`-pinned immutable `<sha256>.knznav` |
 | **ADR-03** | Unified Rust `wgpu` 2D/3D Indoor Renderer (`knz-scene` Split + Week-4 Kill Gate) | **Accepted** | `>= 50 fps p50`, `<= 25 ms p95`, `< 800 ms` cold open on mid-range Android; Plan B = Metal + Filament |
 | **ADR-04** | CDN-Served Static Snapshots & `v0200 → vNext` Strangler Gateway | **Accepted** | `< 1 m` RMS Helmert CI gate; zero per-user location upload; survives upstream API downtime |
@@ -39,12 +39,27 @@ Sta.Navi must ship as both a polished standalone commuter app and an embeddable 
   3. `KanizuNavUI` *(optional)* — turnkey search bar, floor pill switcher, route bottom sheet, step-free toggle, and turn-by-turn cards that host apps can adopt or replace with their own UI.
 - **Single Combined Native Binary (`knz-ffi`):**
   - Export all Rust subsystems through one combined `knz-ffi` static library (`XCFramework` on iOS, single JNI `.so` per ABI on Android, `wasm-bindgen` module on Web) to avoid duplicate Rust standard-library / allocator overhead across crates.
-  - **Hard binary size gate:** `< 6 MB` per architecture for `knz-ffi`, keeping total embeddable footprint comfortably **`< 15 MB` iOS App Clip ready**.
+  - **Hard binary size gate, two linked budgets per architecture** (amended before Block 6; see below):
+    - **core** (`KanizuNavCore`: packages, routing, search, guidance, positioning) **`<= 2.0 MB`**, with or without the UniFFI scaffolding;
+    - **core + renderer** (`KanizuNavCore` + `KanizuNavMap`, `knz-ffi` feature `render`) **`< 6.0 MB`**, with or without the UniFFI scaffolding.
+  - Both keep the total embeddable footprint comfortably **`< 15 MB` iOS App Clip ready**; that gate is unchanged.
+
+#### Amendment — what the size gate measures (pre-Block 6)
+The gate was first written against the stripped static library (`libknz_ffi.a < 6 MB`). That number stopped meaning anything once the renderer joined the library: a static archive holds every object file of every dependency before the linker has discarded what nothing calls, so `wgpu` alone puts tens of megabytes into the archive that never reach an app. The gate now measures what a client ships — the **linked, stripped shared library** (`libknz_ffi.so`; the linked image is likewise what an iOS binary grows by) — and splits the one budget in two, so that the renderer's allowance cannot hide growth in a core that route-only hosts link without it:
+
+| Build (`crates/knz-ffi/size-gate.sh`) | Budget, linked and stripped |
+|---|---|
+| core (`c-abi`) | `<= 2.0 MB` |
+| core + `uniffi` | `<= 2.0 MB` |
+| core + `render` | `< 6.0 MB` |
+| core + `render` + `uniffi` | `< 6.0 MB` |
+
+The script prints the stripped static-archive size beside each result for information only. The renderer is an opt-in Cargo feature of the same `knz-ffi` crate, not a second library: one binary, one copy of the Rust runtime and of `knz-core`, as decided above.
 
 ### Consequences
 - Host apps can adopt only `KanizuNavCore` or `KanizuNavCore` + `KanizuNavMap` without pulling in opinionated UI components.
 - All routing rules, barrier-free invariants, and coordinate transforms execute identically across iOS, Android, and Web.
-- Binary size budgets are enforced continuously in CI on release builds (`lto = true`, `codegen-units = 1`, `opt-level = "z"` where appropriate).
+- Binary size budgets are enforced continuously in CI on release builds (`lto = true`, `codegen-units = 1`, `opt-level = "z"` where appropriate: `wgpu` and `naga`, which are large and off the per-frame path).
 
 ---
 

@@ -6,9 +6,11 @@
 //! pick index and label sources. Built once on a background queue, then shared
 //! behind an `Arc` by the [`Scene`](crate::scene::Scene) state machine.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use knz_core::package::levels::{GroupIdx, LevelIdx};
+use knz_core::package::poi::PoiIdx;
 use knz_core::package::LoadedPackage;
 
 use crate::circulation::{synthesize, CirculationSpec};
@@ -103,6 +105,15 @@ pub struct SceneAssets {
     pub props: PropInstances,
     pub pick: PickIndex,
     pub labels: Vec<LabelSource>,
+    /// Stable id of every POI of the package, indexed by [`PoiIdx`]: what a
+    /// tap on a [`LabelKind::Poi`] label resolves to.
+    pub poi_ids: Vec<String>,
+    /// The POI that stands for a unit polygon, by `(floor, feature)`.
+    pub unit_pois: HashMap<(usize, u32), PoiIdx>,
+    /// The unit polygon each POI names, as `(floor, feature)` and indexed by
+    /// [`PoiIdx`]. `None` for a point POI (a gate, an exit), which has no
+    /// polygon of its own, and for a unit that has no mesh.
+    pub poi_units: Vec<Option<(usize, u32)>>,
     /// World bounds of all geometry at explode factor 1.
     pub bounds: Aabb,
     pub palette: Palette,
@@ -361,6 +372,22 @@ impl SceneAssets {
             }
         }
 
+        // A tap on a unit resolves to the most prominent visible POI that names it.
+        let mut unit_pois: HashMap<(usize, u32), PoiIdx> = HashMap::new();
+        let all_pois = pkg.pois().all();
+        let poi_units: Vec<Option<(usize, u32)>> = all_pois
+            .iter()
+            .map(|poi| poi.unit_id.as_deref().and_then(|id| floors.iter().enumerate().find_map(|(f, floor)| Some((f, floor.features.find(id)?)))))
+            .collect();
+        for (i, poi) in all_pois.iter().enumerate().filter(|(_, poi)| !poi.hidden) {
+            let Some(unit) = poi_units[i] else { continue };
+            let holder = unit_pois.entry(unit).or_insert(i as PoiIdx);
+            if poi.priority > all_pois[*holder as usize].priority {
+                *holder = i as PoiIdx;
+            }
+        }
+        let poi_ids = all_pois.iter().map(|poi| poi.id.clone()).collect();
+
         Ok(Self {
             meshes,
             floors,
@@ -371,6 +398,9 @@ impl SceneAssets {
             props,
             pick: if options.pick_index { PickIndex::build(pick_soups) } else { PickIndex::default() },
             labels,
+            poi_ids,
+            unit_pois,
+            poi_units,
             bounds,
             palette: options.palette,
             warnings,

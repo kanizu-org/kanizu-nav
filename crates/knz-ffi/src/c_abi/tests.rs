@@ -8,12 +8,12 @@ use super::*;
 use knz_core::testkit::{demo_station, rfc3339, DemoOptions, NOW_MS};
 use serde_json::{json, Value};
 
-fn empty() -> KnzBuffer {
+pub(super) fn empty() -> KnzBuffer {
     KnzBuffer { ptr: ptr::null_mut(), len: 0, cap: 0 }
 }
 
 /// Takes ownership of a buffer the library wrote and parses it.
-fn take(buffer: KnzBuffer) -> Value {
+pub(super) fn take(buffer: KnzBuffer) -> Value {
     assert!(!buffer.ptr.is_null(), "the library always writes a result or an error");
     let text = unsafe { std::slice::from_raw_parts(buffer.ptr, buffer.len) }.to_vec();
     unsafe { knz_buffer_free(buffer) };
@@ -496,5 +496,151 @@ fn sessions_are_callable_from_several_threads() {
         .collect();
     for worker in workers {
         worker.join().unwrap();
+    }
+}
+
+/// An out-parameter as a careless caller leaves it: pointing nowhere valid.
+fn stale() -> KnzBuffer {
+    KnzBuffer { ptr: ptr::NonNull::dangling().as_ptr(), len: 7, cap: 7 }
+}
+
+#[test]
+fn out_parameters_are_zeroed_whatever_fails() {
+    let nowhere = ptr::NonNull::<KnzPackage>::dangling().as_ptr();
+
+    // Every way of failing to open leaves a null handle behind, never the caller's stale pointer.
+    let (mut package, mut out) = (nowhere, stale());
+    assert_eq!(unsafe { knz_package_open_bytes(ptr::null(), 16, KNZ_VERIFY_FULL, &mut package, &mut out) }, KNZ_ERROR);
+    assert!(package.is_null());
+    assert_eq!(take(out)["code"], "invalid_argument");
+
+    let junk = [0u8; 64];
+    let (mut package, mut out) = (nowhere, stale());
+    assert_eq!(unsafe { knz_package_open_bytes(junk.as_ptr(), junk.len(), KNZ_VERIFY_FULL, &mut package, &mut out) }, KNZ_ERROR);
+    assert!(package.is_null());
+    assert!(take(out)["code"].is_string());
+
+    let (mut package, mut out) = (nowhere, stale());
+    assert_eq!(unsafe { knz_package_open_bytes(junk.as_ptr(), junk.len(), 99, &mut package, &mut out) }, KNZ_ERROR);
+    assert!(package.is_null());
+    assert_eq!(take(out)["code"], "invalid_argument");
+
+    let path = CString::new("/nonexistent/station.knznav").unwrap();
+    let (mut package, mut out) = (nowhere, stale());
+    assert_eq!(unsafe { knz_package_open(path.as_ptr(), KNZ_VERIFY_FULL, &mut package, &mut out) }, KNZ_ERROR);
+    assert!(package.is_null());
+    assert!(take(out)["code"].is_string());
+
+    let h = Handles::open();
+    let stale_slice = || KnzSlice { ptr: ptr::NonNull::dangling().as_ptr(), len: 99, file_offset: 99, aligned: 1 };
+    let missing = CString::new("3d/floors/9f.glb").unwrap();
+    let (mut slice, mut out) = (stale_slice(), stale());
+    assert_eq!(unsafe { knz_package_glb(h.package, missing.as_ptr(), &mut slice, &mut out) }, KNZ_ERROR);
+    assert_eq!((slice.ptr, slice.len, slice.file_offset, slice.aligned), (ptr::null(), 0, 0, 0));
+    assert_eq!(take(out)["code"], "missing_entry");
+
+    let (mut slice, mut out) = (stale_slice(), stale());
+    assert_eq!(unsafe { knz_package_glb(ptr::null(), missing.as_ptr(), &mut slice, &mut out) }, KNZ_ERROR);
+    assert!(slice.ptr.is_null() && slice.len == 0);
+    assert_eq!(take(out)["code"], "invalid_argument");
+
+    // On success `out` carries nothing, and is left safe to free unconditionally.
+    let floor = CString::new(h.info["floors"][0]["glb"]["path"].as_str().unwrap()).unwrap();
+    let (mut slice, mut out) = (stale_slice(), stale());
+    assert_eq!(unsafe { knz_package_glb(h.package, floor.as_ptr(), &mut slice, &mut out) }, KNZ_OK);
+    assert!(!slice.ptr.is_null() && slice.len > 0);
+    assert!(out.ptr.is_null() && out.len == 0 && out.cap == 0);
+    unsafe { knz_buffer_free(out) };
+}
+
+#[test]
+fn a_null_payload_with_a_length_and_an_oversized_payload_are_refused_unread() {
+    let h = Handles::open();
+    let method = CString::new("session.fence").unwrap();
+
+    let mut out = stale();
+    assert_eq!(unsafe { knz_session_call(h.session, method.as_ptr(), ptr::null(), 12, &mut out) }, KNZ_ERROR);
+    let error = take(out);
+    assert_eq!(error["code"], "invalid_argument");
+    assert!(error["message"].as_str().unwrap().contains("12"), "{error}");
+
+    // Null with no length is the documented way to send no payload.
+    let mut out = stale();
+    assert_eq!(unsafe { knz_session_call(h.session, method.as_ptr(), ptr::null(), 0, &mut out) }, KNZ_OK);
+    assert!(take(out)["package_generation"].is_u64());
+
+    // The size is checked before the pointer is: these would fault if a single byte were read.
+    let nowhere = ptr::NonNull::<u8>::dangling().as_ptr();
+    let mut out = stale();
+    assert_eq!(unsafe { knz_session_call(h.session, method.as_ptr(), nowhere, KNZ_MAX_CALL_BYTES + 1, &mut out) }, KNZ_ERROR);
+    assert_eq!(take(out)["code"], "payload_too_large");
+
+    let (mut package, mut out) = (ptr::NonNull::<KnzPackage>::dangling().as_ptr(), stale());
+    assert_eq!(unsafe { knz_package_open_bytes(nowhere, KNZ_MAX_PACKAGE_BYTES + 1, KNZ_VERIFY_FULL, &mut package, &mut out) }, KNZ_ERROR);
+    assert!(package.is_null());
+    assert_eq!(take(out)["code"], "payload_too_large");
+
+    // The session is untouched by any of it.
+    assert_eq!(h.ok("route.plan", route_request(100, 201, "shortest"))["outcome"], "route");
+}
+
+/// Names followed by `(` in C text, comments skipped.
+fn declared(header: &str) -> std::collections::BTreeSet<String> {
+    let mut code = String::new();
+    let mut rest = header;
+    while let Some((before, after)) = rest.split_once("/*") {
+        code.push_str(before);
+        code.push(' ');
+        rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+    }
+    code.push_str(rest);
+    let name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    let mut names = std::collections::BTreeSet::new();
+    for (at, _) in code.match_indices("knz_") {
+        let end = at + code[at..].find(|c: char| !name(c)).unwrap_or(code.len() - at);
+        if code[end..].starts_with('(') {
+            names.insert(code[at..end].to_owned());
+        }
+    }
+    names
+}
+
+/// Names of the `extern "C"` functions a Rust source file exports.
+fn exported(source: &str) -> std::collections::BTreeSet<String> {
+    let marker = "extern \"C\" fn ";
+    source.match_indices(marker).map(|(at, _)| &source[at + marker.len()..]).map(|rest| rest[..rest.find(['(', '<']).unwrap()].to_owned()).collect()
+}
+
+/// Method names a dispatcher matches on: `"family.name" =>` at the start of a line.
+fn dispatched(source: &str) -> std::collections::BTreeSet<&str> {
+    let arms = source.lines().map(str::trim_start).filter_map(|line| line.strip_prefix('"')?.split_once("\" =>").map(|(method, _)| method));
+    arms.filter(|method| method.contains('.') && !method.contains('"')).collect()
+}
+
+#[test]
+fn the_header_declares_what_the_library_exports_and_documents_every_method() {
+    let header = include_str!("../../include/knz_ffi.h");
+    assert!(header.contains(&format!("#define KNZ_ABI_VERSION {}u", crate::ABI_VERSION)));
+    assert!(header.contains("#define KNZ_MAX_CALL_BYTES ((size_t)16 << 20)") && KNZ_MAX_CALL_BYTES == 16 << 20);
+    assert!(header.contains("#define KNZ_MAX_PACKAGE_BYTES ((size_t)512 << 20)") && KNZ_MAX_PACKAGE_BYTES == 512 << 20);
+
+    // The map lives behind KNZ_FFI_RENDER, as its symbols live behind the `render` feature.
+    let (core, rest) = header.split_once("#ifdef KNZ_FFI_RENDER").expect("a render block");
+    let (render, tail) = rest.split_once("#endif /* KNZ_FFI_RENDER */").expect("the render block ends");
+    assert_eq!(declared(&format!("{core}{tail}")), exported(include_str!("../c_abi.rs")));
+    assert_eq!(declared(render), exported(include_str!("map.rs")));
+    assert!(declared(render).iter().all(|name| name.starts_with("knz_map_")));
+
+    let session = dispatched(include_str!("../api.rs"));
+    let position = dispatched(include_str!("../position.rs"));
+    let map = dispatched(include_str!("../map.rs"));
+    assert_eq!(position.len(), 13, "{position:?}");
+    assert!(position.iter().all(|m| m.starts_with("position.")) && map.iter().all(|m| m.starts_with("map.")));
+    assert!(session.contains("route.plan") && map.contains("map.pick"));
+    for method in session.iter().chain(&position) {
+        assert!(core.contains(&format!("\"{method}\"")), "{method} is not documented in knz_ffi.h");
+    }
+    for method in &map {
+        assert!(render.contains(&format!("\"{method}\"")), "{method} is not documented in knz_ffi.h");
     }
 }

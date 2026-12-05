@@ -55,7 +55,7 @@ pub mod scene;
 pub mod testkit;
 
 pub use assets::{SceneAssets, SceneOptions};
-pub use camera::{Camera, CameraSnapshot, ViewMode};
+pub use camera::{Camera, CameraSnapshot, ViewMode, Viewport};
 pub use error::SceneError;
 pub use palette::Palette;
-pub use scene::{CutawayMode, DrawItem, FrameSnapshot, PickResult, Scene};
+pub use scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};

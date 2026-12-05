@@ -18,6 +18,7 @@ struct Globals {
     eye: vec4<f32>,
     // rgb = selection tint, w = tint strength.
     highlight: vec4<f32>,
+    // rgb = backdrop, w = 1 when the target does not encode sRGB itself.
     backdrop: vec4<f32>,
     // rgb = route colour, w = x-ray alpha.
     route_color: vec4<f32>,
@@ -147,6 +148,14 @@ fn sun_visibility(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     return mix(1.0, lit, inside);
 }
 
+// What reaches the target. An sRGB target encodes linear light in hardware;
+// a linear one (backdrop.w = 1) stores what it is given, so it is encoded here.
+fn display(color: vec3<f32>) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    let encoded = select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+    return mix(color, encoded, globals.backdrop.w);
+}
+
 @fragment
 fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
@@ -163,7 +172,7 @@ fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
     }
     if (material == CLASS_EDGE) {
         // Wall-top hairlines stay crisp whatever the light does.
-        return vec4<f32>(albedo, opacity);
+        return vec4<f32>(display(albedo), opacity);
     }
 
     let ndl = max(dot(n, sun), 0.0);
@@ -198,7 +207,7 @@ fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
     if (selected) {
         color = mix(color, globals.highlight.rgb, 0.10);
     }
-    return vec4<f32>(color, alpha);
+    return vec4<f32>(display(color), alpha);
 }
 
 // Depth prepass of the ghost layer: colour writes are masked off.

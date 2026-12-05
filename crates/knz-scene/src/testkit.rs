@@ -1048,7 +1048,7 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
     }
 
     let l10n = |ja: &str, en: &str| json!({ "ja": ja, "en": en });
-    let pois = vec![
+    let mut pois = vec![
         g.poi("poi-entrance-sw", l10n("南西口", "South-West Entrance"), "exit", LEVEL_1F, (-50.0, -38.0), 100),
         g.poi("poi-ticket-office", l10n("きっぷうりば", "Ticket Office"), "ticketing", LEVEL_1F, (-20.0, -34.0), 152),
         g.poi("poi-restroom-1f", l10n("お手洗い", "Restrooms"), "restroom", LEVEL_1F, (0.0, -34.0), 152),
@@ -1073,6 +1073,9 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
         g.poi("poi-noodles", l10n("めんや", "Menya Noodles"), "room", LEVEL_B1, (30.5, 30.0), 402),
         g.poi("poi-restroom-b1", l10n("お手洗い", "Restrooms"), "restroom", LEVEL_B1, (-13.0, 31.0), 404),
     ];
+    // The ticket office is a tenant: its POI names the room it sits in. The
+    // others are point POIs, with no polygon of their own.
+    pois[1]["unit_id"] = json!(UNIT_TICKET_OFFICE);
 
     let floor = |level: (&str, f64), ordinal: i32, short: &str, glb: &str| json!({ "level_id": level.0, "ordinal": ordinal, "short_name": short, "name": { "ja": short, "en": short }, "z_m": level.1, "glb_path": glb });
     let mut floors = vec![
