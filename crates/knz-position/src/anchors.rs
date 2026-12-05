@@ -9,6 +9,23 @@
 //!    `ext:<namespace>:<code>`, `anchor:<id>`;
 //! 3. a bare string as a node id, a `unit_id`, then a POI id.
 //!
+//! Signs printed as links carry the same names as a URI, under the
+//! `knznav://` or `stanavi://` scheme:
+//!
+//! ```text
+//! knznav://anchor?anchor=<anchor_id>          → anchor:<anchor_id>
+//! knznav://anchor?node=<id>                   → node:<id>
+//! knznav://anchor?unit=<unit_id>              → unit:<unit_id>
+//! knznav://anchor?poi=<poi_id>                → poi:<poi_id>
+//! knznav://anchor?code=<namespace:code>       → ext:<namespace>:<code>
+//! knznav://anchor?code=<code>&ns=<namespace>  → ext:<namespace>:<code>
+//! ```
+//!
+//! Values are percent-decoded; exactly one of `anchor`, `node`, `unit`,
+//! `poi` and `code` is required. An optional `h=<degrees>` gives the way a
+//! reader faces the sign. Other fields are ignored, so signs printed later
+//! may carry more without breaking this reader.
+//!
 //! An `ext:` code that only names a storey (`floors[].external_codes`)
 //! locks the floor without moving the traveller along it.
 
@@ -182,9 +199,81 @@ fn at_node(pkg: &LoadedPackage, node: NodeIdx, matched: AnchorMatch) -> Resolved
     }
 }
 
+const URI_PREFIXES: [&str; 2] = ["knznav://anchor?", "stanavi://anchor?"];
+
+fn percent_decode(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A sign URI as the prefix form it stands for, and the facing it gives.
+/// `None` when `payload` is not an anchor URI at all.
+fn parse_uri(payload: &str) -> Option<Result<(String, Option<f32>), PositionError>> {
+    let prefix = URI_PREFIXES.iter().find(|p| payload.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))?;
+    let query = &payload[prefix.len()..];
+    let invalid = |reason: &str| PositionError::InvalidInput(format!("anchor URI {payload:?}: {reason}"));
+    let parse = || {
+        let mut fields: Vec<(&str, String)> = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            let (key, value) = pair.split_once('=').ok_or_else(|| invalid("a field has no value"))?;
+            let value = percent_decode(value).filter(|v| !v.is_empty()).ok_or_else(|| invalid("a value is empty or badly escaped"))?;
+            if fields.iter().any(|(k, _)| *k == key) {
+                return Err(invalid("a field is repeated"));
+            }
+            fields.push((key, value));
+        }
+        let field = |key: &str| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+        let facing = match field("h") {
+            None => None,
+            Some(h) => Some(h.parse::<f32>().ok().filter(|h| h.is_finite()).ok_or_else(|| invalid("h is not a bearing"))?.rem_euclid(360.0)),
+        };
+        let targets: Vec<String> = ["anchor", "node", "unit", "poi", "code"]
+            .into_iter()
+            .filter_map(|key| {
+                let value = field(key)?;
+                Some(match (key, field("ns")) {
+                    ("code", Some(ns)) => format!("ext:{ns}:{value}"),
+                    ("code", None) => format!("ext:{value}"),
+                    _ => format!("{key}:{value}"),
+                })
+            })
+            .collect();
+        match <[String; 1]>::try_from(targets) {
+            Ok([canonical]) => Ok((canonical, facing)),
+            Err(_) => Err(invalid("give exactly one of anchor, node, unit, poi and code")),
+        }
+    };
+    Some(parse())
+}
+
 /// Resolves a scanned QR / NFC payload.
 pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) -> Result<ResolvedAnchor, PositionError> {
     let payload = payload.trim();
+    if let Some(uri) = parse_uri(payload) {
+        let (canonical, facing) = uri?;
+        let mut resolved = resolve(pkg, registry, &canonical)?;
+        resolved.facing_deg = facing.or(resolved.facing_deg);
+        return Ok(resolved);
+    }
     let unknown = || PositionError::UnknownAnchor(payload.to_owned());
     if let Some(spec) = registry.by_id(payload) {
         return resolve_spec(pkg, spec);
@@ -227,4 +316,42 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
         return Ok(at_node(pkg, node, AnchorMatch::Poi));
     }
     Err(unknown())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canonical(payload: &str) -> Result<(String, Option<f32>), PositionError> {
+        parse_uri(payload).expect("an anchor URI")
+    }
+
+    #[test]
+    fn anchor_uris_map_onto_the_prefix_forms() {
+        assert_eq!(canonical("knznav://anchor?anchor=QR-0001").unwrap(), ("anchor:QR-0001".into(), None));
+        assert_eq!(canonical("knznav://anchor?node=210&h=450").unwrap(), ("node:210".into(), Some(90.0)));
+        assert_eq!(canonical("knznav://anchor?unit=unit-ev%20b").unwrap(), ("unit:unit-ev b".into(), None));
+        assert_eq!(canonical("KNZNAV://anchor?poi=poi-info").unwrap(), ("poi:poi-info".into(), None));
+        assert_eq!(canonical("knznav://anchor?code=signage%3AINFO-1").unwrap(), ("ext:signage:INFO-1".into(), None));
+        assert_eq!(canonical("knznav://anchor?code=2F&ns=signage&v=3").unwrap(), ("ext:signage:2F".into(), None));
+        assert_eq!(canonical("stanavi://anchor?node=7").unwrap(), ("node:7".into(), None));
+    }
+
+    #[test]
+    fn malformed_anchor_uris_are_refused() {
+        for bad in [
+            "knznav://anchor?",
+            "knznav://anchor?node",
+            "knznav://anchor?node=",
+            "knznav://anchor?node=1&unit=u",
+            "knznav://anchor?node=1&node=2",
+            "knznav://anchor?anchor=%zz",
+            "knznav://anchor?node=1&h=north",
+        ] {
+            assert_eq!(canonical(bad).unwrap_err().code(), "invalid_request", "{bad}");
+        }
+        for not_a_uri in ["node:1", "knznav://route?node=1", "QR-0001"] {
+            assert!(parse_uri(not_a_uri).is_none(), "{not_a_uri}");
+        }
+    }
 }

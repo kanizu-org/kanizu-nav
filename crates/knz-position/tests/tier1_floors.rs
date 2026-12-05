@@ -3,7 +3,7 @@
 
 use knz_core::routing::graph::ConnectorKind;
 use knz_core::routing::overlay::GraphOverlayMask;
-use knz_position::sim::{self, corridor_a, corridor_b, landing, replay, ReplayMetrics, Scenario, ScenarioBuilder, SimConfig};
+use knz_position::sim::{self, corridor_a, corridor_b, landing, replay, ReplayMetrics, Scenario, ScenarioBuilder, SimConfig, SimEvent};
 use knz_position::sim::{ESC_1F_2F_UP, EV_MAIN, STAIRS_B1_1F};
 use knz_position::{EngineConfig, PositionEngine};
 
@@ -142,4 +142,46 @@ fn run_quiet(scenario: &Scenario) -> ReplayMetrics {
     let mask = GraphOverlayMask::new(pkg.graph());
     let mut engine = PositionEngine::new(pkg, EngineConfig::default());
     replay(&mut engine, &mask, scenario, 500, |work| work(), |_, _| {})
+}
+
+/// Phones do not sample evenly: 1 Hz while calm, a 10 Hz burst when the
+/// sensor hub feels something. Here every burst lands on a 2.5 s ±2.0 hPa
+/// piston wave, so by sample count the wave dominates the 6 s window; the
+/// time-weighted median still holds the floor.
+#[test]
+fn irregular_sampling_bursting_on_piston_waves_never_changes_floor() {
+    let pkg = sim::load(&sim::synthetic_station());
+    for seed in 1..=6u64 {
+        let mut b = ScenarioBuilder::new(&pkg, SimConfig { seed: 300 + seed, ..SimConfig::default() }, sim::node(&pkg, corridor_a(B2F, 4)));
+        b.wait(15_000);
+        b.walk_ids(&[
+            corridor_a(B2F, 5),
+            corridor_a(B2F, 6),
+            corridor_a(B2F, 7),
+            corridor_a(B2F, 8),
+            corridor_a(B2F, 9),
+            corridor_a(B2F, 10),
+            corridor_a(B2F, 11),
+        ]);
+        b.walk_ids(&[landing(B2F, sim::STAIRS_B2_B1)]).wait(20_000);
+        b.walk_ids(&[corridor_a(B2F, 11), corridor_a(B2F, 6), landing(B2F, EV_MAIN)]).wait(20_000);
+        let end = b.now_ms();
+        let mut waves = Vec::new();
+        let mut t = 4_000;
+        while t + 2_500 < end {
+            // The train pushes the air in, then drags it out.
+            b.spike(t, 1_250, 2.0).spike(t + 1_250, 1_250, -2.0);
+            waves.push(t - 300..t + 2_800);
+            t += 8_000 + (seed as i64 % 3) * 1_000;
+        }
+        let mut scenario = b.finish();
+        scenario.events.retain(|event| match event {
+            SimEvent::Baro(sample) => sample.timestamp_ms % 1_000 == 0 || waves.iter().any(|w| w.contains(&sample.timestamp_ms)),
+            _ => true,
+        });
+        let m = run_quiet(&scenario);
+        assert_eq!(m.false_floor_jumps, 0, "seed {seed}: {:?}", m.floor_trace);
+        assert!(m.floor_trace.is_empty(), "seed {seed}: {:?}", m.floor_trace);
+        assert!((m.floor_accuracy - 1.0).abs() < 1e-6, "seed {seed}: {}", m.floor_accuracy);
+    }
 }

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use knz_core::guidance::tracker::Observation;
+use knz_core::package::levels::LevelIdx;
 use knz_core::routing::Fence;
 
 use crate::radio::RadioSource;
@@ -94,6 +96,10 @@ pub struct PositionEstimate {
     pub xyz: [f32; 3],
     pub lon_lat: [f64; 2],
     pub level_id: String,
+    /// `level_id` as an index into the package's levels; `None` only for an
+    /// empty package graph.
+    #[serde(skip)]
+    pub level: Option<LevelIdx>,
     pub floor_short_name: String,
     /// The engine is committed to this storey; it changes only through a
     /// vertical connector with the barometer in agreement (or a Tier 0 fix).
@@ -110,6 +116,14 @@ pub struct PositionEstimate {
     pub hypotheses: u32,
     pub baro: Option<BaroTelemetry>,
     pub radio: Option<RadioTelemetry>,
+}
+
+impl PositionEstimate {
+    /// The fix a [`RouteTracker`](knz_core::guidance::tracker::RouteTracker)
+    /// takes: `tracker.update(&route, pkg.levels(), estimate.to_tracker_observation())`.
+    pub fn to_tracker_observation(&self) -> Observation {
+        Observation { x: self.xyz[0], y: self.xyz[1], level: self.level, accuracy_m: Some(self.accuracy_m).filter(|a| a.is_finite()) }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

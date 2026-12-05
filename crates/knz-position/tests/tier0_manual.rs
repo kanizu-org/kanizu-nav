@@ -94,6 +94,21 @@ fn anchor_scan_resolves_every_way_a_sign_can_name_a_place() {
     for bad in ["QR-9999", "node:424242", "ext:signage:9F", "unit:nope"] {
         assert!(engine.scan_anchor(&mask, bad, 70, None).is_err(), "{bad}");
     }
+
+    // The same names printed as sign URIs.
+    let (resolved, estimate) = engine.scan_anchor(&mask, "knznav://anchor?anchor=QR-0001&h=180", 80, None).unwrap();
+    assert_eq!((resolved.matched, resolved.node_id), (AnchorMatch::Registry, Some(corridor_a(0, 4))));
+    assert_eq!(estimate.heading_deg, Some(180.0), "the URI's facing overrides the registry's");
+    let (resolved, _) = engine.scan_anchor(&mask, &format!("knznav://anchor?node={}", landing(1, STAIRS_B1_1F)), 90, None).unwrap();
+    assert_eq!(resolved.matched, AnchorMatch::Node);
+    let (resolved, _) = engine.scan_anchor(&mask, "knznav://anchor?poi=poi-platform-2", 100, None).unwrap();
+    assert_eq!(resolved.node_id, Some(corridor_a(0, 9)));
+    let (resolved, _) = engine.scan_anchor(&mask, "stanavi://anchor?code=INFO-1&ns=signage", 110, None).unwrap();
+    assert_eq!(resolved.node_id, Some(corridor_b(2, 2)));
+    let (resolved, estimate) = engine.scan_anchor(&mask, "knznav://anchor?code=signage%3A2F", 120, None).unwrap();
+    assert_eq!((resolved.matched, estimate.floor_short_name.as_str()), (AnchorMatch::FloorCode, "2F"));
+    assert_eq!(engine.scan_anchor(&mask, "knznav://anchor?node=1&poi=poi-info", 130, None).unwrap_err().code(), "invalid_request");
+    assert_eq!(engine.scan_anchor(&mask, "knznav://anchor?unit=nope", 140, None).unwrap_err().code(), "unknown_anchor");
 }
 
 #[test]

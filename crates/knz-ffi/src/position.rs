@@ -3,14 +3,21 @@
 //! `timestamp_ms`; every estimate carries the session fence and a sequence
 //! number so a host can drop stale ones.
 
+use knz_core::guidance::tracker::RouteTracker;
 use knz_core::guidance::GuidedRoute;
 use knz_core::session::NavSession;
 use knz_position::radio::{BeaconSpec, BleScan, RttAccessPoint, RttScan};
-use knz_position::{AnchorRegistry, BaroSample, PdrStep, PositionEngine, PositionError, PositionEstimate, RadioObservation, ScrubTarget};
+use knz_position::{AnchorRegistry, BaroSample, PdrStep, PositionEngine, PositionError, PositionEstimate, RadioObservation, ScrubTarget, Tier};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::api::{parse, to_value, ApiError, Location};
+use crate::api::{parse, progress_json, to_value, ApiError, Location};
+
+/// The session's active guidance: every fresh estimate advances its tracker.
+pub(crate) struct Guidance<'a> {
+    pub route: &'a GuidedRoute,
+    pub tracker: &'a mut RouteTracker,
+}
 
 impl From<PositionError> for ApiError {
     fn from(error: PositionError) -> Self {
@@ -63,11 +70,24 @@ struct SensorsCall {
     radio: Vec<RadioObservation>,
 }
 
-fn estimate_json(estimate: Option<PositionEstimate>) -> Value {
-    json!({ "estimate": estimate.map(|e| to_value(&e)) })
+/// `{estimate}`, plus `route_progress` (as `track.update` returns it) when
+/// guidance is active. A Tier 0 fix is the traveller saying where they are,
+/// so the tracker restarts from it instead of refusing a jump backwards.
+fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Option<PositionEstimate>) -> Value {
+    let mut out = json!({ "estimate": estimate.as_ref().map(to_value) });
+    if let (Some(estimate), Some(g)) = (&estimate, guidance) {
+        if matches!(estimate.tier, Tier::Manual | Tier::Anchor) {
+            g.tracker.reset();
+        }
+        out["route_progress"] = progress_json(nav, g.route, g.tracker, estimate.to_tracker_observation());
+    }
+    out
 }
 
 /// Dispatches one `position.*` method.
+///
+/// Every result holding a fresh `estimate` also holds `route_progress` while
+/// guidance is active (see `track.update`).
 ///
 /// | Method | Payload | Result |
 /// |---|---|---|
@@ -82,18 +102,18 @@ fn estimate_json(estimate: Option<PositionEstimate>) -> Value {
 /// | `position.rtt.access_points` / `position.rtt.scan` | `[ap]` / `{timestamp_ms, ranges}` | `{access_points}` / `{estimate}` |
 /// | `position.estimate` | — | `{estimate, stats}` |
 /// | `position.reset` | — | `{}` |
-pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, guided: Option<&GuidedRoute>, method: &str, payload: &[u8]) -> Result<Value, ApiError> {
+pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: Option<Guidance>, method: &str, payload: &[u8]) -> Result<Value, ApiError> {
     let mask = nav.mask();
     let out = match method {
         "position.pin" => {
             let call: PinCall = parse(payload)?;
             let node = call.at.node(nav.package())?;
-            estimate_json(Some(engine.pin_node(mask, node, call.timestamp_ms)))
+            estimate_json(nav, &mut guidance, Some(engine.pin_node(mask, node, call.timestamp_ms)))
         }
         "position.quick_picks" => json!({ "picks": to_value(&engine.quick_picks()) }),
         "position.quick_pick" => {
             let call: QuickPickCall = parse(payload)?;
-            estimate_json(Some(engine.quick_pick(mask, call.poi_id.as_deref(), call.node_id, call.timestamp_ms)?))
+            estimate_json(nav, &mut guidance, Some(engine.quick_pick(mask, call.poi_id.as_deref(), call.node_id, call.timestamp_ms)?))
         }
         "position.anchors.set" => {
             let registry = AnchorRegistry::from_json(payload)?;
@@ -104,17 +124,19 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, guided: Option
         "position.scan_anchor" => {
             let call: ScanCall = parse(payload)?;
             let (anchor, estimate) = engine.scan_anchor(mask, &call.payload, call.timestamp_ms, call.pressure_hpa)?;
-            json!({ "anchor": to_value(&anchor), "estimate": to_value(&estimate) })
+            let mut out = estimate_json(nav, &mut guidance, Some(estimate));
+            out["anchor"] = to_value(&anchor);
+            out
         }
         "position.scrub" => {
             let call: ScrubCall = parse(payload)?;
-            let guided = guided.ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to scrub along"))?;
+            let route = guidance.as_ref().map(|g| g.route).ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to scrub along"))?;
             let target = match (call.step_index, call.progress_m) {
                 (Some(step), None) => ScrubTarget::Step(step),
                 (None, Some(m)) => ScrubTarget::ProgressM(m),
                 _ => return Err(ApiError::new("invalid_request", "give exactly one of step_index and progress_m")),
             };
-            estimate_json(Some(engine.scrub_route(mask, guided, target, call.timestamp_ms)?))
+            estimate_json(nav, &mut guidance, Some(engine.scrub_route(mask, route, target, call.timestamp_ms)?))
         }
         "position.sensors" => {
             let call: SensorsCall = parse(payload)?;
@@ -137,19 +159,23 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, guided: Option
                 };
                 last = out.or(last);
             }
-            estimate_json(last.or_else(|| engine.estimate().cloned()))
+            match last {
+                Some(estimate) => estimate_json(nav, &mut guidance, Some(estimate)),
+                // Nothing new to track: the latest estimate, as `position.estimate` reports it.
+                None => json!({ "estimate": engine.estimate().map(to_value) }),
+            }
         }
         "position.ble.beacons" => {
             let beacons: Vec<BeaconSpec> = parse(payload)?;
             json!({ "beacons": engine.set_ble_beacons(&beacons) })
         }
-        "position.ble.scan" => estimate_json(engine.on_ble_scan(mask, &parse::<BleScan>(payload)?)),
+        "position.ble.scan" => estimate_json(nav, &mut guidance, engine.on_ble_scan(mask, &parse::<BleScan>(payload)?)),
         "position.rtt.access_points" => {
             let aps: Vec<RttAccessPoint> = parse(payload)?;
             engine.set_rtt_access_points(&aps);
             json!({ "access_points": aps.len() })
         }
-        "position.rtt.scan" => estimate_json(engine.on_rtt_scan(mask, &parse::<RttScan>(payload)?)),
+        "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &parse::<RttScan>(payload)?)),
         "position.estimate" => json!({ "estimate": engine.estimate().map(to_value), "stats": to_value(&engine.stats()) }),
         "position.reset" => {
             engine.reset();
@@ -217,5 +243,39 @@ mod tests {
 
         assert_eq!(call(&mut session, "position.reset", json!({})), json!({}));
         assert_eq!(call(&mut session, "position.estimate", json!({}))["estimate"], Value::Null);
+    }
+
+    #[test]
+    fn estimates_carry_route_progress_while_guidance_is_active() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+
+        // No guidance, no progress.
+        let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 1_000 }));
+        assert!(pinned.get("route_progress").is_none());
+
+        let route = call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 201 }, "profile": "shortest", "now_unix_ms": 0 }));
+        assert_eq!(route["outcome"], "route");
+
+        let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 2_000 }));
+        let progress = &pinned["route_progress"];
+        assert_eq!(progress["state"], "on_route");
+        assert_eq!(progress["route_is_current"], true);
+        let start_remaining = progress["remaining_m"].as_f64().unwrap();
+        assert!(start_remaining > 0.0);
+
+        let scanned = call(&mut session, "position.scan_anchor", json!({ "payload": "node:201", "timestamp_ms": 3_000 }));
+        assert_eq!(scanned["anchor"]["matched"], "node");
+        assert_eq!(scanned["route_progress"]["state"], "arrived");
+
+        // Back to the start by a Tier 0 fix: the tracker restarts rather than refusing the jump.
+        let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 4_000 }));
+        assert_eq!(pinned["route_progress"]["remaining_m"].as_f64().unwrap(), start_remaining);
+
+        let sensors = call(&mut session, "position.sensors", json!({ "baro": [{ "timestamp_ms": 4_100, "pressure_hpa": 1_005.0 }] }));
+        assert!(sensors["route_progress"]["progress_m"].is_number());
+        // An empty batch has no fresh estimate to track.
+        let idle = call(&mut session, "position.sensors", json!({}));
+        assert!(idle["estimate"].is_object() && idle.get("route_progress").is_none());
     }
 }

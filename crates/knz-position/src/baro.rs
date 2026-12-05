@@ -7,7 +7,11 @@
 //!
 //! The filter has two stages:
 //!
-//! 1. **Rolling median** over the admitted samples in `[t - 6 s, t]`. A slow
+//! 1. **Time-weighted rolling median** over the admitted samples in
+//!    `[t - 6 s, t]`. Each sample weighs the time it stands for (the
+//!    interval since the sample before it), not one vote: phones sample
+//!    irregularly — a 10 Hz burst during motion, 1 Hz when calm — and a
+//!    count median would follow whatever the burst happened to read. A slow
 //!    ramp (stairs, escalator: under ~0.04 hPa/s) never leaves the gate
 //!    below and is followed directly, with the median's ~3 s lag.
 //! 2. **Quarantine.** A sample more than `spike_gate_hpa` from the median is
@@ -102,6 +106,27 @@ pub struct BaroOutput {
     pub out_of_order: bool,
 }
 
+/// Longest interval one sample stands for: a longer silence is a sensor
+/// pause, not a reading that held.
+const MAX_SAMPLE_SPAN_MS: i64 = 2_000;
+/// Span of a sample with no predecessor: the nominal 10 Hz period.
+const FIRST_SAMPLE_SPAN_MS: i64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sample {
+    t: i64,
+    hpa: f32,
+    /// Milliseconds of signal this sample stands for.
+    weight: f32,
+}
+
+impl Sample {
+    fn new(t: i64, hpa: f32, previous_ms: Option<i64>) -> Self {
+        let span = previous_ms.map_or(FIRST_SAMPLE_SPAN_MS, |prev| (t - prev).clamp(1, MAX_SAMPLE_SPAN_MS));
+        Self { t, hpa, weight: span as f32 }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Quarantine {
     start_ms: i64,
@@ -112,18 +137,18 @@ struct Quarantine {
     last_jump_ms: i64,
     /// Since when the pressure has held steady near the calm level while away.
     returning_since: Option<i64>,
-    samples: VecDeque<(i64, f32)>,
+    samples: VecDeque<Sample>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct BarometerFilter {
     config: BaroConfig,
-    window: VecDeque<(i64, f32)>,
+    window: VecDeque<Sample>,
     quarantine: Option<Quarantine>,
     median: Option<f32>,
     last_ms: Option<i64>,
     spikes_rejected: u32,
-    scratch: Vec<f32>,
+    scratch: Vec<(f32, f32)>,
 }
 
 impl BarometerFilter {
@@ -152,18 +177,18 @@ impl BarometerFilter {
         self.spikes_rejected
     }
 
-    /// Median of the newest admitted samples, quarantined ones included:
+    /// Time-weighted median of the newest samples, quarantined ones included:
     /// the best guess at "the pressure here, now" for calibrating against a
     /// sign the traveller just scanned.
     pub fn recent_hpa(&mut self, span_ms: i64) -> Option<f32> {
         let now = self.last_ms?;
         self.scratch.clear();
-        let recent = |&&(t, _): &&(i64, f32)| t >= now - span_ms;
-        self.scratch.extend(self.window.iter().filter(recent).map(|&(_, p)| p));
+        let recent = |s: &&Sample| s.t >= now - span_ms;
+        self.scratch.extend(self.window.iter().filter(recent).map(|s| (s.hpa, s.weight)));
         if let Some(q) = &self.quarantine {
-            self.scratch.extend(q.samples.iter().filter(recent).map(|&(_, p)| p));
+            self.scratch.extend(q.samples.iter().filter(recent).map(|s| (s.hpa, s.weight)));
         }
-        median_of(&mut self.scratch)
+        weighted_median(&mut self.scratch)
     }
 
     /// Forgets the window and starts again from `hpa` (after a Tier 0 fix
@@ -171,7 +196,7 @@ impl BarometerFilter {
     pub fn restart_at(&mut self, timestamp_ms: i64, hpa: f32) {
         self.window.clear();
         self.quarantine = None;
-        self.window.push_back((timestamp_ms, hpa));
+        self.window.push_back(Sample::new(timestamp_ms, hpa, None));
         self.median = Some(hpa);
         self.last_ms = Some(timestamp_ms);
     }
@@ -196,6 +221,7 @@ impl BarometerFilter {
             self.quarantine = None;
             self.median = None;
         }
+        let sample = Sample::new(timestamp_ms, hpa, self.last_ms);
         self.last_ms = Some(timestamp_ms);
 
         let Some(median) = self.median else {
@@ -208,20 +234,20 @@ impl BarometerFilter {
         // Moving faster than a person can change height, since the previous
         // sample or over the last second (a wave edge spans both scales)?
         let jump = self.quarantine.as_ref().is_some_and(|q| {
-            let second = q.samples.iter().find(|&&(t, _)| t >= timestamp_ms - 1_000).copied();
-            [second, q.samples.back().copied()].into_iter().flatten().any(|(t, p)| rate_exceeds(t, p, timestamp_ms, hpa, cfg.max_vertical_rate_hpa_s))
+            let second = q.samples.iter().find(|s| s.t >= timestamp_ms - 1_000).copied();
+            [second, q.samples.back().copied()].into_iter().flatten().any(|s| rate_exceeds(s.t, s.hpa, timestamp_ms, hpa, cfg.max_vertical_rate_hpa_s))
         });
 
         match &mut self.quarantine {
-            None if deviation.abs() <= cfg.spike_gate_hpa => self.admit(timestamp_ms, hpa),
+            None if deviation.abs() <= cfg.spike_gate_hpa => self.admit(sample),
             None => {
                 let last = self.window.back().copied();
-                let violent = last.is_some_and(|(t, p)| rate_exceeds(t, p, timestamp_ms, hpa, cfg.max_vertical_rate_hpa_s));
+                let violent = last.is_some_and(|s| rate_exceeds(s.t, s.hpa, timestamp_ms, hpa, cfg.max_vertical_rate_hpa_s));
                 // Opened by a jump, the newest admitted samples may already
                 // sit on its edge: the median is the calm level.
                 let calm_hpa = if violent { median } else { hpa };
                 let mut samples = VecDeque::new();
-                samples.push_back((timestamp_ms, hpa));
+                samples.push_back(sample);
                 let last_jump_ms = if violent { timestamp_ms } else { i64::MIN / 2 };
                 self.quarantine = Some(Quarantine { start_ms: timestamp_ms, calm_hpa, away: violent, last_jump_ms, returning_since: None, samples });
             }
@@ -232,7 +258,7 @@ impl BarometerFilter {
                 self.quarantine = None;
                 self.spikes_rejected += 1;
                 out.piston_spike_rejected = true;
-                self.admit(timestamp_ms, hpa);
+                self.admit(sample);
             }
             Some(q) => {
                 let near_calm = (hpa - q.calm_hpa).abs() <= cfg.spike_gate_hpa;
@@ -240,8 +266,8 @@ impl BarometerFilter {
                     if !q.away && !near_calm {
                         // Leaving the calm level from the last gentle sample.
                         q.away = true;
-                        if let Some(&(_, p)) = q.samples.back() {
-                            q.calm_hpa = p;
+                        if let Some(last) = q.samples.back() {
+                            q.calm_hpa = last.hpa;
                         }
                     }
                     q.last_jump_ms = timestamp_ms;
@@ -258,19 +284,19 @@ impl BarometerFilter {
                 } else {
                     q.returning_since = None;
                 }
-                q.samples.push_back((timestamp_ms, hpa));
+                q.samples.push_back(sample);
                 // Only the newest `long_plateau_ms` matter for the plateau tests.
                 let keep = cfg.plateau_ms.max(cfg.long_plateau_ms);
-                while q.samples.len() > 2 && q.samples[1].0 <= timestamp_ms - keep {
+                while q.samples.len() > 2 && q.samples[1].t <= timestamp_ms - keep {
                     q.samples.pop_front();
                 }
                 let flat_for = |span: i64| {
-                    let covers = q.samples.front().is_some_and(|&(t, _)| t <= timestamp_ms - span);
+                    let covers = q.samples.front().is_some_and(|s| s.t <= timestamp_ms - span);
                     let (lo, hi) = q
                         .samples
                         .iter()
-                        .filter(|&&(t, _)| t >= timestamp_ms - span)
-                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &(_, p)| (lo.min(p), hi.max(p)));
+                        .filter(|s| s.t >= timestamp_ms - span)
+                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(s.hpa), hi.max(s.hpa)));
                     covers && hi - lo <= cfg.plateau_spread_hpa
                 };
                 let age = timestamp_ms - q.start_ms;
@@ -279,7 +305,7 @@ impl BarometerFilter {
                     let plateau = (settled && flat_for(cfg.plateau_ms)) || flat_for(cfg.long_plateau_ms);
                     if plateau {
                         // A genuine level change: restart the window on the plateau.
-                        let plateau: Vec<(i64, f32)> = q.samples.iter().copied().filter(|&(t, _)| t >= timestamp_ms - cfg.plateau_ms).collect();
+                        let plateau: Vec<Sample> = q.samples.iter().copied().filter(|s| s.t >= timestamp_ms - cfg.plateau_ms).collect();
                         self.quarantine = None;
                         self.window.clear();
                         self.window.extend(plateau);
@@ -296,9 +322,9 @@ impl BarometerFilter {
         out
     }
 
-    fn admit(&mut self, timestamp_ms: i64, hpa: f32) {
-        self.window.push_back((timestamp_ms, hpa));
-        while self.window.front().is_some_and(|&(t, _)| t < timestamp_ms - self.config.window_ms) {
+    fn admit(&mut self, sample: Sample) {
+        self.window.push_back(sample);
+        while self.window.front().is_some_and(|s| s.t < sample.t - self.config.window_ms) {
             self.window.pop_front();
         }
         self.recompute();
@@ -306,8 +332,8 @@ impl BarometerFilter {
 
     fn recompute(&mut self) {
         self.scratch.clear();
-        self.scratch.extend(self.window.iter().map(|&(_, p)| p));
-        self.median = median_of(&mut self.scratch).or(self.median);
+        self.scratch.extend(self.window.iter().map(|s| (s.hpa, s.weight)));
+        self.median = weighted_median(&mut self.scratch).or(self.median);
     }
 }
 
@@ -317,17 +343,23 @@ fn rate_exceeds(t0: i64, p0: f32, t1: i64, p1: f32, max_rate: f32) -> bool {
     (p1 - p0).abs() / dt > max_rate
 }
 
-fn median_of(values: &mut [f32]) -> Option<f32> {
-    if values.is_empty() {
-        return None;
+/// Median of `(value, weight)` pairs: the value at which half the total
+/// weight lies on either side. When the halves split exactly between two
+/// values, their mean — with equal weights, the ordinary median.
+fn weighted_median(samples: &mut [(f32, f32)]) -> Option<f32> {
+    samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let half = 0.5 * samples.iter().map(|&(_, w)| f64::from(w)).sum::<f64>();
+    let mut below = 0.0;
+    for (i, &(value, weight)) in samples.iter().enumerate() {
+        below += f64::from(weight);
+        if below > half {
+            return Some(value);
+        }
+        if below == half {
+            return Some(samples.get(i + 1).map_or(value, |&(next, _)| 0.5 * (value + next)));
+        }
     }
-    let mid = values.len() / 2;
-    let (_, &mut upper, _) = values.select_nth_unstable_by(mid, f32::total_cmp);
-    if values.len() % 2 == 1 {
-        return Some(upper);
-    }
-    let lower = values[..mid].iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    Some(0.5 * (lower + upper))
+    samples.last().map(|&(value, _)| value)
 }
 
 /// Hypsometric height of `hpa` above the level where `reference_hpa` was read.
@@ -349,10 +381,63 @@ mod tests {
     }
 
     #[test]
-    fn median_handles_even_and_odd() {
-        assert_eq!(median_of(&mut [3.0, 1.0, 2.0]), Some(2.0));
-        assert_eq!(median_of(&mut [4.0, 1.0, 3.0, 2.0]), Some(2.5));
-        assert_eq!(median_of(&mut []), None);
+    fn weighted_median_with_equal_weights_is_the_median() {
+        assert_eq!(weighted_median(&mut [(3.0, 1.0), (1.0, 1.0), (2.0, 1.0)]), Some(2.0));
+        assert_eq!(weighted_median(&mut [(4.0, 1.0), (1.0, 1.0), (3.0, 1.0), (2.0, 1.0)]), Some(2.5));
+        assert_eq!(weighted_median(&mut []), None);
+    }
+
+    #[test]
+    fn weighted_median_follows_time_not_sample_count() {
+        // Three seconds at 1 Hz outweigh twenty samples taken in two seconds.
+        let mut samples: Vec<(f32, f32)> = vec![(1_010.0, 1_000.0); 3];
+        samples.extend([(1_010.2, 100.0); 20]);
+        assert_eq!(weighted_median(&mut samples), Some(1_010.0));
+    }
+
+    /// `(t, hPa)` at 1 Hz outside `burst` and 10 Hz inside it, as a phone
+    /// that wakes its sensor hub when it feels motion delivers them.
+    fn irregular(from_ms: i64, to_ms: i64, burst: std::ops::Range<i64>, signal: impl Fn(i64) -> f32) -> Vec<(i64, f32)> {
+        (from_ms..to_ms).step_by(100).filter(|t| t % 1_000 == 0 || burst.contains(t)).map(|t| (t, signal(t))).collect()
+    }
+
+    /// A storey is ~4 m; reporting a height half a storey off the truth would flip the floor.
+    fn floor_jumps(outs: &[BaroOutput], truth_hpa: f32) -> usize {
+        outs.iter().filter(|o| height_above_m(o.filtered_hpa, truth_hpa).abs() > 2.0).count()
+    }
+
+    #[test]
+    fn irregular_burst_during_a_piston_spike_causes_no_floor_jump() {
+        let base = 1_010.0;
+        // 2.5 s wave: +2.0 hPa as the train pushes in, -2.0 hPa as it pulls out,
+        // sampled at 10 Hz while the 1 Hz calm baseline is all that surrounds it.
+        let lobe = |t: i64, start: i64, amplitude: f32| {
+            // Flat top with 250 ms edges.
+            let into = (t - start).min(start + 1_250 - t);
+            amplitude * (into as f32 / 250.0).clamp(0.0, 1.0)
+        };
+        let samples = irregular(0, 60_000, 29_500..33_000, |t| base + lobe(t, 30_000, 2.0) + lobe(t, 31_250, -2.0));
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        let outs: Vec<BaroOutput> = samples.iter().map(|&(t, p)| f.push(t, p)).collect();
+        assert_eq!(floor_jumps(&outs, base), 0);
+        assert!(outs.iter().all(|o| !o.transition_confirmed), "a wave was taken for a level change");
+        assert!(outs.iter().all(|o| (o.filtered_hpa - base).abs() < 0.03), "the wave leaked into the median");
+        assert!(f.spikes_rejected() >= 1);
+    }
+
+    #[test]
+    fn a_fast_burst_cannot_outvote_the_calm_baseline() {
+        // A sub-gate offset read only during a 10 Hz burst: by count it is 25
+        // samples against the window's 8 calm ones; by time it is 2.5 s of the
+        // 6 s window, so the median stays on the baseline.
+        let base = 1_010.0;
+        let samples = irregular(0, 40_000, 19_500..22_500, |t| if (20_000..22_500).contains(&t) { base + 0.2 } else { base });
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        let outs: Vec<BaroOutput> = samples.iter().map(|&(t, p)| f.push(t, p)).collect();
+        assert!(outs.iter().all(|o| !o.quarantined));
+        let worst = outs.iter().map(|o| (o.filtered_hpa - base).abs()).fold(0.0, f32::max);
+        assert!(worst < 0.01, "median pulled {worst} hPa toward the burst");
+        assert_eq!(floor_jumps(&outs, base), 0);
     }
 
     #[test]

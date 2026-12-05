@@ -471,6 +471,17 @@ pub(crate) fn to_value<T: Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
+/// Advances `tracker` along `guided` with `fix`: the `track.update` result,
+/// also attached to `position.*` estimates as `route_progress`.
+pub(crate) fn progress_json(nav: &NavSession, guided: &GuidedRoute, tracker: &mut RouteTracker, fix: Observation) -> Value {
+    let progress = tracker.update(guided, nav.package().levels(), fix);
+    let mut out = to_value(&progress);
+    // Infinite when the fix matched no segment of the route at all.
+    out["distance_from_route_m"] = json!(Some(progress.distance_from_route_m).filter(|d| d.is_finite()));
+    out["route_is_current"] = json!(nav.is_current(guided.fence));
+    out
+}
+
 /// One traveller's navigation state: a pinned package, the live overlay,
 /// the active guidance and its progress tracker, and the positioning engine.
 pub struct Session {
@@ -656,12 +667,7 @@ impl Session {
             }
             _ => return Err(ApiError::new("invalid_request", "a fix is {x, y} or {lon, lat}")),
         };
-        let progress = self.tracker.update(guided, pkg.levels(), Observation { x, y, level, accuracy_m: call.accuracy_m });
-        let mut out = to_value(&progress);
-        // Infinite when the fix matched no segment of the route at all.
-        out["distance_from_route_m"] = json!(Some(progress.distance_from_route_m).filter(|d| d.is_finite()));
-        out["route_is_current"] = json!(self.nav.is_current(guided.fence));
-        Ok(out)
+        Ok(progress_json(&self.nav, guided, &mut self.tracker, Observation { x, y, level, accuracy_m: call.accuracy_m }))
     }
 
     fn asset(&mut self, payload: &[u8], block: bool) -> Result<Value, ApiError> {
@@ -717,7 +723,8 @@ impl Session {
             }
             method if method.starts_with("position.") => {
                 let engine = self.position.get_or_insert_with(|| PositionEngine::new(self.nav.package().clone(), EngineConfig::default()));
-                crate::position::call(engine, &self.nav, self.guided.as_ref(), method, payload)?
+                let guidance = self.guided.as_ref().map(|route| crate::position::Guidance { route, tracker: &mut self.tracker });
+                crate::position::call(engine, &self.nav, guidance, method, payload)?
             }
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };

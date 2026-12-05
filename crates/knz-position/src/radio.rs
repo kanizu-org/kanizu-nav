@@ -113,48 +113,109 @@ fn place(pkg: &LoadedPackage, id: &str, lon: f64, lat: f64, level_id: &str) -> O
     Some(Placed { id: id.to_owned(), xy: to_xy(pkg, lon, lat), level: level_by_id(pkg, level_id)? })
 }
 
-/// Weighted multilateration: minimises `Σ wᵢ (|p − aᵢ| − rᵢ)²` by
-/// Gauss-Newton from the weighted centroid. Returns the point and the
-/// weighted RMS range residual.
-pub fn multilaterate(anchors: &[([f32; 2], f32, f32)]) -> Option<([f32; 2], f32)> {
-    if anchors.is_empty() {
+/// One range to a transmitter at `xy`, with its 1-sigma error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Range {
+    pub xy: [f32; 2],
+    pub range_m: f32,
+    pub sigma_m: f32,
+}
+
+/// A multilateration result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeFix {
+    pub xy: [f32; 2],
+    /// Weighted RMS range residual.
+    pub residual_m: f32,
+    /// Radius of the circle with the area of the 1-sigma error ellipse,
+    /// widened when the ranges disagree by more than their sigmas allow.
+    /// `None` for fewer than three ranges, which cannot pin a point.
+    pub accuracy_m: Option<f32>,
+}
+
+/// How far from the transmitters' weighted centroid a fix is expected to
+/// lie, 1-sigma. Ranges that pin the position overrule it by orders of
+/// magnitude; across a line of beacons down a corridor, where the ranges say
+/// nothing, it keeps the fix on the line and bounds the accuracy claimed.
+const CENTROID_PRIOR_M: f64 = 10.0;
+
+/// Weighted least-squares multilateration: minimises
+/// `Σ ((|p − aᵢ| − rᵢ) / σᵢ)²` plus the centroid prior by Gauss-Newton.
+///
+/// Ranges all from one side — the dead end of a corridor — leave a second,
+/// mirrored minimum behind the nearest transmitter, and the centroid start
+/// sits on its slope. The solve also descends from both sides of the nearest
+/// transmitter and keeps the cheapest end point.
+///
+/// One or two ranges cannot pin a point: the result is the weighted centroid.
+pub fn multilaterate(ranges: &[Range]) -> Option<RangeFix> {
+    let usable: Vec<(f64, f64, f64, f64)> = ranges
+        .iter()
+        .filter(|r| r.range_m.is_finite() && r.range_m >= 0.0 && r.sigma_m > 0.0)
+        .map(|r| (f64::from(r.xy[0]), f64::from(r.xy[1]), f64::from(r.range_m), 1.0 / f64::from(r.sigma_m).powi(2)))
+        .collect();
+    let wsum: f64 = usable.iter().map(|u| u.3).sum();
+    if usable.is_empty() || wsum <= 0.0 {
         return None;
     }
-    let wsum: f32 = anchors.iter().map(|a| a.2).sum();
-    if wsum <= 0.0 {
-        return None;
+    let centroid = [usable.iter().map(|u| u.0 * u.3).sum::<f64>() / wsum, usable.iter().map(|u| u.1 * u.3).sum::<f64>() / wsum];
+    let residual_at = |p: [f64; 2]| (usable.iter().map(|&(ax, ay, r, w)| w * ((p[0] - ax).hypot(p[1] - ay) - r).powi(2)).sum::<f64>() / wsum).sqrt();
+    let to_f32 = |p: [f64; 2]| [p[0] as f32, p[1] as f32];
+    if usable.len() < 3 {
+        return Some(RangeFix { xy: to_f32(centroid), residual_m: residual_at(centroid) as f32, accuracy_m: None });
     }
-    let mut p = [anchors.iter().map(|a| a.0[0] * a.2).sum::<f32>() / wsum, anchors.iter().map(|a| a.0[1] * a.2).sum::<f32>() / wsum];
-    if anchors.len() >= 3 {
-        for _ in 0..10 {
-            let (mut h00, mut h01, mut h11, mut g0, mut g1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            for &(a, r, w) in anchors {
-                let (dx, dy) = (p[0] - a[0], p[1] - a[1]);
-                let dist = dx.hypot(dy).max(1e-3);
-                let (jx, jy) = (dx / dist, dy / dist);
-                let res = dist - r;
-                h00 += w * jx * jx;
-                h01 += w * jx * jy;
-                h11 += w * jy * jy;
-                g0 += w * jx * res;
-                g1 += w * jy * res;
-            }
-            // Levenberg damping keeps near-collinear anchors from exploding.
-            let damp = 1e-3 * (h00 + h11).max(1e-6);
-            let (h00, h11) = (h00 + damp, h11 + damp);
+
+    let prior = CENTROID_PRIOR_M.powi(-2);
+    // Normal equations at `p`: the symmetric matrix `(h00, h01, h11)`, the
+    // gradient `(g0, g1)` and the cost, prior included.
+    let normal = |p: [f64; 2]| {
+        let (dx, dy) = (p[0] - centroid[0], p[1] - centroid[1]);
+        let (mut h00, mut h01, mut h11, mut g0, mut g1) = (prior, 0.0, prior, prior * dx, prior * dy);
+        let mut cost = prior * (dx * dx + dy * dy);
+        for &(ax, ay, r, w) in &usable {
+            let (dx, dy) = (p[0] - ax, p[1] - ay);
+            let dist = dx.hypot(dy).max(1e-3);
+            let (jx, jy) = (dx / dist, dy / dist);
+            let res = dist - r;
+            h00 += w * jx * jx;
+            h01 += w * jx * jy;
+            h11 += w * jy * jy;
+            g0 += w * jx * res;
+            g1 += w * jy * res;
+            cost += w * res * res;
+        }
+        (h00, h01, h11, g0, g1, cost)
+    };
+    let &(nx, ny, nr, _) = usable.iter().min_by(|a, b| a.2.total_cmp(&b.2))?;
+    let (ux, uy) = (nx - centroid[0], ny - centroid[1]);
+    let scale = nr / ux.hypot(uy).max(1e-6);
+    let starts = [centroid, [nx + ux * scale, ny + uy * scale], [nx - ux * scale, ny - uy * scale]];
+    let mut best: Option<([f64; 2], f64)> = None;
+    for start in starts {
+        let mut p = start;
+        for _ in 0..12 {
+            let (h00, h01, h11, g0, g1, _) = normal(p);
+            // The prior keeps the matrix positive definite.
             let det = h00 * h11 - h01 * h01;
-            if det.abs() < 1e-9 {
-                break;
-            }
-            let (sx, sy) = ((h11 * g0 - h01 * g1) / det, (-h01 * g0 + h00 * g1) / det);
+            let (sx, sy) = ((h11 * g0 - h01 * g1) / det, (h00 * g1 - h01 * g0) / det);
             p = [p[0] - sx, p[1] - sy];
             if sx.hypot(sy) < 1e-3 {
                 break;
             }
         }
+        let cost = normal(p).5;
+        if cost.is_finite() && best.is_none_or(|(_, least)| cost < least) {
+            best = Some((p, cost));
+        }
     }
-    let rss: f32 = anchors.iter().map(|&(a, r, w)| w * ((p[0] - a[0]).hypot(p[1] - a[1]) - r).powi(2)).sum();
-    Some((p, (rss / wsum).sqrt()))
+    let (p, _) = best?;
+    let (h00, h01, h11, ..) = normal(p);
+    // `1 / sqrt(det)` is the product of the error ellipse's two sigmas; a
+    // line of transmitters is sharp along it and prior-bounded across it.
+    let chi2: f64 = usable.iter().map(|&(ax, ay, r, w)| w * ((p[0] - ax).hypot(p[1] - ay) - r).powi(2)).sum();
+    let disagreement = (chi2 / (usable.len() - 2) as f64).max(1.0);
+    let det = (h00 * h11 - h01 * h01).max(prior * prior);
+    Some(RangeFix { xy: to_f32(p), residual_m: residual_at(p) as f32, accuracy_m: Some((disagreement.sqrt() / det.powf(0.25)) as f32) })
 }
 
 /// Strongest level among weighted anchor levels.
@@ -254,17 +315,20 @@ impl PositioningProvider for BleBeaconProvider {
         heard.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)));
         heard.truncate(6);
         let level = vote_level(&heard.iter().map(|(b, r)| (b.level, 1.0 / (r * r))).collect::<Vec<_>>())?;
-        let same: Vec<([f32; 2], f32, f32)> =
-            heard.iter().filter(|(b, _)| pkg.levels().same_floor(b.level, level)).map(|(b, r)| (b.xy, *r, 1.0 / (r * r).max(0.25))).collect();
-        let (xy, residual) = multilaterate(&same)?;
-        let nearest = same.iter().map(|a| a.1).fold(f32::INFINITY, f32::min);
-        // RSSI ranging is coarse: a third of the nearest range, never below 1.5 m.
-        let accuracy = match same.len() {
-            1 => nearest.max(2.0),
-            2 => (0.5 * nearest + residual).max(2.0),
-            _ => (0.35 * nearest + residual).max(1.5),
+        // RSSI ranging is coarse: half the range, 1-sigma.
+        let same: Vec<Range> = heard
+            .iter()
+            .filter(|(b, _)| pkg.levels().same_floor(b.level, level))
+            .map(|(b, r)| Range { xy: b.xy, range_m: *r, sigma_m: (0.5 * r).max(0.5) })
+            .collect();
+        let fix = multilaterate(&same)?;
+        let nearest = same.iter().map(|a| a.range_m).fold(f32::INFINITY, f32::min);
+        let accuracy = match (same.len(), fix.accuracy_m) {
+            (_, Some(area)) => area.max(1.5),
+            (1, None) => nearest.max(2.0),
+            _ => (0.5 * nearest + fix.residual_m).max(2.0),
         };
-        let [lon, lat] = to_lon_lat(pkg, xy[0], xy[1]);
+        let [lon, lat] = to_lon_lat(pkg, fix.xy[0], fix.xy[1]);
         Some(RadioObservation {
             timestamp_ms: scan.timestamp_ms,
             lon,
@@ -332,15 +396,14 @@ impl PositioningProvider for WifiRttProvider {
             })
             .collect();
         let level = vote_level(&ranged.iter().map(|(a, r, s)| (a.level, 1.0 / ((r + 1.0) * s))).collect::<Vec<_>>())?;
-        let same: Vec<([f32; 2], f32, f32)> =
-            ranged.iter().filter(|(a, ..)| pkg.levels().same_floor(a.level, level)).map(|(a, r, s)| (a.xy, *r, 1.0 / (s * s))).collect();
-        let (xy, residual) = multilaterate(&same)?;
-        let mean_std = (same.iter().map(|a| 1.0 / a.2).sum::<f32>() / same.len() as f32).sqrt();
-        let accuracy = match same.len() {
-            1 | 2 => same.iter().map(|a| a.1).fold(0.0f32, f32::max).max(3.0),
-            _ => (1.2 * mean_std + residual).max(1.0),
+        let same: Vec<Range> =
+            ranged.iter().filter(|(a, ..)| pkg.levels().same_floor(a.level, level)).map(|(a, r, s)| Range { xy: a.xy, range_m: *r, sigma_m: *s }).collect();
+        let fix = multilaterate(&same)?;
+        let accuracy = match fix.accuracy_m {
+            Some(area) => area.max(1.0),
+            None => same.iter().map(|a| a.range_m).fold(0.0f32, f32::max).max(3.0),
         };
-        let [lon, lat] = to_lon_lat(pkg, xy[0], xy[1]);
+        let [lon, lat] = to_lon_lat(pkg, fix.xy[0], fix.xy[1]);
         Some(RadioObservation {
             timestamp_ms: scan.timestamp_ms,
             lon,
@@ -440,14 +503,61 @@ impl PositioningProvider for GnssProvider {
 mod tests {
     use super::*;
 
+    fn exact(transmitters: &[[f32; 2]], truth: [f32; 2], sigma: impl Fn(f32) -> f32) -> Vec<Range> {
+        transmitters
+            .iter()
+            .map(|&xy| {
+                let range_m = (truth[0] - xy[0]).hypot(truth[1] - xy[1]);
+                Range { xy, range_m, sigma_m: sigma(range_m) }
+            })
+            .collect()
+    }
+
     #[test]
     fn multilateration_recovers_a_point() {
         let truth = [12.0f32, -7.0];
-        let anchors: Vec<([f32; 2], f32, f32)> =
-            [[0.0, 0.0], [30.0, 0.0], [0.0, -20.0], [30.0, -20.0]].iter().map(|&a: &[f32; 2]| (a, (truth[0] - a[0]).hypot(truth[1] - a[1]), 1.0)).collect();
-        let (p, residual) = multilaterate(&anchors).unwrap();
-        assert!((p[0] - truth[0]).abs() < 0.05 && (p[1] - truth[1]).abs() < 0.05, "{p:?}");
-        assert!(residual < 0.05);
+        let fix = multilaterate(&exact(&[[0.0, 0.0], [30.0, 0.0], [0.0, -20.0], [30.0, -20.0]], truth, |_| 1.0)).unwrap();
+        assert!((fix.xy[0] - truth[0]).abs() < 0.05 && (fix.xy[1] - truth[1]).abs() < 0.05, "{fix:?}");
+        assert!(fix.residual_m < 0.05);
+        // Four well-spread 1 m ranges: better than any one of them.
+        let accuracy = fix.accuracy_m.unwrap();
+        assert!(accuracy > 0.3 && accuracy < 1.0, "{accuracy}");
+    }
+
+    #[test]
+    fn a_corridor_dead_end_does_not_mirror_the_fix() {
+        // Standing at the dead end of a corridor: every beacon is ahead, in
+        // a line. Behind the nearest one lies a mirrored minimum, and the
+        // weighted centroid start rolls into it.
+        let truth = [0.0f32, 0.0];
+        let ranges = exact(&[[5.0, 0.0], [15.0, 0.0], [25.0, 0.0]], truth, |r| 0.4 * r);
+        let fix = multilaterate(&ranges).unwrap();
+        assert!(fix.xy[0].hypot(fix.xy[1]) < 0.5, "{fix:?}");
+    }
+
+    #[test]
+    fn collinear_corridor_beacons_are_neither_overconfident_nor_useless() {
+        // Beacons every 8 m down a corridor, the traveller on its axis: the
+        // ranges fix the place along the corridor and say nothing across it.
+        let truth = [12.0f32, 0.0];
+        let line = exact(&[[0.0, 0.0], [8.0, 0.0], [16.0, 0.0], [24.0, 0.0]], truth, |_| 1.0);
+        let fix = multilaterate(&line).unwrap();
+        assert!((fix.xy[0] - truth[0]).abs() < 0.1 && fix.xy[1].abs() < 0.1, "{fix:?}");
+        let corridor = fix.accuracy_m.unwrap();
+        // Same ranges from transmitters spread around the traveller.
+        let spread = exact(&[[0.0, 0.0], [12.0, 12.0], [24.0, 0.0], [12.0, -12.0]], truth, |_| 1.0);
+        let open = multilaterate(&spread).unwrap().accuracy_m.unwrap();
+        assert!(corridor > 1.5 * open, "a line of beacons claims {corridor} m, a spread {open} m");
+        // Still bounded by the centroid prior: a usable corridor fix, not a rejection.
+        assert!(corridor < 4.0, "{corridor}");
+    }
+
+    #[test]
+    fn fewer_than_three_ranges_report_the_centroid_without_an_area() {
+        let fix = multilaterate(&exact(&[[0.0, 0.0], [10.0, 0.0]], [5.0, 0.0], |_| 1.0)).unwrap();
+        assert_eq!(fix.xy, [5.0, 0.0]);
+        assert_eq!(fix.accuracy_m, None);
+        assert!(multilaterate(&[]).is_none());
     }
 
     #[test]

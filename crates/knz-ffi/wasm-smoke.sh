@@ -129,6 +129,13 @@ assert.equal(moved.estimate.level_id, fix.estimate.level_id, "a train never move
 assert.ok(moved.estimate.seq > fix.estimate.seq);
 assert.ok(moved.estimate.baro.spikes_rejected_total >= 1);
 assert.equal(codeOf(() => call("position.scan_anchor", { payload: "QR-nowhere", timestamp_ms: 20_000 })), "unknown_anchor");
+// with guidance active, every fresh estimate reports progress along it
+assert.equal(moved.route_progress, undefined, "no guidance, no progress");
+assert.equal(call("route.plan", request("shortest")).outcome, "route");
+const guided = call("position.scan_anchor", { payload: "knznav://anchor?node=100", timestamp_ms: 21_000 });
+assert.equal(guided.anchor.matched, "node");
+assert.equal(guided.route_progress.state, "on_route");
+assert.ok(guided.route_progress.remaining_m > 0);
 call("position.reset");
 
 // staged package swap at a session boundary
