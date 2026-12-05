@@ -1,0 +1,775 @@
+//! `.knznav` v1.2 Layer B: parametric vertical circulation.
+//!
+//! Parses `3d/circulation_spec.json` (`schemas/circulation-spec.v1.schema.json`)
+//! and synthesises stairs, escalators, ramps and elevator shafts as
+//! vertex-coloured massing. Every piece is tagged with the storeys it spans
+//! ([`Band`]), so a floor cutaway keeps the flights below the cut and one
+//! storey-high slice of each elevator shaft per floor, and a floor explosion
+//! stretches them between their floors.
+//!
+//! The spec's frame is `local_z_up_m`: `[x, y] = [+East, +North]`, `z` up.
+//! World space is glTF Y-up, so a point maps as `(x, z, -y)`.
+
+use serde::Deserialize;
+
+use crate::error::SceneError;
+use crate::glb::{FeatureKind, FeatureTable, FloorRef};
+use crate::math::{vec3, Vec3};
+use crate::mesh::{Band, Layer, MaterialClass, MeshChunk, TriSoup, LEVEL_EPS, NO_FEATURE};
+use crate::palette::Palette;
+
+pub const COORDINATE_FRAME: &str = "local_z_up_m";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CirculationSpec {
+    pub schema_version: u32,
+    pub coordinate_frame: String,
+    pub stairs: Vec<Stair>,
+    pub escalators: Vec<Escalator>,
+    pub elevators: Vec<Elevator>,
+    pub ramps: Vec<Ramp>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Obb {
+    pub center: [f32; 2],
+    pub u: [f32; 2],
+    pub v: [f32; 2],
+    pub hu: f32,
+    pub hv: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StairKind {
+    Straight,
+    L,
+    U,
+    T,
+    Assembly,
+    Irregular,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stair {
+    pub asset_id: String,
+    pub unit_id: Option<String>,
+    pub kind: StairKind,
+    pub from_floor: i32,
+    pub to_floor: i32,
+    pub runs: Vec<StairRun>,
+    pub landings: Vec<Landing>,
+    pub outline_ring: Option<Vec<[f32; 2]>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StairRun {
+    pub obb: Obb,
+    pub z0: f32,
+    pub z1: f32,
+    pub steps: u32,
+    #[serde(default)]
+    pub suppress_pos_v: bool,
+    #[serde(default)]
+    pub suppress_neg_v: bool,
+    #[serde(default)]
+    pub has_center_rail: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Landing {
+    pub ring: Vec<[f32; 2]>,
+    pub z_m: f32,
+    pub branch_floor: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Up,
+    Down,
+    Reversible,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Escalator {
+    pub asset_id: String,
+    pub unit_id: Option<String>,
+    pub from_floor: i32,
+    pub to_floor: i32,
+    pub obb: Obb,
+    pub z0: f32,
+    pub z1: f32,
+    pub direction: Direction,
+    #[serde(default)]
+    pub suppress_pos_v: bool,
+    #[serde(default)]
+    pub suppress_neg_v: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Elevator {
+    pub asset_id: String,
+    pub unit_id: Option<String>,
+    pub footprint_ring: Vec<[f32; 2]>,
+    pub z_min: f32,
+    pub z_max: f32,
+    pub stops: Vec<Stop>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stop {
+    pub floor_ordinal: i32,
+    pub level_id: Option<String>,
+    pub z_m: f32,
+    pub door_sides: Vec<[f32; 2]>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Ramp {
+    pub asset_id: String,
+    pub unit_id: Option<String>,
+    pub from_floor: i32,
+    pub to_floor: i32,
+    pub obb: Obb,
+    pub z0: f32,
+    pub z1: f32,
+    #[serde(default)]
+    pub suppress_pos_v: bool,
+    #[serde(default)]
+    pub suppress_neg_v: bool,
+}
+
+fn finite2(v: [f32; 2]) -> bool {
+    v[0].is_finite() && v[1].is_finite()
+}
+
+impl CirculationSpec {
+    /// Parses and validates against the v1 schema's constraints.
+    pub fn parse(entry: &str, bytes: &[u8]) -> Result<Self, SceneError> {
+        let spec: Self = serde_json::from_slice(bytes).map_err(|e| SceneError::schema(entry, e.to_string()))?;
+        let fail = |message: String| Err(SceneError::schema(entry, message));
+        if spec.schema_version != 1 {
+            return fail(format!("schema_version: expected 1, found {}", spec.schema_version));
+        }
+        if spec.coordinate_frame != COORDINATE_FRAME {
+            return fail(format!("coordinate_frame: expected \"{COORDINATE_FRAME}\", found {:?}", spec.coordinate_frame));
+        }
+        let check_obb = |what: &str, id: &str, obb: &Obb, z: [f32; 2]| -> Result<(), SceneError> {
+            let ok = finite2(obb.center)
+                && finite2(obb.u)
+                && finite2(obb.v)
+                && obb.hu > 0.0
+                && obb.hv > 0.0
+                && obb.hu.is_finite()
+                && obb.hv.is_finite()
+                && finite2(z);
+            if ok {
+                Ok(())
+            } else {
+                Err(SceneError::schema(entry, format!("{what} {id:?}: obb needs finite axes and hu, hv > 0")))
+            }
+        };
+        let check_ring = |what: &str, id: &str, ring: &[[f32; 2]]| -> Result<(), SceneError> {
+            if ring.len() >= 3 && ring.iter().all(|p| finite2(*p)) {
+                Ok(())
+            } else {
+                Err(SceneError::schema(entry, format!("{what} {id:?}: ring needs at least 3 finite vertices")))
+            }
+        };
+        // Optional strings are `minLength: 1` too: absent is fine, `""` is not.
+        let check_optional = |what: &str, id: &str, field: &str, value: &Option<String>| -> Result<(), SceneError> {
+            match value.as_deref() {
+                Some("") => Err(SceneError::schema(entry, format!("{what} {id:?}: {field} must not be empty when present"))),
+                _ => Ok(()),
+            }
+        };
+        for s in &spec.stairs {
+            if s.asset_id.is_empty() {
+                return fail("stairs: asset_id must not be empty".into());
+            }
+            check_optional("stairs", &s.asset_id, "unit_id", &s.unit_id)?;
+            if let Some(ring) = &s.outline_ring {
+                check_ring("stairs", &s.asset_id, ring)?;
+            }
+            for run in &s.runs {
+                check_obb("stairs", &s.asset_id, &run.obb, [run.z0, run.z1])?;
+                if run.steps == 0 {
+                    return fail(format!("stairs {:?}: steps must be >= 1", s.asset_id));
+                }
+            }
+            for landing in &s.landings {
+                check_ring("stairs", &s.asset_id, &landing.ring)?;
+                if !landing.z_m.is_finite() {
+                    return fail(format!("stairs {:?}: landing z_m must be finite", s.asset_id));
+                }
+            }
+        }
+        for e in &spec.escalators {
+            if e.asset_id.is_empty() {
+                return fail("escalators: asset_id must not be empty".into());
+            }
+            check_optional("escalators", &e.asset_id, "unit_id", &e.unit_id)?;
+            check_obb("escalators", &e.asset_id, &e.obb, [e.z0, e.z1])?;
+        }
+        for r in &spec.ramps {
+            if r.asset_id.is_empty() {
+                return fail("ramps: asset_id must not be empty".into());
+            }
+            check_optional("ramps", &r.asset_id, "unit_id", &r.unit_id)?;
+            check_obb("ramps", &r.asset_id, &r.obb, [r.z0, r.z1])?;
+        }
+        for e in &spec.elevators {
+            if e.asset_id.is_empty() {
+                return fail("elevators: asset_id must not be empty".into());
+            }
+            check_optional("elevators", &e.asset_id, "unit_id", &e.unit_id)?;
+            check_ring("elevators", &e.asset_id, &e.footprint_ring)?;
+            for stop in &e.stops {
+                check_optional("elevators", &e.asset_id, "stops[].level_id", &stop.level_id)?;
+            }
+            if e.stops.is_empty() {
+                return fail(format!("elevators {:?}: at least one stop is required", e.asset_id));
+            }
+            if !(e.z_min.is_finite() && e.z_max.is_finite()) || e.z_min > e.z_max {
+                return fail(format!("elevators {:?}: z_min must be <= z_max", e.asset_id));
+            }
+            if e.stops.iter().any(|s| !s.z_m.is_finite() || s.door_sides.iter().any(|d| !finite2(*d))) {
+                return fail(format!("elevators {:?}: stops need finite z_m and door_sides", e.asset_id));
+            }
+        }
+        Ok(spec)
+    }
+
+    pub fn asset_count(&self) -> usize {
+        self.stairs.len() + self.escalators.len() + self.elevators.len() + self.ramps.len()
+    }
+}
+
+/// Synthesised circulation, ready to upload.
+#[derive(Debug, Clone, Default)]
+pub struct SynthCirculation {
+    pub chunks: Vec<MeshChunk>,
+    /// Feature id → `asset_id`.
+    pub features: FeatureTable,
+    /// Stairs with `kind: "irregular"` and no runs: their geometry lives in
+    /// `circulation_fallback.glb`.
+    pub delegated_to_fallback: usize,
+}
+
+/// Height of a storey-less shaft top above its last stop.
+const CAB_HEIGHT_M: f32 = 2.7;
+const GUARD_HEIGHT_M: f32 = 0.95;
+
+/// An OBB's horizontal frame in world space.
+#[derive(Clone, Copy)]
+struct Frame {
+    center: [f32; 2],
+    u: [f32; 2],
+    v: [f32; 2],
+}
+
+impl Frame {
+    fn new(obb: &Obb, flip: bool) -> Self {
+        let norm = |a: [f32; 2], fallback: [f32; 2]| {
+            let len = (a[0] * a[0] + a[1] * a[1]).sqrt();
+            if len > 1e-6 {
+                [a[0] / len, a[1] / len]
+            } else {
+                fallback
+            }
+        };
+        let u = norm(obb.u, [1.0, 0.0]);
+        let v = norm(obb.v, [-u[1], u[0]]);
+        if flip {
+            Self { center: obb.center, u: [-u[0], -u[1]], v: [-v[0], -v[1]] }
+        } else {
+            Self { center: obb.center, u, v }
+        }
+    }
+
+    /// `center + u·a + v·b` at height `z`, mapped `(x, y, z) → (x, z, -y)`.
+    fn point(&self, a: f32, b: f32, z: f32) -> Vec3 {
+        let x = self.center[0] + self.u[0] * a + self.v[0] * b;
+        let y = self.center[1] + self.u[1] * a + self.v[1] * b;
+        vec3(x, z, -y)
+    }
+
+    fn u_world(&self) -> Vec3 {
+        vec3(self.u[0], 0.0, -self.u[1])
+    }
+
+    fn v_world(&self) -> Vec3 {
+        vec3(self.v[0], 0.0, -self.v[1])
+    }
+}
+
+struct Synth<'a> {
+    soup: TriSoup,
+    floors: &'a [FloorRef],
+    palette: &'a Palette,
+}
+
+impl Synth<'_> {
+    fn floor_y(&self, ordinal: i32) -> Option<f32> {
+        self.floors.iter().find(|f| f.ordinal == ordinal).map(|f| f.y)
+    }
+
+    fn at_or_below(&self, y: f32) -> f32 {
+        self.floors.iter().rev().find(|f| f.y <= y + LEVEL_EPS).or(self.floors.first()).map_or(y, |f| f.y)
+    }
+
+    fn at_or_above(&self, y: f32) -> f32 {
+        self.floors.iter().find(|f| f.y >= y - LEVEL_EPS).or(self.floors.last()).map_or(y, |f| f.y)
+    }
+
+    /// The storeys a piece spanning `z_lo..z_hi` belongs to, kept inside the
+    /// asset's own `from_floor..to_floor` range.
+    fn band(&self, z_lo: f32, z_hi: f32, from_floor: i32, to_floor: i32) -> Band {
+        let (mut lo, mut hi) = (self.at_or_below(z_lo), self.at_or_above(z_hi));
+        if let (Some(a), Some(b)) = (self.floor_y(from_floor), self.floor_y(to_floor)) {
+            lo = lo.clamp(a.min(b), a.max(b));
+            hi = hi.clamp(a.min(b), a.max(b));
+        }
+        Band { lo_y: lo, hi_y: hi.max(lo) }
+    }
+
+    /// Extrudes the strip `b0..b1` along a height profile `[(a, z)]`, from
+    /// `z + bottom` to `z + top`, closing both ends.
+    #[allow(clippy::too_many_arguments)]
+    fn extrude(&mut self, frame: &Frame, profile: &[(f32, f32)], b0: f32, b1: f32, bottom: f32, top: f32, side: [u8; 4], lid: [u8; 4], class: MaterialClass) {
+        let (u, v) = (frame.u_world(), frame.v_world());
+        for (k, pair) in profile.windows(2).enumerate() {
+            let ((a0, z0), (a1, z1)) = (pair[0], pair[1]);
+            let p = |a: f32, b: f32, z: f32| frame.point(a, b, z);
+            let slope_up = (p(a1, b0, z1 + top) - p(a0, b0, z0 + top)).cross(v).normalize_or(Vec3::UP);
+            let up = if slope_up.y >= 0.0 { slope_up } else { -slope_up };
+            self.soup.quad_facing(p(a0, b0, z0 + top), p(a1, b0, z1 + top), p(a1, b1, z1 + top), p(a0, b1, z0 + top), up, lid, class);
+            self.soup.quad_facing(p(a0, b0, z0 + bottom), p(a1, b0, z1 + bottom), p(a1, b1, z1 + bottom), p(a0, b1, z0 + bottom), -up, side, class);
+            self.soup.quad_facing(p(a0, b0, z0 + bottom), p(a1, b0, z1 + bottom), p(a1, b0, z1 + top), p(a0, b0, z0 + top), -v, side, class);
+            self.soup.quad_facing(p(a0, b1, z0 + bottom), p(a1, b1, z1 + bottom), p(a1, b1, z1 + top), p(a0, b1, z0 + top), v, side, class);
+            if k == 0 {
+                self.soup.quad_facing(p(a0, b0, z0 + bottom), p(a0, b1, z0 + bottom), p(a0, b1, z0 + top), p(a0, b0, z0 + top), -u, side, class);
+            }
+            if k + 2 == profile.len() {
+                self.soup.quad_facing(p(a1, b0, z1 + bottom), p(a1, b1, z1 + bottom), p(a1, b1, z1 + top), p(a1, b0, z1 + top), u, side, class);
+            }
+        }
+    }
+
+    /// A guard panel with a dark handrail along one edge of a profile.
+    fn guard(&mut self, frame: &Frame, profile: &[(f32, f32)], b: f32, thickness: f32, panel: [u8; 4], rail: [u8; 4]) {
+        let (b0, b1) = (b - thickness * 0.5, b + thickness * 0.5);
+        self.extrude(frame, profile, b0, b1, 0.0, GUARD_HEIGHT_M - 0.06, panel, panel, MaterialClass::Metal);
+        self.extrude(frame, profile, b0 - 0.02, b1 + 0.02, GUARD_HEIGHT_M - 0.06, GUARD_HEIGHT_M, rail, rail, MaterialClass::Metal);
+    }
+
+    fn stair_run(&mut self, run: &StairRun) {
+        let p = self.palette;
+        let ascending = run.z1 >= run.z0;
+        let frame = Frame::new(&run.obb, !ascending);
+        let (z0, z1) = if ascending { (run.z0, run.z1) } else { (run.z1, run.z0) };
+        let (hu, hv) = (run.obb.hu, run.obb.hv);
+        let n = run.steps.clamp(1, 400);
+        let going = 2.0 * hu / n as f32;
+        let rise = (z1 - z0) / n as f32;
+        let (u, v) = (frame.u_world(), frame.v_world());
+        let (tread, riser, side) = (p.stair.vertex(), p.stair_side.vertex(), p.stair_side.vertex());
+        let soffit = |a: f32| z0 + (a + hu) / (2.0 * hu) * (z1 - z0) - 0.22;
+        for i in 0..n {
+            let (a0, a1) = (-hu + going * i as f32, -hu + going * (i + 1) as f32);
+            let (y_lo, y_hi) = (z0 + rise * i as f32, z0 + rise * (i + 1) as f32);
+            let q = |a: f32, b: f32, z: f32| frame.point(a, b, z);
+            self.soup.quad_facing(q(a0, -hv, y_hi), q(a1, -hv, y_hi), q(a1, hv, y_hi), q(a0, hv, y_hi), Vec3::UP, tread, MaterialClass::Matte);
+            self.soup.quad_facing(q(a0, -hv, y_lo), q(a0, hv, y_lo), q(a0, hv, y_hi), q(a0, -hv, y_hi), -u, riser, MaterialClass::Matte);
+            for (b, facing) in [(-hv, -v), (hv, v)] {
+                self.soup.quad_facing(q(a0, b, soffit(a0)), q(a1, b, soffit(a1)), q(a1, b, y_hi), q(a0, b, y_hi), facing, side, MaterialClass::Matte);
+            }
+        }
+        let q = |a: f32, b: f32, z: f32| frame.point(a, b, z);
+        self.soup.quad_facing(
+            q(-hu, -hv, soffit(-hu)),
+            q(hu, -hv, soffit(hu)),
+            q(hu, hv, soffit(hu)),
+            q(-hu, hv, soffit(-hu)),
+            -Vec3::UP,
+            side,
+            MaterialClass::Matte,
+        );
+        self.soup.quad_facing(q(hu, -hv, soffit(hu)), q(hu, hv, soffit(hu)), q(hu, hv, z1), q(hu, -hv, z1), u, side, MaterialClass::Matte);
+
+        // Guards follow the nosing line.
+        let nosing = [(-hu, z0 + rise), (hu, z1 + rise.min(0.2))];
+        let (panel, rail) = (p.rail.vertex(), p.handrail.vertex());
+        if !run.suppress_pos_v {
+            self.guard(&frame, &nosing, if ascending { hv - 0.04 } else { -(hv - 0.04) }, 0.06, panel, rail);
+        }
+        if !run.suppress_neg_v {
+            self.guard(&frame, &nosing, if ascending { -(hv - 0.04) } else { hv - 0.04 }, 0.06, panel, rail);
+        }
+        if run.has_center_rail {
+            self.extrude(&frame, &nosing, -0.03, 0.03, GUARD_HEIGHT_M - 0.12, GUARD_HEIGHT_M, rail, rail, MaterialClass::Metal);
+        }
+    }
+
+    fn stair(&mut self, stair: &Stair) -> bool {
+        if stair.runs.is_empty() && stair.landings.is_empty() {
+            return false;
+        }
+        for run in &stair.runs {
+            let band = self.band(run.z0.min(run.z1), run.z0.max(run.z1), stair.from_floor, stair.to_floor);
+            self.soup.set_group(Layer::Opaque, Some(band));
+            self.stair_run(run);
+        }
+        let p = self.palette;
+        for landing in &stair.landings {
+            let band = self.band(landing.z_m, landing.z_m, stair.from_floor, stair.to_floor);
+            self.soup.set_group(Layer::Opaque, Some(band));
+            let ring: Vec<[f32; 2]> = landing.ring.iter().map(|q| [q[0], -q[1]]).collect();
+            self.soup.prism(&ring, landing.z_m - 0.22, landing.z_m, p.stair_side.vertex(), p.stair.vertex(), MaterialClass::Matte);
+        }
+        true
+    }
+
+    /// Flat boarding landings at both ends, a straight incline between them.
+    fn incline_profile(hu: f32, z0: f32, z1: f32, flat: f32) -> Vec<(f32, f32)> {
+        let flat = flat.min(hu * 0.3);
+        vec![(-hu, z0), (-hu + flat, z0), (hu - flat, z1), (hu, z1)]
+    }
+
+    fn escalator(&mut self, e: &Escalator) {
+        let p = self.palette;
+        let band = self.band(e.z0.min(e.z1), e.z0.max(e.z1), e.from_floor, e.to_floor);
+        self.soup.set_group(Layer::Opaque, Some(band));
+        let frame = Frame::new(&e.obb, false);
+        let (hu, hv) = (e.obb.hu, e.obb.hv);
+        let profile = Self::incline_profile(hu, e.z0, e.z1, 1.2);
+        let wall = 0.14f32.min(hv * 0.3);
+        // Truss with the dark step band on top.
+        self.extrude(&frame, &profile, -hv, hv, -0.5, 0.0, p.escalator_side.vertex(), p.escalator_tread.vertex(), MaterialClass::Metal);
+        for (suppressed, sign) in [(e.suppress_pos_v, 1.0f32), (e.suppress_neg_v, -1.0)] {
+            if suppressed {
+                continue;
+            }
+            let (b0, b1) = if sign > 0.0 { (hv - wall, hv) } else { (-hv, -hv + wall) };
+            self.extrude(&frame, &profile, b0, b1, 0.0, GUARD_HEIGHT_M - 0.07, p.escalator_side.vertex(), p.escalator_side.vertex(), MaterialClass::Matte);
+            self.extrude(
+                &frame,
+                &profile,
+                b0 - 0.015,
+                b1 + 0.015,
+                GUARD_HEIGHT_M - 0.07,
+                GUARD_HEIGHT_M,
+                p.handrail.vertex(),
+                p.handrail.vertex(),
+                MaterialClass::Metal,
+            );
+        }
+    }
+
+    fn ramp(&mut self, r: &Ramp) {
+        let p = self.palette;
+        let band = self.band(r.z0.min(r.z1), r.z0.max(r.z1), r.from_floor, r.to_floor);
+        self.soup.set_group(Layer::Opaque, Some(band));
+        let frame = Frame::new(&r.obb, false);
+        let (hu, hv) = (r.obb.hu, r.obb.hv);
+        let profile = [(-hu, r.z0), (hu, r.z1)];
+        self.extrude(&frame, &profile, -hv, hv, -0.2, 0.0, p.stair_side.vertex(), p.zone_free.vertex(), MaterialClass::Matte);
+        if !r.suppress_pos_v {
+            self.guard(&frame, &profile, hv - 0.04, 0.06, p.rail.vertex(), p.handrail.vertex());
+        }
+        if !r.suppress_neg_v {
+            self.guard(&frame, &profile, -(hv - 0.04), 0.06, p.rail.vertex(), p.handrail.vertex());
+        }
+    }
+
+    /// One storey-high slice of shaft per floor the elevator passes, each
+    /// closed with its own roof so the highest visible slice reads as a cab.
+    fn elevator(&mut self, e: &Elevator) {
+        let p = self.palette;
+        let ring: Vec<[f32; 2]> = e.footprint_ring.iter().map(|q| [q[0], -q[1]]).collect();
+        let centroid = {
+            let n = ring.len() as f32;
+            let s = ring.iter().fold([0.0f32; 2], |acc, q| [acc[0] + q[0], acc[1] + q[1]]);
+            [s[0] / n, s[1] / n]
+        };
+        let mut stops: Vec<&Stop> = e.stops.iter().collect();
+        stops.sort_by(|a, b| a.z_m.total_cmp(&b.z_m));
+        let (first, last) = (stops[0].z_m, stops[stops.len() - 1].z_m);
+        let top = e.z_max.max(last + CAB_HEIGHT_M);
+
+        // Slice boundaries: every stop, plus every floor the shaft passes without stopping.
+        let mut cuts: Vec<f32> = stops.iter().map(|s| s.z_m).collect();
+        cuts.extend(self.floors.iter().map(|f| f.y).filter(|&y| y > first + LEVEL_EPS && y < last - LEVEL_EPS));
+        cuts.sort_by(f32::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= LEVEL_EPS);
+
+        for (i, &base) in cuts.iter().enumerate() {
+            let ceiling = cuts.get(i + 1).copied().unwrap_or(top);
+            let bottom = if i == 0 { e.z_min.min(base) } else { base };
+            let stop = stops.iter().find(|s| (s.z_m - base).abs() <= LEVEL_EPS);
+            let storey = stop.and_then(|s| self.floor_y(s.floor_ordinal)).unwrap_or_else(|| self.at_or_below(base));
+            self.soup.set_group(Layer::Opaque, Some(Band::storey(storey)));
+            self.soup.prism(&ring, bottom, ceiling, p.shaft.vertex(), p.shaft_cap_base.vertex(), MaterialClass::Matte);
+
+            // In-service cap: a teal inset on the roof.
+            let inset: Vec<[f32; 2]> = ring.iter().map(|q| [centroid[0] + (q[0] - centroid[0]) * 0.62, centroid[1] + (q[1] - centroid[1]) * 0.62]).collect();
+            self.soup.prism(&inset, ceiling, ceiling + 0.06, p.shaft_cap.vertex(), p.shaft_cap.vertex(), MaterialClass::Matte);
+
+            let Some(stop) = stop else { continue };
+            for side in &stop.door_sides {
+                self.door(&ring, centroid, [side[0], -side[1]], base);
+            }
+        }
+    }
+
+    /// A door on the footprint edge that faces `outward` (world `x, z`).
+    fn door(&mut self, ring: &[[f32; 2]], centroid: [f32; 2], outward: [f32; 2], base: f32) {
+        let p = self.palette;
+        let n = ring.len();
+        let mut best: Option<(f32, usize, [f32; 2])> = None;
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+            let len = (dx * dx + dz * dz).sqrt();
+            if len < 0.3 {
+                continue;
+            }
+            let mut normal = [dz / len, -dx / len];
+            let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            if normal[0] * (mid[0] - centroid[0]) + normal[1] * (mid[1] - centroid[1]) < 0.0 {
+                normal = [-normal[0], -normal[1]];
+            }
+            let score = normal[0] * outward[0] + normal[1] * outward[1];
+            if best.is_none_or(|(s, ..)| score > s) {
+                best = Some((score, i, normal));
+            }
+        }
+        let Some((score, i, normal)) = best else { return };
+        if score < 0.3 {
+            return;
+        }
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        let along = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
+        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let facing = vec3(normal[0], 0.0, normal[1]);
+        let mut panel = |half: f32, height: f32, lift: f32, color: [u8; 4]| {
+            let at = |s: f32, y: f32| vec3(mid[0] + along[0] * s + normal[0] * lift, base + y, mid[1] + along[1] * s + normal[1] * lift);
+            self.soup.quad_facing(at(-half, 0.0), at(half, 0.0), at(half, height), at(-half, height), facing, color, MaterialClass::Metal);
+        };
+        let half = (len * 0.32).min(0.65);
+        panel(half + 0.09, 2.25, 0.025, p.shaft_reveal.vertex());
+        panel(half, 2.1, 0.05, p.shaft_door.vertex());
+    }
+}
+
+/// Builds the circulation massing. `floors` must be sorted bottom-up.
+pub fn synthesize(spec: &CirculationSpec, floors: &[FloorRef], palette: &Palette) -> SynthCirculation {
+    let mut synth = Synth { soup: TriSoup::new(), floors, palette };
+    let mut features = FeatureTable::default();
+    let mut delegated = 0usize;
+    let next = |features: &mut FeatureTable, id: &str, kind: FeatureKind| -> u16 {
+        features.ids.push(id.into());
+        features.kinds.push(kind);
+        ((features.ids.len() - 1).min(usize::from(NO_FEATURE) - 1)) as u16
+    };
+    for stair in &spec.stairs {
+        synth.soup.feature = next(&mut features, &stair.asset_id, FeatureKind::Flight);
+        if !synth.stair(stair) {
+            delegated += 1;
+        }
+    }
+    for escalator in &spec.escalators {
+        synth.soup.feature = next(&mut features, &escalator.asset_id, FeatureKind::Flight);
+        synth.escalator(escalator);
+    }
+    for ramp in &spec.ramps {
+        synth.soup.feature = next(&mut features, &ramp.asset_id, FeatureKind::Flight);
+        synth.ramp(ramp);
+    }
+    for elevator in &spec.elevators {
+        synth.soup.feature = next(&mut features, &elevator.asset_id, FeatureKind::Shaft);
+        synth.elevator(elevator);
+    }
+    SynthCirculation { chunks: synth.soup.into_chunks(), features, delegated_to_fallback: delegated }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Aabb;
+
+    fn floors() -> Vec<FloorRef> {
+        vec![FloorRef { ordinal: -1, y: -5.0 }, FloorRef { ordinal: 0, y: 0.0 }, FloorRef { ordinal: 1, y: 5.0 }, FloorRef { ordinal: 2, y: 10.0 }]
+    }
+
+    fn spec(json: serde_json::Value) -> CirculationSpec {
+        CirculationSpec::parse("3d/circulation_spec.json", &serde_json::to_vec(&json).unwrap()).unwrap()
+    }
+
+    fn empty() -> serde_json::Value {
+        serde_json::json!({ "schema_version": 1, "coordinate_frame": "local_z_up_m", "stairs": [], "escalators": [], "elevators": [], "ramps": [] })
+    }
+
+    fn bounds_of(chunks: &[MeshChunk], band: impl Fn(&Band) -> bool) -> Aabb {
+        let mut out = Aabb::EMPTY;
+        for chunk in chunks {
+            for g in chunk.groups.iter().filter(|g| g.band.as_ref().is_some_and(&band)) {
+                for &i in &chunk.indices[g.start as usize..(g.start + g.count) as usize] {
+                    out.grow(chunk.world_position(usize::from(i)));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn rejects_schema_violations() {
+        let parse = |v: serde_json::Value| CirculationSpec::parse("spec", &serde_json::to_vec(&v).unwrap());
+        let mut wrong_frame = empty();
+        wrong_frame["coordinate_frame"] = "gltf_y_up_m".into();
+        assert!(matches!(parse(wrong_frame), Err(SceneError::Schema { .. })));
+        let mut wrong_version = empty();
+        wrong_version["schema_version"] = 2.into();
+        assert!(parse(wrong_version).is_err());
+        let mut no_stops = empty();
+        no_stops["elevators"] = serde_json::json!([{ "asset_id": "ev", "footprint_ring": [[0, 0], [2, 0], [2, 2]], "z_min": 0, "z_max": 5, "stops": [] }]);
+        assert!(parse(no_stops).is_err());
+        let mut flat_obb = empty();
+        flat_obb["ramps"] = serde_json::json!([{ "asset_id": "r", "from_floor": 0, "to_floor": 1, "obb": { "center": [0, 0], "u": [1, 0], "v": [0, 1], "hu": 0, "hv": 1 }, "z0": 0, "z1": 1 }]);
+        assert!(parse(flat_obb).is_err());
+        let mut missing = empty();
+        missing.as_object_mut().unwrap().remove("ramps");
+        assert!(parse(missing).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_outline_rings_and_empty_optional_strings() {
+        let parse = |v: serde_json::Value| CirculationSpec::parse("spec", &serde_json::to_vec(&v).unwrap());
+        let rejected = |v: serde_json::Value, needle: &str| match parse(v) {
+            Err(SceneError::Schema { message, .. }) => assert!(message.contains(needle), "{message}"),
+            other => panic!("expected a schema error naming {needle}, got {other:?}"),
+        };
+        let obb = serde_json::json!({ "center": [0, 0], "u": [1, 0], "v": [0, 1], "hu": 3, "hv": 1 });
+        let stair = serde_json::json!({ "asset_id": "st", "unit_id": "unit-st", "kind": "irregular", "from_floor": 0, "to_floor": 1, "runs": [], "landings": [], "outline_ring": [[0, 0], [1, 0], [1, 1]] });
+        let escalator =
+            serde_json::json!({ "asset_id": "esc", "unit_id": "unit-esc", "from_floor": 0, "to_floor": 1, "obb": obb, "z0": 0, "z1": 5, "direction": "up" });
+        let ramp = serde_json::json!({ "asset_id": "ramp", "unit_id": "unit-ramp", "from_floor": 0, "to_floor": 1, "obb": obb, "z0": 0, "z1": 1 });
+        let elevator = serde_json::json!({ "asset_id": "ev", "unit_id": "unit-ev", "footprint_ring": [[0, 0], [2, 0], [2, 2]], "z_min": 0, "z_max": 5, "stops": [{ "floor_ordinal": 0, "level_id": "level-1f", "z_m": 0, "door_sides": [] }] });
+        let with = |key: &str, item: &serde_json::Value| {
+            let mut json = empty();
+            json[key] = serde_json::json!([item]);
+            json
+        };
+        let all = [("stairs", &stair), ("escalators", &escalator), ("ramps", &ramp), ("elevators", &elevator)];
+        for (key, item) in all {
+            assert!(parse(with(key, item)).is_ok(), "{key}");
+            let mut unnamed = item.clone();
+            unnamed["unit_id"] = "".into();
+            rejected(with(key, &unnamed), "unit_id");
+            // Leaving the optional string out altogether stays valid.
+            unnamed.as_object_mut().unwrap().remove("unit_id");
+            assert!(parse(with(key, &unnamed)).is_ok(), "{key}");
+        }
+        let mut stop = elevator.clone();
+        stop["stops"][0]["level_id"] = "".into();
+        rejected(with("elevators", &stop), "level_id");
+
+        for ring in [serde_json::json!([[0, 0], [1, 0]]), serde_json::json!([]), serde_json::json!([[0, 0], [1, 0], [1.0e39, 1]])] {
+            let mut open = stair.clone();
+            open["outline_ring"] = ring;
+            rejected(with("stairs", &open), "ring");
+        }
+        let mut no_outline = stair;
+        no_outline.as_object_mut().unwrap().remove("outline_ring");
+        assert!(parse(with("stairs", &no_outline)).is_ok());
+    }
+
+    #[test]
+    fn local_z_up_maps_to_x_z_minus_y() {
+        // A ramp running north (+y) from z = 0 to z = 5 must rise towards world -Z.
+        let mut json = empty();
+        json["ramps"] = serde_json::json!([{ "asset_id": "ramp-n", "from_floor": 0, "to_floor": 1, "obb": { "center": [10, 20], "u": [0, 1], "v": [-1, 0], "hu": 6, "hv": 1 }, "z0": 0, "z1": 5, "suppress_pos_v": true, "suppress_neg_v": true }]);
+        let synth = synthesize(&spec(json), &floors(), &Palette::STA_NAVI);
+        let all = bounds_of(&synth.chunks, |_| true);
+        assert!((all.min.x - 9.0).abs() < 0.05 && (all.max.x - 11.0).abs() < 0.05, "{all:?}");
+        assert!((all.min.z + 26.0).abs() < 0.05 && (all.max.z + 14.0).abs() < 0.05, "{all:?}");
+        assert!((all.max.y - 5.0).abs() < 0.05);
+        // The high end is the north end.
+        let chunk = &synth.chunks[0];
+        let top = (0..chunk.vertices.len()).map(|i| chunk.world_position(i)).filter(|p| p.y > 4.9).map(|p| p.z).fold(f32::INFINITY, f32::min);
+        assert!(top < -25.9);
+    }
+
+    #[test]
+    fn multi_floor_stair_assembly_splits_per_floor() {
+        // 1F → 3F through a branch landing on 2F: the lower flight must survive a cut at 2F.
+        let run = |cy: f64, z0: f64, z1: f64| serde_json::json!({ "obb": { "center": [0.0, cy], "u": [0, 1], "v": [1, 0], "hu": 3.0, "hv": 1.0 }, "z0": z0, "z1": z1, "steps": 16 });
+        let mut json = empty();
+        json["stairs"] = serde_json::json!([{
+            "asset_id": "stair-a", "kind": "assembly", "from_floor": 0, "to_floor": 2,
+            "runs": [run(0.0, 0.0, 5.0), run(8.0, 5.0, 10.0)],
+            "landings": [{ "ring": [[-1, 3], [1, 3], [1, 5], [-1, 5]], "z_m": 5.0, "branch_floor": 1 }]
+        }]);
+        let synth = synthesize(&spec(json), &floors(), &Palette::STA_NAVI);
+        let bands: Vec<Band> = synth.chunks.iter().flat_map(|c| c.groups.iter().filter_map(|g| g.band)).collect();
+        assert!(
+            bands.contains(&Band { lo_y: 0.0, hi_y: 5.0 }) && bands.contains(&Band { lo_y: 5.0, hi_y: 10.0 }) && bands.contains(&Band::storey(5.0)),
+            "{bands:?}"
+        );
+        // Cut at 2F (y = 5): lower flight and landing stay, upper flight goes.
+        let visible = bounds_of(&synth.chunks, |b| b.visible_in_cutaway(5.0));
+        assert!(visible.max.y < 5.0 + GUARD_HEIGHT_M + 0.3 && visible.min.y > -0.5, "{visible:?}");
+        let hidden = bounds_of(&synth.chunks, |b| !b.visible_in_cutaway(5.0));
+        assert!(hidden.min.y > 4.5);
+        assert_eq!(synth.features.id(0), Some("stair-a"));
+    }
+
+    #[test]
+    fn elevator_slices_per_storey_including_passed_floors() {
+        // Stops on B1F and 2F only; passes 1F without stopping.
+        let mut json = empty();
+        json["elevators"] = serde_json::json!([{
+            "asset_id": "ev-x", "footprint_ring": [[0, 0], [2.4, 0], [2.4, 2.4], [0, 2.4]], "z_min": -6.0, "z_max": 13.0,
+            "stops": [
+                { "floor_ordinal": 1, "z_m": 5.0, "door_sides": [[0, -1]] },
+                { "floor_ordinal": -1, "z_m": -5.0, "door_sides": [[0, -1], [0, 1]] }
+            ]
+        }]);
+        let synth = synthesize(&spec(json), &floors(), &Palette::STA_NAVI);
+        let mut storeys: Vec<f32> = synth.chunks.iter().flat_map(|c| c.groups.iter().filter_map(|g| g.band)).map(|b| b.lo_y).collect();
+        storeys.sort_by(f32::total_cmp);
+        storeys.dedup();
+        assert_eq!(storeys, vec![-5.0, 0.0, 5.0]);
+        // Cut at 1F: the shaft stands up to the 2F plane and no higher.
+        let visible = bounds_of(&synth.chunks, |b| b.visible_in_cutaway(0.0));
+        assert!((visible.max.y - 5.06).abs() < 0.05 && (visible.min.y + 6.0).abs() < 0.05, "{visible:?}");
+        // Plan at 1F shows only the 1F slice.
+        let plan = bounds_of(&synth.chunks, |b| b.touches(0.0));
+        assert!(plan.min.y > -0.05 && plan.max.y < 5.1, "{plan:?}");
+    }
+
+    #[test]
+    fn prism_faces_point_outwards() {
+        let mut json = empty();
+        json["elevators"] = serde_json::json!([{ "asset_id": "ev", "footprint_ring": [[0, 0], [0, 2], [2, 2], [2, 0]], "z_min": 0.0, "z_max": 3.0, "stops": [{ "floor_ordinal": 0, "z_m": 0.0, "door_sides": [] }] }]);
+        let mut synth = Synth { soup: TriSoup::new(), floors: &floors(), palette: &Palette::STA_NAVI };
+        let parsed = spec(json);
+        synth.elevator(&parsed.elevators[0]);
+        // The shaft body (not the roof inset sitting on top of it).
+        let center = vec3(1.0, 1.5, -1.0);
+        let body = synth.soup.vertices.iter().filter(|v| v.position.y < 3.01 && v.color != Palette::STA_NAVI.shaft_cap.vertex());
+        assert!(body.clone().count() >= 24);
+        assert!(body.clone().all(|v| v.normal.dot(v.position - center) > 1e-3), "a shaft face points inwards");
+    }
+
+    #[test]
+    fn irregular_stairs_delegate_to_the_fallback_glb() {
+        let mut json = empty();
+        json["stairs"] = serde_json::json!([{ "asset_id": "odd", "kind": "irregular", "from_floor": 0, "to_floor": 1, "runs": [], "landings": [], "outline_ring": [[0, 0], [1, 0], [1, 1]] }]);
+        let synth = synthesize(&spec(json), &floors(), &Palette::STA_NAVI);
+        assert_eq!(synth.delegated_to_fallback, 1);
+        assert!(synth.chunks.is_empty());
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/knz-core", "crates/knz-ffi"]
+members = ["crates/knz-core", "crates/knz-ffi", "crates/knz-scene", "crates/knz-render"]
 
 [workspace.package]
 version = "0.1.0"

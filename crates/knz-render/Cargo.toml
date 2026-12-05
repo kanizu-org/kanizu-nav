@@ -1,0 +1,27 @@
+[package]
+name = "knz-render"
+description = "Sta.Navi unified wgpu 2D/3D sunlit maquette renderer consuming knz-scene frame snapshots."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+knz-scene = { path = "../knz-scene" }
+wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "gles", "metal", "dx12", "webgl"] }
+pollster = "0.4"
+miniz_oxide = "0.8"
+crc32fast = "1"
+
+[dev-dependencies]
+knz-scene = { path = "../knz-scene", features = ["testkit"] }
+# WGSL validation and GLSL ES 3.00 translation without a GPU.
+naga = { version = "29", features = ["wgsl-in", "glsl-out"] }
+knz-core = { path = "../knz-core", features = ["testkit", "mmap"] }
+wgpu = { version = "29", default-features = false }
+
+[[example]]
+name = "knz_render_bench"
+
+[[example]]
+name = "knz_render_synthetic"

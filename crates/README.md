@@ -1,11 +1,15 @@
-# Sta.Navi shared core (Block 2)
+# Sta.Navi shared Rust workspace
+
+Block 2 is the shared core, Block 3 the renderer on top of it.
 
 | Crate | Role |
 |---|---|
 | `knz-core` | Pure-compute, synchronous core: `.knznav` reader, CSR graph + overlay mask + A*, bilingual POI search, guidance and route tracking. No async runtime, no network, no text shaping, no clock. |
 | `knz-ffi` | The one native library clients link: C ABI (default), UniFFI (`--features uniffi`), wasm-bindgen (`--features wasm`). All three are shells over one JSON bridge. |
+| `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder with a native `EXT_meshopt_compression` decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon with origin / destination pins, CPU picking, label anchors with slab occlusion. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency, no C or C++, no `unsafe`. |
+| `knz-render` | wgpu backend (Block 3): turns `SceneAssets` + `FrameSnapshot` into the sunlit maquette. Runs inside WebGL2 downlevel limits; headless PNG export. |
 
-## Commands
+## Core commands
 
 ```sh
 cargo test --workspace                 # synthetic fixtures only; works offline
@@ -73,3 +77,90 @@ The exit status is non-zero when a check fails or a gate is missed.
   (C, wasm) or file offsets (UniFFI, and `glbRange` / `floorGlbRange` on the
   web, for views over the buffer the app fetched). Adding a method does not
   change the ABI.
+
+# Unified 2D / 3D renderer (Block 3)
+
+```sh
+# The synthetic interchange in three views (+ a ghosted cutaway), as PNGs:
+cargo run --release -p knz-render --example knz_render_synthetic -- OUT_DIR [--legacy] [--size WxH]
+
+# Kill gates on your own packages (read-only; labels, counts and timings only, no image written):
+cargo run --release -p knz-render --example knz_render_bench -- Pkg-S=/path/a.knznav /path/b.knznav
+```
+
+`knz_render_bench` measures open + decode + upload + first frame (< 800 ms),
+a 120-frame orbit / tilt / explode run with the route ribbon active
+(>= 50 fps p50, <= 25 ms p95), the same run zoomed in, CPU pick latency
+(< 1 ms), draw calls, triangles and GPU memory, and repeats the run on the
+OpenGL ES backend when the machine has one. Frame times are offscreen: each
+frame is timed until the GPU has finished it, with no swapchain or vsync.
+
+Render tests need a GPU adapter and skip without one; `KNZ_REQUIRE_GPU=1`
+turns a missing adapter into a failure. Shader tests need none: they
+validate the WGSL and translate every entry point to GLSL ES 3.00.
+
+## The scene / render boundary (ADR-03, Plan B)
+
+`knz-scene` decides *what* is on screen; `knz-render` only knows *how* to put
+it on a GPU. Two plain-data types cross the boundary:
+
+- **`SceneAssets`**, once per package: mesh chunks in one 20-byte vertex
+  layout (`i16 × 3` position, `i8 × 3` normal, `u8 × 4` linear colour,
+  `u16` feature id + material class) with 16-bit indices and a
+  dequantisation matrix, index groups tagged with the elevation band they
+  occupy, prop instance batches, the pick index and label sources.
+- **`FrameSnapshot`**, once per frame: camera matrices, the opaque / ghost /
+  glass draw lists (mesh, index range, model matrix, opacity), the sun
+  shadow frustum, prop draws, the route ribbon mesh and the highlight.
+
+A Metal or Filament backend replaces `knz-render` and nothing else: cutaway,
+ghosting, explode, picking, labels and the ribbon never touch a GPU type.
+
+## Renderer design notes
+
+- **Visibility is index ranges, not shader branches.** Circulation is cut
+  into per-storey bands when it is decoded (v1.0 / v1.1 baked meshes) or
+  built (v1.2 `circulation_spec.json`). Cutting the building at a floor
+  drops the bands above it, so a multi-stop elevator keeps its lower
+  segments and a connector rising out of view disappears.
+- **A ghosted floor is one layer.** Its geometry is drawn to depth first,
+  then blended where depth is equal, so overlapping walls do not stack.
+- **The ribbon is drawn twice.** Where it is hidden (`Greater`) as a faint
+  tint, then where it is in view (`LessEqual`, biased towards the camera)
+  with its casing and travelling chevrons. Above the cutaway plane it is
+  not built at all.
+- **Route ends are pins in the ribbon mesh.** A green puck stands on the
+  origin and a red one on the destination, in the same two draws as the
+  ribbon (`|across| >= 2` marks a pin vertex, its sign the end). An end on
+  a cut-away storey, or on another storey than the plan's, gets no pin.
+- **Labels know about the slab above them.** Every storey carries a plan
+  bitmap of its opaque geometry, atria and wells left open. A POI anchor
+  whose sight line crosses a solid cell of a storey that is on show comes
+  back `occluded` rather than `visible`; cut-away and ghosted storeys hide
+  nothing, and floor tags are exempt.
+- **Normals cross a transform through its cofactor matrix.**
+  `KHR_mesh_quantization` nodes scale each axis differently and explode
+  stretches circulation; `Mat4::normal_matrix` is the inverse-transpose
+  built from cross products, so there is no division by a flattened axis,
+  and the shaders re-normalise.
+- **Props are one draw call per catalog id**, placed by a per-instance
+  vertex buffer; explode lifts them in the vertex shader.
+- **WebGL2 is the floor, not a port.** Uniform buffers only, per-draw data
+  through one dynamic-offset block, index-only index buffers. Every indexed
+  draw goes through one helper that passes base vertex `0` and first
+  instance `0`: a chunk or an instance run is bound as a byte-offset slice
+  of its buffer instead. The device is created with
+  `Limits::downlevel_webgl2_defaults()` on every backend.
+- **Picking is a CPU BVH** over unit footprints; hidden and ghosted floors
+  are skipped, and no GPU readback is involved.
+- **Compressed meshes decode in Rust.** `knz_scene::meshopt` reads
+  `EXT_meshopt_compression` buffer views (`ATTRIBUTES`, `TRIANGLES` and
+  `INDICES` modes, `OCTAHEDRAL` / `QUATERNION` / `EXPONENTIAL` filters) with
+  every read bounds-checked and the inflated size capped per view and per
+  GLB, so a hostile stream is a `SceneError::Glb`, never a panic or an
+  unbounded allocation. Its tests replay streams from the reference encoder.
+- **No `unsafe`.** Both crates are `#![forbid(unsafe_code)]`; GPU byte views
+  of the vertex structs go through `bytemuck`.
+- **Not implemented:** Draco and `KHR_meshopt_compression` are refused with
+  a typed `SceneError::UnsupportedExtension`; label text is the platform's
+  to draw from the projected anchors.

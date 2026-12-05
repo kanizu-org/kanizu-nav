@@ -1,0 +1,91 @@
+//! Renders the synthetic four-storey interchange from `knz_scene::testkit`
+//! in three views (plus a ghosted variant of the cutaway) and writes them as PNGs.
+//!
+//! ```text
+//! cargo run --release -p knz-render --example knz_render_synthetic -- <out-dir> [--legacy] [--size WxH]
+//! ```
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use knz_render::{render_to_png, FrameStats, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
+use knz_scene::camera::{AZIMUTH_3D, TILT_3D};
+use knz_scene::testkit::{self, nodes, StationOptions};
+use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut out = None;
+    let mut station = StationOptions::v1_2();
+    let (mut width, mut height) = (1280u32, 800u32);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--legacy" => station = StationOptions::legacy(),
+            "--size" => {
+                let value = args.next().ok_or("--size needs WxH")?;
+                let (w, h) = value.split_once('x').ok_or("--size needs WxH")?;
+                (width, height) = (w.parse()?, h.parse()?);
+            }
+            _ => out = Some(PathBuf::from(arg)),
+        }
+    }
+    let out = out.unwrap_or_else(|| std::env::temp_dir().join("knz-render-synthetic"));
+
+    let package = testkit::open_station(&station);
+    let assets = Arc::new(SceneAssets::from_package(&package, &SceneOptions::default())?);
+    let floor_at = |y: f32| assets.floor_at(y).ok_or("the synthetic station lost a floor");
+    let (ground, top) = (floor_at(0.0)?, assets.floors.len() - 1);
+
+    let gpu = Gpu::headless(&GpuOptions::default())?;
+    println!("adapter: {}", gpu.describe());
+    let mut renderer = Renderer::new(&gpu, RendererOptions::default());
+    let upload = renderer.upload(&gpu, &assets);
+    println!("uploaded {} meshes, {:.2} MiB", upload.meshes, upload.mib());
+    let target = Offscreen::new(&gpu, width, height, renderer.options().sample_count);
+
+    let mut shoot = |name: &str, scene: &mut Scene| -> Result<FrameStats, Box<dyn Error>> {
+        scene.settle();
+        let frame = scene.snapshot();
+        let path = out.join(name);
+        let stats = gpu.validated(|| render_to_png(&gpu, &mut renderer, &frame, &target, &path))??;
+        println!("{}: {} draw calls, {} triangles, {} instances", path.display(), stats.draw_calls, stats.triangles, stats.instances);
+        Ok(stats)
+    };
+
+    // The whole station, pulled apart, with a route from the street to the top platform.
+    let mut hero = Scene::new(assets.clone(), width, height);
+    hero.set_mode(ViewMode::Oblique3d);
+    hero.set_active_floor(top);
+    hero.set_explode(2.1);
+    hero.camera_mut().fly_to(None, None, None, None, Some(AZIMUTH_3D), Some(TILT_3D + 0.12));
+    hero.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+    hero.frame_station();
+    shoot("hero_3d.png", &mut hero)?;
+
+    // Ground floor active: the storeys above are cut away, and the route down
+    // to the basement platform shows through the slab as an x-ray.
+    let mut cutaway = Scene::new(assets.clone(), width, height);
+    cutaway.set_mode(ViewMode::Oblique3d);
+    cutaway.set_cutaway_mode(CutawayMode::Cutaway);
+    cutaway.set_active_floor(ground);
+    cutaway.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
+    cutaway.select_unit(Some(testkit::UNIT_TICKET_OFFICE));
+    cutaway.camera_mut().fly_to(None, None, None, None, Some(AZIMUTH_3D + 0.3), Some(TILT_3D - 0.1));
+    cutaway.frame_station();
+    shoot("cutaway_1f_route.png", &mut cutaway)?;
+
+    // The same view with the storeys above kept as a single translucent ghost layer.
+    cutaway.set_cutaway_mode(CutawayMode::Ghost);
+    shoot("ghost_1f_route.png", &mut cutaway)?;
+
+    // The same floor as a north-up plan.
+    let mut plan = Scene::new(assets.clone(), width, height);
+    plan.set_mode(ViewMode::Plan2d);
+    plan.set_active_floor(ground);
+    plan.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
+    plan.select_unit(Some(testkit::UNIT_TICKET_OFFICE));
+    plan.frame_station();
+    shoot("plan_2d.png", &mut plan)?;
+    Ok(())
+}
