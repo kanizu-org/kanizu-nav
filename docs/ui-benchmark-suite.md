@@ -124,7 +124,7 @@ Each scenario starts from a fresh app state (web: a new browser context with emp
 
 | Sub-check | Passes when |
 | --- | --- |
-| Start Step-free guidance | The guidance sheet opens with Demo Walk available. |
+| Start Step-free guidance | The guidance sheet opens and shows route progress (or, on builds from before auto-walk, a Demo walk or Pause button). |
 | Live elevator reroute | A reroute notice names the new elevator, or the planner shows the no-route card. |
 | Demo Walk | The traveller advances, on every playback path: route progress grows by at least 0.25 m over 3 s, read from the guidance progress bar (the scrubber only when no bar is shown, so one source is used before and after), or, when only the "i/n" step counter is shown, the step advances within 15 s. Skipped when guidance has already arrived and no Demo walk button is shown. |
 | NoRouteCard, never stairs | The no-step-free-route card appears, offering staff assistance, and no stairs route is shown. |
@@ -190,7 +190,7 @@ Run 20 operations, cycling through these five in order:
 | Sub-check | Passes when |
 | --- | --- |
 | Pan + sheet drag | The sheet's detent changes while the map is being panned. Skipped on layouts with no bottom sheet. |
-| Orbit during spring | The map rotates while the sheet springs. Sampled every frame from pointerdown to pointerup, starting north-up, with the drag beginning on the canvas: the bearing turns on at least 2 frames while the sheet transform is moving, at no less than half its turn rate after the spring, and the compass shows afterwards. Each retry (at most 3) starts north-up again. Desktop has no sheet: the bearing turns on at least 2 frames with the sidebar collapsed. |
+| Orbit during spring | The map rotates while the sheet springs. Sampled every frame from pointerdown to pointerup, starting north-up with the bearing settled, with the drag beginning on the canvas. Counting only the frames from the first to the last sheet-transform change, the bearing turns on at least 2 of them, at no less than 0.7 times its turn rate after the spring, and the compass shows afterwards. Each retry (at most 3) starts north-up again. Desktop has no sheet: the bearing turns on at least 2 frames with the sidebar collapsed. |
 
 ### BM-11 — Multi-station package switching & mid-flight cancellation
 

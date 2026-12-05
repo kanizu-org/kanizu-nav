@@ -776,8 +776,11 @@ const SCENARIOS = [
         const start = await find(page.getByRole('button', { name: RX.start }), 2500);
         if (!start) skip('no Start button');
         await start.click();
-        const ctl = await find(page.getByRole('button', { name: RX.walkControl }), 4000);
-        if (!ctl && !(await walkProgress(page))) throw new Error('guidance sheet did not open');
+        // Current builds show the progress bar; older ones a Demo walk / Pause button.
+        const shown = async () => (await walkProgress(page)) || (await page.getByRole('button', { name: RX.walkControl }).count());
+        let open = await shown();
+        for (const t0 = Date.now(); !open && Date.now() - t0 < 4000; open = await shown()) await page.waitForTimeout(100);
+        if (!open) throw new Error('guidance sheet did not open');
         navOn = true;
       });
       const reroute = async () => {
@@ -1209,24 +1212,47 @@ const SCENARIOS = [
         }
         const handle = page.locator('.sn-sheet__handle[role="slider"]');
         const detent = () => page.locator('.sn-sheet').getAttribute('data-detent');
-        // Every attempt starts north-up, so a rejected attempt cannot leave the compass showing.
+        // Every attempt starts north-up, so a rejected attempt cannot leave the compass showing. The
+        // compass hides within 0.03 rad of north while the bearing still glides, and a pointerdown does
+        // not stop that glide, so also wait until the needle holds still for 3 frames.
         const northUp = async () => {
           let c = await compassState(page);
-          if (!c.shown) return c;
-          await page.getByRole('button', { name: RX.northUp }).first().click();
-          for (const t0 = Date.now(); Date.now() - t0 < 3000 && c.shown; ) {
-            await page.waitForTimeout(100);
-            c = await compassState(page);
+          if (c.shown) {
+            await page.getByRole('button', { name: RX.northUp }).first().click();
+            for (const t0 = Date.now(); Date.now() - t0 < 3000 && c.shown; ) {
+              await page.waitForTimeout(100);
+              c = await compassState(page);
+            }
+            if (c.shown) throw new Error('Reset to north did not bring the map back to north-up');
           }
-          if (c.shown) throw new Error('Reset to north did not bring the map back to north-up');
-          return c;
+          const settled = await page.evaluate(() => new Promise((res) => {
+            const needle = () => {
+              const b = [...document.querySelectorAll('button')].find((el) => /^(Reset to north|北を上に戻す)$/.test(el.getAttribute('aria-label') ?? ''));
+              return b?.querySelector('svg')?.style.transform ?? '';
+            };
+            let prev = needle();
+            let still = 0;
+            const t0 = performance.now();
+            const tick = () => {
+              const cur = needle();
+              still = cur === prev ? still + 1 : 0;
+              prev = cur;
+              if (still >= 3) res(true);
+              else if (performance.now() - t0 > 3000) res(false);
+              else requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }));
+          if (!settled) throw new Error('the bearing was still gliding 3 s after Reset to north');
+          return compassState(page);
         };
         // Each attempt starts a fresh sheet spring (the handle owns the detent keys) and drags at once.
         // From pointerdown to pointerup a rAF sampler records the sheet transform and compass needle
-        // each frame. The spring window runs up to the last frame where the sheet moved; the drag feeds
-        // moves at a steady rate throughout. With a sheet, the attempt counts only if the drag started
-        // on the canvas (markers are DOM buttons that drift over it), the bearing turned on at least 2
-        // frames inside the spring window, and its turn rate there is at least half the rate after.
+        // each frame. The spring window runs from the first to the last frame where the sheet moved;
+        // the drag feeds moves at a steady rate throughout. With a sheet, the attempt counts only if
+        // the drag started on the canvas (markers are DOM buttons that drift over it), the bearing
+        // turned on at least 2 frames inside the spring window, and its turn rate there is at least
+        // 0.7 times the rate after (about 1.0 when orbit and spring coexist).
         // Without a sheet (desktop), at least 2 frames must turn it. At most 3 attempts, each north-up.
         let ok = null;
         let last = '';
@@ -1258,15 +1284,21 @@ const SCENARIOS = [
             }, { capture: true, once: true });
           });
           const from = hasSheet ? await detent() : null;
+          const key = from === 'peek' ? 'ArrowUp' : 'ArrowDown';
           await page.keyboard.down('Shift');
           await page.mouse.down();
           // The orbit is already moving when the spring starts, and keeps moving about once per frame
           // until well after the 0.36 s spring. Focusing the handle does not end the pointer drag.
           for (let k = 1; k <= 30; k++) {
             await page.mouse.move(x + k * 6, y + Math.sin(k / 4) * 20);
+            // Focus + keydown in one round trip keeps the move cadence steady as the spring starts
+            // (the canvas pointerdown took focus off the handle; its onKeyDown runs as for a real key).
             if (k === 2 && hasSheet) {
-              await handle.focus();
-              await page.keyboard.press(from === 'peek' ? 'ArrowUp' : 'ArrowDown');
+              await page.evaluate((key) => {
+                const h = document.querySelector('.sn-sheet__handle[role="slider"]');
+                h?.focus();
+                h?.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }));
+              }, key);
             }
             await page.waitForTimeout(16);
           }
@@ -1276,23 +1308,30 @@ const SCENARIOS = [
           const d = await page.evaluate(() => window.__benchDown);
           const onCanvas = d?.canvas === true;
           const to = hasSheet ? await detent() : null;
-          // Frame interval i is in the spring window up to the last interval where the sheet moved.
+          // Frame interval i (frame i-1 → i) is in the spring window from the first to the last
+          // interval where the sheet moved. Turns before the spring starts are not counted.
           const f = d?.frames ?? [];
+          let springStart = 0;
           let springEnd = 0;
           const turned = [];
           for (let i = 1; i < f.length; i++) {
-            if (f[i].t !== f[i - 1].t) springEnd = i;
+            if (f[i].t !== f[i - 1].t) {
+              springStart ||= i;
+              springEnd = i;
+            }
             turned[i] = f[i - 1].r != null && f[i].r != null && Math.abs(f[i].r - f[i - 1].r) > 1e-4;
           }
-          const turnsIn = turned.slice(1, springEnd + 1).filter(Boolean).length;
+          const turning = turned.filter(Boolean).length;
+          const springFrames = springStart ? springEnd - springStart + 1 : 0;
+          const afterFrames = f.length - 1 - springEnd;
+          const turnsIn = springStart ? turned.slice(springStart, springEnd + 1).filter(Boolean).length : 0;
           const turnsOut = turned.slice(springEnd + 1).filter(Boolean).length;
-          const turning = turnsIn + turnsOut;
-          const rateIn = springEnd ? turnsIn / springEnd : 0;
-          const rateOut = f.length - 1 > springEnd ? turnsOut / (f.length - 1 - springEnd) : 0;
-          const tally = `${turnsIn} bearing turns in ${springEnd} spring frames, ${turnsOut} in ${f.length - 1 - springEnd} after`;
+          const rateIn = springFrames ? turnsIn / springFrames : 0;
+          const rateOut = afterFrames > 0 ? turnsOut / afterFrames : 0;
+          const tally = `${turnsIn} bearing turns in ${springFrames} spring frames, ${turnsOut} in ${afterFrames} after (rate ratio ${rateOut ? (rateIn / rateOut).toFixed(2) : 'n/a'})`;
           if (!onCanvas) last = 'the drag started on an overlay, not the canvas';
           else if (hasSheet && to === from) last = `the handle key did not move the sheet (still "${to}")`;
-          else if (hasSheet && (turnsIn < 2 || rateIn < 0.5 * rateOut)) last = `orbit moves did not turn the map during the sheet spring (${tally})`;
+          else if (hasSheet && (turnsIn < 2 || rateIn < 0.7 * rateOut)) last = `orbit moves did not turn the map during the sheet spring (${tally})`;
           else if (!hasSheet && turning < 2) last = `the bearing did not turn during the drag (${turning} turning frames)`;
           else ok = { from, to, tally };
         }
