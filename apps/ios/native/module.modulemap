@@ -1,0 +1,4 @@
+module KnzFFI {
+    header "KnzFFI.h"
+    export *
+}

@@ -1,0 +1,141 @@
+import XCTest
+
+/// Walks the main flow on the bundled synthetic station and attaches a
+/// screenshot at each step: map, 3D, a floor, search, detail, both route
+/// profiles, navigation with the demo walk, background and back, the menu,
+/// and the end of the trip back on the 2D station view.
+///
+/// Whether the map itself drew is read from `map.diagnostics` (the app's frame
+/// counters, shown with `-KNZDiagnostics YES`) and attached as text: a
+/// simulator without a usable Metal device draws nothing but the app must
+/// still work, so the counters are reported, not asserted.
+final class MainFlowUITests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchArguments += ["-KNZDiagnostics", "YES", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+    }
+
+    private func shot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func note(_ name: String, _ text: String) {
+        let attachment = XCTAttachment(string: text)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func diagnostics() -> String {
+        let element = app.staticTexts["map.diagnostics"]
+        return element.exists ? element.label : "map.diagnostics not shown"
+    }
+
+    private func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    @discardableResult
+    private func waitFor(_ identifier: String, timeout: TimeInterval = 10, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let target = element(identifier)
+        XCTAssertTrue(target.waitForExistence(timeout: timeout), "\(identifier) did not appear", file: file, line: line)
+        return target
+    }
+
+    private func tap(_ identifier: String, file: StaticString = #filePath, line: UInt = #line) {
+        waitFor(identifier, file: file, line: line).tap()
+    }
+
+    func testMainFlow() throws {
+        // 1. The station loads: the map, the search field and the floor rail.
+        waitFor("topbar.search", timeout: 60)
+        waitFor("floor.1F", timeout: 30)
+        XCTAssertTrue(element("map").exists)
+        sleep(2)
+        note("diagnostics-1-loaded", diagnostics())
+        shot("01-map-2d")
+
+        // 2. 3D, then a floor.
+        tap("map.mode")
+        sleep(2)
+        XCTAssertEqual(element("map.mode").label, "Switch to 2D")
+        shot("02-map-3d")
+        tap("floor.2F")
+        sleep(1)
+        XCTAssertTrue(element("floor.2F").isSelected)
+        shot("03-floor-2f")
+        tap("map.mode")
+        sleep(1)
+
+        // 3. Search for the cafe.
+        tap("topbar.search")
+        let field = waitFor("search.field")
+        field.tap()
+        field.typeText("cafe")
+        waitFor("search.result.poi-cafe")
+        shot("04-search")
+        tap("search.result.poi-cafe")
+
+        // 4. The place, then directions.
+        waitFor("detail.title")
+        sleep(1)
+        shot("05-detail")
+        tap("detail.directions")
+
+        // 5. Route preview: shortest, then step-free.
+        waitFor("preview.start")
+        sleep(2)
+        shot("06-preview-shortest")
+        tap("preview.profile.step_free")
+        sleep(2)
+        XCTAssertTrue(element("preview.profile.step_free").isSelected)
+        shot("07-preview-step-free")
+        XCTAssertFalse(element("preview.refused").exists, "the synthetic station has a step-free way to the cafe")
+
+        // 6. Turn-by-turn with the demo walk.
+        tap("preview.start")
+        waitFor("nav.end")
+        waitFor("nav.banner")
+        sleep(1)
+        shot("08-nav-start")
+        let before = element("nav.progress").value as? String ?? ""
+        sleep(5)
+        let after = element("nav.progress").value as? String ?? ""
+        note("walk-progress", "progress \(before) -> \(after)")
+        XCTAssertNotEqual(before, after, "the demo walk moves the traveller")
+        shot("09-nav-walking")
+
+        // 7. Background and foreground mid-trip: the map suspends and resumes, the trip carries on.
+        XCUIDevice.shared.press(.home)
+        sleep(2)
+        app.activate()
+        waitFor("nav.end", timeout: 15)
+        sleep(1)
+        note("diagnostics-2-after-resume", diagnostics())
+        shot("10-after-resume")
+
+        // 8. The menu: pause the walk.
+        tap("topbar.menu")
+        let pause = waitFor("menu.playpause")
+        shot("11-menu")
+        pause.tap()
+        tap("menu.done")
+        sleep(1)
+
+        // 9. End the trip: back to the 2D station view.
+        tap("nav.end")
+        waitFor("topbar.search")
+        sleep(2)
+        XCTAssertFalse(element("nav.end").exists)
+        XCTAssertEqual(element("map.mode").label, "Switch to 3D", "the trip ends on the 2D station view")
+        shot("12-trip-ended")
+        note("diagnostics-3-end", diagnostics())
+    }
+}

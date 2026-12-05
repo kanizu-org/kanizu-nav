@@ -1,0 +1,409 @@
+import SwiftUI
+
+/// Which sheet the phase shows; the detents follow it.
+private enum SheetKind: Hashable {
+    case browse, search, detail, preview, navigating
+
+    init(_ phase: Phase) {
+        switch phase {
+        case .browse: self = .browse
+        case .search: self = .search
+        case .detail: self = .detail
+        case .preview: self = .preview
+        case .navigating: self = .navigating
+        }
+    }
+}
+
+/// The persistent bottom sheet (a native sheet with detents, like Maps).
+/// It never dismisses; the map behind stays live up to the medium detent.
+struct StationSheet: View {
+    let store: StationStore
+    @Binding var menuOpen: Bool
+    @Binding var detent: PresentationDetent
+    @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 150
+    @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
+    @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 200
+
+    var body: some View {
+        let state = store.controller?.state ?? UiState()
+        let kind = SheetKind(state.phase)
+        let detents = detents(for: kind)
+        let fallback = defaultDetent(for: kind)
+        content(state)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .reportFrame(\.minY) { store.mapHost.setInsets(sheetTop: $0) }
+            .presentationDetents(detents, selection: Binding(
+                get: { detents.contains(detent) ? detent : fallback },
+                set: { detent = $0 }
+            ))
+            .presentationDragIndicator(.visible)
+            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            .presentationBackground(SnColor.surface)
+            .presentationCornerRadius(SnRadius.sheet)
+            .interactiveDismissDisabled()
+            .onChange(of: kind) { _, next in detent = defaultDetent(for: next) }
+            .sheet(isPresented: $menuOpen) {
+                MenuView(store: store, onClose: { menuOpen = false })
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+    }
+
+    private func detents(for kind: SheetKind) -> Set<PresentationDetent> {
+        switch kind {
+        case .browse: return [.height(browseHeight), .medium]
+        case .search: return [.large]
+        case .detail: return [.height(detailHeight), .medium, .large]
+        case .preview: return [.medium, .large]
+        case .navigating: return [.height(navHeight), .medium]
+        }
+    }
+
+    private func defaultDetent(for kind: SheetKind) -> PresentationDetent {
+        switch kind {
+        case .browse: return .height(browseHeight)
+        case .search: return .large
+        case .detail: return .height(detailHeight)
+        case .preview: return .medium
+        case .navigating: return .height(navHeight)
+        }
+    }
+
+    @ViewBuilder
+    private func content(_ state: UiState) -> some View {
+        let controller = store.controller
+        let lang = state.lang
+        let floorName = { (levelId: String?) -> String in
+            state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+        }
+        switch state.phase {
+        case .browse:
+            ScrollView {
+                BrowseContent(station: state.station, here: state.here?.floorShortName, lang: lang)
+            }
+        case .search(let query, let results):
+            SearchContent(
+                query: query,
+                results: results,
+                lang: lang,
+                floorName: floorName,
+                onQuery: { controller?.setQuery($0) },
+                onPick: { controller?.selectPoi($0.poiId) },
+                onCancel: { controller?.back() }
+            )
+        case .detail(let poi):
+            ScrollView {
+                DetailContent(
+                    poi: poi,
+                    floorName: floorName(poi.levelId),
+                    lang: lang,
+                    onClose: { controller?.back() },
+                    onDirections: { controller?.directions(to: poi) },
+                    onStartHere: { controller?.startFromHere(poi) }
+                )
+            }
+        case .preview(let preview):
+            ScrollView {
+                PreviewContent(
+                    preview: preview,
+                    floorName: floorName,
+                    lang: lang,
+                    onClose: { controller?.back() },
+                    onProfile: { controller?.setProfile($0) },
+                    onStart: { controller?.startNav() }
+                )
+            }
+        case .navigating(let navigation):
+            ScrollView {
+                NavHud(
+                    navigation: navigation,
+                    lang: lang,
+                    onOverview: { controller?.setFollowing($0) },
+                    onEnd: { controller?.endNav() }
+                )
+            }
+        }
+    }
+}
+
+/// Name in the reading language, with the other language under it (bilingual type).
+private struct BilingualTitle: View {
+    let name: L10n
+    let lang: Lang
+    var closeLabel: String?
+    var onClose: (() -> Void)?
+    var identifier = "sheet.title"
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name.get(lang))
+                    .font(SnText.title)
+                    .foregroundStyle(SnColor.ink)
+                    .lineLimit(2)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier(identifier)
+                if let other = name.other(lang) {
+                    Text(other).font(SnText.callout).foregroundStyle(SnColor.ink3).lineLimit(1)
+                }
+            }
+            Spacer(minLength: SnSpace.s2)
+            if let onClose, let closeLabel {
+                IconButton(systemName: "xmark", label: closeLabel, action: onClose)
+                    .background(SnColor.fill, in: Circle())
+                    .accessibilityIdentifier("sheet.close")
+            }
+        }
+        .padding(.horizontal, SnSpace.s4)
+        .padding(.top, SnSpace.s4)
+    }
+}
+
+private struct BrowseContent: View {
+    let station: PackageInfo?
+    let here: String?
+    let lang: Lang
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            BilingualTitle(name: station?.name ?? Str.appName, lang: lang, identifier: "browse.title")
+            HStack(spacing: SnSpace.s2) {
+                if let station { Tag(text: "\(station.floors.count) \(Str.floorCountUnit.get(lang))") }
+                if let here { Tag(text: "\(Str.youAreHere.get(lang)) · \(here)", background: SnColor.routeSoft, foreground: SnColor.route) }
+            }
+            .padding(.horizontal, SnSpace.s4)
+            Text(Str.prototypeNote.get(lang))
+                .font(SnText.caption)
+                .foregroundStyle(SnColor.ink3)
+                .padding(.horizontal, SnSpace.s4)
+        }
+    }
+}
+
+private struct DetailContent: View {
+    let poi: Poi
+    let floorName: String
+    let lang: Lang
+    let onClose: () -> Void
+    let onDirections: () -> Void
+    let onStartHere: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            BilingualTitle(name: poi.name, lang: lang, closeLabel: Str.close.get(lang), onClose: onClose, identifier: "detail.title")
+            HStack(spacing: SnSpace.s2) {
+                Tag(text: floorName, background: SnColor.ink, foreground: SnColor.onAccent)
+                Tag(text: categoryLabel(poi.category).get(lang))
+                if poi.stepFreeReachable {
+                    Tag(text: "♿ " + Str.stepFreeAccess.get(lang), background: SnColor.stepfreeSoft, foreground: SnColor.stepfreeInk)
+                }
+            }
+            .padding(.horizontal, SnSpace.s4)
+            HStack(spacing: SnSpace.s2) {
+                SnButton(Str.goHere.get(lang), .primary, action: onDirections)
+                    .accessibilityIdentifier("detail.directions")
+                SnButton(Str.startHere.get(lang), .soft, action: onStartHere)
+                    .accessibilityIdentifier("detail.startHere")
+            }
+            .padding(.horizontal, SnSpace.s4)
+        }
+    }
+}
+
+private struct PreviewContent: View {
+    let preview: RoutePreview
+    let floorName: (String?) -> String
+    let lang: Lang
+    let onClose: () -> Void
+    let onProfile: (RouteProfile) -> Void
+    let onStart: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(Str.from.get(lang))  \(Str.here.get(lang))").font(SnText.caption).foregroundStyle(SnColor.ink3)
+                    Text("\(Str.to.get(lang))  \(preview.destination.name.get(lang))")
+                        .font(SnText.headline)
+                        .foregroundStyle(SnColor.ink)
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("preview.title")
+                }
+                Spacer(minLength: SnSpace.s2)
+                IconButton(systemName: "xmark", label: Str.close.get(lang), action: onClose)
+                    .background(SnColor.fill, in: Circle())
+                    .accessibilityIdentifier("sheet.close")
+            }
+            .padding(.horizontal, SnSpace.s4)
+            .padding(.top, SnSpace.s4)
+
+            Segmented(
+                options: RouteProfile.allCases,
+                selected: preview.profile,
+                onSelect: onProfile,
+                identifier: { "preview.profile.\($0.rawValue)" }
+            ) { profile, active in
+                ProfileOption(profile: profile, plan: preview.options[profile], active: active, lang: lang)
+            }
+            .padding(.horizontal, SnSpace.s4)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(Str.profile.get(lang))
+
+            if let selected = preview.selected {
+                if !selected.isRoute {
+                    RefusalNotice(plan: selected, profile: preview.profile, lang: lang)
+                } else {
+                    if selected.stepFree {
+                        Tag(text: "♿ " + Str.noStairs.get(lang), background: SnColor.stepfreeSoft, foreground: SnColor.stepfreeInk)
+                            .padding(.horizontal, SnSpace.s4)
+                    }
+                    SnButton(Str.start.get(lang), .primary, action: onStart)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityIdentifier("preview.start")
+                    StepList(plan: selected, floorName: floorName, lang: lang)
+                }
+            }
+        }
+        .padding(.bottom, SnSpace.s4)
+    }
+}
+
+private struct ProfileOption: View {
+    let profile: RouteProfile
+    let plan: RoutePlan?
+    let active: Bool
+    let lang: Lang
+
+    var body: some View {
+        let summary = plan.map { $0.isRoute ? "\(Format.minutes($0.durationS, lang)) · \(Format.metres($0.distanceM))" : "—" } ?? "—"
+        VStack(alignment: .leading, spacing: 2) {
+            Text(profile.label.get(lang))
+                .font(SnText.caption)
+                .foregroundStyle(profile == .stepFree ? SnColor.stepfreeInk : SnColor.ink2)
+            Text(summary)
+                .font(SnText.sign)
+                .foregroundStyle(active ? SnColor.ink : SnColor.ink2)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A refused request, said plainly — and never answered with a stepped route (ADR-05).
+private struct RefusalNotice: View {
+    let plan: RoutePlan
+    let profile: RouteProfile
+    let lang: Lang
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s1) {
+            if plan.outcome == "step_free_blocked_by_outage" || profile == .stepFree {
+                Text(Str.noRouteTitle.get(lang)).font(SnText.headline)
+                Text(Str.noRouteBody.get(lang)).font(SnText.callout)
+                Text(Str.noRouteHelp.get(lang)).font(SnText.caption).padding(.top, SnSpace.s1)
+            } else {
+                Text(Str.noRouteGeneric.get(lang)).font(SnText.callout)
+            }
+        }
+        .foregroundStyle(SnColor.dangerInk)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(SnSpace.s3)
+        .background(SnColor.dangerSoft, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .padding(.horizontal, SnSpace.s4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("preview.refused")
+    }
+}
+
+private struct StepList: View {
+    let plan: RoutePlan
+    let floorName: (String?) -> String
+    let lang: Lang
+
+    var body: some View {
+        let steps = plan.guidance?.steps ?? []
+        VStack(alignment: .leading, spacing: 0) {
+            Text(Str.stepList.get(lang))
+                .font(SnText.micro)
+                .foregroundStyle(SnColor.ink3)
+                .padding(.horizontal, SnSpace.s4)
+                .padding(.bottom, SnSpace.s1)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                HStack(spacing: SnSpace.s2) {
+                    Text(floorName(step.levelId))
+                        .font(SnText.micro)
+                        .foregroundStyle(SnColor.ink2)
+                        .frame(minWidth: 34, alignment: .leading)
+                    Text(step.instruction.get(lang))
+                        .font(SnText.callout)
+                        .foregroundStyle(SnColor.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if index > 0 && step.distanceM >= 1 {
+                        Text(Format.metres(step.distanceM)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                    }
+                }
+                .padding(.horizontal, SnSpace.s4)
+                .padding(.vertical, 6)
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+}
+
+/// The navigation HUD (`NavHeader` in `NavSheet.tsx`): 残り / m / 着, progress, 全体 and 終了.
+private struct NavHud: View {
+    let navigation: Navigation
+    let lang: Lang
+    let onOverview: (Bool) -> Void
+    let onEnd: () -> Void
+
+    var body: some View {
+        let total = max(navigation.walk.totalM, 0.1)
+        let progressM = navigation.walk.progressM
+        let remainingM = navigation.progress?.remainingM ?? (total - progressM)
+        let remainingS = navigation.progress?.remainingS ?? (remainingM / DemoWalk.walkMps)
+        let arrived = navigation.arrived
+        let fraction = arrived ? 1 : min(max(progressM / total, 0), 1)
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            HStack(alignment: .lastTextBaseline, spacing: 10) {
+                Text(arrived ? Str.arrivedShort.get(lang) : Format.remaining(remainingS, lang))
+                    .font(SnText.display)
+                    .foregroundStyle(arrived ? SnColor.ok : SnColor.ink)
+                    .accessibilityIdentifier("nav.remaining")
+                if !arrived {
+                    Text("\(Format.metres(remainingM)) · \(Format.arrival(nowMs: Int64(Date().timeIntervalSince1970 * 1000), remainingS: remainingS, lang))")
+                        .font(SnText.sign.weight(.medium))
+                        .foregroundStyle(SnColor.ink2)
+                }
+            }
+            ProgressView(value: fraction)
+                .tint(SnColor.route)
+                .accessibilityLabel(Str.routeProgress.get(lang))
+                .accessibilityIdentifier("nav.progress")
+            HStack(spacing: 10) {
+                if arrived {
+                    SnButton(Str.done.get(lang), .primary, action: onEnd)
+                        .accessibilityIdentifier("nav.done")
+                } else {
+                    let following = navigation.following
+                    Button { onOverview(!following) } label: {
+                        Label(
+                            following ? Str.overview.get(lang) : Str.headingUp.get(lang),
+                            systemImage: following ? "map" : "location.north.line.fill"
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SnButtonStyle(kind: following ? .soft : .tinted))
+                    .accessibilityIdentifier("nav.overview")
+                    SnButton(Str.end.get(lang), .danger, expand: false, action: onEnd)
+                        .frame(minWidth: 96)
+                        .accessibilityIdentifier("nav.end")
+                }
+            }
+        }
+        .padding(.horizontal, SnSpace.s4)
+        .padding(.top, SnSpace.s4)
+    }
+}

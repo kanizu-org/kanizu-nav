@@ -1,0 +1,269 @@
+import XCTest
+@testable import StaNavi
+
+final class StationControllerTests: XCTestCase {
+    private var session: FakeSession!
+    private var map: FakeMap!
+    private var clock: Int64 = 1_000
+    /// The map host: counts the frames the controller asks for.
+    private var renders = 0
+    private var controller: StationController!
+
+    override func setUpWithError() throws {
+        session = FakeSession()
+        map = FakeMap()
+        clock = 1_000
+        renders = 0
+        controller = StationController(session: session, requestRender: { [unowned self] in self.renders += 1 }, now: { [unowned self] in self.clock })
+        controller.map = map
+        controller.load(
+            info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
+            pois: try KnzJSON.decode([Poi].self, poisJSON),
+            lang: .ja
+        )
+    }
+
+    private var cafe: Poi { controller.state.pois.first { $0.poiId == "poi-cafe" }! }
+    private var navigation: Navigation? { controller.state.phase.navigation }
+    private var preview: RoutePreview? { controller.state.phase.preview }
+
+    func testLoadingPinsTheTravellerAtAnExitAndHidesHiddenPois() {
+        let s = controller.state
+        XCTAssertEqual(s.homePoiId, "poi-exit")
+        XCTAssertEqual(s.pois.map(\.poiId), ["poi-cafe", "poi-exit"])
+        XCTAssertEqual(session.count("position.pin"), 1)
+        XCTAssertEqual(session.last("position.pin")?.object("at")?.string("poi_id"), "poi-exit")
+        XCTAssertNotNil(s.here)
+    }
+
+    func testDirectionsPreviewBothProfilesThenDrawTheChosenOne() throws {
+        controller.directions(to: cafe)
+        let plans = session.calls.filter { $0.method == "route.plan" }.compactMap { $0.payload }
+        // Two previews without guidance, then the chosen profile as the active route.
+        XCTAssertEqual(plans.compactMap { $0.bool("guidance") }, [false, false, true])
+        XCTAssertEqual(plans.last?.string("profile"), "shortest")
+        // From where the traveller stands, not from a POI.
+        XCTAssertEqual(plans.last?.object("from")?.string("level_id"), "level-1f")
+        let phase = try XCTUnwrap(preview)
+        XCTAssertEqual(phase.selected?.isRoute, true)
+        XCTAssertNotNil(phase.selected?.guidance)
+        XCTAssertEqual(Set(phase.options.keys), [.shortest, .stepFree])
+        XCTAssertEqual(map.count("map.frame_route"), 1)
+    }
+
+    func testARefusedStepFreeRouteIsShownAsRefusedAndCannotBeStarted() throws {
+        session.stepFreeRefused = true
+        controller.directions(to: cafe)
+        let framedBefore = map.count("map.frame_route")
+        controller.setProfile(.stepFree)
+        let phase = try XCTUnwrap(preview)
+        XCTAssertEqual(phase.selected?.outcome, "step_free_blocked_by_outage")
+        XCTAssertEqual(map.count("map.frame_route"), framedBefore, "no stepped route is framed in its place")
+        controller.startNav()
+        XCTAssertNotNil(preview, "a refused route cannot be started")
+    }
+
+    func testNavigationWalksFollowsHeadingUpAndEndsCleanly() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        let started = try XCTUnwrap(navigation)
+        XCTAssertTrue(started.walk.playing, "auto-walk is on by default")
+        XCTAssertEqual(started.walk.totalM, 70, accuracy: 1e-9)
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "oblique_3d")
+        // Heading north at the start: north is up.
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0, accuracy: 1e-9)
+
+        for _ in 0..<200 { controller.tick(0.2) } // 40 s at 1.3 m/s: round the corner, heading east
+        let walking = try XCTUnwrap(navigation)
+        XCTAssertGreaterThan(walking.walk.progressM, 30)
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), -Double.pi / 2, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(walking.progress).progressM, walking.walk.progressM, accuracy: 1e-9)
+
+        controller.onUserGesture()
+        XCTAssertEqual(navigation?.following, false)
+        let flights = map.count("map.fly_to")
+        controller.tick(0.2)
+        XCTAssertEqual(map.count("map.fly_to"), flights, "no camera moves while the user holds the map")
+
+        for _ in 0..<100 { controller.tick(0.25) }
+        XCTAssertEqual(navigation?.arrived, true)
+
+        let beforeEnd = map.calls.count
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertEqual(session.count("route.clear"), 1)
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
+        // End undoes heading-up even when the map was already in 2D: north, flat, then re-frame.
+        XCTAssertEqual(map.calls.dropFirst(beforeEnd).map { $0.method }, ["map.set_mode", "map.fly_to", "map.frame_station"])
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("tilt_rad")), 0, accuracy: 1e-9)
+        // The traveller stays where the walk ended.
+        XCTAssertEqual(try XCTUnwrap(controller.state.here?.xyz.first), 40, accuracy: 1e-9)
+    }
+
+    func testOverviewFramesTheRouteAndHeadingUpResumesFollowing() {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.setFollowing(false)
+        XCTAssertEqual(map.count("map.frame_route"), 2, "once for the preview, once for the overview")
+        controller.setFollowing(true)
+        XCTAssertEqual(navigation?.following, true)
+        XCTAssertEqual(map.last("map.set_floor")?.string("level_id"), "level-1f")
+    }
+
+    func testPauseResumeAndReplay() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.setPlaying(false)
+        let paused = try XCTUnwrap(navigation).walk
+        controller.tick(0.2)
+        XCTAssertEqual(navigation?.walk, paused, "a paused walk does not move")
+        controller.setPlaying(true)
+        controller.tick(0.2)
+        XCTAssertGreaterThan(try XCTUnwrap(navigation).walk.progressM, paused.progressM)
+
+        for _ in 0..<400 { controller.tick(0.25) }
+        XCTAssertEqual(navigation?.arrived, true)
+        XCTAssertEqual(navigation?.walk.playing, false)
+        // Playing after arrival walks the route again from the start, following the traveller.
+        controller.onUserGesture()
+        controller.setPlaying(true)
+        let replay = try XCTUnwrap(navigation)
+        XCTAssertEqual(replay.walk.progressM, 0)
+        XCTAssertTrue(replay.walk.playing)
+        XCTAssertTrue(replay.following)
+        XCTAssertEqual(try XCTUnwrap(session.last("position.scrub")?.double("progress_m")), 0)
+    }
+
+    func testBackingOutOfAPreviewClearsTheRouteAndReturnsToThePlace() {
+        controller.directions(to: cafe)
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .detail(cafe))
+        XCTAssertEqual(session.count("route.clear"), 1)
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertFalse(controller.back())
+    }
+
+    func testATapSelectsAPoiOrMovesTheTravellerWhenArmed() throws {
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"#
+        controller.onMapTap(x: 100, y: 200)
+        XCTAssertEqual(controller.state.phase, .detail(cafe))
+        XCTAssertEqual(map.last("map.pick")?.bool("select"), true)
+
+        controller.back()
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[12.0,5.0,0.0]}}"#
+        controller.armTeleport()
+        let pins = session.count("position.pin")
+        controller.onMapTap(x: 10, y: 20)
+        XCTAssertEqual(map.last("map.pick")?.bool("select"), false)
+        XCTAssertEqual(session.count("position.pin"), pins + 1)
+        XCTAssertEqual(try XCTUnwrap(session.last("position.pin")?.object("at")?.double("x")), 12, accuracy: 1e-9)
+        XCTAssertFalse(controller.state.teleportArmed)
+        XCTAssertNotNil(controller.state.toast)
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    func testTapsAreIgnoredWhilePreviewingOrNavigating() {
+        controller.directions(to: cafe)
+        let picks = map.count("map.pick")
+        controller.onMapTap(x: 1, y: 1)
+        controller.startNav()
+        controller.onMapTap(x: 1, y: 1)
+        XCTAssertEqual(map.count("map.pick"), picks)
+    }
+
+    func testPositioningTimestampsNeverGoBackwards() {
+        clock = 500 // the wall clock stepped back
+        controller.resetHome()
+        controller.resetHome()
+        let stamps = session.calls.filter { $0.method == "position.pin" }.compactMap { $0.payload?.double("timestamp_ms") }
+        XCTAssertEqual(stamps.count, 3)
+        XCTAssertEqual(stamps, Array(Set(stamps)).sorted())
+    }
+
+    func testSearchQueriesTheCoreInTheReadingLanguage() {
+        controller.setLang(.en)
+        controller.setQuery("caf")
+        XCTAssertEqual(session.last("search.query")?.string("locale"), "en")
+        guard case .search(_, let results) = controller.state.phase else { return XCTFail("not searching") }
+        XCTAssertEqual(results.map(\.poiId), ["poi-cafe"])
+        let queries = session.count("search.query")
+        controller.setQuery("")
+        XCTAssertEqual(session.count("search.query"), queries, "an empty query lists every place without asking the core")
+        guard case .search(_, let all) = controller.state.phase else { return XCTFail("not searching") }
+        XCTAssertEqual(all.map(\.poiId), ["poi-cafe", "poi-exit"])
+    }
+
+    /// Asserts that `action` asked the host for at least one frame after its map or mirrored session calls.
+    private func assertRedraws(_ what: String, _ action: () -> Void, file: StaticString = #filePath, line: UInt = #line) {
+        renders = 0
+        let before = map.calls.count + session.calls.count
+        action()
+        XCTAssertGreaterThan(map.calls.count + session.calls.count, before, "\(what) made calls", file: file, line: line)
+        XCTAssertGreaterThan(renders, 0, "\(what) requests a frame", file: file, line: line)
+    }
+
+    func testEveryMapChangeWakesTheRenderLoop() {
+        assertRedraws("a floor change") { controller.setFloor(0) }
+        assertRedraws("2D/3D") { controller.setMapMode(threeD: true) }
+        assertRedraws("selecting a place") { controller.selectPoi("poi-cafe") }
+        assertRedraws("directions") { controller.directions(to: cafe) }
+        assertRedraws("a profile switch") { controller.setProfile(.stepFree) }
+        assertRedraws("starting navigation") { controller.startNav() }
+        assertRedraws("a walk step") { controller.tick(0.2) }
+        assertRedraws("the overview") { controller.setFollowing(false) }
+        assertRedraws("ending navigation") { controller.endNav() }
+        assertRedraws("moving the start point") { controller.resetHome() }
+        // A search touches neither the route nor the map: nothing to redraw.
+        renders = 0
+        controller.setQuery("caf")
+        XCTAssertEqual(renders, 0)
+    }
+
+    func testARouteChangeInTheSessionAloneStillRedraws() {
+        controller.directions(to: cafe)
+        // route.clear goes to the session, which the map mirrors: the frame must be asked for all the same.
+        renders = 0
+        let mapCalls = map.calls.count
+        controller.openSearch()
+        XCTAssertEqual(map.calls.count, mapCalls)
+        XCTAssertGreaterThan(renders, 0)
+    }
+
+    func testOpeningSearchFromAPreviewDropsThePreviewedRoute() {
+        controller.directions(to: cafe)
+        controller.openSearch()
+        XCTAssertEqual(session.count("route.clear"), 1)
+        guard case .search = controller.state.phase else { return XCTFail("not searching") }
+        controller.back()
+        XCTAssertEqual(controller.state.phase, .browse)
+        // Search from anywhere else has no route to drop.
+        controller.openSearch()
+        XCTAssertEqual(session.count("route.clear"), 1)
+    }
+
+    func testAZeroLengthRouteArrivesAtOnce() throws {
+        let exit = try XCTUnwrap(controller.state.pois.first { $0.poiId == "poi-exit" })
+        controller.directions(to: exit)
+        controller.startNav()
+        let started = try XCTUnwrap(navigation)
+        XCTAssertEqual(started.walk.totalM, 0)
+        XCTAssertTrue(started.arrived)
+        // The walk clock stops instead of ticking forever on a trip that never moves.
+        controller.tick(0.2)
+        XCTAssertEqual(navigation?.walk.playing, false)
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    func testSpeedIsClampedAndCarriedIntoTheWalk() {
+        controller.setSpeed(100)
+        XCTAssertEqual(controller.state.walkSpeed, DemoWalk.maxSpeed)
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertEqual(navigation?.walk.speed, DemoWalk.maxSpeed)
+        controller.setSpeed(0)
+        XCTAssertEqual(navigation?.walk.speed, DemoWalk.minSpeed)
+    }
+}

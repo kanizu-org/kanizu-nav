@@ -1,0 +1,435 @@
+import Foundation
+import Observation
+
+enum RouteProfile: String, CaseIterable, Hashable {
+    case shortest = "shortest"
+    case stepFree = "step_free"
+
+    var label: L10n { self == .shortest ? Str.shortest : Str.stepFree }
+}
+
+/// Both profiles planned as previews; `profile`'s is the session's active route, drawn on the map.
+struct RoutePreview: Equatable {
+    var destination: Poi
+    var profile: RouteProfile
+    var options: [RouteProfile: RoutePlan]
+
+    var selected: RoutePlan? { options[profile] }
+}
+
+struct Navigation: Equatable {
+    var destination: Poi
+    var profile: RouteProfile
+    var plan: RoutePlan
+    var walk: DemoWalk
+    var progress: RouteProgress?
+    /// Heading-up camera on the traveller; false while the whole route is shown or the user moved the map.
+    var following = true
+
+    var arrived: Bool { walk.arrived }
+}
+
+/// Where the traveller is in the app's flow; each phase owns the bottom sheet.
+enum Phase: Equatable {
+    case browse
+    case search(query: String, results: [Poi])
+    case detail(Poi)
+    case preview(RoutePreview)
+    case navigating(Navigation)
+
+    var navigation: Navigation? {
+        if case .navigating(let navigation) = self { return navigation }
+        return nil
+    }
+
+    var preview: RoutePreview? {
+        if case .preview(let preview) = self { return preview }
+        return nil
+    }
+}
+
+struct Toast: Equatable {
+    var id: Int
+    var text: L10n
+}
+
+struct UiState: Equatable {
+    var lang: Lang = .ja
+    var station: PackageInfo?
+    var pois: [Poi] = []
+    var phase: Phase = .browse
+    /// The traveller's position as the session last reported it.
+    var here: Estimate?
+    /// The POI the demo traveller starts from until moved.
+    var homePoiId: String?
+    var autoWalk = true
+    var walkSpeed = 1.0
+    /// The next map tap moves the traveller instead of selecting.
+    var teleportArmed = false
+    var toast: Toast?
+}
+
+/// The app's state machine over one session and one map. Everything it does
+/// goes through two `JSONCaller`s, so it runs against fakes in unit tests.
+/// Call it from one thread (the main thread); session calls take well under
+/// the 5 ms the core is held to.
+///
+/// The map draws nothing new once it settles until asked, so every map call
+/// and every session call the map mirrors (the route, the traveller) ends in
+/// `requestRender`: see `mapCall` and `mirrored`.
+@Observable
+final class StationController {
+    private(set) var state = UiState()
+
+    /// The map of this session, once it exists; calls on it are best-effort (a missing map draws nothing).
+    @ObservationIgnored var map: JSONCaller?
+
+    /// Metres across the view's height while following: a few shopfronts either side.
+    static let followSpanM = 48.0
+
+    private let session: JSONCaller
+    private let requestRender: () -> Void
+    private let now: () -> Int64
+    @ObservationIgnored private var clock: Int64 = 0
+    @ObservationIgnored private var toastId = 0
+    @ObservationIgnored private var followedLevel: String?
+
+    init(session: JSONCaller, requestRender: @escaping () -> Void = {}, now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
+        self.session = session
+        self.requestRender = requestRender
+        self.now = now
+    }
+
+    /// Timestamps for positioning inputs: the wall clock, but never going backwards.
+    private func timestamp() -> Int64 {
+        clock = max(now(), clock + 1)
+        return clock
+    }
+
+    // MARK: Loading
+
+    func load(info: PackageInfo, pois: [Poi], lang: Lang) {
+        let visible = pois.filter { !$0.hidden }
+        let home = visible.first { $0.category == "exit" } ?? visible.first
+        var next = UiState()
+        next.lang = lang
+        next.station = info
+        next.pois = visible
+        next.homePoiId = home?.poiId
+        next.autoWalk = state.autoWalk
+        next.walkSpeed = state.walkSpeed
+        state = next
+        if let home { pin(at: ["poi_id": home.poiId]) }
+    }
+
+    func setLang(_ lang: Lang) {
+        state.lang = lang
+    }
+
+    // MARK: Browse, search, detail
+
+    /// Leaving a route preview for search drops the previewed route, as the web app does.
+    func openSearch() {
+        if state.phase.preview != nil { clearRoute() }
+        setQuery("")
+    }
+
+    func setQuery(_ query: String) {
+        let s = state
+        let results: [Poi]
+        if query.isBlank {
+            results = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
+        } else {
+            let payload: [String: Any] = ["text": query, "locale": s.lang.code, "limit": 40]
+            let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
+            results = found?.hits.filter { !$0.hidden } ?? []
+        }
+        state.phase = .search(query: query, results: results)
+    }
+
+    func selectPoi(_ poiId: String) {
+        guard let poi = state.pois.first(where: { $0.poiId == poiId }) else { return }
+        mapCall("map.focus_poi", ["poi_id": poiId, "select": true])
+        state.phase = .detail(poi)
+    }
+
+    /// A tap on the map, in points.
+    func onMapTap(x: Double, y: Double) {
+        let s = state
+        switch s.phase {
+        case .navigating, .preview: return
+        default: break
+        }
+        guard let raw = mapCall("map.pick", ["x_pt": x, "y_pt": y, "select": !s.teleportArmed]),
+              let pick = try? KnzJSON.decode(PickResult.self, raw) else { return }
+        let hit = pick.hit
+        if s.teleportArmed {
+            guard let hit else { return }
+            var at: [String: Any]
+            if let poiId = hit.poiId {
+                at = ["poi_id": poiId]
+            } else {
+                at = ["x": hit.enu.count > 0 ? hit.enu[0] : 0.0, "y": hit.enu.count > 1 ? hit.enu[1] : 0.0]
+                if let level = hit.levelId { at["level_id"] = level }
+            }
+            if pin(at: at) {
+                state.teleportArmed = false
+                toast(Str.teleportedToast)
+            }
+            return
+        }
+        let poi = hit?.poiId.flatMap { id in s.pois.first { $0.poiId == id } }
+        state.phase = poi.map { Phase.detail($0) } ?? Phase.browse
+    }
+
+    /// The close button of a sheet, or Cancel: one step up the flow. Returns false at the top.
+    @discardableResult
+    func back() -> Bool {
+        switch state.phase {
+        case .browse:
+            guard state.teleportArmed else { return false }
+            state.teleportArmed = false
+        case .search, .detail:
+            state.phase = .browse
+        case .preview(let preview):
+            clearRoute()
+            mapCall("map.focus_poi", ["poi_id": preview.destination.poiId, "select": true])
+            state.phase = .detail(preview.destination)
+        case .navigating:
+            endNav()
+        }
+        return true
+    }
+
+    // MARK: Route preview
+
+    func directions(to destination: Poi, profile: RouteProfile = .shortest) {
+        // Both options as previews (no guidance) for the profile switcher, then the chosen one as the active route.
+        var options: [RouteProfile: RoutePlan] = [:]
+        for option in RouteProfile.allCases {
+            if let plan = plan(to: destination, profile: option, guidance: false) { options[option] = plan }
+        }
+        state.phase = .preview(RoutePreview(destination: destination, profile: profile, options: options))
+        showProfile(profile)
+    }
+
+    func setProfile(_ profile: RouteProfile) {
+        guard var preview = state.phase.preview else { return }
+        preview.profile = profile
+        state.phase = .preview(preview)
+        showProfile(profile)
+    }
+
+    private func showProfile(_ profile: RouteProfile) {
+        guard var preview = state.phase.preview else { return }
+        // A refused step-free request ends the active route: the map shows no ribbon, never a stepped one.
+        let active = plan(to: preview.destination, profile: profile, guidance: true)
+        if let active {
+            preview.options[profile] = active
+            state.phase = .preview(preview)
+        }
+        if active?.isRoute == true {
+            mapCall("map.set_mode", ["mode": "oblique_3d"])
+            mapCall("map.frame_route", nil)
+        }
+    }
+
+    private func plan(to destination: Poi, profile: RouteProfile, guidance: Bool) -> RoutePlan? {
+        let payload: [String: Any] = [
+            "from": origin(state),
+            "to": ["poi_id": destination.poiId],
+            "profile": profile.rawValue,
+            "now_unix_ms": now(),
+            "guidance": guidance,
+        ]
+        return try? KnzJSON.decode(RoutePlan.self, mirrored("route.plan", payload))
+    }
+
+    private func origin(_ s: UiState) -> [String: Any] {
+        if let here = s.here, here.xyz.count >= 2, let level = here.levelId {
+            return ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
+        }
+        return ["poi_id": s.homePoiId ?? ""]
+    }
+
+    // MARK: Navigation
+
+    func startNav() {
+        let s = state
+        guard let preview = s.phase.preview,
+              let plan = preview.selected, plan.isRoute,
+              let guidance = plan.guidance else { return }
+        let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: s.autoWalk, speed: s.walkSpeed)
+        followedLevel = nil
+        state.phase = .navigating(Navigation(destination: preview.destination, profile: preview.profile, plan: plan, walk: walk))
+        mapCall("map.set_mode", ["mode": "oblique_3d"])
+        scrub(to: 0)
+    }
+
+    /// Advances the demo walk by `dt` seconds of wall time.
+    func tick(_ dt: Double) {
+        guard var navigation = state.phase.navigation else { return }
+        let walk = navigation.walk.advance(dt)
+        if walk == navigation.walk { return }
+        navigation.walk = walk
+        state.phase = .navigating(navigation)
+        scrub(to: walk.progressM)
+    }
+
+    /// Plays or pauses the walk; playing after arrival walks the route again from the start.
+    func setPlaying(_ playing: Bool) {
+        guard var navigation = state.phase.navigation else { return }
+        let replay = playing && navigation.walk.arrived
+        if replay {
+            navigation.walk.progressM = 0
+            navigation.walk.playing = true
+        } else {
+            navigation.walk.playing = playing
+        }
+        navigation.following = navigation.following || replay
+        state.phase = .navigating(navigation)
+        if replay { scrub(to: 0) }
+    }
+
+    func setSpeed(_ speed: Double) {
+        state.walkSpeed = DemoWalk.clampSpeed(speed)
+        guard var navigation = state.phase.navigation else { return }
+        navigation.walk = navigation.walk.withSpeed(speed)
+        state.phase = .navigating(navigation)
+    }
+
+    func setAutoWalk(_ auto: Bool) {
+        state.autoWalk = auto
+    }
+
+    /// 全体 / 進行方向: the whole route, or back to following the traveller heading-up.
+    func setFollowing(_ following: Bool) {
+        guard var navigation = state.phase.navigation else { return }
+        navigation.following = following
+        state.phase = .navigating(navigation)
+        if following {
+            followedLevel = nil
+            follow()
+        } else {
+            mapCall("map.frame_route", nil)
+        }
+    }
+
+    /// The user moved the map by hand: stop following until asked again.
+    func onUserGesture() {
+        guard var navigation = state.phase.navigation, navigation.following else { return }
+        navigation.following = false
+        state.phase = .navigating(navigation)
+    }
+
+    /// Ends the trip and goes back to the 2D station view, north up.
+    func endNav() {
+        guard state.phase.navigation != nil else { return }
+        clearRoute()
+        mapCall("map.set_mode", ["mode": "plan_2d"])
+        // set_mode is a no-op when the user already switched to 2D mid-trip, so undo heading-up explicitly.
+        mapCall("map.fly_to", ["azimuth_rad": 0.0, "tilt_rad": 0.0])
+        mapCall("map.frame_station", [:])
+        state.phase = .browse
+    }
+
+    private func scrub(to progressM: Double) {
+        let payload: [String: Any] = ["progress_m": progressM, "timestamp_ms": timestamp()]
+        guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload)) else { return }
+        var s = state
+        if let estimate = result.estimate { s.here = estimate }
+        if var navigation = s.phase.navigation, let progress = result.routeProgress {
+            navigation.progress = progress
+            s.phase = .navigating(navigation)
+        }
+        state = s
+        follow()
+    }
+
+    /// Heading-up camera: centre on the traveller with the way ahead pointing up, on the traveller's storey.
+    private func follow() {
+        let s = state
+        guard let navigation = s.phase.navigation, navigation.following, let guidance = navigation.plan.guidance else { return }
+        let at: [Double]
+        if let matched = navigation.progress?.matchedXyz, matched.count >= 2 {
+            at = matched
+        } else if let xyz = s.here?.xyz, xyz.count >= 2 {
+            at = xyz
+        } else {
+            return
+        }
+        let heading = RouteGeometry.headingDeg(guidance, at: navigation.walk.progressM)
+        if let level = s.here?.levelId, level != followedLevel {
+            mapCall("map.set_floor", ["level_id": level])
+            followedLevel = level
+        }
+        var payload: [String: Any] = ["east": at[0], "north": at[1], "span_m": StationController.followSpanM]
+        if let heading { payload["azimuth_rad"] = -heading * .pi / 180 }
+        mapCall("map.fly_to", payload)
+    }
+
+    // MARK: Map controls
+
+    /// The floor rail: shows storey `floor`; while navigating, the camera stops following.
+    func setFloor(_ floor: Int) {
+        onUserGesture()
+        mapCall("map.set_floor", ["floor": floor])
+    }
+
+    func setMapMode(threeD: Bool) {
+        mapCall("map.set_mode", ["mode": threeD ? "oblique_3d" : "plan_2d"])
+    }
+
+    // MARK: The demo traveller
+
+    func armTeleport(_ armed: Bool = true) {
+        state.teleportArmed = armed
+    }
+
+    func resetHome() {
+        guard let home = state.homePoiId else { return }
+        if pin(at: ["poi_id": home]) { toast(Str.startPointResetToast) }
+    }
+
+    func startFromHere(_ poi: Poi) {
+        if pin(at: ["poi_id": poi.poiId]) { toast(Str.teleportedToast) }
+    }
+
+    /// Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does.
+    @discardableResult
+    private func pin(at location: [String: Any]) -> Bool {
+        let payload: [String: Any] = ["at": location, "timestamp_ms": timestamp()]
+        guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.pin", payload)) else { return false }
+        if let estimate = result.estimate { state.here = estimate }
+        return result.estimate != nil
+    }
+
+    func consumeToast(_ id: Int) {
+        if state.toast?.id == id { state.toast = nil }
+    }
+
+    private func toast(_ text: L10n) {
+        toastId += 1
+        state.toast = Toast(id: toastId, text: text)
+    }
+
+    private func clearRoute() {
+        _ = try? mirrored("route.clear", nil)
+    }
+
+    /// A session call whose effect the map shows (the route, the traveller's position).
+    private func mirrored(_ method: String, _ payload: [String: Any]?) throws -> String {
+        let result = try session.call(method, KnzJSON.encode(payload))
+        requestRender()
+        return result
+    }
+
+    /// Best-effort: nil when there is no map or the call failed.
+    @discardableResult
+    private func mapCall(_ method: String, _ payload: [String: Any]?) -> String? {
+        guard let map else { return nil }
+        let result = try? map.call(method, KnzJSON.encode(payload))
+        requestRender()
+        return result
+    }
+}

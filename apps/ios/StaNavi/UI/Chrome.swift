@@ -1,0 +1,243 @@
+import SwiftUI
+
+/// The top of the screen: menu and search field, or menu and the step under way while navigating.
+struct TopChrome: View {
+    let state: UiState
+    let onMenu: () -> Void
+    let onSearch: () -> Void
+
+    var body: some View {
+        let lang = state.lang
+        HStack(alignment: .top, spacing: SnSpace.s2) {
+            IconButton(systemName: "line.3.horizontal", label: Str.menu.get(lang), action: onMenu)
+                .material(Circle())
+                .accessibilityIdentifier("topbar.menu")
+            if let navigation = state.phase.navigation {
+                NavBanner(navigation: navigation, lang: lang)
+            } else {
+                SearchField(stationName: state.station?.name.get(lang) ?? "", lang: lang, action: onSearch)
+            }
+        }
+    }
+}
+
+/// The search field over the map; it opens search in the sheet.
+private struct SearchField: View {
+    let stationName: String
+    let lang: Lang
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 0) {
+                Label(Str.searchPlaceholder.get(lang), systemImage: "magnifyingglass")
+                    .font(SnText.body)
+                    .foregroundStyle(SnColor.ink2)
+                    .lineLimit(1)
+                if !stationName.isEmpty {
+                    Text(stationName)
+                        .font(SnText.caption)
+                        .foregroundStyle(SnColor.ink3)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: SnSpace.hit, alignment: .leading)
+            .padding(.horizontal, SnSpace.s4)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .material(RoundedRectangle(cornerRadius: SnRadius.lg, style: .continuous))
+        .accessibilityLabel(Str.searchPlaceholder.get(lang))
+        .accessibilityValue(stationName)
+        .accessibilityAddTraits(.isSearchField)
+        .accessibilityIdentifier("topbar.search")
+    }
+}
+
+/// The step under way, across the top of the map while navigating.
+private struct NavBanner: View {
+    let navigation: Navigation
+    let lang: Lang
+
+    var body: some View {
+        let guidance = navigation.plan.guidance
+        let progressM = navigation.walk.progressM
+        let step = guidance.flatMap { g -> GuideStep? in
+            let index = RouteGeometry.step(g, at: progressM)
+            return g.steps.indices.contains(index) ? g.steps[index] : nil
+        }
+        VStack(alignment: .leading, spacing: 2) {
+            if navigation.arrived {
+                Text(Str.arrived.get(lang)).font(SnText.title)
+                Text(navigation.destination.name.get(lang)).font(SnText.callout).opacity(0.9)
+            } else {
+                Text(Format.metres((step?.cumulativeM ?? 0) - progressM)).font(SnText.display.monospacedDigit())
+                Text(step?.instruction.get(lang) ?? "").font(SnText.headline).lineLimit(2)
+            }
+        }
+        .foregroundStyle(SnColor.onAccent)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, SnSpace.s4)
+        .padding(.vertical, SnSpace.s3)
+        .background(navigation.arrived ? SnColor.ok : SnColor.route, in: RoundedRectangle(cornerRadius: SnRadius.lg, style: .continuous))
+        .shadow(color: SnColor.ink.opacity(0.2), radius: 8, y: 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
+        .accessibilityIdentifier("nav.banner")
+    }
+}
+
+/// Floor rail, 2D/3D, and re-centre, floating at the trailing edge.
+struct MapControls: View {
+    let floors: [FloorGroup]
+    let activeFloor: Int
+    let routeFloors: Set<Int>
+    let is3D: Bool
+    let showRecenter: Bool
+    let lang: Lang
+    let onFloor: (Int) -> Void
+    let onMode: () -> Void
+    let onRecenter: () -> Void
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: SnSpace.s2) {
+            FloorRail(floors: floors, activeFloor: activeFloor, routeFloors: routeFloors, lang: lang, onFloor: onFloor)
+            Button(action: onMode) {
+                Text(is3D ? "2D" : "3D")
+                    .font(SnText.sign)
+                    .foregroundStyle(SnColor.ink)
+                    .frame(width: SnSpace.hit + 4, height: SnSpace.hit + 4)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+            .accessibilityLabel((is3D ? Str.view2d : Str.view3d).get(lang))
+            .accessibilityIdentifier("map.mode")
+            if showRecenter {
+                IconButton(systemName: "location.north.line.fill", label: Str.recenter.get(lang), action: onRecenter)
+                    .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                    .accessibilityIdentifier("map.recenter")
+            }
+        }
+    }
+}
+
+/// Floor switcher (`FloorRail.tsx`): every storey always visible, top storey first;
+/// the one in view is an ink tag; storeys the route touches carry a route-blue bar.
+private struct FloorRail: View {
+    let floors: [FloorGroup]
+    let activeFloor: Int
+    let routeFloors: Set<Int>
+    let lang: Lang
+    let onFloor: (Int) -> Void
+
+    var body: some View {
+        let order = floors.indices.sorted { floors[$0].zM > floors[$1].zM }
+        VStack(spacing: 0) {
+            ForEach(order, id: \.self) { index in
+                FloorButton(
+                    name: floors[index].shortName,
+                    active: index == activeFloor,
+                    onRoute: routeFloors.contains(index),
+                    lang: lang,
+                    action: { onFloor(index) }
+                )
+            }
+        }
+        .padding(4)
+        .material(RoundedRectangle(cornerRadius: SnRadius.rail, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Str.floors.get(lang))
+    }
+}
+
+private struct FloorButton: View {
+    let name: String
+    let active: Bool
+    let onRoute: Bool
+    let lang: Lang
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(name)
+                .font(SnText.sign)
+                .foregroundStyle(active ? SnColor.onAccent : SnColor.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .frame(width: 48, height: SnSpace.hit)
+                .background(active ? SnColor.ink : Color.clear, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                .overlay(alignment: .trailing) {
+                    if onRoute {
+                        Capsule()
+                            .fill(active ? SnColor.surface : SnColor.route)
+                            .frame(width: 3, height: 18)
+                            .padding(.trailing, 3)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(Str.floor.get(lang)) \(name)")
+        .accessibilityValue(onRoute ? Str.onRoute.get(lang) : "")
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier("floor.\(name)")
+    }
+}
+
+/// The prompt shown while the next tap moves the demo traveller.
+struct PromptBar: View {
+    let text: String
+    let cancel: String
+    let onCancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: SnSpace.s2) {
+            Text(text).font(SnText.callout).foregroundStyle(SnColor.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 10)
+            SnButton(cancel, .soft, small: true, expand: false, action: onCancel)
+                .accessibilityIdentifier("teleport.cancel")
+        }
+        .padding(.leading, SnSpace.s4)
+        .padding(.trailing, SnSpace.s1)
+        .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+    }
+}
+
+struct ErrorBanner: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(SnText.caption)
+            .foregroundStyle(SnColor.dangerInk)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(SnSpace.s3)
+            .background(SnColor.dangerSoft, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+            .accessibilityIdentifier("error.banner")
+    }
+}
+
+/// A short-lived message pill, also read out by VoiceOver.
+struct ToastPill: View {
+    let toast: Toast
+    let lang: Lang
+    let onDone: () -> Void
+
+    var body: some View {
+        Text(toast.text.get(lang))
+            .font(SnText.callout)
+            .foregroundStyle(SnColor.onAccent)
+            .padding(.horizontal, SnSpace.s4)
+            .padding(.vertical, 10)
+            .background(SnColor.ink.opacity(0.88), in: Capsule())
+            .accessibilityIdentifier("toast")
+            .task(id: toast.id) {
+                AccessibilityNotification.Announcement(toast.text.get(lang)).post()
+                try? await Task.sleep(for: .milliseconds(2200))
+                if !Task.isCancelled { onDone() }
+            }
+    }
+}

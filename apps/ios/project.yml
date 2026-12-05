@@ -1,0 +1,108 @@
+# XcodeGen spec (https://github.com/yonaskolb/XcodeGen). `xcodegen generate`
+# writes StaNavi.xcodeproj next to this file; the project is never checked in.
+# Run scripts/build-native.sh first: the app links build/KnzFFI.xcframework
+# and bundles build/fixtures.
+name: StaNavi
+options:
+  bundleIdPrefix: dev.kanizu
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    # Simulator and local runs only: ad-hoc signing, no team, no provisioning.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    # The Rust library is built for arm64 only (Apple Silicon Macs and phones).
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    DEAD_CODE_STRIPPING: YES
+targets:
+  StaNavi:
+    type: application
+    platform: iOS
+    sources:
+      - path: StaNavi
+      - path: build/fixtures
+        type: folder
+        buildPhase: resources
+        optional: true
+    dependencies:
+      - framework: build/KnzFFI.xcframework
+        embed: false
+      # What the Rust static library links against (`--print native-static-libs`).
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: Foundation.framework
+      - sdk: CoreFoundation.framework
+      - sdk: libiconv.tbd
+    info:
+      path: StaNavi/Info.plist
+      properties:
+        CFBundleDisplayName: Sta.Navi
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        CFBundleDevelopmentRegion: ja
+        CFBundleLocalizations: [ja, en]
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIUserInterfaceStyle: Light
+        # 120 Hz on ProMotion phones while the camera animates (KNZ_PACING_FULL).
+        CADisableMinimumFrameDurationOnPhone: true
+        # Packages copied into Documents (Finder, the Files app) show up under Station data.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.kanizu.nav
+        PRODUCT_NAME: StaNavi
+  StaNaviTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: StaNaviTests
+    dependencies:
+      - target: StaNavi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.kanizu.nav.tests
+        GENERATE_INFOPLIST_FILE: YES
+  StaNaviUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: StaNaviUITests
+    dependencies:
+      - target: StaNavi
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.kanizu.nav.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: StaNavi
+schemes:
+  StaNavi:
+    build:
+      targets:
+        StaNavi: all
+        StaNaviTests: [test]
+        StaNaviUITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - name: StaNaviTests
+          parallelizable: false
+        - name: StaNaviUITests
+          parallelizable: false

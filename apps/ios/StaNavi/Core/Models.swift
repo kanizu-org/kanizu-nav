@@ -1,0 +1,381 @@
+import Foundation
+
+// The shapes of knz JSON results, trimmed to what the shell reads. Unknown
+// fields are ignored and missing ones take a default, as the ABI may grow.
+// Keys are snake_case on the wire; `KnzJSON.decoder` converts them.
+
+enum KnzJSON {
+    static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }()
+
+    static func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        try decoder.decode(type, from: Data(json.utf8))
+    }
+
+    /// A payload for a knz call: a JSON object, or "" for none.
+    static func encode(_ object: [String: Any]?) -> String {
+        guard let object, let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// The value at `key`, or `fallback` when it is missing or null.
+    func value<T: Decodable>(_ key: Key, or fallback: T) throws -> T {
+        try decodeIfPresent(T.self, forKey: key) ?? fallback
+    }
+}
+
+enum Lang: String, CaseIterable {
+    case ja
+    case en
+
+    var code: String { rawValue }
+    var other: Lang { self == .ja ? .en : .ja }
+}
+
+/// A bilingual string from a package or the UI copy.
+struct L10n: Decodable, Hashable {
+    var ja: String
+    var en: String
+
+    init(_ ja: String, _ en: String) {
+        self.ja = ja
+        self.en = en
+    }
+
+    enum CodingKeys: String, CodingKey { case ja, en }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ja = try c.value(.ja, or: "")
+        en = try c.value(.en, or: "")
+    }
+
+    func get(_ lang: Lang) -> String {
+        switch lang {
+        case .ja: return ja.isBlank ? en : ja
+        case .en: return en.isBlank ? ja : en
+        }
+    }
+
+    /// The other language, shown under the first as a subtitle; nil when it says the same thing.
+    func other(_ lang: Lang) -> String? {
+        let other = get(lang.other)
+        return other == get(lang) ? nil : other
+    }
+}
+
+extension String {
+    var isBlank: Bool { trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
+// MARK: - Package
+
+struct PackageInfo: Decodable, Equatable {
+    var stationId: String
+    var name: L10n
+    var generation: Int64
+    var schemaVersion: String
+    var levels: [Level]
+    var floors: [FloorGroup]
+
+    enum CodingKeys: String, CodingKey { case stationId, name, generation, schemaVersion, levels, floors }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        stationId = try c.value(.stationId, or: "")
+        name = try c.value(.name, or: L10n("", ""))
+        generation = try c.value(.generation, or: 0)
+        schemaVersion = try c.value(.schemaVersion, or: "")
+        levels = try c.value(.levels, or: [])
+        floors = try c.value(.floors, or: [])
+    }
+}
+
+struct Level: Decodable, Equatable {
+    var levelId: String
+    var floor: Int?
+    var name: L10n
+    var shortName: String
+    var ordinal: Int
+    var zM: Double
+
+    enum CodingKeys: String, CodingKey { case levelId, floor, name, shortName, ordinal, zM }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        levelId = try c.decode(String.self, forKey: .levelId)
+        floor = try c.decodeIfPresent(Int.self, forKey: .floor)
+        name = try c.value(.name, or: L10n("", ""))
+        shortName = try c.value(.shortName, or: "")
+        ordinal = try c.value(.ordinal, or: 0)
+        zM = try c.value(.zM, or: 0)
+    }
+}
+
+/// One drawn storey; several IMDF levels may share it. Its index in `PackageInfo.floors` is the map's floor index.
+struct FloorGroup: Decodable, Equatable {
+    var canonicalLevelId: String
+    var levelIds: [String]
+    var shortName: String
+    var zM: Double
+
+    enum CodingKeys: String, CodingKey { case canonicalLevelId, levelIds, shortName, zM }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        canonicalLevelId = try c.decode(String.self, forKey: .canonicalLevelId)
+        levelIds = try c.value(.levelIds, or: [])
+        shortName = try c.value(.shortName, or: "")
+        zM = try c.value(.zM, or: 0)
+    }
+}
+
+struct Poi: Decodable, Hashable, Identifiable {
+    var poiId: String
+    var name: L10n
+    var category: String
+    var levelId: String
+    var nodeId: Int64?
+    var xyz: [Double]
+    var accessible: Bool
+    var stepFreeReachable: Bool
+    var hidden: Bool
+
+    var id: String { poiId }
+
+    enum CodingKeys: String, CodingKey { case poiId, name, category, levelId, nodeId, xyz, accessible, stepFreeReachable, hidden }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        poiId = try c.decode(String.self, forKey: .poiId)
+        name = try c.value(.name, or: L10n("", ""))
+        category = try c.value(.category, or: "")
+        levelId = try c.value(.levelId, or: "")
+        nodeId = try c.decodeIfPresent(Int64.self, forKey: .nodeId)
+        xyz = try c.value(.xyz, or: [])
+        accessible = try c.value(.accessible, or: false)
+        stepFreeReachable = try c.value(.stepFreeReachable, or: false)
+        hidden = try c.value(.hidden, or: false)
+    }
+}
+
+struct SearchResult: Decodable {
+    var hits: [Poi]
+
+    enum CodingKeys: String, CodingKey { case hits }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hits = try c.value(.hits, or: [])
+    }
+}
+
+// MARK: - Routing and guidance
+
+struct RoutePlan: Decodable, Equatable {
+    var outcome: String
+    var distanceM: Double
+    var durationS: Double
+    var profile: String
+    var stepFree: Bool
+    var staleOverlayWarning: Bool
+    var guidance: Guidance?
+
+    var isRoute: Bool { outcome == "route" }
+
+    enum CodingKeys: String, CodingKey { case outcome, distanceM, durationS, profile, stepFree, staleOverlayWarning, guidance }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outcome = try c.decode(String.self, forKey: .outcome)
+        distanceM = try c.value(.distanceM, or: 0)
+        durationS = try c.value(.durationS, or: 0)
+        profile = try c.value(.profile, or: "")
+        stepFree = try c.value(.stepFree, or: false)
+        staleOverlayWarning = try c.value(.staleOverlayWarning, or: false)
+        guidance = try c.decodeIfPresent(Guidance.self, forKey: .guidance)
+    }
+}
+
+struct Guidance: Decodable, Equatable {
+    var cumulativeM: [Double]
+    var points: [GuidePoint]
+    var steps: [GuideStep]
+
+    var totalM: Double { cumulativeM.last ?? 0 }
+
+    enum CodingKeys: String, CodingKey { case cumulativeM, points, steps }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cumulativeM = try c.value(.cumulativeM, or: [])
+        points = try c.value(.points, or: [])
+        steps = try c.value(.steps, or: [])
+    }
+}
+
+struct GuidePoint: Decodable, Equatable {
+    var level: Int
+    var xyz: [Double]
+
+    enum CodingKeys: String, CodingKey { case level, xyz }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        level = try c.value(.level, or: 0)
+        xyz = try c.value(.xyz, or: [])
+    }
+}
+
+struct GuideStep: Decodable, Equatable {
+    var instruction: L10n
+    var maneuver: String
+    var distanceM: Double
+    var durationS: Double
+    var cumulativeM: Double
+    var levelId: String?
+    var stepFree: Bool
+
+    enum CodingKeys: String, CodingKey { case instruction, maneuver, distanceM, durationS, cumulativeM, levelId, stepFree }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        instruction = try c.value(.instruction, or: L10n("", ""))
+        maneuver = try c.value(.maneuver, or: "")
+        distanceM = try c.value(.distanceM, or: 0)
+        durationS = try c.value(.durationS, or: 0)
+        cumulativeM = try c.value(.cumulativeM, or: 0)
+        levelId = try c.decodeIfPresent(String.self, forKey: .levelId)
+        stepFree = try c.value(.stepFree, or: true)
+    }
+}
+
+struct RouteProgress: Decodable, Equatable {
+    var progressM: Double
+    var remainingM: Double
+    var remainingS: Double
+    var stepIndex: Int
+    var state: String
+    var matchedXyz: [Double]
+
+    enum CodingKeys: String, CodingKey { case progressM, remainingM, remainingS, stepIndex, state, matchedXyz }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        progressM = try c.value(.progressM, or: 0)
+        remainingM = try c.value(.remainingM, or: 0)
+        remainingS = try c.value(.remainingS, or: 0)
+        stepIndex = try c.value(.stepIndex, or: 0)
+        state = try c.value(.state, or: "")
+        matchedXyz = try c.value(.matchedXyz, or: [])
+    }
+}
+
+// MARK: - Positioning
+
+struct Estimate: Decodable, Equatable {
+    var xyz: [Double]
+    var levelId: String?
+    var floorShortName: String?
+    var seq: Int64
+    var accuracyM: Double
+    var tier: String
+
+    enum CodingKeys: String, CodingKey { case xyz, levelId, floorShortName, seq, accuracyM, tier }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        xyz = try c.value(.xyz, or: [])
+        levelId = try c.decodeIfPresent(String.self, forKey: .levelId)
+        floorShortName = try c.decodeIfPresent(String.self, forKey: .floorShortName)
+        seq = try c.value(.seq, or: 0)
+        accuracyM = try c.value(.accuracyM, or: 0)
+        tier = try c.value(.tier, or: "")
+    }
+}
+
+struct PositionResult: Decodable {
+    var estimate: Estimate?
+    var routeProgress: RouteProgress?
+
+    enum CodingKeys: String, CodingKey { case estimate, routeProgress }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        estimate = try c.decodeIfPresent(Estimate.self, forKey: .estimate)
+        routeProgress = try c.decodeIfPresent(RouteProgress.self, forKey: .routeProgress)
+    }
+}
+
+// MARK: - Map
+
+struct LabelInfo: Decodable, Equatable {
+    var labelId: Int
+    var kind: String
+    var floor: Int
+    var levelId: String?
+    var tier: Int
+    var name: L10n?
+    var poiId: String?
+    var category: String?
+
+    enum CodingKeys: String, CodingKey { case labelId, kind, floor, levelId, tier, name, poiId, category }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        labelId = try c.decode(Int.self, forKey: .labelId)
+        kind = try c.value(.kind, or: "poi")
+        floor = try c.value(.floor, or: 0)
+        levelId = try c.decodeIfPresent(String.self, forKey: .levelId)
+        tier = try c.value(.tier, or: 2)
+        name = try c.decodeIfPresent(L10n.self, forKey: .name)
+        poiId = try c.decodeIfPresent(String.self, forKey: .poiId)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+    }
+}
+
+struct LabelCatalog: Decodable {
+    var labels: [LabelInfo]
+
+    enum CodingKeys: String, CodingKey { case labels }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        labels = try c.value(.labels, or: [])
+    }
+}
+
+struct PickResult: Decodable {
+    var hit: PickHit?
+
+    enum CodingKeys: String, CodingKey { case hit }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hit = try c.decodeIfPresent(PickHit.self, forKey: .hit)
+    }
+}
+
+struct PickHit: Decodable {
+    var floor: Int
+    var levelId: String?
+    var unitId: String?
+    var poiId: String?
+    var enu: [Double]
+
+    enum CodingKeys: String, CodingKey { case floor, levelId, unitId, poiId, enu }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        floor = try c.value(.floor, or: 0)
+        levelId = try c.decodeIfPresent(String.self, forKey: .levelId)
+        unitId = try c.decodeIfPresent(String.self, forKey: .unitId)
+        poiId = try c.decodeIfPresent(String.self, forKey: .poiId)
+        enu = try c.value(.enu, or: [])
+    }
+}

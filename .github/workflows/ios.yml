@@ -1,0 +1,184 @@
+# The iOS shell (apps/ios) on a macOS runner: the Rust XCFramework, the
+# simulator app, its unit tests and the UI test, with the simulator
+# screenshots and the .xcresult uploaded as an artifact.
+#
+# macOS minutes on a private repository cost ten Linux minutes, so this runs
+# only when the iOS app, the Rust crates or this file change, keeps one job,
+# cancels a superseded run, and caches Cargo.
+name: iOS
+
+on:
+  pull_request:
+    paths:
+      - "apps/ios/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: Build and test (iOS simulator)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      BUILD: apps/ios/build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios --target aarch64-apple-ios-sim
+          rustup default stable
+          rustc --version
+          xcodebuild -version
+          brew install xcodegen
+          xcodegen --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ios
+          cache-on-failure: true
+
+      - name: Rust XCFramework and synthetic fixtures
+        run: apps/ios/scripts/build-native.sh
+
+      - name: Generate the Xcode project
+        working-directory: apps/ios
+        run: xcodegen generate
+
+      - name: Pick a simulator
+        id: sim
+        run: |
+          xcrun simctl list devices available -j > "$RUNNER_TEMP/devices.json"
+          python3 - "$RUNNER_TEMP/devices.json" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, re, sys
+          devices = json.load(open(sys.argv[1]))["devices"]
+          best = None
+          for runtime, entries in devices.items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              version = (int(m.group(1)), int(m.group(2)))
+              for d in entries:
+                  if not d.get("isAvailable") or not d["name"].startswith("iPhone"):
+                      continue
+                  # The newest runtime; on it, a plain iPhone over Pro, Max, Plus or SE.
+                  plain = 0 if re.fullmatch(r"iPhone \d+", d["name"]) else 1
+                  key = (version, -plain)
+                  if best is None or key > best[0]:
+                      best = (key, d)
+          if best is None:
+              sys.exit("no available iPhone simulator")
+          d = best[1]
+          print(f"udid={d['udid']}")
+          print(f"name={d['name']} (iOS {best[0][0][0]}.{best[0][0][1]})")
+          PY
+          cat "$GITHUB_OUTPUT"
+
+      - name: Build for testing
+        working-directory: apps/ios
+        run: >
+          xcodebuild build-for-testing -quiet
+          -project StaNavi.xcodeproj -scheme StaNavi -configuration Debug
+          -destination "id=${{ steps.sim.outputs.udid }}"
+          -derivedDataPath build/DerivedData
+
+      - name: Unit tests and UI test
+        working-directory: apps/ios
+        run: >
+          xcodebuild test-without-building
+          -project StaNavi.xcodeproj -scheme StaNavi -configuration Debug
+          -destination "id=${{ steps.sim.outputs.udid }}"
+          -derivedDataPath build/DerivedData
+          -resultBundlePath build/StaNavi.xcresult
+
+      - name: Screenshots and app log
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$BUILD/screenshots"
+          if [ -d "$BUILD/StaNavi.xcresult" ]; then
+            xcrun xcresulttool export attachments --path "$BUILD/StaNavi.xcresult" --output-path "$BUILD/screenshots" || echo "attachment export failed"
+            # Name each file after its attachment (01-map-2d.png, diagnostics-1-loaded.txt, ...).
+            python3 - "$BUILD/screenshots" <<'PY'
+          import json, os, sys
+          out = sys.argv[1]
+          manifest = os.path.join(out, "manifest.json")
+          if os.path.exists(manifest):
+              for test in json.load(open(manifest)):
+                  for a in test.get("attachments", []):
+                      src = os.path.join(out, a["exportedFileName"])
+                      name = a.get("suggestedHumanReadableName") or a["exportedFileName"]
+                      ext = os.path.splitext(a["exportedFileName"])[1]
+                      base = name.split("_0_")[0]
+                      dst = os.path.join(out, base if base.endswith(ext) else base + ext)
+                      if os.path.exists(src) and not os.path.exists(dst):
+                          os.rename(src, dst)
+          PY
+            ls -la "$BUILD/screenshots"
+            for f in "$BUILD"/screenshots/*.txt; do [ -f "$f" ] && { echo "== $(basename "$f")"; cat "$f"; echo; }; done
+          fi
+          xcrun simctl spawn "${{ steps.sim.outputs.udid }}" log show --last 30m --style compact \
+            --predicate 'subsystem == "dev.kanizu.nav"' > "$BUILD/app.log" 2>&1 || true
+          tail -n 60 "$BUILD/app.log" || true
+
+      - name: Sizes
+        if: ${{ !cancelled() }}
+        run: |
+          set -u
+          target_dir=target
+          kb() { echo "$(( ($1 + 512) / 1024 )) KiB"; }
+          size() { stat -f%z "$1"; }
+          {
+            echo "## Sizes"
+            echo
+            echo "| What | Size |"
+            echo "|---|---|"
+            for t in aarch64-apple-ios aarch64-apple-ios-sim; do
+              a=$target_dir/$t/release/libknz_ffi.a
+              [ -f "$a" ] && echo "| \`libknz_ffi.a\` ($t, static archive, before linking) | $(kb "$(size "$a")") |"
+            done
+            dylib=$target_dir/aarch64-apple-ios/release/libknz_ffi.dylib
+            if [ -f "$dylib" ]; then
+              cp "$dylib" "$RUNNER_TEMP/knz.dylib" && strip -x "$RUNNER_TEMP/knz.dylib"
+              echo "| \`libknz_ffi.dylib\` (aarch64-apple-ios, \`render\`, linked and stripped: the ADR-01 measure, budget < 6.0 MB) | $(kb "$(size "$RUNNER_TEMP/knz.dylib")") ($(size "$RUNNER_TEMP/knz.dylib") bytes) |"
+            fi
+          } > "$BUILD/sizes.md"
+          # A Release build of the simulator app, for its size (the Debug one carries a debug dylib).
+          (cd apps/ios && xcodebuild build -quiet -project StaNavi.xcodeproj -scheme StaNavi -configuration Release \
+            -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath build/DerivedData) || echo "release build failed"
+          app=apps/ios/build/DerivedData/Build/Products/Release-iphonesimulator/StaNavi.app
+          if [ -d "$app" ]; then
+            cp "$app/StaNavi" "$RUNNER_TEMP/StaNavi" && strip -x "$RUNNER_TEMP/StaNavi" 2>/dev/null || true
+            {
+              echo "| \`StaNavi.app\` (Release, simulator, whole bundle incl. two fixtures) | $(du -sk "$app" | cut -f1) KiB |"
+              echo "| \`StaNavi\` executable (Release, simulator arm64, as built) | $(kb "$(size "$app/StaNavi")") |"
+              echo "| \`StaNavi\` executable (Release, simulator arm64, \`strip -x\`) | $(kb "$(size "$RUNNER_TEMP/StaNavi")") |"
+              echo "| fixtures | $(du -sk "$app/fixtures" | cut -f1) KiB |"
+            } >> "$BUILD/sizes.md"
+          fi
+          cat "$BUILD/sizes.md" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ios-simulator-results
+          path: |
+            apps/ios/build/screenshots
+            apps/ios/build/StaNavi.xcresult
+            apps/ios/build/sizes.md
+            apps/ios/build/app.log
+          if-no-files-found: warn
+          retention-days: 14
