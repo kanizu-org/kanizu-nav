@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { sakuramachiCentral } from '../data/sakuramachi.ts';
 import type { StationPlan } from '../data/plan.ts';
+import { fetchStoreSidecar, SYNTHETIC_STORE_PROFILES, type StoreProfile } from '../data/storePages.ts';
 import type { CategoryId, Locale, LockerSize, PoiId, RouteProfile, Station } from '../domain/types.ts';
 import type { SceneContent } from '../scene/content.ts';
 import type { ViewMode } from '../scene/engine.ts';
@@ -65,6 +66,7 @@ export interface AppState {
   /** Declarative plan for the synthetic station; null when a package supplies GLBs. */
   plan: StationPlan | null;
   packageContent: SceneContent | null;
+  storeProfiles: StoreProfile[];
   sceneVersion: number;
   loadingPackage: boolean;
 
@@ -162,6 +164,7 @@ export interface AppState {
   setReservation(poiId: PoiId, size: LockerSize | null): void;
 
   setLoadingPackage(v: boolean): void;
+  setStoreProfiles(profiles: StoreProfile[]): void;
   usePackage(station: Station, content: SceneContent): void;
   useSynthetic(): void;
 }
@@ -172,6 +175,7 @@ export const useApp = create<AppState>((set, get) => ({
   station: fixture.station,
   plan: fixture.plan,
   packageContent: null,
+  storeProfiles: SYNTHETIC_STORE_PROFILES,
   sceneVersion: 0,
   loadingPackage: false,
 
@@ -399,11 +403,14 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   setLoadingPackage: (loadingPackage) => set({ loadingPackage }),
+  setStoreProfiles: (storeProfiles) => set({ storeProfiles }),
   usePackage(station, content) {
+    const fallbackProfiles = station.meta.id === fixture.station.meta.id ? SYNTHETIC_STORE_PROFILES : [];
     set((s) => ({
       station,
       plan: null,
       packageContent: content,
+      storeProfiles: fallbackProfiles,
       sceneVersion: s.sceneVersion + 1,
       activeLevel: station.defaultLevelId,
       hereNodeId: station.hereNodeId,
@@ -422,12 +429,19 @@ export const useApp = create<AppState>((set, get) => ({
       loadingPackage: false,
       menuOpen: false,
     }));
+    if (typeof window !== 'undefined') {
+      void fetchStoreSidecar(station.meta.id).then((profiles) => {
+        if (get().station !== station) return;
+        if (profiles.length > 0) set({ storeProfiles: profiles });
+      });
+    }
   },
   useSynthetic() {
     set((s) => ({
       station: fixture.station,
       plan: fixture.plan,
       packageContent: null,
+      storeProfiles: SYNTHETIC_STORE_PROFILES,
       sceneVersion: s.sceneVersion + 1,
       activeLevel: fixture.station.defaultLevelId,
       hereNodeId: fixture.station.hereNodeId,

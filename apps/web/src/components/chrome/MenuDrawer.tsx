@@ -1,13 +1,19 @@
-import { Download, FileUp, Undo2 } from 'lucide-react';
-import { useRef } from 'react';
+import { Download, FileUp, Package, Undo2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { useT } from '../../i18n/index.ts';
-import { openPackage } from '../../knznav/open.ts';
+import { listDemoBundles, openDemoBundle, openPackage, type DemoBundleEntry } from '../../knznav/open.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
 import { Pill } from '../ui/Pill.tsx';
 import { Segmented } from '../ui/Segmented.tsx';
 import { OpsPanel } from './OpsPanel.tsx';
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export function MenuDrawer() {
   const { t, locale } = useT();
@@ -19,6 +25,18 @@ export function MenuDrawer() {
   const { setMenuOpen, setLocale, setStylePreset, useSynthetic: backToSynthetic } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
   const synthetic = station.meta.source === 'synthetic';
+  const [demoBundles, setDemoBundles] = useState<DemoBundleEntry[]>([]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void listDemoBundles().then((bundles) => {
+      if (!cancelled) setDemoBundles(bundles);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   return (
     <Drawer open={open} onOpenChange={setMenuOpen} title={t('menu')} closeLabel={t('close')}>
@@ -103,6 +121,31 @@ export function MenuDrawer() {
             </p>
           </div>
         </section>
+
+        {demoBundles.length > 0 && (
+          <section>
+            <h3 className="sn-sec__title">{t('demoPackages')}</h3>
+            <p className="sn-sub m-0 mb-2.5">{t('demoPackagesHint')}</p>
+            <div className="sn-demo-bundles">
+              {demoBundles.map((b) => (
+                <button
+                  key={b.file}
+                  type="button"
+                  className="sn-demo-bundle"
+                  disabled={loading}
+                  onClick={() => void openDemoBundle(b.slug)}
+                >
+                  <Package size={16} strokeWidth={2.2} className="sn-demo-bundle__icon" aria-hidden />
+                  <span className="sn-demo-bundle__main">
+                    <span className="sn-demo-bundle__slug truncate">{b.slug}</span>
+                    <span className="sn-sub sn-sign">{formatBytes(b.size_bytes)}</span>
+                  </span>
+                  <span className="sn-demo-bundle__cta">{t('load')}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
 
         <section>
           <h3 className="sn-sec__title">{t('opsDemo')}</h3>

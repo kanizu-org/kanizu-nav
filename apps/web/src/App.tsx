@@ -18,6 +18,7 @@ import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
 import { useT } from './i18n/index.ts';
+import { openDemoBundle } from './knznav/open.ts';
 import { engineRef } from './scene/engineRef.ts';
 import { useActiveRoute } from './state/derived.ts';
 import { useApp, type SheetMode } from './state/store.ts';
@@ -81,10 +82,18 @@ export function App() {
     if (mode === 'nav' && !active) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
   }, [mode, active]);
 
-  // Deep link: ?poi=<uuid> opens that place — the same id the model, search and routing use.
+  // Deep links: ?bundle=<slug> (dev/preview local .knznav) and ?poi=<uuid>.
   useEffect(() => {
-    const id = new URLSearchParams(location.search).get('poi');
-    if (id) useApp.getState().selectPoi(id);
+    const params = new URLSearchParams(location.search);
+    const bundle = params.get('bundle');
+    const poiId = params.get('poi');
+    if (bundle) {
+      void openDemoBundle(bundle).then((ok) => {
+        if (ok && poiId) useApp.getState().selectPoi(poiId);
+      });
+    } else if (poiId) {
+      useApp.getState().selectPoi(poiId);
+    }
   }, []);
 
   useEffect(() => {

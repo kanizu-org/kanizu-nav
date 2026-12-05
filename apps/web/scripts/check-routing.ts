@@ -9,6 +9,13 @@
 import * as THREE from 'three';
 import { strToU8, zipSync } from 'fflate';
 import { sakuramachiCentral } from '../src/data/sakuramachi.ts';
+import {
+  formatStoreTag,
+  matchStoreProfile,
+  resolveHeroImageUrl,
+  SYNTHETIC_STORE_PROFILES,
+  type StoreProfile,
+} from '../src/data/storePages.ts';
 import { findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
 import { searchPois } from '../src/domain/search.ts';
@@ -698,6 +705,111 @@ console.log('\n10. .knznav real-package loader helpers (dedup, context_glb, circ
 
   if (failures === beforeLoader) {
     console.log('  ✓ floor deduplication, context_glb, circulation, categories, manifest-driven unzip, and child levelId remapping passed');
+  }
+}
+
+console.log('\n11. Store Pages matching, safe hero_image URL resolution, and synthetic fixtures');
+{
+  const beforeStores = failures;
+
+  // 11a. Every built-in synthetic StoreProfile resolves to a synthetic Sakuramachi POI by exact poi_id
+  if (SYNTHETIC_STORE_PROFILES.length < 3) {
+    fail(`expected at least 3 synthetic store profiles, got ${SYNTHETIC_STORE_PROFILES.length}`);
+  }
+  for (const sp of SYNTHETIC_STORE_PROFILES) {
+    const targetPoi = station.pois.find((p) => p.id === sp.poi_id);
+    if (!targetPoi) {
+      fail(`synthetic store profile ${sp.display_name_en} (${sp.poi_id}) does not match any Sakuramachi POI`);
+    } else if (matchStoreProfile(targetPoi, SYNTHETIC_STORE_PROFILES)?.poi_id !== sp.poi_id) {
+      fail(`matchStoreProfile failed exact poi_id lookup for ${sp.display_name_en}`);
+    }
+  }
+  if (useApp.getState().storeProfiles.length !== SYNTHETIC_STORE_PROFILES.length) {
+    fail('Zustand store must pre-populate storeProfiles with synthetic profiles');
+  }
+
+  // 11b. Exact poi_id priority + NFKC-normalized case-insensitive name fallback + unmatched returns undefined
+  const samplePoi = station.pois.find((p) => p.name.en === 'Todaisha Coffee')!;
+  const unmatchedPoi = station.pois.find((p) => p.category === 'restroom')!;
+  const customStores: StoreProfile[] = [
+    {
+      poi_id: 'other-id-1',
+      match_names: ['  ＴＯＤＡＩＳＨＡ　ｃｏｆｆｅｅ  '],
+      display_name_ja: '別名カフェ',
+      display_name_en: 'Alias Cafe',
+      category_badge: 'Cafe',
+      description_ja: '説明',
+      description_en: 'Desc',
+    },
+    {
+      poi_id: samplePoi.id,
+      display_name_ja: '厳密一致カフェ',
+      display_name_en: 'Exact Match Cafe',
+      category_badge: 'Cafe',
+      description_ja: '説明',
+      description_en: 'Desc',
+    },
+  ];
+  const exactHit = matchStoreProfile(samplePoi, customStores);
+  if (exactHit?.display_name_en !== 'Exact Match Cafe') {
+    fail(`exact poi_id match must take precedence over name fallback; got ${exactHit?.display_name_en}`);
+  }
+  const fallbackHit = matchStoreProfile(samplePoi, [customStores[0]]);
+  if (fallbackHit?.display_name_en !== 'Alias Cafe') {
+    fail(`NFKC case-insensitive match_names fallback failed; got ${fallbackHit?.display_name_en}`);
+  }
+  const displayFallback = matchStoreProfile(
+    { ...samplePoi, id: 'non-existent-id', name: { ja: '　珈琲　灯台舎 ', en: 'Unrelated Name' } },
+    SYNTHETIC_STORE_PROFILES,
+  );
+  if (displayFallback?.display_name_ja !== '珈琲 灯台舎') {
+    fail(`NFKC display_name_ja fallback failed; got ${displayFallback?.display_name_ja}`);
+  }
+  if (matchStoreProfile(unmatchedPoi, SYNTHETIC_STORE_PROFILES) !== undefined) {
+    fail('unmatched restroom POI must return undefined from matchStoreProfile');
+  }
+
+  // 11c. Safe hero_image URL resolution (relative, prefixed, data:image, https, rejecting traversal & unsafe schemes)
+  if (resolveHeroImageUrl('images/cafe.jpg') !== '/__demo-stores/images/cafe.jpg') {
+    fail(`relative hero_image resolution failed: ${resolveHeroImageUrl('images/cafe.jpg')}`);
+  }
+  if (resolveHeroImageUrl('./images/sub/hero.webp') !== '/__demo-stores/images/sub/hero.webp') {
+    fail(`dot-relative hero_image resolution failed: ${resolveHeroImageUrl('./images/sub/hero.webp')}`);
+  }
+  if (resolveHeroImageUrl('/__demo-stores/images/a.png') !== '/__demo-stores/images/a.png') {
+    fail('already-prefixed /__demo-stores/ path should resolve cleanly');
+  }
+  if (!resolveHeroImageUrl('data:image/svg+xml;charset=utf-8,%3Csvg%3E%3C/svg%3E')?.startsWith('data:image/svg+xml')) {
+    fail('data:image/svg+xml URI should be allowed');
+  }
+  if (resolveHeroImageUrl('https://example.com/hero.jpg') !== 'https://example.com/hero.jpg') {
+    fail('https hero_image URL should be allowed');
+  }
+  for (const unsafe of [
+    '../secret.json',
+    'images/../../etc/passwd',
+    '/__demo-stores/../secret.json',
+    '/etc/passwd',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'images\\foo.jpg',
+    '   ',
+  ]) {
+    if (resolveHeroImageUrl(unsafe) !== undefined) {
+      fail(`unsafe hero_image value "${unsafe}" must return undefined`);
+    }
+  }
+
+  // 11d. Bilingual amenity tag formatting + passthrough
+  if (formatStoreTag('Step-free', 'ja') !== '段差なし' || formatStoreTag('Tax-free', 'ja') !== '免税') {
+    fail('known amenity tags must localize in Japanese');
+  }
+  if (formatStoreTag('IC / Suica', 'ja') !== '交通系IC' || formatStoreTag('Custom Tag', 'ja') !== 'Custom Tag') {
+    fail('IC tag localization or custom tag passthrough failed');
+  }
+
+  if (failures === beforeStores) {
+    console.log('  ✓ StoreProfile matching, safe hero_image URL resolution, synthetic fixtures, and tag formatting passed');
   }
 }
 
