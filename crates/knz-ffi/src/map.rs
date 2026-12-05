@@ -151,6 +151,17 @@ struct MotionCall {
     reduced: bool,
 }
 
+/// Any subset of the camera's goal, in station metres and radians.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlyToCall {
+    east: Option<f32>,
+    north: Option<f32>,
+    span_m: Option<f32>,
+    azimuth_rad: Option<f32>,
+    tilt_rad: Option<f32>,
+}
+
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new("invalid_request", message)
 }
@@ -549,6 +560,7 @@ impl Map {
     /// | `map.frame_station` | — | view state |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
     /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label |
+    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?}` | view state; eases the camera there (snaps with reduced motion) |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     ///
     /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion}`.
@@ -613,6 +625,15 @@ impl Map {
                     self.scene.select_unit(pois.get(poi).unit_id.as_deref());
                 }
                 json!({ "focused": focused })
+            }
+            "map.fly_to" => {
+                let call: FlyToCall = parse(payload)?;
+                let values = [call.east, call.north, call.span_m, call.azimuth_rad, call.tilt_rad];
+                if values.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(invalid("every value given must be finite"));
+                }
+                self.scene.camera_mut().fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                self.view_json()
             }
             "map.labels_catalog" => self.labels_catalog(),
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),

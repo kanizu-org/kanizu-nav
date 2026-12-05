@@ -556,6 +556,39 @@ fn map_calls_drive_the_view_and_report_typed_errors() {
 }
 
 #[test]
+fn fly_to_puts_a_point_at_the_centre_and_a_heading_straight_up() {
+    let host = Host::open();
+    host.ok("map.set_reduced_motion", json!({ "reduced": true }));
+    let pin = |poi: &str, timestamp_ms: u64| {
+        let estimate = host.session("position.pin", json!({ "at": { "poi_id": poi }, "timestamp_ms": timestamp_ms }))["estimate"].clone();
+        let xyz = estimate["xyz"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect::<Vec<_>>();
+        (xyz[0], xyz[1])
+    };
+    // Two places on 1F, the information desk north-west of the ticket office.
+    let (from_e, from_n) = pin("poi-info", 1_000);
+    let (to_e, to_n) = pin("poi-ticket-office", 2_000);
+    let heading = (to_e - from_e).atan2(to_n - from_n);
+
+    // Centre on the ticket office (the traveller's last fix) with the way from the desk pointing up.
+    let view = host.ok("map.fly_to", json!({ "east": to_e, "north": to_n, "span_m": 60.0, "azimuth_rad": -heading }));
+    assert_eq!(view["mode"], "plan_2d", "flying keeps the view mode");
+    let (frame, _) = host.settle();
+    let here = frame.position;
+    assert!((here.x_pt - 195.0).abs() < 0.5 && (here.y_pt - 422.0).abs() < 0.5, "centred: ({}, {})", here.x_pt, here.y_pt);
+
+    // The desk the traveller came from is now straight below the dot.
+    pin("poi-info", 3_000);
+    let (frame, _) = host.settle();
+    let behind = frame.position;
+    assert!((behind.x_pt - 195.0).abs() < 0.5, "straight below: x = {}", behind.x_pt);
+    assert!(behind.y_pt > here.y_pt + 50.0, "below the centre: y = {}", behind.y_pt);
+
+    assert_eq!(host.err("map.fly_to", json!({ "east": 1e39 })), "invalid_request");
+    assert_eq!(host.err("map.fly_to", json!({ "bearing": 0.0 })), "invalid_request");
+    host.ok("map.fly_to", json!({}));
+}
+
+#[test]
 fn the_map_follows_the_session_without_ever_taking_its_lock() {
     let host = Host::open();
     let generation = unsafe { knz_package_generation(host.package) };

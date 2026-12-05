@@ -777,6 +777,7 @@ impl Session {
     /// | `asset.clear_user_blocks` | — | `{fence}` |
     /// | `route.plan` | route request | `{outcome: "route" \| "step_free_blocked_by_outage" \| "no_route", …}` |
     /// | `route.reroute_avoiding` | `{asset_id \| step_index, request}` | as `route.plan` |
+    /// | `route.clear` | — | `{fence}`; ends the active guidance and takes its route off every map |
     /// | `search.query` | search request | `{fence, hits}` |
     /// | `track.update` | `{x, y \| lon, lat, level_id?, accuracy_m?}` | progress along the active guidance |
     /// | `track.reset` | — | `{}` |
@@ -811,6 +812,12 @@ impl Session {
             }
             "route.plan" => self.route(payload)?,
             "route.reroute_avoiding" => self.reroute(payload)?,
+            "route.clear" => {
+                // The traveller backed out of a preview or ended the trip: nothing left to follow or draw.
+                (self.guided, self.route) = (None, None);
+                self.tracker.reset();
+                json!({ "fence": self.fence_json() })
+            }
             "search.query" => self.search(payload)?,
             "track.update" => self.track(payload)?,
             "track.reset" => {

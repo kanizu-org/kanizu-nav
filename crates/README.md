@@ -29,6 +29,10 @@ cargo check -p knz-ffi --features render --target aarch64-linux-android   # and 
 wasm-pack build crates/knz-ffi --target web -- --no-default-features --features wasm
 ```
 
+`cargo run -p knz-scene --features testkit --example knz_scene_fixture -- OUT.knznav` writes
+the synthetic four-storey interchange, with real floor meshes, for a map view to draw; the
+Android shell ([`apps/android`](../apps/android/README.md)) bundles it.
+
 `wasm-smoke.sh` runs against the synthetic demo station, which
 `cargo run -p knz-core --features testkit --example knz_fixture -- OUT.knznav`
 also writes to disk for a Swift or Kotlin harness.
