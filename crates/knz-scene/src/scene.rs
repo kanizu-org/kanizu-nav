@@ -197,7 +197,9 @@ pub struct PickResult {
     pub floor: usize,
     /// Canonical level of that storey.
     pub level: LevelIdx,
-    /// The unit polygon under the tap; `None` when only a POI label was hit.
+    /// The unit polygon the tap means. When a POI label was hit, the unit
+    /// that POI names — `None` for a point POI — and never the polygon that
+    /// merely lies under the finger; otherwise the polygon under the tap.
     pub feature: Option<u32>,
     /// The feature's stable id (`unit_id`).
     pub unit_id: Option<String>,
@@ -420,6 +422,11 @@ impl Scene {
     pub fn select_unit(&mut self, unit_id: Option<&str>) -> bool {
         self.selected = unit_id.and_then(|id| self.assets.find_unit(id));
         self.selected.is_some() == unit_id.is_some()
+    }
+
+    /// The highlighted unit, as `(floor, feature)`.
+    pub fn selection(&self) -> Option<(usize, u32)> {
+        self.selected
     }
 
     pub fn select_feature(&mut self, floor: usize, feature: u32) {
@@ -781,8 +788,11 @@ impl Scene {
     /// that are on show. Cut-away and ghosted floors are never hit.
     ///
     /// A visible POI label within reach of the tap wins: point POIs (exits,
-    /// gates, lockers) have no polygon of their own. Otherwise the unit
-    /// polygon under the tap answers, with the POI that names it.
+    /// gates, lockers) have no polygon of their own. The result then names
+    /// that POI's own unit, or none — a label reaches over its neighbours,
+    /// and the concourse under a gate's label is not what was tapped.
+    /// Otherwise the unit polygon under the tap answers, with the POI that
+    /// names it.
     pub fn pick_with(&self, px: f32, py: f32, options: &PickOptions) -> Option<PickResult> {
         if !(px.is_finite() && py.is_finite()) {
             return None;
@@ -803,18 +813,24 @@ impl Scene {
                 enu: [world.x, -world.z, world.y - self.floor_offset(hit.floor)],
             }
         });
-        let Some((source, poi_id)) = self.label_under(px, py, options) else { return unit };
+        let Some((source, poi, poi_id)) = self.label_under(px, py, options) else { return unit };
+        // The label's POI decides the unit, not the polygon the finger happens to be over.
+        let own = self.assets.poi_units.get(poi as usize).copied().flatten();
+        let (feature, unit_id) = match own {
+            Some((floor, feature)) => (Some(feature), self.assets.floors[floor].features.id(feature).map(str::to_owned)),
+            None => (None, None),
+        };
         match unit {
-            // The label sits over the unit it was hit with: keep where the finger landed.
-            Some(unit) if unit.floor == source.floor => Some(PickResult { poi_id: Some(poi_id), ..unit }),
+            // The finger is on the label's storey: keep where it landed.
+            Some(unit) if unit.floor == source.floor => Some(PickResult { feature, unit_id, poi_id: Some(poi_id), ..unit }),
             _ => {
                 let floor = &self.assets.floors[source.floor];
                 let p = source.position;
                 Some(PickResult {
                     floor: source.floor,
                     level: floor.level,
-                    feature: None,
-                    unit_id: None,
+                    feature,
+                    unit_id,
                     poi_id: Some(poi_id),
                     world: p + vec3(0.0, self.floor_offset(source.floor), 0.0),
                     enu: [p.x, -p.z, p.y],
@@ -823,8 +839,8 @@ impl Scene {
         }
     }
 
-    /// The visible POI label nearest `(px, py)` within the hit radius.
-    fn label_under(&self, px: f32, py: f32, options: &PickOptions) -> Option<(LabelSource, String)> {
+    /// The visible POI label nearest `(px, py)` within the hit radius: its source, its POI and the POI's id.
+    fn label_under(&self, px: f32, py: f32, options: &PickOptions) -> Option<(LabelSource, PoiIdx, String)> {
         let (mut scratch, mut labels) = (LabelScratch::default(), Vec::new());
         self.visible_labels(&options.labels, &mut scratch, &mut labels);
         let reach = options.hit_radius_pt * options.hit_radius_pt;
@@ -837,7 +853,7 @@ impl Scene {
                 (d2 <= reach).then_some((d2, source, poi))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, source, poi)| Some((source, self.assets.poi_ids.get(poi as usize)?.clone())))
+            .and_then(|(_, source, poi)| Some((source, poi, self.assets.poi_ids.get(poi as usize)?.clone())))
     }
 
     /// Projects the traveller's position for the current view. `None` for a

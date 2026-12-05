@@ -201,6 +201,54 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_preview_ends_neither_the_guidance_nor_the_route_a_map_draws() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let bridge = session.bridge();
+        let planned = call(&mut session, "route.plan", plan(100, 201, "shortest"));
+        assert_eq!(planned["outcome"], "route");
+        let route = bridge.read().route.clone().expect("the trip in progress");
+        let points = planned["guidance"]["points"].as_array().unwrap();
+        let mid = points[points.len() / 2]["xyz"].clone();
+        let walked = call(&mut session, "track.update", json!({ "x": mid[0], "y": mid[1] }))["progress_m"].as_f64().unwrap();
+        assert!(walked > 1.0);
+        for asset in ["ev-a", "ev-b"] {
+            call(&mut session, "asset.block", json!({ "asset_id": asset }));
+        }
+        let revision = bridge.revision();
+
+        let preview = |mut request: Value| {
+            request["guidance"] = json!(false);
+            request
+        };
+        // "Could I do this step-free?" No, with both lifts out. And nothing wide enough for a 99 m load.
+        let mut wide = plan(100, 201, "shortest");
+        wide["min_width_m"] = json!(99.0);
+        let refusals = [
+            ("route.plan", preview(plan(100, 201, "step_free")), "step_free_blocked_by_outage"),
+            ("route.plan", preview(wide.clone()), "no_route"),
+            ("route.reroute_avoiding", json!({ "asset_id": "ev-a", "request": preview(plan(100, 201, "step_free")) }), "step_free_blocked_by_outage"),
+            ("route.reroute_avoiding", json!({ "asset_id": "ev-b", "request": preview(wide.clone()) }), "no_route"),
+        ];
+        for (method, request, outcome) in refusals {
+            let refused = call(&mut session, method, request);
+            assert_eq!(refused["outcome"], outcome, "{method}: {refused}");
+            assert!(refused.get("guidance").is_none(), "{method}");
+            // The map's ribbon: the same route, at the same progress, and no revision to redraw for.
+            assert!(Arc::ptr_eq(&route, bridge.read().route.as_ref().unwrap_or_else(|| panic!("{method} → {outcome}: the route is gone"))));
+            assert_eq!((bridge.revision(), bridge.read().route_progress_m), (revision, walked as f32), "{method} → {outcome}");
+            // The guidance: still tracked from where the traveller got to, still there to detour from.
+            let tracked = call(&mut session, "track.update", json!({ "x": mid[0], "y": mid[1] }));
+            assert_eq!(tracked["progress_m"].as_f64(), Some(walked), "{method} → {outcome}");
+        }
+
+        // Asked for real, either refusal ends the trip: there is nothing safe to follow.
+        assert_eq!(call(&mut session, "route.plan", wide)["outcome"], "no_route");
+        assert!(bridge.read().route.is_none());
+        assert_eq!(session.call("track.update", b"{\"x\":0,\"y\":0}").unwrap_err().code, "no_active_route");
+    }
+
+    #[test]
     fn a_failed_call_still_leaves_the_bridge_consistent() {
         let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
         let mut session = Session::new(&package);

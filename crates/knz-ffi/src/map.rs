@@ -179,6 +179,10 @@ pub struct Map {
     label_options: LabelOptions,
     scratch: LabelScratch,
     visible: Vec<VisibleLabel>,
+    /// How often [`Map::detach_surface`] ran: a test has no GPU to attach a
+    /// surface with, and checks the detach an attach owes by counting it.
+    #[cfg(test)]
+    pub(crate) detach_calls: u32,
 }
 
 impl Map {
@@ -207,6 +211,8 @@ impl Map {
             label_options: LabelOptions::default(),
             scratch: LabelScratch::default(),
             visible: Vec::new(),
+            #[cfg(test)]
+            detach_calls: 0,
         })
     }
 
@@ -226,32 +232,72 @@ impl Map {
         self.suspended
     }
 
-    /// Adopts the view's size in physical pixels, its density, and the
-    /// logical padding other UI covers (a bottom sheet, a search bar). An
-    /// invalid viewport — a zero or non-finite scale, a non-finite or
-    /// negative padding — changes nothing and is an error.
-    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), ApiError> {
-        if !self.scene.set_viewport(viewport) {
-            return Err(ApiError::new("invalid_argument", "the viewport needs a finite positive scale_factor and finite non-negative padding"));
+    /// Why `viewport` cannot be adopted, if it cannot; see [`Viewport::is_valid`].
+    pub fn check_viewport(viewport: &Viewport) -> Result<(), ApiError> {
+        if viewport.is_valid() {
+            return Ok(());
         }
+        Err(ApiError::new(
+            "invalid_argument",
+            format!(
+                "the viewport needs a scale_factor from {} to {}, at most {} points a side and finite padding from 0 to {} points",
+                Viewport::MIN_SCALE_FACTOR,
+                Viewport::MAX_SCALE_FACTOR,
+                Viewport::MAX_SIZE_PT,
+                Viewport::MAX_SIZE_PT
+            ),
+        ))
+    }
+
+    /// Takes a viewport [`check_viewport`](Self::check_viewport) passed.
+    fn adopt_viewport(&mut self, viewport: Viewport) {
+        self.scene.set_viewport(viewport);
         if !self.framed && viewport.width_px > 0 && viewport.height_px > 0 {
             self.scene.frame_station();
             self.scene.settle();
             self.framed = true;
         }
         self.dirty = true;
+    }
+
+    /// Adopts the view's size in physical pixels, its density, and the
+    /// logical padding other UI covers (a bottom sheet, a search bar). An
+    /// invalid viewport (see [`Viewport::is_valid`]) changes nothing and is
+    /// an error.
+    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), ApiError> {
+        Self::check_viewport(&viewport)?;
+        self.adopt_viewport(viewport);
         match &self.gpu {
             Some(gpu) => Ok(self.presenter.resize(gpu, viewport.width_px, viewport.height_px)?),
             None => Ok(()),
         }
     }
 
-    /// Takes over a surface: `create` makes it on the instance it is handed,
-    /// from whatever raw handle the host supplied. Replaces a surface
-    /// attached before. The device, the pipelines and the uploaded meshes
-    /// are made on the first attach and kept across detaches.
-    pub fn attach_surface(&mut self, create: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, ApiError>) -> Result<(), ApiError> {
+    /// Takes over a surface and adopts `viewport`: `create` makes the
+    /// surface on the instance it is handed, from whatever raw handle the
+    /// host supplied. The device, the pipelines and the uploaded meshes are
+    /// made on the first attach and kept across detaches.
+    ///
+    /// A surface attached before is detached first, whatever happens next.
+    /// On any error the map has no surface — the host may release both the
+    /// old window and the new one — and keeps the viewport it had.
+    pub fn attach_surface(
+        &mut self,
+        viewport: Viewport,
+        create: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, ApiError>,
+    ) -> Result<(), ApiError> {
         self.detach_surface();
+        Self::check_viewport(&viewport)?;
+        if let Err(error) = self.try_attach(viewport, create) {
+            // Whichever step failed, nothing of the surface it was handed stays behind.
+            self.detach_surface();
+            return Err(error);
+        }
+        self.adopt_viewport(viewport);
+        Ok(())
+    }
+
+    fn try_attach(&mut self, viewport: Viewport, create: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, ApiError>) -> Result<(), ApiError> {
         let surface = create(instance())?;
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
@@ -259,24 +305,16 @@ impl Map {
         };
         // Before the swapchain exists: attaching in the background configures nothing until the app is active again.
         self.presenter.set_suspended(gpu, self.suspended);
-        let viewport = self.scene.viewport();
         let format = self.presenter.attach_surface(gpu, surface, viewport.width_px, viewport.height_px)?;
         if self.renderer.as_ref().is_none_or(|renderer| renderer.format() != format) {
             let assets = &self.assets;
-            let built = gpu.validated(|| {
+            let renderer = gpu.validated(|| {
                 let mut renderer = Renderer::new(gpu, format, RendererOptions::default());
                 renderer.upload(gpu, assets);
                 renderer
-            });
-            match built {
-                Ok(renderer) => self.renderer = Some(renderer),
-                Err(error) => {
-                    self.presenter.detach_surface(gpu);
-                    return Err(error.into());
-                }
-            }
+            })?;
+            self.renderer = Some(renderer);
         }
-        self.dirty = true;
         Ok(())
     }
 
@@ -294,6 +332,10 @@ impl Map {
     /// idle and the swapchain is gone, so the host may release its window.
     /// Does nothing when no surface is attached.
     pub fn detach_surface(&mut self) {
+        #[cfg(test)]
+        {
+            self.detach_calls += 1;
+        }
         if let Some(gpu) = &self.gpu {
             self.presenter.detach_surface(gpu);
         }
@@ -429,9 +471,13 @@ impl Map {
         let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() { self.scene.pick_with(call.x_pt, call.y_pt, &options) } else { None };
         if call.select {
             self.selected_poi = hit.as_ref().and_then(|h| h.poi_id.as_deref()).and_then(|id| self.package.pois().index_of(id));
-            // The highlighted polygon: the one under the tap, else the one the tapped POI names.
-            let unit = hit.as_ref().and_then(|h| h.unit_id.clone()).or_else(|| self.selected_poi.and_then(|poi| self.package.pois().get(poi).unit_id.clone()));
-            self.scene.select_unit(unit.as_deref());
+            // The highlighted polygon is the selected POI's own, and none for a point POI: the
+            // concourse under a gate's label was not what was tapped. Without a POI, the one under the tap.
+            let unit = match self.selected_poi {
+                Some(poi) => self.package.pois().get(poi).unit_id.as_deref(),
+                None => hit.as_ref().and_then(|h| h.unit_id.as_deref()),
+            };
+            self.scene.select_unit(unit);
         }
         json!({ "hit": hit.map(|h| json!({
             "floor": h.floor,
@@ -494,7 +540,7 @@ impl Map {
     ///
     /// | Method | Payload | Result |
     /// |---|---|---|
-    /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}` |
+    /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}`; a hit on a POI's label carries that POI's own `unit_id`, null for a point POI |
     /// | `map.set_floor` | `{level_id \| floor}` | view state |
     /// | `map.set_mode` | `{mode: "plan_2d" \| "oblique_3d"}` | view state |
     /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` | view state |

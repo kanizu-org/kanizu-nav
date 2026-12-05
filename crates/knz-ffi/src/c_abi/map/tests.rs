@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use knz_scene::testkit::{nodes, synthetic_station, StationOptions};
+use knz_scene::testkit::{nodes, synthetic_station, StationOptions, UNIT_TICKET_OFFICE};
 use serde_json::{json, Value};
 
 use super::super::tests::{empty, take};
@@ -654,4 +654,366 @@ fn a_map_needs_no_session_and_maps_of_one_package_share_one_decode() {
         knz_map_free(first);
         knz_map_free(second);
     }
+}
+
+#[test]
+fn a_failed_attach_lets_go_of_the_surface_attached_before_and_keeps_the_viewport() {
+    // No GPU here, so no surface can be attached to be let go of: what is checked is that the detach
+    // an attach owes is made, and made before the call is refused, on every way it can fail.
+    let host = Host::open();
+    let (_, before) = host.settle();
+    let map = || unsafe { &*host.map }.lock();
+    let was = map().scene().viewport();
+    let good = viewport(1170, 2532, 3.0);
+    // Never dereferenced: every call below fails before the pointer is used.
+    let surface = ptr::NonNull::<c_void>::dangling().as_ptr();
+    let refused: [(&str, *mut c_void, Option<KnzViewport>); 9] = [
+        ("a null handle", ptr::null_mut(), Some(good)),
+        ("a null viewport", surface, None),
+        ("a viewport from a smaller struct", surface, Some(KnzViewport { struct_size: 16, ..good })),
+        ("no density", surface, Some(KnzViewport { scale_factor: 0.0, ..good })),
+        ("a NaN density", surface, Some(KnzViewport { scale_factor: f32::NAN, ..good })),
+        ("a density of 1e-38", surface, Some(KnzViewport { scale_factor: 1e-38, ..good })),
+        ("four thousand million pixels", surface, Some(KnzViewport { width_px: u32::MAX, ..good })),
+        ("a negative padding", surface, Some(KnzViewport { pad_top_pt: -1.0, ..good })),
+        ("a null handle and a bad viewport", ptr::null_mut(), Some(KnzViewport { scale_factor: f32::INFINITY, ..good })),
+    ];
+    type Attach = unsafe extern "C" fn(*const KnzMap, *mut c_void, *const KnzViewport, *mut KnzBuffer) -> KnzStatus;
+    let attempt = |attach: Attach, what: &str, handle: *mut c_void, viewport: Option<&KnzViewport>, code: &str| {
+        let detached = map().detach_calls;
+        let mut out = empty();
+        let status = unsafe { attach(host.map, handle, viewport.map_or(ptr::null(), ptr::from_ref), &mut out) };
+        assert_eq!((status, take(out)["code"].as_str()), (KNZ_ERROR, Some(code)), "{what}");
+        assert_eq!(map().detach_calls, detached + 1, "{what}: the surface attached before is let go of, and before anything is checked");
+        assert!(!map().is_surface_attached(), "{what}");
+        assert_eq!(map().scene().viewport(), was, "{what}: a refused attach adopts no viewport");
+        assert_eq!(host.frame(0.0).0.surface_status, KNZ_SURFACE_SKIPPED, "{what}");
+    };
+    for attach in [knz_map_attach_metal_layer as Attach, knz_map_attach_android_window as Attach] {
+        for (what, handle, viewport) in &refused {
+            attempt(attach, what, *handle, viewport.as_ref(), "invalid_argument");
+        }
+        // A null map has nothing to detach, and is refused all the same.
+        let mut out = empty();
+        assert_eq!(unsafe { attach(ptr::null(), surface, &good, &mut out) }, KNZ_ERROR);
+        assert_eq!(take(out)["code"], "invalid_argument");
+    }
+    // A call with nothing wrong but the platform detaches first too.
+    #[cfg(not(target_vendor = "apple"))]
+    attempt(knz_map_attach_metal_layer, "the wrong platform", surface, Some(&good), "unsupported_platform");
+    #[cfg(not(target_os = "android"))]
+    attempt(knz_map_attach_android_window, "the wrong platform", surface, Some(&good), "unsupported_platform");
+
+    // Past the argument checks: a surface that cannot be made. Detached before the attempt and after it.
+    {
+        let mut map = map();
+        let detached = map.detach_calls;
+        let error =
+            map.attach_surface(Viewport::new(1170, 2532).with_scale_factor(3.0), |_| Err(ApiError::new("surface_unusable", "no such window"))).unwrap_err();
+        assert_eq!(error.code, "surface_unusable");
+        assert_eq!(map.detach_calls, detached + 2);
+        assert!(!map.is_surface_attached());
+        assert_eq!(map.scene().viewport(), was, "a failed attach adopts no viewport");
+        // A viewport that cannot be adopted: the old surface still goes, and no new one is ever made.
+        let error = map.attach_surface(Viewport::new(u32::MAX, 844), |_| unreachable!("no surface is made for a refused viewport")).unwrap_err();
+        assert_eq!(error.code, "invalid_argument");
+        assert_eq!(map.detach_calls, detached + 3);
+        assert!(!map.is_surface_attached());
+    }
+
+    // The map carries on as it was: nothing to draw to, every label where it stood.
+    let (frame, labels) = host.settle();
+    assert_eq!(frame.surface_status, KNZ_SURFACE_SKIPPED);
+    assert_eq!(labels, before);
+}
+
+#[test]
+fn extreme_finite_viewports_and_gestures_neither_allocate_nor_poison_the_view() {
+    let host = Host::open();
+    host.session("position.pin", json!({ "at": { "node_id": nodes::ENTRANCE }, "timestamp_ms": 1_000 }));
+    let (_, before) = host.settle();
+    let all_finite = |what: &str| {
+        let (frame, labels) = host.frame(1.0 / 60.0);
+        assert!(labels.iter().all(|l| l.x_pt.is_finite() && l.y_pt.is_finite() && l.depth.is_finite()), "{what}: {labels:?}");
+        let p = frame.position;
+        assert_eq!(p.flags & KNZ_POSITION_PRESENT, KNZ_POSITION_PRESENT, "{what}");
+        assert!([p.x_pt, p.y_pt, p.accuracy_radius_pt, p.heading_screen_rad, p.accuracy_m].iter().all(|v| v.is_finite()), "{what}: {p:?}");
+        let map = unsafe { &*host.map }.lock();
+        let (rig, goal) = (map.scene().camera().rig(), map.scene().camera().goal());
+        for v in [rig.x, rig.n, rig.y_m, rig.span, rig.azimuth, rig.tilt, rig.lens, goal.x, goal.n, goal.y_m, goal.span, goal.azimuth, goal.tilt, goal.lens] {
+            assert!(v.is_finite(), "{what}: {rig:?} → {goal:?}");
+        }
+        (frame, labels)
+    };
+
+    // Finite, and absurd: each of these used to size the label grid, or divide into infinity.
+    for refused in [
+        viewport(390, 844, 1e-38),
+        viewport(390, 844, 1e-3),
+        viewport(390, 844, f32::MIN_POSITIVE),
+        viewport(390, 844, 0.049),
+        viewport(390, 844, 65.0),
+        viewport(u32::MAX, 844, 1.0),
+        viewport(390, u32::MAX, 64.0),
+        viewport(u32::MAX, u32::MAX, 3.0),
+        viewport(65_537, 844, 1.0),
+        KnzViewport { pad_bottom_pt: 3e38, ..viewport(390, 844, 1.0) },
+        KnzViewport { pad_left_pt: 65_537.0, ..viewport(390, 844, 1.0) },
+    ] {
+        let mut out = empty();
+        assert_eq!(unsafe { knz_map_set_viewport(host.map, &refused, &mut out) }, KNZ_ERROR, "{refused:?}");
+        assert_eq!(take(out)["code"], "invalid_argument", "{refused:?}");
+        assert_eq!(all_finite("a refused viewport").1, before, "{refused:?} changed nothing");
+    }
+
+    // Gestures no finger makes. Each is ignored whole or stops at the edge of the station; none leaves a NaN behind.
+    let (centre_x, centre_y) = (195.0, 422.0);
+    for zoom in [1e-40, f32::MIN_POSITIVE, 1e-38, 3e38, f32::MAX] {
+        unsafe { knz_map_gesture(host.map, centre_x, centre_y, 12.0, 12.0, zoom, 0.1, 0.0) };
+        assert_eq!(all_finite("an extreme zoom").1, before, "zoom {zoom:e}: ignored whole, the drag it came with too");
+    }
+    for [cx, cy, dx, dy, zoom] in [
+        [centre_x, centre_y, 3e38, 0.0, 1.0],
+        [centre_x, centre_y, 0.0, -3e38, 1.0],
+        [centre_x, centre_y, 3e38, 3e38, 1.0],
+        [centre_x, centre_y, f32::MAX, f32::MIN, 2.0],
+        [3e38, centre_y, 0.0, 0.0, 2.0],
+        [centre_x, -3e38, 0.0, 0.0, 0.5],
+        [f32::MAX, f32::MAX, f32::MAX, f32::MAX, 1.0e4],
+        [f32::MIN, f32::MAX, 3e38, -3e38, 1.0e-4],
+    ] {
+        unsafe { knz_map_gesture(host.map, cx, cy, dx, dy, zoom, 0.0, 0.0) };
+        all_finite("an extreme gesture");
+    }
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    for [dx, dy, zoom] in [[3e38, 3e38, 1.0], [-3e38, 3e38, 3.0], [f32::MAX, 0.0, 0.25]] {
+        unsafe { knz_map_gesture(host.map, centre_x, centre_y, dx, dy, zoom, 0.3, 0.2) };
+        all_finite("an extreme gesture mid-transition");
+    }
+    assert_eq!(host.settle().0.pacing, KNZ_PACING_IDLE);
+    all_finite("at rest in 3D");
+    // On a view of a few points a metre is many of them: the drag overflows on its way to metres,
+    // east and north both, and what would be their difference is not a number. Undone whole.
+    host.ok("map.set_mode", json!({ "mode": "plan_2d" }));
+    host.set_viewport(&viewport(40, 40, 1.0));
+    let (_, small) = host.settle();
+    for [dx, dy] in [[3e38, 3e38], [-3e38, 3e38], [f32::MAX, f32::MAX]] {
+        unsafe { knz_map_gesture(host.map, 20.0, 20.0, dx, dy, 1.0, 0.2, 0.0) };
+        assert_eq!(all_finite("a drag that overflows").1, small, "({dx:e}, {dy:e}): ignored whole, the twist it came with too");
+    }
+
+    // The ends of what a viewport may be: taken, framed, and decluttered on a bounded grid.
+    host.ok("map.set_mode", json!({ "mode": "plan_2d" }));
+    for (extreme, side_pt) in [(viewport(3_276, 3_276, 0.05), 65_520.0), (viewport(65_536, 65_536, 1.0), 65_536.0), (viewport(64, 64, 64.0), 1.0)] {
+        host.set_viewport(&extreme);
+        host.ok("map.frame_station", Value::Null);
+        host.settle();
+        let (_, labels) = all_finite("an extreme viewport");
+        assert!(labels.iter().all(|l| (0.0..=side_pt).contains(&l.x_pt) && (0.0..=side_pt).contains(&l.y_pt)), "{extreme:?}: {labels:?}");
+        assert_eq!(host.ok("map.pick", json!({ "x_pt": side_pt * 0.5, "y_pt": side_pt * 0.5 }))["hit"]["level_id"], "level-1f", "{extreme:?}");
+        unsafe { knz_map_gesture(host.map, side_pt * 0.5, side_pt * 0.5, side_pt, -side_pt, 1.5, 0.0, 0.0) };
+        all_finite("a gesture across an extreme viewport");
+    }
+    // Back on a phone the map is none the worse.
+    host.set_viewport(&viewport(390, 844, 1.0));
+    host.ok("map.frame_station", Value::Null);
+    let (_, labels) = host.settle();
+    assert_eq!(by_id(&labels).len(), by_id(&before).len());
+}
+
+#[test]
+fn the_label_buffer_is_checked_before_it_is_touched_and_need_not_be_aligned() {
+    let host = Host::open_without_viewport();
+    host.set_viewport(&viewport(1024, 768, 1.0));
+    let (_, all) = host.settle();
+    let total = all.len();
+    assert!(total > 6);
+    let stale_frame = || KnzFrameOut { pacing: 2, visible_labels: 77, labels_total: 77, package_generation: u64::MAX, ..blank_frame() };
+
+    // A capacity whose size in bytes overflows, or is beyond anything a caller owns: refused before
+    // a byte is written. The buffer is one record; a library that believed the count would run off it.
+    let sentinel = KnzLabelAnchor { struct_size: 0xbeef, tier: 0xaa, flags: 0xaa, label_id: 0xdead_beef, x_pt: -1.0, y_pt: -1.0, depth: -1.0 };
+    for labels_max in
+        [usize::MAX, usize::MAX / size_of::<KnzLabelAnchor>() + 1, usize::MAX / size_of::<KnzLabelAnchor>(), isize::MAX as usize, KNZ_MAX_LABELS + 1]
+    {
+        for map in [host.map.cast_const(), ptr::null()] {
+            let (mut one, mut frame, mut error) = ([sentinel], stale_frame(), empty());
+            let status = unsafe { knz_map_render_frame(map, 0.016, one.as_mut_ptr(), labels_max, &mut frame, &mut error) };
+            assert_eq!(status, KNZ_ERROR, "labels_max {labels_max}");
+            let error = take(error);
+            assert_eq!(error["code"], "invalid_argument", "labels_max {labels_max}");
+            assert!(error["message"].as_str().unwrap().contains("labels_max"), "{error}");
+            assert_eq!(frame, blank_frame(), "labels_max {labels_max}");
+            assert_eq!(one, [sentinel], "labels_max {labels_max}: not one byte of the buffer is written");
+        }
+        // Null with such a capacity is refused the same way.
+        let (mut frame, mut error) = (stale_frame(), empty());
+        assert_eq!(unsafe { knz_map_render_frame(host.map, 0.016, ptr::null_mut(), labels_max, &mut frame, &mut error) }, KNZ_ERROR);
+        assert_eq!(take(error)["code"], "invalid_argument");
+        assert_eq!(frame, blank_frame());
+    }
+    // The limit itself is a buffer like any other: filled from the head, zeroed to its end.
+    assert_eq!(KNZ_MAX_LABELS * size_of::<KnzLabelAnchor>(), KNZ_MAX_CALL_BYTES - KNZ_MAX_CALL_BYTES % size_of::<KnzLabelAnchor>());
+    let mut largest = vec![sentinel; KNZ_MAX_LABELS];
+    let frame = render(host.map, 0.0, &mut largest);
+    assert_eq!(frame.visible_labels as usize, total);
+    assert_eq!(&largest[..total], &all[..]);
+    assert!(largest[total..].iter().all(|l| *l == blank_label()));
+    drop(largest);
+
+    // A buffer one byte off any alignment, inside a guard of bytes that must come back untouched.
+    const GUARD: u8 = 0xa5;
+    let record = size_of::<KnzLabelAnchor>();
+    let room = total + 3;
+    let mut words = vec![u32::from_ne_bytes([GUARD; 4]); (room * record + 8) / 4];
+    let bytes = words.as_mut_ptr().cast::<u8>();
+    for offset in [1, 2, 3] {
+        unsafe { bytes.write_bytes(GUARD, words.len() * 4) };
+        let labels = unsafe { bytes.add(offset) }.cast::<KnzLabelAnchor>();
+        assert_ne!(labels as usize % std::mem::align_of::<KnzLabelAnchor>(), 0);
+        let (mut frame, mut error) = (blank_frame(), empty());
+        assert_eq!(unsafe { knz_map_render_frame(host.map, 0.0, labels, room, &mut frame, &mut error) }, KNZ_OK);
+        assert!(error.ptr.is_null());
+        assert_eq!((frame.visible_labels as usize, frame.labels_total as usize), (total, total));
+        let read: Vec<KnzLabelAnchor> = (0..room).map(|slot| unsafe { labels.add(slot).read_unaligned() }).collect();
+        assert_eq!(&read[..total], &all[..], "offset {offset}");
+        assert!(read[total..].iter().all(|l| *l == blank_label()), "offset {offset}: the spare records are zeroed");
+        let raw = unsafe { std::slice::from_raw_parts(bytes, words.len() * 4) };
+        assert!(raw[..offset].iter().chain(&raw[offset + room * record..]).all(|b| *b == GUARD), "offset {offset}: nothing outside the buffer is written");
+
+        // And on an error, with the same unaligned buffer: zeroed, bytewise, and no further.
+        unsafe { bytes.write_bytes(GUARD, words.len() * 4) };
+        let (mut frame, mut error) = (blank_frame(), empty());
+        assert_eq!(unsafe { knz_map_render_frame(ptr::null(), 0.0, labels, room, &mut frame, &mut error) }, KNZ_ERROR);
+        assert_eq!(take(error)["code"], "invalid_argument");
+        let raw = unsafe { std::slice::from_raw_parts(bytes, words.len() * 4) };
+        assert!(raw[offset..offset + room * record].iter().all(|b| *b == 0), "offset {offset}");
+        assert!(raw[..offset].iter().chain(&raw[offset + room * record..]).all(|b| *b == GUARD), "offset {offset}");
+    }
+}
+
+#[test]
+fn selecting_a_tapped_label_highlights_that_pois_own_unit_or_none() {
+    // A tablet in landscape: the facilities are labelled beside the landmarks.
+    let host = Host::open_without_viewport();
+    host.set_viewport(&viewport(1024, 768, 1.0));
+    let (_, labels) = host.settle();
+    let selection = || unsafe { &*host.map }.lock().scene().selection();
+    let unit = |unit_id: &str| unsafe { &*host.map }.lock().scene().assets().find_unit(unit_id).unwrap_or_else(|| panic!("{unit_id} has a polygon"));
+    let selected_labels = || -> Vec<u32> { host.frame(0.0).1.iter().filter(|l| l.flags & KNZ_LABEL_SELECTED != 0).map(|l| l.label_id).collect() };
+    let label = |poi_id: &str| *labels.iter().find(|l| l.label_id == host.label_id(poi_id)).unwrap_or_else(|| panic!("{poi_id} is labelled"));
+    // What lies under a point, labels aside.
+    let under = |x: f32, y: f32| host.ok("map.pick", json!({ "x_pt": x, "y_pt": y, "hit_radius_pt": 0.0 }))["hit"]["unit_id"].clone();
+
+    // Bare concourse, no label in reach: the polygon under the tap is what is selected.
+    let gate = label("poi-gate");
+    let bare = (1..200).map(|d| (gate.x_pt - 30.0 - d as f32 * 3.0, gate.y_pt + 40.0)).find(|&(x, y)| {
+        let hit = host.ok("map.pick", json!({ "x_pt": x, "y_pt": y }));
+        hit["hit"]["poi_id"].is_null() && hit["hit"]["unit_id"] == "unit-1f-concourse"
+    });
+    let (x, y) = bare.expect("open concourse beside the gate");
+    let hit = host.ok("map.pick", json!({ "x_pt": x, "y_pt": y, "select": true }));
+    assert_eq!((&hit["hit"]["unit_id"], &hit["hit"]["poi_id"]), (&json!("unit-1f-concourse"), &Value::Null));
+    assert_eq!(selection(), Some(unit("unit-1f-concourse")));
+
+    // The gate is a point POI standing on a concourse. Tapping its label selects the gate —
+    // and clears the highlight: the slab under the label is not what was tapped.
+    assert!(under(gate.x_pt + 5.0, gate.y_pt - 4.0).as_str().is_some_and(|id| id.ends_with("concourse")), "the gate's label is over a concourse");
+    let hit = host.ok("map.pick", json!({ "x_pt": gate.x_pt + 5.0, "y_pt": gate.y_pt - 4.0, "select": true }));
+    assert_eq!(hit["hit"]["poi_id"], "poi-gate");
+    assert_eq!(hit["hit"]["unit_id"], Value::Null, "{hit}");
+    assert_eq!(selection(), None, "no polygon is tinted for a point POI");
+    assert_eq!(selected_labels(), [gate.label_id]);
+
+    // The ticket office names its room. Its label is tapped where it hangs over the concourse
+    // in front of the room: the room is reported and tinted, not the concourse.
+    let office = label("poi-ticket-office");
+    let reach =
+        (1..=60).map(|d| d as f32).find(|d| under(office.x_pt, office.y_pt - d) == "unit-1f-concourse").expect("the concourse is in front of the office");
+    let tap = json!({ "x_pt": office.x_pt, "y_pt": office.y_pt - reach, "hit_radius_pt": reach + 4.0, "select": true });
+    let hit = host.ok("map.pick", tap);
+    assert_eq!((&hit["hit"]["poi_id"], &hit["hit"]["unit_id"]), (&json!("poi-ticket-office"), &json!(UNIT_TICKET_OFFICE)), "{hit}");
+    assert_eq!(selection(), Some(unit(UNIT_TICKET_OFFICE)));
+    assert_eq!(selected_labels(), [office.label_id]);
+    // The same answer without selecting, and nothing changes hands.
+    let looked = host.ok("map.pick", json!({ "x_pt": office.x_pt, "y_pt": office.y_pt - reach, "hit_radius_pt": reach + 4.0 }));
+    assert_eq!(looked, hit);
+    assert_eq!(selection(), Some(unit(UNIT_TICKET_OFFICE)));
+
+    // Back to the gate: the office's tint goes, the concourse's does not come.
+    host.ok("map.pick", json!({ "x_pt": gate.x_pt, "y_pt": gate.y_pt, "select": true }));
+    assert_eq!((selection(), selected_labels()), (None, vec![gate.label_id]));
+    // A miss clears both.
+    host.ok("map.pick", json!({ "x_pt": -500.0, "y_pt": -500.0, "select": true }));
+    assert_eq!((selection(), selected_labels()), (None, vec![]));
+}
+
+#[test]
+fn a_refused_preview_leaves_the_trip_in_progress_on_the_session_and_on_the_map() {
+    let host = Host::open();
+    let request =
+        |profile: &str| json!({ "from": { "node_id": nodes::ENTRANCE }, "to": { "node_id": nodes::PLATFORM_3F }, "profile": profile, "now_unix_ms": NOW_MS });
+    let preview = |profile: &str| {
+        let mut request = request(profile);
+        request["guidance"] = json!(false);
+        request
+    };
+    let bridge = unsafe { &*host.session }.bridge.clone();
+    let on_the_map = || unsafe { &*host.map }.lock().scene().route().is_some();
+
+    let planned = host.session("route.plan", request("shortest"));
+    assert_eq!(planned["outcome"], "route");
+    let route = bridge.read().route.clone().expect("the trip is published for the map");
+    let (frame, _) = host.settle();
+    assert_eq!(frame.pacing, KNZ_PACING_SLOW, "the ribbon is on the map and its chevrons flow");
+    assert!(on_the_map());
+    let points = planned["guidance"]["points"].as_array().unwrap();
+    let mid = &points[points.len() / 2]["xyz"];
+    let walked = host.session("track.update", json!({ "x": mid[0], "y": mid[1] }))["progress_m"].as_f64().unwrap();
+    assert!(walked > 1.0);
+
+    // Both lifts out of service: nothing step-free reaches the platform.
+    for asset in ["ev-a", "ev-b"] {
+        host.session("asset.block", json!({ "asset_id": asset }));
+    }
+    let intact = |what: &str| {
+        assert!(std::sync::Arc::ptr_eq(&route, bridge.read().route.as_ref().unwrap_or_else(|| panic!("{what}: the session dropped its route"))), "{what}");
+        assert_eq!(bridge.read().route_progress_m, walked as f32, "{what}");
+        let (frame, _) = host.settle();
+        assert_eq!(frame.pacing, KNZ_PACING_SLOW, "{what}: the chevrons still flow");
+        assert!(on_the_map(), "{what}");
+        assert_eq!(host.ok("map.frame_route", Value::Null)["framed"], true, "{what}");
+        host.settle();
+        // The guidance is still the one being tracked, from where the traveller got to.
+        let tracked = host.session("track.update", json!({ "x": mid[0], "y": mid[1] }));
+        assert_eq!(tracked["progress_m"].as_f64(), Some(walked), "{what}");
+    };
+
+    // A preview that is refused — "could I do this step-free?" — reports the refusal and ends nothing.
+    let refused = host.session("route.plan", preview("step_free"));
+    assert_ne!(refused["outcome"], "route", "{refused}");
+    assert!(refused["outcome"] == "step_free_blocked_by_outage" || refused["outcome"] == "no_route", "{refused}");
+    assert!(refused["guidance"].is_null());
+    intact("a refused preview");
+    // Through the other door too: a detour previewed and refused.
+    let detour = host.session("route.reroute_avoiding", json!({ "asset_id": "ev-a", "request": preview("step_free") }));
+    assert_ne!(detour["outcome"], "route", "{detour}");
+    intact("a refused detour preview");
+    // Nothing in the station is wide enough for a 99 m load: no route at all, and still only a preview.
+    let mut wide = preview("shortest");
+    wide["min_width_m"] = json!(99.0);
+    assert_eq!(host.session("route.plan", wide)["outcome"], "no_route");
+    intact("a preview with no route");
+    // A preview that finds a route leaves the trip alone as well.
+    assert_eq!(host.session("route.plan", preview("shortest"))["outcome"], "route");
+    intact("a preview");
+
+    // The same request for real: a refusal ends the guidance, and the ribbon leaves the map.
+    let refused = host.session("route.plan", request("step_free"));
+    assert_ne!(refused["outcome"], "route", "{refused}");
+    assert!(bridge.read().route.is_none());
+    let (frame, _) = host.settle();
+    assert_eq!(frame.pacing, KNZ_PACING_IDLE);
+    assert!(!on_the_map());
+    assert_eq!(host.ok("map.frame_route", Value::Null)["framed"], false);
 }

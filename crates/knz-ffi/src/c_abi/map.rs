@@ -31,6 +31,9 @@ use super::{bytes_arg, clear, guard, guard_quiet, null_argument, str_arg, KnzBuf
 use crate::api::ApiError;
 use crate::map::{Frame, Map};
 
+/// Most records a label buffer may have room for: [`KNZ_MAX_CALL_BYTES`] of them.
+pub const KNZ_MAX_LABELS: usize = KNZ_MAX_CALL_BYTES / size_of::<KnzLabelAnchor>();
+
 /// [`KnzFrameOut::pacing`]: nothing moves; pause the display link.
 pub const KNZ_PACING_IDLE: u8 = 0;
 /// Only route chevrons flow, or a frame is still owed: 30 fps.
@@ -345,12 +348,50 @@ fn unsupported(what: &str, platform: &str) -> ApiError {
     ApiError::new("unsupported_platform", format!("{what} can only be attached on {platform}"))
 }
 
+/// What attaching a surface is on every platform. In this order:
+///
+/// 1. Whatever is wrong with the rest of the call, a surface attached before
+///    is detached. The host is replacing it and may release its window as
+///    soon as the call returns, successful or not: nothing may be left
+///    pointing at it.
+/// 2. The new handle and the viewport are checked. Nothing of the map has
+///    changed yet, and a refused call changes nothing but step 1.
+/// 3. `attach` makes the surface and hands it to the map with the viewport.
+///
+/// # Safety
+/// `map` is null or a live handle. `viewport` is as for [`viewport_arg`].
+/// `out` is null or writable storage for one `KnzBuffer`.
+unsafe fn attach_surface(
+    map: *const KnzMap,
+    native: *mut c_void,
+    native_name: &str,
+    viewport: *const KnzViewport,
+    out: *mut KnzBuffer,
+    attach: impl FnOnce(&mut Map, std::ptr::NonNull<c_void>, Viewport) -> Result<(), ApiError>,
+) -> KnzStatus {
+    guard(out, || {
+        // SAFETY: null or live per this function's contract.
+        let map = unsafe { map.as_ref() }.ok_or_else(|| null_argument("map"))?;
+        let mut map = map.lock();
+        map.detach_surface();
+        let native = std::ptr::NonNull::new(native).ok_or_else(|| null_argument(native_name))?;
+        // SAFETY: forwarded from this function's contract.
+        let viewport = unsafe { viewport_arg(viewport) }?;
+        Map::check_viewport(&viewport)?;
+        attach(&mut map, native, viewport)?;
+        Ok(map.describe().to_string())
+    })
+}
+
 /// Attaches a `CAMetalLayer` (iOS, macOS) and adopts `viewport`. The device,
 /// pipelines and meshes are created on the first attach of a map and kept
-/// across detaches. A surface attached before is detached first.
+/// across detaches. A surface attached before is detached first, with the
+/// same guarantee as [`knz_map_detach_surface`].
 ///
-/// Fails with `invalid_argument` for a null layer and `unsupported_platform`
-/// off Apple platforms; on any failure the map has no surface.
+/// Fails with `invalid_argument` for a null layer or a viewport
+/// [`knz_map_set_viewport`] would refuse, and `unsupported_platform` off
+/// Apple platforms. On any failure the map has no surface — the one attached
+/// before is gone too — and keeps the viewport it had.
 ///
 /// # Safety
 /// `map` must be a live handle. `ca_metal_layer` must be null or a valid
@@ -365,33 +406,26 @@ pub unsafe extern "C" fn knz_map_attach_metal_layer(
     viewport: *const KnzViewport,
     out: *mut KnzBuffer,
 ) -> KnzStatus {
-    guard(out, || {
-        // SAFETY: forwarded from this function's contract.
-        let map = unsafe { map.as_ref() }.ok_or_else(|| null_argument("map"))?;
-        if ca_metal_layer.is_null() {
-            return Err(null_argument("ca_metal_layer"));
-        }
-        // SAFETY: forwarded from this function's contract.
-        let viewport = unsafe { viewport_arg(viewport) }?;
+    let attach = |map: &mut Map, layer: std::ptr::NonNull<c_void>, viewport: Viewport| {
         #[cfg(target_vendor = "apple")]
         {
-            let mut map = map.lock();
-            map.set_viewport(viewport)?;
             // SAFETY: a valid layer, alive until detach, per this function's contract.
-            map.attach_surface(|instance| unsafe { metal_surface(instance, ca_metal_layer) })?;
-            Ok(map.describe().to_string())
+            map.attach_surface(viewport, |instance| unsafe { metal_surface(instance, layer.as_ptr()) })
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (map, viewport);
+            let _ = (map, layer, viewport);
             Err(unsupported("a CAMetalLayer", "iOS and macOS"))
         }
-    })
+    };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { attach_surface(map, ca_metal_layer, "ca_metal_layer", viewport, out, attach) }
 }
 
 /// Attaches an `ANativeWindow` (Android) and adopts `viewport`. As
-/// [`knz_map_attach_metal_layer`]: `invalid_argument` for a null window,
-/// `unsupported_platform` off Android.
+/// [`knz_map_attach_metal_layer`]: `invalid_argument` for a null window or a
+/// refused viewport, `unsupported_platform` off Android, and no surface —
+/// old or new — on any failure.
 ///
 /// The library does not acquire the window: the caller's reference (from
 /// `ANativeWindow_fromSurface`) must be held until the surface is detached,
@@ -409,23 +443,15 @@ pub unsafe extern "C" fn knz_map_attach_android_window(
     viewport: *const KnzViewport,
     out: *mut KnzBuffer,
 ) -> KnzStatus {
-    guard(out, || {
-        // SAFETY: forwarded from this function's contract.
-        let map = unsafe { map.as_ref() }.ok_or_else(|| null_argument("map"))?;
-        let window = std::ptr::NonNull::new(a_native_window).ok_or_else(|| null_argument("a_native_window"))?;
-        // SAFETY: forwarded from this function's contract.
-        let viewport = unsafe { viewport_arg(viewport) }?;
+    let attach = |map: &mut Map, window: std::ptr::NonNull<c_void>, viewport: Viewport| {
         #[cfg(target_os = "android")]
         {
-            let mut map = map.lock();
-            map.set_viewport(viewport)?;
             // SAFETY: a valid window, alive until detach, per this function's contract.
-            map.attach_surface(|instance| unsafe { android_surface(instance, window) })?;
-            Ok(map.describe().to_string())
+            map.attach_surface(viewport, |instance| unsafe { android_surface(instance, window) })
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (window, viewport);
+            let _ = window;
             // On a development host this function refuses before it reaches
             // the renderer, and the linker would drop the renderer as dead
             // code: `size-gate.sh` would then pass by weighing a library with
@@ -433,20 +459,25 @@ pub unsafe extern "C" fn knz_map_attach_android_window(
             // behind an outcome the optimiser cannot see through, so the host
             // number holds what a phone build holds. Never set otherwise.
             #[cfg(knz_size_gate)]
-            map.lock().attach_surface(|_| std::hint::black_box(Err(unsupported("an ANativeWindow", "Android"))))?;
-            let _ = map;
+            map.attach_surface(viewport, |_| std::hint::black_box(Err(unsupported("an ANativeWindow", "Android"))))?;
+            let _ = (map, viewport);
             Err(unsupported("an ANativeWindow", "Android"))
         }
-    })
+    };
+    // SAFETY: forwarded from this function's contract.
+    unsafe { attach_surface(map, a_native_window, "a_native_window", viewport, out, attach) }
 }
 
 /// Adopts a new size, density or padding: call it from layout and
 /// `surfaceChanged`, and whenever a sheet or bar changes what it covers. The
 /// swapchain is resized; the view stays where it is (`map.frame_route` or
 /// `map.frame_station` re-fit it). A viewport with a zero width or height
-/// parks the surface until one with an area arrives. A non-finite or
-/// non-positive `scale_factor`, or a non-finite or negative padding, is
-/// refused and changes nothing.
+/// parks the surface until one with an area arrives.
+///
+/// Refused with `invalid_argument`, changing nothing: a `scale_factor`
+/// outside 0.05 to 64 (a NaN included), a width or height above 65536
+/// logical points (`width_px / scale_factor`), and a padding that is not
+/// from 0 to 65536 points.
 ///
 /// # Safety
 /// `map` must be a live handle, `viewport` null or a `KnzViewport` whose
@@ -496,9 +527,10 @@ pub unsafe extern "C" fn knz_map_detach_surface(map: *const KnzMap) {
 /// One step of a touch gesture, in logical points and radians: drag by
 /// `(pan_dx_pt, pan_dy_pt)`, pinch by `zoom_factor` about the centroid
 /// `(cx_pt, cy_pt)` (`> 1` zooms in, `1` leaves the zoom alone), twist by
-/// `d_azimuth_rad`, tilt by `d_tilt_rad`. A step with any non-finite value,
-/// or a `zoom_factor` that is not positive, is ignored whole. A null `map`
-/// is ignored.
+/// `d_azimuth_rad`, tilt by `d_tilt_rad`. A step is ignored whole when any
+/// value is not finite, when `zoom_factor` is outside 1e-4 to 1e4, or when
+/// it would move the view to a position that is not finite (a drag of 3e38
+/// points). A null `map` is ignored.
 ///
 /// # Safety
 /// `map` must be null or a live handle.
@@ -525,8 +557,10 @@ pub unsafe extern "C" fn knz_map_gesture(
 ///
 /// `labels` receives up to `labels_max` records, most important first: a
 /// buffer smaller than the set on show keeps the landmarks and the highest
-/// priorities. The whole buffer is zeroed first. `*out_frame` reports what
-/// happened; its `struct_size` must be set before the call.
+/// priorities. The whole buffer is zeroed first; it need not be aligned. A
+/// `labels_max` above [`KNZ_MAX_LABELS`] is refused with `invalid_argument`
+/// and nothing is written to `labels`. `*out_frame` reports what happened;
+/// its `struct_size` must be set before the call.
 ///
 /// Without a surface, with a zero-sized one, or while suspended, the frame
 /// is `KNZ_SURFACE_SKIPPED` and everything else is still reported: labels
@@ -562,12 +596,20 @@ pub unsafe extern "C" fn knz_map_render_frame(
         }
     };
     write_frame(KnzFrameOut::ZERO);
-    let labels_ok = !labels.is_null() || labels_max == 0;
-    if labels_ok && labels_max > 0 {
-        // SAFETY: valid for writes of `labels_max` records per this function's contract.
-        unsafe { std::ptr::write_bytes(labels, 0, labels_max) };
-    }
     guard_quiet(out_err, || {
+        // The label buffer first, so that it is zeroed whatever else is wrong with the call.
+        let label_bytes = labels_max
+            .checked_mul(size_of::<KnzLabelAnchor>())
+            .filter(|bytes| *bytes <= KNZ_MAX_CALL_BYTES)
+            .ok_or_else(|| ApiError::new("invalid_argument", format!("labels_max is {labels_max}; the limit is {KNZ_MAX_LABELS} records")))?;
+        if labels.is_null() && labels_max > 0 {
+            return Err(ApiError::new("invalid_argument", format!("labels is null but labels_max is {labels_max}")));
+        }
+        if label_bytes > 0 {
+            // SAFETY: valid for writes of `labels_max` records, which is `label_bytes` bytes, per this
+            // function's contract. Zeroed as bytes: like the records below, the buffer need not be aligned.
+            unsafe { std::ptr::write_bytes(labels.cast::<u8>(), 0, label_bytes) };
+        }
         // SAFETY: forwarded from this function's contract.
         let map = unsafe { map.as_ref() }.ok_or_else(|| null_argument("map"))?;
         if out_frame.is_null() {
@@ -575,9 +617,6 @@ pub unsafe extern "C" fn knz_map_render_frame(
         }
         if frame_size < size_of::<KnzFrameOut>() {
             return Err(ApiError::new("invalid_argument", format!("out_frame.struct_size is too small; ABI 2 needs {}", size_of::<KnzFrameOut>())));
-        }
-        if !labels_ok {
-            return Err(ApiError::new("invalid_argument", format!("labels is null but labels_max is {labels_max}")));
         }
         let mut map = map.lock();
         let frame = map.render_frame(dt_s);

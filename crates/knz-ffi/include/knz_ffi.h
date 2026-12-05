@@ -132,7 +132,7 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                              With guidance (the default) a route becomes the active guidance: the one
  *                              tracked, scrubbed along, and drawn by every map of the session. A refusal
  *                              ends the active guidance. "guidance": false plans a preview and leaves the
- *                              trip in progress alone.
+ *                              trip in progress alone, whether the preview finds a route or is refused.
  *   "route.reroute_avoiding"   {asset_id | step_index, request}    → as "route.plan"
  *   "search.query"             {text?, locale?, level_id?, category?, step_free_only?,
  *                               accessible_only?, fare_zone_id?, near?, rank_by_walking?, limit?}
@@ -218,6 +218,9 @@ void knz_buffer_free(KnzBuffer buffer);
  * Android frees the window the moment surfaceDestroyed returns.
  */
 typedef struct KnzMap KnzMap;
+
+/* Most records the `labels` buffer of knz_map_render_frame may hold: KNZ_MAX_CALL_BYTES of them. */
+#define KNZ_MAX_LABELS (KNZ_MAX_CALL_BYTES / 20)
 
 /* KnzFrameOut.pacing: how soon to call knz_map_render_frame again. */
 #define KNZ_PACING_IDLE 0 /* nothing moves: pause the display link until the next input */
@@ -312,12 +315,15 @@ void knz_map_free(KnzMap *map);
 
 /* Attaches a CAMetalLayer* (iOS, macOS) and adopts `viewport`. The device,
  * pipelines and meshes are created on a map's first attach and kept across
- * detaches. A surface attached before is detached first. `out` receives the
- * same JSON as knz_map_new. "invalid_argument" for a NULL layer or viewport;
+ * detaches. A surface attached before is detached first (as
+ * knz_map_detach_surface), before anything else of the call is looked at.
+ * `out` receives the same JSON as knz_map_new. "invalid_argument" for a NULL
+ * layer or viewport, or a viewport knz_map_set_viewport would refuse;
  * "unsupported_platform" off Apple platforms; "gpu_unavailable",
  * "gpu_device_failed" or "surface_unusable" when the surface cannot be
- * drawn to. On any failure the map has no surface. The layer must stay
- * alive until knz_map_detach_surface or knz_map_free returns. */
+ * drawn to. On any failure the map has no surface — neither the new one nor
+ * the one attached before — and keeps the viewport it had. The layer must
+ * stay alive until knz_map_detach_surface or knz_map_free returns. */
 KnzStatus knz_map_attach_metal_layer(KnzMap *map, void *ca_metal_layer, const KnzViewport *viewport, KnzBuffer *out);
 
 /* As knz_map_attach_metal_layer for an ANativeWindow* (Android);
@@ -329,9 +335,10 @@ KnzStatus knz_map_attach_android_window(KnzMap *map, void *a_native_window, cons
 /* Adopts a new size, density or padding and resizes the swapchain. The view
  * stays where it is; "map.frame_route" / "map.frame_station" re-fit it. A
  * zero width or height parks the surface until a viewport with an area
- * arrives. Refused, changing nothing, when scale_factor is not finite and
- * positive or a padding is not finite and non-negative. `out` is written
- * only on failure. */
+ * arrives. Refused with "invalid_argument", changing nothing: a scale_factor
+ * outside 0.05 to 64 (a NaN included), a width or height above 65536 points
+ * (width_px / scale_factor), a padding that is not from 0 to 65536 points.
+ * `out` is written only on failure. */
 KnzStatus knz_map_set_viewport(KnzMap *map, const KnzViewport *viewport, KnzBuffer *out);
 
 /* Non-zero stops drawing and waits for the GPU to go idle; zero resumes.
@@ -345,8 +352,9 @@ void knz_map_detach_surface(KnzMap *map);
 
 /* One step of a touch gesture: drag by (pan_dx_pt, pan_dy_pt), pinch by
  * zoom_factor about the centroid (cx_pt, cy_pt) (> 1 zooms in, 1 leaves the
- * zoom alone), twist by d_azimuth_rad, tilt by d_tilt_rad. A step with any
- * non-finite value, or a zoom_factor that is not positive, is ignored whole.
+ * zoom alone), twist by d_azimuth_rad, tilt by d_tilt_rad. A step is ignored
+ * whole when any value is not finite, when zoom_factor is outside 1e-4 to
+ * 1e4, or when it would move the view to a position that is not finite.
  * No JSON, no allocation: call it at the touch rate. */
 void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, float pan_dy_pt, float zoom_factor, float d_azimuth_rad, float d_tilt_rad);
 
@@ -355,8 +363,10 @@ void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, flo
  *
  * `labels` receives up to `labels_max` records, most important first
  * (landmarks, then by priority): a buffer smaller than the set on show keeps
- * the head of that order. The whole buffer is zeroed first. `labels` may be
- * NULL when `labels_max` is 0. Set out_frame->struct_size before the call.
+ * the head of that order. The whole buffer is zeroed first; it need not be
+ * aligned. `labels` may be NULL when `labels_max` is 0. A `labels_max` above
+ * KNZ_MAX_LABELS is refused with "invalid_argument" and `labels` is not
+ * written. Set out_frame->struct_size before the call.
  *
  * Without a surface, with a zero-sized one, or while suspended, the frame is
  * KNZ_SURFACE_SKIPPED and labels, position and fence are reported all the
@@ -369,9 +379,12 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.pick"               {x_pt, y_pt, select?, hit_radius_pt?}
  *                            → {hit: null | {floor, level_id, unit_id, poi_id, enu: [east, north, up]}}
  *                            `poi_id` is the nearest visible POI label within hit_radius_pt (default 22, half a
- *                            44 pt touch target), else the POI that names the unit under the tap. With
- *                            "select": true the hit is highlighted and its label flagged KNZ_LABEL_SELECTED;
- *                            a miss clears the selection.
+ *                            44 pt touch target), else the POI that names the unit under the tap. When a
+ *                            label is hit, `unit_id` is that POI's own unit — null for a point POI (a gate,
+ *                            an exit) — never the unit that happens to lie under the finger. With
+ *                            "select": true the POI's unit is highlighted (none for a point POI) and its
+ *                            label flagged KNZ_LABEL_SELECTED; without a POI the unit under the tap is
+ *                            highlighted; a miss clears the selection.
  *   "map.set_floor"          {level_id | floor}                    → view
  *   "map.set_mode"           {mode: "plan_2d" | "oblique_3d"}      → view
  *   "map.set_cutaway"        {mode: "cutaway" | "ghost"}           → view   storeys above the active one in 3D

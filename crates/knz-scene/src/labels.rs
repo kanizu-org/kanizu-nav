@@ -220,13 +220,28 @@ struct Grid {
 }
 
 impl Grid {
+    /// Upper bound on the cells of the grid, as for [`SlabMask`]: a viewport
+    /// of any size costs a bounded allocation, in coarser cells.
+    const MAX_CELLS: usize = 65_536;
+
     /// Empties the grid and sizes it for `viewport`, keeping its allocations.
+    /// A cell is as large as a label box, and larger where the viewport
+    /// would otherwise need more than [`MAX_CELLS`](Self::MAX_CELLS) of them.
     fn reset(&mut self, viewport: [f32; 2], box_pt: [f32; 2]) {
-        self.cell = box_pt[0].max(box_pt[1]).max(8.0);
-        self.cols = (viewport[0] / self.cell).ceil().max(1.0) as usize;
-        self.rows = (viewport[1] / self.cell).ceil().max(1.0) as usize;
+        // A side that is not a positive finite number has nothing on it to keep apart.
+        let side = |points: f32| if points.is_finite() { points.max(1.0) } else { 1.0 };
+        let (width, height) = (side(viewport[0]), side(viewport[1]));
+        let dims = |cell: f32| ((width / cell).ceil().max(1.0) as usize, (height / cell).ceil().max(1.0) as usize);
+        let mut cell = box_pt[0].max(box_pt[1]).max(8.0).max((width * height / Self::MAX_CELLS as f32).sqrt());
+        let (mut cols, mut rows) = dims(cell);
+        // Rounding each side up can overshoot the bound the square root aimed at; doubling ends at one cell.
+        while cols.saturating_mul(rows) > Self::MAX_CELLS {
+            cell *= 2.0;
+            (cols, rows) = dims(cell);
+        }
+        (self.cell, self.cols, self.rows) = (cell, cols, rows);
         self.cells.iter_mut().for_each(Vec::clear);
-        self.cells.resize_with(self.cols * self.rows, Vec::new);
+        self.cells.resize_with(cols * rows, Vec::new);
     }
 
     fn span(&self, lo: f32, hi: f32, limit: usize) -> (usize, usize) {
@@ -419,6 +434,60 @@ mod tests {
     use super::*;
     use crate::camera::Camera;
     use crate::math::vec3;
+
+    #[test]
+    fn the_collision_grid_is_bounded_whatever_the_viewport() {
+        let mut grid = Grid::default();
+        let box_pt = LabelOptions::default().box_pt;
+        // A phone: one cell per label box, as ever.
+        grid.reset([390.0, 844.0], box_pt);
+        assert_eq!((grid.cell, grid.cols, grid.rows, grid.cells.len()), (112.0, 4, 8, 32));
+        for viewport in [
+            [65_536.0, 65_536.0],
+            [65_000.0, 65_000.0],
+            [8.0e5, 6.0e5],
+            [4.3e9, 844.0],
+            [1.0e38, 1.0e38],
+            [f32::MAX, f32::MAX],
+            [f32::INFINITY, 844.0],
+            [f32::NAN, f32::NAN],
+            [-5.0, 0.0],
+        ] {
+            grid.reset(viewport, box_pt);
+            assert!(grid.cols >= 1 && grid.rows >= 1 && grid.cols * grid.rows <= Grid::MAX_CELLS, "{viewport:?}: {} × {}", grid.cols, grid.rows);
+            assert_eq!(grid.cells.len(), grid.cols * grid.rows, "{viewport:?}");
+            assert!(grid.cell >= 112.0, "{viewport:?}: cell {}", grid.cell);
+            // Boxes anywhere, off the grid included, are placed without a panic; a second on the same spot collides.
+            assert!(grid.try_insert([10.0, 10.0, 122.0, 36.0]), "{viewport:?}");
+            assert!(!grid.try_insert([20.0, 12.0, 132.0, 38.0]), "{viewport:?}");
+            assert!(grid.try_insert([3.0e38, 3.0e38, f32::INFINITY, f32::INFINITY]) || viewport[0].is_nan() || viewport[0] <= 0.0, "{viewport:?}");
+            let _ = grid.try_insert([f32::NAN, f32::NAN, f32::NAN, f32::NAN]);
+        }
+        // Box sizes that are not sizes fall back to the 8 pt floor or to one cell.
+        for box_pt in [[f32::NAN, f32::NAN], [0.0, 0.0], [-3.0, f32::NEG_INFINITY], [f32::INFINITY, 26.0]] {
+            grid.reset([65_536.0, 65_536.0], box_pt);
+            assert!(grid.cols * grid.rows <= Grid::MAX_CELLS && grid.cells.len() == grid.cols * grid.rows, "{box_pt:?}");
+        }
+        // Back on a phone the grid is fine again: the bound coarsens cells, it does not stick.
+        grid.reset([390.0, 844.0], box_pt);
+        assert_eq!((grid.cell, grid.cells.len()), (112.0, 32));
+    }
+
+    #[test]
+    fn a_viewport_of_absurd_size_declutters_without_an_absurd_allocation() {
+        // What a snapshot would hold if a huge viewport ever reached one.
+        let mut cam = camera(80.0);
+        let sources = [source(0, 0.0, 0.0, 0, 0, 1.0), source(1, 2.0, 0.0, 0, 0, 0.5), source(2, 30.0, 20.0, 0, 0, 0.5)];
+        for viewport in [[4.0e9, 4.0e9], [f32::MAX, 844.0], [f32::INFINITY, f32::INFINITY]] {
+            cam.viewport = viewport;
+            let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default());
+            assert_eq!(anchors.len(), sources.len());
+            let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default(), |_| true, &mut scratch, &mut visible);
+            assert!(scratch.grid.cells.len() <= Grid::MAX_CELLS, "{viewport:?}");
+            assert_eq!(visible.len(), anchors.iter().filter(|a| a.visible).count(), "{viewport:?}");
+        }
+    }
 
     fn camera(span: f32) -> CameraSnapshot {
         let mut camera = Camera::new(1000, 800);

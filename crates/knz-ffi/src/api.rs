@@ -622,7 +622,8 @@ impl Session {
         })
     }
 
-    /// Serialises an outcome, and for a route installs it as the active guidance.
+    /// Serialises an outcome. With `call.guidance` a route becomes the active
+    /// guidance and a refusal ends it; without, the outcome is only reported.
     fn finish(&mut self, outcome: RouteOutcome, call: RouteCall) -> Value {
         let pkg = self.pkg();
         let graph = pkg.graph();
@@ -649,9 +650,9 @@ impl Session {
                 self.tracker.reset();
             }
             // A refusal ends the active guidance: there is nothing safe to follow.
-            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) => (self.guided, self.route) = (None, None),
-            // Planned without guidance (a preview): the trip in progress carries on.
-            RouteOutcome::Route(_) => {}
+            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) if call.guidance => (self.guided, self.route) = (None, None),
+            // Planned without guidance (a preview): the trip in progress carries on, whatever the preview found.
+            RouteOutcome::Route(_) | RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) => {}
         }
         out
     }

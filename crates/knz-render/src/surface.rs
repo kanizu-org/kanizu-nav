@@ -89,6 +89,10 @@ impl SurfacePresenter {
     /// any surface attached before. Returns the format to build the
     /// [`Renderer`] for. A zero width or height is accepted: the swapchain
     /// is configured by the first [`resize`](Self::resize) that has an area.
+    ///
+    /// On an error nothing is attached: `surface` is dropped and the
+    /// presenter is as [`detach_surface`](Self::detach_surface) leaves it,
+    /// so the host may release its window.
     pub fn attach_surface(&mut self, gpu: &Gpu, surface: wgpu::Surface<'static>, width_px: u32, height_px: u32) -> Result<wgpu::TextureFormat, RenderError> {
         self.detach_surface(gpu);
         let capabilities = surface.get_capabilities(&gpu.adapter);
@@ -112,7 +116,11 @@ impl SurfacePresenter {
             view_formats: if view_format == format { Vec::new() } else { vec![view_format] },
         });
         self.surface = Some(surface);
-        self.resize(gpu, width_px, height_px)?;
+        if let Err(error) = self.resize(gpu, width_px, height_px) {
+            // A surface that could not be configured is not kept: nothing may go on pointing at the host's window.
+            self.detach_surface(gpu);
+            return Err(error);
+        }
         Ok(view_format)
     }
 

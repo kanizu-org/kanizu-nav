@@ -688,6 +688,59 @@ fn taps_resolve_point_pois_and_the_poi_that_names_a_unit() {
 }
 
 #[test]
+fn a_tapped_label_names_its_own_unit_never_the_one_under_the_finger() {
+    let options = StationOptions::v1_2();
+    let pkg = open_station(&options);
+    let mut scene = Scene::new(assets(&options), 1280, 800);
+    let (office, concourse) = (scene.assets().find_unit(UNIT_TICKET_OFFICE).unwrap(), scene.assets().find_unit("unit-1f-concourse").unwrap());
+    let index = |poi_id: &str| pkg.pois().index_of(poi_id).unwrap() as usize;
+    assert_eq!(scene.assets().poi_units[index("poi-ticket-office")], Some(office));
+    assert_eq!(scene.assets().poi_units[index("poi-gate")], None, "a gate has no polygon of its own");
+    assert_eq!(scene.assets().poi_units.len(), pkg.pois().all().len());
+    // Close enough for the facilities to be labelled, clear of the landmarks: 0.2 m to the point.
+    scene.camera_mut().fly_to(Some(0.0), Some(-10.0), None, Some(160.0), None, None);
+    scene.settle();
+    let camera = scene.snapshot().camera;
+    let under = PickOptions { hit_radius_pt: 0.0, ..PickOptions::default() };
+
+    // The gate stands on the concourse. Its label is the target; the concourse is not what was tapped.
+    let (x, y) = label_point(&scene, &pkg, "poi-gate").expect("the gate is a landmark");
+    for (dx, dy) in [(3.0, 2.0), (9.0, -7.0), (-15.0, 12.0)] {
+        let floor = scene.pick_with(x + dx, y + dy, &under).expect("the slab is under the label");
+        assert!(floor.unit_id.as_deref().is_some_and(|id| id.ends_with("concourse")) && floor.poi_id.is_none(), "{floor:?}");
+        let hit = scene.pick(x + dx, y + dy).expect("within reach of the label");
+        assert_eq!((hit.poi_id.as_deref(), hit.unit_id.as_deref(), hit.feature), (Some("poi-gate"), None, None), "tap at ({dx}, {dy})");
+        // Where the finger landed is still reported.
+        assert_eq!((hit.floor, hit.enu), (F1, floor.enu));
+    }
+
+    // The ticket office's label, tapped where it hangs over the concourse in front of the room.
+    let (x, y) = label_point(&scene, &pkg, "poi-ticket-office").expect("facilities are labelled at this zoom");
+    let front = camera.project(Vec3::from_enu([-20.0, -28.5, 0.0]));
+    // A fat finger: 32 pt of reach, and the tap 27 pt up the screen from the label.
+    let reach = PickOptions { hit_radius_pt: 32.0, ..PickOptions::default() };
+    assert!((front.x - x).abs() < 1.0 && (front.y - y).abs() < reach.hit_radius_pt, "the tap is within reach of the label: {front:?} vs ({x}, {y})");
+    let floor = scene.pick_with(front.x, front.y, &under).unwrap();
+    assert_eq!((floor.unit_id.as_deref(), floor.feature), (Some("unit-1f-concourse"), Some(concourse.1)), "the concourse is under the finger");
+    let hit = scene.pick_with(front.x, front.y, &reach).unwrap();
+    assert_eq!((hit.poi_id.as_deref(), hit.unit_id.as_deref(), hit.feature), (Some("poi-ticket-office"), Some(UNIT_TICKET_OFFICE), Some(office.1)));
+    assert!((hit.enu[1] + 28.5).abs() < 0.1, "{:?}", hit.enu);
+    // Selecting what the tap named tints the office, not the concourse.
+    assert!(scene.select_unit(hit.unit_id.as_deref()));
+    assert_eq!(scene.snapshot().highlight.map(|h| (h.floor, h.feature)), Some(office));
+
+    // Inside the room the ray and the label agree: the same unit, where the finger landed.
+    let inside = camera.project(Vec3::from_enu([-24.0, -36.0, 0.0]));
+    let hit = scene.pick(inside.x, inside.y).unwrap();
+    assert_eq!((hit.poi_id.as_deref(), hit.unit_id.as_deref(), hit.feature), (Some("poi-ticket-office"), Some(UNIT_TICKET_OFFICE), Some(office.1)));
+    assert!((hit.enu[0] + 24.0).abs() < 0.1 && (hit.enu[1] + 36.0).abs() < 0.1, "{:?}", hit.enu);
+    // And off every label, the polygon under the tap still answers for itself.
+    let open = camera.project(Vec3::from_enu([-60.0, 0.0, 0.0]));
+    let hit = scene.pick(open.x, open.y).unwrap();
+    assert_eq!((hit.poi_id, hit.unit_id.as_deref()), (None, Some("unit-1f-concourse")));
+}
+
+#[test]
 fn the_visible_label_pass_matches_the_full_pass_on_a_station() {
     let mut scene = scene_3d(&StationOptions::v1_2(), F3);
     let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());

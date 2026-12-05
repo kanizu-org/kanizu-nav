@@ -179,8 +179,12 @@ KnzSession ──publish──▶ MapBridge ──read──▶ Map ─▶ knz-s
 - **The ABI defends itself** (version 2). Growable structs lead with
   `struct_size`; out-parameters are zeroed on entry; a null pointer with a
   length, or a payload above the cap, is refused before a byte is read;
-  non-finite gesture and time values are ignored and non-finite viewports
-  refused; panics stop at the boundary.
+  a label buffer is size-checked before it is zeroed, bytewise, and need
+  not be aligned. Non-finite gesture and time values are ignored, as is a
+  gesture whose finite values would overflow the view; a viewport outside
+  0.05–64 px/pt or 65 536 pt a side is refused, which also bounds the label
+  grid. An attach that fails for any reason leaves the map with no surface,
+  the previous one included. Panics stop at the boundary.
 
 Not in this layer yet (Block 6 proper): fling momentum, a compass-heading
 fast path, tinting of out-of-service connectors from the bridge's blocked
