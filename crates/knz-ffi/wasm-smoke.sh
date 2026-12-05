@@ -42,7 +42,7 @@ const codeOf = (run) => {
 const connectorsOn = (route) => route.guidance.steps.map((step) => step.asset_id).filter(Boolean);
 const request = (profile) => ({ from: { node_id: 100 }, to: { node_id: 201 }, profile, now_unix_ms: NOW_MS });
 
-assert.equal(knzAbiVersion(), 1);
+assert.equal(knzAbiVersion(), 2);
 
 // info
 const info = JSON.parse(pkg.infoJson());

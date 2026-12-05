@@ -1,0 +1,229 @@
+//! Presenting to a surface the host owns: a `CAMetalLayer`, an Android
+//! `ANativeWindow`, a canvas.
+//!
+//! This crate never sees a raw window pointer. The embedder turns its
+//! platform handle into a [`wgpu::Surface`] (the one `unsafe` step, kept in
+//! `knz-ffi`), opens the device with [`Gpu::for_surface`] and hands the
+//! surface to a [`SurfacePresenter`], which owns the swapchain from then on:
+//!
+//! | Host event | Call |
+//! |---|---|
+//! | view created / `surfaceCreated` | [`attach_surface`](SurfacePresenter::attach_surface) |
+//! | layout / `surfaceChanged` | [`resize`](SurfacePresenter::resize) |
+//! | display link tick | [`render_to_surface`](SurfacePresenter::render_to_surface) |
+//! | app leaves the foreground | [`set_suspended(true)`](SurfacePresenter::set_suspended) |
+//! | view torn down / `surfaceDestroyed` | [`detach_surface`](SurfacePresenter::detach_surface) |
+//!
+//! Suspending and detaching both return only once the GPU has finished
+//! everything submitted so far. iOS kills an app that touches Metal in the
+//! background, and Android frees the native window the moment
+//! `surfaceDestroyed` returns: neither may find work still in flight. The
+//! device, the pipelines and the uploaded meshes survive a detach, so the
+//! next attach costs a swapchain, not a station.
+
+use knz_scene::FrameSnapshot;
+
+use crate::gpu::{Gpu, RenderError};
+use crate::renderer::{FrameStats, FrameTarget, Renderer, SampleBuffers};
+
+/// What became of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStatus {
+    /// Drawn and handed to the compositor.
+    Presented,
+    /// Not drawn: no surface, a zero-sized one, suspended, occluded, or the
+    /// swapchain had no image ready. Nothing is wrong; try again next frame.
+    Skipped,
+    /// The surface is gone for good: detach it and attach a new one.
+    SurfaceLost,
+}
+
+/// A surface's swapchain and the buffers a frame is rasterised through.
+#[derive(Default)]
+pub struct SurfacePresenter {
+    // Dropped first, by declaration order: the swapchain goes before anything else of the map does.
+    surface: Option<wgpu::Surface<'static>>,
+    /// The format and modes negotiated at attach; its size is the last one asked for.
+    config: Option<wgpu::SurfaceConfiguration>,
+    /// True once `config` has been applied at its current, non-zero size.
+    configured: bool,
+    samples: Option<SampleBuffers>,
+    suspended: bool,
+}
+
+/// The format frames are rendered in, and the format the swapchain is
+/// configured with when the two differ.
+///
+/// An sRGB swapchain format is taken as is. A surface that only offers a
+/// linear format (common on GLES) is given an sRGB view where the backend
+/// supports one; failing that the renderer targets the linear format and
+/// encodes in the shader.
+fn negotiate(formats: &[wgpu::TextureFormat], srgb_views: bool) -> Option<(wgpu::TextureFormat, wgpu::TextureFormat)> {
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+    if let Some(&srgb) = [Bgra8UnormSrgb, Rgba8UnormSrgb].iter().find(|f| formats.contains(f)) {
+        return Some((srgb, srgb));
+    }
+    let linear = *[Bgra8Unorm, Rgba8Unorm].iter().find(|f| formats.contains(f))?;
+    Some((linear, if srgb_views { linear.add_srgb_suffix() } else { linear }))
+}
+
+impl SurfacePresenter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.surface.is_some()
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// The format a [`Renderer`] must be built for to draw to the attached surface.
+    pub fn format(&self) -> Option<wgpu::TextureFormat> {
+        self.config.as_ref().map(|config| config.view_formats.first().copied().unwrap_or(config.format))
+    }
+
+    /// Takes over `surface`, which must come from `gpu.instance`, replacing
+    /// any surface attached before. Returns the format to build the
+    /// [`Renderer`] for. A zero width or height is accepted: the swapchain
+    /// is configured by the first [`resize`](Self::resize) that has an area.
+    pub fn attach_surface(&mut self, gpu: &Gpu, surface: wgpu::Surface<'static>, width_px: u32, height_px: u32) -> Result<wgpu::TextureFormat, RenderError> {
+        self.detach_surface(gpu);
+        let capabilities = surface.get_capabilities(&gpu.adapter);
+        let srgb_views = gpu.downlevel.flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+        let (format, view_format) = negotiate(&capabilities.formats, srgb_views)
+            .ok_or_else(|| RenderError::Surface(format!("no 8-bit RGBA or BGRA format among {:?}", capabilities.formats)))?;
+        let alpha_mode = if capabilities.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            capabilities.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        };
+        self.config = Some(wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: 0,
+            height: 0,
+            // Vsync, on every backend: the display link paces the frames.
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: if view_format == format { Vec::new() } else { vec![view_format] },
+        });
+        self.surface = Some(surface);
+        self.resize(gpu, width_px, height_px)?;
+        Ok(view_format)
+    }
+
+    /// Reconfigures the swapchain for a new size in physical pixels. A zero
+    /// width or height (a view before layout) parks the surface: frames are
+    /// skipped until it has an area again.
+    pub fn resize(&mut self, gpu: &Gpu, width_px: u32, height_px: u32) -> Result<(), RenderError> {
+        let (Some(surface), Some(config)) = (&self.surface, &mut self.config) else { return Ok(()) };
+        let limit = gpu.limits.max_texture_dimension_2d;
+        (config.width, config.height) = (width_px.min(limit), height_px.min(limit));
+        self.configured = false;
+        if config.width == 0 || config.height == 0 || self.suspended {
+            return Ok(());
+        }
+        gpu.validated(|| surface.configure(&gpu.device, config))?;
+        self.configured = true;
+        Ok(())
+    }
+
+    /// Stops (or resumes) drawing. Suspending waits for the GPU to finish
+    /// what was submitted: call it from the host's "will resign active"
+    /// handler and return from that handler only after it has.
+    pub fn set_suspended(&mut self, gpu: &Gpu, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if suspended {
+            gpu.wait_idle();
+        } else if let Some((width, height)) = self.config.as_ref().map(|config| (config.width, config.height)) {
+            // A swapchain sized while suspended, or invalidated in the background, is set up afresh.
+            let _ = self.resize(gpu, width, height);
+        }
+    }
+
+    /// Lets go of the surface: waits for the GPU, then destroys the
+    /// swapchain and the sample buffers. Safe to call with nothing attached.
+    /// The host's window may be released as soon as this returns.
+    pub fn detach_surface(&mut self, gpu: &Gpu) {
+        if self.surface.is_none() {
+            return;
+        }
+        gpu.wait_idle();
+        self.surface = None;
+        self.config = None;
+        self.configured = false;
+        self.samples = None;
+    }
+
+    /// Draws `frame` to the surface and presents it.
+    pub fn render_to_surface(&mut self, gpu: &Gpu, renderer: &mut Renderer, frame: &FrameSnapshot) -> (FrameStatus, FrameStats) {
+        let skipped = (FrameStatus::Skipped, FrameStats::default());
+        let Some(format) = self.format().filter(|format| *format == renderer.format()) else { return skipped };
+        let (Some(surface), Some(config)) = (&self.surface, &self.config) else { return skipped };
+        if self.suspended || !self.configured {
+            return skipped;
+        }
+        let mut acquired = surface.get_current_texture();
+        if matches!(acquired, wgpu::CurrentSurfaceTexture::Outdated) {
+            // The window changed under the swapchain (a rotation): set it up again and retry once.
+            surface.configure(&gpu.device, config);
+            acquired = surface.get_current_texture();
+        }
+        let (texture, suboptimal) = match acquired {
+            wgpu::CurrentSurfaceTexture::Success(texture) => (texture, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => (texture, true),
+            wgpu::CurrentSurfaceTexture::Lost => return (FrameStatus::SurfaceLost, FrameStats::default()),
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Outdated
+            | wgpu::CurrentSurfaceTexture::Validation => return skipped,
+        };
+        let sample_count = renderer.options().sample_count;
+        if !self.samples.as_ref().is_some_and(|s| s.fits(config.width, config.height, format, sample_count)) {
+            self.samples = Some(SampleBuffers::new(gpu, config.width, config.height, format, sample_count));
+        }
+        let samples = self.samples.as_ref().expect("sample buffers were just made");
+        let color = texture.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
+        let stats = renderer.render_into(gpu, frame, &FrameTarget { color: &color, samples });
+        texture.present();
+        if suboptimal {
+            surface.configure(&gpu.device, config);
+        }
+        (FrameStatus::Presented, stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float, Rgba8Unorm, Rgba8UnormSrgb};
+
+    #[test]
+    fn the_swapchain_format_is_srgb_whenever_the_surface_can_show_it() {
+        // A CAMetalLayer: BGRA only.
+        assert_eq!(negotiate(&[Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float], true), Some((Bgra8UnormSrgb, Bgra8UnormSrgb)));
+        // Vulkan on Android usually leads with RGBA.
+        assert_eq!(negotiate(&[Rgba8Unorm, Rgba8UnormSrgb], true), Some((Rgba8UnormSrgb, Rgba8UnormSrgb)));
+        // A linear-only surface gets an sRGB view where the backend has one …
+        assert_eq!(negotiate(&[Rgba8Unorm], true), Some((Rgba8Unorm, Rgba8UnormSrgb)));
+        assert_eq!(negotiate(&[Bgra8Unorm], true), Some((Bgra8Unorm, Bgra8UnormSrgb)));
+        // … and is drawn to directly, the shader encoding, where it has not.
+        assert_eq!(negotiate(&[Rgba8Unorm], false), Some((Rgba8Unorm, Rgba8Unorm)));
+        assert_eq!(negotiate(&[Rgba16Float], true), None);
+        assert_eq!(negotiate(&[], true), None);
+    }
+
+    #[test]
+    fn a_presenter_with_no_surface_reports_nothing_attached() {
+        let presenter = SurfacePresenter::new();
+        assert!(!presenter.is_attached() && !presenter.is_suspended());
+        assert_eq!(presenter.format(), None);
+    }
+}

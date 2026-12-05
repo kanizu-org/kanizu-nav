@@ -1,0 +1,584 @@
+//! One map view: a scene and its camera, the surface it is drawn to, and the
+//! session it mirrors.
+//!
+//! A [`Map`] shares its package's decoded [`SceneAssets`] and reads the
+//! session through a [`MapBridge`], so creating one costs neither a second
+//! decode nor a wait on the session's lock. Everything it reports is in
+//! logical points; physical pixels only size the swapchain.
+//!
+//! The frame loop is [`Map::render_frame`]: it applies what the session
+//! published, advances the animations, projects the labels and the
+//! traveller's position, draws when a surface is attached, and says how soon
+//! the host should ask again. With no surface it does all of that except
+//! draw, which is also how it is tested without a GPU.
+
+use std::sync::{Arc, OnceLock};
+
+use knz_core::package::poi::PoiIdx;
+use knz_core::routing::{Fence, Route};
+use knz_core::LoadedPackage;
+use knz_position::Tier;
+use knz_render::{FrameStatus, Gpu, GpuOptions, RenderError, Renderer, RendererOptions, SurfacePresenter};
+use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, VisibleLabel};
+use knz_scene::route::RoutePath;
+use knz_scene::{CutawayMode, PickOptions, PositionAnchor, Scene, SceneAssets, UserPosition, ViewMode, Viewport};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::api::{parse, ApiError, Package};
+use crate::bridge::{BridgeEstimate, MapBridge};
+
+/// How soon the host should call [`Map::render_frame`] again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pacing {
+    /// Nothing moves: pause the display link until the next input.
+    Idle = 0,
+    /// Only the route chevrons flow, or a frame is still owed: 30 fps is plenty.
+    Slow = 1,
+    /// The camera or a storey is animating: every refresh.
+    Full = 2,
+}
+
+/// The traveller's position for one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FramePosition {
+    pub anchor: PositionAnchor,
+    /// The estimate's sequence number: unchanged means the dot only moved with the camera.
+    pub seq: u64,
+    pub tier: Tier,
+    pub floor_locked: bool,
+    /// 1-sigma horizontal uncertainty, metres.
+    pub accuracy_m: f32,
+}
+
+/// What one call to [`Map::render_frame`] did and found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub status: FrameStatus,
+    pub pacing: Pacing,
+    /// Index of the active storey, bottom-up.
+    pub active_floor: usize,
+    pub view_mode: ViewMode,
+    /// The session's fence, or this map's own package at overlay revision 0
+    /// without a session. A `package_generation` other than the map's means
+    /// the session moved on to another package: build a new map for it.
+    pub fence: Fence,
+    pub position: Option<FramePosition>,
+}
+
+/// One label to draw this frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameLabel {
+    /// Index into the catalog `map.labels_catalog` returns.
+    pub label_id: u32,
+    pub x_pt: f32,
+    pub y_pt: f32,
+    pub depth: f32,
+    pub tier: u8,
+    /// The label of the POI last selected by `map.pick` or `map.focus_poi`.
+    pub selected: bool,
+    /// A storey's name tag rather than a POI.
+    pub floor_tag: bool,
+}
+
+impl From<RenderError> for ApiError {
+    fn from(error: RenderError) -> Self {
+        let code = match &error {
+            RenderError::NoAdapter(_) => "gpu_unavailable",
+            RenderError::Device(_) => "gpu_device_failed",
+            RenderError::Validation(_) => "gpu_validation",
+            RenderError::Surface(_) => "surface_unusable",
+            RenderError::Readback(_) | RenderError::Io(_) => "render_failed",
+        };
+        Self::new(code, error.to_string())
+    }
+}
+
+/// One instance for the life of the process. Creating and destroying
+/// instances from several threads at once races inside some Vulkan loaders;
+/// maps come and go with their views, the instance does not.
+fn instance() -> &'static wgpu::Instance {
+    static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+    INSTANCE.get_or_init(|| Gpu::instance(backends()))
+}
+
+/// Vulkan or Metal first, GLES for the Android devices without a usable Vulkan driver.
+fn backends() -> wgpu::Backends {
+    wgpu::Backends::PRIMARY | wgpu::Backends::GL
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickCall {
+    x_pt: f32,
+    y_pt: f32,
+    /// Highlight what was hit (and clear the highlight on a miss).
+    #[serde(default)]
+    select: bool,
+    hit_radius_pt: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FloorCall {
+    level_id: Option<String>,
+    floor: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeCall {
+    mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExplodeCall {
+    factor: f32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FocusCall {
+    poi_id: String,
+    #[serde(default)]
+    select: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MotionCall {
+    reduced: bool,
+}
+
+fn invalid(message: impl Into<String>) -> ApiError {
+    ApiError::new("invalid_request", message)
+}
+
+/// A map of one package. See the module documentation.
+pub struct Map {
+    // Declaration order is drop order: the swapchain goes before the pipelines, the device last.
+    presenter: SurfacePresenter,
+    renderer: Option<Renderer>,
+    gpu: Option<Gpu>,
+    scene: Scene,
+    assets: Arc<SceneAssets>,
+    package: Arc<LoadedPackage>,
+    bridge: Option<MapBridge>,
+    /// The bridge revision already applied to the scene.
+    seen_revision: Option<u64>,
+    fence: Fence,
+    route: Option<Arc<Route>>,
+    estimate: Option<BridgeEstimate>,
+    /// The first valid viewport frames the station; later ones leave the view where the traveller put it.
+    framed: bool,
+    suspended: bool,
+    /// Something changed since the last frame that reached the screen.
+    dirty: bool,
+    selected_poi: Option<PoiIdx>,
+    label_options: LabelOptions,
+    scratch: LabelScratch,
+    visible: Vec<VisibleLabel>,
+}
+
+impl Map {
+    /// A map of `package`, mirroring the session behind `bridge` when there
+    /// is one. Decodes the package's scene unless a map of it was made before.
+    pub fn new(package: &Package, bridge: Option<MapBridge>) -> Result<Self, ApiError> {
+        let assets = package.scene_assets()?;
+        let core = package.core().clone();
+        Ok(Self {
+            presenter: SurfacePresenter::new(),
+            renderer: None,
+            gpu: None,
+            // A placeholder size: nothing is framed or drawn before `set_viewport`.
+            scene: Scene::new(assets.clone(), 390, 844),
+            assets,
+            fence: Fence { package_generation: core.generation(), overlay_revision: 0 },
+            package: core,
+            bridge,
+            seen_revision: None,
+            route: None,
+            estimate: None,
+            framed: false,
+            suspended: false,
+            dirty: true,
+            selected_poi: None,
+            label_options: LabelOptions::default(),
+            scratch: LabelScratch::default(),
+            visible: Vec::new(),
+        })
+    }
+
+    pub fn package_generation(&self) -> u64 {
+        self.package.generation()
+    }
+
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    pub fn is_surface_attached(&self) -> bool {
+        self.presenter.is_attached()
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Adopts the view's size in physical pixels, its density, and the
+    /// logical padding other UI covers (a bottom sheet, a search bar). An
+    /// invalid viewport — a zero or non-finite scale, a non-finite or
+    /// negative padding — changes nothing and is an error.
+    pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), ApiError> {
+        if !self.scene.set_viewport(viewport) {
+            return Err(ApiError::new("invalid_argument", "the viewport needs a finite positive scale_factor and finite non-negative padding"));
+        }
+        if !self.framed && viewport.width_px > 0 && viewport.height_px > 0 {
+            self.scene.frame_station();
+            self.scene.settle();
+            self.framed = true;
+        }
+        self.dirty = true;
+        match &self.gpu {
+            Some(gpu) => Ok(self.presenter.resize(gpu, viewport.width_px, viewport.height_px)?),
+            None => Ok(()),
+        }
+    }
+
+    /// Takes over a surface: `create` makes it on the instance it is handed,
+    /// from whatever raw handle the host supplied. Replaces a surface
+    /// attached before. The device, the pipelines and the uploaded meshes
+    /// are made on the first attach and kept across detaches.
+    pub fn attach_surface(&mut self, create: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, ApiError>) -> Result<(), ApiError> {
+        self.detach_surface();
+        let surface = create(instance())?;
+        let gpu = match &mut self.gpu {
+            Some(gpu) => gpu,
+            empty => empty.insert(Gpu::for_surface(instance(), &surface, &GpuOptions { backends: backends(), ..GpuOptions::default() })?),
+        };
+        // Before the swapchain exists: attaching in the background configures nothing until the app is active again.
+        self.presenter.set_suspended(gpu, self.suspended);
+        let viewport = self.scene.viewport();
+        let format = self.presenter.attach_surface(gpu, surface, viewport.width_px, viewport.height_px)?;
+        if self.renderer.as_ref().is_none_or(|renderer| renderer.format() != format) {
+            let assets = &self.assets;
+            let built = gpu.validated(|| {
+                let mut renderer = Renderer::new(gpu, format, RendererOptions::default());
+                renderer.upload(gpu, assets);
+                renderer
+            });
+            match built {
+                Ok(renderer) => self.renderer = Some(renderer),
+                Err(error) => {
+                    self.presenter.detach_surface(gpu);
+                    return Err(error.into());
+                }
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Stops drawing while the app is in the background, and resumes it.
+    /// Suspending returns only once the GPU has finished what was submitted.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+        self.dirty |= !suspended;
+        if let Some(gpu) = &self.gpu {
+            self.presenter.set_suspended(gpu, suspended);
+        }
+    }
+
+    /// Lets go of the surface, synchronously: when this returns the GPU is
+    /// idle and the swapchain is gone, so the host may release its window.
+    /// Does nothing when no surface is attached.
+    pub fn detach_surface(&mut self) {
+        if let Some(gpu) = &self.gpu {
+            self.presenter.detach_surface(gpu);
+        }
+    }
+
+    /// One step of a touch gesture, in logical points and radians; see
+    /// [`Camera::gesture`](knz_scene::camera::Camera::gesture). A step with
+    /// any non-finite value, or a zoom factor that is not positive, is ignored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gesture(&mut self, cx_pt: f32, cy_pt: f32, pan_dx_pt: f32, pan_dy_pt: f32, zoom_factor: f32, d_azimuth_rad: f32, d_tilt_rad: f32) {
+        self.scene.camera_mut().gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
+        self.dirty = true;
+    }
+
+    /// Applies what the session published since the last frame.
+    fn sync_bridge(&mut self) {
+        let Some(bridge) = &self.bridge else { return };
+        // Copied out under the read lock; the route conversion below runs after it is released.
+        let (fence, route, progress_m, estimate) = {
+            let state = bridge.read();
+            if self.seen_revision == Some(state.revision) {
+                return;
+            }
+            self.seen_revision = Some(state.revision);
+            (state.fence, state.route.clone(), state.route_progress_m, state.estimate)
+        };
+        self.fence = fence;
+        // Node indices and coordinates of another package generation mean nothing in this one.
+        let ours = fence.package_generation == self.package.generation();
+        let (route, estimate) = if ours { (route, estimate) } else { (None, None) };
+        let same_route = match (&self.route, &route) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_route {
+            self.scene.set_route(route.as_deref().map(|route| RoutePath::from_route(route, &self.package)));
+            self.route = route;
+        }
+        if self.route.is_some() {
+            self.scene.set_route_progress(progress_m);
+        }
+        self.estimate = estimate;
+        self.dirty = true;
+    }
+
+    fn position(&self) -> Option<FramePosition> {
+        let e = self.estimate?;
+        let anchor = self.scene.project_position(&UserPosition { enu: e.xyz, level: e.level, accuracy_m: e.accuracy_m, heading_deg: e.heading_deg })?;
+        Some(FramePosition {
+            anchor,
+            seq: e.seq,
+            tier: e.tier,
+            floor_locked: e.floor_locked,
+            accuracy_m: if e.accuracy_m.is_finite() { e.accuracy_m } else { 0.0 },
+        })
+    }
+
+    /// Advances the map by `dt_s` seconds and draws it. See the module
+    /// documentation; the labels of the frame are in
+    /// [`frame_labels`](Self::frame_labels) until the next call.
+    pub fn render_frame(&mut self, dt_s: f32) -> Frame {
+        self.sync_bridge();
+        let animating = self.scene.tick(dt_s);
+        self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
+        let position = self.position();
+
+        let mut status = FrameStatus::Skipped;
+        if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
+            let frame = self.scene.snapshot();
+            status = self.presenter.render_to_surface(gpu, renderer, &frame).0;
+        }
+        if status == FrameStatus::Presented {
+            self.dirty = false;
+        }
+        let viewport = self.scene.viewport();
+        let can_draw = self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
+        let pacing = if self.suspended {
+            Pacing::Idle
+        } else if animating {
+            Pacing::Full
+        } else if self.scene.route_flows() || (self.dirty && can_draw && status != FrameStatus::SurfaceLost) {
+            Pacing::Slow
+        } else {
+            Pacing::Idle
+        };
+        Frame { status, pacing, active_floor: self.scene.active_floor(), view_mode: self.scene.mode(), fence: self.fence, position }
+    }
+
+    /// The labels on show in the last frame, most important first: a caller
+    /// with room for only some of them keeps the head of the list.
+    pub fn frame_labels(&self) -> impl ExactSizeIterator<Item = FrameLabel> + '_ {
+        self.visible.iter().map(|label| {
+            let kind = self.assets.labels[label.source as usize].kind;
+            FrameLabel {
+                label_id: label.source,
+                x_pt: label.x,
+                y_pt: label.y,
+                depth: label.depth,
+                tier: label.tier,
+                selected: matches!(kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi),
+                floor_tag: matches!(kind, LabelKind::Floor(_)),
+            }
+        })
+    }
+
+    fn level_id(&self, floor: usize) -> Option<&str> {
+        self.assets.floors.get(floor).map(|f| self.package.levels().get(f.level).level_id.as_str())
+    }
+
+    /// `{package_generation, label_count, view}`: what a host needs to set up its overlay.
+    pub fn describe(&self) -> Value {
+        json!({ "package_generation": self.package.generation(), "label_count": self.assets.labels.len(), "view": self.view_json() })
+    }
+
+    fn view_json(&self) -> Value {
+        let floor = self.scene.active_floor();
+        json!({
+            "active_floor": floor,
+            "level_id": self.level_id(floor),
+            "mode": match self.scene.mode() { ViewMode::Plan2d => "plan_2d", ViewMode::Oblique3d => "oblique_3d" },
+            "cutaway": match self.scene.cutaway_mode() { CutawayMode::Cutaway => "cutaway", CutawayMode::Ghost => "ghost" },
+            "explode": self.scene.explode(),
+            "reduced_motion": self.scene.reduced_motion(),
+        })
+    }
+
+    fn pick(&mut self, call: &PickCall) -> Value {
+        let mut options = PickOptions { labels: self.label_options, ..PickOptions::default() };
+        if let Some(radius) = call.hit_radius_pt.filter(|r| r.is_finite() && *r >= 0.0) {
+            options.hit_radius_pt = radius;
+        }
+        let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() { self.scene.pick_with(call.x_pt, call.y_pt, &options) } else { None };
+        if call.select {
+            self.selected_poi = hit.as_ref().and_then(|h| h.poi_id.as_deref()).and_then(|id| self.package.pois().index_of(id));
+            // The highlighted polygon: the one under the tap, else the one the tapped POI names.
+            let unit = hit.as_ref().and_then(|h| h.unit_id.clone()).or_else(|| self.selected_poi.and_then(|poi| self.package.pois().get(poi).unit_id.clone()));
+            self.scene.select_unit(unit.as_deref());
+        }
+        json!({ "hit": hit.map(|h| json!({
+            "floor": h.floor,
+            "level_id": self.package.levels().get(h.level).level_id,
+            "unit_id": h.unit_id,
+            "poi_id": h.poi_id,
+            "enu": h.enu,
+        })) })
+    }
+
+    fn set_floor(&mut self, call: &FloorCall) -> Result<(), ApiError> {
+        let floor = match (&call.level_id, call.floor) {
+            (Some(id), None) => {
+                let level = self.package.levels().index_of(id).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} is not in this package")))?;
+                self.assets.floor_of_level(level).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} has no floor mesh")))?
+            }
+            (None, Some(floor)) => floor,
+            _ => return Err(invalid("give exactly one of level_id and floor")),
+        };
+        if !self.scene.set_active_floor(floor) {
+            return Err(ApiError::new("unknown_level", format!("floor {floor} is not in this package")));
+        }
+        Ok(())
+    }
+
+    fn labels_catalog(&self) -> Value {
+        let (levels, pois) = (self.package.levels(), self.package.pois());
+        let labels: Vec<Value> = self
+            .assets
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(label_id, source)| {
+                let floor = self.assets.floors.get(source.floor);
+                let mut out = json!({ "label_id": label_id, "floor": source.floor, "tier": source.tier });
+                match source.kind {
+                    LabelKind::Poi(index) => {
+                        let poi = pois.get(index);
+                        out["kind"] = json!("poi");
+                        out["poi_id"] = json!(poi.id);
+                        out["level_id"] = json!(levels.get(poi.level).level_id);
+                        out["name"] = json!(poi.name);
+                        out["category"] = json!(poi.category);
+                        out["icon_id"] = json!(poi.icon_id);
+                        out["accessible"] = json!(poi.accessible);
+                    }
+                    LabelKind::Floor(_) => {
+                        out["kind"] = json!("floor");
+                        out["level_id"] = json!(floor.map(|f| levels.get(f.level).level_id.as_str()));
+                        out["name"] = json!(floor.map(|f| json!({ "ja": f.short_name, "en": f.short_name })));
+                    }
+                }
+                out
+            })
+            .collect();
+        json!({ "package_generation": self.package.generation(), "labels": labels })
+    }
+
+    /// Dispatches one low-frequency call. `payload` is the method's JSON request.
+    ///
+    /// | Method | Payload | Result |
+    /// |---|---|---|
+    /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}` |
+    /// | `map.set_floor` | `{level_id \| floor}` | view state |
+    /// | `map.set_mode` | `{mode: "plan_2d" \| "oblique_3d"}` | view state |
+    /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` | view state |
+    /// | `map.set_explode` | `{factor}` (clamped to 1–4) | view state |
+    /// | `map.set_reduced_motion` | `{reduced}` | view state |
+    /// | `map.frame_station` | — | view state |
+    /// | `map.frame_route` | — | `{framed}`: false without an active route |
+    /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label |
+    /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
+    ///
+    /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion}`.
+    pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
+        let out = match method {
+            "map.pick" => {
+                let call: PickCall = parse(payload)?;
+                self.pick(&call)
+            }
+            "map.set_floor" => {
+                self.set_floor(&parse(payload)?)?;
+                self.view_json()
+            }
+            "map.set_mode" => {
+                let call: ModeCall = parse(payload)?;
+                self.scene.set_mode(match call.mode.as_str() {
+                    "plan_2d" => ViewMode::Plan2d,
+                    "oblique_3d" => ViewMode::Oblique3d,
+                    other => return Err(invalid(format!("unknown view mode {other:?}"))),
+                });
+                self.view_json()
+            }
+            "map.set_cutaway" => {
+                let call: ModeCall = parse(payload)?;
+                self.scene.set_cutaway_mode(match call.mode.as_str() {
+                    "cutaway" => CutawayMode::Cutaway,
+                    "ghost" => CutawayMode::Ghost,
+                    other => return Err(invalid(format!("unknown cutaway mode {other:?}"))),
+                });
+                self.view_json()
+            }
+            "map.set_explode" => {
+                let call: ExplodeCall = parse(payload)?;
+                if !call.factor.is_finite() {
+                    return Err(invalid("factor must be finite"));
+                }
+                self.scene.set_explode(call.factor);
+                self.view_json()
+            }
+            "map.set_reduced_motion" => {
+                let call: MotionCall = parse(payload)?;
+                self.scene.set_reduced_motion(call.reduced);
+                self.view_json()
+            }
+            "map.frame_station" => {
+                self.scene.frame_station();
+                self.view_json()
+            }
+            "map.frame_route" => {
+                // A route planned since the last frame is framed too.
+                self.sync_bridge();
+                self.scene.frame_route();
+                json!({ "framed": self.scene.route().is_some() })
+            }
+            "map.focus_poi" => {
+                let call: FocusCall = parse(payload)?;
+                let pois = self.package.pois();
+                let poi = pois.index_of(&call.poi_id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {:?} is not in this package", call.poi_id)))?;
+                let focused = self.scene.focus_poi(poi);
+                if call.select {
+                    self.selected_poi = Some(poi);
+                    self.scene.select_unit(pois.get(poi).unit_id.as_deref());
+                }
+                json!({ "focused": focused })
+            }
+            "map.labels_catalog" => self.labels_catalog(),
+            other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
+        };
+        self.dirty = true;
+        Ok(out.to_string())
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        // The swapchain must not outlive work still queued against it.
+        self.detach_surface();
+    }
+}

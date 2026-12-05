@@ -93,6 +93,12 @@ impl RouteTracker {
         self.off_route_streak = 0;
     }
 
+    /// Metres walked along the route as of the last [`update`](Self::update);
+    /// zero after a [`reset`](Self::reset).
+    pub fn progress_m(&self) -> f64 {
+        self.progress_m
+    }
+
     pub fn update(&mut self, route: &GuidedRoute, levels: &Levels, fix: Observation) -> Progress {
         let total_m = route.cumulative_m.last().copied().unwrap_or(0.0);
         let floor_matches = |level: LevelIdx| fix.level.is_none_or(|observed| levels.same_floor(observed, level));

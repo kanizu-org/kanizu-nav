@@ -1,25 +1,88 @@
 #!/usr/bin/env sh
-# ADR-01 gate: the stripped release static library stays under 6 MB.
+# ADR-01 gate: the size of the linked, stripped `knz-ffi` library, per feature set.
 #
-#   crates/knz-ffi/size-gate.sh                    # C ABI only (default features)
-#   crates/knz-ffi/size-gate.sh --features uniffi  # with the Swift/Kotlin scaffolding
+#   variant         features           budget (bytes)
+#   core            (default: c-abi)   <= 2 000 000
+#   uniffi          uniffi             <= 2 000 000
+#   render          render             <  6 000 000
+#   render-uniffi   render,uniffi      <  6 000 000
 #
-# Extra arguments go to `cargo build`. Builds for the host; cross targets
-# are measured the same way on their own `libknz_ffi.a`.
+#   crates/knz-ffi/size-gate.sh                 # all four
+#   crates/knz-ffi/size-gate.sh core render     # only these
+#   KNZ_TARGET=aarch64-linux-android crates/knz-ffi/size-gate.sh
+#
+# What is measured is the shared library a client actually ships
+# (`libknz_ffi.so`, or `.dylib`), after `strip`: the linker has dropped what
+# nothing references, so the number is what the app's download grows by. The
+# static library is printed for information only. It holds every object file
+# of every dependency before the linker has seen any of them, and says little
+# about what reaches the app.
+#
+# Builds for the host unless KNZ_TARGET names a triple; cross builds need
+# that target's linker and `STRIP` set to its strip.
+#
+# A host has no CAMetalLayer or ANativeWindow to attach, so in a plain host
+# build nothing reaches the renderer and the linker removes it: the `render`
+# variants would weigh about half of what a phone ships. Off Android and
+# Apple targets they are therefore built with `--cfg knz_size_gate`, which
+# keeps the attach path linked (see `src/c_abi/map.rs`). The host number then
+# carries the Vulkan and GLES backends, as an Android build does.
 set -eu
 
 cd "$(dirname "$0")/../.."
-limit=${KNZ_SIZE_LIMIT_BYTES:-6000000}
-
-cargo build --release -p knz-ffi "$@"
+strip_tool=${STRIP:-strip}
 
 target_dir=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-stripped=$(mktemp)
-trap 'rm -f "$stripped"' EXIT
-cp "$target_dir/release/libknz_ffi.a" "$stripped"
-"${STRIP:-strip}" --strip-debug "$stripped"
+out_dir=$target_dir/${KNZ_TARGET:+$KNZ_TARGET/}release
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
 
-bytes=$(wc -c <"$stripped")
-echo "libknz_ffi.a: $bytes bytes stripped (limit $limit)"
-size -t "$stripped" | tail -n 1 | awk '{ print "linked code + data: " $1 + $2 " bytes" }'
-[ "$bytes" -lt "$limit" ]
+stripped_size() { # <file> [strip flags]
+    file=$1
+    shift
+    cp "$file" "$scratch/lib"
+    "$strip_tool" "$@" "$scratch/lib"
+    wc -c <"$scratch/lib" | tr -d ' '
+}
+
+failed=0
+gate() { # <variant> <features> <limit> <inclusive: 1|0>
+    variant=$1 features=$2 limit=$3 inclusive=$4
+    probe=
+    case "$features:${KNZ_TARGET:-host}" in
+        render*:*android* | render*:*apple*) ;;
+        render*) probe=1 ;;
+    esac
+    # shellcheck disable=SC2086
+    cargo rustc --release -p knz-ffi --lib ${KNZ_TARGET:+--target "$KNZ_TARGET"} ${features:+--features "$features"} ${probe:+-- --cfg knz_size_gate} >&2
+
+    shared=
+    for candidate in "$out_dir/libknz_ffi.so" "$out_dir/libknz_ffi.dylib"; do
+        [ -f "$candidate" ] && shared=$candidate
+    done
+    [ -n "$shared" ] || { echo "$variant: no shared library in $out_dir" >&2; exit 2; }
+
+    linked=$(stripped_size "$shared")
+    archive=$(stripped_size "$out_dir/libknz_ffi.a" --strip-debug)
+    if [ "$inclusive" = 1 ]; then
+        relation="<=" verdict=$([ "$linked" -le "$limit" ] && echo PASS || echo FAIL)
+    else
+        relation="<" verdict=$([ "$linked" -lt "$limit" ] && echo PASS || echo FAIL)
+    fi
+    printf '%-14s linked %9d bytes  %s %9d  %s   (static archive, info only: %d bytes)\n' "$variant" "$linked" "$relation" "$limit" "$verdict" "$archive"
+    [ "$verdict" = PASS ] || failed=1
+}
+
+core_limit=${KNZ_CORE_LIMIT_BYTES:-2000000}
+render_limit=${KNZ_RENDER_LIMIT_BYTES:-6000000}
+[ $# -gt 0 ] || set -- core uniffi render render-uniffi
+for variant in "$@"; do
+    case $variant in
+        core) gate core "" "$core_limit" 1 ;;
+        uniffi) gate uniffi uniffi "$core_limit" 1 ;;
+        render) gate render render "$render_limit" 0 ;;
+        render-uniffi) gate render-uniffi render,uniffi "$render_limit" 0 ;;
+        *) echo "unknown variant '$variant' (core, uniffi, render, render-uniffi)" >&2; exit 2 ;;
+    esac
+done
+exit "$failed"

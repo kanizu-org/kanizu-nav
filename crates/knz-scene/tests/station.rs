@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use knz_scene::assets::CirculationSource;
-use knz_scene::labels::{LabelKind, LabelOptions};
+use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch};
 use knz_scene::math::Vec3;
 use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
 use knz_scene::route::PinKind;
 use knz_scene::scene::{FloorState, NO_HIGHLIGHT};
 use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_TICKET_OFFICE};
-use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
+use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, UserPosition, ViewMode, Viewport};
 
 const B1: usize = 0;
 const F1: usize = 1;
@@ -545,7 +545,7 @@ fn label_anchors_follow_floor_visibility_and_declutter() {
     assert!(shown_pois >= 3, "{shown_pois} POI labels survived");
     // No two visible labels overlap.
     let boxes: Vec<_> = anchors.iter().filter(|a| a.visible).collect();
-    let [w, h] = LabelOptions::default().box_px;
+    let [w, h] = LabelOptions::default().box_pt;
     for (i, a) in boxes.iter().enumerate() {
         for b in &boxes[i + 1..] {
             assert!((a.x - b.x).abs() >= w - 0.01 || (a.y - b.y).abs() >= h - 0.01, "{a:?} overlaps {b:?}");
@@ -634,4 +634,193 @@ fn frame_snapshots_are_plain_shareable_data() {
         let c = scene.assets().palette.backdrop.linear();
         [c[0], c[1], c[2], 1.0]
     });
+}
+
+/// Where a POI's label is drawn, in points.
+fn label_point(scene: &Scene, pkg: &knz_core::LoadedPackage, poi_id: &str) -> Option<(f32, f32)> {
+    let poi = pkg.pois().index_of(poi_id).unwrap();
+    let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+    scene.visible_labels(&LabelOptions::default(), &mut scratch, &mut visible);
+    visible.iter().find(|v| scene.assets().labels[v.source as usize].kind == LabelKind::Poi(poi)).map(|v| (v.x, v.y))
+}
+
+#[test]
+fn taps_resolve_point_pois_and_the_poi_that_names_a_unit() {
+    let options = StationOptions::v1_2();
+    let pkg = open_station(&options);
+    let mut scene = Scene::new(assets(&options), 1280, 800);
+    scene.frame_station();
+    scene.settle();
+
+    // A point POI (a ticket gate has no room of its own): the label is the target.
+    let (x, y) = label_point(&scene, &pkg, "poi-gate").expect("the gate is a landmark: always labelled");
+    let hit = scene.pick(x + 9.0, y - 7.0).expect("a tap beside the label");
+    assert_eq!(hit.poi_id.as_deref(), Some("poi-gate"));
+    assert_eq!(hit.floor, F1);
+    // Out of reach of every label, on the open concourse: the polygon answers, and no POI names it.
+    let hit = scene.pick_with(x + 9.0, y - 7.0, &PickOptions { hit_radius_pt: 2.0, ..PickOptions::default() }).unwrap();
+    assert_eq!((hit.poi_id, hit.feature.is_some()), (None, true));
+
+    // A tenant: tapping anywhere in the room resolves to the POI that names the unit.
+    let camera = scene.snapshot().camera;
+    let corner = camera.project(Vec3::from_enu([-28.0, -38.0, 0.0]));
+    let hit = scene.pick_with(corner.x, corner.y, &PickOptions { hit_radius_pt: 4.0, ..PickOptions::default() }).unwrap();
+    assert_eq!((hit.unit_id.as_deref(), hit.poi_id.as_deref()), (Some(UNIT_TICKET_OFFICE), Some("poi-ticket-office")));
+    assert!((hit.enu[0] + 28.0).abs() < 0.1 && (hit.enu[1] + 38.0).abs() < 0.1, "the hit stays where the finger landed: {:?}", hit.enu);
+
+    // A label hanging past the edge of the station: nothing is under the tap, the POI still answers.
+    let (x, y) = label_point(&scene, &pkg, "poi-entrance-sw").expect("the entrance is a landmark");
+    let none = PickOptions { hit_radius_pt: 0.0, ..PickOptions::default() };
+    let below = (0..=22).map(|d| y + d as f32).find(|&ty| scene.pick_with(x, ty, &none).is_none()).expect("the slab ends within reach of the label");
+    let hit = scene.pick(x, below).expect("the label is within reach");
+    assert_eq!((hit.poi_id.as_deref(), hit.feature, hit.unit_id), (Some("poi-entrance-sw"), None, None));
+    assert!((hit.enu[0] + 50.0).abs() < 0.01 && (hit.enu[1] + 38.0).abs() < 0.01, "{:?}", hit.enu);
+
+    // A label that is not drawn cannot be tapped: on a cut-away storey, or non-finite input.
+    scene.set_mode(ViewMode::Oblique3d);
+    scene.set_active_floor(B1);
+    scene.frame_station();
+    scene.settle();
+    assert!(label_point(&scene, &pkg, "poi-gate").is_none());
+    let grid = (0..40 * 25).map(|i| ((i % 40) as f32 * 32.0, (i / 40) as f32 * 32.0));
+    assert!(grid.filter_map(|(x, y)| scene.pick(x, y)).all(|hit| hit.floor == B1 && hit.poi_id.as_deref() != Some("poi-gate")));
+    assert!(scene.pick(f32::NAN, 10.0).is_none() && scene.pick(10.0, f32::INFINITY).is_none());
+}
+
+#[test]
+fn the_visible_label_pass_matches_the_full_pass_on_a_station() {
+    let mut scene = scene_3d(&StationOptions::v1_2(), F3);
+    let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+    for mode in [ViewMode::Oblique3d, ViewMode::Plan2d] {
+        scene.set_mode(mode);
+        scene.frame_station();
+        scene.settle();
+        let options = LabelOptions::default();
+        let full = scene.labels(&options);
+        scene.visible_labels(&options, &mut scratch, &mut visible);
+        let mut expected: Vec<u32> = (0..full.len() as u32).filter(|&i| full[i as usize].visible).collect();
+        let mut got: Vec<u32> = visible.iter().map(|v| v.source).collect();
+        assert!(got.len() >= 3 && got.len() < full.len(), "{mode:?}: {} of {} labels drawn", got.len(), full.len());
+        // Claim order: a truncated buffer keeps landmarks and floor tags before tenants.
+        assert!(visible.windows(2).all(|w| w[0].tier <= w[1].tier));
+        got.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(got, expected, "{mode:?}");
+    }
+}
+
+#[test]
+fn points_not_pixels_drive_labels_framing_and_picking() {
+    let options = StationOptions::v1_2();
+    let build = |viewport: Viewport| {
+        let mut scene = Scene::new(assets(&options), 1, 1);
+        assert!(scene.set_viewport(viewport));
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.set_route(Some(plan_route(&open_station(&options), nodes::ENTRANCE, nodes::PLATFORM_3F)));
+        scene.frame_route();
+        scene.settle();
+        scene
+    };
+    // The same phone at 1×, 2× and 3×, a route sheet over the lower 45 %.
+    let pad = |v: Viewport| v.with_padding_pt(47.0, 0.0, 383.0, 0.0);
+    let one = build(pad(Viewport::new(393, 852)));
+    for (px, scale) in [((786, 1704), 2.0), ((1179, 2556), 3.0)] {
+        let dense = build(pad(Viewport::new(px.0, px.1).with_scale_factor(scale)));
+        assert_eq!(dense.viewport().size_pt(), [393.0, 852.0]);
+        assert_eq!(one.camera().rig(), dense.camera().rig(), "{scale}×: same framing");
+        assert_eq!(one.labels(&LabelOptions::default()), dense.labels(&LabelOptions::default()), "{scale}×: same labels, same tiers");
+        for (x, y) in [(120.0, 200.0), (196.5, 240.0), (300.0, 420.0)] {
+            assert_eq!(one.pick(x, y), dense.pick(x, y), "{scale}×: a tap at ({x}, {y}) pt");
+        }
+    }
+    // The whole route sits above the sheet.
+    let camera = one.camera().snapshot(one.explode());
+    for p in &one.route().unwrap().points {
+        let s = camera.project(Vec3::from_enu([p.enu[0], p.enu[1], p.enu[2] * one.explode()]));
+        assert!(s.y > 47.0 && s.y < 852.0 - 383.0 && s.x > 0.0 && s.x < 393.0, "{s:?} is under the sheet");
+    }
+    // Physical pixels only size the swapchain.
+    let dense = build(pad(Viewport::new(1179, 2556).with_scale_factor(3.0)));
+    assert_eq!((dense.viewport().width_px, dense.viewport().height_px), (1179, 2556));
+    assert!(!build(Viewport::new(393, 852)).set_viewport(Viewport::new(393, 852).with_scale_factor(f32::NAN)));
+}
+
+#[test]
+fn reduced_motion_freezes_the_chevron_clock() {
+    let options = StationOptions::v1_2();
+    let mut scene = scene_3d(&options, F3);
+    scene.set_route(Some(plan_route(&open_station(&options), nodes::ENTRANCE, nodes::PLATFORM_3F)));
+    assert!(scene.route_flows());
+    for _ in 0..30 {
+        scene.tick(1.0 / 60.0);
+    }
+    let flowing = scene.snapshot().time_s;
+    assert!((flowing - 0.5).abs() < 1e-3, "{flowing}");
+    scene.set_reduced_motion(true);
+    assert!(!scene.route_flows());
+    scene.set_mode(ViewMode::Plan2d);
+    for _ in 0..30 {
+        assert!(!scene.tick(1.0 / 60.0), "nothing animates under reduced motion");
+    }
+    assert_eq!(scene.snapshot().time_s, flowing, "the chevrons stand still");
+    assert!(scene.camera().is_settled());
+    // A non-finite frame time never poisons the clock.
+    scene.set_reduced_motion(false);
+    scene.tick(f32::NAN);
+    scene.tick(f32::INFINITY);
+    assert_eq!(scene.snapshot().time_s, flowing);
+}
+
+#[test]
+fn the_position_anchor_follows_the_camera_and_the_cutaway() {
+    let options = StationOptions::v1_2();
+    let pkg = open_station(&options);
+    let mut scene = Scene::new(assets(&options), 1000, 800);
+    scene.frame_station();
+    scene.settle();
+    let level_1f = pkg.levels().index_of("level-1f").unwrap();
+    let here = UserPosition { enu: [10.0, -5.0, 0.0], level: Some(level_1f), accuracy_m: 4.0, heading_deg: Some(90.0) };
+
+    // Plan view, north up: the dot is where the point projects, east is to the right.
+    let anchor = scene.project_position(&here).unwrap();
+    let camera = scene.snapshot().camera;
+    let expected = camera.project(Vec3::from_enu(here.enu));
+    assert!((anchor.x - expected.x).abs() < 0.01 && (anchor.y - expected.y).abs() < 0.01, "{anchor:?}");
+    assert!((anchor.accuracy_radius_pt - 4.0 / camera.metres_per_point()).abs() < 0.05, "{anchor:?}");
+    assert!((anchor.heading_screen_rad.unwrap() - std::f32::consts::FRAC_PI_2).abs() < 1e-3);
+    assert_eq!((anchor.floor, anchor.floor_shown, anchor.on_screen), (Some(F1), true, true));
+
+    // Rotating the map rotates the heading on screen by the same angle.
+    scene.camera_mut().gesture(500.0, 400.0, 0.0, 0.0, 1.0, 0.5, 0.0);
+    let turned = scene.project_position(&here).unwrap();
+    let delta = turned.heading_screen_rad.unwrap() - anchor.heading_screen_rad.unwrap();
+    assert!((delta.abs() - 0.5).abs() < 1e-3, "{delta}");
+    assert!((turned.accuracy_radius_pt - anchor.accuracy_radius_pt).abs() < 0.05);
+
+    // Another storey in plan: the dot keeps its place but its floor is not on show.
+    assert!(scene.set_active_floor(F3));
+    scene.settle();
+    let hidden = scene.project_position(&here).unwrap();
+    assert_eq!((hidden.floor, hidden.floor_shown), (Some(F1), false));
+    // No level, no heading, a broken accuracy, a position far off screen.
+    let bare = scene.project_position(&UserPosition { enu: [5000.0, 0.0, 0.0], level: None, accuracy_m: f32::NAN, heading_deg: None }).unwrap();
+    assert_eq!((bare.floor, bare.floor_shown, bare.on_screen, bare.heading_screen_rad, bare.accuracy_radius_pt), (None, false, false, None, 0.0));
+    assert!(scene.project_position(&UserPosition { enu: [f32::NAN, 0.0, 0.0], ..here }).is_none());
+}
+
+#[test]
+fn focusing_a_poi_switches_storey_and_centres_it_in_the_free_area() {
+    let options = StationOptions::v1_2();
+    let pkg = open_station(&options);
+    let mut scene = Scene::new(assets(&options), 1, 1);
+    assert!(scene.set_viewport(Viewport::new(786, 1704).with_scale_factor(2.0).with_padding_pt(0.0, 0.0, 400.0, 0.0)));
+    scene.set_mode(ViewMode::Oblique3d);
+    scene.settle();
+    let poi = pkg.pois().index_of("poi-platform-3").unwrap();
+    assert!(scene.focus_poi(poi));
+    scene.settle();
+    assert_eq!(scene.active_floor(), F3);
+    let (x, y) = label_point(&scene, &pkg, "poi-platform-3").expect("the focused POI is labelled");
+    assert!((x - 196.5).abs() < 12.0 && (y - (852.0 - 400.0) * 0.5).abs() < 24.0, "({x}, {y})");
+    assert!(!scene.focus_poi(9_999));
 }

@@ -27,6 +27,7 @@ use knz_render::{Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
 use knz_scene::route::RoutePath;
 use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
 
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const GATE_COLD_MS: f64 = 800.0;
 const GATE_P50_MS: f64 = 20.0;
 const GATE_P95_MS: f64 = 25.0;
@@ -148,7 +149,7 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
     let (assets, decode_ms) = timed(|| SceneAssets::from_package(&package, &SceneOptions::default()));
     let assets = Arc::new(assets?);
     report.decode_ms = decode_ms;
-    let (mut renderer, pipelines_ms) = timed(|| Renderer::new(gpu, RendererOptions::default()));
+    let (mut renderer, pipelines_ms) = timed(|| Renderer::new(gpu, FORMAT, RendererOptions::default()));
     report.pipelines_ms = pipelines_ms;
     let (upload, upload_ms) = timed(|| {
         let upload = renderer.upload(gpu, &assets);
@@ -160,7 +161,7 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
     report.floors = assets.floors.len();
     report.scene_triangles = assets.mesh_stats().triangles;
 
-    let target = Offscreen::new(gpu, width, height, renderer.options().sample_count);
+    let target = Offscreen::new(gpu, width, height, FORMAT, renderer.options().sample_count);
     let mut scene = Scene::new(assets.clone(), width, height);
     scene.set_mode(ViewMode::Oblique3d);
     // The top floor active: every storey is on show, the worst case for the GPU.
@@ -291,9 +292,9 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
     if let Some(gles) = gles {
         report.gles = Some(
             gles.validated(|| {
-                let mut renderer = Renderer::new(gles, RendererOptions::default());
+                let mut renderer = Renderer::new(gles, FORMAT, RendererOptions::default());
                 renderer.upload(gles, &assets);
-                let target = Offscreen::new(gles, width, height, renderer.options().sample_count);
+                let target = Offscreen::new(gles, width, height, FORMAT, renderer.options().sample_count);
                 let mut scene = Scene::new(assets.clone(), width, height);
                 scene.set_mode(ViewMode::Oblique3d);
                 scene.set_active_floor(assets.floors.len().saturating_sub(1));

@@ -1125,10 +1125,13 @@ version = "0.1.0"
 dependencies = [
  "knz-core",
  "knz-position",
+ "knz-render",
+ "knz-scene",
  "serde",
  "serde_json",
  "uniffi",
  "wasm-bindgen",
+ "wgpu",
 ]
 
 [[package]]

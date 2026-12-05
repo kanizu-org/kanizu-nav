@@ -19,7 +19,6 @@ pub const OVERLAY_WGSL: &str = include_str!("shaders/overlay.wgsl");
 /// Every shader module, as `(name, source)`.
 pub const SHADERS: [(&str, &str); 3] = [("mesh.wgsl", MESH_WGSL), ("shadow.wgsl", SHADOW_WGSL), ("overlay.wgsl", OVERLAY_WGSL)];
 
-pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
@@ -114,42 +113,69 @@ struct MeshSlot {
     index_count: u32,
 }
 
-/// Colour, depth and (with MSAA) multisample attachments of one size.
-pub struct Attachments {
+/// Where one frame is drawn: the single-sample view it ends up in, and the
+/// multisample colour and depth buffers it is rasterised through.
+pub(crate) struct FrameTarget<'a> {
+    pub color: &'a wgpu::TextureView,
+    pub samples: &'a SampleBuffers,
+}
+
+/// Depth and (with MSAA) multisample colour of one size and format. Their
+/// contents never outlive a frame.
+pub(crate) struct SampleBuffers {
     pub width: u32,
     pub height: u32,
-    /// The single-sample texture a frame ends up in.
-    pub color: wgpu::Texture,
-    color_view: wgpu::TextureView,
+    pub format: wgpu::TextureFormat,
+    pub sample_count: u32,
     msaa_view: Option<wgpu::TextureView>,
     depth_view: wgpu::TextureView,
 }
 
+fn texture(gpu: &Gpu, label: &str, size: (u32, u32), format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+impl SampleBuffers {
+    pub fn new(gpu: &Gpu, width: u32, height: u32, format: wgpu::TextureFormat, sample_count: u32) -> Self {
+        let (size, sample_count) = ((width.max(1), height.max(1)), sample_count.max(1));
+        let view = |t: wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let msaa_view = (sample_count > 1).then(|| view(texture(gpu, "knz msaa", size, format, sample_count, attachment)));
+        let depth_view = view(texture(gpu, "knz depth", size, DEPTH_FORMAT, sample_count, attachment));
+        Self { width: size.0, height: size.1, format, sample_count, msaa_view, depth_view }
+    }
+
+    pub fn fits(&self, width: u32, height: u32, format: wgpu::TextureFormat, sample_count: u32) -> bool {
+        (self.width, self.height, self.format, self.sample_count) == (width.max(1), height.max(1), format, sample_count.max(1))
+    }
+}
+
+/// An offscreen colour target with its sample buffers.
+pub struct Attachments {
+    pub width: u32,
+    pub height: u32,
+    pub format: wgpu::TextureFormat,
+    /// The single-sample texture a frame ends up in.
+    pub color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    samples: SampleBuffers,
+}
+
 impl Attachments {
-    pub fn new(gpu: &Gpu, width: u32, height: u32, sample_count: u32) -> Self {
-        let size = wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 };
-        let texture = |label, format, samples, usage| {
-            gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size,
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
-        let color = texture(
-            "knz target",
-            COLOR_FORMAT,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let msaa_view = (sample_count > 1).then(|| view(&texture("knz msaa", COLOR_FORMAT, sample_count, wgpu::TextureUsages::RENDER_ATTACHMENT)));
-        let depth_view = view(&texture("knz depth", DEPTH_FORMAT, sample_count, wgpu::TextureUsages::RENDER_ATTACHMENT));
-        Self { width: size.width, height: size.height, color_view: view(&color), color, msaa_view, depth_view }
+    pub fn new(gpu: &Gpu, width: u32, height: u32, format: wgpu::TextureFormat, sample_count: u32) -> Self {
+        let samples = SampleBuffers::new(gpu, width, height, format, sample_count);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+        let color = texture(gpu, "knz target", (samples.width, samples.height), format, 1, usage);
+        Self { width: samples.width, height: samples.height, format, color_view: color.create_view(&wgpu::TextureViewDescriptor::default()), color, samples }
     }
 }
 
@@ -177,6 +203,7 @@ struct RouteBuffers {
 
 pub struct Renderer {
     options: RendererOptions,
+    format: wgpu::TextureFormat,
     pipelines: Pipelines,
     draw_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
@@ -253,11 +280,12 @@ struct PipelineSpec<'a> {
     buffers: &'a [wgpu::VertexBufferLayout<'a>],
     depth: Depth,
     samples: u32,
+    format: wgpu::TextureFormat,
 }
 
 fn pipeline(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> wgpu::RenderPipeline {
     let (compare, write, constant, slope_scale) = spec.depth;
-    let targets = spec.fragment.map(|(_, blend, write_mask)| [Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend, write_mask })]);
+    let targets = spec.fragment.map(|(_, blend, write_mask)| [Some(wgpu::ColorTargetState { format: spec.format, blend, write_mask })]);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(spec.label),
         layout: Some(spec.layout),
@@ -295,8 +323,11 @@ fn pipeline(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> wgpu::RenderPipel
 }
 
 impl Renderer {
-    /// Compiles the shaders and builds every pipeline.
-    pub fn new(gpu: &Gpu, options: RendererOptions) -> Self {
+    /// Compiles the shaders and builds every pipeline for colour targets of
+    /// `format`: `Rgba8UnormSrgb` offscreen, whatever the swapchain speaks on
+    /// a surface (`Bgra8UnormSrgb` on a `CAMetalLayer`). The shaders output
+    /// linear light; a target without an sRGB encoding gets it from the shader.
+    pub fn new(gpu: &Gpu, format: wgpu::TextureFormat, options: RendererOptions) -> Self {
         let device = &gpu.device;
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -346,16 +377,29 @@ impl Renderer {
         let all = wgpu::ColorWrites::ALL;
         let (mesh_buffers, prop_buffers) = ([MESH_LAYOUT], [MESH_LAYOUT, INSTANCE_LAYOUT]);
         let lit = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment: Some(fragment), buffers, depth, samples })
+            pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment: Some(fragment), buffers, depth, samples, format })
         };
         let over = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment: Some(fragment), buffers, depth, samples })
+            pipeline(
+                device,
+                &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment: Some(fragment), buffers, depth, samples, format },
+            )
         };
         let cast = |label, vertex, buffers: &[wgpu::VertexBufferLayout<'_>]| {
             // Slope-scaled bias pushes casters away from the light instead of culling front faces.
             pipeline(
                 device,
-                &PipelineSpec { label, layout: &shadow_layout, module: &shadow, vertex, fragment: None, buffers, depth: (Less, true, 2, 2.5), samples: 1 },
+                &PipelineSpec {
+                    label,
+                    layout: &shadow_layout,
+                    module: &shadow,
+                    vertex,
+                    fragment: None,
+                    buffers,
+                    depth: (Less, true, 2, 2.5),
+                    samples: 1,
+                    format,
+                },
             )
         };
         let pipelines = Pipelines {
@@ -426,6 +470,7 @@ impl Renderer {
 
         Self {
             options,
+            format,
             pipelines,
             draw_layout,
             globals,
@@ -449,6 +494,11 @@ impl Renderer {
 
     pub fn options(&self) -> RendererOptions {
         self.options
+    }
+
+    /// The colour format every target of this renderer has.
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
     }
 
     pub fn upload_stats(&self) -> UploadStats {
@@ -568,6 +618,7 @@ impl Renderer {
         };
         let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, 0.42));
         let backdrop = frame.clear_color;
+        let shader_encodes = if self.format.is_srgb() { 0.0 } else { 1.0 };
         let ground = [frame.ground.center[0], frame.ground.center[1], frame.ground.half_extent, frame.ground.y];
         // Without shadows the map is never rendered: push the sun's frustum away so nothing samples it.
         let shadow_view_proj = if self.options.shadows { frame.shadow.view_proj } else { Mat4::translation(knz_scene::math::vec3(0.0, 0.0, 1.0e6)) };
@@ -582,7 +633,7 @@ impl Renderer {
             v3(light.ground_color, frame.time_s),
             [eye.x, eye.y, eye.z, frame.explode],
             highlight,
-            [backdrop[0], backdrop[1], backdrop[2], 1.0],
+            [backdrop[0], backdrop[1], backdrop[2], shader_encodes],
             route,
             done,
             casing,
@@ -643,6 +694,11 @@ impl Renderer {
     /// Renders one frame into `target`. The work is submitted, not awaited:
     /// call [`Gpu::wait_idle`] or read the target back to block on it.
     pub fn render(&mut self, gpu: &Gpu, frame: &FrameSnapshot, target: &Attachments) -> FrameStats {
+        debug_assert_eq!(target.format, self.format, "the target was not made for this renderer");
+        self.render_into(gpu, frame, &FrameTarget { color: &target.color_view, samples: &target.samples })
+    }
+
+    pub(crate) fn render_into(&mut self, gpu: &Gpu, frame: &FrameSnapshot, target: &FrameTarget<'_>) -> FrameStats {
         self.write_globals(gpu, frame);
         self.sync_route(gpu, frame);
 
@@ -748,10 +804,14 @@ impl Renderer {
 
         {
             let c = frame.clear_color;
-            let clear = wgpu::Color { r: f64::from(c[0]), g: f64::from(c[1]), b: f64::from(c[2]), a: f64::from(c[3]) };
-            let (view, resolve_target) = match &target.msaa_view {
-                Some(msaa) => (msaa, Some(&target.color_view)),
-                None => (&target.color_view, None),
+            // A clear value is stored as given: encode it by hand where the target will not.
+            let level = |linear: f32| f64::from(if self.format.is_srgb() { linear } else { srgb_encode(linear) });
+            let clear = wgpu::Color { r: level(c[0]), g: level(c[1]), b: level(c[2]), a: f64::from(c[3]) };
+            // Resolved samples are never read again: on a tile-based mobile GPU,
+            // storing them would copy the whole multisample buffer out of tile memory.
+            let (view, resolve_target, store) = match &target.samples.msaa_view {
+                Some(msaa) => (msaa, Some(target.color), wgpu::StoreOp::Discard),
+                None => (target.color, None, wgpu::StoreOp::Store),
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("knz main"),
@@ -759,10 +819,10 @@ impl Renderer {
                     view,
                     depth_slice: None,
                     resolve_target,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth_view,
+                    view: &target.samples.depth_view,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
@@ -814,6 +874,16 @@ impl Renderer {
     }
 }
 
+/// The sRGB transfer function, for the one colour the shaders do not write.
+fn srgb_encode(linear: f32) -> f32 {
+    let c = linear.max(0.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 /// An offscreen target with CPU readback, for headless rendering.
 pub struct Offscreen {
     pub attachments: Attachments,
@@ -822,8 +892,9 @@ pub struct Offscreen {
 }
 
 impl Offscreen {
-    pub fn new(gpu: &Gpu, width: u32, height: u32, sample_count: u32) -> Self {
-        let attachments = Attachments::new(gpu, width, height, sample_count);
+    /// `format` is an 8-bit RGBA or BGRA format, the one the renderer was built for.
+    pub fn new(gpu: &Gpu, width: u32, height: u32, format: wgpu::TextureFormat, sample_count: u32) -> Self {
+        let attachments = Attachments::new(gpu, width, height, format, sample_count);
         let padded_row = (attachments.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("knz readback"),
@@ -834,8 +905,8 @@ impl Offscreen {
         Self { attachments, readback, padded_row }
     }
 
-    /// Copies the last rendered frame out as tightly packed, top-down
-    /// `Rgba8UnormSrgb` pixels.
+    /// Copies the last rendered frame out as tightly packed, top-down RGBA
+    /// bytes, whatever the channel order of the target.
     pub fn read_rgba(&self, gpu: &Gpu) -> Result<Vec<u8>, RenderError> {
         let (width, height) = (self.attachments.width, self.attachments.height);
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz readback") });
@@ -863,6 +934,9 @@ impl Offscreen {
             }
         }
         self.readback.unmap();
+        if matches!(self.attachments.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+            rgba.chunks_exact_mut(4).for_each(|pixel| pixel.swap(0, 2));
+        }
         Ok(rgba)
     }
 }
@@ -900,7 +974,7 @@ mod tests {
         let source = include_str!("renderer.rs");
         assert_eq!(source.matches(call).count(), 1, "indexed draws go through `draw_indexed`");
         assert!(source.contains(concat!("pass.draw_", "indexed(indices, BASE_VERTEX, FIRST_INSTANCE..instances);")));
-        for other in [include_str!("gpu.rs"), include_str!("lib.rs"), include_str!("png.rs")] {
+        for other in [include_str!("gpu.rs"), include_str!("lib.rs"), include_str!("png.rs"), include_str!("surface.rs")] {
             assert!(!other.contains(call) && !other.contains(concat!("multi_draw_", "indexed")));
         }
         // Indirect draws carry a base vertex in their argument buffer.

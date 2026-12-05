@@ -8,8 +8,9 @@ edition = "2021"
 rust-version = "1.82"
 publish = false
 
-# ADR-01 size gate: the combined `knz-ffi` staticlib must stay < 6 MB per
-# architecture. Size-optimise everything except the routing/search hot paths.
+# ADR-01 size gate, on the stripped linked `knz-ffi` library per architecture:
+# <= 2.0 MB for the core, < 6.0 MB with the renderer (`crates/knz-ffi/size-gate.sh`).
+# Size-optimise everything except the routing/search hot paths.
 [profile.release]
 opt-level = "s"
 lto = "fat"
@@ -25,6 +26,27 @@ opt-level = 3
 # costs about 4 kB of the size budget.
 [profile.release.package.sha2]
 opt-level = 3
+
+# wgpu and its shader compiler are most of the renderer's weight and none of
+# its frame time: naga runs once, when the pipelines are built, and what the
+# rest does per frame is hand a few dozen draw calls to the driver. Optimised
+# for size they give back about 280 kB of the 6 MB budget (5.33 MB -> 5.05 MB
+# linked with `render`). `knz_render_bench` frame times are unchanged within
+# run-to-run noise; building the pipelines takes a few milliseconds longer, once.
+[profile.release.package.naga]
+opt-level = "z"
+
+[profile.release.package.wgpu]
+opt-level = "z"
+
+[profile.release.package.wgpu-core]
+opt-level = "z"
+
+[profile.release.package.wgpu-hal]
+opt-level = "z"
+
+[profile.release.package.wgpu-types]
+opt-level = "z"
 
 # Benchmarks and the real-package verification example run with full speed
 # optimisation of every crate.

@@ -1,6 +1,6 @@
 [package]
 name = "knz-ffi"
-description = "Sta.Navi combined FFI library: C ABI, UniFFI and wasm-bindgen surfaces over knz-core."
+description = "Sta.Navi combined FFI library: C ABI, UniFFI and wasm-bindgen surfaces over knz-core and knz-position, plus (feature `render`) the KnzMap surface renderer over knz-scene and knz-render."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,11 @@ c-abi = []
 uniffi = ["dep:uniffi"]
 # JS bindings for the web target. Build with `wasm-pack build crates/knz-ffi -- --no-default-features --features wasm`.
 wasm = ["dep:wasm-bindgen"]
+# The map: `knz_map_*` in the C ABI, drawing a package to a CAMetalLayer or an
+# ANativeWindow. Off by default: it links knz-scene, knz-render and wgpu into
+# this same library (one binary, one copy of knz-core), and a client that only
+# routes should not pay for a renderer (ADR-01 size budgets, `size-gate.sh`).
+render = ["c-abi", "dep:knz-scene", "dep:knz-render", "dep:wgpu"]
 
 [dependencies]
 knz-core = { path = "../knz-core" }
@@ -28,7 +33,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uniffi = { version = "0.33", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
+knz-scene = { path = "../knz-scene", optional = true }
+knz-render = { path = "../knz-render", optional = true }
+# Named only to create a surface from the host's raw handle; backends are knz-render's choice.
+wgpu = { version = "29", default-features = false, optional = true }
+
+[lints.rust]
+# `knz_size_gate` is passed by `size-gate.sh` alone; see `c_abi::map`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(knz_size_gate)"] }
 
 [dev-dependencies]
 knz-core = { path = "../knz-core", features = ["testkit"] }
+knz-scene = { path = "../knz-scene", features = ["testkit"] }
 serde_json = "1"

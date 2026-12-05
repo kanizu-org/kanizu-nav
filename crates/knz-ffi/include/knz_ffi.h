@@ -1,16 +1,36 @@
 /*
- * knz_ffi.h — C ABI of the Sta.Navi shared core (crate `knz-ffi`, feature `c-abi`).
+ * knz_ffi.h — C ABI of the Sta.Navi shared core (crate `knz-ffi`).
+ *
+ * Feature `c-abi` (default) provides packages, sessions and positioning.
+ * Feature `render` adds the map view, knz_map_*; define KNZ_FFI_RENDER
+ * before including this header when linking a library built with it.
  *
  * Conventions
  *   - Fallible functions return a KnzStatus and write UTF-8 JSON (not
  *     NUL-terminated) into `out`: the result on KNZ_OK, an error object
  *     {"code": "...", "message": "..."} otherwise. Release with knz_buffer_free.
  *     `out` may be NULL when the caller does not want the JSON.
+ *   - Every out-parameter is zeroed before anything else happens. After a
+ *     failure the caller holds NULL handles, zeroed structs and (unless it
+ *     carries the error) a zeroed KnzBuffer: nothing stale, nothing
+ *     uninitialised, and knz_buffer_free on it is always safe.
  *   - Strings passed in are NUL-terminated UTF-8.
+ *   - A (pointer, length) pair may be (NULL, 0). NULL with a non-zero length
+ *     is "invalid_argument". A length above the limits below is
+ *     "payload_too_large"; in both cases not one byte is read.
+ *   - Structs that may grow start with `struct_size`: set it to sizeof(the
+ *     struct) before the call. The library reads and writes no further than
+ *     the smaller of that and its own size, and refuses a struct too small
+ *     for the fields of this ABI version.
  *   - KnzPackage is immutable and may be used from any thread. KnzSession
- *     serialises its own calls.
+ *     serialises its own calls. KnzMap serialises its own calls on a lock of
+ *     its own and never takes the session's: a route being planned on one
+ *     thread cannot hold up a frame on another.
  *   - The core never reads a clock: calls that depend on overlay freshness
- *     carry "now_unix_ms" in their JSON payload.
+ *     carry "now_unix_ms" in their JSON payload, positioning inputs carry
+ *     the platform's "timestamp_ms", and a frame is advanced by `dt_s`.
+ *   - Non-finite floats (NaN, ±inf) never reach the model: a gesture or a
+ *     time step carrying one is ignored, a viewport carrying one is refused.
  */
 #ifndef KNZ_FFI_H
 #define KNZ_FFI_H
@@ -22,7 +42,9 @@
 extern "C" {
 #endif
 
-#define KNZ_ABI_VERSION 1u
+/* 2: `struct_size` on growable structs, out-parameters zeroed on entry,
+ *    (NULL, n > 0) payloads refused, knz_map_* (feature `render`). */
+#define KNZ_ABI_VERSION 2u
 
 typedef int32_t KnzStatus;
 #define KNZ_OK 0
@@ -33,6 +55,12 @@ typedef int32_t KnzStatus;
 #define KNZ_VERIFY_FULL 0u  /* every member: use when a file first arrives */
 #define KNZ_VERIFY_INDEX 1u /* content hash + parsed entries: trusted reopen */
 #define KNZ_VERIFY_NONE 2u  /* structure and CRC-32 only */
+
+/* Largest archive knz_package_open_bytes copies (512 MiB); map anything
+ * larger from disk with knz_package_open. */
+#define KNZ_MAX_PACKAGE_BYTES ((size_t)512 << 20)
+/* Largest JSON payload knz_session_call / knz_map_call read (16 MiB). */
+#define KNZ_MAX_CALL_BYTES ((size_t)16 << 20)
 
 typedef struct KnzPackage KnzPackage;
 typedef struct KnzSession KnzSession;
@@ -58,7 +86,8 @@ uint32_t knz_abi_version(void);
  * holds the package info JSON. The file must stay unmodified while open. */
 KnzStatus knz_package_open(const char *path, uint32_t verify, KnzPackage **out_package, KnzBuffer *out);
 
-/* Opens from memory; `data` is copied once and remains the caller's. */
+/* Opens from memory; `data` is copied once and remains the caller's.
+ * `len` above KNZ_MAX_PACKAGE_BYTES is refused before the copy. */
 KnzStatus knz_package_open_bytes(const uint8_t *data, size_t len, uint32_t verify, KnzPackage **out_package, KnzBuffer *out);
 
 KnzPackage *knz_package_clone(const KnzPackage *package);
@@ -69,8 +98,8 @@ uint64_t knz_package_generation(const KnzPackage *package);
 KnzStatus knz_package_describe(const KnzPackage *package, const char *what, KnzBuffer *out);
 
 /* Zero-copy GLB access. *out_slice stays valid until the last handle to the
- * package (and the last session using it) is freed. `out` is written only
- * on failure. */
+ * package (and the last session or map using it) is freed. `out` is written
+ * only on failure. */
 KnzStatus knz_package_glb(const KnzPackage *package, const char *path, KnzSlice *out_slice, KnzBuffer *out);
 
 /* A session pins its package: the package handle may be freed first. */
@@ -88,8 +117,9 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "session.fence"            —                                   → {package_generation, overlay_revision}
  *   "package.commit_staged"    —                                   → {committed, fence}; on commit the fence moves to
  *                                                                    the new package, the active guidance ends, the
- *                                                                    traveller's own blocks carry over and the server
- *                                                                    overlay must be applied again
+ *                                                                    position is forgotten, the traveller's own blocks
+ *                                                                    carry over and the server overlay must be applied
+ *                                                                    again
  *   "overlay.apply"            server overlay.json, verbatim       → apply report + fence
  *   "overlay.status"           {now_unix_ms}                       → {freshness, stale, age_ms, ...}
  *   "asset.block"              {asset_id}                          → {asset_id, blocked, fence}
@@ -99,6 +129,10 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                               fare_policy?, guidance?, labels?}
  *                              → {outcome: "route" | "step_free_blocked_by_outage" | "no_route",
  *                                 fence, stale_overlay_warning, ...}
+ *                              With guidance (the default) a route becomes the active guidance: the one
+ *                              tracked, scrubbed along, and drawn by every map of the session. A refusal
+ *                              ends the active guidance. "guidance": false plans a preview and leaves the
+ *                              trip in progress alone.
  *   "route.reroute_avoiding"   {asset_id | step_index, request}    → as "route.plan"
  *   "search.query"             {text?, locale?, level_id?, category?, step_free_only?,
  *                               accessible_only?, fare_zone_id?, near?, rank_by_walking?, limit?}
@@ -109,6 +143,48 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  * A location is {node_id} | {poi_id} | {x, y, level_id} | {lon, lat, level_id}.
  * profile is "shortest" | "fastest" | "step_free".
  *
+ * Positioning (ADR-05). Tier 0 is the traveller saying where they are; Tier 1
+ * fuses barometer and step detection; Tier 2 adds radio. The engine is built
+ * on the first "position.*" call.
+ *   "position.pin"               {at: location, timestamp_ms}      → {estimate}  Tier 0, snapped on the chosen floor
+ *   "position.quick_picks"       —                                 → {picks: [{kind: "platform" | "gate", node_id,
+ *                                                                              level_id, poi_id, label_ja, label_en}]}
+ *   "position.quick_pick"        {poi_id | node_id, timestamp_ms}  → {estimate}  Tier 0
+ *   "position.anchors.set"       [{anchor_id, node_id?, unit_id?, poi_id?, external_codes?, level_id?,
+ *                                  lon?, lat?, facing_deg?}]
+ *                                → {anchors}  the number registered; replaces the registry
+ *   "position.scan_anchor"       {payload, timestamp_ms, pressure_hpa?}
+ *                                → {anchor: {anchor_id, matched, node_id, level_id, facing_deg}, estimate}
+ *                                `payload` is what the QR code or NFC tag held, verbatim. Fixes the position,
+ *                                locks the floor and calibrates the barometer.
+ *   "position.scrub"             {step_index | progress_m, timestamp_ms}
+ *                                → {estimate}  Tier 0, along the active guidance ("no_active_route" without one)
+ *   "position.sensors"           {baro?: [{timestamp_ms, pressure_hpa}],
+ *                                 steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?}],
+ *                                 radio?: [{timestamp_ms, lon, lat, level_id?, heading_deg?, accuracy_m,
+ *                                           source: "ble_beacon" | "wifi_rtt" | "apple_indoor" | "gnss_outdoor"}]}
+ *                                → {estimate}  after the whole batch, applied in timestamp order
+ *   "position.ble.beacons"       [{id, lon, lat, level_id, tx_power_dbm?, path_loss_exponent?}]
+ *                                → {beacons}  the number placed; replaces the beacon table
+ *   "position.ble.scan"          {timestamp_ms, readings: [{id, rssi_dbm}]}          → {estimate}
+ *   "position.rtt.access_points" [{id, lon, lat, level_id}]                          → {access_points}
+ *   "position.rtt.scan"          {timestamp_ms, ranges: [{id, range_m, range_std_m}]} → {estimate}
+ *   "position.estimate"          —                                 → {estimate, stats}  the latest, and counters
+ *   "position.reset"             —                                 → {}  forgets the position, keeps the registries
+ *
+ * An estimate is null until a position is fixed, else
+ *   {fence, seq, timestamp_ms, tier: "manual" | "anchor" | "sensor" | "radio", xyz: [east, north, up],
+ *    lon_lat, level_id, floor_short_name, floor_locked, floor_confidence, node_id, edge_id, accuracy_m,
+ *    heading_deg, hypotheses, baro, radio}.
+ * `seq` rises strictly for the life of the session, across package swaps: drop
+ * any estimate older than one already shown. An input the engine drops (out of
+ * order, faulty) hands back the previous estimate with its old `seq`.
+ * While guidance is active, every result that carries a fresh estimate also
+ * carries "route_progress", exactly as "track.update" returns it.
+ * Error codes: "unknown_node", "unknown_level", "unknown_poi", "unknown_anchor",
+ * "no_node_nearby", "position_unknown", "step_out_of_range", "no_active_route",
+ * "invalid_request".
+ *
  * Safety contract (ADR-05): a "step_free" request is answered with a route
  * that contains no steps, or with "step_free_blocked_by_outage" / "no_route".
  * It is never answered with a route that uses stairs or escalators.
@@ -116,6 +192,205 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
 KnzStatus knz_session_call(const KnzSession *session, const char *method, const uint8_t *payload, size_t payload_len, KnzBuffer *out);
 
 void knz_buffer_free(KnzBuffer buffer);
+
+#ifdef KNZ_FFI_RENDER
+/*
+ * The map view (feature `render`).
+ *
+ * A KnzMap draws one package to a surface the host owns, and mirrors one
+ * session: its active route, the traveller's position, its fence. Lengths
+ * and positions are logical points throughout; only KnzViewport carries
+ * physical pixels. Text is not drawn by the library: each frame it reports
+ * where the visible labels and the position dot go, and the platform draws
+ * them with its own text stack.
+ *
+ * Lifecycle, with the host event each call belongs to:
+ *   knz_map_new                     view model created
+ *   knz_map_attach_*                surfaceCreated / layer available
+ *   knz_map_set_viewport            layout, surfaceChanged, a sheet moving
+ *   knz_map_render_frame            display link / Choreographer tick
+ *   knz_map_set_suspended(1 / 0)    willResignActive / didBecomeActive, onPause / onResume
+ *   knz_map_detach_surface          surfaceDestroyed / willMove(toWindow: nil)
+ *   knz_map_free                    view model destroyed
+ * knz_map_set_suspended(1) and knz_map_detach_surface return only once the
+ * GPU has finished everything submitted. Return from the host callback after
+ * they have, not before: iOS kills an app that draws in the background, and
+ * Android frees the window the moment surfaceDestroyed returns.
+ */
+typedef struct KnzMap KnzMap;
+
+/* KnzFrameOut.pacing: how soon to call knz_map_render_frame again. */
+#define KNZ_PACING_IDLE 0 /* nothing moves: pause the display link until the next input */
+#define KNZ_PACING_SLOW 1 /* route chevrons flow, or a frame is still owed: 30 fps */
+#define KNZ_PACING_FULL 2 /* camera or storeys animating: every refresh */
+
+/* KnzFrameOut.surface_status */
+#define KNZ_SURFACE_PRESENTED 0
+#define KNZ_SURFACE_SKIPPED 1 /* no surface, zero-sized, suspended, occluded: not an error */
+#define KNZ_SURFACE_LOST 2    /* detach, then attach a new surface */
+
+/* KnzFrameOut.view_mode */
+#define KNZ_VIEW_PLAN_2D 0
+#define KNZ_VIEW_OBLIQUE_3D 1
+
+/* KnzLabelAnchor.flags */
+#define KNZ_LABEL_SELECTED 0x01  /* the POI last selected by "map.pick" / "map.focus_poi" */
+#define KNZ_LABEL_FLOOR_TAG 0x02 /* a storey's name tag, not a POI */
+
+/* KnzPositionAnchor.flags */
+#define KNZ_POSITION_PRESENT 0x01      /* there is an estimate; the other fields are meaningful */
+#define KNZ_POSITION_FLOOR_SHOWN 0x02  /* its storey is on show: draw the dot solid, else dimmed */
+#define KNZ_POSITION_HAS_HEADING 0x04  /* heading_screen_rad is meaningful */
+#define KNZ_POSITION_FLOOR_LOCKED 0x08 /* the engine is committed to the storey */
+#define KNZ_POSITION_ON_SCREEN 0x10    /* inside the viewport */
+#define KNZ_FLOOR_NONE 0xff            /* KnzPositionAnchor.floor: the storey has no mesh */
+
+/* The view: 32 bytes. */
+typedef struct KnzViewport {
+  uint32_t struct_size; /* sizeof(KnzViewport) */
+  uint32_t width_px;    /* drawable size in physical pixels */
+  uint32_t height_px;
+  float scale_factor; /* pixels per point: UIScreen.scale, DisplayMetrics.density */
+  float pad_top_pt;   /* points covered by other UI at each edge: */
+  float pad_right_pt; /* status bar, bottom sheet, side rail. Framing */
+  float pad_bottom_pt; /* fits content into what is left. */
+  float pad_left_pt;
+} KnzViewport;
+
+/* One label to draw: exactly 20 bytes. Written by the library only. */
+typedef struct KnzLabelAnchor {
+  uint16_t struct_size; /* 20 */
+  uint8_t tier;         /* 0 landmark, 1 facility, 2 tenant */
+  uint8_t flags;        /* KNZ_LABEL_* */
+  uint32_t label_id;    /* index into the "map.labels_catalog" array */
+  float x_pt;           /* points from the left edge of the view */
+  float y_pt;           /* points from the top edge */
+  float depth;          /* normalised depth, for ordering against the position dot */
+} KnzLabelAnchor;
+
+/* The traveller's position for one frame: 40 bytes. */
+typedef struct KnzPositionAnchor {
+  uint32_t struct_size;
+  uint8_t flags; /* KNZ_POSITION_*; 0 when the session has no estimate */
+  uint8_t tier;  /* 0 manual, 1 anchor, 2 sensor, 3 radio */
+  uint8_t floor; /* index of its storey, or KNZ_FLOOR_NONE */
+  uint8_t reserved;
+  float x_pt;
+  float y_pt;
+  float accuracy_radius_pt; /* radius of the accuracy disc on screen */
+  float heading_screen_rad; /* radians clockwise from straight up */
+  float accuracy_m;         /* 1-sigma horizontal uncertainty */
+  uint32_t reserved2;
+  uint64_t seq; /* of the estimate: unchanged means only the camera moved */
+} KnzPositionAnchor;
+
+/* What a frame did and found: 72 bytes. */
+typedef struct KnzFrameOut {
+  uint32_t struct_size; /* in: sizeof(KnzFrameOut); out: bytes written */
+  uint8_t pacing;       /* KNZ_PACING_* */
+  uint8_t active_floor; /* index of the active storey, bottom-up */
+  uint8_t view_mode;    /* KNZ_VIEW_* */
+  uint8_t surface_status; /* KNZ_SURFACE_* */
+  uint32_t visible_labels; /* records written to `labels` */
+  uint32_t labels_total;   /* labels on show before `labels_max` cut them off */
+  uint64_t package_generation; /* the session's fence. A generation other than */
+  uint64_t overlay_revision;   /* the map's package: build a map of the new one. */
+  KnzPositionAnchor position;
+} KnzFrameOut;
+
+/* Creates a map of `package`. `session` may be NULL: the map then shows no
+ * route and no position. The package's meshes are decoded here unless an
+ * earlier map of the same package (any handle to it) already did; nothing
+ * touches a GPU before a surface is attached. `out` receives
+ * {"package_generation", "label_count", "view"}. The map keeps the package
+ * alive; the handles passed in may be freed independently. */
+KnzStatus knz_map_new(const KnzPackage *package, const KnzSession *session, KnzMap **out_map, KnzBuffer *out);
+
+/* Detaches a surface still attached (as knz_map_detach_surface), then
+ * destroys the map. */
+void knz_map_free(KnzMap *map);
+
+/* Attaches a CAMetalLayer* (iOS, macOS) and adopts `viewport`. The device,
+ * pipelines and meshes are created on a map's first attach and kept across
+ * detaches. A surface attached before is detached first. `out` receives the
+ * same JSON as knz_map_new. "invalid_argument" for a NULL layer or viewport;
+ * "unsupported_platform" off Apple platforms; "gpu_unavailable",
+ * "gpu_device_failed" or "surface_unusable" when the surface cannot be
+ * drawn to. On any failure the map has no surface. The layer must stay
+ * alive until knz_map_detach_surface or knz_map_free returns. */
+KnzStatus knz_map_attach_metal_layer(KnzMap *map, void *ca_metal_layer, const KnzViewport *viewport, KnzBuffer *out);
+
+/* As knz_map_attach_metal_layer for an ANativeWindow* (Android);
+ * "unsupported_platform" elsewhere. The library does not acquire the window:
+ * hold the reference from ANativeWindow_fromSurface until the surface is
+ * detached, and release it after. */
+KnzStatus knz_map_attach_android_window(KnzMap *map, void *a_native_window, const KnzViewport *viewport, KnzBuffer *out);
+
+/* Adopts a new size, density or padding and resizes the swapchain. The view
+ * stays where it is; "map.frame_route" / "map.frame_station" re-fit it. A
+ * zero width or height parks the surface until a viewport with an area
+ * arrives. Refused, changing nothing, when scale_factor is not finite and
+ * positive or a padding is not finite and non-negative. `out` is written
+ * only on failure. */
+KnzStatus knz_map_set_viewport(KnzMap *map, const KnzViewport *viewport, KnzBuffer *out);
+
+/* Non-zero stops drawing and waits for the GPU to go idle; zero resumes.
+ * While suspended, knz_map_render_frame skips and reports KNZ_PACING_IDLE. */
+void knz_map_set_suspended(KnzMap *map, uint8_t suspended);
+
+/* Waits for the GPU to go idle, then destroys the swapchain. The host may
+ * release its layer or window as soon as this returns. Safe with nothing
+ * attached, any number of times. */
+void knz_map_detach_surface(KnzMap *map);
+
+/* One step of a touch gesture: drag by (pan_dx_pt, pan_dy_pt), pinch by
+ * zoom_factor about the centroid (cx_pt, cy_pt) (> 1 zooms in, 1 leaves the
+ * zoom alone), twist by d_azimuth_rad, tilt by d_tilt_rad. A step with any
+ * non-finite value, or a zoom_factor that is not positive, is ignored whole.
+ * No JSON, no allocation: call it at the touch rate. */
+void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, float pan_dy_pt, float zoom_factor, float d_azimuth_rad, float d_tilt_rad);
+
+/* Advances the map by dt_s seconds (non-finite counts as zero), applies what
+ * the session published since the last frame, and draws to the surface.
+ *
+ * `labels` receives up to `labels_max` records, most important first
+ * (landmarks, then by priority): a buffer smaller than the set on show keeps
+ * the head of that order. The whole buffer is zeroed first. `labels` may be
+ * NULL when `labels_max` is 0. Set out_frame->struct_size before the call.
+ *
+ * Without a surface, with a zero-sized one, or while suspended, the frame is
+ * KNZ_SURFACE_SKIPPED and labels, position and fence are reported all the
+ * same. `out_err` is written only on failure. No JSON, and no allocation in
+ * steady state. */
+KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, size_t labels_max, KnzFrameOut *out_frame, KnzBuffer *out_err);
+
+/*
+ * Low-frequency control (payload → result), all JSON:
+ *   "map.pick"               {x_pt, y_pt, select?, hit_radius_pt?}
+ *                            → {hit: null | {floor, level_id, unit_id, poi_id, enu: [east, north, up]}}
+ *                            `poi_id` is the nearest visible POI label within hit_radius_pt (default 22, half a
+ *                            44 pt touch target), else the POI that names the unit under the tap. With
+ *                            "select": true the hit is highlighted and its label flagged KNZ_LABEL_SELECTED;
+ *                            a miss clears the selection.
+ *   "map.set_floor"          {level_id | floor}                    → view
+ *   "map.set_mode"           {mode: "plan_2d" | "oblique_3d"}      → view
+ *   "map.set_cutaway"        {mode: "cutaway" | "ghost"}           → view   storeys above the active one in 3D
+ *   "map.set_explode"        {factor}                              → view   vertical spread, clamped to 1–4
+ *   "map.set_reduced_motion" {reduced}                             → view   snap instead of easing; chevrons stand still
+ *   "map.frame_station"      —                                     → view   fit the station into the unpadded area
+ *   "map.frame_route"        —                                     → {framed}  false without an active route
+ *   "map.focus_poi"          {poi_id, select?}                     → {focused}  switches storey and centres the POI
+ *   "map.labels_catalog"     —                                     → {package_generation, labels: [{label_id,
+ *                                                                     kind: "poi" | "floor", floor, level_id, tier,
+ *                                                                     name: {ja, en}, poi_id?, category?, icon_id?,
+ *                                                                     accessible?}]}
+ *                            Fetch once per map: `labels` is indexed by KnzLabelAnchor.label_id and does not
+ *                            change for the life of the package.
+ * view is {active_floor, level_id, mode, cutaway, explode, reduced_motion}.
+ * Error codes: "invalid_request", "unknown_method", "unknown_level", "unknown_poi".
+ */
+KnzStatus knz_map_call(KnzMap *map, const char *method, const uint8_t *payload, size_t payload_len, KnzBuffer *out);
+#endif /* KNZ_FFI_RENDER */
 
 #ifdef __cplusplus
 }
