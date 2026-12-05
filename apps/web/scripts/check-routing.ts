@@ -1348,6 +1348,67 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     }
   }
 
+  // 13c-bis. Multi-segment connector hops must never flip-flop floors in 2D or 3D levelAtProgress
+  {
+    let routesChecked = 0;
+    let multiSegFloorHopsChecked = 0;
+    const samplePois = station.pois.slice(0, 16);
+    for (const fromPoi of samplePois) {
+      for (const toPoi of samplePois) {
+        if (fromPoi.levelId === toPoi.levelId) continue;
+        for (const profile of ['fastest', 'stepfree'] as const) {
+          const path = findRoute(graph, fromPoi.nodeId, toPoi.nodeId, { profile });
+          if (!path || path.hops.length === 0) continue;
+          const guided = buildGuidance(station, path, toPoi.name, fromPoi.name);
+          routesChecked++;
+          const { points, cumulative } = guided;
+          // Group point indices by hop index to inspect every floor-changing hop span.
+          for (let hIdx = 0; hIdx < path.hops.length; hIdx++) {
+            const hop = path.hops[hIdx];
+            if (hop.from.levelId === hop.to.levelId) continue;
+            let firstPt = -1;
+            let lastPt = -1;
+            for (let k = 0; k < points.length; k++) {
+              if (points[k].hop === hIdx) {
+                if (firstPt === -1) firstPt = k;
+                lastPt = k;
+              }
+            }
+            if (firstPt === -1 || lastPt === -1) continue;
+            const hopStartPt = firstPt > 0 ? firstPt - 1 : 0;
+            const segCount = lastPt - hopStartPt;
+            if (segCount > 1) multiSegFloorHopsChecked++;
+            const startD = cumulative[hopStartPt];
+            const endD = cumulative[lastPt];
+            if (endD - startD <= 1e-6) continue;
+            for (const vm of ['2d', '3d'] as const) {
+              const seen = new Set<string>();
+              let prevLvl: string | null = null;
+              const samples = 24;
+              for (let s = 1; s <= samples; s++) {
+                const d = startD + ((endD - startD) * s) / samples;
+                const lvl = levelAtProgress(guided, d, vm, zOf);
+                if (prevLvl !== null && lvl !== prevLvl && seen.has(lvl)) {
+                  fail(
+                    `levelAtProgress(${vm}) flip-flopped back to ${lvl} inside hop ${hIdx} (${hop.from.levelId}→${hop.to.levelId}, ${segCount} segs) on ${fromPoi.name.en}→${toPoi.name.en} (${profile})`,
+                  );
+                  break;
+                }
+                seen.add(lvl);
+                prevLvl = lvl;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (routesChecked < 50 || multiSegFloorHopsChecked === 0) {
+      fail(
+        `expected >=50 multi-floor routes with multi-segment connector hops, checked ${routesChecked} routes and ${multiSegFloorHopsChecked} multi-seg hops`,
+      );
+    }
+  }
+
   // 13d. pointAt smooth corner heading interpolation + vertical connector fallback
   const dummyEdge = { id: 0, from: 0, to: 1, costM: 10, stepFree: true, oneWay: false, fareGate: false, connector: null } as const;
   const dummyNode = (id: number, x: number, y: number, z: number, levelId = '1F') => ({ id, x, y, z, levelId, kind: 'walk' as const });
@@ -1469,10 +1530,13 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     fail('cancelPendingOffRoute must clear nudgeX/nudgeY immediately');
   }
 
-  // 13g. Preserve routeTo === 'here' on rerouteFromNode and rerouteAround (swapped POI → here routes)
+  // 13g. Preserve routeTo === 'here' on rerouteFromNode and rerouteAround, and restore pre-nav endpoints on endNav()
   {
     const priorHereId = station.hereNodeId;
-    const altA = graph.nodes.find((n) => n.id !== priorHereId && n.id !== trackPoi.nodeId)!;
+    const originPoi = station.pois.find((p) => p.id !== trackPoi.id && p.nodeId !== priorHereId && p.nodeId !== trackPoi.nodeId)!;
+    const altA = graph.nodes.find((n) => n.id !== priorHereId && n.id !== trackPoi.nodeId && n.id !== originPoi.nodeId)!;
+
+    // Swapped 'here' destination + rerouteFromNode -> endNav()
     useApp.getState().resetDemo();
     useApp.getState().planRoute(trackPoi.id);
     useApp.getState().swapEndpoints();
@@ -1484,7 +1548,26 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     if (st.routeTo !== 'map' || st.toMapPin?.nodeId !== priorHereId) {
       fail(`rerouteFromNode must snapshot prior here (${priorHereId}) into toMapPin, got routeTo=${st.routeTo} toMapPin=${st.toMapPin?.nodeId}`);
     }
+    useApp.getState().endNav();
+    st = useApp.getState();
+    if (
+      st.routeFrom !== trackPoi.id ||
+      st.routeTo !== 'here' ||
+      st.fromMapPin !== null ||
+      st.toMapPin !== null ||
+      st.hereNodeId !== priorHereId ||
+      st.preNavEndpoints !== null
+    ) {
+      fail(
+        `endNav after swapped rerouteFromNode must restore original endpoints, got ${JSON.stringify({ from: st.routeFrom, to: st.routeTo, here: st.hereNodeId, toPin: st.toMapPin?.nodeId, pre: st.preNavEndpoints })}`,
+      );
+    }
+    const restoredSwapOff = findRoute(graph, trackPoi.nodeId, st.hereNodeId, { profile: st.profile, blocked: new Set(st.blocked) });
+    if (!restoredSwapOff || restoredSwapOff.hops.length === 0) {
+      fail('restored swapped route after rerouteFromNode + endNav must have hops > 0');
+    }
 
+    // Swapped 'here' destination + rerouteAround -> endNav()
     useApp.getState().resetDemo();
     useApp.getState().planRoute(trackPoi.id);
     useApp.getState().swapEndpoints();
@@ -1495,11 +1578,65 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     if (st.routeTo !== 'map' || st.toMapPin?.nodeId !== priorHereId) {
       fail(`rerouteAround must snapshot prior here (${priorHereId}) into toMapPin, got routeTo=${st.routeTo} toMapPin=${st.toMapPin?.nodeId}`);
     }
+    useApp.getState().endNav();
+    st = useApp.getState();
+    if (
+      st.routeFrom !== trackPoi.id ||
+      st.routeTo !== 'here' ||
+      st.fromMapPin !== null ||
+      st.toMapPin !== null ||
+      st.hereNodeId !== priorHereId ||
+      st.preNavEndpoints !== null
+    ) {
+      fail(
+        `endNav after swapped rerouteAround must restore original endpoints, got ${JSON.stringify({ from: st.routeFrom, to: st.routeTo, here: st.hereNodeId, toPin: st.toMapPin?.nodeId, pre: st.preNavEndpoints })}`,
+      );
+    }
+    const restoredSwapOutage = findRoute(graph, trackPoi.nodeId, st.hereNodeId, { profile: st.profile, blocked: new Set(st.blocked) });
+    if (!restoredSwapOutage || restoredSwapOutage.hops.length === 0) {
+      fail('restored swapped route after rerouteAround + endNav must have hops > 0');
+    }
+
+    // POI-origin route + rerouteFromNode -> endNav()
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id, originPoi.id);
+    useApp.getState().startNav();
+    useApp.getState().rerouteFromNode(altA.id);
+    if (useApp.getState().routeFrom !== 'here') fail('rerouteFromNode on POI-origin route should temporarily switch routeFrom to here');
+    useApp.getState().endNav();
+    st = useApp.getState();
+    if (st.routeFrom !== originPoi.id || st.routeTo !== trackPoi.id || st.hereNodeId !== priorHereId || st.preNavEndpoints !== null) {
+      fail(
+        `endNav after POI-origin rerouteFromNode must restore origin POI (${originPoi.id}), got ${JSON.stringify({ from: st.routeFrom, to: st.routeTo, here: st.hereNodeId })}`,
+      );
+    }
+    const restoredPoiOff = findRoute(graph, originPoi.nodeId, trackPoi.nodeId, { profile: st.profile, blocked: new Set(st.blocked) });
+    if (!restoredPoiOff || restoredPoiOff.hops.length === 0) {
+      fail('restored POI-origin route after rerouteFromNode + endNav must have hops > 0');
+    }
+
+    // POI-origin route + rerouteAround -> endNav()
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id, originPoi.id);
+    useApp.getState().startNav();
+    useApp.getState().rerouteAround('EV-A', altA.id);
+    useApp.getState().endNav();
+    st = useApp.getState();
+    if (st.routeFrom !== originPoi.id || st.routeTo !== trackPoi.id || st.hereNodeId !== priorHereId || st.preNavEndpoints !== null) {
+      fail(
+        `endNav after POI-origin rerouteAround must restore origin POI (${originPoi.id}), got ${JSON.stringify({ from: st.routeFrom, to: st.routeTo, here: st.hereNodeId })}`,
+      );
+    }
+    const restoredPoiOutage = findRoute(graph, originPoi.nodeId, trackPoi.nodeId, { profile: st.profile, blocked: new Set(st.blocked) });
+    if (!restoredPoiOutage || restoredPoiOutage.hops.length === 0) {
+      fail('restored POI-origin route after rerouteAround + endNav must have hops > 0');
+    }
+
     useApp.getState().resetDemo();
     useApp.getState().goHome();
   }
 
-  // 13h. pickDefaultHereNode skips an outlier nodes[0] in favor of a central concourse/gate node
+  // 13h. pickDefaultHereNode skips outlier nodes[0] and platform nodes in favor of a central concourse/gate node
   {
     const concourseNodes = [
       { id: 100, x: 500, y: 500, z: 0, levelId: '1F', kind: 'walk' as const }, // distant outlier at index 0
@@ -1535,11 +1672,39 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     if (pickedMedian?.id !== 101) {
       fail(`pickDefaultHereNode without gate/info should pick median concourse node 101, got ${pickedMedian?.id}`);
     }
+
+    // Non-platform preference: a closer platform node is skipped whenever a non-platform node exists on the floor
+    const withPlatformNodes = [
+      { id: 200, x: 1, y: 1, z: 0, levelId: '1F', kind: 'platform' as const }, // sits directly on the gate/median point
+      { id: 201, x: 4, y: 1, z: 0, levelId: '1F', kind: 'walk' as const }, // nearby concourse node
+    ];
+    const pickedGateNonPlat = pickDefaultHereNode(
+      withPlatformNodes,
+      [mkPoi('p-gate', 'gate', 1, 1), mkPoi('p-shop', 'shop', 10, 10)],
+      '1F',
+    );
+    if (pickedGateNonPlat?.id !== 201) {
+      fail(`pickDefaultHereNode near gate must prefer non-platform node 201 over platform node 200, got ${pickedGateNonPlat?.id}`);
+    }
+    const pickedMedNonPlat = pickDefaultHereNode(
+      withPlatformNodes,
+      [mkPoi('p-s1', 'shop', 1, 1)],
+      '1F',
+    );
+    if (pickedMedNonPlat?.id !== 201) {
+      fail(`pickDefaultHereNode median fallback must prefer non-platform node 201 over platform node 200, got ${pickedMedNonPlat?.id}`);
+    }
+    const onlyPlatform = [{ id: 202, x: 1, y: 1, z: 0, levelId: '1F', kind: 'platform' as const }];
+    if (pickDefaultHereNode(onlyPlatform, [], '1F')?.id !== 202) {
+      fail('pickDefaultHereNode must still fall back to platform node when no non-platform nodes exist');
+    }
   }
 
-  // 13i. teleportHere + resetHere (including active nav reset & mapPick='teleport')
+  // 13i. teleportHere + resetHere (including POI/map origins, swapped dest, active nav reset & mapPick cleanup)
   {
-    const destNode = graph.nodes.find((n) => n.id !== station.hereNodeId && n.levelId !== station.defaultLevelId) ?? graph.nodes[1];
+    const destNode = graph.nodes.find((n) => n.id !== station.hereNodeId && n.id !== trackPoi.nodeId && n.levelId !== station.defaultLevelId) ?? graph.nodes[1];
+    const originPoi = station.pois.find((p) => p.id !== trackPoi.id && p.nodeId !== destNode.id && p.nodeId !== trackPoi.nodeId)!;
+
     useApp.getState().resetDemo();
     useApp.getState().planRoute(trackPoi.id);
     useApp.getState().startNav();
@@ -1567,6 +1732,86 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     if (st.hereNodeId !== station.hereNodeId) {
       fail(`resetHere must restore station.hereNodeId (${station.hereNodeId}), got ${st.hereNodeId}`);
     }
+
+    // teleportHere when routeFrom was a POI ID must switch routeFrom to 'here' and route from the teleported node
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id, originPoi.id);
+    useApp.getState().teleportHere(destNode.id);
+    st = useApp.getState();
+    if (st.routeFrom !== 'here' || st.fromMapPin !== null || st.hereNodeId !== destNode.id || st.baseHereNodeId !== destNode.id) {
+      fail(
+        `teleportHere from POI origin must switch routeFrom to "here" at destNode, got ${JSON.stringify({ from: st.routeFrom, fromPin: st.fromMapPin, here: st.hereNodeId })}`,
+      );
+    }
+    const poiTeleportPath = findRoute(graph, st.hereNodeId, trackPoi.nodeId, { profile: st.profile });
+    if (!poiTeleportPath || poiTeleportPath.hops.length === 0 || poiTeleportPath.hops[0].from.id !== destNode.id) {
+      fail('route after teleportHere from POI origin must start at the teleported node');
+    }
+
+    // teleportHere when routeFrom was 'map' with gps=off must switch routeFrom to 'here', clear fromMapPin, and re-enable position
+    useApp.getState().resetDemo();
+    useApp.getState().setPositionAvailable(false);
+    useApp.getState().planRoute(trackPoi.id);
+    useApp.getState().startMapPick('from');
+    const pinNode = graph.nodes.find((n) => n.id !== destNode.id && n.id !== trackPoi.nodeId)!;
+    useApp.getState().resolveMapPoint({ nodeId: pinNode.id, levelId: pinNode.levelId, x: pinNode.x, y: pinNode.y, z: pinNode.z });
+    if (useApp.getState().routeFrom !== 'map' || useApp.getState().fromMapPin?.nodeId !== pinNode.id) {
+      fail('setup expected routeFrom="map" with fromMapPin before teleportHere');
+    }
+    useApp.getState().teleportHere(destNode.id);
+    st = useApp.getState();
+    if (st.routeFrom !== 'here' || st.fromMapPin !== null || !st.positionAvailable || st.hereNodeId !== destNode.id) {
+      fail(
+        `teleportHere from map origin (gps=off) must set routeFrom="here", clear fromMapPin, enable position, got ${JSON.stringify({ from: st.routeFrom, fromPin: st.fromMapPin, pos: st.positionAvailable, here: st.hereNodeId })}`,
+      );
+    }
+    const mapTeleportPath = findRoute(graph, st.hereNodeId, trackPoi.nodeId, { profile: st.profile });
+    if (!mapTeleportPath || mapTeleportPath.hops.length === 0 || mapTeleportPath.hops[0].from.id !== destNode.id) {
+      fail('route after teleportHere from map origin must start at the teleported node');
+    }
+
+    // teleportHere when routeTo === 'here' (swapped) must preserve routeFrom rather than collapsing to here -> here
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id);
+    useApp.getState().swapEndpoints();
+    useApp.getState().teleportHere(destNode.id);
+    st = useApp.getState();
+    if (st.routeFrom !== trackPoi.id || st.routeTo !== 'here' || st.hereNodeId !== destNode.id) {
+      fail(`teleportHere with routeTo="here" must keep routeFrom=${trackPoi.id}, got from=${st.routeFrom} to=${st.routeTo}`);
+    }
+
+    // Stale mapPick must clear on startNav, endNav, usePackage, and useSynthetic
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id);
+    useApp.getState().startMapPick('teleport');
+    useApp.getState().startNav();
+    if (useApp.getState().mapPick !== null) fail('startNav must clear stale mapPick');
+
+    useApp.getState().startMapPick('teleport');
+    useApp.getState().endNav();
+    if (useApp.getState().mapPick !== null) fail('endNav must clear stale mapPick');
+
+    useApp.getState().startMapPick('teleport');
+    const dummyContent = {
+      root: new THREE.Group(),
+      circulation: new THREE.Group(),
+      floors: [],
+      connectors: [],
+      bounds: [-10, -10, 10, 10] as [number, number, number, number],
+      setSelectedUnit: () => {},
+      dispose: () => {},
+    };
+    useApp.getState().usePackage(station, dummyContent, 'dummy-slug');
+    if (useApp.getState().mapPick !== null || useApp.getState().preNavEndpoints !== null) {
+      fail('usePackage must clear stale mapPick and preNavEndpoints');
+    }
+
+    useApp.getState().startMapPick('teleport');
+    useApp.getState().useSynthetic();
+    if (useApp.getState().mapPick !== null || useApp.getState().preNavEndpoints !== null) {
+      fail('useSynthetic must clear stale mapPick and preNavEndpoints');
+    }
+
     useApp.getState().resetDemo();
     useApp.getState().goHome();
   }

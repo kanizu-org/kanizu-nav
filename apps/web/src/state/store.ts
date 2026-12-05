@@ -62,6 +62,13 @@ export interface MapPin {
 
 export type RouteEndpoint = 'here' | 'map' | PoiId;
 
+export interface NavEndpointsSnapshot {
+  routeFrom: RouteEndpoint;
+  routeTo: RouteEndpoint | null;
+  fromMapPin: MapPin | null;
+  toMapPin: MapPin | null;
+}
+
 export interface AppState {
   locale: Locale;
   stylePreset: StylePreset;
@@ -104,6 +111,8 @@ export interface AppState {
 
   routeFrom: RouteEndpoint;
   routeTo: RouteEndpoint | null;
+  /** Route endpoints captured on `startNav()` so `endNav()` restores the planned route after mid-nav reroutes. */
+  preNavEndpoints: NavEndpointsSnapshot | null;
   profile: RouteProfile;
   /** Explicit, user-requested view of a non-step-free alternative. */
   allowStairsPreview: boolean;
@@ -247,6 +256,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   routeFrom: 'here',
   routeTo: null,
+  preNavEndpoints: null,
   profile: 'fastest',
   allowStairsPreview: false,
   stepIndex: 0,
@@ -312,6 +322,7 @@ export const useApp = create<AppState>((set, get) => ({
       filters: NO_FILTERS,
       playing: false,
       navOverview: false,
+      preNavEndpoints: null,
       hereNodeId: s.baseHereNodeId,
     });
   },
@@ -319,7 +330,7 @@ export const useApp = create<AppState>((set, get) => ({
     const s = get();
     if (pick === null) cancelPendingOffRoute();
     set({
-      ...(pick === null ? { ...exitRouteView(s), playing: false, navOverview: false } : {}),
+      ...(pick === null ? { ...exitRouteView(s), playing: false, navOverview: false, preNavEndpoints: null } : {}),
       mode: 'search',
       detent: 'full',
       query: '',
@@ -385,6 +396,8 @@ export const useApp = create<AppState>((set, get) => ({
       positionAvailable: true,
       mapPick: null,
       rerouteNote: null,
+      preNavEndpoints: null,
+      ...(s.routeTo !== 'here' ? { routeFrom: 'here' as const, fromMapPin: null } : {}),
       ...(wasNav
         ? {
             mode: 'route',
@@ -408,6 +421,7 @@ export const useApp = create<AppState>((set, get) => ({
       activeLevel: defaultNode?.levelId ?? s.station.defaultLevelId,
       mapPick: null,
       rerouteNote: null,
+      preNavEndpoints: null,
       ...(wasNav
         ? {
             mode: 'route',
@@ -437,6 +451,7 @@ export const useApp = create<AppState>((set, get) => ({
       sort: 'near',
       playing: false,
       navOverview: false,
+      preNavEndpoints: null,
       opsOpen: false,
     });
   },
@@ -487,6 +502,7 @@ export const useApp = create<AppState>((set, get) => ({
       activeLevel: opts?.keepLevel ? s.activeLevel : poi.levelId,
       playing: false,
       navOverview: false,
+      preNavEndpoints: null,
       opsOpen: false,
     });
   },
@@ -518,6 +534,7 @@ export const useApp = create<AppState>((set, get) => ({
       mode: 'route',
       detent: 'half',
       mapPick: null,
+      preNavEndpoints: null,
       stepIndex: 0,
       playing: false,
       rerouteNote: null,
@@ -535,6 +552,8 @@ export const useApp = create<AppState>((set, get) => ({
       routeFrom: 'here',
       fromMapPin: null,
       toMapPin: null,
+      preNavEndpoints: null,
+      mapPick: null,
       mode: s.selectedPoiId ? 'detail' : 'home',
       detent: s.selectedPoiId ? 'half' : 'peek',
       stepIndex: 0,
@@ -574,17 +593,27 @@ export const useApp = create<AppState>((set, get) => ({
       headingUp: true,
       navOverview: false,
       playing: s.autoDemoWalk,
+      mapPick: null,
       opsOpen: false,
+      preNavEndpoints: {
+        routeFrom: s.routeFrom,
+        routeTo: s.routeTo,
+        fromMapPin: s.fromMapPin,
+        toMapPin: s.toMapPin,
+      },
     });
   },
   endNav: () => {
     cancelPendingOffRoute();
     const s = get();
     set({
+      ...(s.preNavEndpoints ?? {}),
+      preNavEndpoints: null,
       mode: 'route',
       detent: 'half',
       playing: false,
       navOverview: false,
+      mapPick: null,
       stepIndex: 0,
       hereNodeId: s.baseHereNodeId,
       viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
@@ -734,10 +763,13 @@ export const useApp = create<AppState>((set, get) => ({
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,
+      pick: null,
+      mapPick: null,
       routeTo: null,
       routeFrom: 'here',
       fromMapPin: null,
       toMapPin: null,
+      preNavEndpoints: null,
       allowStairsPreview: false,
       category: null,
       query: '',
@@ -781,10 +813,13 @@ export const useApp = create<AppState>((set, get) => ({
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,
+      pick: null,
+      mapPick: null,
       routeTo: null,
       routeFrom: 'here',
       fromMapPin: null,
       toMapPin: null,
+      preNavEndpoints: null,
       allowStairsPreview: false,
       category: null,
       query: '',

@@ -200,14 +200,21 @@ export function levelAtProgress(
   const d = Math.min(Math.max(metres, 0), cumulative[last]);
   let i = 1;
   while (i < last && cumulative[i] < d) i++;
-  const hop = path.hops[points[i].hop];
+  const hopIdx = points[i].hop;
+  const hop = path.hops[hopIdx];
   if (!hop) return steps[0]?.levelId ?? '';
   if (hop.from.levelId === hop.to.levelId) return hop.from.levelId;
   if (viewMode === '3d') {
     return zOf(hop.to.levelId) > zOf(hop.from.levelId) ? hop.to.levelId : hop.from.levelId;
   }
-  const seg = cumulative[i] - cumulative[i - 1];
-  const t = seg > 1e-6 ? (d - cumulative[i - 1]) / seg : 0;
+  let firstIdx = i;
+  while (firstIdx > 0 && points[firstIdx - 1].hop === hopIdx) firstIdx--;
+  const hopStartIdx = firstIdx > 0 ? firstIdx - 1 : 0;
+  let hopEndIdx = i;
+  while (hopEndIdx < last && points[hopEndIdx + 1].hop === hopIdx) hopEndIdx++;
+  const hopStartDist = cumulative[hopStartIdx];
+  const hopEndDist = cumulative[hopEndIdx];
+  const t = (d - hopStartDist) / Math.max(hopEndDist - hopStartDist, 1e-6);
   return t >= 0.5 ? hop.to.levelId : hop.from.levelId;
 }
 

@@ -570,9 +570,9 @@ function nearestNodeTo(nodes: readonly NavNode[], x: number, y: number): NavNode
 
 /**
  * Pick a clean default starting node inside the central concourse on `groundLevelId`.
- * Prefers an `entrance` node; otherwise picks the ground-floor node nearest a central
+ * Prefers an `entrance` node; otherwise picks a non-`platform` ground-floor node nearest a central
  * `gate` or `info` POI, falling back to the median `(x, y)` of POIs (or nodes) on that floor
- * so distant outlier nodes at `nodes[0]` are never chosen.
+ * so distant outlier nodes at `nodes[0]` or train platform nodes are never chosen when concourse nodes exist.
  */
 export function pickDefaultHereNode(
   nodes: readonly NavNode[],
@@ -580,10 +580,13 @@ export function pickDefaultHereNode(
   groundLevelId: string,
 ): NavNode | undefined {
   const groundNodes = nodes.filter((n) => n.levelId === groundLevelId);
-  if (groundNodes.length === 0) return nodes[0];
+  if (groundNodes.length === 0) return nodes.find((n) => n.kind !== 'platform') ?? nodes[0];
 
   const entrance = groundNodes.find((n) => n.kind === 'entrance');
   if (entrance) return entrance;
+
+  const nonPlatform = groundNodes.filter((n) => n.kind !== 'platform');
+  const candidates = nonPlatform.length > 0 ? nonPlatform : groundNodes;
 
   const groundPois = pois.filter((p) => p.levelId === groundLevelId);
   if (groundPois.length > 0) {
@@ -602,12 +605,12 @@ export function pickDefaultHereNode(
           bestAnchor = a;
         }
       }
-      return nearestNodeTo(groundNodes, bestAnchor.x, bestAnchor.y);
+      return nearestNodeTo(candidates, bestAnchor.x, bestAnchor.y);
     }
-    return nearestNodeTo(groundNodes, medX, medY);
+    return nearestNodeTo(candidates, medX, medY);
   }
 
-  return nearestNodeTo(groundNodes, median(groundNodes.map((n) => n.x)), median(groundNodes.map((n) => n.y)));
+  return nearestNodeTo(candidates, median(candidates.map((n) => n.x)), median(candidates.map((n) => n.y)));
 }
 
 export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackage> {
