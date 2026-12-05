@@ -161,6 +161,8 @@ export interface AppState {
   toggleBlocked(id: string): void;
   resetDemo(): void;
   toggleSaved(id: PoiId): boolean;
+  /** Undo a removal: the spot goes back to the position it held in the list. */
+  restoreSaved(id: PoiId, index: number): void;
   renameSaved(id: PoiId, name: string): void;
   setReservation(poiId: PoiId, size: LockerSize | null): void;
 
@@ -383,6 +385,14 @@ export const useApp = create<AppState>((set, get) => ({
     persist('saved', saved);
     set({ saved });
     return on;
+  },
+  restoreSaved(id, index) {
+    const s = get();
+    if (s.saved.includes(id)) return;
+    const saved = [...s.saved];
+    saved.splice(Math.max(0, Math.min(index, saved.length)), 0, id);
+    persist('saved', saved);
+    set({ saved });
   },
   renameSaved(id, name) {
     const trimmed = name.trim();

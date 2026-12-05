@@ -1,4 +1,5 @@
-import { Layers, LocateFixed, Navigation2 } from 'lucide-react';
+import { Layers, Navigation, Navigation2 } from 'lucide-react';
+import { motion } from 'motion/react';
 import { useEffect, useRef, useState, type Ref } from 'react';
 import { toast } from 'sonner';
 import { useT } from '../../i18n/index.ts';
@@ -7,7 +8,7 @@ import { floorOf } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Slider } from '../ui/Slider.tsx';
-import { FloorRail } from './FloorRail.tsx';
+import { FloorRail, RAIL_SPRING } from './FloorRail.tsx';
 
 function useLocate() {
   const { t } = useT();
@@ -64,9 +65,17 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
   }, [open]);
 
   return (
-    <div ref={rootRef} className="sn-viewctl" data-vertical={vertical} data-open={open}>
+    <div ref={rootRef} className={vertical ? 'sn-viewctl' : 'sn-viewctl sn-material'} data-vertical={vertical} data-open={open}>
       <div className="sn-viewtoggle" role="radiogroup" aria-label={t('viewMode')} data-mode={viewMode}>
-        <span className="sn-viewtoggle__thumb" aria-hidden="true" />
+        {/* the same spring as the floor rail's thumb: two neighbouring controls, one motion.
+            The travel is 100% of the thumb itself — one segment, whatever size the CSS gives it. */}
+        <motion.span
+          className="sn-viewtoggle__thumb"
+          aria-hidden="true"
+          initial={false}
+          animate={vertical ? { x: '0%', y: is3d ? '100%' : '0%' } : { x: is3d ? '100%' : '0%', y: '0%' }}
+          transition={RAIL_SPRING}
+        />
         <button type="button" role="radio" aria-checked={!is3d} aria-label={t('view2d')} onClick={() => setViewMode('2d')}>
           2D
         </button>
@@ -110,7 +119,7 @@ export function MapCluster() {
       <FloorRail embedded />
       <ViewControl vertical />
       <button type="button" className="sn-cluster__cell" aria-label={mode === 'nav' ? t('recenter') : t('locate')} onClick={locate}>
-        <LocateFixed size={20} strokeWidth={2.2} color={mode === 'nav' && !follow ? 'var(--sn-color-route)' : undefined} aria-hidden />
+        <Navigation size={19} strokeWidth={2.2} color={mode === 'nav' && !follow ? 'var(--sn-color-route)' : undefined} aria-hidden />
       </button>
     </div>
   );
@@ -133,7 +142,7 @@ export function MapControls({ ref }: { ref: Ref<HTMLDivElement> }) {
         </IconButton>
         <div className="flex items-center gap-2">
           <IconButton label={mode === 'nav' ? t('recenter') : t('locate')} variant="float" onClick={locate}>
-            <LocateFixed size={21} strokeWidth={2.2} color={mode === 'nav' && !follow ? 'var(--sn-color-route)' : undefined} aria-hidden />
+            <Navigation size={20} strokeWidth={2.2} color={mode === 'nav' && !follow ? 'var(--sn-color-route)' : undefined} aria-hidden />
           </IconButton>
           <ViewControl />
         </div>

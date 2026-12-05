@@ -2,7 +2,9 @@
  * Self-hosted type, loaded off the critical path.
  *
  *   Evolved preset:
- *     M PLUS 2       400 / 500 / 700 — interface text
+ *     M PLUS 2       400 / 500 / 700 — interface text. On Apple devices app.css swaps this for the
+ *                                      system stack, so these slices
+ *                                      are never requested there.
  *     Barlow         600 / 700       — signage data: floor codes, track numbers, minutes, metres, yen
  *
  *   Reference preset (`[data-style='reference']`):

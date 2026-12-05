@@ -1,4 +1,4 @@
-import { Check, Clock, ExternalLink, Navigation, Pencil, Share2, Star, X } from 'lucide-react';
+import { Check, Clock, CornerUpRight, ExternalLink, Pencil, Share, Star, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
@@ -14,7 +14,7 @@ import { Button } from '../ui/Button.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
 import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { Switch } from '../ui/Switch.tsx';
-import { AmenityRow, LockerStrip, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
+import { AmenityRow, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
 import { PoiBadge } from './PoiRow.tsx';
 
 function useSelected(): Poi | undefined {
@@ -31,11 +31,12 @@ export function useSelectedStoreProfile(): StoreProfile | undefined {
   return useMatchedStore(poi);
 }
 
-const LOCKER_STATUS_PILL: Record<LockerBankStatus, { label: StrKey; tone: 'ok' | 'warn' | 'danger' | 'neutral' }> = {
+/** A locker bank's state as one toned phrase in the facts line: "空きあり 36" / "残りわずか 3" / "満車". */
+const LOCKER_STATUS: Record<LockerBankStatus, { label: StrKey; tone: 'ok' | 'warn' | 'danger' | 'muted' }> = {
   available: { label: 'lockerStatusAvailable', tone: 'ok' },
   few: { label: 'lockerStatusFew', tone: 'warn' },
   full: { label: 'lockerStatusFull', tone: 'danger' },
-  unknown: { label: 'lockerStatusUnknown', tone: 'neutral' },
+  unknown: { label: 'lockerStatusUnknown', tone: 'muted' },
 };
 
 function StoreHero({
@@ -99,7 +100,7 @@ export function DetailHeader() {
   const alias = useApp((s) => (poi ? s.savedNames[poi.id] : undefined));
   const reservation = useApp((s) => (poi ? s.reservations[poi.id] : undefined));
   const blocked = useApp((s) => (poi?.connectorId ? s.blocked.includes(poi.connectorId) : false));
-  const { back, planRoute, setProfile, toggleSaved, renameSaved } = useApp.getState();
+  const { back, planRoute, setProfile, toggleSaved, renameSaved, setDetent } = useApp.getState();
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
   const [renaming, setRenaming] = useState(false);
@@ -163,6 +164,10 @@ export function DetailHeader() {
                 autoFocus
                 placeholder={t('renamePlaceholder')}
                 aria-label={t('rename')}
+                enterKeyHint="done"
+                autoCapitalize="off"
+                autoCorrect="off"
+                onFocus={() => setDetent('full')}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') commitRename();
@@ -178,9 +183,10 @@ export function DetailHeader() {
             </div>
           )}
 
-          <div className="sn-store-meta mt-2">
+          {/* one line of facts in one treatment; only the open state takes a colour */}
+          <div className="sn-meta">
             {floorLabel && <FloorTag>{floorLabel}</FloorTag>}
-            <Pill tone={poi.zone === 'paid' ? 'paid' : 'unpaid'}>{poi.zone === 'paid' ? t('paid') : t('unpaid')}</Pill>
+            <span className="sn-meta__item">{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>
             {building && <span className="sn-meta__item">{building}</span>}
             {open && !open.allDay && (
               <span className="sn-meta__item" data-tone={open.open ? 'ok' : 'muted'}>
@@ -188,8 +194,8 @@ export function DetailHeader() {
               </span>
             )}
             {store.hours ? (
-              <span className="sn-store-hours sn-sign">
-                <Clock size={12} strokeWidth={2.3} aria-hidden />
+              <span className="sn-meta__item sn-sign">
+                <Clock size={12} strokeWidth={2.3} color="var(--sn-color-ink-3)" aria-hidden />
                 {store.hours}
               </span>
             ) : (
@@ -228,13 +234,14 @@ export function DetailHeader() {
                 }}
                 disabled={routeDisabled}
               >
-                <Navigation size={18} strokeWidth={2.4} fill="currentColor" aria-hidden />
+                <CornerUpRight size={19} strokeWidth={2.6} aria-hidden />
                 {t('routeHere')}
                 {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
               </Button>
               <IconButton
                 label={isSaved ? t('saved') : t('save')}
                 variant="soft"
+                className="sn-icon-btn--lg"
                 aria-pressed={isSaved}
                 data-on={isSaved}
                 onClick={() => {
@@ -245,8 +252,8 @@ export function DetailHeader() {
               >
                 <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />
               </IconButton>
-              <IconButton label={t('share')} variant="soft" onClick={share}>
-                <Share2 size={19} strokeWidth={2.2} aria-hidden />
+              <IconButton label={t('share')} variant="soft" className="sn-icon-btn--lg" onClick={share}>
+                <Share size={19} strokeWidth={2.2} aria-hidden />
               </IconButton>
             </div>
 
@@ -259,7 +266,7 @@ export function DetailHeader() {
                 planRoute(poi.id);
               }}
             >
-              <Picto name="toilet-accessible" size={16} />
+              <Picto name="toilet-accessible" size={18} />
               <span>{t('stepFreeRoute')}</span>
             </button>
           </div>
@@ -270,9 +277,10 @@ export function DetailHeader() {
 
   return (
     <div className="sn-detail-header px-4 pb-3.5 sn-swap">
-      <div className="flex items-start gap-3">
+      {/* pictogram, then one text column: title, kind and the facts line share its left edge */}
+      <div className="sn-detail-head">
         <PoiBadge poi={poi} size={44} surface="map" />
-        <div className="flex-1 min-w-0">
+        <div className="min-w-0">
           <h1 className="sn-h1 sn-clamp-2">{alias ?? poi.name[locale]}</h1>
           <p className="sn-sub m-0 mt-0.5">
             {alias && alias !== poi.name[locale] ? `${poi.name[locale]} · ` : ''}
@@ -282,6 +290,48 @@ export function DetailHeader() {
         <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={back}>
           <X size={18} strokeWidth={2.4} aria-hidden />
         </IconButton>
+
+        {/* where it is, in the order a person asks: which floor → which side of the gates → is it usable */}
+        <div className="sn-meta">
+          <FloorTag>{floorShort(station, poi.levelId)}</FloorTag>
+          <span className="sn-meta__item">{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>
+          {open && !open.allDay && (
+            <span className="sn-meta__item" data-tone={open.open ? 'ok' : 'muted'}>
+              {t(open.label)}
+            </span>
+          )}
+          {bankStatus && (
+            <span className="sn-meta__item sn-locker-status-meta" data-tone={LOCKER_STATUS[bankStatus].tone}>
+              {t(LOCKER_STATUS[bankStatus].label)}
+              {free != null && free > 0 && <span className="sn-sign">{free}</span>}
+            </span>
+          )}
+          {poi.icOnly && <span className="sn-meta__item">{t('icOnly')}</span>}
+          {poi.accessible && (
+            <span className="sn-meta__item" data-tone="stepfree">
+              <Picto name="toilet-accessible" size={14} />
+              {t('filterAccessible')}
+            </span>
+          )}
+        </div>
+        {(blocked || (isSaved && !renaming)) && (
+          <div className="sn-detail-head__extra">
+            {blocked && <Pill tone="danger">{t('outOfService')}</Pill>}
+            {isSaved && !renaming && (
+              <button
+                type="button"
+                className="sn-link"
+                onClick={() => {
+                  setDraft(alias ?? poi.name[locale]);
+                  setRenaming(true);
+                }}
+              >
+                <Pencil size={12} strokeWidth={2.4} aria-hidden />
+                {t('rename')}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {isSaved && renaming && (
@@ -293,6 +343,10 @@ export function DetailHeader() {
             autoFocus
             placeholder={t('renamePlaceholder')}
             aria-label={t('rename')}
+            enterKeyHint="done"
+            autoCapitalize="off"
+            autoCorrect="off"
+            onFocus={() => setDetent('full')}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') commitRename();
@@ -308,51 +362,6 @@ export function DetailHeader() {
         </div>
       )}
 
-      {/* where it is, in the order a person asks: which floor → which side of the gates → is it usable */}
-      <div className="sn-meta mt-2.5">
-        <FloorTag>{floorShort(station, poi.levelId)}</FloorTag>
-        <span className="sn-meta__item">{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>
-        {open && !open.allDay && (
-          <span className="sn-meta__item" data-tone={open.open ? 'ok' : 'muted'}>
-            {t(open.label)}
-          </span>
-        )}
-        {bankStatus && (
-          <span className="sn-meta__item sn-locker-status-meta">
-            <Pill tone={LOCKER_STATUS_PILL[bankStatus].tone}>{t(LOCKER_STATUS_PILL[bankStatus].label)}</Pill>
-            {free != null && free > 0 && (
-              <span className="sn-sign sn-locker-status-meta__count">
-                {t('free')} {free}
-              </span>
-            )}
-          </span>
-        )}
-        {poi.icOnly && <span className="sn-meta__item">{t('icOnly')}</span>}
-        {poi.accessible && (
-          <span className="sn-meta__item" data-tone="stepfree">
-            <Picto name="toilet-accessible" size={14} />
-            {t('filterAccessible')}
-          </span>
-        )}
-      </div>
-      {(blocked || (isSaved && !renaming)) && (
-        <div className="flex items-center gap-3 mt-2">
-          {blocked && <Pill tone="danger">{t('outOfService')}</Pill>}
-          {isSaved && !renaming && (
-            <button
-              type="button"
-              className="sn-link"
-              onClick={() => {
-                setDraft(alias ?? poi.name[locale]);
-                setRenaming(true);
-              }}
-            >
-              <Pencil size={12} strokeWidth={2.4} aria-hidden />
-              {t('rename')}
-            </button>
-          )}
-        </div>
-      )}
 
       <div className="grid gap-2 mt-3.5">
         <div className="flex items-center gap-2">
@@ -364,13 +373,14 @@ export function DetailHeader() {
             }}
             disabled={hasPosition && !Number.isFinite(cost)}
           >
-            <Navigation size={18} strokeWidth={2.4} fill="currentColor" aria-hidden />
+            <CornerUpRight size={19} strokeWidth={2.6} aria-hidden />
             {poi.locker ? t('routeHere') : t('goHere')}
             {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
           </Button>
           <IconButton
             label={isSaved ? t('saved') : t('save')}
             variant="soft"
+            className="sn-icon-btn--lg"
             aria-pressed={isSaved}
             data-on={isSaved}
             onClick={() => {
@@ -381,8 +391,8 @@ export function DetailHeader() {
           >
             <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />
           </IconButton>
-          <IconButton label={t('share')} variant="soft" onClick={share}>
-            <Share2 size={19} strokeWidth={2.2} aria-hidden />
+          <IconButton label={t('share')} variant="soft" className="sn-icon-btn--lg" onClick={share}>
+            <Share size={19} strokeWidth={2.2} aria-hidden />
           </IconButton>
         </div>
         {poi.locker && (
@@ -395,7 +405,7 @@ export function DetailHeader() {
               planRoute(poi.id);
             }}
           >
-            <Picto name="toilet-accessible" size={16} />
+            <Picto name="toilet-accessible" size={18} />
             <span>{t('stepFreeRoute')}</span>
           </button>
         )}
@@ -416,7 +426,6 @@ function LockerTable({ poi }: { poi: Poi }) {
         {t('lockerSizes')}
         <span>{t('crowdUpdated')}</span>
       </h2>
-      <LockerStrip rows={locker.rows} held={reservation} className="sn-lstrip--lead" />
       <div className="sn-locker">
         {locker.rows.map((r) => {
           const held = reservation === r.size;
@@ -444,7 +453,7 @@ function LockerTable({ poi }: { poi: Poi }) {
               {locker.reservable && (
                 <Button
                   size="sm"
-                  variant={held ? 'primary' : 'outline'}
+                  variant={held ? 'primary' : 'tinted'}
                   disabled={!held && !free}
                   aria-pressed={held}
                   onClick={() => {
@@ -574,7 +583,7 @@ export function DetailBody() {
               {t('startHere')}
             </Button>
             {poi.outsideStation && (
-              <Button variant="outline" block onClick={() => toast(t('externalMapToast'))}>
+              <Button variant="soft" block onClick={() => toast(t('externalMapToast'))}>
                 <ExternalLink size={16} strokeWidth={2.3} aria-hidden />
                 {t('openExternalMap')}
               </Button>
@@ -712,7 +721,7 @@ export function DetailBody() {
           </Button>
           {poi.outsideStation && (
             <Button
-              variant="outline"
+              variant="soft"
               block
               onClick={() => toast(t('externalMapToast'))}
             >

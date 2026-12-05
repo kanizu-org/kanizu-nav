@@ -1,4 +1,4 @@
-import { ArrowLeft, Search, X } from 'lucide-react';
+import { ChevronLeft, Search, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useT } from '../../i18n/index.ts';
 import { useApp } from '../../state/store.ts';
@@ -34,7 +34,7 @@ export function SheetSearchBar() {
       <div className="sn-sheet-search" role="search" data-searching={searching}>
         {searching && pick ? (
           <IconButton label={t('back')} className="sn-icon-btn--sm" onClick={back} data-sheet-ignore>
-            <ArrowLeft size={19} strokeWidth={2.3} aria-hidden />
+            <ChevronLeft size={22} strokeWidth={2.4} aria-hidden />
           </IconButton>
         ) : (
           <span className="sn-sheet-search__icon" aria-hidden="true">

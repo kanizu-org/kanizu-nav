@@ -6,6 +6,7 @@
   --color-paper: var(--sn-color-paper);
   --color-surface: var(--sn-color-surface);
   --color-sunken: var(--sn-color-surface-sunken);
+  --color-fill: var(--sn-color-fill);
   --color-ink: var(--sn-color-ink);
   --color-ink-2: var(--sn-color-ink-2);
   --color-ink-3: var(--sn-color-ink-3);
@@ -30,6 +31,20 @@
   --radius-md: var(--sn-radius-md);
   --radius-lg: var(--sn-radius-lg);
   --ease-out: var(--sn-ease-out);
+}
+
+/*
+ * Evolved preset on Apple platforms: the system face (SF Pro for Latin and numerals, Hiragino Sans
+ * for kana and kanji). No font bytes, no swap reflow, and the platform's own optical sizes.
+ * `-apple-system-body` is a capability only Apple's WebKit has, so this is not UA sniffing.
+ * Everywhere else Evolved stays M PLUS 2, and Reference stays Noto Sans JP + Roboto on every platform.
+ * Signage data keeps Barlow; only its fallback for kana and kanji follows the system.
+ */
+@supports (font: -apple-system-body) {
+  :root:not([data-style='reference']) {
+    --sn-font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', sans-serif;
+    --sn-font-sign: 'Barlow', system-ui, -apple-system, 'Hiragino Sans', sans-serif;
+  }
 }
 
 /* ═══════════════════════ mobile-native baseline ═══════════════════════ */
@@ -57,7 +72,6 @@ body {
   background: var(--sn-color-paper);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
-  font-feature-settings: 'palt' 1; /* proportional kana — tighter, calmer Japanese UI text */
   text-rendering: optimizeLegibility;
 }
 
@@ -139,12 +153,28 @@ button {
   z-index: var(--sn-z-map);
 }
 
-/* Chrome that floats over the map. Nothing inside a sheet or the sidebar uses it. */
+/*
+ * The one material for everything that floats over the map: station pill, tools pill, floor rail,
+ * locate, 2D / 3D, the route cards and the desktop cluster. A translucent fill the map's colour
+ * reads through, a hairline outline, a bright top edge and a tight shadow. Nothing inside a sheet
+ * or the sidebar uses it.
+ */
 .sn-material {
   background: var(--sn-color-material);
-  -webkit-backdrop-filter: blur(var(--sn-blur-material)) saturate(160%);
-  backdrop-filter: blur(var(--sn-blur-material)) saturate(160%);
-  box-shadow: var(--sn-shadow-float);
+  -webkit-backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
+  backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
+  box-shadow: var(--sn-edge-specular), var(--sn-shadow-float);
+}
+/* Reduce Transparency / Increase Contrast: the tokens turn the fill solid; drop the filter layer too. */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .sn-material,
+  .sn-store-hero__close,
+  .sn-store-hero__badge,
+  .sn-menu,
+  .sn-drop {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 /* ══════════════════════════════ buttons ══════════════════════════════ */
@@ -172,21 +202,18 @@ button {
 .sn-btn--primary { background: var(--sn-color-brand); color: var(--sn-color-on-accent); }
 .sn-btn--primary:active { background: var(--sn-color-brand-press); }
 .sn-btn--ink { background: var(--sn-color-ink); color: var(--sn-color-on-accent); }
-.sn-btn--soft { background: var(--sn-color-surface-sunken); color: var(--sn-color-ink); }
-.sn-btn--soft:active { background: var(--sn-color-paper-deep); }
-.sn-btn--outline { box-shadow: inset 0 0 0 1.5px var(--sn-color-line-strong); color: var(--sn-color-ink); }
-.sn-btn--outline:active { background: var(--sn-color-surface-sunken); }
+/* Secondary actions are fills, never outlines: neutral for a plain action, tinted for one that commits. */
+.sn-btn--soft { background: var(--sn-color-fill); color: var(--sn-color-ink); }
+.sn-btn--soft:active { background: var(--sn-color-fill-press); }
+.sn-btn--tinted { background: var(--sn-color-brand-soft); color: var(--sn-color-brand); }
+.sn-btn--tinted:active { background: color-mix(in srgb, var(--sn-color-brand) 20%, var(--sn-color-surface)); }
+.sn-btn--tinted[disabled] { background: var(--sn-color-fill); color: var(--sn-color-ink-3); opacity: 0.7; }
 .sn-btn--danger { background: var(--sn-color-danger-soft); color: var(--sn-color-danger); }
-.sn-btn--stepfree {
-  min-height: var(--sn-hit);
-  background: var(--sn-color-stepfree-soft);
-  color: var(--sn-color-stepfree);
-  box-shadow: inset 0 0 0 1.25px color-mix(in srgb, var(--sn-color-stepfree) 26%, transparent);
-  font: var(--sn-text-callout);
-  font-weight: 700;
-}
-.sn-btn--stepfree:active { background: color-mix(in srgb, var(--sn-color-stepfree) 18%, var(--sn-color-surface)); }
+/* Step-free sits under the primary action at the same height and weight: a soft green fill, no stroke. */
+.sn-btn--stepfree { background: var(--sn-color-stepfree-soft); color: var(--sn-color-stepfree-ink); }
+.sn-btn--stepfree:active { background: color-mix(in srgb, var(--sn-color-stepfree) 22%, var(--sn-color-surface)); }
 .sn-btn--sm { min-height: 36px; padding: 0 14px; font-size: 0.8125rem; }
+.sn-btn--sm::before { content: ''; position: absolute; inset: -4px 0; } /* 36 drawn, 44 to the finger */
 .sn-btn--block { width: 100%; }
 .sn-btn__aside { opacity: 0.88; }
 .sn-btn__aside::before { content: '·'; margin-right: 8px; }
@@ -215,11 +242,12 @@ button {
     background-color var(--sn-dur-fast) ease,
     color var(--sn-dur-fast) ease;
 }
-.sn-icon-btn:active { transform: scale(0.94); background: var(--sn-color-surface-sunken); }
-.sn-icon-btn--soft { background: var(--sn-color-surface-sunken); }
-.sn-icon-btn--soft:active { background: var(--sn-color-paper-deep); }
-.sn-icon-btn--float { width: 48px; height: 48px; background: var(--sn-color-surface); box-shadow: var(--sn-shadow-float); }
-.sn-icon-btn--float:active { background: var(--sn-color-surface-sunken); }
+.sn-icon-btn:active { transform: scale(0.94); background: var(--sn-color-fill); }
+.sn-icon-btn--soft { background: var(--sn-color-fill); }
+.sn-icon-btn--soft:active { background: var(--sn-color-fill-press); }
+/* float: carries .sn-material; pressed, the same material a shade deeper */
+.sn-icon-btn--float { width: 48px; height: 48px; }
+.sn-icon-btn--float:active { background: color-mix(in srgb, var(--sn-color-material), var(--sn-color-ink) 10%); }
 .sn-icon-btn[data-on='true'] { color: var(--sn-color-star); }
 .sn-icon-btn--sm { width: 36px; height: 36px; }
 .sn-icon-btn--sm::before {
@@ -264,7 +292,7 @@ button {
 .sn-tile[data-variant='soft'] { background: var(--sn-color-surface-sunken); color: var(--sn-color-ink); }
 
 /* ═══════════════════════════ chips & pills ═══════════════════════════ */
-/* Flat: one hairline, no shadow. A chip lives on a sheet or the sidebar, never over the map. */
+/* Flat: a soft fill, no stroke, no shadow. A chip lives on a sheet or the sidebar, never over the map. */
 
 .sn-chip {
   position: relative;
@@ -275,21 +303,26 @@ button {
   height: 36px;
   padding: 0 13px 0 10px;
   border-radius: var(--sn-radius-full);
-  background: var(--sn-color-surface);
+  background: var(--sn-color-fill);
   color: var(--sn-color-ink);
   font: var(--sn-text-callout);
   font-size: 0.84375rem;
   white-space: nowrap;
-  box-shadow: inset 0 0 0 1px var(--sn-color-line-strong);
   scroll-snap-align: start;
   transition:
     transform var(--sn-dur-press) var(--sn-ease-out),
     background-color var(--sn-dur-fast) ease,
     color var(--sn-dur-fast) ease;
 }
+/* 36 px to look at, 44 px to touch (the strip's own padding keeps the overhang hit-testable) */
+.sn-chip::before {
+  content: '';
+  position: absolute;
+  inset: -4px 0;
+}
 .sn-chip:not(:has(svg)) { padding-left: 13px; }
-.sn-chip:active { transform: scale(0.96); }
-.sn-chip[data-active='true'] { background: var(--sn-color-brand); color: var(--sn-color-on-accent); box-shadow: none; }
+.sn-chip:active { transform: scale(0.96); background: var(--sn-color-fill-press); }
+.sn-chip[data-active='true'] { background: var(--sn-color-brand); color: var(--sn-color-on-accent); }
 .sn-chip[disabled] { color: var(--sn-color-ink-3); pointer-events: none; }
 .sn-chip__badge {
   display: inline-grid;
@@ -298,8 +331,8 @@ button {
   height: 19px;
   padding: 0 5px;
   border-radius: var(--sn-radius-full);
-  background: var(--sn-color-brand-soft);
-  color: var(--sn-color-brand);
+  background: var(--sn-color-surface);
+  color: var(--sn-color-ink-2);
   font-size: 0.71875rem;
   font-weight: 700;
   line-height: 1;
@@ -308,6 +341,10 @@ button {
 .sn-chips {
   display: flex;
   gap: 8px;
+  /* the gutter lives here, and scroll-padding repeats it: without that, snapping eats the gutter
+     as soon as the strip overflows and the first chip sits against the screen edge */
+  padding: 4px var(--sn-gutter);
+  scroll-padding-inline: var(--sn-gutter);
   overflow-x: auto;
   scrollbar-width: none;
   scroll-snap-type: x proximity;
@@ -330,13 +367,13 @@ button {
   background: var(--sn-color-surface-sunken);
   color: var(--sn-color-ink-2);
 }
-.sn-pill--ok { background: var(--sn-color-ok-soft); color: var(--sn-color-ok); }
+.sn-pill--ok { background: var(--sn-color-ok-soft); color: var(--sn-color-ok-ink); }
 .sn-pill--warn { background: var(--sn-color-warn-soft); color: var(--sn-color-warn); }
 .sn-pill--danger { background: var(--sn-color-danger-soft); color: var(--sn-color-danger); }
 .sn-pill--paid { background: var(--sn-color-paid-soft); color: var(--sn-color-paid); }
 .sn-pill--unpaid { background: var(--sn-color-unpaid-soft); color: var(--sn-color-unpaid); }
-.sn-pill--stepfree { background: var(--sn-color-stepfree-soft); color: var(--sn-color-stepfree); }
-.sn-pill--ic { background: var(--sn-color-ink); color: var(--sn-color-on-accent); letter-spacing: var(--sn-tracking-micro); }
+.sn-pill--stepfree { background: var(--sn-color-stepfree-soft); color: var(--sn-color-stepfree-ink); }
+.sn-pill--ic { background: var(--sn-color-ink); color: var(--sn-color-on-accent); }
 
 .sn-floor-tag {
   display: inline-grid;
@@ -366,7 +403,8 @@ button {
 }
 .sn-meta > .sn-floor-tag { margin-right: 8px; }
 .sn-meta__item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-.sn-meta__item + .sn-meta__item::before { content: '·'; margin: 0 3px; color: var(--sn-color-ink-4); }
+/* the dot is a flex child of the item it leads, so the item's 4 px gap already follows it: 6 px either side */
+.sn-meta__item + .sn-meta__item::before { content: '·'; margin: 0 2px 0 6px; color: var(--sn-color-ink-4); }
 .sn-meta__item[data-tone='ok'] { color: var(--sn-color-ok); }
 .sn-meta__item[data-tone='danger'] { color: var(--sn-color-danger); }
 .sn-meta__item[data-tone='warn'] { color: var(--sn-color-warn); }
@@ -414,11 +452,16 @@ button {
   display: flex;
   align-items: center;
 }
-.sn-corners__tools { height: 40px; padding: 0 2px 0 4px; border-radius: var(--sn-radius-full); }
+/* children are 36 px in a 40 px capsule: 2 px all round, so every curve is concentric */
+.sn-corners__tools { height: 40px; padding: 0 2px; border-radius: var(--sn-radius-full); }
+/* two 44 px targets side by side in an 80 px capsule: each reaches outward, never into its neighbour */
+.sn-corners__tools > .sn-lang::before { inset: -4px 0 -4px -6px; width: auto; height: auto; transform: none; }
+.sn-corners__tools > .sn-icon-btn--sm::before { inset: -4px -8px -4px 0; }
 
 .sn-brandmark { flex: none; width: 10px; height: 10px; border-radius: 3px; background: var(--sn-color-brand); }
 
 .sn-station-pill {
+  position: relative; /* anchors the 44 px hit box (.sn-hit) around the 40 px capsule */
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -430,8 +473,18 @@ button {
   transition: transform var(--sn-dur-press) var(--sn-ease-out);
 }
 .sn-station-pill:active { transform: scale(0.97); }
-.sn-station-pill__name { font: var(--sn-text-headline); font-size: 0.84375rem; }
-.sn-station-pill__sep { flex: none; width: 1px; height: 14px; background: var(--sn-color-line-strong); }
+/* one line that uses the width it has: a long (English) name truncates at the pill's edge, flush left */
+.sn-station-pill__name {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  font: var(--sn-text-headline);
+  font-size: 0.84375rem;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sn-station-pill__sep { flex: none; width: var(--sn-hairline); height: 14px; background: var(--sn-color-hairline); }
 
 .sn-evstatus {
   flex: none;
@@ -440,11 +493,12 @@ button {
   gap: 5px;
   font: var(--sn-text-micro);
   font-size: 0.71875rem;
-  color: var(--sn-color-ok);
+  color: var(--sn-color-ok-ink); /* it sits on the material: the label takes the ink step, the dot keeps the signal colour */
   white-space: nowrap;
 }
-.sn-evstatus i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.sn-evstatus[data-tone='danger'] { color: var(--sn-color-danger); }
+.sn-evstatus i { width: 7px; height: 7px; border-radius: 50%; background: var(--sn-color-ok); }
+.sn-evstatus[data-tone='danger'] { color: var(--sn-color-danger-ink); }
+.sn-evstatus[data-tone='danger'] i { background: var(--sn-color-danger); }
 
 .sn-chev { flex: none; color: var(--sn-color-ink-3); transition: transform var(--sn-dur-fast) var(--sn-ease-out); }
 .sn-chev[data-open='true'] { transform: rotate(180deg); }
@@ -458,11 +512,11 @@ button {
   border-radius: var(--sn-radius-full);
   font: var(--sn-text-micro);
   font-size: 0.75rem;
-  letter-spacing: var(--sn-tracking-micro);
   color: var(--sn-color-ink);
   transition: transform var(--sn-dur-press) var(--sn-ease-out), background-color var(--sn-dur-fast) ease;
 }
-.sn-lang:active { transform: scale(0.95); }
+.sn-lang:lang(en) { letter-spacing: var(--sn-tracking-micro); }
+.sn-lang:active { transform: scale(0.95); background: var(--sn-color-fill); }
 
 .sn-ops-popover {
   position: absolute;
@@ -479,7 +533,7 @@ button {
 /* the ops demo: plain rows on whatever surface holds them */
 .sn-ops { display: grid; gap: 6px; }
 .sn-opsrow { display: flex; align-items: center; gap: 12px; min-height: 56px; }
-.sn-opsrow + .sn-opsrow { box-shadow: inset 0 1px 0 var(--sn-color-line); }
+.sn-opsrow + .sn-opsrow { box-shadow: inset 0 var(--sn-hairline) 0 var(--sn-color-hairline); }
 
 .sn-top {
   position: absolute;
@@ -504,6 +558,7 @@ button {
   box-shadow: var(--sn-shadow-float);
 }
 .sn-pick-banner__cancel {
+  position: relative; /* 34 px visual, 44 px hit box via .sn-hit */
   flex: none;
   height: 34px;
   padding: 0 12px;
@@ -527,21 +582,20 @@ button {
   align-items: center;
   gap: 4px;
   height: 44px;
-  padding: 0 6px 0 12px;
+  padding: 0 4px 0 12px;
   border-radius: var(--sn-radius-md);
-  background: var(--sn-color-surface-sunken);
-  box-shadow: inset 0 0 0 1px var(--sn-color-line);
-  transition: box-shadow var(--sn-dur-fast) ease, background-color var(--sn-dur-fast) ease;
+  /* a fill and nothing else: no stroke, a grey glass, until it holds the keyboard */
+  background: var(--sn-color-fill);
+  transition: box-shadow var(--sn-dur-fast) ease;
 }
-.sn-sheet-search:focus-within,
-.sn-sheet-search[data-searching='true'] {
-  background: var(--sn-color-surface);
-  box-shadow: inset 0 0 0 1.75px var(--sn-color-brand);
-}
+/* Text fields draw their own ring in place of the global outline, on every pointer type:
+   a tablet with a hardware keyboard is a touch device too. */
+.sn-sheet-search:has(.sn-sheet-search__input:focus-visible),
+.sn-rename-input:focus-visible { box-shadow: inset 0 0 0 2px var(--sn-color-brand); }
 .sn-sheet-search__icon {
   display: inline-grid;
   place-items: center;
-  color: var(--sn-color-brand);
+  color: var(--sn-color-ink-3);
   flex: none;
   margin-right: 4px;
 }
@@ -566,6 +620,11 @@ button {
   font-size: 0.875rem;
   color: var(--sn-color-brand);
   white-space: nowrap;
+  transition: opacity var(--sn-dur-base) var(--sn-ease-out), transform var(--sn-dur-base) var(--sn-ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateX(8px);
+  }
 }
 
 /* route endpoints: the editor … */
@@ -574,13 +633,11 @@ button {
   grid-template-columns: 44px 1fr auto;
   align-items: center;
   padding: 4px;
-  border-radius: var(--sn-radius-lg);
-  background: var(--sn-color-surface);
-  box-shadow: var(--sn-shadow-float);
+  border-radius: var(--sn-radius-lg); /* 20 outside, 4 padding → rows are 16 */
 }
 .sn-endpoints__rows { display: grid; min-width: 0; }
 .sn-endpoints__row-wrap { display: flex; align-items: center; min-width: 0; }
-.sn-endpoints__row-wrap--sep { box-shadow: inset 0 1px 0 var(--sn-color-line); }
+.sn-endpoints__row-wrap--sep { box-shadow: inset 0 var(--sn-hairline) 0 var(--sn-color-hairline); }
 .sn-endpoints__row {
   display: flex;
   align-items: center;
@@ -588,18 +645,18 @@ button {
   min-width: 0;
   height: 44px;
   padding: 0 6px;
-  border-radius: 12px;
+  border-radius: 16px;
   text-align: left;
   transition: background-color var(--sn-dur-fast) ease;
 }
-.sn-endpoints__row:active { background: var(--sn-color-surface-sunken); }
-.sn-endpoints__label { font: var(--sn-text-micro); color: var(--sn-color-ink-3); width: 2.4em; flex: none; }
+.sn-endpoints__row:active { background: var(--sn-color-fill); }
+.sn-endpoints__label { font: var(--sn-text-micro); color: var(--sn-color-ink-2); width: 2.4em; flex: none; }
 .sn-endpoints__name { font: var(--sn-text-headline); font-size: 0.875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.sn-endpoints__name[data-empty='true'] { font-weight: 500; color: var(--sn-color-ink-3); }
+.sn-endpoints__name[data-empty='true'] { font-weight: 500; color: var(--sn-color-ink-2); }
 .sn-endpoints__dot { flex: none; width: 12px; height: 12px; border-radius: 50%; box-sizing: border-box; }
 .sn-endpoints__dot[data-kind='from'] { border: 3.5px solid var(--sn-color-route); background: var(--sn-color-surface); }
 .sn-endpoints__dot[data-kind='to'] { background: var(--sn-color-dest); }
-.sn-endpoints__done { min-width: 44px; height: 44px; padding: 0 10px; font: var(--sn-text-headline); font-size: 0.875rem; color: var(--sn-color-brand); }
+.sn-endpoints__done { min-width: 44px; height: 44px; padding: 0 10px; font: var(--sn-text-headline); font-size: 0.875rem; color: var(--sn-color-brand-ink); }
 
 /* … and, on a phone once a route exists, one summary line: 現在地 → 12番線 */
 .sn-endsum {
@@ -608,9 +665,7 @@ button {
   align-items: center;
   height: 52px;
   padding: 0 4px;
-  border-radius: 18px;
-  background: var(--sn-color-surface);
-  box-shadow: var(--sn-shadow-float);
+  border-radius: 18px; /* 18 outside, 4 inset → the line is 14 */
 }
 .sn-endsum__line {
   display: flex;
@@ -619,12 +674,13 @@ button {
   min-width: 0;
   height: 44px;
   padding: 0 6px;
-  border-radius: 12px;
+  border-radius: 14px;
   font: var(--sn-text-headline);
   font-size: 0.9375rem;
   color: var(--sn-color-ink);
   text-align: left;
 }
+.sn-endsum__line:active { background: var(--sn-color-fill); }
 .sn-endsum__line svg { color: var(--sn-color-ink-3); }
 .sn-endsum__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sn-endsum__name:first-child { flex: 0 1 auto; max-width: 42%; font-weight: 500; color: var(--sn-color-ink-2); }
@@ -647,7 +703,7 @@ button {
 .sn-banner[data-tone='stairs'] { background: var(--sn-color-warn-fill); color: var(--sn-color-ink); }
 .sn-banner[data-tone='stairs'] .sn-banner__detail .sn-pill { background: rgb(21 24 28 / 0.14); }
 .sn-banner[data-tone='arrive'] { background: var(--sn-color-ink); }
-.sn-banner__title { font: var(--sn-text-title); font-size: 1.1875rem; letter-spacing: var(--sn-tracking-title); }
+.sn-banner__title { font: var(--sn-text-title); font-size: 1.1875rem; }
 .sn-banner__detail { font: var(--sn-text-caption); opacity: 0.9; margin-top: 2px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .sn-banner__detail .sn-pill { background: rgb(255 255 255 / 0.22); color: inherit; }
 .sn-banner__dist { font: var(--sn-text-title); text-align: right; white-space: nowrap; }
@@ -679,14 +735,21 @@ button {
   flex-direction: column;
   padding: 4px;
   border-radius: 18px;
+  /* Every floor is a full 44 px target. Where the screen is too short for all of them the rail
+     scrolls (the active floor is kept in view) instead of squeezing the cells. */
+  max-height: max(140px, calc(100dvh - 412px));
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
   transition: opacity var(--sn-dur-base) ease;
 }
+.sn-rail::-webkit-scrollbar { display: none; }
 .sn-app[data-mode='search'] .sn-rail:not(.sn-rail--embedded) { opacity: 0; pointer-events: none; }
 .sn-rail__cell {
   position: relative;
+  flex: none;
   width: 48px;
-  height: min(42px, calc((100dvh - 420px) / 5));
-  min-height: 34px;
+  height: 44px;
   border-radius: 14px;
   display: grid;
   place-items: center;
@@ -699,28 +762,19 @@ button {
 }
 .sn-rail__cell:active { transform: scale(0.94); }
 .sn-rail__cell[data-active='true'] { color: var(--sn-color-on-accent); }
-.sn-rail__cell[data-dim='true']:not([data-active='true']) { color: var(--sn-color-ink-4); }
+/* Floors with nothing to show recede without fading: they keep ink-2, which still reads on the
+   material over a dark trackbed, and the floors that matter step up to ink. */
+.sn-rail:has([data-dim='true']) .sn-rail__cell:not([data-dim='true'], [data-active='true']) { color: var(--sn-color-ink); }
+/* The floor you are looking at is an ink tag, the same one that names a floor everywhere else.
+   Teal stays with the things you can act on. */
 .sn-rail__active-bg {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: var(--sn-color-brand);
+  background: var(--sn-color-ink);
   z-index: 0;
 }
 .sn-rail__label { position: relative; z-index: 1; }
-/* you-are-here: a dot on the left edge of your floor */
-.sn-rail__here {
-  position: absolute;
-  z-index: 2;
-  left: 5px;
-  top: 50%;
-  width: 6px;
-  height: 6px;
-  margin-top: -3px;
-  border-radius: 50%;
-  background: var(--sn-color-route);
-  box-shadow: 0 0 0 1.5px var(--sn-color-surface);
-}
 /* route: a bar on the right edge of every floor the route touches */
 .sn-rail__route {
   position: absolute;
@@ -733,11 +787,12 @@ button {
   background: var(--sn-color-route);
 }
 .sn-rail__cell[data-active='true'] .sn-rail__route { background: var(--sn-color-surface); }
+/* rides the cell's corner, clear of the floor code (and inside the rail's 4 px padding, so it is never clipped) */
 .sn-rail__count {
   position: absolute;
-  z-index: 2;
-  top: 2px;
-  right: 2px;
+  z-index: 3;
+  top: -3px;
+  right: -3px;
   min-width: 16px;
   height: 16px;
   padding: 0 4px;
@@ -782,9 +837,7 @@ button {
   align-items: center;
   height: 48px;
   padding: 3px;
-  border-radius: 16px;
-  background: var(--sn-color-surface);
-  box-shadow: var(--sn-shadow-float);
+  border-radius: 16px; /* carries .sn-material; 16 outside, 3 padding → 13 inside */
 }
 .sn-viewtoggle {
   position: relative;
@@ -798,11 +851,18 @@ button {
   height: 42px;
   border-radius: 13px;
   font: 700 0.9375rem/1 var(--sn-font-sign);
-  color: var(--sn-color-ink-3);
+  color: var(--sn-color-ink-2);
   transition: color var(--sn-dur-base) ease, transform var(--sn-dur-press) var(--sn-ease-out);
 }
 .sn-viewtoggle button:active { transform: scale(0.94); }
+/* 42 px segments in a 48 px control: each reaches the control's own edges, so the target is 45 × 48 */
+.sn-viewtoggle button::before,
+.sn-viewctl__spread::before { content: ''; position: absolute; inset: -3px 0; }
+.sn-viewtoggle button:first-of-type::before { left: -3px; }
+.sn-viewtoggle button:last-of-type::before { right: -3px; }
 .sn-viewtoggle button[aria-checked='true'] { color: var(--sn-color-on-accent); }
+/* An ink thumb, like the active floor: map chrome selects in ink. It moves on the same spring as the
+   rail's thumb (MapControls.tsx), by 100% of its own size — so the sizes live here and nowhere else. */
 .sn-viewtoggle__thumb {
   position: absolute;
   top: 0;
@@ -810,11 +870,10 @@ button {
   width: 42px;
   height: 42px;
   border-radius: 13px;
-  background: var(--sn-color-brand);
-  transition: transform var(--sn-dur-base) var(--sn-ease-in-out);
+  background: var(--sn-color-ink);
 }
-.sn-viewtoggle[data-mode='3d'] .sn-viewtoggle__thumb { transform: translateX(42px); }
 .sn-viewctl__spread {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -831,7 +890,7 @@ button {
     transform: scale(0.92);
   }
 }
-.sn-viewctl__spread[aria-expanded='true'] { background: var(--sn-color-surface-sunken); color: var(--sn-color-ink); }
+.sn-viewctl__spread[aria-expanded='true'] { background: var(--sn-color-fill); color: var(--sn-color-ink); }
 .sn-viewctl__pop {
   display: flex;
   align-items: center;
@@ -844,14 +903,14 @@ button {
 }
 
 .sn-slider { display: flex; align-items: center; width: 112px; height: 42px; touch-action: none; user-select: none; }
-.sn-slider__track { position: relative; width: 100%; height: 5px; border-radius: 3px; background: var(--sn-color-paper-deep); }
+.sn-slider__track { position: relative; width: 100%; height: 5px; border-radius: 3px; background: var(--sn-color-fill-press); }
 .sn-slider__indicator { border-radius: 3px; background: var(--sn-color-brand); }
 .sn-slider__thumb {
   width: 22px;
   height: 22px;
   border-radius: 50%;
   background: var(--sn-color-surface);
-  box-shadow: 0 0 0 0.5px rgb(21 24 28 / 0.14), 0 2px 6px rgb(21 24 28 / 0.26);
+  box-shadow: var(--sn-shadow-thumb);
   transition: transform var(--sn-dur-press) var(--sn-ease-out);
 }
 .sn-slider__thumb[data-dragging] { transform: scale(1.16); }
@@ -870,19 +929,26 @@ button {
   flex-direction: column;
   align-items: center;
   width: 52px;
+  /* never taller than the map: on a phone held sideways the floors scroll, the rest stays put */
+  max-height: calc(100% - var(--sn-safe-top) - var(--sn-safe-bottom) - 32px);
   padding: 4px;
   border-radius: 16px;
 }
+.sn-cluster > :not(.sn-rail) { flex: none; }
 .sn-cluster > * + * { margin-top: 9px; }
-.sn-cluster > * + *::after {
+/* A hairline between neighbours, drawn by the lower one — except above the floors, whose scrolling
+   would clip it: there the cell above draws it. */
+.sn-cluster > * + :not(.sn-rail)::after,
+.sn-cluster > :has(+ .sn-rail)::before {
   content: '';
   position: absolute;
   left: 6px;
   right: 6px;
   top: -5px;
-  height: 1px;
-  background: var(--sn-color-line-strong);
+  height: var(--sn-hairline);
+  background: var(--sn-color-hairline);
 }
+.sn-cluster > :has(+ .sn-rail)::before { top: auto; bottom: -5px; }
 .sn-cluster__cell {
   position: relative;
   display: grid;
@@ -894,14 +960,17 @@ button {
   transition: transform var(--sn-dur-press) var(--sn-ease-out), background-color var(--sn-dur-fast) ease;
 }
 .sn-cluster__cell:active { transform: scale(0.94); }
+/* Inside the cluster the rail is still the scroller. It spreads into the cluster's own 4 px of
+   padding, so the count badges that ride a cell's corner stay inside the scrollport. */
 .sn-rail--embedded {
   position: relative;
   inset: auto;
-  padding: 0;
-  border-radius: 0;
+  margin: -4px;
+  border-radius: 0; /* a square scrollport: rounding it would clip the badge on the top floor */
+  max-height: none;
 }
-.sn-rail--embedded .sn-rail__cell { width: 44px; height: 36px; min-height: 0; border-radius: 12px; }
-.sn-rail--embedded .sn-rail__here { left: 4px; top: 4px; margin-top: 0; }
+.sn-cluster > * + .sn-rail--embedded { margin-top: 5px; }
+.sn-rail--embedded .sn-rail__cell { width: 44px; height: 36px; border-radius: 12px; }
 /* the count rides the cell's corner, clear of the floor name */
 .sn-rail--embedded .sn-rail__count { top: -4px; right: -4px; min-width: 15px; height: 15px; padding: 0 3px; }
 .sn-viewctl[data-vertical='true'] {
@@ -909,13 +978,20 @@ button {
   height: auto;
   padding: 0;
   border-radius: 0;
-  background: none;
-  box-shadow: none;
 }
 .sn-viewctl[data-vertical='true'] .sn-viewtoggle { grid-template-columns: 1fr; }
 .sn-viewctl[data-vertical='true'] .sn-viewtoggle button,
 .sn-viewctl[data-vertical='true'] .sn-viewtoggle__thumb { width: 44px; height: 34px; border-radius: 12px; }
-.sn-viewctl[data-vertical='true'] .sn-viewtoggle[data-mode='3d'] .sn-viewtoggle__thumb { transform: translateY(34px); }
+/* the cluster's cells stack edge to edge: no overhang into a neighbour */
+.sn-viewctl[data-vertical='true'] .sn-viewtoggle button::before,
+.sn-viewctl[data-vertical='true'] .sn-viewctl__spread::before { inset: 0; }
+/* A tablet gets this layout but is used with a finger: where the screen is tall enough to hold
+   them, the cluster's cells grow to full 44 px targets. */
+@media (pointer: coarse) and (min-height: 600px) {
+  .sn-rail--embedded .sn-rail__cell,
+  .sn-viewctl[data-vertical='true'] .sn-viewtoggle button,
+  .sn-viewctl[data-vertical='true'] .sn-viewtoggle__thumb { height: 44px; }
+}
 .sn-viewctl[data-vertical='true'] .sn-viewctl__spread {
   flex-direction: column;
   justify-content: center;
@@ -953,6 +1029,10 @@ button {
   pointer-events: none;
   overflow: hidden;
   contain: strict;
+  /* map labels are not text to select: no magnifier or callout on a long press */
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 /* floating floor labels in the exploded 3D view */
@@ -1320,11 +1400,11 @@ button {
   position: absolute;
   left: 50%;
   top: 8px;
-  width: 38px;
+  width: 36px;
   height: 5px;
-  margin-left: -19px;
+  margin-left: -18px;
   border-radius: 3px;
-  background: var(--sn-color-line-strong);
+  background: rgb(60 60 67 / 0.3);
   /* compositor-only: the grabber stretches with a transform, never by resizing */
   transition: background-color var(--sn-dur-fast) ease, transform var(--sn-dur-fast) var(--sn-ease-out);
 }
@@ -1350,8 +1430,8 @@ button {
   content: '';
   position: absolute;
   inset: 0 0 auto 0;
-  height: 1px;
-  background: var(--sn-color-line-strong);
+  height: var(--sn-hairline);
+  background: var(--sn-color-hairline);
   opacity: 0;
   transition: opacity var(--sn-dur-fast) ease;
   pointer-events: none;
@@ -1367,7 +1447,7 @@ button {
   inset: 0 auto 0 0;
   width: var(--sn-sidebar);
   background: var(--sn-color-surface);
-  border-right: 1px solid var(--sn-color-line-strong);
+  border-right: var(--sn-hairline) solid var(--sn-color-hairline);
   /* collapse is a slide, not a resize: nothing inside reflows */
   transition: transform var(--sn-dur-sheet) var(--sn-ease-drawer);
 }
@@ -1378,6 +1458,7 @@ button {
   height: 100%;
   min-height: 0;
   padding-top: var(--sn-safe-top);
+  padding-left: var(--sn-safe-left); /* a phone in landscape: keep content out from under the notch */
 }
 .sn-sidebar__head {
   flex: none;
@@ -1386,10 +1467,11 @@ button {
   gap: 8px;
   height: 56px;
   padding: 0 8px 0 16px;
-  border-bottom: 1px solid var(--sn-color-line);
+  border-bottom: var(--sn-hairline) solid var(--sn-color-hairline);
 }
 .sn-sidebar__station { flex: 1; min-width: 0; font: var(--sn-text-headline); }
 .sn-sidebar__status {
+  position: relative; /* 32 px visual, 44 px hit box via .sn-hit */
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -1402,7 +1484,7 @@ button {
 .sn-sidebar__ops {
   flex: none;
   padding: 12px 16px 14px;
-  border-bottom: 1px solid var(--sn-color-line);
+  border-bottom: var(--sn-hairline) solid var(--sn-color-hairline);
   background: var(--sn-color-surface-sunken);
 }
 .sn-sidebar__lead { flex: none; padding-top: 12px; }
@@ -1415,7 +1497,7 @@ button {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px 0 calc(var(--sn-safe-bottom) + 24px);
-  border-top: 1px solid var(--sn-color-line);
+  border-top: var(--sn-hairline) solid var(--sn-color-hairline);
 }
 .sn-sidebar__head + .sn-sidebar__scroll,
 .sn-sidebar__ops + .sn-sidebar__scroll {
@@ -1428,15 +1510,20 @@ button {
 .sn-sidebar__scroll .sn-store-header,
 .sn-sidebar__scroll .sn-detail-header,
 .sn-sheet__scroll .sn-store-header {
-  border-bottom: 1px solid var(--sn-color-line);
+  border-bottom: var(--sn-hairline) solid var(--sn-color-hairline);
   margin-bottom: 12px;
 }
-/* the cards that float over the map on a phone sit flat inside the panel */
+/* the cards that float over the map on a phone sit flat inside the panel: a soft fill, no material */
 .sn-sidebar .sn-endpoints,
 .sn-sidebar .sn-endsum {
   border-radius: var(--sn-radius-md);
-  box-shadow: inset 0 0 0 1px var(--sn-color-line-strong);
+  background: var(--sn-color-fill);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: none;
 }
+.sn-sidebar .sn-endpoints__row { border-radius: var(--sn-radius-sm); } /* 14 outside, 4 padding → 10 */
+.sn-sidebar .sn-endsum__line { border-radius: var(--sn-radius-sm); }
 .sn-sidebar .sn-banner,
 .sn-sidebar .sn-pick-banner { border-radius: var(--sn-radius-md); box-shadow: none; }
 /* no touch scroller here: chips wrap and platforms sit two-up */
@@ -1454,7 +1541,7 @@ button {
   width: 22px;
   height: 56px;
   margin-top: -28px;
-  border: 1px solid var(--sn-color-line-strong);
+  border: var(--sn-hairline) solid var(--sn-color-hairline);
   border-left: 0;
   border-radius: 0 10px 10px 0;
   background: var(--sn-color-surface);
@@ -1473,13 +1560,20 @@ button {
   gap: 12px;
   margin: 0 0 8px;
   font: var(--sn-text-micro);
-  font-size: 0.75rem;
-  letter-spacing: var(--sn-tracking-micro);
+  font-size: 0.8125rem;
   color: var(--sn-color-ink-3);
 }
 .sn-sec__title > span { font-weight: 500; letter-spacing: 0; }
 
-.sn-h1 { margin: 0; font: var(--sn-text-title); letter-spacing: var(--sn-tracking-title); overflow-wrap: anywhere; }
+.sn-h1 { margin: 0; font: var(--sn-text-title); overflow-wrap: anywhere; }
+
+/*
+ * Tracking belongs to Latin text. The page language follows the UI language, so these apply to
+ * English titles and labels only; Japanese titles set solid, exactly as the glyphs were drawn.
+ * (Numerals in the signage face are handled with the rest of the signage data, below.)
+ */
+:is(.sn-h1, .sn-banner__title):lang(en) { letter-spacing: var(--sn-tracking-title); }
+:is(.sn-sec__title, .sn-pill--ic, .sn-legend summary, .sn-locker-payments__label):lang(en) { letter-spacing: var(--sn-tracking-micro); }
 .sn-sub { font: var(--sn-text-caption); color: var(--sn-color-ink-3); }
 
 /* list rows */
@@ -1494,15 +1588,17 @@ button {
   text-align: left;
   transition: background-color var(--sn-dur-fast) ease;
 }
-.sn-row:active { background: var(--sn-color-surface-sunken); }
-.sn-row + .sn-row::before {
+.sn-row:active { background: var(--sn-color-fill); }
+/* one separator rule for every list: a hairline that starts at the text edge */
+.sn-row + .sn-row::before,
+.sn-saved-row + .sn-saved-row::before {
   content: '';
   position: absolute;
   top: 0;
   left: calc(var(--sn-gutter) + 48px);
   right: 0;
-  height: 1px;
-  background: var(--sn-color-line);
+  height: var(--sn-hairline);
+  background: var(--sn-color-hairline);
 }
 .sn-row__main { flex: 1; min-width: 0; }
 .sn-row__title { font: var(--sn-text-headline); font-size: 0.9375rem; }
@@ -1549,9 +1645,13 @@ button {
   );
   pointer-events: none;
 }
+/*
+ * Badge and close share one centre line, 26 px in from the top: the close button (radius 18)
+ * sits 8 px inside the hero's 26 px corner, so the two curves are concentric.
+ */
 .sn-store-hero__badge {
   position: absolute;
-  top: 14px;
+  top: 13px;
   left: 14px;
   z-index: 3;
   display: inline-flex;
@@ -1559,49 +1659,37 @@ button {
   height: 26px;
   padding: 0 10px;
   border-radius: var(--sn-radius-full);
-  background: rgb(21 24 28 / 0.74);
-  -webkit-backdrop-filter: blur(10px) saturate(140%);
-  backdrop-filter: blur(10px) saturate(140%);
+  /* a dark material over the photo; the fill alone keeps white text above 4.5:1 on any image */
+  background: rgb(21 24 28 / 0.64);
+  -webkit-backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
+  backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
   color: #ffffff;
   font: var(--sn-text-micro);
   font-size: 0.71875rem;
-  letter-spacing: 0.02em;
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.18), 0 2px 8px rgb(21 24 28 / 0.22);
+  box-shadow: inset 0 0 0 var(--sn-hairline) rgb(255 255 255 / 0.22);
 }
+.sn-store-hero__badge:lang(en) { letter-spacing: 0.02em; }
 .sn-store-hero__close {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: 8px;
+  right: 8px;
   z-index: 5;
-  background: rgb(255 255 255 / 0.92);
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  background: var(--sn-color-material);
+  -webkit-backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
+  backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
   color: var(--sn-color-ink);
-  box-shadow: 0 2px 8px rgb(21 24 28 / 0.22);
+  box-shadow: var(--sn-edge-specular), var(--sn-shadow-float);
 }
 .sn-store-hero__close:active {
-  background: var(--sn-color-surface);
+  background: color-mix(in srgb, var(--sn-color-material), var(--sn-color-ink) 10%);
 }
-.sn-store-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  font: var(--sn-text-caption);
-  font-size: 0.8125rem;
-  color: var(--sn-color-ink-2);
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .sn-store-hero__badge { background: rgb(21 24 28 / 0.9); }
 }
-.sn-store-meta .sn-meta__item + .sn-meta__item::before {
-  content: '·';
-  margin: 0 4px 0 0;
-  color: var(--sn-color-ink-4);
-}
-.sn-store-hours {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--sn-color-ink-2);
-}
+/* a store's name leads the page under its photo */
+.sn-store-header .sn-meta { margin-top: 8px; }
+.sn-store-header .sn-h1 { font: var(--sn-text-display); }
+.sn-store-header .sn-h1:lang(en) { letter-spacing: var(--sn-tracking-display); }
 .sn-store-desc {
   font: var(--sn-text-body);
   line-height: 1.68;
@@ -1622,16 +1710,14 @@ button {
   height: 28px;
   padding: 0 10px;
   border-radius: var(--sn-radius-full);
-  background: var(--sn-color-surface-sunken);
+  background: var(--sn-color-fill);
   color: var(--sn-color-ink-2);
   font: var(--sn-text-caption);
   font-size: 0.78125rem;
-  box-shadow: inset 0 0 0 1px var(--sn-color-line);
 }
 .sn-store-tag[data-tone='stepfree'] {
   background: var(--sn-color-stepfree-soft);
-  color: var(--sn-color-stepfree);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sn-color-stepfree) 24%, transparent);
+  color: var(--sn-color-stepfree-ink);
 }
 
 /* PoiRow rich store thumbnail & badge */
@@ -1642,16 +1728,16 @@ button {
   border-radius: 8px;
   object-fit: cover;
   background: var(--sn-color-surface-sunken);
-  box-shadow: inset 0 0 0 1px var(--sn-color-line);
 }
+/* a label, not a control: neutral, so it does not read as tappable */
 .sn-row__store-badge {
   display: inline-flex;
   align-items: center;
   height: 19px;
   padding: 0 6px;
   border-radius: 5px;
-  background: var(--sn-color-brand-soft);
-  color: var(--sn-color-brand);
+  background: var(--sn-color-fill);
+  color: var(--sn-color-ink-2);
   font: var(--sn-text-micro);
   font-size: 0.6875rem;
 }
@@ -1669,12 +1755,11 @@ button {
   min-height: 46px;
   padding: 8px 12px;
   border-radius: var(--sn-radius-md);
-  background: var(--sn-color-surface-sunken);
-  box-shadow: inset 0 0 0 1px var(--sn-color-line);
+  background: var(--sn-color-fill);
   text-align: left;
   transition: background-color var(--sn-dur-fast) ease, transform var(--sn-dur-press) var(--sn-ease-out);
 }
-.sn-demo-bundle:active { transform: scale(0.98); background: var(--sn-color-paper-deep); }
+.sn-demo-bundle:active { transform: scale(0.98); background: var(--sn-color-fill-press); }
 .sn-demo-bundle[disabled] { opacity: 0.5; pointer-events: none; }
 .sn-demo-bundle__icon { flex: none; color: var(--sn-color-brand); }
 .sn-demo-bundle__main { flex: 1; min-width: 0; display: grid; gap: 1px; }
@@ -1712,12 +1797,9 @@ button {
   color: var(--sn-color-ink-2);
 }
 .sn-lstrip__item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-.sn-lstrip__item + .sn-lstrip__item::before { content: '·'; margin: 0 3px; color: var(--sn-color-ink-4); }
+.sn-lstrip__item + .sn-lstrip__item::before { content: '·'; margin: 0 2px 0 6px; color: var(--sn-color-ink-4); }
 .sn-lstrip__item > .sn-sign { font-weight: 700; color: var(--sn-color-ink); }
 .sn-lstrip__text { color: var(--sn-color-ink-3); }
-.sn-lstrip--lead { margin: 0 0 6px; font-size: 0.9375rem; }
-.sn-lstrip--lead .sn-lstrip__item { gap: 5px; }
-.sn-lstrip--lead .sn-lstrip__item + .sn-lstrip__item::before { margin: 0 5px; }
 [data-mark='ok'] > svg { color: var(--sn-color-ok); }
 [data-mark='few'] > svg { color: var(--sn-color-warn); }
 [data-mark='full'] > svg { color: var(--sn-color-danger); }
@@ -1731,7 +1813,7 @@ button {
   min-height: 54px;
   padding: 7px 0;
 }
-.sn-locker__row + .sn-locker__row { box-shadow: inset 0 1px 0 var(--sn-color-line); }
+.sn-locker__row + .sn-locker__row { box-shadow: inset 0 var(--sn-hairline) 0 var(--sn-color-hairline); }
 .sn-locker__size { font-size: 1rem; font-weight: 700; }
 .sn-locker__spec { display: grid; min-width: 0; }
 .sn-locker__state {
@@ -1758,13 +1840,18 @@ button {
 }
 .sn-marklegend > span { display: inline-flex; align-items: center; gap: 5px; }
 
-.sn-locker-status-meta {
-  gap: 6px;
+/* place header: pictogram, then one text column that the title, the kind and the facts all share */
+.sn-detail-head {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  column-gap: 12px;
+  align-items: start;
 }
-.sn-locker-status-meta__count {
-  font-weight: 700;
-  color: var(--sn-color-ink-2);
-}
+.sn-detail-head > .sn-meta,
+.sn-detail-head > .sn-detail-head__extra { grid-column: 2 / -1; }
+.sn-detail-head > .sn-meta { margin-top: 6px; }
+.sn-detail-head > .sn-detail-head__extra { display: flex; align-items: center; gap: 12px; margin-top: 8px; }
+.sn-locker-status-meta { gap: 5px; font-weight: 700; }
 .sn-locker-payments {
   display: grid;
   gap: 6px;
@@ -1772,7 +1859,6 @@ button {
 .sn-locker-payments__label {
   font: var(--sn-text-micro);
   font-size: 0.71875rem;
-  letter-spacing: var(--sn-tracking-micro);
   color: var(--sn-color-ink-3);
 }
 
@@ -1790,12 +1876,12 @@ button {
   height: 56px;
   padding: 0 12px 0 8px;
   border-radius: var(--sn-radius-md);
-  box-shadow: inset 0 0 0 1px var(--sn-color-line-strong);
+  background: var(--sn-color-fill);
   text-align: left;
   scroll-snap-align: start;
   transition: transform var(--sn-dur-press) var(--sn-ease-out), background-color var(--sn-dur-fast) ease;
 }
-.sn-linecard:active { transform: scale(0.97); background: var(--sn-color-surface-sunken); }
+.sn-linecard:active { transform: scale(0.97); background: var(--sn-color-fill-press); }
 .sn-linemark {
   display: inline-grid;
   place-items: center;
@@ -1824,14 +1910,14 @@ button {
   gap: 12px;
   width: 100%;
   height: 48px;
-  box-shadow: inset 0 -1px 0 var(--sn-color-line);
+  box-shadow: inset 0 calc(-1 * var(--sn-hairline)) 0 var(--sn-color-hairline);
   font: var(--sn-text-callout);
   font-size: 0.9375rem;
   text-align: left;
   color: var(--sn-color-ink);
   transition: background-color var(--sn-dur-fast) ease;
 }
-.sn-catlist__item:active { background: var(--sn-color-surface-sunken); }
+.sn-catlist__item:active { background: var(--sn-color-fill); }
 .sn-catlist__chev { flex: none; color: var(--sn-color-ink-4); }
 
 /* segmented control (route profile, language) */
@@ -1843,7 +1929,7 @@ button {
   gap: 4px;
   padding: 4px;
   border-radius: var(--sn-radius-md);
-  background: var(--sn-color-surface-sunken);
+  background: var(--sn-color-fill);
 }
 .sn-seg__item {
   position: relative;
@@ -1866,7 +1952,7 @@ button {
   inset: 0;
   border-radius: var(--sn-radius-sm);
   background: var(--sn-color-surface);
-  box-shadow: 0 0 0 1px var(--sn-color-line-strong);
+  box-shadow: var(--sn-shadow-thumb);
   z-index: 0;
 }
 .sn-seg__item[data-pressed] { color: var(--sn-color-ink); }
@@ -1875,10 +1961,11 @@ button {
 .sn-seg__label { display: flex; align-items: center; gap: 4px; font: var(--sn-text-caption); white-space: nowrap; }
 .sn-seg__item[data-pressed] .sn-seg__label { font-weight: 700; }
 .sn-seg__value { font-size: 1rem; font-weight: 700; white-space: nowrap; }
-.sn-seg__item[data-tone='stepfree'][data-pressed] .sn-seg__label { color: var(--sn-color-stepfree); }
+.sn-seg__item[data-tone='stepfree'][data-pressed] .sn-seg__label { color: var(--sn-color-stepfree-ink); }
 .sn-seg__item[data-none='true'] .sn-seg__value { color: var(--sn-color-danger); font-size: 0.8125rem; }
 
-.sn-bigtime { font: var(--sn-text-display); letter-spacing: var(--sn-tracking-display); white-space: nowrap; }
+.sn-bigtime { font: var(--sn-text-display); white-space: nowrap; }
+.sn-bigtime:lang(en) { letter-spacing: var(--sn-tracking-display); }
 
 /* journey chain: 1F — EV-A — M2F — EV-B — 2F. One line; a long chain scrolls, it never wraps. */
 .sn-journey {
@@ -1922,7 +2009,7 @@ button {
   text-align: left;
   transition: background-color var(--sn-dur-fast) ease;
 }
-button.sn-step:active { background: var(--sn-color-surface-sunken); }
+button.sn-step:active { background: var(--sn-color-fill); }
 .sn-step[data-current='true'] { background: var(--sn-tone-soft); }
 .sn-step[data-done='true'] .sn-step__title,
 .sn-step[data-done='true'] .sn-tile { opacity: 0.5; }
@@ -1932,10 +2019,10 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 .sn-step__dist { font-size: 0.8125rem; color: var(--sn-color-ink-3); padding-top: 3px; white-space: nowrap; }
 /* floor divider: the moment the journey changes level */
 .sn-floorbreak { display: flex; align-items: center; gap: 10px; padding: 8px var(--sn-gutter) 4px; }
-.sn-floorbreak::after { content: ''; flex: 1; height: 1px; background: var(--sn-color-line-strong); }
+.sn-floorbreak::after { content: ''; flex: 1; height: var(--sn-hairline); background: var(--sn-color-hairline); }
 
 /* what the boxes mean — folded away at the foot of the list */
-.sn-legend { margin: 10px var(--sn-gutter) 0; border-top: 1px solid var(--sn-color-line); }
+.sn-legend { margin: 10px var(--sn-gutter) 0; border-top: var(--sn-hairline) solid var(--sn-color-hairline); }
 .sn-legend summary {
   display: flex;
   align-items: center;
@@ -1943,7 +2030,6 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   min-height: 44px;
   font: var(--sn-text-micro);
   font-size: 0.75rem;
-  letter-spacing: var(--sn-tracking-micro);
   color: var(--sn-color-ink-3);
   cursor: pointer;
   list-style: none;
@@ -1998,12 +2084,12 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 .sn-noroute__body { margin: 4px 0 0; font: var(--sn-text-callout); font-weight: 400; }
 .sn-noroute__hint { margin: 0; text-align: center; font: var(--sn-text-caption); }
 
-/* My Spots inline rename & quick route */
-.sn-saved-row + .sn-saved-row { box-shadow: inset 0 1px 0 var(--sn-color-line); }
+/* My Spots: one quick action (route) and one menu (rename, remove) per row */
+.sn-saved-row { position: relative; }
 .sn-saved-row__inner {
   display: flex;
   align-items: center;
-  padding-right: 10px;
+  padding-right: 8px;
 }
 .sn-saved-row .sn-row {
   padding-right: 8px;
@@ -2011,7 +2097,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 .sn-saved-row__actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 8px; /* the two 44 px hit boxes meet without overlapping */
   flex: none;
 }
 .sn-saved-route {
@@ -2020,8 +2106,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   align-items: center;
   gap: 4px;
   height: 34px;
-  padding: 0 10px;
-  margin-right: 2px;
+  padding: 0 11px 0 9px;
   border-radius: var(--sn-radius-full);
   background: var(--sn-color-brand-soft);
   color: var(--sn-color-brand);
@@ -2033,7 +2118,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 .sn-saved-route::before {
   content: '';
   position: absolute;
-  inset: -5px -2px;
+  inset: -5px 0;
 }
 .sn-saved-route:active {
   transform: scale(0.95);
@@ -2045,13 +2130,57 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 }
 .sn-rename-input {
   min-width: 0;
-  height: 38px;
+  height: 44px;
   padding: 0 12px;
   border-radius: var(--sn-radius-sm);
-  border: 1.5px solid var(--sn-color-brand);
-  background: var(--sn-color-surface);
+  border: 0;
+  background: var(--sn-color-fill);
   color: var(--sn-color-ink);
   outline: none;
+}
+
+/* A row's overflow menu (Base UI Menu). It grows out of the button that opened it. */
+.sn-menu__positioner { z-index: var(--sn-z-modal); outline: 0; }
+.sn-menu {
+  min-width: 208px;
+  padding: 4px;
+  border-radius: var(--sn-radius-md); /* 14 outside, 4 padding → items are 10 */
+  background: rgb(255 255 255 / 0.84);
+  -webkit-backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
+  backdrop-filter: blur(var(--sn-blur-material)) saturate(var(--sn-saturate-material));
+  box-shadow: var(--sn-edge-specular), var(--sn-shadow-float), 0 12px 36px rgb(21 24 28 / 0.16);
+  outline: 0;
+  transform-origin: var(--transform-origin);
+  transition:
+    transform var(--sn-dur-base) var(--sn-ease-out),
+    opacity var(--sn-dur-base) var(--sn-ease-out);
+}
+.sn-menu[data-starting-style],
+.sn-menu[data-ending-style] { opacity: 0; transform: scale(0.9); }
+.sn-menu[data-ending-style] { transition-duration: var(--sn-dur-fast); }
+.sn-menu__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: var(--sn-hit);
+  padding: 0 12px;
+  border-radius: var(--sn-radius-sm);
+  font: var(--sn-text-body);
+  color: var(--sn-color-ink);
+  cursor: default;
+  outline: 0;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.sn-menu__item > svg { flex: none; color: var(--sn-color-ink-2); }
+.sn-menu__item[data-highlighted] { background: var(--sn-color-fill); }
+.sn-menu__item:active { background: var(--sn-color-fill-press); }
+.sn-menu__item[data-tone='danger'],
+.sn-menu__item[data-tone='danger'] > svg { color: var(--sn-color-danger); }
+.sn-menu__sep { height: var(--sn-hairline); margin: 4px 12px; background: var(--sn-color-hairline); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .sn-menu { background: var(--sn-color-surface); }
 }
 
 .sn-kv { display: grid; grid-template-columns: 5.5em 1fr; gap: 8px 12px; font: var(--sn-text-callout); font-weight: 400; }
@@ -2091,8 +2220,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   width: 50px;
   height: 30px;
   border-radius: 15px;
-  background: var(--sn-color-paper-deep);
-  box-shadow: inset 0 0 0 1px var(--sn-color-line);
+  background: var(--sn-color-fill-press);
   transition: background-color var(--sn-dur-base) ease;
 }
 .sn-switch[data-checked] { background: var(--sn-color-danger); }
@@ -2104,7 +2232,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   margin: 2px;
   border-radius: 50%;
   background: var(--sn-color-surface);
-  box-shadow: 0 1px 4px rgb(21 24 28 / 0.3);
+  box-shadow: var(--sn-shadow-thumb);
   transition: transform var(--sn-dur-base) var(--sn-ease-out);
 }
 .sn-switch[data-checked] .sn-switch__thumb { transform: translateX(20px); }
@@ -2151,7 +2279,7 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 .sn-drawer__popup[data-ending-style] { transition-duration: 280ms; }
 @media (min-width: 768px) {
   .sn-drawer__viewport { align-items: center; }
-  .sn-drawer__popup { margin-bottom: 0; padding-bottom: 20px; border-radius: var(--sn-radius-lg); box-shadow: var(--sn-shadow-float); }
+  .sn-drawer__popup { margin-bottom: 0; padding-bottom: 20px; border-radius: var(--sn-radius-lg); box-shadow: var(--sn-shadow-float), 0 24px 64px rgb(21 24 28 / 0.18); }
   .sn-drawer__popup .sn-sheet__handle { height: 14px; }
   .sn-drawer__popup .sn-sheet__handle::after { display: none; }
   .sn-drawer__popup[data-starting-style],
@@ -2166,8 +2294,8 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   display: grid;
   place-items: center;
   background: color-mix(in srgb, var(--sn-color-paper) 86%, transparent);
-  -webkit-backdrop-filter: blur(6px);
-  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(min(6px, var(--sn-blur-material)));
+  backdrop-filter: blur(min(6px, var(--sn-blur-material)));
   pointer-events: none;
   opacity: 0;
   transition: opacity var(--sn-dur-base) var(--sn-ease-out);
@@ -2197,6 +2325,46 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   font-weight: 500 !important;
   box-shadow: var(--sn-shadow-float) !important;
 }
+/* the one action a toast can carry (Undo): a quiet capsule on the ink ground, 44 px to touch */
+.sn-toast__action {
+  position: relative;
+  height: 30px !important;
+  padding: 0 12px !important;
+  border-radius: var(--sn-radius-full) !important;
+  background: rgb(255 255 255 / 0.2) !important;
+  color: var(--sn-color-on-accent) !important;
+  font: var(--sn-text-micro) !important;
+  font-size: 0.78125rem !important;
+}
+.sn-toast__action::before {
+  content: '';
+  position: absolute;
+  inset: -7px -4px;
+}
+
+/* ═════════════════════════ Japanese setting ══════════════════════════ */
+/*
+ * Proportional kana ('palt') is for the short lines people scan: titles, buttons, chips, row
+ * titles. Running text — descriptions, notes, captions — keeps full-width spacing, as native
+ * Japanese text does. Declared after the component rules on purpose: their `font:` shorthands
+ * reset font-feature-settings. The signage rule below turns it off again for numerals.
+ */
+.sn-h1,
+.sn-btn,
+.sn-chip,
+.sn-row__title,
+.sn-step__title,
+.sn-banner__title,
+.sn-noroute__title,
+.sn-station-pill__name,
+.sn-sidebar__station,
+.sn-endpoints__name,
+.sn-endsum__line,
+.sn-saved-route,
+.sn-menu__item,
+.sn-pin__label {
+  font-feature-settings: 'palt' 1;
+}
 
 /* ═══════════════════════════ signage data ════════════════════════════ */
 /*
@@ -2218,26 +2386,26 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
 
 @media (hover: hover) and (pointer: fine) {
   .sn-btn--primary:hover { background: var(--sn-color-brand-press); }
-  .sn-btn--stepfree:hover { background: color-mix(in srgb, var(--sn-color-stepfree) 16%, var(--sn-color-surface)); }
-  .sn-demo-bundle:hover { background: var(--sn-color-paper-deep); }
+  .sn-btn--stepfree:hover { background: color-mix(in srgb, var(--sn-color-stepfree) 18%, var(--sn-color-surface)); }
+  .sn-btn--tinted:hover,
   .sn-saved-route:hover { background: color-mix(in srgb, var(--sn-color-brand) 18%, var(--sn-color-surface)); }
   .sn-btn--soft:hover,
-  .sn-icon-btn--soft:hover { background: var(--sn-color-paper-deep); }
-  .sn-btn--outline:hover,
-  .sn-icon-btn:not(.sn-icon-btn--soft):not(.sn-store-hero__close):hover,
-  .sn-row:hover,
+  .sn-icon-btn--soft:hover,
   .sn-chip:not([data-active='true']):hover,
   .sn-linecard:hover,
+  .sn-demo-bundle:hover { background: var(--sn-color-fill-press); }
+  .sn-icon-btn:not(.sn-icon-btn--soft):not(.sn-icon-btn--float):not(.sn-store-hero__close):hover,
+  .sn-row:hover,
   .sn-catlist__item:hover,
   .sn-endpoints__row:hover,
   .sn-endsum__line:hover,
   .sn-lang:hover,
   .sn-sidebar__status:hover,
-  .sn-sidebar__toggle:hover,
-  button.sn-step:hover { background: var(--sn-color-surface-sunken); }
-  .sn-icon-btn.sn-store-hero__close:hover { background: var(--sn-color-surface); }
+  button.sn-step:hover { background: var(--sn-color-fill); }
+  .sn-sidebar__toggle:hover { background: var(--sn-color-surface-sunken); color: var(--sn-color-ink); }
+  .sn-icon-btn--float:hover,
+  .sn-icon-btn.sn-store-hero__close:hover { background: color-mix(in srgb, var(--sn-color-material), var(--sn-color-ink) 6%); }
   .sn-step[data-current='true']:hover { background: var(--sn-tone-soft); }
-  .sn-sidebar__toggle:hover { color: var(--sn-color-ink); }
   .sn-link:hover { text-decoration-color: currentColor; }
   .sn-rail__cell:not([data-active='true']):hover,
   .sn-cluster__cell:hover,
@@ -2254,16 +2422,21 @@ button.sn-step:active { background: var(--sn-color-surface-sunken); }
   .sn-viewctl__spread,
   .sn-viewctl__pop,
   .sn-viewctl[data-vertical='true'] .sn-viewctl__pop,
+  .sn-sheet-search__cancel,
   .sn-pin__body {
     @starting-style {
       transform: none;
     }
   }
   .sn-puck__pulse { animation: none; opacity: 0.35; transform: scale(1.8); }
-  .sn-viewtoggle__thumb,
   .sn-switch__thumb,
-  .sn-sidebar,
-  .sn-drawer__popup { transition-duration: 1ms; }
+  .sn-sidebar { transition-duration: 1ms; }
+  /* the menu sheet and row menus cross-fade instead of travelling */
+  .sn-drawer__popup { transition: opacity 200ms ease; }
+  .sn-drawer__popup[data-starting-style],
+  .sn-drawer__popup[data-ending-style],
+  .sn-menu[data-starting-style],
+  .sn-menu[data-ending-style] { transform: none; opacity: 0; }
   .sn-btn:active,
   .sn-icon-btn:active,
   .sn-chip:active,

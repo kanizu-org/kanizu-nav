@@ -19,7 +19,13 @@
   --sn-color-paper-deep: #e8e7e1;
   --sn-color-surface: #ffffff;
   --sn-color-surface-sunken: #f3f3ef;
-  --sn-color-material: rgb(255 255 255 / 0.86); /* floating chrome over the map */
+  /* Floating chrome over the map: translucent enough that the map's colour reads through the blur,
+     opaque enough that text holds 4.5:1 on it. Over the darkest thing on the map, a trackbed (#4f4e4b),
+     it composites to #dcdcdb: ink-2 reads 6.4:1 there, ink-3 only 3.6:1 — so no ink-3 text on it. */
+  --sn-color-material: rgb(255 255 255 / 0.8);
+  /* Secondary controls are filled, never outlined: chips, search field, soft buttons, segmented track. */
+  --sn-color-fill: rgb(118 118 128 / 0.12);
+  --sn-color-fill-press: rgb(118 118 128 / 0.22);
   --sn-color-scrim: rgb(21 24 28 / 0.32);
 
   /* ── Colour · ink ────────────────────────────────────────────────── */
@@ -29,12 +35,14 @@
   --sn-color-ink-4: #a4aab2; /* decorative / disabled only */
   --sn-color-line: rgb(21 24 28 / 0.09);
   --sn-color-line-strong: rgb(21 24 28 / 0.17);
+  --sn-color-hairline: rgb(21 24 28 / 0.12); /* separators — drawn at --sn-hairline */
   --sn-color-on-accent: #ffffff;
 
   /* ── Colour · meaning ────────────────────────────────────────────── */
-  /* One teal. Primary actions, selection and "in service" all read from it. */
+  /* One teal, and only on things you can press: primary actions, links, selected choices. */
   --sn-color-brand: #0f6d72;
   --sn-color-brand-press: #0b565a;
+  --sn-color-brand-ink: #0b565a; /* teal text on the material — 6.1:1 over a trackbed, where brand is 4.4:1 */
   --sn-color-brand-soft: #e0f1f2;
   --sn-color-route: #1a73e8; /* route ribbon, you-are-here */
   --sn-color-route-press: #155cc0;
@@ -44,15 +52,18 @@
   /* Signage colours, each reserved for one meaning. */
   --sn-color-stepfree: #17803f; /* barrier-free only — 5.0:1 under a white glyph */
   --sn-color-stepfree-soft: #e2f3e8;
+  --sn-color-stepfree-ink: #126b34; /* text on stepfree-soft — 5.7:1 */
   --sn-color-exit: #f5c518; /* way out — yellow ground, always an ink glyph */
-  --sn-color-ok: var(--sn-color-brand);
-  --sn-color-ok-soft: var(--sn-color-brand-soft);
+  /* Status is never teal: "open", "in service" and "vacant" are green, so they do not read as links. */
+  --sn-color-ok: #17803f; /* 5.0:1 on surface */
+  --sn-color-ok-soft: #e2f3e8;
+  --sn-color-ok-ink: #126b34; /* text on ok-soft — 5.7:1, and on the material — 4.8:1 over a trackbed */
   --sn-color-warn: #8f4b00; /* 6.6:1 on warn-soft */
   --sn-color-warn-fill: #f6a609;
   --sn-color-warn-soft: #fff2d3;
   --sn-color-danger: #c8321f;
   --sn-color-danger-soft: #fce9e6;
-  --sn-color-danger-ink: #7c1d12; /* body text on danger-soft — 9.6:1 */
+  --sn-color-danger-ink: #7c1d12; /* body text on danger-soft — 9.6:1, and on the material — 7.5:1 over a trackbed */
   --sn-color-star: #e2a400;
 
   /* fare zones */
@@ -80,6 +91,7 @@
   --sn-text-callout: 500 0.875rem/1.4 var(--sn-font-sans); /* 14 */
   --sn-text-caption: 500 0.78125rem/1.35 var(--sn-font-sans); /* 12.5 */
   --sn-text-micro: 700 0.6875rem/1.2 var(--sn-font-sans); /* 11 */
+  /* Tracking is for Latin and numerals only. Kana and kanji are drawn to set solid and take 0. */
   --sn-tracking-display: -0.02em;
   --sn-tracking-title: -0.012em;
   --sn-tracking-body: 0;
@@ -105,10 +117,15 @@
   --sn-radius-full: 999px;
 
   /* ── Elevation ───────────────────────────────────────────────────── */
-  /* Shadows are for what floats over the map. Nothing inside a sheet or the sidebar casts one. */
-  --sn-shadow-float: 0 2px 6px rgb(21 24 28 / 0.09), 0 10px 28px rgb(21 24 28 / 0.13);
-  --sn-shadow-sheet: 0 -1px 0 rgb(21 24 28 / 0.06), 0 -10px 36px rgb(21 24 28 / 0.13);
-  --sn-blur-material: 18px;
+  /* Shadows are for what floats over the map. Nothing inside a sheet or the sidebar casts one.
+     Floating chrome is drawn as an edge, not a halo: hairline outline, tight contact shadow, soft ambient. */
+  --sn-hairline: 1px; /* one device pixel — 0.5px from 2x up */
+  --sn-shadow-float: 0 0 0 var(--sn-hairline) rgb(0 0 0 / 0.08), 0 1px 2px rgb(21 24 28 / 0.07), 0 4px 14px rgb(21 24 28 / 0.09);
+  --sn-shadow-sheet: 0 calc(-1 * var(--sn-hairline)) 0 rgb(0 0 0 / 0.1), 0 -2px 6px rgb(21 24 28 / 0.05), 0 -8px 24px rgb(21 24 28 / 0.08);
+  --sn-shadow-thumb: 0 0 0 var(--sn-hairline) rgb(0 0 0 / 0.06), 0 1px 1px rgb(21 24 28 / 0.06), 0 3px 8px rgb(21 24 28 / 0.12); /* the knob of a segmented control or switch */
+  --sn-edge-specular: inset 0 var(--sn-hairline) 0 rgb(255 255 255 / 0.75); /* bright top edge of a translucent material */
+  --sn-blur-material: 28px;
+  --sn-saturate-material: 180%;
 
   /* ── Motion ──────────────────────────────────────────────────────── */
   --sn-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
@@ -146,12 +163,28 @@
   --sn-font-sign: 'Roboto', 'Noto Sans JP', system-ui, sans-serif;
 }
 
+@media (min-resolution: 2dppx) {
+  :root {
+    --sn-hairline: 0.5px;
+    --sn-color-hairline: rgb(60 60 67 / 0.29); /* thinner, so darker: the same visual weight */
+  }
+}
+
 @media (prefers-contrast: more) {
   :root {
     --sn-color-material: #ffffff;
+    --sn-color-fill: rgb(118 118 128 / 0.2);
     --sn-color-line: rgb(21 24 28 / 0.3);
     --sn-color-line-strong: rgb(21 24 28 / 0.55);
+    --sn-color-hairline: rgb(21 24 28 / 0.55);
+    --sn-hairline: 1px;
     --sn-color-ink-3: #454b54;
+    --sn-blur-material: 0px;
+    --sn-saturate-material: 100%;
+    /* the outline of floating chrome, sheets and knobs becomes a real border */
+    --sn-shadow-float: 0 0 0 var(--sn-hairline) var(--sn-color-hairline), 0 1px 2px rgb(21 24 28 / 0.07), 0 4px 14px rgb(21 24 28 / 0.09);
+    --sn-shadow-sheet: 0 calc(-1 * var(--sn-hairline)) 0 var(--sn-color-hairline), 0 -2px 6px rgb(21 24 28 / 0.05), 0 -8px 24px rgb(21 24 28 / 0.08);
+    --sn-shadow-thumb: 0 0 0 var(--sn-hairline) var(--sn-color-hairline), 0 1px 1px rgb(21 24 28 / 0.06), 0 3px 8px rgb(21 24 28 / 0.12);
   }
 }
 
@@ -159,5 +192,6 @@
   :root {
     --sn-color-material: #ffffff;
     --sn-blur-material: 0px;
+    --sn-saturate-material: 100%;
   }
 }

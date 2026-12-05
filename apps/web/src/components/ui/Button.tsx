@@ -8,7 +8,7 @@ const button = cva('sn-btn', {
       primary: 'sn-btn--primary',
       ink: 'sn-btn--ink',
       soft: 'sn-btn--soft',
-      outline: 'sn-btn--outline',
+      tinted: 'sn-btn--tinted',
       danger: 'sn-btn--danger',
     },
     size: { md: '', sm: 'sn-btn--sm' },

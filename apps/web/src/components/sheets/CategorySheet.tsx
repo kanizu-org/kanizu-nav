@@ -1,4 +1,4 @@
-import { ArrowUpDown, Check, Navigation, Pencil, Trash2, X } from 'lucide-react';
+import { ArrowUpDown, Check, CornerUpRight, Ellipsis, Pencil, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { countLabel, useT } from '../../i18n/index.ts';
@@ -8,6 +8,7 @@ import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
+import { RowMenu } from '../ui/RowMenu.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
 export function CategoryHeader() {
@@ -27,7 +28,7 @@ export function CategoryHeader() {
   const hasAccess = category === 'restroom';
 
   return (
-    <div className="pb-2.5">
+    <div className="pb-1.5">
       <div className="flex items-center gap-2 pl-4 pr-2">
         <h1 className="sn-h1 flex-1 sn-clamp-1">{category === 'saved' ? t('mySpots') : t(CATEGORY_LABEL[category])}</h1>
         <span className="sn-sub sn-sign" aria-live="polite">
@@ -37,7 +38,7 @@ export function CategoryHeader() {
           <X size={18} strokeWidth={2.4} aria-hidden />
         </IconButton>
       </div>
-      <div className="sn-chips px-4 pt-2" role="group" aria-label={t('filters')} data-sheet-ignore>
+      <div className="sn-chips mt-1" role="group" aria-label={t('filters')} data-sheet-ignore>
         <Chip icon={<ArrowUpDown size={14} strokeWidth={2.4} aria-hidden />} aria-label={`${t('sort')}: ${sortLabel}`} aria-pressed={undefined} disabled={sorts.length < 2} onClick={() => setSort(sorts[(sorts.indexOf(sort) + 1) % sorts.length])}>
           {sortLabel}
         </Chip>
@@ -74,7 +75,7 @@ export function CategoryBody() {
   const { t, locale } = useT();
   const category = useApp((s) => s.category);
   const savedNames = useApp((s) => s.savedNames);
-  const { selectPoi, planRoute, resetFilters, renameSaved, toggleSaved } = useApp.getState();
+  const { selectPoi, planRoute, resetFilters, renameSaved, toggleSaved, restoreSaved, setDetent } = useApp.getState();
   const results = useCategoryResults();
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
@@ -105,6 +106,12 @@ export function CategoryBody() {
             setEditingId(null);
             toast(t('renamedToast'));
           };
+          // A slip is one tap to take back: the spot returns to its place in the list (its name is kept).
+          const remove = () => {
+            const index = useApp.getState().saved.indexOf(p.id);
+            toggleSaved(p.id);
+            toast(t('removedToast'), { duration: 5000, action: { label: t('undo'), onClick: () => restoreSaved(p.id, index) } });
+          };
           return (
             <div key={p.id} className="sn-saved-row">
               {editing ? (
@@ -116,6 +123,10 @@ export function CategoryBody() {
                     autoFocus
                     placeholder={t('renamePlaceholder')}
                     aria-label={t('rename')}
+                    enterKeyHint="done"
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    onFocus={() => setDetent('full')}
                     onChange={(e) => setDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') commit();
@@ -142,29 +153,26 @@ export function CategoryBody() {
                       aria-label={`${t('routeAction')}: ${savedNames[p.id] ?? p.name[locale]}`}
                       onClick={() => planRoute(p.id)}
                     >
-                      <Navigation size={14} strokeWidth={2.4} fill="currentColor" aria-hidden />
+                      <CornerUpRight size={15} strokeWidth={2.6} aria-hidden />
                       <span>{t('routeAction')}</span>
                     </button>
-                    <IconButton
-                      label={t('rename')}
-                      className="sn-icon-btn--sm"
-                      onClick={() => {
-                        setEditingId(p.id);
-                        setDraft(savedNames[p.id] ?? p.name[locale]);
-                      }}
+                    <RowMenu
+                      label={`${t('moreActions')}: ${savedNames[p.id] ?? p.name[locale]}`}
+                      items={[
+                        {
+                          label: t('rename'),
+                          icon: <Pencil size={17} strokeWidth={2.2} aria-hidden />,
+                          takesFocus: true, // the rename field focuses itself
+                          onSelect: () => {
+                            setEditingId(p.id);
+                            setDraft(savedNames[p.id] ?? p.name[locale]);
+                          },
+                        },
+                        { label: t('remove'), icon: <Trash2 size={17} strokeWidth={2.2} aria-hidden />, tone: 'danger', onSelect: remove },
+                      ]}
                     >
-                      <Pencil size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
-                    </IconButton>
-                    <IconButton
-                      label={t('removedToast')}
-                      className="sn-icon-btn--sm"
-                      onClick={() => {
-                        toggleSaved(p.id);
-                        toast(t('removedToast'));
-                      }}
-                    >
-                      <Trash2 size={16} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
-                    </IconButton>
+                      <Ellipsis size={20} strokeWidth={2.4} color="var(--sn-color-ink-2)" aria-hidden />
+                    </RowMenu>
                   </div>
                 </div>
               )}

@@ -132,7 +132,7 @@ export function MenuDrawer() {
               </Button>
               {synthetic && plan ? (
                 <Button
-                  variant="outline"
+                  variant="soft"
                   block
                   onClick={async () => {
                     const { downloadSyntheticPackage } = await import('../../knznav/exportSample.ts');
@@ -143,7 +143,7 @@ export function MenuDrawer() {
                   {t('exportSample')}
                 </Button>
               ) : (
-                <Button variant="outline" block onClick={backToSynthetic}>
+                <Button variant="soft" block onClick={backToSynthetic}>
                   <Undo2 size={18} strokeWidth={2.3} aria-hidden />
                   {t('backToSynthetic')}
                 </Button>
