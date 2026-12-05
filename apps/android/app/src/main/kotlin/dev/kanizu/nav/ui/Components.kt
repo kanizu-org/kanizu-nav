@@ -22,6 +22,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -90,7 +94,13 @@ fun GlyphButton(glyph: String, label: String, modifier: Modifier = Modifier, onC
         modifier
             .defaultMinSize(SnSpace.hit, SnSpace.hit)
             .clip(RoundedCornerShape(50))
-            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick),
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            // TalkBack announces the label, never the glyph ("☰", "✕").
+            .clearAndSetSemantics {
+                contentDescription = label
+                role = Role.Button
+                onClick(label) { onClick(); true }
+            },
         contentAlignment = Alignment.Center,
     ) {
         Text(glyph, style = SnText.headline, color = SnColor.ink)
