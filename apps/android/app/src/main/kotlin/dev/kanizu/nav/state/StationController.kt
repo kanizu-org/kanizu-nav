@@ -113,9 +113,12 @@ class StationController(
 
     // ── Browse, search, detail ───────────────────────────────────────────
 
-    /** Leaving a route preview for search drops the previewed route, as the web app does. */
+    /** Leaving a route preview for search drops the previewed route, as the web app does, and the preview's 3D overview with it. */
     fun openSearch() {
-        if (state.value.phase is Phase.Preview) clearRoute()
+        if (state.value.phase is Phase.Preview) {
+            clearRoute()
+            showStationPlan()
+        }
         setQuery("")
     }
 
@@ -309,11 +312,21 @@ class StationController(
     fun endNav() {
         if (state.value.phase !is Phase.Navigating) return
         clearRoute()
+        showStationPlan()
+        _state.update { it.copy(phase = Phase.Browse) }
+    }
+
+    /**
+     * The plain station view a route leaves behind: the traveller's storey, in plan, north up, framed whole.
+     * The storey is the traveller's, not whichever one the map was left on: once the user takes the map
+     * (a gesture, the floor rail, the overview) nothing follows the traveller across floors any more.
+     */
+    private fun showStationPlan() {
+        state.value.here?.levelId?.let { level -> mapCall("map.set_floor", buildJsonObject { put("level_id", level) }) }
         mapCall("map.set_mode", buildJsonObject { put("mode", "plan_2d") })
-        // set_mode is a no-op when the user already switched to 2D mid-trip, so undo heading-up explicitly.
+        // set_mode is a no-op when the map is already in 2D, so undo heading-up and any tilt explicitly.
         mapCall("map.fly_to", buildJsonObject { put("azimuth_rad", 0.0); put("tilt_rad", 0.0) })
         mapCall("map.frame_station", buildJsonObject { })
-        _state.update { it.copy(phase = Phase.Browse) }
     }
 
     private fun scrub(progressM: Double) {
