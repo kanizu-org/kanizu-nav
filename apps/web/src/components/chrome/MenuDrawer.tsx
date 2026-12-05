@@ -1,7 +1,7 @@
-import { ChevronRight, Download, FileUp, Package, Star, Undo2 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronRight, Download, FileUp, Package, Star, Undo2 } from 'lucide-react';
+import { useEffect, useMemo, useRef } from 'react';
 import { countLabel, useT } from '../../i18n/index.ts';
-import { listDemoBundles, openDemoBundle, openPackage, type DemoBundleEntry } from '../../knznav/open.ts';
+import { listDemoBundles, openDemoBundle, openPackage } from '../../knznav/open.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
@@ -23,10 +23,11 @@ export function MenuDrawer() {
   const saved = useApp((s) => s.saved);
   const plan = useApp((s) => s.plan);
   const loading = useApp((s) => s.loadingPackage);
-  const { setMenuOpen, setLocale, setStylePreset, openCategory, useSynthetic: backToSynthetic } = useApp.getState();
+  const demoBundles = useApp((s) => s.demoBundles);
+  const activeBundleSlug = useApp((s) => s.activeBundleSlug);
+  const { setMenuOpen, setLocale, setStylePreset, openCategory, setDemoBundles, useSynthetic: backToSynthetic } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
   const synthetic = station.meta.source === 'synthetic';
-  const [demoBundles, setDemoBundles] = useState<DemoBundleEntry[]>([]);
   const savedCount = useMemo(() => {
     const ids = new Set(station.pois.map((p) => p.id));
     return saved.filter((id) => ids.has(id)).length;
@@ -41,7 +42,7 @@ export function MenuDrawer() {
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, setDemoBundles]);
 
   return (
     <Drawer open={open} onOpenChange={setMenuOpen} title={t('menu')} closeLabel={t('close')}>
@@ -160,22 +161,44 @@ export function MenuDrawer() {
             <h3 className="sn-sec__title">{t('demoPackages')}</h3>
             <p className="sn-sub m-0 mb-2.5">{t('demoPackagesHint')}</p>
             <div className="sn-demo-bundles">
-              {demoBundles.map((b) => (
-                <button
-                  key={b.file}
-                  type="button"
-                  className="sn-demo-bundle"
-                  disabled={loading}
-                  onClick={() => void openDemoBundle(b.slug)}
-                >
-                  <Package size={16} strokeWidth={2.2} className="sn-demo-bundle__icon" aria-hidden />
-                  <span className="sn-demo-bundle__main">
-                    <span className="sn-demo-bundle__slug truncate">{b.slug}</span>
-                    <span className="sn-sub sn-sign">{formatBytes(b.size_bytes)}</span>
-                  </span>
-                  <span className="sn-demo-bundle__cta">{t('load')}</span>
-                </button>
-              ))}
+              {demoBundles.map((b) => {
+                const isActive =
+                  !synthetic &&
+                  (activeBundleSlug === b.slug || (Boolean(b.station_id) && station.meta.id === b.station_id));
+                const label = b.name?.[locale] ?? b.slug;
+                const floorPart =
+                  b.floor_count != null
+                    ? locale === 'ja'
+                      ? `${b.floor_count}${t('floorCountUnit')} · `
+                      : `${b.floor_count} ${t('floorCountUnit')} · `
+                    : '';
+                return (
+                  <button
+                    key={b.file}
+                    type="button"
+                    className="sn-demo-bundle"
+                    data-active={isActive}
+                    disabled={loading}
+                    onClick={() => {
+                      if (!isActive) void openDemoBundle(b.slug);
+                    }}
+                  >
+                    <Package size={16} strokeWidth={2.2} className="sn-demo-bundle__icon" aria-hidden />
+                    <span className="sn-demo-bundle__main">
+                      <span className="sn-demo-bundle__slug truncate">{label}</span>
+                      <span className="sn-sub sn-sign">
+                        {floorPart}
+                        {formatBytes(b.size_bytes)}
+                      </span>
+                    </span>
+                    {isActive ? (
+                      <Check size={16} strokeWidth={2.6} className="sn-station-opt__check" aria-hidden />
+                    ) : (
+                      <span className="sn-demo-bundle__cta">{t('load')}</span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}

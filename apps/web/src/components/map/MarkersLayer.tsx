@@ -177,12 +177,16 @@ export function MarkersLayer() {
 
     // 3 · You are here — only while there is a position to show.
     const nav = s.mode === 'nav' && navState.active && navState.placed;
-    const ux0 = nav ? navState.x : (s.here?.x ?? 0);
-    const uy0 = nav ? navState.y : (s.here?.y ?? 0);
+    const ux0 = nav ? navState.x + navState.nudgeX : (s.here?.x ?? 0);
+    const uy0 = nav ? navState.y + navState.nudgeY : (s.here?.y ?? 0);
     const uz0 = nav ? navState.z : (s.here?.z ?? 0);
-    // In plan view the dot belongs to one floor; in 3D it shows on any floor at or below the cutaway.
+    // In plan view the dot belongs to one floor; in 3D it shows on any visible floor at or below the cutaway.
     const puckOnFloor = is3d
-      ? uz0 <= activeZ + 0.1
+      ? nav
+        ? uz0 <= activeZ + 0.1
+        : s.here
+          ? engine.isLevelVisible(s.here.levelId)
+          : uz0 <= activeZ + 0.1
       : (nav ? s.currentStep?.levelId : s.here?.levelId) === s.activeLevel;
     const puckShown = (nav || s.hasPosition) && puckOnFloor;
     if (place(puckRef.current, ux0, uy0, uz0, 1.2, (nav || !!s.here) && puckShown)) {

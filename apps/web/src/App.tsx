@@ -18,7 +18,7 @@ import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
 import { useT } from './i18n/index.ts';
-import { openDemoBundle } from './knznav/open.ts';
+import { listDemoBundles, openDemoBundle } from './knznav/open.ts';
 import { engineRef } from './scene/engineRef.ts';
 import { useActiveRoute } from './state/derived.ts';
 import { useApp, type SheetMode } from './state/store.ts';
@@ -56,8 +56,8 @@ const SHEETS: Record<SheetMode, { header: ReactNode; body: ReactNode }> = {
   nav: { header: <NavHeader />, body: <NavBody /> },
 };
 
-/** Guard so React `<StrictMode>` double-mount only processes initial `?bundle=`/`?poi=` deep links once. */
-let handledStartupSearch: string | null = null;
+/** Guard so React `<StrictMode>` double-mount only processes startup discovery & deep links once. */
+let handledStartupSearch: string | undefined;
 
 export function App() {
   const { t } = useT();
@@ -87,22 +87,40 @@ export function App() {
     if (mode === 'nav' && !active) useApp.setState({ mode: 'route', detent: 'half', playing: false, stepIndex: 0 });
   }, [mode, active]);
 
-  // Deep links: ?bundle=<slug> (dev/preview local .knznav) and ?poi=<uuid>.
+  // Startup bundle discovery, auto-preload (dev/preview), and deep links (?bundle=<slug|synthetic>, ?poi=<uuid>).
   useEffect(() => {
     const search = location.search;
-    if (!search || handledStartupSearch === search) return;
+    if (handledStartupSearch === search) return;
+    handledStartupSearch = search;
     const params = new URLSearchParams(search);
     const bundle = params.get('bundle');
     const poiId = params.get('poi');
-    if (!bundle && !poiId) return;
-    handledStartupSearch = search;
+
+    if (bundle === 'synthetic') {
+      // Explicit synthetic fixture: still populate available local bundles for the TopBar switcher.
+      void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
+      if (poiId) useApp.getState().selectPoi(poiId);
+      return;
+    }
+
     if (bundle) {
+      void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
       void openDemoBundle(bundle).then((ok) => {
         if (ok && poiId) useApp.getState().selectPoi(poiId);
       });
-    } else if (poiId) {
-      useApp.getState().selectPoi(poiId);
+      return;
     }
+
+    void listDemoBundles().then((bundles) => {
+      useApp.getState().setDemoBundles(bundles);
+      if (bundles.length > 0) {
+        void openDemoBundle(bundles[0].slug, { silent: true }).then((ok) => {
+          if (ok && poiId) useApp.getState().selectPoi(poiId);
+        });
+      } else if (poiId) {
+        useApp.getState().selectPoi(poiId);
+      }
+    });
   }, []);
 
   useEffect(() => {

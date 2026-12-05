@@ -23,7 +23,7 @@ import {
   type StoreProfile,
 } from '../src/data/storePages.ts';
 import { edgeCost, edgeLengthM, findRoute, indexGraph } from '../src/domain/routing.ts';
-import { buildGuidance } from '../src/domain/guidance.ts';
+import { buildGuidance, type GuidedRoute } from '../src/domain/guidance.ts';
 import { searchPois } from '../src/domain/search.ts';
 import {
   attachCirculationScene,
@@ -37,6 +37,15 @@ import { graphV1Schema, manifestV1Schema } from '../src/knznav/schema.ts';
 import type { FloorNode } from '../src/scene/content.ts';
 import { makeEnuProjector } from '../src/lib/geo.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
+import {
+  DEMO_SPEED_MULTIPLIERS,
+  demoWalkSpeedMps,
+  headingToCameraAzimuth,
+  levelAtProgress,
+  pointAt,
+  remainingAtProgress,
+  stepIndexAtProgress,
+} from '../src/state/nav.ts';
 import { beginPackageLoad, finishPackageLoad, isCurrentPackageLoad, useApp } from '../src/state/store.ts';
 import type { Rect } from '../src/data/plan.ts';
 import type { NavGraph, RouteProfile } from '../src/domain/types.ts';
@@ -1155,6 +1164,183 @@ console.log('\n12. Coin Locker telemetry synthesis, hydration & monotonic packag
 
   if (failures === beforeLockers) {
     console.log('  ✓ Coin Locker telemetry synthesis, sidecar hydration, and monotonic load guard passed');
+  }
+}
+
+console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scrubbing & pointAt heading interpolation');
+{
+  const beforeNav = failures;
+
+  // 13a. preRouteViewMode save/restore and manual override handling
+  const trackPoi = station.pois.find((p) => p.name.en.includes('Track 1'))!;
+  useApp.getState().useSynthetic();
+  useApp.getState().setViewMode('2d');
+  if (useApp.getState().viewMode !== '2d') fail('expected initial 2d viewMode');
+
+  useApp.getState().planRoute(trackPoi.id);
+  let s = useApp.getState();
+  if (s.mode !== 'route' || s.viewMode !== '3d' || s.preRouteViewMode !== '2d' || s.routeViewModeOverridden) {
+    fail(`planRoute should auto-switch to 3d and save preRouteViewMode=2d, got ${JSON.stringify({ mode: s.mode, viewMode: s.viewMode, pre: s.preRouteViewMode, ovr: s.routeViewModeOverridden })}`);
+  }
+  useApp.getState().setProfile('stepfree');
+  s = useApp.getState();
+  if (s.viewMode !== '3d' || s.preRouteViewMode !== '2d') {
+    fail('switching profile tabs must keep 3d overview and preserve preRouteViewMode');
+  }
+  useApp.getState().startNav();
+  useApp.getState().endNav();
+  s = useApp.getState();
+  if (s.mode !== 'route' || s.viewMode !== '3d' || s.preRouteViewMode !== '2d') {
+    fail('startNav -> endNav must return to 3d overview with preRouteViewMode intact');
+  }
+  useApp.getState().back();
+  s = useApp.getState();
+  if (s.viewMode !== '2d' || s.preRouteViewMode !== null) {
+    fail(`back() from route preview should restore preRouteViewMode=2d, got ${s.viewMode} (pre=${s.preRouteViewMode})`);
+  }
+
+  // clearRoute() also restores preRouteViewMode cleanly
+  useApp.getState().planRoute(trackPoi.id);
+  if (useApp.getState().viewMode !== '3d') fail('planRoute should re-enter 3d overview');
+  useApp.getState().clearRoute();
+  s = useApp.getState();
+  if (s.viewMode !== '2d' || s.preRouteViewMode !== null || s.routeTo !== null) {
+    fail(`clearRoute() must restore preRouteViewMode=2d and clear routeTo`);
+  }
+
+  // Manual 2D/3D override during route preview is respected on exit
+  useApp.getState().setViewMode('2d');
+  useApp.getState().planRoute(trackPoi.id);
+  useApp.getState().setViewMode('2d');
+  useApp.getState().setViewMode('3d');
+  if (!useApp.getState().routeViewModeOverridden) fail('manual setViewMode during route preview must set routeViewModeOverridden');
+  useApp.getState().back();
+  s = useApp.getState();
+  if (s.viewMode !== '3d' || s.preRouteViewMode !== null || s.routeViewModeOverridden) {
+    fail(`back() after manual 3D override must keep 3d, got ${s.viewMode}`);
+  }
+  useApp.getState().setViewMode('2d');
+  useApp.getState().goHome();
+
+  // 13b. DemoWalkSpeed multipliers and camera azimuth conversion
+  if (DEMO_SPEED_MULTIPLIERS.join(',') !== '1,2,4') {
+    fail(`expected DEMO_SPEED_MULTIPLIERS 1,2,4, got ${DEMO_SPEED_MULTIPLIERS.join(',')}`);
+  }
+  if (
+    Math.abs(demoWalkSpeedMps(1) - 1.4) > 1e-9 ||
+    Math.abs(demoWalkSpeedMps(2) - 2.8) > 1e-9 ||
+    Math.abs(demoWalkSpeedMps(4) - 5.6) > 1e-9
+  ) {
+    fail(`DemoWalkSpeed m/s mismatch: 1x=${demoWalkSpeedMps(1)}, 2x=${demoWalkSpeedMps(2)}, 4x=${demoWalkSpeedMps(4)}`);
+  }
+  if (
+    Math.abs(headingToCameraAzimuth(Math.PI / 2) - 0) > 1e-9 ||
+    Math.abs(headingToCameraAzimuth(0) - -Math.PI / 2) > 1e-9 ||
+    Math.abs(Math.abs(headingToCameraAzimuth(-Math.PI / 2)) - Math.PI) > 1e-9 ||
+    Math.abs(headingToCameraAzimuth(Math.PI) - Math.PI / 2) > 1e-9
+  ) {
+    fail('headingToCameraAzimuth cardinal directions failed');
+  }
+
+  // 13c. Route progress scrubbing across a multi-floor journey
+  const multiPath = findRoute(graph, station.hereNodeId, trackPoi.nodeId, { profile: 'fastest' })!;
+  const multiRoute = buildGuidance(station, multiPath, trackPoi.name, here);
+  const totalM = multiRoute.cumulative[multiRoute.cumulative.length - 1];
+  const zOf = (id: string) => station.floors.find((f) => f.levelId === id)?.zM ?? 0;
+
+  if (stepIndexAtProgress(multiRoute, 0) !== 1) fail('progress=0 must map to step 1');
+  if (stepIndexAtProgress(multiRoute, totalM) !== multiRoute.steps.length - 1) {
+    fail('progress=total must map to final arrive step');
+  }
+  const remStart = remainingAtProgress(multiRoute, 0);
+  const remMid = remainingAtProgress(multiRoute, totalM * 0.5);
+  const remEnd = remainingAtProgress(multiRoute, totalM);
+  if (remStart.arrived || remMid.arrived || !remEnd.arrived) {
+    fail('remainingAtProgress arrived flag mismatch');
+  }
+  if (!(remStart.remainingM > remMid.remainingM && remMid.remainingM > remEnd.remainingM && remEnd.remainingM === 0)) {
+    fail('remainingAtProgress metres must decrease monotonically to 0');
+  }
+  if (!(remStart.remainingS > remMid.remainingS && remMid.remainingS > 0 && remEnd.remainingS === 0)) {
+    fail('remainingAtProgress seconds must decrease monotonically to 0');
+  }
+  const connStep = multiRoute.steps.find((st) => st.toLevelId);
+  if (!connStep) {
+    fail('expected a floor-changing step on Track 1 route');
+  } else {
+    const connIdx = multiRoute.steps.indexOf(connStep);
+    const connStartM = multiRoute.cumulative[connStep.ptRange[0]];
+    const connEndM = multiRoute.cumulative[connStep.ptRange[1]];
+    const connMidM = (connStartM + connEndM) / 2;
+    if (stepIndexAtProgress(multiRoute, connMidM) !== connIdx) {
+      fail(`scrubbing to midpoint of connector step should resolve step ${connIdx}, got ${stepIndexAtProgress(multiRoute, connMidM)}`);
+    }
+    const expectedHigher = zOf(connStep.toLevelId!) > zOf(connStep.levelId) ? connStep.toLevelId! : connStep.levelId;
+    if (levelAtProgress(multiRoute, connMidM, '3d', zOf) !== expectedHigher) {
+      fail(`3D levelAtProgress during connector should focus higher floor ${expectedHigher}`);
+    }
+    if (levelAtProgress(multiRoute, totalM, '2d', zOf) !== trackPoi.levelId) {
+      fail(`2D levelAtProgress at destination should focus ${trackPoi.levelId}`);
+    }
+  }
+
+  // 13d. pointAt smooth corner heading interpolation + vertical connector fallback
+  const dummyEdge = { id: 0, from: 0, to: 1, costM: 10, stepFree: true, oneWay: false, fareGate: false, connector: null } as const;
+  const dummyNode = (id: number, x: number, y: number, z: number, levelId = '1F') => ({ id, x, y, z, levelId, kind: 'walk' as const });
+  const lRoute: GuidedRoute = {
+    path: {
+      costM: 20,
+      lengthM: 20,
+      seconds: 15,
+      hops: [
+        { from: dummyNode(0, 0, 0, 0), to: dummyNode(1, 10, 0, 0), edge: dummyEdge, reversed: false },
+        { from: dummyNode(1, 10, 0, 0), to: dummyNode(2, 10, 10, 0), edge: { ...dummyEdge, id: 1, from: 1, to: 2 }, reversed: false },
+      ],
+    },
+    points: [
+      { x: 0, y: 0, z: 0, hop: 0 },
+      { x: 10, y: 0, z: 0, hop: 0 },
+      { x: 10, y: 10, z: 0, hop: 1 },
+    ],
+    cumulative: [0, 10, 20],
+    steps: [],
+    summary: { levels: ['1F'], connectors: [], gates: 0, outdoorM: 0, stepFree: true },
+  };
+  const hMid1 = pointAt(lRoute, 5);
+  const hPreCorner = pointAt(lRoute, 9.25);
+  const hAtCorner = pointAt(lRoute, 10);
+  const hPostCorner = pointAt(lRoute, 10.75);
+  const hMid2 = pointAt(lRoute, 15);
+  if (
+    !hMid1.hasHeading ||
+    Math.abs(hMid1.heading - 0) > 1e-6 ||
+    Math.abs(hPreCorner.heading - Math.PI / 8) > 1e-6 ||
+    Math.abs(hAtCorner.heading - Math.PI / 4) > 1e-6 ||
+    Math.abs(hPostCorner.heading - (3 * Math.PI) / 8) > 1e-6 ||
+    Math.abs(hMid2.heading - Math.PI / 2) > 1e-6
+  ) {
+    fail(
+      `pointAt corner heading interpolation mismatch: mid1=${hMid1.heading}, pre=${hPreCorner.heading}, corner=${hAtCorner.heading}, post=${hPostCorner.heading}, mid2=${hMid2.heading}`,
+    );
+  }
+
+  // Vertical elevator followed by horizontal walk: heading falls back cleanly instead of dropping out
+  const vRoute: GuidedRoute = {
+    ...lRoute,
+    points: [
+      { x: 0, y: 0, z: 0, hop: 0 },
+      { x: 0, y: 0, z: 5, hop: 0 },
+      { x: 10, y: 0, z: 5, hop: 1 },
+    ],
+    cumulative: [0, 5, 15],
+  };
+  const hElev = pointAt(vRoute, 2.5);
+  if (!hElev.hasHeading || Math.abs(hElev.heading - 0) > 1e-6 || Math.abs(hElev.z - 2.5) > 1e-6) {
+    fail(`pointAt on vertical segment should preserve fallback horizontal heading, got ${JSON.stringify(hElev)}`);
+  }
+
+  if (failures === beforeNav) {
+    console.log('  ✓ preRouteViewMode restore, DemoWalkSpeed, route scrubbing, and pointAt heading interpolation passed');
   }
 }
 

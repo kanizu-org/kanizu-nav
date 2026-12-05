@@ -83,6 +83,8 @@ export class StationEngine {
 
   private mode: ViewMode = '2d';
   private activeLevel: string | null = null;
+  /** When non-null in 3D, restricts visible floors to this explicit set (e.g. full-route overview). */
+  private visibleFloors: Set<string> | null = null;
   private explode: Fader = { cur: 1, goal: 1 };
   private cur: Rig = { x: 0, n: 0, zM: 0, span: 120, az: 0, tilt: 0, fov: 9 };
   private goal: Rig = { ...this.cur };
@@ -200,6 +202,7 @@ export class StationEngine {
       this.content.dispose();
     }
     this.content = content;
+    this.visibleFloors = null;
     this.floorFade.clear();
     this.connFade.clear();
     this.levelZ.clear();
@@ -272,6 +275,25 @@ export class StationEngine {
     this.applyVisibilityGoals();
     this.rebuildRibbon();
     if (this.reducedMotion) this.cur.zM = this.goal.zM;
+    this.dirty = true;
+  }
+
+  /**
+   * Show an explicit set of floors in 3D (e.g. every floor a route traverses during full-route
+   * overview), or pass `null` to return to the standard active-floor cutaway.
+   */
+  setVisibleFloors(levelIds: Iterable<string> | null) {
+    const next = levelIds ? new Set(levelIds) : null;
+    const same =
+      (next === null && this.visibleFloors === null) ||
+      (next !== null &&
+        this.visibleFloors !== null &&
+        next.size === this.visibleFloors.size &&
+        [...next].every((id) => this.visibleFloors!.has(id)));
+    if (same) return;
+    this.visibleFloors = next && next.size > 0 ? next : null;
+    this.applyVisibilityGoals();
+    this.rebuildRibbon();
     this.dirty = true;
   }
 
@@ -390,6 +412,15 @@ export class StationEngine {
     this.framed = { points, opts };
   }
 
+  /** Frame a full route cleanly inside the unobstructed viewport above the sheet. */
+  fitRoute(points: { x: number; y: number; z: number }[], opts: FrameOpts = {}) {
+    if (!points.length) return;
+    if (this.mode === '3d' && Math.abs(this.goal.az) < 0.08) {
+      this.goal.az = -0.52;
+    }
+    this.frame3(points, { minSpan: 56, margin: 48, ...opts });
+  }
+
   resetNorth() {
     this.goal.az = this.mode === '3d' ? -0.52 : 0;
     // unwind the long way round never
@@ -483,13 +514,26 @@ export class StationEngine {
   private applyVisibilityGoals() {
     if (!this.content || !this.activeLevel) return;
     const activeZ = this.levelZ.get(this.activeLevel) ?? 0;
+    const explicit = this.mode === '3d' && this.visibleFloors && this.visibleFloors.size > 0 ? this.visibleFloors : null;
+    let explicitMinZ = Infinity;
+    let explicitMaxZ = -Infinity;
+    if (explicit) {
+      for (const f of this.content.floors) {
+        if (explicit.has(f.levelId)) {
+          explicitMinZ = Math.min(explicitMinZ, f.zM);
+          explicitMaxZ = Math.max(explicitMaxZ, f.zM);
+        }
+      }
+    }
     for (const f of this.content.floors) {
       const fade = this.floorFade.get(f)!;
       const above = f.zM > activeZ + 0.01;
       // A floor is either there or not — never a haze. In plan view only the active floor
-      // shows. In 3D the building cuts cleanly at the active floor: it and every floor below
-      // stay solid while anything strictly above it is removed regardless of spread factor.
+      // shows. In 3D either an explicit route-overview set is shown, or the building cuts
+      // cleanly at the active floor: it and every floor below stay solid while anything
+      // strictly above it is removed regardless of spread factor.
       if (this.mode === '2d') fade.goal = f.levelId === this.activeLevel ? 1 : 0;
+      else if (explicit) fade.goal = explicit.has(f.levelId) ? 1 : 0;
       else fade.goal = above ? 0 : 1;
     }
     for (const c of this.content.connectors) {
@@ -505,6 +549,12 @@ export class StationEngine {
         // In 2D plan view, split elevators render only their active-floor stop module so
         // upper inter-floor shaft segments never hide the active floor's door or status cap.
         fade.goal = c.kind === 'elevator' && c.part === 'shaft' ? 0 : touches ? 1 : 0;
+      } else if (explicit && explicitMinZ <= explicitMaxZ) {
+        // Full-route 3D overview: keep connectors that connect or sit within the visible floor span.
+        const withinSpan = lo <= explicitMaxZ + 0.01 && hi >= explicitMinZ - 0.01;
+        const aboveTop = knownHi != null && knownHi > explicitMaxZ + 0.01 && !(c.kind === 'elevator' && !c.part && knownLo != null && knownLo < explicitMaxZ - 0.01);
+        const belowBottom = knownLo != null && knownLo < explicitMinZ - 0.01 && knownHi != null && knownHi < explicitMinZ - 0.01;
+        fade.goal = withinSpan && !aboveTop && !belowBottom ? 1 : 0;
       } else {
         // Split elevator stops/segments cut cleanly at activeZ; monolithic imported GLB
         // elevators spanning across activeZ (lo < activeZ < hi) stay visible so mid-floor

@@ -91,7 +91,7 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
       )}
       {is3d && open && (
         <div className="sn-viewctl__pop">
-          <Slider value={explode} min={1} max={2.2} step={0.05} onChange={setExplode} label={t('explode')} format={(v) => `${v.toFixed(1)}×`} />
+          <Slider value={explode} min={1} max={3.2} step={0.05} onChange={setExplode} label={t('explode')} format={(v) => `${v.toFixed(1)}×`} />
         </div>
       )}
     </div>

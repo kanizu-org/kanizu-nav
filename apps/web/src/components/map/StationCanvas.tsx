@@ -4,7 +4,15 @@ import { buildSyntheticScene } from '../../scene/buildSynthetic.ts';
 import { StationEngine, type PickResult, type RoutePt } from '../../scene/engine.ts';
 import { engineRef } from '../../scene/engineRef.ts';
 import { floorOf, ROUTE_COLOR, useActiveRoute, useCategoryResults } from '../../state/derived.ts';
-import { DEMO_SPEED_MPS, navState, pointAt } from '../../state/nav.ts';
+import {
+  demoWalkSpeedMps,
+  emitNavProgress,
+  headingToCameraAzimuth,
+  levelAtProgress,
+  navState,
+  pointAt,
+  stepIndexAtProgress,
+} from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
 import { useT } from '../../i18n/index.ts';
@@ -90,6 +98,7 @@ export function StationCanvas() {
   const stepIndex = useApp((s) => s.stepIndex);
   const playing = useApp((s) => s.playing);
   const follow = useApp((s) => s.follow);
+  const headingUp = useApp((s) => s.headingUp);
   const category = useApp((s) => s.category);
   const active = useActiveRoute();
   const results = useCategoryResults();
@@ -149,12 +158,28 @@ export function StationCanvas() {
 
   useLayoutEffect(() => {
     engineRef.current?.setMode(viewMode);
+    engineRef.current?.setExplode(viewMode === '3d' ? explode : 1);
     engineRef.current?.setActiveLevel(activeLevel);
-  }, [viewMode, activeLevel]);
+  }, [viewMode, explode, activeLevel]);
   useEffect(() => engineRef.current?.setMode(viewMode), [viewMode]);
   useEffect(() => engineRef.current?.setActiveLevel(activeLevel), [activeLevel, sceneVersion]);
   useEffect(() => engineRef.current?.setExplode(viewMode === '3d' ? explode : 1), [explode, viewMode]);
   useEffect(() => engineRef.current?.setBlocked(blocked), [blocked, sceneVersion]);
+
+  // Restrict visible 3D floors to the route's traversed stack during Route Overview,
+  // unless the user manually inspects a floor outside the route; clear in all other modes.
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (mode === 'route' && viewMode === '3d' && active) {
+      const levels = active.route.summary.levels;
+      if (levels.length > 0 && levels.includes(activeLevel)) {
+        engine.setVisibleFloors(levels);
+        return;
+      }
+    }
+    engine.setVisibleFloors(null);
+  }, [mode, viewMode, active, activeLevel, sceneVersion]);
 
   // Selection highlight on the model.
   useEffect(() => {
@@ -210,7 +235,7 @@ export function StationCanvas() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, category, results]);
 
-  // Route overview: whole journey in frame.
+  // Route overview: whole journey in frame (3D exploded full-route stack or 2D plan).
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || mode !== 'route' || !active) return;
@@ -218,24 +243,25 @@ export function StationCanvas() {
     const { route } = active;
     const levels = route.summary.levels;
     if (s.viewMode === '3d') {
-      // Focus the highest floor of the journey: floors above the focus are cut away in 3D,
-      // so every floor the route touches stays on screen.
+      // Show every floor the route traverses and focus its highest floor so the full 3D ribbon climbs cleanly.
       const highest = [...levels].sort((a, b) => (floorOf(station, b)?.zM ?? 0) - (floorOf(station, a)?.zM ?? 0))[0];
       if (highest) s.setActiveLevel(highest);
-      engine.frame3(route.points, { minSpan: 60 });
+      engine.setVisibleFloors(levels);
+      engine.fitRoute(route.points, { minSpan: 56, margin: 48 });
     } else {
       const level = route.steps[0].levelId;
       s.setActiveLevel(level);
+      engine.setVisibleFloors(null);
       const z = floorOf(station, level)?.zM ?? 0;
-      engine.frame3(
+      engine.fitRoute(
         route.points.map((p) => ({ x: p.x, y: p.y, z })),
-        { minSpan: 60 },
+        { minSpan: 60, margin: 48 },
       );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, active, viewMode]);
 
-  // Guidance: each step focuses its floor and glides the camera to its stretch of the route.
+  // Guidance: focus the active step's floor and smoothly fly down to the blue dot / active stretch.
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine || mode !== 'nav' || !active) return;
@@ -244,34 +270,90 @@ export function StationCanvas() {
     const step = route.steps[Math.min(stepIndex, route.steps.length - 1)];
     if (!step) return;
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
-    let level = step.levelId;
-    if (s.viewMode === '3d' && step.toLevelId && zOf(step.toLevelId) > zOf(level)) level = step.toLevelId;
-    s.setActiveLevel(level);
+    if (!playing) {
+      let level = step.levelId;
+      if (s.viewMode === '3d' && step.toLevelId && zOf(step.toLevelId) > zOf(level)) level = step.toLevelId;
+      if (navState.easeTarget != null || !navState.placed) {
+        s.setActiveLevel(level);
+      }
+    }
     if (!follow || playing) return;
+    // When paused mid-step (or scrubbed), recenter directly on the blue dot instead of jumping back to step start.
+    if (navState.placed && navState.easeTarget == null && navState.progress > 0.05) {
+      const useHeadingAz = s.viewMode === '3d' && headingUp && navState.hasHeading && !reduced;
+      const lookAhead = useHeadingAz ? 6 : 0;
+      engine.flyTo({
+        x: navState.x + Math.cos(navState.heading) * lookAhead,
+        y: navState.y + Math.sin(navState.heading) * lookAhead,
+        zM: navState.z,
+        span: s.viewMode === '3d' ? 62 : 50,
+        ...(useHeadingAz ? { az: headingToCameraAzimuth(navState.heading) } : {}),
+      });
+      return;
+    }
     const [a, b] = step.ptRange;
     const pts = route.points.slice(a, b + 1);
+    const startPt = pts[0] ?? route.points[0];
     if (step.kind === 'arrive' || pts.length < 2) {
-      const p = route.points[b];
-      engine.flyTo({ x: p.x, y: p.y, zM: p.z, span: s.viewMode === '3d' ? 84 : 56 });
-    } else if (s.viewMode === '3d') engine.frame3(pts, { minSpan: 96, margin: 72 }); // perspective needs more context
-    else engine.frame3(pts.map((p) => ({ x: p.x, y: p.y, z: zOf(level) })), { minSpan: 62, margin: 72 });
+      const p = route.points[b] ?? startPt;
+      if (p) engine.flyTo({ x: p.x, y: p.y, zM: p.z, span: s.viewMode === '3d' ? 68 : 52 });
+    } else if (stepIndex <= 1 && navState.progress < 0.1 && startPt) {
+      // Entering active nav from 3D route overview: smoothly fly down to the starting floor & blue dot.
+      const init = pointAt(route, 0);
+      const useHeadingAz = s.viewMode === '3d' && headingUp && init.hasHeading && !reduced;
+      const lookAhead = useHeadingAz ? 5 : 0;
+      engine.flyTo({
+        x: init.x + Math.cos(init.heading) * lookAhead,
+        y: init.y + Math.sin(init.heading) * lookAhead,
+        zM: init.z,
+        span: s.viewMode === '3d' ? 62 : 50,
+        ...(useHeadingAz ? { az: headingToCameraAzimuth(init.heading) } : {}),
+      });
+    } else if (s.viewMode === '3d') {
+      engine.frame3(pts, { minSpan: 76, margin: 72 });
+    } else {
+      engine.frame3(
+        pts.map((p) => ({ x: p.x, y: p.y, z: zOf(step.levelId) })),
+        { minSpan: 60, margin: 72 },
+      );
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, active, stepIndex, follow, playing, viewMode]);
+  }, [mode, active, stepIndex, follow, playing, viewMode, headingUp, reduced]);
 
-  // Guidance runtime: the dot eases to the start of the current step, or walks on its own in demo mode.
+  // Guidance runtime: advances Demo Walk at 1×/2×/4×, auto-switches floors, steers 3D Heading-Up camera,
+  // and emits ~4 Hz progress updates for the live remaining metres / ETA / scrubber.
   useEffect(() => {
     if (mode !== 'nav' || !active) {
       navState.active = false;
+      navState.easeTarget = null;
+      navState.nudgeX = 0;
+      navState.nudgeY = 0;
       engineRef.current?.setRouteProgress(-1);
+      emitNavProgress();
       return;
     }
     const { route } = active;
     const total = route.cumulative[route.cumulative.length - 1] ?? 0;
     navState.total = total;
     // A new route (first start or a reroute) always begins where the traveller stands.
-    Object.assign(navState, { active: true, progress: 0, hasHeading: false, placed: false });
+    Object.assign(navState, {
+      active: true,
+      progress: 0,
+      hasHeading: false,
+      placed: false,
+      easeTarget: null,
+      nudgeX: 0,
+      nudgeY: 0,
+    });
+    pointAt(route, 0, navState);
+    navState.placed = true;
+    engineRef.current?.setRouteProgress(0);
+    emitNavProgress();
+
+    const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
     let raf = 0;
     let last = performance.now();
+    let lastEmit = last;
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
       const dt = Math.min(0.05, (now - last) / 1000);
@@ -279,28 +361,65 @@ export function StationCanvas() {
       const s = useApp.getState();
       const engine = engineRef.current;
       if (!engine) return;
-      const i = Math.min(s.stepIndex, route.steps.length - 1);
-      const step = route.steps[i];
       const before = navState.progress;
+      let forceEmit = false;
+
       if (s.playing) {
-        navState.progress = Math.min(total, navState.progress + DEMO_SPEED_MPS * dt);
-        const stepEnd = route.cumulative[step.ptRange[1]];
-        if (navState.progress >= stepEnd - 0.01 && i < route.steps.length - 1) s.setStep(i + 1);
-        if (navState.progress >= total) s.setPlaying(false);
-      } else {
-        const target = route.cumulative[step.ptRange[0]];
+        navState.easeTarget = null;
+        const speedMps = demoWalkSpeedMps(s.demoSpeed);
+        navState.progress = Math.min(total, navState.progress + speedMps * dt);
+        const nextStep = stepIndexAtProgress(route, navState.progress);
+        if (nextStep !== s.stepIndex) {
+          useApp.setState({ stepIndex: nextStep });
+          forceEmit = true;
+        }
+        if (s.follow) {
+          const nextLevel = levelAtProgress(route, navState.progress, s.viewMode, zOf);
+          if (nextLevel && nextLevel !== s.activeLevel) s.setActiveLevel(nextLevel);
+        }
+        if (navState.progress >= total) {
+          useApp.setState({ playing: false, stepIndex: route.steps.length - 1 });
+          forceEmit = true;
+        }
+      } else if (navState.easeTarget != null) {
+        const target = navState.easeTarget;
         const d = target - navState.progress;
-        navState.progress = Math.abs(d) < 0.05 || reduced ? target : navState.progress + d * (1 - Math.exp(-dt * 7));
+        if (Math.abs(d) < 0.05 || reduced) {
+          navState.progress = target;
+          navState.easeTarget = null;
+          forceEmit = true;
+        } else {
+          navState.progress += d * (1 - Math.exp(-dt * 7));
+        }
       }
-      if (navState.progress === before && navState.placed) return;
+
+      if (navState.progress === before && navState.placed && !forceEmit) return;
       pointAt(route, navState.progress, navState);
       navState.placed = true;
       engine.setRouteProgress(navState.progress);
-      if (s.playing && s.follow) engine.flyTo({ x: navState.x, y: navState.y, zM: navState.z });
+
+      if (forceEmit || now - lastEmit >= 240) {
+        lastEmit = now;
+        emitNavProgress();
+      }
+
+      if (s.playing && s.follow) {
+        if (s.viewMode === '3d' && s.headingUp && navState.hasHeading && !reduced) {
+          const lookAhead = 6;
+          engine.flyTo({
+            x: navState.x + Math.cos(navState.heading) * lookAhead,
+            y: navState.y + Math.sin(navState.heading) * lookAhead,
+            zM: navState.z,
+            az: headingToCameraAzimuth(navState.heading),
+          });
+        } else {
+          engine.flyTo({ x: navState.x, y: navState.y, zM: navState.z });
+        }
+      }
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [mode, active, reduced]);
+  }, [mode, active, reduced, station]);
 
   return <div ref={hostRef} className="sn-canvas" aria-label={t('mapLabel')} />;
 }
