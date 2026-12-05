@@ -151,6 +151,9 @@ fn resolve_spec(pkg: &LoadedPackage, spec: &AnchorSpec) -> Result<ResolvedAnchor
     } else if let Some(poi) = &spec.poi_id {
         Some(node_by_poi(pkg, poi).ok_or_else(|| PositionError::UnknownPoi(poi.clone()))?)
     } else if let (Some(lon), Some(lat), Some(level_id)) = (spec.lon, spec.lat, &spec.level_id) {
+        if !lon.is_finite() || !lat.is_finite() {
+            return Err(PositionError::InvalidInput(format!("anchor {:?} has a non-finite position", spec.anchor_id)));
+        }
         let level = pkg.levels().index_of(level_id).ok_or_else(|| PositionError::UnknownLevel(level_id.clone()))?;
         let [x, y] = to_xy(pkg, lon, lat);
         Some(
@@ -181,7 +184,7 @@ fn resolve_spec(pkg: &LoadedPackage, spec: &AnchorSpec) -> Result<ResolvedAnchor
         node_id: node.map(|n| graph.node_id(n)),
         level,
         level_id: pkg.levels().get(level).level_id.clone(),
-        facing_deg: spec.facing_deg,
+        facing_deg: spec.facing_deg.filter(|f| f.is_finite()).map(|f| f.rem_euclid(360.0)),
     })
 }
 
@@ -208,8 +211,9 @@ fn percent_decode(raw: &str) -> Option<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
-                let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(hex, 16).ok()?);
+                // `from_str_radix` takes a leading sign: "%+a" would decode as 0x0a.
+                let hex = bytes.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+                out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
                 i += 3;
             }
             b'+' => {
@@ -346,6 +350,9 @@ mod tests {
             "knznav://anchor?node=1&unit=u",
             "knznav://anchor?node=1&node=2",
             "knznav://anchor?anchor=%zz",
+            "knznav://anchor?anchor=%+a",
+            "knznav://anchor?anchor=%-1",
+            "knznav://anchor?anchor=%a",
             "knznav://anchor?node=1&h=north",
         ] {
             assert_eq!(canonical(bad).unwrap_err().code(), "invalid_request", "{bad}");

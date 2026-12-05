@@ -44,6 +44,7 @@
 //! height while the traveller stands on a confidently known floor.
 
 use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +93,16 @@ impl Default for BaroConfig {
     }
 }
 
+/// Pressures a working barometer can report: from far above any station to
+/// far below any mine. Outside it — zero, a negative HAL sentinel, `NaN`,
+/// overflow — the reading is a sensor fault, never a height.
+pub const PLAUSIBLE_HPA: RangeInclusive<f32> = 100.0..=2_000.0;
+
+/// Is `hpa` a reading a barometer could physically report?
+pub fn plausible_hpa(hpa: f32) -> bool {
+    PLAUSIBLE_HPA.contains(&hpa)
+}
+
 /// What one sample did to the filter.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct BaroOutput {
@@ -104,6 +115,8 @@ pub struct BaroOutput {
     pub spikes_rejected_total: u32,
     /// The sample was older than one already processed and was ignored.
     pub out_of_order: bool,
+    /// The pressure is outside [`PLAUSIBLE_HPA`] and was ignored.
+    pub implausible: bool,
 }
 
 /// Longest interval one sample stands for: a longer silence is a sensor
@@ -122,7 +135,7 @@ struct Sample {
 
 impl Sample {
     fn new(t: i64, hpa: f32, previous_ms: Option<i64>) -> Self {
-        let span = previous_ms.map_or(FIRST_SAMPLE_SPAN_MS, |prev| (t - prev).clamp(1, MAX_SAMPLE_SPAN_MS));
+        let span = previous_ms.map_or(FIRST_SAMPLE_SPAN_MS, |prev| t.saturating_sub(prev).clamp(1, MAX_SAMPLE_SPAN_MS));
         Self { t, hpa, weight: span as f32 }
     }
 }
@@ -177,13 +190,13 @@ impl BarometerFilter {
         self.spikes_rejected
     }
 
-    /// Time-weighted median of the newest samples, quarantined ones included:
-    /// the best guess at "the pressure here, now" for calibrating against a
-    /// sign the traveller just scanned.
-    pub fn recent_hpa(&mut self, span_ms: i64) -> Option<f32> {
-        let now = self.last_ms?;
+    /// Time-weighted median of the samples at most `max_age_ms` older than
+    /// `now_ms`, quarantined ones included: the best guess at "the pressure
+    /// here, now" for calibrating against a sign the traveller just scanned.
+    /// `None` when the barometer has been silent for longer than that.
+    pub fn recent_hpa(&mut self, now_ms: i64, max_age_ms: i64) -> Option<f32> {
         self.scratch.clear();
-        let recent = |s: &&Sample| s.t >= now - span_ms;
+        let recent = |s: &&Sample| s.t <= now_ms && now_ms.saturating_sub(s.t) <= max_age_ms;
         self.scratch.extend(self.window.iter().filter(recent).map(|s| (s.hpa, s.weight)));
         if let Some(q) = &self.quarantine {
             self.scratch.extend(q.samples.iter().filter(recent).map(|s| (s.hpa, s.weight)));
@@ -193,12 +206,17 @@ impl BarometerFilter {
 
     /// Forgets the window and starts again from `hpa` (after a Tier 0 fix
     /// told us where the traveller is, an old excursion is irrelevant).
-    pub fn restart_at(&mut self, timestamp_ms: i64, hpa: f32) {
+    /// An implausible `hpa` leaves the filter untouched and returns false.
+    pub fn restart_at(&mut self, timestamp_ms: i64, hpa: f32) -> bool {
+        if !plausible_hpa(hpa) {
+            return false;
+        }
         self.window.clear();
         self.quarantine = None;
         self.window.push_back(Sample::new(timestamp_ms, hpa, None));
         self.median = Some(hpa);
         self.last_ms = Some(timestamp_ms);
+        true
     }
 
     pub fn push(&mut self, timestamp_ms: i64, hpa: f32) -> BaroOutput {
@@ -211,12 +229,17 @@ impl BarometerFilter {
             transition_confirmed: false,
             spikes_rejected_total: self.spikes_rejected,
             out_of_order: false,
+            implausible: false,
         };
-        if !hpa.is_finite() || self.last_ms.is_some_and(|last| timestamp_ms < last) {
+        if !plausible_hpa(hpa) {
+            out.implausible = true;
+            return out;
+        }
+        if self.last_ms.is_some_and(|last| timestamp_ms < last) {
             out.out_of_order = true;
             return out;
         }
-        if self.last_ms.is_some_and(|last| timestamp_ms - last > self.config.max_gap_ms) {
+        if self.last_ms.is_some_and(|last| timestamp_ms.saturating_sub(last) > self.config.max_gap_ms) {
             self.window.clear();
             self.quarantine = None;
             self.median = None;
@@ -234,7 +257,7 @@ impl BarometerFilter {
         // Moving faster than a person can change height, since the previous
         // sample or over the last second (a wave edge spans both scales)?
         let jump = self.quarantine.as_ref().is_some_and(|q| {
-            let second = q.samples.iter().find(|s| s.t >= timestamp_ms - 1_000).copied();
+            let second = q.samples.iter().find(|s| s.t >= timestamp_ms.saturating_sub(1_000)).copied();
             [second, q.samples.back().copied()].into_iter().flatten().any(|s| rate_exceeds(s.t, s.hpa, timestamp_ms, hpa, cfg.max_vertical_rate_hpa_s))
         });
 
@@ -276,7 +299,7 @@ impl BarometerFilter {
                     q.calm_hpa = hpa;
                 } else if near_calm {
                     let since = *q.returning_since.get_or_insert(timestamp_ms);
-                    if timestamp_ms - since >= cfg.calm_return_ms {
+                    if timestamp_ms.saturating_sub(since) >= cfg.calm_return_ms {
                         q.away = false;
                         q.returning_since = None;
                         q.calm_hpa = hpa;
@@ -287,25 +310,25 @@ impl BarometerFilter {
                 q.samples.push_back(sample);
                 // Only the newest `long_plateau_ms` matter for the plateau tests.
                 let keep = cfg.plateau_ms.max(cfg.long_plateau_ms);
-                while q.samples.len() > 2 && q.samples[1].t <= timestamp_ms - keep {
+                while q.samples.len() > 2 && q.samples[1].t <= timestamp_ms.saturating_sub(keep) {
                     q.samples.pop_front();
                 }
                 let flat_for = |span: i64| {
-                    let covers = q.samples.front().is_some_and(|s| s.t <= timestamp_ms - span);
+                    let covers = q.samples.front().is_some_and(|s| s.t <= timestamp_ms.saturating_sub(span));
                     let (lo, hi) = q
                         .samples
                         .iter()
-                        .filter(|s| s.t >= timestamp_ms - span)
+                        .filter(|s| s.t >= timestamp_ms.saturating_sub(span))
                         .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(s.hpa), hi.max(s.hpa)));
                     covers && hi - lo <= cfg.plateau_spread_hpa
                 };
-                let age = timestamp_ms - q.start_ms;
-                let settled = !q.away || timestamp_ms - q.last_jump_ms >= cfg.max_spike_ms;
+                let age = timestamp_ms.saturating_sub(q.start_ms);
+                let settled = !q.away || timestamp_ms.saturating_sub(q.last_jump_ms) >= cfg.max_spike_ms;
                 if age >= cfg.max_spike_ms {
                     let plateau = (settled && flat_for(cfg.plateau_ms)) || flat_for(cfg.long_plateau_ms);
                     if plateau {
                         // A genuine level change: restart the window on the plateau.
-                        let plateau: Vec<Sample> = q.samples.iter().copied().filter(|s| s.t >= timestamp_ms - cfg.plateau_ms).collect();
+                        let plateau: Vec<Sample> = q.samples.iter().copied().filter(|s| s.t >= timestamp_ms.saturating_sub(cfg.plateau_ms)).collect();
                         self.quarantine = None;
                         self.window.clear();
                         self.window.extend(plateau);
@@ -324,7 +347,7 @@ impl BarometerFilter {
 
     fn admit(&mut self, sample: Sample) {
         self.window.push_back(sample);
-        while self.window.front().is_some_and(|s| s.t < sample.t - self.config.window_ms) {
+        while self.window.front().is_some_and(|s| s.t < sample.t.saturating_sub(self.config.window_ms)) {
             self.window.pop_front();
         }
         self.recompute();
@@ -339,7 +362,7 @@ impl BarometerFilter {
 
 fn rate_exceeds(t0: i64, p0: f32, t1: i64, p1: f32, max_rate: f32) -> bool {
     // Rates over very short spans are dominated by sensor noise.
-    let dt = ((t1 - t0) as f32 / 1_000.0).max(0.5);
+    let dt = (t1.saturating_sub(t0) as f32 / 1_000.0).max(0.5);
     (p1 - p0).abs() / dt > max_rate
 }
 
@@ -468,6 +491,50 @@ mod tests {
         let at = outs[confirmed].timestamp_ms;
         assert!((15_000..19_000).contains(&at), "confirmed at {at} ms");
         assert!((outs.last().unwrap().filtered_hpa - target).abs() < 0.02);
+    }
+
+    #[test]
+    fn implausible_pressures_are_ignored() {
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        run(&mut f, 0, 2_000, |_| 1_010.0);
+        for (t, bad) in [(2_000, 0.0), (2_100, -1.0), (2_200, f32::NAN), (2_300, f32::INFINITY), (2_400, f32::NEG_INFINITY), (2_500, 1e9), (2_600, 99.0)] {
+            let out = f.push(t, bad);
+            assert!(out.implausible && !out.quarantined, "{bad}: {out:?}");
+            assert_eq!(f.filtered_hpa(), Some(1_010.0));
+        }
+        assert!(!f.restart_at(3_000, f32::NAN) && !f.restart_at(3_000, -1.0) && !f.restart_at(3_000, 0.0));
+        assert_eq!(f.filtered_hpa(), Some(1_010.0));
+        assert_eq!(f.recent_hpa(3_000, 2_000), Some(1_010.0));
+        let out = f.push(3_000, 1_010.0);
+        assert!(!out.implausible && !out.out_of_order && out.filtered_hpa == 1_010.0);
+    }
+
+    #[test]
+    fn extreme_timestamps_do_not_overflow() {
+        for start in [i64::MIN, i64::MIN + 100, i64::MAX - 10_000] {
+            let mut f = BarometerFilter::new(BaroConfig::default());
+            let outs: Vec<BaroOutput> = (0..50i64).map(|k| f.push(start.saturating_add(k * 100), 1_010.0 + if k > 20 { 2.0 } else { 0.0 })).collect();
+            assert!(outs.iter().all(|o| o.filtered_hpa.is_finite()), "{start}");
+            assert!(f.recent_hpa(start.saturating_add(4_900), 2_000).is_some());
+        }
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        for t in [i64::MIN, i64::MIN + 100, 0, i64::MAX - 10, i64::MAX] {
+            let out = f.push(t, 1_010.0);
+            assert!(!out.out_of_order && out.filtered_hpa == 1_010.0, "{t}: {out:?}");
+        }
+        // Going back from the end of time is out of order, not a wrap.
+        assert!(f.push(i64::MIN, 1_010.0).out_of_order);
+        assert_eq!(f.recent_hpa(i64::MAX, 2_000), Some(1_010.0));
+        assert_eq!(f.recent_hpa(i64::MIN, i64::MAX), None, "samples after `now` are not recent");
+    }
+
+    #[test]
+    fn recent_pressure_is_measured_from_the_caller_s_clock() {
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        run(&mut f, 0, 2_000, |_| 1_010.0);
+        assert_eq!(f.recent_hpa(2_000, 2_000), Some(1_010.0));
+        // A minute of silence: the last reading is no longer "here, now".
+        assert_eq!(f.recent_hpa(62_000, 2_000), None);
     }
 
     #[test]

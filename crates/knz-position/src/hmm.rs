@@ -143,10 +143,28 @@ impl Ctx<'_> {
         self.topo.node_group[self.near_node(edge, t) as usize]
     }
 
-    /// The state "standing on `node`", in its one canonical form.
+    /// The state "standing on `node`", in its one canonical form: on the
+    /// first open walkable edge, else the first open edge, else (every edge
+    /// closed) the first edge. The edge only names the node; which edges a
+    /// state on a node may take is decided by the gate at each update.
     pub fn at_node(&self, node: NodeIdx) -> Option<(EdgeIdx, f32)> {
-        let &(edge, _) = self.topo.incident(node).first()?;
+        let incident = self.topo.incident(node);
+        let open = |&&(edge, _): &&(EdgeIdx, NodeIdx)| !self.gate.is_blocked(edge);
+        let &(edge, _) = incident
+            .iter()
+            .filter(open)
+            .find(|(edge, _)| self.topo.motion(*edge).walkable())
+            .or_else(|| incident.iter().find(open))
+            .or_else(|| incident.first())?;
         Some((edge, if self.graph.edge(edge).from == node { 0.0 } else { 1.0 }))
+    }
+
+    /// May a state at `t` on `edge` move along it toward `to` (`forward`)
+    /// or `from`? A closed edge is never crossed: a state caught on one
+    /// when it closed may only leave by its nearer end.
+    #[inline]
+    pub fn may_move(&self, edge: EdgeIdx, t: f32, forward: bool) -> bool {
+        self.gate.direction_ok(edge, forward) && (!self.gate.is_blocked(edge) || forward == (t >= 0.5))
     }
 }
 
@@ -243,7 +261,7 @@ impl Hmm {
         let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
         let spacing = self.config.merge_m * 1.5;
         for &(edge, _) in ctx.topo.incident(node) {
-            if ctx.topo.motion(edge) != Motion::Flat {
+            if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) {
                 continue;
             }
             let len = ctx.topo.hlen[edge as usize];
@@ -259,6 +277,26 @@ impl Hmm {
         true
     }
 
+    /// Replaces the beam with a fix `t` of the way along `edge`, known to
+    /// `sigma_m`: the point plus states either side of it along the edge.
+    pub fn reset_on_edge(&mut self, ctx: Ctx, edge: EdgeIdx, t: f32, sigma_m: f32) {
+        self.hyps.clear();
+        self.hyps.push(Hyp { edge, t: t.clamp(0.0, 1.0), logw: 0.0 });
+        let len = ctx.topo.hlen[edge as usize].max(1e-3);
+        let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
+        let spacing = self.config.merge_m * 1.5;
+        let mut d = spacing;
+        while d <= 2.0 * sigma_m {
+            for side in [t - d / len, t + d / len] {
+                if (0.0..=1.0).contains(&side) {
+                    self.hyps.push(Hyp { edge, t: side, logw: -d * d * inv });
+                }
+            }
+            d += spacing;
+        }
+        self.normalize(ctx);
+    }
+
     /// Adds states at the projection of `xy` onto the walkable edges around
     /// `nodes` (a fix rarely falls on a node), weighted
     /// `base - d² / 2σ²` by their distance from `xy`. `replace` drops the
@@ -271,7 +309,7 @@ impl Hmm {
         let before = self.hyps.len();
         for &node in nodes {
             for &(edge, _) in ctx.topo.incident(node) {
-                if ctx.topo.motion(edge) != Motion::Flat {
+                if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) {
                     continue;
                 }
                 let e = ctx.graph.edge(edge);
@@ -337,6 +375,12 @@ impl Hmm {
 
     fn expand(&self, ctx: Ctx, h: Hyp, length: f32, out: &mut Vec<(EdgeIdx, f32, [f32; 2])>) {
         let e = ctx.graph.edge(h.edge);
+        if at_end(h.t) {
+            // Standing on a node: every edge the gate lets it enter, whichever
+            // one names the node.
+            self.walk_from(ctx, ctx.near_node(h.edge, h.t), None, length, [0.0; 2], 1, out);
+            return;
+        }
         if ctx.topo.motion(h.edge) == Motion::Ride {
             // Steps during a ride mean the ride is over (the barometer lags
             // the last metre or so): leave from the nearer end.
@@ -348,7 +392,7 @@ impl Hmm {
         }
         let len = ctx.topo.wlen[h.edge as usize];
         for forward in [true, false] {
-            if !ctx.gate.direction_ok(h.edge, forward) {
+            if !ctx.may_move(h.edge, h.t, forward) {
                 continue;
             }
             let room = if forward { (1.0 - h.t) * len } else { h.t * len };
@@ -404,7 +448,7 @@ impl Hmm {
         // is better than a step count does (stair strides are short and
         // a package may draw the flight shorter than it walks).
         for h in &mut self.hyps {
-            if ctx.topo.motion(h.edge) == Motion::Flat || h.t <= 1e-4 || h.t >= 1.0 - 1e-4 {
+            if ctx.topo.motion(h.edge) == Motion::Flat || at_end(h.t) {
                 continue;
             }
             let e = ctx.graph.edge(h.edge);
@@ -420,7 +464,7 @@ impl Hmm {
             } else if target * rise < RIDE_END_SNAP_M {
                 target = 0.0;
             }
-            if (target > h.t && ctx.gate.direction_ok(h.edge, true)) || (target < h.t && ctx.gate.direction_ok(h.edge, false)) {
+            if (target > h.t && ctx.may_move(h.edge, h.t, true)) || (target < h.t && ctx.may_move(h.edge, h.t, false)) {
                 h.t = target;
             }
         }
@@ -454,21 +498,21 @@ impl Hmm {
             if (z_obs - ctx.pos(h.edge, h.t)[2]).abs() <= cfg.branch_gate_m {
                 continue;
             }
-            let e = ctx.graph.edge(h.edge);
-            if ctx.topo.motion(h.edge) == Motion::Ride {
-                // Only from a car or escalator that has stopped at an end.
-                if h.t <= 1e-4 || h.t >= 1.0 - 1e-4 {
-                    sources.push((ctx.near_node(h.edge, h.t), 0.0, i as u32));
-                }
+            if at_end(h.t) {
+                sources.push((ctx.near_node(h.edge, h.t), 0.0, i as u32));
                 continue;
             }
-            let len = ctx.topo.hlen[h.edge as usize];
-            let (to_from, to_to) = (h.t * len, (1.0 - h.t) * len);
-            if to_from <= 0.0 || ctx.gate.direction_ok(h.edge, false) {
-                sources.push((e.from, to_from, i as u32));
+            // A car or escalator only lets out at an end.
+            if ctx.topo.motion(h.edge) == Motion::Ride {
+                continue;
             }
-            if to_to <= 0.0 || ctx.gate.direction_ok(h.edge, true) {
-                sources.push((e.to, to_to, i as u32));
+            let e = ctx.graph.edge(h.edge);
+            let len = ctx.topo.hlen[h.edge as usize];
+            if ctx.may_move(h.edge, h.t, false) {
+                sources.push((e.from, h.t * len, i as u32));
+            }
+            if ctx.may_move(h.edge, h.t, true) {
+                sources.push((e.to, (1.0 - h.t) * len, i as u32));
             }
         }
         for (node, d, source) in sources {
@@ -542,7 +586,7 @@ impl Hmm {
         let cfg = self.config;
         for h in &mut self.hyps {
             h.t = h.t.clamp(0.0, 1.0);
-            if h.t <= 1e-4 || h.t >= 1.0 - 1e-4 {
+            if at_end(h.t) {
                 if let Some((edge, t)) = ctx.at_node(ctx.near_node(h.edge, h.t)) {
                     h.edge = edge;
                     h.t = t;
@@ -660,6 +704,12 @@ fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, 
             chain(ctx, other, Some(edge), z_obs, logw - 0.5, gate_m, depth + 1, out);
         }
     }
+}
+
+/// A state this close to an end of its edge stands on that end's node.
+#[inline]
+fn at_end(t: f32) -> bool {
+    t <= 1e-4 || t >= 1.0 - 1e-4
 }
 
 fn log_add(a: f32, b: f32) -> f32 {

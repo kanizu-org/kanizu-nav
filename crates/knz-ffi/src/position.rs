@@ -71,11 +71,15 @@ struct SensorsCall {
 }
 
 /// `{estimate}`, plus `route_progress` (as `track.update` returns it) when
-/// guidance is active. A Tier 0 fix is the traveller saying where they are,
-/// so the tracker restarts from it instead of refusing a jump backwards.
-fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Option<PositionEstimate>) -> Value {
+/// guidance is active and the call produced a new estimate (`seq` past
+/// `prev_seq`, the latest before the call). An input the engine dropped hands
+/// back the previous estimate, which the tracker has already seen. A Tier 0
+/// fix is the traveller saying where they are, so the tracker restarts from
+/// it instead of refusing a jump backwards.
+fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Option<PositionEstimate>, prev_seq: Option<u64>) -> Value {
     let mut out = json!({ "estimate": estimate.as_ref().map(to_value) });
-    if let (Some(estimate), Some(g)) = (&estimate, guidance) {
+    let fresh = estimate.as_ref().filter(|e| prev_seq.is_none_or(|prev| e.seq > prev));
+    if let (Some(estimate), Some(g)) = (fresh, guidance) {
         if matches!(estimate.tier, Tier::Manual | Tier::Anchor) {
             g.tracker.reset();
         }
@@ -104,16 +108,17 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.reset` | — | `{}` |
 pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: Option<Guidance>, method: &str, payload: &[u8]) -> Result<Value, ApiError> {
     let mask = nav.mask();
+    let prev_seq = engine.estimate().map(|e| e.seq);
     let out = match method {
         "position.pin" => {
             let call: PinCall = parse(payload)?;
             let node = call.at.node(nav.package())?;
-            estimate_json(nav, &mut guidance, Some(engine.pin_node(mask, node, call.timestamp_ms)))
+            estimate_json(nav, &mut guidance, Some(engine.pin_node(mask, node, call.timestamp_ms)), prev_seq)
         }
         "position.quick_picks" => json!({ "picks": to_value(&engine.quick_picks()) }),
         "position.quick_pick" => {
             let call: QuickPickCall = parse(payload)?;
-            estimate_json(nav, &mut guidance, Some(engine.quick_pick(mask, call.poi_id.as_deref(), call.node_id, call.timestamp_ms)?))
+            estimate_json(nav, &mut guidance, Some(engine.quick_pick(mask, call.poi_id.as_deref(), call.node_id, call.timestamp_ms)?), prev_seq)
         }
         "position.anchors.set" => {
             let registry = AnchorRegistry::from_json(payload)?;
@@ -124,7 +129,7 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
         "position.scan_anchor" => {
             let call: ScanCall = parse(payload)?;
             let (anchor, estimate) = engine.scan_anchor(mask, &call.payload, call.timestamp_ms, call.pressure_hpa)?;
-            let mut out = estimate_json(nav, &mut guidance, Some(estimate));
+            let mut out = estimate_json(nav, &mut guidance, Some(estimate), prev_seq);
             out["anchor"] = to_value(&anchor);
             out
         }
@@ -136,7 +141,7 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
                 (None, Some(m)) => ScrubTarget::ProgressM(m),
                 _ => return Err(ApiError::new("invalid_request", "give exactly one of step_index and progress_m")),
             };
-            estimate_json(nav, &mut guidance, Some(engine.scrub_route(mask, route, target, call.timestamp_ms)?))
+            estimate_json(nav, &mut guidance, Some(engine.scrub_route(mask, route, target, call.timestamp_ms)?), prev_seq)
         }
         "position.sensors" => {
             let call: SensorsCall = parse(payload)?;
@@ -160,7 +165,7 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
                 last = out.or(last);
             }
             match last {
-                Some(estimate) => estimate_json(nav, &mut guidance, Some(estimate)),
+                Some(estimate) => estimate_json(nav, &mut guidance, Some(estimate), prev_seq),
                 // Nothing new to track: the latest estimate, as `position.estimate` reports it.
                 None => json!({ "estimate": engine.estimate().map(to_value) }),
             }
@@ -169,13 +174,13 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             let beacons: Vec<BeaconSpec> = parse(payload)?;
             json!({ "beacons": engine.set_ble_beacons(&beacons) })
         }
-        "position.ble.scan" => estimate_json(nav, &mut guidance, engine.on_ble_scan(mask, &parse::<BleScan>(payload)?)),
+        "position.ble.scan" => estimate_json(nav, &mut guidance, engine.on_ble_scan(mask, &parse::<BleScan>(payload)?), prev_seq),
         "position.rtt.access_points" => {
             let aps: Vec<RttAccessPoint> = parse(payload)?;
             engine.set_rtt_access_points(&aps);
             json!({ "access_points": aps.len() })
         }
-        "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &parse::<RttScan>(payload)?)),
+        "position.rtt.scan" => estimate_json(nav, &mut guidance, engine.on_rtt_scan(mask, &parse::<RttScan>(payload)?), prev_seq),
         "position.estimate" => json!({ "estimate": engine.estimate().map(to_value), "stats": to_value(&engine.stats()) }),
         "position.reset" => {
             engine.reset();
@@ -277,5 +282,93 @@ mod tests {
         // An empty batch has no fresh estimate to track.
         let idle = call(&mut session, "position.sensors", json!({}));
         assert!(idle["estimate"].is_object() && idle.get("route_progress").is_none());
+    }
+
+    #[test]
+    fn a_dropped_input_never_rewinds_route_progress() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let route = call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 201 }, "profile": "shortest", "now_unix_ms": 0 }));
+        let points = route["guidance"]["points"].as_array().unwrap();
+        let mid = &points[points.len() / 2]["xyz"];
+
+        let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 10_000 }));
+        let start = pinned["route_progress"]["progress_m"].as_f64().unwrap();
+        let ahead = call(&mut session, "track.update", json!({ "x": mid[0], "y": mid[1] }));
+        let progressed = ahead["progress_m"].as_f64().unwrap();
+        assert!(progressed > start + 1.0, "{start} → {progressed}");
+
+        // Each of these is dropped by the engine, which hands back the pin
+        // it already reported: a Tier 0 estimate the tracker must not restart from.
+        let dropped = [
+            ("position.sensors", json!({ "baro": [{ "timestamp_ms": 1_000, "pressure_hpa": 1_005.0 }] })),
+            ("position.sensors", json!({ "steps": [{ "timestamp_ms": 2_000, "step_length_m": 0.7, "heading_deg": 90.0 }] })),
+            ("position.sensors", json!({ "baro": [{ "timestamp_ms": 20_000, "pressure_hpa": 0.0 }, { "timestamp_ms": 20_100, "pressure_hpa": -1.0 }] })),
+            ("position.sensors", json!({ "steps": [{ "timestamp_ms": 20_200, "step_length_m": 0.0, "heading_deg": 90.0 }] })),
+            ("position.sensors", json!({ "radio": [{ "timestamp_ms": 20_300, "lon": 10.0, "lat": 45.0, "accuracy_m": -1.0, "source": "wifi_rtt" }] })),
+            ("position.ble.scan", json!({ "timestamp_ms": 500, "readings": [] })),
+            ("position.rtt.scan", json!({ "timestamp_ms": 500, "ranges": [] })),
+        ];
+        for (method, payload) in dropped {
+            let out = call(&mut session, method, payload.clone());
+            assert!(out.get("route_progress").is_none(), "{method} {payload}: {out}");
+            if out["estimate"].is_object() {
+                assert_eq!(out["estimate"]["seq"], pinned["estimate"]["seq"], "{method} {payload}");
+            }
+        }
+        let again = call(&mut session, "track.update", json!({ "x": mid[0], "y": mid[1] }));
+        assert!(again["progress_m"].as_f64().unwrap() >= progressed, "{again}");
+    }
+
+    #[test]
+    fn estimate_seq_keeps_rising_across_package_swaps() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let mut seq = 0;
+        for swap in 0..3 {
+            for (k, method) in ["position.pin", "position.sensors"].into_iter().enumerate() {
+                let t = 1_000 * (swap * 10 + k as i64 + 1);
+                let payload = match method {
+                    "position.pin" => json!({ "at": { "node_id": 100 }, "timestamp_ms": t }),
+                    _ => json!({ "baro": [{ "timestamp_ms": t, "pressure_hpa": 1_005.0 }] }),
+                };
+                let next = call(&mut session, method, payload)["estimate"]["seq"].as_u64().unwrap();
+                assert!(next > seq, "swap {swap}, {method}: seq {next} after {seq}");
+                seq = next;
+            }
+            let update = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+            assert!(session.stage_package(&update));
+            assert!(session.commit_staged_package().is_some());
+            assert_eq!(call(&mut session, "position.estimate", json!({}))["estimate"], Value::Null, "the old position went with the old package");
+        }
+    }
+
+    #[test]
+    fn faulty_pressures_still_return_a_finite_estimate() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        call(&mut session, "position.sensors", json!({ "baro": [{ "timestamp_ms": 900, "pressure_hpa": 1_005.0 }] }));
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 1_000 }));
+        for (k, bad) in [0.0, -1.0, 1e9, 1e30].into_iter().enumerate() {
+            let out = call(&mut session, "position.sensors", json!({ "baro": [{ "timestamp_ms": 1_100 + k as i64 * 100, "pressure_hpa": bad }] }));
+            let estimate = &out["estimate"];
+            assert!(estimate.is_object(), "{bad} hPa: {out}");
+            assert!(estimate["accuracy_m"].as_f64().is_some_and(f64::is_finite), "{bad} hPa: {out}");
+            assert!(estimate["baro"]["altitude_m"].is_number(), "{bad} hPa: {out}");
+            assert!(estimate["hypotheses"].as_u64().unwrap() > 0);
+        }
+
+        // A fix with no barometer yet calibrates on the next sample: a faulty
+        // one must not become the reference.
+        for bad in [0.0, -1.0, 1e9] {
+            let mut session = Session::new(&package);
+            call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 1_000 }));
+            let out = call(&mut session, "position.sensors", json!({ "baro": [{ "timestamp_ms": 1_100, "pressure_hpa": bad }] }));
+            let estimate = &out["estimate"];
+            assert!(estimate["accuracy_m"].as_f64().is_some_and(f64::is_finite), "{bad} hPa: {out}");
+            assert!(estimate["hypotheses"].as_u64().unwrap() > 0, "{bad} hPa killed the beam: {out}");
+            let out = call(&mut session, "position.sensors", json!({ "baro": [{ "timestamp_ms": 1_200, "pressure_hpa": 1_005.0 }] }));
+            assert!(out["estimate"]["baro"]["altitude_m"].as_f64().is_some_and(f64::is_finite), "{bad} hPa: {out}");
+        }
     }
 }

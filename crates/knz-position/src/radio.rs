@@ -138,6 +138,8 @@ pub struct RangeFix {
 /// magnitude; across a line of beacons down a corridor, where the ranges say
 /// nothing, it keeps the fix on the line and bounds the accuracy claimed.
 const CENTROID_PRIOR_M: f64 = 10.0;
+/// Longer ranges, and larger sigmas, are no measurement indoors.
+const MAX_RANGE_M: f32 = 10_000.0;
 
 /// Weighted least-squares multilateration: minimises
 /// `Σ ((|p − aᵢ| − rᵢ) / σᵢ)²` plus the centroid prior by Gauss-Newton.
@@ -151,7 +153,13 @@ const CENTROID_PRIOR_M: f64 = 10.0;
 pub fn multilaterate(ranges: &[Range]) -> Option<RangeFix> {
     let usable: Vec<(f64, f64, f64, f64)> = ranges
         .iter()
-        .filter(|r| r.range_m.is_finite() && r.range_m >= 0.0 && r.sigma_m > 0.0)
+        .filter(|r| {
+            r.xy.iter().all(|v| v.is_finite())
+                && (0.0..=MAX_RANGE_M).contains(&r.range_m)
+                && r.sigma_m.is_finite()
+                && r.sigma_m > 0.0
+                && r.sigma_m <= MAX_RANGE_M
+        })
         .map(|r| (f64::from(r.xy[0]), f64::from(r.xy[1]), f64::from(r.range_m), 1.0 / f64::from(r.sigma_m).powi(2)))
         .collect();
     let wsum: f64 = usable.iter().map(|u| u.3).sum();
@@ -389,7 +397,7 @@ impl PositioningProvider for WifiRttProvider {
         let ranged: Vec<(&Placed, f32, f32)> = scan
             .ranges
             .iter()
-            .filter(|r| r.range_m.is_finite() && r.range_m >= 0.0)
+            .filter(|r| (0.0..=MAX_RANGE_M).contains(&r.range_m) && r.range_std_m.is_finite() && r.range_std_m <= MAX_RANGE_M)
             .filter_map(|r| {
                 let ap = &self.aps[self.aps.binary_search_by(|a| a.id.as_str().cmp(&r.id)).ok()?];
                 Some((ap, r.range_m, r.range_std_m.max(0.3)))
@@ -414,6 +422,11 @@ impl PositioningProvider for WifiRttProvider {
             source: RadioSource::WifiRtt,
         })
     }
+}
+
+/// `CLLocation.course` and friends report "no course" as a negative value.
+fn valid_course(course_deg: Option<f32>) -> Option<f32> {
+    course_deg.filter(|c| c.is_finite() && *c >= 0.0).map(|c| c.rem_euclid(360.0))
 }
 
 // --- Apple Indoor Positioning (CLLocation + CLFloor) ---------------------------
@@ -455,7 +468,7 @@ impl PositioningProvider for AppleIndoorProvider {
             lon: fix.lon,
             lat: fix.lat,
             level_id: level.map(|l| pkg.levels().get(l).level_id.clone()),
-            heading_deg: fix.course_deg.filter(|c| *c >= 0.0),
+            heading_deg: valid_course(fix.course_deg),
             accuracy_m: fix.horizontal_accuracy_m,
             source: RadioSource::AppleIndoor,
         })
@@ -492,7 +505,7 @@ impl PositioningProvider for GnssProvider {
             lon: fix.lon,
             lat: fix.lat,
             level_id: None,
-            heading_deg: fix.course_deg.filter(|c| *c >= 0.0),
+            heading_deg: valid_course(fix.course_deg),
             accuracy_m: fix.horizontal_accuracy_m,
             source: RadioSource::GnssOutdoor,
         })
@@ -558,6 +571,36 @@ mod tests {
         assert_eq!(fix.xy, [5.0, 0.0]);
         assert_eq!(fix.accuracy_m, None);
         assert!(multilaterate(&[]).is_none());
+    }
+
+    #[test]
+    fn non_finite_and_absurd_ranges_are_ignored() {
+        let truth = [12.0f32, -7.0];
+        let good = exact(&[[0.0, 0.0], [30.0, 0.0], [0.0, -20.0], [30.0, -20.0]], truth, |_| 1.0);
+        let mut ranges = good.clone();
+        ranges.extend([
+            Range { xy: [f32::NAN, 0.0], range_m: 5.0, sigma_m: 1.0 },
+            Range { xy: [0.0, f32::INFINITY], range_m: 5.0, sigma_m: 1.0 },
+            Range { xy: [5.0, 5.0], range_m: f32::NAN, sigma_m: 1.0 },
+            Range { xy: [5.0, 5.0], range_m: f32::INFINITY, sigma_m: 1.0 },
+            Range { xy: [5.0, 5.0], range_m: 1e30, sigma_m: 1.0 },
+            Range { xy: [5.0, 5.0], range_m: -1.0, sigma_m: 1.0 },
+            Range { xy: [5.0, 5.0], range_m: 5.0, sigma_m: f32::NAN },
+            Range { xy: [5.0, 5.0], range_m: 5.0, sigma_m: f32::INFINITY },
+            Range { xy: [5.0, 5.0], range_m: 5.0, sigma_m: 0.0 },
+            Range { xy: [5.0, 5.0], range_m: 5.0, sigma_m: -2.0 },
+        ]);
+        assert_eq!(multilaterate(&ranges), multilaterate(&good));
+        let only_bad = &ranges[good.len()..];
+        assert!(multilaterate(only_bad).is_none());
+    }
+
+    #[test]
+    fn courses_must_be_finite_bearings() {
+        assert_eq!(valid_course(Some(f32::INFINITY)), None);
+        assert_eq!(valid_course(Some(f32::NAN)), None);
+        assert_eq!(valid_course(Some(-1.0)), None);
+        assert_eq!(valid_course(Some(450.0)), Some(90.0));
     }
 
     #[test]

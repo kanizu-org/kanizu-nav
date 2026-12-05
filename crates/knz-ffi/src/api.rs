@@ -490,11 +490,14 @@ pub struct Session {
     tracker: RouteTracker,
     /// Built on the first `position.*` call (`O(nodes + edges)`).
     position: Option<PositionEngine>,
+    /// Last estimate sequence number of engines this session has dropped:
+    /// a rebuilt engine continues from it, so `seq` never repeats.
+    position_seq: u64,
 }
 
 impl Session {
     pub fn new(package: &Package) -> Self {
-        Self { nav: NavSession::new(package.core.clone()), guided: None, tracker: RouteTracker::new(TrackerConfig::default()), position: None }
+        Self { nav: NavSession::new(package.core.clone()), guided: None, tracker: RouteTracker::new(TrackerConfig::default()), position: None, position_seq: 0 }
     }
 
     fn pkg(&self) -> Arc<LoadedPackage> {
@@ -525,7 +528,9 @@ impl Session {
         self.guided = None;
         self.tracker.reset();
         // Positions and anchors belong to the old graph; the traveller re-fixes.
-        self.position = None;
+        if let Some(engine) = self.position.take() {
+            self.position_seq = engine.seq();
+        }
         Some(fence)
     }
 
@@ -722,7 +727,8 @@ impl Session {
                 json!({})
             }
             method if method.starts_with("position.") => {
-                let engine = self.position.get_or_insert_with(|| PositionEngine::new(self.nav.package().clone(), EngineConfig::default()));
+                let seq = self.position_seq;
+                let engine = self.position.get_or_insert_with(|| PositionEngine::new(self.nav.package().clone(), EngineConfig::default()).with_seq(seq));
                 let guidance = self.guided.as_ref().map(|route| crate::position::Guidance { route, tracker: &mut self.tracker });
                 crate::position::call(engine, &self.nav, guidance, method, payload)?
             }

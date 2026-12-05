@@ -23,7 +23,7 @@ use std::sync::Arc;
 use knz_core::guidance::GuidedRoute;
 use knz_core::package::levels::{GroupIdx, LevelIdx};
 use knz_core::package::LoadedPackage;
-use knz_core::routing::graph::{NodeIdx, NodeKind};
+use knz_core::routing::graph::{EdgeIdx, NodeIdx, NodeKind};
 use knz_core::routing::overlay::GraphOverlayMask;
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::Fence;
@@ -31,13 +31,21 @@ use knz_core::search::category::PoiCategory;
 use serde::{Deserialize, Serialize};
 
 use crate::anchors::{self, AnchorMatch, AnchorRegistry, ResolvedAnchor};
-use crate::baro::{height_above_m, BaroConfig, BaroOutput, BarometerFilter};
+use crate::baro::{height_above_m, plausible_hpa, BaroConfig, BaroOutput, BarometerFilter};
 use crate::hmm::{Ctx, Hmm, HmmConfig, Summary};
 use crate::radio::{
     to_lon_lat, to_xy, BeaconSpec, BleBeaconProvider, BleScan, PositioningProvider, RadioObservation, RadioSource, RttAccessPoint, RttScan, WifiRttProvider,
 };
 use crate::topology::{EdgeGate, Motion, Topology};
 use crate::types::{BaroSample, BaroTelemetry, PdrStep, PositionError, PositionEstimate, RadioTelemetry, RadioVerdict, Tier};
+
+/// The accuracy an estimate reports when it knows nothing: large, but
+/// finite, so it survives JSON.
+pub const UNKNOWN_ACCURACY_M: f32 = 10_000.0;
+/// A radio claiming to be worse than this is not positioning anything.
+const MAX_RADIO_ACCURACY_M: f32 = 100_000.0;
+/// A pressure this old says nothing about the storey of a fix made now.
+const CALIBRATION_MAX_AGE_MS: i64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -156,6 +164,14 @@ struct Streak {
     xy: [f32; 2],
 }
 
+/// Where a Tier 0 fix puts the traveller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spot {
+    Node(NodeIdx),
+    /// `t` of the way along an edge from its `from` node.
+    Edge(EdgeIdx, f32),
+}
+
 fn ctx<'a>(pkg: &'a LoadedPackage, topo: &'a Topology, gate: &'a EdgeGate) -> Ctx<'a> {
     Ctx { graph: pkg.graph(), topo, gate }
 }
@@ -223,6 +239,18 @@ impl PositionEngine {
             stats: EngineStats::default(),
             last: None,
         }
+    }
+
+    /// Continues the sequence of an engine this one replaces (a session
+    /// swapping packages), so its estimates still strictly increase.
+    pub fn with_seq(mut self, seq: u64) -> Self {
+        self.seq = self.seq.max(seq);
+        self
+    }
+
+    /// The sequence number of the latest estimate (0 before the first).
+    pub fn seq(&self) -> u64 {
+        self.seq
     }
 
     pub fn package(&self) -> &Arc<LoadedPackage> {
@@ -311,7 +339,7 @@ impl PositionEngine {
 
     /// Admits an input by timestamp; drops one far older than the newest seen.
     fn admit(&mut self, timestamp_ms: i64) -> bool {
-        if self.newest_ms.is_some_and(|newest| timestamp_ms < newest - self.config.reorder_tolerance_ms) {
+        if self.newest_ms.is_some_and(|newest| timestamp_ms < newest.saturating_sub(self.config.reorder_tolerance_ms)) {
             self.stats.dropped_out_of_order += 1;
             return false;
         }
@@ -321,7 +349,7 @@ impl PositionEngine {
 
     fn baro_height(&self) -> Option<f32> {
         let (p_ref, z_ref) = self.baro_ref?;
-        Some(z_ref + height_above_m(self.last_baro?.filtered_hpa, p_ref))
+        Some(z_ref + height_above_m(self.last_baro?.filtered_hpa, p_ref)).filter(|z| z.is_finite())
     }
 
     fn summary(&self, prefer: Option<GroupIdx>) -> Option<Summary> {
@@ -332,17 +360,29 @@ impl PositionEngine {
 
     /// Hard reset to `node`: position, floor lock and barometer reference.
     fn fix_at(&mut self, mask: &GraphOverlayMask, node: NodeIdx, timestamp_ms: i64, tier: Tier, pressure_hpa: Option<f32>) -> PositionEstimate {
+        self.fix_at_spot(mask, Spot::Node(node), timestamp_ms, tier, pressure_hpa)
+    }
+
+    fn fix_at_spot(&mut self, mask: &GraphOverlayMask, spot: Spot, timestamp_ms: i64, tier: Tier, pressure_hpa: Option<f32>) -> PositionEstimate {
         self.sync(mask);
         self.admit(timestamp_ms);
-        let graph = self.pkg.graph();
         let sigma = if tier == Tier::Anchor { self.config.anchor_sigma_m } else { self.config.manual_sigma_m };
-        self.hmm.reset_spread(ctx(&self.pkg, &self.topo, &self.gate), node, sigma);
-        self.locked = Some(self.topo.node_group[node as usize]);
+        let c = ctx(&self.pkg, &self.topo, &self.gate);
+        let (group, z) = match spot {
+            Spot::Node(node) => {
+                self.hmm.reset_spread(c, node, sigma);
+                (self.topo.node_group[node as usize], self.pkg.graph().node_xyz(node)[2])
+            }
+            Spot::Edge(edge, t) => {
+                self.hmm.reset_on_edge(c, edge, t, sigma);
+                (c.group(edge, t), c.pos(edge, t)[2])
+            }
+        };
+        self.locked = Some(group);
         self.switch_candidate = None;
         self.walked_since_fix_m = 0.0;
         self.streak = None;
-        let z = graph.node_xyz(node)[2];
-        let pressure = pressure_hpa.filter(|p| p.is_finite() && *p > 0.0).or_else(|| self.baro.recent_hpa(2_000));
+        let pressure = pressure_hpa.filter(|&p| plausible_hpa(p)).or_else(|| self.baro.recent_hpa(timestamp_ms, CALIBRATION_MAX_AGE_MS));
         match pressure {
             Some(p) => {
                 self.baro_ref = Some((p, z));
@@ -353,7 +393,14 @@ impl PositionEngine {
                     last.quarantined = false;
                 }
             }
-            None => self.pending_calibration_z = Some(z),
+            None => {
+                // No reading from here and now: whatever the filter holds
+                // was read somewhere else. Calibrate on the next sample.
+                self.baro.reset();
+                self.baro_ref = None;
+                self.last_baro = None;
+                self.pending_calibration_z = Some(z);
+            }
         }
         self.emit(mask, timestamp_ms, tier, None)
     }
@@ -482,39 +529,75 @@ impl PositionEngine {
         target: ScrubTarget,
         timestamp_ms: i64,
     ) -> Result<PositionEstimate, PositionError> {
-        let node = match target {
-            ScrubTarget::Step(i) => guided.steps.get(i).ok_or(PositionError::StepOutOfRange(i))?.from_node,
-            ScrubTarget::ProgressM(m) => {
-                let total = guided.cumulative_m.last().copied().unwrap_or(0.0);
-                let m = m.clamp(0.0, total);
-                let i = guided.cumulative_m.partition_point(|&c| c < m).clamp(1, guided.points.len().saturating_sub(1).max(1));
-                let (Some(a), Some(b)) = (guided.points.get(i - 1), guided.points.get(i)) else {
-                    return Err(PositionError::InvalidInput("the route has no geometry".into()));
-                };
-                let span = guided.cumulative_m[i] - guided.cumulative_m[i - 1];
-                let f = if span > 0.0 { ((m - guided.cumulative_m[i - 1]) / span) as f32 } else { 0.0 };
-                let (x, y) = (a.xyz[0] + (b.xyz[0] - a.xyz[0]) * f, a.xyz[1] + (b.xyz[1] - a.xyz[1]) * f);
-                let level = if f < 0.5 { a.level } else { b.level };
-                self.pkg
-                    .snap_xy(x, y, level, LevelScope::Exact, 10.0)
-                    .or_else(|| self.pkg.snap_xy(x, y, level, LevelScope::Floor, 10.0))
-                    .ok_or(PositionError::NoNodeNearby)?
-                    .node
-            }
+        let spot = match target {
+            ScrubTarget::Step(i) => Spot::Node(guided.steps.get(i).ok_or(PositionError::StepOutOfRange(i))?.from_node),
+            ScrubTarget::ProgressM(m) => self.route_spot(guided, m)?,
         };
-        Ok(self.fix_at(mask, node, timestamp_ms, Tier::Manual, None))
+        Ok(self.fix_at_spot(mask, spot, timestamp_ms, Tier::Manual, None))
+    }
+
+    /// The point `m` metres along `guided`, on the graph edge the route
+    /// takes there. A route's polyline runs node to node, hop by hop, each
+    /// hop one edge (bent through its `via` points); walking the hops from
+    /// the origin names the edge, and the distance along the hop gives the
+    /// fraction of it.
+    fn route_spot(&self, guided: &GuidedRoute, m: f64) -> Result<Spot, PositionError> {
+        if !m.is_finite() {
+            return Err(PositionError::InvalidInput(format!("progress_m {m} is not a distance")));
+        }
+        let no_geometry = || PositionError::InvalidInput("the route has no geometry".into());
+        let (points, cumulative) = (&guided.points, &guided.cumulative_m);
+        let origin = guided.steps.first().ok_or_else(no_geometry)?.from_node;
+        if points.len() < 2 || cumulative.len() != points.len() {
+            return Ok(Spot::Node(origin));
+        }
+        let m = m.clamp(0.0, cumulative[cumulative.len() - 1]);
+        let graph = self.pkg.graph();
+        // Hop by hop: `start` is the polyline index of the hop's first
+        // vertex (its `from` node), `end` that of its last (its `to` node).
+        let (mut node, mut start) = (origin, 0usize);
+        while start + 1 < points.len() {
+            let hop = points[start + 1].hop;
+            let mut end = start + 1;
+            while end + 1 < points.len() && points[end + 1].hop == hop {
+                end += 1;
+            }
+            let to = points[end];
+            let same = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3);
+            let &(edge, next) = self
+                .topo
+                .incident(node)
+                .iter()
+                .find(|&&(_, other)| graph.node_level(other) == to.level && same(graph.node_xyz(other), to.xyz))
+                .ok_or_else(|| PositionError::InvalidInput("the route does not follow this package's graph".into()))?;
+            if m <= cumulative[end] || end + 1 == points.len() {
+                let span = cumulative[end] - cumulative[start];
+                let f = if span > 0.0 { ((m - cumulative[start]) / span).clamp(0.0, 1.0) as f32 } else { 1.0 };
+                return Ok(match f {
+                    f if f <= 1e-4 => Spot::Node(node),
+                    f if f >= 1.0 - 1e-4 => Spot::Node(next),
+                    f => Spot::Edge(edge, if graph.edge(edge).from == node { f } else { 1.0 - f }),
+                });
+            }
+            node = next;
+            start = end;
+        }
+        Ok(Spot::Node(node))
     }
 
     // --- Tier 1 -------------------------------------------------------------
 
     pub fn on_barometer(&mut self, mask: &GraphOverlayMask, sample: BaroSample) -> Option<PositionEstimate> {
         self.sync(mask);
+        // A faulty reading must not move the input clock either.
+        if !plausible_hpa(sample.pressure_hpa) || !self.admit(sample.timestamp_ms) {
+            return self.last.clone();
+        }
         let out = self.baro.push(sample.timestamp_ms, sample.pressure_hpa);
         if out.out_of_order {
             self.stats.dropped_out_of_order += 1;
             return self.last.clone();
         }
-        self.newest_ms = Some(self.newest_ms.map_or(sample.timestamp_ms, |n| n.max(sample.timestamp_ms)));
         self.last_baro = Some(out);
         if let Some(z) = self.pending_calibration_z.take() {
             self.baro_ref = Some((out.filtered_hpa, z));
@@ -524,7 +607,7 @@ impl PositionEngine {
         }
         let due = out.transition_confirmed
             || out.piston_spike_rejected
-            || self.last_baro_hmm_ms.is_none_or(|t| sample.timestamp_ms - t >= self.config.baro_update_ms);
+            || self.last_baro_hmm_ms.is_none_or(|t| sample.timestamp_ms.saturating_sub(t) >= self.config.baro_update_ms);
         // A quarantined filter holds its pre-excursion value: re-applying
         // that stale height every second would wear down the hypotheses of
         // a traveller who really is climbing. Steps alone carry the beam
@@ -540,10 +623,9 @@ impl PositionEngine {
 
     pub fn on_step(&mut self, mask: &GraphOverlayMask, step: PdrStep) -> Option<PositionEstimate> {
         self.sync(mask);
-        if !self.admit(step.timestamp_ms) {
-            return self.last.clone();
-        }
-        if self.hmm.is_empty() || !step.step_length_m.is_finite() || !step.heading_deg.is_finite() {
+        // Validate before admitting: a malformed step must not move the input clock.
+        let valid = step.step_length_m.is_finite() && step.step_length_m > 0.0 && step.heading_deg.is_finite();
+        if !valid || !self.admit(step.timestamp_ms) || self.hmm.is_empty() {
             return self.last.clone();
         }
         let accuracy = if step.heading_accuracy_deg.is_finite() { step.heading_accuracy_deg } else { 180.0 };
@@ -612,8 +694,8 @@ impl PositionEngine {
         if residual.abs() > self.config.drift_max_residual_m {
             return;
         }
-        let dt = ((timestamp_ms - previous) as f32 / 1_000.0).clamp(0.0, 5.0);
-        let still = self.last_step_ms.is_none_or(|t| timestamp_ms - t > 3_000);
+        let dt = (timestamp_ms.saturating_sub(previous) as f32 / 1_000.0).clamp(0.0, 5.0);
+        let still = self.last_step_ms.is_none_or(|t| timestamp_ms.saturating_sub(t) > 3_000);
         let tau = if still { self.config.drift_tau_still_s } else { self.config.drift_tau_walking_s };
         self.baro_ref = Some((p_ref, z_ref + residual * (dt / tau).min(1.0)));
     }
@@ -628,10 +710,14 @@ impl PositionEngine {
 
     pub fn on_radio(&mut self, mask: &GraphOverlayMask, obs: &RadioObservation) -> Option<PositionEstimate> {
         self.sync(mask);
-        if !self.admit(obs.timestamp_ms) || !obs.lon.is_finite() || !obs.lat.is_finite() || !obs.accuracy_m.is_finite() {
+        let accuracy_ok = (0.0..=MAX_RADIO_ACCURACY_M).contains(&obs.accuracy_m);
+        if !accuracy_ok || !obs.lon.is_finite() || !obs.lat.is_finite() || !self.admit(obs.timestamp_ms) {
             return self.last.clone();
         }
         let xy = to_xy(&self.pkg, obs.lon, obs.lat);
+        if !xy.iter().all(|v| v.is_finite()) {
+            return self.last.clone();
+        }
         let gnss = obs.source == RadioSource::GnssOutdoor;
         // Gate on the accuracy the source claims; an inflated sigma would
         // widen the gate exactly for the source least worth trusting.
@@ -666,7 +752,7 @@ impl PositionEngine {
         };
         let verdict = if floor_contradicted {
             RadioVerdict::WrongFloor
-        } else if d2 > self.config.radio_gate_d2 {
+        } else if d2.is_nan() || d2 > self.config.radio_gate_d2 {
             let count = match self.streak {
                 Some(s) if s.source == obs.source && (s.xy[0] - xy[0]).hypot(s.xy[1] - xy[1]) < 2.0 * sigma_gate + 3.0 => s.count + 1,
                 _ => 1,
@@ -804,6 +890,7 @@ impl PositionEngine {
                 let level = graph.node_level(node);
                 let interior = s.t > 1e-4 && s.t < 1.0 - 1e-4;
                 let accuracy = (s.spread_m.powi(2) + (self.config.dr_growth_per_m * self.walked_since_fix_m).powi(2) + 0.25).sqrt();
+                let accuracy = if accuracy.is_finite() { accuracy.min(UNKNOWN_ACCURACY_M) } else { UNKNOWN_ACCURACY_M };
                 PositionEstimate {
                     fence,
                     seq: self.seq,
@@ -840,7 +927,7 @@ impl PositionEngine {
                 floor_confidence: 0.0,
                 node_id: 0,
                 edge_id: None,
-                accuracy_m: f32::INFINITY,
+                accuracy_m: UNKNOWN_ACCURACY_M,
                 heading_deg: self.heading,
                 hypotheses: 0,
                 baro,
