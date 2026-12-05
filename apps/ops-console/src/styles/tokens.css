@@ -19,8 +19,10 @@
   --sn-color-paper-deep: #e8e7e1;
   --sn-color-surface: #ffffff;
   --sn-color-surface-sunken: #f3f3ef;
-  /* Floating chrome over the map: translucent enough that the map's colour reads through the blur. */
-  --sn-color-material: rgb(255 255 255 / 0.66);
+  /* Floating chrome over the map: translucent enough that the map's colour reads through the blur,
+     opaque enough that text holds 4.5:1 on it. Over the darkest thing on the map, a trackbed (#4f4e4b),
+     it composites to #dcdcdb: ink-2 reads 6.4:1 there, ink-3 only 3.6:1 — so no ink-3 text on it. */
+  --sn-color-material: rgb(255 255 255 / 0.8);
   /* Secondary controls are filled, never outlined: chips, search field, soft buttons, segmented track. */
   --sn-color-fill: rgb(118 118 128 / 0.12);
   --sn-color-fill-press: rgb(118 118 128 / 0.22);
@@ -40,6 +42,7 @@
   /* One teal, and only on things you can press: primary actions, links, selected choices. */
   --sn-color-brand: #0f6d72;
   --sn-color-brand-press: #0b565a;
+  --sn-color-brand-ink: #0b565a; /* teal text on the material — 6.1:1 over a trackbed, where brand is 4.4:1 */
   --sn-color-brand-soft: #e0f1f2;
   --sn-color-route: #1a73e8; /* route ribbon, you-are-here */
   --sn-color-route-press: #155cc0;
@@ -54,13 +57,13 @@
   /* Status is never teal: "open", "in service" and "vacant" are green, so they do not read as links. */
   --sn-color-ok: #17803f; /* 5.0:1 on surface */
   --sn-color-ok-soft: #e2f3e8;
-  --sn-color-ok-ink: #126b34; /* text on ok-soft — 5.7:1 */
+  --sn-color-ok-ink: #126b34; /* text on ok-soft — 5.7:1, and on the material — 4.8:1 over a trackbed */
   --sn-color-warn: #8f4b00; /* 6.6:1 on warn-soft */
   --sn-color-warn-fill: #f6a609;
   --sn-color-warn-soft: #fff2d3;
   --sn-color-danger: #c8321f;
   --sn-color-danger-soft: #fce9e6;
-  --sn-color-danger-ink: #7c1d12; /* body text on danger-soft — 9.6:1 */
+  --sn-color-danger-ink: #7c1d12; /* body text on danger-soft — 9.6:1, and on the material — 7.5:1 over a trackbed */
   --sn-color-star: #e2a400;
 
   /* fare zones */
@@ -178,6 +181,10 @@
     --sn-color-ink-3: #454b54;
     --sn-blur-material: 0px;
     --sn-saturate-material: 100%;
+    /* the outline of floating chrome, sheets and knobs becomes a real border */
+    --sn-shadow-float: 0 0 0 var(--sn-hairline) var(--sn-color-hairline), 0 1px 2px rgb(21 24 28 / 0.07), 0 4px 14px rgb(21 24 28 / 0.09);
+    --sn-shadow-sheet: 0 calc(-1 * var(--sn-hairline)) 0 var(--sn-color-hairline), 0 -2px 6px rgb(21 24 28 / 0.05), 0 -8px 24px rgb(21 24 28 / 0.08);
+    --sn-shadow-thumb: 0 0 0 var(--sn-hairline) var(--sn-color-hairline), 0 1px 1px rgb(21 24 28 / 0.06), 0 3px 8px rgb(21 24 28 / 0.12);
   }
 }
 

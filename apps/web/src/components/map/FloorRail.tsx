@@ -38,16 +38,24 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
   const floors = useMemo(() => [...station.floors].sort((a, b) => b.zM - a.zM || b.ordinal - a.ordinal), [station]);
 
   // Every floor is a full 44 px target, so on a short screen the rail scrolls rather than
-  // shrinking its cells. Whichever floor is active is kept in view.
+  // shrinking its cells. Whichever floor is active is kept in view — also when the rail itself
+  // changes height: the screen turns, or the desktop cluster makes room for the compass.
   const railRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const rail = railRef.current;
-    const cell = rail?.querySelector<HTMLElement>('[data-active="true"]');
-    if (!rail || !cell || rail.scrollHeight <= rail.clientHeight) return;
-    const top = cell.offsetTop - 4;
-    const bottom = cell.offsetTop + cell.offsetHeight + 4;
-    if (top < rail.scrollTop) rail.scrollTop = top;
-    else if (bottom > rail.scrollTop + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight;
+    if (!rail) return;
+    const keepActiveInView = () => {
+      const cell = rail.querySelector<HTMLElement>('[data-active="true"]');
+      if (!cell || rail.scrollHeight <= rail.clientHeight) return;
+      const top = cell.offsetTop - 4;
+      const bottom = cell.offsetTop + cell.offsetHeight + 4;
+      if (top < rail.scrollTop) rail.scrollTop = top;
+      else if (bottom > rail.scrollTop + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight;
+    };
+    // observing reports the current size once, so this also covers a change of floor
+    const sizes = new ResizeObserver(keepActiveInView);
+    sizes.observe(rail);
+    return () => sizes.disconnect();
   }, [activeLevel, floors]);
 
   return (

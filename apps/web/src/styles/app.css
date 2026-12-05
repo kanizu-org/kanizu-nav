@@ -493,11 +493,12 @@ button {
   gap: 5px;
   font: var(--sn-text-micro);
   font-size: 0.71875rem;
-  color: var(--sn-color-ok);
+  color: var(--sn-color-ok-ink); /* it sits on the material: the label takes the ink step, the dot keeps the signal colour */
   white-space: nowrap;
 }
-.sn-evstatus i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.sn-evstatus[data-tone='danger'] { color: var(--sn-color-danger); }
+.sn-evstatus i { width: 7px; height: 7px; border-radius: 50%; background: var(--sn-color-ok); }
+.sn-evstatus[data-tone='danger'] { color: var(--sn-color-danger-ink); }
+.sn-evstatus[data-tone='danger'] i { background: var(--sn-color-danger); }
 
 .sn-chev { flex: none; color: var(--sn-color-ink-3); transition: transform var(--sn-dur-fast) var(--sn-ease-out); }
 .sn-chev[data-open='true'] { transform: rotate(180deg); }
@@ -583,10 +584,14 @@ button {
   height: 44px;
   padding: 0 4px 0 12px;
   border-radius: var(--sn-radius-md);
-  /* a fill and nothing else: no stroke, a grey glass, and on touch the caret is the focus mark */
+  /* a fill and nothing else: no stroke, a grey glass, until it holds the keyboard */
   background: var(--sn-color-fill);
   transition: box-shadow var(--sn-dur-fast) ease;
 }
+/* Text fields draw their own ring in place of the global outline, on every pointer type:
+   a tablet with a hardware keyboard is a touch device too. */
+.sn-sheet-search:has(.sn-sheet-search__input:focus-visible),
+.sn-rename-input:focus-visible { box-shadow: inset 0 0 0 2px var(--sn-color-brand); }
 .sn-sheet-search__icon {
   display: inline-grid;
   place-items: center;
@@ -645,13 +650,13 @@ button {
   transition: background-color var(--sn-dur-fast) ease;
 }
 .sn-endpoints__row:active { background: var(--sn-color-fill); }
-.sn-endpoints__label { font: var(--sn-text-micro); color: var(--sn-color-ink-3); width: 2.4em; flex: none; }
+.sn-endpoints__label { font: var(--sn-text-micro); color: var(--sn-color-ink-2); width: 2.4em; flex: none; }
 .sn-endpoints__name { font: var(--sn-text-headline); font-size: 0.875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.sn-endpoints__name[data-empty='true'] { font-weight: 500; color: var(--sn-color-ink-3); }
+.sn-endpoints__name[data-empty='true'] { font-weight: 500; color: var(--sn-color-ink-2); }
 .sn-endpoints__dot { flex: none; width: 12px; height: 12px; border-radius: 50%; box-sizing: border-box; }
 .sn-endpoints__dot[data-kind='from'] { border: 3.5px solid var(--sn-color-route); background: var(--sn-color-surface); }
 .sn-endpoints__dot[data-kind='to'] { background: var(--sn-color-dest); }
-.sn-endpoints__done { min-width: 44px; height: 44px; padding: 0 10px; font: var(--sn-text-headline); font-size: 0.875rem; color: var(--sn-color-brand); }
+.sn-endpoints__done { min-width: 44px; height: 44px; padding: 0 10px; font: var(--sn-text-headline); font-size: 0.875rem; color: var(--sn-color-brand-ink); }
 
 /* … and, on a phone once a route exists, one summary line: 現在地 → 12番線 */
 .sn-endsum {
@@ -757,7 +762,9 @@ button {
 }
 .sn-rail__cell:active { transform: scale(0.94); }
 .sn-rail__cell[data-active='true'] { color: var(--sn-color-on-accent); }
-.sn-rail__cell[data-dim='true']:not([data-active='true']) { color: var(--sn-color-ink-4); }
+/* Floors with nothing to show recede without fading: they keep ink-2, which still reads on the
+   material over a dark trackbed, and the floors that matter step up to ink. */
+.sn-rail:has([data-dim='true']) .sn-rail__cell:not([data-dim='true'], [data-active='true']) { color: var(--sn-color-ink); }
 /* The floor you are looking at is an ink tag, the same one that names a floor everywhere else.
    Teal stays with the things you can act on. */
 .sn-rail__active-bg {
@@ -844,7 +851,7 @@ button {
   height: 42px;
   border-radius: 13px;
   font: 700 0.9375rem/1 var(--sn-font-sign);
-  color: var(--sn-color-ink-3);
+  color: var(--sn-color-ink-2);
   transition: color var(--sn-dur-base) ease, transform var(--sn-dur-press) var(--sn-ease-out);
 }
 .sn-viewtoggle button:active { transform: scale(0.94); }
@@ -922,11 +929,17 @@ button {
   flex-direction: column;
   align-items: center;
   width: 52px;
+  /* never taller than the map: on a phone held sideways the floors scroll, the rest stays put */
+  max-height: calc(100% - var(--sn-safe-top) - var(--sn-safe-bottom) - 32px);
   padding: 4px;
   border-radius: 16px;
 }
+.sn-cluster > :not(.sn-rail) { flex: none; }
 .sn-cluster > * + * { margin-top: 9px; }
-.sn-cluster > * + *::after {
+/* A hairline between neighbours, drawn by the lower one — except above the floors, whose scrolling
+   would clip it: there the cell above draws it. */
+.sn-cluster > * + :not(.sn-rail)::after,
+.sn-cluster > :has(+ .sn-rail)::before {
   content: '';
   position: absolute;
   left: 6px;
@@ -935,6 +948,7 @@ button {
   height: var(--sn-hairline);
   background: var(--sn-color-hairline);
 }
+.sn-cluster > :has(+ .sn-rail)::before { top: auto; bottom: -5px; }
 .sn-cluster__cell {
   position: relative;
   display: grid;
@@ -946,14 +960,16 @@ button {
   transition: transform var(--sn-dur-press) var(--sn-ease-out), background-color var(--sn-dur-fast) ease;
 }
 .sn-cluster__cell:active { transform: scale(0.94); }
+/* Inside the cluster the rail is still the scroller. It spreads into the cluster's own 4 px of
+   padding, so the count badges that ride a cell's corner stay inside the scrollport. */
 .sn-rail--embedded {
   position: relative;
   inset: auto;
-  padding: 0;
-  border-radius: 0;
+  margin: -4px;
+  border-radius: 0; /* a square scrollport: rounding it would clip the badge on the top floor */
   max-height: none;
-  overflow: visible;
 }
+.sn-cluster > * + .sn-rail--embedded { margin-top: 5px; }
 .sn-rail--embedded .sn-rail__cell { width: 44px; height: 36px; border-radius: 12px; }
 /* the count rides the cell's corner, clear of the floor name */
 .sn-rail--embedded .sn-rail__count { top: -4px; right: -4px; min-width: 15px; height: 15px; padding: 0 3px; }
@@ -1455,6 +1471,7 @@ button {
 }
 .sn-sidebar__station { flex: 1; min-width: 0; font: var(--sn-text-headline); }
 .sn-sidebar__status {
+  position: relative; /* 32 px visual, 44 px hit box via .sn-hit */
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -2394,9 +2411,6 @@ button.sn-step:active { background: var(--sn-color-fill); }
   .sn-cluster__cell:hover,
   .sn-viewctl__spread:hover,
   .sn-seg__item:not([data-pressed]):hover { background: rgb(21 24 28 / 0.06); }
-  /* A pointer and a keyboard get a ring on text fields. On touch the caret is the focus mark. */
-  .sn-sheet-search:focus-within,
-  .sn-rename-input:focus { box-shadow: inset 0 0 0 2px var(--sn-color-brand); }
 }
 
 /* ═════════════════════════ reduced motion ════════════════════════════ */

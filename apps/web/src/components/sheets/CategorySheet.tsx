@@ -162,6 +162,7 @@ export function CategoryBody() {
                         {
                           label: t('rename'),
                           icon: <Pencil size={17} strokeWidth={2.2} aria-hidden />,
+                          takesFocus: true, // the rename field focuses itself
                           onSelect: () => {
                             setEditingId(p.id);
                             setDraft(savedNames[p.id] ?? p.name[locale]);

@@ -46,7 +46,7 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
           {elevators.length > 0 && (
             <button
               type="button"
-              className="sn-sidebar__status"
+              className="sn-sidebar__status sn-hit"
               aria-expanded={opsOpen}
               aria-controls="sn-sidebar-ops"
               aria-label={`${down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk')} — ${t('opsDemo')}`}
