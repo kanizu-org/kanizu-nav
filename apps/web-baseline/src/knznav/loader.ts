@@ -276,13 +276,19 @@ const MARKER_RADIUS_M = 0.35;
  * `connectorId` (or per edge when it has none). v1.2 packages describe circulation
  * parametrically (`circulation_spec`) and may ship no pre-baked circulation mesh;
  * the markers keep connectors visible, fadeable and blockable until the browser
- * builds that geometry itself.
+ * builds that geometry itself. Connectors in `skipIds` already have a mesh.
  */
-export function synthesizeConnectorMarkers(nodes: NavNode[], edges: NavEdge[], circulation: THREE.Group): ConnectorNode[] {
+export function synthesizeConnectorMarkers(
+  nodes: NavNode[],
+  edges: NavEdge[],
+  circulation: THREE.Group,
+  skipIds: ReadonlySet<string> = new Set(),
+): ConnectorNode[] {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const runs = new Map<string, { kind: keyof typeof MARKER_COLOR; id: string | null; paths: [number, number, number][][]; levels: NavNode[] }>();
   for (const e of edges) {
     if (e.connector !== 'stairs' && e.connector !== 'escalator' && e.connector !== 'elevator') continue;
+    if (e.connectorId && skipIds.has(e.connectorId)) continue;
     const a = byId.get(e.from);
     const b = byId.get(e.to);
     if (!a || !b || a.levelId === b.levelId) continue;
@@ -292,29 +298,35 @@ export function synthesizeConnectorMarkers(nodes: NavNode[], edges: NavEdge[], c
     run.levels.push(a, b);
     runs.set(key, run);
   }
-  const unit = new THREE.CylinderGeometry(MARKER_RADIUS_M, MARKER_RADIUS_M, 1, 6);
+  // GPU resources are created only once a segment needs them: nothing is left
+  // allocated (and never disposed) for a run without one.
+  let unit: THREE.CylinderGeometry | undefined;
   const up = new THREE.Vector3(0, 1, 0);
   const connectors: ConnectorNode[] = [];
   for (const [key, run] of runs) {
-    const group = new THREE.Group();
-    group.name = `connector:${key}`;
-    const material = new THREE.MeshLambertMaterial({ color: MARKER_COLOR[run.kind] });
+    const segments: [THREE.Vector3, THREE.Vector3][] = [];
     for (const path of run.paths) {
       for (let i = 1; i < path.length; i++) {
         // ENU (east, north, up) → scene (+X east, +Y up, −Z north).
         const p0 = new THREE.Vector3(path[i - 1][0], path[i - 1][2], -path[i - 1][1]);
         const p1 = new THREE.Vector3(path[i][0], path[i][2], -path[i][1]);
-        const dir = p1.clone().sub(p0);
-        const len = dir.length();
-        if (len < 1e-3) continue;
-        const mesh = new THREE.Mesh(unit, material);
-        mesh.position.copy(p0).add(p1).multiplyScalar(0.5);
-        mesh.quaternion.setFromUnitVectors(up, dir.divideScalar(len));
-        mesh.scale.set(1, len, 1);
-        group.add(mesh);
+        if (p0.distanceTo(p1) >= 1e-3) segments.push([p0, p1]);
       }
     }
-    if (!group.children.length) continue;
+    if (!segments.length) continue;
+    unit ??= new THREE.CylinderGeometry(MARKER_RADIUS_M, MARKER_RADIUS_M, 1, 6);
+    const material = new THREE.MeshLambertMaterial({ color: MARKER_COLOR[run.kind] });
+    const group = new THREE.Group();
+    group.name = `connector:${key}`;
+    for (const [p0, p1] of segments) {
+      const dir = p1.clone().sub(p0);
+      const len = dir.length();
+      const mesh = new THREE.Mesh(unit, material);
+      mesh.position.copy(p0).add(p1).multiplyScalar(0.5);
+      mesh.quaternion.setFromUnitVectors(up, dir.divideScalar(len));
+      mesh.scale.set(1, len, 1);
+      group.add(mesh);
+    }
     circulation.add(group);
     const byZ = [...run.levels].sort((m, n) => m.z - n.z);
     connectors.push({
@@ -778,10 +790,16 @@ export async function loadKnznav(file: File | ArrayBuffer): Promise<LoadedPackag
       );
     }
   }
-  if (!manifest.entries.circulation_glb && !connectors.some((c) => c.kind !== 'other')) {
-    connectors.push(...synthesizeConnectorMarkers(nodes, edges, circulation));
+  if (!manifest.entries.circulation_glb) {
+    // A v1.2 fallback mesh bakes only the circulation the parametric spec cannot
+    // describe (an irregular stair, say): every other connector still needs a marker.
+    const baked = new Set(connectors.flatMap((c) => (c.id ? [c.id] : [])));
+    connectors.push(...synthesizeConnectorMarkers(nodes, edges, circulation, baked));
   }
-  if (!floorNodes.length) throw new Error('Package contains no floor meshes');
+  if (!floorNodes.length) {
+    disposeObject(root);
+    throw new Error('Package contains no floor meshes');
+  }
 
   // Loop-based bounds calculation so mega-hubs with 50k+ nodes never overflow the call stack.
   const box = new THREE.Box3().setFromObject(root);

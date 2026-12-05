@@ -96,3 +96,9 @@ CREATE TABLE IF NOT EXISTS publications (
     report            TEXT    NOT NULL,
     PRIMARY KEY (station_id, published_at)
 );
+
+CREATE TABLE IF NOT EXISTS overlay_stamps (
+    station_id        TEXT    PRIMARY KEY REFERENCES stations (id) ON DELETE CASCADE,
+    last_generated_at INTEGER NOT NULL,
+    last_overlay_seq  INTEGER NOT NULL CHECK (last_overlay_seq >= 1)
+);

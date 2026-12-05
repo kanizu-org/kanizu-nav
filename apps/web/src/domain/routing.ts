@@ -78,7 +78,12 @@ export const STEP_FREE_MIN_WIDTH_M = 0.8;
 
 export function edgeCost(edge: NavEdge, opts: RouteOptions): number {
   if (edge.connectorId && opts.blocked?.has(edge.connectorId)) return Infinity;
-  if (opts.profile === 'stepfree' && (!edge.stepFree || (edge.widthM != null && edge.widthM < STEP_FREE_MIN_WIDTH_M))) return Infinity;
+  if (opts.profile === 'stepfree') {
+    // Stairs and escalators are never step-free, whatever their `stepFree` flag says:
+    // the loader already forces it false, and this holds for graphs built any other way.
+    if (!edge.stepFree || edge.connector === 'stairs' || edge.connector === 'escalator') return Infinity;
+    if (edge.widthM != null && edge.widthM < STEP_FREE_MIN_WIDTH_M) return Infinity;
+  }
   if (opts.profile === 'indoor' && edge.outdoor) return edge.costM * OUTDOOR_PENALTY;
   return edge.costM;
 }

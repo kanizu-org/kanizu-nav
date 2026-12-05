@@ -22,14 +22,16 @@
 //!
 //! PDR drift can leave every state further from the connector the
 //! traveller actually took than the HMM's branch radius. The barometer then
-//! confirms a storey change that no state can follow. When the best state
-//! stays more than `branch_gate_m` off the barometric height for
-//! `divergence_ms` after a confirmed transition, the engine reseeds once at
-//! the far ends of the nearest vertical connectors leaving the locked
-//! storey that reach that height (or, if none does, leaving the beam's own
-//! storey), and reports a reduced floor confidence until the beam agrees
-//! with the barometer again. The floor lock still moves only through the
-//! usual mass and barometer checks.
+//! reports a height that no state can follow. When the best state stays
+//! more than `branch_gate_m` off the settled barometric height for
+//! `divergence_ms` of consecutive updates (after a confirmed transition, or
+//! during a slow stair or escalator climb the transition detector never
+//! flags), the engine reseeds once on the far ends of the nearest vertical
+//! connectors leaving the locked storey that reach that height (or, if none
+//! does, leaving the beam's own storey), and reports a reduced floor
+//! confidence until the beam agrees with the barometer again, the lock
+//! moves, or a radio fix relocalises the beam. The floor lock still moves
+//! only through the usual mass and barometer checks.
 
 use std::sync::Arc;
 
@@ -106,6 +108,10 @@ pub struct EngineConfig {
     /// second input confirms the new timeline: one bad timestamp never
     /// moves the input clock, a genuine resume after a pause costs one input.
     pub max_forward_jump_ms: i64,
+    /// A Tier 0 fix is the traveller's own word and moves the input clock on
+    /// its own across a pause up to this long. One stamped further ahead (a
+    /// bad RTC read) is applied at the newest admitted time instead.
+    pub max_fix_jump_ms: i64,
     /// How long the best state may stay off a confirmed barometric
     /// transition before the engine reseeds at the connectors that reach it.
     pub divergence_ms: i64,
@@ -146,6 +152,7 @@ impl Default for EngineConfig {
             stride_calibration_gain: 0.2,
             stride_scale_range: (0.6, 1.5),
             max_forward_jump_ms: 30_000,
+            max_fix_jump_ms: 24 * 3_600_000,
             divergence_ms: 3_000,
             divergence_sigma_m: 60.0,
             divergence_penalty: 3.0,
@@ -427,6 +434,33 @@ impl PositionEngine {
         true
     }
 
+    /// The time a Tier 0 fix is applied at, which then becomes the input
+    /// clock. A fix is never dropped: the traveller said where they are.
+    /// - After a pause of any plausible length it moves the clock on at once,
+    ///   with no confirming input, so sensor readings buffered before the
+    ///   pause are dropped as out of order and those after the fix flow.
+    /// - Stamped behind the clock, or absurdly far ahead of it, it is
+    ///   applied at the newest admitted time: the barometer filter, the
+    ///   clock and the estimate never take a timestamp the sensors disagree with.
+    ///
+    /// Either way a held clock jump is forgotten: the fix supersedes it.
+    fn admit_fix(&mut self, timestamp_ms: i64) -> i64 {
+        let at = match self.newest_ms {
+            None => timestamp_ms,
+            Some(newest) if timestamp_ms.saturating_sub(newest) > self.config.max_fix_jump_ms => newest,
+            Some(newest) => timestamp_ms.max(newest),
+        };
+        self.newest_ms = Some(at);
+        self.pending_jump_ms = None;
+        at
+    }
+
+    /// Height of the single best state.
+    fn best_z(&self) -> Option<f32> {
+        let c = ctx(&self.pkg, &self.topo, &self.gate);
+        self.hmm.hypotheses().first().map(|h| c.pos(h.edge, h.t)[2])
+    }
+
     fn baro_height(&self) -> Option<f32> {
         let (p_ref, z_ref) = self.baro_ref?;
         Some(z_ref + height_above_m(self.last_baro?.filtered_hpa, p_ref)).filter(|z| z.is_finite())
@@ -445,7 +479,7 @@ impl PositionEngine {
 
     fn fix_at_spot(&mut self, mask: &GraphOverlayMask, spot: Spot, timestamp_ms: i64, tier: Tier, pressure_hpa: Option<f32>) -> PositionEstimate {
         self.sync(mask);
-        self.admit(timestamp_ms);
+        let timestamp_ms = self.admit_fix(timestamp_ms);
         let sigma = if tier == Tier::Anchor { self.config.anchor_sigma_m } else { self.config.manual_sigma_m };
         let c = ctx(&self.pkg, &self.topo, &self.gate);
         let (group, z) = match spot {
@@ -698,6 +732,14 @@ impl PositionEngine {
         // until the filter decides.
         if let (true, false, Some(z)) = (due, out.quarantined, self.baro_height()) {
             self.hmm.altitude(ctx(&self.pkg, &self.topo, &self.gate), z, self.config.baro_sigma_m, true);
+            // A slow climb (stairs, an escalator) may never trip the filter's
+            // transition detector: a settled reading the beam cannot follow
+            // arms the same watch. `check_divergence` disarms it as soon as
+            // the best state agrees again, and only a mismatch lasting
+            // `divergence_ms` of consecutive updates reseeds.
+            if self.divergence.is_none() && self.best_z().is_some_and(|best| (best - z).abs() > self.config.hmm.branch_gate_m) {
+                self.divergence = Some(Divergence::default());
+            }
             if self.check_divergence(sample.timestamp_ms, z) {
                 // Score the reseeded states against the same reading.
                 self.hmm.altitude(ctx(&self.pkg, &self.topo, &self.gate), z, self.config.baro_sigma_m, false);
@@ -730,7 +772,7 @@ impl PositionEngine {
         let Some(best) = self.summary(None) else { return };
         let Some(locked) = self.locked else {
             if best.group_mass > 0.6 {
-                self.locked = Some(best.group);
+                self.commit_floor(best.group);
             }
             return;
         };
@@ -754,8 +796,7 @@ impl PositionEngine {
                 _ => 1,
             };
             if count >= needed {
-                self.locked = Some(best.group);
-                self.switch_candidate = None;
+                self.commit_floor(best.group);
                 self.stats.floor_switches += 1;
             } else {
                 self.switch_candidate = Some((best.group, count));
@@ -763,6 +804,16 @@ impl PositionEngine {
         } else {
             self.switch_candidate = None;
         }
+    }
+
+    /// Moves the lock. Whatever divergence was being watched was a doubt
+    /// about the storey just left: the next barometer update re-arms it if
+    /// the beam still disagrees, so the new storey's confidence is not
+    /// capped by the old storey's mismatch.
+    fn commit_floor(&mut self, group: GroupIdx) {
+        self.locked = Some(group);
+        self.switch_candidate = None;
+        self.divergence = None;
     }
 
     /// After a confirmed transition, and after the altitude update has
@@ -871,6 +922,7 @@ impl PositionEngine {
                 return None;
             }
             self.locked = obs_group;
+            self.divergence = None;
             self.walked_since_fix_m = 0.0;
             self.stats.radio_accepted += 1;
             let telemetry = RadioTelemetry { source: obs.source, verdict: RadioVerdict::Accepted, mahalanobis_d2: 0.0 };
@@ -926,6 +978,9 @@ impl PositionEngine {
             RadioVerdict::Relocalized => {
                 self.stats.radio_relocalized += 1;
                 self.streak = None;
+                // The beam is re-placed: a mismatch measured against the old
+                // one says nothing about the new.
+                self.divergence = None;
                 let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
                 if let Some(seed_level) = seed_level {
                     let seeds = self.seeds_around(xy, seed_level, sigma);

@@ -222,6 +222,55 @@ async fn overlays_published_in_the_same_instant_never_let_the_older_one_win() {
     assert!(session.apply_overlay_json(&serde_json::to_vec(&after_restart).unwrap()).unwrap().applied);
 }
 
+/// S-1: the overlay order lives in the repository, not only in the snapshot
+/// store. A gateway restarted on the same SQLite database but a brand-new,
+/// empty store continues `overlay_seq` instead of restarting it at 1, so a
+/// client already holding the last overlay accepts the next one.
+#[tokio::test]
+async fn overlay_seq_survives_a_restart_onto_an_empty_store() {
+    let path = std::env::temp_dir().join(format!("nav-gateway-overlay-restart-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let repo: Arc<dyn nav_gateway::repo::Repository> = Arc::new(nav_gateway::repo::SqliteRepository::open(&path).unwrap());
+    let h = Harness::start_with(common::Options { repo, ..common::Options::default() }).await;
+    let pkg = download_package(&h, SAKURAMACHI_CENTRAL).await;
+    let ev_a = pkg.graph().resolve_asset("ev-a").unwrap();
+
+    put_out_of_service(&h, "ev-a", "Door fault").await;
+    h.clock.advance_ms(1_000);
+    let before = h.gateway.republish_overlay(SAKURAMACHI_CENTRAL).await.unwrap();
+    let before_seq = before.overlay_seq.expect("seq is published");
+    assert!(before_seq > 1, "rollout and the override already published overlays");
+    let mut session = NavSession::new(pkg.clone());
+    assert!(session.apply_overlay_json(&serde_json::to_vec(&before).unwrap()).unwrap().applied);
+    assert!(session.mask().is_server_blocked(ev_a));
+
+    // Restart: the process, its in-memory stamps and its object store are
+    // gone; only the database file remains (reopened through a new
+    // connection). The clock has even stepped back.
+    let reopened: Arc<dyn nav_gateway::repo::Repository> = Arc::new(nav_gateway::repo::SqliteRepository::open(&path).unwrap());
+    let fresh_store = Arc::new(nav_gateway::store::MemoryStore::new());
+    let clock = Arc::new(nav_gateway::clock::ManualClock::new(h.clock.now_ms() - 5_000));
+    let restarted = nav_gateway::gateway::Gateway::new(
+        reopened.clone(),
+        fresh_store.clone(),
+        nav_gateway::signing::CatalogSigner::ephemeral(),
+        clock,
+        nav_gateway::config::PipelineConfig::default(),
+    );
+    let after = restarted.republish_overlay(SAKURAMACHI_CENTRAL).await.unwrap();
+    assert_eq!(after.overlay_seq, Some(before_seq + 1), "the sequence continues N -> N+1");
+    let (before_at, after_at) = (knz_core::time::parse_rfc3339(&before.generated_at).unwrap(), knz_core::time::parse_rfc3339(&after.generated_at).unwrap());
+    assert!(after_at > before_at, "generated_at keeps moving forward across the restart");
+    assert_eq!(reopened.overlay_stamp(SAKURAMACHI_CENTRAL).await.unwrap().map(|s| s.seq), Some(before_seq + 1), "the new stamp is persisted");
+
+    // The live session takes the post-restart overlay: the override, read
+    // back from the database, still blocks ev-a.
+    let report = session.apply_overlay_json(&serde_json::to_vec(&after).unwrap()).unwrap();
+    assert!(report.applied, "a session holding seq {before_seq} accepts seq {}", before_seq + 1);
+    assert!(session.mask().is_server_blocked(ev_a));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn overrides_are_validated_against_the_package() {
     let h = Harness::start().await;

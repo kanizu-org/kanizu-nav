@@ -22,7 +22,7 @@ import {
   SYNTHETIC_STORE_PROFILES,
   type StoreProfile,
 } from '../src/data/storePages.ts';
-import { edgeLengthM, findRoute, indexGraph } from '../src/domain/routing.ts';
+import { edgeCost, edgeLengthM, findRoute, indexGraph } from '../src/domain/routing.ts';
 import { buildGuidance } from '../src/domain/guidance.ts';
 import { searchPois } from '../src/domain/search.ts';
 import {
@@ -848,11 +848,35 @@ console.log('\n10. .knznav real-package loader helpers (dedup, context_glb, circ
     const withFallback = await loadKnznav(
       v12Zip({ circulation_spec: '3d/circulation.json', circulation_fallback_glb: '3d/circulation_fallback.glb' }, { '3d/circulation_fallback.glb': [circGlb, { level: 0 }] }),
     );
+    // The fallback mesh loads, and the graph connectors it does not bake keep their markers.
     const fromGlb = withFallback.content.connectors;
-    if (!fromGlb.some((c) => c.id === 'EV-ALIAS-SHORT') || fromGlb.some((c) => c.id === 'EV-1')) {
-      fail(`circulation_fallback_glb must load in place of circulation_glb, got ${JSON.stringify(fromGlb.map((c) => c.id))}`);
+    const marker = (id: string) => fromGlb.find((c) => c.id === id && c.group.name === `connector:${id}`);
+    if (!fromGlb.some((c) => c.id === 'EV-ALIAS-SHORT') || marker('EV-1')?.kind !== 'elevator' || marker('ST-1')?.kind !== 'stairs') {
+      fail(`circulation_fallback_glb must load alongside markers for every connector it lacks, got ${JSON.stringify(fromGlb.map((c) => [c.id, c.kind]))}`);
     }
     withFallback.content.dispose();
+
+    // One irregular stair baked in the fallback replaces only its own marker.
+    const stairGlb = makeMinimalGlb([
+      { name: 'irregular-stair', mesh: 0, extras: { connector: 'stairs', floor_lo: '1F', floor_hi: '2F', connector_id: 'ST-1' } },
+    ]);
+    const partial = await loadKnznav(
+      v12Zip({ circulation_spec: '3d/circulation.json', circulation_fallback_glb: '3d/circulation_fallback.glb' }, { '3d/circulation_fallback.glb': [stairGlb, { level: 0 }] }),
+    );
+    const partialConnectors = partial.content.connectors;
+    const stairs = partialConnectors.filter((c) => c.id === 'ST-1');
+    const elevators = partialConnectors.filter((c) => c.id === 'EV-1');
+    if (stairs.length !== 1 || stairs[0].group.name === 'connector:ST-1' || elevators.length !== 1 || elevators[0].group.name !== 'connector:EV-1') {
+      fail(`a fallback stair must hide only its own marker, got ${JSON.stringify(partialConnectors.map((c) => [c.id, c.kind, c.group.name]))}`);
+    }
+    partial.content.dispose();
+
+    // Step-free routing refuses stairs and escalators even on a graph whose edges claim otherwise.
+    const claimsStepFree = { id: 9, from: 0, to: 1, costM: 10, stepFree: true, oneWay: false, fareGate: false } as const;
+    for (const connector of ['stairs', 'escalator'] as const) {
+      if (edgeCost({ ...claimsStepFree, connector }, { profile: 'stepfree' }) !== Infinity) fail(`edgeCost must refuse a "step-free" ${connector} under stepfree`);
+    }
+    if (edgeCost({ ...claimsStepFree, connector: 'elevator' }, { profile: 'stepfree' }) !== 10) fail('edgeCost must still admit a step-free elevator');
   }
 
   if (failures === beforeLoader) {

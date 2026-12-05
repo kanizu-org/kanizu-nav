@@ -18,7 +18,7 @@ use serde_json::Value;
 use super::{check_gate, seal, NewAlignment, RepoError, RepoResult, Repository};
 use crate::clock::UnixMillis;
 use crate::helmert::HelmertParams;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, NewAudit, OverrideKind, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, L10n, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment, Station};
 use crate::upstream::UpstreamSnapshot;
 
 const SCHEMA: &str = include_str!("sqlite_schema.sql");
@@ -337,6 +337,29 @@ impl Repository for SqliteRepository {
         self.with(|c| {
             Ok(c.query_row("SELECT report FROM publications WHERE station_id = ?1 ORDER BY published_at DESC LIMIT 1", [station_id], |row| json_column(row, 0))
                 .optional()?)
+        })
+    }
+
+    async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()> {
+        let seq = i64::try_from(stamp.seq).map_err(|_| RepoError::Backend(format!("overlay_seq {} out of range", stamp.seq)))?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO overlay_stamps (station_id, last_generated_at, last_overlay_seq) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (station_id) DO UPDATE SET
+                     last_generated_at = MAX(last_generated_at, excluded.last_generated_at),
+                     last_overlay_seq  = MAX(last_overlay_seq, excluded.last_overlay_seq)",
+                params![station_id, stamp.generated_at_ms, seq],
+            )?;
+            Ok(())
+        })
+    }
+
+    async fn overlay_stamp(&self, station_id: &str) -> RepoResult<Option<OverlayStamp>> {
+        self.with(|c| {
+            Ok(c.query_row("SELECT last_generated_at, last_overlay_seq FROM overlay_stamps WHERE station_id = ?1", [station_id], |row| {
+                Ok(OverlayStamp { generated_at_ms: row.get(0)?, seq: row.get::<_, i64>(1)?.max(0) as u64 })
+            })
+            .optional()?)
         })
     }
 

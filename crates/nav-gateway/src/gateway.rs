@@ -31,8 +31,8 @@ use crate::artifacts::{catalog, directory, overlay};
 use crate::clock::{Clock, UnixMillis};
 use crate::config::PipelineConfig;
 use crate::model::{
-    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, NewAudit, OverrideKind, Publication, SavedAlignment, SnapOutcome,
-    Station,
+    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, NewAudit, OverlayStamp, OverrideKind, Publication, SavedAlignment,
+    SnapOutcome, Station,
 };
 use crate::package::{AssetInfo, LevelInfo, StationPackage};
 use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
@@ -189,25 +189,9 @@ pub struct Gateway {
     /// never interleave their artifacts.
     publish_lock: tokio::sync::Mutex<()>,
     /// Last `(generated_at, overlay_seq)` published per station. Seeded from
-    /// the stored `overlay.json`, so the order survives a restart.
+    /// the later of the repository's stamp and the stored `overlay.json`, so
+    /// the order survives a restart even onto an empty snapshot store.
     overlay_stamps: Mutex<HashMap<String, OverlayStamp>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OverlayStamp {
-    generated_at_ms: UnixMillis,
-    seq: u64,
-}
-
-impl OverlayStamp {
-    /// The stamp for the next overlay: `generated_at` strictly after the last
-    /// one even when the clock stalls or steps back, `seq` one higher.
-    fn next(last: Option<Self>, now_ms: UnixMillis) -> Self {
-        match last {
-            None => Self { generated_at_ms: now_ms, seq: 1 },
-            Some(last) => Self { generated_at_ms: now_ms.max(last.generated_at_ms + 1), seq: last.seq + 1 },
-        }
-    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -576,16 +560,21 @@ impl Gateway {
 
     // ------------------------------------------------------------- overlay
 
-    /// The last overlay stamp for `station_id`: from memory, else from the
-    /// `overlay.json` already in the store.
+    /// The last overlay stamp for `station_id`: from memory, else the later
+    /// of the repository's record and the `overlay.json` already in the store.
     async fn last_overlay_stamp(&self, station_id: &str, key: &ArtifactKey) -> Result<Option<OverlayStamp>> {
         if let Some(stamp) = lock(&self.overlay_stamps).get(station_id) {
             return Ok(Some(*stamp));
         }
-        let Some(stored) = self.store.get(key).await? else { return Ok(None) };
-        let Ok(doc) = serde_json::from_slice::<Value>(&stored.bytes) else { return Ok(None) };
-        let generated_at_ms = doc["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339);
-        Ok(generated_at_ms.map(|generated_at_ms| OverlayStamp { generated_at_ms, seq: doc["overlay_seq"].as_u64().unwrap_or(0) }))
+        let recorded = self.repo.overlay_stamp(station_id).await?;
+        let stored = match self.store.get(key).await? {
+            Some(stored) => serde_json::from_slice::<Value>(&stored.bytes).ok().and_then(|doc| {
+                let generated_at_ms = doc["generated_at"].as_str().and_then(knz_core::time::parse_rfc3339)?;
+                Some(OverlayStamp { generated_at_ms, seq: doc["overlay_seq"].as_u64().unwrap_or(0) })
+            }),
+            None => None,
+        };
+        Ok(OverlayStamp::latest(recorded, stored))
     }
 
     /// Callers hold `publish_lock`: stamps are read and advanced in one step.
@@ -597,6 +586,9 @@ impl Gateway {
         let stale = self.upstream_health(station_id).status == HealthStatus::Degraded;
         let banners = snapshot.as_ref().map(|s| Banners { operations: &s.data.operations, as_of_ms: s.operations_at_ms, stale });
         let doc = overlay::build(station_id, stamp.generated_at_ms, stamp.seq, self.config.overlay_ttl.as_millis() as i64, &overrides, banners);
+        // The stamp is recorded before the bytes go out: a failed store write
+        // then only skips a number, while the reverse order could reissue one.
+        self.repo.put_overlay_stamp(station_id, stamp).await?;
         self.store.put(&key, serde_json::to_vec(&doc).expect("overlay serialises").into()).await?;
         lock(&self.overlay_stamps).insert(station_id.to_owned(), stamp);
         Ok(doc)
@@ -800,7 +792,7 @@ impl Gateway {
 
 #[cfg(test)]
 mod tests {
-    use super::OverlayStamp;
+    use crate::model::OverlayStamp;
 
     #[test]
     fn overlay_stamps_strictly_increase_even_when_the_clock_stalls_or_steps_back() {

@@ -552,7 +552,7 @@ impl Hmm {
         self.next = born;
     }
 
-    /// Divergence recovery: adds states at the far ends of the vertical
+    /// Divergence recovery: adds states on the far ends of the vertical
     /// connectors that start on storey `from` and climb or descend to
     /// `z_obs` (within `branch_gate_m`), each weighted
     /// `max - d² / 2σ² - penalty` by its foot's horizontal distance `d`
@@ -589,12 +589,18 @@ impl Hmm {
             chain(ctx, node, None, z_obs, top - d2 * inv - penalty, gate_m, 0, &mut born);
             // Only connectors whose far end is at the observed height: not a
             // shaft's intermediate stops, not the middle of a longer flight.
+            // The state stands on that far end, the landing: a barometer
+            // lagging the car must not leave a rider mid-shaft, where no
+            // step could carry them off onto the arrival floor.
+            let up = z_obs > ctx.graph.node_xyz(node)[2];
             let mut keep = start;
             for i in start..born.len() {
                 let e = ctx.graph.edge(born[i].edge);
-                let end_gap = (ctx.graph.node_xyz(e.from)[2] - z_obs).abs().min((ctx.graph.node_xyz(e.to)[2] - z_obs).abs());
-                if end_gap <= gate_m && (ctx.pos(born[i].edge, born[i].t)[2] - z_obs).abs() <= gate_m {
-                    born[keep] = born[i];
+                let (z_from, z_to) = (ctx.graph.node_xyz(e.from)[2], ctx.graph.node_xyz(e.to)[2]);
+                let forward = if up { z_to > z_from } else { z_to < z_from };
+                let far_z = if forward { z_to } else { z_from };
+                if (far_z - z_obs).abs() <= gate_m {
+                    born[keep] = Hyp { t: if forward { 1.0 } else { 0.0 }, ..born[i] };
                     keep += 1;
                 }
             }
