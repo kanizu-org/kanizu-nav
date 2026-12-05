@@ -1,0 +1,27 @@
+[package]
+name = "knz-position"
+description = "Sta.Navi tiered indoor positioning: Tier 0 pins and sign anchors, Tier 1 train-piston-hardened barometer + PDR topology-locked HMM, Tier 2 radio fusion."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Synthetic multi-floor stations and sensor-stream simulator (train-piston
+# waves, PDR noise, elevator/stairs/escalator rides). Tests and the replay
+# benchmark use it; production builds leave it out.
+sim = ["knz-core/testkit"]
+
+[dependencies]
+knz-core = { path = "../knz-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+knz-position = { path = ".", features = ["sim"] }
+knz-core = { path = "../knz-core", features = ["testkit"] }
+
+[[example]]
+name = "knz_pos_bench"
+required-features = ["sim"]

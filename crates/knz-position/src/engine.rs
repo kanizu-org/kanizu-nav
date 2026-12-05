@@ -1,0 +1,851 @@
+//! The positioning engine: one traveller, one pinned package, all tiers.
+//!
+//! The engine does not own the overlay. Every call takes the session's
+//! [`GraphOverlayMask`] so the HMM sees outages and escalator flips the
+//! moment the router does, and so every estimate's [`Fence`] names the
+//! exact `(package_generation, overlay_revision)` it was computed under.
+//!
+//! # Floor lock
+//!
+//! The reported storey is a lock, not an argmax. It moves only when
+//! - a Tier 0 fix (pin, quick-pick, anchor, scrub) says so, or
+//! - the HMM puts at least `floor_switch_mass` of its posterior on another
+//!   storey for `floor_switch_ticks` consecutive updates (which it can only
+//!   do by riding or climbing a real connector), **and** the filtered
+//!   barometer is out of quarantine and agrees with that storey's height.
+//!
+//! A train-piston wave therefore has to beat both the barometer filter and
+//! the topology to move the lock, and the barometer filter alone is built
+//! to stop it.
+
+use std::sync::Arc;
+
+use knz_core::guidance::GuidedRoute;
+use knz_core::package::levels::{GroupIdx, LevelIdx};
+use knz_core::package::LoadedPackage;
+use knz_core::routing::graph::{NodeIdx, NodeKind};
+use knz_core::routing::overlay::GraphOverlayMask;
+use knz_core::routing::spatial::LevelScope;
+use knz_core::routing::Fence;
+use knz_core::search::category::PoiCategory;
+use serde::{Deserialize, Serialize};
+
+use crate::anchors::{self, AnchorMatch, AnchorRegistry, ResolvedAnchor};
+use crate::baro::{height_above_m, BaroConfig, BaroOutput, BarometerFilter};
+use crate::hmm::{Ctx, Hmm, HmmConfig, Summary};
+use crate::radio::{
+    to_lon_lat, to_xy, BeaconSpec, BleBeaconProvider, BleScan, PositioningProvider, RadioObservation, RadioSource, RttAccessPoint, RttScan, WifiRttProvider,
+};
+use crate::topology::{EdgeGate, Motion, Topology};
+use crate::types::{BaroSample, BaroTelemetry, PdrStep, PositionError, PositionEstimate, RadioTelemetry, RadioVerdict, Tier};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineConfig {
+    pub baro: BaroConfig,
+    pub hmm: HmmConfig,
+    /// Barometric height 1-sigma (the HMM ignores the barometer while its
+    /// filter holds an excursion in quarantine).
+    pub baro_sigma_m: f32,
+    /// Barometer updates reach the HMM at most this often (plus on every
+    /// confirmed transition or rejected wave).
+    pub baro_update_ms: i64,
+    pub floor_switch_mass: f32,
+    pub floor_switch_ticks: u32,
+    /// Without a calibrated barometer the HMM alone must be surer.
+    pub floor_switch_ticks_no_baro: u32,
+    /// Re-referencing time constants for ambient pressure drift.
+    pub drift_tau_still_s: f32,
+    pub drift_tau_walking_s: f32,
+    /// Larger residuals are a transition, not drift.
+    pub drift_max_residual_m: f32,
+    /// χ²(2) gate on radio fixes (13.8 ≈ 99.9 %).
+    pub radio_gate_d2: f32,
+    /// Consecutive mutually consistent outliers that relocalise the engine.
+    pub radio_relocalize_after: u32,
+    /// Dead-reckoning uncertainty growth per metre walked since the last absolute fix.
+    pub dr_growth_per_m: f32,
+    /// Prior penalty on states seeded around an accepted radio fix.
+    pub reseed_penalty: f32,
+    /// Factor on GNSS accuracy inside a station.
+    pub gnss_indoor_inflation: f32,
+    /// Snap radius for pins given as coordinates.
+    pub snap_radius_m: f32,
+    /// Inputs this much older than the newest one are dropped.
+    pub reorder_tolerance_ms: i64,
+    /// How well a manual pin, quick-pick or scrub places the traveller…
+    pub manual_sigma_m: f32,
+    /// …and a scanned sign.
+    pub anchor_sigma_m: f32,
+    /// Gain of the stride-length calibration from accepted radio fixes
+    /// (0 disables it); the learned scale stays within `stride_scale_range`.
+    pub stride_calibration_gain: f32,
+    pub stride_scale_range: (f32, f32),
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            baro: BaroConfig::default(),
+            hmm: HmmConfig::default(),
+            baro_sigma_m: 1.2,
+            baro_update_ms: 1_000,
+            floor_switch_mass: 0.8,
+            floor_switch_ticks: 2,
+            floor_switch_ticks_no_baro: 4,
+            drift_tau_still_s: 30.0,
+            drift_tau_walking_s: 180.0,
+            drift_max_residual_m: 1.2,
+            radio_gate_d2: 13.8,
+            radio_relocalize_after: 4,
+            dr_growth_per_m: 0.08,
+            reseed_penalty: 6.0,
+            gnss_indoor_inflation: 3.0,
+            snap_radius_m: 30.0,
+            reorder_tolerance_ms: 1_000,
+            manual_sigma_m: 3.0,
+            anchor_sigma_m: 1.0,
+            stride_calibration_gain: 0.2,
+            stride_scale_range: (0.6, 1.5),
+        }
+    }
+}
+
+/// Where along a guided route the traveller says they are (Tier 0 scrubbing).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrubTarget {
+    /// At the start of this step.
+    Step(usize),
+    /// This many metres along the route.
+    ProgressM(f64),
+}
+
+/// A platform or gate the traveller can pick from a list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QuickPick {
+    pub kind: QuickPickKind,
+    pub node_id: u32,
+    pub level_id: String,
+    pub poi_id: Option<String>,
+    pub label_ja: String,
+    pub label_en: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickPickKind {
+    Platform,
+    Gate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct EngineStats {
+    pub floor_switches: u32,
+    pub radio_accepted: u32,
+    pub radio_rejected: u32,
+    pub radio_relocalized: u32,
+    pub spikes_rejected: u32,
+    pub dropped_out_of_order: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Streak {
+    source: RadioSource,
+    count: u32,
+    xy: [f32; 2],
+}
+
+fn ctx<'a>(pkg: &'a LoadedPackage, topo: &'a Topology, gate: &'a EdgeGate) -> Ctx<'a> {
+    Ctx { graph: pkg.graph(), topo, gate }
+}
+
+pub struct PositionEngine {
+    pkg: Arc<LoadedPackage>,
+    config: EngineConfig,
+    topo: Topology,
+    gate: EdgeGate,
+    hmm: Hmm,
+    baro: BarometerFilter,
+    registry: AnchorRegistry,
+    ble: Option<BleBeaconProvider>,
+    rtt: Option<WifiRttProvider>,
+    /// `(reference pressure, package-frame height where it was read)`.
+    baro_ref: Option<(f32, f32)>,
+    /// A Tier 0 fix arrived before any barometer sample: calibrate on the first.
+    pending_calibration_z: Option<f32>,
+    last_baro: Option<BaroOutput>,
+    last_baro_hmm_ms: Option<i64>,
+    last_drift_ms: Option<i64>,
+    locked: Option<GroupIdx>,
+    switch_candidate: Option<(GroupIdx, u32)>,
+    seq: u64,
+    newest_ms: Option<i64>,
+    last_step_ms: Option<i64>,
+    heading: Option<f32>,
+    walked_since_fix_m: f32,
+    /// Learned multiplier on the platform's step length.
+    stride_scale: f32,
+    streak: Option<Streak>,
+    stats: EngineStats,
+    last: Option<PositionEstimate>,
+}
+
+impl PositionEngine {
+    /// `O(nodes + edges)`; run it on the platform's background queue with the package load.
+    pub fn new(pkg: Arc<LoadedPackage>, config: EngineConfig) -> Self {
+        let topo = Topology::build(pkg.graph(), pkg.levels());
+        let hmm = Hmm::new(config.hmm, pkg.graph().node_count());
+        Self {
+            pkg,
+            config,
+            topo,
+            gate: EdgeGate::default(),
+            hmm,
+            baro: BarometerFilter::new(config.baro),
+            registry: AnchorRegistry::default(),
+            ble: None,
+            rtt: None,
+            baro_ref: None,
+            pending_calibration_z: None,
+            last_baro: None,
+            last_baro_hmm_ms: None,
+            last_drift_ms: None,
+            locked: None,
+            switch_candidate: None,
+            seq: 0,
+            newest_ms: None,
+            last_step_ms: None,
+            heading: None,
+            walked_since_fix_m: 0.0,
+            stride_scale: 1.0,
+            streak: None,
+            stats: EngineStats::default(),
+            last: None,
+        }
+    }
+
+    pub fn package(&self) -> &Arc<LoadedPackage> {
+        &self.pkg
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub fn set_anchor_registry(&mut self, registry: AnchorRegistry) {
+        self.registry = registry;
+    }
+
+    /// Installs the station's surveyed BLE beacons; returns how many resolved.
+    pub fn set_ble_beacons(&mut self, beacons: &[BeaconSpec]) -> usize {
+        let provider = BleBeaconProvider::new(&self.pkg, beacons);
+        let n = provider.len();
+        self.ble = Some(provider);
+        n
+    }
+
+    /// Installs the station's Wi-Fi RTT responders.
+    pub fn set_rtt_access_points(&mut self, aps: &[RttAccessPoint]) {
+        self.rtt = Some(WifiRttProvider::new(&self.pkg, aps));
+    }
+
+    /// Fuses a BLE scan through the installed beacon table.
+    pub fn on_ble_scan(&mut self, mask: &GraphOverlayMask, scan: &BleScan) -> Option<PositionEstimate> {
+        let observation = self.ble.as_ref()?.decode(&self.pkg, scan)?;
+        self.on_radio(mask, &observation)
+    }
+
+    /// Fuses a Wi-Fi RTT ranging result through the installed responder table.
+    pub fn on_rtt_scan(&mut self, mask: &GraphOverlayMask, scan: &RttScan) -> Option<PositionEstimate> {
+        let observation = self.rtt.as_ref()?.decode(&self.pkg, scan)?;
+        self.on_radio(mask, &observation)
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        EngineStats { spikes_rejected: self.baro.spikes_rejected(), ..self.stats }
+    }
+
+    /// The latest estimate, if any.
+    pub fn estimate(&self) -> Option<&PositionEstimate> {
+        self.last.as_ref()
+    }
+
+    pub fn locked_floor(&self) -> Option<GroupIdx> {
+        self.locked
+    }
+
+    pub fn hmm(&self) -> &Hmm {
+        &self.hmm
+    }
+
+    /// Forgets the position, the floor lock, the barometer reference and the
+    /// input clock (a new timeline may start from any timestamp). Sequence
+    /// numbers keep counting up.
+    pub fn reset(&mut self) {
+        self.hmm.clear();
+        self.newest_ms = None;
+        self.last_step_ms = None;
+        self.last_drift_ms = None;
+        self.heading = None;
+        self.baro.reset();
+        self.baro_ref = None;
+        self.pending_calibration_z = None;
+        self.last_baro = None;
+        self.last_baro_hmm_ms = None;
+        self.locked = None;
+        self.switch_candidate = None;
+        self.walked_since_fix_m = 0.0;
+        self.stride_scale = 1.0;
+        self.streak = None;
+        self.last = None;
+    }
+
+    pub fn fence(&self, mask: &GraphOverlayMask) -> Fence {
+        Fence { package_generation: self.pkg.generation(), overlay_revision: mask.revision() }
+    }
+
+    fn sync(&mut self, mask: &GraphOverlayMask) {
+        self.gate.sync(self.pkg.graph(), mask);
+    }
+
+    /// Admits an input by timestamp; drops one far older than the newest seen.
+    fn admit(&mut self, timestamp_ms: i64) -> bool {
+        if self.newest_ms.is_some_and(|newest| timestamp_ms < newest - self.config.reorder_tolerance_ms) {
+            self.stats.dropped_out_of_order += 1;
+            return false;
+        }
+        self.newest_ms = Some(self.newest_ms.map_or(timestamp_ms, |newest| newest.max(timestamp_ms)));
+        true
+    }
+
+    fn baro_height(&self) -> Option<f32> {
+        let (p_ref, z_ref) = self.baro_ref?;
+        Some(z_ref + height_above_m(self.last_baro?.filtered_hpa, p_ref))
+    }
+
+    fn summary(&self, prefer: Option<GroupIdx>) -> Option<Summary> {
+        self.hmm.summary(ctx(&self.pkg, &self.topo, &self.gate), prefer)
+    }
+
+    // --- Tier 0 -------------------------------------------------------------
+
+    /// Hard reset to `node`: position, floor lock and barometer reference.
+    fn fix_at(&mut self, mask: &GraphOverlayMask, node: NodeIdx, timestamp_ms: i64, tier: Tier, pressure_hpa: Option<f32>) -> PositionEstimate {
+        self.sync(mask);
+        self.admit(timestamp_ms);
+        let graph = self.pkg.graph();
+        let sigma = if tier == Tier::Anchor { self.config.anchor_sigma_m } else { self.config.manual_sigma_m };
+        self.hmm.reset_spread(ctx(&self.pkg, &self.topo, &self.gate), node, sigma);
+        self.locked = Some(self.topo.node_group[node as usize]);
+        self.switch_candidate = None;
+        self.walked_since_fix_m = 0.0;
+        self.streak = None;
+        let z = graph.node_xyz(node)[2];
+        let pressure = pressure_hpa.filter(|p| p.is_finite() && *p > 0.0).or_else(|| self.baro.recent_hpa(2_000));
+        match pressure {
+            Some(p) => {
+                self.baro_ref = Some((p, z));
+                self.pending_calibration_z = None;
+                self.baro.restart_at(timestamp_ms, p);
+                if let Some(last) = &mut self.last_baro {
+                    last.filtered_hpa = p;
+                    last.quarantined = false;
+                }
+            }
+            None => self.pending_calibration_z = Some(z),
+        }
+        self.emit(mask, timestamp_ms, tier, None)
+    }
+
+    /// Manual origin pin on a graph node.
+    pub fn pin_node(&mut self, mask: &GraphOverlayMask, node: NodeIdx, timestamp_ms: i64) -> PositionEstimate {
+        self.fix_at(mask, node, timestamp_ms, Tier::Manual, None)
+    }
+
+    /// Manual origin pin at a package-frame point on `level`, snapped to the graph.
+    pub fn pin_point(&mut self, mask: &GraphOverlayMask, xy: [f32; 2], level: LevelIdx, timestamp_ms: i64) -> Result<PositionEstimate, PositionError> {
+        let r = self.config.snap_radius_m;
+        let snap = self.pkg.snap_xy(xy[0], xy[1], level, LevelScope::Floor, r).ok_or(PositionError::NoNodeNearby)?;
+        Ok(self.fix_at(mask, snap.node, timestamp_ms, Tier::Manual, None))
+    }
+
+    /// Every platform and gate the traveller could pick from a list.
+    pub fn quick_picks(&self) -> Vec<QuickPick> {
+        let (graph, levels) = (self.pkg.graph(), self.pkg.levels());
+        let mut picks: Vec<QuickPick> = self
+            .pkg
+            .pois()
+            .all()
+            .iter()
+            .filter(|p| !p.hidden)
+            .filter_map(|p| {
+                let kind = match p.category {
+                    PoiCategory::Platform => QuickPickKind::Platform,
+                    PoiCategory::Gate => QuickPickKind::Gate,
+                    _ => return None,
+                };
+                Some(QuickPick {
+                    kind,
+                    node_id: graph.node_id(p.node),
+                    level_id: levels.get(p.level).level_id.clone(),
+                    poi_id: Some(p.id.clone()),
+                    label_ja: p.name.ja.clone(),
+                    label_en: p.name.en.clone(),
+                })
+            })
+            .collect();
+        if picks.is_empty() {
+            // Packages without platform / gate POIs still mark the nodes.
+            for node in 0..graph.node_count() as NodeIdx {
+                let kind = match graph.node_kind(node) {
+                    NodeKind::Platform => QuickPickKind::Platform,
+                    NodeKind::Gate => QuickPickKind::Gate,
+                    _ => continue,
+                };
+                let level = &levels.get(graph.node_level(node));
+                picks.push(QuickPick {
+                    kind,
+                    node_id: graph.node_id(node),
+                    level_id: level.level_id.clone(),
+                    poi_id: None,
+                    label_ja: level.name.ja.clone(),
+                    label_en: level.name.en.clone(),
+                });
+            }
+        }
+        picks
+    }
+
+    /// Quick-pick by `poi_id` or `node_id` from [`quick_picks`](Self::quick_picks).
+    pub fn quick_pick(
+        &mut self,
+        mask: &GraphOverlayMask,
+        poi_id: Option<&str>,
+        node_id: Option<u32>,
+        timestamp_ms: i64,
+    ) -> Result<PositionEstimate, PositionError> {
+        let node = match (poi_id, node_id) {
+            (Some(poi), _) => {
+                let p = self.pkg.pois().index_of(poi).ok_or_else(|| PositionError::UnknownPoi(poi.to_owned()))?;
+                self.pkg.pois().get(p).node
+            }
+            (None, Some(id)) => self.pkg.graph().node_index(id).ok_or(PositionError::UnknownNode(id))?,
+            (None, None) => return Err(PositionError::InvalidInput("quick-pick needs poi_id or node_id".into())),
+        };
+        Ok(self.fix_at(mask, node, timestamp_ms, Tier::Manual, None))
+    }
+
+    /// QR / NFC sign scan. `pressure_hpa`, when the platform has a fresh
+    /// reading, calibrates the barometer at the sign's surveyed height.
+    pub fn scan_anchor(
+        &mut self,
+        mask: &GraphOverlayMask,
+        payload: &str,
+        timestamp_ms: i64,
+        pressure_hpa: Option<f32>,
+    ) -> Result<(ResolvedAnchor, PositionEstimate), PositionError> {
+        let resolved = anchors::resolve(&self.pkg, &self.registry, payload)?;
+        let estimate = match resolved.node {
+            Some(node) => {
+                let mut estimate = self.fix_at(mask, node, timestamp_ms, Tier::Anchor, pressure_hpa);
+                if let Some(facing) = resolved.facing_deg {
+                    self.heading = Some(facing);
+                    estimate.heading_deg = Some(facing);
+                }
+                estimate
+            }
+            None => self.lock_floor_only(mask, &resolved, timestamp_ms, pressure_hpa)?,
+        };
+        Ok((resolved, estimate))
+    }
+
+    /// A sign that names only a storey: keep the horizontal position, move it onto that storey.
+    fn lock_floor_only(
+        &mut self,
+        mask: &GraphOverlayMask,
+        resolved: &ResolvedAnchor,
+        timestamp_ms: i64,
+        pressure_hpa: Option<f32>,
+    ) -> Result<PositionEstimate, PositionError> {
+        debug_assert_eq!(resolved.matched, AnchorMatch::FloorCode);
+        let here = self.summary(self.locked).ok_or(PositionError::PositionUnknown)?;
+        let snap = self.pkg.snap_xy(here.xyz[0], here.xyz[1], resolved.level, LevelScope::Floor, 60.0).ok_or(PositionError::NoNodeNearby)?;
+        Ok(self.fix_at(mask, snap.node, timestamp_ms, Tier::Anchor, pressure_hpa))
+    }
+
+    /// Manual progress scrubbing along the active guidance.
+    pub fn scrub_route(
+        &mut self,
+        mask: &GraphOverlayMask,
+        guided: &GuidedRoute,
+        target: ScrubTarget,
+        timestamp_ms: i64,
+    ) -> Result<PositionEstimate, PositionError> {
+        let node = match target {
+            ScrubTarget::Step(i) => guided.steps.get(i).ok_or(PositionError::StepOutOfRange(i))?.from_node,
+            ScrubTarget::ProgressM(m) => {
+                let total = guided.cumulative_m.last().copied().unwrap_or(0.0);
+                let m = m.clamp(0.0, total);
+                let i = guided.cumulative_m.partition_point(|&c| c < m).clamp(1, guided.points.len().saturating_sub(1).max(1));
+                let (Some(a), Some(b)) = (guided.points.get(i - 1), guided.points.get(i)) else {
+                    return Err(PositionError::InvalidInput("the route has no geometry".into()));
+                };
+                let span = guided.cumulative_m[i] - guided.cumulative_m[i - 1];
+                let f = if span > 0.0 { ((m - guided.cumulative_m[i - 1]) / span) as f32 } else { 0.0 };
+                let (x, y) = (a.xyz[0] + (b.xyz[0] - a.xyz[0]) * f, a.xyz[1] + (b.xyz[1] - a.xyz[1]) * f);
+                let level = if f < 0.5 { a.level } else { b.level };
+                self.pkg
+                    .snap_xy(x, y, level, LevelScope::Exact, 10.0)
+                    .or_else(|| self.pkg.snap_xy(x, y, level, LevelScope::Floor, 10.0))
+                    .ok_or(PositionError::NoNodeNearby)?
+                    .node
+            }
+        };
+        Ok(self.fix_at(mask, node, timestamp_ms, Tier::Manual, None))
+    }
+
+    // --- Tier 1 -------------------------------------------------------------
+
+    pub fn on_barometer(&mut self, mask: &GraphOverlayMask, sample: BaroSample) -> Option<PositionEstimate> {
+        self.sync(mask);
+        let out = self.baro.push(sample.timestamp_ms, sample.pressure_hpa);
+        if out.out_of_order {
+            self.stats.dropped_out_of_order += 1;
+            return self.last.clone();
+        }
+        self.newest_ms = Some(self.newest_ms.map_or(sample.timestamp_ms, |n| n.max(sample.timestamp_ms)));
+        self.last_baro = Some(out);
+        if let Some(z) = self.pending_calibration_z.take() {
+            self.baro_ref = Some((out.filtered_hpa, z));
+        }
+        if self.hmm.is_empty() {
+            return None;
+        }
+        let due = out.transition_confirmed
+            || out.piston_spike_rejected
+            || self.last_baro_hmm_ms.is_none_or(|t| sample.timestamp_ms - t >= self.config.baro_update_ms);
+        // A quarantined filter holds its pre-excursion value: re-applying
+        // that stale height every second would wear down the hypotheses of
+        // a traveller who really is climbing. Steps alone carry the beam
+        // until the filter decides.
+        if let (true, false, Some(z)) = (due, out.quarantined, self.baro_height()) {
+            self.hmm.altitude(ctx(&self.pkg, &self.topo, &self.gate), z, self.config.baro_sigma_m, true);
+            self.last_baro_hmm_ms = Some(sample.timestamp_ms);
+            self.update_floor_lock();
+            self.adapt_drift(sample.timestamp_ms, z);
+        }
+        Some(self.emit(mask, sample.timestamp_ms, Tier::Sensor, None))
+    }
+
+    pub fn on_step(&mut self, mask: &GraphOverlayMask, step: PdrStep) -> Option<PositionEstimate> {
+        self.sync(mask);
+        if !self.admit(step.timestamp_ms) {
+            return self.last.clone();
+        }
+        if self.hmm.is_empty() || !step.step_length_m.is_finite() || !step.heading_deg.is_finite() {
+            return self.last.clone();
+        }
+        let accuracy = if step.heading_accuracy_deg.is_finite() { step.heading_accuracy_deg } else { 180.0 };
+        let length = step.step_length_m * self.stride_scale;
+        self.hmm.step(ctx(&self.pkg, &self.topo, &self.gate), length, step.heading_deg, accuracy);
+        self.walked_since_fix_m += length.clamp(0.0, 2.5);
+        self.last_step_ms = Some(step.timestamp_ms);
+        self.heading = Some(step.heading_deg.rem_euclid(360.0));
+        self.update_floor_lock();
+        Some(self.emit(mask, step.timestamp_ms, Tier::Sensor, None))
+    }
+
+    fn update_floor_lock(&mut self) {
+        let Some(best) = self.summary(None) else { return };
+        let Some(locked) = self.locked else {
+            if best.group_mass > 0.6 {
+                self.locked = Some(best.group);
+            }
+            return;
+        };
+        if best.group == locked {
+            self.switch_candidate = None;
+            return;
+        }
+        let consistent = match self.baro_height() {
+            Some(z) => {
+                let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
+                let gap = self.summary(Some(locked)).filter(|s| s.group == locked).map_or(5.0, |s| (s.xyz[2] - best.xyz[2]).abs());
+                let tolerance = (0.45 * gap).clamp(1.5, 3.0);
+                !quarantined && (z - best.xyz[2]).abs() <= tolerance
+            }
+            None => true,
+        };
+        let needed = if self.baro_ref.is_some() { self.config.floor_switch_ticks } else { self.config.floor_switch_ticks_no_baro };
+        if best.group_mass >= self.config.floor_switch_mass && consistent {
+            let count = match self.switch_candidate {
+                Some((g, n)) if g == best.group => n + 1,
+                _ => 1,
+            };
+            if count >= needed {
+                self.locked = Some(best.group);
+                self.switch_candidate = None;
+                self.stats.floor_switches += 1;
+            } else {
+                self.switch_candidate = Some((best.group, count));
+            }
+        } else {
+            self.switch_candidate = None;
+        }
+    }
+
+    /// Re-references the barometer toward the locked storey's height while
+    /// the traveller is confidently on flat floor: weather and ventilation
+    /// drift never accumulate into a floor error.
+    fn adapt_drift(&mut self, timestamp_ms: i64, z_baro: f32) {
+        let previous = self.last_drift_ms.replace(timestamp_ms);
+        let (Some(locked), Some((p_ref, z_ref)), Some(previous)) = (self.locked, self.baro_ref, previous) else { return };
+        if self.last_baro.is_some_and(|b| b.quarantined) {
+            return;
+        }
+        let Some(s) = self.summary(Some(locked)) else { return };
+        if s.group != locked || s.group_mass < 0.9 || self.topo.motion(s.edge) != Motion::Flat {
+            return;
+        }
+        let residual = s.xyz[2] - z_baro;
+        if residual.abs() > self.config.drift_max_residual_m {
+            return;
+        }
+        let dt = ((timestamp_ms - previous) as f32 / 1_000.0).clamp(0.0, 5.0);
+        let still = self.last_step_ms.is_none_or(|t| timestamp_ms - t > 3_000);
+        let tau = if still { self.config.drift_tau_still_s } else { self.config.drift_tau_walking_s };
+        self.baro_ref = Some((p_ref, z_ref + residual * (dt / tau).min(1.0)));
+    }
+
+    // --- Tier 2 -------------------------------------------------------------
+
+    /// Decodes a provider's raw input and fuses it.
+    pub fn on_provider<P: PositioningProvider>(&mut self, mask: &GraphOverlayMask, provider: &P, raw: &P::Raw) -> Option<PositionEstimate> {
+        let observation = provider.decode(&self.pkg, raw)?;
+        self.on_radio(mask, &observation)
+    }
+
+    pub fn on_radio(&mut self, mask: &GraphOverlayMask, obs: &RadioObservation) -> Option<PositionEstimate> {
+        self.sync(mask);
+        if !self.admit(obs.timestamp_ms) || !obs.lon.is_finite() || !obs.lat.is_finite() || !obs.accuracy_m.is_finite() {
+            return self.last.clone();
+        }
+        let xy = to_xy(&self.pkg, obs.lon, obs.lat);
+        let gnss = obs.source == RadioSource::GnssOutdoor;
+        // Gate on the accuracy the source claims; an inflated sigma would
+        // widen the gate exactly for the source least worth trusting.
+        let sigma_gate = obs.accuracy_m.max(obs.source.min_sigma_m());
+        let sigma = if gnss { sigma_gate * self.config.gnss_indoor_inflation } else { sigma_gate };
+        let level = if gnss { None } else { obs.level_id.as_deref().and_then(|id| self.pkg.levels().index_of(id)) };
+        let obs_group = level.map(|l| self.pkg.levels().get(l).group);
+
+        let Some(here) = self.summary(self.locked) else {
+            // No position yet: a radio fix with a storey can start the engine.
+            let level = level?;
+            let seeds = self.seeds_around(xy, level, sigma);
+            if !self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true) {
+                return None;
+            }
+            self.locked = obs_group;
+            self.walked_since_fix_m = 0.0;
+            self.stats.radio_accepted += 1;
+            let telemetry = RadioTelemetry { source: obs.source, verdict: RadioVerdict::Accepted, mahalanobis_d2: 0.0 };
+            return Some(self.emit(mask, obs.timestamp_ms, Tier::Radio, Some(telemetry)));
+        };
+
+        let sigma_est2 = here.spread_m.powi(2) + (self.config.dr_growth_per_m * self.walked_since_fix_m).powi(2) + 1.0;
+        let d2 = ((xy[0] - here.xyz[0]).powi(2) + (xy[1] - here.xyz[1]).powi(2)) / (sigma_gate * sigma_gate + sigma_est2);
+
+        let floor_contradicted = match (obs_group, self.locked, self.baro_height()) {
+            (Some(g), Some(locked), Some(z)) if g != locked => {
+                let settled = !self.last_baro.is_some_and(|b| b.quarantined);
+                settled && here.group == locked && (z - here.xyz[2]).abs() < 1.5
+            }
+            _ => false,
+        };
+        let verdict = if floor_contradicted {
+            RadioVerdict::WrongFloor
+        } else if d2 > self.config.radio_gate_d2 {
+            let count = match self.streak {
+                Some(s) if s.source == obs.source && (s.xy[0] - xy[0]).hypot(s.xy[1] - xy[1]) < 2.0 * sigma_gate + 3.0 => s.count + 1,
+                _ => 1,
+            };
+            self.streak = Some(Streak { source: obs.source, count, xy });
+            if count >= self.config.radio_relocalize_after && !gnss {
+                RadioVerdict::Relocalized
+            } else {
+                RadioVerdict::Outlier
+            }
+        } else {
+            RadioVerdict::Accepted
+        };
+
+        match verdict {
+            RadioVerdict::WrongFloor | RadioVerdict::Outlier => self.stats.radio_rejected += 1,
+            RadioVerdict::Accepted => {
+                self.stats.radio_accepted += 1;
+                self.streak = None;
+                self.calibrate_stride(xy, here.xyz, sigma);
+                let floor = obs_group.filter(|_| !gnss).map(|g| (g, obs.source.wrong_floor_rate().max(1e-3).ln()));
+                let shift = self.hmm.radio(ctx(&self.pkg, &self.topo, &self.gate), xy, sigma, floor);
+                // Seeds compete with the old beam at the old beam's scale.
+                let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
+                if let Some(seed_level) = seed_level {
+                    let base = -shift - self.config.reseed_penalty;
+                    let seeds = self.seeds_around(xy, seed_level, sigma);
+                    self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, base, false);
+                }
+                if sigma <= 5.0 {
+                    self.walked_since_fix_m = 0.0;
+                }
+            }
+            RadioVerdict::Relocalized => {
+                self.stats.radio_relocalized += 1;
+                self.streak = None;
+                let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
+                if let Some(seed_level) = seed_level {
+                    let seeds = self.seeds_around(xy, seed_level, sigma);
+                    if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true) && self.baro_ref.is_none() {
+                        self.locked = obs_group.or(self.locked);
+                    }
+                    self.walked_since_fix_m = 0.0;
+                }
+            }
+        }
+        if verdict != RadioVerdict::Accepted && verdict != RadioVerdict::Relocalized {
+            let telemetry = RadioTelemetry { source: obs.source, verdict, mahalanobis_d2: d2 };
+            return Some(self.emit(mask, obs.timestamp_ms, Tier::Sensor, Some(telemetry)));
+        }
+        self.update_floor_lock();
+        let telemetry = RadioTelemetry { source: obs.source, verdict, mahalanobis_d2: d2 };
+        Some(self.emit(mask, obs.timestamp_ms, Tier::Radio, Some(telemetry)))
+    }
+
+    /// The along-track part of a fix's residual, over the distance walked
+    /// since the previous fix, says how far off the platform's step length
+    /// is. One fix is noisy (metres of error over a few metres walked), so
+    /// the correction is a small-gain average weighted by distance walked.
+    fn calibrate_stride(&mut self, fix: [f32; 2], estimate: [f32; 3], sigma: f32) {
+        let walked = self.walked_since_fix_m;
+        let (Some(heading), true) = (self.heading, self.config.stride_calibration_gain > 0.0) else { return };
+        if walked < 1.5 || sigma > 5.0 || self.last_step_ms.is_none() {
+            return;
+        }
+        let (sin, cos) = heading.to_radians().sin_cos();
+        let along = (fix[0] - estimate[0]) * sin + (fix[1] - estimate[1]) * cos;
+        let ratio = (1.0 + along / walked).clamp(0.5, 1.5);
+        let gain = self.config.stride_calibration_gain * (walked / 5.0).min(1.0) / (1.0 + (sigma / 3.0).powi(2));
+        let (lo, hi) = self.config.stride_scale_range;
+        self.stride_scale = (self.stride_scale * (1.0 + gain * (ratio - 1.0))).clamp(lo, hi);
+    }
+
+    /// Learned multiplier on the platform's step length (1 until radio fixes calibrate it).
+    pub fn stride_scale(&self) -> f32 {
+        self.stride_scale
+    }
+
+    /// Graph nodes around a radio fix on `level`'s storey; the HMM seeds
+    /// states on the edges they touch.
+    fn seeds_around(&self, xy: [f32; 2], level: LevelIdx, sigma: f32) -> Vec<NodeIdx> {
+        let radius = (2.5 * sigma).max(10.0);
+        let mut seeds: Vec<NodeIdx> = Vec::new();
+        for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let (x, y) = (xy[0] + dx * sigma, xy[1] + dy * sigma);
+            if let Some(snap) = self.pkg.snap_xy(x, y, level, LevelScope::Floor, radius) {
+                if !seeds.contains(&snap.node) {
+                    seeds.push(snap.node);
+                }
+            }
+        }
+        seeds
+    }
+
+    // --- Output ---------------------------------------------------------------
+
+    /// The floor lock is authoritative: only [`Self::update_floor_lock`]
+    /// changes storey. Should every state on the locked storey die out (the
+    /// beam wandered down a flight while the barometer was in quarantine),
+    /// re-seed that storey under the best position rather than report a
+    /// storey the lock never switched to.
+    fn support_lock(&mut self) {
+        let Some(locked) = self.locked else { return };
+        let c = ctx(&self.pkg, &self.topo, &self.gate);
+        let Some(best) = self.hmm.summary(c, Some(locked)) else { return };
+        if best.group == locked {
+            return;
+        }
+        let level = self.pkg.levels().groups()[locked as usize].canonical_level;
+        let sigma = best.spread_m.max(3.0);
+        let seeds = self.seeds_around([best.xyz[0], best.xyz[1]], level, sigma);
+        let base = self.hmm.max_logw() - self.config.reseed_penalty;
+        self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, [best.xyz[0], best.xyz[1]], sigma, base, false);
+    }
+
+    fn emit(&mut self, mask: &GraphOverlayMask, timestamp_ms: i64, tier: Tier, radio: Option<RadioTelemetry>) -> PositionEstimate {
+        self.support_lock();
+        self.seq += 1;
+        let fence = self.fence(mask);
+        let pkg = &self.pkg;
+        let (graph, levels) = (pkg.graph(), pkg.levels());
+        let c = ctx(pkg, &self.topo, &self.gate);
+        let baro = self.last_baro.map(|b| BaroTelemetry {
+            raw_hpa: b.raw_hpa,
+            filtered_hpa: b.filtered_hpa,
+            altitude_m: self.baro_height(),
+            quarantined: b.quarantined,
+            piston_spike_rejected: b.piston_spike_rejected,
+            transition_confirmed: b.transition_confirmed,
+            spikes_rejected_total: b.spikes_rejected_total,
+        });
+        let estimate = match self.hmm.summary(c, self.locked) {
+            Some(s) => {
+                let node = c.near_node(s.edge, s.t);
+                let level = graph.node_level(node);
+                let interior = s.t > 1e-4 && s.t < 1.0 - 1e-4;
+                let accuracy = (s.spread_m.powi(2) + (self.config.dr_growth_per_m * self.walked_since_fix_m).powi(2) + 0.25).sqrt();
+                PositionEstimate {
+                    fence,
+                    seq: self.seq,
+                    timestamp_ms,
+                    tier,
+                    xyz: s.xyz,
+                    lon_lat: to_lon_lat(pkg, s.xyz[0], s.xyz[1]),
+                    level_id: levels.get(level).level_id.clone(),
+                    floor_short_name: levels.groups()[s.group as usize].short_name.clone(),
+                    floor_locked: self.locked == Some(s.group),
+                    floor_confidence: s.group_mass,
+                    node_id: graph.node_id(node),
+                    edge_id: interior.then(|| graph.edge(s.edge).id),
+                    accuracy_m: accuracy,
+                    heading_deg: self.heading,
+                    hypotheses: self.hmm.hypotheses().len() as u32,
+                    baro,
+                    radio,
+                }
+            }
+            // Only reachable with an empty package graph; report the anchor.
+            None => PositionEstimate {
+                fence,
+                seq: self.seq,
+                timestamp_ms,
+                tier,
+                xyz: [0.0; 3],
+                lon_lat: [pkg.manifest().anchor.lon, pkg.manifest().anchor.lat],
+                level_id: String::new(),
+                floor_short_name: String::new(),
+                floor_locked: false,
+                floor_confidence: 0.0,
+                node_id: 0,
+                edge_id: None,
+                accuracy_m: f32::INFINITY,
+                heading_deg: self.heading,
+                hypotheses: 0,
+                baro,
+                radio,
+            },
+        };
+        self.last = Some(estimate.clone());
+        estimate
+    }
+}

@@ -117,6 +117,20 @@ assert.deepEqual([...pkg.floorGlbRange("level-1f")], [...pkg.floorGlbRange("leve
 assert.equal(codeOf(() => pkg.floorGlbRange("level-9f")), "unknown_level");
 assert.equal(codeOf(() => pkg.glbRange("3d/floors/9f.glb")), "missing_entry");
 
+// positioning: sign scan (Tier 0), a sensor batch with a train wave (Tier 1)
+assert.equal(call("position.estimate").estimate, null);
+const fix = call("position.scan_anchor", { payload: "node:100", timestamp_ms: 0, pressure_hpa: 1008 });
+assert.equal(fix.estimate.tier, "anchor");
+assert.ok(fix.estimate.floor_locked);
+const wave = (t) => (t >= 3_000 && t < 6_000 ? 2.0 : 0); // a 2 hPa piston wave, 3 s long
+const baro = Array.from({ length: 120 }, (_, k) => ({ timestamp_ms: 100 + k * 100, pressure_hpa: 1008 + wave(100 + k * 100) }));
+const moved = call("position.sensors", { baro, steps: [{ timestamp_ms: 9_000, step_length_m: 0.7, heading_deg: 90 }] });
+assert.equal(moved.estimate.level_id, fix.estimate.level_id, "a train never moves the traveller to another floor");
+assert.ok(moved.estimate.seq > fix.estimate.seq);
+assert.ok(moved.estimate.baro.spikes_rejected_total >= 1);
+assert.equal(codeOf(() => call("position.scan_anchor", { payload: "QR-nowhere", timestamp_ms: 20_000 })), "unknown_anchor");
+call("position.reset");
+
 // staged package swap at a session boundary
 const update = new KnzPackage(archive, "index");
 assert.equal(session.stagePackage(pkg), false, "the pinned package is not an update");

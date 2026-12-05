@@ -1,12 +1,14 @@
 # Sta.Navi shared Rust workspace
 
-Block 2 is the shared core, Block 3 the renderer on top of it.
+Block 2 is the shared core, Block 3 the renderer on top of it, Block 5
+the positioning engine beside it.
 
 | Crate | Role |
 |---|---|
 | `knz-core` | Pure-compute, synchronous core: `.knznav` reader, CSR graph + overlay mask + A*, bilingual POI search, guidance and route tracking. No async runtime, no network, no text shaping, no clock. |
 | `knz-ffi` | The one native library clients link: C ABI (default), UniFFI (`--features uniffi`), wasm-bindgen (`--features wasm`). All three are shells over one JSON bridge. |
 | `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder with a native `EXT_meshopt_compression` decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon with origin / destination pins, CPU picking, label anchors with slab occlusion. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency, no C or C++, no `unsafe`. |
+| `knz-position` | Tiered indoor positioning (Block 5, ADR-05): Tier 0 manual pin, platform / gate quick-pick, QR / NFC sign anchors with barometer calibration, route scrubbing; Tier 1 train-piston-hardened barometer filter and a topology-locked HMM over the CSR graph and the live overlay mask, fed by PDR steps; Tier 2 radio fusion (BLE, Wi-Fi RTT, Apple Indoor, GNSS) behind Mahalanobis and wrong-floor gates. Every input carries the caller's timestamp; every estimate carries the fence and a sequence number. Pure compute, no clock, no `unsafe`; builds for `wasm32-unknown-unknown`. Exposed through `knz-ffi` as `position.*`. |
 | `knz-render` | wgpu backend (Block 3): turns `SceneAssets` + `FrameSnapshot` into the sunlit maquette. Runs inside WebGL2 downlevel limits; headless PNG export. |
 
 ## Core commands
@@ -164,3 +166,17 @@ ghosting, explode, picking, labels and the ribbon never touch a GPU type.
 - **Not implemented:** Draco and `KHR_meshopt_compression` are refused with
   a typed `SceneError::UnsupportedExtension`; label text is the platform's
   to draw from the projected anchors.
+
+## Positioning replay benchmark
+
+`knz_pos_bench` walks deterministic multi-storey routes as sensor streams
+(PDR with noise, a barometer with sensor noise, ambient drift and a train-piston
+wave every few seconds, elevator and escalator rides) and reports tick latency
+(p50 / p95 / max against the 5 ms budget), false floor jumps (must be zero),
+floor-lock accuracy and position RMSE. It always measures two synthetic
+stations; each `.knznav` argument adds a package, read-only, labelled
+`Pkg-S` / `Pkg-M` / `Pkg-L` by size unless you give `LABEL=path`.
+
+```sh
+cargo run --release -p knz-position --features sim --example knz_pos_bench -- [--runs 8] [--train-every-ms 9000] /path/a.knznav ...
+```

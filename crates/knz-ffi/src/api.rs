@@ -25,6 +25,7 @@ use knz_core::search::category::PoiCategory;
 use knz_core::search::{Near, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
 use knz_core::PackageError;
+use knz_position::{EngineConfig, PositionEngine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -281,7 +282,7 @@ fn poi_json(pkg: &LoadedPackage, poi: &Poi) -> Value {
 /// A place, given whichever way the host knows it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Location {
+pub(crate) struct Location {
     node_id: Option<u32>,
     poi_id: Option<String>,
     /// Package-frame metres…
@@ -327,7 +328,7 @@ impl Location {
     }
 
     /// The graph node this location routes from or to.
-    fn node(&self, pkg: &LoadedPackage) -> Result<NodeIdx, ApiError> {
+    pub(crate) fn node(&self, pkg: &LoadedPackage) -> Result<NodeIdx, ApiError> {
         if let Some(id) = self.node_id {
             return pkg.graph().node_index(id).ok_or_else(|| ApiError::new("unknown_node", format!("node {id} is not in this package")));
         }
@@ -461,26 +462,28 @@ struct NowCall {
     now_unix_ms: i64,
 }
 
-fn parse<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, ApiError> {
+pub(crate) fn parse<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, ApiError> {
     serde_json::from_slice(payload).map_err(ApiError::bad_request)
 }
 
-fn to_value<T: Serialize>(value: &T) -> Value {
+pub(crate) fn to_value<T: Serialize>(value: &T) -> Value {
     // Core result types hold only strings, numbers and plain enums, so this cannot fail.
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
 /// One traveller's navigation state: a pinned package, the live overlay,
-/// the active guidance and its progress tracker.
+/// the active guidance and its progress tracker, and the positioning engine.
 pub struct Session {
     nav: NavSession,
     guided: Option<GuidedRoute>,
     tracker: RouteTracker,
+    /// Built on the first `position.*` call (`O(nodes + edges)`).
+    position: Option<PositionEngine>,
 }
 
 impl Session {
     pub fn new(package: &Package) -> Self {
-        Self { nav: NavSession::new(package.core.clone()), guided: None, tracker: RouteTracker::new(TrackerConfig::default()) }
+        Self { nav: NavSession::new(package.core.clone()), guided: None, tracker: RouteTracker::new(TrackerConfig::default()), position: None }
     }
 
     fn pkg(&self) -> Arc<LoadedPackage> {
@@ -510,6 +513,8 @@ impl Session {
         let fence = self.nav.commit_staged_package()?;
         self.guided = None;
         self.tracker.reset();
+        // Positions and anchors belong to the old graph; the traveller re-fixes.
+        self.position = None;
         Some(fence)
     }
 
@@ -682,6 +687,7 @@ impl Session {
     /// | `search.query` | search request | `{fence, hits}` |
     /// | `track.update` | `{x, y \| lon, lat, level_id?, accuracy_m?}` | progress along the active guidance |
     /// | `track.reset` | — | `{}` |
+    /// | `position.*` | see [`crate::position::call`] | `{estimate, …}` |
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
         let out = match method {
             "session.fence" => self.fence_json(),
@@ -708,6 +714,10 @@ impl Session {
             "track.reset" => {
                 self.tracker.reset();
                 json!({})
+            }
+            method if method.starts_with("position.") => {
+                let engine = self.position.get_or_insert_with(|| PositionEngine::new(self.nav.package().clone(), EngineConfig::default()));
+                crate::position::call(engine, &self.nav, self.guided.as_ref(), method, payload)?
             }
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };
