@@ -160,7 +160,7 @@ object Packages {
 
     /**
      * Copies the fixtures out of the APK (a package is memory-mapped from a
-     * file), replacing any copy older than the installed APK.
+     * file), replacing any copy not stamped with the installed APK's update time.
      */
     private fun installBundled(context: Context): List<File> {
         val names = context.assets.list(FIXTURES).orEmpty().filter { it.endsWith(".knznav") }.sorted()
@@ -168,11 +168,17 @@ object Packages {
         val installed = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
         return names.map { name ->
             val target = File(dir, name)
-            if (!target.exists() || target.lastModified() < installed) {
+            if (!target.exists() || target.lastModified() != installed) {
                 // A unique temp file and an atomic move keep concurrent refreshes from tripping over each other.
                 val tmp = File.createTempFile(name, ".tmp", dir)
-                context.assets.open("$FIXTURES/$name").use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                try {
+                    context.assets.open("$FIXTURES/$name").use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                    // Stamp the copy with the APK's install time so clock changes can't cause recopies or stale copies.
+                    tmp.setLastModified(installed)
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } finally {
+                    tmp.delete()
+                }
             }
             target
         }

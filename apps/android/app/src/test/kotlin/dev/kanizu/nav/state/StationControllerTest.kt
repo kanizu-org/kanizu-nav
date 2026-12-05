@@ -88,10 +88,18 @@ class StationControllerTest {
         repeat(100) { controller.tick(0.25) }
         assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
 
+        val beforeEnd = map.calls.size
         controller.endNav()
         assertEquals(Phase.Browse, controller.state.value.phase)
         assertEquals(1, session.count("route.clear"))
         assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+        // End undoes heading-up even when the map was already in 2D: north, flat, then re-frame.
+        assertEquals(
+            listOf("map.set_mode", "map.fly_to", "map.frame_station"),
+            map.calls.drop(beforeEnd).map { it.first }.filter { it.startsWith("map.") },
+        )
+        assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(0.0, map.last("map.fly_to")!!["tilt_rad"]!!.jsonPrimitive.double, 1e-9)
         // The traveller stays where the walk ended.
         assertEquals(40.0, controller.state.value.here!!.xyz[0], 1e-9)
     }

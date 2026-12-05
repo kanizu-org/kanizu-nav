@@ -632,7 +632,13 @@ impl Map {
                 if values.iter().flatten().any(|v| !v.is_finite()) {
                     return Err(invalid("every value given must be finite"));
                 }
-                self.scene.camera_mut().fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                let camera = self.scene.camera_mut();
+                camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                // Huge finite coordinates would otherwise poison the camera. A bearing-only
+                // call keeps a framing that deliberately aims past the margin.
+                if call.east.is_some() || call.north.is_some() {
+                    camera.clamp_target();
+                }
                 self.view_json()
             }
             "map.labels_catalog" => self.labels_catalog(),
