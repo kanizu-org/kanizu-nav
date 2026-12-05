@@ -78,7 +78,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     switch (a) {
-      case '--url': o.url = need(++i, a).replace(/\/+$/, ''); break;
+      case '--url': o.url = need(++i, a); break;
       case '--start': o.start = true; break;
       case '--server': o.server = need(++i, a); break;
       case '--build': o.build = true; break;
@@ -106,8 +106,46 @@ function parseArgs(argv) {
   if (!['preview', 'dev'].includes(o.server)) throw new Error('--server must be preview or dev');
   if (!['en', 'ja'].includes(o.lang)) throw new Error('--lang must be en or ja');
   if (!/^[a-z0-9][a-z0-9._-]*$/.test(o.bundle)) throw new Error('--bundle must be a lowercase slug');
+  if (o.url != null) o.url = validateUrl(o.url);
+  if (o.url && o.start) throw new Error('--url and --start are mutually exclusive');
+  if (o.scenarios) {
+    if (!o.scenarios.length) throw new Error('--scenarios needs at least one scenario id');
+    const unknown = o.scenarios.filter((id) => !SCENARIOS.some((s) => s.id === id));
+    if (unknown.length) throw new Error(`unknown scenario id(s): ${unknown.join(', ')} (known: ${SCENARIOS.map((s) => s.id).join(', ')})`);
+  }
+  if (o.bundlesDir != null) {
+    if (!o.bundlesDir.trim()) throw new Error('--bundles-dir must not be empty');
+    let st = null;
+    try {
+      st = fs.statSync(o.bundlesDir);
+    } catch {}
+    if (!st?.isDirectory()) throw new Error(`--bundles-dir ${o.bundlesDir} is not an existing directory`);
+  }
+  for (const [flag, file] of [['--out', o.out], ['--md', o.md]]) {
+    if (file == null) continue;
+    if (!file.trim()) throw new Error(`${flag} must not be empty`);
+    let st = null;
+    try {
+      st = fs.statSync(file);
+    } catch {}
+    if (st?.isDirectory()) throw new Error(`${flag} ${file} is a directory; pass a file path`);
+  }
+  if (!Number.isFinite(o.timeout) || o.timeout <= 0) throw new Error('--timeout must be a positive number of milliseconds');
   if (!o.url) o.start = true;
   return o;
+}
+
+function validateUrl(raw) {
+  if (!raw.trim()) throw new Error('--url must not be empty');
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`--url ${raw} is not a valid URL`);
+  }
+  if (!['http:', 'https:'].includes(u.protocol)) throw new Error(`--url must use http: or https: (got ${u.protocol})`);
+  if (u.search || u.hash || raw.includes('?') || raw.includes('#')) throw new Error('--url must not carry a query or hash; the harness sets its own parameters');
+  return (u.origin + u.pathname).replace(/\/+$/, '');
 }
 
 // ───────────────────────────────────────── statistics ─────────────────────────────────────────
@@ -212,6 +250,7 @@ const RX = {
   start: /^(Start|案内開始)$/,
   demoWalk: /^(Demo walk|デモ歩行)$/,
   pause: /^(Pause|一時停止)$/,
+  walkControl: /^(Demo walk|デモ歩行|Pause|一時停止)$/,
   elevatorBlocked: /(Elevator blocked\? Reroute|エレベーターが使えない)/,
   rerouted: /(rerouted|経路に変更しました)/i,
   noRoute: /(No step-free route|段差のない経路がありません|Station staff can help|駅係員がお手伝いします)/,
@@ -358,6 +397,18 @@ async function toggleView(page, to) {
 }
 
 /** Which view the map shows now, or null when the target has no 2D/3D control. */
+/** Guidance progress as a number (scrubber value, else the "i/n" step counter), or null when neither is shown. */
+const walkProgress = (page) =>
+  page.evaluate(() => {
+    const r = document.querySelector('.sn-scrubber__input, input[type="range"][aria-label="Route progress"], input[type="range"][aria-label="経路の進み具合"]');
+    if (r) return Number(r.value);
+    for (const el of document.querySelectorAll('.sn-sub')) {
+      const m = /^(\d+)\/(\d+)$/.exec(el.textContent?.trim() ?? '');
+      if (m) return Number(m[1]);
+    }
+    return null;
+  });
+
 async function currentView(page) {
   const radio = page.getByRole('radio', { name: RX.view3d }).first();
   if (await radio.count()) return (await radio.getAttribute('aria-checked')) === 'true' ? '3d' : '2d';
@@ -428,6 +479,12 @@ class Scenario {
     this.context.setDefaultTimeout(this.opts.timeout);
     await this.context.addInitScript(PROBE);
     if (this.routes) await this.routes(this.context);
+    else if (this.opts.bundle === 'synthetic') {
+      // Hermetic synthetic runs: never auto-preload local-data/ bundles, and no 404 on targets without the endpoint.
+      await this.context.route('**/__demo-bundles/index.json', (route) =>
+        route.fulfill({ status: 200, contentType: 'application/json', body: '{"bundles":[]}' }),
+      );
+    }
     const page = await this.context.newPage();
     page.on('console', (m) => {
       if (m.type() === 'error') this.consoleErrors.push(m.text().slice(0, 300));
@@ -683,7 +740,8 @@ const SCENARIOS = [
         const start = await find(page.getByRole('button', { name: RX.start }), 2500);
         if (!start) skip('no Start button');
         await start.click();
-        if (!(await find(page.getByRole('button', { name: RX.demoWalk }), 4000))) throw new Error('guidance sheet did not open');
+        const ctl = await find(page.getByRole('button', { name: RX.walkControl }), 4000);
+        if (!ctl && (await walkProgress(page)) == null) throw new Error('guidance sheet did not open');
         navOn = true;
       });
       const reroute = async () => {
@@ -704,10 +762,18 @@ const SCENARIOS = [
         return notice ? (await notice.innerText()).trim().replace(/\s+/g, ' ').slice(0, 80) : 'went straight to no-route';
       });
       await s.check('Demo Walk runs for 3 s, then rewinds', async () => {
+        // Pre-#19: a Demo walk button on the guidance sheet. Post-#19: the walk may already be running
+        // (Pause shown) or auto-walk with the player controls in the menu — then require visible progress.
         const walk = await find(page.getByRole('button', { name: RX.demoWalk }), 1500);
-        if (!walk) skip('no Demo walk control (guidance ended)');
-        await walk.click();
+        const running = walk ? null : await find(page.getByRole('button', { name: RX.pause }), 500);
+        const before = await walkProgress(page);
+        if (!walk && !running && before == null) skip('no Demo walk control or walk progress (guidance ended)');
+        if (walk) await walk.click();
         await page.waitForTimeout(3000);
+        if (!walk && !running) {
+          const after = await walkProgress(page);
+          if (after == null || !(after > before)) throw new Error(`auto-walk progress did not advance (${before} → ${after})`);
+        }
         const pause = await find(page.getByRole('button', { name: RX.pause }), 500);
         if (pause) await pause.click();
         // Tapping the first step rewinds guidance, so the remaining elevator steps can be rerouted again.
@@ -718,7 +784,8 @@ const SCENARIOS = [
           await first.click();
           await nextPaint(page);
         }
-        return pause ? 'walked, paused, rewound' : 'walked to the end';
+        const how = walk ? 'walked' : running ? 'already walking' : 'auto-walk advanced';
+        return pause ? `${how}, paused, rewound` : `${how} to the end`;
       });
       await s.check('reroute until no elevator is left → NoRouteCard, never stairs', async () => {
         if (!navOn) skip('guidance not running');
@@ -1120,7 +1187,7 @@ const SCENARIOS = [
     name: 'Multi-station package switching & mid-flight cancellation',
     async run(s) {
       const dir = s.opts.bundlesDir ? path.resolve(s.opts.bundlesDir) : null;
-      const bundles = dir && fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /^[a-z0-9][a-z0-9._-]*\.knznav$/.test(f)).sort() : [];
+      const bundles = dir ? fs.readdirSync(dir).filter((f) => /^[a-z0-9][a-z0-9._-]*\.knznav$/.test(f) && fs.statSync(path.join(dir, f)).isFile()).sort() : [];
       if (dir && !bundles.length) s.note(`--bundles-dir has no *.knznav files; using the synthetic fallback`);
       if (bundles.length) {
         // Serve the local bundles to the page without copying them: the app's own discovery endpoint.
@@ -1399,7 +1466,7 @@ async function waitForHttp(url, ms, child) {
   throw new Error(`server did not answer at ${url} within ${ms} ms`);
 }
 
-async function startServer(o, dir) {
+async function startServer(o, dir, onSpawn) {
   const viteJs = path.join(dir, 'node_modules', 'vite', 'bin', 'vite.js');
   if (!fs.existsSync(viteJs)) throw new Error(`${dir} has no node_modules/vite — run npm install there first.`);
   if (o.server === 'preview' && (o.build || !fs.existsSync(path.join(dir, 'dist', 'index.html')))) {
@@ -1415,8 +1482,10 @@ async function startServer(o, dir) {
   child.stdout.on('data', (d) => (out = (out + d).slice(-4000)));
   child.stderr.on('data', (d) => (out = (out + d).slice(-4000)));
   const url = `http://127.0.0.1:${port}`;
+  let stopped = false;
   const stop = () => {
-    if (child.exitCode != null || child.killed) return;
+    if (stopped || child.exitCode != null) return;
+    stopped = true;
     try {
       process.kill(-child.pid, 'SIGTERM');
     } catch {
@@ -1425,6 +1494,7 @@ async function startServer(o, dir) {
       } catch {}
     }
   };
+  onSpawn?.(stop);
   try {
     await waitForHttp(url + '/', 60000, child);
   } catch (e) {
@@ -1578,33 +1648,45 @@ async function runCompare(o) {
   const B = validateCard(JSON.parse(fs.readFileSync(fb, 'utf8')), fb);
   const md = compareMarkdown(A, B, path.basename(fa), path.basename(fb));
   console.log(md);
-  if (o.md) fs.writeFileSync(o.md, md + '\n');
+  if (o.md) writeFileMkdir(o.md, md + '\n');
+}
+
+function writeFileMkdir(file, text) {
+  fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+  fs.writeFileSync(file, text);
 }
 
 async function runBench(o) {
   const vp = VIEWPORTS[o.viewport];
   const selected = o.scenarios ? SCENARIOS.filter((s) => o.scenarios.includes(s.id)) : SCENARIOS;
-  if (o.scenarios) {
-    const unknown = o.scenarios.filter((id) => !SCENARIOS.some((s) => s.id === id));
-    if (unknown.length) throw new Error(`unknown scenario id(s): ${unknown.join(', ')}`);
-  }
   const targetDir = o.start ? resolveTargetDir(o) : o.targetDir ? path.resolve(o.targetDir) : APP_DIR;
   const pw = await loadPlaywright(o, targetDir);
   log(`playwright: ${pw.from}`);
 
-  let server = null;
-  const cleanup = () => server?.stop();
-  for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => (cleanup(), process.exit(130)));
+  // Registered by startServer right after spawn, so a signal during startup still kills vite.
+  let stopServer = null;
+  let browser;
+  const cleanup = () => stopServer?.();
+  for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    process.on(sig, async () => {
+      if (signalExitCode != null) return;
+      // Sticky: the main flow may unwind (and try to exit) while browser.close() is pending.
+      signalExitCode = code;
+      await browser?.close().catch(() => {});
+      cleanup();
+      process.exit(code);
+    });
+  }
   process.on('exit', cleanup);
 
-  let browser;
+  let server = null;
   try {
-    if (o.start) server = await startServer(o, targetDir);
+    if (o.start) server = await startServer(o, targetDir, (stop) => (stopServer = stop));
     const baseUrl = o.url ?? server.url;
     const args = ['--enable-precise-memory-info', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--ignore-gpu-blocklist'];
     args.push(...(o.gpu ? ['--enable-gpu-rasterization'] : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']));
     try {
-      browser = await pw.chromium.launch({ headless: !o.headed, args });
+      browser = await pw.chromium.launch({ headless: !o.headed, args, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false });
     } catch (e) {
       throw new Error(`${e.message.split('\n')[0]}\nInstall the browser with: npx playwright install chromium`);
     }
@@ -1653,17 +1735,19 @@ async function runBench(o) {
     const md = scorecardMarkdown(card);
     console.log(md);
     if (o.out) {
-      fs.mkdirSync(path.dirname(path.resolve(o.out)), { recursive: true });
-      fs.writeFileSync(o.out, JSON.stringify(card, null, 2) + '\n');
+      writeFileMkdir(o.out, JSON.stringify(card, null, 2) + '\n');
       log(`scorecard → ${o.out}`);
     }
-    if (o.md) fs.writeFileSync(o.md, md + '\n');
+    if (o.md) writeFileMkdir(o.md, md + '\n');
     return card.summary.failed ? 1 : 0;
   } finally {
     await browser?.close().catch(() => {});
     cleanup();
   }
 }
+
+/** Set once SIGINT/SIGTERM arrives; overrides whatever exit code the unwinding main flow reaches. */
+let signalExitCode = null;
 
 async function main() {
   let o;
@@ -1685,9 +1769,9 @@ async function main() {
 }
 
 main().then(
-  (code) => process.exit(code),
+  (code) => process.exit(signalExitCode ?? code),
   (e) => {
-    log(e?.stack ?? String(e));
-    process.exit(1);
+    if (signalExitCode == null) log(e?.stack ?? String(e));
+    process.exit(signalExitCode ?? 1);
   },
 );
