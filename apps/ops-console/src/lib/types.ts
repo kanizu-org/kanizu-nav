@@ -4,6 +4,21 @@
  * the upstream `v0200` wire format, which never leaves the gateway.
  */
 
+/** `GET /api/session`: how this console reaches a gateway, if it does. */
+export type ConsoleConnection =
+  | { mode: 'preview' }
+  | {
+      mode: 'live';
+      /** `host:port` of the gateway, for display. */
+      gateway: string;
+      /** `server`: the console holds the token. `operator`: each operator signs in. */
+      auth: 'server' | 'operator';
+      signed_in: boolean;
+    };
+
+/** `ok` normal, `warn` caution or last-known-good, `danger` stop or out, `off` nothing to report. */
+export type Tone = 'ok' | 'warn' | 'danger' | 'off';
+
 export interface L10n {
   ja: string;
   en: string;

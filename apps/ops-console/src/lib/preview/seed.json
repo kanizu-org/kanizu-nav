@@ -1,22 +1,22 @@
 {
- "captured_at_ms": 1796435582491,
+ "captured_at_ms": 1796438296330,
  "session": {
   "actor": "demo-operator",
   "signing_key": {
    "algorithm": "ed25519",
-   "key_id": "f9e4ba1af14ea5e8",
-   "public_key": "b08ffbfe0938d8851af8965038d9a156eab7d80bba9ceffc3cace3838bb36829"
+   "key_id": "168e5ee22df9afff",
+   "public_key": "7a6891c299775c54cb860dacf955a197bacedb6f8d4c693282f9be0c8e9e5b43"
   }
  },
  "stations": {
   "catalog": {
    "error": null,
-   "etag": "\"e4c8e9cebe127a6fa8a964dfb115847d68b1b47e5594c1d90e523689b7b292ed\"",
-   "generated_at": "2026-12-05T01:53:01Z",
+   "etag": "\"d33edea9436a22b95f04433b39100846e81b8bbc5cc9fdf04be7a9db786eb582\"",
+   "generated_at": "2026-12-05T02:38:15Z",
    "key": {
     "algorithm": "ed25519",
-    "key_id": "f9e4ba1af14ea5e8",
-    "public_key": "b08ffbfe0938d8851af8965038d9a156eab7d80bba9ceffc3cace3838bb36829"
+    "key_id": "168e5ee22df9afff",
+    "public_key": "7a6891c299775c54cb860dacf955a197bacedb6f8d4c693282f9be0c8e9e5b43"
    },
    "published": true,
    "signature_valid": true,
@@ -29,23 +29,23 @@
      "control_points": 6,
      "max_residual_m": 0.6052991883621953,
      "rms_m": 0.42615630299300505,
-     "saved_at_ms": 1796435581866,
+     "saved_at_ms": 1796438295938,
      "saved_by": "demo-operator",
      "version": 1
     },
-    "last_known_good_at_ms": 1796435581866,
+    "last_known_good_at_ms": 1796438295938,
     "publication": {
      "actor": "demo-operator",
      "alignment_rms_m": 0.42615630299300505,
      "alignment_version": 1,
-     "directory_sha256": "a19aa90831235a66c6f398c4a57616d4cfd1ec0574a7e6a0a6a35f9b3a7fb602",
+     "directory_sha256": "16e7dde7154b55814a841dc30650e7f4a9d74235528490956f3766ad0888ea6e",
      "facility_count": 10,
      "package_sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
-     "published_at_ms": 1796435581866,
+     "published_at_ms": 1796438295938,
      "snap_audit": [],
      "station_id": "aoba-north",
      "store_count": 3,
-     "upstream_as_of_ms": 1796435581866,
+     "upstream_as_of_ms": 1796438295938,
      "upstream_stale": false,
      "warnings": [
       "floor code F1 is not in the station's floor map; matched 1F by name",
@@ -53,7 +53,7 @@
      ]
     },
     "station": {
-     "created_at_ms": 1796435581866,
+     "created_at_ms": 1796438295938,
      "fare_zone_map": {},
      "floor_map": {},
      "id": "aoba-north",
@@ -75,19 +75,19 @@
       ],
       "content_hash": "sha256:b08a5827a7dc9c840ee8a282425ca9f709ac88b31dd59fc2acc41e586e86c27b",
       "generated_at": "2030-01-01T00:00:00Z",
-      "ingested_at_ms": 1796435581866,
+      "ingested_at_ms": 1796438295938,
       "schema_version": "1.1",
       "sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
       "size_bytes": 5123
      },
-     "updated_at_ms": 1796435581866
+     "updated_at_ms": 1796438295938
     },
     "upstream": {
      "consecutive_failures": 0,
-     "last_attempt_at_ms": 1796435581866,
+     "last_attempt_at_ms": 1796438295938,
      "last_error": null,
      "last_error_message": null,
-     "last_success_at_ms": 1796435581866,
+     "last_success_at_ms": 1796438295938,
      "status": "ok"
     },
     "upstream_provider": "v0200"
@@ -98,19 +98,19 @@
      "control_points": 7,
      "max_residual_m": 0.2108593710353692,
      "rms_m": 0.15670797547785031,
-     "saved_at_ms": 1796435581850,
+     "saved_at_ms": 1796438295922,
      "saved_by": "demo-operator",
      "version": 1
     },
-    "last_known_good_at_ms": 1796435581850,
+    "last_known_good_at_ms": 1796438295922,
     "publication": {
      "actor": "demo-operator",
      "alignment_rms_m": 0.15670797547785031,
      "alignment_version": 1,
-     "directory_sha256": "2c5fb314cfd45419809b0d276414c7f74b2f664be791415e5d7ed1cda173cbc7",
+     "directory_sha256": "9014a9a56c71cba5a884c86665a11e70f659f0f360a345bb4b41b6a7f6f144b8",
      "facility_count": 18,
      "package_sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
-     "published_at_ms": 1796435581850,
+     "published_at_ms": 1796438295922,
      "snap_audit": [
       {
        "distance_m": 1.267,
@@ -150,7 +150,7 @@
        "entity_id": "SHP-9001",
        "floor_code": "F1",
        "level_id": "level-1f",
-       "name": "Ekinaka Deli",
+       "name": "Concourse Deli",
        "outcome": "snapped",
        "precision_m": 1,
        "rflag": 2,
@@ -170,7 +170,7 @@
      ],
      "station_id": "sakuramachi-central",
      "store_count": 7,
-     "upstream_as_of_ms": 1796435581850,
+     "upstream_as_of_ms": 1796438295922,
      "upstream_stale": false,
      "warnings": [
       "1 record(s) have a floor code that maps to no level",
@@ -178,7 +178,7 @@
      ]
     },
     "station": {
-     "created_at_ms": 1796435581849,
+     "created_at_ms": 1796438295921,
      "fare_zone_map": {
       "2": "zone-b"
      },
@@ -206,19 +206,19 @@
       ],
       "content_hash": "sha256:96fc3cc78f4a64bbed8ccdbe7a500234ea04f540ff82518551a2bd6b25c3d377",
       "generated_at": "2029-12-31T00:00:00Z",
-      "ingested_at_ms": 1796435581849,
+      "ingested_at_ms": 1796438295921,
       "schema_version": "1.1",
       "sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
       "size_bytes": 14335
      },
-     "updated_at_ms": 1796435581850
+     "updated_at_ms": 1796438295922
     },
     "upstream": {
      "consecutive_failures": 0,
-     "last_attempt_at_ms": 1796435581850,
+     "last_attempt_at_ms": 1796438295922,
      "last_error": null,
      "last_error_message": null,
-     "last_success_at_ms": 1796435581850,
+     "last_success_at_ms": 1796438295922,
      "status": "ok"
     },
     "upstream_provider": "v0200"
@@ -232,7 +232,7 @@
     "control_points": 6,
     "max_residual_m": 0.6052991883621953,
     "rms_m": 0.42615630299300505,
-    "saved_at_ms": 1796435581866,
+    "saved_at_ms": 1796438295938,
     "saved_by": "demo-operator",
     "version": 1
    },
@@ -278,7 +278,7 @@
      "to_floor": "2F"
     }
    ],
-   "last_known_good_at_ms": 1796435581866,
+   "last_known_good_at_ms": 1796438295938,
    "levels": [
     {
      "level_id": "level-1",
@@ -295,14 +295,14 @@
     "actor": "demo-operator",
     "alignment_rms_m": 0.42615630299300505,
     "alignment_version": 1,
-    "directory_sha256": "a19aa90831235a66c6f398c4a57616d4cfd1ec0574a7e6a0a6a35f9b3a7fb602",
+    "directory_sha256": "16e7dde7154b55814a841dc30650e7f4a9d74235528490956f3766ad0888ea6e",
     "facility_count": 10,
     "package_sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
-    "published_at_ms": 1796435581866,
+    "published_at_ms": 1796438295938,
     "snap_audit": [],
     "station_id": "aoba-north",
     "store_count": 3,
-    "upstream_as_of_ms": 1796435581866,
+    "upstream_as_of_ms": 1796438295938,
     "upstream_stale": false,
     "warnings": [
      "floor code F1 is not in the station's floor map; matched 1F by name",
@@ -310,7 +310,7 @@
     ]
    },
    "station": {
-    "created_at_ms": 1796435581866,
+    "created_at_ms": 1796438295938,
     "fare_zone_map": {},
     "floor_map": {},
     "id": "aoba-north",
@@ -332,19 +332,19 @@
      ],
      "content_hash": "sha256:b08a5827a7dc9c840ee8a282425ca9f709ac88b31dd59fc2acc41e586e86c27b",
      "generated_at": "2030-01-01T00:00:00Z",
-     "ingested_at_ms": 1796435581866,
+     "ingested_at_ms": 1796438295938,
      "schema_version": "1.1",
      "sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
      "size_bytes": 5123
     },
-    "updated_at_ms": 1796435581866
+    "updated_at_ms": 1796438295938
    },
    "upstream": {
     "consecutive_failures": 0,
-    "last_attempt_at_ms": 1796435581866,
+    "last_attempt_at_ms": 1796438295938,
     "last_error": null,
     "last_error_message": null,
-    "last_success_at_ms": 1796435581866,
+    "last_success_at_ms": 1796438295938,
     "status": "ok"
    },
    "upstream_provider": "v0200"
@@ -355,7 +355,7 @@
     "control_points": 7,
     "max_residual_m": 0.2108593710353692,
     "rms_m": 0.15670797547785031,
-    "saved_at_ms": 1796435581850,
+    "saved_at_ms": 1796438295922,
     "saved_by": "demo-operator",
     "version": 1
    },
@@ -417,7 +417,7 @@
      "to_floor": "1F"
     }
    ],
-   "last_known_good_at_ms": 1796435581850,
+   "last_known_good_at_ms": 1796438295922,
    "levels": [
     {
      "level_id": "level-2f",
@@ -444,10 +444,10 @@
     "actor": "demo-operator",
     "alignment_rms_m": 0.15670797547785031,
     "alignment_version": 1,
-    "directory_sha256": "2c5fb314cfd45419809b0d276414c7f74b2f664be791415e5d7ed1cda173cbc7",
+    "directory_sha256": "9014a9a56c71cba5a884c86665a11e70f659f0f360a345bb4b41b6a7f6f144b8",
     "facility_count": 18,
     "package_sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
-    "published_at_ms": 1796435581850,
+    "published_at_ms": 1796438295922,
     "snap_audit": [
      {
       "distance_m": 1.267,
@@ -487,7 +487,7 @@
       "entity_id": "SHP-9001",
       "floor_code": "F1",
       "level_id": "level-1f",
-      "name": "Ekinaka Deli",
+      "name": "Concourse Deli",
       "outcome": "snapped",
       "precision_m": 1,
       "rflag": 2,
@@ -507,7 +507,7 @@
     ],
     "station_id": "sakuramachi-central",
     "store_count": 7,
-    "upstream_as_of_ms": 1796435581850,
+    "upstream_as_of_ms": 1796438295922,
     "upstream_stale": false,
     "warnings": [
      "1 record(s) have a floor code that maps to no level",
@@ -515,7 +515,7 @@
     ]
    },
    "station": {
-    "created_at_ms": 1796435581849,
+    "created_at_ms": 1796438295921,
     "fare_zone_map": {
      "2": "zone-b"
     },
@@ -543,19 +543,19 @@
      ],
      "content_hash": "sha256:96fc3cc78f4a64bbed8ccdbe7a500234ea04f540ff82518551a2bd6b25c3d377",
      "generated_at": "2029-12-31T00:00:00Z",
-     "ingested_at_ms": 1796435581849,
+     "ingested_at_ms": 1796438295921,
      "schema_version": "1.1",
      "sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
      "size_bytes": 14335
     },
-    "updated_at_ms": 1796435581850
+    "updated_at_ms": 1796438295922
    },
    "upstream": {
     "consecutive_failures": 0,
-    "last_attempt_at_ms": 1796435581850,
+    "last_attempt_at_ms": 1796438295922,
     "last_error": null,
     "last_error_message": null,
-    "last_success_at_ms": 1796435581850,
+    "last_success_at_ms": 1796438295922,
     "status": "ok"
    },
    "upstream_provider": "v0200"
@@ -777,7 +777,7 @@
      "ty_m": 4.966554852579273
     },
     "rms_m": 0.42615630299300505,
-    "saved_at_ms": 1796435581866,
+    "saved_at_ms": 1796438295938,
     "saved_by": "demo-operator",
     "station_id": "aoba-north",
     "version": 1
@@ -1061,7 +1061,7 @@
      "ty_m": -2.0751374769593283
     },
     "rms_m": 0.15670797547785031,
-    "saved_at_ms": 1796435581850,
+    "saved_at_ms": 1796438295922,
     "saved_by": "demo-operator",
     "station_id": "sakuramachi-central",
     "version": 1
@@ -1105,7 +1105,7 @@
      "entity_id": "SHP-9001",
      "floor_code": "F1",
      "level_id": "level-1f",
-     "name": "Ekinaka Deli",
+     "name": "Concourse Deli",
      "outcome": "snapped",
      "precision_m": 1,
      "rflag": 2,
@@ -1133,9 +1133,9 @@
     "asset_id": "ev-b",
     "cleared_at_ms": null,
     "cleared_by": null,
-    "created_at_ms": 1796435581864,
-    "expires_at_ms": 1796457181864,
-    "id": "ovr-5ad37012957d",
+    "created_at_ms": 1796438295937,
+    "expires_at_ms": 1796459895937,
+    "id": "ovr-e4ad37fbf6e4",
     "kind": "outage",
     "reason": "Door sensor fault reported by station staff",
     "station_id": "sakuramachi-central",
@@ -1147,8 +1147,8 @@
   "aoba-north": {
    "schema_version": 1,
    "station_id": "aoba-north",
-   "generated_at": "2026-12-05T01:53:01Z",
-   "valid_until": "2026-12-05T01:58:01Z",
+   "generated_at": "2026-12-05T02:38:15Z",
+   "valid_until": "2026-12-05T02:43:15Z",
    "outages": [],
    "directions": [],
    "congestion": [],
@@ -1190,21 +1190,21 @@
    ],
    "upstream": {
     "banners": "live",
-    "as_of": "2026-12-05T01:53:01Z"
+    "as_of": "2026-12-05T02:38:15Z"
    }
   },
   "sakuramachi-central": {
    "schema_version": 1,
    "station_id": "sakuramachi-central",
-   "generated_at": "2026-12-05T01:53:01Z",
-   "valid_until": "2026-12-05T01:58:01Z",
+   "generated_at": "2026-12-05T02:38:15Z",
+   "valid_until": "2026-12-05T02:43:15Z",
    "outages": [
     {
      "asset_id": "ev-b",
      "status": "out_of_service",
      "reason": "Door sensor fault reported by station staff",
-     "since": "2026-12-05T01:53:01Z",
-     "until": "2026-12-05T07:53:01Z",
+     "since": "2026-12-05T02:38:15Z",
+     "until": "2026-12-05T08:38:15Z",
      "source": "ops_override"
     }
    ],
@@ -1248,7 +1248,7 @@
    ],
    "upstream": {
     "banners": "live",
-    "as_of": "2026-12-05T01:53:01Z"
+    "as_of": "2026-12-05T02:38:15Z"
    }
   }
  },
@@ -1256,10 +1256,10 @@
   {
    "action": "publish.succeeded",
    "actor": "demo-operator",
-   "at_ms": 1796435581871,
+   "at_ms": 1796438295946,
    "detail": {
     "alignment_version": 1,
-    "directory_sha256": "a19aa90831235a66c6f398c4a57616d4cfd1ec0574a7e6a0a6a35f9b3a7fb602",
+    "directory_sha256": "16e7dde7154b55814a841dc30650e7f4a9d74235528490956f3766ad0888ea6e",
     "facilities": 10,
     "package_sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
     "rms_mm": 426,
@@ -1267,64 +1267,64 @@
     "stores": 3,
     "upstream": "live"
    },
-   "hash": "3dabf29a7209ac8004f8d488ad01bcb421eadd4246a212feeb73eb08d7a4f773",
-   "prev_hash": "93c95b6c6e9fc9a3aaaa7e4577ad1d8648e9108b657c2336f95497e1848a3b70",
+   "hash": "4983cad54f47d955d76221b92dae160d06dc2f8ead33c91f0b2dfbae8fae6970",
+   "prev_hash": "bf13ac162ab9a26594f4e4d0df51f574edb8c1143ba6a20e66418376ca432be8",
    "seq": 8,
    "station_id": "aoba-north"
   },
   {
    "action": "alignment.saved",
    "actor": "demo-operator",
-   "at_ms": 1796435581866,
+   "at_ms": 1796438295938,
    "detail": {
     "max_residual_mm": 605,
     "points": 6,
     "rms_mm": 426,
     "version": 1
    },
-   "hash": "93c95b6c6e9fc9a3aaaa7e4577ad1d8648e9108b657c2336f95497e1848a3b70",
-   "prev_hash": "167380de5cecad9fb10c6c1908c786f0aee59843e1526ba67df240857d5331d3",
+   "hash": "bf13ac162ab9a26594f4e4d0df51f574edb8c1143ba6a20e66418376ca432be8",
+   "prev_hash": "0b3ba8f62d3d37b4fc526d1ce20f6e0429666e0eaff8698d7ab02c03753ad2f4",
    "seq": 7,
    "station_id": "aoba-north"
   },
   {
    "action": "package.ingested",
    "actor": "demo-operator",
-   "at_ms": 1796435581866,
+   "at_ms": 1796438295938,
    "detail": {
     "replaces": null,
     "sha256": "469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66",
     "size_bytes": 5123
    },
-   "hash": "167380de5cecad9fb10c6c1908c786f0aee59843e1526ba67df240857d5331d3",
-   "prev_hash": "81080289b6e042dceee020c6a1d31a286fd12be7e48104fcdc88a0155e630629",
+   "hash": "0b3ba8f62d3d37b4fc526d1ce20f6e0429666e0eaff8698d7ab02c03753ad2f4",
+   "prev_hash": "767991e80bd476c3eb3efb83051c9de06a921910e7ccde26680b9303b09af210",
    "seq": 6,
    "station_id": "aoba-north"
   },
   {
    "action": "override.created",
    "actor": "demo-operator",
-   "at_ms": 1796435581864,
+   "at_ms": 1796438295937,
    "detail": {
     "asset_id": "ev-b",
     "kind": "outage",
-    "override_id": "ovr-5ad37012957d",
+    "override_id": "ovr-e4ad37fbf6e4",
     "reason": "Door sensor fault reported by station staff",
     "status": "out_of_service",
     "ttl_seconds": 21600
    },
-   "hash": "81080289b6e042dceee020c6a1d31a286fd12be7e48104fcdc88a0155e630629",
-   "prev_hash": "7ca5c60b51be367f2caea5a987e8540eddc5c5ae3386f8353df15034bba57ccc",
+   "hash": "767991e80bd476c3eb3efb83051c9de06a921910e7ccde26680b9303b09af210",
+   "prev_hash": "836663048d7a4191321495b71aee86f4b66a2409dd7b83d25c0261672ec8dc01",
    "seq": 5,
    "station_id": "sakuramachi-central"
   },
   {
    "action": "publish.succeeded",
    "actor": "demo-operator",
-   "at_ms": 1796435581858,
+   "at_ms": 1796438295931,
    "detail": {
     "alignment_version": 1,
-    "directory_sha256": "2c5fb314cfd45419809b0d276414c7f74b2f664be791415e5d7ed1cda173cbc7",
+    "directory_sha256": "9014a9a56c71cba5a884c86665a11e70f659f0f360a345bb4b41b6a7f6f144b8",
     "facilities": 18,
     "package_sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
     "rms_mm": 157,
@@ -1332,57 +1332,57 @@
     "stores": 7,
     "upstream": "live"
    },
-   "hash": "7ca5c60b51be367f2caea5a987e8540eddc5c5ae3386f8353df15034bba57ccc",
-   "prev_hash": "bb00b6437fd7a33722af7838c907c2823e7b9d0cc81d845765fc420129f2048f",
+   "hash": "836663048d7a4191321495b71aee86f4b66a2409dd7b83d25c0261672ec8dc01",
+   "prev_hash": "2fce67c2b39f1a9be0a32ad5bc3c19dce647905b95434d53b405c975434e4ecb",
    "seq": 4,
    "station_id": "sakuramachi-central"
   },
   {
    "action": "alignment.saved",
    "actor": "demo-operator",
-   "at_ms": 1796435581850,
+   "at_ms": 1796438295922,
    "detail": {
     "max_residual_mm": 211,
     "points": 7,
     "rms_mm": 157,
     "version": 1
    },
-   "hash": "bb00b6437fd7a33722af7838c907c2823e7b9d0cc81d845765fc420129f2048f",
-   "prev_hash": "62b22ea409f369c2f4afcc8128ca700b3f4b16f8342949b24c79109071a0b8e6",
+   "hash": "2fce67c2b39f1a9be0a32ad5bc3c19dce647905b95434d53b405c975434e4ecb",
+   "prev_hash": "68b78ac27069c10dc799456ea3ba7a616a34ab0e373489410f0ab36099e0c837",
    "seq": 3,
    "station_id": "sakuramachi-central"
   },
   {
    "action": "station.maps_updated",
    "actor": "demo-operator",
-   "at_ms": 1796435581850,
+   "at_ms": 1796438295922,
    "detail": {
     "fare_zones": 1,
     "floor_codes": 3
    },
-   "hash": "62b22ea409f369c2f4afcc8128ca700b3f4b16f8342949b24c79109071a0b8e6",
-   "prev_hash": "5fc6181f2da75db6cbb513b39784792950a131f5ca499ddbfad75810eba93925",
+   "hash": "68b78ac27069c10dc799456ea3ba7a616a34ab0e373489410f0ab36099e0c837",
+   "prev_hash": "4dd89572920ed61cce4652ca35e1199bd622211e5252fceeba32a7e3e6ed4176",
    "seq": 2,
    "station_id": "sakuramachi-central"
   },
   {
    "action": "package.ingested",
    "actor": "demo-operator",
-   "at_ms": 1796435581850,
+   "at_ms": 1796438295922,
    "detail": {
     "replaces": null,
     "sha256": "a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868",
     "size_bytes": 14335
    },
-   "hash": "5fc6181f2da75db6cbb513b39784792950a131f5ca499ddbfad75810eba93925",
+   "hash": "4dd89572920ed61cce4652ca35e1199bd622211e5252fceeba32a7e3e6ed4176",
    "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
    "seq": 1,
    "station_id": "sakuramachi-central"
   }
  ],
  "catalog": {
-  "text": "{\n  \"catalog\": {\n    \"generated_at\": \"2026-12-05T01:53:01Z\",\n    \"schema_version\": 1,\n    \"stations\": [\n      {\n        \"anchor_e7\": [\n          100200000,\n          450000000\n        ],\n        \"bounds_e7\": [\n          100199836,\n          449999898,\n          100205302,\n          450002854\n        ],\n        \"directory_url\": \"stations/aoba-north/directory.json\",\n        \"name\": {\n          \"en\": \"Aoba North\",\n          \"ja\": \"青葉北\"\n        },\n        \"overlay_url\": \"stations/aoba-north/overlay.json\",\n        \"package\": {\n          \"content_hash\": \"sha256:b08a5827a7dc9c840ee8a282425ca9f709ac88b31dd59fc2acc41e586e86c27b\",\n          \"generated_at\": \"2030-01-01T00:00:00Z\",\n          \"schema_version\": \"1.1\",\n          \"sha256\": \"469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66\",\n          \"size_bytes\": 5123,\n          \"url\": \"packages/469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66.knznav\"\n        },\n        \"published_at\": \"2026-12-05T01:53:01Z\",\n        \"station_id\": \"aoba-north\"\n      },\n      {\n        \"anchor_e7\": [\n          100000000,\n          450000000\n        ],\n        \"bounds_e7\": [\n          100000000,\n          449996401,\n          100015219,\n          450002699\n        ],\n        \"directory_url\": \"stations/sakuramachi-central/directory.json\",\n        \"name\": {\n          \"en\": \"Sakuramachi Central\",\n          \"ja\": \"桜町中央\"\n        },\n        \"overlay_url\": \"stations/sakuramachi-central/overlay.json\",\n        \"package\": {\n          \"content_hash\": \"sha256:96fc3cc78f4a64bbed8ccdbe7a500234ea04f540ff82518551a2bd6b25c3d377\",\n          \"generated_at\": \"2029-12-31T00:00:00Z\",\n          \"schema_version\": \"1.1\",\n          \"sha256\": \"a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868\",\n          \"size_bytes\": 14335,\n          \"url\": \"packages/a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868.knznav\"\n        },\n        \"published_at\": \"2026-12-05T01:53:01Z\",\n        \"station_id\": \"sakuramachi-central\"\n      }\n    ]\n  },\n  \"signature\": {\n    \"algorithm\": \"ed25519\",\n    \"key_id\": \"f9e4ba1af14ea5e8\",\n    \"value\": \"1c03999c8e16c6093195fbc2076412cc3b9365191f6b9b69cc34eeb2b6e7c9d6187c3c46d7a2fe640c8fc2168eb7746e4a0f79c196c44a45f546fa53e77c3e03\"\n  }\n}",
-  "etag": "\"e4c8e9cebe127a6fa8a964dfb115847d68b1b47e5594c1d90e523689b7b292ed\"",
+  "text": "{\n  \"catalog\": {\n    \"generated_at\": \"2026-12-05T02:38:15Z\",\n    \"schema_version\": 1,\n    \"stations\": [\n      {\n        \"anchor_e7\": [\n          100200000,\n          450000000\n        ],\n        \"bounds_e7\": [\n          100199836,\n          449999898,\n          100205302,\n          450002854\n        ],\n        \"directory_url\": \"stations/aoba-north/directory.json\",\n        \"name\": {\n          \"en\": \"Aoba North\",\n          \"ja\": \"青葉北\"\n        },\n        \"overlay_url\": \"stations/aoba-north/overlay.json\",\n        \"package\": {\n          \"content_hash\": \"sha256:b08a5827a7dc9c840ee8a282425ca9f709ac88b31dd59fc2acc41e586e86c27b\",\n          \"generated_at\": \"2030-01-01T00:00:00Z\",\n          \"schema_version\": \"1.1\",\n          \"sha256\": \"469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66\",\n          \"size_bytes\": 5123,\n          \"url\": \"packages/469be62b4d8628cba7025cc62092f2cba4877e656af6829710ddf62bff77ab66.knznav\"\n        },\n        \"published_at\": \"2026-12-05T02:38:15Z\",\n        \"station_id\": \"aoba-north\"\n      },\n      {\n        \"anchor_e7\": [\n          100000000,\n          450000000\n        ],\n        \"bounds_e7\": [\n          100000000,\n          449996401,\n          100015219,\n          450002699\n        ],\n        \"directory_url\": \"stations/sakuramachi-central/directory.json\",\n        \"name\": {\n          \"en\": \"Sakuramachi Central\",\n          \"ja\": \"桜町中央\"\n        },\n        \"overlay_url\": \"stations/sakuramachi-central/overlay.json\",\n        \"package\": {\n          \"content_hash\": \"sha256:96fc3cc78f4a64bbed8ccdbe7a500234ea04f540ff82518551a2bd6b25c3d377\",\n          \"generated_at\": \"2029-12-31T00:00:00Z\",\n          \"schema_version\": \"1.1\",\n          \"sha256\": \"a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868\",\n          \"size_bytes\": 14335,\n          \"url\": \"packages/a3385a38b8bf533485821eb08fd23992d173ea661f8fd84a0d1fcc2b79285868.knznav\"\n        },\n        \"published_at\": \"2026-12-05T02:38:15Z\",\n        \"station_id\": \"sakuramachi-central\"\n      }\n    ]\n  },\n  \"signature\": {\n    \"algorithm\": \"ed25519\",\n    \"key_id\": \"168e5ee22df9afff\",\n    \"value\": \"641572499ccb73a6d8b6dfea181e4ae91d7cbfbe611ad0f6c2c14d1f806b8c8f159e71dd6b1a7234d95eafa8e6613bb93c2b0e1e610d2ec7fb0d7f096e459204\"\n  }\n}",
+  "etag": "\"d33edea9436a22b95f04433b39100846e81b8bbc5cc9fdf04be7a9db786eb582\"",
   "cacheControl": "public, max-age=60, stale-while-revalidate=300, stale-if-error=86400"
  }
 }

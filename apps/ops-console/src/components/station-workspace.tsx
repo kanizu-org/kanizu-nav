@@ -2,17 +2,19 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 
-import { ago, fareFlag, signed } from '@/lib/format';
+import { ago, metres, signed } from '@/lib/format';
 import { GatewayError } from '@/lib/gateway';
-import { MIN_CONTROL_POINTS } from '@/lib/helmert';
+import type { StringKey } from '@/lib/strings';
 import type { AlignmentReport, ControlPoint, SnapAuditRow, SnapOutcome } from '@/lib/types';
 
-import { OverlayPreview, OverrideManager } from './override-manager';
-import { ResidualPlot, ResidualTarget } from './residual-plot';
+import { useLocale } from './locale';
+import { OverrideManager, RiderSummary, type Armed } from './override-manager';
+import { ResidualPlot } from './residual-plot';
 import { useConsole, useNow, usePolled } from './shell';
-import { Badge, CardSkeleton, Hash, Icon, Segmented, type Tone } from './ui';
+import { Fig, Hash, Icon, KeyLegend, Loading, Status, type Tone } from './ui';
+import { useRowKeys } from './use-row-keys';
 
 interface Draft {
   /** `stationId:savedVersion` this draft was started from. */
@@ -32,6 +34,7 @@ const enabledSet = (points: readonly ControlPoint[]) =>
 
 export function StationWorkspace({ stationId }: { stationId: string }) {
   const { client, refresh, notify } = useConsole();
+  const { t, lang } = useLocale();
   const router = useRouter();
   const now = useNow();
   const detail = usePolled(`station:${stationId}`, (gateway) => gateway.station(stationId));
@@ -39,6 +42,8 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
   const alignment = usePolled(`alignment:${stationId}`, (gateway) => gateway.alignment(stationId), 15_000);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [hot, setHot] = useState<string | null>(null);
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [armed, setArmed] = useState<Armed | null>(null);
   const [working, setWorking] = useState<'save' | 'publish' | null>(null);
   const solveSeq = useRef(0);
 
@@ -58,6 +63,19 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
   const report = current?.report ?? null;
   const dirty = current !== null && saved !== null && enabledSet(points) !== enabledSet(saved.control_points);
 
+  const toggleOpen = (id: string) =>
+    setOpen((previous) => {
+      const next = new Set(previous);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  const keys = useRowKeys({
+    count: points.length,
+    onEnter: (index) => points[index] && toggleOpen(points[index].id),
+    // An armed override is the more consequential thing to back out of.
+    onEscape: () => (armed ? setArmed(null) : setOpen(new Set())),
+  });
+
   const solve = (next: ControlPoint[]) => {
     const seq = ++solveSeq.current;
     setDraft((previous) => (previous ? { ...previous, points: next } : previous));
@@ -67,7 +85,7 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
       },
       (error: unknown) => {
         if (seq === solveSeq.current)
-          setDraft((previous) => (previous ? { ...previous, error: error instanceof Error ? error.message : 'The solve failed.' } : previous));
+          setDraft((previous) => (previous ? { ...previous, error: error instanceof Error ? error.message : t('align.solveFailed') } : previous));
       },
     );
   };
@@ -82,33 +100,25 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
     setWorking('save');
     try {
       const result = await client.saveAlignment(stationId, points);
-      notify(
-        'ok',
-        `Alignment v${result.saved.version} saved`,
-        `RMS ${result.report.rms_m.toFixed(3)} m over ${result.report.used_points} control points. Publish to put it on the CDN.`,
-      );
+      notify('ok', t('align.saved', { version: String(result.saved.version) }), t('align.savedNext'));
     } catch (error) {
       const refused = error instanceof GatewayError && error.code === 'alignment_gate_failed';
-      notify('danger', refused ? 'The gateway refused this alignment' : 'The alignment was not saved', error instanceof Error ? error.message : undefined);
+      notify('danger', t(refused ? 'align.refused' : 'align.saveFailed'), error instanceof Error ? error.message : undefined);
     } finally {
       setWorking(null);
       refresh();
     }
   };
 
+  const station = detail.data?.station;
   const publish = async () => {
+    const name = station?.name[lang] ?? stationId;
     setWorking('publish');
     try {
       const result = await client.publish(stationId);
-      notify(
-        'ok',
-        'Published',
-        result.publication.upstream_stale
-          ? 'Upstream is degraded: built from last-known-good data. The catalog was re-signed.'
-          : 'Directory and overlay rebuilt; the catalog was re-signed.',
-      );
+      notify('ok', t('publish.done', { name }), t(result.publication.upstream_stale ? 'publish.doneStale' : 'publish.doneLive'));
     } catch (error) {
-      notify('danger', 'Not published', error instanceof Error ? error.message : undefined);
+      notify('danger', t('publish.failed', { name }), error instanceof Error ? error.message : undefined);
     } finally {
       setWorking(null);
       refresh();
@@ -118,224 +128,231 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
   if (detail.error && !detail.data) {
     return (
       <>
-        <Link href="/" className="crumb">
-          <Icon name="chevronLeft" size={14} />
-          Rollouts
+        <Link href="/" className="link">
+          ← {t('nav.rollouts')}
         </Link>
-        <p className="note note--danger" role="alert">
-          <Icon name="alert" />
-          {detail.error.status === 404 ? `There is no station “${stationId}”.` : `This station could not be loaded: ${detail.error.message}`}
+        <p role="alert">
+          <Status tone="danger">
+            {detail.error.status === 404 ? t('station.unknown', { id: stationId }) : t('station.loadFailed', { message: detail.error.message })}
+          </Status>
         </p>
       </>
     );
   }
 
-  const station = detail.data?.station;
   const publication = detail.data?.publication ?? null;
+  const pkg = station?.package ?? null;
   const used = points.filter((point) => point.enabled).length;
-  const switcher = (stations.data?.stations ?? []).map(({ station: item }) => ({ value: item.id, label: item.name.en }));
-  const unpublishedAlignment = saved !== null && publication !== null && publication.alignment_version !== saved.version;
+  const others = stations.data?.stations ?? [];
+  const nextVersion = String((saved?.version ?? 0) + 1);
+  const unpublished =
+    saved !== null && pkg !== null && (publication === null || publication.alignment_version !== saved.version || publication.package_sha256 !== pkg.sha256);
+  const gateFailed = report !== null && !report.passes_gate;
 
   return (
     <>
-      <header className="page__head">
-        <Link href="/" className="btn btn--sm" aria-label="Back to rollouts" style={{ marginBottom: 2 }}>
-          <Icon name="chevronLeft" size={15} />
+      <header className="page__head page__head--station">
+        <Link href="/" className="link">
+          ← {t('nav.rollouts')}
         </Link>
-        <h1 className="page__title">
-          {station ? station.name.ja : ' '}
-          {station && <small>{station.name.en}</small>}
-        </h1>
-        <div className="page__meta" style={{ marginBottom: 4 }}>
-          <span className="mono">{stationId}</span>
-          {station?.package && <Hash value={station.package.sha256} ext=".knznav" head={10} tail={6} />}
-          {publication && (
+        <div className="page__row">
+          <h1 className="page__title">
+            <span lang="ja">{station ? station.name.ja : ' '}</span>
+            {station && <small lang="en">{station.name.en}</small>}
+          </h1>
+          <div className="page__actions">
+            {others.length > 1 && (
+              <label className="field field--inline">
+                <span className="label">{t('col.station')}</span>
+                <select className="input" value={stationId} onChange={(event) => router.push(`/stations/${event.target.value}`)}>
+                  {others.map(({ station: item }) => (
+                    <option key={item.id} value={item.id}>
+                      {item.name.ja} · {item.name.en}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <button
+              type="button"
+              className={`btn${unpublished && !dirty ? ' btn--primary' : ''}`}
+              onClick={publish}
+              disabled={working !== null || dirty || !saved || !pkg}
+              data-testid="publish"
+            >
+              <Icon name="publish" />
+              {working === 'publish' ? t('publish.busy') : dirty ? t('station.saveFirst', { version: nextVersion }) : t('publish.action')}
+            </button>
+          </div>
+        </div>
+        <p className="page__meta">
+          <code>{stationId}</code>
+          {pkg && <Hash value={pkg.sha256} ext=".knznav" />}
+          {publication ? (
             <span>
-              published {ago(publication.published_at_ms, now)}
-              {publication.upstream_stale && ' from last-known-good upstream data'}
+              {t('station.published')} <Fig>{ago(publication.published_at_ms, now, lang)}</Fig> · {publication.actor}
             </span>
+          ) : (
+            detail.data && <span>{t('rollouts.never')}</span>
           )}
-          {detail.data?.upstream.status === 'degraded' && <Badge tone="warn">Upstream degraded</Badge>}
-          {unpublishedAlignment && <Badge tone="info">Alignment v{saved.version} not published yet</Badge>}
-        </div>
-        <div className="page__actions">
-          {switcher.length > 1 && <Segmented label="Station" value={stationId} options={switcher} onChange={(id) => router.push(`/stations/${id}`)} />}
-          <button
-            type="button"
-            className="btn btn--primary"
-            onClick={publish}
-            disabled={working !== null || !saved || !station?.package}
-            title={!saved ? 'Save an alignment first' : 'Rebuild this station and re-sign the catalog'}
-          >
-            <Icon name="publish" size={15} />
-            {working === 'publish' ? 'Publishing…' : 'Publish'}
-          </button>
-        </div>
+          {detail.data?.upstream.status === 'degraded' && <Status tone="warn">{t('upstream.lkg')}</Status>}
+          {unpublished && !dirty && saved && publication && publication.alignment_version !== saved.version && (
+            <span>{t('station.alignmentUnpublished', { version: String(saved.version) })}</span>
+          )}
+        </p>
       </header>
 
       <div className="workspace">
-        <section className="card" aria-labelledby="helmert-title">
-          <header className="card__head">
-            <h2 className="card__title" id="helmert-title">
-              <Icon name="target" />
-              2D Helmert alignment
+        <div className="workspace__main">
+          <section className="section" aria-labelledby="align-title">
+            <h2 className="section__title" id="align-title">
+              {t('align.title')}
             </h2>
-            <div className="card__end">{report && <GateBadge report={report} />}</div>
-          </header>
-          {!loaded ? (
-            <CardSkeleton rows={6} />
-          ) : !report ? (
-            <p className="empty">{current?.error ?? 'No alignment has been saved for this station yet. Add control points through the admin API.'}</p>
-          ) : (
-            <>
-              <ResidualPlot report={report} hot={hot} onHot={setHot} onToggle={toggle} />
-              <Solve report={report} hot={hot} onHot={setHot} />
-            </>
-          )}
-          {loaded && current?.error && report && (
-            <p className="note note--warn" style={{ margin: 'var(--sn-space-3) var(--sn-space-4) 0' }} role="alert">
-              <Icon name="alert" />
-              {current.error} Showing the last solve.
-            </p>
-          )}
-          {loaded && (
-            <footer className="card__foot">
-              <span>
-                {saved ? (
-                  <>
-                    {dirty ? 'Unsaved changes to' : 'Saved'} <span className="mono">v{saved.version}</span> · {ago(saved.saved_at_ms, now)} by{' '}
-                    <span className="mono">{saved.saved_by}</span>
-                  </>
-                ) : (
-                  'Nothing saved yet'
-                )}
-              </span>
-              <button type="button" className="btn btn--sm" onClick={reset} disabled={!dirty || working !== null}>
-                Reset
-              </button>
-              <button
-                type="button"
-                className="btn btn--sm btn--primary"
-                onClick={save}
-                disabled={!dirty || working !== null || !report?.passes_gate || Boolean(current?.error)}
-                title={report && !report.passes_gate ? `RMS is not under ${report.gate_m} m: the gateway refuses to save or publish this alignment` : undefined}
-              >
-                {working === 'save' ? 'Saving…' : report && !report.passes_gate ? 'Gate failed' : 'Save'}
-              </button>
-            </footer>
-          )}
-        </section>
-
-        <div className="stack">
-          <section className="card" aria-labelledby="points-title">
-            <header className="card__head">
-              <h2 className="card__title" id="points-title">
-                <Icon name="pin" />
-                Control points
-              </h2>
-              <span className="card__hint" title={`Zero-PROJ pipeline, closed forms only. A solve needs at least ${MIN_CONTROL_POINTS} points.`}>
-                {used} of {points.length} used · EPSG:3857 → WGS84 → ECEF → ENU
-              </span>
-            </header>
             {!loaded ? (
-              <CardSkeleton rows={5} />
-            ) : points.length === 0 ? (
-              <p className="empty">No control points.</p>
+              <Loading rows={6} />
+            ) : !report ? (
+              <p className="empty">{current?.error ?? t('align.none')}</p>
             ) : (
-              <ControlPoints points={points} report={report} hot={hot} onHot={setHot} onToggle={toggle} />
+              <>
+                <ResidualPlot report={report} hot={hot} onHot={setHot} onToggle={toggle} />
+                <ParamStrip report={report} total={points.length} />
+              </>
+            )}
+            {loaded && (
+              <div className="savebar">
+                <p className="savebar__state">
+                  {current?.error && report ? (
+                    <Status tone="warn">{t('align.lastSolve', { message: current.error })}</Status>
+                  ) : gateFailed ? (
+                    <Status tone="danger">{t('align.gateFailed', { gate: report.gate_m.toFixed(1) })}</Status>
+                  ) : saved ? (
+                    <span>
+                      {dirty ? t('align.unsaved', { version: String(saved.version) }) : t('align.savedAs', { version: String(saved.version) })} ·{' '}
+                      <Fig>{ago(saved.saved_at_ms, now, lang)}</Fig> · {saved.saved_by}
+                    </span>
+                  ) : (
+                    <span>{t('align.nothingSaved')}</span>
+                  )}
+                </p>
+                <button type="button" className="btn" onClick={reset} disabled={!dirty || working !== null}>
+                  {t('align.reset')}
+                </button>
+                <button
+                  type="button"
+                  className={`btn${dirty && !gateFailed ? ' btn--primary' : ''}`}
+                  onClick={save}
+                  disabled={!dirty || working !== null || gateFailed || Boolean(current?.error)}
+                  data-testid="save"
+                >
+                  {working === 'save' ? t('align.saving') : t('align.save', { version: nextVersion })}
+                </button>
+              </div>
             )}
           </section>
 
-          <section className="card" aria-labelledby="snap-title">
-            <header className="card__head">
-              <h2 className="card__title" id="snap-title">
-                <Icon name="layers" />
-                rflag snap audit
+          <section className="section" aria-labelledby="points-title">
+            <div className="section__head">
+              <h2 className="section__title" id="points-title">
+                {t('points.title')}
               </h2>
-              <span
-                className="card__hint"
-                title="Low-precision legacy records snap to the nearest canonical unit or node on the same floor and the same fare side. A snap never crosses floors."
-              >
-                same floor, same fare side — never across
-              </span>
-            </header>
-            {!loaded ? <CardSkeleton rows={3} /> : <SnapAudit rows={alignment.data?.snap_audit ?? []} published={publication !== null} />}
+              {loaded && points.length > 0 && (
+                <span>
+                  <Fig>{`${used} / ${points.length}`}</Fig> {t('points.used')}
+                </span>
+              )}
+            </div>
+            {!loaded ? (
+              <Loading rows={5} />
+            ) : points.length === 0 ? (
+              <p className="empty">{t('points.none')}</p>
+            ) : (
+              <ControlPoints points={points} report={report} hot={hot} onHot={setHot} onToggle={toggle} open={open} onOpen={toggleOpen} keys={keys} />
+            )}
           </section>
         </div>
 
-        <div className="stack">
-          <OverrideManager stationId={stationId} assets={detail.data?.assets} now={now} />
-          <OverlayPreview stationId={stationId} now={now} />
+        <div className="workspace__side">
+          <OverrideManager stationId={stationId} assets={detail.data?.assets} now={now} armed={armed} onArm={setArmed} />
+          <RiderSummary stationId={stationId} now={now} />
         </div>
       </div>
+
+      <section className="section" aria-labelledby="snap-title">
+        <div className="section__head">
+          <h2 className="section__title" id="snap-title">
+            {t('snap.title')}
+          </h2>
+          <span className="quiet">{t('snap.rule')}</span>
+        </div>
+        {!loaded ? <Loading rows={3} /> : <SnapAudit rows={alignment.data?.snap_audit ?? []} published={publication !== null} />}
+      </section>
+
+      <KeyLegend
+        items={[
+          { keys: ['j', 'k'], label: t('keys.move') },
+          { keys: ['Enter'], label: t('keys.coordinates') },
+          { keys: ['Esc'], label: t('keys.cancel') },
+        ]}
+      />
     </>
   );
 }
 
-function GateBadge({ report }: { report: AlignmentReport }) {
-  return (
-    <Badge tone={report.passes_gate ? 'ok' : 'danger'} solid large>
-      <Icon name={report.passes_gate ? 'check' : 'x'} size={14} />
-      {report.passes_gate ? 'Pass' : 'Fail'} · RMS {report.passes_gate ? '<' : '≥'} {report.gate_m.toFixed(1)} m
-    </Badge>
-  );
-}
-
-function Solve({ report, hot, onHot }: { report: AlignmentReport; hot: string | null; onHot: (id: string | null) => void }) {
+/** The solved transform in one ruled row, led by the figure the publish gate is about. */
+function ParamStrip({ report, total }: { report: AlignmentReport; total: number }) {
+  const { t } = useLocale();
   const { params } = report;
   const ppm = (params.scale - 1) * 1e6;
-  // The meter runs to twice the gate, so the gate sits at its middle.
-  const fill = Math.min(100, (report.rms_m / (2 * report.gate_m)) * 100);
   return (
-    <div className="solve">
-      <div className="gate" data-pass={report.passes_gate}>
-        <span className="micro">RMS residual</span>
-        <p className="gate__rms" data-testid="rms">
-          {report.rms_m.toFixed(3)}
-          <small>m</small>
-        </p>
-        <div>
-          <div
-            className="meter"
-            role="meter"
-            aria-valuemin={0}
-            aria-valuemax={2 * report.gate_m}
-            aria-valuenow={Number(report.rms_m.toFixed(3))}
-            aria-label="RMS residual against the publish gate"
-          >
-            <div className="meter__fill" style={{ width: `${fill}%` }} />
-            <div className="meter__tick" />
-          </div>
-          <div className="meter__scale">
-            <span>0</span>
-            <span>gate {report.gate_m.toFixed(1)} m</span>
-            <span>{(2 * report.gate_m).toFixed(1)}</span>
-          </div>
-        </div>
-        <span className="muted mono">
-          max {report.max_residual_m.toFixed(3)} m · n={report.used_points}
-        </span>
+    <dl className="params" data-pass={report.passes_gate}>
+      <div className="params__lead">
+        <dt className="label">{t('param.rms')}</dt>
+        <dd data-testid="rms">
+          <Fig>{metres(report.rms_m)}</Fig>
+        </dd>
+        <dd className="params__gate">
+          <Status tone={report.passes_gate ? 'ok' : 'danger'}>
+            {t(report.passes_gate ? 'param.pass' : 'param.fail')} · {t('rollouts.gate')} <Fig>{`${report.gate_m.toFixed(1)} m`}</Fig>
+          </Status>
+        </dd>
       </div>
-      <ResidualTarget report={report} hot={hot} onHot={onHot} />
-      <dl className="params">
-        <div className="param" title="Translation east, metres">
-          <dt>tx</dt>
-          <dd className="param__value">{signed(params.tx_m)} m</dd>
-        </div>
-        <div className="param" title="Translation north, metres">
-          <dt>ty</dt>
-          <dd className="param__value">{signed(params.ty_m)} m</dd>
-        </div>
-        <div className="param" title={`${signed(ppm, 0)} ppm`}>
-          <dt>scale</dt>
-          <dd className="param__value">{params.scale.toFixed(6)}</dd>
-        </div>
-        <div className="param" title={`${params.rotation_rad.toFixed(6)} rad, counter-clockwise`}>
-          <dt>rotation_deg</dt>
-          <dd className="param__value">{signed(report.rotation_deg, 4)}°</dd>
-        </div>
-      </dl>
-    </div>
+      <div>
+        <dt className="label">{t('param.max')}</dt>
+        <dd>
+          <Fig>{metres(report.max_residual_m)}</Fig>
+        </dd>
+      </div>
+      <div>
+        <dt className="label">{t('param.n')}</dt>
+        <dd>
+          <Fig>{`${report.used_points} / ${total}`}</Fig>
+        </dd>
+      </div>
+      <div>
+        <dt className="label">{t('param.tx')}</dt>
+        <dd>
+          <Fig>{`${signed(params.tx_m)} m`}</Fig>
+        </dd>
+      </div>
+      <div>
+        <dt className="label">{t('param.ty')}</dt>
+        <dd>
+          <Fig>{`${signed(params.ty_m)} m`}</Fig>
+        </dd>
+      </div>
+      <div>
+        <dt className="label">{t('param.scale')}</dt>
+        <dd>
+          <Fig>{`${signed(ppm, 0)} ppm`}</Fig>
+        </dd>
+      </div>
+      <div>
+        <dt className="label">{t('param.rotation')}</dt>
+        <dd>
+          <Fig>{`${signed(report.rotation_deg, 4)}°`}</Fig>
+        </dd>
+      </div>
+    </dl>
   );
 }
 
@@ -345,86 +362,105 @@ function ControlPoints({
   hot,
   onHot,
   onToggle,
+  open,
+  onOpen,
+  keys,
 }: {
   points: ControlPoint[];
   report: AlignmentReport | null;
   hot: string | null;
   onHot: (id: string | null) => void;
   onToggle: (id: string) => void;
+  open: ReadonlySet<string>;
+  onOpen: (id: string) => void;
+  keys: ReturnType<typeof useRowKeys>;
 }) {
+  const { t } = useLocale();
   const residuals = new Map(report?.points.map((point) => [point.id, point.residual]));
   const gate = report?.gate_m ?? 1;
   return (
     <table className="table table--points">
       <thead>
         <tr>
+          <th>{t('points.use')}</th>
+          <th>{t('points.point')}</th>
+          <th className="num">ΔE</th>
+          <th className="num">ΔN</th>
+          <th className="num">|r|</th>
           <th>
-            <span className="visually-hidden">Used</span>
+            <span className="visually-hidden">{t('points.coordinates')}</span>
           </th>
-          <th className="grow">Point</th>
-          <th className="num" title="The upstream drawing's coordinate, EPSG:3857 metres (x over y)">
-            EPSG:3857
-          </th>
-          <th className="num" title="The package's canonical coordinate, WGS84 degrees (longitude over latitude)">
-            WGS84
-          </th>
-          <th className="num">Residual</th>
         </tr>
       </thead>
-      <tbody onMouseLeave={() => onHot(null)}>
-        {points.map((point) => {
+      <tbody ref={keys.rows} onMouseLeave={() => onHot(null)}>
+        {points.map((point, index) => {
           const residual = residuals.get(point.id);
+          const over = point.enabled && residual !== undefined && residual.norm_m >= gate;
+          const expanded = open.has(point.id);
           return (
-            <tr key={point.id} data-hot={hot === point.id} data-off={!point.enabled} onMouseEnter={() => onHot(point.id)}>
-              <td>
-                <button
-                  type="button"
-                  className="switch"
-                  role="switch"
-                  aria-checked={point.enabled}
-                  aria-label={`Use ${point.id} in the solve`}
-                  onClick={() => onToggle(point.id)}
-                />
-              </td>
-              <td className="grow">
-                <div className="cell-stack">
-                  <span className="mono" style={{ fontWeight: 600 }}>
-                    {point.id}
-                  </span>
-                  <span className="cell-sub" title={point.label ?? undefined}>
-                    {point.label ?? '—'}
-                  </span>
-                </div>
-              </td>
-              <td className="num coord">
-                {point.source_x.toFixed(2)}
-                <br />
-                {point.source_y.toFixed(2)}
-              </td>
-              <td className="num coord">
-                {point.target_lon.toFixed(7)}
-                <br />
-                {point.target_lat.toFixed(7)}
-              </td>
-              <td className="num">
-                {residual ? (
-                  <>
-                    <span style={{ fontWeight: 600, color: point.enabled && residual.norm_m >= gate ? 'var(--sn-color-danger)' : undefined }}>
-                      {residual.norm_m.toFixed(3)} m
-                    </span>
-                    <span className="resbar" data-over={residual.norm_m >= gate} aria-hidden="true">
-                      <i style={{ width: `${Math.min(100, (residual.norm_m / gate) * 100)}%` }} />
-                    </span>
-                    <br />
-                    <span className="coord">
-                      E {signed(residual.east_m)} N {signed(residual.north_m)}
-                    </span>
-                  </>
-                ) : (
-                  '—'
-                )}
-              </td>
-            </tr>
+            <Fragment key={point.id}>
+              <tr
+                data-keyrow={index}
+                data-cursor={keys.cursor === index || undefined}
+                data-hot={hot === point.id || undefined}
+                data-off={!point.enabled || undefined}
+                data-open={expanded || undefined}
+                onMouseEnter={() => onHot(point.id)}
+              >
+                <td>
+                  <button
+                    type="button"
+                    className="switch"
+                    role="switch"
+                    aria-checked={point.enabled}
+                    aria-label={t('points.useLabel', { id: point.id })}
+                    onClick={() => onToggle(point.id)}
+                  />
+                </td>
+                <td className="wrap">
+                  <code>{point.id}</code> {point.label ?? '—'}
+                </td>
+                <td className="num">{residual ? <Fig>{signed(residual.east_m)}</Fig> : '—'}</td>
+                <td className="num">{residual ? <Fig>{signed(residual.north_m)}</Fig> : '—'}</td>
+                <td className="num">
+                  {!residual ? (
+                    '—'
+                  ) : over ? (
+                    <Status tone="danger">
+                      <Fig>{metres(residual.norm_m)}</Fig>
+                    </Status>
+                  ) : (
+                    <Fig>{metres(residual.norm_m)}</Fig>
+                  )}
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    className="caret"
+                    aria-expanded={expanded}
+                    aria-label={t('points.coordinatesOf', { id: point.id })}
+                    onClick={() => onOpen(point.id)}
+                  />
+                </td>
+              </tr>
+              {expanded && (
+                <tr className="row-detail">
+                  <td />
+                  <td colSpan={5}>
+                    <dl className="facts facts--pair">
+                      <dt>{t('points.source')}</dt>
+                      <dd>
+                        x <Fig>{point.source_x.toFixed(2)}</Fig> · y <Fig>{point.source_y.toFixed(2)}</Fig>
+                      </dd>
+                      <dt>{t('points.target')}</dt>
+                      <dd>
+                        <Fig>{`${point.target_lon.toFixed(7)}°`}</Fig> E · <Fig>{`${point.target_lat.toFixed(7)}°`}</Fig> N
+                      </dd>
+                    </dl>
+                  </td>
+                </tr>
+              )}
+            </Fragment>
           );
         })}
       </tbody>
@@ -432,60 +468,64 @@ function ControlPoints({
   );
 }
 
-const OUTCOMES: Record<SnapOutcome, { label: string; tone: Tone }> = {
-  snapped: { label: 'Snapped', tone: 'ok' },
-  no_target_in_reach: { label: 'Nothing in reach', tone: 'warn' },
-  floor_unresolved: { label: 'Floor unresolved', tone: 'danger' },
-  unplaced: { label: 'No coordinate', tone: 'danger' },
-  helmert: { label: 'Helmert only', tone: 'neutral' },
-  external: { label: 'Outside station', tone: 'neutral' },
+const OUTCOMES: Record<SnapOutcome, { label: StringKey; tone: Tone }> = {
+  snapped: { label: 'snap.snapped', tone: 'ok' },
+  no_target_in_reach: { label: 'snap.noTarget', tone: 'warn' },
+  floor_unresolved: { label: 'snap.floorUnresolved', tone: 'danger' },
+  unplaced: { label: 'snap.unplaced', tone: 'danger' },
+  helmert: { label: 'snap.helmert', tone: 'off' },
+  external: { label: 'snap.external', tone: 'off' },
 };
 
+const FARE_SIDES: Record<string, StringKey> = {
+  '0': 'fare.unpaid',
+  '1': 'fare.paid',
+  '2': 'fare.operator',
+  '3': 'fare.operator',
+  '9': 'fare.gate',
+};
+
+/** How each low-precision legacy record was placed in the last publish. */
 function SnapAudit({ rows, published }: { rows: SnapAuditRow[]; published: boolean }) {
-  if (rows.length === 0) {
-    return (
-      <p className="empty">
-        {published
-          ? 'Every record in the last publish was placed by the Helmert transform alone.'
-          : 'Publish the station to see how its legacy records were placed.'}
-      </p>
-    );
-  }
+  const { t } = useLocale();
+  if (rows.length === 0) return <p className="empty">{t(published ? 'snap.allHelmert' : 'snap.unpublished')}</p>;
   return (
-    <ul className="snaps">
-      {rows.map((row) => {
-        const outcome = OUTCOMES[row.outcome];
-        return (
-          <li key={row.entity_id} className="snap">
-            <div className="cell-stack">
-              <span>
-                <span className="mono" style={{ fontWeight: 600 }}>
-                  {row.entity_id}
-                </span>{' '}
-                {row.name}
-              </span>
-              <span className="cell-sub">
-                floor <span className="mono">{row.floor_code || '—'}</span> → <span className="mono">{row.level_id ?? 'no level'}</span> · rflag{' '}
-                <span className="mono">{row.rflag ?? '—'}</span> {fareFlag(row.rflag)}
-                {row.precision_m !== null && (
-                  <>
-                    {' '}
-                    · ±<span className="mono">{row.precision_m}</span> m
-                  </>
-                )}
-              </span>
-            </div>
-            <div className="snap__end">
-              <Badge tone={outcome.tone}>{outcome.label}</Badge>
-              {row.target_id && (
-                <span className="mono muted">
-                  {row.target_id} · {row.distance_m?.toFixed(2)} m
-                </span>
-              )}
-            </div>
-          </li>
-        );
-      })}
-    </ul>
+    <table className="table table--snap">
+      <thead>
+        <tr>
+          <th>{t('snap.entity')}</th>
+          <th>{t('snap.name')}</th>
+          <th>{t('snap.floor')}</th>
+          <th>{t('snap.fare')}</th>
+          <th className="num">±m</th>
+          <th>{t('snap.outcome')}</th>
+          <th>{t('snap.target')}</th>
+          <th className="num">Δm</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => {
+          const outcome = OUTCOMES[row.outcome];
+          return (
+            <tr key={row.entity_id}>
+              <td>
+                <code>{row.entity_id}</code>
+              </td>
+              <td className="wrap">{row.name}</td>
+              <td>
+                <code>{row.floor_code || '—'}</code> → {row.level_id ? <code>{row.level_id}</code> : <span className="quiet">{t('snap.noLevel')}</span>}
+              </td>
+              <td>{row.rflag === null ? '—' : t(FARE_SIDES[String(row.rflag)] ?? 'fare.unknown')}</td>
+              <td className="num">{row.precision_m === null ? '—' : <Fig>{row.precision_m}</Fig>}</td>
+              <td>
+                <Status tone={outcome.tone}>{t(outcome.label)}</Status>
+              </td>
+              <td>{row.target_id ? <code>{row.target_id}</code> : '—'}</td>
+              <td className="num">{row.distance_m === null ? '—' : <Fig>{row.distance_m.toFixed(2)}</Fig>}</td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }

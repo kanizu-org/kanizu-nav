@@ -1,213 +1,344 @@
 'use client';
 
 import Link from 'next/link';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
 
-import { clock, until } from '@/lib/format';
+import { clock, hourMinute, span, ttl as ttlLabel } from '@/lib/format';
 import { GatewayError } from '@/lib/gateway';
-import type { AssetInfo, EmergencyOverride, NewOverride, OverlayDoc } from '@/lib/types';
+import type { StringKey } from '@/lib/strings';
+import type { AssetInfo, EmergencyOverride, OverlayDoc } from '@/lib/types';
 
-import { AuditEvent } from './audit-event';
+import { useLocale } from './locale';
 import { useConsole, usePolled } from './shell';
-import { Badge, CardSkeleton, Icon, Segmented, type IconName } from './ui';
+import { Fig, Hash, Loading, Segmented, Status } from './ui';
 
-const TTLS = [
-  { value: '1800', label: '30 min' },
-  { value: '7200', label: '2 h' },
-  { value: '21600', label: '6 h' },
-  { value: '86400', label: '24 h' },
-] as const;
+const TTLS = ['1800', '7200', '21600', '86400'] as const;
+type Ttl = (typeof TTLS)[number];
 
-const DEFAULT_REASON = 'Reported out of service by station staff';
-const KIND_ICON: Record<string, IconName> = { elevator: 'elevator', escalator: 'escalator', stairs: 'stairs', fare_gate: 'fare_gate' };
-const KIND_LABEL: Record<string, string> = {
-  elevator: 'Elevator',
-  escalator: 'Escalator',
-  stairs: 'Stairs',
-  fare_gate: 'Fare gate',
-  ramp: 'Ramp',
-  moving_walkway: 'Moving walkway',
+const KIND_LABEL: Record<string, StringKey> = {
+  elevator: 'asset.kind.elevator',
+  escalator: 'asset.kind.escalator',
+  stairs: 'asset.kind.stairs',
+  fare_gate: 'asset.kind.fareGate',
+  ramp: 'asset.kind.ramp',
+  moving_walkway: 'asset.kind.walkway',
 };
 /** The assets an outage is usually about; the rest sit behind a toggle. */
 const PRIMARY = new Set(['elevator', 'escalator']);
 
 type AssetOverride = Extract<EmergencyOverride, { asset_id: string }>;
 
-export function OverrideManager({ stationId, assets, now }: { stationId: string; assets: AssetInfo[] | undefined; now: number }) {
+/**
+ * The one change an operator has begun but not confirmed. `outage` and
+ * `reverse` publish something riders will see; `restore` and `normal` take
+ * it back.
+ */
+export interface Armed {
+  assetId: string;
+  action: 'outage' | 'reverse' | 'restore' | 'normal';
+}
+
+interface Props {
+  stationId: string;
+  assets: AssetInfo[] | undefined;
+  now: number;
+  armed: Armed | null;
+  onArm: (armed: Armed | null) => void;
+}
+
+/**
+ * Emergency overrides, in three steps: arm a row, confirm with an expiry
+ * and a reason, then ten seconds in which the change can be undone.
+ */
+export function OverrideManager({ stationId, assets, now, armed, onArm }: Props) {
   const { client, refresh, notify } = useConsole();
+  const { t, lang } = useLocale();
   const overrides = usePolled(`overrides:${stationId}`, (gateway) => gateway.overrides(stationId));
-  const latest = usePolled(`audit:${stationId}:latest`, (gateway) => gateway.audit({ station_id: stationId, limit: 1 }));
-  const [ttl, setTtl] = useState<(typeof TTLS)[number]['value']>('21600');
-  const [reason, setReason] = useState(DEFAULT_REASON);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
   const active = useMemo(() => (overrides.data ?? []).filter((item) => item.cleared_at_ms === null && item.expires_at_ms > now), [overrides.data, now]);
   const forAsset = (assetId: string, kind: 'outage' | 'direction') =>
     active.find((item): item is AssetOverride => item.kind === kind && item.asset_id === assetId) ?? null;
 
-  const act = async (assetId: string, run: () => Promise<unknown>, done: string) => {
-    setBusy(assetId);
+  const run = async (assetId: string, work: () => Promise<void>) => {
+    setBusy(true);
     try {
-      await run();
-      notify('ok', done, 'Live in overlay.json now, and recorded in the audit log.');
+      await work();
+      onArm(null);
     } catch (error) {
-      notify('danger', `${assetId} was not changed`, error instanceof GatewayError ? error.message : 'The request failed.');
+      notify('danger', t('override.failed', { id: assetId }), error instanceof GatewayError ? error.message : undefined);
     } finally {
-      setBusy(null);
+      setBusy(false);
       refresh();
     }
   };
-  const create = (request: NewOverride, done: string) =>
-    act('asset_id' in request ? request.asset_id : '', () => client.createOverride(stationId, request), done);
-  const clear = (item: AssetOverride, done: string) => act(item.asset_id, () => client.clearOverride(stationId, item.id), done);
-  const common = { reason: reason.trim(), ttl_seconds: Number(ttl) };
-  const reasonMissing = reason.trim().length === 0;
+
+  /** Publishes at once, because an outage must reach riders now, and offers to take it back. */
+  const publish = (assetId: string, action: 'outage' | 'reverse', seconds: number, reason: string) =>
+    run(assetId, async () => {
+      const created = await client.createOverride(
+        stationId,
+        action === 'outage'
+          ? { kind: 'outage', asset_id: assetId, status: 'out_of_service', reason, ttl_seconds: seconds }
+          : { kind: 'direction', asset_id: assetId, direction: 'reverse', reason, ttl_seconds: seconds },
+      );
+      const undo = () => {
+        client
+          .clearOverride(stationId, created.id)
+          .then(
+            () => notify('ok', t('override.undone', { id: assetId })),
+            (error: unknown) => notify('danger', t('override.undoFailed', { id: assetId }), error instanceof GatewayError ? error.message : undefined),
+          )
+          .finally(refresh);
+      };
+      notify(
+        'ok',
+        t(action === 'outage' ? 'override.outDone' : 'override.reverseDone', { id: assetId }),
+        t('override.until', { time: hourMinute(created.expires_at_ms) }),
+        undo,
+      );
+    });
+
+  const clear = (item: AssetOverride, done: StringKey) =>
+    run(item.asset_id, async () => {
+      await client.clearOverride(stationId, item.id);
+      notify('ok', t(done, { id: item.asset_id }));
+    });
 
   const primary = (assets ?? []).filter((asset) => PRIMARY.has(asset.kind));
   const secondary = (assets ?? []).filter((asset) => !PRIMARY.has(asset.kind));
   const shown = showAll ? [...primary, ...secondary] : primary;
 
   return (
-    <section className="card" aria-labelledby="overrides-title">
-      <header className="card__head">
-        <h2 className="card__title" id="overrides-title">
-          <Icon name="alert" />
-          Emergency overrides
+    <section className="section" aria-labelledby="overrides-title">
+      <div className="section__head">
+        <h2 className="section__title" id="overrides-title">
+          {t('overrides.title')}
         </h2>
-        <div className="card__end">{active.length > 0 ? <Badge tone="danger">{active.length} active</Badge> : <Badge tone="ok">All operational</Badge>}</div>
-      </header>
-
-      <div className="ovr-form">
-        <span className="micro">Expires after</span>
-        <Segmented label="Override time to live" value={ttl} options={TTLS} onChange={setTtl} />
-        <label className="micro" htmlFor="override-reason">
-          Reason
-        </label>
-        <input
-          id="override-reason"
-          className="input"
-          value={reason}
-          maxLength={200}
-          onChange={(event) => setReason(event.target.value)}
-          placeholder="Shown to staff and recorded in the audit log"
-          aria-invalid={reasonMissing}
-        />
+        {assets &&
+          (active.length > 0 ? (
+            <Status tone="danger">
+              <Fig>{active.length}</Fig> {t('overrides.active')}
+            </Status>
+          ) : (
+            <Status tone="ok">{t('overrides.none')}</Status>
+          ))}
       </div>
 
       {!assets ? (
-        <CardSkeleton rows={3} />
+        <Loading rows={3} />
       ) : shown.length === 0 ? (
-        <p className="empty">This station&apos;s package names no elevators or escalators.</p>
+        <p className="empty">{t('overrides.noAssets')}</p>
       ) : (
-        <ul>
+        <ul className="assets">
           {shown.map((asset) => {
             const outage = forAsset(asset.asset_id, 'outage');
             const flipped = forAsset(asset.asset_id, 'direction');
-            const out = outage?.kind === 'outage' && outage.status === 'out_of_service';
-            const floors = asset.from_floor === asset.to_floor ? asset.from_floor : `${asset.from_floor} ⇄ ${asset.to_floor}`;
+            const out = outage?.kind === 'outage' && outage.status === 'out_of_service' ? outage : null;
+            const floors = asset.from_floor === asset.to_floor ? (asset.from_floor ?? '') : `${asset.from_floor}–${asset.to_floor}`;
+            const armedHere = armed?.assetId === asset.asset_id ? armed : null;
+            const kindLabel = KIND_LABEL[asset.kind];
             return (
-              <li key={asset.asset_id} className="asset" data-out={out} data-asset={asset.asset_id}>
-                <span className="asset__icon">
-                  <Icon name={KIND_ICON[asset.kind] ?? 'layers'} size={18} />
-                </span>
-                <div style={{ minWidth: 0 }}>
-                  <div className="asset__name">
-                    {asset.asset_id}
-                    <span className="muted" style={{ fontWeight: 500 }}>
-                      {floors}
-                    </span>
-                    {flipped && <Badge tone="warn">Reversed</Badge>}
+              <li key={asset.asset_id} className="asset" data-out={out ? true : undefined} data-asset={asset.asset_id}>
+                <div className="asset__row">
+                  <div className="asset__what">
+                    <p className="asset__id">
+                      <code>{asset.asset_id}</code>
+                      <span>
+                        {kindLabel ? t(kindLabel) : asset.kind} <Fig>{floors}</Fig>
+                      </span>
+                    </p>
+                    <p className="asset__state">
+                      {out ? (
+                        <Status tone="danger">
+                          {t('asset.outUntil')} <Fig>{hourMinute(out.expires_at_ms)}</Fig> · <Fig>{span(out.expires_at_ms - now, lang)}</Fig>
+                        </Status>
+                      ) : (
+                        <Status tone="ok">{t('asset.inService')}</Status>
+                      )}
+                      {flipped && (
+                        <Status tone="warn">
+                          {t('asset.reversedUntil')} <Fig>{hourMinute(flipped.expires_at_ms)}</Fig>
+                        </Status>
+                      )}
+                    </p>
+                    {out && <p className="asset__reason">{out.reason}</p>}
+                    {flipped && <p className="asset__reason">{flipped.reason}</p>}
                   </div>
-                  <p className="asset__meta">
-                    {out && outage ? (
-                      <>
-                        Out until {clock(outage.expires_at_ms).slice(0, 5)} · {until(outage.expires_at_ms, now).replace('in ', '')} left
-                        <br />
-                        <span title={outage.reason}>{outage.reason}</span>
-                      </>
-                    ) : (
-                      <>{KIND_LABEL[asset.kind] ?? asset.kind} · in service</>
+                  <div className="asset__actions">
+                    {asset.reversible && (
+                      <button
+                        type="button"
+                        className="btn"
+                        aria-expanded={armedHere?.action === (flipped ? 'normal' : 'reverse')}
+                        onClick={() => onArm({ assetId: asset.asset_id, action: flipped ? 'normal' : 'reverse' })}
+                      >
+                        {flipped ? t('asset.normalDirection') : t('asset.reverse')}
+                      </button>
                     )}
-                  </p>
+                    {out ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        aria-expanded={armedHere?.action === 'restore'}
+                        onClick={() => onArm({ assetId: asset.asset_id, action: 'restore' })}
+                      >
+                        {t('asset.restore')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn--stop"
+                        aria-expanded={armedHere?.action === 'outage'}
+                        onClick={() => onArm({ assetId: asset.asset_id, action: 'outage' })}
+                      >
+                        {t('asset.takeOut')}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="asset__actions">
-                  {asset.reversible && (
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      disabled={busy === asset.asset_id || (!flipped && reasonMissing)}
-                      title={flipped ? 'Restore the normal running direction' : 'Reverse the running direction'}
-                      aria-label={flipped ? `Restore the direction of ${asset.asset_id}` : `Reverse ${asset.asset_id}`}
-                      aria-pressed={Boolean(flipped)}
-                      onClick={() =>
-                        flipped
-                          ? clear(flipped, `${asset.asset_id} runs in its normal direction again`)
-                          : create({ kind: 'direction', asset_id: asset.asset_id, direction: 'reverse', ...common }, `${asset.asset_id} reversed`)
-                      }
-                    >
-                      <Icon name="flip" size={14} />
-                    </button>
-                  )}
-                  {out && outage ? (
-                    <button
-                      type="button"
-                      className="btn btn--sm"
-                      disabled={busy === asset.asset_id}
-                      onClick={() => clear(outage, `${asset.asset_id} restored`)}
-                    >
-                      Restore
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn--sm btn--danger"
-                      disabled={busy === asset.asset_id || reasonMissing}
-                      title={
-                        reasonMissing ? 'Give a reason first' : `Mark ${asset.asset_id} out of service for ${TTLS.find((item) => item.value === ttl)?.label}`
-                      }
-                      onClick={() =>
-                        create({ kind: 'outage', asset_id: asset.asset_id, status: 'out_of_service', ...common }, `${asset.asset_id} taken out of service`)
-                      }
-                    >
-                      Out of service
-                    </button>
-                  )}
-                </div>
+                {armedHere && (armedHere.action === 'outage' || armedHere.action === 'reverse') && (
+                  <ArmedPublish
+                    key={`${armedHere.assetId}:${armedHere.action}`}
+                    assetId={asset.asset_id}
+                    action={armedHere.action}
+                    busy={busy}
+                    onCancel={() => onArm(null)}
+                    onConfirm={(seconds, reason) => publish(asset.asset_id, armedHere.action as 'outage' | 'reverse', seconds, reason)}
+                  />
+                )}
+                {armedHere?.action === 'restore' && out && (
+                  <ArmedClear
+                    text={t('arm.restoreText', { id: asset.asset_id })}
+                    confirm={t('arm.restoreConfirm')}
+                    busy={busy}
+                    onCancel={() => onArm(null)}
+                    onConfirm={() => clear(out, 'override.restored')}
+                  />
+                )}
+                {armedHere?.action === 'normal' && flipped && (
+                  <ArmedClear
+                    text={t('arm.normalText', { id: asset.asset_id })}
+                    confirm={t('arm.normalConfirm')}
+                    busy={busy}
+                    onCancel={() => onArm(null)}
+                    onConfirm={() => clear(flipped, 'override.normalDone')}
+                  />
+                )}
               </li>
             );
           })}
         </ul>
       )}
-      <div className="ovr-latest">
-        {latest.data?.entries[0] && (
-          <ol aria-label="Latest audit entry for this station">
-            <AuditEvent entry={latest.data.entries[0]} now={now} compact showStation={false} />
-          </ol>
+      <p className="section__foot">
+        {secondary.length > 0 && (
+          <button type="button" className="disclosure" onClick={() => setShowAll((value) => !value)} aria-expanded={showAll}>
+            {showAll ? t('overrides.fewer') : t('overrides.more', { count: String(secondary.length) })}
+          </button>
         )}
-        <div className="ovr-latest__foot">
-          {secondary.length > 0 && (
-            <button type="button" onClick={() => setShowAll((value) => !value)} aria-expanded={showAll}>
-              {showAll ? 'Elevators and escalators only' : `Show ${secondary.length} more assets`}
-            </button>
-          )}
-          <Link href={`/audit?station=${stationId}`}>Audit log →</Link>
-        </div>
-      </div>
+        <Link href={`/audit?station=${stationId}`} className="link">
+          {t('overrides.audit')}
+        </Link>
+      </p>
     </section>
+  );
+}
+
+/** Step two for a change riders will see: an expiry, a reason that must be typed, and the confirm button. */
+function ArmedPublish({
+  assetId,
+  action,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  assetId: string;
+  action: 'outage' | 'reverse';
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: (seconds: number, reason: string) => void;
+}) {
+  const { t, lang } = useLocale();
+  const [seconds, setSeconds] = useState<Ttl>('21600');
+  const [reason, setReason] = useState('');
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (reason.trim()) onConfirm(Number(seconds), reason.trim());
+  };
+  const reasonId = `reason-${assetId}`;
+  return (
+    <form className="arm" onSubmit={submit} data-armed={action}>
+      <div className="arm__field">
+        <span className="label">{t('arm.expires')}</span>
+        <Segmented
+          label={t('arm.expires')}
+          value={seconds}
+          options={TTLS.map((value) => ({ value, label: ttlLabel(Number(value), lang) }))}
+          onChange={setSeconds}
+        />
+      </div>
+      <div className="arm__field">
+        <label className="label" htmlFor={reasonId}>
+          {t('arm.reason')}
+        </label>
+        <input
+          id={reasonId}
+          className="input"
+          value={reason}
+          maxLength={200}
+          required
+          autoFocus
+          autoComplete="off"
+          onChange={(event) => setReason(event.target.value)}
+          placeholder={t('arm.reasonPlaceholder')}
+        />
+      </div>
+      <div className="arm__actions">
+        <button type="submit" className="btn btn--danger" disabled={busy || reason.trim().length === 0}>
+          {busy ? t('arm.publishing') : t(action === 'outage' ? 'arm.publishOutage' : 'arm.publishReverse')}
+        </button>
+        <button type="button" className="btn" onClick={onCancel}>
+          {t('common.cancel')}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function ArmedClear({
+  text,
+  confirm,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  text: string;
+  confirm: string;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const { t } = useLocale();
+  return (
+    <div className="arm" data-armed="clear">
+      <p>{text}</p>
+      <div className="arm__actions">
+        <button type="button" className="btn btn--primary" disabled={busy} onClick={onConfirm} autoFocus>
+          {confirm}
+        </button>
+        <button type="button" className="btn" onClick={onCancel}>
+          {t('common.cancel')}
+        </button>
+      </div>
+    </div>
   );
 }
 
 const OVERRIDE_ARRAYS = /^ {2}"(outages|directions|congestion)": \[$/;
 
 /** Pretty-prints the overlay and marks the lines that an override put there. */
-function overlayLines(text: string): { text: string; hit: boolean }[] {
-  let doc: OverlayDoc;
-  try {
-    doc = JSON.parse(text) as OverlayDoc;
-  } catch {
-    return [{ text, hit: false }];
-  }
+function overlayLines(doc: OverlayDoc): { text: string; hit: boolean }[] {
   let inside = false;
   return JSON.stringify(doc, null, 2)
     .split('\n')
@@ -221,38 +352,30 @@ function overlayLines(text: string): { text: string; hit: boolean }[] {
     });
 }
 
-const TOKEN = /("(?:[^"\\]|\\.)*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/g;
-
-function Highlighted({ line }: { line: string }) {
-  const parts: ReactNode[] = [];
-  let last = 0;
-  for (const match of line.matchAll(TOKEN)) {
-    const index = match.index;
-    if (index > last) parts.push(line.slice(last, index));
-    if (match[1] !== undefined) {
-      parts.push(
-        <span key={index} className={match[2] ? 'k' : 's'}>
-          {match[1]}
-        </span>,
-      );
-      if (match[2]) parts.push(match[2]);
-    } else {
-      parts.push(
-        <span key={index} className="n">
-          {match[3]}
-        </span>,
-      );
-    }
-    last = index + match[0].length;
-  }
-  if (last < line.length) parts.push(line.slice(last));
-  return <>{parts}</>;
+function Until({ at }: { at: string | undefined }) {
+  const { t } = useLocale();
+  const ms = at ? Date.parse(at) : Number.NaN;
+  if (Number.isNaN(ms)) return null;
+  return (
+    <>
+      {' '}
+      {t('riders.until')} <Fig>{hourMinute(ms)}</Fig>
+    </>
+  );
 }
 
-/** The public `overlay.json`, refetched the way a client app polls it. */
-export function OverlayPreview({ stationId, now }: { stationId: string; now: number }) {
+function Entries({ children }: { children: ReactNode[] }) {
+  const { t } = useLocale();
+  return children.length === 0 ? <span className="quiet">{t('riders.none')}</span> : <ul className="entries">{children}</ul>;
+}
+
+/**
+ * What the published `overlay.json` tells a rider's app, in words. It is
+ * refetched the way an app polls it, so a change shows here as riders see it.
+ */
+export function RiderSummary({ stationId, now }: { stationId: string; now: number }) {
+  const { t, lang } = useLocale();
   const overlay = usePolled(`overlay:${stationId}`, (gateway) => gateway.overlay(stationId), 4000);
-  const lines = useMemo(() => (overlay.data ? overlayLines(overlay.data.text) : []), [overlay.data]);
   const doc = useMemo(() => {
     try {
       return overlay.data ? (JSON.parse(overlay.data.text) as OverlayDoc) : null;
@@ -260,42 +383,129 @@ export function OverlayPreview({ stationId, now }: { stationId: string; now: num
       return null;
     }
   }, [overlay.data]);
+  const lines = useMemo(() => (doc ? overlayLines(doc) : []), [doc]);
   const validUntil = doc ? Date.parse(doc.valid_until) : null;
+  const live = doc?.upstream.banners === 'live';
+
   return (
-    <section className="card" aria-labelledby="overlay-title">
-      <header className="card__head">
-        <h2 className="card__title" id="overlay-title">
-          <Icon name="code" />
-          overlay.json
+    <section className="section" aria-labelledby="riders-title">
+      <div className="section__head">
+        <h2 className="section__title" id="riders-title">
+          {t('riders.title')}
         </h2>
-        <div className="card__end">
-          {doc && validUntil !== null && (
-            <Badge tone={validUntil > now ? 'ok' : 'danger'}>{validUntil > now ? `valid ${until(validUntil, now).replace('in ', '')}` : 'expired'}</Badge>
-          )}
-        </div>
-      </header>
-      <div className="cdn-line" title={overlay.data?.etag ? `ETag ${overlay.data.etag}` : undefined}>
-        <span className="verb">GET</span>
-        <span className="coord">/cdn/stations/{stationId}/overlay.json</span>
+        {validUntil !== null &&
+          (validUntil > now ? (
+            <Status tone="ok">
+              {t('riders.validUntil')} <Fig>{clock(validUntil)}</Fig> · <Fig>{span(validUntil - now, lang)}</Fig>
+            </Status>
+          ) : (
+            <Status tone="danger">
+              {t('riders.expired')} <Fig>{clock(validUntil)}</Fig>
+            </Status>
+          ))}
       </div>
       {overlay.data === undefined ? (
-        <CardSkeleton rows={4} />
-      ) : overlay.data === null ? (
-        <p className="empty">Not published yet. Publish the station to create its overlay.</p>
+        <Loading rows={4} />
+      ) : !doc ? (
+        <p className="empty">{t(overlay.data === null ? 'riders.unpublished' : 'riders.unreadable')}</p>
       ) : (
-        <pre className="code" tabIndex={0} aria-label="Published overlay.json, formatted">
-          {lines.map((line, index) => (
-            <div key={index} className="ln" data-hit={line.hit}>
-              <Highlighted line={line.text} />
-            </div>
-          ))}
-        </pre>
-      )}
-      {overlay.data?.cacheControl && (
-        <div className="cdn-line cdn-line--foot">
-          <span className="micro">Cache-Control</span>
-          <span className="coord">{overlay.data.cacheControl}</span>
-        </div>
+        <>
+          <dl className="facts facts--ruled">
+            <dt>{t('riders.outages')}</dt>
+            <dd>
+              <Entries>
+                {doc.outages.map((item) => (
+                  <li key={item.asset_id}>
+                    <Status tone={item.status === 'out_of_service' ? 'danger' : 'ok'}>
+                      <code>{item.asset_id}</code>
+                      <Until at={item.until} />
+                    </Status>
+                    {item.reason && <span className="quiet">{item.reason}</span>}
+                  </li>
+                ))}
+              </Entries>
+            </dd>
+            <dt>{t('riders.directions')}</dt>
+            <dd>
+              <Entries>
+                {doc.directions.map((item) => (
+                  <li key={item.asset_id}>
+                    <Status tone="warn">
+                      <code>{item.asset_id}</code> {t(item.direction === 'reverse' ? 'asset.reversed' : 'asset.normalDirection')}
+                      <Until at={item.until} />
+                    </Status>
+                    {item.reason && <span className="quiet">{item.reason}</span>}
+                  </li>
+                ))}
+              </Entries>
+            </dd>
+            {doc.congestion.length > 0 && (
+              <>
+                <dt>{t('riders.crowding')}</dt>
+                <dd>
+                  <ul className="entries">
+                    {doc.congestion.map((item) => (
+                      <li key={item.level_id}>
+                        <Status tone="warn">
+                          <code>{item.level_id}</code> <Fig>{`×${item.multiplier}`}</Fig>
+                          <Until at={item.until} />
+                        </Status>
+                      </li>
+                    ))}
+                  </ul>
+                </dd>
+              </>
+            )}
+            <dt>{t('riders.service')}</dt>
+            <dd>
+              <ul className="entries">
+                <li>
+                  <Status tone={live ? 'ok' : doc.upstream.banners === 'none' ? 'off' : 'warn'}>
+                    {t(live ? 'upstream.live' : doc.upstream.banners === 'none' ? 'riders.noFeed' : 'upstream.lkg')}
+                    {doc.upstream.as_of && (
+                      <>
+                        {' · '}
+                        <Fig>{clock(Date.parse(doc.upstream.as_of))}</Fig>
+                      </>
+                    )}
+                  </Status>
+                </li>
+                {doc.operation_banners.map((banner) => (
+                  <li key={banner.line_code}>
+                    {banner.line_name[lang]} <span className="quiet">{banner.status_label[lang]}</span>
+                  </li>
+                ))}
+              </ul>
+            </dd>
+            <dt>{t('riders.updated')}</dt>
+            <dd>
+              <Fig>{clock(Date.parse(doc.generated_at))}</Fig>
+            </dd>
+            {overlay.data?.etag && (
+              <>
+                <dt>{t('catalog.etag')}</dt>
+                <dd>
+                  <Hash value={overlay.data.etag.replaceAll('"', '')} head={16} tail={8} />
+                </dd>
+              </>
+            )}
+          </dl>
+          <details className="raw">
+            <summary className="disclosure">{t('riders.raw')}</summary>
+            <p className="raw__request">
+              <code>GET /cdn/stations/{stationId}/overlay.json</code>
+              {overlay.data?.cacheControl && <code>{overlay.data.cacheControl}</code>}
+            </p>
+            <pre className="raw__code" tabIndex={0} aria-label={t('riders.rawLabel')}>
+              {lines.map((line, index) => (
+                <span key={index} data-hit={line.hit || undefined}>
+                  {line.text}
+                  {'\n'}
+                </span>
+              ))}
+            </pre>
+          </details>
+        </>
       )}
     </section>
   );

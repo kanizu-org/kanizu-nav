@@ -4,20 +4,24 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 
-import { configuredGatewayUrl, GatewayError, LiveGateway, type GatewayClient } from '@/lib/gateway';
+import { GatewayError, LiveGateway, type GatewayClient } from '@/lib/gateway';
 import { PreviewGateway } from '@/lib/preview/client';
-import type { Session } from '@/lib/types';
+import type { Lang, StringKey } from '@/lib/strings';
+import type { ConsoleConnection, Session } from '@/lib/types';
 
-import { Dot, Icon } from './ui';
+import { LocaleProvider, useLocale } from './locale';
+import { Fig, Lamp, Status } from './ui';
 
-/** Where the operator token lives: this tab only, never the bundle, never `localStorage`. */
-const TOKEN_KEY = 'stanavi.ops.token';
+const UNDO_MS = 10_000;
 
 interface Toast {
   id: number;
   tone: 'ok' | 'danger';
   title: string;
   text?: string;
+  /** Offered until `until`; running it takes the change back. */
+  undo?: () => void;
+  until: number;
 }
 
 interface ConsoleContext {
@@ -26,7 +30,8 @@ interface ConsoleContext {
   /** Bumped after every mutation; every poll refetches when it changes. */
   revision: number;
   refresh(): void;
-  notify(tone: Toast['tone'], title: string, text?: string): void;
+  /** `undo` adds a ten-second undo button to the notice. */
+  notify(tone: Toast['tone'], title: string, text?: string, undo?: () => void): void;
   /** Reports the outcome of a request, so the top bar can show a lost gateway. */
   report(error: unknown): void;
 }
@@ -89,83 +94,118 @@ export function usePolled<T>(key: string, load: (client: GatewayClient) => Promi
   return state.key === key ? { data: state.data, error: state.error } : { data: undefined, error: null };
 }
 
-type Phase = { name: 'boot' } | { name: 'sign-in'; error: string | null; busy: boolean } | { name: 'ready'; client: GatewayClient; session: Session };
+type Live = Extract<ConsoleConnection, { mode: 'live' }>;
 
-function readToken(): string | null {
-  try {
-    return sessionStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function writeToken(token: string | null): void {
-  try {
-    if (token === null) sessionStorage.removeItem(TOKEN_KEY);
-    else sessionStorage.setItem(TOKEN_KEY, token);
-  } catch {
-    // Storage is unavailable (private mode): the token lives for this page only.
-  }
-}
+type Phase =
+  | { name: 'boot' }
+  | { name: 'failed'; reason: StringKey }
+  | { name: 'sign-in'; connection: Live; error: StringKey | null; busy: boolean }
+  | { name: 'ready'; connection: ConsoleConnection; client: GatewayClient; session: Session };
 
 export function Shell({ children }: { children: ReactNode }) {
-  const gatewayUrl = useMemo(configuredGatewayUrl, []);
+  return (
+    <LocaleProvider>
+      <Console>{children}</Console>
+    </LocaleProvider>
+  );
+}
+
+function Console({ children }: { children: ReactNode }) {
   const [phase, setPhase] = useState<Phase>({ name: 'boot' });
   const [revision, setRevision] = useState(0);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [unreachable, setUnreachable] = useState(false);
   const nextToast = useRef(1);
 
-  const connect = useCallback(
-    async (token: string) => {
-      if (!gatewayUrl) return;
-      setPhase({ name: 'sign-in', error: null, busy: true });
-      const client = new LiveGateway(gatewayUrl, token);
-      try {
-        const session = await client.session();
-        writeToken(token);
-        setPhase({ name: 'ready', client, session });
-      } catch (error) {
-        const rejected = error instanceof GatewayError && error.status === 401;
-        if (rejected) writeToken(null);
-        setPhase({
-          name: 'sign-in',
-          busy: false,
-          error: rejected ? 'That operator token was not accepted.' : error instanceof Error ? error.message : 'The gateway could not be reached.',
-        });
-      }
-    },
-    [gatewayUrl],
-  );
+  /** Opens the operator session through the proxy; the token itself stays on the server. */
+  const open = useCallback(async (connection: Live) => {
+    const client = new LiveGateway(connection.gateway);
+    try {
+      const session = await client.session();
+      setPhase({ name: 'ready', connection, client, session });
+    } catch (error) {
+      const rejected = error instanceof GatewayError && error.status === 401;
+      if (connection.auth === 'server') setPhase({ name: 'failed', reason: rejected ? 'shell.serverTokenRejected' : 'shell.gatewayUnreachable' });
+      else setPhase({ name: 'sign-in', connection, busy: false, error: rejected ? 'signin.rejected' : 'shell.gatewayUnreachable' });
+    }
+  }, []);
 
   useEffect(() => {
-    if (!gatewayUrl) {
-      const client = new PreviewGateway();
-      void client.session().then((session) => setPhase({ name: 'ready', client, session }));
-      return;
-    }
-    const token = readToken();
-    if (token) void connect(token);
-    else setPhase({ name: 'sign-in', error: null, busy: false });
-  }, [gatewayUrl, connect]);
+    let cancelled = false;
+    void (async () => {
+      let connection: ConsoleConnection;
+      try {
+        const response = await fetch('/api/session', { cache: 'no-store', credentials: 'same-origin' });
+        if (!response.ok) throw new Error(String(response.status));
+        connection = (await response.json()) as ConsoleConnection;
+      } catch {
+        if (!cancelled) setPhase({ name: 'failed', reason: 'shell.consoleUnreachable' });
+        return;
+      }
+      if (cancelled) return;
+      if (connection.mode === 'preview') {
+        const client = new PreviewGateway();
+        const session = await client.session();
+        if (!cancelled) setPhase({ name: 'ready', connection, client, session });
+      } else if (connection.signed_in) {
+        await open(connection);
+      } else {
+        setPhase({ name: 'sign-in', connection, error: null, busy: false });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
-  const signOut = useCallback(() => {
-    writeToken(null);
-    setPhase({ name: 'sign-in', error: null, busy: false });
+  const signIn = useCallback(
+    async (connection: Live, token: string) => {
+      setPhase({ name: 'sign-in', connection, error: null, busy: true });
+      let status = 0;
+      try {
+        // The token goes to the console server once, and comes back only as an HttpOnly cookie.
+        const response = await fetch('/api/session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ token }),
+          credentials: 'same-origin',
+        });
+        status = response.status;
+      } catch {
+        // Reported below.
+      }
+      if (status === 200) await open(connection);
+      else setPhase({ name: 'sign-in', connection, busy: false, error: status === 401 ? 'signin.rejected' : 'shell.gatewayUnreachable' });
+    },
+    [open],
+  );
+
+  const signOut = useCallback(async (connection: Live) => {
+    await fetch('/api/session', { method: 'DELETE', credentials: 'same-origin' }).catch(() => undefined);
+    setPhase({ name: 'sign-in', connection, error: null, busy: false });
   }, []);
 
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
 
-  const notify = useCallback((tone: Toast['tone'], title: string, text?: string) => {
-    const id = nextToast.current++;
-    setToasts((current) => [...current.slice(-2), { id, tone, title, text }]);
-    setTimeout(() => setToasts((current) => current.filter((toast) => toast.id !== id)), tone === 'danger' ? 9000 : 4500);
-  }, []);
+  const dismiss = useCallback((id: number) => setToasts((current) => current.filter((toast) => toast.id !== id)), []);
+  const notify = useCallback(
+    (tone: Toast['tone'], title: string, text?: string, undo?: () => void) => {
+      const id = nextToast.current++;
+      const lifetime = undo ? UNDO_MS : tone === 'danger' ? 9000 : 4500;
+      setToasts((current) => [...current.slice(-2), { id, tone, title, text, undo, until: Date.now() + lifetime }]);
+      setTimeout(() => dismiss(id), lifetime);
+    },
+    [dismiss],
+  );
 
   const report = useCallback((error: unknown) => {
     if (error instanceof GatewayError && error.status === 401) {
-      writeToken(null);
-      setPhase({ name: 'sign-in', error: 'Your operator token is no longer accepted.', busy: false });
+      setPhase((current) => {
+        if (current.name !== 'ready' || current.connection.mode !== 'live') return current;
+        return current.connection.auth === 'server'
+          ? { name: 'failed', reason: 'shell.serverTokenRejected' }
+          : { name: 'sign-in', connection: current.connection, error: 'signin.expired', busy: false };
+      });
       return;
     }
     setUnreachable(error instanceof GatewayError && error.code === 'unreachable');
@@ -176,147 +216,193 @@ export function Shell({ children }: { children: ReactNode }) {
     () => (ready ? { client: ready.client, session: ready.session, revision, refresh, notify, report } : null),
     [ready, revision, refresh, notify, report],
   );
+  const connection = phase.name === 'ready' || phase.name === 'sign-in' ? phase.connection : null;
+  const operator = ready && ready.connection.mode === 'live' && ready.connection.auth === 'operator' ? ready.connection : null;
 
   return (
     <>
-      <TopBar gatewayUrl={gatewayUrl} actor={ready?.session.actor ?? null} unreachable={unreachable} onSignOut={gatewayUrl && ready ? signOut : null} />
+      <TopBar
+        connection={connection}
+        actor={ready?.session.actor ?? null}
+        unreachable={unreachable}
+        onSignOut={operator ? () => void signOut(operator) : null}
+      />
       {context ? (
         <Context.Provider value={context}>
           <main className="page">{children}</main>
         </Context.Provider>
-      ) : phase.name === 'sign-in' && gatewayUrl ? (
-        <SignIn gatewayUrl={gatewayUrl} error={phase.error} busy={phase.busy} onSubmit={connect} />
+      ) : phase.name === 'sign-in' ? (
+        <SignIn gateway={phase.connection.gateway} error={phase.error} busy={phase.busy} onSubmit={(token) => void signIn(phase.connection, token)} />
+      ) : phase.name === 'failed' ? (
+        <Failed reason={phase.reason} />
       ) : (
         <main className="page" aria-busy="true" />
       )}
       <div className="toasts" role="status" aria-live="polite">
         {toasts.map((toast) => (
-          <div key={toast.id} className={`toast toast--${toast.tone}`}>
-            <Icon name={toast.tone === 'ok' ? 'check' : 'alert'} size={18} />
-            <div>
-              <strong>{toast.title}</strong>
-              {toast.text}
-            </div>
-          </div>
+          <ToastView key={toast.id} toast={toast} onDismiss={() => dismiss(toast.id)} />
         ))}
       </div>
     </>
   );
 }
 
+function ToastView({ toast, onDismiss }: { toast: Toast; onDismiss: () => void }) {
+  const { t } = useLocale();
+  const now = useNow(250);
+  const { undo } = toast;
+  return (
+    <div className="toast" data-tone={toast.tone}>
+      <Lamp tone={toast.tone} />
+      <div className="toast__body">
+        <strong>{toast.title}</strong>
+        {toast.text && <span>{toast.text}</span>}
+      </div>
+      {undo && (
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            onDismiss();
+            undo();
+          }}
+        >
+          {t('common.undo')}
+          <Fig>{`${Math.max(0, Math.ceil((toast.until - now) / 1000))} s`}</Fig>
+        </button>
+      )}
+    </div>
+  );
+}
+
 const NAV = [
-  { href: '/', label: 'Rollouts', icon: 'layers', match: (path: string) => path === '/' || path.startsWith('/stations') },
-  { href: '/audit', label: 'Audit log', icon: 'list', match: (path: string) => path.startsWith('/audit') },
+  { href: '/', label: 'nav.rollouts', match: (path: string) => path === '/' || path.startsWith('/stations') },
+  { href: '/audit', label: 'nav.audit', match: (path: string) => path.startsWith('/audit') },
 ] as const;
 
+const LANGS: readonly { value: Lang; label: string; name: string }[] = [
+  { value: 'ja', label: 'JA', name: '日本語' },
+  { value: 'en', label: 'EN', name: 'English' },
+];
+
 function TopBar({
-  gatewayUrl,
+  connection,
   actor,
   unreachable,
   onSignOut,
 }: {
-  gatewayUrl: string | null;
+  connection: ConsoleConnection | null;
   actor: string | null;
   unreachable: boolean;
   onSignOut: (() => void) | null;
 }) {
   const pathname = usePathname();
-  const host = gatewayUrl?.replace(/^https?:\/\//, '');
+  const { lang, setLang, t } = useLocale();
   return (
     <header className="topbar">
       <div className="topbar__inner">
         <Link href="/" className="brand">
-          <span className="brand__mark" aria-hidden="true">
-            <svg viewBox="0 0 64 64" width="18" height="18">
-              <path d="M14 14h36v8H22v10h28v18H14v-8h28v-2H14z" fill="currentColor" />
-            </svg>
-          </span>
           Sta.Navi
-          <span className="brand__sub">Ops Console</span>
+          <span>{t('brand.console')}</span>
         </Link>
-        <nav className="nav" aria-label="Sections">
+        <nav className="nav" aria-label={t('nav.label')}>
           {NAV.map((item) => (
-            <Link key={item.href} href={item.href} className="nav__link" aria-current={item.match(pathname) ? 'page' : undefined}>
-              <Icon name={item.icon} />
-              {item.label}
+            <Link key={item.href} href={item.href} aria-current={item.match(pathname) ? 'page' : undefined}>
+              {t(item.label)}
             </Link>
           ))}
         </nav>
         <div className="topbar__end">
-          {gatewayUrl ? (
-            <span className="chip" title={`nav-gateway at ${gatewayUrl}`}>
-              <Dot tone={unreachable ? 'danger' : actor ? 'ok' : 'neutral'} />
-              {unreachable ? 'Gateway unreachable' : 'Live'}
-              <span className="mono">{host}</span>
-            </span>
-          ) : (
-            <span className="chip" title="No gateway configured: running on a seeded, synthetic snapshot. Changes reset on reload.">
-              <Dot tone="warn" />
-              Seeded preview
-            </span>
+          {connection?.mode === 'live' && (
+            <Status tone={unreachable ? 'danger' : actor ? 'ok' : 'off'} className="topbar__conn">
+              {unreachable ? t('shell.unreachable') : actor ? t('shell.live') : t('shell.signedOut')} · <Fig>{connection.gateway}</Fig>
+            </Status>
+          )}
+          {connection?.mode === 'preview' && (
+            <Status tone="warn" className="topbar__conn">
+              {t('shell.preview')}
+            </Status>
           )}
           {actor && (
-            <span className="chip">
-              <Icon name="user" size={14} />
-              <span className="mono">{actor}</span>
+            <span className="topbar__actor" title={t('shell.actorTitle')}>
+              {actor}
             </span>
           )}
           {onSignOut && (
-            <button type="button" className="btn btn--ghost btn--sm" onClick={onSignOut} aria-label="Sign out">
-              <Icon name="logout" size={15} />
+            <button type="button" className="btn btn--quiet" onClick={onSignOut}>
+              {t('shell.signOut')}
             </button>
           )}
+          <div className="lang" role="group" aria-label={t('shell.language')}>
+            {LANGS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                lang={option.value}
+                aria-pressed={lang === option.value}
+                title={option.name}
+                onClick={() => setLang(option.value)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
     </header>
   );
 }
 
-function SignIn({ gatewayUrl, error, busy, onSubmit }: { gatewayUrl: string; error: string | null; busy: boolean; onSubmit: (token: string) => void }) {
+function SignIn({ gateway, error, busy, onSubmit }: { gateway: string; error: StringKey | null; busy: boolean; onSubmit: (token: string) => void }) {
+  const { t } = useLocale();
   const [token, setToken] = useState('');
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (token.trim()) onSubmit(token.trim());
   };
   return (
-    <main className="gatekeeper">
-      <section className="card">
-        <header className="card__head">
-          <h1 className="card__title">
-            <Icon name="shield" />
-            Operator sign-in
-          </h1>
-        </header>
-        <form className="card__body" onSubmit={submit}>
-          <p className="muted">Every change you make is recorded in the audit log under the operator this token belongs to.</p>
-          <label className="field">
-            <span className="micro">Gateway</span>
-            <span className="mono">{gatewayUrl}</span>
-          </label>
-          <label className="field">
-            <span className="micro">Operator token</span>
-            <input
-              className="input mono"
-              type="password"
-              name="token"
-              autoComplete="off"
-              autoFocus
-              value={token}
-              onChange={(event) => setToken(event.target.value)}
-              placeholder="Bearer token"
-            />
-          </label>
-          {error && (
-            <p className="note note--danger" role="alert">
-              <Icon name="alert" />
-              {error}
-            </p>
-          )}
+    <main className="page page--narrow">
+      <h1 className="page__title">{t('signin.title')}</h1>
+      <form className="signin" onSubmit={submit}>
+        <dl className="facts">
+          <dt>{t('signin.gateway')}</dt>
+          <dd>
+            <Fig>{gateway}</Fig>
+          </dd>
+        </dl>
+        <label className="field">
+          <span className="label">{t('signin.token')}</span>
+          <input className="input" type="password" name="token" autoComplete="off" autoFocus value={token} onChange={(event) => setToken(event.target.value)} />
+        </label>
+        <p className="signin__note">{t('signin.notice')}</p>
+        {error && (
+          <p role="alert">
+            <Status tone="danger">{t(error)}</Status>
+          </p>
+        )}
+        <div>
           <button type="submit" className="btn btn--primary" disabled={busy || !token.trim()}>
-            {busy ? 'Checking…' : 'Sign in'}
+            {busy ? t('signin.checking') : t('signin.submit')}
           </button>
-        </form>
-      </section>
+        </div>
+      </form>
+    </main>
+  );
+}
+
+function Failed({ reason }: { reason: StringKey }) {
+  const { t } = useLocale();
+  return (
+    <main className="page page--narrow">
+      <h1 className="page__title">{t('shell.failedTitle')}</h1>
+      <p role="alert">
+        <Status tone="danger">{t(reason)}</Status>
+      </p>
+      <div>
+        <button type="button" className="btn" onClick={() => window.location.reload()}>
+          {t('common.retry')}
+        </button>
+      </div>
     </main>
   );
 }

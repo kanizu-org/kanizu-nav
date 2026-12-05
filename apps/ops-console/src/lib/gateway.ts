@@ -40,7 +40,7 @@ export class GatewayError extends Error {
  */
 export interface GatewayClient {
   readonly mode: 'live' | 'preview';
-  /** Where the gateway is, for display; `null` in preview. */
+  /** The gateway's `host:port`, for display; `null` in preview. */
   readonly origin: string | null;
   session(): Promise<Session>;
   stations(): Promise<StationsResponse>;
@@ -62,29 +62,33 @@ export interface GatewayClient {
   setDrill(fault: UpstreamFault): Promise<DrillState>;
 }
 
+/** Where the console's own server proxies the gateway. */
+const PROXY = '/api/gw';
+
+/**
+ * The live client. It talks to the console's server-side proxy, which adds
+ * the admin credential; this class never sees a token.
+ */
 export class LiveGateway implements GatewayClient {
   readonly mode = 'live' as const;
-  readonly origin: string;
 
-  constructor(
-    baseUrl: string,
-    private readonly token: string,
-  ) {
-    this.origin = baseUrl.replace(/\/+$/, '');
+  /** `origin` is the gateway's `host:port`, for display only. */
+  constructor(readonly origin: string) {}
+
+  private async request(path: string, init: RequestInit): Promise<Response> {
+    try {
+      return await fetch(`${PROXY}${path}`, { ...init, cache: 'no-store', credentials: 'same-origin' });
+    } catch {
+      throw new GatewayError(0, 'unreachable', 'The console server could not be reached.');
+    }
   }
 
   private async admin<T>(method: string, path: string, body?: unknown): Promise<T> {
-    let response: Response;
-    try {
-      response = await fetch(`${this.origin}/api/admin${path}`, {
-        method,
-        headers: { authorization: `Bearer ${this.token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        cache: 'no-store',
-      });
-    } catch {
-      throw new GatewayError(0, 'unreachable', `The gateway at ${this.origin} could not be reached.`);
-    }
+    const response = await this.request(`/api/admin${path}`, {
+      method,
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
     const payload: unknown = await response.json().catch(() => null);
     if (!response.ok) {
       const error = (payload as { error?: { code?: string; message?: string; detail?: unknown } } | null)?.error;
@@ -94,14 +98,12 @@ export class LiveGateway implements GatewayClient {
   }
 
   private async cdn(path: string): Promise<CdnDocument | null> {
-    let response: Response;
-    try {
-      response = await fetch(`${this.origin}/cdn/${path}`, { cache: 'no-store' });
-    } catch {
-      throw new GatewayError(0, 'unreachable', `The gateway at ${this.origin} could not be reached.`);
-    }
+    const response = await this.request(`/cdn/${path}`, { method: 'GET' });
     if (response.status === 404) return null;
-    if (!response.ok) throw new GatewayError(response.status, 'http_error', `The gateway answered ${response.status}.`);
+    if (!response.ok) {
+      const error = ((await response.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null)?.error;
+      throw new GatewayError(response.status, error?.code ?? 'http_error', error?.message ?? `The gateway answered ${response.status}.`);
+    }
     return { text: await response.text(), etag: response.headers.get('etag'), cacheControl: response.headers.get('cache-control') };
   }
 
@@ -138,10 +140,4 @@ export class LiveGateway implements GatewayClient {
   }
 
   setDrill = (fault: UpstreamFault) => this.admin<DrillState>('PUT', '/demo/upstream', { fault });
-}
-
-/** `NEXT_PUBLIC_GATEWAY_URL`, or `null` to run on the seeded preview. */
-export function configuredGatewayUrl(): string | null {
-  const url = process.env.NEXT_PUBLIC_GATEWAY_URL?.trim();
-  return url ? url.replace(/\/+$/, '') : null;
 }

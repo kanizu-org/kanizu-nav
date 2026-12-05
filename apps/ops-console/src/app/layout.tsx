@@ -16,7 +16,7 @@ import { Shell } from '@/components/shell';
 
 export const metadata: Metadata = {
   title: { default: 'Sta.Navi Ops Console', template: '%s · Sta.Navi Ops Console' },
-  description: 'Station rollouts, Helmert alignment, emergency facility overrides and the audit log for nav-gateway.',
+  description: 'Station rollouts, alignment, emergency overrides and the audit log for nav-gateway.',
   robots: { index: false, follow: false },
 };
 

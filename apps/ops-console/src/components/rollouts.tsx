@@ -1,30 +1,28 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useRouter } from 'next/navigation';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 
+import { auditAction } from '@/lib/audit-describe';
 import { verifyCatalog, type VerifyOutcome } from '@/lib/catalog-verify';
-import { ago, bytes, stamp } from '@/lib/format';
+import { ago, clock, metres, stamp } from '@/lib/format';
 import { GatewayError } from '@/lib/gateway';
 import { RMS_GATE_M } from '@/lib/helmert';
-import type { StationRollout, UpstreamFault } from '@/lib/types';
+import type { StringKey } from '@/lib/strings';
+import type { AuditPage, CatalogStatus, CdnDocument, DrillState, StationRollout, UpstreamFault } from '@/lib/types';
 
-import { AuditEvent } from './audit-event';
+import { useLocale } from './locale';
 import { useConsole, useNow, usePolled } from './shell';
-import { Badge, CardSkeleton, Dot, Hash, Icon, Segmented, type Tone } from './ui';
+import { Fig, Hash, Icon, KeyLegend, Loading, Pill, Segmented, Status, type Tone } from './ui';
+import { useRowKeys } from './use-row-keys';
 
-const DRILLS: readonly { value: UpstreamFault; label: string }[] = [
-  { value: 'none', label: 'Healthy' },
-  { value: 'unavailable', label: 'HTTP 503' },
-  { value: 'hang', label: 'Timeout' },
-];
-
-const VERIFY_FAILURES: Record<Exclude<VerifyOutcome, { ok: true }>['reason'], string> = {
-  malformed: 'catalog is malformed',
-  unsupported_algorithm: 'unknown signature algorithm',
-  unknown_key: 'signed by an untrusted key',
-  bad_signature: 'signature does not match',
-  unsupported_browser: 'this browser has no Ed25519',
+const VERIFY_FAILURES: Record<Exclude<VerifyOutcome, { ok: true }>['reason'], StringKey> = {
+  malformed: 'catalog.fail.malformed',
+  unsupported_algorithm: 'catalog.fail.algorithm',
+  unknown_key: 'catalog.fail.key',
+  bad_signature: 'catalog.fail.signature',
+  unsupported_browser: 'catalog.fail.browser',
 };
 
 /** `station_id → package sha256`, as the signed catalog lists them. */
@@ -35,13 +33,31 @@ function catalogPackages(text: string | undefined): Map<string, string> {
     const stations = (JSON.parse(text) as { catalog?: { stations?: { station_id: string; package?: { sha256?: string } }[] } }).catalog?.stations ?? [];
     for (const station of stations) packages.set(station.station_id, station.package?.sha256 ?? '');
   } catch {
-    // An unparseable catalog lists nothing; the signature card says why.
+    // An unparseable catalog lists nothing; the catalog cell says why.
   }
   return packages;
 }
 
+/** Why a station cannot be published, as a sentence for the row beneath it. */
+function blockedReason(rollout: StationRollout): { key: StringKey; vars?: Record<string, string> } | null {
+  if (!rollout.station.package) return { key: 'rollouts.blocked.noPackage' };
+  if (!rollout.alignment) return { key: 'rollouts.blocked.noAlignment' };
+  if (rollout.alignment.rms_m >= RMS_GATE_M) {
+    return { key: 'rollouts.blocked.gate', vars: { rms: rollout.alignment.rms_m.toFixed(3), gate: RMS_GATE_M.toFixed(1) } };
+  }
+  return null;
+}
+
+/** Whether publishing this station would change what the CDN serves. */
+function hasUnpublishedChanges({ station, alignment, publication }: StationRollout): boolean {
+  if (!station.package || !alignment) return false;
+  return !publication || publication.alignment_version !== alignment.version || publication.package_sha256 !== station.package.sha256;
+}
+
 export function Rollouts() {
   const { client, session, refresh, notify } = useConsole();
+  const { t, lang } = useLocale();
+  const router = useRouter();
   const now = useNow();
   const stations = usePolled('stations', (gateway) => gateway.stations());
   const catalog = usePolled('catalog', (gateway) => gateway.catalog());
@@ -67,23 +83,17 @@ export function Rollouts() {
   const signedPackages = useMemo(() => catalogPackages(catalogText), [catalogText]);
 
   const rollouts = stations.data?.stations ?? [];
-  const status = stations.data?.catalog;
   const degraded = rollouts.filter((rollout) => rollout.upstream.status === 'degraded');
+  const keys = useRowKeys({ count: rollouts.length, onEnter: (index) => rollouts[index] && router.push(`/stations/${rollouts[index].station.id}`) });
 
   const publish = async (rollout: StationRollout) => {
+    const name = rollout.station.name[lang];
     setPublishing(rollout.station.id);
     try {
       const report = await client.publish(rollout.station.id);
-      const stale = report.publication.upstream_stale;
-      notify(
-        'ok',
-        `${rollout.station.name.en} published`,
-        stale
-          ? 'Upstream is degraded: published from last-known-good data. The catalog was re-signed.'
-          : 'Directory and overlay rebuilt; the catalog was re-signed.',
-      );
+      notify('ok', t('publish.done', { name }), t(report.publication.upstream_stale ? 'publish.doneStale' : 'publish.doneLive'));
     } catch (error) {
-      notify('danger', `${rollout.station.name.en} was not published`, error instanceof GatewayError ? error.message : 'The request failed.');
+      notify('danger', t('publish.failed', { name }), error instanceof GatewayError ? error.message : undefined);
     } finally {
       setPublishing(null);
       refresh();
@@ -94,13 +104,9 @@ export function Rollouts() {
     setDrilling(true);
     try {
       await client.setDrill(fault);
-      notify(
-        'ok',
-        fault === 'none' ? 'Mock upstream restored' : 'Mock upstream is now failing',
-        fault === 'none' ? 'The gateway fetched fresh data.' : 'The gateway keeps serving its last-known-good artifacts.',
-      );
+      notify('ok', t(fault === 'none' ? 'drill.restored' : 'drill.failing'));
     } catch (error) {
-      notify('danger', 'The drill could not be changed', error instanceof GatewayError ? error.message : undefined);
+      notify('danger', t('drill.failed'), error instanceof GatewayError ? error.message : undefined);
     } finally {
       setDrilling(false);
       refresh();
@@ -110,151 +116,56 @@ export function Rollouts() {
   return (
     <>
       <header className="page__head">
-        <div>
-          <h1 className="page__title">Station rollouts</h1>
-          <p className="page__meta">What the CDN serves right now: one signed catalog, and per station an immutable package, a directory and a live overlay.</p>
-        </div>
+        <h1 className="page__title">{t('rollouts.title')}</h1>
       </header>
 
-      {degraded.length > 0 && <FailoverBanner degraded={degraded} total={rollouts.length} now={now} />}
+      {degraded.length > 0 && <FailoverStrip degraded={degraded} total={rollouts.length} />}
 
-      <div className="summary">
-        <section className="card" aria-labelledby="catalog-title">
-          <header className="card__head">
-            <h2 className="card__title" id="catalog-title">
-              <Icon name="shield" />
-              Signed catalog
-            </h2>
-            <span className="card__hint mono">/cdn/catalog.json</span>
-          </header>
-          {!status ? (
-            <CardSkeleton rows={4} />
-          ) : (
-            <div className="card__body">
-              <div className="verdict">
-                <span className="verdict__seal" data-tone={!status.published ? 'warn' : status.signature_valid ? 'ok' : 'danger'}>
-                  <Icon name={status.published && !status.signature_valid ? 'shieldOff' : 'shield'} size={22} />
-                </span>
-                <div>
-                  <p className="verdict__title">
-                    {!status.published ? 'Nothing published yet' : status.signature_valid ? 'Signature valid' : 'Signature INVALID'}
-                  </p>
-                  <p className="verdict__sub">
-                    {status.published
-                      ? `Ed25519 over the canonical catalog · ${status.station_count} station${status.station_count === 1 ? '' : 's'}`
-                      : 'Publish a station to sign the first catalog.'}
-                    {status.error && ` · ${status.error}`}
-                  </p>
-                </div>
-              </div>
-              <dl className="facts">
-                <dt>Key ID</dt>
-                <dd className="mono">{status.key.key_id}</dd>
-                <dt>ETag</dt>
-                <dd>{status.etag ? <Hash value={status.etag.replaceAll('"', '')} head={16} tail={8} /> : <span className="muted">—</span>}</dd>
-                <dt>Signed</dt>
-                <dd>
-                  {status.generated_at ? (
-                    <>
-                      <span className="mono">{stamp(Date.parse(status.generated_at))}</span>
-                      <span className="muted">{ago(Date.parse(status.generated_at), now)}</span>
-                    </>
-                  ) : (
-                    <span className="muted">—</span>
-                  )}
-                </dd>
-                <dt>Cache-Control</dt>
-                <dd title={catalog.data?.cacheControl ?? undefined}>
-                  <span className="coord clip">{catalog.data?.cacheControl ?? '—'}</span>
-                </dd>
-              </dl>
-              {status.published && (
-                <div className="checks">
-                  <Badge tone={status.signature_valid ? 'ok' : 'danger'}>
-                    <Icon name={status.signature_valid ? 'check' : 'x'} size={12} />
-                    Gateway self-check
-                  </Badge>
-                  {browserCheck === null ? (
-                    <Badge>Verifying in this browser…</Badge>
-                  ) : browserCheck.ok ? (
-                    <Badge tone="ok">
-                      <Icon name="check" size={12} />
-                      Verified in this browser · WebCrypto
-                    </Badge>
-                  ) : (
-                    <Badge tone={browserCheck.reason === 'unsupported_browser' ? 'warn' : 'danger'}>
-                      <Icon name="x" size={12} />
-                      Browser check: {VERIFY_FAILURES[browserCheck.reason]}
-                    </Badge>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-        </section>
+      <StatusStrip
+        rollouts={rollouts}
+        loaded={Boolean(stations.data)}
+        status={stations.data?.catalog}
+        catalog={catalog.data ?? null}
+        browserCheck={browserCheck}
+        audit={recent.data}
+        now={now}
+      />
 
-        <UpstreamCard rollouts={rollouts} loaded={Boolean(stations.data)} now={now}>
-          {drill.data && (
-            <div className="drill">
-              <span title={`The demo gateway's in-process mock upstream has answered ${drill.data.requests} requests.`}>Failover drill · mock upstream</span>
-              <Segmented label="Mock upstream behaviour" value={drill.data.fault} options={DRILLS} onChange={setDrill} disabled={drilling} />
-            </div>
-          )}
-        </UpstreamCard>
-
-        <section className="card" aria-labelledby="ops-title">
-          <header className="card__head">
-            <h2 className="card__title" id="ops-title">
-              <Icon name="list" />
-              Rollout state
-            </h2>
-          </header>
-          {!stations.data ? (
-            <CardSkeleton rows={4} />
-          ) : (
-            <RolloutState rollouts={rollouts} chainIntact={recent.data?.chain_intact ?? null} auditTotal={recent.data?.total ?? null} />
-          )}
-        </section>
-      </div>
-
-      <section className="card" aria-labelledby="stations-title">
-        <header className="card__head">
-          <h2 className="card__title" id="stations-title">
-            <Icon name="pin" />
-            Stations
-          </h2>
-          <span className="card__hint">Publishing rebuilds the directory and overlay, then re-signs the catalog.</span>
-        </header>
+      <section className="section" aria-labelledby="stations-title">
+        <h2 className="section__title" id="stations-title">
+          {t('rollouts.stations')}
+        </h2>
         {stations.error && !stations.data ? (
-          <p className="empty" role="alert">
-            The stations could not be loaded: {stations.error.message}
+          <p role="alert">
+            <Status tone="danger">{t('rollouts.loadFailed', { message: stations.error.message })}</Status>
           </p>
         ) : !stations.data ? (
-          <CardSkeleton rows={3} />
+          <Loading rows={3} />
         ) : rollouts.length === 0 ? (
-          <p className="empty">No stations yet. Upload a station&apos;s .knznav package through the admin API to start a rollout.</p>
+          <p className="empty">{t('rollouts.empty')}</p>
         ) : (
-          <table className="table table--roomy table--stations">
+          <table className="table board">
             <thead>
               <tr>
-                <th>Station</th>
-                <th>Package · immutable</th>
-                <th>Catalog</th>
-                <th>Alignment RMS</th>
-                <th>Upstream v0200</th>
-                <th>Published</th>
-                <th>Overrides</th>
+                <th>{t('col.station')}</th>
+                <th>{t('col.package')}</th>
+                <th className="num">{t('col.rms')}</th>
+                <th>{t('col.upstream')}</th>
+                <th>{t('col.overrides')}</th>
+                <th>{t('col.published')}</th>
                 <th>
-                  <span className="visually-hidden">Actions</span>
+                  <span className="visually-hidden">{t('col.actions')}</span>
                 </th>
               </tr>
             </thead>
-            <tbody>
-              {rollouts.map((rollout) => (
+            <tbody ref={keys.rows}>
+              {rollouts.map((rollout, index) => (
                 <StationRow
                   key={rollout.station.id}
                   rollout={rollout}
                   now={now}
+                  index={index}
+                  cursor={keys.cursor === index}
                   signedSha={browserCheck?.ok ? signedPackages.get(rollout.station.id) : undefined}
                   catalogChecked={browserCheck !== null}
                   publishing={publishing === rollout.station.id}
@@ -266,189 +177,301 @@ export function Rollouts() {
         )}
       </section>
 
-      <section className="card" style={{ marginTop: 'var(--sn-space-4)' }} aria-labelledby="recent-title">
-        <header className="card__head">
-          <h2 className="card__title" id="recent-title">
-            <Icon name="clock" />
-            Latest activity
+      <section className="section" aria-labelledby="recent-title">
+        <div className="section__head">
+          <h2 className="section__title" id="recent-title">
+            {t('rollouts.activity')}
           </h2>
-          <div className="card__end">
-            <Link href="/audit" className="btn btn--sm">
-              Audit log
-              <Icon name="arrowRight" size={14} />
-            </Link>
-          </div>
-        </header>
+          <Link href="/audit" className="link">
+            {t('rollouts.viewAudit')}
+          </Link>
+        </div>
         {!recent.data ? (
-          <CardSkeleton rows={3} />
+          <Loading rows={3} />
         ) : recent.data.entries.length === 0 ? (
-          <p className="empty">Nothing has been recorded yet.</p>
+          <p className="empty">{t('rollouts.noActivity')}</p>
         ) : (
-          <ol>
-            {recent.data.entries.map((entry) => (
-              <AuditEvent key={entry.seq} entry={entry} now={now} />
-            ))}
-          </ol>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>{t('col.time')}</th>
+                <th>{t('col.action')}</th>
+                <th>{t('col.station')}</th>
+                <th>{t('col.actor')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {recent.data.entries.slice(0, 5).map((entry) => {
+                const action = auditAction(entry, t);
+                return (
+                  <tr key={entry.seq}>
+                    <td>
+                      <time dateTime={new Date(entry.at_ms).toISOString()} title={stamp(entry.at_ms)}>
+                        <Fig>{clock(entry.at_ms)}</Fig>
+                      </time>
+                    </td>
+                    <td>
+                      <Status tone={action.tone}>{action.label}</Status>
+                    </td>
+                    <td>{entry.station_id ? <StationName id={entry.station_id} rollouts={rollouts} /> : '—'}</td>
+                    <td>{entry.actor}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         )}
       </section>
+
+      {drill.data && <DrillToolbar drill={drill.data} busy={drilling} onChange={setDrill} />}
+
+      <KeyLegend
+        items={[
+          { keys: ['j', 'k'], label: t('keys.move') },
+          { keys: ['Enter'], label: t('keys.openStation') },
+        ]}
+      />
     </>
   );
 }
 
-function FailoverBanner({ degraded, total, now }: { degraded: StationRollout[]; total: number; now: number }) {
+function StationName({ id, rollouts }: { id: string; rollouts: StationRollout[] }) {
+  const { lang } = useLocale();
+  const station = rollouts.find((rollout) => rollout.station.id === id)?.station;
+  return (
+    <Link href={`/stations/${id}`} className="link">
+      {station ? station.name[lang] : <code>{id}</code>}
+    </Link>
+  );
+}
+
+/** One line that leads the screen while the gateway serves last-known-good data. */
+function FailoverStrip({ degraded, total }: { degraded: StationRollout[]; total: number }) {
+  const { t } = useLocale();
   const lastGood = Math.max(...degraded.map((rollout) => rollout.last_known_good_at_ms ?? rollout.upstream.last_success_at_ms ?? 0));
   const codes = [...new Set(degraded.map((rollout) => rollout.upstream.last_error).filter((code): code is string => Boolean(code)))];
   return (
-    <div className="banner" role="alert">
-      <span className="banner__icon">
-        <Icon name="alert" size={20} />
+    <div className="failover" role="alert">
+      <Pill tone="warn">{t('failover.pill')}</Pill>
+      <p>
+        {t('failover.line')} <Fig>{lastGood ? clock(lastGood) : '—'}</Fig>
+        {t('failover.lineEnd')} {t('failover.overrides')}
+      </p>
+      <span className="failover__facts">
+        <Fig>{`${degraded.length} / ${total}`}</Fig> {t('failover.stations')}
+        {codes.map((code) => (
+          <code key={code}>{code}</code>
+        ))}
       </span>
-      <div>
-        <p className="banner__title">Upstream v0200 is degraded — failover is active</p>
-        <p className="banner__text">
-          The CDN keeps serving the last-known-good signed catalog, directories and overlays. Emergency overrides are owned by this gateway, so they still apply
-          and still reach clients; only upstream train-operation banners are frozen.
-        </p>
-        <div className="banner__facts">
-          <Badge tone="warn">
-            {degraded.length} of {total} stations affected
-          </Badge>
-          <Badge tone="warn">last good fetch {lastGood ? ago(lastGood, now) : 'never'}</Badge>
-          {codes.map((code) => (
-            <Badge key={code} tone="warn">
-              error <span className="mono">{code}</span>
-            </Badge>
-          ))}
-        </div>
-      </div>
     </div>
   );
 }
 
-function UpstreamCard({ rollouts, loaded, now, children }: { rollouts: StationRollout[]; loaded: boolean; now: number; children: ReactNode }) {
+function StatusStrip({
+  rollouts,
+  loaded,
+  status,
+  catalog,
+  browserCheck,
+  audit,
+  now,
+}: {
+  rollouts: StationRollout[];
+  loaded: boolean;
+  status: CatalogStatus | undefined;
+  catalog: CdnDocument | null;
+  browserCheck: VerifyOutcome | null;
+  audit: AuditPage | undefined;
+  now: number;
+}) {
+  const { t, lang } = useLocale();
+  const [open, setOpen] = useState(false);
+
   const degraded = rollouts.filter((rollout) => rollout.upstream.status === 'degraded');
   const contacted = rollouts.filter((rollout) => rollout.upstream.status !== 'unknown');
-  const provider = rollouts.find((rollout) => rollout.upstream_provider)?.upstream_provider ?? 'v0200';
   const latest = (pick: (rollout: StationRollout) => number | null) =>
     rollouts.reduce<number | null>((best, rollout) => Math.max(best ?? 0, pick(rollout) ?? 0) || null, null);
+  const lastSuccess = latest((rollout) => rollout.upstream.last_success_at_ms);
+  const lastGood = latest((rollout) => rollout.last_known_good_at_ms);
   const failures = Math.max(0, ...rollouts.map((rollout) => rollout.upstream.consecutive_failures));
   const failing = degraded[0]?.upstream;
-  const tone: Tone = degraded.length > 0 ? 'warn' : contacted.length > 0 ? 'ok' : 'neutral';
+
+  const withOverrides = rollouts.filter((rollout) => rollout.active_overrides > 0);
+  const overrides = withOverrides.reduce((sum, rollout) => sum + rollout.active_overrides, 0);
+
+  const signedAt = status?.generated_at ? Date.parse(status.generated_at) : null;
+  const catalogTone: Tone = !status?.published
+    ? 'warn'
+    : !status.signature_valid || (browserCheck && !browserCheck.ok && browserCheck.reason !== 'unsupported_browser')
+      ? 'danger'
+      : 'ok';
+  const browserTone: Tone = browserCheck === null ? 'off' : browserCheck.ok ? 'ok' : browserCheck.reason === 'unsupported_browser' ? 'warn' : 'danger';
+  const browserText =
+    browserCheck === null
+      ? t('catalog.browserChecking')
+      : browserCheck.ok
+        ? t('catalog.browserOk')
+        : t('catalog.browserFailed', { reason: t(VERIFY_FAILURES[browserCheck.reason]) });
+
   return (
-    <section className="card" aria-labelledby="upstream-title">
-      <header className="card__head">
-        <h2 className="card__title" id="upstream-title">
-          <Icon name="signal" />
-          Upstream health
-        </h2>
-        <span className="card__hint">
-          provider <span className="mono">{provider}</span>
-        </span>
-      </header>
-      {!loaded ? (
-        <CardSkeleton rows={4} />
-      ) : (
-        <div className="card__body">
-          <div className="verdict">
-            <span className="verdict__seal" data-tone={tone === 'neutral' ? 'warn' : tone}>
-              <Icon name={degraded.length > 0 ? 'alert' : 'signal'} size={22} />
-            </span>
-            <div>
-              <p className="verdict__title">{degraded.length > 0 ? 'Degraded' : contacted.length > 0 ? 'Healthy' : 'Not contacted yet'}</p>
-              <p className="verdict__sub">
-                {degraded.length > 0 ? 'Serving last-known-good data' : contacted.length > 0 ? 'Serving live upstream data' : 'No station has been fetched'}
+    <section className="strip" aria-label={t('strip.label')}>
+      <div className="strip__cells">
+        <div className="strip__cell">
+          <h2 className="label">{t('strip.catalog')}</h2>
+          {!status ? (
+            <Loading rows={1} />
+          ) : (
+            <>
+              <p className="strip__value">
+                <Status tone={catalogTone}>
+                  {!status.published ? (
+                    t('catalog.none')
+                  ) : status.signature_valid ? (
+                    <>
+                      {t('catalog.signed')} <Fig>{signedAt ? clock(signedAt) : '—'}</Fig>
+                    </>
+                  ) : (
+                    t('catalog.invalid')
+                  )}
+                </Status>
               </p>
-            </div>
-          </div>
-          <dl className="facts">
-            <dt>Last success</dt>
-            <dd>
-              {ago(
-                latest((rollout) => rollout.upstream.last_success_at_ms),
-                now,
-              )}
-            </dd>
-            <dt>Last attempt</dt>
-            <dd>
-              {ago(
-                latest((rollout) => rollout.upstream.last_attempt_at_ms),
-                now,
-              )}
-            </dd>
-            <dt>Failures in a row</dt>
-            <dd className="mono">{failures}</dd>
-            <dt>Last error</dt>
-            <dd title={failing?.last_error_message ?? undefined}>
-              {failing?.last_error ? (
-                <>
-                  <span className="mono">{failing.last_error}</span>
-                  <span className="muted">{failing.last_error_message}</span>
-                </>
-              ) : (
-                <span className="muted">none</span>
-              )}
-            </dd>
-          </dl>
-          {children}
+              <p className="strip__sub">
+                {status.published && <span>{browserText}</span>}
+                <button type="button" className="disclosure" aria-expanded={open} aria-controls="catalog-details" onClick={() => setOpen((value) => !value)}>
+                  {t('catalog.details')}
+                </button>
+              </p>
+            </>
+          )}
         </div>
+
+        <div className="strip__cell" data-tone={degraded.length > 0 ? 'warn' : undefined}>
+          <h2 className="label">{t('strip.upstream')}</h2>
+          {!loaded ? (
+            <Loading rows={1} />
+          ) : (
+            <>
+              <p className="strip__value">
+                {degraded.length > 0 ? (
+                  <Status tone="warn">
+                    {t('upstream.lkgSince')} <Fig>{lastGood ? clock(lastGood) : '—'}</Fig>
+                  </Status>
+                ) : contacted.length > 0 ? (
+                  <Status tone="ok">
+                    {t('upstream.live')} · <Fig>{ago(lastSuccess, now, lang)}</Fig>
+                  </Status>
+                ) : (
+                  <Status tone="off">{t('upstream.notContacted')}</Status>
+                )}
+              </p>
+              <p className="strip__sub">
+                {degraded.length > 0 ? (
+                  <>
+                    <span>
+                      {t('upstream.failures')} <Fig>{failures}</Fig>
+                    </span>
+                    {failing?.last_error && <code title={failing.last_error_message ?? undefined}>{failing.last_error}</code>}
+                  </>
+                ) : (
+                  <span>
+                    {t('upstream.stationsLive')} <Fig>{`${contacted.length} / ${rollouts.length}`}</Fig>
+                  </span>
+                )}
+              </p>
+            </>
+          )}
+        </div>
+
+        <div className="strip__cell">
+          <h2 className="label">{t('strip.overrides')}</h2>
+          {!loaded ? (
+            <Loading rows={1} />
+          ) : (
+            <>
+              <p className="strip__value">
+                {overrides > 0 ? (
+                  <Status tone="danger">
+                    <Fig>{overrides}</Fig> {t('overrides.active')}
+                  </Status>
+                ) : (
+                  <Status tone="ok">{t('overrides.none')}</Status>
+                )}
+              </p>
+              <p className="strip__sub">
+                {withOverrides.map((rollout) => (
+                  <Link key={rollout.station.id} href={`/stations/${rollout.station.id}`} className="link">
+                    {rollout.station.name[lang]}
+                  </Link>
+                ))}
+              </p>
+            </>
+          )}
+        </div>
+
+        <div className="strip__cell">
+          <h2 className="label">{t('strip.chain')}</h2>
+          {!audit ? (
+            <Loading rows={1} />
+          ) : (
+            <>
+              <p className="strip__value">
+                {audit.chain_intact ? (
+                  <Status tone="ok">
+                    {t('chain.intact')} · <Fig>{`#${audit.total}`}</Fig>
+                  </Status>
+                ) : (
+                  <Pill tone="danger">{t('chain.brokenAt', { seq: String(audit.first_broken_seq ?? '?') })}</Pill>
+                )}
+              </p>
+              <p className="strip__sub">
+                <Link href="/audit" className="link">
+                  {t('nav.audit')}
+                </Link>
+              </p>
+            </>
+          )}
+        </div>
+      </div>
+
+      {open && status && (
+        <dl className="strip__details facts" id="catalog-details">
+          <dt>{t('catalog.selfCheck')}</dt>
+          <dd>
+            <Status tone={!status.published ? 'off' : status.signature_valid ? 'ok' : 'danger'}>
+              {!status.published ? t('catalog.none') : status.signature_valid ? t('catalog.selfCheckOk') : (status.error ?? t('catalog.invalid'))}
+            </Status>
+          </dd>
+          <dt>{t('catalog.browserCheck')}</dt>
+          <dd>
+            <Status tone={browserTone}>{browserText}</Status>
+          </dd>
+          <dt>{t('catalog.signedAt')}</dt>
+          <dd>{signedAt ? <Fig>{stamp(signedAt)}</Fig> : '—'}</dd>
+          <dt>{t('catalog.stations')}</dt>
+          <dd>
+            <Fig>{status.station_count}</Fig>
+          </dd>
+          <dt>{t('catalog.keyId')}</dt>
+          <dd>
+            <code>{status.key.key_id}</code>
+          </dd>
+          <dt>{t('catalog.etag')}</dt>
+          <dd>{status.etag ? <Hash value={status.etag.replaceAll('"', '')} head={16} tail={8} /> : '—'}</dd>
+          <dt>{t('catalog.cache')}</dt>
+          <dd>
+            <code>{catalog?.cacheControl ?? '—'}</code>
+          </dd>
+        </dl>
       )}
     </section>
-  );
-}
-
-function RolloutState({ rollouts, chainIntact, auditTotal }: { rollouts: StationRollout[]; chainIntact: boolean | null; auditTotal: number | null }) {
-  const published = rollouts.filter((rollout) => rollout.publication).length;
-  const aligned = rollouts.filter((rollout) => rollout.alignment && rollout.alignment.rms_m < RMS_GATE_M);
-  const worst = Math.max(0, ...aligned.map((rollout) => rollout.alignment?.rms_m ?? 0));
-  const overrides = rollouts.reduce((sum, rollout) => sum + rollout.active_overrides, 0);
-  const stale = rollouts.filter((rollout) => rollout.publication?.upstream_stale).length;
-  return (
-    <div className="card__body">
-      <ul className="policy">
-        <li>
-          <span>Stations published</span>
-          <span className="mono">
-            {published} / {rollouts.length}
-          </span>
-        </li>
-        <li>
-          <span>Alignments under {RMS_GATE_M.toFixed(1)} m RMS</span>
-          <span className="mono">
-            {aligned.length} / {rollouts.length}
-            {aligned.length > 0 && <span className="muted"> · worst {worst.toFixed(3)} m</span>}
-          </span>
-        </li>
-        <li>
-          <span>Active emergency overrides</span>
-          {overrides > 0 ? <Badge tone="danger">{overrides} active</Badge> : <span className="mono">0</span>}
-        </li>
-        <li>
-          <span>Directories built from stale upstream</span>
-          {stale > 0 ? <Badge tone="warn">{stale}</Badge> : <span className="mono">0</span>}
-        </li>
-        <li>
-          <span>Audit hash chain</span>
-          {chainIntact === null ? (
-            <span className="muted">…</span>
-          ) : chainIntact ? (
-            <Badge tone="ok">
-              <Icon name="chain" size={12} />
-              intact · {auditTotal} entries
-            </Badge>
-          ) : (
-            <Badge tone="danger" solid>
-              broken
-            </Badge>
-          )}
-        </li>
-      </ul>
-    </div>
   );
 }
 
 function StationRow({
   rollout,
   now,
+  index,
+  cursor,
   signedSha,
   catalogChecked,
   publishing,
@@ -456,119 +479,124 @@ function StationRow({
 }: {
   rollout: StationRollout;
   now: number;
+  index: number;
+  cursor: boolean;
   signedSha: string | undefined;
   catalogChecked: boolean;
   publishing: boolean;
   onPublish: () => void;
 }) {
+  const { t, lang } = useLocale();
   const { station, alignment, publication, upstream } = rollout;
   const pkg = station.package;
   const passes = alignment ? alignment.rms_m < RMS_GATE_M : false;
-  const inCatalog = pkg && signedSha === pkg.sha256;
-  const upstreamTone: Tone = upstream.status === 'ok' ? 'ok' : upstream.status === 'degraded' ? 'warn' : 'neutral';
-  const blocked = !pkg ? 'Upload a package first' : !alignment ? 'Save an alignment first' : null;
+  const blocked = blockedReason(rollout);
+  const changed = hasUnpublishedChanges(rollout);
+  // Only exceptions are shown: a package the verified catalog does not vouch for.
+  const catalogIssue: StringKey | null =
+    !pkg || !publication || !catalogChecked || signedSha === pkg.sha256 ? null : signedSha ? 'rollouts.packageChanged' : 'rollouts.notInCatalog';
   return (
-    <tr>
-      <td>
-        <div className="cell-stack">
-          <Link href={`/stations/${station.id}`} className="cell-main">
-            {station.name.ja}
-            <span>{station.name.en}</span>
+    <Fragment>
+      <tr data-keyrow={index} data-cursor={cursor || undefined} data-noted={blocked ? true : undefined}>
+        <td>
+          <Link href={`/stations/${station.id}`} className="board__station">
+            <strong lang="ja">{station.name.ja}</strong>
+            <span lang="en">{station.name.en}</span>
           </Link>
-          <span className="cell-sub mono">{station.id}</span>
-        </div>
-      </td>
-      <td>
-        {pkg ? (
-          <div className="cell-stack">
-            <Hash value={pkg.sha256} ext=".knznav" head={10} tail={8} />
-            <span className="cell-sub">
-              {bytes(pkg.size_bytes)} · schema {pkg.schema_version}
+        </td>
+        <td>
+          {pkg ? (
+            <span className="cell-line">
+              <Hash value={pkg.sha256} />
+              {catalogIssue && <Status tone={catalogIssue === 'rollouts.notInCatalog' ? 'danger' : 'warn'}>{t(catalogIssue)}</Status>}
             </span>
-          </div>
-        ) : (
-          <span className="muted">No package</span>
-        )}
-      </td>
-      <td>
-        {!publication ? (
-          <Badge>Not published</Badge>
-        ) : !catalogChecked ? (
-          <Badge>Checking…</Badge>
-        ) : inCatalog ? (
-          <Badge tone="ok">
-            <Icon name="shield" size={12} />
-            Signed
-          </Badge>
-        ) : signedSha ? (
-          <Badge tone="warn">Package changed since publish</Badge>
-        ) : (
-          <Badge tone="danger">Not in a verified catalog</Badge>
-        )}
-      </td>
-      <td>
-        {alignment ? (
-          <div className="cell-stack">
-            <span>
-              <span className="mono" style={{ fontSize: '0.875rem', fontWeight: 600, marginRight: 8 }}>
-                {alignment.rms_m.toFixed(3)} m
-              </span>
-              <Badge tone={passes ? 'ok' : 'danger'} solid={!passes}>
-                {passes ? 'Pass' : 'Fail'}
-              </Badge>
+          ) : (
+            <Status tone="warn">{t('rollouts.noPackage')}</Status>
+          )}
+        </td>
+        <td className="num">
+          {!alignment ? (
+            <Status tone="warn">{t('rollouts.noAlignment')}</Status>
+          ) : passes ? (
+            <Fig>{metres(alignment.rms_m)}</Fig>
+          ) : (
+            <Status tone="danger">
+              <Fig>{metres(alignment.rms_m)}</Fig> · {t('rollouts.gate')} <Fig>{RMS_GATE_M.toFixed(1)}</Fig>
+            </Status>
+          )}
+        </td>
+        <td>
+          {upstream.status === 'ok' ? (
+            <Status tone="ok">
+              {t('upstream.live')} · <Fig>{ago(upstream.last_success_at_ms, now, lang)}</Fig>
+            </Status>
+          ) : upstream.status === 'degraded' ? (
+            <Status tone="warn">
+              {t('upstream.lkg')} · <Fig>{ago(rollout.last_known_good_at_ms, now, lang)}</Fig>
+            </Status>
+          ) : (
+            <Status tone="off">{t('upstream.notContacted')}</Status>
+          )}
+        </td>
+        <td>
+          {rollout.active_overrides > 0 ? (
+            <Status tone="danger">
+              <Fig>{rollout.active_overrides}</Fig> {t('overrides.active')}
+            </Status>
+          ) : (
+            <span className="quiet">{t('overrides.noneShort')}</span>
+          )}
+        </td>
+        <td>
+          {publication ? (
+            <span className="cell-line">
+              <Fig>{ago(publication.published_at_ms, now, lang)}</Fig>
+              <span className="quiet">{publication.actor}</span>
+              {changed && <Status tone="warn">{t('rollouts.unpublished')}</Status>}
             </span>
-            <span className="cell-sub">
-              v{alignment.version} · {alignment.control_points} pts · max {alignment.max_residual_m.toFixed(3)} m
-            </span>
-          </div>
-        ) : (
-          <Badge tone="warn">No alignment</Badge>
-        )}
-      </td>
-      <td>
-        <div className="cell-stack">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <Dot tone={upstreamTone} />
-            {upstream.status === 'ok' ? 'Live' : upstream.status === 'degraded' ? 'Last-known-good' : 'Not contacted'}
-          </span>
-          <span className="cell-sub">
-            {upstream.status === 'degraded' ? `data from ${ago(rollout.last_known_good_at_ms, now)}` : `fetched ${ago(upstream.last_success_at_ms, now)}`}
-          </span>
-        </div>
-      </td>
-      <td>
-        {publication ? (
-          <div className="cell-stack">
-            <span>
-              {ago(publication.published_at_ms, now)} <span className="muted">by</span> <span className="mono">{publication.actor}</span>
-            </span>
-            <span className="cell-sub">
-              {publication.facility_count} facilities · {publication.store_count} stores
-              {publication.upstream_stale && ' · from last-known-good'}
-            </span>
-          </div>
-        ) : (
-          <span className="muted">Never</span>
-        )}
-      </td>
-      <td>{rollout.active_overrides > 0 ? <Badge tone="danger">{rollout.active_overrides} active</Badge> : <span className="muted">None</span>}</td>
-      <td>
-        <div className="row-actions">
-          <Link href={`/stations/${station.id}`} className="btn btn--sm">
-            Inspect
-          </Link>
-          <button
-            type="button"
-            className="btn btn--sm btn--primary"
-            onClick={onPublish}
-            disabled={publishing || blocked !== null}
-            title={blocked ?? 'Rebuild this station and re-sign the catalog'}
-          >
-            <Icon name="publish" size={14} />
-            {publishing ? 'Publishing…' : 'Publish'}
+          ) : (
+            <span className="quiet">{t('rollouts.never')}</span>
+          )}
+        </td>
+        <td className="board__actions">
+          <button type="button" className={`btn${changed ? ' btn--primary' : ''}`} onClick={onPublish} disabled={publishing || blocked !== null}>
+            <Icon name="publish" />
+            {publishing ? t('publish.busy') : t('publish.action')}
           </button>
-        </div>
-      </td>
-    </tr>
+        </td>
+      </tr>
+      {blocked && (
+        <tr className="row-note">
+          <td colSpan={7}>
+            <Status tone="danger">
+              {t('rollouts.blocked', { name: station.name[lang] })} {t(blocked.key, blocked.vars)}
+            </Status>
+            <Link href={`/stations/${station.id}`} className="link">
+              {t('rollouts.inspect')}
+            </Link>
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+}
+
+/** Fault injection for the demo gateway's mock upstream. Kept apart from the real status above. */
+function DrillToolbar({ drill, busy, onChange }: { drill: DrillState; busy: boolean; onChange: (fault: UpstreamFault) => void }) {
+  const { t } = useLocale();
+  const options = [
+    { value: 'none', label: t('drill.none') },
+    { value: 'unavailable', label: t('drill.unavailable') },
+    { value: 'hang', label: t('drill.hang') },
+  ] as const;
+  return (
+    <aside className="mock" aria-label={t('drill.label')}>
+      <strong className="mock__tag">MOCK</strong>
+      <span>{t('drill.label')}</span>
+      <Segmented label={t('drill.label')} value={drill.fault} options={options} onChange={onChange} disabled={busy} />
+      <span className="quiet">
+        {t('drill.requests')} <Fig>{drill.requests}</Fig>
+      </span>
+    </aside>
   );
 }
