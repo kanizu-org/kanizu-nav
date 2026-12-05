@@ -21,6 +21,7 @@ import { useT } from './i18n/index.ts';
 import { listDemoBundles, openDemoBundle } from './knznav/open.ts';
 import { engineRef } from './scene/engineRef.ts';
 import { useActiveRoute } from './state/derived.ts';
+import { DEMO_SPEED_MULTIPLIERS, navState } from './state/nav.ts';
 import { useApp, type SheetMode } from './state/store.ts';
 
 /** One breakpoint: below it the phone layout (bottom sheet), from it up the desktop layout (sidebar). */
@@ -105,32 +106,53 @@ export function App() {
 
     if (bundle) {
       void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
-      void openDemoBundle(bundle).then((ok) => {
-        if (ok && poiId) useApp.getState().selectPoi(poiId);
+      void openDemoBundle(bundle).then(() => {
+        if (poiId) useApp.getState().selectPoi(poiId);
       });
       return;
     }
 
     void listDemoBundles().then((bundles) => {
-      useApp.getState().setDemoBundles(bundles);
-      if (bundles.length > 0) {
-        void openDemoBundle(bundles[0].slug, { silent: true }).then((ok) => {
-          if (ok && poiId) useApp.getState().selectPoi(poiId);
+      const s = useApp.getState();
+      s.setDemoBundles(bundles);
+      if (bundles.length > 0 && !s.loadingPackage && s.station.meta.source === 'synthetic' && s.mode === 'home' && !s.query) {
+        void openDemoBundle(bundles[0].slug, { silent: true }).then(() => {
+          if (poiId) useApp.getState().selectPoi(poiId);
         });
       } else if (poiId) {
-        useApp.getState().selectPoi(poiId);
+        s.selectPoi(poiId);
       }
     });
   }, []);
 
   useEffect(() => {
+    const isEditable = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+    };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
       const s = useApp.getState();
-      if (s.menuOpen || (e.target as HTMLElement).tagName === 'INPUT') return;
-      if (s.opsOpen) return s.setOpsOpen(false);
-      if (s.mode === 'home' && !s.mapPick) return;
-      s.back();
+      if (e.key === 'Escape') {
+        if (s.menuOpen || isEditable(e.target)) return;
+        if (s.opsOpen) return s.setOpsOpen(false);
+        if (s.mode === 'home' && !s.mapPick) return;
+        s.back();
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey || isEditable(e.target)) return;
+      if (e.key === ' ' && s.mode === 'nav') {
+        const el = e.target instanceof HTMLElement ? e.target : null;
+        if (el && (el.tagName === 'BUTTON' || el.tagName === 'A' || el.getAttribute('role') === 'button')) return;
+        e.preventDefault();
+        if (!s.playing && navState.total > 0 && navState.progress >= navState.total - 0.05) return;
+        s.setPlaying(!s.playing);
+      } else if (e.key === '[' || e.key === ']') {
+        const idx = DEMO_SPEED_MULTIPLIERS.indexOf(s.demoSpeed);
+        if (idx < 0) return;
+        const nextIdx = e.key === '[' ? Math.max(0, idx - 1) : Math.min(DEMO_SPEED_MULTIPLIERS.length - 1, idx + 1);
+        if (nextIdx !== idx) s.setDemoSpeed(DEMO_SPEED_MULTIPLIERS[nextIdx]);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

@@ -2,6 +2,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, Menu } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useT } from '../../i18n/index.ts';
 import { useApp } from '../../state/store.ts';
+import { DemoWalkPanel } from '../chrome/DemoWalkPanel.tsx';
 import { OpsPanel, StationSwitcher, useElevatorStatus } from '../chrome/OpsPanel.tsx';
 import { Endpoints, EvStatus, MapPickBanner, NavBanner, useStationLabel } from '../chrome/TopBar.tsx';
 import { SheetSearchBar } from '../sheets/SheetSearchBar.tsx';
@@ -89,6 +90,9 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
               </>
             )}
             <OpsPanel />
+            <div className="sn-popover-sep" aria-hidden="true" />
+            <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
+            <DemoWalkPanel onAction={() => setOpsOpen(false)} />
           </div>
         )}
 

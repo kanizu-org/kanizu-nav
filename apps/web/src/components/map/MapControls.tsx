@@ -98,6 +98,13 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
   );
 }
 
+function useResetNorth() {
+  return () => {
+    useApp.getState().setHeadingUp(false);
+    engineRef.current?.resetNorth();
+  };
+}
+
 /**
  * Desktop: every map control in one vertical cluster at the bottom-right —
  * compass (only while the map is turned), floors, 2D / 3D, floor spread, locate.
@@ -108,10 +115,11 @@ export function MapCluster() {
   const follow = useApp((s) => s.follow);
   const { bearing, northUp } = useNorthUp();
   const locate = useLocate();
+  const resetNorth = useResetNorth();
   return (
     <div className="sn-cluster sn-material" data-sn-obstacle>
       {!northUp && (
-        <button type="button" className="sn-cluster__cell" aria-label={t('northUp')} onClick={() => engineRef.current?.resetNorth()}>
+        <button type="button" className="sn-cluster__cell" aria-label={t('northUp')} onClick={resetNorth}>
           {/* the needle counter-rotates so it always points at true north */}
           <Navigation2 size={19} strokeWidth={2.4} fill="var(--sn-color-dest)" color="var(--sn-color-dest)" style={{ transform: `rotate(${bearing}rad)` }} aria-hidden />
         </button>
@@ -132,11 +140,12 @@ export function MapControls({ ref }: { ref: Ref<HTMLDivElement> }) {
   const follow = useApp((s) => s.follow);
   const { bearing, northUp } = useNorthUp();
   const locate = useLocate();
+  const resetNorth = useResetNorth();
 
   return (
     <div ref={ref} className="sn-ride">
       <div className="sn-ride__left" data-sn-obstacle>
-        <IconButton label={t('northUp')} variant="float" className="sn-compass" data-hidden={northUp} tabIndex={northUp ? -1 : 0} onClick={() => engineRef.current?.resetNorth()}>
+        <IconButton label={t('northUp')} variant="float" className="sn-compass" data-hidden={northUp} tabIndex={northUp ? -1 : 0} onClick={resetNorth}>
           {/* the needle counter-rotates so it always points at true north */}
           <Navigation2 size={20} strokeWidth={2.4} fill="var(--sn-color-dest)" color="var(--sn-color-dest)" style={{ transform: `rotate(${bearing}rad)` }} aria-hidden />
         </IconButton>

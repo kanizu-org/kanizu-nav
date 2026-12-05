@@ -577,7 +577,7 @@ button {
   flex: none;
   font-size: 0.75rem;
   font-weight: 600;
-  color: var(--sn-color-ink-3);
+  color: var(--sn-color-ink-2);
   white-space: nowrap;
 }
 .sn-station-opt__check { flex: none; color: var(--sn-color-brand); }
@@ -1522,12 +1522,13 @@ button {
   border-bottom: var(--sn-hairline) solid var(--sn-color-hairline);
 }
 .sn-sidebar__station-btn {
+  position: relative;
   flex: 1;
   min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 40px;
+  min-height: 44px;
   padding: 0 6px;
   margin-left: -6px;
   border-radius: var(--sn-radius-sm);
@@ -1549,6 +1550,9 @@ button {
 }
 .sn-sidebar__ops {
   flex: none;
+  max-height: 60vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px 16px 14px;
   border-bottom: var(--sn-hairline) solid var(--sn-color-hairline);
   background: var(--sn-color-surface-sunken);
@@ -1999,7 +2003,7 @@ button {
 }
 .sn-seg__item {
   position: relative;
-  min-width: 0;
+  min-width: 44px;
   min-height: 54px;
   padding: 7px 4px 8px;
   border-radius: var(--sn-radius-sm);
@@ -2256,7 +2260,56 @@ button.sn-step:active { background: var(--sn-color-fill); }
 .sn-progress { height: 4px; border-radius: 2px; background: var(--sn-color-paper-deep); overflow: hidden; }
 .sn-progress > i { display: block; height: 100%; background: var(--sn-color-route); transform-origin: left; will-change: transform; }
 
-/* Interactive route progress scrubber & Demo Walk simulator controls */
+/* Sleek non-interactive hairline progress track on the real-user turn-by-turn NavHeader */
+.sn-nav-progress {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--sn-color-paper-deep);
+  overflow: hidden;
+}
+.sn-nav-progress__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--sn-color-route);
+  transition: width 180ms linear;
+}
+
+/* Interactive route progress scrubber & Demo Walk simulator (housed inside MenuDrawer / OpsPopover) */
+.sn-demo-sim {
+  display: grid;
+  gap: 10px;
+}
+.sn-demo-sim__speed {
+  display: grid;
+  gap: 6px;
+}
+.sn-demo-sim__label {
+  font: var(--sn-text-micro);
+  font-size: 0.75rem;
+  color: var(--sn-color-ink-2);
+}
+.sn-demo-sim__live {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: var(--sn-hairline) solid var(--sn-color-hairline);
+}
+.sn-demo-sim__scrubhead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sn-demo-sim__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sn-demo-sim__keys {
+  font-size: 0.75rem;
+}
+
 .sn-scrubber {
   position: relative;
   display: flex;
@@ -2324,89 +2377,6 @@ button.sn-step:active { background: var(--sn-color-fill); }
   transition: transform var(--sn-dur-press) var(--sn-ease-out);
 }
 .sn-scrubber__input:active::-moz-range-thumb { transform: scale(1.18); }
-
-.sn-nav-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.sn-speed-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: var(--sn-radius-full);
-  background: var(--sn-color-fill);
-}
-.sn-speed-btn {
-  position: relative;
-  min-width: 40px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: var(--sn-radius-full);
-  font-size: 0.78125rem;
-  font-weight: 700;
-  color: var(--sn-color-ink-2);
-  transition:
-    background-color var(--sn-dur-fast) ease,
-    color var(--sn-dur-fast) ease,
-    transform var(--sn-dur-press) var(--sn-ease-out);
-}
-.sn-speed-btn:active { transform: scale(0.95); }
-.sn-speed-btn[data-active='true'] {
-  background: var(--sn-color-ink);
-  color: var(--sn-color-on-accent);
-}
-.sn-cam-pill {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 36px;
-  padding: 0 12px;
-  border-radius: var(--sn-radius-full);
-  background: var(--sn-color-fill);
-  color: var(--sn-color-ink-2);
-  font: var(--sn-text-micro);
-  font-size: 0.78125rem;
-  white-space: nowrap;
-  transition:
-    background-color var(--sn-dur-fast) ease,
-    color var(--sn-dur-fast) ease,
-    transform var(--sn-dur-press) var(--sn-ease-out);
-}
-.sn-cam-pill:active { transform: scale(0.96); }
-.sn-cam-pill[data-active='true'] {
-  background: var(--sn-color-ink);
-  color: var(--sn-color-on-accent);
-}
-
-.sn-nav-sim {
-  margin: 0 var(--sn-gutter);
-  border-top: var(--sn-hairline) solid var(--sn-color-hairline);
-  border-bottom: var(--sn-hairline) solid var(--sn-color-hairline);
-}
-.sn-nav-sim summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 44px;
-  font: var(--sn-text-micro);
-  font-size: 0.75rem;
-  color: var(--sn-color-ink-3);
-  cursor: pointer;
-  list-style: none;
-}
-.sn-nav-sim summary::-webkit-details-marker { display: none; }
-.sn-nav-sim summary > svg { transition: transform var(--sn-dur-fast) var(--sn-ease-out); }
-.sn-nav-sim[open] summary > svg { transform: rotate(180deg); }
-.sn-nav-sim__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 0 0 12px;
-}
 
 .sn-link {
   position: relative;
@@ -2622,8 +2592,6 @@ button.sn-step:active { background: var(--sn-color-fill); }
   .sn-sidebar__station-btn:hover,
   .sn-station-opt:not([data-active='true']):hover,
   button.sn-step:hover { background: var(--sn-color-fill); }
-  .sn-cam-pill:not([data-active='true']):hover,
-  .sn-speed-btn:not([data-active='true']):hover { background: var(--sn-color-fill-press); }
   .sn-sidebar__toggle:hover { background: var(--sn-color-surface-sunken); color: var(--sn-color-ink); }
   .sn-icon-btn--float:hover,
   .sn-icon-btn.sn-store-hero__close:hover { background: color-mix(in srgb, var(--sn-color-material), var(--sn-color-ink) 6%); }
@@ -2668,7 +2636,5 @@ button.sn-step:active { background: var(--sn-color-fill); }
   .sn-seg__item:active,
   .sn-demo-bundle:active,
   .sn-station-opt:active,
-  .sn-speed-btn:active,
-  .sn-cam-pill:active,
   .sn-saved-route:active { transform: none; }
 }

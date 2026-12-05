@@ -519,21 +519,24 @@ export class StationEngine {
     let explicitMaxZ = -Infinity;
     if (explicit) {
       for (const f of this.content.floors) {
-        if (explicit.has(f.levelId)) {
+        if (explicit.has(f.levelId) && f.zM <= activeZ + 0.01) {
           explicitMinZ = Math.min(explicitMinZ, f.zM);
           explicitMaxZ = Math.max(explicitMaxZ, f.zM);
         }
+      }
+      if (explicitMaxZ !== -Infinity) {
+        explicitMaxZ = Math.min(explicitMaxZ, activeZ);
       }
     }
     for (const f of this.content.floors) {
       const fade = this.floorFade.get(f)!;
       const above = f.zM > activeZ + 0.01;
       // A floor is either there or not — never a haze. In plan view only the active floor
-      // shows. In 3D either an explicit route-overview set is shown, or the building cuts
-      // cleanly at the active floor: it and every floor below stay solid while anything
-      // strictly above it is removed regardless of spread factor.
+      // shows. In 3D either an explicit route-overview set is shown (cleanly cut at activeZ),
+      // or the building cuts cleanly at the active floor: it and every floor below stay solid
+      // while anything strictly above it is removed regardless of spread factor.
       if (this.mode === '2d') fade.goal = f.levelId === this.activeLevel ? 1 : 0;
-      else if (explicit) fade.goal = explicit.has(f.levelId) ? 1 : 0;
+      else if (explicit) fade.goal = explicit.has(f.levelId) && !above ? 1 : 0;
       else fade.goal = above ? 0 : 1;
     }
     for (const c of this.content.connectors) {

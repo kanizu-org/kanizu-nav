@@ -5,13 +5,13 @@ import { fileURLToPath, URL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { strFromU8, unzipSync } from 'fflate';
 import { defineConfig, type Connect, type Plugin } from 'vite';
 
 const DEMO_STORES_PREFIX = '/__demo-stores/';
 const DEMO_BUNDLES_PREFIX = '/__demo-bundles/';
 const BUNDLE_FILE_RE = /^[a-z0-9][a-z0-9._-]*\.knznav$/;
 const OPTIONAL_SIDECAR_JSON_RE = /^[a-z0-9][a-z0-9._-]*(?:\.lockers)?\.json$/i;
+const MAX_ZIP_META_BYTES = 4 * 1024 * 1024;
 
 const STORE_MIME: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
@@ -46,7 +46,13 @@ interface BundleManifestMeta {
   floor_count: number | null;
 }
 
-const manifestMetaCache = new Map<string, BundleManifestMeta>();
+interface CachedManifestMeta {
+  mtimeMs: number;
+  size: number;
+  meta: BundleManifestMeta;
+}
+
+const manifestMetaCache = new Map<string, CachedManifestMeta>();
 
 function normalizeZipEntryName(name: string): string {
   return name.replace(/^\.\/+/, '');
@@ -73,7 +79,14 @@ function readManifestJsonFromZipFast(filePath: string, fileSize: number): string
 
     const cdSize = tail.readUInt32LE(eocd + 12);
     const cdOffset = tail.readUInt32LE(eocd + 16);
-    if (cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize > fileSize) return null;
+    if (
+      cdSize === 0xffffffff ||
+      cdOffset === 0xffffffff ||
+      cdSize > MAX_ZIP_META_BYTES ||
+      cdOffset + cdSize > fileSize
+    ) {
+      return null;
+    }
 
     const cd = Buffer.allocUnsafe(cdSize);
     fs.readSync(fd, cd, 0, cdSize, cdOffset);
@@ -83,15 +96,25 @@ function readManifestJsonFromZipFast(filePath: string, fileSize: number): string
       if (cd.readUInt32LE(pos) !== 0x02014b50) break;
       const method = cd.readUInt16LE(pos + 10);
       const compSize = cd.readUInt32LE(pos + 20);
+      const uncompSize = cd.readUInt32LE(pos + 24);
       const nameLen = cd.readUInt16LE(pos + 28);
       const extraLen = cd.readUInt16LE(pos + 30);
       const commentLen = cd.readUInt16LE(pos + 32);
       const localHeaderOffset = cd.readUInt32LE(pos + 42);
+      const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+      if (nextPos > cdSize) break;
       const rawName = cd.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
-      pos += 46 + nameLen + extraLen + commentLen;
+      pos = nextPos;
 
       if (normalizeZipEntryName(rawName) !== 'manifest.json') continue;
-      if (compSize === 0xffffffff || compSize > 2 * 1024 * 1024) return null;
+      if (
+        compSize === 0xffffffff ||
+        uncompSize === 0xffffffff ||
+        compSize > 2 * 1024 * 1024 ||
+        uncompSize > MAX_ZIP_META_BYTES
+      ) {
+        return null;
+      }
       if (localHeaderOffset + 30 > fileSize) return null;
 
       const lh = Buffer.allocUnsafe(30);
@@ -105,7 +128,7 @@ function readManifestJsonFromZipFast(filePath: string, fileSize: number): string
       const compBuf = Buffer.allocUnsafe(compSize);
       fs.readSync(fd, compBuf, 0, compSize, dataOffset);
       if (method === 0) return compBuf.toString('utf8');
-      if (method === 8) return inflateRawSync(compBuf).toString('utf8');
+      if (method === 8) return inflateRawSync(compBuf, { maxOutputLength: MAX_ZIP_META_BYTES }).toString('utf8');
       return null;
     }
     return null;
@@ -123,20 +146,12 @@ function readManifestJsonFromZipFast(filePath: string, fileSize: number): string
 }
 
 function readBundleManifestMeta(filePath: string, stat: fs.Stats): BundleManifestMeta {
-  const cacheKey = `${filePath}:${stat.mtimeMs}:${stat.size}`;
-  const cached = manifestMetaCache.get(cacheKey);
-  if (cached) return cached;
+  const cached = manifestMetaCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.meta;
 
   let meta: BundleManifestMeta = { station_id: null, name: null, floor_count: null };
   try {
-    let rawJson = readManifestJsonFromZipFast(filePath, stat.size);
-    if (!rawJson) {
-      const files = unzipSync(new Uint8Array(fs.readFileSync(filePath)), {
-        filter: (f) => normalizeZipEntryName(f.name) === 'manifest.json',
-      });
-      const entry = Object.entries(files).find(([k]) => normalizeZipEntryName(k) === 'manifest.json')?.[1];
-      if (entry) rawJson = strFromU8(entry);
-    }
+    const rawJson = readManifestJsonFromZipFast(filePath, stat.size);
     if (rawJson) {
       const parsed = JSON.parse(rawJson) as Record<string, unknown>;
       const station_id = typeof parsed.station_id === 'string' && parsed.station_id.trim() ? parsed.station_id.trim() : null;
@@ -167,7 +182,7 @@ function readBundleManifestMeta(filePath: string, stat: fs.Stats): BundleManifes
   } catch {
     /* invalid or unreadable manifest falls back to null metadata */
   }
-  manifestMetaCache.set(cacheKey, meta);
+  manifestMetaCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, meta });
   return meta;
 }
 
@@ -252,12 +267,14 @@ function createDemoSidecarMiddleware(): Connect.NextHandleFunction {
     const bundleTail = pathname.slice(DEMO_BUNDLES_PREFIX.length);
     if (bundleTail === 'index.json') {
       const bundles: ({ file: string; slug: string; size_bytes: number } & BundleManifestMeta)[] = [];
+      const seenPaths = new Set<string>();
       try {
         if (fs.existsSync(localDataDir)) {
           for (const entry of fs.readdirSync(localDataDir)) {
             if (!BUNDLE_FILE_RE.test(entry)) continue;
             const resolved = resolveContainedFile(localDataDir, entry);
             if (!resolved) continue;
+            seenPaths.add(resolved.filePath);
             const meta = readBundleManifestMeta(resolved.filePath, resolved.stat);
             bundles.push({
               file: entry,
@@ -267,6 +284,9 @@ function createDemoSidecarMiddleware(): Connect.NextHandleFunction {
             });
           }
           bundles.sort((a, b) => (b.floor_count ?? 0) - (a.floor_count ?? 0) || a.slug.localeCompare(b.slug));
+        }
+        for (const cachedPath of manifestMetaCache.keys()) {
+          if (!seenPaths.has(cachedPath)) manifestMetaCache.delete(cachedPath);
         }
       } catch {
         /* missing or unreadable local-data/ yields an empty list */

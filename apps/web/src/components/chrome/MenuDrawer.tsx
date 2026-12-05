@@ -7,6 +7,7 @@ import { Button } from '../ui/Button.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
 import { Pill } from '../ui/Pill.tsx';
 import { Segmented } from '../ui/Segmented.tsx';
+import { DemoWalkPanel } from './DemoWalkPanel.tsx';
 import { OpsPanel } from './OpsPanel.tsx';
 
 function formatBytes(bytes: number): string {
@@ -178,6 +179,8 @@ export function MenuDrawer() {
                     type="button"
                     className="sn-demo-bundle"
                     data-active={isActive}
+                    aria-pressed={isActive}
+                    aria-current={isActive ? 'true' : undefined}
                     disabled={loading}
                     onClick={() => {
                       if (!isActive) void openDemoBundle(b.slug);
@@ -202,6 +205,11 @@ export function MenuDrawer() {
             </div>
           </section>
         )}
+
+        <section>
+          <h3 className="sn-sec__title">{t('demoWalkSimulator')}</h3>
+          <DemoWalkPanel onAction={() => setMenuOpen(false)} />
+        </section>
 
         <section>
           <h3 className="sn-sec__title">{t('opsDemo')}</h3>

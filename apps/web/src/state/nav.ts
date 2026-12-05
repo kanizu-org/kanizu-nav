@@ -1,4 +1,6 @@
-import type { GuidedRoute } from '../domain/guidance.ts';
+import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
+import { findRoute } from '../domain/routing.ts';
+import type { NavNode, RouteProfile, Station } from '../domain/types.ts';
 import type { ViewMode } from '../scene/engine.ts';
 
 export type DemoWalkSpeed = 1 | 2 | 4;
@@ -56,6 +58,29 @@ export function subscribeNavProgress(fn: () => void): () => void {
 /** Notify UI subscribers that `navState.progress` changed. */
 export function emitNavProgress(): void {
   progressListeners.forEach((fn) => fn());
+}
+
+let offRouteTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Cancel any pending off-route simulation timer and clear any visual nudge immediately. */
+export function cancelPendingOffRoute(): void {
+  if (offRouteTimer != null) {
+    clearTimeout(offRouteTimer);
+    offRouteTimer = null;
+  }
+  navState.nudgeX = 0;
+  navState.nudgeY = 0;
+}
+
+/** Schedule an off-route reroute callback, superseding any prior pending timer. */
+export function scheduleOffRoute(delayMs: number, fn: () => void): void {
+  cancelPendingOffRoute();
+  offRouteTimer = setTimeout(() => {
+    offRouteTimer = null;
+    navState.nudgeX = 0;
+    navState.nudgeY = 0;
+    fn();
+  }, delayMs);
 }
 
 /** Shortest signed angle difference wrapped into (-π, π]. */
@@ -206,4 +231,71 @@ export function remainingAtProgress(route: GuidedRoute, metres: number): { remai
     }
   }
   return { remainingM, remainingS, arrived: false };
+}
+
+/** Next upcoming elevator step with a connectorId that can be simulated as out of service (never stairs). */
+export function findNextElevatorOutageStep(route: GuidedRoute, stepIndex: number): RouteStep | null {
+  const upcoming = route.steps.slice(Math.max(1, stepIndex));
+  return upcoming.find((st) => st.kind === 'elevator' && Boolean(st.connectorId)) ?? null;
+}
+
+/**
+ * Find the nearest graph node to the traveller's live route position at `progress`.
+ * Uses `levelAtProgress` rather than `activeLevel` so inspecting another floor never corrupts origin lookup.
+ */
+export function nearestNodeAtProgress(station: Station, route: GuidedRoute, progress: number): number {
+  const zOf = (id: string) => station.floors.find((f) => f.levelId === id)?.zM ?? 0;
+  const level = levelAtProgress(route, progress, '2d', zOf);
+  const pos = pointAt(route, progress);
+  let bestId = route.path.hops[0]?.from.id ?? station.hereNodeId;
+  let bestD = Infinity;
+  for (const n of station.graph.nodes) {
+    if (level && n.levelId !== level) continue;
+    const d = Math.hypot(n.x - pos.x, n.y - pos.y);
+    if (d < bestD) {
+      bestD = d;
+      bestId = n.id;
+    }
+  }
+  return bestId;
+}
+
+/**
+ * Pick a valid nearby off-route node on the traveller's actual floor (`levelAtProgress`),
+ * excluding `toNodeId`, and verified to have a non-empty route back to `toNodeId` under `profile`/`blocked`.
+ * Returns null if already arrived or no reachable off-route node exists.
+ */
+export function findOffRouteCandidate(
+  station: Station,
+  route: GuidedRoute,
+  progress: number,
+  toNodeId: number,
+  profile: RouteProfile,
+  blocked: readonly string[],
+): NavNode | null {
+  if (remainingAtProgress(route, progress).arrived) return null;
+  const zOf = (id: string) => station.floors.find((f) => f.levelId === id)?.zM ?? 0;
+  const level = levelAtProgress(route, progress, '2d', zOf);
+  if (!level) return null;
+  const pos = pointAt(route, progress);
+  const curNodeId = nearestNodeAtProgress(station, route, progress);
+  const onPathNodeIds = new Set(route.path.hops.flatMap((h) => [h.from.id, h.to.id]));
+  const blockedSet = new Set(blocked);
+
+  const sameFloor = station.graph.nodes
+    .filter((n) => n.levelId === level && n.id !== curNodeId && n.id !== toNodeId)
+    .map((n) => ({ n, d: Math.hypot(n.x - pos.x, n.y - pos.y), offPath: !onPathNodeIds.has(n.id) }));
+
+  const preferred = sameFloor
+    .filter((x) => x.offPath && x.d >= 4 && x.d <= 32)
+    .sort((a, b) => Math.abs(a.d - 10) - Math.abs(b.d - 10));
+  const fallback = sameFloor
+    .filter((x) => !(x.offPath && x.d >= 4 && x.d <= 32))
+    .sort((a, b) => Number(b.offPath) - Number(a.offPath) || Math.abs(a.d - 10) - Math.abs(b.d - 10));
+
+  for (const cand of [...preferred, ...fallback]) {
+    const res = findRoute(station.graph, cand.n.id, toNodeId, { profile, blocked: blockedSet });
+    if (res && res.hops.length > 0) return cand.n;
+  }
+  return null;
 }

@@ -40,6 +40,8 @@ import { compareCost, sortPois } from '../src/state/derived.ts';
 import {
   DEMO_SPEED_MULTIPLIERS,
   demoWalkSpeedMps,
+  findNextElevatorOutageStep,
+  findOffRouteCandidate,
   headingToCameraAzimuth,
   levelAtProgress,
   pointAt,
@@ -1219,6 +1221,64 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
   if (s.viewMode !== '3d' || s.preRouteViewMode !== null || s.routeViewModeOverridden) {
     fail(`back() after manual 3D override must keep 3d, got ${s.viewMode}`);
   }
+
+  // startMapPick from 2D must preserve preRouteViewMode='2d' upon resolveMapPoint,
+  // and non-back exits (selectPoi, openCategory, openSearch(null)) must restore it and stop playback.
+  useApp.getState().setViewMode('2d');
+  useApp.getState().goHome();
+  const nPickA = graph.nodes[0];
+  useApp.getState().startMapPick('from');
+  s = useApp.getState();
+  if (s.preRouteViewMode !== null || s.viewMode !== '2d') {
+    fail(`startMapPick must not clobber 2d before route resolves, got ${JSON.stringify({ viewMode: s.viewMode, pre: s.preRouteViewMode })}`);
+  }
+  useApp.getState().resolveMapPoint({ nodeId: nPickA.id, levelId: nPickA.levelId, x: nPickA.x, y: nPickA.y, z: nPickA.z });
+  s = useApp.getState();
+  if (s.viewMode !== '3d' || s.preRouteViewMode !== '2d' || s.routeViewModeOverridden) {
+    fail(`resolveMapPoint after startMapPick should enter 3d saving preRouteViewMode=2d, got ${JSON.stringify({ viewMode: s.viewMode, pre: s.preRouteViewMode, ovr: s.routeViewModeOverridden })}`);
+  }
+  const otherPoi = station.pois.find((p) => p.id !== trackPoi.id)!;
+  useApp.getState().selectPoi(otherPoi.id);
+  s = useApp.getState();
+  if (s.viewMode !== '2d' || s.preRouteViewMode !== null || s.playing) {
+    fail(`selectPoi route exit must restore 2d and stop playing, got ${JSON.stringify({ viewMode: s.viewMode, pre: s.preRouteViewMode, playing: s.playing })}`);
+  }
+
+  // autoDemoWalk defaults to true on startNav; openCategory restores 2d and stops playing
+  useApp.getState().planRoute(trackPoi.id);
+  useApp.getState().startNav();
+  if (!useApp.getState().playing) fail('startNav with autoDemoWalk=true must start playing automatically');
+  useApp.getState().openCategory('restroom');
+  s = useApp.getState();
+  if (s.viewMode !== '2d' || s.preRouteViewMode !== null || s.playing) {
+    fail(`openCategory route exit must restore 2d and stop playing, got ${JSON.stringify({ viewMode: s.viewMode, pre: s.preRouteViewMode, playing: s.playing })}`);
+  }
+
+  // openSearch('from') keeps preRouteViewMode; openSearch(null) exits and restores 2d
+  useApp.getState().planRoute(trackPoi.id);
+  useApp.getState().openSearch('from');
+  if (useApp.getState().preRouteViewMode !== '2d') fail('openSearch(from) must preserve preRouteViewMode=2d');
+  useApp.getState().openSearch(null);
+  s = useApp.getState();
+  if (s.viewMode !== '2d' || s.preRouteViewMode !== null || s.playing) {
+    fail(`openSearch(null) route exit must restore 2d and stop playing, got ${JSON.stringify({ viewMode: s.viewMode, pre: s.preRouteViewMode, playing: s.playing })}`);
+  }
+
+  // autoDemoWalk=false keeps startNav paused; clearRoute / goHome / endNav reset hereNodeId
+  useApp.getState().setAutoDemoWalk(false);
+  useApp.getState().planRoute(trackPoi.id);
+  useApp.getState().startNav();
+  if (useApp.getState().playing) fail('startNav with autoDemoWalk=false must remain paused');
+  const altNode = graph.nodes.find((n) => n.id !== station.hereNodeId && n.id !== trackPoi.nodeId)!;
+  useApp.getState().rerouteFromNode(altNode.id);
+  if (useApp.getState().hereNodeId !== altNode.id) fail('rerouteFromNode should update hereNodeId');
+  useApp.getState().clearRoute();
+  if (useApp.getState().hereNodeId !== station.hereNodeId) fail('clearRoute must reset hereNodeId to station.hereNodeId');
+  useApp.getState().planRoute(trackPoi.id);
+  useApp.getState().rerouteFromNode(altNode.id);
+  useApp.getState().goHome();
+  if (useApp.getState().hereNodeId !== station.hereNodeId) fail('goHome must reset hereNodeId to station.hereNodeId');
+  useApp.getState().setAutoDemoWalk(true);
   useApp.getState().setViewMode('2d');
   useApp.getState().goHome();
 
@@ -1339,8 +1399,52 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     fail(`pointAt on vertical segment should preserve fallback horizontal heading, got ${JSON.stringify(hElev)}`);
   }
 
+  // 13e. Elevator-only outage selection & off-route candidate reachability
+  const stepFreePath = findRoute(graph, station.hereNodeId, trackPoi.nodeId, { profile: 'stepfree' })!;
+  const stepFreeRoute = buildGuidance(station, stepFreePath, trackPoi.name, here);
+  const fastestOutage = findNextElevatorOutageStep(multiRoute, 1);
+  if (fastestOutage && fastestOutage.kind !== 'elevator') {
+    fail(`findNextElevatorOutageStep must never pick non-elevator connectors, got ${fastestOutage.kind}`);
+  }
+  if (multiRoute.steps.some((st) => st.kind === 'stairs' || st.kind === 'escalator') && !multiRoute.steps.some((st) => st.kind === 'elevator')) {
+    if (fastestOutage !== null) fail('fastest stairs-only route must yield null from findNextElevatorOutageStep');
+  }
+  const sfOutage = findNextElevatorOutageStep(stepFreeRoute, 1);
+  if (!sfOutage || sfOutage.kind !== 'elevator' || !sfOutage.connectorId) {
+    fail(`step-free route to Track 1 must find an upcoming elevator outage step, got ${JSON.stringify(sfOutage)}`);
+  } else {
+    const sfIdx = stepFreeRoute.steps.indexOf(sfOutage);
+    if (findNextElevatorOutageStep(stepFreeRoute, sfIdx + 1) !== null) {
+      fail('after passing the only elevator step, findNextElevatorOutageStep must return null');
+    }
+  }
+
+  const offCand = findOffRouteCandidate(station, multiRoute, 0, trackPoi.nodeId, 'fastest', []);
+  if (!offCand) {
+    fail('expected a valid off-route candidate at progress=0');
+  } else {
+    const startFloor = levelAtProgress(multiRoute, 0, '2d', zOf);
+    if (offCand.levelId !== startFloor) {
+      fail(`off-route candidate must be on actual progress floor ${startFloor}, got ${offCand.levelId}`);
+    }
+    if (offCand.id === trackPoi.nodeId) {
+      fail('off-route candidate must never equal toNodeId');
+    }
+    const back = findRoute(graph, offCand.id, trackPoi.nodeId, { profile: 'fastest' });
+    if (!back || back.hops.length === 0) {
+      fail('off-route candidate must have a non-empty route back to destination');
+    }
+  }
+  if (findOffRouteCandidate(station, multiRoute, totalM, trackPoi.nodeId, 'fastest', []) !== null) {
+    fail('findOffRouteCandidate must return null once arrived');
+  }
+  // When both elevators are blocked under stepfree, no off-route node on start floor can reach Track 1
+  if (findOffRouteCandidate(station, stepFreeRoute, 0, trackPoi.nodeId, 'stepfree', ['EV-A', 'EV-B']) !== null) {
+    fail('findOffRouteCandidate must return null when no candidate has a valid route to destination');
+  }
+
   if (failures === beforeNav) {
-    console.log('  ✓ preRouteViewMode restore, DemoWalkSpeed, route scrubbing, and pointAt heading interpolation passed');
+    console.log('  ✓ preRouteViewMode restore, DemoWalkSpeed, route scrubbing, pointAt heading, elevator-only outage, and off-route reachability passed');
   }
 }
 

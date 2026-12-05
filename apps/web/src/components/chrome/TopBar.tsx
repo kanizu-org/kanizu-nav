@@ -8,6 +8,7 @@ import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../sta
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Pill } from '../ui/Pill.tsx';
+import { DemoWalkPanel } from './DemoWalkPanel.tsx';
 import { OpsPanel, StationSwitcher, useElevatorStatus } from './OpsPanel.tsx';
 
 export function useStationLabel() {
@@ -46,6 +47,14 @@ function CornerChrome() {
   const { elevators, down } = useElevatorStatus();
   const stationLabel = useStationLabel();
   const hasStations = demoBundles.length > 0;
+  const stationAriaParts = [stationLabel];
+  if (elevators.length > 0) {
+    stationAriaParts.push(down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk'));
+  }
+  if (hasStations) {
+    stationAriaParts.push(t('switchStation'));
+  }
+  const stationAriaLabel = stationAriaParts.join(' · ');
 
   useEffect(() => {
     if (!opsOpen) return;
@@ -71,7 +80,7 @@ function CornerChrome() {
           className="sn-station-pill sn-material sn-hit"
           aria-expanded={opsOpen}
           aria-haspopup="dialog"
-          aria-label={`${stationLabel} · ${down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk')}`}
+          aria-label={stationAriaLabel}
           onClick={() => setOpsOpen(!opsOpen)}
         >
           <span className="sn-brandmark" aria-hidden="true" />
@@ -103,6 +112,9 @@ function CornerChrome() {
               </>
             )}
             <OpsPanel />
+            <div className="sn-popover-sep" aria-hidden="true" />
+            <div className="sn-sec__title mb-1">{t('demoWalkSimulator')}</div>
+            <DemoWalkPanel onAction={() => setOpsOpen(false)} />
           </div>
         )}
       </div>
