@@ -586,6 +586,12 @@ fn fly_to_puts_a_point_at_the_centre_and_a_heading_straight_up() {
     assert_eq!(host.err("map.fly_to", json!({ "east": 1e39 })), "invalid_request");
     assert_eq!(host.err("map.fly_to", json!({ "bearing": 0.0 })), "invalid_request");
     host.ok("map.fly_to", json!({}));
+
+    // Huge but finite coordinates stay inside the station instead of poisoning the camera.
+    host.ok("map.fly_to", json!({ "east": 3e38, "north": -3e38, "span_m": 60.0 }));
+    let (frame, _) = host.settle();
+    let here = frame.position;
+    assert!(here.x_pt.is_finite() && here.y_pt.is_finite(), "finite anchor: ({}, {})", here.x_pt, here.y_pt);
 }
 
 #[test]

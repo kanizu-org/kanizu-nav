@@ -148,6 +148,10 @@ JNIEXPORT jbyteArray JNICALL FN(sessionCall)(JNIEnv *env, jclass cls, jlong sess
   char *c_method = c_string(env, method);
   jsize len = payload == NULL ? 0 : (*env)->GetArrayLength(env, payload);
   jbyte *bytes = payload == NULL ? NULL : (*env)->GetByteArrayElements(env, payload, NULL);
+  if (bytes == NULL && len > 0) { /* OutOfMemoryError is pending: make no further JNI calls. */
+    free(c_method);
+    return NULL;
+  }
   KnzBuffer out = {0};
   KnzStatus status = knz_session_call((const KnzSession *)(intptr_t)session, c_method, (const uint8_t *)bytes, (size_t)len, &out);
   if (bytes != NULL) (*env)->ReleaseByteArrayElements(env, payload, bytes, JNI_ABORT);
@@ -287,6 +291,10 @@ JNIEXPORT jbyteArray JNICALL FN(mapCall)(JNIEnv *env, jclass cls, jlong handle, 
   char *c_method = c_string(env, method);
   jsize len = payload == NULL ? 0 : (*env)->GetArrayLength(env, payload);
   jbyte *bytes = payload == NULL ? NULL : (*env)->GetByteArrayElements(env, payload, NULL);
+  if (bytes == NULL && len > 0) { /* OutOfMemoryError is pending: make no further JNI calls. */
+    free(c_method);
+    return NULL;
+  }
   KnzBuffer out = {0};
   KnzStatus status = knz_map_call(host->map, c_method, (const uint8_t *)bytes, (size_t)len, &out);
   if (bytes != NULL) (*env)->ReleaseByteArrayElements(env, payload, bytes, JNI_ABORT);

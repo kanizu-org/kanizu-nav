@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 
 /**
@@ -157,19 +159,20 @@ object Packages {
     }
 
     /**
-     * Copies the fixtures out of the APK once (a package is memory-mapped from a
-     * file), replacing a copy whose size no longer matches the asset.
+     * Copies the fixtures out of the APK (a package is memory-mapped from a
+     * file), replacing any copy older than the installed APK.
      */
     private fun installBundled(context: Context): List<File> {
         val names = context.assets.list(FIXTURES).orEmpty().filter { it.endsWith(".knznav") }.sorted()
         val dir = File(context.filesDir, FIXTURES).apply { mkdirs() }
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
         return names.map { name ->
             val target = File(dir, name)
-            val length = context.assets.openFd("$FIXTURES/$name").use { it.length }
-            if (!target.exists() || target.length() != length) {
-                val tmp = File(dir, "$name.tmp")
+            if (!target.exists() || target.lastModified() < installed) {
+                // A unique temp file and an atomic move keep concurrent refreshes from tripping over each other.
+                val tmp = File.createTempFile(name, ".tmp", dir)
                 context.assets.open("$FIXTURES/$name").use { input -> tmp.outputStream().use { input.copyTo(it) } }
-                tmp.renameTo(target)
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             }
             target
         }

@@ -331,6 +331,9 @@ impl Camera {
         if let Some(v) = n {
             self.goal.n = v;
         }
+        if x.is_some() || n.is_some() {
+            self.clamp_target();
+        }
         if let Some(v) = y_m {
             self.goal.y_m = v;
         }

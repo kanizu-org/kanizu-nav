@@ -49,7 +49,7 @@ export JAVA_HOME=$(mise where java@temurin-21.0.12+101.0.LTS)
 echo "sdk.dir=$ANDROID_HOME" > local.properties   # once; gitignored
 
 ./gradlew assembleDebug            # app/build/outputs/apk/debug/app-debug.apk
-./gradlew testDebugUnitTest        # JVM tests of the state layer
+./gradlew testDebugUnitTest -x knzNative   # JVM tests of the state layer (skips the cargo-ndk build)
 ./gradlew assembleRelease          # R8-minified, signed with the debug key for side-loading
 ```
 

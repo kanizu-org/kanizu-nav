@@ -305,6 +305,9 @@ class StationController(
         if (state.value.phase !is Phase.Navigating) return
         clearRoute()
         mapCall("map.set_mode", buildJsonObject { put("mode", "plan_2d") })
+        // set_mode is a no-op when the user already switched to 2D mid-trip, so undo heading-up explicitly.
+        mapCall("map.fly_to", buildJsonObject { put("azimuth_rad", 0.0); put("tilt_rad", 0.0) })
+        mapCall("map.frame_station", buildJsonObject { })
         _state.update { it.copy(phase = Phase.Browse) }
     }
 

@@ -29,7 +29,14 @@ min_sdk=${KNZ_MIN_SDK:-29}
 abis=${KNZ_ABIS:-arm64-v8a}
 [ -d "$ndk" ] || { echo "build-native.sh: no NDK at $ndk (set ANDROID_NDK_HOME)" >&2; exit 1; }
 export ANDROID_NDK_HOME=$ndk
-toolchain=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
+case "$(uname -s)" in
+    Linux) host_tag=linux-x86_64 ;;
+    Darwin) host_tag=darwin-x86_64 ;;  # the NDK ships universal binaries under this name
+    MINGW*|MSYS*|CYGWIN*) host_tag=windows-x86_64 ;;
+    *) echo "build-native.sh: unsupported host $(uname -s)" >&2; exit 1 ;;
+esac
+toolchain=$ndk/toolchains/llvm/prebuilt/$host_tag/bin
+[ -d "$toolchain" ] || { echo "build-native.sh: no NDK clang toolchain at $toolchain" >&2; exit 1; }
 
 mkdir -p "$jni_out" "$assets_out/fixtures"
 cd "$repo"
