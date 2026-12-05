@@ -44,11 +44,14 @@ const val ZERO_LENGTH_GUIDANCE_JSON = """
   {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"}]}
 """
 
-fun estimateJson(x: Double, y: Double, seq: Long) =
-    """{"xyz":[$x,$y,0.0],"level_id":"level-1f","floor_short_name":"1F","seq":$seq,"accuracy_m":1.5,"tier":"manual"}"""
+fun estimateJson(x: Double, y: Double, seq: Long, level: String = "level-1f", floor: String = "1F") =
+    """{"xyz":[$x,$y,0.0],"level_id":"$level","floor_short_name":"$floor","seq":$seq,"accuracy_m":1.5,"tier":"manual"}"""
 
-/** Answers session methods like the core does for the route above; records every call. */
-class FakeSession(var stepFreeRefused: Boolean = false) : JsonCaller {
+/**
+ * Answers session methods like the core does for the route above; records every call.
+ * With [turnToB1f], the leg after the corner is on B1F: a trip that changes storey.
+ */
+class FakeSession(var stepFreeRefused: Boolean = false, var turnToB1f: Boolean = false) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
     private var seq = 0L
 
@@ -71,7 +74,8 @@ class FakeSession(var stepFreeRefused: Boolean = false) : JsonCaller {
             "position.scrub" -> {
                 val p = body!!["progress_m"]!!.jsonPrimitive.content.toDouble()
                 val (x, y) = if (p <= 30) 0.0 to p else (p - 30) to 30.0
-                """{"estimate":${estimateJson(x, y, ++seq)},"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":1,"state":"on_route","matched_xyz":[$x,$y,0.0]}}"""
+                val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F") else estimateJson(x, y, ++seq)
+                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":1,"state":"on_route","matched_xyz":[$x,$y,0.0]}}"""
             }
             "search.query" -> """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","score":80.0}]}"""
             "route.clear" -> """{"fence":{"package_generation":1,"overlay_revision":0}}"""

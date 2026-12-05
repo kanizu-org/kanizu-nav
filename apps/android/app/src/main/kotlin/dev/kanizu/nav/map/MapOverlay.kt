@@ -22,6 +22,7 @@ import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.ui.SnColor
+import kotlin.math.abs
 import kotlin.math.min
 
 /**
@@ -35,6 +36,9 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
     val layouts = remember(catalog, lang) { HashMap<Int, Pair<TextLayoutResult, TextLayoutResult?>>() }
     Canvas(modifier) {
         frame ?: return@Canvas
+        // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
+        val dot = frame.position?.takeIf { it.onScreen && it.floorShown }?.let { Offset(pt(it.xPt), pt(it.yPt)) }
+        val dotClearance = DOT_CLEARANCE_PT.dp.toPx()
         for (label in frame.labels.asReversed()) {
             val info = catalog.getOrNull(label.labelId) ?: continue
             val text = info.name?.get(lang)?.takeIf { it.isNotBlank() } ?: continue
@@ -51,8 +55,12 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
             }
             val at = Offset(pt(label.xPt), pt(label.yPt))
             val topLeft = Offset(at.x - fill.size.width / 2f, at.y - fill.size.height / 2f)
+            // The drawn box: the floor tag's plate, or the text with its halo.
+            val pad = if (label.floorTag) Offset(8.dp.toPx(), 3.dp.toPx()) else Offset(1.5.dp.toPx(), 1.5.dp.toPx())
+            // The library places labels without knowing where the dot is: a name under the puck yields to it.
+            // The selected name stays: it is the one the user picked, often the destination they are arriving at.
+            if (dot != null && !label.selected && boxNearPoint(at.x, at.y, fill.size.width / 2f + pad.x, fill.size.height / 2f + pad.y, dot.x, dot.y, dotClearance)) continue
             if (label.floorTag) {
-                val pad = Offset(8.dp.toPx(), 3.dp.toPx())
                 drawRoundRect(
                     color = SnColor.ink,
                     topLeft = topLeft - pad,
@@ -69,6 +77,19 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
         }
         frame.position?.let { drawPosition(it) }
     }
+}
+
+/** The puck's outer edge (its 11.5 pt shadow) plus a little air, in points. */
+private const val DOT_CLEARANCE_PT = 15f
+
+/**
+ * True when the box centred on ([cx], [cy]) with half-extents [halfW] × [halfH]
+ * comes within [radius] of ([px], [py]). Any one unit, as long as it is the same throughout.
+ */
+internal fun boxNearPoint(cx: Float, cy: Float, halfW: Float, halfH: Float, px: Float, py: Float, radius: Float): Boolean {
+    val dx = (abs(px - cx) - halfW).coerceAtLeast(0f)
+    val dy = (abs(py - cy) - halfH).coerceAtLeast(0f)
+    return dx * dx + dy * dy < radius * radius
 }
 
 private val HALO = listOf(-1f to -1f, 0f to -1f, 1f to -1f, -1f to 0f, 1f to 0f, -1f to 1f, 0f to 1f, 1f to 1f)
