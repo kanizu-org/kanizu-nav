@@ -286,6 +286,8 @@ export interface OverlayDoc {
   schema_version: number;
   station_id: string;
   generated_at: string;
+  /** Strictly increasing per station; clients order overlays by it. */
+  overlay_seq?: number;
   valid_until: string;
   outages: { asset_id: string; status: string; reason?: string; since?: string; until?: string; source?: string }[];
   directions: { asset_id: string; direction: string; reason?: string; until?: string }[];

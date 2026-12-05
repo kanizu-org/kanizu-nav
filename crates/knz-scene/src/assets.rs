@@ -10,7 +10,6 @@ use std::ops::Range;
 
 use knz_core::package::levels::{GroupIdx, LevelIdx};
 use knz_core::package::LoadedPackage;
-use serde::Deserialize;
 
 use crate::circulation::{synthesize, CirculationSpec};
 use crate::error::SceneError;
@@ -111,20 +110,6 @@ pub struct SceneAssets {
     pub warnings: Vec<String>,
 }
 
-#[derive(Deserialize, Default)]
-struct ManifestV12 {
-    #[serde(default)]
-    entries: EntriesV12,
-    asset_catalog_version: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct EntriesV12 {
-    circulation_spec: Option<String>,
-    circulation_fallback_glb: Option<String>,
-    prop_instances: Option<String>,
-}
-
 /// Appends the feature table of the fallback GLB to the spec's and renumbers
 /// the fallback's vertices to match. Features past what a `u16` id can
 /// address lose their id ([`NO_FEATURE`]); returns how many did.
@@ -194,9 +179,6 @@ impl SceneAssets {
         let palette = &options.palette;
         let mut warnings = Vec::new();
 
-        let v12: ManifestV12 =
-            serde_json::from_slice(&pkg.read_text_entry("manifest.json")?).map_err(|e| SceneError::schema("manifest.json", format!("v1.2 fields: {e}")))?;
-
         // Storeys with a mesh, bottom-up.
         let mut floors: Vec<FloorAsset> = levels
             .groups()
@@ -232,9 +214,9 @@ impl SceneAssets {
             jobs.push(Job::Context(path));
         }
         // v1.2 readers fall back to the baked GLB only when there is no parametric spec.
-        let spec_path = v12.entries.circulation_spec.as_deref();
+        let spec_path = manifest.entries.circulation_spec.as_deref();
         match (spec_path, manifest.entries.circulation_glb.as_deref()) {
-            (Some(_), _) => jobs.extend(v12.entries.circulation_fallback_glb.as_deref().map(Job::Circulation)),
+            (Some(_), _) => jobs.extend(manifest.entries.circulation_fallback_glb.as_deref().map(Job::Circulation)),
             (None, Some(path)) => jobs.push(Job::Circulation(path)),
             (None, None) => {}
         }
@@ -313,7 +295,7 @@ impl SceneAssets {
         if let Some(path) = spec_path {
             let spec = CirculationSpec::parse(path, &pkg.read_text_entry(path)?)?;
             let synth = synthesize(&spec, &floor_refs, palette);
-            if synth.delegated_to_fallback > 0 && v12.entries.circulation_fallback_glb.is_none() {
+            if synth.delegated_to_fallback > 0 && manifest.entries.circulation_fallback_glb.is_none() {
                 warnings.push(format!("{} irregular stair(s) have no circulation_fallback_glb", synth.delegated_to_fallback));
             }
             // The spec's features keep their ids; the fallback GLB's (decoded above) follow them.
@@ -329,10 +311,10 @@ impl SceneAssets {
         let circulation = meshes.len() as u32..(meshes.len() + circulation_chunks.len()) as u32;
         meshes.extend(circulation_chunks);
 
-        let (props, prop_catalog) = match v12.entries.prop_instances.as_deref() {
+        let (props, prop_catalog) = match manifest.entries.prop_instances.as_deref() {
             Some(path) => {
                 // The manifest names the app-bundled catalog the placements are drawn from.
-                let Some(version) = v12.asset_catalog_version.as_deref() else {
+                let Some(version) = manifest.asset_catalog_version.as_deref() else {
                     return Err(SceneError::schema("manifest.json", "asset_catalog_version: required when entries.prop_instances is present"));
                 };
                 if version != CATALOG_VERSION {

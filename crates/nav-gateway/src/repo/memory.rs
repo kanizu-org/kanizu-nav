@@ -8,7 +8,7 @@ use async_trait::async_trait;
 
 use super::{check_gate, seal, NewAlignment, RepoResult, Repository};
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
 use crate::upstream::UpstreamSnapshot;
 
 #[derive(Debug, Default)]
@@ -18,6 +18,7 @@ struct State {
     overrides: Vec<EmergencyOverride>,
     snapshots: BTreeMap<String, UpstreamSnapshot>,
     publications: BTreeMap<String, Vec<Publication>>,
+    overlay_stamps: BTreeMap<String, OverlayStamp>,
     audit: Vec<AuditEntry>,
 }
 
@@ -112,6 +113,18 @@ impl Repository for MemoryRepository {
 
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>> {
         Ok(self.with(|s| s.publications.get(station_id).and_then(|all| all.iter().max_by_key(|p| p.published_at_ms).cloned())))
+    }
+
+    async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()> {
+        self.with(|s| {
+            let latest = OverlayStamp::latest(s.overlay_stamps.get(station_id).copied(), Some(stamp)).unwrap_or(stamp);
+            s.overlay_stamps.insert(station_id.to_owned(), latest);
+        });
+        Ok(())
+    }
+
+    async fn overlay_stamp(&self, station_id: &str) -> RepoResult<Option<OverlayStamp>> {
+        Ok(self.with(|s| s.overlay_stamps.get(station_id).copied()))
     }
 
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry> {

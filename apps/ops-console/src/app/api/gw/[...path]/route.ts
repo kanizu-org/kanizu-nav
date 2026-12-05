@@ -10,6 +10,7 @@
 
 import type { NextRequest } from 'next/server';
 
+import { proxiedContentType } from '@/lib/server/content-type';
 import { bearerFor, gatewayEnv, isSameOrigin, problem } from '@/lib/server/gateway-env';
 
 export const dynamic = 'force-dynamic';
@@ -65,9 +66,16 @@ async function forward(request: NextRequest, context: Context): Promise<Response
     return problem(502, 'unreachable', `the gateway at ${env.host} could not be reached`);
   }
 
-  const out = new Headers({ 'x-content-type-options': 'nosniff' });
-  const contentType = upstream.headers.get('content-type');
-  if (contentType) out.set('content-type', contentType);
+  // Never render what the gateway returns: no HTML or SVG, no sniffing, no scripts.
+  const out = new Headers({
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; frame-ancestors 'none'; sandbox",
+  });
+  const proxied = proxiedContentType(upstream.headers.get('content-type'));
+  if (proxied) {
+    out.set('content-type', proxied.contentType);
+    if (proxied.attachment) out.set('content-disposition', 'attachment');
+  }
   if (cdn) {
     // Shown in the console exactly as a client app receives them.
     for (const name of ['etag', 'cache-control']) {

@@ -722,7 +722,7 @@ fn results_carry_a_monotonic_fence() {
     assert!(session.is_current(first.fence()));
 
     let mut fences = vec![first.fence()];
-    session.apply_overlay_json(&overlay_json(0, 600_000, &[])).unwrap();
+    session.apply_overlay_json(&overlay_json(0, 600_000, &["esc-1"])).unwrap();
     fences.push(session.route(&req, NOW_MS).unwrap().fence());
     session.block_asset("ev-a").unwrap();
     fences.push(session.route(&req, NOW_MS).unwrap().fence());
@@ -741,6 +741,95 @@ fn results_carry_a_monotonic_fence() {
     assert!(!tracker.accept(fences[2]), "a result computed before the latest overlay change is dropped");
     assert!(tracker.accept(fences[3]), "the same state may be delivered again");
     assert_eq!(tracker.latest(), Some(fences[3]));
+}
+
+fn stamped_overlay(generated_ms: i64, seq: Option<u64>, outages: &[&str]) -> Vec<u8> {
+    let outages: Vec<serde_json::Value> = outages.iter().map(|id| json!({ "asset_id": id, "status": "out_of_service" })).collect();
+    let mut overlay =
+        json!({ "station_id": "demo-central", "generated_at": rfc3339(generated_ms), "valid_until": rfc3339(generated_ms + 600_000), "outages": outages });
+    if let Some(seq) = seq {
+        overlay["overlay_seq"] = json!(seq);
+    }
+    serde_json::to_vec(&overlay).unwrap()
+}
+
+/// S-1: two overlays published within one second. Whatever order the CDN
+/// serves them in, the older one never replaces the newer one.
+#[test]
+fn an_older_overlay_from_the_same_second_never_wins() {
+    let pkg = demo();
+    let ev_a = pkg.graph().resolve_asset("ev-a").unwrap();
+    // The newer overlay (ev-a out) is 300 ms after the older one (all clear).
+    let older = |seq| stamped_overlay(NOW_MS + 200, seq, &[]);
+    let newer = |seq| stamped_overlay(NOW_MS + 500, seq, &["ev-a"]);
+
+    for (label, older, newer) in [("overlay_seq", older(Some(7)), newer(Some(8))), ("generated_at milliseconds", older(None), newer(None))] {
+        let mut session = NavSession::new(pkg.clone());
+        assert!(session.apply_overlay_json(&newer).unwrap().applied, "{label}");
+        let fence = session.fence();
+        let late = session.apply_overlay_json(&older).unwrap();
+        assert!(!late.applied && !late.changed, "{label}: the older overlay arrived last and was dropped");
+        assert!(session.mask().is_server_blocked(ev_a), "{label}");
+        assert_eq!(session.fence(), fence, "{label}");
+        assert_eq!(session.overlay_status(NOW_MS).generated_at_unix_ms, Some(NOW_MS + 500), "{label}");
+
+        // In publish order, the newer one replaces the older one.
+        let mut session = NavSession::new(pkg.clone());
+        session.apply_overlay_json(&older).unwrap();
+        assert!(session.apply_overlay_json(&newer).unwrap().applied, "{label}");
+        assert!(session.mask().is_server_blocked(ev_a), "{label}");
+    }
+
+    // The sequence number outranks a clock that stepped back.
+    let mut session = NavSession::new(pkg.clone());
+    session.apply_overlay_json(&stamped_overlay(NOW_MS + 900, Some(3), &[])).unwrap();
+    assert!(session.apply_overlay_json(&stamped_overlay(NOW_MS + 100, Some(4), &["ev-a"])).unwrap().applied);
+    assert!(session.mask().is_server_blocked(ev_a));
+    assert!(!session.apply_overlay_json(&stamped_overlay(NOW_MS + 5_000, Some(2), &[])).unwrap().applied);
+
+    // Without a sequence number, a tie at the same instant cannot be ordered:
+    // the overlay applied first stands.
+    let mut session = NavSession::new(pkg.clone());
+    session.apply_overlay_json(&stamped_overlay(NOW_MS, None, &["ev-a"])).unwrap();
+    assert!(!session.apply_overlay_json(&stamped_overlay(NOW_MS, None, &[])).unwrap().applied);
+    assert!(session.mask().is_server_blocked(ev_a));
+}
+
+/// S-2: the routine refresh renews freshness without fencing off the route
+/// the traveller is following.
+#[test]
+fn a_refresh_with_the_same_content_keeps_the_route_current() {
+    let pkg = demo();
+    let mut session = NavSession::new(pkg.clone());
+    let first = session.apply_overlay_json(&stamped_overlay(NOW_MS - 120_000, Some(1), &["esc-1"])).unwrap();
+    assert!(first.applied && first.changed);
+    let req = request(&pkg, 100, 201, Profile::StepFree);
+    let route = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert!(!route.stale_overlay_warning);
+    let guided = session.guide(&route, &Labels::default());
+    let index = guided.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-a")).expect("an elevator step");
+    let fence = session.fence();
+
+    // Sixty seconds later the gateway republishes the same state.
+    let refresh = session.apply_overlay_json(&stamped_overlay(NOW_MS - 60_000, Some(2), &["esc-1"])).unwrap();
+    assert!(refresh.applied && !refresh.changed);
+    assert_eq!(session.fence(), fence, "no change, no new revision");
+    assert!(session.is_current(guided.fence));
+    let status = session.overlay_status(NOW_MS);
+    assert_eq!((status.generated_at_unix_ms, status.freshness), (Some(NOW_MS - 60_000), Freshness::Fresh), "freshness still moves");
+    // The high-water mark moved too: the first overlay is now older.
+    assert!(!session.apply_overlay_json(&stamped_overlay(NOW_MS - 120_000, Some(1), &[])).unwrap().applied);
+
+    // "Elevator blocked? Reroute" on the guidance issued before the refresh still works.
+    let detour = expect_route(session.reroute_avoiding_step(&guided, index, &req, NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &detour), ["ev-b"]);
+
+    // A refresh that does change the mask still fences off older results.
+    let guided = session.guide(&detour, &Labels::default());
+    let changed = session.apply_overlay_json(&stamped_overlay(NOW_MS, Some(3), &["esc-1", "stairs-north"])).unwrap();
+    assert!(changed.applied && changed.changed);
+    assert!(!session.is_current(guided.fence));
+    assert!(matches!(session.reroute_avoiding_step(&guided, 0, &req, NOW_MS), Err(DetourError::StaleRoute { .. })));
 }
 
 #[test]

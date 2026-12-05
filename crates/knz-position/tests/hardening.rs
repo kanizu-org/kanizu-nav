@@ -14,7 +14,7 @@ use knz_position::baro::pressure_at_height;
 use knz_position::hmm::{Ctx, Hmm, HmmConfig};
 use knz_position::radio::{to_lon_lat, RttAccessPoint, RttRange, RttScan};
 use knz_position::sim::{self, corridor_a, landing, EV_SUB, STAIRS_B1_1F};
-use knz_position::topology::{EdgeGate, Topology};
+use knz_position::topology::{EdgeGate, Motion, Topology};
 use knz_position::{
     AnchorRegistry, AnchorSpec, BaroSample, EngineConfig, PdrStep, PositionEngine, PositionEstimate, RadioObservation, RadioSource, ScrubTarget, Tier,
 };
@@ -334,6 +334,152 @@ fn a_fix_after_a_barometer_pause_calibrates_on_the_next_live_sample() {
     }
     assert_eq!(last.floor_short_name, "2F");
     assert!(last.floor_locked && (last.baro.unwrap().altitude_m.unwrap() - z_2f).abs() < 0.1);
+}
+
+/// A single input stamped far in the future (a bad RTC read, a corrupt
+/// sample) must not latch the input clock: every honest input after it
+/// would be "out of order" for ever. A genuine resume after a long gap
+/// shows up as consecutive inputs past the jump and is accepted.
+#[test]
+fn one_far_future_timestamp_cannot_wedge_the_input_clock() {
+    let (pkg, mask, mut engine) = setup();
+    let step = |timestamp_ms| PdrStep { timestamp_ms, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 };
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 1_000);
+    let mut last = engine.on_step(&mask, step(1_500)).unwrap();
+
+    let far = 1_500 + 365 * 86_400_000;
+    let held = engine.on_barometer(&mask, BaroSample { timestamp_ms: far, pressure_hpa: 1_000.0 }).unwrap();
+    assert_eq!(held.seq, last.seq, "the far-future sample changes nothing");
+    assert_eq!(engine.stats().dropped_clock_jumps, 1);
+
+    // Honest inputs keep flowing; none is dropped as out of order.
+    for k in 1..=20 {
+        let out = engine.on_step(&mask, step(2_000 + k * 500)).unwrap();
+        assert!(out.seq > last.seq && out.timestamp_ms == 2_000 + k * 500, "{out:?}");
+        last = out;
+    }
+    assert_eq!(engine.stats().dropped_out_of_order, 0);
+
+    // The phone really was asleep for an hour: the first input after the gap
+    // is held, the second confirms it, and the clock moves on.
+    let resume = 12_000 + 3_600_000;
+    let first = engine.on_step(&mask, step(resume)).unwrap();
+    assert_eq!(first.seq, last.seq);
+    let second = engine.on_step(&mask, step(resume + 600)).unwrap();
+    assert!(second.seq > last.seq && second.timestamp_ms == resume + 600, "{second:?}");
+    let third = engine.on_barometer(&mask, BaroSample { timestamp_ms: resume + 700, pressure_hpa: 1_000.0 }).unwrap();
+    assert_eq!(third.timestamp_ms, resume + 700);
+    let stale = engine.on_step(&mask, step(12_500)).unwrap();
+    assert_eq!(stale.seq, third.seq, "pre-gap inputs are now out of order");
+    assert_eq!(engine.stats().dropped_out_of_order, 1);
+}
+
+/// H-4: a Tier 0 fix after a real pause (the phone slept, the traveller
+/// pins on waking) moves the input clock on by itself. Sensor readings the
+/// platform buffered before the pause are then out of order, and the first
+/// step after the pin is accepted at once: nothing is held as a clock jump.
+#[test]
+fn a_pin_after_a_long_pause_moves_the_input_clock_at_once() {
+    let (pkg, mask, mut engine) = setup();
+    let step = |timestamp_ms| PdrStep { timestamp_ms, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 };
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 1_000);
+    for k in 0..10 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: 1_000 + k * 100, pressure_hpa: 1_000.0 });
+    }
+    let before = engine.on_step(&mask, step(2_000)).unwrap();
+
+    let pin_at = 2_000 + 120_000;
+    let pinned = engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 8)), pin_at);
+    assert!(pinned.seq > before.seq && pinned.timestamp_ms == pin_at, "{pinned:?}");
+
+    // Delivered late from before the pause: dropped, the pin stands.
+    let stale_step = engine.on_step(&mask, step(2_500)).unwrap();
+    let stale_baro = engine.on_barometer(&mask, BaroSample { timestamp_ms: 2_600, pressure_hpa: 990.0 }).unwrap();
+    assert_eq!((stale_step.seq, stale_baro.seq), (pinned.seq, pinned.seq), "pre-pause inputs move nothing");
+    assert_eq!(engine.stats().dropped_out_of_order, 2);
+
+    // After the pin: accepted at once, in order.
+    let fresh = engine.on_step(&mask, step(pin_at + 500)).unwrap();
+    assert!(fresh.seq > pinned.seq && fresh.timestamp_ms == pin_at + 500, "{fresh:?}");
+    let baro = engine.on_barometer(&mask, BaroSample { timestamp_ms: pin_at + 600, pressure_hpa: 1_000.0 }).unwrap();
+    assert!(baro.seq > fresh.seq && baro.timestamp_ms == pin_at + 600, "{baro:?}");
+    assert_eq!(baro.baro.unwrap().raw_hpa, 1_000.0, "the post-pin sample reached the filter");
+    assert_eq!(engine.stats().dropped_clock_jumps, 0, "a fix is never held as a clock jump");
+    assert!(before.timestamp_ms < pinned.timestamp_ms && pinned.timestamp_ms < fresh.timestamp_ms && fresh.timestamp_ms < baro.timestamp_ms);
+}
+
+/// H-4: a sign scanned with an absurd timestamp (a bad RTC read) still
+/// places the traveller, but at the newest admitted time: neither the
+/// input clock nor the barometer filter takes the bogus time, so honest
+/// readings that follow are fused, not dropped as out of order. A fix
+/// stamped behind the clock is applied at the clock, too.
+#[test]
+fn a_fix_with_a_bogus_timestamp_cannot_wedge_the_barometer() {
+    let (pkg, mask, mut engine) = setup();
+    for k in 0..20 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: k * 100, pressure_hpa: 1_000.0 });
+    }
+    let pinned = engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 2_000);
+
+    let far = 2_000 + 365 * 86_400_000;
+    let (_, scanned) = engine.scan_anchor(&mask, &format!("node:{}", corridor_a(B1F, 4)), far, Some(1_000.0)).unwrap();
+    assert!(scanned.seq > pinned.seq);
+    assert_eq!(scanned.timestamp_ms, 2_000, "applied at the newest admitted time, not a year ahead");
+    let altitude = scanned.baro.and_then(|b| b.altitude_m).expect("the scan's pressure calibrates the barometer");
+    assert!((altitude + 5.5).abs() < 0.1, "{altitude}");
+
+    let mut last = scanned;
+    for k in 1..=30 {
+        let t = 2_000 + k * 100;
+        let hpa = 1_000.0 - 0.001 * k as f32;
+        let out = engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: hpa }).unwrap();
+        assert!(out.seq > last.seq && out.timestamp_ms == t, "honest sample at {t} was dropped: {out:?}");
+        assert_eq!(out.baro.unwrap().raw_hpa, hpa);
+        last = out;
+    }
+    assert_eq!((engine.stats().dropped_out_of_order, engine.stats().dropped_clock_jumps), (0, 0));
+
+    // Stamped behind the clock: applied at the clock, never earlier.
+    let (_, behind) = engine.scan_anchor(&mask, &format!("node:{}", corridor_a(B1F, 5)), 100, Some(1_000.0)).unwrap();
+    assert_eq!(behind.timestamp_ms, last.timestamp_ms);
+    let next = engine.on_barometer(&mask, BaroSample { timestamp_ms: last.timestamp_ms + 100, pressure_hpa: 1_000.0 }).unwrap();
+    assert!(next.seq > behind.seq, "{next:?}");
+}
+
+/// S-4: the divergence reseed puts a rider on the car's landing, not
+/// partway up the shaft where the lagging barometer says they are. A state
+/// mid-ride cannot step off, so a reseed left there would strand the beam
+/// in the car until the barometer caught up.
+#[test]
+fn a_reseeded_rider_steps_off_onto_the_arrival_floor() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let graph = pkg.graph();
+    let topo = Topology::build(graph, pkg.levels());
+    let mask = GraphOverlayMask::new(graph);
+    let gate = gate_for(graph, &mask);
+    let c = ctx_of(graph, &topo, &gate);
+    let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
+    let (b1f, f1) = (sim::group_of(&pkg, sim::node(&pkg, corridor_a(B1F, 0))), sim::group_of(&pkg, sim::node(&pkg, corridor_a(F1, 0))));
+    // The stranded beam, far down B1F.
+    assert!(hmm.reset_to(c, &[(sim::node(&pkg, corridor_a(B1F, 0)), 0.0)]));
+
+    // The car has reached 1F; the barometer still reads 1.5 m short.
+    let arrival = sim::node(&pkg, landing(F1, EV_SUB));
+    let z_obs = graph.node_xyz(arrival)[2] - 1.5;
+    let car = graph.resolve_asset("ev-sub").unwrap();
+    let added = hmm.reseed_vertical(c, b1f, [80.0, 10.0], z_obs, 60.0, 3.0, 1);
+    assert!(added > 0);
+    let in_car: Vec<f32> = hmm.hypotheses().iter().filter(|h| graph.edge(h.edge).asset == car).map(|h| h.t).collect();
+    assert!(!in_car.is_empty() && in_car.iter().all(|&t| t == 0.0 || t == 1.0), "reseeded mid-shaft: {in_car:?}");
+    assert!(hmm.hypotheses().iter().filter(|h| graph.edge(h.edge).asset == car).all(|h| c.near_node(h.edge, h.t) == arrival), "on the arrival landing");
+
+    hmm.altitude(c, z_obs, 1.2, false);
+    // One step south, out of the car towards corridor A.
+    hmm.step(c, 0.7, 180.0, 20.0);
+    let best = hmm.summary(c, None).unwrap();
+    assert_eq!(best.group, f1, "{best:?}");
+    assert_eq!(topo.motion(best.edge), Motion::Flat, "stepped off onto the floor: {best:?}");
+    assert!(best.xyz[1] < 10.0 - 0.3, "moved off the landing: {best:?}");
 }
 
 // --- Scrubbing ----------------------------------------------------------------------

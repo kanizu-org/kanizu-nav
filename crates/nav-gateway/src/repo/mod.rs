@@ -16,7 +16,7 @@ pub use memory::MemoryRepository;
 pub use sqlite::SqliteRepository;
 
 use crate::clock::UnixMillis;
-use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, Publication, SavedAlignment, Station};
+use crate::model::{AuditEntry, AuditFilter, EmergencyOverride, NewAudit, OverlayStamp, Publication, SavedAlignment, Station};
 use crate::signing::canonical_json;
 use crate::upstream::UpstreamSnapshot;
 use crate::{helmert, sha256_hex};
@@ -72,6 +72,11 @@ pub trait Repository: Send + Sync {
     async fn record_publication(&self, publication: &Publication) -> RepoResult<()>;
     /// The most recent publication.
     async fn publication(&self, station_id: &str) -> RepoResult<Option<Publication>>;
+
+    /// Records the stamp of the overlay just published. Never moves a stored
+    /// stamp backwards: each field keeps the larger of the stored and new value.
+    async fn put_overlay_stamp(&self, station_id: &str, stamp: OverlayStamp) -> RepoResult<()>;
+    async fn overlay_stamp(&self, station_id: &str) -> RepoResult<Option<OverlayStamp>>;
 
     /// Appends to the audit log, assigning `seq` and chaining the hash.
     async fn append_audit(&self, entry: NewAudit) -> RepoResult<AuditEntry>;
@@ -271,6 +276,14 @@ mod tests {
         repo.record_publication(&publication).await.unwrap();
         assert_eq!(repo.publication("aoba-north").await.unwrap().unwrap(), publication);
 
+        // Overlay stamps: per station, and never moved backwards.
+        assert!(repo.overlay_stamp("aoba-north").await.unwrap().is_none());
+        repo.put_overlay_stamp("aoba-north", OverlayStamp { generated_at_ms: 70_000, seq: 7 }).await.unwrap();
+        repo.put_overlay_stamp("aoba-north", OverlayStamp { generated_at_ms: 70_005, seq: 8 }).await.unwrap();
+        repo.put_overlay_stamp("aoba-north", OverlayStamp { generated_at_ms: 69_000, seq: 3 }).await.unwrap();
+        assert_eq!(repo.overlay_stamp("aoba-north").await.unwrap(), Some(OverlayStamp { generated_at_ms: 70_005, seq: 8 }));
+        assert!(repo.overlay_stamp("sakuramachi-central").await.unwrap().is_none());
+
         // Audit log: sequential, chained, filterable, newest first.
         let first = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
         let second = repo.append_audit(audit("override.created", Some("aoba-north"))).await.unwrap();
@@ -413,12 +426,12 @@ mod tests {
     fn sqlite_schema_mirrors_the_postgres_migrations() {
         let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 6);
         let postgres_sql: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
         let (postgres, sqlite) = (tables(&postgres_sql), tables(include_str!("sqlite_schema.sql")));
         assert_eq!(
             postgres.keys().collect::<Vec<_>>(),
-            ["audit_log", "emergency_overrides", "helmert_alignments", "publications", "stations", "upstream_snapshots"]
+            ["audit_log", "emergency_overrides", "helmert_alignments", "overlay_stamps", "publications", "stations", "upstream_snapshots"]
         );
         assert_eq!(postgres, sqlite);
         // Both dialects make the audit log append-only in the schema itself.

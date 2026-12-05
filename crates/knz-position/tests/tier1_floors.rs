@@ -5,7 +5,7 @@ use knz_core::routing::graph::ConnectorKind;
 use knz_core::routing::overlay::GraphOverlayMask;
 use knz_position::sim::{self, corridor_a, corridor_b, landing, replay, ReplayMetrics, Scenario, ScenarioBuilder, SimConfig, SimEvent};
 use knz_position::sim::{ESC_1F_2F_UP, EV_MAIN, STAIRS_B1_1F};
-use knz_position::{EngineConfig, PositionEngine};
+use knz_position::{BaroSample, EngineConfig, PdrStep, PositionEngine};
 
 const B2F: usize = 0;
 const B1F: usize = 1;
@@ -184,4 +184,227 @@ fn irregular_sampling_bursting_on_piston_waves_never_changes_floor() {
         assert!(m.floor_trace.is_empty(), "seed {seed}: {:?}", m.floor_trace);
         assert!((m.floor_accuracy - 1.0).abs() < 1e-6, "seed {seed}: {}", m.floor_accuracy);
     }
+}
+
+/// Replays `scenario` and returns the metrics, the reseed count, and every
+/// estimate after `after_ms` as (time, level id, floor confidence).
+fn replay_traced(
+    pkg: &std::sync::Arc<knz_core::LoadedPackage>,
+    scenario: &Scenario,
+    config: EngineConfig,
+    after_ms: i64,
+) -> (ReplayMetrics, u32, Vec<(i64, String, f32)>) {
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), config);
+    let mut trace = Vec::new();
+    let m = replay(
+        &mut engine,
+        &mask,
+        scenario,
+        500,
+        |work| work(),
+        |_, e| {
+            if e.timestamp_ms > after_ms {
+                trace.push((e.timestamp_ms, e.level_id.clone(), e.floor_confidence));
+            }
+        },
+    );
+    (m, engine.stats().divergence_reseeds, trace)
+}
+
+/// Short-counted steps down the stairs and along the platform leave the beam
+/// well over `branch_radius_m` of walking short of the elevator the
+/// traveller then rides. The barometer confirms the climb, but no state can
+/// branch to it, and the beam's mass even flees back up the stairs. The
+/// engine must notice the divergence, reseed at the vertical connectors that
+/// reach the barometer's height, and report the arrival floor.
+#[test]
+fn stair_drift_then_an_elevator_ride_recovers_through_a_divergence_reseed() {
+    let pkg = sim::load(&sim::synthetic_station());
+    for (to, level) in [(F1, sim::LEVEL_1F.0), (F2, sim::LEVEL_2F.0)] {
+        let config = SimConfig { step_length_bias: -0.6, heading_noise_deg: 4.0, ..SimConfig::default() };
+        let mut b = ScenarioBuilder::new(&pkg, config, sim::node(&pkg, corridor_b(B1F, 11)));
+        b.wait(5_000);
+        b.walk_ids(&[landing(B1F, sim::STAIRS_B2_B1), landing(B2F, sim::STAIRS_B2_B1), corridor_a(B2F, 11)]);
+        b.walk_ids(&[corridor_a(B2F, 10), corridor_a(B2F, 9), corridor_a(B2F, 8), corridor_a(B2F, 7), corridor_a(B2F, 6), landing(B2F, EV_MAIN)]);
+        let ride = b.now_ms();
+        b.ride_id(landing(to, EV_MAIN), ConnectorKind::Elevator);
+        b.wait(20_000);
+        let scenario = b.finish();
+
+        let (stuck, reseeds, _) = replay_traced(&pkg, &scenario, EngineConfig { divergence_ms: i64::MAX, ..EngineConfig::default() }, ride);
+        assert_eq!(reseeds, 0);
+        assert_eq!(stuck.missed_transitions, 1, "{level}: the drift must reproduce the stuck lock: {:?}", stuck.floor_trace);
+
+        let (m, reseeds, trace) = replay_traced(&pkg, &scenario, EngineConfig::default(), ride);
+        assert_eq!(reseeds, 1, "{level}: one reseed per confirmed transition");
+        assert_eq!(m.missed_transitions, 0, "{level}: {:?}", m.floor_trace);
+        assert_eq!(m.false_floor_jumps, 0, "{level}: {:?}", m.floor_trace);
+        assert_eq!(m.floor_trace.last().map(|&(_, g)| g), Some(group(&pkg, corridor_a(to, 0))), "{level}");
+        let last = trace.last().expect("estimates after the ride");
+        assert_eq!(last.1, level);
+        assert!(last.2 > 0.9, "{level}: confident once the beam agrees with the barometer: {last:?}");
+    }
+}
+
+/// Drift along a corridor with no connector in branch reach keeps a fully
+/// confident lock on the boarding floor through the ride. With no connector
+/// able to explain the climb either, the lock stays put but stops claiming
+/// certainty once the divergence has lasted `divergence_ms`.
+#[test]
+fn a_climb_no_state_can_follow_caps_floor_confidence() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let config = SimConfig { step_length_bias: -0.6, heading_noise_deg: 4.0, ..SimConfig::default() };
+    let mut b = ScenarioBuilder::new(&pkg, config, sim::node(&pkg, corridor_b(B2F, 0)));
+    b.wait(5_000);
+    let walk: Vec<u32> = (1..=6).map(|i| corridor_b(B2F, i)).chain([corridor_a(B2F, 6), landing(B2F, EV_MAIN)]).collect();
+    b.walk_ids(&walk);
+    let ride = b.now_ms();
+    b.ride_id(landing(F1, EV_MAIN), ConnectorKind::Elevator);
+    let arrived = b.now_ms();
+    b.wait(20_000);
+    let scenario = b.finish();
+
+    let defaults = EngineConfig::default();
+    let (m, reseeds, trace) = replay_traced(&pkg, &scenario, EngineConfig { divergence_max_connectors: 0, ..EngineConfig::default() }, ride);
+    assert_eq!(reseeds, 0);
+    assert_eq!(m.false_floor_jumps, 0, "{:?}", m.floor_trace);
+    assert!(trace.iter().all(|(_, level, _)| level == sim::LEVEL_B2F.0), "the lock never jumps without a state to carry it");
+    assert!(trace.iter().any(|&(_, _, c)| c > 0.99), "confident before the divergence: {trace:?}");
+    let doubting: Vec<f32> = trace.iter().filter(|&&(t, _, _)| t >= arrived + defaults.divergence_ms).map(|&(_, _, c)| c).collect();
+    assert!(!doubting.is_empty() && doubting.iter().all(|&c| c <= defaults.diverged_floor_confidence + 1e-6), "{trace:?}");
+
+    // The same walk with the reseed enabled reaches 1F.
+    let (m, reseeds, _) = replay_traced(&pkg, &scenario, defaults, ride);
+    assert_eq!((reseeds, m.missed_transitions, m.false_floor_jumps), (1, 0, 0), "{:?}", m.floor_trace);
+}
+
+/// S-4: a slow escalator climb never trips the barometer filter's
+/// transition detector (the ramp stays inside its gate), so a divergence
+/// watch armed only on a confirmed transition never starts. Short-counted
+/// steps leave the beam far over `branch_radius_m` from the escalator, and
+/// the only other way up is out of reach too. The settled mismatch alone
+/// must arm the watch, reseed, and lock 2F.
+#[test]
+fn a_slow_escalator_climb_after_drift_recovers_through_a_divergence_reseed() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let config = SimConfig { step_length_bias: -0.6, heading_noise_deg: 4.0, ..SimConfig::default() };
+    let mut b = ScenarioBuilder::new(&pkg, config, sim::node(&pkg, corridor_b(F1, 12)));
+    b.wait(5_000);
+    let walk: Vec<u32> = (3..=11).rev().map(|i| corridor_b(F1, i)).chain([corridor_a(F1, 3), landing(F1, ESC_1F_2F_UP)]).collect();
+    b.walk_ids(&walk);
+    let ride = b.now_ms();
+    b.ride_id(landing(F2, ESC_1F_2F_UP), ConnectorKind::Escalator);
+    b.walk_ids(&[corridor_b(F2, 3), corridor_b(F2, 4)]);
+    b.wait(20_000);
+    let scenario = b.finish();
+
+    let (stuck, reseeds, _) = replay_traced(&pkg, &scenario, EngineConfig { divergence_ms: i64::MAX, ..EngineConfig::default() }, ride);
+    assert_eq!(reseeds, 0);
+    assert_eq!(stuck.missed_transitions, 1, "the drift must reproduce the stuck lock: {:?}", stuck.floor_trace);
+
+    let (m, reseeds, trace) = replay_traced(&pkg, &scenario, EngineConfig::default(), ride);
+    assert_eq!(reseeds, 1);
+    assert_eq!((m.missed_transitions, m.false_floor_jumps), (0, 0), "{:?}", m.floor_trace);
+    assert_eq!(m.floor_trace.last().map(|&(_, g)| g), Some(group(&pkg, corridor_a(F2, 0))));
+    let last = trace.last().expect("estimates after the ride");
+    assert_eq!(last.1, sim::LEVEL_2F.0);
+    assert!(last.2 > 0.9, "confident once the beam agrees with the barometer: {last:?}");
+}
+
+/// The engine pinned on B2F corridor B, far from every connector, then
+/// carried to B1F's height: the barometer settles on the new storey, the
+/// beam cannot follow, and after `divergence_ms` the watch caps the floor
+/// confidence (and reseeds, if allowed to). Returns the engine and the
+/// time of the last input.
+fn diverged_on_b2f(config: EngineConfig) -> (std::sync::Arc<knz_core::LoadedPackage>, GraphOverlayMask, PositionEngine, i64) {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), config);
+    let base = 1_000.0f32;
+    let at = |z: f32| knz_position::baro::pressure_at_height(base, z);
+    let z_b2f = pkg.graph().node_xyz(sim::node(&pkg, corridor_b(B2F, 0)))[2];
+    let z_b1f = pkg.graph().node_xyz(sim::node(&pkg, corridor_b(B1F, 0)))[2];
+    engine.scan_anchor(&mask, &format!("node:{}", corridor_b(B2F, 0)), 0, Some(at(z_b2f))).unwrap();
+    let mut t = 0;
+    while t < 3_000 {
+        t += 100;
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: at(z_b2f) });
+    }
+    // An elevator-fast change of 5.5 m, then a long plateau, cut off right
+    // after the reseed (if any): the next barometer update would settle
+    // the divergence on its own.
+    while t < 30_000 && engine.stats().divergence_reseeds == 0 {
+        t += 100;
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: at(z_b1f) });
+    }
+    (pkg, mask, engine, t)
+}
+
+/// S-4: the floor lock moving onto the storey the barometer reports ends
+/// the doubt about the storey left. A switch committed by a step must
+/// report the new storey's own confidence at once, not the capped one
+/// until the next barometer update.
+#[test]
+fn a_floor_switch_committed_by_a_step_clears_the_divergence_cap() {
+    let defaults = EngineConfig::default();
+    // Barometer updates reach the HMM rarely: the switch is committed by steps.
+    let (pkg, mask, mut engine, t) = diverged_on_b2f(EngineConfig { floor_switch_ticks: 3, ..defaults });
+    assert_eq!(engine.stats().divergence_reseeds, 1, "the reseed put states on B1F");
+    let b1f = group(&pkg, corridor_b(B1F, 0));
+    let before = engine.estimate().unwrap().clone();
+    assert_eq!(engine.locked_floor(), Some(group(&pkg, corridor_b(B2F, 0))), "{before:?}");
+    assert!(before.floor_confidence <= defaults.diverged_floor_confidence + 1e-6, "capped while diverged: {before:?}");
+    let mut switched = None;
+    for k in 1..=10 {
+        let step = PdrStep { timestamp_ms: t + k * 100, step_length_m: 0.7, heading_deg: 0.0, heading_accuracy_deg: 20.0 };
+        let out = engine.on_step(&mask, step).unwrap();
+        if engine.locked_floor() == Some(b1f) {
+            switched = Some(out);
+            break;
+        }
+    }
+    let switched = switched.unwrap_or_else(|| panic!("steps never moved the lock to B1F; before: {before:?}"));
+    assert_eq!(switched.level_id, sim::LEVEL_B1F.0);
+    assert!(switched.floor_confidence > defaults.diverged_floor_confidence, "still capped after the switch: {switched:?}");
+}
+
+/// S-4: a radio relocalisation re-places the beam, so the cap measured
+/// against the old beam no longer applies, and the switch it leads to
+/// reports the new storey's own confidence on the radio fix that commits it.
+#[test]
+fn a_radio_relocalisation_clears_the_divergence_cap() {
+    let defaults = EngineConfig::default();
+    // No connector may be reseeded: the beam stays stranded and capped.
+    let (pkg, mask, mut engine, t) = diverged_on_b2f(EngineConfig { divergence_max_connectors: 0, ..defaults });
+    assert_eq!(engine.stats().divergence_reseeds, 0);
+    let capped = engine.estimate().unwrap().clone();
+    assert_eq!(capped.level_id, sim::LEVEL_B2F.0);
+    assert!(capped.floor_confidence <= defaults.diverged_floor_confidence + 1e-6, "{capped:?}");
+
+    // Wi-Fi RTT keeps placing the traveller at B1F's escalator top.
+    let [lon, lat] = knz_position::radio::to_lon_lat(&pkg, 10.0, 18.0);
+    let fix = |timestamp_ms| knz_position::RadioObservation {
+        timestamp_ms,
+        lon,
+        lat,
+        level_id: Some(sim::LEVEL_B1F.0.into()),
+        heading_deg: None,
+        accuracy_m: 1.0,
+        source: knz_position::RadioSource::WifiRtt,
+    };
+    let b1f = group(&pkg, corridor_b(B1F, 0));
+    let mut relocalized = false;
+    for k in 1..=12 {
+        let out = engine.on_radio(&mask, &fix(t + k * 200)).unwrap();
+        let verdict = out.radio.map(|r| r.verdict);
+        relocalized |= verdict == Some(knz_position::types::RadioVerdict::Relocalized);
+        if engine.locked_floor() == Some(b1f) {
+            assert!(relocalized, "fix {k}: the lock moved without a relocalisation");
+            assert_eq!(out.level_id, sim::LEVEL_B1F.0);
+            assert!(out.floor_confidence > defaults.diverged_floor_confidence, "fix {k}: still capped after the switch: {out:?}");
+            return;
+        }
+    }
+    panic!("radio never moved the lock to B1F: {:?}", engine.estimate());
 }

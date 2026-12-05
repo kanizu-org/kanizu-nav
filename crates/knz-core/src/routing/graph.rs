@@ -474,7 +474,7 @@ impl Graph {
                 return Err(PackageError::schema(entry, format!("nodes.{i}.level_id: must not be empty")));
             }
             let known = levels.len();
-            let level = levels.intern(&n.level_id, n.z_m);
+            let level = levels.intern(&n.level_id, n.z_m)?;
             undeclared_levels += usize::from(levels.len() > known);
             let [x, y, z] = projector.to_enu(n.lon, n.lat, n.z_m);
             node_ids.push(id);

@@ -139,7 +139,9 @@ pub struct VerificationReport {
     pub content_hash: ContentHashCheck,
     pub entries_hashed: usize,
     pub bytes_hashed: u64,
-    /// Archive members the manifest's checksum table does not cover.
+    /// Archive members a full pass found outside the checksum table. Only
+    /// ever non-empty for a package with no checksum table: in a checksummed
+    /// package an unlisted member fails verification.
     pub unlisted_entries: Vec<String>,
 }
 
@@ -276,6 +278,7 @@ impl LoadedPackage {
     /// immutable and content-addressed, never truncated or rewritten in place
     /// while open.
     #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
+    #[allow(unsafe_code)] // The crate's only `unsafe`: see the SAFETY note below.
     pub fn open_mmap(path: impl AsRef<std::path::Path>, options: &OpenOptions) -> Result<Self, PackageError> {
         let file = std::fs::File::open(path)?;
         // SAFETY: the mapping is read-only and private to this handle. Its
@@ -315,6 +318,9 @@ impl LoadedPackage {
 
         let manifest = Manifest::parse(&archive.read(data, MANIFEST_ENTRY, options.max_json_bytes)?)?;
         let checksums = &manifest.checksums;
+        if options.verify != Verify::None {
+            require_checksum_coverage(&manifest, &archive)?;
+        }
 
         let mut alignment = AlignmentReport::default();
         for entry in archive.entries().iter().filter(|e| e.method == Method::Stored && !e.is_dir()) {
@@ -331,7 +337,7 @@ impl LoadedPackage {
             warnings.push(format!("{} STORE entr(ies) are not 64-byte aligned", alignment.misaligned.len()));
         }
 
-        let mut levels = Levels::from_floors(&manifest.floors);
+        let mut levels = Levels::from_floors(&manifest.floors)?;
         let projector = EnuProjector::new(manifest.anchor, manifest.frame);
         let graph = {
             let bytes = verifier.read_json(&manifest.entries.network_graph, checksums)?;
@@ -346,6 +352,7 @@ impl LoadedPackage {
         // degrades rendering but not routing, so it is a warning.
         let mut meshes: Vec<&str> = levels.groups().iter().map(|g| g.glb_path.as_str()).filter(|p| !p.is_empty()).collect();
         meshes.extend(manifest.entries.circulation_glb.as_deref());
+        meshes.extend(manifest.entries.circulation_fallback_glb.as_deref());
         meshes.extend(manifest.entries.context_glb.as_deref());
         for path in meshes {
             match archive.get(path) {
@@ -365,7 +372,7 @@ impl LoadedPackage {
         if options.verify != Verify::None {
             let table = if options.verify == Verify::Full {
                 let actual = verifier.hash_remaining(checksums)?;
-                unlisted_entries = actual.keys().filter(|path| !checksums.contains_key(*path)).cloned().collect();
+                unlisted_entries = unlisted(&actual, checksums)?;
                 // The manifest's table is what the exporter hashed; every
                 // row of it was just checked against the archive.
                 Some(if checksums.is_empty() { actual } else { checksums.clone() })
@@ -379,9 +386,6 @@ impl LoadedPackage {
                 }
                 content_hash = ContentHashCheck::Verified;
             }
-        }
-        if !unlisted_entries.is_empty() && !checksums.is_empty() {
-            warnings.push(format!("{} archive member(s) have no checksum in the manifest", unlisted_entries.len()));
         }
         let verification = VerificationReport {
             mode: options.verify,
@@ -532,7 +536,9 @@ impl LoadedPackage {
         let checksums = &self.manifest.checksums;
         let mut verifier =
             Verifier { mode: Verify::Full, data, archive: &self.archive, max_json_bytes: self.max_json_bytes, hashed: Vec::new(), bytes_hashed: 0 };
+        require_checksum_coverage(&self.manifest, &self.archive)?;
         let actual = verifier.hash_remaining(checksums)?;
+        let unlisted_entries = unlisted(&actual, checksums)?;
         let content_hash = match &self.manifest.content_hash {
             None => ContentHashCheck::Absent,
             Some(expected) => {
@@ -548,7 +554,7 @@ impl LoadedPackage {
             content_hash,
             entries_hashed: verifier.hashed.len(),
             bytes_hashed: verifier.bytes_hashed,
-            unlisted_entries: actual.keys().filter(|path| !checksums.contains_key(*path)).cloned().collect(),
+            unlisted_entries,
         })
     }
 
@@ -562,6 +568,30 @@ impl LoadedPackage {
         let [x, y, _] = self.projector.to_enu(lon, lat, self.levels.get(level).z_m);
         self.snap_xy(x as f32, y as f32, level, scope, max_distance_m)
     }
+}
+
+/// A checksummed package vouches for every member the manifest references:
+/// a referenced member without a checksum row fails verification instead of
+/// being read unverified. A package with no checksum table makes no claim.
+fn require_checksum_coverage(manifest: &Manifest, archive: &ArchiveIndex) -> Result<(), PackageError> {
+    if manifest.checksums.is_empty() {
+        return Ok(());
+    }
+    match manifest.referenced_paths().into_iter().find(|path| archive.get(path).is_some() && !manifest.checksums.contains_key(*path)) {
+        Some(name) => Err(PackageError::UnchecksummedEntry { name: name.to_owned() }),
+        None => Ok(()),
+    }
+}
+
+/// Members hashed by a full pass that the checksum table does not list. In
+/// a checksummed package any such member fails verification; without a
+/// table they are only reported.
+fn unlisted(actual: &BTreeMap<String, String>, checksums: &BTreeMap<String, String>) -> Result<Vec<String>, PackageError> {
+    let names: Vec<String> = actual.keys().filter(|path| !checksums.contains_key(*path)).cloned().collect();
+    if !names.is_empty() && !checksums.is_empty() {
+        return Err(PackageError::UnlistedEntries { names });
+    }
+    Ok(names)
 }
 
 fn glb_slice<'a>(archive: &ArchiveIndex, data: &'a [u8], path: &str) -> Result<GlbSlice<'a>, PackageError> {

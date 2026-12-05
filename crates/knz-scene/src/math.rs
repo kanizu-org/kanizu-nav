@@ -499,20 +499,46 @@ pub fn spring_step(value: &mut f32, velocity: &mut f32, goal: f32, omega: f32, d
     *velocity = (*velocity - omega * c * dt) * e;
 }
 
-pub fn wrap_angle(mut a: f32) -> f32 {
+/// `a` wrapped into `[-π, π]` in constant time. A non-finite angle has no
+/// direction and wraps to 0.
+pub fn wrap_angle(a: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
-    while a > PI {
-        a -= TAU;
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a < -PI {
-        a += TAU;
+    if (-PI..=PI).contains(&a) {
+        return a;
     }
-    a
+    let r = a.rem_euclid(TAU);
+    if r > PI {
+        r - TAU
+    } else {
+        r
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_angle_is_constant_time_and_total() {
+        use std::f32::consts::{PI, TAU};
+        // Each of these looped for ever, or for 2^26+ iterations, before.
+        for (a, want) in [(f32::INFINITY, 0.0), (f32::NEG_INFINITY, 0.0), (f32::NAN, 0.0)] {
+            assert_eq!(wrap_angle(a), want, "{a}");
+        }
+        for a in [1e30_f32, -1e30, 1e8, -1e8, f32::MAX, f32::MIN, 3.0 * TAU + 0.5, -5.0 * TAU - 0.25] {
+            let w = wrap_angle(a);
+            assert!((-PI..=PI).contains(&w), "{a} -> {w}");
+        }
+        assert!((wrap_angle(3.0 * TAU + 0.5) - 0.5).abs() < 1e-5);
+        assert!((wrap_angle(-5.0 * TAU - 0.25) + 0.25).abs() < 1e-5);
+        assert!((wrap_angle(PI + 0.1) - (-PI + 0.1)).abs() < 1e-5);
+        for a in [0.0, 0.1, -0.1, PI, -PI, 2.0, -3.0] {
+            assert_eq!(wrap_angle(a), a, "angles already in range are untouched");
+        }
+    }
 
     #[test]
     fn inverse_round_trips() {

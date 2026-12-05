@@ -173,8 +173,10 @@ ghosting, explode, picking, labels and the ribbon never touch a GPU type.
 `knz_pos_bench` walks deterministic multi-storey routes as sensor streams
 (PDR with noise, a barometer with sensor noise, ambient drift and a train-piston
 wave every few seconds, elevator and escalator rides) and reports tick latency
-(p50 / p95 / max against the 5 ms budget), false floor jumps (must be zero),
-floor-lock accuracy and position RMSE. It always measures two synthetic
+(p50 / p95 / max against the 5 ms budget), false floor jumps, missed storey
+changes, floor-lock accuracy and position RMSE. It exits non-zero unless every
+package keeps tick p95 under budget with zero false floor jumps **and** zero
+missed storey changes (`false == 0`, `missed == 0`). It always measures two synthetic
 stations; each `.knznav` argument adds a package, read-only, labelled
 `Pkg-S` / `Pkg-M` / `Pkg-L` by size unless you give `LABEL=path`.
 

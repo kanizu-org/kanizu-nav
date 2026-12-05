@@ -60,6 +60,9 @@ pub struct OverlayStatus {
 pub struct Overlay {
     pub station_id: Option<String>,
     pub generated_at_unix_ms: Option<UnixMillis>,
+    /// Publisher sequence number, strictly increasing per station. Orders
+    /// overlays ahead of `generated_at` when both sides carry it.
+    pub overlay_seq: Option<u64>,
     pub valid_until_unix_ms: Option<UnixMillis>,
     /// Assets that are out of service.
     pub outages: Vec<String>,
@@ -108,6 +111,7 @@ impl std::error::Error for OverlayError {}
 struct RawOverlay {
     station_id: Option<String>,
     generated_at: Option<String>,
+    overlay_seq: Option<u64>,
     valid_until: Option<String>,
     #[serde(default)]
     outages: Vec<RawOutage>,
@@ -139,7 +143,7 @@ struct RawCongestion {
 
 impl Overlay {
     /// ```json
-    /// { "station_id": "…", "generated_at": "…Z", "valid_until": "…Z",
+    /// { "station_id": "…", "generated_at": "….sssZ", "overlay_seq": 42, "valid_until": "…Z",
     ///   "outages":    [{ "asset_id": "…", "status": "out_of_service" }],
     ///   "directions": [{ "asset_id": "…", "direction": "reverse" }],
     ///   "congestion": [{ "level_id": "…", "multiplier": 1.6 }] }
@@ -154,6 +158,7 @@ impl Overlay {
         let mut overlay = Self {
             station_id: raw.station_id,
             generated_at_unix_ms: timestamp("generated_at", raw.generated_at)?,
+            overlay_seq: raw.overlay_seq,
             valid_until_unix_ms: timestamp("valid_until", raw.valid_until)?,
             ..Self::default()
         };
@@ -194,8 +199,12 @@ impl Overlay {
 /// What applying a server overlay did.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct OverlayReport {
-    /// False when the overlay was older than the one already applied and was dropped.
+    /// False when the overlay was not newer than the one already applied and was dropped.
     pub applied: bool,
+    /// True when applying it changed what routes may use, which moves the
+    /// overlay revision. A routine refresh with the same content only renews
+    /// freshness and leaves every issued fence current.
+    pub changed: bool,
     pub outages_applied: usize,
     pub directions_applied: usize,
     pub congestion_applied: usize,
@@ -208,7 +217,22 @@ pub struct OverlayReport {
 #[derive(Debug, Clone, Copy)]
 struct ServerStamp {
     generated_at: Option<UnixMillis>,
+    seq: Option<u64>,
     valid_until: Option<UnixMillis>,
+}
+
+impl ServerStamp {
+    /// Whether an overlay stamped `incoming` supersedes this one. Sequence
+    /// numbers decide when both carry one; otherwise `generated_at` must be
+    /// strictly later, so of two overlays stamped the same instant the one
+    /// applied first stands. An undated side cannot be ordered and is let in.
+    fn is_superseded_by(&self, incoming: &Overlay) -> bool {
+        match ((self.seq, incoming.overlay_seq), (self.generated_at, incoming.generated_at_unix_ms)) {
+            ((Some(current), Some(next)), _) => next > current,
+            (_, (Some(current), Some(next))) => next > current,
+            _ => true,
+        }
+    }
 }
 
 /// Per-edge live state consulted by every search.
@@ -254,16 +278,20 @@ impl GraphOverlayMask {
     /// Replaces the server-sourced state with `overlay`. User-reported blocks
     /// are session state and survive.
     ///
-    /// An overlay generated before the one already applied is dropped: CDN
-    /// edges can serve refreshes out of order.
+    /// An overlay that is not newer than the one already applied is dropped:
+    /// CDN edges can serve refreshes out of order.
+    ///
+    /// The revision moves only when the resolved blocked, flipped or
+    /// multiplier state changes. A refresh that renews the same state keeps
+    /// every route, guidance and estimate fence current.
     pub fn apply_server(&mut self, graph: &Graph, levels: &Levels, overlay: &Overlay) -> OverlayReport {
         let mut report = OverlayReport::default();
-        if let (Some(current), Some(incoming)) = (self.server.and_then(|s| s.generated_at), overlay.generated_at_unix_ms) {
-            if incoming < current {
-                return report;
-            }
+        if self.server.is_some_and(|current| !current.is_superseded_by(overlay)) {
+            return report;
         }
 
+        // The resolved mask as routing sees it, to tell whether this overlay changes it.
+        let before = (self.edge_flags.clone(), self.edge_multiplier.clone());
         for asset in std::mem::take(&mut self.server_blocked) {
             self.set_flag(graph, asset, edge_flag::SERVER_BLOCKED, false);
         }
@@ -332,8 +360,11 @@ impl GraphOverlayMask {
         }
         self.min_multiplier = self.edge_multiplier.iter().copied().fold(1.0, f32::min);
 
-        self.server = Some(ServerStamp { generated_at: overlay.generated_at_unix_ms, valid_until: overlay.valid_until_unix_ms });
-        self.revision += 1;
+        self.server = Some(ServerStamp { generated_at: overlay.generated_at_unix_ms, seq: overlay.overlay_seq, valid_until: overlay.valid_until_unix_ms });
+        report.changed = before.0 != self.edge_flags || before.1 != self.edge_multiplier;
+        if report.changed {
+            self.revision += 1;
+        }
         report.applied = true;
         report
     }

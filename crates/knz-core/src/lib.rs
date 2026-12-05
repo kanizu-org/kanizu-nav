@@ -8,7 +8,7 @@
 //!
 //! | Module | Role |
 //! |---|---|
-//! | [`package`] | Zero-copy `.knznav` v1.0 / v1.1 reader, integrity checks, level aliasing |
+//! | [`package`] | Zero-copy `.knznav` v1.0 / v1.1 / v1.2 reader, integrity checks, level aliasing |
 //! | [`routing`] | CSR graph, live overlay mask, multi-profile A*, node snapping |
 //! | [`search`] | Bilingual JP/EN POI search and category normalisation |
 //! | [`guidance`] | Maneuver compression, bilingual instructions, off-route tracking |
@@ -33,6 +33,8 @@
 //! }
 //! # Ok(()) }
 //! ```
+
+#![deny(unsafe_code)]
 
 pub mod error;
 pub mod geo;

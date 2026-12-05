@@ -34,6 +34,34 @@ pub fn is_sha256_hex(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// The `(generated_at, overlay_seq)` of the last `overlay.json` published
+/// for a station. Persisted so a restarted gateway continues the sequence
+/// even when its snapshot store starts empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayStamp {
+    pub generated_at_ms: UnixMillis,
+    pub seq: u64,
+}
+
+impl OverlayStamp {
+    /// The stamp for the next overlay: `generated_at` strictly after the last
+    /// one even when the clock stalls or steps back, `seq` one higher.
+    pub fn next(last: Option<Self>, now_ms: UnixMillis) -> Self {
+        match last {
+            None => Self { generated_at_ms: now_ms, seq: 1 },
+            Some(last) => Self { generated_at_ms: now_ms.max(last.generated_at_ms + 1), seq: last.seq + 1 },
+        }
+    }
+
+    /// The later of two stamps, field by field: neither order may go backwards.
+    pub fn latest(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(Self { generated_at_ms: a.generated_at_ms.max(b.generated_at_ms), seq: a.seq.max(b.seq) }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 /// The immutable `.knznav` package a station currently rolls out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackageRef {

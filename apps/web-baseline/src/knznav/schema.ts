@@ -1,13 +1,14 @@
 /**
  * Runtime Zod validation for `.knznav` manifest & walking graph payloads.
  * Mirrors `schemas/manifest.v1.schema.json` and `schemas/graph.v1.schema.json`,
- * supporting both v1.0 and additive v1.1 fields while surfacing clear errors on
+ * supporting v1.0 and the additive v1.1 and v1.2 fields while surfacing clear errors on
  * malformed archives.
  */
 import { z } from 'zod';
 
 const SCHEMA_VERSION_RE = /^1\.(0|[1-9][0-9]*)$/;
 const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
+const CATALOG_VERSION_RE = /^[a-z0-9-]+-v[0-9]+$/;
 
 const l10nPartial = z.object({
   ja: z.string().optional(),
@@ -67,6 +68,11 @@ export const manifestV1Schema = z
       pmtiles_2d: z.string().optional(),
       tileset_3d: z.string().optional(),
       circulation_glb: z.string().optional(),
+      // v1.2 additive entries: parametric circulation, its irregular-polygon fallback
+      // mesh, and instanced props drawn from an app-bundled catalog.
+      circulation_spec: z.string().min(1).optional(),
+      circulation_fallback_glb: z.string().min(1).optional(),
+      prop_instances: z.string().min(1).optional(),
       context_glb: z.string().optional(),
       network_graph: z.string().min(1),
       poi_index: z.string().min(1),
@@ -82,6 +88,15 @@ export const manifestV1Schema = z
         total_triangles: z.number().int().nonnegative().optional(),
       })
       .optional(),
+    asset_catalog_version: z.string().regex(CATALOG_VERSION_RE, 'must match ^[a-z0-9-]+-v[0-9]+$').optional(),
+    mesh_encoding: z
+      .object({
+        quantized: z.boolean().optional(),
+        meshopt_compression: z.boolean().optional(),
+        index_16bit_chunks: z.boolean().optional(),
+        vertex_stride_bytes: z.number().int().min(4).multipleOf(4).optional(),
+      })
+      .optional(),
     checksums: z.record(z.string(), z.string().regex(SHA256_RE)).optional(),
     portals: z.array(portalSchema).optional(),
     credits: z.array(z.string()).optional(),
@@ -92,6 +107,13 @@ export const manifestV1Schema = z
         code: 'custom',
         path: ['content_hash'],
         message: 'content_hash is required for schema_version 1.1+',
+      });
+    }
+    if (m.entries.prop_instances && !m.asset_catalog_version) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['asset_catalog_version'],
+        message: 'asset_catalog_version is required when entries.prop_instances is present',
       });
     }
   });

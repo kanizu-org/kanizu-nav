@@ -26,9 +26,9 @@ pub fn sha256_tag(bytes: &[u8]) -> String {
     tag
 }
 
-/// RFC 3339 UTC timestamp for a Unix-millisecond instant.
+/// RFC 3339 UTC timestamp with milliseconds for a Unix-millisecond instant.
 pub fn rfc3339(unix_ms: i64) -> String {
-    let secs = unix_ms.div_euclid(1_000);
+    let (secs, millis) = (unix_ms.div_euclid(1_000), unix_ms.rem_euclid(1_000));
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil-from-days (proleptic Gregorian).
     let z = days + 719_468;
@@ -40,7 +40,7 @@ pub fn rfc3339(unix_ms: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3_600, rem % 3_600 / 60, rem % 60)
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z", rem / 3_600, rem % 3_600 / 60, rem % 60)
 }
 
 /// A minimal structurally valid GLB (header + JSON chunk) of at least `min_len` bytes.
