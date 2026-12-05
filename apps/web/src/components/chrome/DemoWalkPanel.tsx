@@ -1,4 +1,4 @@
-import { Pause, Play, RotateCcw, RouteOff, TriangleAlert } from 'lucide-react';
+import { MapPin, Pause, Play, RotateCcw, RouteOff, TriangleAlert } from 'lucide-react';
 import { useMemo, useSyncExternalStore, type CSSProperties } from 'react';
 import { toast } from 'sonner';
 import { formatMetres } from '../../domain/format.ts';
@@ -64,8 +64,10 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
   const playing = useApp((s) => s.playing);
   const autoDemoWalk = useApp((s) => s.autoDemoWalk);
   const demoSpeed = useApp((s) => s.demoSpeed);
+  const profile = useApp((s) => s.profile);
+  const hereNodeId = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
-  const { setPlaying, setAutoDemoWalk, setDemoSpeed, rerouteAround, rerouteFromNode } = useApp.getState();
+  const { setPlaying, setAutoDemoWalk, setDemoSpeed, rerouteAround, rerouteFromNode, startMapPick, resetHere } = useApp.getState();
   const active = useActiveRoute();
   const routeSet = useRouteSet();
   const liveProgress = useLiveNavProgress();
@@ -84,8 +86,8 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
 
   const offRouteCandidate = useMemo(() => {
     if (!inNav || !active || !routeSet || arrived) return null;
-    return findOffRouteCandidate(station, active.route, progress, routeSet.toNodeId, active.profile, blocked);
-  }, [inNav, active, routeSet, arrived, station, progress, blocked]);
+    return findOffRouteCandidate(station, active.route, progress, routeSet.toNodeId, profile, blocked);
+  }, [inNav, active, routeSet, arrived, station, progress, profile, blocked]);
 
   const speedItems = DEMO_SPEED_MULTIPLIERS.map((spd) => {
     const mps = demoWalkSpeedMps(spd).toFixed(1);
@@ -115,7 +117,7 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
     const doneAtEnd = d >= total - 0.05;
     useApp.setState({
       stepIndex: nextStep,
-      activeLevel: nextLevel || s.activeLevel,
+      ...(s.navOverview ? {} : { activeLevel: nextLevel || s.activeLevel }),
       playing: doneAtEnd ? false : s.playing,
     });
     if (engine && s.follow) {
@@ -149,7 +151,7 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
   const simulateOffRoute = () => {
     if (!active || !routeSet || arrived) return;
     const s = useApp.getState();
-    const offNode = findOffRouteCandidate(station, active.route, navState.progress, routeSet.toNodeId, active.profile, s.blocked);
+    const offNode = findOffRouteCandidate(station, active.route, navState.progress, routeSet.toNodeId, s.profile, s.blocked);
     if (!offNode) return;
 
     navState.nudgeX = (offNode.x - navState.x) * 0.65;
@@ -187,6 +189,37 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
           onChange={(v) => setDemoSpeed(Number(v) as DemoWalkSpeed)}
           items={speedItems}
         />
+      </div>
+
+      <div className="sn-demo-sim__row">
+        <Button
+          size="sm"
+          variant="soft"
+          className="flex-1"
+          onClick={() => {
+            startMapPick('teleport');
+            onAction?.();
+          }}
+        >
+          <MapPin size={14} strokeWidth={2.3} aria-hidden />
+          {t('moveStartPoint')}
+        </Button>
+        {hereNodeId !== station.hereNodeId && (
+          <Button
+            size="sm"
+            variant="soft"
+            onClick={() => {
+              resetHere();
+              const def = station.graph.nodes.find((n) => n.id === station.hereNodeId);
+              if (def) engineRef.current?.flyTo({ x: def.x, y: def.y, zM: def.z });
+              onAction?.();
+              toast(t('startPointResetToast'));
+            }}
+          >
+            <RotateCcw size={14} strokeWidth={2.3} aria-hidden />
+            {t('resetStartPoint')}
+          </Button>
+        )}
       </div>
 
       {inNav && active ? (
@@ -228,7 +261,6 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
               variant={playing ? 'tinted' : 'soft'}
               className="flex-1"
               disabled={arrived}
-              aria-pressed={playing}
               onClick={() => setPlaying(!playing)}
             >
               {playing ? (

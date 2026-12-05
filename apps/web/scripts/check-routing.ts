@@ -31,6 +31,7 @@ import {
   deduplicateFloors,
   loadKnznav,
   mapPoiCategory,
+  pickDefaultHereNode,
   prepareSceneObject,
 } from '../src/knznav/loader.ts';
 import { graphV1Schema, manifestV1Schema } from '../src/knznav/schema.ts';
@@ -38,14 +39,17 @@ import type { FloorNode } from '../src/scene/content.ts';
 import { makeEnuProjector } from '../src/lib/geo.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
 import {
+  cancelPendingOffRoute,
   DEMO_SPEED_MULTIPLIERS,
   demoWalkSpeedMps,
   findNextElevatorOutageStep,
   findOffRouteCandidate,
   headingToCameraAzimuth,
   levelAtProgress,
+  navState,
   pointAt,
   remainingAtProgress,
+  scheduleOffRoute,
   stepIndexAtProgress,
 } from '../src/state/nav.ts';
 import { beginPackageLoad, finishPackageLoad, isCurrentPackageLoad, useApp } from '../src/state/store.ts';
@@ -1443,8 +1447,132 @@ console.log('\n13. 3D route overview viewMode restore, DemoWalkSpeed, route scru
     fail('findOffRouteCandidate must return null when no candidate has a valid route to destination');
   }
 
+  // 13f. scheduleOffRoute preserves nudgeX/nudgeY until timer fires or cancelPendingOffRoute runs
+  navState.nudgeX = 3.5;
+  navState.nudgeY = -2.25;
+  let firedOffRoute = false;
+  scheduleOffRoute(10, () => {
+    firedOffRoute = true;
+  });
+  if (navState.nudgeX !== 3.5 || navState.nudgeY !== -2.25) {
+    fail(`scheduleOffRoute must retain nudgeX/nudgeY until timer fires, got (${navState.nudgeX}, ${navState.nudgeY})`);
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  if (!firedOffRoute || navState.nudgeX !== 0 || navState.nudgeY !== 0) {
+    fail(`scheduleOffRoute callback must fire and clear nudge, got fired=${firedOffRoute} nudge=(${navState.nudgeX}, ${navState.nudgeY})`);
+  }
+  navState.nudgeX = 1.5;
+  navState.nudgeY = 1.5;
+  scheduleOffRoute(500, () => {});
+  cancelPendingOffRoute();
+  if (navState.nudgeX !== 0 || navState.nudgeY !== 0) {
+    fail('cancelPendingOffRoute must clear nudgeX/nudgeY immediately');
+  }
+
+  // 13g. Preserve routeTo === 'here' on rerouteFromNode and rerouteAround (swapped POI → here routes)
+  {
+    const priorHereId = station.hereNodeId;
+    const altA = graph.nodes.find((n) => n.id !== priorHereId && n.id !== trackPoi.nodeId)!;
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id);
+    useApp.getState().swapEndpoints();
+    useApp.getState().startNav();
+    if (useApp.getState().routeTo !== 'here') fail('swapEndpoints should produce routeTo === "here"');
+    useApp.getState().rerouteFromNode(altA.id);
+    let st = useApp.getState();
+    if (st.routeFrom !== 'here' || st.hereNodeId !== altA.id) fail('rerouteFromNode should move origin to altA');
+    if (st.routeTo !== 'map' || st.toMapPin?.nodeId !== priorHereId) {
+      fail(`rerouteFromNode must snapshot prior here (${priorHereId}) into toMapPin, got routeTo=${st.routeTo} toMapPin=${st.toMapPin?.nodeId}`);
+    }
+
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id);
+    useApp.getState().swapEndpoints();
+    useApp.getState().startNav();
+    useApp.getState().rerouteAround('EV-A', altA.id);
+    st = useApp.getState();
+    if (st.routeFrom !== 'here' || st.hereNodeId !== altA.id) fail('rerouteAround should move origin to altA');
+    if (st.routeTo !== 'map' || st.toMapPin?.nodeId !== priorHereId) {
+      fail(`rerouteAround must snapshot prior here (${priorHereId}) into toMapPin, got routeTo=${st.routeTo} toMapPin=${st.toMapPin?.nodeId}`);
+    }
+    useApp.getState().resetDemo();
+    useApp.getState().goHome();
+  }
+
+  // 13h. pickDefaultHereNode skips an outlier nodes[0] in favor of a central concourse/gate node
+  {
+    const concourseNodes = [
+      { id: 100, x: 500, y: 500, z: 0, levelId: '1F', kind: 'walk' as const }, // distant outlier at index 0
+      { id: 101, x: 2, y: 1, z: 0, levelId: '1F', kind: 'walk' as const }, // right next to central gate
+      { id: 102, x: 18, y: 12, z: 0, levelId: '1F', kind: 'walk' as const },
+    ];
+    const mkPoi = (id: string, category: 'gate' | 'shop', x: number, y: number) => ({
+      id,
+      category,
+      kind: { ja: category, en: category },
+      name: { ja: id, en: id },
+      levelId: '1F',
+      x,
+      y,
+      z: 0,
+      nodeId: 101,
+      zone: 'unpaid' as const,
+      priority: 3,
+    });
+    const pickedGate = pickDefaultHereNode(
+      concourseNodes,
+      [mkPoi('p-gate', 'gate', 1, 1), mkPoi('p-shop', 'shop', 20, 10)],
+      '1F',
+    );
+    if (pickedGate?.id !== 101) {
+      fail(`pickDefaultHereNode should pick central gate node 101 over outlier 100, got ${pickedGate?.id}`);
+    }
+    const pickedMedian = pickDefaultHereNode(
+      concourseNodes,
+      [mkPoi('p-s1', 'shop', 0, 0), mkPoi('p-s2', 'shop', 3, 2), mkPoi('p-s3', 'shop', 20, 12)],
+      '1F',
+    );
+    if (pickedMedian?.id !== 101) {
+      fail(`pickDefaultHereNode without gate/info should pick median concourse node 101, got ${pickedMedian?.id}`);
+    }
+  }
+
+  // 13i. teleportHere + resetHere (including active nav reset & mapPick='teleport')
+  {
+    const destNode = graph.nodes.find((n) => n.id !== station.hereNodeId && n.levelId !== station.defaultLevelId) ?? graph.nodes[1];
+    useApp.getState().resetDemo();
+    useApp.getState().planRoute(trackPoi.id);
+    useApp.getState().startNav();
+    useApp.getState().startMapPick('teleport');
+    if (useApp.getState().mapPick !== 'teleport' || useApp.getState().playing) {
+      fail('startMapPick("teleport") must enter teleport map-pick mode and pause playback');
+    }
+    useApp.getState().resolveMapPoint({
+      nodeId: destNode.id,
+      levelId: destNode.levelId,
+      x: destNode.x,
+      y: destNode.y,
+      z: destNode.z,
+    });
+    let st = useApp.getState();
+    if (st.hereNodeId !== destNode.id || st.activeLevel !== destNode.levelId || st.mode !== 'route' || st.mapPick !== null) {
+      fail(`teleportHere via mapPick failed: ${JSON.stringify({ here: st.hereNodeId, lvl: st.activeLevel, mode: st.mode, mapPick: st.mapPick })}`);
+    }
+    useApp.getState().goHome();
+    if (useApp.getState().hereNodeId !== destNode.id) {
+      fail('goHome after teleportHere must retain teleported starting point until resetHere');
+    }
+    useApp.getState().resetHere();
+    st = useApp.getState();
+    if (st.hereNodeId !== station.hereNodeId) {
+      fail(`resetHere must restore station.hereNodeId (${station.hereNodeId}), got ${st.hereNodeId}`);
+    }
+    useApp.getState().resetDemo();
+    useApp.getState().goHome();
+  }
+
   if (failures === beforeNav) {
-    console.log('  ✓ preRouteViewMode restore, DemoWalkSpeed, route scrubbing, pointAt heading, elevator-only outage, and off-route reachability passed');
+    console.log('  ✓ preRouteViewMode restore, DemoWalkSpeed, route scrubbing, pointAt heading, elevator-only outage, off-route, concourse start-node, and teleport passed');
   }
 }
 

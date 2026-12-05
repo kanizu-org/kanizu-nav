@@ -8,7 +8,7 @@ import { useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 import { engineRef } from '../../scene/engineRef.ts';
 import { floorOf, floorShort, mapPinName, useActiveRoute, useCategoryResults, useHasPosition } from '../../state/derived.ts';
-import { navState } from '../../state/nav.ts';
+import { levelAtProgress, navState } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
 
 /** Short architectural floor title for the floating 3D slab labels (e.g. "1F コンコース"). */
@@ -131,8 +131,8 @@ export function MarkersLayer() {
   const originRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
 
-  const scene = useRef({ markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode, currentStep });
-  scene.current = { markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode, currentStep };
+  const scene = useRef({ markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode, currentStep, active });
+  scene.current = { markers, edgeMarkers, hops, floorsDesc, pinPos, originPos, here, hasPosition, station, activeLevel, viewMode, explode, mode, currentStep, active };
 
   const update = useCallback(() => {
     const engine = engineRef.current;
@@ -181,13 +181,16 @@ export function MarkersLayer() {
     const uy0 = nav ? navState.y + navState.nudgeY : (s.here?.y ?? 0);
     const uz0 = nav ? navState.z : (s.here?.z ?? 0);
     // In plan view the dot belongs to one floor; in 3D it shows on any visible floor at or below the cutaway.
+    const navFloor2d = s.active
+      ? levelAtProgress(s.active.route, navState.progress, '2d', zOf) || s.currentStep?.levelId
+      : s.currentStep?.levelId;
     const puckOnFloor = is3d
       ? nav
         ? uz0 <= activeZ + 0.1
         : s.here
           ? engine.isLevelVisible(s.here.levelId)
           : uz0 <= activeZ + 0.1
-      : (nav ? s.currentStep?.levelId : s.here?.levelId) === s.activeLevel;
+      : (nav ? navFloor2d : s.here?.levelId) === s.activeLevel;
     const puckShown = (nav || s.hasPosition) && puckOnFloor;
     if (place(puckRef.current, ux0, uy0, uz0, 1.2, (nav || !!s.here) && puckShown)) {
       const ux = out.x;
@@ -357,7 +360,9 @@ export function MarkersLayer() {
   const onMarkerClick = (p: Poi) => {
     const pickTarget = useApp.getState().mapPick;
     selectPoi(p.id);
-    if (pickTarget) toast(STR[pickTarget === 'from' ? 'originSetToast' : 'destSetToast'][locale]);
+    if (pickTarget) {
+      toast(STR[pickTarget === 'teleport' ? 'teleportedToast' : pickTarget === 'from' ? 'originSetToast' : 'destSetToast'][locale]);
+    }
   };
 
   return (

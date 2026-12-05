@@ -1,4 +1,4 @@
-import { Map as MapIcon, Navigation, TriangleAlert } from 'lucide-react';
+import { Map as MapIcon, Navigation, SlidersHorizontal, TriangleAlert } from 'lucide-react';
 import { useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
 import { formatMetres } from '../../domain/format.ts';
@@ -105,7 +105,6 @@ export function NavHeader() {
           <Button
             variant={followingHeadingUp ? 'soft' : 'tinted'}
             className="flex-1"
-            aria-pressed={navOverview}
             onClick={() => setNavOverview(followingHeadingUp)}
           >
             {followingHeadingUp ? (
@@ -169,6 +168,13 @@ export function NavBody() {
           tone={active.tone}
         />
       </section>
+
+      <div className="px-4 pt-1 pb-2">
+        <Button variant="soft" size="sm" block onClick={() => useApp.getState().setMenuOpen(true)}>
+          <SlidersHorizontal size={15} strokeWidth={2.2} aria-hidden />
+          {t('demoControls')}
+        </Button>
+      </div>
     </div>
   );
 }

@@ -97,8 +97,8 @@ export interface AppState {
   selectedPoiId: PoiId | null;
   /** Non-null while search is choosing a route endpoint. */
   pick: 'from' | 'to' | null;
-  /** Non-null while the user is tapping the map to pick a route endpoint. */
-  mapPick: 'from' | 'to' | null;
+  /** Non-null while the user is tapping the map to pick a route endpoint or teleport starting point. */
+  mapPick: 'from' | 'to' | 'teleport' | null;
   fromMapPin: MapPin | null;
   toMapPin: MapPin | null;
 
@@ -118,6 +118,8 @@ export interface AppState {
   /** In active navigation, temporarily pull back to show the full route overview (North-Up). */
   navOverview: boolean;
   hereNodeId: number;
+  /** Baseline starting point (station default or user-teleported node) restored when ending nav or clearing a route. */
+  baseHereNodeId: number;
   /**
    * False when the device has no position fix (deep underground, permission denied).
    * Nothing may then claim a walking time "from here", and a route needs an explicit origin.
@@ -153,9 +155,11 @@ export interface AppState {
 
   goHome(): void;
   openSearch(pick?: 'from' | 'to' | null): void;
-  startMapPick(target: 'from' | 'to'): void;
+  startMapPick(target: 'from' | 'to' | 'teleport'): void;
   cancelMapPick(): void;
   resolveMapPoint(pin: MapPin): void;
+  teleportHere(nodeId: number): void;
+  resetHere(): void;
   setQuery(q: string): void;
   openCategory(c: CategoryKey): void;
   setFilter<K extends keyof Filters>(k: K, v: Filters[K]): void;
@@ -253,6 +257,7 @@ export const useApp = create<AppState>((set, get) => ({
   headingUp: true,
   navOverview: false,
   hereNodeId: fixture.station.hereNodeId,
+  baseHereNodeId: fixture.station.hereNodeId,
   positionAvailable: urlParams?.get('gps') !== 'off',
 
   blocked: [],
@@ -307,7 +312,7 @@ export const useApp = create<AppState>((set, get) => ({
       filters: NO_FILTERS,
       playing: false,
       navOverview: false,
-      hereNodeId: s.station.hereNodeId,
+      hereNodeId: s.baseHereNodeId,
     });
   },
   openSearch: (pick = null) => {
@@ -323,12 +328,35 @@ export const useApp = create<AppState>((set, get) => ({
       opsOpen: false,
     });
   },
-  startMapPick: (target) => set({ mapPick: target, pick: null, mode: 'route', detent: 'peek', query: '', opsOpen: false }),
-  cancelMapPick: () => set({ mapPick: null, detent: 'half' }),
+  startMapPick(target) {
+    const s = get();
+    if (target === 'teleport') {
+      cancelPendingOffRoute();
+      set({
+        mapPick: 'teleport',
+        pick: null,
+        detent: 'peek',
+        query: '',
+        menuOpen: false,
+        opsOpen: false,
+        ...(s.mode === 'nav' ? { playing: false, navOverview: false } : {}),
+      });
+      return;
+    }
+    set({ mapPick: target, pick: null, mode: 'route', detent: 'peek', query: '', opsOpen: false });
+  },
+  cancelMapPick() {
+    const s = get();
+    set({ mapPick: null, detent: s.mode === 'home' ? 'peek' : 'half' });
+  },
   resolveMapPoint(pin) {
     const s = get();
     const target = s.mapPick;
     if (!target) return;
+    if (target === 'teleport') {
+      s.teleportHere(pin.nodeId);
+      return;
+    }
     const next =
       target === 'from'
         ? { routeFrom: 'map' as const, fromMapPin: pin }
@@ -342,6 +370,54 @@ export const useApp = create<AppState>((set, get) => ({
       rerouteNote: null,
       allowStairsPreview: false,
       endpointsOpen: false,
+    });
+  },
+  teleportHere(nodeId) {
+    const s = get();
+    const node = s.station.graph.nodes.find((n) => n.id === nodeId);
+    if (!node) return;
+    cancelPendingOffRoute();
+    const wasNav = s.mode === 'nav';
+    set({
+      hereNodeId: node.id,
+      baseHereNodeId: node.id,
+      activeLevel: node.levelId,
+      positionAvailable: true,
+      mapPick: null,
+      rerouteNote: null,
+      ...(wasNav
+        ? {
+            mode: 'route',
+            detent: 'half',
+            playing: false,
+            navOverview: false,
+            stepIndex: 0,
+            viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
+          }
+        : {}),
+    });
+  },
+  resetHere() {
+    const s = get();
+    const defaultNode = s.station.graph.nodes.find((n) => n.id === s.station.hereNodeId);
+    cancelPendingOffRoute();
+    const wasNav = s.mode === 'nav';
+    set({
+      hereNodeId: s.station.hereNodeId,
+      baseHereNodeId: s.station.hereNodeId,
+      activeLevel: defaultNode?.levelId ?? s.station.defaultLevelId,
+      mapPick: null,
+      rerouteNote: null,
+      ...(wasNav
+        ? {
+            mode: 'route',
+            detent: 'half',
+            playing: false,
+            navOverview: false,
+            stepIndex: 0,
+            viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
+          }
+        : {}),
     });
   },
   setQuery: (query) => set({ query }),
@@ -374,6 +450,10 @@ export const useApp = create<AppState>((set, get) => ({
     if (!poi) return;
     const recent = [id, ...s.recent.filter((x) => x !== id)].slice(0, 6);
     if (s.mode === 'search') persist('recent', recent);
+    if (s.mapPick === 'teleport') {
+      s.teleportHere(poi.nodeId);
+      return;
+    }
     // Tapping a POI while picking an endpoint on the map or in search resolves straight into the planner.
     const endpointTarget = s.mapPick ?? s.pick;
     if (endpointTarget) {
@@ -413,7 +493,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   back() {
     const s = get();
-    if (s.mapPick) return set({ mapPick: null, detent: 'half' });
+    if (s.mapPick) return s.cancelMapPick();
     if (s.mode === 'nav') return s.endNav();
     if (s.mode === 'search' && s.pick) return set({ mode: 'route', pick: null, detent: 'half', query: '' });
     if (s.mode === 'route') {
@@ -460,7 +540,7 @@ export const useApp = create<AppState>((set, get) => ({
       stepIndex: 0,
       playing: false,
       navOverview: false,
-      hereNodeId: s.station.hereNodeId,
+      hereNodeId: s.baseHereNodeId,
       rerouteNote: null,
       allowStairsPreview: false,
       endpointsOpen: false,
@@ -506,7 +586,7 @@ export const useApp = create<AppState>((set, get) => ({
       playing: false,
       navOverview: false,
       stepIndex: 0,
-      hereNodeId: s.station.hereNodeId,
+      hereNodeId: s.baseHereNodeId,
       viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
     });
   },
@@ -523,6 +603,10 @@ export const useApp = create<AppState>((set, get) => ({
     cancelPendingOffRoute();
     const s = get();
     const node = s.station.graph.nodes.find((n) => n.id === fromNodeId);
+    const priorHere = s.routeTo === 'here' ? s.station.graph.nodes.find((n) => n.id === s.hereNodeId) : undefined;
+    const preserveDest = priorHere
+      ? { toMapPin: { nodeId: priorHere.id, levelId: priorHere.levelId, x: priorHere.x, y: priorHere.y, z: priorHere.z }, routeTo: 'map' as const }
+      : {};
     // With a position fix the journey restarts from "here"; without one it restarts from
     // the step the traveller said they are standing at, held as a pinned map point.
     const restart =
@@ -530,6 +614,7 @@ export const useApp = create<AppState>((set, get) => ({
         ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
         : { hereNodeId: fromNodeId, routeFrom: s.positionAvailable ? ('here' as const) : s.routeFrom };
     set({
+      ...preserveDest,
       ...restart,
       blocked: s.blocked.includes(connectorId) ? s.blocked : [...s.blocked, connectorId],
       stepIndex: 1,
@@ -544,10 +629,15 @@ export const useApp = create<AppState>((set, get) => ({
     const s = get();
     const node = s.station.graph.nodes.find((n) => n.id === fromNodeId);
     if (!node) return;
+    const priorHere = s.routeTo === 'here' ? s.station.graph.nodes.find((n) => n.id === s.hereNodeId) : undefined;
+    const preserveDest = priorHere
+      ? { toMapPin: { nodeId: priorHere.id, levelId: priorHere.levelId, x: priorHere.x, y: priorHere.y, z: priorHere.z }, routeTo: 'map' as const }
+      : {};
     const restart = !s.positionAvailable
       ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
       : { hereNodeId: fromNodeId, routeFrom: 'here' as const };
     set({
+      ...preserveDest,
       ...restart,
       stepIndex: 1,
       playing: s.mode === 'nav' && s.autoDemoWalk,
@@ -570,7 +660,15 @@ export const useApp = create<AppState>((set, get) => ({
   resetDemo() {
     cancelPendingOffRoute();
     const s = get();
-    set({ blocked: [], rerouteNote: null, reservations: {}, hereNodeId: s.station.hereNodeId, allowStairsPreview: false, positionAvailable: true });
+    set({
+      blocked: [],
+      rerouteNote: null,
+      reservations: {},
+      hereNodeId: s.station.hereNodeId,
+      baseHereNodeId: s.station.hereNodeId,
+      allowStairsPreview: false,
+      positionAvailable: true,
+    });
   },
   toggleSaved(id) {
     const s = get();
@@ -632,6 +730,7 @@ export const useApp = create<AppState>((set, get) => ({
       activeBundleSlug: bundleSlug,
       activeLevel: hydratedStation.defaultLevelId,
       hereNodeId: hydratedStation.hereNodeId,
+      baseHereNodeId: hydratedStation.hereNodeId,
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,
@@ -678,6 +777,7 @@ export const useApp = create<AppState>((set, get) => ({
       activeBundleSlug: null,
       activeLevel: fixture.station.defaultLevelId,
       hereNodeId: fixture.station.hereNodeId,
+      baseHereNodeId: fixture.station.hereNodeId,
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,

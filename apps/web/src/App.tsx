@@ -141,9 +141,16 @@ export function App() {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey || isEditable(e.target)) return;
+      if (e.defaultPrevented || e.repeat) return;
       if (e.key === ' ' && s.mode === 'nav') {
         const el = e.target instanceof HTMLElement ? e.target : null;
-        if (el && (el.tagName === 'BUTTON' || el.tagName === 'A' || el.getAttribute('role') === 'button')) return;
+        if (
+          el?.closest(
+            'button, a, summary, [role="button"], [role="switch"], [role="radio"], [role="slider"], [role="tab"], [role="menuitem"]',
+          )
+        ) {
+          return;
+        }
         e.preventDefault();
         if (!s.playing && navState.total > 0 && navState.progress >= navState.total - 0.05) return;
         s.setPlaying(!s.playing);

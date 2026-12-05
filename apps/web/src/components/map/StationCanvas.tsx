@@ -23,13 +23,13 @@ const WIDE = '(min-width: 768px)';
 /** Resolve a tap on the model to the same POI id that search and the lists use. */
 function handlePick(hit: PickResult | null) {
   const s = useApp.getState();
-  if (s.mode === 'nav') return;
+  if (s.mode === 'nav' && !s.mapPick) return;
   const { station } = s;
 
   // Map-pick mode: resolve either a tapped POI or the nearest walkable node on the tapped floor.
   if (s.mapPick) {
     const target = s.mapPick;
-    const msg = STR[target === 'from' ? 'originSetToast' : 'destSetToast'][s.locale];
+    const msg = STR[target === 'teleport' ? 'teleportedToast' : target === 'from' ? 'originSetToast' : 'destSetToast'][s.locale];
     if (hit?.unitId) {
       const poi = station.pois.find((p) => p.unitId === hit.unitId || p.id === hit.unitId);
       if (poi) {

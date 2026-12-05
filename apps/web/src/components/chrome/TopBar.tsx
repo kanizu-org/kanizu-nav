@@ -140,7 +140,9 @@ export function MapPickBanner() {
   return (
     <div className="sn-pick-banner sn-swap sn-swap--down" role="status" aria-live="polite">
       <MapPin size={19} strokeWidth={2.4} aria-hidden className="flex-none" />
-      <span className="flex-1 min-w-0 sn-clamp-2">{mapPick === 'from' ? t('pickOriginPrompt') : t('pickDestPrompt')}</span>
+      <span className="flex-1 min-w-0 sn-clamp-2">
+        {mapPick === 'teleport' ? t('pickTeleportPrompt') : mapPick === 'from' ? t('pickOriginPrompt') : t('pickDestPrompt')}
+      </span>
       <button type="button" className="sn-pick-banner__cancel sn-hit" onClick={cancelMapPick}>
         {t('cancel')}
       </button>

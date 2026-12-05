@@ -72,9 +72,12 @@ export function cancelPendingOffRoute(): void {
   navState.nudgeY = 0;
 }
 
-/** Schedule an off-route reroute callback, superseding any prior pending timer. */
+/** Schedule an off-route reroute callback, superseding any prior pending timer without clearing visual nudge. */
 export function scheduleOffRoute(delayMs: number, fn: () => void): void {
-  cancelPendingOffRoute();
+  if (offRouteTimer != null) {
+    clearTimeout(offRouteTimer);
+    offRouteTimer = null;
+  }
   offRouteTimer = setTimeout(() => {
     offRouteTimer = null;
     navState.nudgeX = 0;
