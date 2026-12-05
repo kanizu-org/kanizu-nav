@@ -119,14 +119,14 @@ Each scenario starts from a fresh app state (web: a new browser context with emp
 
 1. Plan a Step-free route to the first platform and start guidance.
 2. On the first elevator step, press "Elevator blocked? Reroute".
-3. Start Demo Walk, let it run for 3 s, then pause. Tap the first step to rewind.
+3. Let Demo Walk run for 3 s: start it with Demo walk / Replay / Resume if a control is shown, otherwise measure the running auto-walk. Pause if a Pause control is shown. Tap the first step to rewind.
 4. Keep rerouting around each elevator on the route until none is left.
 
 | Sub-check | Passes when |
 | --- | --- |
 | Start Step-free guidance | The guidance sheet opens with Demo Walk available. |
 | Live elevator reroute | A reroute notice names the new elevator, or the planner shows the no-route card. |
-| Demo Walk | The traveller advances (route progress grows by at least 0.25 m over 3 s, whether the walk was started by a button or auto-walk), then pauses. |
+| Demo Walk | The traveller advances, on every playback path: route progress (scrubber or progress bar) grows by at least 0.25 m over 3 s, or, when only the "i/n" step counter is shown, the step advances within 15 s. Skipped when guidance has already arrived and no Replay control is shown. |
 | NoRouteCard, never stairs | The no-step-free-route card appears, offering staff assistance, and no stairs route is shown. |
 
 ### BM-06 — Rapid Store Page switching (×10 hops)
@@ -190,7 +190,7 @@ Run 20 operations, cycling through these five in order:
 | Sub-check | Passes when |
 | --- | --- |
 | Pan + sheet drag | The sheet's detent changes while the map is being panned. Skipped on layouts with no bottom sheet. |
-| Orbit during spring | The bearing changes (the compass appears). |
+| Orbit during spring | Starting north-up, a Shift + drag that begins on the canvas while the sheet transform is still moving (desktop: with the sidebar collapsed) turns the map: the compass appears. |
 
 ### BM-11 — Multi-station package switching & mid-flight cancellation
 
