@@ -1,0 +1,763 @@
+//! The publish pipeline and its failover rules.
+//!
+//! ```text
+//!   upstream ──fetch──▶ last-known-good snapshot ─┐
+//!                                                 ├─▶ directory.json ─┐
+//!   package ──▶ Helmert alignment (RMS gate) ─────┘                   ├─▶ SnapshotStore ──▶ CDN
+//!   emergency overrides ──────────────────────────▶ overlay.json ─────┤
+//!   publications ──▶ catalog.json ──▶ Ed25519 ───────────────────────┘
+//! ```
+//!
+//! Two properties hold everywhere in this module:
+//!
+//! - **An upstream outage never takes anything down.** A failed fetch marks
+//!   the station's upstream degraded and the pipeline continues from the
+//!   last-known-good snapshot. Published artifacts stay where they are.
+//! - **Overrides never wait for the upstream.** `overlay.json` is rebuilt
+//!   from the gateway's own data, so an operator can take an elevator out of
+//!   service while the upstream is unreachable.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use knz_core::routing::overlay::MULTIPLIER_RANGE;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::alignment::{self, Aligner, AlignmentError, AlignmentReport};
+use crate::artifacts::overlay::Banners;
+use crate::artifacts::{catalog, directory, overlay};
+use crate::clock::{Clock, UnixMillis};
+use crate::config::PipelineConfig;
+use crate::model::{
+    is_valid_station_id, AuditEntry, AuditFilter, ControlPoint, EmergencyOverride, L10n, NewAudit, OverrideKind, Publication, SavedAlignment, SnapOutcome,
+    Station,
+};
+use crate::package::{AssetInfo, LevelInfo, StationPackage};
+use crate::repo::{first_broken_link, NewAlignment, RepoError, Repository};
+use crate::signing::{verify_catalog, CatalogSigner, PublicKeyInfo};
+use crate::store::{ArtifactKey, SnapshotStore, StoreError};
+use crate::upstream::{HealthStatus, UpstreamError, UpstreamHealth, UpstreamProvider, UpstreamSnapshot};
+use crate::{helmert, sha256_hex};
+
+const MAX_REASON_CHARS: usize = 200;
+const MIN_OVERRIDE_TTL_MS: i64 = 60_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum GatewayError {
+    #[error("station `{0}` does not exist")]
+    UnknownStation(String),
+    #[error("override `{0}` does not exist or is already cleared")]
+    UnknownOverride(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("the package was refused: {0}")]
+    Package(String),
+    #[error("station `{0}` has no package yet")]
+    NoPackage(String),
+    #[error("station `{0}` has no saved alignment")]
+    NoAlignment(String),
+    /// ADR-04: an alignment at or over the RMS gate is never saved or published.
+    #[error("alignment RMS is {:.3} m; publishing requires less than {} m", .0.rms_m, helmert::RMS_GATE_M)]
+    AlignmentGate(Box<AlignmentReport>),
+    #[error("no upstream data to publish: {0}, and no earlier snapshot exists")]
+    NoUpstreamData(UpstreamError),
+    #[error(transparent)]
+    Repo(#[from] RepoError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl GatewayError {
+    /// Stable machine-readable name, used in API errors and audit entries.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UnknownStation(_) => "unknown_station",
+            Self::UnknownOverride(_) => "unknown_override",
+            Self::Invalid(_) => "invalid_request",
+            Self::Package(_) => "package_refused",
+            Self::NoPackage(_) => "no_package",
+            Self::NoAlignment(_) => "no_alignment",
+            Self::AlignmentGate(_) => "alignment_gate_failed",
+            Self::NoUpstreamData(_) => "no_upstream_data",
+            Self::Repo(_) | Self::Store(_) => "internal",
+        }
+    }
+}
+
+impl From<AlignmentError> for GatewayError {
+    fn from(error: AlignmentError) -> Self {
+        Self::Invalid(error.to_string())
+    }
+}
+
+type Result<T> = std::result::Result<T, GatewayError>;
+
+/// An override as an operator requests it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NewOverride {
+    #[serde(flatten)]
+    pub kind: OverrideKind,
+    pub reason: String,
+    /// Defaults to [`PipelineConfig::default_override_ttl`].
+    pub ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AlignmentSummary {
+    pub version: u32,
+    pub rms_m: f64,
+    pub max_residual_m: f64,
+    pub control_points: usize,
+    pub saved_at_ms: UnixMillis,
+    pub saved_by: String,
+}
+
+/// One row of the rollout table.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StationRollout {
+    pub station: Station,
+    pub alignment: Option<AlignmentSummary>,
+    pub publication: Option<Publication>,
+    pub upstream: UpstreamHealth,
+    /// Which provider the station ingests from (`v0200`); `None` when none is configured.
+    pub upstream_provider: Option<&'static str>,
+    /// When the last-known-good upstream snapshot was fetched.
+    pub last_known_good_at_ms: Option<UnixMillis>,
+    pub active_overrides: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StationDetail {
+    #[serde(flatten)]
+    pub rollout: StationRollout,
+    pub levels: Vec<LevelInfo>,
+    pub assets: Vec<AssetInfo>,
+}
+
+/// Whether the catalog on the CDN verifies against this gateway's key.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CatalogStatus {
+    pub published: bool,
+    pub signature_valid: bool,
+    pub error: Option<String>,
+    pub generated_at: Option<String>,
+    pub station_count: usize,
+    pub etag: Option<String>,
+    pub key: PublicKeyInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PublishReport {
+    pub publication: Publication,
+    pub upstream: UpstreamHealth,
+    pub catalog: CatalogStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AlignmentView {
+    pub saved: Option<SavedAlignment>,
+    /// The saved control points, solved again now.
+    pub report: Option<AlignmentReport>,
+    /// Placement audit of the last publish.
+    pub snap_audit: Vec<crate::model::SnapAuditRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AuditPage {
+    pub entries: Vec<AuditEntry>,
+    /// False when the hash chain of the whole log has a broken link.
+    pub chain_intact: bool,
+    pub first_broken_seq: Option<u64>,
+    pub total: usize,
+}
+
+pub struct Gateway {
+    repo: Arc<dyn Repository>,
+    store: Arc<dyn SnapshotStore>,
+    signer: CatalogSigner,
+    clock: Arc<dyn Clock>,
+    config: PipelineConfig,
+    upstreams: Mutex<HashMap<String, Arc<dyn UpstreamProvider>>>,
+    default_upstream: Mutex<Option<Arc<dyn UpstreamProvider>>>,
+    health: Mutex<HashMap<String, UpstreamHealth>>,
+    /// Opened packages by archive SHA-256. A package is megabytes and fully
+    /// verified on load; it is opened once.
+    packages: Mutex<HashMap<String, Arc<StationPackage>>>,
+    /// Serialises every write to the snapshot store, so two publishes can
+    /// never interleave their artifacts.
+    publish_lock: tokio::sync::Mutex<()>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Millimetres, so audit details stay integer-only and hash canonically.
+fn mm(metres: f64) -> i64 {
+    (metres * 1_000.0).round() as i64
+}
+
+impl Gateway {
+    pub fn new(repo: Arc<dyn Repository>, store: Arc<dyn SnapshotStore>, signer: CatalogSigner, clock: Arc<dyn Clock>, config: PipelineConfig) -> Self {
+        Self {
+            repo,
+            store,
+            signer,
+            clock,
+            config,
+            upstreams: Mutex::default(),
+            default_upstream: Mutex::default(),
+            health: Mutex::default(),
+            packages: Mutex::default(),
+            publish_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn store(&self) -> &Arc<dyn SnapshotStore> {
+        &self.store
+    }
+
+    pub fn public_key(&self) -> PublicKeyInfo {
+        self.signer.public_key()
+    }
+
+    /// Binds a station to its upstream. Providers are built from runtime
+    /// configuration; nothing about them is persisted.
+    pub fn set_upstream(&self, station_id: &str, provider: Arc<dyn UpstreamProvider>) {
+        lock(&self.upstreams).insert(station_id.to_owned(), provider);
+    }
+
+    pub fn set_default_upstream(&self, provider: Arc<dyn UpstreamProvider>) {
+        *lock(&self.default_upstream) = Some(provider);
+    }
+
+    fn provider(&self, station_id: &str) -> Option<Arc<dyn UpstreamProvider>> {
+        lock(&self.upstreams).get(station_id).cloned().or_else(|| lock(&self.default_upstream).clone())
+    }
+
+    pub fn upstream_health(&self, station_id: &str) -> UpstreamHealth {
+        lock(&self.health).get(station_id).cloned().unwrap_or_default()
+    }
+
+    /// `ok` unless some station's upstream is failing.
+    pub fn overall_upstream_status(&self) -> HealthStatus {
+        let health = lock(&self.health);
+        if health.values().any(|h| h.status == HealthStatus::Degraded) {
+            HealthStatus::Degraded
+        } else if health.values().any(|h| h.status == HealthStatus::Ok) {
+            HealthStatus::Ok
+        } else {
+            HealthStatus::Unknown
+        }
+    }
+
+    fn record_health<T>(&self, station_id: &str, now_ms: UnixMillis, outcome: &std::result::Result<T, UpstreamError>) {
+        let mut health = lock(&self.health);
+        let entry = health.entry(station_id.to_owned()).or_default();
+        let was = entry.status;
+        entry.record(now_ms, outcome);
+        match outcome {
+            Err(error) => {
+                tracing::warn!(station_id, error = error.code(), failures = entry.consecutive_failures, "upstream request failed; serving last-known-good data")
+            }
+            Ok(_) if was == HealthStatus::Degraded => tracing::info!(station_id, "upstream recovered"),
+            Ok(_) => {}
+        }
+    }
+
+    async fn audit(&self, actor: &str, action: &str, station_id: Option<&str>, detail: Value) -> Result<AuditEntry> {
+        let entry =
+            NewAudit { at_ms: self.clock.now_ms(), actor: actor.to_owned(), action: action.to_owned(), station_id: station_id.map(str::to_owned), detail };
+        Ok(self.repo.append_audit(entry).await?)
+    }
+
+    async fn require_station(&self, station_id: &str) -> Result<Station> {
+        self.repo.station(station_id).await?.ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))
+    }
+
+    /// The station's package, opened and indexed.
+    async fn package(&self, station: &Station) -> Result<Arc<StationPackage>> {
+        let reference = station.package.as_ref().ok_or_else(|| GatewayError::NoPackage(station.id.clone()))?;
+        if let Some(package) = lock(&self.packages).get(&reference.sha256) {
+            return Ok(package.clone());
+        }
+        let key = ArtifactKey::package(&reference.sha256).ok_or_else(|| GatewayError::NoPackage(station.id.clone()))?;
+        let artifact = self.store.get(&key).await?.ok_or_else(|| GatewayError::NoPackage(station.id.clone()))?;
+        let package = Arc::new(StationPackage::load(Arc::from(artifact.bytes.as_ref())).map_err(|e| GatewayError::Package(e.to_string()))?);
+        lock(&self.packages).insert(reference.sha256.clone(), package.clone());
+        Ok(package)
+    }
+
+    // ------------------------------------------------------------ stations
+
+    /// Verifies a `.knznav` archive, stores it under its content address and
+    /// makes it the station's package. Creates the station on first ingest.
+    pub async fn ingest_package(&self, station_id: &str, name: Option<L10n>, bytes: Bytes, actor: &str) -> Result<Station> {
+        if !is_valid_station_id(station_id) {
+            return Err(GatewayError::Invalid(format!("`{station_id}` is not a station id (lowercase letters, digits and hyphens)")));
+        }
+        let package = StationPackage::load(Arc::from(bytes.as_ref())).map_err(|e| GatewayError::Package(e.to_string()))?;
+        // Clients reject an overlay whose station differs from the package's.
+        if package.station_id() != station_id {
+            return Err(GatewayError::Package(format!("the package is for station `{}`, not `{station_id}`", package.station_id())));
+        }
+        let now_ms = self.clock.now_ms();
+        let manifest = package.pkg.manifest();
+        let existing = self.repo.station(station_id).await?;
+        let mut station = existing.clone().unwrap_or_else(|| Station {
+            id: station_id.to_owned(),
+            name: L10n::new(manifest.name.ja.clone(), manifest.name.en.clone()),
+            floor_map: Default::default(),
+            fare_zone_map: Default::default(),
+            package: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        });
+        if let Some(name) = name {
+            station.name = name;
+        }
+        station.package = Some(package.package_ref(now_ms));
+        station.updated_at_ms = now_ms;
+
+        let _guard = self.publish_lock.lock().await;
+        self.store.put(&ArtifactKey::Package(package.sha256.clone()), bytes).await?;
+        self.repo.upsert_station(&station).await?;
+        let sha256 = package.sha256.clone();
+        lock(&self.packages).insert(sha256.clone(), Arc::new(package));
+        let detail = json!({ "sha256": sha256, "size_bytes": station.package.as_ref().map(|p| p.size_bytes), "replaces": existing.and_then(|s| s.package).map(|p| p.sha256) });
+        self.audit(actor, "package.ingested", Some(station_id), detail).await?;
+        Ok(station)
+    }
+
+    /// Replaces the station's floor-code and fare-zone maps.
+    pub async fn set_station_maps(
+        &self,
+        station_id: &str,
+        floor_map: Option<std::collections::BTreeMap<String, String>>,
+        fare_zone_map: Option<std::collections::BTreeMap<String, String>>,
+        actor: &str,
+    ) -> Result<Station> {
+        let mut station = self.require_station(station_id).await?;
+        let package = self.package(&station).await?;
+        if let Some(map) = floor_map {
+            if let Some((code, level_id)) = map.iter().find(|(_, level_id)| package.pkg.levels().index_of(level_id).is_none()) {
+                return Err(GatewayError::Invalid(format!("floor code `{code}` maps to `{level_id}`, which is not a level of the package")));
+            }
+            station.floor_map = map;
+        }
+        if let Some(map) = fare_zone_map {
+            if let Some((flag, zone)) = map.iter().find(|(_, zone)| package.pkg.graph().zone_index(zone).is_none()) {
+                return Err(GatewayError::Invalid(format!("fare flag `{flag}` maps to `{zone}`, which is not a fare zone of the package")));
+            }
+            station.fare_zone_map = map;
+        }
+        station.updated_at_ms = self.clock.now_ms();
+        self.repo.upsert_station(&station).await?;
+        self.audit(
+            actor,
+            "station.maps_updated",
+            Some(station_id),
+            json!({ "floor_codes": station.floor_map.len(), "fare_zones": station.fare_zone_map.len() }),
+        )
+        .await?;
+        Ok(station)
+    }
+
+    async fn rollout(&self, station: Station) -> Result<StationRollout> {
+        let now_ms = self.clock.now_ms();
+        let alignment = self.repo.alignment(&station.id).await?.map(|a| AlignmentSummary {
+            version: a.version,
+            rms_m: a.rms_m,
+            max_residual_m: a.max_residual_m,
+            control_points: a.control_points.iter().filter(|p| p.enabled).count(),
+            saved_at_ms: a.saved_at_ms,
+            saved_by: a.saved_by,
+        });
+        Ok(StationRollout {
+            alignment,
+            publication: self.repo.publication(&station.id).await?,
+            upstream: self.upstream_health(&station.id),
+            upstream_provider: self.provider(&station.id).map(|provider| provider.kind()),
+            last_known_good_at_ms: self.repo.upstream_snapshot(&station.id).await?.map(|s| s.fetched_at_ms),
+            active_overrides: self.repo.overrides(&station.id).await?.iter().filter(|o| o.is_active(now_ms)).count(),
+            station,
+        })
+    }
+
+    pub async fn rollouts(&self) -> Result<Vec<StationRollout>> {
+        let mut rollouts = Vec::new();
+        for station in self.repo.stations().await? {
+            rollouts.push(self.rollout(station).await?);
+        }
+        Ok(rollouts)
+    }
+
+    pub async fn station_detail(&self, station_id: &str) -> Result<StationDetail> {
+        let station = self.require_station(station_id).await?;
+        let (levels, assets) = match self.package(&station).await {
+            Ok(package) => (package.levels(), package.assets()),
+            Err(GatewayError::NoPackage(_)) => (Vec::new(), Vec::new()),
+            Err(error) => return Err(error),
+        };
+        Ok(StationDetail { rollout: self.rollout(station).await?, levels, assets })
+    }
+
+    // ----------------------------------------------------------- alignment
+
+    /// Solves `control_points` for the station without saving anything.
+    pub async fn test_alignment(&self, station_id: &str, control_points: &[ControlPoint]) -> Result<AlignmentReport> {
+        let station = self.require_station(station_id).await?;
+        Ok(alignment::evaluate(&self.package(&station).await?.frame, control_points)?)
+    }
+
+    /// Saves `control_points` as the station's alignment — if, and only if,
+    /// the solve passes the RMS gate. A refusal is itself audited.
+    pub async fn save_alignment(&self, station_id: &str, control_points: Vec<ControlPoint>, actor: &str) -> Result<(SavedAlignment, AlignmentReport)> {
+        let report = self.test_alignment(station_id, &control_points).await?;
+        if !report.passes_gate {
+            self.audit(
+                actor,
+                "alignment.rejected",
+                Some(station_id),
+                json!({ "rms_mm": mm(report.rms_m), "gate_mm": mm(report.gate_m), "points": report.used_points }),
+            )
+            .await?;
+            return Err(GatewayError::AlignmentGate(Box::new(report)));
+        }
+        let saved = self
+            .repo
+            .save_alignment(NewAlignment {
+                station_id: station_id.to_owned(),
+                control_points,
+                params: report.params,
+                rms_m: report.rms_m,
+                max_residual_m: report.max_residual_m,
+                saved_at_ms: self.clock.now_ms(),
+                saved_by: actor.to_owned(),
+            })
+            .await?;
+        let detail = json!({ "version": saved.version, "rms_mm": mm(saved.rms_m), "max_residual_mm": mm(saved.max_residual_m), "points": report.used_points });
+        self.audit(actor, "alignment.saved", Some(station_id), detail).await?;
+        Ok((saved, report))
+    }
+
+    pub async fn alignment_view(&self, station_id: &str) -> Result<AlignmentView> {
+        let station = self.require_station(station_id).await?;
+        let saved = self.repo.alignment(station_id).await?;
+        let report = match &saved {
+            Some(saved) => Some(alignment::evaluate(&self.package(&station).await?.frame, &saved.control_points)?),
+            None => None,
+        };
+        let snap_audit = self.repo.publication(station_id).await?.map(|p| p.snap_audit).unwrap_or_default();
+        Ok(AlignmentView { saved, report, snap_audit })
+    }
+
+    // ----------------------------------------------------------- overrides
+
+    /// Records an emergency override and republishes the station's overlay
+    /// at once. Needs nothing from the upstream.
+    pub async fn create_override(&self, station_id: &str, request: NewOverride, actor: &str) -> Result<EmergencyOverride> {
+        let station = self.require_station(station_id).await?;
+        let package = self.package(&station).await?;
+        let graph = package.pkg.graph();
+        let reason = request.reason.trim();
+        if reason.is_empty() || reason.chars().count() > MAX_REASON_CHARS {
+            return Err(GatewayError::Invalid(format!("a reason of 1 to {MAX_REASON_CHARS} characters is required")));
+        }
+        let ttl_ms =
+            request.ttl_seconds.map_or(self.config.default_override_ttl.as_millis() as i64, |s| i64::try_from(s.saturating_mul(1_000)).unwrap_or(i64::MAX));
+        if !(MIN_OVERRIDE_TTL_MS..=self.config.max_override_ttl.as_millis() as i64).contains(&ttl_ms) {
+            return Err(GatewayError::Invalid(format!("ttl_seconds must be between 60 and {}", self.config.max_override_ttl.as_secs())));
+        }
+
+        // An override that names nothing in the package would publish and
+        // silently do nothing. Refuse it, and store the asset's canonical id.
+        let canonical_asset = |asset_id: &str| {
+            graph
+                .resolve_asset(asset_id)
+                .map(|asset| (asset, graph.asset(asset).key.to_string()))
+                .ok_or_else(|| GatewayError::Invalid(format!("`{asset_id}` is not an asset of this station's package")))
+        };
+        let kind = match request.kind {
+            OverrideKind::Outage { asset_id, status } => OverrideKind::Outage { asset_id: canonical_asset(&asset_id)?.1, status },
+            OverrideKind::Direction { asset_id, direction } => {
+                let (asset, key) = canonical_asset(&asset_id)?;
+                if !graph.asset_edges(asset).iter().any(|&e| graph.edge(e).reversible) {
+                    return Err(GatewayError::Invalid(format!("`{key}` is not reversible")));
+                }
+                OverrideKind::Direction { asset_id: key, direction }
+            }
+            OverrideKind::Congestion { level_id, multiplier } => {
+                if package.pkg.levels().index_of(&level_id).is_none() {
+                    return Err(GatewayError::Invalid(format!("`{level_id}` is not a level of this station's package")));
+                }
+                if !(MULTIPLIER_RANGE.0..=MULTIPLIER_RANGE.1).contains(&multiplier) {
+                    return Err(GatewayError::Invalid(format!("multiplier must be between {} and {}", MULTIPLIER_RANGE.0, MULTIPLIER_RANGE.1)));
+                }
+                OverrideKind::Congestion { level_id, multiplier }
+            }
+        };
+
+        let mut id_bytes = [0u8; 6];
+        getrandom::fill(&mut id_bytes).map_err(|e| GatewayError::Repo(RepoError::Backend(format!("no randomness for an override id: {e}"))))?;
+        let now_ms = self.clock.now_ms();
+        let ovr = EmergencyOverride {
+            id: format!("ovr-{}", crate::hex(&id_bytes)),
+            station_id: station_id.to_owned(),
+            kind,
+            reason: reason.to_owned(),
+            actor: actor.to_owned(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + ttl_ms,
+            cleared_at_ms: None,
+            cleared_by: None,
+        };
+        self.repo.insert_override(&ovr).await?;
+        let mut detail = serde_json::to_value(&ovr.kind).unwrap_or(Value::Null);
+        if let Some(map) = detail.as_object_mut() {
+            // Kept out of the hashed detail as a float; see `mm`.
+            if let Some(multiplier) = map.remove("multiplier").and_then(|m| m.as_f64()) {
+                map.insert("multiplier_pct".to_owned(), json!((multiplier * 100.0).round() as i64));
+            }
+            map.insert("override_id".to_owned(), json!(ovr.id));
+            map.insert("reason".to_owned(), json!(ovr.reason));
+            map.insert("ttl_seconds".to_owned(), json!(ttl_ms / 1_000));
+        }
+        self.audit(actor, "override.created", Some(station_id), detail).await?;
+        self.republish_overlay(station_id).await?;
+        Ok(ovr)
+    }
+
+    pub async fn clear_override(&self, station_id: &str, override_id: &str, actor: &str) -> Result<EmergencyOverride> {
+        self.require_station(station_id).await?;
+        let cleared = self
+            .repo
+            .clear_override(station_id, override_id, self.clock.now_ms(), actor)
+            .await?
+            .ok_or_else(|| GatewayError::UnknownOverride(override_id.to_owned()))?;
+        self.audit(
+            actor,
+            "override.cleared",
+            Some(station_id),
+            json!({ "override_id": cleared.id, "target": cleared.kind.target(), "created_by": cleared.actor }),
+        )
+        .await?;
+        self.republish_overlay(station_id).await?;
+        Ok(cleared)
+    }
+
+    pub async fn overrides(&self, station_id: &str) -> Result<Vec<EmergencyOverride>> {
+        self.require_station(station_id).await?;
+        Ok(self.repo.overrides(station_id).await?)
+    }
+
+    // ------------------------------------------------------------- overlay
+
+    async fn write_overlay(&self, station_id: &str, now_ms: UnixMillis) -> Result<overlay::OverlayDoc> {
+        let overrides = self.repo.overrides(station_id).await?;
+        let snapshot = self.repo.upstream_snapshot(station_id).await?;
+        let stale = self.upstream_health(station_id).status == HealthStatus::Degraded;
+        let banners = snapshot.as_ref().map(|s| Banners { operations: &s.data.operations, as_of_ms: s.operations_at_ms, stale });
+        let doc = overlay::build(station_id, now_ms, self.config.overlay_ttl.as_millis() as i64, &overrides, banners);
+        let key = ArtifactKey::overlay(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
+        self.store.put(&key, serde_json::to_vec(&doc).expect("overlay serialises").into()).await?;
+        Ok(doc)
+    }
+
+    /// Rebuilds and publishes `overlay.json` from the overrides in force now.
+    pub async fn republish_overlay(&self, station_id: &str) -> Result<overlay::OverlayDoc> {
+        let _guard = self.publish_lock.lock().await;
+        self.write_overlay(station_id, self.clock.now_ms()).await
+    }
+
+    /// The periodic tick: polls line status, then republishes the overlay so
+    /// its `generated_at` stays fresh and lapsed overrides drop out. A failed
+    /// poll degrades the upstream and changes nothing else.
+    pub async fn refresh(&self, station_id: &str) -> Result<()> {
+        self.require_station(station_id).await?;
+        if let Some(provider) = self.provider(station_id) {
+            let outcome = provider.fetch_operations().await;
+            let now_ms = self.clock.now_ms();
+            self.record_health(station_id, now_ms, &outcome);
+            if let (Ok(operations), Some(mut snapshot)) = (outcome, self.repo.upstream_snapshot(station_id).await?) {
+                snapshot.data.operations = operations;
+                snapshot.operations_at_ms = now_ms;
+                self.repo.put_upstream_snapshot(station_id, &snapshot).await?;
+            }
+        }
+        self.republish_overlay(station_id).await?;
+        Ok(())
+    }
+
+    /// [`refresh`](Self::refresh) for every station. One station's failure
+    /// is logged and does not stop the others.
+    pub async fn refresh_all(&self) {
+        let stations = match self.repo.stations().await {
+            Ok(stations) => stations,
+            Err(error) => return tracing::error!(%error, "refresh could not list stations"),
+        };
+        for station in stations.iter().filter(|s| s.package.is_some()) {
+            if let Err(error) = self.refresh(&station.id).await {
+                tracing::error!(station_id = %station.id, code = error.code(), "overlay refresh failed");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- publish
+
+    /// Fetches the station's upstream data, falling back to the
+    /// last-known-good snapshot. The flag is true when the fallback was used.
+    async fn ingest(&self, station_id: &str, now_ms: UnixMillis) -> Result<(UpstreamSnapshot, bool)> {
+        let provider = self.provider(station_id);
+        let outcome = match &provider {
+            Some(provider) => provider.fetch().await,
+            None => Err(UpstreamError::NotConfigured),
+        };
+        self.record_health(station_id, now_ms, &outcome);
+        match (outcome, provider) {
+            (Ok(data), Some(provider)) => {
+                let snapshot = UpstreamSnapshot { provider: provider.kind().to_owned(), fetched_at_ms: now_ms, operations_at_ms: now_ms, data };
+                self.repo.put_upstream_snapshot(station_id, &snapshot).await?;
+                Ok((snapshot, false))
+            }
+            (Err(error), _) => match self.repo.upstream_snapshot(station_id).await? {
+                Some(snapshot) => Ok((snapshot, true)),
+                None => Err(GatewayError::NoUpstreamData(error)),
+            },
+            (Ok(_), None) => unreachable!("a fetch only succeeds through a provider"),
+        }
+    }
+
+    async fn write_catalog(&self, now_ms: UnixMillis) -> Result<()> {
+        let mut published = Vec::new();
+        for station in self.repo.stations().await? {
+            if let Some(publication) = self.repo.publication(&station.id).await? {
+                published.push((station, publication));
+            }
+        }
+        let catalog = serde_json::to_value(catalog::build(now_ms, &published)).expect("catalog serialises");
+        let envelope = self.signer.sign(&catalog).map_err(|e| GatewayError::Invalid(e.to_string()))?;
+        self.store.put(&ArtifactKey::Catalog, envelope.into()).await?;
+        Ok(())
+    }
+
+    async fn publish_locked(&self, station_id: &str, actor: &str) -> Result<Publication> {
+        let station = self.require_station(station_id).await?;
+        let package = self.package(&station).await?;
+        let saved = self.repo.alignment(station_id).await?.ok_or_else(|| GatewayError::NoAlignment(station_id.to_owned()))?;
+        // Solved again from the control points rather than trusting the
+        // stored figures: the gate holds even if the row was edited by hand.
+        let report = alignment::evaluate(&package.frame, &saved.control_points)?;
+        if !report.passes_gate {
+            return Err(GatewayError::AlignmentGate(Box::new(report)));
+        }
+
+        let now_ms = self.clock.now_ms();
+        let (snapshot, upstream_stale) = self.ingest(station_id, now_ms).await?;
+        let built = directory::build(&directory::DirectoryInput {
+            station: &station,
+            package: &package,
+            aligner: Aligner { frame: package.frame, params: report.params },
+            snapshot: &snapshot,
+            stale: upstream_stale,
+            now_ms,
+            config: &self.config,
+        });
+        let directory_bytes = serde_json::to_vec(&built.doc).expect("directory serialises");
+        let publication = Publication {
+            station_id: station_id.to_owned(),
+            published_at_ms: now_ms,
+            actor: actor.to_owned(),
+            package_sha256: package.sha256.clone(),
+            alignment_version: saved.version,
+            alignment_rms_m: report.rms_m,
+            directory_sha256: sha256_hex(&directory_bytes),
+            facility_count: built.doc.facilities.len(),
+            store_count: built.doc.stores.len(),
+            upstream_as_of_ms: snapshot.fetched_at_ms,
+            upstream_stale,
+            snap_audit: built.snap_audit,
+            warnings: built.warnings,
+        };
+
+        let directory_key = ArtifactKey::directory(station_id).ok_or_else(|| GatewayError::UnknownStation(station_id.to_owned()))?;
+        self.store.put(&directory_key, directory_bytes.into()).await?;
+        self.write_overlay(station_id, now_ms).await?;
+        // The catalog lists a station only once its publication is on record,
+        // and is written last: it never points at artifacts that are not there.
+        self.repo.record_publication(&publication).await?;
+        self.write_catalog(now_ms).await?;
+        Ok(publication)
+    }
+
+    /// Publishes a station: directory, overlay and the re-signed catalog.
+    ///
+    /// Refused — with nothing written and the refusal audited — when the
+    /// station has no package or alignment, when the alignment fails the RMS
+    /// gate, or when the upstream is down and no earlier snapshot exists.
+    pub async fn publish(&self, station_id: &str, actor: &str) -> Result<PublishReport> {
+        let outcome = {
+            let _guard = self.publish_lock.lock().await;
+            self.publish_locked(station_id, actor).await
+        };
+        match outcome {
+            Ok(publication) => {
+                let snapped = publication.snap_audit.iter().filter(|row| row.outcome == SnapOutcome::Snapped).count();
+                let detail = json!({
+                    "package_sha256": publication.package_sha256,
+                    "alignment_version": publication.alignment_version,
+                    "rms_mm": mm(publication.alignment_rms_m),
+                    "facilities": publication.facility_count,
+                    "stores": publication.store_count,
+                    "snapped": snapped,
+                    "upstream": if publication.upstream_stale { "last_known_good" } else { "live" },
+                    "directory_sha256": publication.directory_sha256,
+                });
+                self.audit(actor, "publish.succeeded", Some(station_id), detail).await?;
+                tracing::info!(station_id, stale = publication.upstream_stale, "published");
+                Ok(PublishReport { publication, upstream: self.upstream_health(station_id), catalog: self.catalog_status().await? })
+            }
+            Err(error) => {
+                if !matches!(error, GatewayError::UnknownStation(_) | GatewayError::Repo(_) | GatewayError::Store(_)) {
+                    let mut detail = json!({ "code": error.code() });
+                    if let GatewayError::AlignmentGate(report) = &error {
+                        detail["rms_mm"] = json!(mm(report.rms_m));
+                    }
+                    self.audit(actor, "publish.refused", Some(station_id), detail).await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Reads the catalog back from the store and verifies it, exactly as a client would.
+    pub async fn catalog_status(&self) -> Result<CatalogStatus> {
+        let key = self.signer.public_key();
+        let Some(artifact) = self.store.get(&ArtifactKey::Catalog).await? else {
+            return Ok(CatalogStatus { published: false, signature_valid: false, error: None, generated_at: None, station_count: 0, etag: None, key });
+        };
+        let verified = verify_catalog(&artifact.bytes, &self.signer.trusted_keys());
+        let catalog = verified.as_ref().ok();
+        Ok(CatalogStatus {
+            published: true,
+            signature_valid: verified.is_ok(),
+            error: verified.as_ref().err().map(ToString::to_string),
+            generated_at: catalog.and_then(|c| c["generated_at"].as_str()).map(str::to_owned),
+            station_count: catalog.and_then(|c| c["stations"].as_array()).map_or(0, Vec::len),
+            etag: Some(artifact.etag),
+            key,
+        })
+    }
+
+    // --------------------------------------------------------------- audit
+
+    pub async fn audit_page(&self, filter: &AuditFilter) -> Result<AuditPage> {
+        let all = self.repo.audit(&AuditFilter::default()).await?;
+        let first_broken_seq = first_broken_link(&all);
+        let limit = filter.limit.unwrap_or(200).min(1_000);
+        let entries = self.repo.audit(&AuditFilter { limit: Some(limit), ..filter.clone() }).await?;
+        Ok(AuditPage { entries, chain_intact: first_broken_seq.is_none(), first_broken_seq, total: all.len() })
+    }
+}

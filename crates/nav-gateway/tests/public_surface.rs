@@ -1,0 +1,180 @@
+//! ADR-04 / ADR-05: the public surface is five read-only routes. Routing is
+//! computed on the device, so there is nothing for a client to upload — and
+//! no endpoint that would accept a position if one tried.
+
+mod common;
+
+use common::{Harness, TOKEN};
+use nav_gateway::http::public;
+use serde_json::json;
+
+const MUTATING: [&str; 4] = ["POST", "PUT", "PATCH", "DELETE"];
+
+async fn public_paths(h: &Harness) -> Vec<String> {
+    let catalog = h.get("/cdn/catalog.json").await.json();
+    let package = catalog["catalog"]["stations"][0]["package"]["url"].as_str().unwrap().to_owned();
+    vec![
+        "/healthz".to_owned(),
+        "/cdn/catalog.json".to_owned(),
+        "/cdn/stations/sakuramachi-central/directory.json".to_owned(),
+        "/cdn/stations/sakuramachi-central/overlay.json".to_owned(),
+        format!("/cdn/{package}"),
+    ]
+}
+
+#[tokio::test]
+async fn the_public_surface_is_five_read_only_routes() {
+    assert_eq!(
+        public::ROUTES,
+        ["/healthz", "/cdn/catalog.json", "/cdn/stations/{station_id}/directory.json", "/cdn/stations/{station_id}/overlay.json", "/cdn/packages/{file}"]
+    );
+    let h = Harness::start().await;
+    let position = json!({ "lat": 45.0001, "lon": 10.0002, "level_id": "level-1f", "accuracy_m": 4.0, "device_id": "d-1" });
+    for path in public_paths(&h).await {
+        let read = h.get(&path).await;
+        assert_eq!(read.status, 200, "{path}");
+        for method in MUTATING {
+            let reply = h.request(method, &path, &[], Some(("application/json", serde_json::to_vec(&position).unwrap()))).await;
+            assert_eq!(reply.status, 405, "{method} {path} must not be accepted");
+            // An operator's token does not change what the CDN routes are.
+            let reply = h.request(method, &path, &[("authorization", &format!("Bearer {TOKEN}"))], Some(("application/json", b"{}".to_vec()))).await;
+            assert_eq!(reply.status, 405, "{method} {path}");
+        }
+        // A query string is not an input channel either: same bytes, same tag.
+        let with_query = h.get(&format!("{path}?lat=45.0001&lon=10.0002&user=u-1")).await;
+        assert_eq!((with_query.status, with_query.header("etag"), &with_query.body), (200, read.header("etag"), &read.body), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn there_is_no_location_route_or_telemetry_endpoint() {
+    let h = Harness::start().await;
+    let body = json!({ "lat": 45.0001, "lon": 10.0002, "level_id": "level-1f" });
+    let guesses = [
+        "/location",
+        "/locations",
+        "/api/location",
+        "/api/locations",
+        "/api/v1/location",
+        "/api/v1/positions",
+        "/api/users/me/location",
+        "/api/telemetry",
+        "/api/track",
+        "/api/route",
+        "/api/routes",
+        "/cdn/location",
+        "/cdn/route",
+        "/cdn/stations/sakuramachi-central/location",
+        "/cdn/stations/sakuramachi-central/positions.json",
+        "/cdn/stations/sakuramachi-central/route",
+        "/Route/getRouteByPoint",
+        "/api/admin/location",
+        "/api/admin/stations/sakuramachi-central/location",
+        "/api/admin/stations/sakuramachi-central/route",
+    ];
+    for path in guesses {
+        for method in ["GET", "POST", "PUT"] {
+            let anonymous = h.request(method, path, &[], Some(("application/json", serde_json::to_vec(&body).unwrap()))).await;
+            let expected = if path.starts_with("/api/admin/") { 401 } else { 404 };
+            assert_eq!(anonymous.status, expected, "{method} {path}");
+            let operator =
+                h.request(method, path, &[("authorization", &format!("Bearer {TOKEN}"))], Some(("application/json", serde_json::to_vec(&body).unwrap()))).await;
+            assert_eq!(operator.status, 404, "{method} {path} exists for an operator");
+        }
+    }
+    // Nothing a client sent was written anywhere an operator can see.
+    assert!(!h.admin("GET", "/audit", None).await.text().contains("45.0001"));
+}
+
+const ADMIN_ROUTES: [(&str, &str); 15] = [
+    ("GET", "/session"),
+    ("GET", "/catalog"),
+    ("GET", "/audit"),
+    ("GET", "/stations"),
+    ("GET", "/stations/sakuramachi-central"),
+    ("PUT", "/stations/sakuramachi-central/package"),
+    ("PUT", "/stations/sakuramachi-central/maps"),
+    ("GET", "/stations/sakuramachi-central/alignment"),
+    ("PUT", "/stations/sakuramachi-central/alignment"),
+    ("POST", "/stations/sakuramachi-central/alignment/test"),
+    ("GET", "/stations/sakuramachi-central/overrides"),
+    ("POST", "/stations/sakuramachi-central/overrides"),
+    ("DELETE", "/stations/sakuramachi-central/overrides/ovr-000000000000"),
+    ("POST", "/stations/sakuramachi-central/publish"),
+    ("PUT", "/demo/upstream"),
+];
+
+#[tokio::test]
+async fn admin_routes_require_a_known_bearer_token() {
+    let h = Harness::start().await;
+    let audit_before = h.audit("").await.len();
+    for (method, path) in ADMIN_ROUTES {
+        let full = format!("/api/admin{path}");
+        let anonymous = h.request(method, &full, &[], None).await;
+        assert_eq!((anonymous.status, anonymous.header("www-authenticate")), (401, "Bearer"), "{method} {path}");
+        assert_eq!(anonymous.error_code(), "unauthorized");
+        for header in [
+            "Bearer wrong-token-0000000000",
+            "Bearer ",
+            "Basic bWlrYTp0ZXN0",
+            TOKEN,
+            &format!("bearer {TOKEN}"),
+            &format!("Bearer {TOKEN}x"),
+            &format!("Bearer {}", &TOKEN[..TOKEN.len() - 1]),
+        ] {
+            let reply = h.request(method, &full, &[("authorization", header)], None).await;
+            assert_eq!(reply.status, 401, "{method} {path} accepted `{header}`");
+        }
+        // A token in the URL is not a credential.
+        let in_query = h.request(method, &format!("{full}?token={TOKEN}&access_token={TOKEN}"), &[], None).await;
+        assert_eq!(in_query.status, 401, "{method} {path}");
+    }
+    assert_eq!(h.audit("").await.len(), audit_before, "an unauthenticated request changes nothing and writes nothing");
+    assert_eq!(h.get("/cdn/stations/sakuramachi-central/overlay.json").await.json()["outages"].as_array().unwrap().len(), 0);
+
+    let session = h.admin("GET", "/session", None).await;
+    assert_eq!(session.status, 200);
+    assert_eq!(session.json()["actor"], "mika");
+    assert_eq!(session.json()["signing_key"]["algorithm"], "ed25519");
+}
+
+#[tokio::test]
+async fn browsers_may_read_the_cdn_from_anywhere_and_the_admin_api_only_from_the_console() {
+    let h = &Harness::start().await;
+    let public = h.request("GET", "/cdn/catalog.json", &[("origin", "https://anywhere.example.invalid")], None).await;
+    assert_eq!(public.header("access-control-allow-origin"), "*");
+
+    let preflight = |origin: &'static str| async move {
+        let headers = [("origin", origin), ("access-control-request-method", "GET"), ("access-control-request-headers", "authorization")];
+        h.request("OPTIONS", "/api/admin/stations", &headers, None).await
+    };
+    let console = preflight("http://localhost:3000").await;
+    assert_eq!(console.header("access-control-allow-origin"), "http://localhost:3000");
+    assert!(console.header("access-control-allow-headers").to_lowercase().contains("authorization"));
+    let stranger = preflight("https://evil.example.invalid").await;
+    assert_eq!(stranger.header("access-control-allow-origin"), "", "no other origin may script the admin API");
+}
+
+#[tokio::test]
+async fn artifact_paths_cannot_name_anything_but_an_artifact() {
+    let h = Harness::start().await;
+    let sha = "0".repeat(64);
+    for path in [
+        "/cdn/stations/..%2F..%2Fcatalog.json/overlay.json".to_owned(),
+        "/cdn/stations/SAKURAMACHI-CENTRAL/overlay.json".to_owned(),
+        "/cdn/stations/sakuramachi-central%00/overlay.json".to_owned(),
+        "/cdn/stations/sakuramachi-central/directory.json/extra".to_owned(),
+        "/cdn/stations/no-such-station/directory.json".to_owned(),
+        "/cdn/packages/abc.knznav".to_owned(),
+        "/cdn/packages/..%2Fcatalog.json".to_owned(),
+        format!("/cdn/packages/{sha}.knznav"),
+        format!("/cdn/packages/{sha}.zip"),
+        format!("/cdn/packages/{}.knznav", sha.replace('0', "G")),
+        "/cdn/catalog.json.bak".to_owned(),
+        "/cdn/".to_owned(),
+    ] {
+        let reply = h.get(&path).await;
+        assert_eq!(reply.status, 404, "{path}");
+        assert_eq!(reply.error_code(), "not_found", "{path}");
+    }
+}

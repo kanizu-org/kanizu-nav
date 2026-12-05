@@ -177,6 +177,12 @@ Execute delivery across **6 sequential-with-overlap blocks**, locking contracts 
 | **Block 5 — `knz-position`** | Tiered indoor positioning engine | Tier 0 manual/QR anchors, Tier 1 6-second train-piston barometer median filter + topology-locked HMM, Tier 2 BLE / Wi-Fi RTT / Apple Indoor provider trait | Recorded station walk & train-arrival pressure-spike replay benchmarks; zero false floor jumps under piston spikes |
 | **Block 6 — Native iOS/Android SDK + Accessibility Shell** | Production `SwiftUI` + `Jetpack Compose` layered SDKs | `KanizuNavCore`, `KanizuNavMap`, optional `KanizuNavUI`, `NSFileProtectionCompleteUntilFirstUserAuthentication`, `Arc` trip pinning, VoiceOver/TalkBack, Dynamic Type, App Clip build | `< 15 MB` iOS App Clip verification, background lock/resume `SIGBUS` stress test, full VoiceOver/TalkBack barrier-free walkthrough |
 
+> [!NOTE]
+> **Block 6 — locked 3-way UI shell comparison.** Block 6 compares three UI shells before the production shell is chosen. All three sit on the same shared Rust core (`knz-core` through `knz-ffi`) and the same renderer (`knz-scene` + `knz-render`); only the shell differs:
+> 1. **Native** — `SwiftUI` + `Jetpack Compose` (the ADR-01 baseline).
+> 2. **Expo** — `React Native` + the Expo Modules API.
+> 3. **NitroUI** — [`nitro-ui.com`](https://nitro-ui.com).
+
 ### Consequences
 - High-risk unknowns (UI ergonomics in Block 1, Android GPU performance in Block 3, legacy coordinate alignment in Block 4) are retired early with objective, measurable gates.
 - Backward-compatible schema family `v1.0`–`v1.2` (`manifest.v1.schema.json`, `graph.v1.schema.json`, `circulation-spec.v1.schema.json`, `instances.v1.schema.json`) provides the stable contract bridging `dmalmq/kanizu` authoring with all 6 downstream blocks, targeting **`~1.5–2.2 MiB`** (Small Hub), **`~2.5–3.8 MiB`** (Medium Hub), and **`~11–15 MiB`** (Mega-Hub) bundles in `v1.2`.
