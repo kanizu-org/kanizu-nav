@@ -29,7 +29,8 @@ NAV_GATEWAY_DEMO=1 cargo run -p nav-gateway       # http://127.0.0.1:8787
 
 Demo mode starts an in-process mock of the upstream, rolls out the two
 synthetic stations against it, and accepts the operator token it prints at
-startup. Point the Ops Console at it (`apps/ops-console`).
+startup. Point the Ops Console at it (`apps/ops-console`): the console's server
+holds the token and proxies the admin API, so a browser never sees it.
 
 Outside demo mode the gateway refuses to start without admin tokens and a
 signing key:
@@ -41,7 +42,7 @@ signing key:
 | `NAV_GATEWAY_DB` | `memory` (default) or `sqlite:<path>` |
 | `NAV_GATEWAY_ADMIN_TOKENS` | `actor=token,actor=token`; the actor is what the audit log records |
 | `NAV_GATEWAY_SIGNING_KEY` | Ed25519 seed, 64 hex digits |
-| `NAV_GATEWAY_CORS_ORIGINS` | Origins allowed to call the admin API; default the console on `localhost:3000` |
+| `NAV_GATEWAY_CORS_ORIGINS` | Origins allowed to call the admin API from a browser; default `localhost:3000`. The Ops Console calls from its server and does not need one |
 | `NAV_GATEWAY_V0200_BASE_URL`, `NAV_GATEWAY_V0200_API_USER_ID` | Default upstream |
 | `NAV_GATEWAY_STATIONS` and `…__<STATION>` variants | Per-station upstreams (`aoba-north` → `…__AOBA_NORTH`) |
 
@@ -78,7 +79,11 @@ position and is listed in the snap audit instead.
   database or a log line. HTTP-client crates are capped at `WARN` whatever
   `RUST_LOG` says, because their `TRACE` output names the host.
   `tests/secret_leak.rs` drives the whole API with sentinel values and searches
-  every byte the gateway produced.
+  every byte the gateway produced. A `Secret` wipes its bytes when it is
+  dropped (`zeroize`), as does the signing seed while it is parsed.
+- **Admin tokens are compared in constant time.** The gateway keeps only a
+  SHA-256 digest of each token and compares digests with `subtle`, against
+  every operator, without stopping at the first match.
 - **Nothing of `v0200` reaches a client.** `directory.json` has bilingual name
   objects, package `level_id`s, structured hours and spelled-out fare areas.
   The provider is one implementation of `UpstreamProvider`; a `vNext` upstream
@@ -96,7 +101,12 @@ position and is listed in the snap audit instead.
   last-known-good snapshot. Emergency overrides belong to the gateway, so they
   keep working throughout. A station with no good snapshot yet is not published.
 - **Every change is on the record.** Publishes, alignments and overrides go to
-  an append-only audit log in which each entry hashes the one before it.
+  an append-only audit log in which each entry hashes the one before it. The
+  database enforces it too: triggers on `audit_log` reject `UPDATE` and
+  `DELETE` (and `TRUNCATE` on PostgreSQL, `INSERT OR REPLACE` on SQLite), so a
+  bug elsewhere in the gateway cannot rewrite history. Someone with direct
+  write access to the database can drop a trigger; the hash chain is what
+  shows that they did.
 
 ## Admin API
 

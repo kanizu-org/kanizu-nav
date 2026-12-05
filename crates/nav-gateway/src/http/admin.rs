@@ -16,6 +16,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use super::{ApiError, AppState};
 use crate::config::Secret;
@@ -35,15 +36,17 @@ impl AdminAuth {
         Self { operators: tokens.iter().map(|(actor, token)| (actor.clone(), Sha256::digest(token.expose().as_bytes()).into())).collect() }
     }
 
-    /// The operator a token belongs to. Digests are compared in full for
-    /// every operator, so response time says nothing about how close a
-    /// guess came or which operator it was close to.
+    /// The operator a token belongs to.
+    ///
+    /// The presented token is hashed, and its digest is compared with every
+    /// operator's in constant time: the loop never exits early, so response
+    /// time says nothing about how close a guess came or which operator it
+    /// was close to.
     pub fn operator(&self, token: &str) -> Option<&str> {
         let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut found = None;
         for (actor, digest) in &self.operators {
-            let difference = digest.iter().zip(&presented).fold(0u8, |acc, (a, b)| acc | (a ^ b));
-            if difference == 0 {
+            if bool::from(digest.ct_eq(&presented)) {
                 found = Some(actor.as_str());
             }
         }
@@ -225,5 +228,26 @@ mod tests {
             assert_eq!(auth.operator(wrong), None, "{wrong}");
         }
         assert_eq!(AdminAuth::new(&[]).operator(""), None, "no operators means no access, not open access");
+    }
+
+    #[test]
+    fn a_token_is_matched_whole_at_every_position() {
+        const TOKEN: &str = "token-for-mika-0001";
+        // Two operators share a token prefix, and one token is shared outright.
+        let auth = AdminAuth::new(&[
+            ("mika".to_owned(), Secret::new(TOKEN)),
+            ("ken".to_owned(), Secret::new("token-for-mika-0002")),
+            ("aya".to_owned(), Secret::new("shared-token-0000001")),
+            ("ren".to_owned(), Secret::new("shared-token-0000001")),
+        ]);
+        assert_eq!(auth.operator(TOKEN), Some("mika"));
+        assert_eq!(auth.operator("token-for-mika-0002"), Some("ken"));
+        assert_eq!(auth.operator("shared-token-0000001"), Some("ren"), "every operator is compared; the last match wins");
+        // Flipping any single byte, wherever it is, is a different token.
+        for index in 0..TOKEN.len() {
+            let mut guess = TOKEN.as_bytes().to_vec();
+            guess[index] ^= 0x01;
+            assert_eq!(auth.operator(std::str::from_utf8(&guess).unwrap()), None, "byte {index}");
+        }
     }
 }

@@ -330,6 +330,43 @@ mod tests {
         assert!(error.contains("CHECK"), "{error}");
     }
 
+    /// Every way SQL has of changing or removing a stored row is refused by
+    /// the schema itself, whatever the application code above it does.
+    #[tokio::test]
+    async fn sqlite_audit_log_rejects_update_and_delete() {
+        let repo = SqliteRepository::in_memory().unwrap();
+        repo.upsert_station(&station("aoba-north")).await.unwrap();
+        for action in ["publish.succeeded", "override.created", "override.cleared"] {
+            repo.append_audit(audit(action, Some("aoba-north"))).await.unwrap();
+        }
+        let before = repo.audit(&AuditFilter::default()).await.unwrap();
+        assert_eq!(before.len(), 3);
+
+        let rewrites = [
+            "UPDATE audit_log SET actor = 'someone-else' WHERE seq = 2",
+            "UPDATE audit_log SET detail = '{}', hash = 'forged' WHERE seq = 3",
+            "UPDATE OR REPLACE audit_log SET seq = 1 WHERE seq = 2",
+            "DELETE FROM audit_log WHERE seq = 1",
+            "DELETE FROM audit_log",
+            // REPLACE deletes the conflicting row first; that delete has to hit the trigger too.
+            "INSERT OR REPLACE INTO audit_log VALUES (2, 0, 'rogue', 'override.created', 'aoba-north', '{}', 'x', 'forged')",
+            "REPLACE INTO audit_log SELECT seq, at, 'rogue', action, station_id, detail, prev_hash, hash FROM audit_log",
+        ];
+        for statement in rewrites {
+            let error = repo.execute_raw(statement).unwrap_err();
+            assert!(error.contains("append-only"), "{statement}: {error}");
+            assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap(), before, "{statement}");
+        }
+        assert_eq!(first_broken_link(&before), None);
+
+        // Appending is still allowed, and continues the same chain.
+        let next = repo.append_audit(audit("publish.succeeded", Some("aoba-north"))).await.unwrap();
+        assert_eq!((next.seq, next.prev_hash.as_str()), (4, before[0].hash.as_str()));
+        // Deleting the station does not take its audit trail with it.
+        repo.execute_raw("DELETE FROM stations WHERE id = 'aoba-north'").unwrap();
+        assert_eq!(repo.audit(&AuditFilter::default()).await.unwrap().len(), 4);
+    }
+
     #[test]
     fn tampering_with_any_entry_breaks_the_chain() {
         let mut log = Vec::new();
@@ -377,13 +414,19 @@ mod tests {
         let mut names: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations")).unwrap().map(|e| e.unwrap().path()).collect();
         names.sort();
         assert_eq!(names.len(), 5);
-        let postgres: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
-        let (postgres, sqlite) = (tables(&postgres), tables(include_str!("sqlite_schema.sql")));
+        let postgres_sql: String = names.iter().map(|path| std::fs::read_to_string(path).unwrap()).collect();
+        let (postgres, sqlite) = (tables(&postgres_sql), tables(include_str!("sqlite_schema.sql")));
         assert_eq!(
             postgres.keys().collect::<Vec<_>>(),
             ["audit_log", "emergency_overrides", "helmert_alignments", "publications", "stations", "upstream_snapshots"]
         );
         assert_eq!(postgres, sqlite);
+        // Both dialects make the audit log append-only in the schema itself.
+        for (dialect, sql) in [("postgres", postgres_sql.as_str()), ("sqlite", include_str!("sqlite_schema.sql"))] {
+            for trigger in ["BEFORE UPDATE ON audit_log", "BEFORE DELETE ON audit_log"] {
+                assert!(sql.contains(trigger), "{dialect} is missing `{trigger}`");
+            }
+        }
         // The credentials that must stay out of the database really are out of it.
         let all_columns: Vec<&String> = postgres.values().flatten().collect();
         for forbidden in ["api_user_id", "base_url", "token", "secret", "signing_key"] {

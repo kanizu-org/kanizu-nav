@@ -6,12 +6,17 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
 /// A value that must never be printed, logged or serialised.
 ///
 /// There is deliberately no `Display`, `Serialize` or `Clone`-to-`String`:
 /// the only way to the plaintext is [`expose`](Self::expose), which is called
-/// in exactly one place per secret.
-#[derive(Clone, PartialEq, Eq)]
+/// in exactly one place per secret. The bytes are overwritten with zeros when
+/// the value is dropped, so a secret does not outlive its owner in freed
+/// heap memory, and two secrets are compared without an early exit.
+#[derive(Clone)]
 pub struct Secret(String);
 
 impl Secret {
@@ -23,6 +28,30 @@ impl Secret {
         &self.0
     }
 }
+
+impl Zeroize for Secret {
+    /// Overwrites the whole allocation, spare capacity included.
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Secret {}
+
+impl PartialEq for Secret {
+    /// Constant-time in the contents; only the lengths can be told apart.
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl Eq for Secret {}
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -231,6 +260,42 @@ mod tests {
         let printed = format!("{config:?}");
         assert!(!printed.contains("example.invalid") && !printed.contains("RUNTIME-USER-0001"), "{printed}");
         assert!(printed.contains("<redacted>"));
+    }
+
+    #[test]
+    fn secrets_are_wiped_when_dropped() {
+        fn wiped_on_drop<T: ZeroizeOnDrop>() {}
+        wiped_on_drop::<Secret>();
+
+        // `Drop` runs exactly this `zeroize`. It is called on a live value
+        // here, because reading the buffer after the drop would be reading
+        // freed memory.
+        let mut secret = Secret::new(String::from("RUNTIME-USER-0001-and-some-more"));
+        let (start, capacity) = (secret.0.as_ptr(), secret.0.capacity());
+        assert!(capacity >= 31);
+        secret.zeroize();
+        assert_eq!(secret.expose(), "");
+        assert_eq!(secret.0.as_ptr(), start, "wiped in place, not reallocated");
+        // SAFETY: the allocation is still owned by `secret`, and `zeroize` has just written every byte of it.
+        let buffer = unsafe { std::slice::from_raw_parts(start, capacity) };
+        assert!(buffer.iter().all(|byte| *byte == 0), "plaintext left behind: {buffer:?}");
+
+        // A clone owns its own buffer; wiping one leaves the other usable.
+        let original = Secret::new("token-for-mika-0001");
+        let mut copy = original.clone();
+        copy.zeroize();
+        assert_eq!(original.expose(), "token-for-mika-0001");
+    }
+
+    #[test]
+    fn secrets_compare_by_content() {
+        let token = Secret::new("token-for-mika-0001");
+        assert!(token == Secret::new("token-for-mika-0001"));
+        // First byte, last byte, a prefix and an extension all differ.
+        for other in ["Xoken-for-mika-0001", "token-for-mika-000X", "token-for-mika-000", "token-for-mika-00011", ""] {
+            assert!(token != Secret::new(other), "{other}");
+        }
+        assert!(Secret::new("") == Secret::new(""));
     }
 
     #[test]

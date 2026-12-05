@@ -306,7 +306,7 @@ fn sakuramachi_central() -> DemoStation {
         0,
     ));
     // Inside the second operator's paid concourse: locked to that fare zone.
-    upstream.stores.push(store("SHP-9001", l10n("エキナカデリ", "Ekinaka Deli"), "F1", draftsman.coarse([61.0, 21.5]), 2));
+    upstream.stores.push(store("SHP-9001", l10n("構内デリ", "Concourse Deli"), "F1", draftsman.coarse([61.0, 21.5]), 2));
     // Next to the annex kiosk's unit.
     upstream.stores.push(store("SHP-9002", l10n("アネックス文具店", "Annex Stationery"), "F1", draftsman.coarse([119.0, 3.0]), 0));
     let (lon, lat) = draftsman.frame.from_enu([260.0, 140.0]);

@@ -26,6 +26,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::{hex, sha256_hex, unhex};
 
@@ -133,15 +134,17 @@ impl std::fmt::Debug for CatalogSigner {
 
 impl CatalogSigner {
     pub fn from_seed_hex(seed: &str) -> Result<Self, SigningError> {
-        let seed: [u8; 32] = unhex(seed.trim()).and_then(|bytes| bytes.try_into().ok()).ok_or(SigningError::BadSeed)?;
+        // Both copies of the decoded seed are wiped as soon as the key exists.
+        let bytes = Zeroizing::new(unhex(seed.trim()).ok_or(SigningError::BadSeed)?);
+        let seed = Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| SigningError::BadSeed)?);
         Ok(Self { key: SigningKey::from_bytes(&seed) })
     }
 
     /// A key that lives as long as the process. For demos: clients cannot
     /// pin a key that changes at every restart.
     pub fn ephemeral() -> Self {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).expect("operating-system randomness");
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut_slice()).expect("operating-system randomness");
         Self { key: SigningKey::from_bytes(&seed) }
     }
 

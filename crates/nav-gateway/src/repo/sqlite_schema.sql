@@ -64,12 +64,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
     hash       TEXT    NOT NULL UNIQUE
 );
 
+-- Append-only, as in PostgreSQL. SQLite needs a third trigger: `INSERT OR
+-- REPLACE` removes the row it collides with without firing a DELETE trigger
+-- (unless `recursive_triggers` is on, which is a per-connection setting and
+-- so no defence at all), so a colliding insert is refused before it gets
+-- that far.
 CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
 BEGIN
     SELECT RAISE(ABORT, 'audit_log is append-only');
 END;
 
 CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS audit_log_no_replace BEFORE INSERT ON audit_log
+WHEN EXISTS (SELECT 1 FROM audit_log WHERE seq = NEW.seq OR hash = NEW.hash)
 BEGIN
     SELECT RAISE(ABORT, 'audit_log is append-only');
 END;
