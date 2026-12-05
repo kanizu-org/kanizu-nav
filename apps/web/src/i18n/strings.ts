@@ -253,7 +253,7 @@ export const STR = {
   opsDemoShort: { ja: '休止デモ', en: 'Outage demo' },
   noRouteShort: { ja: '経路なし', en: 'No route' },
   stairsWarning: { ja: 'この経路には階段またはエスカレーターがあります。', en: 'This route includes stairs or escalators.' },
-  backToStepFree: { ja: 'バリアフリーの案内に戻る', en: 'Back to step-free guidance' },
+  backToStepFree: { ja: '段差なしの案内に戻る', en: 'Back to step-free guidance' },
   prototypeNote: { ja: 'ステナビ 試作版 · 表示内容はすべてデモです', en: 'Sta.Navi prototype · all content is demo data' },
 } as const satisfies Record<string, L10n>;
 
@@ -273,13 +273,13 @@ export const CATEGORY_LABEL: Record<CategoryId, L10n> = {
 
 export const PROFILE_LABEL: Record<RouteProfile, L10n> = {
   fastest: { ja: '最速', en: 'Fastest' },
-  stepfree: { ja: 'バリアフリー', en: 'Step-free' },
+  stepfree: { ja: '段差なし', en: 'Step-free' },
   indoor: { ja: '屋内経路優先', en: 'Indoor priority' },
 };
 
 export const PROFILE_SHORT: Record<RouteProfile, L10n> = {
   fastest: { ja: '最速', en: 'Fastest' },
-  stepfree: { ja: 'バリアフリー', en: 'Step-free' },
+  stepfree: { ja: '段差なし', en: 'Step-free' },
   indoor: { ja: '屋内優先', en: 'Indoor' },
 };
 

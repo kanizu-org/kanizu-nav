@@ -108,7 +108,7 @@ export const STR = {
   destSet: l('目的地を設定しました', 'Destination set'),
   needOrigin: l('現在地を取得できません。出発地を入力してください。', 'Your location is unavailable. Choose where the journey starts.'),
   needDest: l('目的地を入力してください。', 'Choose a destination.'),
-  stepFree: l('バリアフリー段差解消', 'Step-free'),
+  stepFree: l('段差なし', 'Step-free'),
   indoorFirst: l('屋内経路優先', 'Prefer indoors'),
   passesGate: l('改札通過あり', 'Passes a ticket gate'),
   noRoute: l('経路が見つかりません', 'No route found'),

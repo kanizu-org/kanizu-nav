@@ -106,7 +106,7 @@ export interface AppState {
 
   routeFrom: RouteEndpoint;
   routeTo: RouteEndpoint | null;
-  /** バリアフリー段差解消: never a stair or an escalator. */
+  /** 段差なし (step-free): never a stair or an escalator. */
   stepFree: boolean;
   /** 屋内経路優先: stay under cover where a covered way exists. */
   indoor: boolean;
