@@ -46,6 +46,8 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
   const [armed, setArmed] = useState<Armed | null>(null);
   const [working, setWorking] = useState<'save' | 'publish' | null>(null);
   const solveSeq = useRef(0);
+  /** A test solve is on its way, so `report` still describes the points before the last toggle. */
+  const [solving, setSolving] = useState(false);
 
   const saved = alignment.data?.saved ?? null;
   const base = `${stationId}:${saved?.version ?? 0}`;
@@ -53,6 +55,7 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
   useEffect(() => {
     if (!alignment.data) return;
     solveSeq.current += 1;
+    setSolving(false);
     setDraft({ base, points: alignment.data.saved?.control_points ?? [], report: alignment.data.report, error: null });
     // A new saved version (or another station) restarts the draft; a routine refetch does not.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -78,14 +81,18 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
 
   const solve = (next: ControlPoint[]) => {
     const seq = ++solveSeq.current;
+    setSolving(true);
     setDraft((previous) => (previous ? { ...previous, points: next } : previous));
     client.testAlignment(stationId, next).then(
       (solved) => {
-        if (seq === solveSeq.current) setDraft((previous) => (previous ? { ...previous, report: solved, error: null } : previous));
+        if (seq !== solveSeq.current) return;
+        setSolving(false);
+        setDraft((previous) => (previous ? { ...previous, report: solved, error: null } : previous));
       },
       (error: unknown) => {
-        if (seq === solveSeq.current)
-          setDraft((previous) => (previous ? { ...previous, error: error instanceof Error ? error.message : t('align.solveFailed') } : previous));
+        if (seq !== solveSeq.current) return;
+        setSolving(false);
+        setDraft((previous) => (previous ? { ...previous, error: error instanceof Error ? error.message : t('align.solveFailed') } : previous));
       },
     );
   };
@@ -93,6 +100,7 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
   const reset = () => {
     if (!alignment.data) return;
     solveSeq.current += 1;
+    setSolving(false);
     setDraft({ base, points: saved?.control_points ?? [], report: alignment.data.report, error: null });
   };
 
@@ -241,7 +249,7 @@ export function StationWorkspace({ stationId }: { stationId: string }) {
                   type="button"
                   className={`btn${dirty && !gateFailed ? ' btn--primary' : ''}`}
                   onClick={save}
-                  disabled={!dirty || working !== null || gateFailed || Boolean(current?.error)}
+                  disabled={!dirty || working !== null || solving || gateFailed || Boolean(current?.error)}
                   data-testid="save"
                 >
                   {working === 'save' ? t('align.saving') : t('align.save', { version: nextVersion })}

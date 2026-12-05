@@ -41,6 +41,8 @@ export function useRowKeys({ count, onEnter, onEscape, filter }: Options): { cur
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // Keys pressed while an IME is composing belong to the IME: `Esc` there cancels a conversion.
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
       const now = latest.current;
       if (event.key === 'Escape') {

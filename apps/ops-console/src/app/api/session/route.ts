@@ -13,7 +13,7 @@
 
 import type { NextRequest } from 'next/server';
 
-import { gatewayEnv, isSameOrigin, problem, TOKEN_COOKIE } from '@/lib/server/gateway-env';
+import { bearerFor, gatewayEnv, isPlainToken, isSameOrigin, problem, TOKEN_COOKIE } from '@/lib/server/gateway-env';
 import type { ConsoleConnection } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -31,7 +31,7 @@ export function GET(request: NextRequest): Response {
   const connection: ConsoleConnection =
     env === null
       ? { mode: 'preview' }
-      : { mode: 'live', gateway: env.host, auth: env.token ? 'server' : 'operator', signed_in: Boolean(env.token ?? request.cookies.get(TOKEN_COOKIE)?.value) };
+      : { mode: 'live', gateway: env.host, auth: env.token ? 'server' : 'operator', signed_in: bearerFor(env, request) !== null };
   return Response.json(connection, { headers: { 'cache-control': 'no-store' } });
 }
 
@@ -44,7 +44,7 @@ export async function POST(request: NextRequest): Promise<Response> {
   const body = (await request.json().catch(() => null)) as { token?: unknown } | null;
   const token = typeof body?.token === 'string' ? body.token.trim() : '';
   // The cookie value is sent back verbatim, so it has to be a plain token.
-  if (!/^[\x21-\x7e]{1,512}$/.test(token) || /[;,"\\]/.test(token)) return problem(401, 'unauthorized', 'that operator token was not accepted');
+  if (!isPlainToken(token)) return problem(401, 'unauthorized', 'that operator token was not accepted');
 
   let check: Response;
   try {

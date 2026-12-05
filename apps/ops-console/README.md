@@ -35,6 +35,7 @@ both variables; copy it to `.env.local`.
 | `npm run dev` / `build` / `start` | Next.js; the build type-checks |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run test:helmert` | Holds the TypeScript Helmert solver to the gateway's own results |
+| `npm run test:logic` | Holds outage precedence, audit wording (JA + EN) and token checks to the gateway's behaviour |
 | `npm run check:tokens` | Fails if `tokens.css` has drifted from `apps/web` |
 | `npm run capture:seed` | Re-captures the preview snapshot from a demo gateway |
 

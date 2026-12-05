@@ -354,6 +354,13 @@ const S = {
   'audit.field.status': { en: 'Status', ja: '状態' },
   'audit.field.direction': { en: 'Direction', ja: '方向' },
   'audit.field.multiplier': { en: 'Multiplier', ja: '倍率' },
+  'audit.field.code': { en: 'Cause', ja: '原因' },
+  'audit.refusal.alignmentGate': { en: 'RMS above {gate} m gate', ja: 'RMS が {gate} m 基準を超過' },
+  'audit.refusal.noAlignment': { en: 'No saved alignment', ja: '位置合わせが未保存' },
+  'audit.refusal.noPackage': { en: 'No package uploaded', ja: 'パッケージ未登録' },
+  'audit.refusal.noUpstreamData': { en: 'Upstream down, no earlier snapshot', ja: '上流データ停止中・過去のスナップショットなし' },
+  'audit.refusal.packageRefused': { en: 'Package failed validation', ja: 'パッケージ検証に失敗' },
+  'audit.refusal.invalidRequest': { en: 'Invalid request', ja: '不正なリクエスト' },
 
   // ── Keyboard ───────────────────────────────────────────────────────
   'keys.title': { en: 'Keyboard shortcuts', ja: 'キーボード操作' },

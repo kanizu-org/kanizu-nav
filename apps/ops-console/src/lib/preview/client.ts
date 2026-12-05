@@ -208,9 +208,11 @@ export class PreviewGateway implements GatewayClient {
       cleared_at_ms: null,
       cleared_by: null,
     } as EmergencyOverride;
-    (this.state.overrides[id] ??= []).push(created);
-    const { kind: tag, ...target } = kind;
-    await this.append('override.created', id, { kind: tag, ...target, override_id: created.id, reason: created.reason, ttl_seconds: ttl });
+    // Newest first, as the gateway's repositories list them.
+    (this.state.overrides[id] ??= []).unshift(created);
+    // As the gateway records it: the multiplier as a whole percentage, never a float.
+    const target = kind.kind === 'congestion' ? { kind: kind.kind, level_id: kind.level_id, multiplier_pct: Math.round(kind.multiplier * 100) } : kind;
+    await this.append('override.created', id, { ...target, override_id: created.id, reason: created.reason, ttl_seconds: ttl });
     return this.settle(created);
   }
 
@@ -229,7 +231,10 @@ export class PreviewGateway implements GatewayClient {
 
   async publish(id: string): Promise<PublishReport> {
     const detail = this.detail(id);
-    if (!detail.alignment || !detail.publication) throw new GatewayError(409, 'no_alignment', `station \`${id}\` has no saved alignment`);
+    if (!detail.alignment || !detail.publication) {
+      await this.append('publish.refused', id, { code: 'no_alignment' });
+      throw new GatewayError(409, 'no_alignment', `station \`${id}\` has no saved alignment`);
+    }
     const now = Date.now();
     const stale = this.fault !== 'none';
     detail.publication = {

@@ -33,11 +33,23 @@ export function gatewayEnv(): GatewayEnv | 'invalid' | null {
 }
 
 /**
+ * Whether `token` can be stored in a cookie and sent in an `Authorization`
+ * header as it is: printable ASCII, no whitespace, no cookie delimiters.
+ * Anything else makes `Headers.set` throw, and no gateway token looks like that.
+ */
+export function isPlainToken(token: string): boolean {
+  return /^[\x21-\x7e]{1,512}$/.test(token) && !/[;,"\\]/.test(token);
+}
+
+/**
  * The bearer token for this request: the server's own, or else the
- * operator's cookie. A token the browser sends in a header is never used.
+ * operator's cookie. A token the browser sends in a header is never used,
+ * and a cookie that is not a plain token counts as no cookie at all.
  */
 export function bearerFor(env: GatewayEnv, request: NextRequest): string | null {
-  return env.token ?? request.cookies.get(TOKEN_COOKIE)?.value ?? null;
+  if (env.token) return env.token;
+  const cookie = request.cookies.get(TOKEN_COOKIE)?.value;
+  return cookie !== undefined && isPlainToken(cookie) ? cookie : null;
 }
 
 /**

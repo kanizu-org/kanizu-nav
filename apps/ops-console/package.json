@@ -10,6 +10,7 @@
     "start": "next start --port 3000",
     "typecheck": "tsc --noEmit",
     "test:helmert": "node --experimental-strip-types scripts/check-helmert.ts",
+    "test:logic": "node --experimental-strip-types scripts/check-logic.ts",
     "check:tokens": "node scripts/check-tokens.mjs",
     "capture:seed": "node scripts/capture-seed.mjs",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"scripts/**/*.{ts,mjs}\" next.config.ts"

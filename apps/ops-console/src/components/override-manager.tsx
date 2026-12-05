@@ -5,6 +5,7 @@ import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
 
 import { clock, hourMinute, span, ttl as ttlLabel } from '@/lib/format';
 import { GatewayError } from '@/lib/gateway';
+import { activeOutages, isActive } from '@/lib/overrides';
 import type { StringKey } from '@/lib/strings';
 import type { AssetInfo, EmergencyOverride, OverlayDoc } from '@/lib/types';
 
@@ -57,9 +58,8 @@ export function OverrideManager({ stationId, assets, now, armed, onArm }: Props)
   const [busy, setBusy] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
-  const active = useMemo(() => (overrides.data ?? []).filter((item) => item.cleared_at_ms === null && item.expires_at_ms > now), [overrides.data, now]);
-  const forAsset = (assetId: string, kind: 'outage' | 'direction') =>
-    active.find((item): item is AssetOverride => item.kind === kind && item.asset_id === assetId) ?? null;
+  const active = useMemo(() => (overrides.data ?? []).filter((item) => isActive(item, now)), [overrides.data, now]);
+  const directionFor = (assetId: string) => active.find((item): item is AssetOverride => item.kind === 'direction' && item.asset_id === assetId) ?? null;
 
   const run = async (assetId: string, work: () => Promise<void>) => {
     setBusy(true);
@@ -100,10 +100,11 @@ export function OverrideManager({ stationId, assets, now, armed, onArm }: Props)
       );
     });
 
-  const clear = (item: AssetOverride, done: StringKey) =>
-    run(item.asset_id, async () => {
-      await client.clearOverride(stationId, item.id);
-      notify('ok', t(done, { id: item.asset_id }));
+  /** One at a time: each clear appends to the audit chain. */
+  const clear = (assetId: string, items: readonly AssetOverride[], done: StringKey) =>
+    run(assetId, async () => {
+      for (const item of items) await client.clearOverride(stationId, item.id);
+      notify('ok', t(done, { id: assetId }));
     });
 
   const primary = (assets ?? []).filter((asset) => PRIMARY.has(asset.kind));
@@ -133,9 +134,9 @@ export function OverrideManager({ stationId, assets, now, armed, onArm }: Props)
       ) : (
         <ul className="assets">
           {shown.map((asset) => {
-            const outage = forAsset(asset.asset_id, 'outage');
-            const flipped = forAsset(asset.asset_id, 'direction');
-            const out = outage?.kind === 'outage' && outage.status === 'out_of_service' ? outage : null;
+            const outages = activeOutages(active, asset.asset_id, now);
+            const flipped = directionFor(asset.asset_id);
+            const out = outages[0] ?? null;
             const floors = asset.from_floor === asset.to_floor ? (asset.from_floor ?? '') : `${asset.from_floor}–${asset.to_floor}`;
             const armedHere = armed?.assetId === asset.asset_id ? armed : null;
             const kindLabel = KIND_LABEL[asset.kind];
@@ -214,7 +215,7 @@ export function OverrideManager({ stationId, assets, now, armed, onArm }: Props)
                     confirm={t('arm.restoreConfirm')}
                     busy={busy}
                     onCancel={() => onArm(null)}
-                    onConfirm={() => clear(out, 'override.restored')}
+                    onConfirm={() => clear(asset.asset_id, outages, 'override.restored')}
                   />
                 )}
                 {armedHere?.action === 'normal' && flipped && (
@@ -223,7 +224,7 @@ export function OverrideManager({ stationId, assets, now, armed, onArm }: Props)
                     confirm={t('arm.normalConfirm')}
                     busy={busy}
                     onCancel={() => onArm(null)}
-                    onConfirm={() => clear(flipped, 'override.normalDone')}
+                    onConfirm={() => clear(asset.asset_id, [flipped], 'override.normalDone')}
                   />
                 )}
               </li>

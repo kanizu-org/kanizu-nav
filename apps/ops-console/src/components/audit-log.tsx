@@ -44,6 +44,8 @@ export function AuditLog({ initialStation }: { initialStation: string }) {
   const [actor, setActor] = useState('');
   const [older, setOlder] = useState<AuditEntry[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  /** The gateway has no entries older than the ones shown, for this filter. */
+  const [exhausted, setExhausted] = useState(false);
   const [open, setOpen] = useState<ReadonlySet<number>>(new Set());
   const [checkedAt, setCheckedAt] = useState<number | null>(null);
   const actorInput = useRef<HTMLInputElement | null>(null);
@@ -55,7 +57,12 @@ export function AuditLog({ initialStation }: { initialStation: string }) {
     [station, action, settledActor],
   );
   const key = JSON.stringify(filter);
-  useEffect(() => setOlder([]), [key]);
+  const liveKey = useRef(key);
+  liveKey.current = key;
+  useEffect(() => {
+    setOlder([]);
+    setExhausted(false);
+  }, [key]);
 
   const stations = usePolled('stations', (gateway) => gateway.stations(), 30_000);
   const page = usePolled(`audit:${key}`, (gateway) => gateway.audit({ ...filter, limit: PAGE }));
@@ -83,13 +90,15 @@ export function AuditLog({ initialStation }: { initialStation: string }) {
   });
 
   const oldest = entries.at(-1);
-  const mayHaveOlder = oldest !== undefined && oldest.seq > 1 && (page.data?.entries.length === PAGE || older.length > 0);
+  const mayHaveOlder = oldest !== undefined && oldest.seq > 1 && !exhausted && (page.data?.entries.length === PAGE || older.length > 0);
   const loadOlder = async () => {
     if (!oldest) return;
     setLoadingOlder(true);
     try {
       const next = await client.audit({ ...filter, before_seq: oldest.seq, limit: PAGE });
+      if (liveKey.current !== key) return; // The filter changed while this page was on its way.
       setOlder((current) => [...current, ...next.entries]);
+      if (next.entries.length < PAGE) setExhausted(true);
     } finally {
       setLoadingOlder(false);
     }

@@ -1,8 +1,9 @@
 /** What an audit entry says, for the activity log and the audit table. */
 
-import { bytes, shortHash, ttl } from './format';
-import type { Lang, StringKey, Vars } from './strings';
-import type { AuditEntry, Tone } from './types';
+import { bytes, shortHash, ttl } from './format.ts';
+import { RMS_GATE_M } from './helmert.ts';
+import type { Lang, StringKey, Vars } from './strings.ts';
+import type { AuditEntry, Tone } from './types.ts';
 
 type Translate = (key: StringKey, vars?: Vars) => string;
 
@@ -76,6 +77,18 @@ const DETAIL_LABELS: Record<string, StringKey> = {
   status: 'audit.field.status',
   direction: 'audit.field.direction',
   multiplier: 'audit.field.multiplier',
+  multiplier_pct: 'audit.field.multiplier',
+  code: 'audit.field.code',
+};
+
+/** Why the gateway refused, for each code it records under `publish.refused`. */
+const REFUSALS: Record<string, StringKey> = {
+  alignment_gate_failed: 'audit.refusal.alignmentGate',
+  no_alignment: 'audit.refusal.noAlignment',
+  no_package: 'audit.refusal.noPackage',
+  no_upstream_data: 'audit.refusal.noUpstreamData',
+  package_refused: 'audit.refusal.packageRefused',
+  invalid_request: 'audit.refusal.invalidRequest',
 };
 
 const IDS = new Set(['override_id', 'asset_id', 'level_id', 'target']);
@@ -87,6 +100,12 @@ function fact(key: string, value: unknown, t: Translate, lang: Lang, full: boole
   if (key.endsWith('sha256') && typeof value === 'string') return { label, value: full ? value : shortHash(value), kind: 'id' };
   if (key === 'replaces' && typeof value === 'string') return { label, value: full ? value : shortHash(value), kind: 'id' };
   if (key === 'size_bytes' && typeof value === 'number') return { label, value: bytes(value), kind: 'fig' };
+  if (key === 'multiplier_pct' && typeof value === 'number') return { label, value: `×${value / 100}`, kind: 'fig' };
+  if (key === 'multiplier' && typeof value === 'number') return { label, value: `×${value}`, kind: 'fig' };
+  if (key === 'code' && typeof value === 'string') {
+    const refusal = REFUSALS[value];
+    return refusal ? { label, value: t(refusal, { gate: RMS_GATE_M.toFixed(1) }), kind: 'text' } : { label, value, kind: 'id' };
+  }
   if (key === 'ttl_seconds' && typeof value === 'number') return { label, value: ttl(value, lang), kind: 'fig' };
   if (key === 'alignment_version' || key === 'version') return { label, value: `v${text(value)}`, kind: 'fig' };
   if (key === 'upstream') return { label, value: t(value === 'last_known_good' ? 'upstream.lkg' : 'upstream.live'), kind: 'text' };
@@ -109,10 +128,10 @@ const SUMMARY: Record<string, string[]> = {
   'station.maps_updated': ['floor_codes', 'fare_zones'],
   'alignment.saved': ['rms_mm', 'max_residual_mm', 'points'],
   'alignment.rejected': ['rms_mm', 'gate_mm', 'points'],
-  'override.created': ['asset_id', 'level_id', 'ttl_seconds', 'reason'],
+  'override.created': ['asset_id', 'level_id', 'multiplier_pct', 'ttl_seconds', 'reason'],
   'override.cleared': ['target', 'created_by'],
   'publish.succeeded': ['alignment_version', 'rms_mm', 'snapped'],
-  'publish.refused': ['reason'],
+  'publish.refused': ['code', 'rms_mm', 'reason'],
 };
 
 /** At most three facts for the summary column. */
