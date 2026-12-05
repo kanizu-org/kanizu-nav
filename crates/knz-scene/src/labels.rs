@@ -264,6 +264,20 @@ pub fn project_labels(
     occluders: &[Occluder<'_>],
     options: &LabelOptions,
 ) -> Vec<LabelAnchor> {
+    project_labels_where(sources, camera, floor_state, occluders, options, |_| true)
+}
+
+/// [`project_labels`] over the sources `wanted` accepts. A source it turns
+/// down still gets its pixel, but is never `visible` and takes no part in the
+/// collision pass, so it cannot push a wanted label off the screen.
+pub(crate) fn project_labels_where(
+    sources: &[LabelSource],
+    camera: &CameraSnapshot,
+    floor_state: impl Fn(usize) -> Option<f32>,
+    occluders: &[Occluder<'_>],
+    options: &LabelOptions,
+    wanted: impl Fn(&LabelSource) -> bool,
+) -> Vec<LabelAnchor> {
     let mpp = camera.metres_per_pixel();
     let max_tier = if mpp <= options.tier2_max_mpp {
         2
@@ -283,7 +297,7 @@ pub fn project_labels(
             anchor.x = p.x;
             anchor.y = p.y;
             anchor.depth = p.depth;
-            if source.tier <= max_tier && p.in_depth_range && p.x >= 0.0 && p.x <= w && p.y >= 0.0 && p.y <= h {
+            if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= 0.0 && p.x <= w && p.y >= 0.0 && p.y <= h {
                 // A floor tag names its storey from the slab's corner and stays up while the
                 // storey is on show; a POI label is only worth drawing if its subject can be seen.
                 // The viewer's end of the sight line is the pixel's point on the near plane,

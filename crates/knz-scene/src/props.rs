@@ -66,7 +66,7 @@ catalog! {
 struct RawInstances {
     schema_version: u32,
     asset_catalog_version: String,
-    coordinate_frame: Option<String>,
+    coordinate_frame: String,
     instances: Vec<RawInstance>,
 }
 
@@ -136,7 +136,8 @@ impl PropInstances {
 
     /// Parses `instances.json`. `floors` (sorted bottom-up) resolves
     /// `floor_ordinal`; `manifest_catalog_version` is
-    /// `manifest.asset_catalog_version`, which must match when present.
+    /// `manifest.asset_catalog_version`, which must match when present. Only
+    /// [`CATALOG_VERSION`] placements can be resolved against the bundled meshes.
     pub fn parse(entry: &str, bytes: &[u8], floors: &[FloorRef], manifest_catalog_version: Option<&str>) -> Result<Self, SceneError> {
         let raw: RawInstances = serde_json::from_slice(bytes).map_err(|e| SceneError::schema(entry, e.to_string()))?;
         let fail = |message: String| Err(SceneError::schema(entry, message));
@@ -156,10 +157,13 @@ impl PropInstances {
         if manifest_catalog_version.is_some_and(|m| m != version) {
             return fail(format!("asset_catalog_version: {version:?} differs from the manifest's"));
         }
-        let z_up = match raw.coordinate_frame.as_deref() {
-            None | Some("gltf_y_up_m") => false,
-            Some("local_z_up_m") => true,
-            Some(other) => return fail(format!("coordinate_frame: unsupported {other:?}")),
+        if version != CATALOG_VERSION {
+            return Err(SceneError::UnsupportedCatalog { entry: entry.to_owned(), version: version.clone() });
+        }
+        let z_up = match raw.coordinate_frame.as_str() {
+            "gltf_y_up_m" => false,
+            "local_z_up_m" => true,
+            other => return fail(format!("coordinate_frame: unsupported {other:?}")),
         };
 
         let mut batches: Vec<PropBatch> = Vec::new();
@@ -173,6 +177,11 @@ impl PropInstances {
             }
             if inst.level_id.is_empty() {
                 return fail(format!("instances.{i}.level_id: must not be empty"));
+            }
+            for (field, value) in [("unit_id", &inst.unit_id), ("asset_id", &inst.asset_id), ("variant", &inst.variant)] {
+                if value.as_deref() == Some("") {
+                    return fail(format!("instances.{i}.{field}: must not be empty when present"));
+                }
             }
             let [x, y, z] = inst.position;
             let (position, scale) = if z_up { (vec3(x, z, -y), [scale[0], scale[2], scale[1]]) } else { (vec3(x, y, z), scale) };
@@ -347,12 +356,13 @@ mod tests {
         vec![FloorRef { ordinal: -1, y: -5.0 }, FloorRef { ordinal: 0, y: 0.0 }, FloorRef { ordinal: 1, y: 5.0 }]
     }
 
-    fn doc(frame: Option<&str>, instances: serde_json::Value) -> Vec<u8> {
-        let mut v = serde_json::json!({ "schema_version": 1, "asset_catalog_version": CATALOG_VERSION, "instances": instances });
-        if let Some(frame) = frame {
-            v["coordinate_frame"] = frame.into();
-        }
-        serde_json::to_vec(&v).unwrap()
+    const Y_UP: &str = "gltf_y_up_m";
+
+    fn doc(frame: &str, instances: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(
+            &serde_json::json!({ "schema_version": 1, "asset_catalog_version": CATALOG_VERSION, "coordinate_frame": frame, "instances": instances }),
+        )
+        .unwrap()
     }
 
     fn inst(id: &str, ordinal: i32, position: [f32; 3]) -> serde_json::Value {
@@ -385,7 +395,7 @@ mod tests {
     #[test]
     fn batches_one_per_catalog_id_sorted_by_floor() {
         let bytes = doc(
-            None,
+            Y_UP,
             serde_json::json!([
                 inst("bench", 1, [1.0, 5.0, 0.0]),
                 inst("column_round", 0, [0.0, 0.0, 0.0]),
@@ -410,7 +420,7 @@ mod tests {
     fn local_z_up_frame_is_converted() {
         let mut one = inst("ticket_machine", 0, [10.0, 20.0, 0.25]);
         one["scale"] = serde_json::json!([1.0, 2.0, 3.0]);
-        let props = PropInstances::parse("i", &doc(Some("local_z_up_m"), serde_json::json!([one])), &floors(), None).unwrap();
+        let props = PropInstances::parse("i", &doc("local_z_up_m", serde_json::json!([one])), &floors(), None).unwrap();
         let i = &props.batches[0].instances[0];
         assert_eq!(i.position, vec3(10.0, 0.25, -20.0));
         assert_eq!(i.scale, [1.0, 3.0, 2.0]);
@@ -419,13 +429,47 @@ mod tests {
     #[test]
     fn rejects_schema_violations() {
         let parse = |bytes: Vec<u8>, manifest: Option<&str>| PropInstances::parse("i", &bytes, &floors(), manifest);
-        assert!(parse(doc(None, serde_json::json!([inst("vending_machine", 0, [0.0; 3])])), None).is_err());
-        assert!(parse(doc(Some("ecef"), serde_json::json!([])), None).is_err());
-        assert!(parse(doc(None, serde_json::json!([])), Some("other-props-v2")).is_err());
+        assert!(parse(doc(Y_UP, serde_json::json!([])), None).is_ok());
+        assert!(parse(doc(Y_UP, serde_json::json!([inst("vending_machine", 0, [0.0; 3])])), None).is_err());
+        assert!(parse(doc("ecef", serde_json::json!([])), None).is_err());
+        assert!(parse(doc(Y_UP, serde_json::json!([])), Some("other-props-v2")).is_err());
         let mut bad_scale = inst("bench", 0, [0.0; 3]);
         bad_scale["scale"] = serde_json::json!([1.0, 0.0, 1.0]);
-        assert!(parse(doc(None, serde_json::json!([bad_scale])), None).is_err());
-        let bad_version = serde_json::to_vec(&serde_json::json!({ "schema_version": 1, "asset_catalog_version": "Props_V1", "instances": [] })).unwrap();
-        assert!(parse(bad_version, None).is_err());
+        assert!(parse(doc(Y_UP, serde_json::json!([bad_scale])), None).is_err());
+        let versioned = |version: &str| {
+            serde_json::to_vec(&serde_json::json!({ "schema_version": 1, "asset_catalog_version": version, "coordinate_frame": Y_UP, "instances": [] }))
+                .unwrap()
+        };
+        assert!(matches!(parse(versioned("Props_V1"), None), Err(SceneError::Schema { .. })));
+        // Well formed, and the manifest agrees, but not a catalog this build bundles.
+        for manifest in [None, Some("stanavi-props-v2")] {
+            match parse(versioned("stanavi-props-v2"), manifest) {
+                Err(SceneError::UnsupportedCatalog { entry, version }) => assert_eq!((entry.as_str(), version.as_str()), ("i", "stanavi-props-v2")),
+                other => panic!("expected an unsupported catalog, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn coordinate_frame_is_required() {
+        let missing = serde_json::to_vec(&serde_json::json!({ "schema_version": 1, "asset_catalog_version": CATALOG_VERSION, "instances": [] })).unwrap();
+        match PropInstances::parse("i", &missing, &floors(), None) {
+            Err(SceneError::Schema { message, .. }) => assert!(message.contains("coordinate_frame"), "{message}"),
+            other => panic!("expected a schema error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn optional_strings_must_not_be_empty() {
+        for field in ["unit_id", "asset_id", "variant"] {
+            let mut one = inst("bench", 0, [0.0; 3]);
+            one[field] = "x".into();
+            assert!(PropInstances::parse("i", &doc(Y_UP, serde_json::json!([one.clone()])), &floors(), None).is_ok(), "{field}");
+            one[field] = "".into();
+            match PropInstances::parse("i", &doc(Y_UP, serde_json::json!([one])), &floors(), None) {
+                Err(SceneError::Schema { message, .. }) => assert!(message.contains(field), "{message}"),
+                other => panic!("an empty {field} must be rejected, got {other:?}"),
+            }
+        }
     }
 }

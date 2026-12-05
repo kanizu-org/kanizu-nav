@@ -180,6 +180,9 @@ struct Property {
 /// Required extensions that change how buffers are stored, and that this decoder does not read.
 const UNSUPPORTED_COMPRESSION: [&str; 2] = ["KHR_draco_mesh_compression", "KHR_meshopt_compression"];
 const MODE_TRIANGLES: u32 = 4;
+/// The most features one GLB can carry: `_FEATURE_ID_0` lands in a `u16`
+/// vertex field whose top value is [`NO_FEATURE`].
+pub const MAX_FEATURES: usize = NO_FEATURE as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Comp {
@@ -552,22 +555,22 @@ impl<'a> Reader<'a> {
             Some("UINT64") => 8,
             _ => 4,
         };
-        if offsets.len() < (table.count + 1) * width {
-            return Err(self.fail("property table string offsets are truncated"));
-        }
-        let offset = |i: usize| {
-            let b = &offsets[i * width..(i + 1) * width];
-            let mut v = 0u64;
-            for (k, byte) in b.iter().enumerate() {
-                v |= u64::from(*byte) << (8 * k);
-            }
-            v as usize
-        };
+        // `count` comes straight from the file: no arithmetic on it may wrap.
+        let needed = table.count.checked_add(1).and_then(|n| n.checked_mul(width));
+        let offsets = needed.and_then(|n| offsets.get(..n)).ok_or_else(|| self.fail("property table string offsets are truncated"))?;
+        // A `UINT64` offset must not be cut down to a 32-bit `usize`: an offset that
+        // does not fit cannot lie inside the values view either.
+        let mut ends = offsets.chunks_exact(width).map(|b| {
+            let wide = b.iter().rev().fold(0u64, |v, byte| (v << 8) | u64::from(*byte));
+            usize::try_from(wide).map_err(|_| self.fail("property table string exceeds its values view"))
+        });
+        let mut start = ends.next().transpose()?.unwrap_or(0);
         let mut out = Vec::with_capacity(table.count);
-        for i in 0..table.count {
-            let (a, b) = (offset(i), offset(i + 1));
-            let bytes = values.get(a..b).ok_or_else(|| self.fail("property table string exceeds its values view"))?;
+        for end in ends {
+            let end = end?;
+            let bytes = values.get(start..end).ok_or_else(|| self.fail("property table string exceeds its values view"))?;
             out.push(String::from_utf8_lossy(bytes).into_owned().into_boxed_str());
+            start = end;
         }
         Ok(Some(out))
     }
@@ -575,7 +578,7 @@ impl<'a> Reader<'a> {
     fn floats(&self, table: &PropertyTable, name: &str) -> Result<Option<Vec<f32>>, SceneError> {
         let Some(prop) = table.properties.get(name) else { return Ok(None) };
         let (values, _) = self.view_bytes(prop.values)?;
-        if values.len() < table.count * 4 {
+        if table.count.checked_mul(4).is_none_or(|needed| values.len() < needed) {
             return Ok(None);
         }
         Ok(Some(values.chunks_exact(4).take(table.count).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()))
@@ -662,6 +665,10 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
     let mut z_min = None;
     let mut z_max = None;
     if let Some(table) = table {
+        // Checked before a single id is read or invented: the count sizes every table below.
+        if table.count > MAX_FEATURES {
+            return Err(reader.fail(format!("property table declares {} features, more than the {MAX_FEATURES} a vertex can address", table.count)));
+        }
         let ids = reader.strings(table, "kanizuId")?;
         let kinds = reader.strings(table, "kanizuKind")?;
         out.features.ids = ids.unwrap_or_else(|| (0..table.count).map(|i| i.to_string().into_boxed_str()).collect());
@@ -716,12 +723,20 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
         // cutaway draws a single prefix of the index buffer.
         if spans.is_some() {
             let mut merged: Vec<(MaterialClass, DecodedPrimitive)> = Vec::new();
-            for (class, prim) in prims.drain(..) {
+            for (class, mut prim) in prims.drain(..) {
+                // Drop out-of-range triangles while the indices still refer to this
+                // primitive alone: after the fold they would name a neighbour's vertices.
+                prim.indices = prim.triangles().flatten().collect();
                 match merged.last_mut() {
                     Some((last, into)) if last.layer() == class.layer() => {
-                        let base = into.vertices.len() as u32;
-                        into.vertices.extend(prim.vertices);
+                        // Every kept index is below `prim.vertices.len()`, so none can pass `end`.
+                        let base = u32::try_from(into.vertices.len()).ok();
+                        let end = base.zip(u32::try_from(prim.vertices.len()).ok()).and_then(|(base, count)| base.checked_add(count));
+                        let (Some(base), Some(_)) = (base, end) else {
+                            return Err(reader.fail("circulation mesh has more vertices than 32-bit indices can address"));
+                        };
                         into.indices.extend(prim.indices.iter().map(|i| i + base));
+                        into.vertices.extend(prim.vertices);
                     }
                     _ => merged.push((class, prim)),
                 }

@@ -389,3 +389,96 @@ fn legacy_circulation_is_banded_and_shafts_are_sliced_per_storey() {
     assert!(lid >= 2, "a sliced shaft must not be hollow");
     assert!(chunk.vertices.iter().all(|v| v.feature[0] != NO_FEATURE));
 }
+
+/// The triangles of every chunk, as the features of their three corners.
+fn triangle_features(chunks: &[MeshChunk]) -> Vec<[u16; 3]> {
+    chunks.iter().flat_map(|c| c.indices.chunks_exact(3).map(|t| [0, 1, 2].map(|k| c.vertices[usize::from(t[k])].feature[0]))).collect()
+}
+
+#[test]
+fn hostile_indices_never_cross_merged_circulation_primitives() {
+    // Two opaque materials on one node: two primitives that banding folds into one.
+    let mut author = GlbAuthor::new(GlbEncoding::Quantized);
+    author.wide_indices = true;
+    let mut soup = TriSoup::new();
+    soup.feature = author.feature("stairs-matte", "flight");
+    soup.aabb(vec3(0.0, 0.0, -2.0), vec3(6.0, 3.0, 0.0), WALL, WALL, MaterialClass::Matte);
+    soup.feature = author.feature("stairs-paper", "flight");
+    soup.aabb(vec3(10.0, 0.0, -2.0), vec3(16.0, 3.0, 0.0), TILE, TILE, MaterialClass::Paper);
+    author.node(Value::Null, soup);
+    let glb = author.build();
+    let gltf = json_chunk(&glb);
+    let floors = [FloorRef { ordinal: 0, y: 0.0 }, FloorRef { ordinal: 1, y: 6.0 }];
+    let palette = Palette::STA_NAVI;
+    let options = DecodeOptions { banding: Banding::Circulation { floors: &floors }, collect_pick: false, palette: &palette };
+
+    let clean = decode_glb("3d/circulation.glb", &glb, &options).unwrap();
+    let clean_triangles = triangle_features(&clean.parts[0].chunks);
+    assert_eq!(clean_triangles.len(), 24);
+    assert!(clean_triangles.iter().all(|t| t[0] == t[1] && t[1] == t[2]));
+
+    let primitives = gltf["meshes"][0]["primitives"].as_array().unwrap();
+    assert_eq!(primitives.len(), 2);
+    let index_offset = |primitive: usize| {
+        let accessor = &gltf["accessors"][primitives[primitive]["indices"].as_u64().unwrap() as usize];
+        assert_eq!(accessor["componentType"], json!(5125));
+        gltf["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize]["byteOffset"].as_u64().unwrap() as usize
+    };
+    let first_count = gltf["accessors"][primitives[0]["attributes"]["POSITION"].as_u64().unwrap() as usize]["count"].as_u64().unwrap() as u32;
+    let mut bin = bin_chunk(&glb).to_vec();
+    let mut poke = |primitive: usize, index: usize, value: u32| {
+        let at = index_offset(primitive) + index * 4;
+        bin[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    // Out of range for the first primitive, but a valid vertex of the second once the two are merged.
+    poke(0, 1, first_count + 3);
+    // Would wrap (or overflow) when offset by the first primitive's vertex count.
+    poke(1, 4, u32::MAX);
+    poke(1, 8, u32::MAX - first_count + 1);
+
+    let hostile = decode_glb("3d/circulation.glb", &glb_container(&gltf, &bin), &options).expect("hostile indices drop their triangles, nothing else");
+    let triangles = triangle_features(&hostile.parts[0].chunks);
+    assert_eq!(triangles.len(), clean_triangles.len() - 3, "exactly the three poisoned triangles are dropped");
+    assert!(triangles.iter().all(|t| t[0] == t[1] && t[1] == t[2]), "a triangle was fabricated across primitives");
+}
+
+#[test]
+fn oversized_property_tables_are_refused_before_anything_is_allocated() {
+    let glb = sample(GlbEncoding::Quantized).build();
+    let gltf = json_chunk(&glb);
+    let bin = bin_chunk(&glb);
+    let table = |gltf: &mut Value| gltf["extensions"]["EXT_structural_metadata"]["propertyTables"][0].take();
+    let refused = |count: u64, strip_properties: bool| {
+        let mut hostile = gltf.clone();
+        let mut t = table(&mut hostile);
+        t["count"] = json!(count);
+        if strip_properties {
+            t.as_object_mut().unwrap().remove("properties");
+        }
+        hostile["extensions"]["EXT_structural_metadata"]["propertyTables"][0] = t;
+        match decode_glb("3d/floors/1f.glb", &glb_container(&hostile, bin), &DecodeOptions::default()) {
+            Err(SceneError::Glb { entry, reason }) => {
+                assert_eq!(entry, "3d/floors/1f.glb");
+                assert!(reason.contains("property table"), "{reason}");
+            }
+            other => panic!("count {count} (properties stripped: {strip_properties}) must be refused, got {:?}", other.map(|d| d.features.len())),
+        }
+    };
+    for strip_properties in [false, true] {
+        // `(count + 1) * width` overflows; with no strings the decoder would invent `count` ids.
+        refused(u64::MAX, strip_properties);
+        refused(500_000_000, strip_properties);
+        // One past what a `u16` feature id can address (`0xffff` is "no feature").
+        refused(65_536, strip_properties);
+    }
+    // The largest table a vertex can address is still read (and found truncated, not oversized).
+    let mut largest = gltf.clone();
+    largest["extensions"]["EXT_structural_metadata"]["propertyTables"][0]["count"] = json!(65_535);
+    match decode_glb("x.glb", &glb_container(&largest, bin), &DecodeOptions::default()) {
+        Err(SceneError::Glb { reason, .. }) => assert!(reason.contains("truncated"), "{reason}"),
+        other => panic!("expected truncated offsets, got {:?}", other.map(|d| d.features.len())),
+    }
+    let mut unnamed = largest;
+    unnamed["extensions"]["EXT_structural_metadata"]["propertyTables"][0].as_object_mut().unwrap().remove("properties");
+    assert_eq!(decode_glb("x.glb", &glb_container(&unnamed, bin), &DecodeOptions::default()).unwrap().features.len(), 65_535);
+}

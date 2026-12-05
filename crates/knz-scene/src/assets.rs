@@ -17,10 +17,10 @@ use crate::error::SceneError;
 use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, PickSoup};
 use crate::labels::{tier_of, LabelKind, LabelSource, SlabMask};
 use crate::math::{vec3, Aabb, Vec3};
-use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS};
+use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
 use crate::palette::Palette;
 use crate::pick::PickIndex;
-use crate::props::{PropCatalog, PropInstances};
+use crate::props::{PropCatalog, PropInstances, CATALOG_VERSION};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SceneOptions {
@@ -125,6 +125,25 @@ struct EntriesV12 {
     prop_instances: Option<String>,
 }
 
+/// Appends the feature table of the fallback GLB to the spec's and renumbers
+/// the fallback's vertices to match. Features past what a `u16` id can
+/// address lose their id ([`NO_FEATURE`]); returns how many did.
+fn append_fallback_features(features: &mut FeatureTable, mut fallback: FeatureTable, chunks: &mut [MeshChunk]) -> usize {
+    let offset = features.len();
+    let room = usize::from(NO_FEATURE).saturating_sub(offset);
+    let dropped = fallback.len().saturating_sub(room);
+    for vertex in chunks.iter_mut().flat_map(|c| &mut c.vertices) {
+        let feature = &mut vertex.feature[0];
+        if *feature != NO_FEATURE {
+            *feature = if usize::from(*feature) < room { *feature + offset as u16 } else { NO_FEATURE };
+        }
+    }
+    fallback.kinds.resize(fallback.ids.len(), Default::default());
+    features.ids.extend(fallback.ids.into_iter().take(room));
+    features.kinds.extend(fallback.kinds.into_iter().take(room));
+    dropped
+}
+
 /// Runs `job(0..count)`, on a small thread pool when `parallel` is set.
 fn run_jobs<T: Send>(count: usize, parallel: bool, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -175,7 +194,8 @@ impl SceneAssets {
         let palette = &options.palette;
         let mut warnings = Vec::new();
 
-        let v12: ManifestV12 = serde_json::from_slice(&pkg.read_text_entry("manifest.json")?).unwrap_or_default();
+        let v12: ManifestV12 =
+            serde_json::from_slice(&pkg.read_text_entry("manifest.json")?).map_err(|e| SceneError::schema("manifest.json", format!("v1.2 fields: {e}")))?;
 
         // Storeys with a mesh, bottom-up.
         let mut floors: Vec<FloorAsset> = levels
@@ -296,9 +316,14 @@ impl SceneAssets {
             if synth.delegated_to_fallback > 0 && v12.entries.circulation_fallback_glb.is_none() {
                 warnings.push(format!("{} irregular stair(s) have no circulation_fallback_glb", synth.delegated_to_fallback));
             }
-            // Fallback GLB chunks (decoded above) keep their own feature ids; the spec's table wins.
+            // The spec's features keep their ids; the fallback GLB's (decoded above) follow them.
+            let mut features = synth.features;
+            let dropped = append_fallback_features(&mut features, std::mem::take(&mut circulation_features), &mut circulation_chunks);
+            if dropped > 0 {
+                warnings.push(format!("{dropped} circulation_fallback_glb feature(s) exceed the feature id range"));
+            }
             circulation_chunks.splice(0..0, synth.chunks);
-            circulation_features = synth.features;
+            circulation_features = features;
             circulation_source = CirculationSource::ParametricSpec;
         }
         let circulation = meshes.len() as u32..(meshes.len() + circulation_chunks.len()) as u32;
@@ -306,7 +331,14 @@ impl SceneAssets {
 
         let (props, prop_catalog) = match v12.entries.prop_instances.as_deref() {
             Some(path) => {
-                let props = PropInstances::parse(path, &pkg.read_text_entry(path)?, &floor_refs, v12.asset_catalog_version.as_deref())?;
+                // The manifest names the app-bundled catalog the placements are drawn from.
+                let Some(version) = v12.asset_catalog_version.as_deref() else {
+                    return Err(SceneError::schema("manifest.json", "asset_catalog_version: required when entries.prop_instances is present"));
+                };
+                if version != CATALOG_VERSION {
+                    return Err(SceneError::UnsupportedCatalog { entry: "manifest.json".to_owned(), version: version.to_owned() });
+                }
+                let props = PropInstances::parse(path, &pkg.read_text_entry(path)?, &floor_refs, Some(version))?;
                 (props, Some(PropCatalog::stanavi_v1(palette)))
             }
             None => (PropInstances::default(), None),

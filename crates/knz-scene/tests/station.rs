@@ -10,7 +10,7 @@ use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
 use knz_scene::route::PinKind;
 use knz_scene::scene::{FloorState, NO_HIGHLIGHT};
-use knz_scene::testkit::{nodes, open_station, plan_route, StationOptions, UNIT_TICKET_OFFICE};
+use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_TICKET_OFFICE};
 use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
 
 const B1: usize = 0;
@@ -126,6 +126,117 @@ fn legacy_station_reads_the_baked_circulation() {
     assert_eq!(assets.floors.len(), 4);
     let bands: Vec<(f32, f32)> = assets.meshes[assets.circulation.start as usize].groups.iter().filter_map(|g| g.band).map(|b| (b.lo_y, b.hi_y)).collect();
     assert!(bands.contains(&(-6.0, 0.0)) && bands.contains(&(6.0, 11.0)) && bands.contains(&(11.0, 11.0)), "{bands:?}");
+}
+
+/// The v1.2 station with its manifest and members edited before it is packed.
+fn edited_station(edit: impl FnOnce(&mut knz_core::testkit::Fixture)) -> Result<SceneAssets, knz_scene::SceneError> {
+    let mut fixture = synthetic_station(&StationOptions::v1_2());
+    edit(&mut fixture);
+    let pkg = knz_core::LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("edited station opens");
+    SceneAssets::from_package(&pkg, &SceneOptions::default())
+}
+
+#[test]
+fn fallback_glb_features_survive_next_to_the_parametric_spec() {
+    use knz_scene::glb::FeatureKind;
+    use knz_scene::math::vec3;
+    use knz_scene::mesh::{MaterialClass, TriSoup, NO_FEATURE};
+
+    let spec_only = assets(&StationOptions::v1_2());
+    let spec_features = spec_only.circulation_features.len();
+    assert!(spec_features >= 9);
+
+    // An irregular stair the spec cannot describe, baked far east of everything else.
+    let mut author = GlbAuthor::new(GlbEncoding::Quantized);
+    let mut soup = TriSoup::new();
+    soup.feature = author.feature("stairs-odd", "flight");
+    soup.aabb(vec3(300.0, 0.0, -4.0), vec3(306.0, 3.0, 0.0), [200, 40, 30, 255], [200, 40, 30, 255], MaterialClass::Matte);
+    soup.feature = author.feature("ev-odd", "shaft");
+    soup.aabb(vec3(320.0, 0.0, -4.0), vec3(324.0, 3.0, 0.0), [200, 40, 30, 255], [200, 40, 30, 255], MaterialClass::Matte);
+    // A stray vertex colour-only piece with no feature keeps "no feature".
+    soup.feature = NO_FEATURE;
+    soup.aabb(vec3(340.0, 0.0, -4.0), vec3(344.0, 3.0, 0.0), [200, 40, 30, 255], [200, 40, 30, 255], MaterialClass::Matte);
+    author.node(serde_json::Value::Null, soup);
+    let fallback = author.build();
+
+    let assets = edited_station(|fixture| {
+        fixture.manifest["entries"]["circulation_fallback_glb"] = "3d/circulation_fallback.glb".into();
+        fixture.blobs.push(("3d/circulation_fallback.glb".to_owned(), fallback));
+    })
+    .expect("scene assets");
+    assert!(assets.warnings.is_empty(), "{:?}", assets.warnings);
+    assert_eq!(assets.circulation_source, CirculationSource::ParametricSpec);
+
+    // The spec's ids keep their slots; the fallback's follow them.
+    let features = &assets.circulation_features;
+    assert_eq!(features.len(), spec_features + 2);
+    for f in 0..spec_features as u32 {
+        assert_eq!((features.id(f), features.kind(f)), (spec_only.circulation_features.id(f), spec_only.circulation_features.kind(f)));
+    }
+    let (odd, shaft) = (features.find("stairs-odd").unwrap(), features.find("ev-odd").unwrap());
+    assert_eq!((odd as usize, shaft as usize), (spec_features, spec_features + 1));
+    assert_eq!((features.kind(odd), features.kind(shaft)), (FeatureKind::Flight, FeatureKind::Shaft));
+
+    // Every circulation vertex still names its own asset.
+    let mut seen = [0usize; 3];
+    for chunk in &assets.meshes[assets.circulation.start as usize..assets.circulation.end as usize] {
+        for (i, v) in chunk.vertices.iter().enumerate() {
+            let x = chunk.world_position(i).x;
+            let expected = [(299.0..307.0, odd as u16), (319.0..325.0, shaft as u16), (339.0..345.0, NO_FEATURE)]
+                .into_iter()
+                .enumerate()
+                .find(|(_, (span, _))| span.contains(&x));
+            match expected {
+                Some((k, (_, feature))) => {
+                    assert_eq!(v.feature[0], feature, "fallback vertex at x = {x}");
+                    seen[k] += 1;
+                }
+                None => assert!(usize::from(v.feature[0]) < spec_features, "spec vertex at x = {x} has feature {}", v.feature[0]),
+            }
+        }
+    }
+    assert!(seen.iter().all(|&n| n >= 8), "{seen:?}");
+}
+
+#[test]
+fn prop_instances_need_the_supported_catalog_named_by_the_manifest() {
+    use knz_scene::SceneError;
+    let instances = |fixture: &mut knz_core::testkit::Fixture, version: &str| {
+        let (_, bytes) = fixture.texts.iter_mut().find(|(path, _)| path == "3d/instances.json").expect("instances member");
+        let mut json: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        json["asset_catalog_version"] = version.into();
+        *bytes = serde_json::to_vec(&json).unwrap();
+    };
+    assert!(edited_station(|_| {}).is_ok());
+
+    // `entries.prop_instances` without the top-level catalog version.
+    match edited_station(|f| drop(f.manifest.as_object_mut().unwrap().remove("asset_catalog_version"))) {
+        Err(SceneError::Schema { entry, message }) => assert!(entry == "manifest.json" && message.contains("asset_catalog_version"), "{entry}: {message}"),
+        other => panic!("a missing manifest catalog version must be a schema error, got {:?}", other.map(|_| ())),
+    }
+    // A catalog this build does not bundle, even when manifest and instances agree on it.
+    let v2 = edited_station(|f| {
+        f.manifest["asset_catalog_version"] = "stanavi-props-v2".into();
+        instances(f, "stanavi-props-v2");
+    });
+    match v2 {
+        Err(SceneError::UnsupportedCatalog { entry, version }) => assert_eq!((entry.as_str(), version.as_str()), ("manifest.json", "stanavi-props-v2")),
+        other => panic!("an unknown catalog must be refused, got {:?}", other.map(|_| ())),
+    }
+    // The manifest names the supported catalog but the placements come from another.
+    match edited_station(|f| instances(f, "stanavi-props-v2")) {
+        Err(SceneError::Schema { entry, message }) => assert!(entry == "3d/instances.json" && message.contains("differs"), "{entry}: {message}"),
+        other => panic!("a catalog mismatch must be a schema error, got {:?}", other.map(|_| ())),
+    }
+    // Malformed v1.2 fields are reported, not read as "this package has no v1.2 content".
+    for edit in [(|f| f.manifest["asset_catalog_version"] = 7.into()) as fn(&mut knz_core::testkit::Fixture), |f| {
+        f.manifest["entries"]["circulation_spec"] = serde_json::json!(["3d/circulation_spec.json"])
+    }] {
+        match edited_station(edit) {
+            Err(SceneError::Schema { entry, .. }) => assert_eq!(entry, "manifest.json"),
+            other => panic!("a malformed manifest field must be a schema error, got {:?}", other.map(|_| ())),
+        }
+    }
 }
 
 #[test]

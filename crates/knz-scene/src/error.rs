@@ -14,6 +14,8 @@ pub enum SceneError {
     UnsupportedExtension { entry: String, extension: String },
     /// A v1.2 JSON member (`circulation_spec`, `instances`) violates its schema.
     Schema { entry: String, message: String },
+    /// The package's props come from an asset catalog this build does not bundle.
+    UnsupportedCatalog { entry: String, version: String },
 }
 
 impl SceneError {
@@ -33,6 +35,7 @@ impl fmt::Display for SceneError {
             Self::Glb { entry, reason } => write!(f, "{entry}: invalid GLB: {reason}"),
             Self::UnsupportedExtension { entry, extension } => write!(f, "{entry}: requires unsupported glTF extension {extension}"),
             Self::Schema { entry, message } => write!(f, "{entry}: {message}"),
+            Self::UnsupportedCatalog { entry, version } => write!(f, "{entry}: unsupported asset catalog {version}"),
         }
     }
 }

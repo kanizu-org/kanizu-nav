@@ -28,6 +28,9 @@ pub const MIN_TILT_3D: f32 = 0.12;
 pub const MIN_SPAN_M: f32 = 14.0;
 /// Vertical field of view of the perspective lens.
 pub const FOV_Y_RAD: f32 = 34.0 * std::f32::consts::PI / 180.0;
+/// A pick ray falling less steeply than this (sine of its angle to the
+/// focus plane, ~1°) has no usable intersection with it.
+const GRAZING_SLOPE: f32 = 0.02;
 /// Spring stiffness (rad/s): ~0.45 s to settle.
 const OMEGA: f32 = 9.0;
 
@@ -347,20 +350,49 @@ impl Camera {
         self.vel.n = 0.0;
     }
 
+    /// Where the pick ray through pixel `(px, py)` meets the focus plane, as
+    /// `(east, north)`. `None` when the ray runs along the plane or away from
+    /// it (a cursor at or above the horizon).
+    fn focus_plane_point(&self, px: f32, py: f32) -> Option<[f32; 2]> {
+        // Zoom and pan slide the rig along the focus plane, so the explosion factor cancels out.
+        let ray = self.snapshot(1.0).screen_ray(px, py);
+        let fall = -ray.dir.y;
+        let hit = ray.at((ray.origin.y - self.cur.y_m) / fall);
+        // False for a NaN slope too.
+        let steep = fall > GRAZING_SLOPE * ray.dir.length();
+        (steep && hit.x.is_finite() && hit.z.is_finite()).then_some([hit.x, -hit.z])
+    }
+
     /// Direct manipulation: zoom by `factor` (`< 1` zooms in) keeping the
-    /// ground point under pixel `(px, py)` fixed.
+    /// focus-plane point under pixel `(px, py)` fixed, whatever the lens.
     pub fn zoom_about(&mut self, factor: f32, px: f32, py: f32) {
         let before = self.cur.span;
         let after = self.clamp_span(before * factor);
         if after == before {
             return;
         }
-        let (ox, oy) = (px - self.viewport[0] * 0.5, py - self.viewport[1] * 0.5);
-        let k = 1.0 - after / before;
+        let pinned = self.focus_plane_point(px, py);
         self.cur.span = after;
         self.goal.span = after;
         self.vel.span = 0.0;
-        self.pan_pixels(-ox * k * (before / after), -oy * k * (before / after));
+        match pinned.zip(self.focus_plane_point(px, py)) {
+            // Sliding the rig by the drift puts the same point back under the cursor, exactly.
+            Some((was, now)) => {
+                self.goal.x = self.cur.x + was[0] - now[0];
+                self.goal.n = self.cur.n + was[1] - now[1];
+                self.clamp_target();
+                self.cur.x = self.goal.x;
+                self.cur.n = self.goal.n;
+                self.vel.x = 0.0;
+                self.vel.n = 0.0;
+            }
+            // No point to hold on to: scale about the cursor as a plan would.
+            None => {
+                let (ox, oy) = (px - self.viewport[0] * 0.5, py - self.viewport[1] * 0.5);
+                let k = 1.0 - after / before;
+                self.pan_pixels(-ox * k * (before / after), -oy * k * (before / after));
+            }
+        }
     }
 
     /// Animated zoom about the focus point.
@@ -536,6 +568,41 @@ mod tests {
         assert!((camera.rig().span - 50.0).abs() < 1e-3);
         camera.zoom_about(1e-6, 400.0, 300.0);
         assert_eq!(camera.rig().span, MIN_SPAN_M);
+    }
+
+    #[test]
+    fn zoom_pins_the_focus_plane_point_under_an_off_centre_cursor_in_perspective() {
+        let mut camera = Camera::new(800, 600);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.fly_to(Some(4.0), Some(-6.0), Some(5.0), Some(100.0), None, None);
+        camera.snap();
+        assert!((camera.rig().lens - 1.0).abs() < 1e-6 && (camera.rig().tilt - TILT_3D).abs() < 1e-6);
+        // Up and to the right of the centre, where perspective foreshortens most.
+        let (px, py) = (640.0, 130.0);
+        let ray = camera.snapshot(1.0).screen_ray(px, py);
+        let pinned = ray.at((5.0 - ray.origin.y) / ray.dir.y);
+        camera.zoom_about(0.5, px, py);
+        assert!((camera.rig().span - 50.0).abs() < 1e-3);
+        let after = camera.snapshot(1.0).project(pinned);
+        assert!((after.x - px).abs() < 0.25 && (after.y - py).abs() < 0.25, "the cursor point drifted to {after:?}");
+        // And back out again, mid-way through the lens blend.
+        camera.set_mode(ViewMode::Plan2d);
+        for _ in 0..8 {
+            camera.tick(1.0 / 60.0);
+        }
+        let ray = camera.snapshot(1.0).screen_ray(px, py);
+        let pinned = ray.at((5.0 - ray.origin.y) / ray.dir.y);
+        camera.zoom_about(2.0, px, py);
+        let after = camera.snapshot(1.0).project(pinned);
+        assert!((after.x - px).abs() < 0.25 && (after.y - py).abs() < 0.25, "the cursor point drifted to {after:?}");
+        // A cursor above the horizon has no focus-plane point: the zoom still lands, nothing blows up.
+        let mut grazing = Camera::new(800, 600);
+        grazing.set_mode(ViewMode::Oblique3d);
+        grazing.fly_to(None, None, None, Some(100.0), None, Some(MAX_TILT));
+        grazing.snap();
+        grazing.zoom_about(0.5, 400.0, -4000.0);
+        let rig = grazing.rig();
+        assert!((rig.span - 50.0).abs() < 1e-3 && rig.x.is_finite() && rig.n.is_finite());
     }
 
     #[test]

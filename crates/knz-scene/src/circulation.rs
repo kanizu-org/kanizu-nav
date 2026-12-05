@@ -177,9 +177,20 @@ impl CirculationSpec {
                 Err(SceneError::schema(entry, format!("{what} {id:?}: ring needs at least 3 finite vertices")))
             }
         };
+        // Optional strings are `minLength: 1` too: absent is fine, `""` is not.
+        let check_optional = |what: &str, id: &str, field: &str, value: &Option<String>| -> Result<(), SceneError> {
+            match value.as_deref() {
+                Some("") => Err(SceneError::schema(entry, format!("{what} {id:?}: {field} must not be empty when present"))),
+                _ => Ok(()),
+            }
+        };
         for s in &spec.stairs {
             if s.asset_id.is_empty() {
                 return fail("stairs: asset_id must not be empty".into());
+            }
+            check_optional("stairs", &s.asset_id, "unit_id", &s.unit_id)?;
+            if let Some(ring) = &s.outline_ring {
+                check_ring("stairs", &s.asset_id, ring)?;
             }
             for run in &s.runs {
                 check_obb("stairs", &s.asset_id, &run.obb, [run.z0, run.z1])?;
@@ -198,19 +209,25 @@ impl CirculationSpec {
             if e.asset_id.is_empty() {
                 return fail("escalators: asset_id must not be empty".into());
             }
+            check_optional("escalators", &e.asset_id, "unit_id", &e.unit_id)?;
             check_obb("escalators", &e.asset_id, &e.obb, [e.z0, e.z1])?;
         }
         for r in &spec.ramps {
             if r.asset_id.is_empty() {
                 return fail("ramps: asset_id must not be empty".into());
             }
+            check_optional("ramps", &r.asset_id, "unit_id", &r.unit_id)?;
             check_obb("ramps", &r.asset_id, &r.obb, [r.z0, r.z1])?;
         }
         for e in &spec.elevators {
             if e.asset_id.is_empty() {
                 return fail("elevators: asset_id must not be empty".into());
             }
+            check_optional("elevators", &e.asset_id, "unit_id", &e.unit_id)?;
             check_ring("elevators", &e.asset_id, &e.footprint_ring)?;
+            for stop in &e.stops {
+                check_optional("elevators", &e.asset_id, "stops[].level_id", &stop.level_id)?;
+            }
             if e.stops.is_empty() {
                 return fail(format!("elevators {:?}: at least one stop is required", e.asset_id));
             }
@@ -625,6 +642,48 @@ mod tests {
         let mut missing = empty();
         missing.as_object_mut().unwrap().remove("ramps");
         assert!(parse(missing).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_outline_rings_and_empty_optional_strings() {
+        let parse = |v: serde_json::Value| CirculationSpec::parse("spec", &serde_json::to_vec(&v).unwrap());
+        let rejected = |v: serde_json::Value, needle: &str| match parse(v) {
+            Err(SceneError::Schema { message, .. }) => assert!(message.contains(needle), "{message}"),
+            other => panic!("expected a schema error naming {needle}, got {other:?}"),
+        };
+        let obb = serde_json::json!({ "center": [0, 0], "u": [1, 0], "v": [0, 1], "hu": 3, "hv": 1 });
+        let stair = serde_json::json!({ "asset_id": "st", "unit_id": "unit-st", "kind": "irregular", "from_floor": 0, "to_floor": 1, "runs": [], "landings": [], "outline_ring": [[0, 0], [1, 0], [1, 1]] });
+        let escalator =
+            serde_json::json!({ "asset_id": "esc", "unit_id": "unit-esc", "from_floor": 0, "to_floor": 1, "obb": obb, "z0": 0, "z1": 5, "direction": "up" });
+        let ramp = serde_json::json!({ "asset_id": "ramp", "unit_id": "unit-ramp", "from_floor": 0, "to_floor": 1, "obb": obb, "z0": 0, "z1": 1 });
+        let elevator = serde_json::json!({ "asset_id": "ev", "unit_id": "unit-ev", "footprint_ring": [[0, 0], [2, 0], [2, 2]], "z_min": 0, "z_max": 5, "stops": [{ "floor_ordinal": 0, "level_id": "level-1f", "z_m": 0, "door_sides": [] }] });
+        let with = |key: &str, item: &serde_json::Value| {
+            let mut json = empty();
+            json[key] = serde_json::json!([item]);
+            json
+        };
+        let all = [("stairs", &stair), ("escalators", &escalator), ("ramps", &ramp), ("elevators", &elevator)];
+        for (key, item) in all {
+            assert!(parse(with(key, item)).is_ok(), "{key}");
+            let mut unnamed = item.clone();
+            unnamed["unit_id"] = "".into();
+            rejected(with(key, &unnamed), "unit_id");
+            // Leaving the optional string out altogether stays valid.
+            unnamed.as_object_mut().unwrap().remove("unit_id");
+            assert!(parse(with(key, &unnamed)).is_ok(), "{key}");
+        }
+        let mut stop = elevator.clone();
+        stop["stops"][0]["level_id"] = "".into();
+        rejected(with("elevators", &stop), "level_id");
+
+        for ring in [serde_json::json!([[0, 0], [1, 0]]), serde_json::json!([]), serde_json::json!([[0, 0], [1, 0], [1.0e39, 1]])] {
+            let mut open = stair.clone();
+            open["outline_ring"] = ring;
+            rejected(with("stairs", &open), "ring");
+        }
+        let mut no_outline = stair;
+        no_outline.as_object_mut().unwrap().remove("outline_ring");
+        assert!(parse(with("stairs", &no_outline)).is_ok());
     }
 
     #[test]

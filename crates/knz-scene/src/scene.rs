@@ -17,7 +17,7 @@ use knz_core::package::levels::LevelIdx;
 
 use crate::assets::SceneAssets;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode};
-use crate::labels::{project_labels, LabelAnchor, LabelOptions, Occluder};
+use crate::labels::{project_labels_where, LabelAnchor, LabelKind, LabelOptions, Occluder};
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
 use crate::palette::LightRig;
@@ -706,13 +706,66 @@ impl Scene {
         let floors = &self.assets.floors;
         let slabs: Vec<Occluder<'_>> =
             floors.iter().enumerate().filter(|(i, _)| self.is_floor_shown(*i)).map(|(_, f)| Occluder { mask: &f.slab, y: f.y * k }).collect();
-        let mut anchors =
-            project_labels(&self.assets.labels, &camera, |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)), &slabs, options);
-        if self.camera.mode() == ViewMode::Plan2d {
-            for anchor in anchors.iter_mut().filter(|a| matches!(a.kind, crate::labels::LabelKind::Floor(_))) {
-                anchor.visible = false;
-            }
-        }
-        anchors
+        // Left out before the collision pass: a tag that is not drawn must not claim the corner it sits on.
+        let floor_tags = self.camera.mode() == ViewMode::Oblique3d;
+        project_labels_where(
+            &self.assets.labels,
+            &camera,
+            |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
+            &slabs,
+            options,
+            |source| floor_tags || !matches!(source.kind, LabelKind::Floor(_)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::FloorAsset;
+    use crate::glb::FeatureTable;
+    use crate::labels::{LabelSource, SlabMask};
+
+    /// One 80 × 60 m storey with its floor tag at the south-west corner and a
+    /// landmark POI at the very same spot.
+    fn corner_scene() -> Scene {
+        let bounds = Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 3.0, 30.0) };
+        let corner = vec3(bounds.min.x, 0.0, bounds.max.z);
+        let floor = FloorAsset {
+            group: 0,
+            level: 0,
+            levels: vec![0],
+            short_name: "1F".to_owned(),
+            ordinal: 0,
+            y: 0.0,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds,
+            slab: SlabMask::default(),
+        };
+        let labels = vec![
+            LabelSource { kind: LabelKind::Poi(0), position: corner, floor: 0, tier: 0, priority: 1.0 },
+            LabelSource { kind: LabelKind::Floor(0), position: corner, floor: 0, tier: 0, priority: 1.0e6 },
+        ];
+        Scene::new(Arc::new(SceneAssets { floors: vec![floor], labels, bounds, ..SceneAssets::default() }), 1280, 800)
+    }
+
+    #[test]
+    fn plan_floor_tags_reserve_no_collision_box() {
+        let mut scene = corner_scene();
+        assert_eq!(scene.mode(), ViewMode::Plan2d);
+        let anchors = scene.labels(&LabelOptions::default());
+        let (poi, tag) = (anchors[0], anchors[1]);
+        assert!((poi.x - tag.x).abs() < 0.01 && (poi.y - tag.y).abs() < 0.01, "both anchors sit on the corner");
+        assert!(poi.x > 0.0 && poi.x < 1280.0 && poi.y > 0.0 && poi.y < 800.0, "{poi:?}");
+        assert!(!tag.visible, "floor tags belong to the stacked 3D view");
+        assert!(poi.visible, "a hidden floor tag must not suppress the POI label under it");
+        // In 3D the tag is drawn, and out-prioritises the POI it shares a corner with.
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.frame_station();
+        scene.settle();
+        let anchors = scene.labels(&LabelOptions::default());
+        assert!(anchors[1].visible && !anchors[0].visible, "{anchors:?}");
     }
 }
