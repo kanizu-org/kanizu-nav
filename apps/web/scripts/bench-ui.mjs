@@ -128,7 +128,19 @@ function parseArgs(argv) {
     try {
       st = fs.statSync(file);
     } catch {}
-    if (st?.isDirectory()) throw new Error(`${flag} ${file} is a directory; pass a file path`);
+    if (st?.isDirectory() || /[\\/]$/.test(file)) throw new Error(`${flag} ${file} is a directory; pass a file path`);
+    // The nearest existing ancestor must be a directory, or the write fails after the whole run.
+    for (let dir = path.dirname(path.resolve(file)); ; dir = path.dirname(dir)) {
+      let ancestor = null;
+      try {
+        ancestor = fs.statSync(dir);
+      } catch {}
+      if (ancestor) {
+        if (!ancestor.isDirectory()) throw new Error(`${flag} ${file}: ${dir} is not a directory`);
+        break;
+      }
+      if (path.dirname(dir) === dir) break;
+    }
   }
   if (!Number.isFinite(o.timeout) || o.timeout <= 0) throw new Error('--timeout must be a positive number of milliseconds');
   if (!o.url) o.start = true;
@@ -397,11 +409,16 @@ async function toggleView(page, to) {
 }
 
 /** Which view the map shows now, or null when the target has no 2D/3D control. */
-/** Guidance progress as a number (scrubber value, else the "i/n" step counter), or null when neither is shown. */
+/**
+ * Guidance progress as a number, or null when none is shown: the scrubber value (main), the
+ * read-only progress bar's aria-valuenow (#19 auto-walk), else the "i/n" step counter.
+ */
 const walkProgress = (page) =>
   page.evaluate(() => {
     const r = document.querySelector('.sn-scrubber__input, input[type="range"][aria-label="Route progress"], input[type="range"][aria-label="経路の進み具合"]');
     if (r) return Number(r.value);
+    const bar = document.querySelector('.sn-nav-progress[role="progressbar"]');
+    if (bar?.hasAttribute('aria-valuenow')) return Number(bar.getAttribute('aria-valuenow'));
     for (const el of document.querySelectorAll('.sn-sub')) {
       const m = /^(\d+)\/(\d+)$/.exec(el.textContent?.trim() ?? '');
       if (m) return Number(m[1]);
@@ -1152,9 +1169,13 @@ const SCENARIOS = [
         const p0 = await canvasPoint(page, 0.25, 0.3);
         if (!p0) throw new Error('no exposed canvas area to orbit');
         const { x, y } = p0;
+        let detentFrom = null;
         if (hasSheet) {
-          await grab.focus();
-          await page.keyboard.press('ArrowDown'); // start a spring, then orbit through it
+          // The handle (inside .sn-sheet__grab) owns tabIndex and the detent keys; start a spring
+          // with the key that can move from the current detent, then orbit through it.
+          detentFrom = await page.locator('.sn-sheet').getAttribute('data-detent');
+          await page.locator('.sn-sheet__handle').focus();
+          await page.keyboard.press(detentFrom === 'peek' ? 'ArrowUp' : 'ArrowDown');
         } else {
           const c = await find(page.getByRole('button', { name: RX.collapse }), 800);
           if (c) await c.click();
@@ -1172,13 +1193,16 @@ const SCENARIOS = [
           if (e) await e.click();
           return 'orbit + zoom while the sidebar collapsed';
         }
+        const detentTo = await page.locator('.sn-sheet').getAttribute('data-detent');
+        if (detentTo === detentFrom) throw new Error(`handle key did not move the sheet (still "${detentTo}")`);
+        const sheet = `sheet ${detentFrom} → ${detentTo}`;
         const compass = page.locator('.sn-compass');
         if (await compass.count()) {
           const hidden = await compass.getAttribute('data-hidden');
           if (hidden === 'true') throw new Error('bearing unchanged after the orbit drag (compass still hidden)');
-          return 'bearing changed (compass shown)';
+          return `${sheet}; bearing changed (compass shown)`;
         }
-        return 'orbit drag completed';
+        return `${sheet}; orbit drag completed`;
       });
     },
   },
@@ -1190,6 +1214,13 @@ const SCENARIOS = [
       const bundles = dir ? fs.readdirSync(dir).filter((f) => /^[a-z0-9][a-z0-9._-]*\.knznav$/.test(f) && fs.statSync(path.join(dir, f)).isFile()).sort() : [];
       if (dir && !bundles.length) s.note(`--bundles-dir has no *.knznav files; using the synthetic fallback`);
       if (bundles.length) {
+        const slugs = bundles.map((f) => f.slice(0, -7));
+        // Bundle bodies the page actually received, and the ones whose request the page aborted.
+        const served = [];
+        const aborted = [];
+        const failed = new Set();
+        // While set, the response for `hold.slug` waits on `hold.gate`, so a load stays in flight.
+        let hold = null;
         // Serve the local bundles to the page without copying them: the app's own discovery endpoint.
         s.routes = async (ctx) => {
           await ctx.route('**/__demo-bundles/**', async (route) => {
@@ -1199,33 +1230,140 @@ const SCENARIOS = [
               return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ bundles: list }) });
             }
             if (!bundles.includes(tail)) return route.fulfill({ status: 404, body: '' });
-            return route.fulfill({ status: 200, contentType: 'application/octet-stream', body: fs.readFileSync(path.join(dir, tail)) });
+            const slug = tail.slice(0, -7);
+            if (hold?.slug === slug) {
+              hold.entered();
+              await hold.gate;
+            }
+            // Fulfilling a request the page already aborted is a silent no-op, so check first.
+            if (failed.has(route.request())) return route.abort().catch(() => {});
+            await route.fulfill({ status: 200, contentType: 'application/octet-stream', body: fs.readFileSync(path.join(dir, tail)) });
+            served.push(slug);
           });
         };
         const page = await s.open();
-        await s.check(`switch between ${bundles.length} local bundles with mid-flight cancels`, async () => {
-          const menu = await find(page.getByRole('button', { name: RX.menu }), 1500);
+        page.on('requestfailed', (r) => {
+          const m = /\/__demo-bundles\/([^/?#]+)\.knznav/.exec(decodeURIComponent(r.url()));
+          if (!m) return;
+          failed.add(r);
+          aborted.push(m[1]);
+        });
+        const menu = await find(page.getByRole('button', { name: RX.menu }), 1500);
+        // Scoped to the package list: My Spots reuses .sn-demo-bundle in the same drawer.
+        const items = page.locator('.sn-demo-bundles .sn-demo-bundle');
+        const itemFor = (slug) =>
+          items.filter({ has: page.locator('.sn-demo-bundle__slug', { hasText: new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) });
+        const idle = () => page.waitForFunction(() => !document.querySelector('.sn-demo-bundles .sn-demo-bundle[disabled]'), null, { timeout: 60000 });
+        const openMenu = async () => {
+          await page.getByRole('dialog').first().waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+          await menu.click();
+          if (!(await find(items, 3000))) skip('menu has no demo-package list');
+          await idle(); // #19 auto-loads the first bundle at startup
+        };
+        /** The loaded package: the pressed item (#19), else the last one this check loaded. */
+        let active = null;
+        const activeSlug = async () => {
+          const pressed = page.locator('.sn-demo-bundles .sn-demo-bundle[aria-pressed="true"]');
+          if (await pressed.count()) return (await pressed.first().locator('.sn-demo-bundle__slug').innerText()).trim();
+          return active;
+        };
+        const nextSlug = (cur, after = cur) => {
+          const from = Math.max(0, slugs.indexOf(after));
+          for (let k = 1; k <= slugs.length; k++) {
+            const c = slugs[(from + k) % slugs.length];
+            if (c !== cur) return c;
+          }
+          return null;
+        };
+        /** Loading a package closes the menu and confirms with a toast; wait for both, then interactive. */
+        const awaitLoaded = async (slug, how) => {
+          await page.getByRole('dialog').first().waitFor({ state: 'hidden', timeout: 60000 }).catch(() => {
+            throw new Error(`${slug} via ${how}: menu still open, the load never completed`);
+          });
+          if (!(await find(page.getByText(RX.loaded), 5000))) throw new Error(`${slug} via ${how}: no "loaded" confirmation`);
+          await waitInteractive(page, 60000);
+        };
+
+        await s.check(`3 rounds, each switching to a different package (${bundles.length} bundles)`, async () => {
           if (!menu) skip('no menu');
-          let loads = 0;
+          if (slugs.length < 2) skip('needs at least two bundles to switch between');
+          const trail = [];
           for (let round = 0; round < 3; round++) {
-            await menu.click();
-            const items = page.locator('.sn-demo-bundle:has(.sn-demo-bundle__slug)');
-            if (!(await find(items, 3000))) skip('menu has no demo-package list');
-            const n = await items.count();
-            // Two taps in a row: the second supersedes the first while it is still loading.
-            await items.nth(round % n).click();
-            await items.nth((round + 1) % n).click({ force: true, timeout: 1500 }).catch(() => {});
-            await page.waitForFunction(() => !document.querySelector('.sn-demo-bundle[disabled]'), null, { timeout: 60000 });
-            loads++;
-            await page.keyboard.press('Escape');
-            await waitInteractive(page, 60000);
+            await openMenu();
+            const cur = await activeSlug();
+            const target = nextSlug(cur, trail.at(-1) ?? cur);
+            const btn = itemFor(target).first();
+            if (!(await btn.count())) throw new Error(`package ${target} is not listed`);
+            const n = served.filter((x) => x === target).length;
+            await btn.click(); // a real, enabled click: a failure fails the check
+            await awaitLoaded(target, 'menu');
+            if (served.filter((x) => x === target).length !== n + 1) throw new Error(`round ${round + 1}: ${target} was never fetched`);
+            active = target;
+            trail.push(target);
             await page.waitForTimeout(400);
           }
+          return `${trail.join(' → ')}, each fetched once and loaded`;
+        });
+
+        await s.check('supersede an in-flight package load (last request wins)', async () => {
+          if (!menu) skip('no menu');
+          if (slugs.length < 2) skip('needs at least two bundles');
+          await openMenu();
+          const cur = await activeSlug();
+          const first = nextSlug(cur);
+          const second = nextSlug(first);
+          // Count "loaded" toasts as they mount: visible ones expire, so a snapshot would undercount.
+          await page.evaluate((src) => {
+            const re = new RegExp(src);
+            window.__benchLoaded = 0;
+            window.__benchLoadedObs?.disconnect();
+            window.__benchLoadedObs = new MutationObserver((recs) => {
+              for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1 && re.test(n.textContent ?? '')) window.__benchLoaded++;
+            });
+            window.__benchLoadedObs.observe(document.body, { childList: true, subtree: true });
+          }, RX.loaded.source);
+          let release;
+          const entered = new Promise((r) => (hold = { slug: first, gate: new Promise((g) => (release = g)), entered: r }));
+          try {
+            const servedBefore = served.length;
+            await itemFor(first).first().click();
+            await Promise.race([entered, page.waitForTimeout(10000).then(() => Promise.reject(new Error(`${first} was never requested`)))]);
+            // The package buttons serialize taps while a load runs; the file input does not.
+            const total = await items.count();
+            const disabled = await page.locator('.sn-demo-bundles .sn-demo-bundle[disabled]').count();
+            if (disabled !== total) throw new Error(`only ${disabled}/${total} package buttons disabled while ${first} loads`);
+            await page.locator('input[type="file"]').first().setInputFiles(path.join(dir, `${second}.knznav`));
+            await awaitLoaded(second, 'file input');
+            release();
+            await page.waitForTimeout(1500);
+            if (!aborted.includes(first)) throw new Error(`the superseded ${first} request was not aborted`);
+            if (served.slice(servedBefore).includes(first)) throw new Error(`the superseded ${first} body still reached the page`);
+            const toasts = await page.evaluate(() => {
+              window.__benchLoadedObs.disconnect();
+              return window.__benchLoaded;
+            });
+            if (toasts !== 1) throw new Error(`${toasts} "loaded" confirmations after release; expected only ${second}'s`);
+            active = second;
+            return `${first} held in flight (buttons disabled ${disabled}/${total}), ${second} loaded from file and won; ${first} aborted`;
+          } finally {
+            hold = null;
+            release?.();
+          }
+        });
+
+        await s.check('back to the synthetic station', async () => {
+          if (!menu) skip('no menu');
+          await page.getByRole('dialog').first().waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
           await menu.click();
-          const back = await find(page.getByRole('button', { name: RX.backToSynthetic }), 2000);
-          if (back) await back.click();
+          const back = await find(page.getByRole('button', { name: RX.backToSynthetic }), 3000);
+          if (!back) {
+            await page.keyboard.press('Escape');
+            skip('no "back to synthetic" control');
+          }
+          await back.click();
           await page.keyboard.press('Escape');
-          return `${loads} switch rounds over ${bundles.length} bundles${back ? ', back to synthetic' : ''}`;
+          await waitInteractive(page, 60000);
+          return 'synthetic station interactive';
         });
         await s.check('deep link ?bundle=<slug> cold load', async () => {
           await s.segment();
@@ -1472,6 +1610,11 @@ async function startServer(o, dir, onSpawn) {
   if (o.server === 'preview' && (o.build || !fs.existsSync(path.join(dir, 'dist', 'index.html')))) {
     log(`building ${path.relative(process.cwd(), dir) || '.'} (vite build)…`);
     const r = spawnSync(process.execPath, [viteJs, 'build', '--logLevel', 'warn'], { cwd: dir, stdio: ['ignore', 'inherit', 'inherit'] });
+    if (r.signal) {
+      // Interrupted, not failed: exit like the shell would (128 + signal number).
+      signalExitCode ??= 128 + (os.constants.signals[r.signal] ?? 0);
+      throw new Error(`vite build terminated by ${r.signal}`);
+    }
     if (r.status !== 0) throw new Error('vite build failed');
   }
   const port = await freePort();

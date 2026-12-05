@@ -196,9 +196,10 @@ Run 20 operations, cycling through these five in order:
 
 **With local bundles** (`--bundles-dir <dir>`, files named `<slug>.knznav`): the runner serves the files to the app's own demo-package endpoint through request interception. Nothing is copied into the repository or the build.
 
-1. Run three rounds. In each round, open the menu and tap two different packages one after the other, so that the second tap supersedes the first while it is still loading. Wait until loading ends.
-2. Go back to the synthetic station.
-3. Cold-load the first bundle through the `?bundle=<slug>` deep link.
+1. Run three rounds. In each round, open the menu and tap a package other than the loaded one. Wait until it loads.
+2. Tap another package and hold its download in flight. While it is held, load a different bundle through the menu's file input. The package buttons are disabled during a load, so they cannot supersede a load themselves; the file input can.
+3. Go back to the synthetic station.
+4. Cold-load the first bundle through the `?bundle=<slug>` deep link.
 
 **Without local bundles** (synthetic fallback):
 
@@ -208,7 +209,8 @@ Run 20 operations, cycling through these five in order:
 
 | Sub-check | Passes when |
 | --- | --- |
-| Package switching | Every load ends, the app becomes interactive, and the last request wins. |
+| Package switching | Each round fetches and loads its package, and the app becomes interactive. Needs two or more bundles. |
+| Supersession | While the first package is held, every package button is disabled. The file load wins, the held request is aborted, its body never reaches the app, and only one "loaded" confirmation appears. |
 | Deep link / reloads | Every load reaches interactive. |
 | Exported-fixture swap | The package loads and the app returns to the synthetic station. Skipped when the target has no exporter. |
 
