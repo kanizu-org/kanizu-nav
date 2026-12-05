@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, ArrowUpDown, ChevronDown, MapPin, Menu, X } from 'lucide-react';
+import { ArrowRight, ArrowUpDown, ChevronDown, ChevronLeft, MapPin, Menu, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { formatMetres } from '../../domain/format.ts';
 import { markerLabel } from '../../domain/labels.ts';
@@ -66,7 +66,7 @@ function CornerChrome() {
       <div className="sn-corners__side" ref={popoverRef} data-sn-obstacle>
         <button
           type="button"
-          className="sn-station-pill sn-material"
+          className="sn-station-pill sn-material sn-hit"
           aria-expanded={opsOpen}
           aria-haspopup="dialog"
           aria-label={`${stationLabel} · ${down.length ? `${t('evStatusOut')} ${down.length}` : t('evStatusOk')}`}
@@ -97,7 +97,8 @@ function CornerChrome() {
       </div>
 
       <div className="sn-corners__side sn-material sn-corners__tools" data-sn-obstacle>
-        <button type="button" className="sn-lang sn-hit" aria-label={t('switchLang')} onClick={() => setLocale(locale === 'ja' ? 'en' : 'ja')}>
+        {/* the label is written in the language it switches to, so it is announced in that language */}
+        <button type="button" className="sn-lang sn-hit" lang={locale === 'ja' ? 'en' : 'ja'} aria-label={t('switchLang')} onClick={() => setLocale(locale === 'ja' ? 'en' : 'ja')}>
           {locale === 'ja' ? 'EN' : '日本語'}
         </button>
         <IconButton label={t('menu')} className="sn-icon-btn--sm" onClick={() => setMenuOpen(true)}>
@@ -117,7 +118,7 @@ export function MapPickBanner() {
     <div className="sn-pick-banner sn-swap sn-swap--down" role="status" aria-live="polite">
       <MapPin size={19} strokeWidth={2.4} aria-hidden className="flex-none" />
       <span className="flex-1 min-w-0 sn-clamp-2">{mapPick === 'from' ? t('pickOriginPrompt') : t('pickDestPrompt')}</span>
-      <button type="button" className="sn-pick-banner__cancel" onClick={cancelMapPick}>
+      <button type="button" className="sn-pick-banner__cancel sn-hit" onClick={cancelMapPick}>
         {t('cancel')}
       </button>
     </div>
@@ -160,9 +161,9 @@ export function Endpoints({ foldable = false }: { foldable?: boolean }) {
 
   if (folded)
     return (
-      <div className="sn-endsum sn-swap sn-swap--down">
+      <div className="sn-endsum sn-material sn-swap sn-swap--down">
         <IconButton label={t('back')} onClick={back}>
-          <ArrowLeft size={22} strokeWidth={2.3} aria-hidden />
+          <ChevronLeft size={24} strokeWidth={2.4} aria-hidden />
         </IconButton>
         <button type="button" className="sn-endsum__line" aria-expanded={false} aria-label={`${t('from')} ${from.full}, ${t('to')} ${to.full}`} onClick={() => setEndpointsOpen(true)}>
           <span className="sn-endsum__name">{from.short}</span>
@@ -178,9 +179,9 @@ export function Endpoints({ foldable = false }: { foldable?: boolean }) {
     );
 
   return (
-    <div className="sn-endpoints sn-swap sn-swap--down">
+    <div className="sn-endpoints sn-material sn-swap sn-swap--down">
       <IconButton label={t('back')} onClick={back}>
-        <ArrowLeft size={22} strokeWidth={2.3} aria-hidden />
+        <ChevronLeft size={24} strokeWidth={2.4} aria-hidden />
       </IconButton>
       <div className="sn-endpoints__rows">
         <div className="sn-endpoints__row-wrap">

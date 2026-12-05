@@ -27,6 +27,8 @@ export interface BottomSheetProps {
   contentKey: string;
   label: string;
   handleLabel: string;
+  /** What a screen reader says for each height — in the UI language, never the internal detent id. */
+  detentLabels: Record<Detent, string>;
   /** Every frame the sheet moves: drive linked UI (floating controls) from the same value. */
   onMove?(visible: number, m: SheetMetrics): void;
   /** Where the sheet is heading — the map pads its camera to this without waiting for the spring. */
@@ -47,7 +49,7 @@ export interface BottomSheetProps {
  *  scroll   at "full" the body scrolls natively; a downward pull from scrollTop 0 hands the
  *           gesture back to the sheet. Below "full" the body never scrolls — it drags.
  */
-export function BottomSheet({ detent, onDetentChange, topInset, header, children, overlayGrab = false, contentKey, label, handleLabel, onMove, onTarget, onSettle }: BottomSheetProps) {
+export function BottomSheet({ detent, onDetentChange, topInset, header, children, overlayGrab = false, contentKey, label, handleLabel, detentLabels, onMove, onTarget, onSettle }: BottomSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
   const grabRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -363,7 +365,7 @@ export function BottomSheet({ detent, onDetentChange, topInset, header, children
           aria-valuemin={0}
           aria-valuemax={2}
           aria-valuenow={ORDER.indexOf(detent)}
-          aria-valuetext={detent}
+          aria-valuetext={detentLabels[detent]}
           onKeyDown={onHandleKey}
         />
         {header}

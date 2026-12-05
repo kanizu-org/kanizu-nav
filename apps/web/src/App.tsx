@@ -183,6 +183,7 @@ export function App() {
               contentKey={contentKey}
               label={t('sheetLabel')}
               handleLabel={t('sheetHandle')}
+              detentLabels={{ peek: t('detentPeek'), half: t('detentHalf'), full: t('detentFull') }}
               header={
                 isStoreDetail ? null : (
                   <div>
@@ -211,7 +212,7 @@ export function App() {
           mobileOffset={{ top: 'calc(env(safe-area-inset-top, 0px) + 66px)' }}
           visibleToasts={2}
           duration={2600}
-          toastOptions={{ classNames: { toast: 'sn-toast' } }}
+          toastOptions={{ classNames: { toast: 'sn-toast', actionButton: 'sn-toast__action' } }}
         />
       </div>
     </MotionConfig>

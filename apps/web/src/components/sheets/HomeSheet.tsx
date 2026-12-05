@@ -46,8 +46,9 @@ export function HomeHeader() {
   }, [station, costOf, hasPosition]);
 
   return (
-    <div className="pb-2.5">
-      <div className="sn-chips px-4 pb-2.5" role="group" aria-label={t('categories')} data-sheet-ignore>
+    <div className="pb-1.5">
+      {/* .sn-chips carries 4 px above and below so a 36 px chip keeps a 44 px target; the margins net that out */}
+      <div className="sn-chips -mt-1" role="group" aria-label={t('categories')} data-sheet-ignore>
         <Chip
           icon={
             <Star
@@ -71,7 +72,7 @@ export function HomeHeader() {
       </div>
 
       {platforms.length > 0 && (
-        <div className="sn-chips sn-linecards px-4" role="group" aria-label={t('platforms')} data-sheet-ignore>
+        <div className="sn-chips sn-linecards mt-0.5" role="group" aria-label={t('platforms')} data-sheet-ignore>
           {platforms.map((p) => {
             const line = station.lines.find((l) => l.id === p.lineId);
             const { direction } = platformParts(p, locale);

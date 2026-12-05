@@ -96,7 +96,7 @@ src/
   styles/
     tokens.css   Design tokens as CSS custom properties
     app.css      Component styles, all in terms of tokens
-    fonts.ts     Self-hosted faces (M PLUS 2, Barlow), loaded as their own stylesheet
+    fonts.ts     Self-hosted faces (M PLUS 2, Barlow; Noto Sans JP, Roboto), loaded as their own stylesheet
 ```
 
 ### Pictograms and colour
@@ -126,6 +126,22 @@ elevation and motion values. Components never hard-code one. The names map
 directly to the native shells: `--sn-color-*` to a SwiftUI colour asset or a
 Compose `ColorScheme`, `--sn-text-*` to text styles, `--sn-spring-*` to
 `Animation.spring(response:dampingFraction:)` or a Compose `spring()` spec.
+
+Three rules keep the surface quiet:
+
+- **One material.** Everything that floats over the map carries `.sn-material`:
+  a translucent fill, one blur, a hairline, a specular top edge and a
+  two-layer shadow. Controls inside a sheet or the sidebar are flat fills.
+- **Fills, not outlines.** Secondary buttons, chips, the search field and
+  segmented tracks use `--sn-color-fill`. Brand teal is spent only on things
+  you can press; status ("open", "vacant") uses the semantic colours.
+- **Type per script.** Proportional kana (`palt`) is applied to headings and
+  buttons only, and negative tracking only under `:lang(en)`. The Evolved
+  preset uses the system stack on Apple devices; the Reference preset always
+  uses its own faces.
+
+`apps/ops-console/src/styles/tokens.css` is a byte-for-byte copy of this file;
+copy it across after any edit (`npm run check:tokens` there enforces it).
 
 ### Primitives
 
@@ -164,7 +180,10 @@ it, and otherwise the nearest POI on the tapped floor.
 
 ## Accessibility and device notes
 
-- Touch targets are at least 44 px; inputs are 16 px so iOS does not zoom.
+- Touch targets are at least 44 px (smaller glyphs extend their hit box with
+  `::before`); inputs are 16 px so iOS does not zoom.
+- `manifest.webmanifest` and `apple-touch-icon.png` make Add to Home Screen
+  open the app standalone with its own icon.
 - Layout uses `100dvh` and `env(safe-area-inset-*)`.
 - Hover styles are gated behind `(hover: hover) and (pointer: fine)`.
 - `prefers-reduced-motion` keeps fades and colour changes, removes slides,

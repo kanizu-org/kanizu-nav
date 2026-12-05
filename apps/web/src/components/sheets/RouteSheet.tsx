@@ -180,7 +180,7 @@ function NoRouteCard() {
           {t('askStaffHint')}
         </p>
         {staffed && (
-          <Button variant="outline" block onClick={() => selectPoi(staffed.id)}>
+          <Button variant="soft" block onClick={() => selectPoi(staffed.id)}>
             {t('showStaffedGate')}
           </Button>
         )}

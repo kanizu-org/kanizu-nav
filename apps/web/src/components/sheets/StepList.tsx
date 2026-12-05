@@ -113,7 +113,7 @@ export function StepList({
                 </button>
                 {onReroute && step.kind === 'elevator' && step.connectorId && i >= current && (
                   <div className="pl-16 pr-4 pb-3">
-                    <Button size="sm" variant="outline" onClick={() => onReroute(step)}>
+                    <Button size="sm" variant="soft" onClick={() => onReroute(step)}>
                       {t('elevatorBlocked')}
                     </Button>
                   </div>

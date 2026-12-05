@@ -56,7 +56,7 @@ export function Sidebar({ header, body, contentKey }: { header: ReactNode; body:
               <ChevronDown size={13} strokeWidth={2.5} className="sn-chev" data-open={opsOpen} aria-hidden />
             </button>
           )}
-          <button type="button" className="sn-lang sn-hit" aria-label={t('switchLang')} onClick={() => setLocale(locale === 'ja' ? 'en' : 'ja')}>
+          <button type="button" className="sn-lang sn-hit" lang={locale === 'ja' ? 'en' : 'ja'} aria-label={t('switchLang')} onClick={() => setLocale(locale === 'ja' ? 'en' : 'ja')}>
             {locale === 'ja' ? 'EN' : '日本語'}
           </button>
           <IconButton label={t('menu')} className="sn-icon-btn--sm" onClick={() => setMenuOpen(true)}>
