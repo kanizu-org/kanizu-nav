@@ -1,5 +1,5 @@
 import { MotionConfig } from 'motion/react';
-import { useCallback, useEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { Toaster } from 'sonner';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
 import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
@@ -67,8 +67,13 @@ export function App() {
   const collapsed = useApp((s) => s.sidebarCollapsed);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
   const endpointsOpen = useApp((s) => s.endpointsOpen);
+  const stylePreset = useApp((s) => s.stylePreset);
   const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
   const rideRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.style = stylePreset;
+  }, [stylePreset]);
 
   // Guidance can never outlive its route: if an outage removes it, fall back to the planner,
   // which explains why — it never quietly swaps in a different kind of route.

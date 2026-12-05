@@ -1,5 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { cn } from '../../lib/cn.ts';
+import { useApp } from '../../state/store.ts';
+import { REFERENCE_PICTO, REFERENCE_WAY_MARK } from '../referenceGlyphs.tsx';
 import { PICTO, WAY_MARK, type PictoName, type WayName } from './glyphs.ts';
 
 interface GlyphProps {
@@ -16,13 +18,29 @@ function Glyph({ d, size = 20, className, style }: GlyphProps & { d: string }) {
   );
 }
 
-/** One pictogram from the set, in the current text colour. */
+function ReferenceGlyph({ children, size = 20, className, style }: GlyphProps & { children: ReactNode }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" focusable="false" className={className} style={style}>
+      {children}
+    </svg>
+  );
+}
+
+/** One pictogram from the active style preset, in the current text colour. */
 export function Picto({ name, ...rest }: GlyphProps & { name: PictoName }) {
+  const stylePreset = useApp((s) => s.stylePreset);
+  if (stylePreset === 'reference') {
+    return <ReferenceGlyph {...rest}>{REFERENCE_PICTO[name]}</ReferenceGlyph>;
+  }
   return <Glyph d={PICTO[name]} {...rest} />;
 }
 
-/** A way-finding arrow or route end mark. */
+/** A way-finding arrow or route end mark from the active style preset. */
 export function WayMark({ name, ...rest }: GlyphProps & { name: WayName }) {
+  const stylePreset = useApp((s) => s.stylePreset);
+  if (stylePreset === 'reference') {
+    return <ReferenceGlyph {...rest}>{REFERENCE_WAY_MARK[name]}</ReferenceGlyph>;
+  }
   return <Glyph d={WAY_MARK[name]} {...rest} />;
 }
 

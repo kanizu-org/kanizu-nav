@@ -141,6 +141,11 @@
   --sn-sidebar: 392px; /* desktop sidebar (≥ 768px) */
 }
 
+:root[data-style='reference'] {
+  --sn-font-sans: 'Noto Sans JP', 'Hiragino Sans', 'Yu Gothic UI', 'Meiryo', system-ui, sans-serif;
+  --sn-font-sign: 'Roboto', 'Noto Sans JP', system-ui, sans-serif;
+}
+
 @media (prefers-contrast: more) {
   :root {
     --sn-color-material: #ffffff;

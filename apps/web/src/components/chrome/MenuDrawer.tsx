@@ -12,10 +12,11 @@ import { OpsPanel } from './OpsPanel.tsx';
 export function MenuDrawer() {
   const { t, locale } = useT();
   const open = useApp((s) => s.menuOpen);
+  const stylePreset = useApp((s) => s.stylePreset);
   const station = useApp((s) => s.station);
   const plan = useApp((s) => s.plan);
   const loading = useApp((s) => s.loadingPackage);
-  const { setMenuOpen, setLocale, useSynthetic: backToSynthetic } = useApp.getState();
+  const { setMenuOpen, setLocale, setStylePreset, useSynthetic: backToSynthetic } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
   const synthetic = station.meta.source === 'synthetic';
 
@@ -32,6 +33,20 @@ export function MenuDrawer() {
             items={[
               { value: 'ja', label: '日本語' },
               { value: 'en', label: 'English' },
+            ]}
+          />
+        </section>
+
+        <section>
+          <h3 className="sn-sec__title">{t('stylePreset')}</h3>
+          <Segmented
+            label={t('stylePreset')}
+            layoutId="style-preset-pill"
+            value={stylePreset}
+            onChange={setStylePreset}
+            items={[
+              { value: 'evolved', label: t('styleEvolved') },
+              { value: 'reference', label: t('styleReference') },
             ]}
           />
         </section>

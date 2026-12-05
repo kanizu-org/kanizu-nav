@@ -15,6 +15,9 @@ export const STR = {
   menu: { ja: 'メニュー', en: 'Menu' },
   language: { ja: '言語', en: 'Language' },
   switchLang: { ja: 'Switch to English', en: '日本語に切り替え' },
+  stylePreset: { ja: 'アイコン・フォント', en: 'Icons & Fonts' },
+  styleEvolved: { ja: '標準', en: 'Evolved' },
+  styleReference: { ja: 'リファレンス', en: 'Reference' },
 
   here: { ja: '現在地', en: 'Current location' },
   hereShort: { ja: '現在地', en: 'You' },
