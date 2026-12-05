@@ -125,7 +125,7 @@ The job does the steps from the section above, then:
 3. Builds the app in Release and writes the sizes (both static libraries, the
    stripped device `libknz_ffi.dylib` that ADR-01's size budget measures, and the
    simulator app) to the job summary.
-4. Uploads `ios-simulator-results` (screenshots, `.xcresult`, sizes, app log) as
+4. Uploads `ios-simulator-results` (screenshots, `.xcresult`, sizes) as
    an artifact, kept for 14 days.
 
 macOS runner minutes cost ten times Linux minutes on a private repository, so the

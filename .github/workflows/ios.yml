@@ -36,7 +36,7 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       BUILD: apps/ios/build
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Toolchains
         run: |
@@ -105,7 +105,7 @@ jobs:
           -derivedDataPath build/DerivedData
           -resultBundlePath build/StaNavi.xcresult
 
-      - name: Screenshots and app log
+      - name: Screenshots
         if: ${{ !cancelled() }}
         run: |
           mkdir -p "$BUILD/screenshots"
@@ -130,9 +130,6 @@ jobs:
             ls -la "$BUILD/screenshots"
             for f in "$BUILD"/screenshots/*.txt; do [ -f "$f" ] && { echo "== $(basename "$f")"; cat "$f"; echo; }; done
           fi
-          xcrun simctl spawn "${{ steps.sim.outputs.udid }}" log show --last 30m --style compact \
-            --predicate 'subsystem == "dev.kanizu.nav"' > "$BUILD/app.log" 2>&1 || true
-          tail -n 60 "$BUILD/app.log" || true
 
       - name: Sizes
         if: ${{ !cancelled() }}
@@ -171,7 +168,7 @@ jobs:
           fi
           cat "$BUILD/sizes.md" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         if: ${{ !cancelled() }}
         with:
           name: ios-simulator-results
@@ -179,6 +176,5 @@ jobs:
             apps/ios/build/screenshots
             apps/ios/build/StaNavi.xcresult
             apps/ios/build/sizes.md
-            apps/ios/build/app.log
           if-no-files-found: warn
           retention-days: 14

@@ -42,6 +42,7 @@ struct StationSheet: View {
             .presentationBackground(SnColor.surface)
             .presentationCornerRadius(SnRadius.sheet)
             .interactiveDismissDisabled()
+            .onAppear { detent = defaultDetent(for: kind) }
             .onChange(of: kind) { _, next in detent = defaultDetent(for: next) }
             .sheet(isPresented: $menuOpen) {
                 MenuView(store: store, onClose: { menuOpen = false })

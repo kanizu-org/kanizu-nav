@@ -6,7 +6,8 @@ struct StationScreen: View {
     let store: StationStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var detent: PresentationDetent = .medium
+    /// Not one of the browse detents, so the sheet opens at the browse default (StationSheet falls back to it).
+    @State private var detent: PresentationDetent = .large
     @State private var menuOpen = false
     @State private var floorTaps = 0
 

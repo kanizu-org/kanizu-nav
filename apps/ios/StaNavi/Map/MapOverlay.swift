@@ -57,7 +57,7 @@ struct MapOverlay: View {
 
     private func draw(_ label: MapFrame.LabelAnchor, _ name: String, scale: CGFloat, in context: inout GraphicsContext) {
         let at = CGPoint(x: label.x, y: label.y)
-        let font = font(label, scale: scale)
+        let font = self.font(label, scale: scale)
         if label.floorTag {
             let text = context.resolve(Text(name).font(font).foregroundStyle(SnColor.onAccent))
             let size = text.measure(in: CGSize(width: 400, height: 100))
