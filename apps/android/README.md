@@ -21,6 +21,12 @@ What it does:
 - ja/en copy is taken from the web prototype (`apps/web/src/i18n/strings.ts`).
   The design tokens are a 1:1 port of `apps/web/src/styles/tokens.css` (`ui/Tokens.kt`).
 
+On a phone (OPPO Find X9, Android 17), with the synthetic fixture:
+
+| Map | POI detail | Preview: shortest | Preview: step-free | Nav HUD | Walking |
+|---|---|---|---|---|---|
+| ![](docs/screenshots/1-map.png) | ![](docs/screenshots/2-poi-detail.png) | ![](docs/screenshots/3-route-preview-shortest.png) | ![](docs/screenshots/4-route-preview-step-free.png) | ![](docs/screenshots/5-nav-hud.png) | ![](docs/screenshots/6-nav-hud-walking.png) |
+
 ## Prerequisites
 
 The following are already installed on the reference build machine. Nothing else is needed.
