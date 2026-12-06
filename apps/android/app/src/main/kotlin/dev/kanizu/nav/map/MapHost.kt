@@ -75,9 +75,10 @@ class MapHost : SurfaceHolder.Callback {
     /**
      * Called on the UI thread when the map cannot draw: attaching a surface
      * failed (no usable GPU, a refused viewport), or the meshes the library
-     * decodes and uploads after an attach could not be built.
+     * decodes and uploads after an attach could not be built. With the map
+     * that failed: by then [setMap] may have replaced it.
      */
-    var onError: (KnzException) -> Unit = {}
+    var onError: (KnzException, KnzMap) -> Unit = { _, _ -> }
 
     /** Called on the UI thread when the map's size or the room the chrome and the sheet leave changed after the first attach. */
     var onViewportChanged: () -> Unit = {}
@@ -219,7 +220,7 @@ class MapHost : SurfaceHolder.Callback {
             Log.i(TAG, "attached ${widthPx}x$heightPx @ $density")
         } catch (e: KnzException) {
             Log.e(TAG, "attach failed", e)
-            onError(e)
+            onError(e, m)
         }
     }
 
@@ -243,7 +244,7 @@ class MapHost : SurfaceHolder.Callback {
                 MapFrame.read(frameBuffer.buffer).let { it.copy(labels = labelFader.update(it.labels, dt)) }
             } catch (e: KnzException) {
                 Log.e(TAG, "render_frame", e)
-                if (e.code == "map_build_failed") Handler(android.os.Looper.getMainLooper()).post { onError(e) }
+                if (e.code == "map_build_failed") Handler(android.os.Looper.getMainLooper()).post { onError(e, m) }
                 null
             }
         } ?: return

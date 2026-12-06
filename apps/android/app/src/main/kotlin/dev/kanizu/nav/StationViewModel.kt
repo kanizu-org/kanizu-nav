@@ -71,10 +71,11 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private var lang = if (Locale.getDefault().language == "ja") Lang.Ja else Lang.En
 
     init {
-        mapHost.onError = {
-            _error.value = it.message
-            // The map could not draw the package: verify every byte of it on its next open.
-            loaded?.let { current -> verified.forget(current.file) }
+        mapHost.onError = { error, failed ->
+            _error.value = error.message
+            // The map could not draw the package: verify every byte of it on its next open. Only if that map is still the
+            // one on show: a late report after a switch is about a package already gone, not the new one.
+            loaded?.takeIf { it.map === failed }?.let { verified.forget(it.file) }
         }
         mapHost.onViewportChanged = { _controller.value?.onViewportChanged() }
         viewModelScope.launch {

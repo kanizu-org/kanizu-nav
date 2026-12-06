@@ -58,10 +58,10 @@ final class StationStore {
     }
 
     init() {
-        mapHost.onError = { [weak self] error in
+        mapHost.onError = { [weak self] error, failed in
             self?.error = error.localizedDescription
-            // The map could not draw the package: verify every byte of it on its next open.
-            if let url = self?.loaded?.url { VerifiedPackages.forget(url) }
+            // The map could not draw the package: verify every byte of it on its next open, if that map is still the one on show.
+            if let loaded = self?.loaded, loaded.map === failed { VerifiedPackages.forget(loaded.url) }
         }
         mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
         Task { @MainActor [weak self] in

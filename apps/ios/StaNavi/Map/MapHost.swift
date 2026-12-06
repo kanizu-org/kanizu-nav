@@ -61,7 +61,8 @@ final class FrameStore {
 final class MapHost {
     let frames = FrameStore()
     /// The map cannot draw: an attach failed, or the meshes the library builds after one could not be.
-    var onError: (Error) -> Void = { _ in }
+    /// With the map that failed.
+    var onError: (Error, Knz.Map) -> Void = { _, _ in }
     /// The map's size, the room the chrome and the sheet leave, or the controls over it changed after the first attach.
     var onViewportChanged: () -> Void = {}
     /// The demo walk's clock: while set, called on every display-link frame before it is drawn, with
@@ -338,7 +339,7 @@ final class MapHost {
             frames.attachError = (error as? KnzError)?.code ?? error.localizedDescription
             frames.refreshDiagnostics()
             log.error("attach failed: \(error.localizedDescription, privacy: .public)")
-            onError(error)
+            onError(error, map)
         }
     }
 
@@ -375,7 +376,7 @@ final class MapHost {
             log.error("render_frame: \(error.localizedDescription, privacy: .public)")
             link.isPaused = true
             // The meshes the library builds after an attach could not be: the map draws nothing.
-            if (error as? KnzError)?.code == "map_build_failed" { onError(error) }
+            if (error as? KnzError)?.code == "map_build_failed" { onError(error, map) }
             return
         }
         frame.labels = labelFader.update(frame.labels, dt: dt)
