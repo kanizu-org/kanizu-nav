@@ -311,7 +311,7 @@ Checks:
 - `wasm-size-gate.sh`: the `.wasm` as `wasm-pack --release` writes it (after
   `wasm-opt`), brotli quality 11. Core module (`wasm`) at most 350 000 bytes,
   map module (`web-gpu,web-gl`, both backends) at most 1 000 000 bytes;
-  332 403 and 964 054 bytes now. `wasm-opt -Oz` instead of wasm-pack's
+  332 403 and 964 135 bytes now. `wasm-opt -Oz` instead of wasm-pack's
   default `-O` saves 254 bytes on the core and costs 281 on the map, so it is
   not used; wasm32 already builds with `panic = "abort"`.
 
