@@ -20,9 +20,10 @@
 
 use crate::math::{spring_step, vec3, wrap_angle, Aabb, Mat4, Ray, Vec3};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ViewMode {
     /// Top-down, north-up, orthographic.
+    #[default]
     Plan2d,
     /// Oblique three-quarter perspective.
     Oblique3d,
@@ -66,7 +67,7 @@ pub const MIN_ZOOM_STEP: f32 = 1.0e-4;
 pub const MAX_ZOOM_STEP: f32 = 1.0e4;
 
 /// The camera's degrees of freedom.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rig {
     /// Focus point east, metres.
     pub x: f32,
@@ -245,7 +246,7 @@ impl Obstacles {
 }
 
 /// Everything a backend or a picker needs about the view for one frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CameraSnapshot {
     pub view: Mat4,
     pub proj: Mat4,

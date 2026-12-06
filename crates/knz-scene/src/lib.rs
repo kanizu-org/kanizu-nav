@@ -64,4 +64,4 @@ pub use error::SceneError;
 pub use palette::{Palette, PlanPalette};
 pub use plan::{build_level_plan, FloorPlan, PlanSet};
 pub use scene::{CutawayMode, DrawItem, FrameSnapshot, MarkerError, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};
-pub use theme::Theme;
+pub use theme::{ColorScheme, Theme};
