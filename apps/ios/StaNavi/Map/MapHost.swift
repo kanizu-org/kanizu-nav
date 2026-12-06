@@ -52,13 +52,23 @@ final class FrameStore {
 /// before `didMoveToWindow` returns), suspend on willResignActive, and a
 /// `CADisplayLink` that calls `knz_map_render_frame`, paced by what the frame
 /// reports: every refresh while something animates, 30 fps while route
-/// chevrons flow, paused when idle until `requestRender`.
+/// chevrons flow, paused when idle until `requestRender`. The same callback
+/// moves the demo walk on (`frameClock`) just before it draws, so the
+/// traveller and the camera following it step together, once a frame.
 @MainActor
 final class MapHost {
     let frames = FrameStore()
     var onError: (Error) -> Void = { _ in }
     /// The map's size or the room the chrome and the sheet leave changed after the first attach.
     var onViewportChanged: () -> Void = {}
+    /// The demo walk's clock: while set, called on every display-link frame before it is drawn, with
+    /// the walk time to move on by (see `WalkPacer`), and the display link keeps running.
+    var frameClock: ((Double) -> Void)? {
+        didSet {
+            walkPacer = WalkPacer()
+            if frameClock != nil { requestRender() }
+        }
+    }
 
     private(set) var map: Knz.Map?
     private weak var view: MetalMapView?
@@ -75,6 +85,8 @@ final class MapHost {
     private var controlsLeft: CGFloat = .greatestFiniteMagnitude
     private var viewport: Knz.Viewport?
     private let labels = Knz.LabelBuffer(capacity: MapHost.maxLabels)
+    private var walkPacer = WalkPacer()
+    private var labelFader = LabelFader()
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "map")
     private var observers: [NSObjectProtocol] = []
 
@@ -104,6 +116,7 @@ final class MapHost {
         // knz_map_free detaches first and waits for the GPU: the layer is free for the new map after this.
         old?.close()
         frames.reset()
+        labelFader.reset()
         attachIfReady()
         requestRender()
     }
@@ -245,13 +258,21 @@ final class MapHost {
     }
 
     fileprivate func tick(_ link: CADisplayLink) {
-        let dt = lastTimestamp == 0 ? 1.0 / 60 : min(max(link.timestamp - lastTimestamp, 0), 0.1)
+        let elapsed = lastTimestamp == 0 ? 1.0 / 60 : max(link.timestamp - lastTimestamp, 0)
+        // The map never animates more than a tenth of a second in one frame; the walk keeps real time.
+        let dt = min(elapsed, 0.1)
         lastTimestamp = link.timestamp
         guard let map, !suspended else {
             link.isPaused = true
             return
         }
-        let frame: MapFrame
+        if let frameClock {
+            let walked = walkPacer.step(elapsedS: elapsed)
+            if walked > 0 {
+                Signposts.map.withIntervalSignpost("walk_tick") { frameClock(walked) }
+            }
+        }
+        var frame: MapFrame
         do {
             frame = try map.renderFrame(dt: Float(dt), labels: labels)
         } catch {
@@ -259,6 +280,7 @@ final class MapHost {
             link.isPaused = true
             return
         }
+        frame.labels = labelFader.update(frame.labels, dt: dt)
         frames.publish(frame, at: link.timestamp)
         if frame.surfaceStatus == .lost {
             // The layer went away under the swapchain: attach it again.
@@ -267,7 +289,9 @@ final class MapHost {
             attachIfReady()
             return
         }
-        setPacing(frame.pacing, on: link)
+        // A fade runs at the full rate; a walk keeps at least the slow one.
+        let pacing: MapFrame.Pacing = labelFader.isFading ? .full : frame.pacing == .idle && frameClock != nil ? .slow : frame.pacing
+        setPacing(pacing, on: link)
     }
 
     private func setPacing(_ next: MapFrame.Pacing, on link: CADisplayLink) {

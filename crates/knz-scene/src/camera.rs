@@ -6,8 +6,17 @@
 //! route and floor focus therefore stay live through the transition, exactly
 //! like the web workbench's dolly-zoom rig.
 //!
-//! Every rig parameter is driven by a critically damped spring, so gestures
-//! and programmatic moves share one motion model and never overshoot.
+//! Programmatic moves ease out over [`FLY_DURATION_S`] with Kanizu's
+//! ease-out-quart curve, restarting from wherever the view is whenever the
+//! goal changes. Following a moving subject ([`Camera::follow`]) is not a
+//! string of such moves: the focus and the bearing chase their goal with a
+//! critically damped spring that keeps its speed between updates. A subject
+//! far from the view (the first fix after Start, a re-centre, a jump) is
+//! reached by one such move of every value together, which hands over to the
+//! spring as it lands. Direct
+//! manipulation moves the view at once. The lens, the preset angles and the
+//! tilt limits are Kanizu's (`crates/kanizu/src/map/view3d/camera.rs` on
+//! `dev`).
 
 use crate::math::{spring_step, vec3, wrap_angle, Aabb, Mat4, Ray, Vec3};
 
@@ -19,20 +28,36 @@ pub enum ViewMode {
     Oblique3d,
 }
 
-/// Tilt from vertical in the 3D preset, radians.
-pub const TILT_3D: f32 = 0.94;
-/// Bearing of the 3D preset: a three-quarter view.
-pub const AZIMUTH_3D: f32 = -0.52;
-pub const MAX_TILT: f32 = 1.25;
-pub const MIN_TILT_3D: f32 = 0.12;
+/// Tilt from vertical in the 3D preset, radians (Kanizu's `ISO_POLAR`).
+pub const TILT_3D: f32 = 0.98;
+/// Bearing of the 3D preset: a three-quarter view. Kanizu's
+/// `ISO_AZIMUTH_WIDE` is `0.42` clockwise; this rig turns counter-clockwise.
+pub const AZIMUTH_3D: f32 = -0.42;
+/// Kanizu's `MAX_POLAR`.
+pub const MAX_TILT: f32 = 1.45;
+/// Kanizu's `MIN_POLAR`: 3D may look all but straight down.
+pub const MIN_TILT_3D: f32 = 0.02;
 pub const MIN_SPAN_M: f32 = 14.0;
-/// Vertical field of view of the perspective lens.
-pub const FOV_Y_RAD: f32 = 34.0 * std::f32::consts::PI / 180.0;
+/// Vertical field of view of the perspective lens: Kanizu's architectural
+/// telephoto (`FOV_Y_DEG = 24`).
+pub const FOV_Y_RAD: f32 = 24.0 * std::f32::consts::PI / 180.0;
+/// How long a programmatic move takes (Kanizu's `POINTER_FLY_DURATION`).
+pub const FLY_DURATION_S: f32 = 0.65;
+/// Stiffness of the follow spring, rad/s. Low enough that position fixes a
+/// second apart blend into a steady glide; it trails a subject walking at a
+/// steady pace by `2 / FOLLOW_OMEGA` seconds of its walk.
+pub const FOLLOW_OMEGA: f32 = 2.5;
+/// A rig value this close to its goal has arrived.
+const SETTLED: f32 = 1e-3;
+/// A followed subject further from the focus than this many spans (the
+/// smaller of the current and the goal span) is out of the spring's reach: it
+/// would glide across the station for seconds, the dot off-screen.
+const FAR_SPANS: f32 = 0.5;
+/// A goal elevation this far from the view's, in metres, is another storey.
+const FAR_ELEVATION_M: f32 = 1.0;
 /// A pick ray falling less steeply than this (sine of its angle to the
 /// focus plane, ~1°) has no usable intersection with it.
 const GRAZING_SLOPE: f32 = 0.02;
-/// Spring stiffness (rad/s): ~0.45 s to settle.
-const OMEGA: f32 = 9.0;
 /// The smallest and the largest pinch factor one [`Camera::gesture`] step
 /// may carry. The whole zoom range of a station is a few hundred to one, so
 /// a factor outside this is not a pinch, and near the ends of `f32` it has
@@ -68,6 +93,44 @@ impl Rig {
 
     fn values(&self) -> [f32; 7] {
         [self.x, self.n, self.y_m, self.span, self.azimuth, self.tilt, self.lens]
+    }
+}
+
+/// Indices into [`Rig::fields`].
+const X: usize = 0;
+const N: usize = 1;
+const SPAN: usize = 3;
+const AZIMUTH: usize = 4;
+const TILT: usize = 5;
+
+/// Kanizu's camera easing (`CameraTween::sample`): ease-out quart.
+pub fn ease_out_quart(u: f32) -> f32 {
+    1.0 - (1.0 - u.clamp(0.0, 1.0)).powi(4)
+}
+
+/// The move under way: from where the view was when the goal last changed
+/// to that goal, with the bearing unwrapped the short way round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tween {
+    from: Rig,
+    to: Rig,
+    /// The goal this move was started for; a different goal starts a new one.
+    aim: Rig,
+    elapsed: f32,
+}
+
+impl Tween {
+    fn at_rest(rig: Rig) -> Self {
+        Self { from: rig, to: rig, aim: rig, elapsed: FLY_DURATION_S }
+    }
+
+    /// How fast the move is carrying one rig value, per second.
+    fn velocity(&self, field: usize) -> f32 {
+        let u = self.elapsed / FLY_DURATION_S;
+        if u >= 1.0 {
+            return 0.0;
+        }
+        (self.to.values()[field] - self.from.values()[field]) * 4.0 * (1.0 - u.max(0.0)).powi(3) / FLY_DURATION_S
     }
 }
 
@@ -150,6 +213,8 @@ pub struct CameraSnapshot {
     pub target: Vec3,
     /// Viewport size in logical points.
     pub viewport: [f32; 2],
+    /// Points covered by chrome: `[top, right, bottom, left]`.
+    pub padding: [f32; 4],
     pub near: f32,
     pub far: f32,
     pub rig: Rig,
@@ -194,6 +259,12 @@ impl CameraSnapshot {
     pub fn metres_per_point(&self) -> f32 {
         self.rig.span / self.viewport[1]
     }
+
+    /// The area the padding leaves free, `[x0, y0, x1, y1]` in points.
+    pub fn free_area(&self) -> [f32; 4] {
+        let [top, right, bottom, left] = self.padding;
+        [left, top, self.viewport[0] - right, self.viewport[1] - bottom]
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -207,8 +278,18 @@ pub struct FrameOptions {
 #[derive(Debug, Clone)]
 pub struct Camera {
     cur: Rig,
-    vel: Rig,
     goal: Rig,
+    tween: Tween,
+    /// Rig values driven by the follow spring instead of the tween, the
+    /// spring's own position and its velocity. The view shows the spring
+    /// itself, except during a catch-up.
+    chase: [bool; 7],
+    spring: Rig,
+    vel: Rig,
+    /// The followed values are easing from where the tween started towards
+    /// the spring, on the tween's schedule: one move of the whole view to a
+    /// subject that was far away.
+    catch_up: bool,
     mode: ViewMode,
     /// Logical points.
     viewport: [f32; 2],
@@ -228,8 +309,12 @@ impl Camera {
         let rig = Rig { x: 0.0, n: 0.0, y_m: 0.0, span: 120.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
         Self {
             cur: rig,
-            vel: Rig::ZERO,
             goal: rig,
+            tween: Tween::at_rest(rig),
+            chase: [false; 7],
+            spring: rig,
+            vel: Rig::ZERO,
+            catch_up: false,
             mode: ViewMode::Plan2d,
             viewport: [width.max(1) as f32, height.max(1) as f32],
             padding: [0.0; 4],
@@ -294,6 +379,7 @@ impl Camera {
             return;
         }
         self.mode = mode;
+        self.release(AZIMUTH);
         match mode {
             ViewMode::Plan2d => {
                 self.goal.tilt = 0.0;
@@ -328,6 +414,11 @@ impl Camera {
     pub fn fly_to(&mut self, x: Option<f32>, n: Option<f32>, y_m: Option<f32>, span: Option<f32>, azimuth: Option<f32>, tilt: Option<f32>) {
         let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
         let (x, n, y_m, span, azimuth, tilt) = (finite(x), finite(n), finite(y_m), finite(span), finite(azimuth), finite(tilt));
+        for (field, value) in [(X, x), (N, n), (AZIMUTH, azimuth)] {
+            if value.is_some() {
+                self.release(field);
+            }
+        }
         if let Some(v) = x {
             self.goal.x = v;
         }
@@ -345,6 +436,44 @@ impl Camera {
         }
         if let Some(v) = tilt {
             self.goal.tilt = v.clamp(0.0, MAX_TILT);
+        }
+    }
+
+    /// Keeps a moving subject in view, such as a traveller whose position
+    /// fixes arrive every frame or once a second: the focus `(x, n)` and the
+    /// bearing chase their goal with a critically damped spring
+    /// ([`FOLLOW_OMEGA`]) that keeps its speed from one update to the next.
+    /// Restarting a [`fly_to`](Self::fly_to) move for each fix would instead
+    /// surge at the start of every one of them. A value taken over from a
+    /// move under way keeps that move's speed. A subject far from the view
+    /// (more than [`FAR_SPANS`] of the span away, or on another storey) is
+    /// not chased: the next [`tick`](Self::tick) starts one eased move of the
+    /// whole view, span and tilt included, that lands on it and hands over to
+    /// the spring. A later `fly_to` that names one of these values hands it
+    /// back to the tween. A non-finite value is ignored.
+    pub fn follow(&mut self, x: Option<f32>, n: Option<f32>, azimuth: Option<f32>) {
+        for (field, value) in [(X, x), (N, n), (AZIMUTH, azimuth)] {
+            let Some(value) = value.filter(|v| v.is_finite()) else { continue };
+            if !self.chase[field] {
+                *self.vel.fields()[field] = self.tween.velocity(field);
+                *self.spring.fields()[field] = self.cur.values()[field];
+                self.chase[field] = true;
+            }
+            *self.goal.fields()[field] = value;
+        }
+    }
+
+    /// Hands a rig value the follow spring drives back to the tween, still
+    /// where it is: the next goal for it starts a move from there.
+    fn release(&mut self, field: usize) {
+        if !self.chase[field] {
+            return;
+        }
+        self.chase[field] = false;
+        *self.vel.fields()[field] = 0.0;
+        let cur = self.cur.values()[field];
+        for rig in [&mut self.tween.from, &mut self.tween.to, &mut self.tween.aim] {
+            *rig.fields()[field] = cur;
         }
     }
 
@@ -435,14 +564,31 @@ impl Camera {
         if !d_azimuth.is_finite() || !d_tilt.is_finite() {
             return;
         }
-        self.cur.azimuth = wrap_angle(self.cur.azimuth + d_azimuth);
-        self.goal.azimuth = self.cur.azimuth;
-        self.vel.azimuth = 0.0;
-        if self.mode == ViewMode::Oblique3d {
+        // Only what the gesture moves leaves the move under way.
+        if d_azimuth != 0.0 {
+            self.cur.azimuth = wrap_angle(self.cur.azimuth + d_azimuth);
+            self.goal.azimuth = self.cur.azimuth;
+            self.hold(AZIMUTH);
+        }
+        if self.mode == ViewMode::Oblique3d && d_tilt != 0.0 {
             self.cur.tilt = (self.cur.tilt + d_tilt).clamp(MIN_TILT_3D, MAX_TILT);
             self.goal.tilt = self.cur.tilt;
-            self.vel.tilt = 0.0;
+            self.hold(TILT);
         }
+    }
+
+    /// Takes one rig value out of the move under way: it stays where direct
+    /// manipulation put it, and the rest of the move carries on undisturbed,
+    /// on its original schedule. A gesture during a [`fly_to`](Self::fly_to)
+    /// therefore cancels the part of the move it touches (a drag the focus,
+    /// a twist the bearing, a pinch the zoom) and nothing else.
+    fn hold(&mut self, field: usize) {
+        let (cur, goal) = (self.cur.values()[field], self.goal.values()[field]);
+        *self.tween.from.fields()[field] = cur;
+        *self.tween.to.fields()[field] = cur;
+        *self.tween.aim.fields()[field] = goal;
+        *self.spring.fields()[field] = cur;
+        *self.vel.fields()[field] = 0.0;
     }
 
     /// Runs one step of direct manipulation and keeps what it did only if
@@ -450,11 +596,11 @@ impl Camera {
     /// overflow on the way (a drag of `3e38` points, times metres per point):
     /// such a step is undone whole, and the view stays where it was.
     fn checked(&mut self, step: impl FnOnce(&mut Self)) {
-        let before = (self.cur, self.vel, self.goal);
+        let before = (self.cur, self.goal, self.tween, self.spring, self.vel);
         step(self);
         let finite = |rig: &Rig| rig.values().iter().all(|v| v.is_finite());
-        if !(finite(&self.cur) && finite(&self.vel) && finite(&self.goal)) {
-            (self.cur, self.vel, self.goal) = before;
+        if ![self.cur, self.goal, self.tween.from, self.tween.to, self.spring, self.vel].iter().all(finite) {
+            (self.cur, self.goal, self.tween, self.spring, self.vel) = before;
         }
     }
 
@@ -495,18 +641,20 @@ impl Camera {
         self.checked(|camera| camera.pan_unchecked(dx, dy));
     }
 
+    /// A drag takes over the focus from where the view is now: a move under
+    /// way stops going anywhere else.
     fn pan_unchecked(&mut self, dx: f32, dy: f32) {
         let mpp = self.cur.span / self.viewport[1];
         let (sin_a, cos_a) = self.cur.azimuth.sin_cos();
         let forward = dy * mpp / self.cur.tilt.cos().max(0.35);
         let right = -dx * mpp;
-        self.goal.x += right * cos_a - forward * sin_a;
-        self.goal.n += right * sin_a + forward * cos_a;
+        self.goal.x = self.cur.x + right * cos_a - forward * sin_a;
+        self.goal.n = self.cur.n + right * sin_a + forward * cos_a;
         self.clamp_target();
         self.cur.x = self.goal.x;
         self.cur.n = self.goal.n;
-        self.vel.x = 0.0;
-        self.vel.n = 0.0;
+        self.hold(X);
+        self.hold(N);
     }
 
     /// Where the pick ray through point `(px, py)` meets the focus plane, as
@@ -543,7 +691,7 @@ impl Camera {
         let pinned = self.focus_plane_point(px, py);
         self.cur.span = after;
         self.goal.span = after;
-        self.vel.span = 0.0;
+        self.hold(SPAN);
         match pinned.zip(self.focus_plane_point(px, py)) {
             // Sliding the rig by the drift puts the same point back under the cursor, exactly.
             Some((was, now)) => {
@@ -552,8 +700,8 @@ impl Camera {
                 self.clamp_target();
                 self.cur.x = self.goal.x;
                 self.cur.n = self.goal.n;
-                self.vel.x = 0.0;
-                self.vel.n = 0.0;
+                self.hold(X);
+                self.hold(N);
             }
             // No point to hold on to: scale about the cursor as a plan would.
             None => {
@@ -570,6 +718,7 @@ impl Camera {
     }
 
     pub fn reset_north(&mut self) {
+        self.release(AZIMUTH);
         self.cur.azimuth = wrap_angle(self.cur.azimuth);
         self.goal.azimuth = if self.mode == ViewMode::Oblique3d { AZIMUTH_3D } else { 0.0 };
     }
@@ -577,30 +726,106 @@ impl Camera {
     /// Jumps to the goal (reduced motion, first frame).
     pub fn snap(&mut self) {
         self.cur = self.goal;
+        self.spring = self.goal;
         self.vel = Rig::ZERO;
+        self.catch_up = false;
+        self.tween = Tween::at_rest(self.goal);
+    }
+
+    /// The followed subject is out of the spring's reach: further than
+    /// [`FAR_SPANS`] from the focus, or on another storey.
+    fn subject_is_far(&self) -> bool {
+        if !(self.chase[X] || self.chase[N]) {
+            return false;
+        }
+        let (cur, goal) = (&self.cur, &self.goal);
+        let distance = (goal.x - cur.x).hypot(goal.n - cur.n);
+        distance > FAR_SPANS * cur.span.min(goal.span) || (goal.y_m - cur.y_m).abs() > FAR_ELEVATION_M
+    }
+
+    /// One eased move of the whole view, from where it is, onto the followed
+    /// subject: the spring restarts on the subject itself, at rest, and the
+    /// view eases towards it while it tracks later fixes. The move's last
+    /// step leaves the view on the spring at the spring's speed.
+    fn start_catch_up(&mut self) {
+        let goal = self.goal.values();
+        for (i, (spring, vel)) in self.spring.fields().into_iter().zip(self.vel.fields()).enumerate().filter(|(i, _)| self.chase[*i]) {
+            (*spring, *vel) = (goal[i], 0.0);
+        }
+        let mut to = self.goal;
+        to.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
+        self.tween = Tween { from: self.cur, to, aim: self.goal, elapsed: 0.0 };
+        self.catch_up = true;
     }
 
     pub fn is_settled(&self) -> bool {
-        let (cur, goal, vel) = (self.cur.values(), self.goal.values(), self.vel.values());
-        (0..cur.len()).all(|i| (cur[i] - goal[i]).abs() < 1e-3 && vel[i].abs() < 1e-3)
+        let (cur, goal) = (self.cur.values(), self.goal.values());
+        (0..cur.len()).all(|i| {
+            let d = cur[i] - goal[i];
+            (if i == AZIMUTH { wrap_angle(d) } else { d }).abs() < SETTLED
+        })
     }
 
-    /// Advances the springs. Returns true while the view is still moving.
+    /// Advances the move under way and the follow spring. Returns true while
+    /// the view is still moving; the step that ends a move lands exactly on
+    /// its goal, and the next one returns false.
     pub fn tick(&mut self, dt: f32) -> bool {
-        if self.is_settled() {
-            self.cur = self.goal;
-            self.vel = Rig::ZERO;
+        if self.is_settled() && self.vel.values().iter().all(|v| v.abs() < SETTLED) {
+            self.snap();
             return false;
         }
-        let dt = dt.clamp(0.0, 0.1);
-        // Rotate the short way round.
-        self.goal.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
-        let goal = self.goal;
-        let mut goal_fields = goal;
-        for ((c, v), g) in self.cur.fields().into_iter().zip(self.vel.fields()).zip(goal_fields.fields()) {
-            spring_step(c, v, *g, OMEGA, dt);
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        if !self.catch_up && self.subject_is_far() {
+            self.start_catch_up();
         }
-        true
+        let (chase, goal) = (self.chase, self.goal.values());
+        let aim = self.tween.aim.values();
+        if (0..goal.len()).any(|i| !chase[i] && goal[i] != aim[i]) {
+            // A new goal: ease from wherever the view is now, the short way round.
+            let mut to = self.goal;
+            to.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
+            self.tween = Tween { from: self.cur, to, aim: self.goal, elapsed: 0.0 };
+        }
+        let mut moving = false;
+        // Where the move under way is: `e` of the way, and whether this step ends it.
+        let (mut e, mut done) = (1.0, true);
+        if self.tween.elapsed < FLY_DURATION_S {
+            self.tween.elapsed += dt;
+            done = self.tween.elapsed >= FLY_DURATION_S;
+            e = ease_out_quart(self.tween.elapsed / FLY_DURATION_S);
+            let (from, to) = (self.tween.from.values(), self.tween.to.values());
+            for (i, value) in self.cur.fields().into_iter().enumerate().filter(|(i, _)| !chase[*i]) {
+                // The goal itself, not `from + (to - from) * 1`: rounding must not leave the view a hair short.
+                *value = if done { goal[i] } else { from[i] + (to[i] - from[i]) * e };
+            }
+            moving = true;
+        }
+        let catch_up = self.catch_up && !done;
+        let from = self.tween.from.values();
+        let shown = self.cur.fields();
+        for (i, ((value, vel), shown)) in self.spring.fields().into_iter().zip(self.vel.fields()).zip(shown).enumerate().filter(|(i, _)| chase[*i]) {
+            // The bearing chases the short way round.
+            let target = if i == AZIMUTH { *value + wrap_angle(goal[i] - *value) } else { goal[i] };
+            spring_step(value, vel, target, FOLLOW_OMEGA, dt);
+            if (target - *value).abs() < SETTLED && vel.abs() < SETTLED {
+                (*value, *vel) = (goal[i], 0.0);
+            } else {
+                moving = true;
+                if i == AZIMUTH {
+                    // Many turns of following must not wind the bearing up; the spring aims relative to it.
+                    *value = wrap_angle(*value);
+                }
+            }
+            *shown = if !catch_up {
+                *value
+            } else if i == AZIMUTH {
+                from[i] + wrap_angle(*value - from[i]) * e
+            } else {
+                from[i] + (*value - from[i]) * e
+            };
+        }
+        self.catch_up = catch_up;
+        moving
     }
 
     /// The view and projection for the current rig. `explode` lifts the focus
@@ -629,7 +854,19 @@ impl Camera {
         let persp = Mat4::perspective_rh(FOV_Y_RAD, aspect, near, far);
         let proj = ortho.lerp(persp, c.lens.clamp(0.0, 1.0));
         let view_proj = proj * view;
-        CameraSnapshot { view, proj, view_proj, inv_view_proj: view_proj.inverse(), eye, target, viewport: self.viewport, near, far, rig: *c }
+        CameraSnapshot {
+            view,
+            proj,
+            view_proj,
+            inv_view_proj: view_proj.inverse(),
+            eye,
+            target,
+            viewport: self.viewport,
+            padding: self.padding,
+            near,
+            far,
+            rig: *c,
+        }
     }
 }
 
@@ -643,6 +880,210 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// Ticks at 60 Hz until the camera rests; returns the number of ticks that moved it.
+    fn frames_to_rest(camera: &mut Camera) -> usize {
+        let mut frames = 0;
+        while camera.tick(1.0 / 60.0) {
+            frames += 1;
+            assert!(frames < 2_000, "the camera never comes to rest");
+        }
+        frames
+    }
+
+    #[test]
+    fn a_move_arrives_in_fly_duration_and_then_rests() {
+        // Far from the origin, where `from + (to - from) * 1` misses `to` by more than the settling tolerance.
+        let mut camera = Camera::new(1280, 800);
+        camera.fly_to(Some(123_456.7), Some(-20.0), None, Some(60.0), None, None);
+        camera.snap();
+        let from = camera.rig();
+        camera.fly_to(Some(-0.3), Some(15.0), None, Some(200.0), None, None);
+        let goal = camera.goal();
+        let mut frames = 0;
+        while camera.tick(1.0 / 60.0) {
+            frames += 1;
+            assert!(frames <= 40, "still moving after {frames} frames: {:?}", camera.rig());
+            if frames == 20 {
+                // A third of a second in: Kanizu's ease-out quart, started from rest.
+                let e = ease_out_quart(20.0 / 60.0 / FLY_DURATION_S);
+                let n = from.n + (goal.n - from.n) * e;
+                assert!((camera.rig().n - n).abs() < 1e-3, "{} against {n}", camera.rig().n);
+            }
+        }
+        // 0.65 s at 60 Hz is 39 frames, give or take the rounding of their sum.
+        assert!((39..=40).contains(&frames), "{frames} frames");
+        assert_eq!(camera.rig(), goal, "the last step lands on the goal itself");
+        assert!(camera.is_settled() && !camera.tick(1.0 / 60.0));
+    }
+
+    #[test]
+    fn a_turn_from_3_to_minus_3_radians_goes_the_short_way() {
+        for follow in [false, true] {
+            let mut camera = Camera::new(800, 800);
+            camera.fly_to(None, None, None, None, Some(3.0), None);
+            camera.snap();
+            if follow {
+                camera.follow(None, None, Some(-3.0));
+            } else {
+                camera.fly_to(None, None, None, None, Some(-3.0), None);
+            }
+            let mut frames = 0;
+            while camera.tick(1.0 / 60.0) {
+                // The short way is the 0.28 rad through ±π, never the 6 rad through north.
+                let bearing = wrap_angle(camera.rig().azimuth);
+                assert!(bearing.abs() >= 3.0 - 1e-4, "follow {follow}: through {bearing}");
+                frames += 1;
+                assert!(frames < 2_000);
+            }
+            assert!((wrap_angle(camera.rig().azimuth) + 3.0).abs() < 1e-3, "follow {follow}");
+        }
+    }
+
+    #[test]
+    fn a_gesture_during_a_move_cancels_only_what_it_touches() {
+        // Decided behaviour: a twist, pinch or drag takes the values it moves out of the move under way,
+        // from where they are; every other value finishes the move on its original schedule.
+        let start = |camera: &mut Camera| {
+            camera.set_mode(ViewMode::Oblique3d);
+            camera.snap();
+            camera.fly_to(Some(40.0), Some(-25.0), None, Some(60.0), Some(1.0), Some(0.6));
+            for _ in 0..10 {
+                camera.tick(1.0 / 60.0);
+            }
+        };
+        let (mut control, mut twisted, mut dragged) = (Camera::new(800, 800), Camera::new(800, 800), Camera::new(800, 800));
+        start(&mut control);
+        start(&mut twisted);
+        start(&mut dragged);
+
+        twisted.orbit(0.3, 0.0);
+        let bearing = twisted.rig().azimuth;
+        let before = dragged.rig();
+        dragged.pan_points(-50.0, 0.0);
+        let mpp = before.span / 800.0;
+        let (sin_a, cos_a) = before.azimuth.sin_cos();
+        // A drag 50 pt to the left moves the view 50 pt to the right of where it was, not of where it was going.
+        let (x, n) = (before.x + 50.0 * mpp * cos_a, before.n + 50.0 * mpp * sin_a);
+        assert!((dragged.rig().x - x).abs() < 1e-3 && (dragged.rig().n - n).abs() < 1e-3, "{before:?} → {:?}", dragged.rig());
+
+        let mut frames = 0;
+        while control.tick(1.0 / 60.0) {
+            twisted.tick(1.0 / 60.0);
+            dragged.tick(1.0 / 60.0);
+            let (c, t, d) = (control.rig(), twisted.rig(), dragged.rig());
+            assert_eq!((t.x, t.n, t.span, t.tilt), (c.x, c.n, c.span, c.tilt), "the twist left the rest of the move alone");
+            assert_eq!(t.azimuth, bearing, "the twist is not undone");
+            assert_eq!((d.azimuth, d.span, d.tilt), (c.azimuth, c.span, c.tilt), "the drag left the rest of the move alone");
+            assert_eq!((d.x, d.n), (x, n), "the drag is not undone");
+            frames += 1;
+        }
+        assert!(frames > 20 && !twisted.tick(1.0 / 60.0) && !dragged.tick(1.0 / 60.0));
+    }
+
+    #[test]
+    fn a_second_move_mid_flight_starts_from_where_the_view_is() {
+        let mut camera = Camera::new(800, 800);
+        camera.snap();
+        camera.fly_to(Some(40.0), Some(0.0), None, None, None, None);
+        for _ in 0..15 {
+            camera.tick(1.0 / 60.0);
+        }
+        let here = camera.rig();
+        camera.fly_to(Some(-30.0), Some(25.0), None, None, None, None);
+        camera.tick(1.0 / 60.0);
+        // The first step of the new move is the first step of an ease-out from here: no jump back or ahead.
+        let e = ease_out_quart(1.0 / 60.0 / FLY_DURATION_S);
+        let step = |a: f32, b: f32| a + (b - a) * e;
+        let rig = camera.rig();
+        assert!((rig.x - step(here.x, -30.0)).abs() < 1e-3 && (rig.n - step(here.n, 25.0)).abs() < 1e-3, "{here:?} → {rig:?}");
+        let f = frames_to_rest(&mut camera);
+        assert!((34..=39).contains(&f), "{f}");
+        assert_eq!((camera.rig().x, camera.rig().n), (-30.0, 25.0));
+    }
+
+    #[test]
+    fn the_3d_preset_faces_kanizus_bearing() {
+        let mut camera = Camera::new(800, 800);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.snap();
+        let snap = camera.snapshot(1.0);
+        // Kanizu looks along (sin a, cos a) in (east, north) with a = ISO_AZIMUTH_WIDE = 0.42.
+        let look = snap.target - snap.eye;
+        let (east, north) = (look.x, -look.z);
+        let length = (east * east + north * north).sqrt();
+        let a = 0.42f32;
+        assert!((east / length - a.sin()).abs() < 1e-4 && (north / length - a.cos()).abs() < 1e-4, "looking along ({east}, {north})");
+    }
+
+    /// Ticks at `hz` for `seconds`, feeding `fix(t)` to `follow` whenever `due(t)` says one arrives;
+    /// returns the focus speed of every frame from `from_s` on, in metres per second.
+    fn follow_speeds(hz: f32, seconds: f32, from_s: f32, mut due: impl FnMut(f32) -> bool, fix: impl Fn(f32) -> f32) -> (Camera, Vec<f32>) {
+        let mut camera = Camera::new(390, 844);
+        camera.fly_to(Some(0.0), Some(0.0), None, Some(48.0), Some(0.0), None);
+        camera.snap();
+        let mut speeds = Vec::new();
+        let dt = 1.0 / hz;
+        for frame in 0..(seconds * hz) as usize {
+            let t = frame as f32 * dt;
+            if due(t) {
+                camera.follow(Some(fix(t)), Some(0.0), None);
+            }
+            let x = camera.rig().x;
+            camera.tick(dt);
+            if t >= from_s {
+                speeds.push((camera.rig().x - x) / dt);
+            }
+        }
+        (camera, speeds)
+    }
+
+    #[test]
+    fn following_fixes_a_second_apart_glides_at_a_steady_pace() {
+        // A traveller walking east at 1.3 m/s, one position fix a second.
+        let walk = |t: f32| 1.3 * t.floor();
+        let mut last = -1.0f32;
+        let (mut camera, speeds) = follow_speeds(60.0, 12.0, 4.0, |t| std::mem::replace(&mut last, t.floor()) != t.floor(), walk);
+        let (slowest, fastest) = speeds.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        // Restarting a 0.65 s ease-out per fix would surge to 8 m/s and then stand still for a third of a second.
+        assert!(slowest >= 0.8 && fastest <= 1.9, "speed from {slowest} to {fastest} m/s");
+        // The traveller stops: the camera still arrives, exactly, and rests.
+        let goal = camera.goal();
+        let frames = frames_to_rest(&mut camera);
+        assert!(frames < 5 * 60, "{frames} frames to catch up");
+        assert_eq!((camera.rig().x, camera.rig().n), (goal.x, goal.n));
+    }
+
+    #[test]
+    fn following_a_fix_every_frame_settles_to_the_walking_pace() {
+        let (mut camera, speeds) = follow_speeds(120.0, 8.0, 4.0, |_| true, |t| 1.3 * t);
+        assert!(speeds.iter().all(|v| (v - 1.3).abs() < 0.02), "{:?}", speeds.iter().fold((f32::INFINITY, 0.0f32), |(lo, hi), &v| (lo.min(v), hi.max(v))));
+        let frames = frames_to_rest(&mut camera);
+        assert!(frames < 5 * 60, "{frames} frames to catch up");
+    }
+
+    #[test]
+    fn following_takes_over_a_move_at_its_speed_and_a_move_takes_it_back() {
+        let mut camera = Camera::new(800, 800);
+        camera.snap();
+        camera.fly_to(Some(40.0), None, None, None, None, None);
+        for _ in 0..10 {
+            camera.tick(1.0 / 60.0);
+        }
+        let x0 = camera.rig().x;
+        camera.tick(1.0 / 60.0);
+        let before = camera.rig().x - x0;
+        camera.follow(Some(40.0), None, None);
+        let x1 = camera.rig().x;
+        camera.tick(1.0 / 60.0);
+        let after = camera.rig().x - x1;
+        assert!((after - before).abs() < 0.1 * before, "{before} then {after} m a frame");
+        // A move names the focus again: the tween has it, and lands on time.
+        camera.fly_to(Some(-10.0), None, None, None, None, None);
+        let f = frames_to_rest(&mut camera);
+        assert!((35..=40).contains(&f), "{f}");
+        assert_eq!(camera.rig().x, -10.0);
     }
 
     #[test]
@@ -1019,5 +1460,197 @@ mod tests {
             settle(&mut camera);
             finite(&camera);
         }
+    }
+
+    /// The view a nav start begins from.
+    #[derive(Debug, Clone, Copy)]
+    enum StartPose {
+        /// `map.frame_route` (margin 72 pt, at least 40 m) of a straight route from the start through the
+        /// origin and on as far again: the start is in view.
+        FrameRoute,
+        /// The origin at the centre, this span: the start may be off-screen.
+        Centred(f32),
+    }
+
+    const FREE_AREA: [f32; 4] = [0.0, 0.0, 390.0, 844.0 - 200.0];
+
+    fn in_free_area(p: (f32, f32)) -> bool {
+        p.0 >= FREE_AREA[0] && p.0 <= FREE_AREA[2] && p.1 >= FREE_AREA[1] && p.1 <= FREE_AREA[3]
+    }
+
+    /// Nav start on a phone with a 200 pt sheet, in 3D: a traveller sets off north from `start` at
+    /// 1.25 m/s, and a heading-up follow fix with span 48 m arrives every 20 to 80 ms, as the shells send
+    /// them (`map.fly_to` with `follow: true`), ticked at 120 Hz for 3 s from t = 0. Returns the span of
+    /// the starting view and, per frame, the traveller dot's screen point.
+    fn nav_start_track(pose: StartPose, start: [f32; 2]) -> (f32, Vec<(f32, f32)>) {
+        const HZ: f32 = 120.0;
+        let mut camera = Camera::new(390, 844);
+        assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 200.0, 0.0)));
+        camera.set_scene_bounds(&Aabb { min: vec3(-200.0, -10.0, -200.0), max: vec3(200.0, 20.0, 200.0) });
+        camera.set_mode(ViewMode::Oblique3d);
+        match pose {
+            StartPose::FrameRoute => {
+                let route = [vec3(start[0], 0.0, -start[1]), Vec3::ZERO, vec3(-start[0], 0.0, start[1])];
+                camera.frame_points(&route, 1.0, FrameOptions { min_span: Some(40.0), margin_pt: Some(72.0) });
+            }
+            StartPose::Centred(span) => camera.fly_to(Some(0.0), Some(0.0), None, Some(span), None, None),
+        }
+        camera.snap();
+        let span = camera.rig().span;
+        let gaps = [0.035, 0.065, 0.05, 0.08, 0.02, 0.05];
+        let (mut next_fix, mut gap, mut at) = (0.0f32, 0, start);
+        let mut track = Vec::new();
+        for frame in 0..(3.0 * HZ) as usize {
+            let t = frame as f32 / HZ;
+            if t >= next_fix {
+                at = [start[0], start[1] + 1.25 * t];
+                camera.follow(Some(at[0]), Some(at[1]), Some(0.0));
+                camera.fly_to(None, None, None, Some(48.0), None, None);
+                next_fix += gaps[gap % gaps.len()];
+                gap += 1;
+            }
+            let p = camera.snapshot(1.0).project(vec3(at[0], 0.0, -at[1]));
+            track.push((p.x, p.y));
+            camera.tick(1.0 / HZ);
+        }
+        (span, track)
+    }
+
+    #[test]
+    fn at_nav_start_the_dot_comes_straight_in_and_stays_in_view() {
+        // Routes whose framing is about 140 m and 200 m tall, starting 40 m east and 30 m south of their
+        // centre, and the same starts 50 m and 80 m out of a view of that span (off-screen at first).
+        let cases = [
+            (StartPose::FrameRoute, [18.0, -13.5], 140.0),
+            (StartPose::FrameRoute, [26.0, -19.5], 200.0),
+            (StartPose::Centred(140.0), [40.0, -30.0], 140.0),
+            (StartPose::Centred(200.0), [64.0, -48.0], 200.0),
+        ];
+        for (pose, start, expected_span) in cases {
+            let (span, track) = nav_start_track(pose, start);
+            assert!((span - expected_span).abs() < 0.1 * expected_span, "{pose:?}: the starting view spans {span} m");
+            // Where the dot rests once the view has caught up: a little ahead of the centre, as far as the spring trails a walk.
+            let steady = *track.last().unwrap();
+            assert!((steady.0 - 195.0).abs() < 1.0 && (steady.1 - 422.0).abs() < 15.0, "{pose:?}: rests at {steady:?}");
+            let distance = |p: (f32, f32)| (p.0 - steady.0).hypot(p.1 - steady.1);
+            let mut closest = f32::INFINITY;
+            let mut entered = None;
+            // An eased move of the whole way in is at its fastest on its first step, 4 / 0.65 s of the way a second.
+            let fastest = distance(track[0]) * 4.0 / FLY_DURATION_S / 120.0;
+            for (frame, &p) in track.iter().enumerate() {
+                let t = frame as f32 / 120.0;
+                if let Some(&next) = track.get(frame + 1) {
+                    let step = (next.0 - p.0).hypot(next.1 - p.1);
+                    assert!(step <= fastest * 1.1 + 1.0, "{pose:?}: at {t:.3} s the dot jumps {step} pt in a frame");
+                }
+                // Straight in: never further from where it rests than it has already been, but for the
+                // half-point steps of the fixes themselves.
+                assert!(distance(p) <= closest + 1.0, "{pose:?}: at {t:.3} s the dot {p:?} heads away, {} pt out after {closest}", distance(p));
+                closest = closest.min(distance(p));
+                // Once in the free area it stays there; a start in view is in it from the first frame.
+                if in_free_area(p) {
+                    entered.get_or_insert(t);
+                } else {
+                    assert!(entered.is_none(), "{pose:?}: at {t:.3} s the dot {p:?} left the free area");
+                }
+                if t >= 1.0 {
+                    assert!(distance(p) < 4.0, "{pose:?}: at {t:.3} s the dot {p:?} is still {} pt from {steady:?}", distance(p));
+                }
+            }
+            let entered = entered.expect("the dot comes into view");
+            match pose {
+                StartPose::FrameRoute => assert_eq!(entered, 0.0, "{pose:?}"),
+                StartPose::Centred(_) => assert!(entered <= FLY_DURATION_S, "{pose:?}: in view only at {entered} s"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_of_the_followed_subject_is_one_move_not_a_glide_across_the_station() {
+        const HZ: f32 = 120.0;
+        let mut camera = Camera::new(390, 844);
+        assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 200.0, 0.0)));
+        camera.set_scene_bounds(&Aabb { min: vec3(-200.0, -10.0, -200.0), max: vec3(200.0, 20.0, 200.0) });
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.fly_to(None, None, None, Some(48.0), Some(3.0), None);
+        camera.snap();
+        camera.follow(Some(0.0), Some(0.0), Some(3.0));
+        settle(&mut camera);
+        // A position correction (or the demo's teleport) 60 m east, the heading turning through south.
+        let at = [60.0, 0.0];
+        camera.follow(Some(at[0]), Some(at[1]), Some(-3.0));
+        let (mut out_since, mut longest_out, mut frames) = (None::<usize>, 0usize, 0);
+        let mut fastest = 0.0f32;
+        loop {
+            let p = camera.snapshot(1.0).project(vec3(at[0], 0.0, -at[1]));
+            if in_free_area((p.x, p.y)) {
+                if let Some(since) = out_since.take() {
+                    longest_out = longest_out.max(frames - since);
+                }
+            } else {
+                out_since.get_or_insert(frames);
+            }
+            let x = camera.rig().x;
+            if !camera.tick(1.0 / HZ) {
+                break;
+            }
+            // The short way round, through ±π.
+            assert!(wrap_angle(camera.rig().azimuth).abs() >= 3.0 - 1e-4, "through {}", camera.rig().azimuth);
+            fastest = fastest.max((camera.rig().x - x).abs() * HZ);
+            frames += 1;
+            assert!(frames < 10 * HZ as usize, "never comes to rest");
+        }
+        assert!(out_since.is_none(), "the dot ends off-screen");
+        assert!(longest_out as f32 / HZ <= FLY_DURATION_S, "the dot is out of view for {} s", longest_out as f32 / HZ);
+        // One eased move: it lands with the move, at Kanizu's speed for 60 m, not after seconds at 55 m/s.
+        assert!(frames as f32 / HZ <= FLY_DURATION_S + 0.02, "{} s to settle", frames as f32 / HZ);
+        assert!(fastest <= 60.0 * 4.0 / FLY_DURATION_S * 1.01, "{fastest} m/s");
+        assert_eq!((camera.rig().x, camera.rig().n), (at[0], at[1]));
+    }
+
+    #[test]
+    fn following_onto_another_storey_lands_the_focus_and_the_floor_together() {
+        let mut camera = Camera::new(390, 844);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.fly_to(None, None, None, Some(48.0), None, None);
+        camera.snap();
+        camera.follow(Some(0.0), Some(0.0), None);
+        settle(&mut camera);
+        // Off a lift two storeys up, 8 m further on: near enough to chase, but on another floor.
+        camera.set_focus_elevation(9.0);
+        camera.follow(Some(8.0), Some(0.0), None);
+        let mut frames = 0;
+        while camera.tick(1.0 / 60.0) {
+            frames += 1;
+            let rig = camera.rig();
+            // The focus moves with the floor, on the same easing: no sideways drift after the storey has landed.
+            let floor = rig.y_m / 9.0;
+            let along = rig.x / 8.0;
+            assert!((floor - along).abs() < 1e-3, "frame {frames}: {floor} of the way up, {along} of the way along");
+        }
+        assert!(frames <= 40, "{frames} frames");
+        assert_eq!((camera.rig().x, camera.rig().y_m), (8.0, 9.0));
+    }
+
+    #[test]
+    fn releasing_a_followed_value_mid_move_restarts_it_from_where_it_is() {
+        // The bearing follows while a move of the span runs; a plain move then names the bearing it
+        // already follows towards. The hand-back must ease from where the bearing is, not jump to the
+        // stale path the span's move was started with.
+        let mut camera = Camera::new(800, 800);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.snap();
+        camera.follow(None, None, Some(1.0));
+        camera.fly_to(None, None, None, Some(60.0), None, None);
+        for _ in 0..12 {
+            camera.tick(1.0 / 60.0);
+        }
+        let here = camera.rig().azimuth;
+        assert!(here > AZIMUTH_3D + 0.1 && here < 0.9, "{here}");
+        camera.fly_to(None, None, None, None, Some(1.0), None);
+        camera.tick(1.0 / 60.0);
+        let step = camera.rig().azimuth - here;
+        let fresh = (1.0 - here) * ease_out_quart(1.0 / 60.0 / FLY_DURATION_S);
+        assert!((step - fresh).abs() < 1e-4, "a step of {step} rad, where a move started from here takes {fresh}");
     }
 }

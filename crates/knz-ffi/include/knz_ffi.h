@@ -395,12 +395,20 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.frame_station"      —                                     → view   fit the station into the unpadded area
  *   "map.frame_route"        —                                     → {framed}  false without an active route
  *   "map.focus_poi"          {poi_id, select?}                     → {focused}  switches storey and centres the POI
- *   "map.fly_to"             {east?, north?, span_m?, azimuth_rad?, tilt_rad?}
+ *   "map.fly_to"             {east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}
  *                            → view   eases the camera towards any subset of its goal: the focus point
  *                            (station metres east and north), the metres shown across the view's
  *                            height, the bearing (0 looks north; heading h degrees clockwise from north
  *                            is straight up at azimuth_rad = -h·π/180) and the tilt (3D). For a host
- *                            that follows the traveller, heading-up or north-up.
+ *                            that follows the traveller, heading-up or north-up: pass follow: true with
+ *                            each position fix, and the point and bearing glide after it at a steady pace
+ *                            (whether fixes come every frame or once a second) instead of starting a
+ *                            fresh 650 ms eased move per fix. A traveller far from the view (half its
+ *                            span or more away, or on another storey: the first fix after Start, a
+ *                            re-centre, a jump) is reached by one 650 ms move of the whole view that
+ *                            hands over to the glide as it lands. Optional, default false. A core
+ *                            older than this field rejects it with invalid_request (unknown field):
+ *                            send it only to a core built with it; the ABI version does not change.
  *   "map.labels_catalog"     —                                     → {package_generation, labels: [{label_id,
  *                                                                     kind: "poi" | "floor", floor, level_id, tier,
  *                                                                     name: {ja, en}, poi_id?, category?, icon_id?,

@@ -13,12 +13,12 @@
 //! | Route ribbon | pass 1 `Greater` (x-ray tint), pass 2 `LessEqual` with depth bias |
 //! | Instanced props | one draw call per `catalog_id` |
 //!
-//! plus a sun shadow map, a glass pass and a shadow-catching studio floor.
+//! plus a glass pass.
 //!
-//! The look is `Palette::STA_NAVI`: an alabaster backdrop, warm ivory walls,
-//! a warm key light with a cool sky fill, hemisphere ambient, elevation AO
-//! and wall-top hairlines. Colour comes from vertices; there is no texture
-//! besides the shadow map.
+//! The look is Kanizu's Sta.Navi theme ([`knz_scene::Theme`]): a warm grey
+//! backdrop, vertex-coloured massing under a shadowless sky / ground
+//! hemisphere with a soft sun, and wall-top hairlines. Colour comes from
+//! vertices; there is no texture and no shadow pass.
 //!
 //! Everything fits `wgpu::Limits::downlevel_webgl2_defaults()` — uniform
 //! buffers only, no base vertex or first instance, index-only index buffers —
@@ -39,6 +39,6 @@ mod surface;
 
 pub use gpu::{Gpu, GpuOptions, RenderError};
 pub use renderer::{
-    render_to_png, render_to_rgba, Attachments, FrameStats, Offscreen, Renderer, RendererOptions, UploadStats, MESH_WGSL, OVERLAY_WGSL, SHADERS, SHADOW_WGSL,
+    render_to_png, render_to_rgba, Attachments, FrameStats, Offscreen, Renderer, RendererOptions, UploadStats, MESH_WGSL, OVERLAY_WGSL, SHADERS,
 };
 pub use surface::{FrameStatus, SurfacePresenter};

@@ -131,8 +131,8 @@ it on a GPU. Two plain-data types cross the boundary:
   dequantisation matrix, index groups tagged with the elevation band they
   occupy, prop instance batches, the pick index and label sources.
 - **`FrameSnapshot`**, once per frame: camera matrices, the opaque / ghost /
-  glass draw lists (mesh, index range, model matrix, opacity), the sun
-  shadow frustum, prop draws, the route ribbon mesh and the highlight.
+  glass draw lists (mesh, index range, model matrix, opacity), the
+  theme's light, prop draws, the route ribbon mesh and the highlight.
 
 A Metal or Filament backend replaces `knz-render` and nothing else: cutaway,
 ghosting, explode, picking, labels and the ribbon never touch a GPU type.

@@ -16,12 +16,31 @@ What it does:
   A refused step-free request is shown as refused and is never replaced by a stepped route.
 - **案内開始** starts a heading-up nav HUD (残り / m / 着, progress, **全体** overview, **終了**),
   driven by the demo auto-walk (`position.scrub` along the active route).
-- Menu drawer: language, the demo walk simulator (auto-walk, speed, pause/resume/replay,
+- Menu: language, the demo walk simulator (auto-walk, speed, pause/resume/replay,
   move starting point, reset), and the station data picker.
 - ja/en copy is taken from the web prototype (`apps/web/src/i18n/strings.ts`).
-  The design tokens are a 1:1 port of `apps/web/src/styles/tokens.css` (`ui/Tokens.kt`).
 
-On a phone (OPPO Find X9, Android 17), with the synthetic fixture:
+## One design with the iOS shell
+
+The chrome, the sheets and the menu follow the [iOS shell](../ios/README.md), which is the reference:
+
+- `ui/Tokens.kt` holds the same colour, type, spacing, radius and shadow values as the iOS `UI/Tokens.swift`.
+  Type sizes are those of the Dynamic Type styles iOS names, in sp.
+- One persistent bottom sheet with the iOS detents for each phase (`ui/StationSheet.kt`): station 150,
+  place 230, navigation 200, and the system's medium and large heights. Fixed heights grow with the font scale.
+  Search is the sheet at its large height. The map stays live up to the medium height and dims above it.
+- The menu is a second sheet over it, laid out as a grouped list (`ui/MenuSheet.kt`), not a drawer.
+- Icons are drawn in `ui/Icons.kt` after the SF Symbols iOS uses in the same places. No icon font is bundled.
+- A press dims the control as the iOS button styles do; there is no ripple.
+
+What stays Android: system back (it closes the menu; in every phase it first brings a pulled-up station
+sheet down to where that phase opened it, then steps back through the phases) with the predictive back
+gesture, 48 dp touch targets around smaller controls, edge-to-edge insets and the gesture bar, TalkBack
+labels, roles and sheet actions, font scale, the animator duration scale (off means no sheet or camera
+animation), and the system font. Corners are circular arcs, not the continuous curve of iOS, and the
+floating chrome is the iOS material's tint without its blur (a `SurfaceView` cannot be blurred).
+
+On a phone (OPPO Find X9, Android 17), with the synthetic fixture.
 
 | Map | POI detail | Preview: shortest | Preview: step-free | Nav HUD | Walking |
 |---|---|---|---|---|---|
@@ -123,14 +142,14 @@ with full verification and memory-mapped. Real station packages belong on the de
 | `map/MapSurfaceView.kt` | Touch input converted to `knz_map_gesture` steps; tap to pick |
 | `map/MapOverlay.kt` | Labels and the position dot, drawn by Compose |
 | `state/` | `StationController` (phases: browse, search, detail, preview, navigating), `DemoWalk`, `RouteGeometry`, `Format`. Pure Kotlin behind `JsonCaller`, unit-tested with fakes |
-| `ui/` | Tokens, components, chrome (top bar, floor rail, nav banner), sheets, search, drawer |
+| `ui/` | Tokens, icons, components, chrome (top bar, floor rail, nav banner), the station sheet and its contents, search, the menu sheet |
 
 ### Surface lifecycle
 
 | Host event | Call |
 |---|---|
 | `surfaceChanged` (first) | `knz_map_attach_android_window` with `ANativeWindow_fromSurface`, then `map.frame_station` once per map |
-| `surfaceChanged`, chrome resized | `knz_map_set_viewport` (padding is the top bar and the sheet, in points) |
+| `surfaceChanged`, chrome or sheet resized | `knz_map_set_viewport` (padding is the top bar, the floor rail and the sheet, in points); a previewed route is framed again |
 | `Choreographer` tick (render thread) | `knz_map_render_frame` |
 | `onPause` / `onResume` | `knz_map_set_suspended(1 / 0)`. Suspending returns once the GPU is idle |
 | `surfaceDestroyed` | `knz_map_detach_surface`, then `ANativeWindow_release`, both before the callback returns |
@@ -141,9 +160,11 @@ with full verification and memory-mapped. Real station packages belong on the de
 Both are JSON methods, so the ABI version (2) and the exported symbols are unchanged.
 Both are tested in `knz-ffi`.
 
-- `"map.fly_to" {east?, north?, span_m?, azimuth_rad?, tilt_rad?}` eases the camera to a
+- `"map.fly_to" {east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` eases the camera to a
   given point, scale and bearing. The ABI had no way to place the camera, and the
-  heading-up nav HUD needs one: `azimuth_rad = -heading`.
+  heading-up nav HUD needs one: `azimuth_rad = -heading`. With `follow: true` (sent with
+  every position fix) the point and bearing glide after the traveller at a steady pace
+  instead of starting a fresh eased move per fix.
 - `"route.clear"` ends the active guidance and removes its route from every map. Before
   this, the only way to drop a drawn route was a refused plan. Backing out of a preview
   and pressing **終了** both use it.
@@ -154,4 +175,4 @@ TalkBack walkthrough and Dynamic Type audit, the background lock/resume SIGBUS s
 the iOS shell, the Expo and NitroUI legs, live positioning (sensors, BLE, QR anchors),
 outage overlays and off-route simulation, bundled fonts (M PLUS 2 and Barlow; system fonts
 are used), and a blurred material (a `SurfaceView` cannot be blurred, so the material is the
-translucent fill alone).
+tint alone).

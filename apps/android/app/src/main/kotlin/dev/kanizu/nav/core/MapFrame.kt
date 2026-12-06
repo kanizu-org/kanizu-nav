@@ -15,8 +15,8 @@ data class MapFrame(
     val position: PositionAnchor?,
     val labels: List<LabelAnchor>,
 ) {
-    /** `KnzLabelAnchor`: where to draw catalog label [labelId], in points. */
-    data class LabelAnchor(val labelId: Int, val tier: Int, val flags: Int, val xPt: Float, val yPt: Float) {
+    /** `KnzLabelAnchor`: where to draw catalog label [labelId], in points, at opacity [alpha] (set by [dev.kanizu.nav.map.LabelFader]). */
+    data class LabelAnchor(val labelId: Int, val tier: Int, val flags: Int, val xPt: Float, val yPt: Float, val alpha: Float = 1f) {
         val selected: Boolean get() = flags and LABEL_SELECTED != 0
         val floorTag: Boolean get() = flags and LABEL_FLOOR_TAG != 0
     }

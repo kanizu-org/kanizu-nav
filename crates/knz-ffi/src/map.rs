@@ -163,6 +163,13 @@ struct FlyToCall {
     span_m: Option<f32>,
     azimuth_rad: Option<f32>,
     tilt_rad: Option<f32>,
+    /// The point and bearing belong to a moving subject (a traveller's
+    /// position fixes): they glide after it at a steady pace instead of
+    /// starting a fresh eased move per call. Added without an ABI bump: an
+    /// older core rejects the unknown field with `invalid_request`, so a
+    /// host sends it only to a core that knows it.
+    #[serde(default)]
+    follow: bool,
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
@@ -201,6 +208,9 @@ pub struct Map {
     /// surface with, and checks the detach an attach owes by counting it.
     #[cfg(test)]
     pub(crate) detach_calls: u32,
+    /// How often [`Map::set_viewport`] resized the swapchain, counted for the same reason.
+    #[cfg(test)]
+    pub(crate) resize_calls: u32,
 }
 
 impl Map {
@@ -233,6 +243,8 @@ impl Map {
             gpu_error: Arc::default(),
             #[cfg(test)]
             detach_calls: 0,
+            #[cfg(test)]
+            resize_calls: 0,
         })
     }
 
@@ -284,9 +296,20 @@ impl Map {
     /// logical padding other UI covers (a bottom sheet, a search bar). An
     /// invalid viewport (see [`Viewport::is_valid`]) changes nothing and is
     /// an error.
+    ///
+    /// Only a new size reconfigures the swapchain, which is slow on some
+    /// drivers: a host may send padding every frame a sheet moves.
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), ApiError> {
         Self::check_viewport(&viewport)?;
+        let was = self.scene.viewport();
         self.adopt_viewport(viewport);
+        if (was.width_px, was.height_px) == (viewport.width_px, viewport.height_px) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.resize_calls += 1;
+        }
         match &self.gpu {
             Some(gpu) => Ok(self.presenter.resize(gpu, viewport.width_px, viewport.height_px)?),
             None => Ok(()),
@@ -673,7 +696,7 @@ impl Map {
     /// | `map.frame_station` | — | view state |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
     /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label |
-    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?}` | view state; eases the camera there (snaps with reduced motion) |
+    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     ///
     /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m}`;
@@ -747,7 +770,12 @@ impl Map {
                     return Err(invalid("every value given must be finite"));
                 }
                 let camera = self.scene.camera_mut();
-                camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                if call.follow {
+                    camera.follow(call.east, call.north, call.azimuth_rad);
+                    camera.fly_to(None, None, None, call.span_m, None, call.tilt_rad);
+                } else {
+                    camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                }
                 // Huge finite coordinates would otherwise poison the camera. A bearing-only
                 // call keeps a framing that deliberately aims past the margin.
                 if call.east.is_some() || call.north.is_some() {

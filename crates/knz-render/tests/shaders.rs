@@ -37,8 +37,8 @@ fn every_entry_point_translates_to_glsl_es_300() {
             translated += 1;
         }
     }
-    // vs_mesh, vs_prop, fs_lit, fs_depth_only; shadow vs_mesh, vs_prop; route ×3, ground ×2.
-    assert_eq!(translated, 11);
+    // vs_mesh, vs_prop, fs_lit, fs_depth_only; route ×3.
+    assert_eq!(translated, 7);
 }
 
 #[test]
@@ -85,9 +85,7 @@ fn uniform_blocks_match_the_sizes_the_renderer_writes() {
         let (handle, _) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some(block)).unwrap_or_else(|| panic!("no struct {block}"));
         layouter[handle].size
     };
-    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 352);
-    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 352);
+    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 256);
+    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 256);
     assert_eq!(size_of(knz_render::MESH_WGSL, "Draw"), 144);
-    assert_eq!(size_of(knz_render::SHADOW_WGSL, "Draw"), 144);
-    assert_eq!(size_of(knz_render::SHADOW_WGSL, "ShadowGlobals"), 80);
 }

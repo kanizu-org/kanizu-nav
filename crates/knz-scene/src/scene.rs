@@ -23,9 +23,9 @@ use crate::labels::{
 };
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
-use crate::palette::LightRig;
 use crate::props::CatalogId;
 use crate::route::{build_ribbon, RibbonMesh, RibbonParams, RoutePath};
+use crate::theme::{LightRig, Theme};
 
 /// What happens to the floors above the active one in 3D.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -37,14 +37,8 @@ pub enum CutawayMode {
     Ghost,
 }
 
-/// Side of the square shadow map the sun frustum is snapped to, in texels.
-/// Backends allocate their shadow target at this size.
-pub const SHADOW_MAP_TEXELS: u32 = 2048;
-
 /// Feature id meaning "nothing highlighted" in a [`DrawItem`].
 pub const NO_HIGHLIGHT: u32 = u32::MAX;
-/// `base_y` of geometry that takes no elevation AO.
-pub const NO_BASE_Y: f32 = -1.0e9;
 
 /// Exponential rate of floor fades, 1/s.
 const FADE_RATE: f32 = 9.0;
@@ -66,8 +60,6 @@ pub struct DrawItem {
     pub normal_matrix: Mat4,
     /// `1` for opaque items; the ghost / fade alpha otherwise.
     pub opacity: f32,
-    /// Exploded world `y` of the slab the geometry stands on ([`NO_BASE_Y`] for none).
-    pub base_y: f32,
     /// Feature to tint as selected, or [`NO_HIGHLIGHT`].
     pub highlight_feature: u32,
 }
@@ -97,29 +89,6 @@ pub struct FloorFrame {
     pub y_offset: f32,
 }
 
-/// Sun shadow frustum for the frame, fitted around the camera focus.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShadowFrame {
-    pub view_proj: Mat4,
-    /// World metres covered across the shadow map.
-    pub extent_m: f32,
-    /// World metres between the light's near and far planes (depth `0..1`).
-    pub depth_range_m: f32,
-    /// How much of the sun a shadow takes away: full in 3D, a soft hint in plan.
-    pub strength: f32,
-    /// `1` in plan, `0` in 3D: how far wall tops are inked in as plan poché.
-    pub plan_ink: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GroundPlane {
-    /// World `y` of the studio floor: just under the lowest floor on show.
-    pub y: f32,
-    /// Half-size of the quad to draw, centred on `center`.
-    pub half_extent: f32,
-    pub center: [f32; 2],
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteFrame {
     pub mesh: Arc<RibbonMesh>,
@@ -145,6 +114,8 @@ pub struct Highlight {
     pub feature: u32,
     /// Linear RGB tint.
     pub color: [f32; 3],
+    /// How far the unit's albedo moves towards `color`.
+    pub strength: f32,
 }
 
 /// Everything one frame draws. No GPU types; cheap to clone or send.
@@ -161,8 +132,8 @@ pub struct FrameSnapshot {
     /// Linear RGBA backdrop.
     pub clear_color: [f32; 4],
     pub light: LightRig,
-    pub shadow: ShadowFrame,
-    pub ground: GroundPlane,
+    /// `1` in plan, `0` in 3D: how far wall tops are inked in as plan poché.
+    pub plan_ink: f32,
     /// Parallel to [`SceneAssets::floors`].
     pub floors: Vec<FloorFrame>,
     /// Depth-tested, depth-writing massing, nearest floors first.
@@ -171,15 +142,13 @@ pub struct FrameSnapshot {
     pub ghost: Vec<DrawItem>,
     /// Alpha-blended glass on opaque floors.
     pub glass: Vec<DrawItem>,
-    /// Opaque massing inside the sun's frustum (a superset of what the camera sees).
-    pub shadow_casters: Vec<DrawItem>,
     pub props: Vec<PropDraw>,
     pub route: Option<RouteFrame>,
     pub highlight: Option<Highlight>,
 }
 
 impl FrameSnapshot {
-    /// Indexed draws the frame issues for massing (excluding the shadow pass).
+    /// Indexed draws the frame issues for massing.
     pub fn draw_item_count(&self) -> usize {
         self.opaque.len() + self.ghost.len() + self.glass.len()
     }
@@ -278,6 +247,7 @@ struct RibbonKey {
 #[derive(Debug, Clone)]
 pub struct Scene {
     assets: Arc<SceneAssets>,
+    theme: Theme,
     camera: Camera,
     viewport: Viewport,
     active: usize,
@@ -304,6 +274,7 @@ impl Scene {
         let fades = vec![Fade { cur: 0.0, goal: 0.0 }; assets.floors.len()];
         let mut scene = Self {
             assets,
+            theme: Theme::default(),
             camera,
             viewport: Viewport::new(width, height),
             active,
@@ -327,6 +298,17 @@ impl Scene {
 
     pub fn assets(&self) -> &Arc<SceneAssets> {
         &self.assets
+    }
+
+    /// The colours and light the frame is drawn with.
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Draws every following frame with `theme`.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.apply_visibility_goals();
     }
 
     pub fn camera(&self) -> &Camera {
@@ -491,7 +473,7 @@ impl Scene {
     fn apply_visibility_goals(&mut self) {
         let active_y = self.active_y();
         let active_ordinal = self.assets.floors.get(self.active).map_or(0, |f| f.ordinal);
-        let ghost = self.assets.palette.ghost_alpha;
+        let ghost = self.theme.ghost_alpha;
         for (i, floor) in self.assets.floors.iter().enumerate() {
             let above = floor.y > active_y + crate::mesh::LEVEL_EPS;
             self.fades[i].goal = match self.camera.mode() {
@@ -602,7 +584,6 @@ impl Scene {
     pub fn snapshot(&mut self) -> FrameSnapshot {
         let ribbon = self.ribbon();
         let assets = &*self.assets;
-        let palette = &assets.palette;
         let k = self.explode.cur;
         let camera = self.camera.snapshot(k);
         let frustum = Frustum::from_view_proj(&camera.view_proj);
@@ -621,38 +602,11 @@ impl Scene {
             })
             .collect();
 
-        // Sun shadow frustum: follows the camera focus, snapped to whole texels so
-        // shadows do not crawl while panning.
-        let scene_extent = assets.bounds.extent();
-        let scene_radius = if assets.bounds.is_empty() { 100.0 } else { (vec3(scene_extent.x, scene_extent.y * k, scene_extent.z).length() * 0.5).max(30.0) };
-        let shadow_radius = (camera.rig.span * 1.15).clamp(60.0, scene_radius.max(60.0));
-        let sun = Vec3::from(palette.light.sun_direction);
-        // Everything within `reach` of the focus along the sun's axis can cast into view.
-        let reach = scene_radius * 2.0 + shadow_radius;
-        let light_view = Mat4::look_at_rh(sun * reach, Vec3::ZERO, vec3(0.0, 0.0, -1.0));
-        let texel = shadow_radius * 2.0 / SHADOW_MAP_TEXELS as f32;
-        let focus = light_view.transform_point(camera.target);
-        let snapped = vec3((focus.x / texel).round() * texel, (focus.y / texel).round() * texel, focus.z);
-        // Centre the orthographic volume on the focus: `reach` in front of it, `reach` behind.
-        let recentre = Mat4::translation(vec3(-snapped.x, -snapped.y, -snapped.z - reach - 0.5));
-        let light_proj = Mat4::orthographic_rh(shadow_radius, shadow_radius, 0.5, reach * 2.0 + 0.5) * recentre;
-        let shadow = ShadowFrame {
-            view_proj: light_proj * light_view,
-            extent_m: shadow_radius * 2.0,
-            depth_range_m: reach * 2.0,
-            strength: 0.3 + 0.7 * camera.rig.lens.clamp(0.0, 1.0),
-            plan_ink: 1.0 - camera.rig.lens.clamp(0.0, 1.0),
-        };
-        let light_frustum = Frustum::from_view_proj(&shadow.view_proj);
-
         let mut opaque = Vec::new();
         let mut ghost = Vec::new();
         let mut glass = Vec::new();
-        let mut shadow_casters = Vec::new();
-        let mut emit = |mesh: u32, chunk: &MeshChunk, explode: Mat4, bounds: Aabb, base_y: f32, highlight: u32, opacity_of: &dyn Fn(&IndexGroup) -> f32| {
-            let in_view = frustum.intersects(&bounds);
-            let in_light = light_frustum.intersects(&bounds);
-            if !in_view && !in_light {
+        let mut emit = |mesh: u32, chunk: &MeshChunk, explode: Mat4, bounds: Aabb, highlight: u32, opacity_of: &dyn Fn(&IndexGroup) -> f32| {
+            if !frustum.intersects(&bounds) {
                 return;
             }
             let model = explode * chunk.model;
@@ -661,20 +615,13 @@ impl Scene {
             let mut run: Option<(Layer, f32, u32, u32)> = None;
             let mut flush = |run: Option<(Layer, f32, u32, u32)>| {
                 let Some((layer, opacity, first_index, index_count)) = run else { return };
-                let item = DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity, base_y, highlight_feature: highlight };
+                let item = DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity, highlight_feature: highlight };
                 match layer {
-                    Layer::Opaque if opacity >= OPAQUE => {
-                        if in_light {
-                            shadow_casters.push(item);
-                        }
-                        if in_view {
-                            opaque.push(DrawItem { opacity: 1.0, ..item });
-                        }
-                    }
-                    Layer::Opaque if in_view => ghost.push(item),
+                    Layer::Opaque if opacity >= OPAQUE => opaque.push(DrawItem { opacity: 1.0, ..item }),
+                    Layer::Opaque => ghost.push(item),
                     // Glass on a ghosted floor would stack a second translucent layer: drop it.
-                    Layer::Glass if in_view && opacity >= OPAQUE => glass.push(DrawItem { opacity: 1.0, ..item }),
-                    _ => {}
+                    Layer::Glass if opacity >= OPAQUE => glass.push(DrawItem { opacity: 1.0, ..item }),
+                    Layer::Glass => {}
                 }
             };
             for group in &chunk.groups {
@@ -711,7 +658,7 @@ impl Scene {
                 let chunk = &assets.meshes[mesh as usize];
                 let bounds = Aabb { min: chunk.bounds.min + vec3(0.0, frame.y_offset, 0.0), max: chunk.bounds.max + vec3(0.0, frame.y_offset, 0.0) };
                 let is_floor_mesh = floor.meshes.contains(&mesh);
-                emit(mesh, chunk, explode, bounds, floor.y * k, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, &|_| opacity);
+                emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, &|_| opacity);
             }
         }
         // Circulation stretches between its floors as they spread apart.
@@ -723,7 +670,7 @@ impl Scene {
                 max: vec3(chunk.bounds.max.x, chunk.bounds.max.y * k, chunk.bounds.max.z),
             };
             let bounds = Aabb { min: bounds.min.min(bounds.max), max: bounds.max.max(bounds.min) };
-            emit(mesh, chunk, explode, bounds, NO_BASE_Y, NO_HIGHLIGHT, &|group| self.band_opacity(group));
+            emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, &|group| self.band_opacity(group));
         }
 
         // Props: the storeys that are solid are contiguous in every batch.
@@ -740,12 +687,8 @@ impl Scene {
             })
             .collect();
 
-        let lowest = assets.floors.iter().zip(&floors).filter(|(_, frame)| frame.opacity > 0.5).map(|(f, _)| f.y * k).fold(f32::INFINITY, f32::min);
-        let center = assets.bounds.center();
-        let ground =
-            GroundPlane { y: if lowest.is_finite() { lowest - 1.75 } else { -1.75 }, half_extent: scene_radius * 6.0 + 400.0, center: [center.x, center.z] };
-
-        let backdrop = palette.backdrop.linear();
+        let theme = &self.theme;
+        let [r, g, b] = theme.backdrop;
         FrameSnapshot {
             camera,
             mode: self.camera.mode(),
@@ -753,28 +696,26 @@ impl Scene {
             explode: k,
             active_floor: self.active,
             time_s: self.time_s as f32,
-            clear_color: [backdrop[0], backdrop[1], backdrop[2], 1.0],
-            light: palette.light,
-            shadow,
-            ground,
+            clear_color: [r, g, b, 1.0],
+            light: theme.light,
+            plan_ink: 1.0 - camera.rig.lens.clamp(0.0, 1.0),
             floors,
             opaque,
             ghost,
             glass,
-            shadow_casters,
             props,
             route: ribbon.map(|mesh| RouteFrame {
                 mesh,
                 generation: self.ribbon_generation,
                 progress_m: self.route_progress_m,
-                color: palette.route.linear(),
-                done_color: palette.route_done.linear(),
-                casing_color: palette.route_casing.linear(),
-                origin_color: palette.route_origin.linear(),
-                destination_color: palette.route_destination.linear(),
-                xray_alpha: palette.route_xray_alpha,
+                color: theme.route.linear(),
+                done_color: theme.route_done.linear(),
+                casing_color: theme.route_casing.linear(),
+                origin_color: theme.route_origin.linear(),
+                destination_color: theme.route_destination.linear(),
+                xray_alpha: theme.route_xray_alpha,
             }),
-            highlight: self.selected.map(|(floor, feature)| Highlight { floor, feature, color: palette.selected.linear() }),
+            highlight: self.selected.map(|(floor, feature)| Highlight { floor, feature, color: theme.selection.linear(), strength: theme.selection_strength }),
         }
     }
 

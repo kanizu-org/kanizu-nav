@@ -4,6 +4,7 @@ import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -67,6 +68,46 @@ class StationControllerTest {
     }
 
     @Test
+    fun a_viewport_change_during_a_preview_frames_the_route_again() {
+        // Outside a preview a new size leaves the view alone.
+        val idle = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(idle, map.calls.size)
+        controller.directions(cafe)
+        val before = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(listOf("map.frame_route"), map.calls.drop(before).map { it.first })
+        // A refused request has no route to frame.
+        session.stepFreeRefused = true
+        controller.setProfile(RouteProfile.StepFree)
+        val refused = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(refused, map.calls.size)
+    }
+
+    @Test
+    fun a_preview_the_user_moved_is_not_framed_again_until_the_route_changes() {
+        controller.directions(cafe)
+        controller.onUserGesture()
+        val moved = map.calls.size
+        controller.onViewportChanged()
+        assertEquals("the sheet settling leaves the user's view alone", moved, map.calls.size)
+        // A new route is framed, and from then on follows the room again.
+        controller.setProfile(RouteProfile.StepFree)
+        assertEquals("map.frame_route", map.calls.last().first)
+        val reframed = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(listOf("map.frame_route"), map.calls.drop(reframed).map { it.first })
+        // So does a new preview after leaving this one.
+        controller.onUserGesture()
+        controller.back()
+        controller.directions(cafe)
+        val again = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(listOf("map.frame_route"), map.calls.drop(again).map { it.first })
+    }
+
+    @Test
     fun navigation_walks_follows_heading_up_and_ends_cleanly() {
         controller.directions(cafe)
         controller.startNav()
@@ -76,6 +117,7 @@ class StationControllerTest {
         assertEquals("oblique_3d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
         // Heading north at the start: north is up.
         assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
+        assertTrue("following glides after each fix", map.last("map.fly_to")!!["follow"]!!.jsonPrimitive.boolean)
 
         repeat(200) { controller.tick(0.2) } // 40 s at 1.3 m/s: round the corner, heading east
         val walking = controller.state.value.phase as Phase.Navigating
