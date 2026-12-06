@@ -2,11 +2,16 @@
 # libraries and the synthetic fixtures, for side-loading onto a phone from any
 # PC: `adb install -r KanizuNav-arm64.apk`, or copy it over and tap it.
 #
+# Each run signs with a fresh, ephemeral debug keystore, so the signature
+# differs from any older CI or local install: run `adb uninstall dev.kanizu.nav`
+# first (or install on a device without the app), or the upgrade is rejected.
+#
 # ci.yml compiles Kotlin with `-x knzNative`; this job runs the whole Gradle
 # build, including apps/android/scripts/build-native.sh (cargo-ndk for
 # libknz_ffi.so, the NDK's clang for libknz_jni.so, and the fixtures).
 #
-# Pull requests run it only when this file or the Android build wiring changes.
+# Pull requests run it only when this file, the Android app, or the Rust crates
+# that feed knz-ffi and the fixtures change.
 name: Android APK
 
 on:
@@ -16,8 +21,15 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - ".github/workflows/android-apk.yml"
-      - "apps/android/app/build.gradle.kts"
-      - "apps/android/scripts/**"
+      - "apps/android/**"
+      - "crates/knz-core/**"
+      - "crates/knz-ffi/**"
+      - "crates/knz-nav/**"
+      - "crates/knz-position/**"
+      - "crates/knz-render/**"
+      - "crates/knz-scene/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
   workflow_dispatch:
 
 concurrency:
@@ -32,7 +44,7 @@ jobs:
     name: Installable APK (arm64-v8a, debug-signed)
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       CARGO_TERM_COLOR: always
       # Pinned by apps/android/app/build.gradle.kts (ndkVersion) and build-native.sh.
@@ -56,7 +68,7 @@ jobs:
 
       - name: Install cargo-ndk
         run: |
-          if ! cargo ndk --version 2>/dev/null | grep -q "$CARGO_NDK_VERSION"; then
+          if ! cargo ndk --version 2>/dev/null | grep -Fq "$CARGO_NDK_VERSION"; then
             cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked --force
           fi
           cargo ndk --version
@@ -65,7 +77,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: gradle
+
+      - uses: gradle/actions/setup-gradle@v4
 
       - name: Android NDK
         run: |
@@ -75,7 +88,7 @@ jobs:
           echo "Preinstalled NDKs:"; ls -1 "$sdk/ndk" 2>/dev/null || true
           echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}  ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-}"
           if [ ! -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
-            sdkmanager=$(ls "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+            sdkmanager=$(ls "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1 || true)
             [ -x "$sdkmanager" ] || { echo "no sdkmanager under $sdk/cmdline-tools" >&2; exit 1; }
             yes | "$sdkmanager" --licenses > /dev/null || true
             "$sdkmanager" --install "ndk;$KNZ_NDK_VERSION" > /dev/null
@@ -84,6 +97,7 @@ jobs:
           [ -x "$clang" ] || { echo "NDK $KNZ_NDK_VERSION has no clang at $clang" >&2; exit 1; }
           "$clang" --version | head -1
           # build-native.sh and cargo-ndk both read ANDROID_NDK_HOME.
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
 
@@ -105,6 +119,7 @@ jobs:
           entry_size() { awk -v p="$1" '$4 == p { print $1; found=1 } END { if (!found) print 0 }' "$RUNNER_TEMP/listing.txt"; }
           fail=0
           for entry in \
+            classes.dex \
             lib/arm64-v8a/libknz_ffi.so \
             lib/arm64-v8a/libknz_jni.so \
             assets/fixtures/sample-interchange.knznav \
@@ -118,6 +133,10 @@ jobs:
             fi
           done
           [ "$fail" -eq 0 ]
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          apksigner=$(ls "$sdk"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)
+          [ -x "$apksigner" ] || { echo "no apksigner under $sdk/build-tools" >&2; exit 1; }
+          "$apksigner" verify --verbose "$apk"
           kib() { echo "$(( ($1 + 512) / 1024 )) KiB"; }
           apk_bytes=$(stat -c%s "$apk")
           ffi=$(entry_size lib/arm64-v8a/libknz_ffi.so)
@@ -136,6 +155,8 @@ jobs:
             echo "| \`assets/fixtures/sample-interchange-v1_1.knznav\` (v1.1) | $(kib "$fx2") |"
             echo
             echo "Install: \`adb install -r KanizuNav-arm64.apk\`, or copy it to the phone and open it (allow installs from unknown sources)."
+            echo
+            echo "Each CI run signs with an ephemeral debug keystore. If an older CI or local build is installed, run \`adb uninstall dev.kanizu.nav\` first (or install fresh), or the upgrade fails with a signature mismatch."
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v5
