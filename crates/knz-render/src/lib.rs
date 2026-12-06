@@ -39,6 +39,6 @@ mod surface;
 
 pub use gpu::{Gpu, GpuOptions, RenderError};
 pub use renderer::{
-    render_to_png, render_to_rgba, Attachments, FrameStats, Offscreen, Renderer, RendererOptions, UploadStats, MESH_WGSL, OVERLAY_WGSL, SHADERS,
+    render_to_png, render_to_rgba, Attachments, FrameStats, MeshUpload, Offscreen, Renderer, RendererOptions, UploadStats, MESH_WGSL, OVERLAY_WGSL, SHADERS,
 };
 pub use surface::{canvas_format, FrameStatus, SurfacePresenter};

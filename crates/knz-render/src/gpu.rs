@@ -61,6 +61,8 @@ impl GpuOptions {
 }
 
 /// A device and its queue, with what is known about the adapter behind them.
+/// A clone is another handle to the same device.
+#[derive(Clone)]
 pub struct Gpu {
     /// The instance the adapter came from: surfaces for this device are created on it.
     pub instance: wgpu::Instance,

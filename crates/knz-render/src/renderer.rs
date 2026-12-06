@@ -229,6 +229,119 @@ pub struct Renderer {
     scratch: Vec<u8>,
 }
 
+/// A station's meshes, prop catalog and instance batches on the GPU, apart
+/// from any renderer: what [`Renderer::install`] draws. It can be made on
+/// another thread than the one that draws, and outlives the renderer it was
+/// made for.
+pub struct MeshUpload {
+    vertex_pages: Vec<wgpu::Buffer>,
+    index_pages: Vec<wgpu::Buffer>,
+    meshes: Vec<MeshSlot>,
+    prop_meshes: Vec<(MeshSlot, Mat4)>,
+    prop_instances: Vec<wgpu::Buffer>,
+    stats: UploadStats,
+}
+
+impl MeshUpload {
+    /// Uploads `assets` with chunks that arrive in batches: the buffers are
+    /// laid out from the chunk sizes the assets record, then `geometry`
+    /// hands every scene chunk over, as `sink(index of the first chunk in
+    /// assets.meshes, chunks)`, in any order — typically from
+    /// [`SceneAssets::decode_geometry`], dropping each batch once it is
+    /// written, so no more than a batch is held on the CPU at a time. A
+    /// chunk that does not arrive stays zero, which draws nothing; a chunk
+    /// whose size differs from the one recorded is not written.
+    pub fn stream<E>(gpu: &Gpu, assets: &SceneAssets, geometry: impl FnOnce(&mut dyn FnMut(u32, &[MeshChunk])) -> Result<(), E>) -> Result<Self, E> {
+        let prop_chunks: &[MeshChunk] = assets.prop_catalog.as_ref().map_or(&[], |c| &c.meshes);
+        let chunks: Vec<&MeshChunk> = assets.meshes.iter().chain(prop_chunks).collect();
+
+        // Plan: pack chunks into pages, each chunk at its own byte offset so
+        // it is bound as a slice and drawn with `BASE_VERTEX`.
+        let mut slots = Vec::with_capacity(chunks.len());
+        let (mut vertex_sizes, mut index_sizes) = (vec![0u64], vec![0u64]);
+        for chunk in &chunks {
+            let (vertex_bytes, index_bytes) = (chunk.vertex_bytes() as u64, chunk.index_bytes() as u64);
+            let (vertex_page, vertex_offset) = place(&mut vertex_sizes, vertex_bytes);
+            let (index_page, index_offset) = place(&mut index_sizes, index_bytes);
+            slots.push(MeshSlot { vertex_page, vertex_offset, vertex_bytes, index_page, index_offset, index_bytes, index_count: chunk.index_count() as u32 });
+        }
+        let pages = |label, sizes: &[u64], usage: wgpu::BufferUsages| -> Vec<wgpu::Buffer> {
+            sizes
+                .iter()
+                .map(|&size| {
+                    gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size: size.max(4),
+                        usage: usage | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                })
+                .collect()
+        };
+        // Index buffers hold nothing but indices: WebGL2 forbids mixing.
+        let vertex_pages = pages("knz vertices", &vertex_sizes, wgpu::BufferUsages::VERTEX);
+        let index_pages = pages("knz indices", &index_sizes, wgpu::BufferUsages::INDEX);
+        let write = |chunk: &MeshChunk, slot: &MeshSlot| {
+            if (chunk.vertex_bytes() as u64, chunk.index_bytes() as u64) != (slot.vertex_bytes, slot.index_bytes) || !chunk.has_geometry() {
+                return;
+            }
+            write_padded(gpu, &vertex_pages[slot.vertex_page], slot.vertex_offset, Vertex::as_bytes(&chunk.vertices));
+            write_padded(gpu, &index_pages[slot.index_page], slot.index_offset, index_bytes(&chunk.indices));
+        };
+        let scene_meshes = assets.meshes.len();
+        for (chunk, slot) in prop_chunks.iter().zip(&slots[scene_meshes..]) {
+            write(chunk, slot);
+        }
+        geometry(&mut |first, batch| {
+            for (k, chunk) in batch.iter().enumerate() {
+                if let Some(slot) = slots[..scene_meshes].get(first as usize + k) {
+                    write(chunk, slot);
+                }
+            }
+            // Hands the batch to the GPU now, so its staging copy can go before the next one is made.
+            gpu.queue.submit(std::iter::empty());
+        })?;
+
+        let prop_meshes = slots[scene_meshes..].iter().copied().zip(prop_chunks.iter().map(|c| c.model)).collect();
+        slots.truncate(scene_meshes);
+
+        let mut instance_bytes = 0u64;
+        let mut scratch = Vec::new();
+        let prop_instances: Vec<wgpu::Buffer> = assets
+            .props
+            .batches
+            .iter()
+            .map(|batch| {
+                scratch.clear();
+                batch.raw().iter().for_each(|raw| floats(&mut scratch, raw));
+                instance_bytes += scratch.len() as u64;
+                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("knz instances"),
+                    size: (scratch.len() as u64).max(INSTANCE_STRIDE as u64),
+                    usage: wgpu::BufferUsages::VERTEX,
+                    mapped_at_creation: true,
+                });
+                buffer.slice(..).get_mapped_range_mut().slice(..scratch.len()).copy_from_slice(&scratch);
+                buffer.unmap();
+                buffer
+            })
+            .collect();
+
+        let stats = UploadStats {
+            meshes: chunks.len(),
+            vertex_bytes: vertex_sizes.iter().sum(),
+            index_bytes: index_sizes.iter().sum(),
+            instance_bytes,
+            buffers: vertex_pages.len() + index_pages.len() + prop_instances.len(),
+        };
+        Ok(Self { vertex_pages, index_pages, meshes: slots, prop_meshes, prop_instances, stats })
+    }
+
+    pub fn stats(&self) -> UploadStats {
+        self.stats
+    }
+}
+
 fn floats(out: &mut Vec<u8>, values: &[f32]) {
     for v in values {
         out.extend_from_slice(&v.to_le_bytes());
@@ -451,118 +564,42 @@ impl Renderer {
     /// Uploads a station's meshes, prop catalog and instance batches,
     /// replacing whatever was uploaded before. For assets that kept their
     /// geometry; see [`upload_streamed`](Self::upload_streamed) for those that did not.
+    ///
+    /// # Panics
+    /// If the assets were built without their geometry: their meshes would
+    /// upload as zeros and draw nothing.
     pub fn upload(&mut self, gpu: &Gpu, assets: &SceneAssets) -> UploadStats {
-        debug_assert!(assets.meshes.iter().all(|m| m.has_geometry() || m.vertex_count() == 0), "assets without their geometry upload with `upload_streamed`");
-        let uploaded: Result<UploadStats, std::convert::Infallible> = self.upload_streamed(gpu, assets, |sink| {
+        assert!(assets.meshes.iter().all(|m| m.has_geometry() || m.vertex_count() == 0), "assets without their geometry upload with `upload_streamed`");
+        let uploaded: Result<MeshUpload, std::convert::Infallible> = MeshUpload::stream(gpu, assets, |sink| {
             sink(0, &assets.meshes);
             Ok(())
         });
         match uploaded {
-            Ok(stats) => stats,
+            Ok(meshes) => self.install(meshes),
             Err(never) => match never {},
         }
     }
 
-    /// [`upload`](Self::upload) for assets whose chunks arrive in batches:
-    /// the buffers are laid out from the chunk sizes the assets record, then
-    /// `geometry` hands every scene chunk over, as `sink(index of the first
-    /// chunk in assets.meshes, chunks)`, in any order — typically from
-    /// [`SceneAssets::decode_geometry`], dropping each batch once it is
-    /// written, so no more than a batch is held on the CPU at a time. A
-    /// chunk that does not arrive stays zero, which draws nothing; a chunk
-    /// whose size differs from the one recorded is not written.
+    /// [`upload`](Self::upload) for assets whose chunks arrive in batches;
+    /// see [`MeshUpload::stream`].
     pub fn upload_streamed<E>(
         &mut self,
         gpu: &Gpu,
         assets: &SceneAssets,
         geometry: impl FnOnce(&mut dyn FnMut(u32, &[MeshChunk])) -> Result<(), E>,
     ) -> Result<UploadStats, E> {
-        let prop_chunks: &[MeshChunk] = assets.prop_catalog.as_ref().map_or(&[], |c| &c.meshes);
-        let chunks: Vec<&MeshChunk> = assets.meshes.iter().chain(prop_chunks).collect();
+        Ok(self.install(MeshUpload::stream(gpu, assets, geometry)?))
+    }
 
-        // Plan: pack chunks into pages, each chunk at its own byte offset so
-        // it is bound as a slice and drawn with `BASE_VERTEX`.
-        let mut slots = Vec::with_capacity(chunks.len());
-        let (mut vertex_sizes, mut index_sizes) = (vec![0u64], vec![0u64]);
-        for chunk in &chunks {
-            let (vertex_bytes, index_bytes) = (chunk.vertex_bytes() as u64, chunk.index_bytes() as u64);
-            let (vertex_page, vertex_offset) = place(&mut vertex_sizes, vertex_bytes);
-            let (index_page, index_offset) = place(&mut index_sizes, index_bytes);
-            slots.push(MeshSlot { vertex_page, vertex_offset, vertex_bytes, index_page, index_offset, index_bytes, index_count: chunk.index_count() as u32 });
-        }
-        let pages = |label, sizes: &[u64], usage: wgpu::BufferUsages| -> Vec<wgpu::Buffer> {
-            sizes
-                .iter()
-                .map(|&size| {
-                    gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(label),
-                        size: size.max(4),
-                        usage: usage | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    })
-                })
-                .collect()
-        };
-        // Index buffers hold nothing but indices: WebGL2 forbids mixing.
-        let vertex_pages = pages("knz vertices", &vertex_sizes, wgpu::BufferUsages::VERTEX);
-        let index_pages = pages("knz indices", &index_sizes, wgpu::BufferUsages::INDEX);
-        let write = |chunk: &MeshChunk, slot: &MeshSlot| {
-            if (chunk.vertex_bytes() as u64, chunk.index_bytes() as u64) != (slot.vertex_bytes, slot.index_bytes) || !chunk.has_geometry() {
-                return;
-            }
-            write_padded(gpu, &vertex_pages[slot.vertex_page], slot.vertex_offset, Vertex::as_bytes(&chunk.vertices));
-            write_padded(gpu, &index_pages[slot.index_page], slot.index_offset, index_bytes(&chunk.indices));
-        };
-        let scene_meshes = assets.meshes.len();
-        for (chunk, slot) in prop_chunks.iter().zip(&slots[scene_meshes..]) {
-            write(chunk, slot);
-        }
-        geometry(&mut |first, batch| {
-            for (k, chunk) in batch.iter().enumerate() {
-                if let Some(slot) = slots[..scene_meshes].get(first as usize + k) {
-                    write(chunk, slot);
-                }
-            }
-            // Hands the batch to the GPU now, so its staging copy can go before the next one is made.
-            gpu.queue.submit(std::iter::empty());
-        })?;
-
-        self.prop_meshes = slots[scene_meshes..].iter().copied().zip(prop_chunks.iter().map(|c| c.model)).collect();
-        slots.truncate(scene_meshes);
-        self.meshes = slots;
-
-        let mut instance_bytes = 0u64;
-        self.prop_instances = assets
-            .props
-            .batches
-            .iter()
-            .map(|batch| {
-                self.scratch.clear();
-                batch.raw().iter().for_each(|raw| floats(&mut self.scratch, raw));
-                instance_bytes += self.scratch.len() as u64;
-                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("knz instances"),
-                    size: (self.scratch.len() as u64).max(INSTANCE_STRIDE as u64),
-                    usage: wgpu::BufferUsages::VERTEX,
-                    mapped_at_creation: true,
-                });
-                buffer.slice(..).get_mapped_range_mut().slice(..self.scratch.len()).copy_from_slice(&self.scratch);
-                buffer.unmap();
-                buffer
-            })
-            .collect();
-
-        self.upload = UploadStats {
-            meshes: chunks.len(),
-            vertex_bytes: vertex_sizes.iter().sum(),
-            index_bytes: index_sizes.iter().sum(),
-            instance_bytes,
-            buffers: vertex_pages.len() + index_pages.len() + self.prop_instances.len(),
-        };
-        self.vertex_pages = vertex_pages;
-        self.index_pages = index_pages;
+    /// Draws `meshes` from now on, in place of whatever was uploaded before.
+    /// They must be on this renderer's device.
+    pub fn install(&mut self, meshes: MeshUpload) -> UploadStats {
+        let MeshUpload { vertex_pages, index_pages, meshes, prop_meshes, prop_instances, stats } = meshes;
+        (self.vertex_pages, self.index_pages, self.meshes, self.prop_meshes, self.prop_instances) =
+            (vertex_pages, index_pages, meshes, prop_meshes, prop_instances);
+        self.upload = stats;
         self.route = None;
-        Ok(self.upload)
+        stats
     }
 
     fn write_globals(&mut self, gpu: &Gpu, frame: &FrameSnapshot) {
