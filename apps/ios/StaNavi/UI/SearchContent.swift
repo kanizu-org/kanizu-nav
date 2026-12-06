@@ -55,18 +55,8 @@ struct SearchContent: View {
             }
             .padding(SnSpace.s3)
 
-            if results.isEmpty && !showShortcuts {
-                VStack(alignment: .leading, spacing: SnSpace.s1) {
-                    Text(Str.noResults.get(lang)).font(SnText.headline).foregroundStyle(SnColor.ink)
-                    Text(Str.noResultsHint.get(lang)).font(SnText.callout).foregroundStyle(SnColor.ink3)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(SnSpace.s6)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("search.empty")
-            }
-            List {
-                if showShortcuts {
+            if showShortcuts {
+                VStack(alignment: .leading, spacing: 0) {
                     if canUseCurrentLocation {
                         ShortcutRow(
                             systemName: "location.fill",
@@ -80,6 +70,8 @@ struct SearchContent: View {
                                 onCurrentLocation()
                             }
                         )
+                        Divider()
+                            .padding(.leading, 34 + SnSpace.s3)
                     }
                     ShortcutRow(
                         systemName: "mappin.and.ellipse",
@@ -94,6 +86,21 @@ struct SearchContent: View {
                         }
                     )
                 }
+                .padding(.horizontal, SnSpace.s4)
+                Divider()
+            }
+
+            if results.isEmpty && !showShortcuts {
+                VStack(alignment: .leading, spacing: SnSpace.s1) {
+                    Text(Str.noResults.get(lang)).font(SnText.headline).foregroundStyle(SnColor.ink)
+                    Text(Str.noResultsHint.get(lang)).font(SnText.callout).foregroundStyle(SnColor.ink3)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(SnSpace.s6)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("search.empty")
+            }
+            List {
                 ForEach(results) { poi in
                     Button { onPick(poi) } label: {
                         HStack(spacing: SnSpace.s3) {
@@ -162,6 +169,8 @@ private struct ShortcutRow: View {
                     .foregroundStyle(SnColor.ink3)
                     .accessibilityHidden(true)
             }
+            .padding(.vertical, SnSpace.s2)
+            .frame(minHeight: SnSpace.hit)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -147,7 +147,7 @@ jobs:
             xcrun xcresulttool export attachments --path "$BUILD/StaNavi.xcresult" --output-path "$BUILD/screenshots" || echo "attachment export failed"
             # Name each file after its attachment (01-map-2d.png, diagnostics-1-loaded.txt, ...).
             python3 - "$BUILD/screenshots" <<'PY'
-          import json, os, sys
+          import json, os, re, sys
           out = sys.argv[1]
           manifest = os.path.join(out, "manifest.json")
           if os.path.exists(manifest):
@@ -156,7 +156,7 @@ jobs:
                       src = os.path.join(out, a["exportedFileName"])
                       name = a.get("suggestedHumanReadableName") or a["exportedFileName"]
                       ext = os.path.splitext(a["exportedFileName"])[1]
-                      base = name.split("_0_")[0]
+                      base = re.sub(r'[":<>|*?/\\\r\n]', "_", name.split("_0_")[0])
                       dst = os.path.join(out, base if base.endswith(ext) else base + ext)
                       if os.path.exists(src) and not os.path.exists(dst):
                           os.rename(src, dst)

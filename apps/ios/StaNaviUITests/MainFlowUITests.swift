@@ -228,6 +228,8 @@ final class MainFlowUITests: XCTestCase {
         tap("preview.to")
         tap("search.shortcut.pickOnMap")
         waitFor("pick.confirm")
+        sleep(1)
+        shot("14-pick-on-map")
         tap("pick.cancel")
         waitFor("preview.start")
     }

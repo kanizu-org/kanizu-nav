@@ -4,12 +4,13 @@ import SwiftUI
 private enum SheetKind: Hashable {
     case browse, search, detail, preview, navigating
 
-    init(_ phase: Phase) {
+    init?(_ phase: Phase) {
         switch phase {
         case .browse: self = .browse
         case .search: self = .search
         case .detail: self = .detail
-        case .preview, .pickOnMap: self = .preview
+        case .preview: self = .preview
+        case .pickOnMap: return nil
         case .navigating: self = .navigating
         }
     }
@@ -28,11 +29,15 @@ struct StationSheet: View {
     var body: some View {
         let state = store.controller?.state ?? UiState()
         let kind = SheetKind(state.phase)
-        let detents = detents(for: kind)
-        let fallback = defaultDetent(for: kind)
+        let detents: Set<PresentationDetent> = kind.map { detents(for: $0) } ?? [detent]
+        let fallback: PresentationDetent = kind.map { defaultDetent(for: $0) } ?? detent
         content(state)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .reportFrame(\.minY) { store.mapHost.setInsets(sheetTop: $0) }
+            .reportFrame(\.minY) { top in
+                if store.controller?.state.phase.mapPick == nil {
+                    store.mapHost.setInsets(sheetTop: top)
+                }
+            }
             .presentationDetents(detents, selection: Binding(
                 get: { detents.contains(detent) ? detent : fallback },
                 set: { detent = $0 }
@@ -42,8 +47,12 @@ struct StationSheet: View {
             .presentationBackground(SnColor.surface)
             .presentationCornerRadius(SnRadius.sheet)
             .interactiveDismissDisabled()
-            .onAppear { detent = defaultDetent(for: kind) }
-            .onChange(of: kind) { _, next in detent = defaultDetent(for: next) }
+            .onAppear {
+                if let kind { detent = defaultDetent(for: kind) }
+            }
+            .onChange(of: kind) { _, next in
+                if let next { detent = defaultDetent(for: next) }
+            }
             .sheet(isPresented: $menuOpen) {
                 MenuView(store: store, onClose: { menuOpen = false })
                     .presentationDetents([.medium, .large])

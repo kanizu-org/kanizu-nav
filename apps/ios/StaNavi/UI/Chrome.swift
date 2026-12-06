@@ -211,10 +211,16 @@ struct PromptBar: View {
                     .foregroundStyle(SnColor.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: SnSpace.s2) {
-                    SnButton(cancel, .soft, small: true, action: onCancel)
-                        .accessibilityIdentifier("pick.cancel")
-                    SnButton(confirm, .primary, small: true, action: onConfirm)
-                        .accessibilityIdentifier("pick.confirm")
+                    Button(action: onCancel) {
+                        Text(cancel).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SnButtonStyle(kind: .soft, small: true))
+                    .accessibilityIdentifier("pick.cancel")
+                    Button(action: onConfirm) {
+                        Text(confirm).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SnButtonStyle(kind: .primary, small: true))
+                    .accessibilityIdentifier("pick.confirm")
                 }
             }
             .padding(.horizontal, SnSpace.s3)

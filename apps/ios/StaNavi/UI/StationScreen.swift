@@ -8,6 +8,7 @@ struct StationScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Not one of the browse detents, so the sheet opens at the browse default (StationSheet falls back to it).
     @State private var detent: PresentationDetent = .large
+    @State private var sheetPresented = true
     @State private var menuOpen = false
     @State private var floorTaps = 0
     @State private var chromeBottom: CGFloat = 0
@@ -41,6 +42,7 @@ struct StationScreen: View {
                 Color.clear
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                     .overlay {
                         GeometryReader { geo in
                             let frame = geo.frame(in: .global)
@@ -129,8 +131,14 @@ struct StationScreen: View {
                     .onChange(of: frame) { _, next in safeFrame = next }
             }
         )
-        .sheet(isPresented: Binding(get: { pickOnMap == nil }, set: { _ in })) {
+        .sheet(isPresented: $sheetPresented) {
             StationSheet(store: store, menuOpen: $menuOpen, detent: $detent)
+        }
+        .onChange(of: pickOnMap == nil, initial: true) { _, show in
+            if show && !sheetPresented {
+                detent = .medium
+            }
+            sheetPresented = show
         }
         .onChange(of: pickOnMap != nil) { _, picking in
             if picking && safeFrame.maxY > 0 {
