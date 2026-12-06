@@ -12,7 +12,8 @@
 //! the host should ask again. With no surface it does all of that except
 //! draw, which is also how it is tested without a GPU.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use knz_core::package::poi::PoiIdx;
 use knz_core::routing::{Fence, Route};
@@ -26,6 +27,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{parse, ApiError, Package};
+
+pub mod records;
 use crate::bridge::{BridgeEstimate, MapBridge};
 
 /// How soon the host should call [`Map::render_frame`] again.
@@ -190,6 +193,10 @@ pub struct Map {
     label_options: LabelOptions,
     scratch: LabelScratch,
     visible: Vec<VisibleLabel>,
+    /// Set by the device's lost callback, which only [`attach_opened`](Self::attach_opened) installs.
+    gpu_lost: Arc<AtomicBool>,
+    /// The last error the device raised outside an error scope, likewise.
+    gpu_error: Arc<Mutex<Option<String>>>,
     /// How often [`Map::detach_surface`] ran: a test has no GPU to attach a
     /// surface with, and checks the detach an attach owes by counting it.
     #[cfg(test)]
@@ -222,6 +229,8 @@ impl Map {
             label_options: LabelOptions::default(),
             scratch: LabelScratch::default(),
             visible: Vec::new(),
+            gpu_lost: Arc::default(),
+            gpu_error: Arc::default(),
             #[cfg(test)]
             detach_calls: 0,
         })
@@ -310,10 +319,16 @@ impl Map {
 
     fn try_attach(&mut self, viewport: Viewport, create: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, ApiError>) -> Result<(), ApiError> {
         let surface = create(instance())?;
-        let gpu = match &mut self.gpu {
-            Some(gpu) => gpu,
-            empty => empty.insert(Gpu::for_surface(instance(), &surface, &GpuOptions { backends: backends(), ..GpuOptions::default() })?),
-        };
+        if self.gpu.is_none() {
+            self.gpu = Some(Gpu::for_surface(instance(), &surface, &GpuOptions { backends: backends(), ..GpuOptions::default() })?);
+        }
+        self.finish_attach(surface, viewport)
+    }
+
+    /// Hands `surface` to the presenter and builds the pipelines for its
+    /// format, uploading the meshes, unless the renderer already has both.
+    fn finish_attach(&mut self, surface: wgpu::Surface<'static>, viewport: Viewport) -> Result<(), ApiError> {
+        let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
         // Before the swapchain exists: attaching in the background configures nothing until the app is active again.
         self.presenter.set_suspended(gpu, self.suspended);
         let format = self.presenter.attach_surface(gpu, surface, viewport.width_px, viewport.height_px)?;
@@ -327,6 +342,78 @@ impl Map {
             self.renderer = Some(renderer);
         }
         Ok(())
+    }
+
+    /// The instance a new surface for `backends` must be made on to be drawn
+    /// with the device this map already has, if it can be: a WebGPU device
+    /// draws to any canvas, a WebGL2 one only to the canvas its context
+    /// belongs to. `None`: open a new device with [`Gpu::for_surface_async`].
+    pub fn reusable_instance(&self, backends: wgpu::Backends) -> Option<wgpu::Instance> {
+        let gpu = self.gpu.as_ref()?;
+        (backends == wgpu::Backends::BROWSER_WEBGPU && gpu.info.backend == wgpu::Backend::BrowserWebGpu).then(|| gpu.instance.clone())
+    }
+
+    /// [`attach_surface`](Self::attach_surface) for a host that opens the
+    /// device itself, asynchronously (a browser): `gpu` is a device opened
+    /// for `surface`, or `None` to keep the map's own, which
+    /// [`reusable_instance`](Self::reusable_instance) said can draw to it.
+    /// A new device replaces the old one with its pipelines and meshes, and
+    /// reports its loss and its uncaptured errors to
+    /// [`take_gpu_lost`](Self::take_gpu_lost) and [`take_gpu_error`](Self::take_gpu_error)
+    /// rather than panicking.
+    pub fn attach_opened(&mut self, viewport: Viewport, gpu: Option<Gpu>, surface: wgpu::Surface<'static>) -> Result<(), ApiError> {
+        self.detach_surface();
+        Self::check_viewport(&viewport)?;
+        if let Some(gpu) = gpu {
+            self.drop_gpu();
+            let (lost, error) = (Arc::new(AtomicBool::new(false)), self.gpu_error.clone());
+            let report = move |message: String| *error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+            let (flag, on_lost) = (lost.clone(), report.clone());
+            gpu.device.set_device_lost_callback(move |reason, message| {
+                flag.store(true, Ordering::Relaxed);
+                on_lost(format!("device lost ({reason:?}): {message}"));
+            });
+            gpu.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| report(e.to_string())));
+            // Each device has its own flag: one dropped on purpose must not report its successor lost.
+            self.gpu_lost = lost;
+            self.gpu = Some(gpu);
+        }
+        if self.gpu.is_none() {
+            return Err(ApiError::new("gpu_unavailable", "no device to draw with"));
+        }
+        if let Err(error) = self.finish_attach(surface, viewport) {
+            self.detach_surface();
+            return Err(error);
+        }
+        self.adopt_viewport(viewport);
+        Ok(())
+    }
+
+    /// Lets go of the surface, the pipelines, the uploaded meshes and the
+    /// device: after a lost device or a lost WebGL context the next attach
+    /// opens a new device and uploads the station again. The scene, the
+    /// camera and the session's state are kept.
+    pub fn drop_gpu(&mut self) {
+        self.detach_surface();
+        self.presenter = SurfacePresenter::new();
+        self.renderer = None;
+        self.gpu = None;
+        self.dirty = true;
+    }
+
+    /// True once after the device opened by [`attach_opened`](Self::attach_opened) was lost.
+    pub fn take_gpu_lost(&self) -> bool {
+        self.gpu_lost.swap(false, Ordering::Relaxed)
+    }
+
+    /// The last error the device raised outside an error scope since this was last asked.
+    pub fn take_gpu_error(&self) -> Option<String> {
+        self.gpu_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+
+    /// The adapter drawing this map, for logs and reports.
+    pub fn describe_gpu(&self) -> Option<String> {
+        self.gpu.as_ref().map(Gpu::describe)
     }
 
     /// Stops drawing while the app is in the background, and resumes it.
@@ -415,6 +502,11 @@ impl Map {
         let position = self.position();
 
         let mut status = FrameStatus::Skipped;
+        if self.take_gpu_lost() {
+            // Nothing of the old device can be used again: attach a surface to open a new one.
+            self.drop_gpu();
+            status = FrameStatus::SurfaceLost;
+        }
         if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
             let frame = self.scene.snapshot();
             status = self.presenter.render_to_surface(gpu, renderer, &frame).0;
@@ -464,6 +556,8 @@ impl Map {
 
     fn view_json(&self) -> Value {
         let floor = self.scene.active_floor();
+        // Where the camera is headed, in `map.fly_to`'s units: what it shows once the animation settles.
+        let rig = self.scene.camera().goal();
         json!({
             "active_floor": floor,
             "level_id": self.level_id(floor),
@@ -471,6 +565,9 @@ impl Map {
             "cutaway": match self.scene.cutaway_mode() { CutawayMode::Cutaway => "cutaway", CutawayMode::Ghost => "ghost" },
             "explode": self.scene.explode(),
             "reduced_motion": self.scene.reduced_motion(),
+            "azimuth_rad": rig.azimuth,
+            "tilt_rad": rig.tilt,
+            "span_m": rig.span,
         })
     }
 
@@ -563,7 +660,8 @@ impl Map {
     /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?}` | view state; eases the camera there (snaps with reduced motion) |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     ///
-    /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion}`.
+    /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m}`;
+    /// the last three are where the camera is headed: what it shows once the current animation settles.
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
         let out = match method {
             "map.pick" => {

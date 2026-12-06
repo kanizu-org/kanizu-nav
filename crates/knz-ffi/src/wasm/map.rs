@@ -1,0 +1,313 @@
+//! The map on the web (feature `wasm-map`): `KnzMap` draws a package to a
+//! canvas with WebGPU or WebGL2, and `KnzPackageBuilder` takes a large
+//! archive in chunks without a second copy of it.
+//!
+//! ```js
+//! import init, { KnzPackageBuilder, KnzMap, knzMemory } from "./pkg/knz_ffi.js";
+//! await init();
+//!
+//! const builder = new KnzPackageBuilder(file.size);
+//! for await (const chunk of file.stream()) builder.append(chunk);
+//! const pkg = builder.finish("full");
+//!
+//! const map = new KnzMap(pkg);
+//! map.setViewport(canvas.width, canvas.height, devicePixelRatio, 0, 0, 0, 0);
+//! await map.attach(canvas, "webgpu"); // or "webgl2", on a canvas that has no WebGPU context
+//!
+//! // Each frame: the records are in wasm memory, in their C layout.
+//! const shown = map.renderFrame(dtSeconds);
+//! const memory = knzMemory();
+//! const frame = new DataView(memory.buffer, map.framePtr(), 72);
+//! const labels = new DataView(memory.buffer, map.labelsPtr(), shown * 20);
+//! // Re-create both views whenever `memory.buffer` is a new object: memory grew.
+//! ```
+//!
+//! The frame loop and the JSON calls are those of the C ABI: `renderFrame`
+//! writes a `KnzFrameOut` (72 bytes) and up to `labelCapacity()`
+//! `KnzLabelAnchor` records (20 bytes each, most important first), and
+//! `call` takes the `map.*` methods of [`Map::call`].
+//!
+//! A browser cannot block, so the parts of the native lifecycle that wait
+//! for the GPU are not here: `setSuspended(true)` and `detach` return at
+//! once, and the browser orders the work against the canvas itself. A lost
+//! device (WebGPU) shows as `surface_status` 2 on the next frame; a lost
+//! WebGL context is the page's `webglcontextlost` event, answered with
+//! `resetGpu()`. Either way, attach a fresh canvas: the device is opened
+//! again and the station uploaded again.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::future_to_promise;
+use wasm_bindgen_futures::js_sys::{Promise, Uint8Array};
+
+use knz_render::{Gpu, GpuOptions};
+use knz_scene::Viewport;
+
+use super::{js_error, KnzPackage, KnzSession};
+use crate::api::{parse_verify, ApiError, Package};
+use crate::map::records::{KnzFrameOut, KnzLabelAnchor};
+use crate::map::Map;
+
+/// Label records a map has room for unless its constructor says otherwise.
+const DEFAULT_LABEL_CAPACITY: usize = 256;
+/// The most a label buffer may hold: as in the C ABI, 1 MiB of records.
+const MAX_LABEL_CAPACITY: usize = (1 << 20) / std::mem::size_of::<KnzLabelAnchor>();
+
+/// The `WebAssembly.Memory` the frame records live in, on every wasm-bindgen
+/// target (the Node.js glue does not export it otherwise).
+#[wasm_bindgen(js_name = knzMemory)]
+pub fn knz_memory() -> JsValue {
+    wasm_bindgen::memory()
+}
+
+/// A `.knznav` archive arriving in chunks, written straight into the wasm
+/// memory the package will keep: `finish` adopts the buffer, nothing is
+/// copied a second time.
+#[wasm_bindgen]
+pub struct KnzPackageBuilder {
+    /// `None` once `finish` has handed the buffer to a package.
+    bytes: Option<Vec<u8>>,
+    filled: usize,
+}
+
+#[wasm_bindgen]
+impl KnzPackageBuilder {
+    /// Reserves `len` bytes. Fails with `out_of_memory` when the wasm heap
+    /// cannot grow that far.
+    #[wasm_bindgen(constructor)]
+    pub fn new(len: usize) -> Result<KnzPackageBuilder, JsError> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| js_error(ApiError::new("out_of_memory", format!("cannot reserve {len} bytes for the package"))))?;
+        bytes.resize(len, 0);
+        Ok(Self { bytes: Some(bytes), filled: 0 })
+    }
+
+    fn buffer(&mut self) -> Result<&mut Vec<u8>, JsError> {
+        self.bytes.as_mut().ok_or_else(|| js_error(ApiError::new("invalid_argument", "the builder was finished: its bytes belong to the package")))
+    }
+
+    /// Copies `chunk` in after what came before.
+    pub fn append(&mut self, chunk: &Uint8Array) -> Result<(), JsError> {
+        let (len, filled) = (chunk.length() as usize, self.filled);
+        let bytes = self.buffer()?;
+        let reserved = bytes.len();
+        let end = filled
+            .checked_add(len)
+            .filter(|end| *end <= reserved)
+            .ok_or_else(|| js_error(ApiError::new("invalid_argument", format!("{} bytes more than the {reserved} reserved", filled + len - reserved))))?;
+        chunk.copy_to(&mut bytes[filled..end]);
+        self.filled = end;
+        Ok(())
+    }
+
+    /// Bytes appended so far.
+    pub fn filled(&self) -> usize {
+        self.filled
+    }
+
+    /// Opens the package from the buffer, which it takes over. The builder
+    /// is empty afterwards. `verify` as for `new KnzPackage`.
+    pub fn finish(&mut self, verify: &str) -> Result<KnzPackage, JsError> {
+        let verify = parse_verify(verify).map_err(js_error)?;
+        let filled = self.filled;
+        let reserved = self.buffer()?.len();
+        if filled != reserved {
+            return Err(js_error(ApiError::new("invalid_argument", format!("{filled} of {reserved} bytes appended"))));
+        }
+        let bytes = self.bytes.take().unwrap_or_default();
+        Ok(KnzPackage { inner: Package::from_vec(bytes, verify).map_err(js_error)? })
+    }
+}
+
+/// One map view on a canvas. See the module documentation.
+#[wasm_bindgen]
+pub struct KnzMap {
+    /// Shared with an `attach` still waiting for its device.
+    map: Rc<RefCell<Map>>,
+    frame: Box<KnzFrameOut>,
+    labels: Box<[KnzLabelAnchor]>,
+}
+
+fn backends(backend: &str) -> Result<wgpu::Backends, ApiError> {
+    match backend {
+        #[cfg(feature = "web-gpu")]
+        "webgpu" => Ok(wgpu::Backends::BROWSER_WEBGPU),
+        #[cfg(feature = "web-gl")]
+        "webgl2" => Ok(wgpu::Backends::GL),
+        other => Err(ApiError::new("unsupported_platform", format!("backend {other:?} is not in this build ({})", compiled_backends().join(", ")))),
+    }
+}
+
+fn compiled_backends() -> Vec<&'static str> {
+    [(cfg!(feature = "web-gpu"), "webgpu"), (cfg!(feature = "web-gl"), "webgl2")].into_iter().filter_map(|(on, name)| on.then_some(name)).collect()
+}
+
+/// Opens a device for `canvas` unless the map's own can draw to it, then attaches.
+async fn attach(map: Rc<RefCell<Map>>, canvas: web_sys::HtmlCanvasElement, backend: String) -> Result<String, ApiError> {
+    let backends = backends(&backend)?;
+    let reusable = {
+        let mut map = map.borrow_mut();
+        // As natively: whatever happens next, the canvas attached before is let go of first.
+        map.detach_surface();
+        map.reusable_instance(backends)
+    };
+    let instance = reusable.clone().unwrap_or_else(|| Gpu::instance(backends));
+    let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(|e| ApiError::new("surface_unusable", e.to_string()))?;
+    let gpu = match reusable {
+        Some(_) => None,
+        // The map is not borrowed while the browser answers: frames and calls go on meanwhile.
+        None => Some(Gpu::for_surface_async(&instance, &surface, &GpuOptions { backends, ..GpuOptions::default() }).await?),
+    };
+    let mut map = map.borrow_mut();
+    let viewport = map.scene().viewport();
+    map.attach_opened(viewport, gpu, surface)?;
+    Ok(map.describe().to_string())
+}
+
+#[wasm_bindgen]
+impl KnzMap {
+    /// A map of `package` alone, with no session: no route, no position.
+    #[wasm_bindgen(constructor)]
+    pub fn new(package: &KnzPackage, label_capacity: Option<usize>) -> Result<KnzMap, JsError> {
+        Self::build(package, None, label_capacity).map_err(js_error)
+    }
+
+    /// A map of `package` that draws `session`'s route and position and
+    /// reports its fence. The map never takes the session's state from it:
+    /// it reads what the session published after each call.
+    #[wasm_bindgen(js_name = withSession)]
+    pub fn with_session(package: &KnzPackage, session: &KnzSession, label_capacity: Option<usize>) -> Result<KnzMap, JsError> {
+        Self::build(package, Some(session), label_capacity).map_err(js_error)
+    }
+
+    fn build(package: &KnzPackage, session: Option<&KnzSession>, label_capacity: Option<usize>) -> Result<KnzMap, ApiError> {
+        let capacity = label_capacity.unwrap_or(DEFAULT_LABEL_CAPACITY);
+        if capacity > MAX_LABEL_CAPACITY {
+            return Err(ApiError::new("invalid_argument", format!("label_capacity is {capacity}; the limit is {MAX_LABEL_CAPACITY}")));
+        }
+        let map = Map::new(&package.inner, session.map(|session| session.inner.bridge()))?;
+        let empty = KnzLabelAnchor { struct_size: 0, tier: 0, flags: 0, label_id: 0, x_pt: 0.0, y_pt: 0.0, depth: 0.0 };
+        Ok(Self { map: Rc::new(RefCell::new(map)), frame: Box::new(KnzFrameOut::ZERO), labels: vec![empty; capacity].into_boxed_slice() })
+    }
+
+    /// `{package_generation, label_count, view}`.
+    pub fn describe(&self) -> String {
+        self.map.borrow().describe().to_string()
+    }
+
+    /// Draws to `canvas` with `backend`, `"webgpu"` or `"webgl2"`, at the
+    /// viewport last set: call `setViewport` first. Resolves to `describe()`.
+    /// Rejects with `code: message`: `unsupported_platform` for a backend
+    /// this build lacks, `gpu_unavailable` when the browser has no adapter,
+    /// `surface_unusable` for a canvas that already has another context.
+    /// A canvas attached before is let go of first, whatever the outcome.
+    ///
+    /// A WebGPU device is kept for later attaches; a WebGL2 device belongs
+    /// to its canvas, and every WebGL2 attach opens a new one and uploads
+    /// the station again.
+    pub fn attach(&self, canvas: web_sys::HtmlCanvasElement, backend: String) -> Promise {
+        let map = self.map.clone();
+        future_to_promise(async move { attach(map, canvas, backend).await.map(JsValue::from).map_err(|e| js_error(e).into()) })
+    }
+
+    /// Lets go of the canvas. The device, pipelines and meshes are kept.
+    pub fn detach(&self) {
+        self.map.borrow_mut().detach_surface();
+    }
+
+    /// Drops the canvas, the device, the pipelines and the meshes: answer a
+    /// `webglcontextlost` event with this, then attach a fresh canvas.
+    #[wasm_bindgen(js_name = resetGpu)]
+    pub fn reset_gpu(&self) {
+        self.map.borrow_mut().drop_gpu();
+    }
+
+    /// The last GPU error raised outside the renderer's own checks, once.
+    #[wasm_bindgen(js_name = takeGpuError)]
+    pub fn take_gpu_error(&self) -> Option<String> {
+        self.map.borrow().take_gpu_error()
+    }
+
+    /// The adapter drawing this map, once attached.
+    #[wasm_bindgen(js_name = gpuDescription)]
+    pub fn gpu_description(&self) -> Option<String> {
+        self.map.borrow().describe_gpu()
+    }
+
+    /// The backends this build can attach with.
+    #[wasm_bindgen(js_name = compiledBackends)]
+    pub fn compiled_backends() -> Vec<String> {
+        compiled_backends().into_iter().map(str::to_owned).collect()
+    }
+
+    /// As `knz_map_set_viewport`: drawable size in physical pixels, pixels
+    /// per CSS pixel, and the CSS pixels other UI covers at each edge.
+    #[wasm_bindgen(js_name = setViewport)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_viewport(
+        &self,
+        width_px: u32,
+        height_px: u32,
+        scale_factor: f32,
+        pad_top: f32,
+        pad_right: f32,
+        pad_bottom: f32,
+        pad_left: f32,
+    ) -> Result<(), JsError> {
+        let viewport = Viewport::new(width_px, height_px).with_scale_factor(scale_factor).with_padding_pt(pad_top, pad_right, pad_bottom, pad_left);
+        self.map.borrow_mut().set_viewport(viewport).map_err(js_error)
+    }
+
+    #[wasm_bindgen(js_name = setSuspended)]
+    pub fn set_suspended(&self, suspended: bool) {
+        self.map.borrow_mut().set_suspended(suspended);
+    }
+
+    /// As `knz_map_gesture`, in CSS pixels and radians.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gesture(&self, cx: f32, cy: f32, pan_dx: f32, pan_dy: f32, zoom_factor: f32, d_azimuth_rad: f32, d_tilt_rad: f32) {
+        self.map.borrow_mut().gesture(cx, cy, pan_dx, pan_dy, zoom_factor, d_azimuth_rad, d_tilt_rad);
+    }
+
+    /// Advances by `dt_s` seconds and draws. Writes the `KnzFrameOut` at
+    /// `framePtr()` and the label records from `labelsPtr()`, and returns
+    /// how many records it wrote.
+    #[wasm_bindgen(js_name = renderFrame)]
+    pub fn render_frame(&mut self, dt_s: f32) -> u32 {
+        let mut map = self.map.borrow_mut();
+        let frame = map.render_frame(if dt_s.is_finite() { dt_s } else { 0.0 });
+        let shown = map.frame_labels();
+        let total = shown.len();
+        let mut written = 0;
+        for (slot, label) in self.labels.iter_mut().zip(shown) {
+            *slot = KnzLabelAnchor::new(&label);
+            written += 1;
+        }
+        *self.frame = KnzFrameOut::new(&frame, written, u32::try_from(total).unwrap_or(u32::MAX));
+        written
+    }
+
+    /// Address of the `KnzFrameOut` in wasm memory. Fixed for the life of the map.
+    #[wasm_bindgen(js_name = framePtr)]
+    pub fn frame_ptr(&self) -> usize {
+        std::ptr::from_ref::<KnzFrameOut>(&self.frame) as usize
+    }
+
+    /// Address of the first label record in wasm memory. Fixed for the life of the map.
+    #[wasm_bindgen(js_name = labelsPtr)]
+    pub fn labels_ptr(&self) -> usize {
+        self.labels.as_ptr() as usize
+    }
+
+    #[wasm_bindgen(js_name = labelCapacity)]
+    pub fn label_capacity(&self) -> usize {
+        self.labels.len()
+    }
+
+    /// A `map.*` method with a JSON payload (empty for none); returns JSON.
+    pub fn call(&self, method: &str, payload_json: &str) -> Result<String, JsError> {
+        self.map.borrow_mut().call(method, payload_json.as_bytes()).map_err(js_error)
+    }
+}

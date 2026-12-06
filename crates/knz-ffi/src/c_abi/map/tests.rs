@@ -556,6 +556,39 @@ fn map_calls_drive_the_view_and_report_typed_errors() {
 }
 
 #[test]
+fn the_view_state_reports_where_the_camera_is_headed() {
+    let host = Host::open();
+    let close = |value: &Value, want: f64| (value.as_f64().unwrap() - want).abs() < 1e-4;
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    let view = host.ok("map.fly_to", json!({ "azimuth_rad": 0.7, "span_m": 120.0 }));
+    assert!(close(&view["azimuth_rad"], 0.7) && close(&view["span_m"], 120.0), "the goal, before any frame: {view}");
+    assert!(view["tilt_rad"].as_f64().unwrap() > 0.0, "the oblique preset tilts: {view}");
+    host.settle();
+    // A twist turns the camera from where it is.
+    unsafe { knz_map_gesture(host.map, 195.0, 422.0, 0.0, 0.0, 1.0, 0.25, 0.0) };
+    assert!(close(&host.ok("map.set_explode", json!({ "factor": 1.0 }))["azimuth_rad"], 0.95));
+    assert_eq!(host.ok("map.set_mode", json!({ "mode": "plan_2d" }))["tilt_rad"], 0.0);
+}
+
+#[test]
+fn dropping_the_gpu_keeps_the_scene_and_the_view() {
+    let host = Host::open();
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    {
+        // SAFETY: a live handle, used from this thread alone.
+        let mut map = unsafe { &*host.map }.lock();
+        assert!(!map.take_gpu_lost(), "no device, nothing lost");
+        map.drop_gpu();
+        assert!(!map.is_surface_attached());
+        assert_eq!((map.take_gpu_error(), map.describe_gpu()), (None, None));
+    }
+    let (frame, labels) = host.settle();
+    assert_eq!(frame.surface_status, KNZ_SURFACE_SKIPPED);
+    assert!(!labels.is_empty(), "labels and the camera do not need a device");
+    assert_eq!(frame.view_mode, KNZ_VIEW_OBLIQUE_3D);
+}
+
+#[test]
 fn fly_to_puts_a_point_at_the_centre_and_a_heading_straight_up() {
     let host = Host::open();
     host.ok("map.set_reduced_motion", json!({ "reduced": true }));

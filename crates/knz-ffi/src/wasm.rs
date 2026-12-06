@@ -26,6 +26,10 @@ use knz_core::package::GlbSlice;
 
 use crate::api::{parse_verify, ApiError, Package, Session};
 
+/// `KnzMap` and `KnzPackageBuilder`: the map on a canvas.
+#[cfg(feature = "wasm-map")]
+pub mod map;
+
 /// `[byteOffset, byteLen, aligned64]` of a mesh within the `.knznav`
 /// archive, as a `Float64Array`. `aligned64` is 1 when `byteOffset` is a
 /// multiple of 64, which typed-array views of any element size need.

@@ -86,7 +86,7 @@ impl From<RouteError> for ApiError {
     }
 }
 
-#[cfg(feature = "render")]
+#[cfg(feature = "map")]
 impl From<knz_scene::SceneError> for ApiError {
     fn from(error: knz_scene::SceneError) -> Self {
         use knz_scene::SceneError as E;
@@ -149,13 +149,13 @@ pub struct StationSummary {
 }
 
 /// A loaded, immutable package. Cloning shares the same archive memory —
-/// and, with the `render` feature, the same decoded scene.
+/// and, with the `map` feature, the same decoded scene.
 #[derive(Clone)]
 pub struct Package {
     core: Arc<LoadedPackage>,
     /// Decoded once, on the first map of this package; every later map
     /// (a view recreated on rotation, a second surface) reuses it.
-    #[cfg(feature = "render")]
+    #[cfg(feature = "map")]
     scene: Arc<std::sync::OnceLock<Result<Arc<knz_scene::SceneAssets>, ApiError>>>,
 }
 
@@ -163,7 +163,7 @@ impl Package {
     fn adopt(core: LoadedPackage) -> Self {
         Self {
             core: Arc::new(core),
-            #[cfg(feature = "render")]
+            #[cfg(feature = "map")]
             scene: Arc::default(),
         }
     }
@@ -182,7 +182,7 @@ impl Package {
     /// The package's meshes, pick index and label sources, decoded on first
     /// use from the archive memory already mapped and shared from then on.
     /// A package that cannot be decoded fails the same way every time.
-    #[cfg(feature = "render")]
+    #[cfg(feature = "map")]
     pub fn scene_assets(&self) -> Result<Arc<knz_scene::SceneAssets>, ApiError> {
         self.scene.get_or_init(|| Ok(Arc::new(knz_scene::SceneAssets::from_package(&self.core, &knz_scene::SceneOptions::default())?))).clone()
     }

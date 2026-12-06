@@ -6,6 +6,7 @@
 //! | [`uniffi_api`] | `uniffi` | Swift (staticlib in an XCFramework) and Kotlin (cdylib) |
 //! | [`wasm`] | `wasm` | the web client, via `wasm-pack` |
 //! | `c_abi::map` | `render` | the native map view: `knz_map_*` over a `CAMetalLayer` or an `ANativeWindow` |
+//! | `wasm::map` | `wasm-map` (+ `web-gpu` / `web-gl`) | the map on a canvas: `KnzMap`, `KnzPackageBuilder` |
 //!
 //! The first three are thin shells over [`api`], which speaks JSON for
 //! requests and results and hands out mesh bytes as zero-copy slices.
@@ -13,18 +14,18 @@
 //! downloads, timers and text rendering stay on the platform side of the
 //! boundary (ADR-02).
 //!
-//! `render` links `knz-scene` and `knz-render` into the same library, so a
-//! map shares the package memory and the session state of the code above
-//! rather than a second copy of either. It is the one part that does use
-//! threads: decoding a package's meshes fans out over a few scoped workers
-//! that are joined before the call returns, and the GPU driver keeps its
-//! own. A session reaches its maps through [`bridge`], never the reverse.
+//! `map` (which `render` and `wasm-map` both turn on) links `knz-scene` and
+//! `knz-render` into the same library, so a map shares the package memory
+//! and the session state of the code above rather than a second copy of
+//! either. It is the one part that does use threads: decoding a package's
+//! meshes fans out over a few scoped workers that are joined before the
+//! call returns (one thread on wasm32), and the GPU driver keeps its own. A session reaches its maps through [`bridge`], never the reverse.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod api;
 pub mod bridge;
-#[cfg(feature = "render")]
+#[cfg(feature = "map")]
 pub mod map;
 mod position;
 
