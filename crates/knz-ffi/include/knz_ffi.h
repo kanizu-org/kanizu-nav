@@ -376,9 +376,9 @@ void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, flo
  * `labels` receives up to `labels_max` records, most important first
  * (landmarks, then by priority): a buffer smaller than the set on show keeps
  * the head of that order. A POI label whose box reaches into the top or the
- * bottom padding (a search bar, a sheet), or under a control given to
- * "map.set_obstacles", is left out, but for the selected one; so is a floor
- * tag under such a control. The side padding does not hide labels. The whole buffer is zeroed first; it need not be
+ * bottom padding (a search bar, a sheet), or whose name (taken as 80 pt
+ * wide) reaches under a control given to "map.set_obstacles", is left out,
+ * but for the selected one; so is a floor tag under such a control. The side padding does not hide labels. The whole buffer is zeroed first; it need not be
  * aligned. `labels` may be NULL when `labels_max` is 0. A `labels_max` above
  * KNZ_MAX_LABELS is refused with "invalid_argument" and `labels` is not
  * written. Set out_frame->struct_size before the call.
@@ -430,9 +430,9 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.set_obstacles"      {rects: [{x, y, w, h}]}               → view   the controls floating over the map (a
  *                            floor rail, a 2D/3D or re-centre button), in the viewport's points like the
  *                            padding, at most 8; each call replaces the last set and [] clears it. No label
- *                            is drawn under one but the selected one; it keeps its room, so its neighbours
- *                            do not pop in. Framing ("map.frame_station", "map.focus_poi",
- *                            "map.frame_route") keeps clear of a control within 24 pt of an edge of the
+ *                            whose name (80 pt wide) reaches under one is drawn but the selected one; it
+ *                            keeps its room, so its neighbours do not pop in. Framing ("map.frame_station",
+ *                            "map.focus_poi", "map.frame_route") keeps clear of a control within 24 pt of an edge of the
  *                            free area, keeping to whichever side of it (beside it, above or below it)
  *                            shows the content largest; a control further in is left to the labels. New
  *                            controls frame the station or a focused place again, as a new padding does.
