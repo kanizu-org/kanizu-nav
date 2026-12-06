@@ -10,8 +10,9 @@
 //! | [`circulation`] | v1.2 `circulation_spec.json` → stairs, escalators, ramps, multi-stop elevator shafts |
 //! | [`props`] | v1.2 `instances.json` → per-`catalog_id` instance batches (`stanavi-props-v1`) |
 //! | [`assets`] | Package → immutable [`SceneAssets`] (shared-`glb_path` dedup, per-floor context tracks) |
-//! | [`camera`] | Spring-damped orbit / tilt / pan / zoom, 2D ortho ↔ 3D perspective |
+//! | [`camera`] | Eased orbit / tilt / pan / zoom (Kanizu's lens and timing), 2D ortho ↔ 3D perspective |
 //! | [`scene`] | Floor cutaway / ghost / explode state machine → [`FrameSnapshot`] |
+//! | [`theme`] | What the renderer colours by itself: backdrop, light, selection, route (Kanizu's Sta.Navi) |
 //! | [`route`] | Route ribbon mesh, sliced at the cutaway plane |
 //! | [`pick`] | CPU BVH picking (no GPU readback) |
 //! | [`labels`] | Label anchor projection and collision culling (glyphs stay native, ADR-02) |
@@ -23,7 +24,7 @@
 //! 1. [`SceneAssets`] — `IDX16` [`MeshChunk`](mesh::MeshChunk)s in one fixed
 //!    20-byte vertex layout, uploaded once;
 //! 2. a [`FrameSnapshot`] per frame — camera matrices, ready-made draw lists
-//!    (opaque / ghost / glass / shadow casters / instanced props), the route
+//!    (opaque / ghost / glass / instanced props), the route
 //!    ribbon and the highlight;
 //! 3. nothing else: picking and label placement are answered here, on the CPU.
 //!
@@ -50,6 +51,7 @@ pub mod pick;
 pub mod props;
 pub mod route;
 pub mod scene;
+pub mod theme;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -59,3 +61,4 @@ pub use camera::{Camera, CameraSnapshot, ViewMode, Viewport};
 pub use error::SceneError;
 pub use palette::Palette;
 pub use scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};
+pub use theme::Theme;

@@ -160,9 +160,11 @@ with full verification and memory-mapped. Real station packages belong on the de
 Both are JSON methods, so the ABI version (2) and the exported symbols are unchanged.
 Both are tested in `knz-ffi`.
 
-- `"map.fly_to" {east?, north?, span_m?, azimuth_rad?, tilt_rad?}` eases the camera to a
+- `"map.fly_to" {east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` eases the camera to a
   given point, scale and bearing. The ABI had no way to place the camera, and the
-  heading-up nav HUD needs one: `azimuth_rad = -heading`.
+  heading-up nav HUD needs one: `azimuth_rad = -heading`. With `follow: true` (sent with
+  every position fix) the point and bearing glide after the traveller at a steady pace
+  instead of starting a fresh eased move per fix.
 - `"route.clear"` ends the active guidance and removes its route from every map. Before
   this, the only way to drop a drawn route was a refused plan. Backing out of a preview
   and pressing **終了** both use it.

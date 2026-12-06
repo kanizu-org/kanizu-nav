@@ -1,5 +1,5 @@
 //! The wgpu backend: uploads [`SceneAssets`] once, then turns each
-//! [`FrameSnapshot`] into a shadow pass and one main pass.
+//! [`FrameSnapshot`] into one render pass.
 
 use std::num::NonZeroU64;
 
@@ -7,23 +7,21 @@ use knz_scene::math::Mat4;
 use knz_scene::mesh::{index_bytes, MeshChunk, Vertex, VERTEX_OFFSETS, VERTEX_STRIDE};
 use knz_scene::props::INSTANCE_STRIDE;
 use knz_scene::route::{RibbonVertex, RIBBON_VERTEX_STRIDE};
-use knz_scene::scene::{DrawItem, FrameSnapshot, NO_BASE_Y, NO_HIGHLIGHT, SHADOW_MAP_TEXELS};
+use knz_scene::scene::{DrawItem, FrameSnapshot, NO_HIGHLIGHT};
 use knz_scene::SceneAssets;
 
 use crate::gpu::{Gpu, RenderError};
 
 pub const MESH_WGSL: &str = include_str!("shaders/mesh.wgsl");
-pub const SHADOW_WGSL: &str = include_str!("shaders/shadow.wgsl");
 pub const OVERLAY_WGSL: &str = include_str!("shaders/overlay.wgsl");
 
 /// Every shader module, as `(name, source)`.
-pub const SHADERS: [(&str, &str); 3] = [("mesh.wgsl", MESH_WGSL), ("shadow.wgsl", SHADOW_WGSL), ("overlay.wgsl", OVERLAY_WGSL)];
+pub const SHADERS: [(&str, &str); 2] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl", OVERLAY_WGSL)];
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 352;
-const SHADOW_GLOBALS_BYTES: u64 = 80;
+const GLOBALS_BYTES: u64 = 256;
 const DRAW_BYTES: u64 = 144;
 /// One per-draw slot: `DRAW_BYTES` rounded up to the 256-byte offset alignment
 /// every backend (including WebGL2) accepts.
@@ -63,13 +61,11 @@ fn place(sizes: &mut Vec<u64>, bytes: u64) -> (usize, u64) {
 pub struct RendererOptions {
     /// 1 or 4. MSAA keeps wall-top hairlines and the ribbon edge clean.
     pub sample_count: u32,
-    /// Sun shadow map; without it everything is lit as if in the open.
-    pub shadows: bool,
 }
 
 impl Default for RendererOptions {
     fn default() -> Self {
-        Self { sample_count: 4, shadows: true }
+        Self { sample_count: 4 }
     }
 }
 
@@ -93,10 +89,8 @@ impl UploadStats {
 /// What one frame cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameStats {
-    /// Draw calls of the main pass (massing, props, ground, ribbon).
+    /// Draw calls of the frame (massing, props, ribbon).
     pub draw_calls: u32,
-    /// Draw calls of the shadow pass.
-    pub shadow_draw_calls: u32,
     /// Triangles submitted to the main pass, instances included.
     pub triangles: u64,
     pub instances: u32,
@@ -185,11 +179,8 @@ struct Pipelines {
     ghost_prepass: wgpu::RenderPipeline,
     ghost_color: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
-    ground: wgpu::RenderPipeline,
     route_xray: wgpu::RenderPipeline,
     route_visible: wgpu::RenderPipeline,
-    shadow_mesh: wgpu::RenderPipeline,
-    shadow_props: wgpu::RenderPipeline,
 }
 
 struct RouteBuffers {
@@ -208,9 +199,6 @@ pub struct Renderer {
     draw_layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
-    shadow_globals: wgpu::Buffer,
-    shadow_globals_bind: wgpu::BindGroup,
-    shadow_view: wgpu::TextureView,
     draws: wgpu::Buffer,
     draws_bind: wgpu::BindGroup,
     draw_capacity: u64,
@@ -275,8 +263,8 @@ struct PipelineSpec<'a> {
     layout: &'a wgpu::PipelineLayout,
     module: &'a wgpu::ShaderModule,
     vertex: &'a str,
-    /// `(entry point, blend, colour write mask)`; `None` for depth-only pipelines.
-    fragment: Option<(&'a str, Option<wgpu::BlendState>, wgpu::ColorWrites)>,
+    /// `(entry point, blend, colour write mask)`.
+    fragment: (&'a str, Option<wgpu::BlendState>, wgpu::ColorWrites),
     buffers: &'a [wgpu::VertexBufferLayout<'a>],
     depth: Depth,
     samples: u32,
@@ -285,7 +273,8 @@ struct PipelineSpec<'a> {
 
 fn pipeline(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> wgpu::RenderPipeline {
     let (compare, write, constant, slope_scale) = spec.depth;
-    let targets = spec.fragment.map(|(_, blend, write_mask)| [Some(wgpu::ColorTargetState { format: spec.format, blend, write_mask })]);
+    let (entry, blend, write_mask) = spec.fragment;
+    let targets = [Some(wgpu::ColorTargetState { format: spec.format, blend, write_mask })];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(spec.label),
         layout: Some(spec.layout),
@@ -311,11 +300,11 @@ fn pipeline(device: &wgpu::Device, spec: &PipelineSpec<'_>) -> wgpu::RenderPipel
             bias: wgpu::DepthBiasState { constant, slope_scale, clamp: 0.0 },
         }),
         multisample: wgpu::MultisampleState { count: spec.samples, mask: !0, alpha_to_coverage_enabled: false },
-        fragment: spec.fragment.as_ref().zip(targets.as_ref()).map(|((entry, _, _), targets)| wgpu::FragmentState {
+        fragment: Some(wgpu::FragmentState {
             module: spec.module,
             entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets,
+            targets: &targets,
         }),
         multiview_mask: None,
         cache: None,
@@ -332,29 +321,7 @@ impl Renderer {
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("knz globals"),
-            entries: &[
-                uniform_entry(0, both, false, GLOBALS_BYTES),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-            ],
-        });
-        let shadow_globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("knz shadow globals"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX, false, SHADOW_GLOBALS_BYTES)],
+            entries: &[uniform_entry(0, both, false, GLOBALS_BYTES)],
         });
         let draw_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("knz draw"), entries: &[uniform_entry(0, both, true, DRAW_BYTES)] });
@@ -364,12 +331,11 @@ impl Renderer {
         };
         let mesh_layout = layout("knz mesh", &[Some(&globals_layout), Some(&draw_layout)]);
         let overlay_layout = layout("knz overlay", &[Some(&globals_layout)]);
-        let shadow_layout = layout("knz shadow", &[Some(&shadow_globals_layout), Some(&draw_layout)]);
 
         let module = |label, source: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
         };
-        let (mesh, shadow, overlay) = (module("mesh.wgsl", MESH_WGSL), module("shadow.wgsl", SHADOW_WGSL), module("overlay.wgsl", OVERLAY_WGSL));
+        let (mesh, overlay) = (module("mesh.wgsl", MESH_WGSL), module("overlay.wgsl", OVERLAY_WGSL));
 
         use wgpu::CompareFunction::{Equal, Greater, Less, LessEqual};
         let samples = options.sample_count.max(1);
@@ -377,30 +343,10 @@ impl Renderer {
         let all = wgpu::ColorWrites::ALL;
         let (mesh_buffers, prop_buffers) = ([MESH_LAYOUT], [MESH_LAYOUT, INSTANCE_LAYOUT]);
         let lit = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment: Some(fragment), buffers, depth, samples, format })
+            pipeline(device, &PipelineSpec { label, layout: &mesh_layout, module: &mesh, vertex, fragment, buffers, depth, samples, format })
         };
         let over = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
-            pipeline(
-                device,
-                &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment: Some(fragment), buffers, depth, samples, format },
-            )
-        };
-        let cast = |label, vertex, buffers: &[wgpu::VertexBufferLayout<'_>]| {
-            // Slope-scaled bias pushes casters away from the light instead of culling front faces.
-            pipeline(
-                device,
-                &PipelineSpec {
-                    label,
-                    layout: &shadow_layout,
-                    module: &shadow,
-                    vertex,
-                    fragment: None,
-                    buffers,
-                    depth: (Less, true, 2, 2.5),
-                    samples: 1,
-                    format,
-                },
-            )
+            pipeline(device, &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment, buffers, depth, samples, format })
         };
         let pipelines = Pipelines {
             // 1. Opaque massing.
@@ -412,13 +358,10 @@ impl Renderer {
             ghost_prepass: lit("knz ghost prepass", "vs_mesh", ("fs_depth_only", None, wgpu::ColorWrites::empty()), &mesh_buffers, (Less, true, 0, 0.0)),
             ghost_color: lit("knz ghost colour", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Equal, false, 0, 0.0)),
             glass: lit("knz glass", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Less, false, 0, 0.0)),
-            ground: over("knz ground", "vs_ground", ("fs_ground", None, all), &[], (Less, true, 0, 0.0)),
             // 3. Route ribbon: where it is hidden (depth Greater) as a tint,
             //    then where it is in view, biased towards the camera.
             route_xray: over("knz route x-ray", "vs_route", ("fs_route_xray", alpha, all), &[ROUTE_LAYOUT], (Greater, false, 0, 0.0)),
             route_visible: over("knz route", "vs_route", ("fs_route_visible", None, all), &[ROUTE_LAYOUT], (LessEqual, true, -2, -1.0)),
-            shadow_mesh: cast("knz shadow mesh", "vs_mesh", &mesh_buffers),
-            shadow_props: cast("knz shadow props", "vs_prop", &prop_buffers),
         };
 
         let uniform = |label, size| {
@@ -430,40 +373,10 @@ impl Renderer {
             })
         };
         let globals = uniform("knz globals", GLOBALS_BYTES);
-        let shadow_globals = uniform("knz shadow globals", SHADOW_GLOBALS_BYTES);
-        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("knz shadow map"),
-            size: wgpu::Extent3d { width: SHADOW_MAP_TEXELS, height: SHADOW_MAP_TEXELS, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("knz shadow sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
         let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("knz globals"),
             layout: &globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: whole(&globals, GLOBALS_BYTES) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shadow_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
-            ],
-        });
-        let shadow_globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("knz shadow globals"),
-            layout: &shadow_globals_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: whole(&shadow_globals, SHADOW_GLOBALS_BYTES) }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: whole(&globals, GLOBALS_BYTES) }],
         });
         let draw_capacity = 256;
         let (draws, draws_bind) = Self::draw_buffer(device, &draw_layout, draw_capacity);
@@ -475,9 +388,6 @@ impl Renderer {
             draw_layout,
             globals,
             globals_bind,
-            shadow_globals,
-            shadow_globals_bind,
-            shadow_view,
             draws,
             draws_bind,
             draw_capacity,
@@ -601,44 +511,36 @@ impl Renderer {
 
     fn write_globals(&mut self, gpu: &Gpu, frame: &FrameSnapshot) {
         let light = &frame.light;
-        // World size of a shadow texel, and world metres to light depth: biases are set in metres.
-        let texel = frame.shadow.extent_m / SHADOW_MAP_TEXELS as f32;
-        let per_metre = 1.0 / frame.shadow.depth_range_m.max(1.0);
+        let sun = light.sun_direction();
         let eye = frame.camera.eye;
         let v3 = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
-        let (route, done, casing, params, pins) = match &frame.route {
+        let (route, done, casing, chevron_speed, pins) = match &frame.route {
             Some(r) => (
                 v3(r.color, r.xray_alpha),
                 v3(r.done_color, r.progress_m),
                 v3(r.casing_color, r.mesh.chevron_spacing_m),
-                [r.mesh.chevron_speed_mps, frame.shadow.strength, frame.shadow.plan_ink, per_metre],
+                r.mesh.chevron_speed_mps,
                 [v3(r.origin_color, 0.0), v3(r.destination_color, 0.0)],
             ),
-            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], [0.0, frame.shadow.strength, frame.shadow.plan_ink, per_metre], [[0.0; 4]; 2]),
+            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, [[0.0; 4]; 2]),
         };
-        let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, 0.42));
+        let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, h.strength));
         let backdrop = frame.clear_color;
         let shader_encodes = if self.format.is_srgb() { 0.0 } else { 1.0 };
-        let ground = [frame.ground.center[0], frame.ground.center[1], frame.ground.half_extent, frame.ground.y];
-        // Without shadows the map is never rendered: push the sun's frustum away so nothing samples it.
-        let shadow_view_proj = if self.options.shadows { frame.shadow.view_proj } else { Mat4::translation(knz_scene::math::vec3(0.0, 0.0, 1.0e6)) };
 
         self.scratch.clear();
         floats(&mut self.scratch, &frame.camera.view_proj.0);
-        floats(&mut self.scratch, &shadow_view_proj.0);
         for block in [
-            v3(light.sun_direction, texel),
-            v3(light.sun_color, light.ground_shadow),
-            v3(light.sky_color, light.elevation_ao),
-            v3(light.ground_color, frame.time_s),
+            [sun.x, sun.y, sun.z, light.ambient],
+            v3(light.sky_color, light.sun),
+            v3(light.ground_color, light.back),
             [eye.x, eye.y, eye.z, frame.explode],
             highlight,
             [backdrop[0], backdrop[1], backdrop[2], shader_encodes],
             route,
             done,
             casing,
-            params,
-            ground,
+            [chevron_speed, frame.time_s, frame.plan_ink, 0.0],
             pins[0],
             pins[1],
         ] {
@@ -646,11 +548,6 @@ impl Renderer {
         }
         debug_assert_eq!(self.scratch.len() as u64, GLOBALS_BYTES);
         gpu.queue.write_buffer(&self.globals, 0, &self.scratch);
-
-        self.scratch.clear();
-        floats(&mut self.scratch, &frame.shadow.view_proj.0);
-        floats(&mut self.scratch, &[frame.explode, 0.0, 0.0, 0.0]);
-        gpu.queue.write_buffer(&self.shadow_globals, 0, &self.scratch);
     }
 
     fn sync_route(&mut self, gpu: &Gpu, frame: &FrameSnapshot) {
@@ -702,10 +599,10 @@ impl Renderer {
         self.write_globals(gpu, frame);
         self.sync_route(gpu, frame);
 
-        // Per-draw uniforms: [shadow casters][opaque][ghost][glass][one per prop draw].
+        // Per-draw uniforms: [opaque][ghost][glass][one per prop draw].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
-        let lists: [&[DrawItem]; 4] = [if self.options.shadows { &frame.shadow_casters } else { &[] }, &frame.opaque, &frame.ghost, &frame.glass];
+        let lists: [&[DrawItem]; 3] = [&frame.opaque, &frame.ghost, &frame.glass];
         let slot_count = lists.iter().map(|l| l.len()).sum::<usize>() + prop_draws;
         self.scratch.clear();
         self.scratch.resize(slot_count.max(1) * DRAW_SLOT as usize, 0);
@@ -721,11 +618,11 @@ impl Renderer {
         };
         for item in lists.iter().flat_map(|l| l.iter()) {
             let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
-            write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, item.base_y, highlight, 0.0]);
+            write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, 0.0, highlight, 0.0]);
         }
         for draw in frame.props.iter().take(prop_draws) {
             let (_, model) = &self.prop_meshes[draw.catalog as usize];
-            write(&mut self.scratch, model, &Mat4::IDENTITY, [1.0, NO_BASE_Y, -8.0, 0.0]);
+            write(&mut self.scratch, model, &Mat4::IDENTITY, [1.0, 0.0, -8.0, 0.0]);
         }
         if slot_count as u64 > self.draw_capacity {
             self.draw_capacity = (slot_count as u64).next_power_of_two();
@@ -736,8 +633,8 @@ impl Renderer {
         let mut stats = FrameStats::default();
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz frame") });
         let offset = |slot: usize| [(slot as u64 * DRAW_SLOT) as u32];
-        let (casters, opaque, ghost, glass) = (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len());
-        let (opaque_base, ghost_base, glass_base, prop_base) = (casters, casters + opaque, casters + opaque + ghost, casters + opaque + ghost + glass);
+        let (opaque, ghost, glass) = (lists[0].len(), lists[1].len(), lists[2].len());
+        let (opaque_base, ghost_base, glass_base, prop_base) = (0, opaque, opaque + ghost, opaque + ghost + glass);
 
         let draw_items = |pass: &mut wgpu::RenderPass<'_>, items: &[DrawItem], base: usize| -> (u32, u64) {
             let mut bound = usize::MAX;
@@ -780,28 +677,6 @@ impl Renderer {
             (prop_draws as u32, triangles, instances)
         };
 
-        if self.options.shadows {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("knz shadow"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.shadow_globals_bind, &[]);
-            pass.set_pipeline(&self.pipelines.shadow_mesh);
-            stats.shadow_draw_calls += draw_items(&mut pass, lists[0], 0).0;
-            if prop_draws > 0 {
-                pass.set_pipeline(&self.pipelines.shadow_props);
-                stats.shadow_draw_calls += draw_props(&mut pass).0;
-            }
-        }
-
         {
             let c = frame.clear_color;
             // A clear value is stored as given: encode it by hand where the target will not.
@@ -837,16 +712,13 @@ impl Renderer {
             };
 
             pass.set_pipeline(&self.pipelines.opaque);
-            count(draw_items(&mut pass, lists[1], opaque_base));
+            count(draw_items(&mut pass, lists[0], opaque_base));
             if prop_draws > 0 {
                 pass.set_pipeline(&self.pipelines.props);
                 let (draws, triangles, instances) = draw_props(&mut pass);
                 count((draws, triangles));
                 stats.instances = instances;
             }
-            pass.set_pipeline(&self.pipelines.ground);
-            pass.draw(0..6, 0..1);
-            count((1, 2));
 
             if let Some(route) = &self.route {
                 let triangles = u64::from(route.index_count / 3);
@@ -860,13 +732,13 @@ impl Renderer {
             }
             if ghost > 0 {
                 pass.set_pipeline(&self.pipelines.ghost_prepass);
-                count(draw_items(&mut pass, lists[2], ghost_base));
+                count(draw_items(&mut pass, lists[1], ghost_base));
                 pass.set_pipeline(&self.pipelines.ghost_color);
-                count(draw_items(&mut pass, lists[2], ghost_base));
+                count(draw_items(&mut pass, lists[1], ghost_base));
             }
             if glass > 0 {
                 pass.set_pipeline(&self.pipelines.glass);
-                count(draw_items(&mut pass, lists[3], glass_base));
+                count(draw_items(&mut pass, lists[2], glass_base));
             }
         }
         gpu.queue.submit([encoder.finish()]);

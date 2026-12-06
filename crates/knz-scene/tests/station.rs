@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use knz_scene::assets::CirculationSource;
-use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch};
+use knz_scene::camera::TILT_3D;
+use knz_scene::labels::{LabelAnchor, LabelKind, LabelOptions, LabelScratch};
 use knz_scene::math::Vec3;
 use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
 use knz_scene::route::PinKind;
 use knz_scene::scene::{FloorState, NO_HIGHLIGHT};
 use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_TICKET_OFFICE};
-use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, UserPosition, ViewMode, Viewport};
+use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, Theme, UserPosition, ViewMode, Viewport};
 
 const B1: usize = 0;
 const F1: usize = 1;
@@ -255,8 +256,8 @@ fn cutaway_removes_upper_floors_and_rising_connectors_but_keeps_shafts_below() {
         assert_eq!(frame.floors.iter().map(|f| f.state).collect::<Vec<_>>(), [FloorState::Opaque, FloorState::Opaque, FloorState::Hidden, FloorState::Hidden]);
         assert!(frame.ghost.is_empty());
 
-        // Nothing of 2F or 3F (floor meshes or their tracks) is drawn or casts a shadow.
-        for item in frame.opaque.iter().chain(&frame.glass).chain(&frame.shadow_casters) {
+        // Nothing of 2F or 3F (floor meshes or their tracks) is drawn.
+        for item in frame.opaque.iter().chain(&frame.glass) {
             if let Some(floor) = floor_of_mesh(&assets, item.mesh) {
                 assert!(floor <= F1, "floor {floor} is above the cut");
             }
@@ -305,18 +306,31 @@ fn ghost_mode_keeps_upper_floors_as_one_translucent_layer() {
     scene.settle();
     let frame = scene.snapshot();
     let assets = scene.assets().clone();
-    let alpha = assets.palette.ghost_alpha;
+    let alpha = scene.theme().ghost_alpha;
     assert_eq!(frame.floors.iter().map(|f| f.state).collect::<Vec<_>>(), [FloorState::Opaque, FloorState::Opaque, FloorState::Ghost, FloorState::Ghost]);
     assert!(frame.floors[F2].opacity == alpha && frame.floors[F3].opacity == alpha);
     let ghost_floors: Vec<usize> = frame.ghost.iter().filter_map(|i| floor_of_mesh(&assets, i.mesh)).collect();
     assert!(ghost_floors.contains(&F2) && ghost_floors.contains(&F3) && ghost_floors.iter().all(|f| *f >= F2));
     assert!(frame.ghost.iter().all(|i| i.opacity == alpha));
-    // Ghosts neither occlude as opaque geometry, nor cast shadows, nor stack glass.
-    for item in frame.opaque.iter().chain(&frame.shadow_casters).chain(&frame.glass) {
+    // Ghosts neither occlude as opaque geometry nor stack glass.
+    for item in frame.opaque.iter().chain(&frame.glass) {
         assert!(floor_of_mesh(&assets, item.mesh).is_none_or(|f| f <= F1));
     }
     // Ghosted floors are not interactive.
     assert!(!scene.is_floor_shown(F2) && scene.is_floor_shown(F1));
+}
+
+#[test]
+fn a_new_theme_refades_the_ghosted_floors() {
+    let mut scene = scene_3d(&StationOptions::v1_2(), F1);
+    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.settle();
+    let fainter = Theme { ghost_alpha: 0.3, ..*scene.theme() };
+    scene.set_theme(fainter);
+    scene.settle();
+    let frame = scene.snapshot();
+    assert_eq!((frame.floors[F2].opacity, frame.floors[F3].opacity), (0.3, 0.3));
+    assert!(frame.ghost.iter().all(|i| i.opacity == 0.3));
 }
 
 #[test]
@@ -407,9 +421,9 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     // Both ends are in view: a green origin pin on 1F, a red destination pin on the 3F platform.
     let pins = |frame: &knz_scene::scene::RouteFrame| frame.mesh.pins.iter().map(|p| (p.kind, p.position.y.floor())).collect::<Vec<_>>();
     assert_eq!(pins(&whole), [(PinKind::Origin, 0.0), (PinKind::Destination, 11.0)]);
-    let palette = scene.assets().palette;
-    assert_eq!((whole.origin_color, whole.destination_color), (palette.route_origin.linear(), palette.route_destination.linear()));
-    let [origin, destination] = [palette.route_origin.rgb8(), palette.route_destination.rgb8()];
+    let theme = *scene.theme();
+    assert_eq!((whole.origin_color, whole.destination_color), (theme.route_origin.linear(), theme.route_destination.linear()));
+    let [origin, destination] = [theme.route_origin.rgb8(), theme.route_destination.rgb8()];
     assert!(origin[1] > origin[0] + 60 && origin[1] > origin[2] + 40, "the origin reads green: {origin:?}");
     assert!(destination[0] > destination[1] + 100 && destination[0] > destination[2] + 100, "the destination reads red: {destination:?}");
     assert_eq!(scene.snapshot().route.unwrap().generation, whole.generation, "an unchanged view reuses the ribbon");
@@ -430,7 +444,7 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     let spread = scene.snapshot().route.unwrap();
     assert!(spread.mesh.bounds().max.y > 22.0);
     assert_eq!(pins(&spread), [(PinKind::Origin, 0.0), (PinKind::Destination, 22.0)]);
-    assert_eq!((spread.color, spread.xray_alpha), (scene.assets().palette.route.linear(), scene.assets().palette.route_xray_alpha));
+    assert_eq!((spread.color, spread.xray_alpha), (scene.theme().route.linear(), scene.theme().route_xray_alpha));
 
     // Along-route metres are real metres whatever the spread.
     let far = spread.mesh.vertices.iter().map(|v| v.along_m).fold(0.0f32, f32::max);
@@ -631,7 +645,7 @@ fn frame_snapshots_are_plain_shareable_data() {
     assert!(a.draw_item_count() > 4 && a.draw_item_count() < 64, "{} draws", a.draw_item_count());
     assert!(a.triangle_count() > 5_000);
     assert_eq!(a.clear_color, {
-        let c = scene.assets().palette.backdrop.linear();
+        let c = scene.theme().backdrop;
         [c[0], c[1], c[2], 1.0]
     });
 }
@@ -876,4 +890,145 @@ fn focusing_a_poi_switches_storey_and_centres_it_in_the_free_area() {
     let (x, y) = label_point(&scene, &pkg, "poi-platform-3").expect("the focused POI is labelled");
     assert!((x - 196.5).abs() < 12.0 && (y - (852.0 - 400.0) * 0.5).abs() < 24.0, "({x}, {y})");
     assert!(!scene.focus_poi(9_999));
+}
+
+#[test]
+fn floor_tags_glide_through_a_full_turn() {
+    // A phone in portrait, all four storeys on show, turned through a full circle in 0.01 rad steps.
+    let options = StationOptions::v1_2();
+    let mut scene = Scene::new(assets(&options), 390, 844);
+    scene.set_mode(ViewMode::Oblique3d);
+    assert!(scene.set_active_floor(F3));
+    scene.frame_station();
+    scene.settle();
+    let labels = LabelOptions::default();
+    // A zero-height box never stacks: where each tag would sit on its own.
+    let unstacked = LabelOptions { box_pt: [labels.box_pt[0], 0.0], ..labels };
+    let tags: Vec<usize> = scene.assets().labels.iter().enumerate().filter(|(_, s)| matches!(s.kind, LabelKind::Floor(_))).map(|(i, _)| i).collect();
+    assert_eq!(tags.len(), 4);
+    for tilt in [0.02f32, 0.6, TILT_3D] {
+        let mut last: Option<(Vec<LabelAnchor>, Vec<LabelAnchor>)> = None;
+        let (mut largest_step, mut largest_lift, mut hidden) = (0.0f32, 0.0f32, 0);
+        for i in 0..=629 {
+            let azimuth = -std::f32::consts::PI + 0.01 * i as f32;
+            scene.camera_mut().fly_to(None, None, None, None, Some(azimuth), Some(tilt));
+            scene.settle();
+            let (anchors, alone) = (scene.labels(&labels), scene.labels(&unstacked));
+            for &t in &tags {
+                if !anchors[t].visible {
+                    hidden += usize::from(alone[t].visible);
+                    continue;
+                }
+                let lift = alone[t].y - anchors[t].y;
+                assert!(lift.abs() <= 4.0 * labels.box_pt[1], "tilt {tilt} azimuth {azimuth}: moved {lift} pt off its storey");
+                largest_lift = largest_lift.max(lift.abs());
+                let Some((was, was_alone)) = &last else { continue };
+                if was[t].visible {
+                    // How far the stack moved the tag this step, over and above the camera's own motion.
+                    let step: f32 = (lift - (was_alone[t].y - was[t].y)).abs();
+                    assert!(step <= 3.0, "tilt {tilt} azimuth {azimuth}: the stack moved a tag {step} pt in one step");
+                    largest_step = largest_step.max(step);
+                }
+            }
+            last = Some((anchors, alone));
+        }
+        eprintln!("tilt {tilt}: largest per-step stack movement {largest_step:.2} pt, largest lift {largest_lift:.2} pt, {hidden} of {} tag-steps hidden by the stack", 630 * tags.len());
+    }
+}
+
+/// A phone in portrait with all four storeys on show in 3D, as `floor_tags_glide_through_a_full_turn` sets it up.
+fn four_storeys_on_a_phone() -> (Scene, Vec<usize>) {
+    let mut scene = Scene::new(assets(&StationOptions::v1_2()), 390, 844);
+    scene.set_mode(ViewMode::Oblique3d);
+    assert!(scene.set_active_floor(F3));
+    scene.frame_station();
+    scene.settle();
+    let tags: Vec<usize> = scene.assets().labels.iter().enumerate().filter(|(_, s)| matches!(s.kind, LabelKind::Floor(_))).map(|(i, _)| i).collect();
+    assert_eq!(tags.len(), 4);
+    (scene, tags)
+}
+
+/// The floor tags of one per-frame label pass: source to point.
+fn shown_tags(scene: &Scene, options: &LabelOptions, scratch: &mut LabelScratch, tags: &[usize]) -> std::collections::HashMap<usize, (f32, f32)> {
+    let mut visible = Vec::new();
+    scene.visible_labels(options, scratch, &mut visible);
+    visible.iter().filter(|v| tags.contains(&(v.source as usize))).map(|v| (v.source as usize, (v.x, v.y))).collect()
+}
+
+#[test]
+fn a_still_view_shows_every_floor_tag_at_every_bearing() {
+    let (mut scene, tags) = four_storeys_on_a_phone();
+    let labels = LabelOptions::default();
+    let [w, h] = labels.box_pt;
+    let unstacked = LabelOptions { box_pt: [w, 0.0], ..labels };
+    let mut held_while_moving = 0;
+    for tilt in [0.02f32, 0.6, TILT_3D] {
+        let mut scratch = LabelScratch::default();
+        for i in 0..=629 {
+            let azimuth = -std::f32::consts::PI + 0.01 * i as f32;
+            scene.camera_mut().fly_to(None, None, None, None, Some(azimuth), Some(tilt));
+            scene.settle();
+            // The frame that turned the view here, then the next one, with nothing moving.
+            let moving = shown_tags(&scene, &labels, &mut scratch, &tags);
+            let still = shown_tags(&scene, &labels, &mut scratch, &tags);
+            let alone = scene.labels(&unstacked);
+            for &t in &tags {
+                assert_eq!(still.contains_key(&t), alone[t].visible, "tilt {tilt} azimuth {azimuth}: tag {t} shown {} in a still view", still.contains_key(&t));
+                held_while_moving += usize::from(alone[t].visible && !moving.contains_key(&t));
+                // Only a tag that was held back moves when the view stops: one on show stays put.
+                if let (Some(a), Some(b)) = (moving.get(&t), still.get(&t)) {
+                    assert_eq!(a, b, "tilt {tilt} azimuth {azimuth}: tag {t} jumps as the view stops");
+                }
+            }
+            let boxes: Vec<(f32, f32)> = still.values().copied().collect();
+            for (n, a) in boxes.iter().enumerate() {
+                for b in &boxes[..n] {
+                    assert!((a.0 - b.0).abs() >= w - 1e-3 || (a.1 - b.1).abs() >= h - 1e-3, "tilt {tilt} azimuth {azimuth}: tags at {a:?} and {b:?} overlap");
+                }
+            }
+        }
+    }
+    // The sweep does cross the bands it settles.
+    assert!(held_while_moving > 0);
+}
+
+#[test]
+fn jitter_at_the_edge_of_a_crossing_band_never_flashes_a_tag() {
+    let (mut scene, tags) = four_storeys_on_a_phone();
+    let labels = LabelOptions::default();
+    let mut edges = 0;
+    for tilt in [0.6f32, TILT_3D] {
+        // Turning at 0.01 rad a frame, find where a tag's held state changes: the edges of its band.
+        let mut scratch = LabelScratch::default();
+        let at = |scene: &mut Scene, azimuth: f32| {
+            scene.camera_mut().fly_to(None, None, None, None, Some(azimuth), Some(tilt));
+            scene.settle();
+        };
+        let mut last = None;
+        let mut found = Vec::new();
+        for i in 0..=629 {
+            let azimuth = -std::f32::consts::PI + 0.01 * i as f32;
+            at(&mut scene, azimuth);
+            let shown = shown_tags(&scene, &labels, &mut scratch, &tags);
+            if let Some(last) = last.replace(shown.clone()) {
+                found.extend(tags.iter().filter(|t| last.contains_key(t) != shown.contains_key(t)).map(|&t| (t, azimuth - 0.005)));
+            }
+        }
+        // At each edge, the view jitters ±0.005 rad, never twice the same, for a second at 60 Hz.
+        for (t, edge) in found {
+            let mut scratch = LabelScratch::default();
+            let mut flips = 0;
+            let mut was: Option<bool> = None;
+            for frame in 0..60 {
+                let wobble = [-0.005, 0.0049, -0.0042, 0.005, -0.0031, 0.0046][frame % 6];
+                at(&mut scene, edge + wobble);
+                let shown = shown_tags(&scene, &labels, &mut scratch, &tags).contains_key(&t);
+                flips += usize::from(was.is_some_and(|was| was != shown));
+                was = Some(shown);
+            }
+            assert!(flips <= 1, "tilt {tilt}: tag {t} flips {flips} times jittering about {edge}");
+            edges += 1;
+        }
+    }
+    assert!(edges > 0, "the turn crosses no band");
 }

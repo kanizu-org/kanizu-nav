@@ -4,6 +4,7 @@ import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -116,6 +117,7 @@ class StationControllerTest {
         assertEquals("oblique_3d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
         // Heading north at the start: north is up.
         assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
+        assertTrue("following glides after each fix", map.last("map.fly_to")!!["follow"]!!.jsonPrimitive.boolean)
 
         repeat(200) { controller.tick(0.2) } // 40 s at 1.3 m/s: round the corner, heading east
         val walking = controller.state.value.phase as Phase.Navigating

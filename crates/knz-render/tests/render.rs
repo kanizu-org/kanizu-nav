@@ -15,7 +15,8 @@ use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, Vi
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const W: u32 = 640;
 const H: u32 = 400;
-const BACKDROP: [u8; 3] = [0xf4, 0xf4, 0xf0];
+/// `Theme::STA_NAVI.backdrop`, sRGB-encoded.
+const BACKDROP: [u8; 3] = [0xf1, 0xf0, 0xec];
 
 fn acquire(options: &GpuOptions) -> Option<Gpu> {
     match Gpu::headless(options) {
@@ -99,9 +100,13 @@ fn differing(a: &[u8], b: &[u8], threshold: u8) -> usize {
     a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > threshold)).count()
 }
 
-/// The ribbon's blue, including its antialiased blend into the white casing.
-fn is_route_blue(p: [u8; 3]) -> bool {
-    p[2] > 170 && p[2] > p[0].saturating_add(60) && p[2] > p[1].saturating_add(30)
+/// The ribbon's deep pine (`#144A3F`), including its antialiased blend into
+/// the white casing and the cream floor: green and blue lead red, and blue
+/// trails green only a little. A lift's teal lid (blue over green), the gate
+/// and train greens (green far over blue) and the pale floors are not it.
+fn is_route_pine(p: [u8; 3]) -> bool {
+    let [r, g, b] = p.map(i16::from);
+    r < 175 && g >= r + 8 && b >= r + 4 && g + 2 >= b && g - b <= 22
 }
 
 #[test]
@@ -113,11 +118,10 @@ fn the_device_is_held_to_webgl2_limits() {
     assert_eq!(gpu.limits.max_uniform_buffers_per_shader_stage, webgl2.max_uniform_buffers_per_shader_stage);
     assert_eq!(gpu.limits.max_vertex_buffer_array_stride, webgl2.max_vertex_buffer_array_stride);
     assert_eq!(gpu.limits.max_texture_dimension_2d, webgl2.max_texture_dimension_2d);
-    assert!(knz_scene::scene::SHADOW_MAP_TEXELS <= webgl2.max_texture_dimension_2d);
 }
 
 #[test]
-fn hero_frame_is_lit_on_an_alabaster_backdrop() {
+fn hero_frame_is_lit_on_a_warm_grey_backdrop() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
     let mut scene = bench.scene(ViewMode::Oblique3d, 11.0);
     scene.set_explode(1.8);
@@ -131,15 +135,16 @@ fn hero_frame_is_lit_on_an_alabaster_backdrop() {
     let total = (W * H) as usize;
     let model = count(&rgba, |p| !near(p, BACKDROP, 6));
     assert!(model > total / 6, "only {model} of {total} pixels show the model");
-    // Sunlit warm ivory: bright, and warmer than it is blue.
-    let ivory = count(&rgba, |p| p[0] > 225 && p[1] > 215 && p[2] > 190 && p[0] > p[2].saturating_add(8));
-    assert!(ivory > total / 20, "{ivory} ivory pixels");
-    // Something is in shadow, and nothing is crushed to black.
-    assert!(count(&rgba, |p| p[0] < 200 && p[0] > 90 && p[0].abs_diff(p[2]) < 40) > 500);
-    let ribbon = count(&rgba, is_route_blue);
+    // Sunlit cream floors: bright, and warmer than they are blue.
+    let cream = count(&rgba, |p| p[0] > 235 && p[1] > 230 && p[2] > 200 && p[0] > p[2].saturating_add(8));
+    assert!(cream > total / 20, "{cream} cream pixels");
+    // Track beds read as mid grey, and nothing is crushed to black: there are no cast shadows.
+    assert!(count(&rgba, |p| p[0] < 200 && p[0] > 60 && p[0].abs_diff(p[2]) < 40) > 500);
+    assert!(count(&rgba, |p| p.iter().all(|c| *c < 24)) < total / 500, "nothing is black");
+    let ribbon = count(&rgba, is_route_pine);
     assert!(ribbon > 150, "{ribbon} pixels of route ribbon");
 
-    assert!(stats.draw_calls > 5 && stats.shadow_draw_calls > 0);
+    assert!(stats.draw_calls > 5);
     assert!(stats.triangles > 5_000);
     assert_eq!(stats.instances as usize, bench.assets.props.instance_count());
     assert!(frame.ghost.is_empty());
@@ -161,7 +166,7 @@ fn hero_in<const N: usize>(formats: [wgpu::TextureFormat; N]) -> Option<[Vec<u8>
 #[test]
 fn a_bgra_swapchain_format_shows_the_same_frame_as_rgba() {
     let Some([rgba, bgra]) = hero_in([wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Bgra8UnormSrgb]) else { return };
-    assert!(count(&rgba, is_route_blue) > 150, "the reference frame shows the route");
+    assert!(count(&rgba, is_route_pine) > 150, "the reference frame shows the route");
     // Same shaders, same blending, same encoding: only the byte order in memory differs.
     assert_eq!(differing(&rgba, &bgra, 0), 0, "a CAMetalLayer's format changes no pixel");
 }
@@ -178,7 +183,7 @@ fn a_linear_target_is_encoded_by_the_shader() {
     let off = differing(&srgb, &linear, 2);
     assert!(off < total / 12, "{off} of {total} pixels differ: an unencoded frame would differ nearly everywhere");
     assert!(differing(&srgb, &linear, 48) < total / 200, "no pixel is far off");
-    assert!(count(&linear, is_route_blue) > 150, "the route keeps its colour");
+    assert!(count(&linear, is_route_pine) > 150, "the route keeps its colour");
 }
 
 #[test]
@@ -219,9 +224,9 @@ fn props_take_one_draw_call_per_catalog_id() {
         catalogs.dedup();
         assert_eq!(catalogs.len(), draws, "a catalog id was drawn twice");
         assert!(draws >= 4, "{draws} prop batches");
-        // Massing, ground, and exactly one draw per batch.
+        // Massing and exactly one draw per batch.
         let massing = (frame.opaque.len() + frame.glass.len() + 2 * frame.ghost.len()) as u32;
-        assert_eq!(with_props.draw_calls, massing + 1 + draws as u32);
+        assert_eq!(with_props.draw_calls, massing + draws as u32);
     }
 }
 
@@ -245,7 +250,7 @@ fn cutaway_removes_upper_floors_and_xrays_the_route_below() {
     let (mut bold, mut tint) = (0, 0);
     for (a, b) in bare.chunks_exact(4).zip(routed.chunks_exact(4)) {
         let delta = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-        if is_route_blue([b[0], b[1], b[2]]) {
+        if is_route_pine([b[0], b[1], b[2]]) {
             bold += 1;
         } else if (8..90).contains(&delta) && b[2] > b[0] {
             tint += 1;
@@ -258,8 +263,8 @@ fn cutaway_removes_upper_floors_and_xrays_the_route_below() {
 #[test]
 fn route_pins_mark_only_the_ends_on_a_floor_in_view() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
-    let palette = bench.assets.palette;
-    let (origin, destination) = (palette.route_origin.rgb8(), palette.route_destination.rgb8());
+    let theme = knz_scene::Theme::default();
+    let (origin, destination) = (theme.route_origin.rgb8(), theme.route_destination.rgb8());
     // Pixels the route turned into `colour`.
     let painted = |bare: &[u8], routed: &[u8], colour: [u8; 3]| {
         bare.chunks_exact(4).zip(routed.chunks_exact(4)).filter(|(a, b)| near([b[0], b[1], b[2]], colour, 24) && !near([a[0], a[1], a[2]], colour, 24)).count()
@@ -304,9 +309,9 @@ fn ghost_mode_blends_one_translucent_layer() {
     assert_eq!(ghost_stats.draw_calls, cut_stats.draw_calls + 2 * frame.ghost.len() as u32);
     let changed = differing(&cut, &ghosted, 3);
     assert!(changed > 3_000, "{changed} pixels changed");
-    // One layer at 20 % can move a pixel by at most ~20 % of the range plus
+    // One layer at 10 % can move a pixel by at most ~10 % of the range plus
     // rounding; stacked blending of overlapping walls and slabs would exceed it.
-    let alpha = bench.assets.palette.ghost_alpha;
+    let alpha = scene.theme().ghost_alpha;
     let limit = (255.0 * alpha).ceil() as u8 + 26;
     let over = cut.chunks_exact(4).zip(ghosted.chunks_exact(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > limit)).count();
     assert!(over * 200 < changed, "{over} of {changed} changed pixels moved by more than one ghost layer");
@@ -374,7 +379,7 @@ fn the_gles_backend_renders_the_same_frame() {
     let (rgba, _, _) = gles.shoot(&mut scene);
     assert!(near(pixel(&rgba, 0, 0), BACKDROP, 1));
     assert!(count(&rgba, |p| !near(p, BACKDROP, 6)) > (W * H / 8) as usize);
-    let ribbon = count(&rgba, is_route_blue);
+    let ribbon = count(&rgba, is_route_pine);
     assert!(ribbon > 60, "{ribbon} pixels of route ribbon");
 
     // And it agrees with the primary backend, up to rasterisation differences.

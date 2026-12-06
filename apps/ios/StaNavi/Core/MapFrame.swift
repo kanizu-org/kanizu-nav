@@ -29,6 +29,8 @@ struct MapFrame: Equatable {
         var flags: UInt8
         var x: CGFloat
         var y: CGFloat
+        /// Opacity, `0...1`: set by `LabelFader` as the label comes and goes.
+        var alpha: CGFloat = 1
 
         var selected: Bool { flags & MapFrame.labelSelected != 0 }
         var floorTag: Bool { flags & MapFrame.labelFloorTag != 0 }

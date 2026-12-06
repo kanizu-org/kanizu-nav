@@ -1,9 +1,16 @@
 import Foundation
 import QuartzCore
+import os
 // The only file that sees the C ABI. Implementation-only, and no declaration
 // below names a C type, so the app module's interface (and the test bundles
 // that import it) never needs the KnzFFI module.
 @_implementationOnly import KnzFFI
+
+/// Signpost intervals round the calls a frame makes, always on and cheap, for
+/// profiling a device recording in Instruments (Points of Interest).
+enum Signposts {
+    static let map = OSSignposter(subsystem: "dev.kanizu.nav", category: .pointsOfInterest)
+}
 
 /// Anything that answers knz JSON calls: a session, a map, or a fake in tests.
 protocol JSONCaller: AnyObject {
@@ -221,7 +228,9 @@ enum Knz {
         func setViewport(_ viewport: Viewport) throws {
             let map = try live()
             var raw = Map.raw(viewport)
-            _ = try Knz.checked { knz_map_set_viewport(map, &raw, $0) }
+            _ = try Signposts.map.withIntervalSignpost("set_viewport") {
+                try Knz.checked { knz_map_set_viewport(map, &raw, $0) }
+            }
         }
 
         /// `true` returns once the GPU is idle: call it before willResignActive returns.
@@ -242,7 +251,9 @@ enum Knz {
             out.struct_size = UInt32(MemoryLayout<KnzFrameOut>.size)
             var error = KnzBuffer()
             let records = labels.storage.bindMemory(to: KnzLabelAnchor.self, capacity: max(1, labels.capacity))
-            let status = knz_map_render_frame(map, dt, labels.capacity > 0 ? records : nil, labels.capacity, &out, &error)
+            let status = Signposts.map.withIntervalSignpost("render_frame") {
+                knz_map_render_frame(map, dt, labels.capacity > 0 ? records : nil, labels.capacity, &out, &error)
+            }
             let errorJSON = Knz.take(error)
             guard status == 0 else { throw KnzError(status: status, json: errorJSON) }
             let count = min(Int(out.visible_labels), labels.capacity)
@@ -252,8 +263,10 @@ enum Knz {
         func call(_ method: String, _ payload: String) throws -> String {
             let map = try live()
             let bytes = Array(payload.utf8)
-            let data = try bytes.withUnsafeBufferPointer { buffer in
-                try Knz.checked { knz_map_call(map, method, buffer.baseAddress, buffer.count, $0) }
+            let data = try Signposts.map.withIntervalSignpost("map_call") {
+                try bytes.withUnsafeBufferPointer { buffer in
+                    try Knz.checked { knz_map_call(map, method, buffer.baseAddress, buffer.count, $0) }
+                }
             }
             return Knz.string(data)
         }

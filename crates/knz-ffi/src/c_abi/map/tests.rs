@@ -1074,3 +1074,138 @@ fn a_refused_preview_leaves_the_trip_in_progress_on_the_session_and_on_the_map()
     assert!(!on_the_map());
     assert_eq!(host.ok("map.frame_route", Value::Null)["framed"], false);
 }
+
+/// One frame of a nav start: the screen point of the walk's start (the route's start pin), of the
+/// traveller's dot, and the frame's pacing.
+struct NavFrame {
+    pin: (f32, f32),
+    dot: (f32, f32),
+    pacing: u8,
+}
+
+/// Points a nav sheet covers at the bottom of the screen.
+const NAV_SHEET_PT: f32 = 200.0;
+
+/// Nav start as the apps drive it, on a 120 Hz phone with a 200 pt sheet: the preview's
+/// `map.frame_route` in 3D, `map.set_mode oblique_3d`, then a heading-up `map.fly_to` for every
+/// demo-walk fix, about twenty a second at an uneven cadence. Returns every frame from Start.
+fn nav_start(follow: bool, heading_at: impl Fn(f32) -> f32) -> Vec<NavFrame> {
+    const HZ: f32 = 120.0;
+    const WALK_MPS: f32 = 1.25;
+    let host = Host::open();
+    host.set_viewport(&KnzViewport { pad_bottom_pt: NAV_SHEET_PT, ..viewport(390, 844, 1.0) });
+    let at = host.session("position.pin", json!({ "at": { "poi_id": "poi-info" }, "timestamp_ms": 1_000 }))["estimate"]["xyz"].clone();
+    let start = (at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    // The preview: a route from the traveller, framed whole in 3D.
+    let from = json!({ "x": start.0, "y": start.1, "level_id": "level-1f" });
+    let planned = host.session("route.plan", json!({ "from": from, "to": { "node_id": nodes::ANNEX }, "profile": "shortest", "now_unix_ms": NOW_MS }));
+    assert_eq!(planned["outcome"], "route", "{planned}");
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    assert_eq!(host.ok("map.frame_route", Value::Null)["framed"], true);
+    host.settle();
+    // Start.
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    let dot = std::cell::Cell::new(start);
+    // Where the walk is at `t`: straight on at the heading of the moment.
+    let position = |t: f32| {
+        let (mut e, mut n, step) = (start.0, start.1, 0.01);
+        for i in 0..(t / step) as usize {
+            let heading = heading_at(i as f32 * step);
+            (e, n) = (e + heading.sin() * WALK_MPS * step, n + heading.cos() * WALK_MPS * step);
+        }
+        (e, n)
+    };
+    let fix = |t: f32| {
+        let (east, north) = position(t);
+        dot.set((east, north));
+        let mut call = json!({ "east": east, "north": north, "span_m": 48.0, "azimuth_rad": -heading_at(t) });
+        if follow {
+            call["follow"] = json!(true);
+        }
+        host.ok("map.fly_to", call);
+    };
+    // Task.sleep(50 ms) on a busy main thread: 20 to 80 ms apart.
+    let gaps = [0.035, 0.065, 0.05, 0.08, 0.02, 0.05];
+    let (mut next_fix, mut gap) = (0.0f32, 0);
+    let mut out = Vec::new();
+    for frame in 0..(5.0 * HZ) as usize {
+        let t = frame as f32 / HZ;
+        if t >= next_fix {
+            fix(t);
+            next_fix += gaps[gap % gaps.len()];
+            gap += 1;
+        }
+        let (frame, _) = host.frame(1.0 / HZ);
+        let map = unsafe { &*host.map }.lock();
+        let camera = map.scene().camera().snapshot(map.scene().explode());
+        let project = |(east, north): (f32, f32)| {
+            let p = camera.project(knz_scene::math::vec3(east, camera.target.y, -north));
+            (p.x, p.y)
+        };
+        out.push(NavFrame { pin: project(start), dot: project(dot.get()), pacing: frame.pacing });
+    }
+    out
+}
+
+/// Per frame from `from_s`: the start pin's screen velocity in points per frame.
+fn pin_steps(track: &[NavFrame], from_s: f32) -> Vec<(f32, f32)> {
+    let from = (from_s * 120.0) as usize;
+    track.windows(2).skip(from).map(|w| (w[1].pin.0 - w[0].pin.0, w[1].pin.1 - w[0].pin.1)).collect()
+}
+
+#[test]
+fn following_from_nav_start_glides_without_reversing_stalling_or_jumping() {
+    let walking_north = |_: f32| 0.0;
+    let mut measured = Vec::new();
+    for follow in [true, false] {
+        let track = nav_start(follow, walking_north);
+        // Pacing: the camera moves all the way, so every frame asks for the next refresh.
+        let flips = track.windows(2).filter(|w| w[0].pacing != w[1].pacing).count();
+        let full = track.iter().all(|f| f.pacing == KNZ_PACING_FULL);
+        // From the first frame after Start: the dot comes into the middle of the area above the sheet and
+        // never heads back out, and stays above the sheet throughout.
+        let rest = track.last().unwrap().dot;
+        let off = |p: (f32, f32)| (p.0 - rest.0).hypot(p.1 - rest.1);
+        let (mut closest, mut away, mut hidden) = (f32::INFINITY, 0.0f32, 0);
+        for f in &track {
+            away = away.max(off(f.dot) - closest);
+            closest = closest.min(off(f.dot));
+            hidden += usize::from(!(0.0..=390.0).contains(&f.dot.0) || !(0.0..=844.0 - NAV_SHEET_PT).contains(&f.dot.1));
+        }
+        let settled_at = track.iter().rposition(|f| off(f.dot) > 4.0).map_or(0.0, |i| (i + 1) as f32 / 120.0);
+        // Walking north, heading-up: once the camera has caught up, the start pin slides straight down the screen.
+        let (lo, hi) = pin_steps(&track, 3.0).iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(s.1), hi.max(s.1)));
+        let reversals = pin_steps(&track, 2.5).iter().filter(|s| s.1 < 0.0).count();
+        // From one second after Start, when the swing into 3D is over: the largest change of the pin's velocity between two frames.
+        let jerk = pin_steps(&track, 1.0).windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).fold(0.0f32, f32::max);
+        eprintln!("follow {follow}: pacing flips {flips}, the dot heads {away:.2} pt back out, {hidden} frames under the sheet or off-screen, within 4 pt of rest from {settled_at:.2} s; from 3 s {lo:.3}..{hi:.3} pt a frame down, {reversals} frames upward after 2.5 s, largest frame-to-frame velocity change after 1 s {jerk:.3} pt a frame");
+        measured.push((follow, flips, full, lo, hi, reversals, jerk, away, hidden, settled_at));
+    }
+    let (_, flips, full, lo, hi, reversals, jerk, away, hidden, settled_at) = measured[0];
+    assert!(flips == 0 && full, "pacing oscillates");
+    // The view lands on the traveller; the spring then settles to trailing a walk by `2 / FOLLOW_OMEGA` s of it,
+    // which carries the dot a few points on as it builds up.
+    assert!(away < 2.5 && hidden == 0, "the dot swings away from where it rests by {away} pt, or out of view for {hidden} frames");
+    assert!(settled_at <= 1.2, "the dot reaches its place only at {settled_at} s");
+    assert!(lo > 0.0 && hi < 1.25 * lo, "the pin stalls or surges: {lo}..{hi} pt a frame");
+    assert_eq!(reversals, 0, "the pin moves backwards");
+    assert!(jerk < 0.06, "the pin jerks: its velocity changes by {jerk} pt a frame between two frames");
+}
+
+#[test]
+fn following_round_a_corner_turns_the_view_without_a_jump() {
+    // A right-angle turn 2.5 s into the walk: heading-up swings the view a quarter turn.
+    let turning = |t: f32| if t < 2.5 { 0.0 } else { std::f32::consts::FRAC_PI_2 };
+    for follow in [true, false] {
+        let steps = pin_steps(&nav_start(follow, turning), 2.4);
+        let biggest = steps.iter().map(|s| (s.0 * s.0 + s.1 * s.1).sqrt()).fold(0.0f32, f32::max);
+        let jerk = steps.windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).fold(0.0f32, f32::max);
+        eprintln!(
+            "follow {follow}: round the corner, the largest move in one frame {biggest:.3} pt, the largest frame-to-frame velocity change {jerk:.3} pt a frame"
+        );
+        if follow {
+            // A fresh eased move per fix starts the swing at its fastest: 4 pt in one frame, from standing.
+            assert!(biggest < 1.0 && jerk < 0.06, "{biggest} pt in a frame, velocity change {jerk}");
+        }
+    }
+}

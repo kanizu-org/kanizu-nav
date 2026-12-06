@@ -58,6 +58,7 @@ class MapHost : SurfaceHolder.Callback {
     private lateinit var choreographer: Choreographer
     private var scheduled = false
     private var lastFrameNanos = 0L
+    private val labelFader = LabelFader()
     private val frameCallback = Choreographer.FrameCallback { nanos ->
         scheduled = false
         drawFrame(nanos)
@@ -89,6 +90,7 @@ class MapHost : SurfaceHolder.Callback {
         if (framed === old) framed = null
         attached = false
         _frames.value = null
+        handler.post { labelFader.reset() }
         surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
         requestRender()
     }
@@ -204,7 +206,7 @@ class MapHost : SurfaceHolder.Callback {
             val m = map ?: return
             try {
                 m.renderFrame(dt, frameBuffer)
-                MapFrame.read(frameBuffer.buffer)
+                MapFrame.read(frameBuffer.buffer).let { it.copy(labels = labelFader.update(it.labels, dt)) }
             } catch (e: KnzException) {
                 Log.e(TAG, "render_frame", e)
                 null
@@ -221,7 +223,8 @@ class MapHost : SurfaceHolder.Callback {
                     requestRender()
                 }
             }
-            frame.pacing == MapFrame.PACING_FULL -> schedule()
+            // A label fading in or out runs at the full rate too.
+            frame.pacing == MapFrame.PACING_FULL || labelFader.isFading -> schedule()
             frame.pacing == MapFrame.PACING_SLOW -> {
                 scheduled = true
                 choreographer.postFrameCallbackDelayed(frameCallback, SLOW_FRAME_DELAY_MS)
