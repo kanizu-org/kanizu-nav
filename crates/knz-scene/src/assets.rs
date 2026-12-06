@@ -7,7 +7,7 @@
 //! behind an `Arc` by the [`Scene`](crate::scene::Scene) state machine.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use knz_core::package::levels::{GroupIdx, LevelIdx};
 use knz_core::package::poi::PoiIdx;
@@ -172,67 +172,112 @@ pub const DECODE_BUDGET_BYTES: usize = 12 << 20;
 const MAX_DECODE_WORKERS: usize = 8;
 
 /// Runs `job(i)` for every job and hands each result to `take` on the
-/// calling thread, as soon as it is ready. On the parallel path up to
-/// [`MAX_DECODE_WORKERS`] threads run jobs, heaviest first, and a job starts
-/// only while the `weights` of the jobs whose results `take` has not had yet
-/// fit [`DECODE_BUDGET_BYTES`] together (one job always runs).
-fn stream_jobs<T: Send>(weights: &[usize], parallel: bool, job: impl Fn(usize) -> T + Sync, mut take: impl FnMut(usize, T)) {
+/// calling thread, as soon as it is ready, until `take` breaks. On the
+/// parallel path up to [`MAX_DECODE_WORKERS`] threads run jobs, heaviest
+/// first, and a job starts only while the `weights` of the jobs whose results
+/// `take` has not had yet fit [`DECODE_BUDGET_BYTES`] together (one job
+/// always runs).
+fn stream_jobs<T: Send>(weights: &[usize], parallel: bool, job: impl Fn(usize) -> T + Sync, mut take: impl FnMut(usize, T) -> ControlFlow<()>) {
     // Heaviest first: the longest job starts at once.
     let mut order: Vec<usize> = (0..weights.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
     #[cfg(not(target_arch = "wasm32"))]
     if parallel && weights.len() > 1 {
-        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-        use std::sync::{mpsc, Condvar, Mutex, PoisonError};
-
         let workers = std::thread::available_parallelism().map_or(1, usize::from).min(weights.len()).min(MAX_DECODE_WORKERS);
-        // (jobs of `order` started, weight not yet taken)
-        let state = Mutex::new((0usize, 0usize));
-        let room = Condvar::new();
-        let (done, results) = mpsc::channel();
-        let mut panicked = None;
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let (done, state, room, order, job) = (done.clone(), &state, &room, &order, &job);
-                scope.spawn(move || loop {
-                    let i = {
-                        let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
-                        loop {
-                            let Some(&i) = order.get(s.0) else { return };
-                            if s.1 == 0 || s.1 + weights[i] <= DECODE_BUDGET_BYTES {
-                                s.0 += 1;
-                                s.1 += weights[i];
-                                break i;
-                            }
-                            s = room.wait(s).unwrap_or_else(PoisonError::into_inner);
-                        }
-                    };
-                    // A panic is passed on once every job is done, not left to stall the others.
-                    if done.send((i, catch_unwind(AssertUnwindSafe(|| job(i))))).is_err() {
-                        return;
-                    }
-                });
-            }
-            drop(done);
-            for (i, result) in results {
-                match result {
-                    Ok(value) => take(i, value),
-                    Err(payload) => {
-                        panicked.get_or_insert(payload);
-                    }
-                }
-                state.lock().unwrap_or_else(PoisonError::into_inner).1 -= weights[i];
-                room.notify_all();
-            }
-        });
-        if let Some(payload) = panicked {
-            resume_unwind(payload);
-        }
-        return;
+        return stream_parallel(&order, weights, workers, DECODE_BUDGET_BYTES, job, take);
     }
     let _ = parallel;
     for i in order {
-        take(i, job(i));
+        if take(i, job(i)).is_break() {
+            return;
+        }
+    }
+}
+
+/// The parallel path of [`stream_jobs`], on `workers` threads within `budget`.
+///
+/// Whatever way the calling thread leaves (every result taken, `take`
+/// breaking, a job panicking, `take` panicking), no job starts after it and
+/// every worker returns, so a panic reaches the caller instead of leaving the
+/// workers waiting for room that never comes. A job already running finishes.
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_parallel<T: Send>(
+    order: &[usize],
+    weights: &[usize],
+    workers: usize,
+    budget: usize,
+    job: impl Fn(usize) -> T + Sync,
+    mut take: impl FnMut(usize, T) -> ControlFlow<()>,
+) {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    use std::sync::{mpsc, Condvar, Mutex, MutexGuard, PoisonError};
+
+    struct Pool {
+        /// Jobs of `order` started.
+        started: usize,
+        /// Weight of the jobs whose results `take` has not had yet.
+        in_flight: usize,
+        cancelled: bool,
+    }
+    let pool = Mutex::new(Pool { started: 0, in_flight: 0, cancelled: false });
+    let room = Condvar::new();
+    let lock = || pool.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Cancels the pool when the calling thread leaves, by any way.
+    struct Cancel<'a>(&'a dyn Fn() -> MutexGuard<'a, Pool>, &'a Condvar);
+    impl Drop for Cancel<'_> {
+        fn drop(&mut self) {
+            (self.0)().cancelled = true;
+            self.1.notify_all();
+        }
+    }
+
+    let (done, results) = mpsc::channel();
+    let mut panicked = None;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (done, lock, room, job) = (done.clone(), &lock, &room, &job);
+            scope.spawn(move || loop {
+                let i = {
+                    let mut s = lock();
+                    loop {
+                        if s.cancelled {
+                            return;
+                        }
+                        let Some(&i) = order.get(s.started) else { return };
+                        // A job over the whole budget runs once nothing else is in flight.
+                        if s.in_flight == 0 || s.in_flight + weights[i] <= budget {
+                            s.started += 1;
+                            s.in_flight += weights[i];
+                            break i;
+                        }
+                        s = room.wait(s).unwrap_or_else(PoisonError::into_inner);
+                    }
+                };
+                // A panic goes to the calling thread, which cancels the rest.
+                if done.send((i, catch_unwind(AssertUnwindSafe(|| job(i))))).is_err() {
+                    return;
+                }
+            });
+        }
+        drop(done);
+        let _cancel = Cancel(&lock, &room);
+        for (i, result) in results {
+            let flow = match result {
+                Ok(value) => take(i, value),
+                Err(payload) => {
+                    panicked = Some(payload);
+                    ControlFlow::Break(())
+                }
+            };
+            if flow.is_break() {
+                return;
+            }
+            lock().in_flight -= weights[i];
+            room.notify_all();
+        }
+    });
+    if let Some(payload) = panicked {
+        resume_unwind(payload);
     }
 }
 
@@ -422,7 +467,8 @@ impl SceneAssets {
         let (mut floors, floor_refs, jobs) = plan(pkg);
 
         let weights: Vec<usize> = jobs.iter().map(|job| job.weight(pkg)).collect();
-        let mut decoded: Vec<Option<Result<Decoded, SceneError>>> = jobs.iter().map(|_| None).collect();
+        let mut decoded: Vec<Option<Decoded>> = jobs.iter().map(|_| None).collect();
+        let mut failed = None;
         stream_jobs(
             &weights,
             options.parallel,
@@ -433,15 +479,28 @@ impl SceneAssets {
                 }
                 Ok(done)
             },
-            |i, done| decoded[i] = Some(done),
+            |i, done| match done {
+                Ok(done) => {
+                    decoded[i] = Some(done);
+                    ControlFlow::Continue(())
+                }
+                // No other job starts: the package is refused whatever they decode to.
+                Err(error) => {
+                    failed = Some(error);
+                    ControlFlow::Break(())
+                }
+            },
         );
+        if let Some(error) = failed {
+            return Err(error);
+        }
 
         let mut meshes: Vec<MeshChunk> = Vec::new();
         let mut pick_soups: Vec<Vec<PickSoup>> = vec![Vec::new(); floors.len()];
         let mut circulation = None;
         let mut context_parts = Vec::new();
         for (i, done) in decoded.into_iter().enumerate() {
-            match done.expect("every job ran")? {
+            match done.expect("every job ran") {
                 Decoded::Missing(path) => warnings.push(format!("mesh not available: {path}")),
                 Decoded::Floor { chunks, features, pick, slab } => {
                     let floor = &mut floors[i];
@@ -603,9 +662,6 @@ impl SceneAssets {
             parallel,
             |i| decode_job(pkg, &jobs[i], &floor_refs, &self.palette, false, false),
             |i, done| {
-                if failed.is_some() {
-                    return;
-                }
                 let (path, range, chunks) = match done {
                     Ok(Decoded::Floor { chunks, .. }) => (jobs[i].path(), self.floors.get(i).map_or(&empty, |f| &f.meshes), chunks),
                     Ok(Decoded::Context(parts)) => {
@@ -615,18 +671,19 @@ impl SceneAssets {
                     Ok(Decoded::Missing(path)) => (path, &empty, Vec::new()),
                     Err(error) => {
                         failed = Some(error);
-                        return;
+                        return ControlFlow::Break(());
                     }
                 };
                 let recorded = &self.meshes[range.start as usize..range.end as usize];
                 let same = |a: &MeshChunk, b: &MeshChunk| (a.vertex_count(), a.index_count()) == (b.vertex_count(), b.index_count());
                 if chunks.len() != recorded.len() || !chunks.iter().zip(recorded).all(|(a, b)| same(a, b)) {
                     failed = Some(SceneError::glb(&path, "decodes to other meshes than when the scene was built"));
-                    return;
+                    return ControlFlow::Break(());
                 }
                 if !chunks.is_empty() {
                     sink(range.start, chunks);
                 }
+                ControlFlow::Continue(())
             },
         );
         failed.map_or(Ok(()), Err)
@@ -654,6 +711,8 @@ impl SceneAssets {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     fn floor(ids: &[&str]) -> FloorAsset {
@@ -670,6 +729,116 @@ mod tests {
             bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
         }
+    }
+
+    /// Runs `work` on its own thread: `None` if it has not returned within
+    /// ten seconds (it hangs), else how it returned.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn returns<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> Option<std::thread::Result<R>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+    }
+
+    /// `n` jobs of `budget` weight each on four workers: one runs at a time
+    /// while the other workers wait for room. Returns how many jobs started.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn at_the_budget(
+        n: usize,
+        job: impl Fn(usize) -> usize + Send + Sync + 'static,
+        take: impl FnMut(usize, usize) -> ControlFlow<()> + Send + 'static,
+    ) -> Option<std::thread::Result<usize>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        returns(move || {
+            let started = AtomicUsize::new(0);
+            let weights = vec![100; n];
+            let order: Vec<usize> = (0..n).collect();
+            stream_parallel(
+                &order,
+                &weights,
+                4,
+                100,
+                |i| {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    job(i)
+                },
+                take,
+            );
+            started.into_inner()
+        })
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_panic_in_take_reaches_the_caller_instead_of_hanging_the_workers() {
+        let outcome = at_the_budget(8, |i| i, |_, _| panic!("the sink failed"));
+        assert!(matches!(outcome, Some(Err(_))), "stream_parallel hung or swallowed the panic: {outcome:?}");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_panicking_job_reaches_the_caller_and_no_other_job_starts() {
+        // Job 0 runs first and alone; the others wait for its room.
+        let job = |i: usize| if i == 0 { panic!("the decode failed") } else { i };
+        assert!(matches!(at_the_budget(8, job, |_, _| ControlFlow::Continue(())), Some(Err(_))));
+        // Its sibling: the jobs that did start, against all eight.
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let seen = started.clone();
+        let job = move |i: usize| {
+            seen.lock().unwrap().push(i);
+            if i == 0 {
+                panic!("the decode failed")
+            }
+            i
+        };
+        let _ = at_the_budget(8, job, |_, _| ControlFlow::Continue(()));
+        assert_eq!(*started.lock().unwrap(), [0]);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_breaking_stops_the_pool() {
+        let mut taken = 0;
+        let outcome = at_the_budget(
+            8,
+            |i| i,
+            move |_, _| {
+                taken += 1;
+                if taken == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        assert_eq!(outcome.map(Result::unwrap), Some(2));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_job_heavier_than_the_whole_budget_still_runs() {
+        let outcome = returns(|| {
+            let weights = [300, 1, 200, 50];
+            let mut order: Vec<usize> = (0..weights.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
+            let mut taken = Vec::new();
+            stream_parallel(
+                &order,
+                &weights,
+                4,
+                100,
+                |i| i * 10,
+                |i, value| {
+                    taken.push((i, value));
+                    ControlFlow::Continue(())
+                },
+            );
+            taken.sort_unstable();
+            taken
+        });
+        assert_eq!(outcome.map(Result::unwrap), Some(vec![(0, 0), (1, 10), (2, 20), (3, 30)]));
     }
 
     #[test]
