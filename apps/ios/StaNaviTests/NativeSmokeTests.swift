@@ -88,4 +88,25 @@ final class NativeSmokeTests: XCTestCase {
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: installed[0].deletingLastPathComponent().path).filter { $0.hasSuffix(".tmp") }
         XCTAssertEqual(leftovers, [])
     }
+
+    func testAPackageFromDocumentsIsOpenedFromAPrivateCopy() throws {
+        let fm = FileManager.default
+        let source = fm.temporaryDirectory.appendingPathComponent("copy-test-\(UUID().uuidString).knznav")
+        try Data("first".utf8).write(to: source)
+        defer { try? fm.removeItem(at: source) }
+
+        let copy = try Packages.openableCopy(of: source)
+        defer { try? fm.removeItem(at: copy.deletingLastPathComponent()) }
+        XCTAssertNotEqual(copy.path, source.path)
+        XCTAssertEqual(try Data(contentsOf: copy), Data("first".utf8))
+        // Unchanged: the same copy, not a new one.
+        XCTAssertEqual(try Packages.openableCopy(of: source), copy)
+
+        // Overwritten (as Finder or Files would): a new copy, and the old one goes.
+        try Data("second, longer".utf8).write(to: source)
+        let next = try Packages.openableCopy(of: source)
+        XCTAssertNotEqual(next, copy)
+        XCTAssertEqual(try Data(contentsOf: next), Data("second, longer".utf8))
+        XCTAssertFalse(fm.fileExists(atPath: copy.path))
+    }
 }

@@ -17,6 +17,10 @@ struct PackageEntry: Identifiable, Hashable {
 /// `completeUntilFirstUserAuthentication` protection, so a mapping stays
 /// readable while the phone is locked during a trip instead of faulting
 /// (SIGBUS) when the key is evicted.
+///
+/// A package in Documents is never opened where it lies: Finder and the Files
+/// app may write over it at any time, and an open package must stay unmodified
+/// (`knz_ffi.h`). It is copied into Application Support first (`openableCopy`).
 enum Packages {
     static let protection = FileProtectionType.completeUntilFirstUserAuthentication
 
@@ -54,6 +58,39 @@ enum Packages {
                 protect(target, fileManager: fileManager)
             }
             return target
+        }
+    }
+
+    /// A private copy of a package from Documents, in Application Support, to open instead of the original.
+    /// Named after the original's size and modification time, so an unchanged file reuses its copy and a
+    /// changed one gets a new copy; older copies of the same file are removed (an open one stays readable
+    /// through its mapping until closed).
+    static func openableCopy(of source: URL, fileManager: FileManager = .default) throws -> URL {
+        let support = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let dir = support.appendingPathComponent("opened", isDirectory: true).appendingPathComponent(source.lastPathComponent, isDirectory: true)
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.protectionKey: protection])
+        let attributes = try fileManager.attributesOfItem(atPath: source.path)
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? -1
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let target = dir.appendingPathComponent("\(size)-\(Int64(modified * 1000)).knznav")
+        if !fileManager.fileExists(atPath: target.path) {
+            try installAtomically(source, to: target, fileManager: fileManager)
+        }
+        let siblings = (try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        for old in siblings where old.pathExtension == "knznav" && old.lastPathComponent != target.lastPathComponent {
+            try? fileManager.removeItem(at: old)
+        }
+        return target
+    }
+
+    /// Removes the temporary files an install interrupted by a crash or a kill left behind.
+    /// Call it once at launch, before anything installs.
+    static func removeStaleTemporaries(fileManager: FileManager = .default) {
+        guard let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let files = fileManager.enumerator(at: support, includingPropertiesForKeys: nil) else { return }
+        for case let url as URL in files {
+            let name = url.lastPathComponent
+            if name.hasPrefix("."), name.hasSuffix(".tmp") { try? fileManager.removeItem(at: url) }
         }
     }
 

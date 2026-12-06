@@ -58,7 +58,7 @@ final class StationStore {
         mapHost.onError = { [weak self] error in self?.error = error.localizedDescription }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let entries = await Self.listPackages()
+            let entries = await Self.listPackages(removingStaleTemporaries: true)
             self.packages = entries
             if let first = entries.first { self.open(first) }
         }
@@ -72,9 +72,12 @@ final class StationStore {
         }
     }
 
-    private nonisolated static func listPackages() async -> [PackageEntry] {
+    private nonisolated static func listPackages(removingStaleTemporaries: Bool = false) async -> [PackageEntry] {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: Packages.list()) }
+            packageListing.async {
+                if removingStaleTemporaries { Packages.removeStaleTemporaries() }
+                continuation.resume(returning: Packages.list())
+            }
         }
     }
 
@@ -123,7 +126,9 @@ final class StationStore {
     }
 
     private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool) throws -> Loaded {
-        let package = try Knz.Package(path: entry.url.path, verify: .full)
+        // Documents is shared with Finder and Files: open a private copy that nothing else writes to.
+        let url = try entry.bundled ? entry.url : Packages.openableCopy(of: entry.url)
+        let package = try Knz.Package(path: url.path, verify: .full)
         var session: Knz.Session?
         var map: Knz.Map?
         do {
@@ -144,3 +149,6 @@ final class StationStore {
         }
     }
 }
+
+/// One package listing at a time: each may reinstall the bundled fixtures.
+private let packageListing = DispatchQueue(label: "dev.kanizu.nav.packages", qos: .userInitiated)

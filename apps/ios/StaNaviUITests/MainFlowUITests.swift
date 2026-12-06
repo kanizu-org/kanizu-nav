@@ -6,9 +6,9 @@ import XCTest
 /// and the end of the trip back on the 2D station view.
 ///
 /// Whether the map itself drew is read from `map.diagnostics` (the app's frame
-/// counters, shown with `-KNZDiagnostics YES`) and attached as text: a
-/// simulator without a usable Metal device draws nothing but the app must
-/// still work, so the counters are reported, not asserted.
+/// counters, shown with `-KNZDiagnostics YES`), attached as text and asserted:
+/// the surface attaches, and frames keep reaching the screen through normal
+/// use and again after the app comes back from the background.
 final class MainFlowUITests: XCTestCase {
     private var app: XCUIApplication!
 
@@ -38,6 +38,15 @@ final class MainFlowUITests: XCTestCase {
         return element.exists ? element.label : "map.diagnostics not shown"
     }
 
+    /// The `presented=` frame counter in a diagnostics line.
+    private func presented(_ diagnostics: String) -> Int? {
+        diagnostics.split(separator: " ").first { $0.hasPrefix("presented=") }.flatMap { Int($0.dropFirst("presented=".count)) }
+    }
+
+    private func assertAttached(_ diagnostics: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(diagnostics.contains("attach=ok"), "the map surface attached: \(diagnostics)", file: file, line: line)
+    }
+
     private func element(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
@@ -59,7 +68,10 @@ final class MainFlowUITests: XCTestCase {
         waitFor("floor.1F", timeout: 30)
         XCTAssertTrue(element("map").exists)
         sleep(2)
-        note("diagnostics-1-loaded", diagnostics())
+        let loaded = diagnostics()
+        note("diagnostics-1-loaded", loaded)
+        assertAttached(loaded)
+        let loadedFrames = try XCTUnwrap(presented(loaded), loaded)
         shot("01-map-2d")
 
         // 2. 3D, then a floor.
@@ -111,14 +123,21 @@ final class MainFlowUITests: XCTestCase {
         note("walk-progress", "progress \(before) -> \(after)")
         XCTAssertNotEqual(before, after, "the demo walk moves the traveller")
         shot("09-nav-walking")
+        let walking = diagnostics()
+        note("diagnostics-2-walking", walking)
+        let walkingFrames = try XCTUnwrap(presented(walking), walking)
+        XCTAssertGreaterThan(walkingFrames, loadedFrames, "frames reach the screen as the app is used")
 
         // 7. Background and foreground mid-trip: the map suspends and resumes, the trip carries on.
         XCUIDevice.shared.press(.home)
         sleep(2)
         app.activate()
         waitFor("nav.end", timeout: 15)
-        sleep(1)
-        note("diagnostics-2-after-resume", diagnostics())
+        sleep(2)
+        let resumed = diagnostics()
+        note("diagnostics-3-after-resume", resumed)
+        assertAttached(resumed)
+        XCTAssertGreaterThan(try XCTUnwrap(presented(resumed), resumed), walkingFrames, "frames reach the screen again after the background")
         shot("10-after-resume")
 
         // 8. The menu: pause the walk.
@@ -136,6 +155,8 @@ final class MainFlowUITests: XCTestCase {
         XCTAssertFalse(element("nav.end").exists)
         XCTAssertEqual(element("map.mode").label, "Switch to 3D", "the trip ends on the 2D station view")
         shot("12-trip-ended")
-        note("diagnostics-3-end", diagnostics())
+        let ended = diagnostics()
+        note("diagnostics-4-end", ended)
+        assertAttached(ended)
     }
 }

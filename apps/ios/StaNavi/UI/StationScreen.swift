@@ -66,6 +66,9 @@ struct StationScreen: View {
                             onMode: { controller?.setMapMode(threeD: !store.mapHost.frames.is3D) },
                             onRecenter: { controller?.setFollowing(true) }
                         )
+                        // Framing keeps routes clear of the floor rail.
+                        .reportFrame(\.minX) { store.mapHost.setInsets(controlsLeft: $0) }
+                        .onDisappear { store.mapHost.setInsets(controlsLeft: .greatestFiniteMagnitude) }
                     }
                 }
                 if diagnosticsEnabled {

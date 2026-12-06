@@ -228,7 +228,10 @@ private struct PreviewContent: View {
                     Text("\(Str.to.get(lang))  \(preview.destination.name.get(lang))")
                         .font(SnText.headline)
                         .foregroundStyle(SnColor.ink)
-                        .lineLimit(1)
+                        // A long name, or large Dynamic Type, takes a second line before it shrinks.
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("preview.title")
                 }

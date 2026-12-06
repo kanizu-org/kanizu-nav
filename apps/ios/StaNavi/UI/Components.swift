@@ -50,7 +50,11 @@ struct SnButtonStyle: ButtonStyle {
         configuration.label
             .font(small ? SnText.caption : SnText.callout.weight(.bold))
             .foregroundStyle(enabled ? kind.foreground : SnColor.ink3)
-            .lineLimit(1)
+            // At the largest Dynamic Type sizes a long title wraps to a second line, then shrinks a little.
+            .lineLimit(2)
+            .minimumScaleFactor(0.75)
+            .multilineTextAlignment(.center)
+            .padding(.vertical, small ? 4 : 6)
             .padding(.horizontal, small ? 14 : SnSpace.s4)
             .frame(minHeight: small ? 36 : SnSpace.hit + 4)
             .background(enabled ? kind.background : SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))

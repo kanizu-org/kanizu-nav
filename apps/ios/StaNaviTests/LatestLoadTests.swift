@@ -49,11 +49,12 @@ final class LatestLoadTests: XCTestCase {
         let didStart = await wait(started)
         XCTAssertTrue(didStart)
 
+        // Builds run one at a time: the newer pick waits for the slow one, which is then freed unused.
         let fast = Handle("fast")
         let second = start(loads, { fast })
-        await second.value
-        release.signal() // the superseded build finishes after the newer one was installed
+        release.signal()
         await first.value
+        await second.value
 
         XCTAssertEqual(installed, ["fast"])
         XCTAssertEqual(slow.closeCount, 1, "the superseded set is freed, once")
@@ -97,10 +98,65 @@ final class LatestLoadTests: XCTestCase {
         })
         let didStart = await wait(started)
         XCTAssertTrue(didStart)
-        await start(loads, { Handle("good") }).value
+        let second = start(loads, { Handle("good") })
         release.signal()
         await first.value
+        await second.value
         XCTAssertEqual(installed, ["good"])
         XCTAssertTrue(failures.isEmpty)
+    }
+
+    func testRapidPicksBuildOneAtATimeAndSkipThoseSupersededBeforeTheirTurn() async {
+        let loads = LatestLoad<Handle>()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let builds = Counter()
+        let first = start(loads, {
+            builds.enter()
+            defer { builds.leave() }
+            started.signal()
+            _ = release.wait(timeout: .now() + 5)
+            return Handle("first")
+        })
+        let didStart = await wait(started)
+        XCTAssertTrue(didStart)
+        // Picked while the first still decodes, and superseded before its turn.
+        let skipped = start(loads, {
+            builds.enter()
+            defer { builds.leave() }
+            return Handle("skipped")
+        })
+        let last = start(loads, {
+            builds.enter()
+            defer { builds.leave() }
+            return Handle("last")
+        })
+        release.signal()
+        await first.value
+        await skipped.value
+        await last.value
+
+        XCTAssertEqual(installed, ["last"])
+        XCTAssertEqual(builds.total, 2, "the pick superseded before its turn is never built")
+        XCTAssertEqual(builds.peak, 1, "never two packages decoding at once")
+        XCTAssertTrue(failures.isEmpty)
+    }
+
+    /// Counts builds, and the most running at once.
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var running = 0
+        private(set) var total = 0
+        private(set) var peak = 0
+
+        func enter() {
+            lock.withLock {
+                running += 1
+                total += 1
+                peak = max(peak, running)
+            }
+        }
+
+        func leave() { lock.withLock { running -= 1 } }
     }
 }

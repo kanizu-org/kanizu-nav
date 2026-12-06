@@ -107,6 +107,10 @@ struct MapControls: View {
                 Text(is3D ? "2D" : "3D")
                     .font(SnText.sign)
                     .foregroundStyle(SnColor.ink)
+                    // The button keeps its size at large Dynamic Type; the label shrinks to fit it.
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .padding(.horizontal, 4)
                     .frame(width: SnSpace.hit + 4, height: SnSpace.hit + 4)
                     .contentShape(Rectangle())
             }

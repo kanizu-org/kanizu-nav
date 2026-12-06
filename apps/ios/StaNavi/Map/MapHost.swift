@@ -67,9 +67,10 @@ final class MapHost {
     private var suspended = false
     /// A map shows the whole station the first time it is attached.
     private weak var framed: Knz.Map?
-    /// Window y of the chrome's bottom edge and of the sheet's top edge.
+    /// Window y of the chrome's bottom edge and of the sheet's top edge, and window x of the map controls' leading edge.
     private var chromeBottom: CGFloat = 0
     private var sheetTop: CGFloat = .greatestFiniteMagnitude
+    private var controlsLeft: CGFloat = .greatestFiniteMagnitude
     private var viewport: Knz.Viewport?
     private let labels = Knz.LabelBuffer(capacity: MapHost.maxLabels)
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "map")
@@ -77,6 +78,10 @@ final class MapHost {
 
     /// Room for every label a busy view shows; the library keeps the most important first.
     static let maxLabels = 96
+    /// The most of the view's height the sheet may pad off; a taller sheet hides the rest of the map anyway.
+    static let maxBottom: CGFloat = 0.7
+    /// The least of the view, as fractions of width and height, left to frame into after padding.
+    static let minFramed = CGSize(width: 0.5, height: 0.25)
 
     init() {
         let center = NotificationCenter.default
@@ -116,10 +121,12 @@ final class MapHost {
         requestRender()
     }
 
-    /// Where the floating chrome ends and the sheet begins, in window coordinates; framing fits what is between.
-    func setInsets(chromeBottom: CGFloat? = nil, sheetTop: CGFloat? = nil) {
+    /// Where the floating chrome ends, the sheet begins and the floor rail starts, in window coordinates;
+    /// framing fits what is between. `controlsLeft` of `.greatestFiniteMagnitude` means no controls on show.
+    func setInsets(chromeBottom: CGFloat? = nil, sheetTop: CGFloat? = nil, controlsLeft: CGFloat? = nil) {
         if let chromeBottom { self.chromeBottom = chromeBottom }
         if let sheetTop { self.sheetTop = sheetTop }
+        if let controlsLeft { self.controlsLeft = controlsLeft }
         updateViewport()
     }
 
@@ -138,6 +145,8 @@ final class MapHost {
 
     func viewDidMoveToWindow(_ view: MetalMapView) {
         if view.window == nil {
+            // Another view may have taken the map over (SwiftUI can build the new one before dropping the old).
+            guard self.view == nil || self.view === view else { return }
             // Before returning: the layer may go with the view.
             map?.detach()
             attached = false
@@ -166,14 +175,18 @@ final class MapHost {
         let size = view.bounds.size
         guard size.width >= 1, size.height >= 1 else { return nil }
         let frame = view.convert(view.bounds, to: nil)
-        let top = min(max(0, chromeBottom - frame.minY), size.height / 2)
-        let bottom = min(max(0, frame.maxY - sheetTop), size.height / 2)
+        // The sheet's real height (a route preview covers about half the view and more), but at most
+        // `maxBottom` of the view, and never so much with the chrome that no map is left to frame into.
+        let bottom = min(max(0, frame.maxY - sheetTop), size.height * MapHost.maxBottom)
+        let top = min(max(0, chromeBottom - frame.minY), size.height / 2, size.height * (1 - MapHost.minFramed.height) - bottom)
+        // The floor rail at the trailing edge: routes are framed clear of it.
+        let right = min(max(0, frame.maxX - controlsLeft), size.width * (1 - MapHost.minFramed.width))
         return Knz.Viewport(
             widthPx: UInt32((size.width * scale).rounded()),
             heightPx: UInt32((size.height * scale).rounded()),
             scale: Float(scale),
-            padTop: Float(top),
-            padRight: 0,
+            padTop: Float(max(0, top)),
+            padRight: Float(right),
             padBottom: Float(bottom),
             padLeft: 0
         )
