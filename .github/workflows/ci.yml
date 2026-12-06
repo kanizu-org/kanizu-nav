@@ -46,10 +46,14 @@ jobs:
         run: |
           version=v0.13.1
           archive="wasm-pack-${version}-x86_64-unknown-linux-musl"
+          sha256="c539d91ccab2591a7e975bcf82c82e1911b03335c80aa83d67ad25ed2ad06539"
+          tarball="$RUNNER_TEMP/wasm-pack.tar.gz"
           bin_dir="$RUNNER_TEMP/bin"
           mkdir -p "$bin_dir"
-          curl -fsSL "https://github.com/wasm-bindgen/wasm-pack/releases/download/${version}/${archive}.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP"
+          curl -fsSL -o "$tarball" "https://github.com/wasm-bindgen/wasm-pack/releases/download/${version}/${archive}.tar.gz"
+          echo "${sha256}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP"
+          rm -f "$tarball"
           install -m 0755 "$RUNNER_TEMP/${archive}/wasm-pack" "$bin_dir/wasm-pack"
           echo "$bin_dir" >> "$GITHUB_PATH"
           "$bin_dir/wasm-pack" --version
@@ -69,6 +73,11 @@ jobs:
           cargo clippy -p knz-ffi --target wasm32-unknown-unknown --no-default-features --features wasm -- -D warnings
           cargo clippy -p knz-ffi --target wasm32-unknown-unknown --no-default-features --features web-gpu -- -D warnings
           cargo clippy -p knz-ffi --target wasm32-unknown-unknown --no-default-features --features web-gl -- -D warnings
+
+      - name: Fetch lockfile dependencies
+        # workspace_isolation runs `cargo tree --offline --target all`, which
+        # needs non-Linux crates from Cargo.lock present in the cargo cache.
+        run: cargo fetch --locked
 
       - name: Tests
         run: cargo test --workspace
@@ -119,15 +128,11 @@ jobs:
         working-directory: apps/web
         run: npm ci
 
-      - name: Typecheck web
-        working-directory: apps/web
-        run: npx tsc --noEmit
-
       - name: Routing tests
         working-directory: apps/web
         run: npm run test:routing
 
-      - name: Build web
+      - name: Typecheck and build web
         working-directory: apps/web
         run: npm run build
 
