@@ -457,6 +457,9 @@ fn packed_views<'a>(entry: &str, views: &[BufferView], bin: &'a [u8], mut budget
             budget = budget.checked_sub(view.byte_length).ok_or_else(|| fail(&meshopt::MeshoptError::TooLarge))?;
             let mode = meshopt::Mode::parse(&packed.mode).map_err(|e| fail(&e))?;
             let filter = meshopt::Filter::parse(packed.filter.as_deref()).map_err(|e| fail(&e))?;
+            // Both the inflated and the direct path allocate the output before
+            // decoding into it: refuse a stream that cannot fill it first.
+            meshopt::check(source, packed.count, packed.byte_stride, mode, filter).map_err(|e| fail(&e))?;
             Ok(Some(Packed { source, count: packed.count, stride: packed.byte_stride, mode, filter }))
         })
         .collect()

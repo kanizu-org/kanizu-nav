@@ -509,3 +509,126 @@ fn units_named_by_node_extras_are_interned_once_each() {
     let per_node: Vec<u16> = decoded.parts.iter().map(|p| p.chunks[0].vertices[0].feature[0]).collect();
     assert_eq!(per_node, [0, 1, 0, 2, 1]);
 }
+
+// ---------------------------------------------------------------------------
+// The direct path (the exporter's interleaved layout, decoded straight into
+// chunks) against the general path (the same bytes in separate views).
+// ---------------------------------------------------------------------------
+
+/// Decodes the same mesh written interleaved (direct) and in separate views
+/// (general) and asserts the two are byte for byte the same: chunks, pick
+/// triangles and features. Returns the direct decode.
+fn direct_matches_general(direct: &[u8], general: &[u8]) -> knz_scene::glb::DecodedGlb {
+    let options = DecodeOptions { collect_pick: true, ..DecodeOptions::default() };
+    let a = decode_glb("3d/floors/direct.glb", direct, &options).unwrap();
+    let b = decode_glb("3d/floors/general.glb", general, &options).unwrap();
+    assert_eq!(a.features.ids, b.features.ids);
+    assert_eq!(a.parts.len(), b.parts.len());
+    for (a, b) in a.parts.iter().zip(&b.parts) {
+        assert_eq!(a.tag, b.tag);
+        assert_eq!(a.chunks.len(), b.chunks.len());
+        for (k, (a, b)) in a.chunks.iter().zip(&b.chunks).enumerate() {
+            assert_eq!((&a.vertices, &a.indices, &a.groups), (&b.vertices, &b.indices, &b.groups), "chunk {k}");
+            assert_eq!((a.model, a.bounds), (b.model, b.bounds), "chunk {k}");
+        }
+    }
+    assert_eq!(a.pick.len(), b.pick.len());
+    for (a, b) in a.pick.iter().zip(&b.pick) {
+        assert_eq!((a.model, &a.triangles, &a.features), (b.model, &b.triangles, &b.features));
+    }
+    a
+}
+
+/// `author` written interleaved and in separate views, compressed or not.
+fn both_layouts(author: &GlbAuthor, meshopt: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut author = author.clone();
+    author.meshopt = meshopt;
+    author.encoding = GlbEncoding::Interleaved;
+    let direct = author.build();
+    author.encoding = GlbEncoding::Quantized;
+    (direct, author.build())
+}
+
+/// Rewrites a GLB's JSON (and its BIN chunk with `bin`).
+fn edit_glb(glb: &[u8], edit: impl FnOnce(&mut Value, &mut Vec<u8>)) -> Vec<u8> {
+    let mut gltf = json_chunk(glb);
+    let mut bin = bin_chunk(glb).to_vec();
+    edit(&mut gltf, &mut bin);
+    glb_container(&gltf, &bin)
+}
+
+#[test]
+fn the_direct_path_decodes_the_sample_as_the_general_path_does() {
+    for meshopt in [false, true] {
+        let (direct, general) = both_layouts(&sample(GlbEncoding::Interleaved), meshopt);
+        let decoded = direct_matches_general(&direct, &general);
+        assert_eq!(decoded.parts[0].chunks.len(), 1);
+    }
+}
+
+#[test]
+fn direct_primitives_past_one_chunk_split_where_the_general_path_does() {
+    // Two materials of 40,000 vertices each: each fits a chunk, together they do not.
+    let mut author = GlbAuthor::new(GlbEncoding::Interleaved);
+    let mut soup = TriSoup::new();
+    soup.feature = author.feature("unit-big", "unit");
+    for (class, color, y) in [(MaterialClass::Matte, TILE, 0.0), (MaterialClass::Paper, WALL, 0.5)] {
+        for q in 0..10_000 {
+            let (x, z) = ((q % 100) as f32, (q / 100) as f32);
+            soup.quad(vec3(x, y, z + 0.8), vec3(x + 0.8, y, z + 0.8), vec3(x + 0.8, y, z), vec3(x, y, z), color, class);
+        }
+    }
+    author.node(Value::Null, soup);
+    for meshopt in [false, true] {
+        let (direct, general) = both_layouts(&author, meshopt);
+        let decoded = direct_matches_general(&direct, &general);
+        let chunks = &decoded.parts[0].chunks;
+        assert_eq!(chunks.iter().map(|c| c.vertices.len()).collect::<Vec<_>>(), [40_000, 40_000], "meshopt: {meshopt}");
+        assert!(chunks.iter().all(|c| c.indices.iter().all(|&i| usize::from(i) < c.vertices.len())));
+    }
+}
+
+#[test]
+fn hostile_indices_take_the_same_clamp_on_the_direct_path() {
+    let (direct, general) = both_layouts(&sample(GlbEncoding::Interleaved), false);
+    // In the tile's first triangle, index 0 names the first vertex past the
+    // primitive and index 2 the last a u16 can: both out of range.
+    let poison = |glb: &[u8]| {
+        edit_glb(glb, |gltf, bin| {
+            let accessor = &gltf["accessors"][gltf["meshes"][0]["primitives"][0]["indices"].as_u64().unwrap() as usize];
+            let view = &gltf["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+            let at = view["byteOffset"].as_u64().unwrap() as usize;
+            let position = gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"].as_u64().unwrap() as usize;
+            let count = gltf["accessors"][position]["count"].as_u64().unwrap() as u16;
+            bin[at..at + 2].copy_from_slice(&count.to_le_bytes());
+            bin[at + 4..at + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+        })
+    };
+    let clean = decode_glb("3d/floors/clean.glb", &direct, &DecodeOptions { collect_pick: true, ..DecodeOptions::default() }).unwrap();
+    let decoded = direct_matches_general(&poison(&direct), &poison(&general));
+    // The poisoned triangle leaves the pick soup; the chunk keeps it, clamped.
+    assert_eq!((clean.pick[0].triangles.len(), decoded.pick[0].triangles.len()), (2, 1));
+    assert_eq!(decoded.parts[0].chunks[0].indices.len(), clean.parts[0].chunks[0].indices.len());
+}
+
+#[test]
+fn non_normalised_short_positions_keep_their_integer_frame_on_the_direct_path() {
+    for meshopt in [false, true] {
+        let (direct, general) = both_layouts(&sample(GlbEncoding::Interleaved), meshopt);
+        let integer = |glb: &[u8]| {
+            edit_glb(glb, |gltf, _| {
+                for mesh in gltf["meshes"].clone().as_array().unwrap() {
+                    for primitive in mesh["primitives"].as_array().unwrap() {
+                        let position = primitive["attributes"]["POSITION"].as_u64().unwrap() as usize;
+                        gltf["accessors"][position].as_object_mut().unwrap().remove("normalized");
+                    }
+                }
+            })
+        };
+        let normalised = decode_glb("3d/floors/n.glb", &direct, &DecodeOptions::default()).unwrap();
+        let decoded = direct_matches_general(&integer(&direct), &integer(&general));
+        // Integer units: the mesh is 32,767 times the normalised one.
+        let (a, b) = (decoded.parts[0].chunks[0].bounds, normalised.parts[0].chunks[0].bounds);
+        assert!((a.extent().x / b.extent().x - 32_767.0).abs() < 1.0, "meshopt: {meshopt}");
+    }
+}
