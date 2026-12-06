@@ -636,6 +636,21 @@ impl PositionEngine {
         Ok(self.fix_at(mask, snap.node, timestamp_ms, Tier::Anchor, pressure_hpa))
     }
 
+    /// Locks the traveller onto `level_id` at the nearest walkable node to the
+    /// current horizontal position (used by `nav.confirm_floor` / `position.set_floor`).
+    pub fn set_floor(
+        &mut self,
+        mask: &GraphOverlayMask,
+        level_id: &str,
+        timestamp_ms: i64,
+        pressure_hpa: Option<f32>,
+    ) -> Result<PositionEstimate, PositionError> {
+        let level = self.pkg.levels().index_of(level_id).ok_or_else(|| PositionError::UnknownLevel(level_id.to_owned()))?;
+        let here = self.summary(self.locked).ok_or(PositionError::PositionUnknown)?;
+        let snap = self.pkg.snap_xy(here.xyz[0], here.xyz[1], level, LevelScope::Floor, 60.0).ok_or(PositionError::NoNodeNearby)?;
+        Ok(self.fix_at(mask, snap.node, timestamp_ms, Tier::Manual, pressure_hpa))
+    }
+
     /// Manual progress scrubbing along the active guidance.
     pub fn scrub_route(
         &mut self,

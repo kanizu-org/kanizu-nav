@@ -39,6 +39,7 @@
 pub mod error;
 pub mod geo;
 pub mod guidance;
+pub mod nav;
 pub mod package;
 pub mod routing;
 pub mod search;

@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::package::levels::LevelIdx;
 use crate::package::manifest::L10n;
 use crate::package::LoadedPackage;
-use crate::routing::graph::{ConnectorKind, Graph, NodeIdx, NO_ASSET, UNPAID_ZONE};
+use crate::routing::graph::{AssetIdx, ConnectorKind, DoorHint, DoorSide, EdgeIdx, Graph, NodeIdx, NO_ASSET, UNPAID_ZONE};
 use crate::routing::{Fence, Route, RouteHop};
 
 /// Heading changes below this are "keep going".
@@ -132,6 +132,53 @@ pub struct Summary {
     pub step_free: bool,
 }
 
+/// One vertical transition along a guided route: one or more consecutive
+/// vertical connector hops (`stairs`, `escalator`, `elevator`, `ramp`)
+/// unioned into a single source of truth for `knz_core::nav::Trip` and
+/// cutaway transition planning.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RouteTransition {
+    /// Indices into [`GuidedRoute::steps`] covered by this transition.
+    pub step_indices: Vec<usize>,
+    /// External graph edge IDs (`Edge.id`) traversed by this transition.
+    pub edge_ids: Vec<u32>,
+    /// Authored or derived asset IDs used by this transition (in order, deduplicated).
+    pub asset_ids: Vec<String>,
+    /// Primary asset index in [`Graph::assets`], or [`NO_ASSET`].
+    #[serde(skip)]
+    pub primary_asset: AssetIdx,
+    pub kind: ConnectorKind,
+    pub direction: VerticalDirection,
+    #[serde(skip)]
+    pub from_level: LevelIdx,
+    #[serde(skip)]
+    pub to_level: LevelIdx,
+    pub from_level_id: String,
+    pub to_level_id: String,
+    pub from_short_name: String,
+    pub to_short_name: String,
+    /// Inclusive range of [`GuidedRoute::points`] covered by this transition.
+    pub point_range: (u32, u32),
+    /// Cumulative route metres at the transition entry and exit.
+    pub start_m: f64,
+    pub end_m: f64,
+    /// Total time-model duration (seconds) across the transition's hops.
+    pub duration_s: f64,
+    /// Boarding / call-wait overhead (seconds) paid on entry (e.g. 30 s for elevators).
+    pub boarding_s: f64,
+    /// Entry/exit door orientation hint when authored (direction-adjusted for reversed hops).
+    pub door_hint: Option<DoorHint>,
+    /// Outward exit axis in compass degrees clockwise from north (`0 = N, 90 = E`), when known.
+    pub exit_bearing_deg: Option<f32>,
+    /// Ordered stop levels for elevators (`from_level` → intermediate stops → `to_level`).
+    #[serde(skip)]
+    pub stop_levels: Vec<LevelIdx>,
+    /// Short display names of [`stop_levels`](Self::stop_levels), in traversal order.
+    pub stops: Vec<String>,
+    /// Number of consecutive connector flights unioned into this transition.
+    pub flight_count: u8,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GuidedRoute {
     pub fence: Fence,
@@ -140,7 +187,18 @@ pub struct GuidedRoute {
     pub cumulative_m: Vec<f64>,
     pub steps: Vec<Step>,
     pub summary: Summary,
+    /// Unioned vertical connector transitions along the route.
+    pub transitions: Vec<RouteTransition>,
     pub destination: NodeIdx,
+    /// Graph edge index for each hop (`RoutePoint::hop` indexes into this).
+    #[serde(skip)]
+    pub hop_edges: Vec<EdgeIdx>,
+    /// Time-model seconds for each hop (including congestion; continuing rides waive boarding).
+    #[serde(skip)]
+    pub hop_durations_s: Vec<f32>,
+    /// Boarding / wait seconds for each hop (paid on the first hop of an elevator ride).
+    #[serde(skip)]
+    pub hop_boarding_s: Vec<f32>,
 }
 
 /// Names for the two ends of the trip, as shown to the traveller.
@@ -173,6 +231,92 @@ struct Group {
 
 fn heading_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
     (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
+}
+
+/// Converts an ENU math angle (0 = east, CCW positive) to a compass bearing
+/// (degrees clockwise from north, 0 = N, 90 = E).
+pub(crate) fn enu_to_bearing_deg(enu_deg: f32) -> f32 {
+    (90.0 - enu_deg).rem_euclid(360.0)
+}
+
+fn is_vertical_connector(kind: ConnectorKind) -> bool {
+    matches!(kind, ConnectorKind::Stairs | ConnectorKind::Escalator | ConnectorKind::Elevator | ConnectorKind::Ramp)
+}
+
+fn oriented_door_hint(hint: DoorHint, reversed: bool) -> DoorHint {
+    if !reversed {
+        return hint;
+    }
+    let exit = match (hint.entry, hint.exit) {
+        (Some(DoorSide::Front), Some(DoorSide::Rear)) | (Some(DoorSide::Rear), Some(DoorSide::Front)) => Some(DoorSide::Rear),
+        (Some(a), Some(b)) if a == b => Some(DoorSide::Front),
+        (Some(DoorSide::Front), Some(DoorSide::Left)) | (Some(DoorSide::Left), Some(DoorSide::Front)) => Some(DoorSide::Right),
+        (Some(DoorSide::Front), Some(DoorSide::Right)) | (Some(DoorSide::Right), Some(DoorSide::Front)) => Some(DoorSide::Left),
+        (_, exit) => exit,
+    };
+    DoorHint { entry: hint.entry.or(hint.exit).map(|_| DoorSide::Front), exit }
+}
+
+fn elevator_exit_bearing_deg(approach_bearing_deg: f32, exit_side: DoorSide) -> f32 {
+    // Traveller steps into the cab along `approach_bearing_deg` and turns to face the entry door.
+    let facing_entry = (approach_bearing_deg + 180.0).rem_euclid(360.0);
+    match exit_side {
+        DoorSide::Front => facing_entry,
+        DoorSide::Rear => approach_bearing_deg.rem_euclid(360.0),
+        DoorSide::Left => (facing_entry - 90.0).rem_euclid(360.0),
+        DoorSide::Right => (facing_entry + 90.0).rem_euclid(360.0),
+    }
+}
+
+fn elevator_stops(pkg: &LoadedPackage, asset: AssetIdx, from_level: LevelIdx, to_level: LevelIdx, direction: VerticalDirection) -> Vec<LevelIdx> {
+    let levels = pkg.levels();
+    let from_canon = levels.canonical(from_level);
+    let to_canon = levels.canonical(to_level);
+    if asset == NO_ASSET {
+        return vec![from_canon, to_canon];
+    }
+    let graph = pkg.graph();
+    let mut stops: Vec<LevelIdx> = Vec::new();
+    for &edge_idx in graph.asset_edges(asset) {
+        let edge = graph.edge(edge_idx);
+        for node in [edge.from, edge.to] {
+            let canon = levels.canonical(graph.node_level(node));
+            if !stops.contains(&canon) {
+                stops.push(canon);
+            }
+        }
+    }
+    if !stops.contains(&from_canon) {
+        stops.push(from_canon);
+    }
+    if !stops.contains(&to_canon) {
+        stops.push(to_canon);
+    }
+    // Small stop list (typically 2–10 floors): simple insertion sort avoids
+    // monomorphising a full `u16` quicksort in `knz-core` at `opt-level = 3`.
+    for i in 1..stops.len() {
+        let mut j = i;
+        while j > 0 {
+            let za = levels.get(stops[j - 1]).z_m;
+            let zb = levels.get(stops[j]).z_m;
+            let swap = match direction {
+                VerticalDirection::Up => zb < za,
+                VerticalDirection::Down => zb > za,
+            };
+            if !swap {
+                break;
+            }
+            stops.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let from_pos = stops.iter().position(|&l| l == from_canon);
+    let to_pos = stops.iter().position(|&l| l == to_canon);
+    match (from_pos, to_pos) {
+        (Some(lo), Some(hi)) if lo <= hi => stops[lo..=hi].to_vec(),
+        (Some(lo), Some(hi)) => stops[hi..=lo].iter().rev().copied().collect(),
+        _ => vec![from_canon, to_canon],
+    }
 }
 
 fn turn_between(from_deg: f32, to_deg: f32) -> f32 {
@@ -424,6 +568,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
 
     let mut last_heading: Option<f32> = None;
     let mut connectors: Vec<ConnectorUse> = Vec::new();
+    let mut transitions: Vec<RouteTransition> = Vec::new();
     let mut gates = 0u32;
     for (gi, group) in groups.iter().enumerate() {
         let group_hops = &hops[group.hops.clone()];
@@ -564,10 +709,11 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                         (Maneuver::Continue, L10n::new(format!("そのまま{to}へ進む"), format!("Continue through to {to}")), None)
                     }
                 };
+                let step_idx = steps.len();
                 steps.push(Step {
                     maneuver,
                     level_id: b.level_id(from_level),
-                    floor_change,
+                    floor_change: floor_change.clone(),
                     instruction,
                     detail,
                     distance_m: group_len,
@@ -576,13 +722,127 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                     point_range: (a as u32, z as u32),
                     from_node: first_hop.from,
                     from_node_id: graph.node_id(first_hop.from),
-                    asset_id,
+                    asset_id: asset_id.clone(),
                     step_free,
                     outdoor: group_hops.iter().any(|h| graph.edge(h.edge).outdoor),
                     ic_only: false,
                     gate_direction: None,
                     turn_deg: None,
                 });
+
+                if let (GroupKind::Connector(kind), Some(change)) = (group.kind, floor_change) {
+                    if is_vertical_connector(kind) {
+                        let edge_ids: Vec<u32> = group_hops.iter().map(|h| graph.edge(h.edge).id).collect();
+                        let primary_asset = first_edge.asset;
+                        let mut step_assets: Vec<String> = Vec::new();
+                        for h in group_hops {
+                            let e = graph.edge(h.edge);
+                            if e.asset != NO_ASSET {
+                                let key = graph.asset(e.asset).key.to_string();
+                                if !step_assets.contains(&key) {
+                                    step_assets.push(key);
+                                }
+                            }
+                        }
+                        if step_assets.is_empty() {
+                            if let Some(id) = asset_id {
+                                step_assets.push(id);
+                            }
+                        }
+                        let door_hint = {
+                            let first_hint = first_edge.door_hint.map(|h| oriented_door_hint(h, first_hop.reversed));
+                            let last_edge = graph.edge(last_hop.edge);
+                            let last_hint = last_edge.door_hint.map(|h| oriented_door_hint(h, last_hop.reversed));
+                            match (first_hint, last_hint) {
+                                (Some(f), Some(l)) => Some(DoorHint { entry: f.entry, exit: l.exit.or(f.exit) }),
+                                (Some(h), None) | (None, Some(h)) => Some(h),
+                                (None, None) => None,
+                            }
+                        };
+                        let exit_bearing_deg = if kind == ConnectorKind::Elevator {
+                            let approach = b.heading(a, false, 0, a).or(last_heading).map(enu_to_bearing_deg);
+                            match (approach, door_hint.and_then(|h| h.exit)) {
+                                (Some(app), Some(side)) => Some(elevator_exit_bearing_deg(app, side)),
+                                _ => None,
+                            }
+                        } else {
+                            b.heading(z, false, a, z).map(enu_to_bearing_deg)
+                        };
+                        let stop_levels = if kind == ConnectorKind::Elevator {
+                            elevator_stops(pkg, primary_asset, from_level, to_level, change.direction)
+                        } else {
+                            vec![pkg.levels().canonical(from_level), pkg.levels().canonical(to_level)]
+                        };
+                        let stop_names: Vec<String> = stop_levels.iter().map(|&l| pkg.levels().get(l).short_name.clone()).collect();
+                        let boarding_s = f64::from(first_edge.boarding_s);
+                        let start_m = b.cumulative[a];
+                        let end_m = b.cumulative[z];
+
+                        // Union consecutive vertical connector steps of the same kind and direction
+                        // (e.g. chained escalators or multi-flight stairs with distinct assets).
+                        let can_union = transitions.last().is_some_and(|prev| {
+                            prev.kind == kind && prev.direction == change.direction && prev.step_indices.last().copied() == Some(step_idx - 1)
+                        });
+                        if can_union {
+                            let prev = transitions.last_mut().expect("checked");
+                            prev.step_indices.push(step_idx);
+                            prev.edge_ids.extend(edge_ids);
+                            for id in step_assets {
+                                if !prev.asset_ids.contains(&id) {
+                                    prev.asset_ids.push(id);
+                                }
+                            }
+                            prev.to_level = to_level;
+                            prev.to_level_id = change.to_level_id;
+                            prev.to_short_name = change.to_short_name;
+                            prev.point_range.1 = z as u32;
+                            prev.end_m = end_m;
+                            prev.duration_s += group_s;
+                            if door_hint.is_some() {
+                                prev.door_hint = match (prev.door_hint, door_hint) {
+                                    (Some(p), Some(n)) => Some(DoorHint { entry: p.entry, exit: n.exit.or(p.exit) }),
+                                    (None, Some(n)) => Some(n),
+                                    (p, None) => p,
+                                };
+                            }
+                            if exit_bearing_deg.is_some() {
+                                prev.exit_bearing_deg = exit_bearing_deg;
+                            }
+                            for (lvl, name) in stop_levels.into_iter().zip(stop_names) {
+                                if prev.stop_levels.last().copied() != Some(lvl) {
+                                    prev.stop_levels.push(lvl);
+                                    prev.stops.push(name);
+                                }
+                            }
+                            prev.flight_count = prev.flight_count.saturating_add(1);
+                        } else {
+                            transitions.push(RouteTransition {
+                                step_indices: vec![step_idx],
+                                edge_ids,
+                                asset_ids: step_assets,
+                                primary_asset,
+                                kind,
+                                direction: change.direction,
+                                from_level,
+                                to_level,
+                                from_level_id: change.from_level_id,
+                                to_level_id: change.to_level_id,
+                                from_short_name: change.from_short_name,
+                                to_short_name: change.to_short_name,
+                                point_range: (a as u32, z as u32),
+                                start_m,
+                                end_m,
+                                duration_s: group_s,
+                                boarding_s,
+                                door_hint,
+                                exit_bearing_deg,
+                                stop_levels,
+                                stops: stop_names,
+                                flight_count: 1,
+                            });
+                        }
+                    }
+                }
             }
         }
         // Heading on leaving a gate or connector: its last horizontal run, if it has one.
@@ -619,6 +879,19 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         }
     }
 
+    let mut hop_edges = Vec::with_capacity(hops.len());
+    let mut hop_durations_s = Vec::with_capacity(hops.len());
+    let mut hop_boarding_s = Vec::with_capacity(hops.len());
+    let mut prev_elevator_asset = NO_ASSET;
+    for hop in hops {
+        let edge = graph.edge(hop.edge);
+        let continues_ride = edge.connector == Some(ConnectorKind::Elevator) && edge.asset != NO_ASSET && edge.asset == prev_elevator_asset;
+        hop_edges.push(hop.edge);
+        hop_durations_s.push(hop.duration_s);
+        hop_boarding_s.push(if continues_ride { 0.0 } else { edge.boarding_s });
+        prev_elevator_asset = if edge.connector == Some(ConnectorKind::Elevator) { edge.asset } else { NO_ASSET };
+    }
+
     GuidedRoute {
         fence: route.fence,
         summary: Summary {
@@ -633,6 +906,10 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         points: b.points,
         cumulative_m: b.cumulative,
         steps,
+        transitions,
         destination: route.destination,
+        hop_edges,
+        hop_durations_s,
+        hop_boarding_s,
     }
 }

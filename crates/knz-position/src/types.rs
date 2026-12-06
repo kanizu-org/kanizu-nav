@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use knz_core::guidance::tracker::Observation;
+use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView};
 use knz_core::package::levels::LevelIdx;
 use knz_core::routing::Fence;
 
@@ -123,6 +124,73 @@ impl PositionEstimate {
     /// takes: `tracker.update(&route, pkg.levels(), estimate.to_tracker_observation())`.
     pub fn to_tracker_observation(&self) -> Observation {
         Observation { x: self.xyz[0], y: self.xyz[1], level: self.level, accuracy_m: Some(self.accuracy_m).filter(|a| a.is_finite()) }
+    }
+
+    /// Converts this estimate into the crate-boundary [`PositionEstimateView`]
+    /// consumed by [`knz_core::nav::Trip`] so `knz-core` never depends on `knz-position`.
+    pub fn to_nav_view(&self) -> PositionEstimateView {
+        let tier = match self.tier {
+            Tier::Manual => EstimateTier::Manual,
+            Tier::Anchor => EstimateTier::Anchor,
+            Tier::Sensor => EstimateTier::Sensor,
+            Tier::Radio => EstimateTier::Radio,
+        };
+        let baro_altitude_m = self.baro.and_then(|b| b.altitude_m).filter(|a| a.is_finite());
+        let baro_quarantined = self.baro.is_some_and(|b| b.quarantined);
+        let baro_transition_confirmed = self.baro.is_some_and(|b| b.transition_confirmed);
+        let radio_accepted = self.radio.is_some_and(|r| matches!(r.verdict, RadioVerdict::Accepted | RadioVerdict::Relocalized));
+        let heading_confidence = match (self.heading_deg, self.tier) {
+            (None, _) => 0.0,
+            (Some(_), Tier::Manual | Tier::Anchor) => 0.9,
+            (Some(_), Tier::Radio) => 0.7,
+            (Some(_), Tier::Sensor) => 0.5,
+        };
+        let mut flags = 0u32;
+        if tier.is_tier0() {
+            flags |= estimate_flag::TIER0;
+        }
+        if self.floor_locked {
+            flags |= estimate_flag::FLOOR_LOCKED;
+        }
+        if self.baro.is_some() {
+            flags |= estimate_flag::HAS_BARO;
+        }
+        if baro_quarantined {
+            flags |= estimate_flag::BARO_QUARANTINED;
+        }
+        if baro_transition_confirmed {
+            flags |= estimate_flag::BARO_TRANSITION_CONFIRMED;
+        }
+        if self.radio.is_some() {
+            flags |= estimate_flag::HAS_RADIO;
+        }
+        if radio_accepted {
+            flags |= estimate_flag::RADIO_ACCEPTED;
+        }
+        if self.heading_deg.is_some() {
+            flags |= estimate_flag::HAS_HEADING;
+        }
+        PositionEstimateView {
+            seq: self.seq,
+            timestamp_ms: self.timestamp_ms,
+            tier,
+            xyz: self.xyz,
+            level: self.level,
+            floor_locked: self.floor_locked,
+            floor_confidence: self.floor_confidence,
+            accuracy_m: self.accuracy_m,
+            heading_deg: self.heading_deg,
+            heading_confidence,
+            speed_mps: None,
+            motion: MotionState::Unknown,
+            node_id: self.node_id,
+            edge_id: self.edge_id,
+            baro_altitude_m,
+            baro_quarantined,
+            baro_transition_confirmed,
+            radio_accepted,
+            flags,
+        }
     }
 }
 
