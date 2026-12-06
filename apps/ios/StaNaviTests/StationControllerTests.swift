@@ -201,6 +201,43 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(map.calls.dropFirst(before).map { $0.method }, ["map.frame_route"])
     }
 
+    func testAPreviewTheUserMovedIsNotFramedAgainUntilTheRouteChanges() {
+        controller.directions(to: cafe)
+        controller.onUserGesture()
+        let moved = map.calls.count
+        controller.onViewportChanged()
+        XCTAssertEqual(map.calls.count, moved, "the sheet settling leaves the user's view alone")
+        // A new route is framed, and from then on follows the room again.
+        controller.setProfile(.stepFree)
+        XCTAssertEqual(map.calls.last?.method, "map.frame_route")
+        let reframed = map.calls.count
+        controller.onViewportChanged()
+        XCTAssertEqual(map.calls.dropFirst(reframed).map { $0.method }, ["map.frame_route"])
+        // So does a new preview after leaving this one.
+        controller.onUserGesture()
+        controller.back()
+        controller.directions(to: cafe)
+        let again = map.calls.count
+        controller.onViewportChanged()
+        XCTAssertEqual(map.calls.dropFirst(again).map { $0.method }, ["map.frame_route"])
+    }
+
+    func testClosingAPlaceClearsItsSelection() {
+        controller.selectPoi("poi-cafe")
+        XCTAssertEqual(map.last("map.focus_poi")?.bool("select"), true)
+        let before = map.calls.count
+        controller.back()
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertEqual(map.calls.dropFirst(before).map { $0.method }, ["map.clear_selection"])
+        // Leaving it for search clears it too; a search cancelled from the station view changes nothing.
+        controller.selectPoi("poi-cafe")
+        controller.openSearch()
+        XCTAssertEqual(map.calls.last?.method, "map.clear_selection")
+        let searching = map.calls.count
+        controller.back()
+        XCTAssertEqual(map.calls.count, searching)
+    }
+
     func testBackingOutOfAPreviewClearsTheRouteAndReturnsToThePlace() {
         controller.directions(to: cafe)
         XCTAssertTrue(controller.back())

@@ -121,6 +121,7 @@ class StationController(
             clearRoute()
             showStationPlan()
         }
+        if (state.value.phase is Phase.Detail) clearSelection()
         setQuery("")
     }
 
@@ -184,7 +185,12 @@ class StationController(
         val s = state.value
         when (val phase = s.phase) {
             Phase.Browse -> if (s.teleportArmed) _state.update { it.copy(teleportArmed = false) } else return false
-            is Phase.Search, is Phase.Detail -> _state.update { it.copy(phase = Phase.Browse) }
+            is Phase.Search -> _state.update { it.copy(phase = Phase.Browse) }
+            is Phase.Detail -> {
+                // The place is closed: its label and its room are no longer picked out.
+                clearSelection()
+                _state.update { it.copy(phase = Phase.Browse) }
+            }
             is Phase.Preview -> {
                 clearRoute()
                 showStationPlan()
@@ -423,6 +429,10 @@ class StationController(
     fun consumeToast(id: Int) = _state.update { if (it.toast?.id == id) it.copy(toast = null) else it }
 
     private fun toast(text: L10n) = _state.update { it.copy(toast = Toast(++toastId, text)) }
+
+    private fun clearSelection() {
+        mapCall("map.clear_selection", null)
+    }
 
     private fun clearRoute() {
         runCatching { mirrored("route.clear", null) }

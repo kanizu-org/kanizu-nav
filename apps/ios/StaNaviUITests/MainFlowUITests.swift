@@ -3,7 +3,8 @@ import XCTest
 /// Walks the main flow on the bundled synthetic station and attaches a
 /// screenshot at each step: map, 3D, a floor, search, detail, both route
 /// profiles, navigation with the demo walk, background and back, the menu,
-/// and the end of the trip back on the 2D station view.
+/// the end of the trip back on the 2D station view, and a route preview
+/// started from the 3D view.
 ///
 /// Whether the map itself drew is read from `map.diagnostics` (the app's frame
 /// counters, shown with `-KNZDiagnostics YES`), attached as text and asserted:
@@ -41,6 +42,13 @@ final class MainFlowUITests: XCTestCase {
     /// The `presented=` frame counter in a diagnostics line.
     private func presented(_ diagnostics: String) -> Int? {
         diagnostics.split(separator: " ").first { $0.hasPrefix("presented=") }.flatMap { Int($0.dropFirst("presented=".count)) }
+    }
+
+    /// The traveller dot's point (`dot=x,y`, in points) in a diagnostics line.
+    private func dot(_ diagnostics: String) -> CGPoint? {
+        guard let field = diagnostics.split(separator: " ").first(where: { $0.hasPrefix("dot=") }) else { return nil }
+        let xy = field.dropFirst("dot=".count).split(separator: ",").compactMap { Double($0) }
+        return xy.count == 2 ? CGPoint(x: xy[0], y: xy[1]) : nil
     }
 
     private func assertAttached(_ diagnostics: String, file: StaticString = #filePath, line: UInt = #line) {
@@ -158,5 +166,26 @@ final class MainFlowUITests: XCTestCase {
         let ended = diagnostics()
         note("diagnostics-4-end", ended)
         assertAttached(ended)
+
+        // 10. A route preview started from the 3D view: the route starts at the traveller (at the cafe
+        // now), and once the sheet has settled at its preview height that start is framed above it.
+        tap("map.mode")
+        sleep(2)
+        tap("topbar.search")
+        let again = waitFor("search.field")
+        again.tap()
+        again.typeText("gate")
+        tap("search.result.poi-gate")
+        waitFor("detail.title")
+        sleep(1)
+        tap("detail.directions")
+        let title = waitFor("preview.title")
+        sleep(3)
+        shot("13-preview-from-3d")
+        let previewed = diagnostics()
+        note("diagnostics-5-preview-from-3d", previewed)
+        let start = try XCTUnwrap(dot(previewed), previewed)
+        XCTAssertLessThan(start.y, title.frame.minY - 24, "the route's start is above the sheet: \(previewed), sheet title at \(title.frame)")
+        XCTAssertGreaterThan(start.y, 0, previewed)
     }
 }

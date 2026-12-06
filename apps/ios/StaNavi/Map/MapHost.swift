@@ -30,7 +30,8 @@ final class FrameStore {
         if next != frame { frame = next }
         if next.activeFloor != activeFloor { activeFloor = next.activeFloor }
         if next.is3D != is3D { is3D = next.is3D }
-        if time - lastDiagnostics > 0.5 || presented == 1 { refreshDiagnostics(time) }
+        // The frame the map comes to rest on is reported too: the UI test reads where things settled.
+        if time - lastDiagnostics > 0.5 || presented == 1 || next.pacing == .idle { refreshDiagnostics(time) }
     }
 
     func reset() {
@@ -40,7 +41,8 @@ final class FrameStore {
     func refreshDiagnostics(_ time: CFTimeInterval = CACurrentMediaTime()) {
         lastDiagnostics = time
         let attach = attachError.map { "error \($0)" } ?? "ok"
-        let text = "presented=\(presented) skipped=\(skipped) lost=\(lost) labels=\(frame?.labels.count ?? 0) position=\(frame?.position != nil) attach=\(attach)"
+        let dot = frame?.position.map { " dot=\(Int($0.x.rounded())),\(Int($0.y.rounded()))" } ?? ""
+        let text = "presented=\(presented) skipped=\(skipped) lost=\(lost) labels=\(frame?.labels.count ?? 0) position=\(frame?.position != nil)\(dot) attach=\(attach)"
         if text != diagnostics { diagnostics = text }
     }
 }

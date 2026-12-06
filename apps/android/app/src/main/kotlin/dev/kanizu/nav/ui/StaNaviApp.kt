@@ -33,6 +33,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import dev.kanizu.nav.StationViewModel
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
@@ -78,10 +81,12 @@ fun StaNaviApp(vm: StationViewModel) {
     }
 
     // The demo walk's clock: frame time, so it stops when the app is not on screen. One step a frame, and a
-    // stall of the UI thread is paid back over the next frames, not in one jump (WalkPacer).
-    LaunchedEffect(controller, nav?.walk?.playing == true) {
+    // stall of the UI thread is paid back over the next frames, not in one jump (WalkPacer). It starts afresh
+    // when the app comes back to the front, as the iOS shell's does: time spent in the background is not owed.
+    val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+    LaunchedEffect(controller, nav?.walk?.playing == true, resumed) {
         val c = controller ?: return@LaunchedEffect
-        if (nav?.walk?.playing != true) return@LaunchedEffect
+        if (nav?.walk?.playing != true || !resumed) return@LaunchedEffect
         val pacer = WalkPacer()
         var last = withFrameNanos { it }
         while (true) {

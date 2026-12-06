@@ -29,8 +29,11 @@ class WalkPacer {
     }
 
     companion object {
-        /** The shortest step: on a 120 Hz screen the walk steps every other frame. */
-        const val MIN_STEP_S = 1.0 / 61
+        /**
+         * The shortest step: on a 120 Hz screen the walk steps every other frame. Three quarters of a
+         * 60 Hz frame, so a frame half a millisecond early at 60 Hz still steps.
+         */
+        const val MIN_STEP_S = 0.75 / 60
         /** The longest frame paid for in full in one step. */
         const val LONGEST_FRAME_S = 1.0 / 30
         const val CATCH_UP = 0.5

@@ -273,6 +273,23 @@ class StationControllerTest {
     }
 
     @Test
+    fun closing_a_place_clears_its_selection() {
+        controller.selectPoi("poi-cafe")
+        assertEquals(true, map.last("map.focus_poi")!!["select"]!!.jsonPrimitive.boolean)
+        val before = map.calls.size
+        controller.back()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertEquals(listOf("map.clear_selection"), map.calls.drop(before).map { it.first })
+        // Leaving it for search clears it too; a search cancelled from the station view changes nothing.
+        controller.selectPoi("poi-cafe")
+        controller.openSearch()
+        assertEquals("map.clear_selection", map.calls.last().first)
+        val searching = map.calls.size
+        controller.back()
+        assertEquals(searching, map.calls.size)
+    }
+
+    @Test
     fun opening_search_outside_a_preview_leaves_the_map_alone() {
         // A 3D view the user chose in the station view survives a search.
         val before = map.calls.size
