@@ -1,0 +1,216 @@
+declare module '*knz-web.js' {
+  export const FRAME_BYTES: number;
+  export const LABEL_BYTES: number;
+
+  export const SURFACE: {
+    readonly PRESENTED: 0;
+    readonly SKIPPED: 1;
+    readonly LOST: 2;
+  };
+
+  export const PACING: {
+    readonly IDLE: 0;
+    readonly SLOW: 1;
+    readonly FULL: 2;
+  };
+
+  export const LABEL_SELECTED: number;
+  export const LABEL_FLOOR_TAG: number;
+
+  export type WasmBackend = 'webgpu' | 'webgl2';
+  export const BACKENDS: readonly WasmBackend[];
+
+  export interface KnzPackage {
+    free(): void;
+    generation(): number;
+    infoJson(): string;
+    poisJson(): string;
+    summaryJson(): string;
+    glbRange(path: string): Float64Array;
+    floorGlbRange(levelId: string): Float64Array;
+    glbCopy(path: string): Uint8Array;
+  }
+
+  export interface KnzPackageBuilder {
+    free(): void;
+    append(chunk: Uint8Array): void;
+    filled(): number;
+    finish(verify: string): KnzPackage;
+  }
+
+  export interface KnzSession {
+    free(): void;
+    call(method: string, payloadJson: string): string;
+    stagePackage(pkg: KnzPackage): boolean;
+  }
+
+  export interface KnzMap {
+    free(): void;
+    describe(): string;
+    attach(canvas: HTMLCanvasElement, backend: string): Promise<string>;
+    detach(): void;
+    resetGpu(): void;
+    onGpuLost(listener?: (() => void) | null): void;
+    takeGpuError(): string | undefined;
+    gpuDescription(): string | undefined;
+    setViewport(
+      widthPx: number,
+      heightPx: number,
+      scaleFactor: number,
+      padTop: number,
+      padRight: number,
+      padBottom: number,
+      padLeft: number,
+    ): void;
+    setSuspended(suspended: boolean): void;
+    gesture(
+      cx: number,
+      cy: number,
+      panDx: number,
+      panDy: number,
+      zoomFactor: number,
+      dAzimuthRad: number,
+      dTiltRad: number,
+    ): void;
+    renderFrame(dtS: number): number;
+    framePtr(): number;
+    labelsPtr(): number;
+    labelCapacity(): number;
+    call(method: string, payloadJson: string): string;
+  }
+
+  export interface KnzWasmGlue {
+    default: (moduleOrPath?: unknown) => Promise<unknown>;
+    KnzPackage: new (bytes: Uint8Array, verify: string) => KnzPackage;
+    KnzPackageBuilder: new (len: number) => KnzPackageBuilder;
+    KnzSession: new (pkg: KnzPackage) => KnzSession;
+    KnzMap: {
+      new (pkg: KnzPackage, labelCapacity?: number | null): KnzMap;
+      withSession(pkg: KnzPackage, session: KnzSession, labelCapacity?: number | null): KnzMap;
+      compiledBackends(): string[];
+    };
+    knzMemory(): WebAssembly.Memory;
+    knzAbiVersion(): number;
+  }
+
+  export interface LoadedWasmModule {
+    backend: WasmBackend;
+    glue: KnzWasmGlue;
+    memory: WebAssembly.Memory;
+  }
+
+  export type WasmModules = {
+    webgpu: () => Promise<KnzWasmGlue>;
+    webgl2: () => Promise<KnzWasmGlue>;
+  };
+
+  export interface MadeMap<TExtra = Record<string, unknown>> {
+    map: KnzMap;
+    free(): void;
+    session: KnzSession;
+    extra?: TExtra;
+  }
+
+  export interface OpenMapTimings {
+    moduleMs: number;
+    openMs: number;
+    mapMs: number;
+    gpuMs: number;
+  }
+
+  export interface OpenMapResult<TMade extends { map: KnzMap; free(): void }> {
+    cancelled?: false;
+    backend: WasmBackend;
+    module: LoadedWasmModule;
+    pkg: KnzPackage;
+    made: TMade;
+    map: KnzMap;
+    canvas: HTMLCanvasElement;
+    describe: {
+      package_generation: number;
+      label_count: number;
+      view: {
+        active_floor: number;
+        level_id: string | null;
+        mode: 'plan_2d' | 'oblique_3d';
+        cutaway: 'cutaway' | 'ghost';
+        explode: number;
+        reduced_motion: boolean;
+        azimuth_rad: number;
+        tilt_rad: number;
+        span_m: number;
+      };
+    };
+    tried: { backend: WasmBackend; error: string }[];
+    timings: OpenMapTimings;
+  }
+
+  export interface OpenMapCancelled {
+    cancelled: true;
+    tried: { backend: WasmBackend; error: string }[];
+  }
+
+  export function webgpuAvailable(): Promise<boolean>;
+  export function backendOrder(opts?: { only?: WasmBackend }): Promise<readonly WasmBackend[]>;
+  export function initialised(glue: KnzWasmGlue): Promise<KnzWasmGlue>;
+  export function webModule(url: string): () => Promise<KnzWasmGlue>;
+  export function loadModule(modules: WasmModules, backend: WasmBackend): Promise<LoadedWasmModule>;
+  export function loadMapModule(modules: WasmModules, opts?: { only?: WasmBackend }): Promise<LoadedWasmModule>;
+  export function attachFresh(
+    map: KnzMap,
+    backend: WasmBackend,
+    makeCanvas: () => HTMLCanvasElement,
+  ): Promise<{ cancelled: true } | { cancelled?: false; canvas: HTMLCanvasElement; describe: OpenMapResult<MadeMap>['describe'] }>;
+
+  export function openMapWithFallback<TMade extends { map: KnzMap; free(): void }>(opts: {
+    modules: WasmModules;
+    blob: Blob;
+    makeCanvas: () => HTMLCanvasElement;
+    create: (module: LoadedWasmModule, pkg: KnzPackage) => TMade;
+    only?: WasmBackend;
+    verify?: 'full' | 'index' | 'none';
+    signal?: AbortSignal;
+    onStage?: (stage: 'module' | 'package' | 'map' | 'gpu', backend: WasmBackend) => void;
+    onProgress?: (bytes: number) => void;
+  }): Promise<OpenMapResult<TMade> | OpenMapCancelled>;
+
+  export function openPackage(
+    wasm: KnzWasmGlue,
+    blob: Blob,
+    verify?: 'full' | 'index' | 'none',
+    onProgress?: (bytes: number) => void,
+  ): Promise<KnzPackage>;
+
+  export interface FramePositionOut {
+    flags: number;
+    tier: number;
+    floor: number;
+    x: number;
+    y: number;
+    accuracyRadius: number;
+    heading: number;
+    accuracyM: number;
+    seq: bigint;
+  }
+
+  export interface FrameOut {
+    pacing: number;
+    activeFloor: number;
+    viewMode: number;
+    surfaceStatus: number;
+    visibleLabels: number;
+    labelsTotal: number;
+    packageGeneration: bigint;
+    overlayRevision: bigint;
+    position: FramePositionOut;
+  }
+
+  export class FrameReader {
+    constructor(memory: WebAssembly.Memory, map: KnzMap);
+    frameOut(): FrameOut;
+    eachLabel(
+      count: number,
+      visit: (labelId: number, x: number, y: number, tier: number, flags: number, depth: number) => void,
+    ): void;
+  }
+}

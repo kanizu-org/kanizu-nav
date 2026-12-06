@@ -1,12 +1,12 @@
 import { ChevronRight, History, MapPin, SearchX } from 'lucide-react';
 import { useMemo } from 'react';
-import { searchPois } from '../../domain/search.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PictoTile, WayMark } from '../../icons/index.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
+import { knzRuntime } from '../../wasm/runtime.ts';
 import { Button } from '../ui/Button.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
@@ -25,10 +25,15 @@ export function SearchHeader() {
 
 function useSearchHits() {
   const station = useApp((s) => s.station);
+  const sceneVersion = useApp((s) => s.sceneVersion);
   const query = useApp((s) => s.query);
   const locale = useApp((s) => s.locale);
-  const costOf = useCostOf();
-  return useMemo(() => searchPois(station.pois, query, locale, costOf), [station, query, locale, costOf]);
+  const hereNodeId = useApp((s) => s.hereNodeId);
+  const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
+  return useMemo(
+    () => knzRuntime.searchPois(query, locale, poiById, hereNodeId),
+    [sceneVersion, query, locale, poiById, hereNodeId],
+  );
 }
 
 export function SearchBody() {

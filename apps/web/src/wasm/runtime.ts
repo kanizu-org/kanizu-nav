@@ -1,0 +1,942 @@
+import {
+  attachFresh,
+  FrameReader,
+  initialised,
+  LABEL_FLOOR_TAG,
+  LABEL_SELECTED,
+  openMapWithFallback,
+  PACING,
+  SURFACE,
+  type FrameOut,
+  type KnzMap,
+  type KnzPackage,
+  type KnzSession,
+  type KnzWasmGlue,
+  type OpenMapTimings,
+  type WasmBackend,
+  type WasmModules,
+} from '../../../../crates/knz-ffi/web/knz-web.js';
+
+export { LABEL_FLOOR_TAG, LABEL_SELECTED };
+import type { L10n, RouteProfile, Station } from '../domain/types.ts';
+import type { GuidedRoute } from '../domain/guidance.ts';
+import {
+  adaptRustRoute,
+  adaptSearchHits,
+  buildStationFromPackage,
+  kanaFallbackCategory,
+  type AdaptedSearchHit,
+} from './stationAdapter.ts';
+import {
+  REST_AZIMUTH_3D,
+  type LocationInput,
+  type PkgInfo,
+  type PkgPoi,
+  type QuickPickItem,
+  type RustLabelCatalogEntry,
+  type RustMapView,
+  type RustPickHit,
+  type RustPositionResponse,
+  type RustRouteOutcome,
+  type RustSearchResponse,
+  type ViewMode,
+} from './types.ts';
+
+export interface LabelAnchorRecord {
+  labelId: number;
+  x: number;
+  y: number;
+  tier: number;
+  flags: number;
+  depth: number;
+}
+
+export interface FrameSnapshot {
+  frameOut: FrameOut;
+  labels: readonly LabelAnchorRecord[];
+  labelCount: number;
+  catalog: readonly RustLabelCatalogEntry[];
+  levelIdsByFloor: readonly string[];
+}
+
+export interface Padding {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface ObstacleRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+type FrameListener = (snap: FrameSnapshot) => void;
+type BearingListener = (azimuthRad: number) => void;
+
+function wasmAssetUrl(rel: string): string {
+  const base =
+    typeof location !== 'undefined'
+      ? new URL((import.meta.env?.BASE_URL as string | undefined) || '/', location.href)
+      : new URL('http://localhost/');
+  return new URL(`wasm/${rel}`, base).href;
+}
+
+function createWasmModules(): WasmModules {
+  return {
+    webgpu: async () => initialised((await import(/* @vite-ignore */ wasmAssetUrl('pkg-webgpu/knz_ffi.js'))) as KnzWasmGlue),
+    webgl2: async () => initialised((await import(/* @vite-ignore */ wasmAssetUrl('pkg-webgl2/knz_ffi.js'))) as KnzWasmGlue),
+  };
+}
+
+function queryBackendOverride(): WasmBackend | undefined {
+  if (typeof location === 'undefined') return undefined;
+  const raw = new URLSearchParams(location.search).get('backend');
+  return raw === 'webgpu' || raw === 'webgl2' ? raw : undefined;
+}
+
+export interface OpenedStationResult {
+  station: Station;
+  backend: WasmBackend;
+  tried: { backend: WasmBackend; error: string }[];
+  timings: OpenMapTimings;
+}
+
+/**
+ * Owns the active Rust wasm `KnzPackage` + `KnzSession` + `KnzMap`, the split backend loader,
+ * runtime WebGPU→WebGL2 sticky fallback, the pacing-driven rAF render loop, and surface recovery.
+ */
+class KnzWebRuntime {
+  private modules: WasmModules | null = null;
+  /** Remembered backend when WebGPU fails at runtime so later opens never pay a double open. */
+  private stickyBackend: WasmBackend | undefined = queryBackendOverride();
+
+  private container: HTMLDivElement | null = null;
+  private canvas: HTMLCanvasElement | null = null;
+  private pkg: KnzPackage | null = null;
+  private session: KnzSession | null = null;
+  private map: KnzMap | null = null;
+  private reader: FrameReader | null = null;
+  private backend: WasmBackend | null = null;
+  private gpuDesc: string | null = null;
+  private tried: { backend: WasmBackend; error: string }[] = [];
+  private timings: OpenMapTimings | null = null;
+
+  private catalog: RustLabelCatalogEntry[] = [];
+  private levelIdsByIndex: string[] = [];
+  private levelIdsByFloor: string[] = [];
+  private levelAlias: Record<string, string> = {};
+  private currentBlob: Blob | null = null;
+  private syntheticBlobPromise: Promise<Blob> | null = null;
+  private view: RustMapView | null = null;
+
+  private padding: Padding = { top: 64, right: 68, bottom: 180, left: 0 };
+  private lastViewportKey = '';
+  private lastObstaclesKey = '';
+  private reducedMotion = false;
+  private suspended = false;
+  private recovering = false;
+
+  private rafId = 0;
+  private slowTimerId = 0;
+  private running = false;
+  private lastTime = 0;
+  private openSeq = 0;
+  private routeEpoch = 0;
+  private lastRouteFramed: boolean | null = null;
+  private activeOpenController: AbortController | null = null;
+
+  /** Pre-allocated label anchor buffer to avoid per-frame allocations. */
+  private labelPool: LabelAnchorRecord[] = [];
+  private lastFrameOut: FrameOut | null = null;
+  private lastLabelCount = 0;
+
+  private frameListeners = new Set<FrameListener>();
+  private bearingListener: BearingListener | null = null;
+
+  private getModules(): WasmModules {
+    if (!this.modules) this.modules = createWasmModules();
+    return this.modules;
+  }
+
+  public getBackend(): WasmBackend | null {
+    return this.backend;
+  }
+
+  public getStickyBackend(): WasmBackend | undefined {
+    return this.stickyBackend;
+  }
+
+  public getView(): RustMapView | null {
+    return this.view;
+  }
+
+  public getCatalog(): readonly RustLabelCatalogEntry[] {
+    return this.catalog;
+  }
+
+  public getCurrentBlob(): Blob | null {
+    return this.currentBlob;
+  }
+
+  public hasSession(): boolean {
+    return this.session !== null && this.map !== null;
+  }
+
+  public getRouteEpoch(): number {
+    return this.routeEpoch;
+  }
+
+  public setBearingListener(fn: BearingListener | null): void {
+    this.bearingListener = fn;
+  }
+
+  public subscribeFrame(fn: FrameListener): () => void {
+    this.frameListeners.add(fn);
+    if (this.lastFrameOut) {
+      fn(this.currentSnapshot());
+    }
+    return () => {
+      this.frameListeners.delete(fn);
+    };
+  }
+
+  private currentSnapshot(): FrameSnapshot {
+    return {
+      frameOut: this.lastFrameOut!,
+      labels: this.labelPool,
+      labelCount: this.lastLabelCount,
+      catalog: this.catalog,
+      levelIdsByFloor: this.levelIdsByFloor,
+    };
+  }
+
+  public attachContainer(el: HTMLDivElement): void {
+    this.container = el;
+    if (this.canvas && this.canvas.parentElement !== el) {
+      el.appendChild(this.canvas);
+    }
+    this.applyViewport();
+  }
+
+  public detachContainer(el: HTMLDivElement): void {
+    if (this.container !== el) return;
+    this.container = null;
+    this.stopLoop();
+  }
+
+  public viewportMetrics(): { w: number; h: number; dpr: number } {
+    const dpr = Math.min(3, Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1));
+    const cw = this.container?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 390);
+    const ch = this.container?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 844);
+    return {
+      w: Math.max(1, Math.round(cw * dpr)),
+      h: Math.max(1, Math.round(ch * dpr)),
+      dpr,
+    };
+  }
+
+  public setPadding(top: number, bottom: number, left: number, right: number): void {
+    const next = {
+      top: Math.max(0, Math.round(top)),
+      right: Math.max(0, Math.round(right)),
+      bottom: Math.max(0, Math.round(bottom)),
+      left: Math.max(0, Math.round(left)),
+    };
+    if (
+      next.top === this.padding.top &&
+      next.right === this.padding.right &&
+      next.bottom === this.padding.bottom &&
+      next.left === this.padding.left
+    ) {
+      return;
+    }
+    this.padding = next;
+    this.applyViewport();
+  }
+
+  public applyViewport(force = false): void {
+    if (!this.map) return;
+    const { w, h, dpr } = this.viewportMetrics();
+    const { top, right, bottom, left } = this.padding;
+    const key = `${w}x${h}@${dpr}:${top},${right},${bottom},${left}`;
+    if (!force && key === this.lastViewportKey) return;
+    this.lastViewportKey = key;
+    if (this.canvas) {
+      if (this.canvas.width !== w) this.canvas.width = w;
+      if (this.canvas.height !== h) this.canvas.height = h;
+    }
+    try {
+      this.map.setViewport(w, h, dpr, top, right, bottom, left);
+      this.wake();
+    } catch (err) {
+      console.error('[knz-web] setViewport failed:', err);
+    }
+  }
+
+  public setObstacles(rects: ObstacleRect[]): void {
+    if (!this.map) return;
+    const clamped = rects.slice(0, 8).map((r) => ({
+      x: Math.round(r.x),
+      y: Math.round(r.y),
+      w: Math.max(0, Math.round(r.w)),
+      h: Math.max(0, Math.round(r.h)),
+    }));
+    const key = JSON.stringify(clamped);
+    if (key === this.lastObstaclesKey) return;
+    this.lastObstaclesKey = key;
+    this.mapCall('map.set_obstacles', { rects: clamped });
+  }
+
+  public setReducedMotion(reduced: boolean): void {
+    this.reducedMotion = reduced;
+    if (this.map) {
+      this.mapCall('map.set_reduced_motion', { reduced });
+    }
+  }
+
+  public setSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+    if (!this.map) return;
+    this.map.setSuspended(suspended);
+    if (suspended) this.stopLoop();
+    else this.wake();
+  }
+
+  private makeCanvas = (): HTMLCanvasElement => {
+    const canvas = document.createElement('canvas');
+    const { w, h } = this.viewportMetrics();
+    canvas.width = w;
+    canvas.height = h;
+    canvas.className = 'sn-canvas__surface';
+    canvas.style.width = '100%';
+    canvas.style.height = '100%';
+    canvas.style.display = 'block';
+    canvas.addEventListener('webglcontextlost', (e) => {
+      if (canvas !== this.canvas || !this.map) return;
+      e.preventDefault();
+      void this.recover('WebGL context lost', canvas);
+    });
+    return canvas;
+  };
+
+  private async recover(why: string, canvas: HTMLCanvasElement | null = this.canvas): Promise<void> {
+    if (this.recovering || !this.map || !this.backend) return;
+    if (canvas && canvas !== this.canvas) return;
+    const targetMap = this.map;
+    const lostCanvas = canvas;
+    const targetBackend = this.backend;
+    this.recovering = true;
+    this.stopLoop();
+    console.warn(`[knz-web] ${why}; recovering on ${targetBackend}`);
+    try {
+      targetMap.resetGpu();
+      lostCanvas?.remove();
+      if (this.canvas === lostCanvas) this.canvas = null;
+      const result = await attachFresh(targetMap, targetBackend, this.makeCanvas);
+      if (result.cancelled) return;
+      if (this.map !== targetMap) {
+        result.canvas.remove();
+        return;
+      }
+      this.canvas = result.canvas;
+      if (this.container && result.canvas.parentElement !== this.container) {
+        this.mountCanvasInternal(result.canvas);
+      }
+      this.gpuDesc = targetMap.gpuDescription() ?? null;
+      this.applyViewport(true);
+      this.renderOnce(0);
+      this.publishDebugHandle();
+      this.wake();
+    } catch (err) {
+      console.error('[knz-web] GPU recovery failed:', err);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  public fetchSyntheticBlob(): Promise<Blob> {
+    if (!this.syntheticBlobPromise) {
+      const url = wasmAssetUrl('synthetic.knznav');
+      this.syntheticBlobPromise = fetch(url, { cache: 'no-cache' }).then(async (res) => {
+        if (!res.ok) throw new Error(`Failed to fetch synthetic station (${res.status})`);
+        return res.blob();
+      });
+      this.syntheticBlobPromise.catch(() => {
+        this.syntheticBlobPromise = null;
+      });
+    }
+    return this.syntheticBlobPromise;
+  }
+
+  /**
+   * Opens `blob` through `openMapWithFallback` (split WebGPU / WebGL2 wasm modules),
+   * replacing any previously open map/session/package with zero memory or canvas leaks.
+   */
+  public async openBlob(
+    blob: Blob,
+    opts: {
+      source: 'synthetic' | 'knznav';
+      verify?: 'full' | 'index' | 'none';
+      signal?: AbortSignal;
+      initialViewMode?: ViewMode;
+      initialExplode?: number;
+      positionAvailable?: boolean;
+      deferMount?: boolean;
+    },
+  ): Promise<OpenedStationResult | null> {
+    const seq = ++this.openSeq;
+    const isStale = () => seq !== this.openSeq || Boolean(opts.signal?.aborted);
+
+    // Abort any earlier in-flight open immediately so its attach cancels and frees its resources.
+    this.activeOpenController?.abort();
+    const controller = new AbortController();
+    this.activeOpenController = controller;
+    const onExternalAbort = () => controller.abort();
+    opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const result = await openMapWithFallback({
+        modules: this.getModules(),
+        blob,
+        only: this.stickyBackend,
+        verify: opts.verify ?? 'full',
+        signal: controller.signal,
+        makeCanvas: this.makeCanvas,
+        create: (module, pkg) => {
+          const session = new module.glue.KnzSession(pkg);
+          let map: KnzMap | null = null;
+          try {
+            map = module.glue.KnzMap.withSession(pkg, session);
+            if (this.reducedMotion) {
+              map.call('map.set_reduced_motion', JSON.stringify({ reduced: true }));
+            }
+            map.onGpuLost(() => this.wake());
+            const { w, h, dpr } = this.viewportMetrics();
+            const { top, right, bottom, left } = this.padding;
+            map.setViewport(w, h, dpr, top, right, bottom, left);
+          } catch (err) {
+            map?.onGpuLost(null);
+            map?.free();
+            session.free();
+            throw err;
+          }
+          const createdMap = map;
+          return {
+            map: createdMap,
+            session,
+            free() {
+              createdMap.free();
+              session.free();
+            },
+          };
+        },
+      });
+
+      if (result.cancelled || isStale()) {
+        if (!result.cancelled) {
+          result.canvas.remove();
+          result.made.free();
+          result.pkg.free();
+        }
+        return null;
+      }
+
+      if (this.activeOpenController === controller) {
+        this.activeOpenController = null;
+      }
+
+      // Runtime fallback optimization: remember when WebGPU failed at attach so future opens skip it.
+      if (result.tried.length > 0 && result.backend === 'webgl2') {
+        this.stickyBackend = 'webgl2';
+      }
+
+      // Dispose the previously active map, session, package, and canvases cleanly.
+      this.releaseCurrent();
+
+      this.pkg = result.pkg;
+      this.session = result.made.session;
+      this.map = result.map;
+      this.canvas = result.canvas;
+      this.backend = result.backend;
+      this.gpuDesc = result.map.gpuDescription() ?? null;
+      this.tried = result.tried;
+      this.timings = result.timings;
+      this.currentBlob = blob;
+      this.lastViewportKey = '';
+      this.lastObstaclesKey = '';
+
+      if (this.container && !opts.deferMount) {
+        this.mountCanvasInternal(result.canvas);
+      }
+
+      this.reader = new FrameReader(result.module.memory, result.map);
+      const info = JSON.parse(result.pkg.infoJson()) as PkgInfo;
+      const rawPois = JSON.parse(result.pkg.poisJson()) as PkgPoi[];
+      const qpRes = JSON.parse(result.made.session.call('position.quick_picks', '')) as { picks?: QuickPickItem[] };
+      const station = buildStationFromPackage(info, rawPois, qpRes.picks ?? [], {
+        source: opts.source,
+        sizeBytes: blob.size,
+      });
+
+      this.levelIdsByIndex = info.levels.map((l) => l.level_id);
+      this.levelIdsByFloor = info.floors.map((f) => f.canonical_level_id);
+      this.levelAlias = station.levelAlias;
+
+      const catRes = JSON.parse(result.map.call('map.labels_catalog', '')) as {
+        labels: RustLabelCatalogEntry[];
+      };
+      this.catalog = catRes.labels;
+
+      // Apply initial floor, view mode, and default position pin.
+      if (station.defaultLevelId) {
+        try {
+          result.map.call('map.set_floor', JSON.stringify({ level_id: station.defaultLevelId }));
+        } catch {
+          /* keep map default */
+        }
+      }
+      if (opts.initialViewMode === '3d') {
+        result.map.call('map.set_mode', JSON.stringify({ mode: 'oblique_3d' }));
+        if (opts.initialExplode != null) {
+          result.map.call('map.set_explode', JSON.stringify({ factor: opts.initialExplode }));
+        }
+      } else {
+        result.map.call('map.set_mode', JSON.stringify({ mode: 'plan_2d' }));
+      }
+      result.map.call('map.frame_station', '');
+
+      if (opts.positionAvailable !== false && station.hereNodeId) {
+        try {
+          result.made.session.call(
+            'position.pin',
+            JSON.stringify({ at: { node_id: station.hereNodeId }, timestamp_ms: Date.now() }),
+          );
+        } catch {
+          /* station may have no walkable node */
+        }
+      }
+
+      this.applyViewport(true);
+      this.syncViewFromDescribe();
+      if (!opts.deferMount) {
+        this.renderOnce(0);
+        this.wake();
+      }
+      this.publishDebugHandle();
+
+      return {
+        station,
+        backend: result.backend,
+        tried: result.tried,
+        timings: result.timings,
+      };
+    } finally {
+      opts.signal?.removeEventListener('abort', onExternalAbort);
+    }
+  }
+
+  private mountCanvasInternal(canvas: HTMLCanvasElement): void {
+    if (!this.container) return;
+    for (const c of Array.from(this.container.querySelectorAll('canvas'))) {
+      if (c !== canvas) c.remove();
+    }
+    if (canvas.parentElement !== this.container) {
+      this.container.appendChild(canvas);
+    }
+  }
+
+  /** Attach the prepared canvas into the DOM host and present the first frame. */
+  public mountCanvas(): void {
+    if (!this.canvas || !this.map) return;
+    this.mountCanvasInternal(this.canvas);
+    this.applyViewport(true);
+    this.renderOnce(0);
+    this.wake();
+  }
+
+  private releaseCurrent(): void {
+    this.routeEpoch++;
+    this.lastRouteFramed = null;
+    this.stopLoop();
+    this.map?.onGpuLost(null);
+    this.map?.free();
+    this.session?.free();
+    this.pkg?.free();
+    if (this.container) {
+      for (const c of Array.from(this.container.querySelectorAll('canvas'))) {
+        c.remove();
+      }
+    }
+    this.canvas?.remove();
+    this.map = null;
+    this.session = null;
+    this.pkg = null;
+    this.canvas = null;
+    this.reader = null;
+    this.backend = null;
+    this.gpuDesc = null;
+    this.catalog = [];
+    this.view = null;
+    this.lastFrameOut = null;
+    this.lastLabelCount = 0;
+  }
+
+  public dispose(): void {
+    this.openSeq++;
+    this.activeOpenController?.abort();
+    this.activeOpenController = null;
+    this.releaseCurrent();
+  }
+
+  private publishDebugHandle(): void {
+    if (typeof window === 'undefined') return;
+    (window as unknown as Record<string, unknown>).__knzWeb = {
+      backend: this.backend,
+      stickyBackend: this.stickyBackend ?? null,
+      gpu: this.gpuDesc,
+      tried: this.tried,
+      timings: this.timings,
+      labelCount: this.catalog.length,
+      canvas: this.canvas,
+      view: () => this.view,
+      routeEpoch: () => this.routeEpoch,
+      lastRouteFramed: () => this.lastRouteFramed,
+    };
+  }
+
+  /* ─────────────────────────── render loop ─────────────────────────── */
+
+  public wake(): void {
+    if (this.running || this.suspended || !this.map) return;
+    this.running = true;
+    this.lastTime = performance.now();
+    this.rafId = requestAnimationFrame(this.tick);
+  }
+
+  private stopLoop(): void {
+    this.running = false;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (this.slowTimerId) {
+      clearTimeout(this.slowTimerId);
+      this.slowTimerId = 0;
+    }
+  }
+
+  private tick = (now: number): void => {
+    this.rafId = 0;
+    if (!this.map || this.suspended) {
+      this.running = false;
+      return;
+    }
+    const dt = Math.min(0.1, Math.max(0, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+    const out = this.renderOnce(dt);
+    if (!out) {
+      this.running = false;
+      return;
+    }
+    if (out.surfaceStatus === SURFACE.LOST) {
+      this.running = false;
+      void this.recover('GPU device lost');
+      return;
+    }
+    if (out.pacing === PACING.IDLE) {
+      this.running = false;
+      return;
+    }
+    if (out.pacing === PACING.SLOW) {
+      // 30 fps pacing when only route chevrons flow.
+      this.slowTimerId = window.setTimeout(() => {
+        this.slowTimerId = 0;
+        if (!this.running || !this.map || this.suspended) return;
+        this.rafId = requestAnimationFrame(this.tick);
+      }, 33);
+      return;
+    }
+    // PACING.FULL
+    this.rafId = requestAnimationFrame(this.tick);
+  };
+
+  private renderOnce(dt: number): FrameOut | null {
+    if (!this.map || !this.reader) return null;
+    const shown = this.map.renderFrame(dt);
+    const out = this.reader.frameOut();
+    this.lastFrameOut = out;
+    this.lastLabelCount = shown;
+
+    let idx = 0;
+    this.reader.eachLabel(shown, (labelId, x, y, tier, flags, depth) => {
+      let slot = this.labelPool[idx];
+      if (!slot) {
+        slot = { labelId, x, y, tier, flags, depth };
+        this.labelPool[idx] = slot;
+      } else {
+        slot.labelId = labelId;
+        slot.x = x;
+        slot.y = y;
+        slot.tier = tier;
+        slot.flags = flags;
+        slot.depth = depth;
+      }
+      idx++;
+    });
+    this.lastLabelCount = idx;
+
+    const gpuErr = this.map.takeGpuError();
+    if (gpuErr) {
+      console.error('[knz-web] GPU error:', gpuErr);
+    }
+
+    if (out.pacing === PACING.FULL) {
+      this.syncViewFromDescribe();
+    }
+
+    const snap = this.currentSnapshot();
+    for (const listener of this.frameListeners) {
+      listener(snap);
+    }
+    return out;
+  }
+
+  private syncViewFromDescribe(): void {
+    if (!this.map) return;
+    try {
+      const desc = JSON.parse(this.map.describe()) as { view: RustMapView };
+      this.view = desc.view;
+      this.bearingListener?.(desc.view.azimuth_rad);
+    } catch {
+      /* map freed */
+    }
+  }
+
+  /* ─────────────────────────── map commands ─────────────────────────── */
+
+  public mapCall<T = RustMapView>(method: string, payload?: unknown): T | null {
+    if (!this.map) return null;
+    try {
+      const raw = this.map.call(method, payload === undefined ? '' : JSON.stringify(payload));
+      const parsed = JSON.parse(raw) as T;
+      if (parsed && typeof parsed === 'object' && 'azimuth_rad' in (parsed as Record<string, unknown>)) {
+        this.view = parsed as unknown as RustMapView;
+        this.bearingListener?.(this.view.azimuth_rad);
+      }
+      this.wake();
+      return parsed;
+    } catch (err) {
+      console.warn(`[knz-web] map.call(${method}) failed:`, err);
+      return null;
+    }
+  }
+
+  public gesture(
+    cx: number,
+    cy: number,
+    panDx: number,
+    panDy: number,
+    zoomFactor: number,
+    dAzimuthRad: number,
+    dTiltRad: number,
+  ): void {
+    if (!this.map) return;
+    this.map.gesture(cx, cy, panDx, panDy, zoomFactor, dAzimuthRad, dTiltRad);
+    if (dAzimuthRad !== 0) {
+      this.syncViewFromDescribe();
+    }
+    this.wake();
+  }
+
+  public pick(xPt: number, yPt: number, select = true): RustPickHit | null {
+    const res = this.mapCall<{ hit: RustPickHit | null }>('map.pick', { x_pt: xPt, y_pt: yPt, select });
+    return res?.hit ?? null;
+  }
+
+  public setMode(mode: ViewMode): void {
+    this.mapCall('map.set_mode', { mode: mode === '3d' ? 'oblique_3d' : 'plan_2d' });
+  }
+
+  public setFloor(levelId: string): void {
+    if (!levelId) return;
+    this.mapCall('map.set_floor', { level_id: levelId });
+  }
+
+  public setExplode(factor: number): void {
+    this.mapCall('map.set_explode', { factor: Math.max(1, Math.min(4, factor)) });
+  }
+
+  public focusPoi(poiId: string, select = true): boolean {
+    const res = this.mapCall<{ focused: boolean }>('map.focus_poi', { poi_id: poiId, select });
+    return res?.focused ?? false;
+  }
+
+  public clearSelection(): void {
+    this.mapCall('map.clear_selection');
+  }
+
+  public frameStation(): void {
+    this.mapCall('map.frame_station');
+  }
+
+  public frameRoute(): boolean {
+    const res = this.mapCall<{ framed: boolean }>('map.frame_route');
+    const framed = res?.framed ?? false;
+    this.lastRouteFramed = framed;
+    return framed;
+  }
+
+  public flyTo(opts: {
+    east?: number;
+    north?: number;
+    span_m?: number;
+    azimuth_rad?: number;
+    tilt_rad?: number;
+    follow?: boolean;
+  }): void {
+    this.mapCall('map.fly_to', opts);
+  }
+
+  public resetNorth(viewMode: ViewMode): void {
+    this.flyTo({ azimuth_rad: viewMode === '3d' ? REST_AZIMUTH_3D : 0 });
+  }
+
+  /* ─────────────────────────── session commands ─────────────────────────── */
+
+  public sessionCall<T = unknown>(method: string, payload?: unknown): T | null {
+    if (!this.session) return null;
+    try {
+      const raw = this.session.call(method, payload === undefined ? '' : JSON.stringify(payload));
+      const parsed = JSON.parse(raw) as T;
+      this.wake();
+      return parsed;
+    } catch (err) {
+      console.warn(`[knz-web] session.call(${method}) failed:`, err);
+      return null;
+    }
+  }
+
+  public syncBlockedAssets(blockedIds: readonly string[]): void {
+    if (!this.session) return;
+    this.sessionCall('asset.clear_user_blocks');
+    for (const id of blockedIds) {
+      this.sessionCall('asset.block', { asset_id: id });
+    }
+  }
+
+  public planRoute(opts: {
+    from: LocationInput;
+    to: LocationInput;
+    profile: RouteProfile;
+    originLabel: L10n;
+    destLabel: L10n;
+    guidance: boolean;
+  }): { outcome: RustRouteOutcome; guided: GuidedRoute | null } | null {
+    const rustProfile = opts.profile === 'stepfree' ? 'step_free' : 'fastest';
+    const preferIndoor = opts.profile === 'indoor';
+    const outcome = this.sessionCall<RustRouteOutcome>('route.plan', {
+      from: opts.from,
+      to: opts.to,
+      profile: rustProfile,
+      prefer_indoor: preferIndoor,
+      now_unix_ms: Date.now(),
+      guidance: opts.guidance,
+      labels: {
+        origin: opts.originLabel,
+        destination: opts.destLabel,
+      },
+    });
+    if (!outcome) return null;
+    const guided =
+      outcome.outcome === 'route'
+        ? adaptRustRoute(outcome, this.levelIdsByIndex, this.levelAlias)
+        : null;
+    return { outcome, guided };
+  }
+
+  public clearRoute(): void {
+    this.routeEpoch++;
+    this.lastRouteFramed = null;
+    this.sessionCall('route.clear');
+  }
+
+  public searchPois(
+    query: string,
+    locale: 'ja' | 'en',
+    poiById: ReadonlyMap<string, import('../domain/types.ts').Poi>,
+    fromNodeId?: number,
+  ): AdaptedSearchHit[] {
+    if (!this.session) return [];
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    const rank = fromNodeId ? { from: { node_id: fromNodeId }, profile: 'fastest' } : undefined;
+    const res = this.sessionCall<RustSearchResponse>('search.query', {
+      text: trimmed,
+      locale,
+      rank_by_walking: rank,
+      limit: 60,
+    });
+    if (res && res.hits.length > 0) {
+      return adaptSearchHits(res.hits, poiById);
+    }
+    const fallbackCat = kanaFallbackCategory(trimmed);
+    if (fallbackCat) {
+      const catRes = this.sessionCall<RustSearchResponse>('search.query', {
+        text: '',
+        category: fallbackCat,
+        locale,
+        rank_by_walking: rank,
+        limit: 60,
+      });
+      if (catRes && catRes.hits.length > 0) {
+        return adaptSearchHits(catRes.hits, poiById);
+      }
+    }
+    return [];
+  }
+
+  /**
+   * Computes walking distances (metres) from `fromNodeId` to all POIs in a single Rust Dijkstra pass.
+   */
+  public walkCostsFrom(fromNodeId: number): Map<string, number> {
+    const costs = new Map<string, number>();
+    if (!this.session || !fromNodeId) return costs;
+    const res = this.sessionCall<RustSearchResponse>('search.query', {
+      text: '',
+      near: { at: { node_id: fromNodeId } },
+      rank_by_walking: { from: { node_id: fromNodeId }, profile: 'fastest' },
+      include_hidden: true,
+      limit: 5000,
+    });
+    if (!res) return costs;
+    for (const hit of res.hits) {
+      if (hit.distance != null && Number.isFinite(hit.distance)) {
+        costs.set(hit.poi_id, hit.distance);
+      }
+    }
+    return costs;
+  }
+
+  public pinPosition(at: LocationInput): RustPositionResponse | null {
+    return this.sessionCall<RustPositionResponse>('position.pin', {
+      at,
+      timestamp_ms: Date.now(),
+    });
+  }
+
+  public scrubPosition(target: { progress_m?: number; step_index?: number }): RustPositionResponse | null {
+    return this.sessionCall<RustPositionResponse>('position.scrub', {
+      ...target,
+      timestamp_ms: Date.now(),
+    });
+  }
+
+  public resetPosition(): void {
+    this.sessionCall('position.reset');
+  }
+}
+
+export const knzRuntime = new KnzWebRuntime();

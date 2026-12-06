@@ -44,7 +44,11 @@ export function poiPicto(poi: Poi): PictoName {
   return CATEGORY_PICTO[poi.category];
 }
 
-export const trackNumber = (poi: Poi) => (poi.category === 'platform' ? (/(\d+)番線/.exec(poi.name.ja)?.[1] ?? /Track (\d+)/.exec(poi.name.en)?.[1] ?? null) : null);
+export const trackNumber = (poi: Poi) => {
+  if (poi.category !== 'platform') return null;
+  const jaNorm = poi.name.ja.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  return /(\d+)番線/.exec(jaNorm)?.[1] ?? /(?:Track|Platform)\s*(\d+)/i.exec(poi.name.en)?.[1] ?? null;
+};
 
 /** Places people walk *to* for a service read as solid tiles; places they browse stay light. */
 const SECONDARY: ReadonlySet<CategoryId> = new Set(['food', 'shop']);

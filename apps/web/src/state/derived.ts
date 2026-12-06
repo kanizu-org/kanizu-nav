@@ -1,19 +1,22 @@
 import { useMemo } from 'react';
-import { buildGuidance, type GuidedRoute } from '../domain/guidance.ts';
 import { lockerFree, openState } from '../domain/format.ts';
-import { costsFrom, findRoute } from '../domain/routing.ts';
-import type { L10n, Poi, RouteProfile, Station } from '../domain/types.ts';
+import type { GuidedRoute, RouteMetrics } from '../domain/guidance.ts';
+import { WALK_SPEED_MPS, type L10n, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
+import { knzRuntime } from '../wasm/runtime.ts';
+import type { LocationInput, RustRouteSuccess } from '../wasm/types.ts';
 import { useApp, type CategoryKey, type Filters, type MapPin, type RouteEndpoint, type SortKey } from './store.ts';
 
 /* ───────────────────────────── walk costs ───────────────────────────── */
 
-let costMemo: { station: Station; from: number; key: string; costs: Float64Array } | null = null;
+let costMemo: { sceneVersion: number; from: number; key: string; costs: Map<string, number> } | null = null;
 
-function getCosts(station: Station, from: number, blocked: string[]): Float64Array {
+function getCosts(sceneVersion: number, from: number, blocked: string[]): Map<string, number> {
   const key = blocked.join('|');
-  if (costMemo && costMemo.station === station && costMemo.from === from && costMemo.key === key) return costMemo.costs;
-  const costs = costsFrom(station.graph, from, new Set(blocked));
-  costMemo = { station, from, key, costs };
+  if (costMemo && costMemo.sceneVersion === sceneVersion && costMemo.from === from && costMemo.key === key) {
+    return costMemo.costs;
+  }
+  const costs = knzRuntime.walkCostsFrom(from);
+  costMemo = { sceneVersion, from, key, costs };
   return costs;
 }
 
@@ -33,21 +36,24 @@ export function useRouteNeeds(): { origin: boolean; destination: boolean } {
   const fromMapPin = useApp((s) => s.fromMapPin);
   const toMapPin = useApp((s) => s.toMapPin);
   const hasPosition = useHasPosition();
-  return { origin: unresolved(routeFrom, hasPosition, fromMapPin), destination: unresolved(routeTo, hasPosition, toMapPin) };
+  return {
+    origin: unresolved(routeFrom, hasPosition, fromMapPin),
+    destination: unresolved(routeTo, hasPosition, toMapPin),
+  };
 }
 
 /**
- * Walking cost in metres from "you are here" to a POI (Infinity when unreachable).
- * Without a position fix it still orders lists consistently, but callers must not print it.
+ * Walking cost in metres from "you are here" to a POI (Infinity when unreachable),
+ * computed by Rust `KnzSession` (`search.query` with `rank_by_walking`).
  */
 export function useCostOf(): (poi: Poi) => number {
-  const station = useApp((s) => s.station);
+  const sceneVersion = useApp((s) => s.sceneVersion);
   const from = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
   return useMemo(() => {
-    const costs = getCosts(station, from, blocked);
-    return (poi: Poi) => costs[poi.nodeId] ?? Infinity;
-  }, [station, from, blocked]);
+    const costs = getCosts(sceneVersion, from, blocked);
+    return (poi: Poi) => costs.get(poi.id) ?? Infinity;
+  }, [sceneVersion, from, blocked]);
 }
 
 /* ─────────────────────────────── routes ─────────────────────────────── */
@@ -59,80 +65,196 @@ export function mapPinName(station: Station, levelId: string): L10n {
   return { ja: `マップ選択 (${f})`, en: `Map pin (${f})` };
 }
 
+export interface RoutePreviewEntry {
+  path: RouteMetrics;
+  guided: GuidedRoute | null;
+}
+
 export interface RouteSet {
-  fromNodeId: number;
+  fromLocation: LocationInput;
+  toLocation: LocationInput;
   toNodeId: number;
   to: Poi | null;
   toName: L10n;
   origin: Poi | null;
   originName: L10n;
-  routes: Record<RouteProfile, GuidedRoute | null>;
+  routes: Record<RouteProfile, RoutePreviewEntry | null>;
   /** Indoor priority found nothing better than the fastest route. */
   indoorSameAsFastest: boolean;
   /** Fastest already avoids every step, so step-free costs nothing extra. */
   stepFreeSameAsFastest: boolean;
+  /** Staff assistance POIs reported by Rust when step-free is blocked by outage. */
+  staffPoiIds: string[];
 }
 
-let routeMemo: { key: string; station: Station; value: RouteSet } | null = null;
+let routeMemo: { key: string; sceneVersion: number; routeEpoch: number; value: RouteSet } | null = null;
 
-const sameHops = (a: GuidedRoute | null, b: GuidedRoute | null) =>
-  !!a && !!b && a.path.hops.length === b.path.hops.length && a.path.hops.every((h, i) => h.edge.id === b.path.hops[i].edge.id);
+const sameEdges = (a: RoutePreviewEntry | null, b: RoutePreviewEntry | null) =>
+  !!a &&
+  !!b &&
+  a.path.edgeIds.length === b.path.edgeIds.length &&
+  a.path.edgeIds.every((e, i) => e === b.path.edgeIds[i]);
+
+function metricsFromSuccess(res: RustRouteSuccess): RouteMetrics {
+  return {
+    costM: res.duration_s * WALK_SPEED_MPS,
+    lengthM: res.distance_m,
+    seconds: res.duration_s,
+    edgeIds: res.hops.map((h) => h.edge),
+  };
+}
 
 function getRouteSet(
-  station: Station,
-  fromNodeId: number,
+  sceneVersion: number,
+  routeEpoch: number,
+  fromLocation: LocationInput,
   origin: Poi | null,
   originName: L10n,
-  toNodeId: number,
+  toLocation: LocationInput,
   to: Poi | null,
   toName: L10n,
   blocked: string[],
+  activeProfile: RouteProfile,
+  allowStairsPreview: boolean,
+  publishToMap: boolean,
 ): RouteSet {
-  const key = `${fromNodeId}>${toNodeId}|${originName.en}|${toName.en}|${blocked.join('|')}`;
-  if (routeMemo && routeMemo.station === station && routeMemo.key === key) return routeMemo.value;
-  const blockedSet = new Set(blocked);
-  const solve = (profile: RouteProfile) => {
-    const path = findRoute(station.graph, fromNodeId, toNodeId, { profile, blocked: blockedSet });
-    return path && path.hops.length ? buildGuidance(station, path, toName, originName) : null;
+  const desiredGuidedProfile: RouteProfile =
+    activeProfile === 'stepfree' && allowStairsPreview ? 'fastest' : activeProfile;
+  const key = `${JSON.stringify(fromLocation)}>${JSON.stringify(toLocation)}|${originName.en}|${toName.en}|${blocked.join('|')}|${desiredGuidedProfile}|${publishToMap}|${routeEpoch}`;
+  if (routeMemo && routeMemo.sceneVersion === sceneVersion && routeMemo.routeEpoch === routeEpoch && routeMemo.key === key) {
+    return routeMemo.value;
+  }
+
+  // Ensure Rust session's user blocks match store state before planning.
+  knzRuntime.syncBlockedAssets(blocked);
+
+  const routes: Record<RouteProfile, RoutePreviewEntry | null> = {
+    fastest: null,
+    stepfree: null,
+    indoor: null,
   };
-  const routes = { fastest: solve('fastest'), stepfree: solve('stepfree'), indoor: solve('indoor') };
+  let staffPoiIds: string[] = [];
+  let resolvedToNodeId = to?.nodeId ?? toLocation.node_id ?? 0;
+
+  // Plan the 2 inactive profiles first (guidance: false so they don't overwrite the map's route ribbon),
+  // then plan the active profile last with guidance: true so KnzMap displays the exact selected route!
+  const allProfiles: RouteProfile[] = ['fastest', 'stepfree', 'indoor'];
+  const ordered = [
+    ...allProfiles.filter((p) => p !== desiredGuidedProfile),
+    desiredGuidedProfile,
+  ];
+
+  for (const p of ordered) {
+    const isActive = publishToMap && p === desiredGuidedProfile;
+    const planned = knzRuntime.planRoute({
+      from: fromLocation,
+      to: toLocation,
+      profile: p,
+      originLabel: originName,
+      destLabel: toName,
+      guidance: isActive,
+    });
+    if (!planned) continue;
+    const { outcome, guided } = planned;
+    if (outcome.outcome === 'route') {
+      resolvedToNodeId = outcome.destination_node_id;
+      routes[p] = {
+        path: guided ? guided.path : metricsFromSuccess(outcome),
+        guided,
+      };
+    } else if (outcome.outcome === 'step_free_blocked_by_outage') {
+      resolvedToNodeId = outcome.destination_node_id;
+      staffPoiIds = outcome.staff_assistance_pois.map((sp) => sp.poi_id);
+      routes[p] = null;
+    } else {
+      resolvedToNodeId = outcome.destination_node_id;
+      routes[p] = null;
+    }
+  }
+
   const value: RouteSet = {
-    fromNodeId,
-    toNodeId,
+    fromLocation,
+    toLocation,
+    toNodeId: resolvedToNodeId,
     to,
     toName,
     origin,
     originName,
     routes,
-    indoorSameAsFastest: sameHops(routes.fastest, routes.indoor),
-    stepFreeSameAsFastest: sameHops(routes.fastest, routes.stepfree),
+    indoorSameAsFastest: sameEdges(routes.fastest, routes.indoor),
+    stepFreeSameAsFastest: sameEdges(routes.fastest, routes.stepfree),
+    staffPoiIds,
   };
-  routeMemo = { key, station, value };
+  routeMemo = { key, sceneVersion, routeEpoch, value };
   return value;
 }
 
 export function useRouteSet(): RouteSet | null {
   const station = useApp((s) => s.station);
+  const sceneVersion = useApp((s) => s.sceneVersion);
   const routeTo = useApp((s) => s.routeTo);
   const routeFrom = useApp((s) => s.routeFrom);
   const fromMapPin = useApp((s) => s.fromMapPin);
   const toMapPin = useApp((s) => s.toMapPin);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
+  const profile = useApp((s) => s.profile);
+  const allowStairsPreview = useApp((s) => s.allowStairsPreview);
+  const showing = useApp((s) => s.mode === 'route' || s.mode === 'nav');
   const hasPosition = useHasPosition();
+  const routeEpoch = knzRuntime.getRouteEpoch();
+
   return useMemo(() => {
+    if (!knzRuntime.hasSession() || !showing) return null;
     if (unresolved(routeTo, hasPosition, toMapPin) || unresolved(routeFrom, hasPosition, fromMapPin)) return null;
+
     const resolve = (ep: RouteEndpoint, pin: MapPin | null) => {
-      if (ep === 'here') return { nodeId: hereNodeId, poi: null, name: HERE_NAME };
-      if (ep === 'map') return pin ? { nodeId: pin.nodeId, poi: null, name: mapPinName(station, pin.levelId) } : null;
+      if (ep === 'here') return { loc: { node_id: hereNodeId } as LocationInput, poi: null, name: HERE_NAME };
+      if (ep === 'map') {
+        if (!pin) return null;
+        const loc: LocationInput =
+          pin.nodeId != null
+            ? { node_id: pin.nodeId }
+            : { x: pin.x, y: pin.y, level_id: pin.levelId };
+        return { loc, poi: null, name: mapPinName(station, pin.levelId) };
+      }
       const poi = station.pois.find((p) => p.id === ep) ?? null;
-      return poi ? { nodeId: poi.nodeId, poi, name: poi.name } : null;
+      return poi ? { loc: { poi_id: poi.id } as LocationInput, poi, name: poi.name } : null;
     };
+
     const fromR = resolve(routeFrom, fromMapPin);
     const toR = resolve(routeTo!, toMapPin);
     if (!fromR || !toR) return null;
-    return getRouteSet(station, fromR.nodeId, fromR.poi, fromR.name, toR.nodeId, toR.poi, toR.name, blocked);
-  }, [station, routeTo, routeFrom, fromMapPin, toMapPin, hereNodeId, blocked, hasPosition]);
+
+    return getRouteSet(
+      sceneVersion,
+      routeEpoch,
+      fromR.loc,
+      fromR.poi,
+      fromR.name,
+      toR.loc,
+      toR.poi,
+      toR.name,
+      blocked,
+      profile,
+      allowStairsPreview,
+      showing,
+    );
+  }, [
+    station,
+    sceneVersion,
+    routeEpoch,
+    routeTo,
+    routeFrom,
+    fromMapPin,
+    toMapPin,
+    hereNodeId,
+    blocked,
+    profile,
+    allowStairsPreview,
+    showing,
+    hasPosition,
+  ]);
 }
 
 export type RouteTone = 'route' | 'stepfree' | 'stairs';
@@ -153,10 +275,13 @@ export function useActiveRoute(): ActiveRoute | null {
   const showing = useApp((s) => s.mode === 'route' || s.mode === 'nav');
   return useMemo(() => {
     if (!set || !showing) return null;
-    const route = set.routes[profile];
-    if (route) return { route, profile, stairsPreview: false, tone: profile === 'stepfree' ? 'stepfree' : 'route' };
-    if (profile === 'stepfree' && allowStairsPreview && set.routes.fastest)
-      return { route: set.routes.fastest, profile: 'fastest', stairsPreview: true, tone: 'stairs' };
+    const entry = set.routes[profile];
+    if (entry?.guided) {
+      return { route: entry.guided, profile, stairsPreview: false, tone: profile === 'stepfree' ? 'stepfree' : 'route' };
+    }
+    if (profile === 'stepfree' && allowStairsPreview && set.routes.fastest?.guided) {
+      return { route: set.routes.fastest.guided, profile: 'fastest', stairsPreview: true, tone: 'stairs' };
+    }
     return null;
   }, [set, profile, allowStairsPreview, showing]);
 }
@@ -190,8 +315,11 @@ export function compareCost(a: number, b: number): number {
 export function sortPois(pois: Poi[], sort: SortKey, costOf: (p: Poi) => number, locale: 'ja' | 'en'): Poi[] {
   const list = [...pois];
   if (sort === 'name') list.sort((a, b) => a.name[locale].localeCompare(b.name[locale], locale));
-  else if (sort === 'vacancy') list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || compareCost(costOf(a), costOf(b)));
-  else list.sort((a, b) => compareCost(costOf(a), costOf(b)));
+  else if (sort === 'vacancy') {
+    list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || compareCost(costOf(a), costOf(b)));
+  } else {
+    list.sort((a, b) => compareCost(costOf(a), costOf(b)));
+  }
   return list;
 }
 
@@ -230,7 +358,8 @@ export function useCategoryResults(): Poi[] {
 }
 
 export function floorOf(station: Station, levelId: string) {
-  return station.floors.find((f) => f.levelId === levelId);
+  const canon = station.levelAlias[levelId] ?? levelId;
+  return station.floors.find((f) => f.levelId === canon);
 }
 
 export function floorShort(station: Station, levelId: string): string {
@@ -244,19 +373,13 @@ export function floorShort(station: Station, levelId: string): string {
 export function useRerouteInfo(active: ActiveRoute | null): { blockedId: string; via?: string } | null {
   const note = useApp((s) => s.rerouteNote);
   const blocked = useApp((s) => s.blocked);
-  const station = useApp((s) => s.station);
-  const set = useRouteSet();
   return useMemo(() => {
-    if (!note || !active || active.stairsPreview || !set || !blocked.includes(note.blockedId)) return null;
-    const without = findRoute(station.graph, set.fromNodeId, set.toNodeId, {
-      profile: active.profile,
-      blocked: new Set(blocked.filter((b) => b !== note.blockedId)),
-    });
-    if (!without?.hops.some((h) => h.edge.connectorId === note.blockedId)) return null;
-    const prevElevators = new Set(
-      without.hops.filter((h) => h.edge.connector === 'elevator' && h.edge.connectorId).map((h) => h.edge.connectorId!),
-    );
-    const via = active.route.summary.connectors.find((c) => c.kind === 'elevator' && c.connectorId && !prevElevators.has(c.connectorId))?.connectorId;
+    if (!note || !active || active.stairsPreview || !blocked.includes(note.blockedId)) return null;
+    if (note.prevElevators && !note.prevElevators.includes(note.blockedId)) return null;
+    const prevSet = new Set(note.prevElevators ?? [note.blockedId]);
+    const via = active.route.summary.connectors.find(
+      (c) => c.kind === 'elevator' && c.connectorId && !prevSet.has(c.connectorId),
+    )?.connectorId;
     return { blockedId: note.blockedId, via };
-  }, [note, active, set, blocked, station]);
+  }, [note, active, blocked]);
 }

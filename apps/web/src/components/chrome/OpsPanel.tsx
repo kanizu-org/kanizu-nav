@@ -1,7 +1,7 @@
 import { Check, RotateCcw } from 'lucide-react';
 import { useMemo } from 'react';
 import { useT } from '../../i18n/index.ts';
-import { openDemoBundle } from '../../knznav/open.ts';
+import { openDemoBundle, openSyntheticStation } from '../../knznav/open.ts';
 import { floorShort } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Switch } from '../ui/Switch.tsx';
@@ -16,7 +16,6 @@ export function StationSwitcher({ onSelect }: { onSelect?: () => void }) {
   const activeBundleSlug = useApp((s) => s.activeBundleSlug);
   const station = useApp((s) => s.station);
   const loading = useApp((s) => s.loadingPackage);
-  const { useSynthetic: switchToSynthetic } = useApp.getState();
 
   if (demoBundles.length === 0) return null;
 
@@ -63,10 +62,10 @@ export function StationSwitcher({ onSelect }: { onSelect?: () => void }) {
           data-active={isSynthetic}
           aria-pressed={isSynthetic}
           disabled={loading}
-          onClick={() => {
-            onSelect?.();
-            if (!isSynthetic) switchToSynthetic();
-          }}
+            onClick={() => {
+              onSelect?.();
+              if (!isSynthetic) void openSyntheticStation({ silent: true });
+            }}
         >
           <span className="sn-station-opt__main">
             <span className="sn-station-opt__name sn-clamp-1">{t('syntheticStationDemo')}</span>
@@ -83,8 +82,8 @@ export function useElevatorStatus() {
   const station = useApp((s) => s.station);
   const blocked = useApp((s) => s.blocked);
   return useMemo(() => {
-    const elevators = station.pois.filter((p) => p.category === 'elevator' && p.connectorId);
-    return { elevators, down: elevators.filter((p) => blocked.includes(p.connectorId!)) };
+    const elevators = station.elevators;
+    return { elevators, down: elevators.filter((e) => blocked.includes(e.assetId)) };
   }, [station, blocked]);
 }
 
@@ -105,18 +104,18 @@ export function OpsPanel() {
     <div className="sn-ops">
       <p className="sn-sub m-0">{t('opsHint')}</p>
       <div>
-        {elevators.map((p) => {
-          const out = blocked.includes(p.connectorId!);
+        {elevators.map((e) => {
+          const out = blocked.includes(e.assetId);
           return (
-            <div key={p.id} className="sn-opsrow">
+            <div key={e.assetId} className="sn-opsrow">
               <span className="sn-status-dot" data-tone={out ? 'danger' : 'ok'} aria-hidden="true" />
               <span className="flex-1 min-w-0">
-                <span className="sn-row__title sn-sign block">{p.connectorId}</span>
+                <span className="sn-row__title sn-sign block">{e.assetId}</span>
                 <span className="sn-sub">
-                  <span className="sn-sign">{p.serves?.map((id) => floorShort(station, id)).join(' · ')}</span> · {out ? t('outOfService') : t('inService')}
+                  <span className="sn-sign">{e.serves.map((id) => floorShort(station, id)).join(' · ')}</span> · {out ? t('outOfService') : t('inService')}
                 </span>
               </span>
-              <Switch checked={out} onChange={() => toggleBlocked(p.connectorId!)} label={`${p.connectorId} ${t('outOfService')}`} />
+              <Switch checked={out} onChange={() => toggleBlocked(e.assetId)} label={`${e.assetId} ${t('outOfService')}`} />
             </div>
           );
         })}

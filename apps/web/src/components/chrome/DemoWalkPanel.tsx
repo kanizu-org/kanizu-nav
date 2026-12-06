@@ -5,8 +5,8 @@ import { formatMetres } from '../../domain/format.ts';
 import type { GuidedRoute } from '../../domain/guidance.ts';
 import { useT } from '../../i18n/index.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
-import { engineRef } from '../../scene/engineRef.ts';
 import { floorOf, ROUTE_COLOR, useActiveRoute, useRouteSet } from '../../state/derived.ts';
+import { knzRuntime } from '../../wasm/runtime.ts';
 import {
   cancelPendingOffRoute,
   DEMO_SPEED_MULTIPLIERS,
@@ -45,7 +45,7 @@ export function replayDemoWalk(route: GuidedRoute) {
   navState.progress = 0;
   pointAt(route, 0, navState);
   navState.placed = true;
-  engineRef.current?.setRouteProgress(0);
+  knzRuntime.scrubPosition({ progress_m: 0 });
   const firstLevel = route.steps[0]?.levelId ?? s.station.defaultLevelId;
   useApp.setState({ stepIndex: 1, activeLevel: firstLevel, follow: true, navOverview: false, playing: true });
   emitNavProgress();
@@ -86,7 +86,7 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
 
   const offRouteCandidate = useMemo(() => {
     if (!inNav || !active || !routeSet || arrived) return null;
-    return findOffRouteCandidate(station, active.route, progress, routeSet.toNodeId, profile, blocked);
+    return findOffRouteCandidate(station, active.route, progress, routeSet.toNodeId, profile);
   }, [inNav, active, routeSet, arrived, station, progress, profile, blocked]);
 
   const speedItems = DEMO_SPEED_MULTIPLIERS.map((spd) => {
@@ -107,8 +107,7 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
     navState.progress = d;
     pointAt(active.route, d, navState);
     navState.placed = true;
-    const engine = engineRef.current;
-    engine?.setRouteProgress(d);
+    knzRuntime.scrubPosition({ progress_m: d });
 
     const s = useApp.getState();
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
@@ -120,14 +119,14 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
       ...(s.navOverview ? {} : { activeLevel: nextLevel || s.activeLevel }),
       playing: doneAtEnd ? false : s.playing,
     });
-    if (engine && s.follow) {
+    if (s.follow) {
       const useHeadingAz = s.viewMode === '3d' && s.headingUp && navState.hasHeading && !reduced;
       const lookAhead = useHeadingAz ? 6 : 0;
-      engine.flyTo({
-        x: navState.x + Math.cos(navState.heading) * lookAhead,
-        y: navState.y + Math.sin(navState.heading) * lookAhead,
-        zM: navState.z,
-        ...(useHeadingAz ? { az: headingToCameraAzimuth(navState.heading) } : {}),
+      knzRuntime.flyTo({
+        east: navState.x + Math.cos(navState.heading) * lookAhead,
+        north: navState.y + Math.sin(navState.heading) * lookAhead,
+        ...(useHeadingAz ? { azimuth_rad: headingToCameraAzimuth(navState.heading) } : {}),
+        follow: true,
       });
     }
     emitNavProgress();
@@ -139,7 +138,10 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
       return;
     }
     const fromNodeId = nearestNodeAtProgress(station, active.route, progress);
-    rerouteAround(nextOutageStep.connectorId, fromNodeId);
+    const prevElevators = active.route.summary.connectors
+      .filter((c) => c.kind === 'elevator' && c.connectorId)
+      .map((c) => c.connectorId!);
+    rerouteAround(nextOutageStep.connectorId, fromNodeId, prevElevators);
     onAction?.();
     toast(
       locale === 'ja'
@@ -151,19 +153,19 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
   const simulateOffRoute = () => {
     if (!active || !routeSet || arrived) return;
     const s = useApp.getState();
-    const offNode = findOffRouteCandidate(station, active.route, navState.progress, routeSet.toNodeId, s.profile, s.blocked);
+    const offNode = findOffRouteCandidate(station, active.route, navState.progress, routeSet.toNodeId, s.profile);
     if (!offNode) return;
 
     navState.nudgeX = (offNode.x - navState.x) * 0.65;
     navState.nudgeY = (offNode.y - navState.y) * 0.65;
     useApp.setState({ playing: false, navOverview: false });
     onAction?.();
-    engineRef.current?.flyTo({ x: navState.x + navState.nudgeX, y: navState.y + navState.nudgeY, zM: navState.z });
+    knzRuntime.flyTo({ east: navState.x + navState.nudgeX, north: navState.y + navState.nudgeY });
     toast(t('offRouteDetecting'));
 
     scheduleOffRoute(reduced ? 120 : 520, () => {
       if (useApp.getState().mode !== 'nav') return;
-      rerouteFromNode(offNode.id);
+      rerouteFromNode(offNode.id, offNode);
       toast(t('offRouteRecalculated'));
     });
   };
@@ -210,8 +212,8 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
             variant="soft"
             onClick={() => {
               resetHere();
-              const def = station.graph.nodes.find((n) => n.id === station.hereNodeId);
-              if (def) engineRef.current?.flyTo({ x: def.x, y: def.y, zM: def.z });
+              const def = station.nodeCoords[station.hereNodeId];
+              if (def) knzRuntime.flyTo({ east: def.x, north: def.y });
               onAction?.();
               toast(t('startPointResetToast'));
             }}

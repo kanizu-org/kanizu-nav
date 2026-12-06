@@ -296,8 +296,6 @@ export function hydrateStationLockers(
   overrides?: ReadonlyMap<string, LockerInfo>,
   provider: LockerTelemetryProvider = defaultLockerTelemetryProvider,
 ): Station {
-  if (station.meta.source === 'synthetic') return station;
-
   let changed = false;
   const nextPois = station.pois.map((poi) => {
     if (poi.category !== 'locker' || poi.counter) return poi;

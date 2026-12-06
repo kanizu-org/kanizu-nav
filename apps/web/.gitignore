@@ -1,0 +1,2 @@
+# Generated wasm-pack outputs & synthetic .knznav fixture (built by `npm run build:wasm`)
+public/wasm/

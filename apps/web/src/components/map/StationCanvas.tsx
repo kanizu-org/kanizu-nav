@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { toast } from 'sonner';
-import { buildSyntheticScene } from '../../scene/buildSynthetic.ts';
-import { StationEngine, type PickResult, type RoutePt } from '../../scene/engine.ts';
-import { engineRef } from '../../scene/engineRef.ts';
-import { floorOf, ROUTE_COLOR, useActiveRoute, useCategoryResults } from '../../state/derived.ts';
+import { useT } from '../../i18n/index.ts';
+import { STR } from '../../i18n/strings.ts';
+import { useReducedMotion } from '../../lib/useReducedMotion.ts';
+import { floorOf, useActiveRoute, useCategoryResults } from '../../state/derived.ts';
 import {
   demoWalkSpeedMps,
   emitNavProgress,
@@ -14,24 +14,41 @@ import {
   stepIndexAtProgress,
 } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
-import { useReducedMotion } from '../../lib/useReducedMotion.ts';
-import { useT } from '../../i18n/index.ts';
-import { STR } from '../../i18n/strings.ts';
+import { knzRuntime, type ObstacleRect } from '../../wasm/runtime.ts';
+import type { RustPickHit } from '../../wasm/types.ts';
 
-const WIDE = '(min-width: 768px)';
+const SLOP = 8;
+const TILT_PER_PT = 0.006;
+const wrapAngle = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 
-/** Resolve a tap on the model to the same POI id that search and the lists use. */
-function handlePick(hit: PickResult | null) {
+function measureObstacles(host: HTMLElement): ObstacleRect[] {
+  const frame = host.getBoundingClientRect();
+  if (frame.width < 1 || frame.height < 1) return [];
+  const rects: ObstacleRect[] = [];
+  for (const el of document.querySelectorAll<HTMLElement>('[data-sn-obstacle]')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1 || r.right <= frame.left || r.left >= frame.right) continue;
+    const x = Math.max(0, r.left - frame.left);
+    const y = Math.max(0, r.top - frame.top);
+    const w = Math.min(frame.width - x, r.right - frame.left - x);
+    const h = Math.min(frame.height - y, r.bottom - frame.top - y);
+    if (w >= 1 && h >= 1) rects.push({ x, y, w, h });
+    if (rects.length >= 8) break;
+  }
+  return rects;
+}
+
+/** Resolve a tap picked by `KnzMap` (`map.pick`) to the app's selection or map-pick action. */
+function handlePick(hit: RustPickHit | null) {
   const s = useApp.getState();
   if (s.mode === 'nav' && !s.mapPick) return;
   const { station } = s;
 
-  // Map-pick mode: resolve either a tapped POI or the nearest walkable node on the tapped floor.
   if (s.mapPick) {
     const target = s.mapPick;
     const msg = STR[target === 'teleport' ? 'teleportedToast' : target === 'from' ? 'originSetToast' : 'destSetToast'][s.locale];
-    if (hit?.unitId) {
-      const poi = station.pois.find((p) => p.unitId === hit.unitId || p.id === hit.unitId);
+    if (hit?.poi_id) {
+      const poi = station.pois.find((p) => p.id === hit.poi_id);
       if (poi) {
         s.selectPoi(poi.id);
         toast(msg);
@@ -39,41 +56,53 @@ function handlePick(hit: PickResult | null) {
       }
     }
     if (hit) {
-      const lvl = hit.levelId ?? s.activeLevel;
-      let bestNode = station.graph.nodes.find((n) => n.levelId === lvl) ?? station.graph.nodes[0];
-      let bestD = Infinity;
-      for (const n of station.graph.nodes) {
-        if (n.levelId !== lvl) continue;
-        const d = Math.hypot(n.x - hit.x, n.y - hit.y);
-        if (d < bestD) {
-          bestD = d;
-          bestNode = n;
+      const canonLevel = station.levelAlias[hit.level_id] ?? hit.level_id;
+      const [x, y, z] = hit.enu;
+      if (target === 'teleport') {
+        const pinned = knzRuntime.pinPosition({ x, y, level_id: hit.level_id });
+        const nodeId = pinned?.estimate?.node_id;
+        if (nodeId != null) {
+          const est = pinned!.estimate!;
+          s.teleportHere(nodeId, {
+            id: nodeId,
+            x: est.xyz[0],
+            y: est.xyz[1],
+            z: est.xyz[2],
+            levelId: station.levelAlias[est.level_id] ?? est.level_id,
+          });
+          toast(msg);
+          return;
         }
       }
-      if (bestNode) {
-        s.resolveMapPoint({ nodeId: bestNode.id, levelId: bestNode.levelId, x: bestNode.x, y: bestNode.y, z: bestNode.z });
-        toast(msg);
-        return;
-      }
+      // Route endpoint map pin: Rust `route.plan` snaps `{ x, y, level_id }` directly to the walkable graph.
+      s.resolveMapPoint({
+        levelId: canonLevel,
+        x,
+        y,
+        z,
+      });
+      toast(msg);
+      return;
     }
     return;
   }
 
-  if (hit?.unitId) {
-    const poi = station.pois.find((p) => p.unitId === hit.unitId || p.id === hit.unitId);
-    if (poi) return s.selectPoi(poi.id);
-  }
-  if (hit && station.meta.source === 'knznav') {
-    // Packages without per-unit meshes: fall back to the nearest POI on the tapped floor.
-    let best: { id: string; d: number } | null = null;
-    for (const p of station.pois) {
-      if (hit.levelId && p.levelId !== hit.levelId) continue;
-      const d = Math.hypot(p.x - hit.x, p.y - hit.y);
-      if (d < 6 && (!best || d < best.d)) best = { id: p.id, d };
+  if (hit?.poi_id) {
+    const poi = station.pois.find((p) => p.id === hit.poi_id);
+    if (poi) {
+      s.selectPoi(poi.id);
+      return;
     }
-    if (best) return s.selectPoi(best.id);
   }
-  if (hit?.levelId && hit.levelId !== s.activeLevel && s.viewMode === '3d') return s.setActiveLevel(hit.levelId);
+
+  if (hit?.level_id && s.viewMode === '3d') {
+    const canonLevel = station.levelAlias[hit.level_id] ?? hit.level_id;
+    if (canonLevel && canonLevel !== s.activeLevel) {
+      s.setActiveLevel(canonLevel);
+      return;
+    }
+  }
+
   // Tapping empty floor steps back out of whatever was open.
   if (s.opsOpen) s.setOpsOpen(false);
   else if (s.mode === 'detail' || s.mode === 'search') s.back();
@@ -86,13 +115,10 @@ export function StationCanvas() {
   const reduced = useReducedMotion();
 
   const station = useApp((s) => s.station);
-  const plan = useApp((s) => s.plan);
-  const packageContent = useApp((s) => s.packageContent);
   const sceneVersion = useApp((s) => s.sceneVersion);
   const viewMode = useApp((s) => s.viewMode);
   const activeLevel = useApp((s) => s.activeLevel);
   const explode = useApp((s) => s.explode);
-  const blocked = useApp((s) => s.blocked);
   const mode = useApp((s) => s.mode);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
   const stepIndex = useApp((s) => s.stepIndex);
@@ -100,191 +126,311 @@ export function StationCanvas() {
   const follow = useApp((s) => s.follow);
   const headingUp = useApp((s) => s.headingUp);
   const navOverview = useApp((s) => s.navOverview);
+  const positionAvailable = useApp((s) => s.positionAvailable);
+  const hereNodeId = useApp((s) => s.hereNodeId);
   const category = useApp((s) => s.category);
   const active = useActiveRoute();
   const results = useCategoryResults();
   const prevNavCam = useRef({ follow: false, navOverview: false, viewMode: '2d' as '2d' | '3d' });
 
-  // Engine lifetime = component lifetime.
-  useEffect(() => {
-    const engine = new StationEngine(hostRef.current!, {
-      onPick: handlePick,
-      onUserMove: () => {
-        const s = useApp.getState();
-        if (s.follow && s.mode === 'nav') s.setFollow(false);
-      },
-      onBearing: (az) => {
-        // Only re-render the compass when the heading changes visibly.
-        const s = useApp.getState();
-        if (Math.abs(s.bearing - az) > 0.01) s.setBearing(az);
-      },
+  // Attach host container, gestures, resize / DPR observer, and visibility lifecycle.
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    knzRuntime.attachContainer(host);
+    knzRuntime.setBearingListener((az) => {
+      const s = useApp.getState();
+      if (Math.abs(s.bearing - az) > 1e-4) s.setBearing(az);
     });
-    engineRef.current = engine;
-    if (import.meta.env.DEV) (window as unknown as { __sn: unknown }).__sn = { store: useApp, engine };
+
+    // ---- pointer / touch / wheel gestures (mirrors crates/knz-ffi/web/harness.js) ----
+    const pointers = new Map<number, { x: number; y: number; button: number; shift: boolean }>();
+    let two: {
+      mode: 'undecided' | 'transform' | 'tilt';
+      startCx: number;
+      startCy: number;
+      startDist: number;
+      startAngle: number;
+      cx: number;
+      cy: number;
+      dist: number;
+      angle: number;
+      sideBySide: boolean;
+    } | null = null;
+    let tap: { x: number; y: number; t: number } | null = null;
+
+    const local = (e: PointerEvent | WheelEvent) => {
+      const r = host.getBoundingClientRect();
+      return { x: e.clientX - r.left, y: e.clientY - r.top };
+    };
+
+    const twoFingerState = () => {
+      const [a, b] = [...pointers.values()];
+      return {
+        cx: (a.x + b.x) / 2,
+        cy: (a.y + b.y) / 2,
+        dist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
+        angle: Math.atan2(b.y - a.y, b.x - a.x),
+        sideBySide: Math.abs(b.y - a.y) < Math.abs(b.x - a.x),
+      };
+    };
+
+    const notifyUserMove = () => {
+      const s = useApp.getState();
+      if (s.follow && s.mode === 'nav') s.setFollow(false);
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      try {
+        host.setPointerCapture(e.pointerId);
+      } catch {
+        /* synthetic event without active pointer */
+      }
+      const p = local(e);
+      pointers.set(e.pointerId, { ...p, button: e.button, shift: e.shiftKey });
+      tap = pointers.size === 1 ? { ...p, t: performance.now() } : null;
+      if (pointers.size === 2) {
+        const s = twoFingerState();
+        two = { mode: 'undecided', startCx: s.cx, startCy: s.cy, startDist: s.dist, startAngle: s.angle, ...s };
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const prev = pointers.get(e.pointerId);
+      if (!prev) return;
+      const p = local(e);
+      const shift = prev.shift || e.shiftKey;
+      pointers.set(e.pointerId, { ...prev, ...p, shift });
+      if (tap && Math.hypot(p.x - tap.x, p.y - tap.y) > SLOP) tap = null;
+
+      if (pointers.size === 1) {
+        const dx = p.x - prev.x;
+        const dy = p.y - prev.y;
+        if (dx === 0 && dy === 0) return;
+        notifyUserMove();
+        if (prev.button === 2 || shift) {
+          knzRuntime.gesture(p.x, p.y, 0, 0, 1, dx * 0.008, -dy * TILT_PER_PT);
+        } else {
+          knzRuntime.gesture(p.x, p.y, dx, dy, 1, 0, 0);
+        }
+      } else if (pointers.size === 2 && two) {
+        const s = twoFingerState();
+        if (two.mode === 'undecided') {
+          const dx = s.cx - two.startCx;
+          const dy = s.cy - two.startCy;
+          const pinched = Math.abs(Math.log(s.dist / two.startDist)) > 0.08;
+          const twisted = Math.abs(wrapAngle(s.angle - two.startAngle)) > 0.12;
+          if (Math.abs(dy) > SLOP && Math.abs(dy) > 2 * Math.abs(dx) && !pinched && !twisted && s.sideBySide) {
+            two.mode = 'tilt';
+          } else if (pinched || twisted || Math.hypot(dx, dy) > SLOP) {
+            two.mode = 'transform';
+          }
+        }
+        if (two.mode === 'transform') {
+          notifyUserMove();
+          knzRuntime.gesture(
+            s.cx,
+            s.cy,
+            s.cx - two.cx,
+            s.cy - two.cy,
+            Math.min(2, Math.max(0.5, s.dist / two.dist)),
+            wrapAngle(s.angle - two.angle),
+            0,
+          );
+        } else if (two.mode === 'tilt') {
+          notifyUserMove();
+          knzRuntime.gesture(s.cx, s.cy, 0, 0, 1, 0, -(s.cy - two.cy) * TILT_PER_PT);
+        }
+        Object.assign(two, s);
+      }
+    };
+
+    const onPointerLift = (e: PointerEvent) => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.delete(e.pointerId);
+      if (pointers.size < 2) two = null;
+      if (tap && e.type === 'pointerup' && performance.now() - tap.t < 350 && knzRuntime.hasSession()) {
+        const s = useApp.getState();
+        if (s.mode !== 'nav' || s.mapPick) {
+          const hit = knzRuntime.pick(tap.x, tap.y, s.mode !== 'nav' && !s.mapPick);
+          handlePick(hit);
+        }
+      }
+      tap = null;
+    };
+
+    const onContextMenu = (e: MouseEvent) => e.preventDefault();
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const p = local(e);
+      knzRuntime.gesture(p.x, p.y, 0, 0, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), 0, 0);
+    };
+
+    host.addEventListener('pointerdown', onPointerDown);
+    host.addEventListener('pointermove', onPointerMove);
+    host.addEventListener('pointerup', onPointerLift);
+    host.addEventListener('pointercancel', onPointerLift);
+    host.addEventListener('contextmenu', onContextMenu);
+    host.addEventListener('wheel', onWheel, { passive: false });
+
+    // Viewport resize + DPR watch + obstacle sync
+    const syncLayout = () => {
+      knzRuntime.applyViewport();
+      knzRuntime.setObstacles(measureObstacles(host));
+    };
+    const ro = new ResizeObserver(syncLayout);
+    ro.observe(host);
+
+    let dprAbort = new AbortController();
+    const watchDpr = () => {
+      dprAbort.abort();
+      dprAbort = new AbortController();
+      matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`).addEventListener(
+        'change',
+        () => {
+          syncLayout();
+          watchDpr();
+        },
+        { once: true, signal: dprAbort.signal },
+      );
+    };
+    watchDpr();
+
+    const onVisibility = () => knzRuntime.setSuspended(document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('sn:sheet-settle', syncLayout);
+
     return () => {
-      engineRef.current = null;
-      engine.dispose();
+      host.removeEventListener('pointerdown', onPointerDown);
+      host.removeEventListener('pointermove', onPointerMove);
+      host.removeEventListener('pointerup', onPointerLift);
+      host.removeEventListener('pointercancel', onPointerLift);
+      host.removeEventListener('contextmenu', onContextMenu);
+      host.removeEventListener('wheel', onWheel);
+      ro.disconnect();
+      dprAbort.abort();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('sn:sheet-settle', syncLayout);
+      knzRuntime.setBearingListener(null);
+      knzRuntime.detachContainer(host);
     };
   }, []);
 
-  useEffect(() => engineRef.current?.setReducedMotion(reduced), [reduced]);
-
-  // Geometry: the synthetic builder or a loaded package — same contract either way.
+  // Re-sync floating chrome obstacles whenever UI mode or package changes.
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const s = useApp.getState();
-    const content = packageContent ?? (plan ? buildSyntheticScene(station, plan) : null);
-    if (!content) return;
-    engine.setContent(content, station.floors, s.activeLevel);
-    const here = station.graph.nodes.find((n) => n.id === station.hereNodeId);
-    const [x0, n0, x1, n1] = content.bounds;
-    if (window.matchMedia(WIDE).matches) {
-      // A wide window has room for the whole station: frame it, and keep it framed through
-      // 2D/3D switches and sidebar changes until the traveller moves the map themselves.
-      const zs = station.floors.map((f) => f.zM);
-      const corners = [Math.min(...zs), Math.max(...zs)].flatMap((z) => [x0, x1].flatMap((x) => [n0, n1].map((y) => ({ x, y, z }))));
-      engine.frame3(corners, { minSpan: 62, margin: 40, followLevel: true });
-    } else {
-      // A phone opens on where you are standing.
-      engine.flyTo({
-        x: here?.x ?? (x0 + x1) / 2,
-        y: here?.y ?? (n0 + n1) / 2,
-        zM: floorOf(station, s.activeLevel)?.zM ?? 0,
-        span: Math.min(150, Math.max(x1 - x0, n1 - n0) * 1.2),
-      });
-    }
-    // station/plan/packageContent always change together with sceneVersion
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sceneVersion]);
+    const host = hostRef.current;
+    if (!host || !knzRuntime.hasSession()) return;
+    const id = requestAnimationFrame(() => {
+      knzRuntime.setObstacles(measureObstacles(host));
+    });
+    return () => cancelAnimationFrame(id);
+  }, [mode, sceneVersion, viewMode]);
+
+  useEffect(() => {
+    knzRuntime.setReducedMotion(reduced);
+  }, [reduced, sceneVersion]);
 
   useLayoutEffect(() => {
-    engineRef.current?.setMode(viewMode);
-    engineRef.current?.setExplode(viewMode === '3d' ? explode : 1);
-    engineRef.current?.setActiveLevel(activeLevel);
-  }, [viewMode, explode, activeLevel]);
-  useEffect(() => engineRef.current?.setMode(viewMode), [viewMode]);
-  useEffect(() => engineRef.current?.setActiveLevel(activeLevel), [activeLevel, sceneVersion]);
-  useEffect(() => engineRef.current?.setExplode(viewMode === '3d' ? explode : 1), [explode, viewMode]);
-  useEffect(() => engineRef.current?.setBlocked(blocked), [blocked, sceneVersion]);
+    if (!knzRuntime.hasSession()) return;
+    knzRuntime.setMode(viewMode);
+    knzRuntime.setExplode(viewMode === '3d' ? explode : 1);
+    if (activeLevel) knzRuntime.setFloor(activeLevel);
+  }, [viewMode, explode, activeLevel, sceneVersion]);
 
-  // Restrict visible 3D floors to the route's traversed stack during Route Overview
-  // (or active-navigation Overview), unless the user manually inspects a floor outside the route.
+  // Keep Rust PositionEngine in sync with positionAvailable and hereNodeId when not actively walking.
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    if ((mode === 'route' || (mode === 'nav' && navOverview)) && viewMode === '3d' && active) {
-      const levels = active.route.summary.levels;
-      if (levels.length > 0 && levels.includes(activeLevel)) {
-        engine.setVisibleFloors(levels);
-        return;
-      }
+    if (!knzRuntime.hasSession() || mode === 'nav') return;
+    if (!positionAvailable) {
+      knzRuntime.resetPosition();
+    } else if (hereNodeId) {
+      knzRuntime.pinPosition({ node_id: hereNodeId });
     }
-    engine.setVisibleFloors(null);
-  }, [mode, navOverview, viewMode, active, activeLevel, sceneVersion]);
+  }, [positionAvailable, hereNodeId, mode, sceneVersion]);
 
-  // Selection highlight on the model.
+  // Selection highlight & focus on the map.
   useEffect(() => {
-    const poi = selectedPoiId && (mode === 'detail' || mode === 'route') ? station.pois.find((p) => p.id === selectedPoiId) : null;
-    engineRef.current?.setSelectedUnit(poi?.unitId ?? null);
+    if (!knzRuntime.hasSession()) return;
+    if (mode === 'detail' && selectedPoiId) {
+      knzRuntime.focusPoi(selectedPoiId, true);
+    } else if (mode === 'route' && selectedPoiId) {
+      // Keep destination highlighted without overriding route framing.
+      const poi = station.pois.find((p) => p.id === selectedPoiId);
+      if (!poi) knzRuntime.clearSelection();
+    } else {
+      knzRuntime.clearSelection();
+    }
   }, [selectedPoiId, mode, station, sceneVersion]);
 
-  // Route ribbon.
+  // Category: jump to a floor that has results and frame the station so results are visible.
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    if (!active) {
-      engine.setRoute(null);
-      navState.active = false;
-      return;
-    }
-    const { route, tone } = active;
-    const pts: RoutePt[] = route.points.map((p, i) => {
-      const hop = route.path.hops[p.hop];
-      return { x: p.x, y: p.y, z: p.z, d: route.cumulative[i], la: hop.from.levelId, lb: hop.to.levelId };
-    });
-    engine.setRoute(pts, ROUTE_COLOR[tone]);
-    engine.setRouteProgress(-1);
-  }, [active, sceneVersion]);
-
-  /* ─────────────────────────── camera direction ─────────────────────────── */
-
-  // Detail: glide to the place.
-  useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine || mode !== 'detail' || !selectedPoiId) return;
-    const poi = station.pois.find((p) => p.id === selectedPoiId);
-    if (!poi) return;
-    engine.flyTo({ x: poi.x, y: poi.y, zM: floorOf(station, poi.levelId)?.zM ?? poi.z, span: Math.min(Math.max(engine.getSpan(), 46), 78) });
-  }, [mode, selectedPoiId, station]);
-
-  // Category: frame what the list shows on this floor; hop to the nearest floor that has any.
-  useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine || mode !== 'category' || !results.length) return;
+    if (!knzRuntime.hasSession() || mode !== 'category' || !results.length) return;
     const s = useApp.getState();
     let level = s.activeLevel;
     if (!results.some((p) => p.levelId === level)) {
       level = results[0].levelId;
       s.setActiveLevel(level);
     }
-    const z = floorOf(station, level)?.zM ?? 0;
-    engine.frame3(
-      results.filter((p) => p.levelId === level).map((p) => ({ x: p.x, y: p.y, z })),
-      { minSpan: 70, margin: 64 },
-    );
-    // Re-frame when the category or its filters change, not on every floor switch.
+    const onLevel = results.filter((p) => p.levelId === level);
+    if (onLevel.length === 1) {
+      knzRuntime.focusPoi(onLevel[0].id, false);
+    } else if (onLevel.length > 1) {
+      const xs = onLevel.map((p) => p.x);
+      const ys = onLevel.map((p) => p.y);
+      const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+      const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+      const span = Math.max(70, Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 1.4);
+      knzRuntime.flyTo({ east: cx, north: cy, span_m: span });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, category, results]);
 
-  // Route overview: whole journey in frame (3D exploded full-route stack or 2D plan),
-  // used both in Route Preview and when tapping Overview (全体) during active navigation.
+  // Route overview: frame the active route in Rust `KnzMap` (`map.frame_route`).
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine || !active || !(mode === 'route' || (mode === 'nav' && navOverview))) return;
+    if (!knzRuntime.hasSession() || !active || !(mode === 'route' || (mode === 'nav' && navOverview))) return;
     const s = useApp.getState();
     const { route } = active;
     const levels = route.summary.levels;
     if (s.viewMode === '3d') {
-      // Show every floor the route traverses and focus its highest floor so the full 3D ribbon climbs cleanly.
       const highest = [...levels].sort((a, b) => (floorOf(station, b)?.zM ?? 0) - (floorOf(station, a)?.zM ?? 0))[0];
-      if (highest) s.setActiveLevel(highest);
-      engine.setVisibleFloors(levels);
-      if (mode === 'nav') engine.resetNorth();
-      engine.fitRoute(route.points, { minSpan: 56, margin: 48 });
+      if (highest && highest !== s.activeLevel) s.setActiveLevel(highest);
     } else {
       const level =
         mode === 'nav' && navState.placed
           ? levelAtProgress(route, navState.progress, '2d', (id) => floorOf(station, id)?.zM ?? 0)
-          : route.steps[0].levelId;
-      if (level) s.setActiveLevel(level);
-      engine.setVisibleFloors(null);
-      if (mode === 'nav') engine.resetNorth();
-      const z = floorOf(station, level || s.activeLevel)?.zM ?? 0;
-      engine.fitRoute(
-        route.points.map((p) => ({ x: p.x, y: p.y, z })),
-        { minSpan: 60, margin: 48 },
-      );
+          : route.steps[0]?.levelId;
+      if (level && level !== s.activeLevel) s.setActiveLevel(level);
     }
+    if (mode === 'nav') knzRuntime.resetNorth(s.viewMode);
+    knzRuntime.frameRoute();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, navOverview, active, viewMode]);
+  }, [mode, navOverview, active, viewMode, sceneVersion]);
 
-  // Guidance runtime: advances Demo Walk at 1×/2×/4×, auto-switches floors, steers 3D Heading-Up camera,
-  // and emits ~4 Hz progress updates for the live remaining metres / ETA / progress bar.
+  // Clear Rust route synchronously when leaving route/nav mode so `routeEpoch` bumps
+  // before any subsequent re-entry can read `routeMemo`.
+  useLayoutEffect(() => {
+    if (!knzRuntime.hasSession()) return;
+    if (mode !== 'route' && mode !== 'nav') {
+      knzRuntime.clearRoute();
+    }
+  }, [mode, sceneVersion]);
+
+  // Guidance runtime: drives Demo Walk at 1×/2×/4× through Rust `position.scrub`,
+  // auto-switches floors, steers 3D Heading-Up camera via `map.fly_to({ follow: true })`,
+  // and emits ~4 Hz progress updates for the live HUD progress bar.
   useEffect(() => {
-    if (mode !== 'nav' || !active) {
+    if (mode !== 'nav' || !active || !knzRuntime.hasSession()) {
       navState.active = false;
       navState.easeTarget = null;
       navState.nudgeX = 0;
       navState.nudgeY = 0;
-      engineRef.current?.setRouteProgress(-1);
       emitNavProgress();
       return;
     }
+
     const { route } = active;
     const total = route.cumulative[route.cumulative.length - 1] ?? 0;
     navState.total = total;
-    // A new route (first start or a reroute) always begins where the traveller stands.
     Object.assign(navState, {
       active: true,
       progress: 0,
@@ -296,39 +442,37 @@ export function StationCanvas() {
     });
     pointAt(route, 0, navState);
     navState.placed = true;
+
+    knzRuntime.scrubPosition({ progress_m: 0 });
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
     const initState = useApp.getState();
     const startLevel = levelAtProgress(route, 0, initState.viewMode, zOf);
     if (startLevel && startLevel !== initState.activeLevel) {
       initState.setActiveLevel(startLevel);
     }
-    const initEngine = engineRef.current;
-    if (initEngine) {
-      initEngine.setRouteProgress(0);
-      if (initState.follow && !initState.navOverview) {
-        const useHeadingAz = initState.viewMode === '3d' && initState.headingUp && navState.hasHeading && !reduced;
-        const lookAhead = useHeadingAz ? 6 : 0;
-        initEngine.flyTo({
-          x: navState.x + Math.cos(navState.heading) * lookAhead,
-          y: navState.y + Math.sin(navState.heading) * lookAhead,
-          zM: navState.z,
-          span: initState.viewMode === '3d' ? 62 : 50,
-          ...(useHeadingAz ? { az: headingToCameraAzimuth(navState.heading) } : {}),
-        });
-      }
+    if (initState.follow && !initState.navOverview) {
+      const useHeadingAz = initState.viewMode === '3d' && initState.headingUp && navState.hasHeading && !reduced;
+      const lookAhead = useHeadingAz ? 6 : 0;
+      knzRuntime.flyTo({
+        east: navState.x + Math.cos(navState.heading) * lookAhead,
+        north: navState.y + Math.sin(navState.heading) * lookAhead,
+        span_m: initState.viewMode === '3d' ? 62 : 50,
+        ...(useHeadingAz ? { azimuth_rad: headingToCameraAzimuth(navState.heading) } : {}),
+        follow: true,
+      });
     }
     emitNavProgress();
 
     let raf = 0;
     let last = performance.now();
     let lastEmit = last;
+    let lastScrub = last;
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
+      if (!knzRuntime.hasSession()) return;
       const s = useApp.getState();
-      const engine = engineRef.current;
-      if (!engine) return;
       const before = navState.progress;
       let forceEmit = false;
 
@@ -364,9 +508,14 @@ export function StationCanvas() {
       if (navState.progress === before && navState.placed && !forceEmit) return;
       pointAt(route, navState.progress, navState);
       navState.placed = true;
-      engine.setRouteProgress(navState.progress);
 
-      if (forceEmit || now - lastEmit >= 240) {
+      // Feed progress into Rust KnzSession (throttled to ~20 Hz or on step boundary).
+      if (forceEmit || now - lastScrub >= 50) {
+        lastScrub = now;
+        knzRuntime.scrubPosition({ progress_m: navState.progress });
+      }
+
+      if (forceEmit || now - lastEmit >= 200) {
         lastEmit = now;
         emitNavProgress();
       }
@@ -374,14 +523,14 @@ export function StationCanvas() {
       if (s.playing && s.follow && !s.navOverview) {
         if (s.viewMode === '3d' && s.headingUp && navState.hasHeading && !reduced) {
           const lookAhead = 6;
-          engine.flyTo({
-            x: navState.x + Math.cos(navState.heading) * lookAhead,
-            y: navState.y + Math.sin(navState.heading) * lookAhead,
-            zM: navState.z,
-            az: headingToCameraAzimuth(navState.heading),
+          knzRuntime.flyTo({
+            east: navState.x + Math.cos(navState.heading) * lookAhead,
+            north: navState.y + Math.sin(navState.heading) * lookAhead,
+            azimuth_rad: headingToCameraAzimuth(navState.heading),
+            follow: true,
           });
         } else {
-          engine.flyTo({ x: navState.x, y: navState.y, zM: navState.z });
+          knzRuntime.flyTo({ east: navState.x, north: navState.y, follow: true });
         }
       }
     };
@@ -389,15 +538,12 @@ export function StationCanvas() {
     return () => cancelAnimationFrame(raf);
   }, [mode, active, reduced, station]);
 
-  // Guidance re-centre / Overview exit / Heading-up toggle: restores the traveller's actual floor
-  // (`levelAtProgress`) and flies smoothly back to the blue dot (whether walking or paused).
+  // Guidance re-centre / Overview exit / Heading-up toggle.
   useEffect(() => {
     const prev = prevNavCam.current;
     prevNavCam.current = { follow, navOverview, viewMode };
-    const engine = engineRef.current;
-    if (!engine || mode !== 'nav' || !active || !follow || navOverview) return;
+    if (!knzRuntime.hasSession() || mode !== 'nav' || !active || !follow || navOverview) return;
     if (!navState.active || !navState.placed || navState.easeTarget != null) return;
-    // Tapping the Compass button turns off headingUp while already following; leave resetNorth's azimuth alone.
     if (prev.follow && !prev.navOverview && !headingUp && prev.viewMode === viewMode) return;
     const s = useApp.getState();
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
@@ -407,20 +553,19 @@ export function StationCanvas() {
     }
     const useHeadingAz = s.viewMode === '3d' && headingUp && navState.hasHeading && !reduced;
     const lookAhead = useHeadingAz ? 6 : 0;
-    engine.flyTo({
-      x: navState.x + Math.cos(navState.heading) * lookAhead,
-      y: navState.y + Math.sin(navState.heading) * lookAhead,
-      zM: navState.z,
-      span: s.viewMode === '3d' ? 62 : 50,
-      ...(useHeadingAz ? { az: headingToCameraAzimuth(navState.heading) } : {}),
+    knzRuntime.flyTo({
+      east: navState.x + Math.cos(navState.heading) * lookAhead,
+      north: navState.y + Math.sin(navState.heading) * lookAhead,
+      span_m: s.viewMode === '3d' ? 62 : 50,
+      ...(useHeadingAz ? { azimuth_rad: headingToCameraAzimuth(navState.heading) } : {}),
+      follow: true,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, active, follow, headingUp, navOverview, viewMode, reduced]);
 
-  // Step-list jump while paused: focus the selected step's floor and frame its stretch.
+  // Step-list jump while paused: focus the selected step's floor and fly to it.
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine || mode !== 'nav' || !active || playing || navOverview || navState.easeTarget == null) return;
+    if (!knzRuntime.hasSession() || mode !== 'nav' || !active || playing || navOverview || navState.easeTarget == null) return;
     const s = useApp.getState();
     const { route } = active;
     const step = route.steps[Math.min(stepIndex, route.steps.length - 1)];
@@ -432,16 +577,13 @@ export function StationCanvas() {
     if (!follow) return;
     const [a, b] = step.ptRange;
     const pts = route.points.slice(a, b + 1);
-    if (step.kind === 'arrive' || pts.length < 2) {
-      const p = route.points[b] ?? pts[0] ?? route.points[0];
-      if (p) engine.flyTo({ x: p.x, y: p.y, zM: p.z, span: s.viewMode === '3d' ? 68 : 52 });
-    } else if (s.viewMode === '3d') {
-      engine.frame3(pts, { minSpan: 76, margin: 72 });
-    } else {
-      engine.frame3(
-        pts.map((p) => ({ x: p.x, y: p.y, z: zOf(step.levelId) })),
-        { minSpan: 60, margin: 72 },
-      );
+    if (pts.length > 0) {
+      const xs = pts.map((p) => p.x);
+      const ys = pts.map((p) => p.y);
+      const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+      const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+      const span = Math.max(s.viewMode === '3d' ? 68 : 52, Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 1.5);
+      knzRuntime.flyTo({ east: cx, north: cy, span_m: span });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, active, stepIndex, follow, playing, navOverview, viewMode, reduced]);

@@ -1,11 +1,8 @@
 /**
- * Clean-room Store Pages data model, synthetic demo fixtures (桜町中央駅 only),
+ * Clean-room Store Pages data model, synthetic demo fixtures,
  * and optional dev-only sidecar loader (`/__demo-stores/<stationId>.json`).
- *
- * All built-in entries belong strictly to the synthetic station `sakuramachi-central`.
  */
 import type { Locale, Poi } from '../domain/types.ts';
-import { seededUuid } from './uuid.ts';
 
 export interface StoreProfile {
   poi_id: string;
@@ -299,85 +296,99 @@ const HERO_TSUKINO_WAGASHI = svgUri(`
 `);
 
 /**
- * Clean-room synthetic Store Profiles for `sakuramachi-central` (`apps/web/src/data/sakuramachi.ts`).
+ * Clean-room synthetic Store Profiles for the built-in `synthetic-interchange` fixture.
  * Enables Store Pages to be demonstrated and tested without any `local-data/` sidecar.
  */
 export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
   {
-    poi_id: seededUuid('poi/cafe-todaisha'),
-    match_names: ['珈琲 灯台舎', 'Todaisha Coffee', '灯台舎'],
-    display_name_ja: '珈琲 灯台舎',
-    display_name_en: 'Todaisha Coffee',
+    poi_id: 'poi-cafe',
+    match_names: ['カフェ そら', 'Cafe Sora'],
+    display_name_ja: 'カフェ そら',
+    display_name_en: 'Cafe Sora',
     category_badge: 'Cafe & Roastery',
     category_badge_ja: '自家焙煎カフェ',
     hero_image: HERO_TODAISHA_COFFEE,
-    floor_label: '1F',
-    building_label: 'North Concourse',
-    building_label_ja: '北口コンコース',
+    floor_label: '2F',
+    building_label: 'Shopping Gallery',
+    building_label_ja: '2階 ギャラリー',
     hours: '06:30–21:30',
     description_ja:
-      '北口コンコースの自然光が差し込む自家焙煎コーヒースタンド。1杯ずつ丁寧に抽出するハンドドリップと季節の焼き菓子を用意しています。電源つきのカウンター席と、ベビーカーや車いすのまま利用できる段差のないテーブル席を備えています。',
+      '2階ギャラリーの自然光が差し込む自家焙煎コーヒースタンド。1杯ずつ丁寧に抽出するハンドドリップと季節の焼き菓子を用意しています。電源つきのカウンター席と、ベビーカーや車いすのまま利用できる段差のないテーブル席を備えています。',
     description_en:
-      'A sunlit house-roast coffee bar on the north concourse serving hand-poured single-origin brews and seasonal bakes. Features powered counter seats and wide, step-free tables built for strollers and wheelchairs.',
+      'A sunlit house-roast coffee bar in the 2F gallery serving hand-poured single-origin brews and seasonal bakes. Features powered counter seats and wide, step-free tables built for strollers and wheelchairs.',
     tags: ['Step-free', 'Wi-Fi', 'Transit IC', 'Takeout', 'Power outlets'],
   },
   {
-    poi_id: seededUuid('poi/bento-orizume'),
-    match_names: ['駅弁 桜町折詰堂', 'Orizumedo Ekiben', '桜町折詰堂'],
-    display_name_ja: '駅弁 桜町折詰堂',
-    display_name_en: 'Orizumedo Ekiben',
-    category_badge: 'Ekiben & Deli',
-    category_badge_ja: '駅弁・折詰',
+    poi_id: 'poi-bakery',
+    match_names: ['ぱんや', 'Panya Bakery'],
+    display_name_ja: 'ぱんや',
+    display_name_en: 'Panya Bakery',
+    category_badge: 'Bakery & Cafe',
+    category_badge_ja: 'ベーカリー',
     hero_image: HERO_ORIZUME_EKIBEN,
-    floor_label: '1F',
-    building_label: 'North Concourse East',
-    building_label_ja: '北口コンコース東',
-    hours: '06:00–21:00',
-    description_ja:
-      '旬の地元食材を詰めた折詰弁当が毎朝30種ならぶ駅弁専門店。特急列車での移動や手土産に喜ばれる季節限定の二段重や、温かい出汁と楽しめる特製むすびも人気です。',
-    description_en:
-      'A specialty ekiben shop stocking thirty seasonal boxed lunches each morning using regional ingredients. Known for limited two-tier cedar boxes tailored for express train journeys.',
-    tags: ['Takeout', 'Transit IC', 'Step-free', 'Tax-free'],
-  },
-  {
-    poi_id: seededUuid('poi/cafe-harunire'),
-    match_names: [
-      'ユキヤナギ喫茶室 桜町中央ステーションラウンジ店',
-      'Yukiyanagi Tea Room — Sakuramachi Central Station Lounge',
-      'ユキヤナギ喫茶室',
-    ],
-    display_name_ja: 'ユキヤナギ喫茶室',
-    display_name_en: 'Yukiyanagi Tea Room',
-    category_badge: 'Tea Lounge',
-    category_badge_ja: '喫茶・ラウンジ',
-    hero_image: HERO_YUKIYANAGI_TEA,
-    floor_label: 'M2F',
-    building_label: 'Transfer Mezzanine',
-    building_label_ja: '中2階 のりかえ通路',
-    hours: '07:00–21:00',
-    description_ja:
-      '特急線のりかえ改札の手前、ホームを見下ろす中2階のティールーム。急須で淹れる煎茶と和紅茶、軽食を落ち着いた空間で楽しめます。エレベーター直結で乗り換え前のひと休みに最適です。',
-    description_en:
-      'An airy mezzanine tea room overlooking the platforms just before the Express transfer gate. Serves loose-leaf sencha, Japanese black tea, and light plates with direct elevator access.',
-    tags: ['Step-free', 'Wi-Fi', 'Family', 'Reservations'],
-  },
-  {
-    poi_id: seededUuid('poi/wagashi-tsukino'),
-    match_names: ['和菓子 月乃兎', 'Tsukino-Usagi Wagashi', '月乃兎'],
-    display_name_ja: '和菓子 月乃兎',
-    display_name_en: 'Tsukino-Usagi Wagashi',
-    category_badge: 'Sweets & Gifts',
-    category_badge_ja: '和菓子・おみやげ',
-    hero_image: HERO_TSUKINO_WAGASHI,
     floor_label: 'B1F',
     building_label: 'Underground Concourse',
     building_label_ja: '地下1階 コンコース',
-    hours: '09:30–20:30',
+    hours: '06:30–21:00',
     description_ja:
-      '職人が毎朝仕上げる季節の上生菓子と、日持ちする最中・羊羹の詰め合わせを揃える和菓子処。手提げ袋やのし掛けにも対応し、出張や帰省の手土産選びに立ち寄りやすい一軒です。',
+      '毎朝焼き上げるクロワッサンと季節の惣菜パンが並ぶ駅ナカベーカリー。改札への移動前に手早く買えるテイクアウト専用のレジと交通系IC決済に対応しています。',
     description_en:
-      'An artisanal wagashi shop offering fresh seasonal confections crafted each morning alongside gift-boxed monaka and yokan. Gift wrapping is available for travel and business visits.',
+      'A station bakery serving freshly baked croissants and savory breads every morning. Express takeout lanes accept transit IC cards for quick stops before boarding.',
+    tags: ['Takeout', 'Transit IC', 'Step-free'],
+  },
+  {
+    poi_id: 'poi-curry',
+    match_names: ['カレー', 'Curry House'],
+    display_name_ja: 'カレーハウス',
+    display_name_en: 'Curry House',
+    category_badge: 'Dining',
+    category_badge_ja: 'レストラン',
+    hero_image: HERO_YUKIYANAGI_TEA,
+    floor_label: '2F',
+    building_label: 'East Gallery',
+    building_label_ja: '2階 東ギャラリー',
+    hours: '10:30–22:00',
+    description_ja:
+      'スパイス香る欧風カレーと季節野菜のプレートを手早く楽しめるダイニング。エレベーター直結の段差のない通路からベビーカーのまま入店できます。',
+    description_en:
+      'A quick-service dining room offering aromatic spiced curry and seasonal vegetable plates, directly reachable by elevator with step-free seating.',
+    tags: ['Step-free', 'Wi-Fi', 'Family', 'Transit IC'],
+  },
+  {
+    poi_id: 'poi-sushi',
+    match_names: ['すし', 'Sushi Bar'],
+    display_name_ja: 'すし処',
+    display_name_en: 'Sushi Bar',
+    category_badge: 'Sushi & Washoku',
+    category_badge_ja: '寿司・和食',
+    hero_image: HERO_TSUKINO_WAGASHI,
+    floor_label: '2F',
+    building_label: 'East Gallery',
+    building_label_ja: '2階 東ギャラリー',
+    hours: '11:00–21:30',
+    description_ja:
+      '旬の握りとお持ち帰り折詰を揃えるカウンター中心の寿司店。乗り換えの合間の食事から手土産まで幅広く利用できます。',
+    description_en:
+      'A counter sushi bar serving seasonal nigiri and boxed takeout sets for travelers between connections.',
     tags: ['Tax-free', 'Transit IC', 'Takeout', 'Step-free'],
+  },
+  {
+    poi_id: 'poi-books',
+    match_names: ['ほんや', 'Honya Books'],
+    display_name_ja: 'ほんや',
+    display_name_en: 'Honya Books',
+    category_badge: 'Books & Stationery',
+    category_badge_ja: '書籍・文具',
+    hero_image: HERO_TODAISHA_COFFEE,
+    floor_label: '2F',
+    building_label: 'Shopping Gallery',
+    building_label_ja: '2階 ギャラリー',
+    hours: '08:00–22:00',
+    description_ja:
+      '旅行ガイド・文庫・ビジネス書と筆記具を揃える駅ナカ書店。広い通路で車いすやスーツケースのまま見て回れます。',
+    description_en:
+      'A station bookshop stocking travel guides, paperbacks, and stationery along wide step-free aisles.',
+    tags: ['Step-free', 'Transit IC', 'Tax-free'],
   },
 ];
 

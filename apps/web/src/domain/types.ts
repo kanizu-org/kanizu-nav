@@ -1,16 +1,15 @@
 /**
- * In-memory station model shared by the synthetic fixture and the `.knznav` loader.
+ * In-memory station view-model hydrated from the Rust wasm core (`KnzPackage`).
  *
- * Everything spatial is in the package's local ENU metric frame:
- *   x = east (m), y = north (m), z = up (m, relative to the manifest anchor).
- * The WGS84 → ECEF → ENU conversion happens once, at load time (lib/geo.ts).
+ * All routing, search, guidance, and 3D rendering run in Rust (`KnzSession` + `KnzMap`).
+ * Everything spatial here is in the package's local ENU metric frame (metres).
  */
 
 export type Locale = 'ja' | 'en';
 export type L10n = { ja: string; en: string };
 
 export type LevelId = string;
-export type PoiId = string; // IMDF amenity/unit UUID — the single identity across 2D, 3D, search and routing
+export type PoiId = string;
 
 export interface Floor {
   levelId: LevelId;
@@ -20,47 +19,7 @@ export interface Floor {
   zM: number;
 }
 
-export type NodeKind = 'walk' | 'landing' | 'gate' | 'elevator' | 'entrance' | 'platform';
 export type ConnectorKind = 'stairs' | 'escalator' | 'elevator' | 'ramp' | 'moving_walkway';
-
-export interface NavNode {
-  id: number;
-  x: number;
-  y: number;
-  z: number;
-  levelId: LevelId;
-  kind: NodeKind;
-  unitId?: string;
-}
-
-export interface NavEdge {
-  id: number;
-  from: number;
-  to: number;
-  costM: number;
-  stepFree: boolean;
-  oneWay: boolean;
-  fareGate: boolean;
-  paidZone?: boolean;
-  connector: ConnectorKind | null;
-  /** Clear walking width, when the package records one. Step-free routing needs 0.8 m. */
-  widthM?: number;
-  /** Intermediate [x, y, z] ENU waypoints (stair landings, shaft travel). */
-  via?: [number, number, number][];
-  /** Additive v1.x fields — readers ignore them when absent. */
-  outdoor?: boolean;
-  /** Stable id of the physical connector, e.g. `EV-A`. Outages are keyed on this. */
-  connectorId?: string;
-  /** Display name of a named gate / connector. */
-  name?: L10n;
-  icOnly?: boolean;
-  uturn?: boolean;
-}
-
-export interface NavGraph {
-  nodes: NavNode[];
-  edges: NavEdge[];
-}
 
 export type CategoryId =
   | 'restroom'
@@ -126,8 +85,6 @@ export interface Poi {
   /** Finer label shown under the name ("Cafe", "Bento", "Multipurpose restroom"). */
   kind: L10n;
   name: L10n;
-  /** Hiragana reading + romaji / synonyms used by search only. */
-  search?: string[];
   levelId: LevelId;
   x: number;
   y: number;
@@ -155,26 +112,24 @@ export interface Poi {
   priority: number;
 }
 
-/**
- * A fixed mark on a platform edge that is always worth showing, independent of search
- * or category — today only the door position where a wheelchair user can board unaided.
- */
-export interface EdgeMarker {
-  id: string;
-  kind: 'wheelchair-door';
-  levelId: LevelId;
-  x: number;
-  y: number;
-  z: number;
-  name: L10n;
-  lineId?: string;
-}
-
 export interface Line {
   id: string;
   name: L10n;
   color: string;
   symbol: string;
+}
+
+export interface ElevatorAsset {
+  assetId: string;
+  serves: LevelId[];
+}
+
+export interface NodeCoord {
+  id: number;
+  x: number;
+  y: number;
+  z: number;
+  levelId: LevelId;
 }
 
 export interface StationMeta {
@@ -188,11 +143,15 @@ export interface StationMeta {
 
 export interface Station {
   meta: StationMeta;
-  floors: Floor[]; // sorted by ordinal ascending
-  graph: NavGraph;
+  floors: Floor[]; // sorted by zM / ordinal ascending (one per distinct storey)
   pois: Poi[];
   lines: Line[];
-  edgeMarkers?: EdgeMarker[];
+  elevators: ElevatorAsset[];
+  counts: { nodes: number; edges: number; pois: number };
+  /** Maps any raw package level_id (e.g. an annex sharing a floor mesh) to its canonical floor levelId. */
+  levelAlias: Record<string, LevelId>;
+  /** Known node coordinates (POIs, quick-picks, entrance) for camera targeting. */
+  nodeCoords: Record<number, NodeCoord>;
   /** Node the simulated "you are here" dot starts on. */
   hereNodeId: number;
   defaultLevelId: LevelId;

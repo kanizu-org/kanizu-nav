@@ -1,12 +1,11 @@
 import { create } from 'zustand';
 import { defaultLockerTelemetryProvider, hydrateStationLockers } from '../data/lockerTelemetry.ts';
-import { sakuramachiCentral } from '../data/sakuramachi.ts';
-import type { StationPlan } from '../data/plan.ts';
 import { fetchStoreSidecar, resolveHeroImageUrl, SYNTHETIC_STORE_PROFILES, type StoreProfile } from '../data/storePages.ts';
-import type { CategoryId, Locale, LockerSize, PoiId, RouteProfile, Station } from '../domain/types.ts';
+import type { CategoryId, Locale, LockerSize, NodeCoord, PoiId, RouteProfile, Station } from '../domain/types.ts';
 import type { DemoBundleEntry } from '../knznav/open.ts';
-import type { SceneContent } from '../scene/content.ts';
-import type { ViewMode } from '../scene/engine.ts';
+import { knzRuntime } from '../wasm/runtime.ts';
+import { emptyStation } from '../wasm/stationAdapter.ts';
+import type { ViewMode } from '../wasm/types.ts';
 import { cancelPendingOffRoute, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
@@ -41,7 +40,6 @@ const persist = (key: string, value: unknown) => {
   }
 };
 
-const fixture = sakuramachiCentral();
 const urlParams = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
 const urlLang = urlParams?.get('lang') ?? null;
 const urlStyle = urlParams?.get('style') ?? null;
@@ -53,7 +51,7 @@ const initialStylePreset = (): StylePreset => {
 };
 
 export interface MapPin {
-  nodeId: number;
+  nodeId?: number;
   levelId: string;
   x: number;
   y: number;
@@ -69,13 +67,15 @@ export interface NavEndpointsSnapshot {
   toMapPin: MapPin | null;
 }
 
+export interface RerouteNote {
+  blockedId: string;
+  prevElevators?: string[];
+}
+
 export interface AppState {
   locale: Locale;
   stylePreset: StylePreset;
   station: Station;
-  /** Declarative plan for the synthetic station; null when a package supplies GLBs. */
-  plan: StationPlan | null;
-  packageContent: SceneContent | null;
   storeProfiles: StoreProfile[];
   sceneVersion: number;
   loadingPackage: boolean;
@@ -137,7 +137,7 @@ export interface AppState {
 
   blocked: string[];
   /** Set when an outage changed the route under the user. */
-  rerouteNote: { blockedId: string } | null;
+  rerouteNote: RerouteNote | null;
   saved: PoiId[];
   savedNames: Record<PoiId, string>;
   recent: PoiId[];
@@ -167,7 +167,7 @@ export interface AppState {
   startMapPick(target: 'from' | 'to' | 'teleport'): void;
   cancelMapPick(): void;
   resolveMapPoint(pin: MapPin): void;
-  teleportHere(nodeId: number): void;
+  teleportHere(nodeId: number, coord?: NodeCoord): void;
   resetHere(): void;
   setQuery(q: string): void;
   openCategory(c: CategoryKey): void;
@@ -191,10 +191,10 @@ export interface AppState {
   setFollow(f: boolean): void;
   setHeadingUp(h: boolean): void;
   setNavOverview(v: boolean): void;
-  rerouteAround(connectorId: string, fromNodeId: number): void;
-  rerouteFromNode(fromNodeId: number): void;
+  rerouteAround(connectorId: string, fromNodeId: number, prevElevators?: string[]): void;
+  rerouteFromNode(fromNodeId: number, coord?: NodeCoord): void;
 
-  toggleBlocked(id: string): void;
+  toggleBlocked(id: string, prevElevators?: string[]): void;
   resetDemo(): void;
   toggleSaved(id: PoiId): boolean;
   /** Undo a removal: the spot goes back to the position it held in the list. */
@@ -205,8 +205,7 @@ export interface AppState {
   setLoadingPackage(v: boolean): void;
   setDemoBundles(bundles: DemoBundleEntry[]): void;
   setStoreProfiles(profiles: StoreProfile[]): void;
-  usePackage(station: Station, content: SceneContent, bundleSlug?: string | null): void;
-  useSynthetic(): void;
+  usePackage(station: Station, bundleSlug?: string | null): void;
 }
 
 function enterRouteView(s: AppState): Pick<AppState, 'viewMode' | 'preRouteViewMode' | 'routeViewModeOverridden'> {
@@ -222,13 +221,13 @@ function exitRouteView(s: AppState): Pick<AppState, 'viewMode' | 'preRouteViewMo
   return { viewMode, preRouteViewMode: null, routeViewModeOverridden: false };
 }
 
+const initialStation = emptyStation();
+
 export const useApp = create<AppState>((set, get) => ({
   locale: urlLang === 'en' || urlLang === 'ja' ? urlLang : persisted<Locale>('locale', 'ja'),
   stylePreset: initialStylePreset(),
-  station: fixture.station,
-  plan: fixture.plan,
-  packageContent: null,
-  storeProfiles: SYNTHETIC_STORE_PROFILES,
+  station: initialStation,
+  storeProfiles: [],
   sceneVersion: 0,
   loadingPackage: false,
   demoBundles: [],
@@ -238,7 +237,7 @@ export const useApp = create<AppState>((set, get) => ({
   preRouteViewMode: null,
   routeViewModeOverridden: false,
   explode: 1.6,
-  activeLevel: fixture.station.defaultLevelId,
+  activeLevel: initialStation.defaultLevelId,
   bearing: 0,
 
   mode: 'home',
@@ -266,8 +265,8 @@ export const useApp = create<AppState>((set, get) => ({
   follow: true,
   headingUp: true,
   navOverview: false,
-  hereNodeId: fixture.station.hereNodeId,
-  baseHereNodeId: fixture.station.hereNodeId,
+  hereNodeId: initialStation.hereNodeId,
+  baseHereNodeId: initialStation.hereNodeId,
   positionAvailable: urlParams?.get('gps') !== 'off',
 
   blocked: [],
@@ -364,8 +363,8 @@ export const useApp = create<AppState>((set, get) => ({
     const s = get();
     const target = s.mapPick;
     if (!target) return;
-    if (target === 'teleport') {
-      s.teleportHere(pin.nodeId);
+    if (target === 'teleport' && pin.nodeId != null) {
+      s.teleportHere(pin.nodeId, { id: pin.nodeId, x: pin.x, y: pin.y, z: pin.z, levelId: pin.levelId });
       return;
     }
     const next =
@@ -383,16 +382,20 @@ export const useApp = create<AppState>((set, get) => ({
       endpointsOpen: false,
     });
   },
-  teleportHere(nodeId) {
+  teleportHere(nodeId, coord) {
     const s = get();
-    const node = s.station.graph.nodes.find((n) => n.id === nodeId);
-    if (!node) return;
+    const existing = coord ?? s.station.nodeCoords[nodeId];
+    const nextStation =
+      coord && !s.station.nodeCoords[nodeId]
+        ? { ...s.station, nodeCoords: { ...s.station.nodeCoords, [nodeId]: coord } }
+        : s.station;
     cancelPendingOffRoute();
     const wasNav = s.mode === 'nav';
     set({
-      hereNodeId: node.id,
-      baseHereNodeId: node.id,
-      activeLevel: node.levelId,
+      station: nextStation,
+      hereNodeId: nodeId,
+      baseHereNodeId: nodeId,
+      activeLevel: existing?.levelId ?? s.activeLevel,
       positionAvailable: true,
       mapPick: null,
       rerouteNote: null,
@@ -412,7 +415,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
   resetHere() {
     const s = get();
-    const defaultNode = s.station.graph.nodes.find((n) => n.id === s.station.hereNodeId);
+    const defaultNode = s.station.nodeCoords[s.station.hereNodeId];
     cancelPendingOffRoute();
     const wasNav = s.mode === 'nav';
     set({
@@ -466,10 +469,9 @@ export const useApp = create<AppState>((set, get) => ({
     const recent = [id, ...s.recent.filter((x) => x !== id)].slice(0, 6);
     if (s.mode === 'search') persist('recent', recent);
     if (s.mapPick === 'teleport') {
-      s.teleportHere(poi.nodeId);
+      s.teleportHere(poi.nodeId, { id: poi.nodeId, x: poi.x, y: poi.y, z: poi.z, levelId: poi.levelId });
       return;
     }
-    // Tapping a POI while picking an endpoint on the map or in search resolves straight into the planner.
     const endpointTarget = s.mapPick ?? s.pick;
     if (endpointTarget) {
       const next =
@@ -570,7 +572,15 @@ export const useApp = create<AppState>((set, get) => ({
     const s = get();
     if (!s.routeTo) return;
     if (s.routeFrom === s.routeTo) {
-      if (s.routeFrom !== 'map' || !s.fromMapPin || !s.toMapPin || s.fromMapPin.nodeId === s.toMapPin.nodeId) return;
+      if (
+        s.routeFrom !== 'map' ||
+        !s.fromMapPin ||
+        !s.toMapPin ||
+        (s.fromMapPin.nodeId != null && s.fromMapPin.nodeId === s.toMapPin.nodeId) ||
+        (s.fromMapPin.x === s.toMapPin.x && s.fromMapPin.y === s.toMapPin.y && s.fromMapPin.levelId === s.toMapPin.levelId)
+      ) {
+        return;
+      }
     }
     set({
       routeFrom: s.routeTo,
@@ -628,43 +638,43 @@ export const useApp = create<AppState>((set, get) => ({
   setNavOverview: (navOverview) =>
     set(navOverview ? { navOverview: true, follow: false, headingUp: false } : { navOverview: false, follow: true, headingUp: true }),
 
-  rerouteAround(connectorId, fromNodeId) {
+  rerouteAround(connectorId, fromNodeId, prevElevators) {
     cancelPendingOffRoute();
     const s = get();
-    const node = s.station.graph.nodes.find((n) => n.id === fromNodeId);
-    const priorHere = s.routeTo === 'here' ? s.station.graph.nodes.find((n) => n.id === s.hereNodeId) : undefined;
+    const node = s.station.nodeCoords[fromNodeId];
+    const priorHere = s.routeTo === 'here' ? s.station.nodeCoords[s.hereNodeId] : undefined;
     const preserveDest = priorHere
       ? { toMapPin: { nodeId: priorHere.id, levelId: priorHere.levelId, x: priorHere.x, y: priorHere.y, z: priorHere.z }, routeTo: 'map' as const }
       : {};
-    // With a position fix the journey restarts from "here"; without one it restarts from
-    // the step the traveller said they are standing at, held as a pinned map point.
     const restart =
       !s.positionAvailable && node
         ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
         : { hereNodeId: fromNodeId, routeFrom: s.positionAvailable ? ('here' as const) : s.routeFrom };
+    const nextBlocked = s.blocked.includes(connectorId) ? s.blocked : [...s.blocked, connectorId];
+    knzRuntime.syncBlockedAssets(nextBlocked);
     set({
       ...preserveDest,
       ...restart,
-      blocked: s.blocked.includes(connectorId) ? s.blocked : [...s.blocked, connectorId],
+      blocked: nextBlocked,
       stepIndex: 1,
       playing: s.mode === 'nav' && s.playing,
       navOverview: false,
-      rerouteNote: { blockedId: connectorId },
+      rerouteNote: { blockedId: connectorId, prevElevators },
       allowStairsPreview: false,
     });
   },
-  rerouteFromNode(fromNodeId) {
+  rerouteFromNode(fromNodeId, coord) {
     cancelPendingOffRoute();
     const s = get();
-    const node = s.station.graph.nodes.find((n) => n.id === fromNodeId);
-    if (!node) return;
-    const priorHere = s.routeTo === 'here' ? s.station.graph.nodes.find((n) => n.id === s.hereNodeId) : undefined;
+    const node = coord ?? s.station.nodeCoords[fromNodeId];
+    const priorHere = s.routeTo === 'here' ? s.station.nodeCoords[s.hereNodeId] : undefined;
     const preserveDest = priorHere
       ? { toMapPin: { nodeId: priorHere.id, levelId: priorHere.levelId, x: priorHere.x, y: priorHere.y, z: priorHere.z }, routeTo: 'map' as const }
       : {};
-    const restart = !s.positionAvailable
-      ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
-      : { hereNodeId: fromNodeId, routeFrom: 'here' as const };
+    const restart =
+      !s.positionAvailable && node
+        ? { fromMapPin: { nodeId: node.id, levelId: node.levelId, x: node.x, y: node.y, z: node.z }, routeFrom: 'map' as const }
+        : { hereNodeId: fromNodeId, routeFrom: 'here' as const };
     set({
       ...preserveDest,
       ...restart,
@@ -672,23 +682,26 @@ export const useApp = create<AppState>((set, get) => ({
       playing: s.mode === 'nav' && s.autoDemoWalk,
       follow: true,
       navOverview: false,
-      activeLevel: node.levelId,
+      activeLevel: node?.levelId ?? s.activeLevel,
       allowStairsPreview: false,
     });
   },
 
-  toggleBlocked(id) {
+  toggleBlocked(id, prevElevators) {
     const s = get();
     const on = !s.blocked.includes(id);
+    const nextBlocked = on ? [...s.blocked, id] : s.blocked.filter((b) => b !== id);
+    knzRuntime.syncBlockedAssets(nextBlocked);
     set({
-      blocked: on ? [...s.blocked, id] : s.blocked.filter((b) => b !== id),
-      rerouteNote: on ? { blockedId: id } : null,
+      blocked: nextBlocked,
+      rerouteNote: on ? { blockedId: id, prevElevators } : null,
       allowStairsPreview: false,
     });
   },
   resetDemo() {
     cancelPendingOffRoute();
     const s = get();
+    knzRuntime.syncBlockedAssets([]);
     set({
       blocked: [],
       rerouteNote: null,
@@ -743,17 +756,15 @@ export const useApp = create<AppState>((set, get) => ({
         hero_image: resolveHeroImageUrl(p.hero_image),
       })),
     }),
-  usePackage(station, content, bundleSlug = null) {
+  usePackage(station, bundleSlug = null) {
     cancelPendingOffRoute();
     const s = get();
-    const hydratedStation = station.meta.source === 'knznav' ? hydrateStationLockers(station) : station;
-    const fallbackProfiles = hydratedStation.meta.id === fixture.station.meta.id ? SYNTHETIC_STORE_PROFILES : [];
+    const hydratedStation = hydrateStationLockers(station);
+    const fallbackProfiles = hydratedStation.meta.source === 'synthetic' ? SYNTHETIC_STORE_PROFILES : [];
     const nextSceneVersion = s.sceneVersion + 1;
     set({
       ...exitRouteView(s),
       station: hydratedStation,
-      plan: null,
-      packageContent: content,
       storeProfiles: fallbackProfiles,
       sceneVersion: nextSceneVersion,
       activeBundleSlug: bundleSlug,
@@ -786,50 +797,13 @@ export const useApp = create<AppState>((set, get) => ({
         if (get().sceneVersion !== nextSceneVersion) return;
         if (profiles.length > 0) get().setStoreProfiles(profiles);
       });
-      if (hydratedStation.meta.source === 'knznav') {
-        void defaultLockerTelemetryProvider.fetchStationLockers(hydratedStation.meta.id).then((overrides) => {
-          if (get().sceneVersion !== nextSceneVersion || overrides.size === 0) return;
-          set((s) =>
-            s.sceneVersion === nextSceneVersion ? { station: hydrateStationLockers(s.station, overrides) } : s,
-          );
-        });
-      }
+      void defaultLockerTelemetryProvider.fetchStationLockers(hydratedStation.meta.id).then((overrides) => {
+        if (get().sceneVersion !== nextSceneVersion || overrides.size === 0) return;
+        set((st) =>
+          st.sceneVersion === nextSceneVersion ? { station: hydrateStationLockers(st.station, overrides) } : st,
+        );
+      });
     }
-  },
-  useSynthetic() {
-    cancelPendingOffRoute();
-    cancelPackageLoads();
-    set((s) => ({
-      ...exitRouteView(s),
-      station: fixture.station,
-      plan: fixture.plan,
-      packageContent: null,
-      storeProfiles: SYNTHETIC_STORE_PROFILES,
-      sceneVersion: s.sceneVersion + 1,
-      activeBundleSlug: null,
-      activeLevel: fixture.station.defaultLevelId,
-      hereNodeId: fixture.station.hereNodeId,
-      baseHereNodeId: fixture.station.hereNodeId,
-      mode: 'home',
-      detent: 'peek',
-      selectedPoiId: null,
-      pick: null,
-      mapPick: null,
-      routeTo: null,
-      routeFrom: 'here',
-      fromMapPin: null,
-      toMapPin: null,
-      preNavEndpoints: null,
-      allowStairsPreview: false,
-      category: null,
-      query: '',
-      blocked: [],
-      rerouteNote: null,
-      playing: false,
-      navOverview: false,
-      loadingPackage: false,
-      opsOpen: false,
-    }));
   },
 }));
 
