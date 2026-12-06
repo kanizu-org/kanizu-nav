@@ -1,0 +1,305 @@
+import Observation
+import QuartzCore
+import UIKit
+import os
+
+/// What the overlay and the chrome read from the frame loop. Each property is
+/// written only when it changes, so SwiftUI redraws no more than it must.
+@MainActor
+@Observable
+final class FrameStore {
+    /// The latest frame's labels and position, for the overlay.
+    private(set) var frame: MapFrame?
+    private(set) var activeFloor = 0
+    private(set) var is3D = false
+    /// For the UI test (launch argument `-KNZDiagnostics YES`): what the surface has done so far.
+    private(set) var diagnostics = "no frame yet"
+
+    @ObservationIgnored private(set) var presented = 0
+    @ObservationIgnored private(set) var skipped = 0
+    @ObservationIgnored private(set) var lost = 0
+    @ObservationIgnored var attachError: String?
+    @ObservationIgnored private var lastDiagnostics: CFTimeInterval = 0
+
+    func publish(_ next: MapFrame, at time: CFTimeInterval) {
+        switch next.surfaceStatus {
+        case .presented: presented += 1
+        case .skipped: skipped += 1
+        case .lost: lost += 1
+        }
+        if next != frame { frame = next }
+        if next.activeFloor != activeFloor { activeFloor = next.activeFloor }
+        if next.is3D != is3D { is3D = next.is3D }
+        if time - lastDiagnostics > 0.5 || presented == 1 { refreshDiagnostics(time) }
+    }
+
+    func reset() {
+        if frame != nil { frame = nil }
+    }
+
+    func refreshDiagnostics(_ time: CFTimeInterval = CACurrentMediaTime()) {
+        lastDiagnostics = time
+        let attach = attachError.map { "error \($0)" } ?? "ok"
+        let text = "presented=\(presented) skipped=\(skipped) lost=\(lost) labels=\(frame?.labels.count ?? 0) position=\(frame?.position != nil) attach=\(attach)"
+        if text != diagnostics { diagnostics = text }
+    }
+}
+
+/// Binds a `Knz.Map` to a `CAMetalLayer` and drives its frames.
+///
+/// Everything happens on the main thread: attach when the view has a window
+/// and a size, detach when it leaves the window (synchronous: the GPU is idle
+/// before `didMoveToWindow` returns), suspend on willResignActive, and a
+/// `CADisplayLink` that calls `knz_map_render_frame`, paced by what the frame
+/// reports: every refresh while something animates, 30 fps while route
+/// chevrons flow, paused when idle until `requestRender`.
+@MainActor
+final class MapHost {
+    let frames = FrameStore()
+    var onError: (Error) -> Void = { _ in }
+    /// The map's size or the room the chrome and the sheet leave changed after the first attach.
+    var onViewportChanged: () -> Void = {}
+
+    private(set) var map: Knz.Map?
+    private weak var view: MetalMapView?
+    private var displayLink: CADisplayLink?
+    private var pacing: MapFrame.Pacing?
+    private var lastTimestamp: CFTimeInterval = 0
+    private var attached = false
+    private var suspended = false
+    /// A map shows the whole station the first time it is attached.
+    private weak var framed: Knz.Map?
+    /// Window y of the chrome's bottom edge and of the sheet's top edge, and window x of the map controls' leading edge.
+    private var chromeBottom: CGFloat = 0
+    private var sheetTop: CGFloat = .greatestFiniteMagnitude
+    private var controlsLeft: CGFloat = .greatestFiniteMagnitude
+    private var viewport: Knz.Viewport?
+    private let labels = Knz.LabelBuffer(capacity: MapHost.maxLabels)
+    private let log = Logger(subsystem: "dev.kanizu.nav", category: "map")
+    private var observers: [NSObjectProtocol] = []
+
+    /// Room for every label a busy view shows; the library keeps the most important first.
+    static let maxLabels = 96
+    /// The most of the view's height the sheet may pad off; a taller sheet hides the rest of the map anyway.
+    static let maxBottom: CGFloat = 0.7
+    /// The least of the view, as fractions of width and height, left to frame into after padding.
+    static let minFramed = CGSize(width: 0.5, height: 0.25)
+
+    init() {
+        let center = NotificationCenter.default
+        // Before these return the GPU is idle: iOS terminates an app that draws in the background.
+        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.setSuspended(true) }
+        })
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.setSuspended(false) }
+        })
+    }
+
+    /// Replaces the map (on a package switch); the old one is detached and freed here.
+    func setMap(_ next: Knz.Map?) {
+        let old = map
+        map = next
+        attached = false
+        // knz_map_free detaches first and waits for the GPU: the layer is free for the new map after this.
+        old?.close()
+        frames.reset()
+        attachIfReady()
+        requestRender()
+    }
+
+    /// Wakes the frame loop after anything that may change the picture.
+    func requestRender() {
+        guard !suspended, map != nil, view?.window != nil else { return }
+        let link = displayLink ?? makeDisplayLink()
+        if link.isPaused {
+            lastTimestamp = 0
+            link.isPaused = false
+        }
+    }
+
+    func gesture(cx: CGFloat, cy: CGFloat, panDx: CGFloat, panDy: CGFloat, zoom: CGFloat, dAzimuth: CGFloat, dTilt: CGFloat) {
+        map?.gesture(cx: Float(cx), cy: Float(cy), panDx: Float(panDx), panDy: Float(panDy), zoom: Float(zoom), dAzimuth: Float(dAzimuth), dTilt: Float(dTilt))
+        requestRender()
+    }
+
+    /// Where the floating chrome ends, the sheet begins and the floor rail starts, in window coordinates;
+    /// framing fits what is between. `controlsLeft` of `.greatestFiniteMagnitude` means no controls on show.
+    func setInsets(chromeBottom: CGFloat? = nil, sheetTop: CGFloat? = nil, controlsLeft: CGFloat? = nil) {
+        if let chromeBottom { self.chromeBottom = chromeBottom }
+        if let sheetTop { self.sheetTop = sheetTop }
+        if let controlsLeft { self.controlsLeft = controlsLeft }
+        updateViewport()
+    }
+
+    private func setSuspended(_ suspend: Bool) {
+        guard suspend != suspended else { return }
+        suspended = suspend
+        map?.setSuspended(suspend)
+        if suspend {
+            displayLink?.isPaused = true
+        } else {
+            requestRender()
+        }
+    }
+
+    // MARK: The view's lifecycle
+
+    func viewDidMoveToWindow(_ view: MetalMapView) {
+        if view.window == nil {
+            // Another view may have taken the map over (SwiftUI can build the new one before dropping the old).
+            guard self.view == nil || self.view === view else { return }
+            // Before returning: the layer may go with the view.
+            map?.detach()
+            attached = false
+            displayLink?.invalidate()
+            displayLink = nil
+        } else {
+            // A new view taking over while the old one is still in the window: let go of the old layer first,
+            // or the map keeps drawing into a layer nobody sees.
+            if attached, let old = self.view, old !== view {
+                map?.detach()
+                attached = false
+            }
+            self.view = view
+            attachIfReady()
+            requestRender()
+        }
+    }
+
+    func viewDidLayout(_ view: MetalMapView) {
+        self.view = view
+        if attached {
+            updateViewport()
+        } else {
+            attachIfReady()
+        }
+        requestRender()
+    }
+
+    private func currentViewport() -> Knz.Viewport? {
+        guard let view, view.window != nil else { return nil }
+        let scale = view.traitCollection.displayScale
+        let size = view.bounds.size
+        guard size.width >= 1, size.height >= 1 else { return nil }
+        let frame = view.convert(view.bounds, to: nil)
+        // The sheet's real height (a route preview covers about half the view and more), but at most
+        // `maxBottom` of the view, and never so much with the chrome that no map is left to frame into.
+        let bottom = min(max(0, frame.maxY - sheetTop), size.height * MapHost.maxBottom)
+        let top = min(max(0, chromeBottom - frame.minY), size.height / 2, size.height * (1 - MapHost.minFramed.height) - bottom)
+        // The floor rail at the trailing edge: routes are framed clear of it.
+        let right = min(max(0, frame.maxX - controlsLeft), size.width * (1 - MapHost.minFramed.width))
+        return Knz.Viewport(
+            widthPx: UInt32((size.width * scale).rounded()),
+            heightPx: UInt32((size.height * scale).rounded()),
+            scale: Float(scale),
+            padTop: Float(max(0, top)),
+            padRight: Float(right),
+            padBottom: Float(bottom),
+            padLeft: 0
+        )
+    }
+
+    private func updateViewport() {
+        guard attached, let map, let next = currentViewport(), next != viewport else { return }
+        do {
+            try map.setViewport(next)
+            viewport = next
+            requestRender()
+            onViewportChanged()
+        } catch {
+            log.error("set_viewport: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func attachIfReady() {
+        guard !attached, let map, let view, view.window != nil, let viewport = currentViewport() else { return }
+        do {
+            try map.attach(layer: view.metalLayer, viewport: viewport)
+            self.viewport = viewport
+            attached = true
+            frames.attachError = nil
+            if suspended { map.setSuspended(true) }
+            if framed !== map {
+                framed = map
+                _ = try? map.call("map.frame_station", "")
+            }
+            log.info("attached \(viewport.widthPx)x\(viewport.heightPx) @\(viewport.scale)")
+        } catch {
+            frames.attachError = (error as? KnzError)?.code ?? error.localizedDescription
+            frames.refreshDiagnostics()
+            log.error("attach failed: \(error.localizedDescription, privacy: .public)")
+            onError(error)
+        }
+    }
+
+    // MARK: The frame loop
+
+    private func makeDisplayLink() -> CADisplayLink {
+        let link = CADisplayLink(target: DisplayLinkTarget(self), selector: #selector(DisplayLinkTarget.tick(_:)))
+        link.isPaused = true
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        pacing = nil
+        return link
+    }
+
+    fileprivate func tick(_ link: CADisplayLink) {
+        let dt = lastTimestamp == 0 ? 1.0 / 60 : min(max(link.timestamp - lastTimestamp, 0), 0.1)
+        lastTimestamp = link.timestamp
+        guard let map, !suspended else {
+            link.isPaused = true
+            return
+        }
+        let frame: MapFrame
+        do {
+            frame = try map.renderFrame(dt: Float(dt), labels: labels)
+        } catch {
+            log.error("render_frame: \(error.localizedDescription, privacy: .public)")
+            link.isPaused = true
+            return
+        }
+        frames.publish(frame, at: link.timestamp)
+        if frame.surfaceStatus == .lost {
+            // The layer went away under the swapchain: attach it again.
+            map.detach()
+            attached = false
+            attachIfReady()
+            return
+        }
+        setPacing(frame.pacing, on: link)
+    }
+
+    private func setPacing(_ next: MapFrame.Pacing, on link: CADisplayLink) {
+        if next == .idle {
+            // Nothing moves. The next requestRender starts the clock afresh.
+            link.isPaused = true
+            lastTimestamp = 0
+            return
+        }
+        guard next != pacing else { return }
+        pacing = next
+        link.preferredFrameRateRange = next == .slow
+            ? CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+            : CAFrameRateRange(minimum: 30, maximum: 120, preferred: 120)
+    }
+}
+
+/// CADisplayLink retains its target; this keeps the host out of that cycle.
+private final class DisplayLinkTarget: NSObject {
+    weak var host: MapHost?
+
+    init(_ host: MapHost) {
+        self.host = host
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        MainActor.assumeIsolated {
+            guard let host else {
+                link.invalidate()
+                return
+            }
+            host.tick(link)
+        }
+    }
+}

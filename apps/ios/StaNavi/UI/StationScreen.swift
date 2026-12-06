@@ -1,0 +1,158 @@
+import SwiftUI
+
+/// The one screen: the map, the floating chrome over it, and a persistent
+/// bottom sheet whose content follows the controller's phase.
+struct StationScreen: View {
+    let store: StationStore
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Not one of the browse detents, so the sheet opens at the browse default (StationSheet falls back to it).
+    @State private var detent: PresentationDetent = .large
+    @State private var menuOpen = false
+    @State private var floorTaps = 0
+
+    private var diagnosticsEnabled: Bool { UserDefaults.standard.bool(forKey: "KNZDiagnostics") }
+
+    var body: some View {
+        let controller = store.controller
+        let state = controller?.state ?? UiState()
+        let lang = state.lang
+        let navigation = state.phase.navigation
+        ZStack(alignment: .top) {
+            MapViewRepresentable(
+                host: store.mapHost,
+                label: "\(Str.stationMap.get(lang)) · \(state.station?.name.get(lang) ?? "")",
+                onTap: { point in store.controller?.onMapTap(x: Double(point.x), y: Double(point.y)) },
+                onUserGesture: { store.controller?.onUserGesture() }
+            )
+            .ignoresSafeArea()
+
+            MapOverlay(frames: store.mapHost.frames, catalog: store.catalog, lang: lang)
+                .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: SnSpace.s2) {
+                VStack(alignment: .leading, spacing: SnSpace.s2) {
+                    TopChrome(state: state, onMenu: { menuOpen = true }, onSearch: { controller?.openSearch() })
+                    if state.teleportArmed {
+                        PromptBar(text: Str.pickTeleportPrompt.get(lang), cancel: Str.cancel.get(lang)) { controller?.armTeleport(false) }
+                    }
+                    if let error = store.error {
+                        ErrorBanner(text: "\(Str.loadFailed.get(lang)): \(error)")
+                    } else if store.loading && state.station == nil {
+                        ProgressView(Str.loading.get(lang))
+                            .padding(SnSpace.s3)
+                            .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                    }
+                }
+                .reportFrame(\.maxY) { store.mapHost.setInsets(chromeBottom: $0) }
+
+                HStack(alignment: .top) {
+                    if let toast = state.toast {
+                        ToastPill(toast: toast, lang: lang) { controller?.consumeToast(toast.id) }
+                    }
+                    Spacer(minLength: 0)
+                    if let info = state.station, !isSearching(state.phase) {
+                        MapControls(
+                            floors: info.floors,
+                            activeFloor: store.mapHost.frames.activeFloor,
+                            routeFloors: routeFloors(state),
+                            is3D: store.mapHost.frames.is3D,
+                            showRecenter: navigation.map { !$0.following && !$0.arrived } ?? false,
+                            lang: lang,
+                            onFloor: { floor in
+                                floorTaps += 1
+                                controller?.setFloor(floor)
+                            },
+                            onMode: { controller?.setMapMode(threeD: !store.mapHost.frames.is3D) },
+                            onRecenter: { controller?.setFollowing(true) }
+                        )
+                        // Framing keeps routes clear of the floor rail.
+                        .reportFrame(\.minX) { store.mapHost.setInsets(controlsLeft: $0) }
+                        .onDisappear { store.mapHost.setInsets(controlsLeft: .greatestFiniteMagnitude) }
+                    }
+                }
+                if diagnosticsEnabled {
+                    // Read by the UI test: whether frames reach the screen.
+                    Text(store.mapHost.frames.diagnostics)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(SnColor.ink3)
+                        .accessibilityIdentifier("map.diagnostics")
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, SnSpace.s3)
+            .padding(.top, SnSpace.s2)
+        }
+        .background(SnColor.paper)
+        .sheet(isPresented: .constant(true)) {
+            StationSheet(store: store, menuOpen: $menuOpen, detent: $detent)
+        }
+        .task(id: WalkClock(controller: controller.map { ObjectIdentifier($0) }, playing: navigation?.walk.playing == true && scenePhase == .active)) {
+            await runWalkClock()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.refreshPackages() }
+        }
+        .onChange(of: reduceMotion, initial: true) { _, reduced in
+            store.setReducedMotion(reduced)
+        }
+        .onChange(of: store.controller.map { ObjectIdentifier($0) }) { _, _ in
+            store.setReducedMotion(reduceMotion)
+        }
+        .sensoryFeedback(.selection, trigger: floorTaps)
+        .sensoryFeedback(trigger: navigation != nil) { _, navigating in navigating ? SensoryFeedback.start : SensoryFeedback.stop }
+        .sensoryFeedback(.success, trigger: navigation?.arrived == true) { _, arrived in arrived }
+        .sensoryFeedback(.warning, trigger: refused(state.phase)) { _, refused in refused }
+        .sensoryFeedback(.impact(weight: .light), trigger: state.toast?.id) { _, id in id != nil }
+    }
+
+    private struct WalkClock: Equatable {
+        var controller: ObjectIdentifier?
+        var playing: Bool
+    }
+
+    /// The demo walk's clock: about twenty position fixes a second while playing and in front.
+    private func runWalkClock() async {
+        guard let controller = store.controller, controller.state.phase.navigation?.walk.playing == true, scenePhase == .active else { return }
+        let clock = ContinuousClock()
+        var last = clock.now
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(50))
+            let now = clock.now
+            let elapsed = now - last
+            last = now
+            controller.tick(Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18)
+        }
+    }
+
+    private func isSearching(_ phase: Phase) -> Bool {
+        if case .search = phase { return true }
+        return false
+    }
+
+    private func refused(_ phase: Phase) -> Bool {
+        guard let selected = phase.preview?.selected else { return false }
+        return !selected.isRoute
+    }
+
+    /// The storeys the route on show passes through: the floor rail marks them.
+    private func routeFloors(_ state: UiState) -> Set<Int> {
+        let plan = state.phase.preview?.selected ?? state.phase.navigation?.plan
+        guard let points = plan?.guidance?.points, let levels = state.station?.levels else { return [] }
+        return Set(points.compactMap { point in levels.indices.contains(point.level) ? levels[point.level].floor : nil })
+    }
+}
+
+extension View {
+    /// Calls `action` with one edge of this view's frame in window coordinates, now and whenever it moves.
+    func reportFrame(_ edge: KeyPath<CGRect, CGFloat>, action: @escaping (CGFloat) -> Void) -> some View {
+        background(
+            GeometryReader { geometry in
+                let value = geometry.frame(in: .global)[keyPath: edge]
+                Color.clear
+                    .onAppear { action(value) }
+                    .onChange(of: value) { _, next in action(next) }
+            }
+        )
+    }
+}

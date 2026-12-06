@@ -1,0 +1,155 @@
+import Foundation
+import Observation
+import os
+
+/// Owns the native handles of the station on show — package, session, map —
+/// and the `MapHost` that draws it. A package switch builds the new set off
+/// the main thread (opening verifies every byte, and the map decodes the
+/// meshes), then swaps it in on the main thread and frees the old one there.
+/// The latest pick wins: a set built for a superseded pick is freed unused.
+@MainActor
+@Observable
+final class StationStore {
+    let mapHost = MapHost()
+
+    private(set) var controller: StationController?
+    private(set) var catalog: [LabelInfo] = []
+    private(set) var packages: [PackageEntry] = []
+    private(set) var current: PackageEntry?
+    private(set) var error: String?
+    private(set) var loading = false
+
+    let abiVersion = Int(Knz.abiVersion)
+    @ObservationIgnored private var lang: Lang = Locale.preferredLanguages.first?.hasPrefix("ja") == true ? .ja : .en
+    @ObservationIgnored private var reducedMotion = false
+    @ObservationIgnored private var loaded: Loaded?
+    private let loads = LatestLoad<Loaded>()
+    private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
+
+    /// One package's native set, before and after it is installed.
+    private final class Loaded: Closeable {
+        let entry: PackageEntry
+        let package: Knz.Package
+        let session: Knz.Session
+        let map: Knz.Map
+        let info: PackageInfo
+        let pois: [Poi]
+        let catalog: [LabelInfo]
+
+        init(entry: PackageEntry, package: Knz.Package, session: Knz.Session, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
+            self.entry = entry
+            self.package = package
+            self.session = session
+            self.map = map
+            self.info = info
+            self.pois = pois
+            self.catalog = catalog
+        }
+
+        /// Frees a set the host never took. Once installed, the host owns `map`.
+        func close() {
+            map.close()
+            session.close()
+            package.close()
+        }
+    }
+
+    init() {
+        mapHost.onError = { [weak self] error in self?.error = error.localizedDescription }
+        mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let entries = await Self.listPackages(removingStaleTemporaries: true)
+            self.packages = entries
+            if let first = entries.first { self.open(first) }
+        }
+    }
+
+    /// Picks up packages copied into Documents while the app was away.
+    func refreshPackages() {
+        Task { @MainActor [weak self] in
+            let entries = await Self.listPackages()
+            self?.packages = entries
+        }
+    }
+
+    private nonisolated static func listPackages(removingStaleTemporaries: Bool = false) async -> [PackageEntry] {
+        await withCheckedContinuation { continuation in
+            packageListing.async {
+                if removingStaleTemporaries { Packages.removeStaleTemporaries() }
+                continuation.resume(returning: Packages.list())
+            }
+        }
+    }
+
+    func setLang(_ next: Lang) {
+        lang = next
+        controller?.setLang(next)
+    }
+
+    /// Reduce Motion: the map snaps instead of easing and its chevrons stand still.
+    func setReducedMotion(_ reduced: Bool) {
+        reducedMotion = reduced
+        _ = try? loaded?.map.call("map.set_reduced_motion", KnzJSON.encode(["reduced": reduced]))
+        mapHost.requestRender()
+    }
+
+    func open(_ entry: PackageEntry) {
+        loading = true
+        let reduced = reducedMotion
+        loads.start(
+            build: { try Self.build(entry, reducedMotion: reduced) },
+            install: { [weak self] next in self?.install(next) },
+            failed: { [weak self] error in
+                guard let self else { return }
+                self.log.error("cannot open \(entry.title, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                self.loading = false
+                self.error = error.localizedDescription
+            }
+        )
+    }
+
+    private func install(_ next: Loaded) {
+        let old = loaded
+        loaded = next
+        // The old map is detached and freed by the host before anything else of the old set goes.
+        mapHost.setMap(next.map)
+        old?.session.close()
+        old?.package.close()
+        let controller = StationController(session: next.session, requestRender: { [weak host = self.mapHost] in host?.requestRender() })
+        controller.map = next.map
+        controller.load(info: next.info, pois: next.pois, lang: lang)
+        catalog = next.catalog
+        current = next.entry
+        error = nil
+        loading = false
+        self.controller = controller
+    }
+
+    private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool) throws -> Loaded {
+        // Documents is shared with Finder and Files: open a private copy that nothing else writes to.
+        let url = try entry.bundled ? entry.url : Packages.openableCopy(of: entry.url)
+        let package = try Knz.Package(path: url.path, verify: .full)
+        var session: Knz.Session?
+        var map: Knz.Map?
+        do {
+            let s = try Knz.Session(package)
+            session = s
+            let m = try Knz.Map(package: package, session: s)
+            map = m
+            let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))
+            let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
+            let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
+            if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
+            return Loaded(entry: entry, package: package, session: s, map: m, info: info, pois: pois, catalog: catalog)
+        } catch {
+            map?.close()
+            session?.close()
+            package.close()
+            throw error
+        }
+    }
+}
+
+/// One package listing at a time: each may reinstall the bundled fixtures.
+private let packageListing = DispatchQueue(label: "dev.kanizu.nav.packages", qos: .userInitiated)
