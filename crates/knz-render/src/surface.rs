@@ -58,13 +58,22 @@ pub struct SurfacePresenter {
 /// linear format (common on GLES, and every WebGPU canvas) is given an sRGB
 /// view where the device's sRGB views encode ([`Gpu::srgb_views`]); failing
 /// that the renderer targets the linear format and encodes in the shader.
-fn negotiate(formats: &[wgpu::TextureFormat], srgb_views: bool) -> Option<(wgpu::TextureFormat, wgpu::TextureFormat)> {
+/// A WebGPU canvas (`canvas`) takes [`canvas_format`].
+fn negotiate(formats: &[wgpu::TextureFormat], srgb_views: bool, canvas: bool) -> Option<(wgpu::TextureFormat, wgpu::TextureFormat)> {
     use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
     if let Some(&srgb) = [Bgra8UnormSrgb, Rgba8UnormSrgb].iter().find(|f| formats.contains(f)) {
         return Some((srgb, srgb));
     }
-    let linear = *[Bgra8Unorm, Rgba8Unorm].iter().find(|f| formats.contains(f))?;
+    let linear = if canvas { canvas_format(formats)? } else { *[Bgra8Unorm, Rgba8Unorm].iter().find(|f| formats.contains(f))? };
     Some((linear, if srgb_views { linear.add_srgb_suffix() } else { linear }))
+}
+
+/// The format a WebGPU canvas is configured with: the first linear 8-bit
+/// format it lists. wgpu lists the browser's preferred format first
+/// (`bgra8unorm` on most desktops, `rgba8unorm` on Android), and any other
+/// costs the browser a copy per frame.
+pub fn canvas_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    formats.iter().copied().find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
 }
 
 impl SurfacePresenter {
@@ -96,7 +105,7 @@ impl SurfacePresenter {
     pub fn attach_surface(&mut self, gpu: &Gpu, surface: wgpu::Surface<'static>, width_px: u32, height_px: u32) -> Result<wgpu::TextureFormat, RenderError> {
         self.detach_surface(gpu);
         let capabilities = surface.get_capabilities(&gpu.adapter);
-        let (format, view_format) = negotiate(&capabilities.formats, gpu.srgb_views)
+        let (format, view_format) = negotiate(&capabilities.formats, gpu.srgb_views, gpu.info.backend == wgpu::Backend::BrowserWebGpu)
             .ok_or_else(|| RenderError::Surface(format!("no 8-bit RGBA or BGRA format among {:?}", capabilities.formats)))?;
         let alpha_mode = if capabilities.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
             wgpu::CompositeAlphaMode::Opaque
@@ -215,16 +224,28 @@ mod tests {
     #[test]
     fn the_swapchain_format_is_srgb_whenever_the_surface_can_show_it() {
         // A CAMetalLayer: BGRA only.
-        assert_eq!(negotiate(&[Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float], true), Some((Bgra8UnormSrgb, Bgra8UnormSrgb)));
+        assert_eq!(negotiate(&[Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float], true, false), Some((Bgra8UnormSrgb, Bgra8UnormSrgb)));
         // Vulkan on Android usually leads with RGBA.
-        assert_eq!(negotiate(&[Rgba8Unorm, Rgba8UnormSrgb], true), Some((Rgba8UnormSrgb, Rgba8UnormSrgb)));
+        assert_eq!(negotiate(&[Rgba8Unorm, Rgba8UnormSrgb], true, false), Some((Rgba8UnormSrgb, Rgba8UnormSrgb)));
         // A linear-only surface gets an sRGB view where the backend has one …
-        assert_eq!(negotiate(&[Rgba8Unorm], true), Some((Rgba8Unorm, Rgba8UnormSrgb)));
-        assert_eq!(negotiate(&[Bgra8Unorm], true), Some((Bgra8Unorm, Bgra8UnormSrgb)));
+        assert_eq!(negotiate(&[Rgba8Unorm], true, false), Some((Rgba8Unorm, Rgba8UnormSrgb)));
+        assert_eq!(negotiate(&[Bgra8Unorm], true, false), Some((Bgra8Unorm, Bgra8UnormSrgb)));
         // … and is drawn to directly, the shader encoding, where it has not.
-        assert_eq!(negotiate(&[Rgba8Unorm], false), Some((Rgba8Unorm, Rgba8Unorm)));
-        assert_eq!(negotiate(&[Rgba16Float], true), None);
-        assert_eq!(negotiate(&[], true), None);
+        assert_eq!(negotiate(&[Rgba8Unorm], false, false), Some((Rgba8Unorm, Rgba8Unorm)));
+        assert_eq!(negotiate(&[Rgba16Float], true, false), None);
+        assert_eq!(negotiate(&[], true, false), None);
+    }
+
+    #[test]
+    fn a_webgpu_canvas_is_drawn_in_the_browsers_preferred_format() {
+        // wgpu lists the browser's preferred format first: `bgra8unorm` on most desktops, `rgba8unorm` on Android.
+        assert_eq!(negotiate(&[Bgra8Unorm, Rgba8Unorm, Rgba16Float], true, true), Some((Bgra8Unorm, Bgra8UnormSrgb)));
+        assert_eq!(negotiate(&[Rgba8Unorm, Bgra8Unorm, Rgba16Float], true, true), Some((Rgba8Unorm, Rgba8UnormSrgb)));
+        assert_eq!(negotiate(&[Rgba8Unorm, Bgra8Unorm, Rgba16Float], false, true), Some((Rgba8Unorm, Rgba8Unorm)));
+        assert_eq!(canvas_format(&[Rgba16Float, Rgba8Unorm, Bgra8Unorm]), Some(Rgba8Unorm));
+        assert_eq!(canvas_format(&[Rgba16Float]), None);
+        // Natively the order stays BGRA first, whatever the surface lists first.
+        assert_eq!(negotiate(&[Rgba8Unorm, Bgra8Unorm], false, false), Some((Bgra8Unorm, Bgra8Unorm)));
     }
 
     #[test]
