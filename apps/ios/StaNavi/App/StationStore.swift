@@ -4,7 +4,7 @@ import os
 
 /// Owns the native handles of the station on show — package, session, map —
 /// and the `MapHost` that draws it. A package switch builds the new set off
-/// the main thread (opening verifies every byte, and the map decodes the
+/// the main thread (opening verifies the package, and the map decodes the
 /// meshes), then swaps it in on the main thread and frees the old one there.
 /// The latest pick wins: a set built for a superseded pick is freed unused.
 @MainActor
@@ -29,6 +29,8 @@ final class StationStore {
     /// One package's native set, before and after it is installed.
     private final class Loaded: Closeable {
         let entry: PackageEntry
+        /// The file opened: the bundled fixture, or the private copy of a package in Documents.
+        let url: URL
         let package: Knz.Package
         let session: Knz.Session
         let map: Knz.Map
@@ -36,8 +38,9 @@ final class StationStore {
         let pois: [Poi]
         let catalog: [LabelInfo]
 
-        init(entry: PackageEntry, package: Knz.Package, session: Knz.Session, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
+        init(entry: PackageEntry, url: URL, package: Knz.Package, session: Knz.Session, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
             self.entry = entry
+            self.url = url
             self.package = package
             self.session = session
             self.map = map
@@ -55,7 +58,11 @@ final class StationStore {
     }
 
     init() {
-        mapHost.onError = { [weak self] error in self?.error = error.localizedDescription }
+        mapHost.onError = { [weak self] error, failed in
+            self?.error = error.localizedDescription
+            // The map could not draw the package: verify every byte of it on its next open, if that map is still the one on show.
+            if let loaded = self?.loaded, loaded.map === failed { VerifiedPackages.forget(loaded.url) }
+        }
         mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -129,25 +136,28 @@ final class StationStore {
     private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool) throws -> Loaded {
         // Documents is shared with Finder and Files: open a private copy that nothing else writes to.
         let url = try entry.bundled ? entry.url : Packages.openableCopy(of: entry.url)
-        let package = try Knz.Package(path: url.path, verify: .full)
-        var session: Knz.Session?
-        var map: Knz.Map?
-        do {
-            let s = try Knz.Session(package)
-            session = s
-            let m = try Knz.Map(package: package, session: s)
-            map = m
-            let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))
-            let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
-            let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
-            if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
-            return Loaded(entry: entry, package: package, session: s, map: m, info: info, pois: pois, catalog: catalog)
-        } catch {
-            map?.close()
-            session?.close()
-            package.close()
-            throw error
-        }
+        // Every byte the first time a file is opened, the index on later opens of the same file;
+        // the file is remembered only once its map was built too.
+        return try VerifiedPackages.open(url, { try Knz.Package(path: url.path, verify: $0) }, then: { (package: Knz.Package) throws -> Loaded in
+            var session: Knz.Session?
+            var map: Knz.Map?
+            do {
+                let s = try Knz.Session(package)
+                session = s
+                let m = try Knz.Map(package: package, session: s)
+                map = m
+                let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))
+                let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
+                let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
+                if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
+                return Loaded(entry: entry, url: url, package: package, session: s, map: m, info: info, pois: pois, catalog: catalog)
+            } catch {
+                map?.close()
+                session?.close()
+                package.close()
+                throw error
+            }
+        })
     }
 }
 

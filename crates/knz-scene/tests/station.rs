@@ -1,5 +1,6 @@
 //! Package → assets → scene, against the synthetic four-storey station.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1031,4 +1032,153 @@ fn jitter_at_the_edge_of_a_crossing_band_never_flashes_a_tag() {
         }
     }
     assert!(edges > 0, "the turn crosses no band");
+}
+
+/// FNV-1a over everything a backend uploads or draws with for one chunk.
+fn hash_chunk(hash: &mut u64, chunk: &knz_scene::mesh::MeshChunk) {
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            *hash = (*hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(knz_scene::mesh::Vertex::as_bytes(&chunk.vertices));
+    eat(knz_scene::mesh::index_bytes(&chunk.indices));
+    for g in &chunk.groups {
+        let band = g.band.map_or([0u32; 2], |b| [b.lo_y.to_bits(), b.hi_y.to_bits()]);
+        for word in [g.layer as u32, band[0], band[1], g.start, g.count] {
+            eat(&word.to_le_bytes());
+        }
+    }
+    chunk.model.0.iter().chain(&chunk.bounds.min.to_array()).chain(&chunk.bounds.max.to_array()).for_each(|f| eat(&f.to_bits().to_le_bytes()));
+}
+
+/// One hash per storey (its floor GLB, then its context tracks) and one for the circulation.
+fn geometry_hashes(assets: &SceneAssets) -> Vec<String> {
+    let hash_of = |meshes: &mut dyn Iterator<Item = u32>| {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        meshes.for_each(|m| hash_chunk(&mut hash, &assets.meshes[m as usize]));
+        format!("{hash:016x}")
+    };
+    let mut out: Vec<String> = assets.floors.iter().map(|f| hash_of(&mut f.meshes.clone().chain(f.context.iter().copied()))).collect();
+    out.push(hash_of(&mut assets.circulation.clone()));
+    out
+}
+
+#[test]
+fn decoded_geometry_is_byte_for_byte_what_it_was() {
+    // Taken before the decoder learnt to write meshopt output straight into the
+    // chunks: any change here changes what every backend draws.
+    let cases: [(&str, StationOptions, [&str; 5]); 4] = [
+        ("v1.2 meshopt", StationOptions::v1_2(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "3cee688cc9c65b7f"]),
+        (
+            "v1.2 plain",
+            StationOptions { meshopt: false, ..StationOptions::v1_2() },
+            ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "3cee688cc9c65b7f"],
+        ),
+        ("legacy", StationOptions::legacy(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "7cd124a42404b293"]),
+        (
+            "float",
+            StationOptions { encoding: GlbEncoding::Float, ..StationOptions::legacy() },
+            ["7d1896d0c29fe39a", "d81de3a108350ba7", "33d8720121f7c5ae", "037dd589a7c77826", "0fdc8bb22806bedd"],
+        ),
+    ];
+    let mut report = String::new();
+    for (name, options, _) in &cases {
+        report.push_str(&format!("{name}: {:?}\n", geometry_hashes(&assets(options))));
+    }
+    for (name, options, expected) in &cases {
+        assert_eq!(geometry_hashes(&assets(options)), expected, "{name}\n{report}");
+    }
+}
+
+/// An archive held outside the decoder's memory, as the browser holds it:
+/// every read is a copy.
+struct Elsewhere(Vec<u8>);
+
+impl knz_core::package::ArchiveSource for Elsewhere {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        Ok(self.0[offset as usize..offset as usize + len].to_vec())
+    }
+}
+
+#[test]
+fn a_package_read_through_a_source_decodes_to_the_same_geometry() {
+    for station in [StationOptions::v1_2(), StationOptions::legacy()] {
+        let bytes = synthetic_station(&station).build();
+        let resident = knz_core::LoadedPackage::from_slice(&bytes, &knz_core::OpenOptions::default()).unwrap();
+        let source = knz_core::LoadedPackage::from_source(Elsewhere(bytes), &knz_core::OpenOptions::default()).unwrap();
+        let serial = SceneOptions { parallel: false, ..SceneOptions::default() };
+        let (a, b) = (SceneAssets::from_package(&resident, &serial).unwrap(), SceneAssets::from_package(&source, &serial).unwrap());
+        assert_eq!(geometry_hashes(&a), geometry_hashes(&b), "{station:?}");
+        assert_eq!((a.labels.len(), &a.poi_units, &a.warnings), (b.labels.len(), &b.poi_units, &b.warnings));
+    }
+}
+
+#[test]
+fn assets_without_geometry_get_it_back_byte_for_byte_from_the_package() {
+    let variants = [
+        StationOptions::v1_2(),
+        StationOptions { meshopt: false, ..StationOptions::v1_2() },
+        StationOptions::legacy(),
+        StationOptions { context: false, ..StationOptions::v1_2() },
+    ];
+    for station in variants {
+        let pkg = open_station(&station);
+        let full = SceneAssets::from_package(&pkg, &SceneOptions::default()).unwrap();
+        for parallel in [true, false] {
+            let lean = SceneAssets::from_package(&pkg, &SceneOptions { keep_geometry: false, parallel, ..SceneOptions::default() }).unwrap();
+            assert!(lean.meshes.iter().all(|m| !m.has_geometry() && m.vertices.is_empty() && m.indices.is_empty()), "{station:?}");
+            // Everything but the geometry is what a full decode makes.
+            assert_eq!(lean.mesh_stats(), full.mesh_stats());
+            for (a, b) in lean.meshes.iter().zip(&full.meshes) {
+                assert_eq!(
+                    (&a.groups, a.model, a.bounds, a.vertex_count(), a.index_count()),
+                    (&b.groups, b.model, b.bounds, b.vertex_count(), b.index_count())
+                );
+            }
+            for (a, b) in lean.floors.iter().zip(&full.floors) {
+                assert_eq!((&a.meshes, &a.context, &a.slab, a.bounds, &a.features.ids), (&b.meshes, &b.context, &b.slab, b.bounds, &b.features.ids));
+            }
+            assert_eq!(
+                (&lean.context_meshes, &lean.circulation, &lean.circulation_features.ids),
+                (&full.context_meshes, &full.circulation, &full.circulation_features.ids)
+            );
+            assert_eq!((lean.labels.len(), &lean.poi_units, &lean.warnings), (full.labels.len(), &full.poi_units, &full.warnings));
+
+            let mut refilled = lean.clone();
+            let mut batches = 0;
+            lean.decode_geometry(&pkg, parallel, |first, chunks| {
+                batches += 1;
+                for (k, chunk) in chunks.into_iter().enumerate() {
+                    let slot = &mut refilled.meshes[first as usize + k];
+                    assert!(!slot.has_geometry(), "{station:?}: mesh {} handed over twice", first as usize + k);
+                    *slot = chunk;
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert!(batches >= full.floors.len(), "a batch per storey at least");
+            assert_eq!(geometry_hashes(&refilled), geometry_hashes(&full), "{station:?}");
+        }
+    }
+}
+
+#[test]
+fn geometry_that_decodes_differently_is_refused() {
+    let pkg = open_station(&StationOptions::v1_2());
+    let mut lean = SceneAssets::from_package(&pkg, &SceneOptions { keep_geometry: false, ..SceneOptions::default() }).unwrap();
+    // As if the package had changed under the assets: the first storey recorded one chunk fewer.
+    lean.floors[0].meshes.end -= 1;
+    let mut handed = 0;
+    let error = lean
+        .decode_geometry(&pkg, false, |_, chunks| {
+            handed += chunks.len();
+            ControlFlow::Continue(())
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("other meshes"), "{error}");
 }

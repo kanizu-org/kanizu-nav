@@ -373,7 +373,7 @@ async function open(file) {
     buildFloors();
     applyViewport();
 
-    status("opening the GPU and uploading the station…");
+    status("opening the GPU, decoding and uploading the station…");
     // A newer open frees this map, which cancels its attach: `attach` then resolves to null.
     t.gpuMs = await attach();
     if (stale() || t.gpuMs === null) return;
@@ -444,14 +444,14 @@ setInterval(() => {
   const lines = [
     `init        ${t.initMs !== undefined ? ms(t.initMs) : "…"}`,
     `open        ${t.openMs !== undefined ? `${ms(t.openMs)}  (${mib(t.fileBytes)}, verify ${verify})` : "—"}`,
-    `map         ${t.mapMs !== undefined ? ms(t.mapMs) : "—"}  (scene decode)`,
-    `gpu         ${t.gpuMs !== undefined ? ms(t.gpuMs) : "—"}  (adapter, device, pipelines, upload)`,
+    `map         ${t.mapMs !== undefined ? ms(t.mapMs) : "—"}  (scene decode, meshes let go)`,
+    `gpu         ${t.gpuMs !== undefined ? ms(t.gpuMs) : "—"}  (adapter, device, pipelines, mesh decode and upload)`,
     `first frame ${t.firstFrameMs !== undefined ? ms(t.firstFrameMs) : "—"}`,
     `backend     ${harness.backend ?? "—"}${harness.fallbacks?.length ? `  (after ${harness.fallbacks.map((f) => `${f.backend}: ${f.error}`).join("; ")})` : ""}`,
     `adapter     ${harness.gpu ?? "—"}`,
     `frame cpu   p50 ${ms(percentile(cpu, 50))}  p95 ${ms(percentile(cpu, 95))}`,
     `frame gap   p50 ${ms(percentile(intervals, 50))}  p95 ${ms(percentile(intervals, 95))}`,
-    `wasm memory ${harness.memory ? mib(harness.memory.buffer.byteLength) : "—"}`,
+    `wasm memory ${harness.memory ? mib(harness.memory.buffer.byteLength) : "—"}${t.fileBytes !== undefined ? `  (the ${mib(t.fileBytes)} archive is held in JavaScript)` : ""}`,
     `canvas      ${harness.canvas ? `${harness.canvas.width}×${harness.canvas.height} @${devicePixelRatio}x` : "—"}`,
   ];
   if (t.recoveries) lines.push(`recovered   ${t.recoveries}× (last ${ms(t.lastRecoveryMs)})`);

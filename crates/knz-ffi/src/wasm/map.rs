@@ -1,6 +1,6 @@
 //! The map on the web (feature `wasm-map`): `KnzMap` draws a package to a
 //! canvas with WebGPU or WebGL2, and `KnzPackageBuilder` takes a large
-//! archive in chunks without a second copy of it.
+//! archive in chunks into one JavaScript array, outside the wasm memory.
 //!
 //! ```js
 //! import init, { KnzPackageBuilder, KnzMap, knzMemory } from "./pkg/knz_ffi.js";
@@ -47,13 +47,13 @@ use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
-use wasm_bindgen_futures::js_sys::{Function, Promise, Uint8Array};
+use wasm_bindgen_futures::js_sys::{Function, Promise};
 
 use knz_render::{Gpu, GpuOptions, RenderError, RendererOptions};
 use knz_scene::Viewport;
 
-use super::{js_error, KnzPackage, KnzSession};
-use crate::api::{parse_verify, ApiError, Package};
+use super::{checked_len, js_error, open_js, JsBytes, KnzPackage, KnzSession, MAX_PACKAGE_BYTES};
+use crate::api::ApiError;
 use crate::map::records::{KnzFrameOut, KnzLabelAnchor};
 use crate::map::Map;
 
@@ -61,9 +61,6 @@ use crate::map::Map;
 const DEFAULT_LABEL_CAPACITY: usize = 256;
 /// The most a label buffer may hold: as in the C ABI, 1 MiB of records.
 const MAX_LABEL_CAPACITY: usize = (1 << 20) / std::mem::size_of::<KnzLabelAnchor>();
-/// The largest archive a builder takes, as `KNZ_MAX_PACKAGE_BYTES` in the C ABI.
-const MAX_PACKAGE_BYTES: usize = 512 << 20;
-
 /// The `WebAssembly.Memory` the frame records live in, on every wasm-bindgen
 /// target (the Node.js glue does not export it otherwise).
 #[wasm_bindgen(js_name = knzMemory)]
@@ -71,13 +68,14 @@ pub fn knz_memory() -> JsValue {
     wasm_bindgen::memory()
 }
 
-/// A `.knznav` archive arriving in chunks, written straight into the wasm
-/// memory the package will keep: `finish` adopts the buffer, nothing is
-/// copied a second time.
+/// A `.knznav` archive arriving in chunks, written straight into the
+/// JavaScript `Uint8Array` the package will read from: `finish` hands the
+/// array over, and the archive never sits in wasm memory whole.
 #[wasm_bindgen]
 pub struct KnzPackageBuilder {
-    /// `None` once `finish` has handed the buffer to a package.
-    bytes: Option<Vec<u8>>,
+    /// `None` once `finish` has handed the array to a package.
+    bytes: Option<JsBytes>,
+    len: usize,
     filled: usize,
 }
 
@@ -86,8 +84,8 @@ impl KnzPackageBuilder {
     /// Reserves `len` bytes. `len` is a JavaScript number: anything but a
     /// whole number from 0 to 512 MiB fails with `invalid_argument` (a
     /// conversion to an integer would wrap `2 ** 32 + 10` to 10 and turn
-    /// `NaN` into 0). Fails with `out_of_memory` when the wasm heap cannot
-    /// grow that far.
+    /// `NaN` into 0). Fails with `out_of_memory` when the JavaScript engine
+    /// cannot allocate the array.
     #[wasm_bindgen(constructor)]
     pub fn new(len: f64) -> Result<KnzPackageBuilder, JsError> {
         if !(len.is_finite() && len >= 0.0 && len.fract() == 0.0 && len <= MAX_PACKAGE_BYTES as f64) {
@@ -95,26 +93,25 @@ impl KnzPackageBuilder {
         }
         // Exact: a whole number no larger than 2^29.
         let len = len as usize;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| js_error(ApiError::new("out_of_memory", format!("cannot reserve {len} bytes for the package"))))?;
-        bytes.resize(len, 0);
-        Ok(Self { bytes: Some(bytes), filled: 0 })
+        let bytes =
+            JsBytes::zeroed(len as u32).map_err(|_| js_error(ApiError::new("out_of_memory", format!("cannot allocate {len} bytes for the package"))))?;
+        Ok(Self { bytes: Some(bytes), len, filled: 0 })
     }
 
-    fn buffer(&mut self) -> Result<&mut Vec<u8>, JsError> {
-        self.bytes.as_mut().ok_or_else(|| js_error(ApiError::new("invalid_argument", "the builder was finished: its bytes belong to the package")))
+    fn buffer(&self) -> Result<&JsBytes, JsError> {
+        self.bytes.as_ref().ok_or_else(|| js_error(ApiError::new("invalid_argument", "the builder was finished: its bytes belong to the package")))
     }
 
     /// Copies `chunk` in after what came before.
-    pub fn append(&mut self, chunk: &Uint8Array) -> Result<(), JsError> {
-        let (len, filled) = (chunk.length() as usize, self.filled);
+    pub fn append(&mut self, chunk: &JsBytes) -> Result<(), JsError> {
         let bytes = self.buffer()?;
-        let reserved = bytes.len();
+        let (len, filled, reserved) = (checked_len(chunk, "the chunk").map_err(js_error)?, self.filled, self.len);
         let end = filled
             .checked_add(len)
             .filter(|end| *end <= reserved)
             .ok_or_else(|| js_error(ApiError::new("invalid_argument", format!("{} bytes more than the {reserved} reserved", filled + len - reserved))))?;
-        chunk.copy_to(&mut bytes[filled..end]);
+        // `end` is at most 512 MiB.
+        bytes.set(chunk, filled as u32);
         self.filled = end;
         Ok(())
     }
@@ -124,17 +121,18 @@ impl KnzPackageBuilder {
         self.filled
     }
 
-    /// Opens the package from the buffer, which it takes over. The builder
+    /// Opens the package from the array, which it takes over. The builder
     /// is empty afterwards. `verify` as for `new KnzPackage`.
     pub fn finish(&mut self, verify: &str) -> Result<KnzPackage, JsError> {
-        let verify = parse_verify(verify).map_err(js_error)?;
-        let filled = self.filled;
-        let reserved = self.buffer()?.len();
+        let (filled, reserved) = (self.filled, self.len);
+        self.buffer()?;
         if filled != reserved {
             return Err(js_error(ApiError::new("invalid_argument", format!("{filled} of {reserved} bytes appended"))));
         }
-        let bytes = self.bytes.take().unwrap_or_default();
-        Ok(KnzPackage { inner: Package::from_vec(bytes, verify).map_err(js_error)? })
+        match self.bytes.take() {
+            Some(bytes) => open_js(bytes, verify),
+            None => Err(js_error(ApiError::new("invalid_argument", "the builder was finished"))),
+        }
     }
 }
 

@@ -62,7 +62,9 @@ export async function attachBest(map, makeCanvas, { only } = {}) {
 
 /**
  * Copies a `File` (or any Blob) into a `KnzPackageBuilder` chunk by chunk:
- * the archive exists once, in wasm memory. `onProgress(bytes)` after each chunk.
+ * the archive exists once, in a JavaScript `Uint8Array` the package keeps.
+ * The wasm memory only ever holds the entry being read (a mesh while the map
+ * decodes it), not the archive. `onProgress(bytes)` after each chunk.
  */
 export async function openPackage(wasm, blob, verify = "full", onProgress = () => {}) {
   const builder = new wasm.KnzPackageBuilder(blob.size);

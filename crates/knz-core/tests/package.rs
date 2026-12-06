@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::{demo, demo_v1_0, node, open};
 use knz_core::geo::Frame;
 use knz_core::package::zip::{ArchiveIndex, Method, ZipLimits};
-use knz_core::package::{AlignmentPolicy, ContentHashCheck, LoadedPackage, OpenOptions, Verify};
+use knz_core::package::{AlignmentPolicy, ArchiveSource, ContentHashCheck, GlbRange, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::spatial::LevelScope;
 use knz_core::testkit::{demo_station, fake_glb, Compression, DemoOptions, Fixture, RawEntry, ZipWriter};
 use knz_core::PackageError;
@@ -25,7 +25,8 @@ fn error_code(result: Result<LoadedPackage, PackageError>) -> &'static str {
     }
 }
 
-fn within(slice: &[u8], backing: &[u8]) -> bool {
+fn within(slice: &[u8], backing: Option<&[u8]>) -> bool {
+    let backing = backing.expect("an archive in memory");
     let (start, end) = (slice.as_ptr() as usize, slice.as_ptr() as usize + slice.len());
     let (lo, hi) = (backing.as_ptr() as usize, backing.as_ptr() as usize + backing.len());
     lo <= start && end <= hi
@@ -308,18 +309,18 @@ fn stored_glbs_are_zero_copy_slices_of_the_backing_buffer() {
     let pkg = LoadedPackage::from_bytes(bytes.clone(), &OpenOptions::default()).expect("opens");
     assert!(!pkg.is_memory_mapped());
     // No copy on the way in either: the package holds the caller's allocation.
-    assert_eq!(pkg.bytes().as_ptr(), bytes.as_ptr());
+    assert_eq!(pkg.bytes().unwrap().as_ptr(), bytes.as_ptr());
 
     for (path, expected) in &fixture.blobs {
         let glb = pkg.glb(path).expect("glb");
         assert_eq!(glb.bytes, &expected[..], "{path}");
-        assert!(within(glb.bytes, pkg.bytes()), "{path} must alias the archive");
-        assert_eq!(glb.file_offset, glb.bytes.as_ptr() as u64 - pkg.bytes().as_ptr() as u64);
+        assert!(within(&glb.bytes, pkg.bytes()), "{path} must alias the archive");
+        assert_eq!(glb.file_offset, glb.bytes.as_ptr() as u64 - pkg.bytes().unwrap().as_ptr() as u64);
         assert!(glb.aligned && glb.file_offset % 64 == 0, "{path} at {}", glb.file_offset);
         assert_eq!(glb.declared_len as usize, expected.len());
     }
-    assert!(within(pkg.circulation_glb().expect("declared").expect("valid").bytes, pkg.bytes()));
-    assert!(within(pkg.context_glb().expect("declared").expect("valid").bytes, pkg.bytes()));
+    assert!(within(&pkg.circulation_glb().expect("declared").expect("valid").bytes, pkg.bytes()));
+    assert!(within(&pkg.context_glb().expect("declared").expect("valid").bytes, pkg.bytes()));
 
     // JSON is DEFLATE: readable, but there is no slice to hand out.
     assert!(matches!(pkg.stored("network/graph.json"), Err(PackageError::EntryNotStored { .. })));
@@ -343,6 +344,8 @@ fn buildings_sharing_a_storey_share_one_floor_mesh() {
     let (a, b) = (pkg.floor_glb(main).unwrap(), pkg.floor_glb(annex).unwrap());
     assert_eq!(a.bytes.as_ptr(), b.bytes.as_ptr());
     assert_eq!(a.file_offset, b.file_offset);
+    assert_eq!(pkg.floor_glb_range(main).unwrap(), pkg.floor_glb_range(annex).unwrap());
+    assert_eq!((pkg.floor_glb_range(main).unwrap().file_offset, pkg.floor_glb_range(main).unwrap().len), (a.file_offset, a.bytes.len() as u64));
     assert_ne!(a.bytes.as_ptr(), pkg.floor_glb(levels.index_of("level-2f").unwrap()).unwrap().bytes.as_ptr());
 }
 
@@ -350,14 +353,103 @@ fn buildings_sharing_a_storey_share_one_floor_mesh() {
 fn from_slice_copies_once_and_then_serves_slices() {
     let bytes = demo_station(&DemoOptions::v1_1()).build();
     let pkg = LoadedPackage::from_slice(&bytes, &OpenOptions::default()).expect("opens");
-    assert!(within(pkg.glb("3d/floors/1f.glb").unwrap().bytes, pkg.bytes()));
-    assert_ne!(pkg.bytes().as_ptr(), bytes.as_ptr());
+    assert!(within(&pkg.glb("3d/floors/1f.glb").unwrap().bytes, pkg.bytes()));
+    assert_ne!(pkg.bytes().unwrap().as_ptr(), bytes.as_ptr());
 
     // An owned buffer is adopted as is.
     let address = bytes.as_ptr();
     let pkg = LoadedPackage::from_vec(bytes, &OpenOptions::default()).expect("opens");
-    assert_eq!(pkg.bytes().as_ptr(), address);
-    assert!(within(pkg.glb("3d/floors/1f.glb").unwrap().bytes, pkg.bytes()));
+    assert_eq!(pkg.bytes().unwrap().as_ptr(), address);
+    assert!(within(&pkg.glb("3d/floors/1f.glb").unwrap().bytes, pkg.bytes()));
+}
+
+/// An archive the package cannot borrow, as a browser's JavaScript array is:
+/// every read is a copy, and each is logged.
+struct Remote {
+    bytes: Vec<u8>,
+    reads: std::sync::Mutex<Vec<(u64, usize)>>,
+}
+
+impl Remote {
+    fn new(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self { bytes, reads: std::sync::Mutex::default() })
+    }
+
+    fn reads(&self) -> Vec<(u64, usize)> {
+        std::mem::take(&mut *self.reads.lock().unwrap())
+    }
+}
+
+/// What the package holds: the test keeps the other handle to read the log.
+struct Handle(Arc<Remote>);
+
+impl ArchiveSource for Handle {
+    fn size(&self) -> u64 {
+        self.0.bytes.len() as u64
+    }
+
+    fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        self.0.reads.lock().unwrap().push((offset, len));
+        Ok(self.0.bytes[offset as usize..offset as usize + len].to_vec())
+    }
+}
+
+#[test]
+fn a_source_backed_package_copies_in_one_entry_at_a_time() {
+    let fixture = demo_station(&DemoOptions::v1_1());
+    let bytes = fixture.build();
+    let resident = LoadedPackage::from_slice(&bytes, &OpenOptions::default()).expect("opens");
+    let largest = resident.archive().entries().iter().map(|e| e.compressed_size as usize).max().unwrap();
+    let mesh_payloads: Vec<(u64, usize)> =
+        fixture.blobs.iter().map(|(path, _)| resident.archive().get(path).map(|e| (e.data_offset, e.compressed_size as usize)).unwrap()).collect();
+
+    for verify in [Verify::Full, Verify::Index] {
+        let remote = Remote::new(bytes.clone());
+        let pkg = LoadedPackage::from_source(Handle(remote.clone()), &OpenOptions { verify, ..OpenOptions::default() }).expect("opens");
+        let reads = remote.reads();
+        assert!(reads.iter().all(|&(_, len)| len <= largest), "{verify:?}: no read is more than an entry");
+        let meshes_read = mesh_payloads.iter().filter(|payload| reads.contains(payload)).count();
+        // A full verify hashes every mesh, an entry at a time; an index open reads only their 12-byte headers.
+        assert_eq!(meshes_read, if verify == Verify::Full { mesh_payloads.len() } else { 0 }, "{verify:?}");
+        assert!(pkg.bytes().is_none() && !pkg.is_memory_mapped());
+        assert_eq!(pkg.size(), bytes.len() as u64);
+        assert_eq!(pkg.verification().content_hash, resident.verification().content_hash);
+        assert_eq!(pkg.pois().len(), resident.pois().len());
+
+        for (path, expected) in &fixture.blobs {
+            let (glb, there) = (pkg.glb(path).expect("glb"), resident.glb(path).unwrap());
+            assert!(matches!(glb.bytes, std::borrow::Cow::Owned(_)), "{path}: a copy, not a view");
+            assert_eq!(glb.bytes, &expected[..], "{path}");
+            assert_eq!((glb.file_offset, glb.aligned, glb.declared_len), (there.file_offset, there.aligned, there.declared_len));
+            assert_eq!(remote.reads().last(), Some(&(there.file_offset, expected.len())), "{path}: read when asked for");
+            // Its range takes the 12-byte header alone: nothing of the entry is copied.
+            let range = pkg.glb_range(path).expect("range");
+            let whole = GlbRange { file_offset: there.file_offset, len: expected.len() as u64, aligned: there.aligned, declared_len: there.declared_len };
+            assert_eq!((range, resident.glb_range(path).unwrap()), (whole, whole), "{path}");
+            assert_eq!(remote.reads(), [(there.file_offset, 12)], "{path}: the header only");
+        }
+        assert_eq!(pkg.read_text_entry("imdf/manifest.json").unwrap(), resident.read_text_entry("imdf/manifest.json").unwrap());
+        assert_eq!(pkg.verify_full().expect("verifies").entries_hashed, resident.verify_full().unwrap().entries_hashed);
+    }
+
+    // A source shorter than it says, or that changed under the package, reads as truncated.
+    let remote = Remote::new(bytes[..bytes.len() - 7].to_vec());
+    assert_eq!(error_code(LoadedPackage::from_source(Handle(remote), &OpenOptions::default())), "not_a_zip");
+    // One that reads short of what it claims to hold (a detached JavaScript buffer) is an error, not a panic.
+    struct Shrunk(Vec<u8>);
+    impl ArchiveSource for Shrunk {
+        fn size(&self) -> u64 {
+            self.0.len() as u64 + 64
+        }
+        fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            Ok(self.0.get(offset as usize..).map_or(&[][..], |rest| &rest[..len.min(rest.len())]).to_vec())
+        }
+    }
+    assert_eq!(error_code(LoadedPackage::from_source(Shrunk(bytes.clone()), &OpenOptions::default())), "truncated");
+    let mut tampered = bytes.clone();
+    let (at, _) = mesh_payloads[0];
+    tampered[at as usize + 30] ^= 0xff;
+    assert_eq!(error_code(LoadedPackage::from_source(Handle(Remote::new(tampered)), &OpenOptions::default())), "checksum_mismatch");
 }
 
 #[cfg(feature = "mmap")]
@@ -371,9 +463,9 @@ fn mmap_backed_package_serves_slices_of_the_mapping() {
     let pkg = opened.expect("opens");
 
     assert!(pkg.is_memory_mapped());
-    assert_eq!(pkg.bytes(), &bytes[..]);
+    assert_eq!(pkg.bytes(), Some(&bytes[..]));
     let glb = pkg.glb("3d/circulation.glb").expect("glb");
-    assert!(within(glb.bytes, pkg.bytes()));
+    assert!(within(&glb.bytes, pkg.bytes()));
     assert_eq!(glb.bytes, &bytes[glb.file_offset as usize..glb.file_offset as usize + glb.bytes.len()]);
 
     assert!(matches!(LoadedPackage::open_mmap(&path, &OpenOptions::default()), Err(PackageError::Io(_))));

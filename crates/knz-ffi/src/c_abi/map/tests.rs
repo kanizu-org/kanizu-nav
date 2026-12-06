@@ -609,6 +609,19 @@ fn dropping_the_gpu_keeps_the_scene_and_the_view() {
 }
 
 #[test]
+fn a_failed_mesh_build_fails_the_next_frame_once() {
+    let host = Host::open();
+    // As a mesh build on the library's thread reports a failure.
+    unsafe { &*host.map }.lock().build_error = Some(ApiError::new("map_build_failed", "gpu_validation: out of memory"));
+    let (mut frame, mut labels, mut error) = (blank_frame(), vec![blank_label(); LABEL_ROOM], empty());
+    let status = unsafe { knz_map_render_frame(host.map, 0.0, labels.as_mut_ptr(), labels.len(), &mut frame, &mut error) };
+    assert_eq!(status, KNZ_ERROR);
+    assert_eq!(take(error)["code"], "map_build_failed");
+    // Once: the frames after it run.
+    host.frame(0.0);
+}
+
+#[test]
 fn fly_to_puts_a_point_at_the_centre_and_a_heading_straight_up() {
     let host = Host::open();
     host.ok("map.set_reduced_motion", json!({ "reduced": true }));

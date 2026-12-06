@@ -15,7 +15,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use knz_core::package::GlbSlice;
+use knz_core::package::GlbRange;
 use knz_core::routing::Fence;
 
 use crate::api::{parse_verify, ApiError, Package, Session, StationSummary};
@@ -50,9 +50,9 @@ pub struct GlbLocation {
     pub aligned: bool,
 }
 
-impl From<GlbSlice<'_>> for GlbLocation {
-    fn from(glb: GlbSlice<'_>) -> Self {
-        Self { file_offset: glb.file_offset, len: glb.bytes.len() as u64, aligned: glb.aligned }
+impl From<GlbRange> for GlbLocation {
+    fn from(glb: GlbRange) -> Self {
+        Self { file_offset: glb.file_offset, len: glb.len, aligned: glb.aligned }
     }
 }
 
@@ -142,12 +142,12 @@ impl KnzPackage {
     }
 
     pub fn glb_location(&self, path: String) -> Result<GlbLocation, KnzError> {
-        Ok(self.inner.glb(&path)?.into())
+        Ok(self.inner.glb_range(&path)?.into())
     }
 
     /// The floor mesh of `level_id`; levels sharing a storey share one mesh.
     pub fn floor_glb_location(&self, level_id: String) -> Result<GlbLocation, KnzError> {
-        Ok(self.inner.floor_glb(&level_id)?.into())
+        Ok(self.inner.floor_glb_range(&level_id)?.into())
     }
 
     /// A copy of the GLB, for hosts that cannot map the file themselves.

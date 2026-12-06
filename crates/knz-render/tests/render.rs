@@ -231,6 +231,43 @@ fn props_take_one_draw_call_per_catalog_id() {
 }
 
 #[test]
+fn uploaded_props_draw_on_their_own() {
+    // The props alone, against the same frame with nothing in it: their
+    // meshes must have reached the GPU (a mesh left zero draws nothing).
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
+    scene.settle();
+    let mut props_only = scene.snapshot();
+    assert!(props_only.props.len() >= 4, "{} prop batches in view", props_only.props.len());
+    props_only.opaque.clear();
+    props_only.ghost.clear();
+    props_only.glass.clear();
+    props_only.route = None;
+    let empty = FrameSnapshot { props: Vec::new(), ..props_only.clone() };
+    let mut shoot = |frame: &FrameSnapshot| {
+        bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, frame, &bench.target)).expect("no validation error").expect("readback")
+    };
+    let (with, stats) = shoot(&props_only);
+    let (without, _) = shoot(&empty);
+    assert_eq!(stats.draw_calls, props_only.props.len() as u32);
+    assert!(stats.triangles > 0);
+    let drawn = differing(&with, &without, 8);
+    assert!(drawn > 200, "the props cover {drawn} pixels");
+    assert_eq!(count(&without, |p| !near(p, BACKDROP, 2)), 0, "nothing but the backdrop without them");
+}
+
+#[test]
+fn uploading_assets_without_their_geometry_is_refused() {
+    // Their meshes would upload as zeros and draw nothing, in release builds too.
+    let Some(gpu) = acquire(&GpuOptions::default()) else { return };
+    let package = testkit::open_station(&StationOptions::v1_2());
+    let lean = SceneAssets::from_package(&package, &SceneOptions { keep_geometry: false, ..SceneOptions::default() }).expect("decode");
+    let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| renderer.upload(&gpu, &lean)));
+    assert!(refused.is_err(), "lean assets uploaded");
+}
+
+#[test]
 fn cutaway_removes_upper_floors_and_xrays_the_route_below() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
     let mut full = bench.scene(ViewMode::Oblique3d, 11.0);

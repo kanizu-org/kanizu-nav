@@ -16,7 +16,7 @@ use knz_core::guidance::{GuidedRoute, Labels};
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::manifest::{L10n, Locale};
 use knz_core::package::poi::Poi;
-use knz_core::package::{GlbSlice, LoadedPackage, OpenOptions, Verify};
+use knz_core::package::{GlbRange, GlbSlice, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::NodeIdx;
 use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
@@ -179,12 +179,22 @@ impl Package {
         Ok(Self::adopt(LoadedPackage::from_vec(bytes, &options(verify))?))
     }
 
-    /// The package's meshes, pick index and label sources, decoded on first
-    /// use from the archive memory already mapped and shared from then on.
-    /// A package that cannot be decoded fails the same way every time.
+    /// Opens an archive that stays where `source` keeps it: entries are
+    /// copied in as they are read ([`LoadedPackage::from_source`]).
+    pub fn from_source(source: impl knz_core::package::ArchiveSource + 'static, verify: Verify) -> Result<Self, ApiError> {
+        Ok(Self::adopt(LoadedPackage::from_source(source, &options(verify))?))
+    }
+
+    /// The package's pick index, label sources and the layout of its meshes,
+    /// decoded on first use from the archive memory already mapped and
+    /// shared from then on. The vertices and indices are not kept: a map
+    /// decodes them again for each renderer it builds
+    /// ([`SceneAssets::decode_geometry`](knz_scene::SceneAssets::decode_geometry)),
+    /// a floor at a time. A package that cannot be decoded fails the same way every time.
     #[cfg(feature = "map")]
     pub fn scene_assets(&self) -> Result<Arc<knz_scene::SceneAssets>, ApiError> {
-        self.scene.get_or_init(|| Ok(Arc::new(knz_scene::SceneAssets::from_package(&self.core, &knz_scene::SceneOptions::default())?))).clone()
+        let options = knz_scene::SceneOptions { keep_geometry: false, ..knz_scene::SceneOptions::default() };
+        self.scene.get_or_init(|| Ok(Arc::new(knz_scene::SceneAssets::from_package(&self.core, &options)?))).clone()
     }
 
     pub fn core(&self) -> &Arc<LoadedPackage> {
@@ -203,6 +213,16 @@ impl Package {
     /// The floor mesh of `level_id`. Levels sharing a storey share one mesh.
     pub fn floor_glb(&self, level_id: &str) -> Result<GlbSlice<'_>, ApiError> {
         Ok(self.core.floor_glb(level_of(&self.core, Some(level_id))?)?)
+    }
+
+    /// Where the GLB at `path` sits in the archive, reading its header only.
+    pub fn glb_range(&self, path: &str) -> Result<GlbRange, ApiError> {
+        Ok(self.core.glb_range(path)?)
+    }
+
+    /// As [`glb_range`](Self::glb_range), for the floor mesh of `level_id`.
+    pub fn floor_glb_range(&self, level_id: &str) -> Result<GlbRange, ApiError> {
+        Ok(self.core.floor_glb_range(level_of(&self.core, Some(level_id))?)?)
     }
 
     pub fn summary(&self) -> StationSummary {

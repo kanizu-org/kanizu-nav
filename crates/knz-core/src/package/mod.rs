@@ -5,9 +5,12 @@
 //! `mmap`) for as long as a trip is active, and a package update is a new
 //! `LoadedPackage` with a new generation swapped in at a session boundary.
 //!
-//! The backing bytes are either a read-only file mapping (native) or an
-//! `Arc<[u8]>` (WASM, tests). STORE entries — every `.glb` — are served as
-//! subslices of that backing; a 130 MiB archive is never copied to the heap.
+//! The backing bytes are a read-only file mapping (native), an `Arc<[u8]>`
+//! or `Vec<u8>` (tests, hosts that hold the bytes), or an [`ArchiveSource`]
+//! (the browser, where the archive stays in JavaScript memory). STORE entries
+//! — every `.glb` — are served as subslices of a backing in memory, so a
+//! 130 MiB archive is never copied to the heap; out of a source they are
+//! copied in one entry at a time, as they are read.
 
 pub mod levels;
 pub mod manifest;
@@ -29,7 +32,8 @@ use crate::search::SearchIndex;
 use levels::{LevelIdx, Levels};
 use manifest::{Manifest, MANIFEST_ENTRY};
 use poi::PoiTable;
-use zip::{ArchiveIndex, Method, ZipLimits};
+pub use zip::ArchiveSource;
+use zip::{ArchiveIndex, Data, Method, ZipLimits};
 
 /// Portals farther than this from any node on their level stay unbound.
 const PORTAL_SNAP_RADIUS_M: f32 = 50.0;
@@ -96,15 +100,17 @@ enum Backing {
     Owned(Vec<u8>),
     #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
     Mapped(memmap2::Mmap),
+    Source(Box<dyn ArchiveSource>),
 }
 
 impl Backing {
-    fn bytes(&self) -> &[u8] {
+    fn data(&self) -> Data<'_> {
         match self {
-            Self::Shared(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => Data::Resident(bytes),
+            Self::Owned(bytes) => Data::Resident(bytes),
             #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
-            Self::Mapped(map) => map,
+            Self::Mapped(map) => Data::Resident(map),
+            Self::Source(source) => Data::Source(source.as_ref()),
         }
     }
 }
@@ -145,12 +151,27 @@ pub struct VerificationReport {
     pub unlisted_entries: Vec<String>,
 }
 
-/// A zero-copy view of one GLB inside the archive.
-#[derive(Debug, Clone, Copy)]
+/// One GLB inside the archive: a view of a backing in memory, a copy out of
+/// an [`ArchiveSource`].
+#[derive(Debug, Clone)]
 pub struct GlbSlice<'a> {
-    pub bytes: &'a [u8],
+    pub bytes: std::borrow::Cow<'a, [u8]>,
     /// Offset of `bytes` in the archive file.
     pub file_offset: u64,
+    /// `file_offset % 64 == 0`.
+    pub aligned: bool,
+    /// Total length the GLB header declares.
+    pub declared_len: u32,
+}
+
+/// Where one GLB sits in the archive, without its bytes: what a host that
+/// maps or slices the file itself needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlbRange {
+    /// Offset of the GLB in the archive file.
+    pub file_offset: u64,
+    /// Length of the stored entry in bytes.
+    pub len: u64,
     /// `file_offset % 64 == 0`.
     pub aligned: bool,
     /// Total length the GLB header declares.
@@ -180,7 +201,7 @@ impl std::fmt::Debug for LoadedPackage {
         f.debug_struct("LoadedPackage")
             .field("station_id", &self.manifest.station_id)
             .field("generation", &self.generation)
-            .field("bytes", &self.backing.bytes().len())
+            .field("bytes", &self.backing.data().size())
             .finish_non_exhaustive()
     }
 }
@@ -212,7 +233,7 @@ pub fn content_hash_of(checksums: &BTreeMap<String, String>) -> String {
 /// Hashes members on demand and remembers which ones are done.
 struct Verifier<'a> {
     mode: Verify,
-    data: &'a [u8],
+    data: Data<'a>,
     archive: &'a ArchiveIndex,
     max_json_bytes: u64,
     hashed: Vec<String>,
@@ -258,7 +279,7 @@ impl<'a> Verifier<'a> {
             let sum = match entry.method {
                 Method::Stored => {
                     let bytes = self.archive.stored(self.data, &entry.name)?;
-                    self.check(&entry.name, bytes, checksums.get(&entry.name))?
+                    self.check(&entry.name, &bytes, checksums.get(&entry.name))?
                 }
                 Method::Deflated => {
                     let bytes = self.archive.read(self.data, &entry.name, u64::MAX)?;
@@ -302,6 +323,16 @@ impl LoadedPackage {
         Self::load(Backing::Owned(bytes), options)
     }
 
+    /// Opens an archive that stays where `source` keeps it: the index and the
+    /// entries the loader parses are copied in as they are read, and every
+    /// later [`glb`](Self::glb) or [`read_text_entry`](Self::read_text_entry)
+    /// copies its entry in again. For hosts whose archive lives outside this
+    /// memory (a browser's JavaScript heap). `source` must not change while
+    /// the package is open, as a mapped file must not.
+    pub fn from_source(source: impl ArchiveSource + 'static, options: &OpenOptions) -> Result<Self, PackageError> {
+        Self::load(Backing::Source(Box::new(source)), options)
+    }
+
     /// Opens an archive from a borrowed buffer. The buffer is copied once so
     /// the package can outlive it; prefer [`from_bytes`](Self::from_bytes) or
     /// [`open_mmap`](Self::open_mmap) for large archives.
@@ -310,7 +341,7 @@ impl LoadedPackage {
     }
 
     fn load(backing: Backing, options: &OpenOptions) -> Result<Self, PackageError> {
-        let data = backing.bytes();
+        let data = backing.data();
         let archive = ArchiveIndex::parse(data, options.limits)?;
         let mut verifier =
             Verifier { mode: options.verify, data, archive: &archive, max_json_bytes: options.max_json_bytes, hashed: Vec::new(), bytes_hashed: 0 };
@@ -359,7 +390,7 @@ impl LoadedPackage {
                 None => warnings.push(format!("mesh missing from archive: {path}")),
                 Some(entry) if entry.method != Method::Stored => warnings.push(format!("mesh is compressed, no zero-copy access: {path}")),
                 Some(_) => {
-                    glb_slice(&archive, data, path)?;
+                    glb_header(&archive, data, path)?;
                 }
             }
         }
@@ -436,15 +467,24 @@ impl LoadedPackage {
         self.generation
     }
 
-    /// The whole archive, as mapped or shared.
-    pub fn bytes(&self) -> &[u8] {
-        self.backing.bytes()
+    /// The archive's length in bytes.
+    pub fn size(&self) -> u64 {
+        self.backing.data().size()
+    }
+
+    /// The whole archive, as mapped or shared; `None` for an
+    /// [`ArchiveSource`], which this package holds no copy of.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self.backing.data() {
+            Data::Resident(bytes) => Some(bytes),
+            Data::Source(_) => None,
+        }
     }
 
     /// True when the archive is a file mapping rather than heap memory.
     pub fn is_memory_mapped(&self) -> bool {
         match self.backing {
-            Backing::Shared(_) | Backing::Owned(_) => false,
+            Backing::Shared(_) | Backing::Owned(_) | Backing::Source(_) => false,
             #[cfg(all(feature = "mmap", not(target_arch = "wasm32")))]
             Backing::Mapped(_) => true,
         }
@@ -496,19 +536,37 @@ impl LoadedPackage {
         &self.portal_nodes
     }
 
-    /// Zero-copy view of a STORE-compressed GLB. The slice points into the
-    /// archive's backing memory and lives as long as this package.
+    /// A STORE-compressed GLB. In memory, a view into the archive's backing
+    /// that lives as long as this package; out of an [`ArchiveSource`], a
+    /// copy of the entry.
     pub fn glb(&self, path: &str) -> Result<GlbSlice<'_>, PackageError> {
-        glb_slice(&self.archive, self.backing.bytes(), path)
+        glb_slice(&self.archive, self.backing.data(), path)
+    }
+
+    /// Where the GLB at `path` sits, as [`glb`](Self::glb) checks it, but
+    /// reading its 12-byte header only: nothing of the entry is copied.
+    pub fn glb_range(&self, path: &str) -> Result<GlbRange, PackageError> {
+        let declared_len = glb_header(&self.archive, self.backing.data(), path)?;
+        let entry = self.archive.stored_entry(path)?;
+        Ok(GlbRange { file_offset: entry.data_offset, len: entry.compressed_size, aligned: entry.data_offset % zip::STORE_ALIGNMENT == 0, declared_len })
     }
 
     /// The floor mesh for `level`; levels sharing a storey return the same slice.
     pub fn floor_glb(&self, level: LevelIdx) -> Result<GlbSlice<'_>, PackageError> {
+        self.glb(self.floor_glb_path(level)?)
+    }
+
+    /// As [`glb_range`](Self::glb_range), for the floor mesh of `level`.
+    pub fn floor_glb_range(&self, level: LevelIdx) -> Result<GlbRange, PackageError> {
+        self.glb_range(self.floor_glb_path(level)?)
+    }
+
+    fn floor_glb_path(&self, level: LevelIdx) -> Result<&str, PackageError> {
         let path = &self.levels.group_of(level).glb_path;
         if path.is_empty() {
             return Err(PackageError::MissingEntry(format!("floor mesh for level {}", self.levels.get(level).level_id)));
         }
-        self.glb(path)
+        Ok(path)
     }
 
     pub fn circulation_glb(&self) -> Option<Result<GlbSlice<'_>, PackageError>> {
@@ -519,20 +577,21 @@ impl LoadedPackage {
         self.manifest.entries.context_glb.as_deref().map(|path| self.glb(path))
     }
 
-    /// Zero-copy bytes of any STORE entry (`.pmtiles`, `.png`, …).
-    pub fn stored(&self, path: &str) -> Result<&[u8], PackageError> {
-        self.archive.stored(self.backing.bytes(), path)
+    /// Bytes of any STORE entry (`.pmtiles`, `.png`, …): zero-copy in
+    /// memory, copied out of an [`ArchiveSource`].
+    pub fn stored(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, PackageError> {
+        self.archive.stored(self.backing.data(), path)
     }
 
     /// Bytes of a JSON / GeoJSON / SVG entry, inflated under the size cap.
     pub fn read_text_entry(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, PackageError> {
-        self.archive.read(self.backing.bytes(), path, self.max_json_bytes)
+        self.archive.read(self.backing.data(), path, self.max_json_bytes)
     }
 
     /// Hashes every member against the manifest: `content_hash` and all
     /// per-entry checksums. What [`Verify::Full`] does at open time.
     pub fn verify_full(&self) -> Result<VerificationReport, PackageError> {
-        let data = self.backing.bytes();
+        let data = self.backing.data();
         let checksums = &self.manifest.checksums;
         let mut verifier =
             Verifier { mode: Verify::Full, data, archive: &self.archive, max_json_bytes: self.max_json_bytes, hashed: Vec::new(), bytes_hashed: 0 };
@@ -594,22 +653,31 @@ fn unlisted(actual: &BTreeMap<String, String>, checksums: &BTreeMap<String, Stri
     Ok(names)
 }
 
-fn glb_slice<'a>(archive: &ArchiveIndex, data: &'a [u8], path: &str) -> Result<GlbSlice<'a>, PackageError> {
-    let bytes = archive.stored(data, path)?;
+/// Checks the 12-byte header of the GLB at `path`, reading nothing more;
+/// returns its declared length.
+fn glb_header(archive: &ArchiveIndex, data: Data<'_>, path: &str) -> Result<u32, PackageError> {
+    let entry = archive.stored_entry(path)?;
     let invalid = |reason| PackageError::InvalidGlb { name: path.to_owned(), reason };
-    if bytes.len() < 12 {
+    if entry.compressed_size < 12 {
         return Err(invalid("shorter than the 12-byte GLB header"));
     }
-    if &bytes[0..4] != b"glTF" {
+    let header = data.range(entry.data_offset, 12, "GLB header")?;
+    if &header[0..4] != b"glTF" {
         return Err(invalid("missing glTF magic"));
     }
-    if u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) != 2 {
+    if u32::from_le_bytes([header[4], header[5], header[6], header[7]]) != 2 {
         return Err(invalid("not a glTF 2.0 binary"));
     }
-    let declared_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if declared_len as usize > bytes.len() || declared_len < 12 {
+    let declared_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    if u64::from(declared_len) > entry.compressed_size || declared_len < 12 {
         return Err(invalid("declared length disagrees with the entry size"));
     }
+    Ok(declared_len)
+}
+
+fn glb_slice<'a>(archive: &ArchiveIndex, data: Data<'a>, path: &str) -> Result<GlbSlice<'a>, PackageError> {
+    let declared_len = glb_header(archive, data, path)?;
+    let bytes = archive.stored(data, path)?;
     let file_offset = archive.get(path).map_or(0, |e| e.data_offset);
     Ok(GlbSlice { bytes, file_offset, aligned: file_offset % zip::STORE_ALIGNMENT == 0, declared_len })
 }

@@ -1,8 +1,10 @@
 //! Hardened, zero-copy ZIP central-directory reader.
 //!
 //! The index stores offsets, never references, so the same [`ArchiveIndex`]
-//! serves an `mmap`, an `Arc<[u8]>` and a plain `&[u8]`. STORE entries are
-//! handed out as subslices of the backing buffer; nothing is copied.
+//! serves an `mmap`, an `Arc<[u8]>`, a plain `&[u8]` and an
+//! [`ArchiveSource`]. STORE entries in memory are handed out as subslices of
+//! the backing buffer, nothing copied; a source copies each range in as it is
+//! read.
 //!
 //! Hardening, all enforced at [`ArchiveIndex::parse`] before any payload is
 //! touched:
@@ -28,6 +30,68 @@ const SIG_LOCAL: u32 = 0x0403_4b50;
 const EOCD_LEN: usize = 22;
 const CENTRAL_LEN: usize = 46;
 const LOCAL_LEN: usize = 30;
+
+/// An archive held where the reader cannot borrow it (in the browser, a
+/// JavaScript `ArrayBuffer` outside the wasm memory): ranges are copied in
+/// as they are read, an entry at a time, and let go of after.
+pub trait ArchiveSource: Send + Sync {
+    /// The archive's length in bytes.
+    fn size(&self) -> u64;
+    /// A copy of the `len` bytes at `offset`. The range is always within
+    /// [`size`](Self::size).
+    fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>>;
+}
+
+/// The bytes of an archive, as [`ArchiveIndex`] reads them.
+#[derive(Clone, Copy)]
+pub enum Data<'a> {
+    /// In memory: ranges are borrowed.
+    Resident(&'a [u8]),
+    /// Behind a source: ranges are copied in.
+    Source(&'a dyn ArchiveSource),
+}
+
+impl<'a> From<&'a [u8]> for Data<'a> {
+    fn from(bytes: &'a [u8]) -> Self {
+        Self::Resident(bytes)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for Data<'a> {
+    fn from(bytes: &'a Vec<u8>) -> Self {
+        Self::Resident(bytes)
+    }
+}
+
+impl<'a> Data<'a> {
+    /// The archive's length in bytes.
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Resident(bytes) => bytes.len() as u64,
+            Self::Source(source) => source.size(),
+        }
+    }
+
+    /// The `len` bytes at `at`; `Truncated(what)` when they run past the end.
+    pub fn range(&self, at: u64, len: usize, what: &'static str) -> Result<Cow<'a, [u8]>, PackageError> {
+        match *self {
+            Self::Resident(bytes) => {
+                usize::try_from(at).ok().and_then(|start| bytes.get(start..start.checked_add(len)?)).map(Cow::Borrowed).ok_or(PackageError::Truncated(what))
+            }
+            Self::Source(source) => {
+                if at.checked_add(len as u64).is_none_or(|end| end > source.size()) {
+                    return Err(PackageError::Truncated(what));
+                }
+                let bytes = source.read(at, len)?;
+                // A source that shrank under the package reads short.
+                if bytes.len() != len {
+                    return Err(PackageError::Truncated(what));
+                }
+                Ok(Cow::Owned(bytes))
+            }
+        }
+    }
+}
 
 /// Byte boundary every STORE payload must start on in `schema_version` 1.1+.
 pub const STORE_ALIGNMENT: u64 = 64;
@@ -86,12 +150,12 @@ pub struct ArchiveIndex {
 }
 
 struct Reader<'a> {
-    data: &'a [u8],
+    data: Data<'a>,
 }
 
 impl<'a> Reader<'a> {
-    fn bytes(&self, at: u64, len: usize, what: &'static str) -> Result<&'a [u8], PackageError> {
-        usize::try_from(at).ok().and_then(|start| self.data.get(start..start.checked_add(len)?)).ok_or(PackageError::Truncated(what))
+    fn bytes(&self, at: u64, len: usize, what: &'static str) -> Result<Cow<'a, [u8]>, PackageError> {
+        self.data.range(at, len, what)
     }
 }
 
@@ -139,19 +203,26 @@ fn validate_name(name: &str, limits: &ZipLimits) -> Result<(), &'static str> {
 }
 
 impl ArchiveIndex {
-    pub fn parse(data: &[u8], limits: ZipLimits) -> Result<Self, PackageError> {
+    pub fn parse<'a>(data: impl Into<Data<'a>>, limits: ZipLimits) -> Result<Self, PackageError> {
+        let data = data.into();
         let r = Reader { data };
-        if data.len() < EOCD_LEN {
+        let size = data.size();
+        if size < EOCD_LEN as u64 {
             return Err(PackageError::NotAZip("file is empty or truncated"));
         }
 
-        // The EOCD sits at the very end, followed only by its own comment.
-        let scan_floor = data.len().saturating_sub(EOCD_LEN + u16::MAX as usize);
-        let eocd_at = (scan_floor..=data.len() - EOCD_LEN)
+        // The EOCD sits at the very end, followed only by its own comment:
+        // the last 22 bytes when there is none, as in every exported package.
+        let last = r.bytes(size - EOCD_LEN as u64, EOCD_LEN, "end of central directory")?;
+        let no_comment = u32_at(&last, 0) == SIG_EOCD && u16_at(&last, 20) == 0;
+        let scan_floor = if no_comment { size - EOCD_LEN as u64 } else { size.saturating_sub((EOCD_LEN + u16::MAX as usize) as u64) };
+        let tail = if no_comment { last } else { r.bytes(scan_floor, (size - scan_floor) as usize, "end of central directory")? };
+        let eocd_in_tail = (0..=tail.len() - EOCD_LEN)
             .rev()
-            .find(|&at| u32_at(data, at) == SIG_EOCD && at + EOCD_LEN + u16_at(data, at + 20) as usize == data.len())
+            .find(|&at| u32_at(&tail, at) == SIG_EOCD && at + EOCD_LEN + u16_at(&tail, at + 20) as usize == tail.len())
             .ok_or(PackageError::NotAZip("no end-of-central-directory record"))?;
-        let eocd = &data[eocd_at..eocd_at + EOCD_LEN];
+        let eocd_at = scan_floor + eocd_in_tail as u64;
+        let eocd = &tail[eocd_in_tail..eocd_in_tail + EOCD_LEN];
         if u16_at(eocd, 4) != 0 || u16_at(eocd, 6) != 0 {
             return Err(PackageError::UnsupportedZip("multi-disk archive"));
         }
@@ -161,27 +232,27 @@ impl ArchiveIndex {
 
         if entry_count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
             let locator_at = eocd_at.checked_sub(20).ok_or(PackageError::Truncated("zip64 locator"))?;
-            let locator = &data[locator_at..locator_at + 20];
-            if u32_at(locator, 0) != SIG_EOCD64_LOCATOR {
+            let locator = r.bytes(locator_at, 20, "zip64 locator")?;
+            if u32_at(&locator, 0) != SIG_EOCD64_LOCATOR {
                 return Err(PackageError::NotAZip("zip64 sizes without a zip64 locator"));
             }
-            let eocd64 = r.bytes(u64_at(locator, 8), 56, "zip64 end-of-central-directory")?;
-            if u32_at(eocd64, 0) != SIG_EOCD64 {
+            let eocd64 = r.bytes(u64_at(&locator, 8), 56, "zip64 end-of-central-directory")?;
+            if u32_at(&eocd64, 0) != SIG_EOCD64 {
                 return Err(PackageError::NotAZip("bad zip64 end-of-central-directory signature"));
             }
-            if u32_at(eocd64, 16) != 0 || u32_at(eocd64, 20) != 0 {
+            if u32_at(&eocd64, 16) != 0 || u32_at(&eocd64, 20) != 0 {
                 return Err(PackageError::UnsupportedZip("multi-disk archive"));
             }
-            entry_count = u64_at(eocd64, 32);
-            cd_size = u64_at(eocd64, 40);
-            cd_offset = u64_at(eocd64, 48);
+            entry_count = u64_at(&eocd64, 32);
+            cd_size = u64_at(&eocd64, 40);
+            cd_offset = u64_at(&eocd64, 48);
         }
 
         if entry_count > limits.max_entries {
             return Err(PackageError::TooManyEntries { count: entry_count, limit: limits.max_entries });
         }
         let cd_end = cd_offset.checked_add(cd_size).ok_or(PackageError::Truncated("central directory"))?;
-        if cd_end > eocd_at as u64 {
+        if cd_end > eocd_at {
             return Err(PackageError::Truncated("central directory"));
         }
 
@@ -190,7 +261,7 @@ impl ArchiveIndex {
         let mut inflated_total = 0u64;
         let mut at = cd_offset;
         for _ in 0..entry_count {
-            let h = r.bytes(at, CENTRAL_LEN, "central directory header")?;
+            let h = &*r.bytes(at, CENTRAL_LEN, "central directory header")?;
             if u32_at(h, 0) != SIG_CENTRAL {
                 return Err(PackageError::NotAZip("bad central directory signature"));
             }
@@ -212,9 +283,9 @@ impl ArchiveIndex {
                 return Err(PackageError::Truncated("central directory"));
             }
 
-            let name = match std::str::from_utf8(name_bytes) {
+            let name = match std::str::from_utf8(&name_bytes) {
                 Ok(name) => name.to_owned(),
-                Err(_) => return Err(PackageError::UnsafePath { name: String::from_utf8_lossy(name_bytes).into_owned(), reason: "name is not UTF-8" }),
+                Err(_) => return Err(PackageError::UnsafePath { name: String::from_utf8_lossy(&name_bytes).into_owned(), reason: "name is not UTF-8" }),
             };
             if let Err(reason) = validate_name(&name, &limits) {
                 return Err(PackageError::UnsafePath { name, reason });
@@ -223,7 +294,7 @@ impl ArchiveIndex {
             // Zip64 extended information: fields appear only for saturated values, in this order.
             let mut x = 0;
             while x + 4 <= extra.len() {
-                let (id, size) = (u16_at(extra, x), u16_at(extra, x + 2) as usize);
+                let (id, size) = (u16_at(&extra, x), u16_at(&extra, x + 2) as usize);
                 let body = extra.get(x + 4..x + 4 + size).ok_or(PackageError::Truncated("zip64 extra field"))?;
                 if id == 0x0001 {
                     let mut p = 0;
@@ -260,7 +331,7 @@ impl ArchiveIndex {
                 return Err(PackageError::EntryOutOfBounds { name });
             }
 
-            let local = r.bytes(header_offset, LOCAL_LEN, "local file header").map_err(|_| PackageError::EntryOutOfBounds { name: name.clone() })?;
+            let local = &*r.bytes(header_offset, LOCAL_LEN, "local file header").map_err(|_| PackageError::EntryOutOfBounds { name: name.clone() })?;
             if u32_at(local, 0) != SIG_LOCAL {
                 return Err(PackageError::NotAZip("bad local file header signature"));
             }
@@ -319,35 +390,41 @@ impl ArchiveIndex {
         self.get(name).ok_or_else(|| PackageError::MissingEntry(name.to_owned()))
     }
 
-    fn payload<'a>(&self, data: &'a [u8], entry: &ZipEntry) -> &'a [u8] {
-        // Bounds were proven against this buffer's central directory in `parse`.
-        &data[entry.data_offset as usize..(entry.data_offset + entry.compressed_size) as usize]
+    fn payload<'a>(&self, data: Data<'a>, entry: &ZipEntry) -> Result<Cow<'a, [u8]>, PackageError> {
+        // Bounds were proven against this archive's central directory in `parse`.
+        data.range(entry.data_offset, entry.compressed_size as usize, "entry payload")
     }
 
-    /// Zero-copy view of a STORE entry inside `data`.
-    pub fn stored<'a>(&self, data: &'a [u8], name: &str) -> Result<&'a [u8], PackageError> {
+    /// The STORE entry `name`, or why it is not one.
+    pub fn stored_entry(&self, name: &str) -> Result<&ZipEntry, PackageError> {
         let entry = self.require(name)?;
         match entry.method {
-            Method::Stored => Ok(self.payload(data, entry)),
+            Method::Stored => Ok(entry),
             Method::Deflated => Err(PackageError::EntryNotStored { name: name.to_owned() }),
         }
     }
 
-    /// Entry bytes: borrowed for STORE, inflated (size-capped, CRC-checked)
-    /// for DEFLATE. `cap` further restricts the decompressed size.
-    pub fn read<'a>(&self, data: &'a [u8], name: &str, cap: u64) -> Result<Cow<'a, [u8]>, PackageError> {
+    /// The bytes of a STORE entry: a view into resident `data`, a copy out of a source.
+    pub fn stored<'a>(&self, data: impl Into<Data<'a>>, name: &str) -> Result<Cow<'a, [u8]>, PackageError> {
+        self.payload(data.into(), self.stored_entry(name)?)
+    }
+
+    /// Entry bytes: as [`stored`](Self::stored) for STORE, inflated
+    /// (size-capped, CRC-checked) for DEFLATE. `cap` further restricts the
+    /// decompressed size.
+    pub fn read<'a>(&self, data: impl Into<Data<'a>>, name: &str, cap: u64) -> Result<Cow<'a, [u8]>, PackageError> {
         let entry = self.require(name)?;
-        let payload = self.payload(data, entry);
         let limit = cap.min(self.limits.max_inflated_entry);
         if entry.uncompressed_size > limit {
             return Err(PackageError::EntryTooLarge { name: name.to_owned(), size: entry.uncompressed_size, limit });
         }
+        let payload = self.payload(data.into(), entry)?;
         let bytes = match entry.method {
-            Method::Stored => Cow::Borrowed(payload),
+            Method::Stored => payload,
             Method::Deflated => {
                 // The declared size is the hard output ceiling: a stream that
                 // tries to produce more is a bomb, not a bigger file.
-                let out = miniz_oxide::inflate::decompress_to_vec_with_limit(payload, entry.uncompressed_size as usize).map_err(|e| match e.status {
+                let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&payload, entry.uncompressed_size as usize).map_err(|e| match e.status {
                     miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
                         PackageError::EntryTooLarge { name: name.to_owned(), size: entry.uncompressed_size + 1, limit: entry.uncompressed_size }
                     }

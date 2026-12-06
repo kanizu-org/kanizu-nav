@@ -103,6 +103,29 @@ type Result<T> = std::result::Result<T, MeshoptError>;
 
 /// Decodes one compressed buffer view into `count * stride` bytes.
 pub fn decode(src: &[u8], count: usize, stride: usize, mode: Mode, filter: Filter) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let buffer = &mut out;
+    decode_with(src, count, stride, mode, filter, move |len| {
+        buffer.resize(len, 0);
+        buffer.as_mut_slice()
+    })?;
+    Ok(out)
+}
+
+/// [`decode`] into `out`, which holds `out.len() / stride` elements: for a
+/// caller that decodes straight into the buffer the data ends up in.
+pub fn decode_into(src: &[u8], stride: usize, mode: Mode, filter: Filter, out: &mut [u8]) -> Result<()> {
+    if stride == 0 || out.len() % stride != 0 {
+        return Err(MeshoptError::Layout("the output is not a whole number of elements"));
+    }
+    decode_with(src, out.len() / stride, stride, mode, filter, |_| out)
+}
+
+/// Checks, without decoding or allocating, that `src` could describe
+/// `count` elements of `stride` bytes: the bound [`decode`] applies before it
+/// allocates, for a caller that allocates the output itself. Cheap: it reads
+/// the stream's header and tail and compares lengths.
+pub fn check(src: &[u8], count: usize, stride: usize, mode: Mode, filter: Filter) -> Result<()> {
     if filter != Filter::None && mode != Mode::Attributes {
         return Err(MeshoptError::Layout("filters apply to ATTRIBUTES only"));
     }
@@ -111,13 +134,24 @@ pub fn decode(src: &[u8], count: usize, stride: usize, mode: Mode, filter: Filte
         _ => return Err(MeshoptError::TooLarge),
     }
     match mode {
+        Mode::Attributes => vertex_stream(src, count, stride).map(drop),
+        Mode::Triangles => triangle_stream(src, count, stride).map(drop),
+        Mode::Indices => sequence_stream(src, count, stride).map(drop),
+    }
+}
+
+/// Decodes into the buffer `out` hands over once the stream has been
+/// checked against `count`: nothing is allocated for a stream that could
+/// not describe `count` elements.
+fn decode_with<'o>(src: &[u8], count: usize, stride: usize, mode: Mode, filter: Filter, out: impl FnOnce(usize) -> &'o mut [u8]) -> Result<()> {
+    check(src, count, stride, mode, filter)?;
+    match mode {
         Mode::Attributes => {
-            let mut out = decode_vertices(src, count, stride)?;
-            apply_filter(&mut out, stride, filter)?;
-            Ok(out)
+            let out = decode_vertices(src, count, stride, out)?;
+            apply_filter(out, stride, filter)
         }
-        Mode::Triangles => decode_triangles(src, count, stride),
-        Mode::Indices => decode_sequence(src, count, stride),
+        Mode::Triangles => decode_triangles(src, count, stride, out),
+        Mode::Indices => decode_sequence(src, count, stride, out),
     }
 }
 
@@ -222,7 +256,10 @@ fn read_groups(cursor: &mut Cursor<'_>, lane: &mut [u8], widths: [usize; 4]) -> 
     Ok(())
 }
 
-fn decode_vertices(src: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> {
+/// An `ATTRIBUTES` stream checked against `count`: whether it is version 1,
+/// its block data, and its tail (the first vertex, then in version 1 the
+/// channel bytes).
+fn vertex_stream(src: &[u8], count: usize, stride: usize) -> Result<(bool, &[u8], &[u8])> {
     if stride == 0 || stride > MAX_STRIDE || stride % 4 != 0 {
         return Err(MeshoptError::Layout("ATTRIBUTES byteStride must be a multiple of 4, at most 256"));
     }
@@ -240,10 +277,7 @@ fn decode_vertices(src: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> {
     let split = body.len().checked_sub(tail_padded).ok_or(MeshoptError::Truncated)?;
     let (data, tail) = body.split_at(split);
     let tail = &tail[tail_padded - tail_len..];
-    let mut last = [0u8; MAX_STRIDE];
-    last[..stride].copy_from_slice(&tail[..stride]);
-    let channels = &tail[stride..];
-    if channels.iter().any(|c| c & 3 == 3) {
+    if tail[stride..].iter().any(|c| c & 3 == 3) {
         return Err(MeshoptError::Corrupt);
     }
 
@@ -259,8 +293,17 @@ fn decode_vertices(src: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> {
     if data.len() < floor {
         return Err(MeshoptError::Truncated);
     }
+    Ok((v1, data, tail))
+}
 
-    let mut out = vec![0u8; count * stride];
+fn decode_vertices<'o>(src: &[u8], count: usize, stride: usize, out: impl FnOnce(usize) -> &'o mut [u8]) -> Result<&'o mut [u8]> {
+    let (v1, data, tail) = vertex_stream(src, count, stride)?;
+    let mut last = [0u8; MAX_STRIDE];
+    last[..stride].copy_from_slice(&tail[..stride]);
+    let channels = &tail[stride..];
+    let capacity = block_capacity(stride);
+
+    let out = out(count * stride);
     let mut deltas = vec![0u8; stride * capacity];
     let mut cursor = Cursor { data, at: 0 };
     for block in out.chunks_mut(capacity * stride) {
@@ -367,25 +410,31 @@ fn index_header(src: &[u8], expected: u8) -> Result<()> {
     }
 }
 
-fn push_index(out: &mut Vec<u8>, index: u32, stride: usize) {
+/// Writes index number `at` of `out`.
+fn put_index(out: &mut [u8], at: usize, index: u32, stride: usize) {
     if stride == 2 {
-        out.extend_from_slice(&(index as u16).to_le_bytes());
+        out[at * 2..at * 2 + 2].copy_from_slice(&(index as u16).to_le_bytes());
     } else {
-        out.extend_from_slice(&index.to_le_bytes());
+        out[at * 4..at * 4 + 4].copy_from_slice(&index.to_le_bytes());
     }
 }
 
-fn decode_triangles(src: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> {
+/// A `TRIANGLES` stream checked against `count`: where its data starts and ends.
+fn triangle_stream(src: &[u8], count: usize, stride: usize) -> Result<(usize, usize)> {
     index_size(stride)?;
     if count % 3 != 0 {
         return Err(MeshoptError::Layout("TRIANGLES count must be a multiple of 3"));
     }
-    let triangles = count / 3;
     // A header, one code byte per triangle and the code table: also the
-    // check that bounds the allocation below by the stream's length.
-    let data_start = 1 + triangles;
+    // check that bounds the allocation by the stream's length.
+    let data_start = 1 + count / 3;
     let data_end = src.len().checked_sub(AUX_TABLE).filter(|&end| end >= data_start).ok_or(MeshoptError::Truncated)?;
     index_header(src, TRIANGLE_HEADER)?;
+    Ok((data_start, data_end))
+}
+
+fn decode_triangles<'o>(src: &[u8], count: usize, stride: usize, out: impl FnOnce(usize) -> &'o mut [u8]) -> Result<()> {
+    let (data_start, data_end) = triangle_stream(src, count, stride)?;
     let (codes, aux_table) = (&src[1..data_start], &src[data_end..]);
 
     let mut edges = Fifo::new([u32::MAX; 2]);
@@ -400,7 +449,8 @@ fn decode_triangles(src: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> 
     // An explicit index may be read up to the end of `src`: a triangle reads
     // at most 16 bytes and starts no later than the code table.
     let mut data = Cursor { data: src, at: data_start };
-    let mut out = Vec::with_capacity(count * stride);
+    let out = out(count * stride);
+    let mut written = 0;
     for &code in codes {
         if data.at > data_end {
             return Err(MeshoptError::Truncated);
@@ -465,38 +515,45 @@ fn decode_triangles(src: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> 
             edges.push([a, c]);
         }
         for index in [a, b, c] {
-            push_index(&mut out, index, stride);
+            put_index(out, written, index, stride);
+            written += 1;
         }
     }
     if data.at != data_end {
         return Err(MeshoptError::Corrupt);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn decode_sequence(src: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> {
+/// An `INDICES` stream checked against `count`: where its data ends.
+fn sequence_stream(src: &[u8], count: usize, stride: usize) -> Result<usize> {
     index_size(stride)?;
     // A header, at least one byte per index and the tail: also the check
-    // that bounds the allocation below by the stream's length.
+    // that bounds the allocation by the stream's length.
     let data_end = src.len().checked_sub(SEQUENCE_TAIL).filter(|&end| end > count).ok_or(MeshoptError::Truncated)?;
     index_header(src, SEQUENCE_HEADER)?;
+    Ok(data_end)
+}
+
+fn decode_sequence<'o>(src: &[u8], count: usize, stride: usize, out: impl FnOnce(usize) -> &'o mut [u8]) -> Result<()> {
+    let data_end = sequence_stream(src, count, stride)?;
     // Each index is a delta against one of two running baselines.
     let mut last = [0u32; 2];
     let mut data = Cursor { data: src, at: 1 };
-    let mut out = Vec::with_capacity(count * stride);
-    for _ in 0..count {
+    let out = out(count * stride);
+    for at in 0..count {
         if data.at >= data_end {
             return Err(MeshoptError::Truncated);
         }
         let value = data.varint()?;
         let baseline = &mut last[(value & 1) as usize];
         *baseline = baseline.wrapping_add(unzigzag32(value >> 1));
-        push_index(&mut out, *baseline, stride);
+        put_index(out, at, *baseline, stride);
     }
     if data.at != data_end {
         return Err(MeshoptError::Corrupt);
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -799,8 +856,8 @@ mod tests {
     }
 
     fn indices_le(indices: &[u32], stride: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        indices.iter().for_each(|&i| push_index(&mut out, i, stride));
+        let mut out = vec![0; indices.len() * stride];
+        indices.iter().enumerate().for_each(|(at, &i)| put_index(&mut out, at, i, stride));
         out
     }
 

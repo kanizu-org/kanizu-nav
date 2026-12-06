@@ -158,19 +158,49 @@ pub struct MeshChunk {
     pub model: Mat4,
     /// World-space bounds at explode factor 1.
     pub bounds: Aabb,
+    /// `(vertices, indices)` the chunk had when
+    /// [`release_geometry`](Self::release_geometry) let go of them.
+    released: Option<(u32, u32)>,
 }
 
 impl MeshChunk {
     pub fn triangle_count(&self) -> usize {
-        self.indices.len() / 3
+        self.index_count() / 3
+    }
+
+    /// Vertices of the chunk, whether it still holds them or not.
+    pub fn vertex_count(&self) -> usize {
+        self.released.map_or(self.vertices.len(), |(vertices, _)| vertices as usize)
+    }
+
+    /// Indices of the chunk, whether it still holds them or not.
+    pub fn index_count(&self) -> usize {
+        self.released.map_or(self.indices.len(), |(_, indices)| indices as usize)
     }
 
     pub fn vertex_bytes(&self) -> usize {
-        self.vertices.len() * VERTEX_STRIDE
+        self.vertex_count() * VERTEX_STRIDE
     }
 
     pub fn index_bytes(&self) -> usize {
-        self.indices.len() * 2
+        self.index_count() * 2
+    }
+
+    /// False once [`release_geometry`](Self::release_geometry) ran: the
+    /// groups, model and bounds are there, the vertices and indices are not.
+    pub fn has_geometry(&self) -> bool {
+        self.released.is_none()
+    }
+
+    /// Lets go of the vertices and indices, keeping their counts and
+    /// everything a draw list is made from. A backend that uploads the chunk
+    /// later decodes it again ([`SceneAssets::decode_geometry`](crate::SceneAssets::decode_geometry)).
+    pub fn release_geometry(&mut self) {
+        if self.released.is_none() {
+            self.released = Some((self.vertices.len() as u32, self.indices.len() as u32));
+            self.vertices = Vec::new();
+            self.indices = Vec::new();
+        }
     }
 
     /// World position of vertex `i` (explode factor 1).
@@ -242,6 +272,10 @@ impl Chunker {
             return;
         }
         let mut chunk = std::mem::take(&mut self.cur);
+        // Exactly sized: a chunk is kept as long as the scene.
+        chunk.vertices.shrink_to_fit();
+        chunk.indices.shrink_to_fit();
+        chunk.groups.shrink_to_fit();
         chunk.model = self.model;
         let (mut lo, mut hi) = ([i16::MAX; 3], [i16::MIN; 3]);
         for v in &chunk.vertices {
@@ -279,7 +313,51 @@ impl Chunker {
         true
     }
 
+    /// [`append_whole`](Self::append_whole) for a primitive that `fill`
+    /// writes straight into the chunk: its `vertices` and its `indices`,
+    /// counted from its own first vertex. Out-of-range indices are clamped
+    /// and a trailing partial triangle dropped, as `append_whole` does.
+    /// `fresh` is what to reserve, in vertices and indices, when the
+    /// primitive opens a new chunk: what that chunk will hold in all.
+    pub(crate) fn append_direct<E>(
+        &mut self,
+        vertices: usize,
+        indices: usize,
+        fresh: (usize, usize),
+        fill: impl FnOnce(&mut [Vertex], &mut [u16]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        debug_assert!(vertices <= MAX_CHUNK_VERTICES);
+        if self.cur.vertices.len() + vertices > MAX_CHUNK_VERTICES {
+            self.flush();
+        }
+        if self.cur.vertices.is_empty() && self.cur.indices.is_empty() {
+            self.cur.vertices.reserve_exact(fresh.0);
+            self.cur.indices.reserve_exact(fresh.1);
+        }
+        self.open_group();
+        let (base, at) = (self.cur.vertices.len(), self.cur.indices.len());
+        self.cur.vertices.resize(base + vertices, Vertex::default());
+        self.cur.indices.resize(at + indices, 0);
+        fill(&mut self.cur.vertices[base..], &mut self.cur.indices[at..])?;
+        let n = indices - indices % 3;
+        self.cur.indices.truncate(at + n);
+        let last = (vertices as u32).saturating_sub(1);
+        for index in &mut self.cur.indices[at..] {
+            *index = (base as u32 + u32::from(*index).min(last)) as u16;
+        }
+        self.cur.groups.last_mut().expect("open group").count += n as u32;
+        // Later per-triangle appends must not trust stale remap entries.
+        self.serial += 1;
+        Ok(())
+    }
+
     pub(crate) fn triangle(&mut self, src: &[Vertex], tri: [u32; 3]) {
+        self.triangle_of(tri, |i| src[i]);
+    }
+
+    /// [`triangle`](Self::triangle) with the source vertices made on demand:
+    /// `vertex(i)` is called once per vertex a chunk takes in.
+    fn triangle_of(&mut self, tri: [u32; 3], vertex: impl Fn(usize) -> Vertex) {
         if self.cur.vertices.len() + 3 > MAX_CHUNK_VERTICES {
             self.flush();
         }
@@ -291,7 +369,7 @@ impl Chunker {
                 (*slot & 0xffff) as u16
             } else {
                 let local = self.cur.vertices.len() as u16;
-                self.cur.vertices.push(src[i as usize]);
+                self.cur.vertices.push(vertex(i as usize));
                 *slot = tag | u64::from(local);
                 local
             };
@@ -460,31 +538,30 @@ impl TriSoup {
         let half = (e.x.max(e.y).max(e.z) * 0.5).max(1e-3);
         let inv = 1.0 / half;
         let model = Mat4::translation(center) * Mat4::scale(Vec3::splat(half));
-        let vertices: Vec<Vertex> = self
-            .vertices
-            .iter()
-            .map(|v| {
-                let p = (v.position - center) * inv;
-                Vertex {
-                    position: [quantize_snorm16(p.x), quantize_snorm16(p.y), quantize_snorm16(p.z), 0],
-                    normal: quantize_normal(v.normal),
-                    color: v.color,
-                    feature: [v.feature, v.class as u16],
-                }
-            })
-            .collect();
+        // Quantised as the chunks take them in: no second copy of every vertex.
+        let quantized = |i: usize| {
+            let v = &self.vertices[i];
+            let p = (v.position - center) * inv;
+            Vertex {
+                position: [quantize_snorm16(p.x), quantize_snorm16(p.y), quantize_snorm16(p.z), 0],
+                normal: quantize_normal(v.normal),
+                color: v.color,
+                feature: [v.feature, v.class as u16],
+            }
+        };
         self.groups.sort_by(|a, b| {
             let key = |g: &(Layer, Option<Band>, Vec<[u32; 3]>)| (g.0, g.1.map_or((f32::NEG_INFINITY, f32::NEG_INFINITY), |b| (b.hi_y, b.lo_y)));
             let (ka, kb) = (key(a), key(b));
             ka.0.cmp(&kb.0).then(ka.1 .0.total_cmp(&kb.1 .0)).then(ka.1 .1.total_cmp(&kb.1 .1))
         });
         let mut chunker = Chunker::new(model);
-        chunker.begin_source(vertices.len());
-        for (layer, band, tris) in &self.groups {
-            chunker.begin_group(*layer, *band);
+        chunker.begin_source(self.vertices.len());
+        for (layer, band, tris) in std::mem::take(&mut self.groups) {
+            chunker.begin_group(layer, band);
             for tri in tris {
-                chunker.triangle(&vertices, *tri);
+                chunker.triangle_of(tri, quantized);
             }
+            // Each group's triangles go as soon as they are in chunks.
         }
         chunker.finish()
     }
@@ -553,7 +630,7 @@ impl MeshStats {
         let mut s = Self::default();
         for c in chunks {
             s.chunks += 1;
-            s.vertices += c.vertices.len();
+            s.vertices += c.vertex_count();
             s.triangles += c.triangle_count();
             s.vertex_bytes += c.vertex_bytes();
             s.index_bytes += c.index_bytes();

@@ -64,10 +64,12 @@ The exit status is non-zero when a check fails or a gate is missed.
 
 ## Design notes
 
-- **Packages are immutable.** `LoadedPackage` is opened once (mmap or owned
-  bytes), verified, indexed and then shared behind an `Arc`. GLB meshes are
-  slices of the archive memory; a floor mesh shared by several levels is one
-  slice. A new package is a new `Arc` with a higher `package_generation`.
+- **Packages are immutable.** `LoadedPackage` is opened once (mmap, owned
+  bytes, or an `ArchiveSource` that keeps the archive elsewhere), verified,
+  indexed and then shared behind an `Arc`. GLB meshes are slices of the
+  archive memory, or copies read out of a source one entry at a time; a floor
+  mesh shared by several levels is one slice. A new package is a new `Arc`
+  with a higher `package_generation`.
 - **Overlays never touch the graph.** Outages, one-tap blocks, escalator
   direction and congestion live in a per-session `GraphOverlayMask`. Every
   result carries a `Fence { package_generation, overlay_revision }` so a UI
@@ -234,16 +236,24 @@ wasm-pack build crates/knz-ffi --release --target web -- --no-default-features -
   `knzMemory().buffer`, made again whenever that buffer is a new object
   (memory grew). `call(method, json)` takes the `map.*` methods of the C ABI.
   `gesture(...)` takes the seven floats of `knz_map_gesture`.
-- **A large package is copied once.** `new KnzPackageBuilder(len)` reserves
-  the archive in wasm memory, `append(chunk)` copies each chunk of
-  `file.stream()` straight into it, and `finish(verify)` hands the buffer to
-  the package (`LoadedPackage::from_vec`) without a second copy. `len` must
-  be a whole number of bytes from 0 to 512 MiB (`KNZ_MAX_PACKAGE_BYTES`);
-  anything else (`NaN`, a fraction, `2 ** 32 + 10`) is `invalid_argument`.
+- **The archive stays in JavaScript.** `new KnzPackageBuilder(len)`
+  allocates a `Uint8Array` of `len` bytes outside the wasm memory,
+  `append(chunk)` copies each chunk of `file.stream()` straight into it, and
+  `finish(verify)` opens the package over that array
+  (`LoadedPackage::from_source`). `new KnzPackage(bytes, verify)` does the
+  same with an array the page already has, and keeps a reference to it, not
+  a copy. The core copies the index and each entry it reads into wasm memory
+  only while it reads it: opening parses the JSON entries (and, with
+  `full`, hashes every entry one at a time), and a map copies each mesh in
+  while it decodes it, at `new KnzMap` and again for every renderer it
+  builds. Do not write to the array while the package is open. `len` must be
+  a whole number of bytes from 0 to 512 MiB (`KNZ_MAX_PACKAGE_BYTES`);
+  anything else (`NaN`, a fraction, `2 ** 32 + 10`) is `invalid_argument`,
+  and an array the engine cannot allocate is `out_of_memory`.
 - **Views into wasm memory end with their object.** A typed array or
-  `DataView` over `knzMemory().buffer` (the frame and label records, a mesh
-  at `glbPtr`) is invalid once the object it points into is freed
-  (`free()`): the memory is reused. Make new views for a new map.
+  `DataView` over `knzMemory().buffer` (the frame and label records) is
+  invalid once the object it points into is freed (`free()`): the memory is
+  reused. Make new views for a new map.
 - **Nothing blocks.** The device is requested with
   `Gpu::for_surface_async`. `setSuspended(true)` and `detach()` return at
   once: the browser orders GPU work against the canvas itself. WebGL2
@@ -290,9 +300,10 @@ wasm-pack build crates/knz-ffi --release --target web -- --no-default-features -
 
 Checks:
 
-- `wasm-smoke.sh` drives a map with no surface under Node: the builder, the
-  frame and label records, pick, view calls, gestures, a session's route, a
-  grown memory.
+- `wasm-smoke.sh` drives a map with no surface under Node: the builder (its
+  array outside the wasm memory, a package reading meshes from the page's
+  array), the frame and label records, pick, view calls, gestures, a
+  session's route, a grown memory.
 - `browser-smoke.sh` opens the synthetic interchange in the dev harness in
   headless Chromium on WebGPU and on WebGL2 (SwiftShader for both), in
   Firefox on WebGL2 (required; `--skip-firefox` skips it and says so
@@ -338,7 +349,8 @@ and 2D / 3D, and tap a label or a room to pick it. Labels are DOM elements
 placed from the label records. The stats panel shows the time to load the
 wasm (init), read the package (open), decode the scene (map), open the GPU
 and upload the station (gpu) and draw the first frame, the backend chosen
-and why, frame times and wasm memory. The page reads the picked file in the
+and why, frame times and wasm memory (which the archive is not part of: it
+stays in a JavaScript array). The page reads the picked file in the
 browser and uploads nothing. Query parameters: `backend=webgpu|webgl2`
 (only that one), `verify=full|index|none`, `lang=ja|en`, `motion=reduced`.
 

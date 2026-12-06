@@ -12,6 +12,7 @@
 //! the host should ask again. With no surface it does all of that except
 //! draw, which is also how it is tested without a GPU.
 
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -19,7 +20,7 @@ use knz_core::package::poi::PoiIdx;
 use knz_core::routing::{Fence, Route};
 use knz_core::LoadedPackage;
 use knz_position::Tier;
-use knz_render::{FrameStatus, Gpu, GpuOptions, RenderError, Renderer, RendererOptions, SurfacePresenter};
+use knz_render::{FrameStatus, Gpu, GpuOptions, MeshUpload, RenderError, Renderer, RendererOptions, SurfacePresenter};
 use knz_scene::camera::Obstacles;
 use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, VisibleLabel};
 use knz_scene::route::RoutePath;
@@ -29,7 +30,11 @@ use serde_json::{json, Value};
 
 use crate::api::{parse, ApiError, Package};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod gate;
 pub mod records;
+#[cfg(test)]
+mod tests;
 use crate::bridge::{BridgeEstimate, MapBridge};
 
 /// How soon the host should call [`Map::render_frame`] again.
@@ -213,6 +218,15 @@ fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new("invalid_request", message)
 }
 
+/// A mesh build running on a thread of its own: what it ends with, and
+/// how the map holds it back. A browser builds on its one thread.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct MeshBuild {
+    built: std::sync::mpsc::Receiver<Result<MeshUpload, ApiError>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gate: Arc<gate::Gate>,
+}
+
 /// A map of one package. See the module documentation.
 pub struct Map {
     // Declaration order is drop order: the swapchain goes before the pipelines, the device last.
@@ -245,6 +259,11 @@ pub struct Map {
     gpu_lost: Arc<AtomicBool>,
     /// The last error the device raised outside an error scope, likewise.
     gpu_error: Arc<Mutex<Option<String>>>,
+    /// The meshes of the current renderer while another thread decodes and
+    /// uploads them (native only; see [`build_renderer`](Self::build_renderer)).
+    meshes: Option<MeshBuild>,
+    /// Why the last mesh build failed, until [`take_build_error`](Self::take_build_error) reports it.
+    pub(crate) build_error: Option<ApiError>,
     /// How often [`Map::detach_surface`] ran: a test has no GPU to attach a
     /// surface with, and checks the detach an attach owes by counting it.
     #[cfg(test)]
@@ -252,6 +271,9 @@ pub struct Map {
     /// How often [`Map::set_viewport`] resized the swapchain, counted for the same reason.
     #[cfg(test)]
     pub(crate) resize_calls: u32,
+    /// How often a renderer was built, each time decoding the meshes again.
+    #[cfg(test)]
+    pub(crate) geometry_decodes: u32,
 }
 
 impl Map {
@@ -284,10 +306,14 @@ impl Map {
             visible: Vec::new(),
             gpu_lost: Arc::default(),
             gpu_error: Arc::default(),
+            meshes: None,
+            build_error: None,
             #[cfg(test)]
             detach_calls: 0,
             #[cfg(test)]
             resize_calls: 0,
+            #[cfg(test)]
+            geometry_decodes: 0,
         })
     }
 
@@ -447,16 +473,144 @@ impl Map {
         // Before the swapchain exists: attaching in the background configures nothing until the app is active again.
         self.presenter.set_suspended(gpu, self.suspended);
         let format = self.presenter.attach_surface(gpu, surface, viewport.width_px, viewport.height_px)?;
-        if self.renderer.as_ref().is_none_or(|renderer| renderer.format() != format) {
-            let assets = &self.assets;
-            let renderer = gpu.validated(|| {
-                let mut renderer = Renderer::new(gpu, format, RendererOptions::default());
-                renderer.upload(gpu, assets);
-                renderer
-            })?;
-            self.renderer = Some(renderer);
+        self.build_renderer(format)
+    }
+
+    /// Builds the pipelines for `format` and uploads the meshes, unless the
+    /// renderer already has both. The scene keeps no vertices or indices:
+    /// every renderer built — the first, one for another format, one on a
+    /// new device after a loss — decodes them again from the package and
+    /// uploads them a floor at a time.
+    ///
+    /// Natively the decode and the upload run on a thread of their own, so
+    /// an attach on the UI thread costs the pipelines only: until the meshes
+    /// are in, frames show the backdrop and no labels, and a failure is
+    /// reported once by [`take_build_error`](Self::take_build_error). A
+    /// browser has one thread: there the meshes are in when this returns.
+    fn build_renderer(&mut self, format: wgpu::TextureFormat) -> Result<(), ApiError> {
+        if self.renderer.as_ref().is_some_and(|renderer| renderer.format() == format) {
+            return Ok(());
         }
+        #[cfg(test)]
+        {
+            self.geometry_decodes += 1;
+        }
+        // A build still running was for the renderer this one replaces.
+        self.cancel_build();
+        let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
+        let mut renderer = gpu.validated(|| Renderer::new(gpu, format, RendererOptions::default()))?;
+        // Every batch's upload goes through `submit`, which may stop the build.
+        let build = |gpu: &Gpu, assets: &SceneAssets, package: &LoadedPackage, submit: &dyn Fn(&mut dyn FnMut()) -> bool| -> Result<MeshUpload, ApiError> {
+            gpu.validated(|| {
+                MeshUpload::stream(gpu, assets, |sink| {
+                    let mut stopped = false;
+                    assets.decode_geometry(package, true, |first, chunks| {
+                        if submit(&mut || sink(first, &chunks)) {
+                            return ControlFlow::Continue(());
+                        }
+                        stopped = true;
+                        ControlFlow::Break(())
+                    })?;
+                    if stopped {
+                        return Err(ApiError::new("cancelled", "the mesh build was stopped"));
+                    }
+                    Ok(())
+                })
+            })?
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (done, built) = std::sync::mpsc::channel();
+            // Attached in the background: the worker submits nothing until the app is active again.
+            let gate = Arc::new(gate::Gate::new(self.suspended));
+            let (worker, assets, package, held) = (gpu.clone(), self.assets.clone(), self.package.clone(), gate.clone());
+            let spawned = std::thread::Builder::new().name("knz-meshes".to_owned()).spawn(move || {
+                let _done = held.finish_on_drop();
+                let submit = |upload: &mut dyn FnMut()| held.submit(upload);
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&worker, &assets, &package, &submit)))
+                    .unwrap_or_else(|_| Err(ApiError::new("internal_panic", "the mesh build panicked")));
+                // Nobody waits any more when the build was cancelled.
+                let _ = done.send(built);
+            });
+            if spawned.is_ok() {
+                self.meshes = Some(MeshBuild { built, gate });
+                self.renderer = Some(renderer);
+                return Ok(());
+            }
+            // No thread to be had: build here instead.
+        }
+        renderer.install(build(gpu, &self.assets, &self.package, &|upload| {
+            upload();
+            true
+        })?);
+        self.renderer = Some(renderer);
         Ok(())
+    }
+
+    /// Takes in the meshes a thread finished building, if it has; `true`
+    /// while it has not.
+    fn meshes_pending(&mut self) -> bool {
+        let Some(build) = &self.meshes else { return false };
+        match build.built.try_recv() {
+            Ok(built) => self.take_meshes(built),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.take_meshes(Err(ApiError::new("internal_panic", "the mesh build stopped"))),
+        }
+        false
+    }
+
+    fn take_meshes(&mut self, built: Result<MeshUpload, ApiError>) {
+        self.meshes = None;
+        self.dirty = true;
+        match (built, &mut self.renderer) {
+            (Ok(meshes), Some(renderer)) => {
+                renderer.install(meshes);
+            }
+            (Ok(_), None) => {}
+            (Err(error), _) => {
+                // Nothing to draw with: the next attach builds again.
+                self.renderer = None;
+                self.build_error = Some(ApiError::new("map_build_failed", format!("{}: {}", error.code, error.message)));
+            }
+        }
+    }
+
+    /// Stops a mesh build still running, returning once its thread submits
+    /// nothing more and the GPU has finished what it did: the renderer it
+    /// was for goes with it, and the next attach builds again. A build that
+    /// is done is taken in instead.
+    fn cancel_build(&mut self) {
+        if !self.meshes_pending() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(build) = &self.meshes {
+            build.gate.cancel();
+            if let Some(gpu) = &self.gpu {
+                gpu.wait_idle();
+            }
+        }
+        self.meshes = None;
+        self.renderer = None;
+    }
+
+    /// Blocks until a mesh build running on another thread is done, and
+    /// says how it ended.
+    #[cfg(test)]
+    pub(crate) fn finish_build(&mut self) -> Result<(), ApiError> {
+        if let Some(build) = &self.meshes {
+            let built = build.built.recv().unwrap_or_else(|_| Err(ApiError::new("internal_panic", "the mesh build stopped")));
+            self.take_meshes(built);
+        }
+        self.take_build_error().map_or(Ok(()), Err)
+    }
+
+    /// Why the meshes of the last renderer built could not be decoded or
+    /// uploaded, once: the map then draws nothing until a surface is
+    /// attached again. The C ABI's `knz_map_render_frame` returns it as its
+    /// error (`map_build_failed`).
+    pub fn take_build_error(&mut self) -> Option<ApiError> {
+        self.build_error.take()
     }
 
     /// The instance a new surface for `backends` must be made on to be drawn
@@ -514,6 +668,7 @@ impl Map {
         self.detach_surface();
         self.presenter = SurfacePresenter::new();
         self.renderer = None;
+        self.meshes = None;
         // wgpu's web device does nothing when dropped: the browser keeps it until told otherwise.
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = self.gpu.as_ref().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu) {
@@ -552,6 +707,11 @@ impl Map {
     pub fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
         self.dirty |= !suspended;
+        // The mesh worker first: once it is parked, the wait below covers everything it submitted.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(build) = &self.meshes {
+            build.gate.set_suspended(suspended);
+        }
         if let Some(gpu) = &self.gpu {
             self.presenter.set_suspended(gpu, suspended);
         }
@@ -559,12 +719,14 @@ impl Map {
 
     /// Lets go of the surface, synchronously: when this returns the GPU is
     /// idle and the swapchain is gone, so the host may release its window.
-    /// Does nothing when no surface is attached.
+    /// A mesh build still running stops, submitting nothing more: the next
+    /// attach builds again. Does nothing else when no surface is attached.
     pub fn detach_surface(&mut self) {
         #[cfg(test)]
         {
             self.detach_calls += 1;
         }
+        self.cancel_build();
         if let Some(gpu) = &self.gpu {
             self.presenter.detach_surface(gpu);
         }
@@ -640,15 +802,24 @@ impl Map {
             self.drop_gpu();
             status = FrameStatus::SurfaceLost;
         }
+        let pending = self.meshes_pending();
+        if pending {
+            // Labels over a station not drawn yet would float over nothing.
+            self.visible.clear();
+        }
         if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
-            let frame = self.scene.snapshot();
+            let mut frame = self.scene.snapshot();
+            if pending {
+                // The backdrop only: the renderer has no meshes yet.
+                (frame.opaque, frame.ghost, frame.glass, frame.props, frame.route) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
+            }
             status = self.presenter.render_to_surface(gpu, renderer, &frame).0;
         }
-        if status == FrameStatus::Presented {
+        if status == FrameStatus::Presented && !pending {
             self.dirty = false;
         }
         let viewport = self.scene.viewport();
-        let can_draw = self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
+        let can_draw = self.renderer.is_some() && self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
         let pacing = if self.suspended {
             Pacing::Idle
         } else if animating {
