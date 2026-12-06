@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/knz-core", "crates/knz-ffi", "crates/knz-scene", "crates/knz-render", "crates/knz-position", "crates/nav-gateway"]
+members = ["crates/knz-core", "crates/knz-nav", "crates/knz-ffi", "crates/knz-scene", "crates/knz-render", "crates/knz-position", "crates/nav-gateway"]
 
 [workspace.package]
 version = "0.1.0"
@@ -20,6 +20,11 @@ strip = "debuginfo"
 
 [profile.release.package.knz-core]
 opt-level = 3
+
+# Active navigation state machine runs at 1–10 Hz (~20 us/fix vs 150 us budget):
+# optimise aggressively for size so the core Wasm bundle stays lean.
+[profile.release.package.knz-nav]
+opt-level = "z"
 
 # Full verification hashes every byte of the archive. Compiling the
 # compression function for speed makes it about three times faster and

@@ -182,7 +182,7 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.reset"             —                                 → {}  forgets the position, keeps the registries
  *   "position.set_floor"         {level_id, timestamp_ms, pressure_hpa?} → {estimate}  locks floor at current xy
  *
- * Active navigation state machine (`knz-core::nav::Trip`):
+ * Active navigation state machine (`knz-nav::Trip`):
  *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav}
  *   "nav.state"                  —                                 → {nav}  compact snapshot (<= 2 KB, no step list)
  *   "nav.tick"                   {now_ms}                          → {nav}  time-driven updates & demo pacing

@@ -1,13 +1,13 @@
 //! Integration tests connecting `knz-position` (`PositionEngine`, `sim.rs`,
 //! `PositionEstimate::to_nav_view()`, `PositionEngine::set_floor()`) to
-//! `knz-core::nav::Trip`. All stations and sensor streams are synthetic.
+//! `knz-nav::Trip`. All stations and sensor streams are synthetic.
 
 use knz_core::guidance::Labels;
-use knz_core::nav::{estimate_flag, EstimateTier, NavMode, RideStage, Trip, TripOptions, TripPhase};
 use knz_core::routing::graph::ConnectorKind;
 use knz_core::routing::{Profile, RouteOutcome, RouteRequest};
 use knz_core::session::NavSession;
 use knz_core::testkit::NOW_MS;
+use knz_nav::{estimate_flag, EstimateTier, NavMode, RideStage, Trip, TripOptions, TripPhase};
 use knz_position::sim::{beacon_grid, corridor_a, landing, load, node, synthetic_station, ScenarioBuilder, SimConfig, SimEvent, EV_MAIN};
 use knz_position::{BaroSample, EngineConfig, PositionEngine};
 
@@ -98,7 +98,7 @@ fn sim_elevator_ride_drives_waiting_riding_alight_and_orient_end_to_end() {
     };
     let guided = session.guide(&route, &Labels::default());
     assert_eq!(guided.transitions.len(), 1);
-    assert_eq!(guided.transitions[0].stops, ["B2F", "1F", "2F"]);
+    assert_eq!(guided.transitions[0].stop_names(pkg.levels()), ["B2F", "1F", "2F"]);
 
     let mut sb = ScenarioBuilder::new(&pkg, SimConfig { seed: 23, heading_bias_deg: 15.0, step_length_bias: 0.08, ..SimConfig::default() }, start);
     sb.walk_ids(&[corridor_a(0, 5), corridor_a(0, 6), landing(0, EV_MAIN)]).ride_id(landing(3, EV_MAIN), ConnectorKind::Elevator).walk_ids(&[

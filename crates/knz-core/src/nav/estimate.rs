@@ -1,4 +1,4 @@
-//! Positioning-crate-independent estimate view fed into [`crate::nav::Trip`].
+//! Positioning-crate-independent estimate view fed into `knz-nav::Trip`.
 //!
 //! `knz-core` never depends on `knz-position`. Instead, `knz-position` converts
 //! its `PositionEstimate` into this plain value type via `to_nav_view()`.
@@ -48,7 +48,7 @@ pub mod estimate_flag {
     pub const HAS_HEADING: u32 = 1 << 7;
 }
 
-/// Narrow, `Copy` view of a positioning fix consumed by [`crate::nav::Trip`].
+/// Narrow, `Copy` view of a positioning fix consumed by `knz-nav::Trip`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PositionEstimateView {
     /// Strictly increasing per positioning engine.

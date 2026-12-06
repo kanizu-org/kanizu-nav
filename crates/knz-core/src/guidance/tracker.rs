@@ -139,7 +139,7 @@ impl RouteTracker {
         self.last_seg
     }
 
-    pub(crate) fn set_progress(&mut self, progress_m: f64, last_seg: Option<usize>) {
+    pub fn set_progress(&mut self, progress_m: f64, last_seg: Option<usize>) {
         self.progress_m = progress_m.max(0.0);
         self.off_route_streak = 0;
         self.last_seg = last_seg;

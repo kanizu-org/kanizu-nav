@@ -1,67 +1,113 @@
 //! Snapshot, command, cue and map-bridge types for active navigation.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::guidance::VerticalDirection;
-use crate::package::levels::LevelIdx;
-use crate::package::manifest::Locale;
-use crate::routing::graph::{ConnectorKind, DoorHint, NO_ASSET};
-use crate::routing::{Fence, Profile};
+use knz_core::guidance::VerticalDirection;
+use knz_core::package::levels::LevelIdx;
+use knz_core::package::manifest::Locale;
+use knz_core::routing::graph::{ConnectorKind, DoorHint, NO_ASSET};
+use knz_core::routing::{Fence, Profile};
+
+/// Generates a compact `Serialize` impl for a unit enum backed by a single
+/// static slice lookup (avoids `serde_derive`'s per-variant `serialize_unit_variant`
+/// codegen across Wasm).
+macro_rules! impl_unit_enum_ser {
+    ($ty:ty, [$($name:literal),+ $(,)?]) => {
+        impl Serialize for $ty {
+            #[inline(never)]
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                const NAMES: &[&str] = &[$($name),+];
+                serializer.serialize_str(NAMES[*self as usize])
+            }
+        }
+    };
+}
+
+/// Shared string-enum deserializer (avoids duplicating serde's visitor state
+/// machine for every small option enum in `knz-nav`).
+#[inline(never)]
+fn de_enum_idx<'de, D: Deserializer<'de>>(deserializer: D, names: &'static [&'static str]) -> Result<usize, D::Error> {
+    struct StrVisitor(&'static [&'static str]);
+    impl serde::de::Visitor<'_> for StrVisitor {
+        type Value = usize;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a known enum variant string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            self.0.iter().position(|&n| n == v).ok_or_else(|| E::unknown_variant(v, self.0))
+        }
+    }
+    deserializer.deserialize_str(StrVisitor(names))
+}
 
 /// Active navigation driving mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum NavMode {
     #[default]
-    Live,
-    StepThrough,
-    Demo,
+    Live = 0,
+    StepThrough = 1,
+    Demo = 2,
 }
 
-/// Separate positioning confidence axis. Changes how phases are drawn and
-/// which automatic actions are permitted without changing the trip phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Confidence {
-    #[default]
-    None,
-    Poor,
-    Fair,
-    High,
-}
+impl_unit_enum_ser!(NavMode, ["live", "step_through", "demo"]);
 
-impl Confidence {
-    pub fn as_u8(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::Poor => 1,
-            Self::Fair => 2,
-            Self::High => 3,
+impl<'de> Deserialize<'de> for NavMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const NAMES: &[&str] = &["live", "step_through", "demo"];
+        match de_enum_idx(deserializer, NAMES)? {
+            0 => Ok(Self::Live),
+            1 => Ok(Self::StepThrough),
+            _ => Ok(Self::Demo),
         }
     }
 }
 
-/// Stage within [`TripPhase::Guiding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ManeuverStage {
-    Cruise,
-    Prepare,
-    Imminent,
+/// Separate positioning confidence axis. Changes how phases are drawn and
+/// which automatic actions are permitted without changing the trip phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum Confidence {
+    #[default]
+    None = 0,
+    Poor = 1,
+    Fair = 2,
+    High = 3,
 }
 
-/// Stage within [`TripPhase::Transition`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RideStage {
-    Approach,
-    Board,
-    Waiting,
-    Riding,
-    WrongStop,
-    Alight,
-    Orient,
+impl_unit_enum_ser!(Confidence, ["none", "poor", "fair", "high"]);
+
+impl Confidence {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
 }
+
+/// Stage within [`TripPhase::Guiding`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ManeuverStage {
+    Cruise = 0,
+    Prepare = 1,
+    Imminent = 2,
+}
+
+impl_unit_enum_ser!(ManeuverStage, ["cruise", "prepare", "imminent"]);
+
+/// Stage within [`TripPhase::Transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RideStage {
+    Approach = 0,
+    Board = 1,
+    Waiting = 2,
+    Riding = 3,
+    WrongStop = 4,
+    Alight = 5,
+    Orient = 6,
+}
+
+impl_unit_enum_ser!(RideStage, ["approach", "board", "waiting", "riding", "wrong_stop", "alight", "orient"]);
 
 /// Compact level identifier + short label carried in `NavState`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -82,12 +128,14 @@ pub struct RerouteOffer {
 }
 
 /// Why a trip entered [`TripPhase::Paused`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ResumeMode {
-    ManualOrAuto,
-    ManualOnly,
+    ManualOrAuto = 0,
+    ManualOnly = 1,
 }
+
+impl_unit_enum_ser!(ResumeMode, ["manual_or_auto", "manual_only"]);
 
 /// Top-level active-navigation phase.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -104,10 +152,10 @@ pub enum TripPhase {
 }
 
 /// Icon glyph identifier mapped by shells to their icon sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Glyph {
-    Start,
+    Start = 0,
     Continue,
     TurnLeft,
     TurnRight,
@@ -128,14 +176,41 @@ pub enum Glyph {
     Warning,
 }
 
+impl_unit_enum_ser!(
+    Glyph,
+    [
+        "start",
+        "continue",
+        "turn_left",
+        "turn_right",
+        "slight_left",
+        "slight_right",
+        "u_turn",
+        "elevator_up",
+        "elevator_down",
+        "escalator_up",
+        "escalator_down",
+        "stairs_up",
+        "stairs_down",
+        "ramp_up",
+        "ramp_down",
+        "moving_walkway",
+        "gate",
+        "arrive",
+        "warning",
+    ]
+);
+
 /// Visual tone of the navigation banner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Tone {
-    Route,
-    Attention,
-    Success,
+    Route = 0,
+    Attention = 1,
+    Success = 2,
 }
+
+impl_unit_enum_ser!(Tone, ["route", "attention", "success"]);
 
 /// Resolved localized string with its BCP-47 language tag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -251,33 +326,50 @@ pub struct Arrival {
 }
 
 /// Voice verbosity preference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum VoiceMode {
     #[default]
-    Mute,
-    Alerts,
-    Full,
+    Mute = 0,
+    Alerts = 1,
+    Full = 2,
+}
+
+impl_unit_enum_ser!(VoiceMode, ["mute", "alerts", "full"]);
+
+impl<'de> Deserialize<'de> for VoiceMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        const NAMES: &[&str] = &["mute", "alerts", "full"];
+        match de_enum_idx(deserializer, NAMES)? {
+            0 => Ok(Self::Mute),
+            1 => Ok(Self::Alerts),
+            _ => Ok(Self::Full),
+        }
+    }
 }
 
 /// Minimum voice mode required to speak a cue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum VoiceLevel {
-    Alerts,
-    Full,
+    Alerts = 0,
+    Full = 1,
 }
 
+impl_unit_enum_ser!(VoiceLevel, ["alerts", "full"]);
+
 /// Discrete haptic pattern class.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Haptic {
-    Tick,
-    Double,
-    Warning,
-    Success,
-    StepFreeBlocked,
+    Tick = 0,
+    Double = 1,
+    Warning = 2,
+    Success = 3,
+    StepFreeBlocked = 4,
 }
+
+impl_unit_enum_ser!(Haptic, ["tick", "double", "warning", "success", "step_free_blocked"]);
 
 impl Haptic {
     pub fn is_warning(self) -> bool {
@@ -286,10 +378,10 @@ impl Haptic {
 }
 
 /// Discrete navigation cue kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum CueKind {
-    Prepare,
+    Prepare = 0,
     Imminent,
     Act,
     Alight,
@@ -303,7 +395,25 @@ pub enum CueKind {
     Arrived,
 }
 
-/// One discrete, deduplicated cue emitted by [`crate::nav::Trip`].
+impl_unit_enum_ser!(
+    CueKind,
+    [
+        "prepare",
+        "imminent",
+        "act",
+        "alight",
+        "wrong_way",
+        "wrong_stop",
+        "off_route",
+        "wrong_floor",
+        "route_updated",
+        "step_free_blocked",
+        "mode_changed",
+        "arrived",
+    ]
+);
+
+/// One discrete, deduplicated cue emitted by [`crate::Trip`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Cue {
     pub cue_seq: u64,
@@ -470,7 +580,7 @@ impl Default for TripOptions {
     }
 }
 
-/// Tunable thresholds for [`crate::nav::Trip`].
+/// Tunable thresholds for [`crate::Trip`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TripConfig {
     pub prepare_m: f64,
@@ -500,6 +610,7 @@ pub struct TripConfig {
     pub reroute_min_spacing_ms: i64,
     pub reroute_window_ms: i64,
     pub reroute_max_per_window: usize,
+    pub reroute_decline_cooldown_ms: i64,
     pub no_reroute_near_dest_m: f64,
     pub wrong_floor_duration_ms: i64,
     pub confidence_down_ms: i64,
@@ -544,6 +655,7 @@ impl Default for TripConfig {
             reroute_min_spacing_ms: 8_000,
             reroute_window_ms: 60_000,
             reroute_max_per_window: 2,
+            reroute_decline_cooldown_ms: 20_000,
             no_reroute_near_dest_m: 10.0,
             wrong_floor_duration_ms: 5_000,
             confidence_down_ms: 2_000,
@@ -560,7 +672,7 @@ impl Default for TripConfig {
     }
 }
 
-/// Commands accepted by [`crate::nav::Trip::command`].
+/// Commands accepted by [`crate::Trip::command`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TripCommand {
     Pause,
@@ -598,7 +710,7 @@ pub enum RerouteDecision {
     Suppressed,
 }
 
-/// Errors returned by [`crate::nav::Trip`] commands.
+/// Errors returned by [`crate::Trip`] commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavError {
     InvalidState(String),

@@ -1,25 +1,156 @@
-//! Active navigation state machine (`knz_core::nav::Trip`).
+//! Active navigation state machine (`knz_nav::Trip`).
 //!
 //! Pure, clock-free, I/O-free state machine that turns [`PositionEstimateView`]
 //! fixes and time ticks into compact [`NavState`] snapshots, deduplicated
 //! [`Cue`] events, and a `Copy` [`NavView`] for the map camera bridge.
 
-use crate::guidance::tracker::{remaining_duration_s, RouteTracker, TrackerConfig};
-use crate::guidance::{GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
-use crate::package::levels::{LevelIdx, Levels};
-use crate::package::manifest::Locale;
-use crate::package::LoadedPackage;
-use crate::routing::graph::{ConnectorKind, DoorSide, Graph, NO_ASSET};
-use crate::routing::Profile;
+use knz_core::guidance::tracker::{remaining_duration_s, Progress, RouteTracker, TrackerConfig};
+use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
+use knz_core::nav::{EstimateTier, MotionState, PositionEstimateView};
+use knz_core::package::levels::{LevelIdx, Levels};
+use knz_core::package::manifest::Locale;
+use knz_core::package::LoadedPackage;
+use knz_core::routing::graph::{ConnectorKind, DoorSide, Graph, NodeIdx, NO_ASSET};
+use knz_core::routing::spatial::LevelScope;
+use knz_core::routing::{Fence, Profile};
 
-use super::estimate::{EstimateTier, MotionState, PositionEstimateView};
-use super::types::{
+use crate::types::{
     camera_intent, nav_stage, nav_view_flag, Arrival, Banner, BannerText, Confidence, Cue, CueKind, Glyph, Haptic, Hud, LevelRef, Lookahead, ManeuverStage,
     NavError, NavMode, NavState, NavView, Prompt, RerouteDecision, RerouteOffer, RerouteReason, ResumeMode, RideStage, StripSegment, Tone, TransitionState,
     TripCommand, TripConfig, TripOptions, TripPhase, VoiceLevel,
 };
 
 const DEFAULT_SPEED_MPS: f32 = 1.25;
+
+// ---- Compact phrase table (avoids ~36 format! + Locale monomorphisations) ---
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Phrase {
+    BlackoutStepThrough = 0,
+    LiveResumed,
+    OffRouteSpoken,
+    OffRouteBanner,
+    OffRouteMinBanner,
+    StepFreeBlocked,
+    RouteUpdated,
+    WrongWaySpoken,
+    WrongWayBanner,
+    StayOnElevator,
+    WaitingElevator,
+    Paused,
+    Ended,
+    TurnLeft,
+    TurnRight,
+    SlightLeft,
+    SlightRight,
+    UTurn,
+    ApproachElevator,
+    ApproachEscalatorMultiUp,
+    ApproachEscalatorUp,
+    ApproachEscalatorDown,
+    ApproachStairsUp,
+    ApproachStairsDown,
+    ApproachGenericUp,
+    ApproachGenericDown,
+    RidingElevator,
+    RidingGeneric,
+    DoorsBehind,
+    AlightLeft,
+    AlightRight,
+    AlightTurnAround,
+    AlightStraight,
+    WrongStop,
+    WrongFloor,
+    ArrivedFallback,
+}
+
+const PHRASES: &[(&str, &str)] = &[
+    ("位置情報が途切れました。手動案内に切り替えます", "Position signal lost. Switching to step-through"),
+    ("位置情報が復帰しました", "Live positioning resumed"),
+    ("ルートから外れました。新しいルートを確認してください", "Off route. Review the new route"),
+    ("ルートから外れました", "Off route"),
+    ("ルート外・新ルート +{0}分", "Off route · +{0} min"),
+    ("バリアフリールートが通行止めです。駅係員にお尋ねください", "Step-free route is blocked. Ask station staff for assistance"),
+    ("ルートを更新しました", "Route updated"),
+    ("反対方向です。戻ってください", "Wrong way. Turn around"),
+    ("反対方向です・戻ってください", "Wrong way · turn around"),
+    ("エレベーターに乗ったままお待ちください", "Stay on elevator"),
+    ("エレベーターを待機中（{0}へ）", "Waiting for elevator to {0}"),
+    ("案内を一時停止中", "Navigation paused"),
+    ("案内を終了しました", "Navigation ended"),
+    ("左に曲がる", "Turn left"),
+    ("右に曲がる", "Turn right"),
+    ("斜め左へ", "Bear left"),
+    ("斜め右へ", "Bear right"),
+    ("Uターン", "Make a U-turn"),
+    ("エレベーターで{0}へ", "Elevator to {0}"),
+    ("エスカレーター{1}本で{0}へ", "{1} escalators up to {0}"),
+    ("エスカレーターで{0}へ上がる", "Escalator up to {0}"),
+    ("エスカレーターで{0}へ下りる", "Escalator down to {0}"),
+    ("階段で{0}へ上がる", "Stairs up to {0}"),
+    ("階段で{0}へ下りる", "Stairs down to {0}"),
+    ("{0}へ上がる", "Go up to {0}"),
+    ("{0}へ下りる", "Go down to {0}"),
+    ("{0}で降ります", "Get off at {0}"),
+    ("{0}へ移動中", "Heading to {0}"),
+    ("後ろのドアが開きます", "Doors open behind you"),
+    ("{0}です・降りて左へ", "{0} · turn left"),
+    ("{0}です・降りて右へ", "{0} · turn right"),
+    ("{0}です・降りて反対へ", "{0} · turn around"),
+    ("{0}です・まっすぐ進む", "{0} · continue straight"),
+    ("ここは{0}です・{1}まで乗ったまま", "This is {0} · stay on for {1}"),
+    ("{0}にいます・ルートは{1}", "You seem to be on {0} · route is on {1}"),
+    ("目的地に到着", "Arrived"),
+];
+
+#[inline(never)]
+fn render_phrase(phrase: Phrase, locale: Locale, a0: &str, a1: &str) -> BannerText {
+    let (ja, en) = PHRASES[phrase as usize];
+    let tpl = match locale {
+        Locale::Ja => ja,
+        Locale::En => en,
+    };
+    if a0.is_empty() && a1.is_empty() {
+        return BannerText::owned(tpl.to_owned(), locale);
+    }
+    let mut out = String::with_capacity(tpl.len() + a0.len() + a1.len());
+    let mut rest = tpl;
+    while let Some(pos) = rest.find('{') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(tail) = after.strip_prefix("0}") {
+            out.push_str(a0);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("1}") {
+            out.push_str(a1);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    BannerText::owned(out, locale)
+}
+
+#[inline(never)]
+fn fmt_u32(mut val: u32, buf: &mut [u8; 10]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits `b'0'..=b'9'`.
+    // Avoid `unsafe` under `#![deny(unsafe_code)]` via `from_utf8`.
+    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+// ---- Demo timeline pacer ----------------------------------------------------
 
 #[derive(Debug, Clone)]
 struct DemoHop {
@@ -58,7 +189,6 @@ impl DemoTimeline {
             let dur_s = f64::from(route.hop_durations_s.get(h).copied().unwrap_or(edge.time_s)).max(0.1);
             let move_s = (dur_s - boarding_s).max(0.2);
             let is_vertical = matches!(edge.connector, Some(ConnectorKind::Elevator | ConnectorKind::Escalator | ConnectorKind::Stairs | ConnectorKind::Ramp));
-            // Determine direction of traversal for node IDs.
             let from_xyz = route.points.get(start_pt).map_or([0.0; 3], |p| p.xyz);
             let edge_from_xyz = graph.node_xyz(edge.from);
             let same_start =
@@ -162,6 +292,7 @@ pub struct Trip {
     started_ms: i64,
     last_now_ms: i64,
     last_fix_ms: Option<i64>,
+    had_fix: bool,
     cue_seq: u64,
     last_non_warning_haptic_ms: Option<i64>,
 
@@ -205,6 +336,8 @@ pub struct Trip {
     drift_start_xyz: [f32; 3],
     reroute_needed: bool,
     reroute_timestamps: Vec<i64>,
+    reroute_rate_limited_prompt: bool,
+    declined_reroute_until_ms: Option<i64>,
     pending_offer: Option<RerouteOffer>,
 
     // Wrong-floor hysteresis
@@ -215,6 +348,7 @@ pub struct Trip {
     // Pause / End undo state
     pre_pause_phase: Option<TripPhase>,
     pause_on_route_start_m: Option<f64>,
+    paused_at_ms: Option<i64>,
     pre_end_phase: Option<TripPhase>,
     ended_at_ms: Option<i64>,
 
@@ -272,7 +406,7 @@ impl Trip {
             options,
             state: NavState {
                 seq: 1,
-                fence: crate::routing::Fence { package_generation: 0, overlay_revision: 0 },
+                fence: Fence { package_generation: 0, overlay_revision: 0 },
                 mode: options.mode,
                 phase: initial_phase,
                 confidence: initial_confidence,
@@ -323,6 +457,7 @@ impl Trip {
             started_ms: now_ms,
             last_now_ms: now_ms,
             last_fix_ms: None,
+            had_fix: false,
             cue_seq: 0,
             last_non_warning_haptic_ms: None,
             confidence: initial_confidence,
@@ -356,12 +491,15 @@ impl Trip {
             drift_start_xyz: start_xyz,
             reroute_needed: false,
             reroute_timestamps: Vec::new(),
+            reroute_rate_limited_prompt: false,
+            declined_reroute_until_ms: None,
             pending_offer: None,
             wrong_floor_since_ms: None,
             wrong_floor_observed: None,
             wrong_floor_cue_emitted: false,
             pre_pause_phase: None,
             pause_on_route_start_m: None,
+            paused_at_ms: None,
             pre_end_phase: None,
             ended_at_ms: None,
             destination_edge_ids,
@@ -396,8 +534,17 @@ impl Trip {
         self.tracker.progress_m()
     }
 
+    pub fn last_now_ms(&self) -> i64 {
+        self.last_now_ms
+    }
+
     pub fn is_ended(&self) -> bool {
         matches!(self.state.phase, TripPhase::Ended)
+    }
+
+    /// True while the trip currently presents an active `OffRoute` reroute offer.
+    pub fn has_pending_offer(&self) -> bool {
+        matches!(self.state.phase, TripPhase::OffRoute { offer: Some(_) })
     }
 
     /// True when the trip's off-route hysteresis has fired and the host should
@@ -413,13 +560,21 @@ impl Trip {
     }
 
     /// Matched node ID for replanning from the traveller's current spot.
-    pub fn current_origin_node(&self, pkg: &LoadedPackage) -> Option<crate::routing::graph::NodeIdx> {
+    pub fn current_origin_node(&self, pkg: &LoadedPackage) -> Option<NodeIdx> {
         if let Some(est) = self.last_estimate {
             if let Some(node) = pkg.graph().node_index(est.node_id) {
                 return Some(node);
             }
             if let Some(level) = est.level {
-                if let Some(snap) = pkg.snap_xy(est.xyz[0], est.xyz[1], level, crate::routing::spatial::LevelScope::Floor, 30.0) {
+                if let Some(snap) = pkg.snap_xy(est.xyz[0], est.xyz[1], level, LevelScope::Floor, 60.0) {
+                    return Some(snap.node);
+                }
+            }
+        }
+        if let Some(level) = self.nav_view.level {
+            let step_node = self.route.steps.get(self.state.step_index as usize).map(|s| s.from_node);
+            if step_node.is_none_or(|n| !pkg.levels().same_floor(pkg.graph().node_level(n), level)) {
+                if let Some(snap) = pkg.snap_xy(self.nav_view.matched_xyz[0], self.nav_view.matched_xyz[1], level, LevelScope::Floor, 60.0) {
                     return Some(snap.node);
                 }
             }
@@ -439,6 +594,8 @@ impl Trip {
         }
 
         let prev_fix_ms = self.last_fix_ms;
+        let is_first_fix = !self.had_fix;
+        self.had_fix = true;
         self.last_fix_ms = Some(now_ms);
 
         // Update speed estimate & PDR drift counter.
@@ -463,6 +620,10 @@ impl Trip {
         } else {
             self.pdr_since_anchor_m += moved_since_prev;
         }
+        if estimate.tier.is_tier0() {
+            // Manual pin / QR anchor resolves any prior rate-limit FixPosition prompt.
+            self.reroute_rate_limited_prompt = false;
+        }
         if self.speed_mps < 0.3 {
             self.stationary_since_ms.get_or_insert(now_ms);
         } else {
@@ -471,9 +632,10 @@ impl Trip {
         self.last_fix_xyz = Some(estimate.xyz);
         self.last_estimate = Some(*estimate);
 
-        // Confidence update with hysteresis (Tier 0 upgrades immediately).
+        // Confidence update with hysteresis (Tier 0 and very first fix upgrade immediately).
         let raw_conf = self.classify_confidence(now_ms, Some(*estimate));
-        self.update_confidence(raw_conf, now_ms, estimate.tier.is_tier0());
+        let seed_immediate = estimate.tier.is_tier0() || (is_first_fix && self.confidence == Confidence::None && !self.auto_step_through);
+        self.update_confidence(raw_conf, now_ms, seed_immediate);
         self.check_step_through_recovery(now_ms);
 
         // On Tier 0 manual/anchor fixes, restart the tracker so backward jumps succeed.
@@ -488,6 +650,7 @@ impl Trip {
                 let start = *self.pause_on_route_start_m.get_or_insert(progress.progress_m);
                 if progress.progress_m - start >= self.config.auto_resume_move_m {
                     self.pause_on_route_start_m = None;
+                    self.shift_started_for_pause(now_ms);
                     self.state.phase = self.pre_pause_phase.take().unwrap_or(TripPhase::Guiding {
                         maneuver: next_decision_step(&self.route, &self.done_steps, progress.progress_m, self.config.maneuver_done_m) as u32,
                         stage: ManeuverStage::Cruise,
@@ -533,7 +696,7 @@ impl Trip {
                 self.state.phase = TripPhase::WrongFloor { observed: observed.clone(), expected: expected.clone() };
                 if !self.wrong_floor_cue_emitted {
                     self.wrong_floor_cue_emitted = true;
-                    let spoken = self.wrong_floor_text(&observed.short_name, &expected.short_name);
+                    let spoken = self.phrase2(Phrase::WrongFloor, &observed.short_name, &expected.short_name);
                     self.emit_cue(CueKind::WrongFloor, None, Some(Haptic::Warning), Some(spoken), VoiceLevel::Alerts, None, now_ms);
                 }
                 self.state.seq += 1;
@@ -553,8 +716,8 @@ impl Trip {
         // 2. Active or entering vertical transition.
         let handled_transition = self.step_transition(pkg, estimate, &progress, now_ms);
 
-        // 3. Off-route hysteresis (when not in Transition and not Arrived).
-        if !handled_transition {
+        // 3. Off-route hysteresis (outside Transition, OR while in Approach).
+        if !handled_transition || matches!(self.state.phase, TripPhase::Transition { stage: RideStage::Approach, .. }) {
             self.step_off_route(estimate, &progress, tolerance, now_ms);
         }
 
@@ -612,10 +775,7 @@ impl Trip {
                     self.auto_step_through = true;
                     if !self.blackout_cue_emitted {
                         self.blackout_cue_emitted = true;
-                        let spoken = match self.options.locale {
-                            Locale::Ja => BannerText::new("位置情報が途切れました。手動案内に切り替えます", Locale::Ja),
-                            Locale::En => BannerText::new("Position signal lost. Switching to step-through", Locale::En),
-                        };
+                        let spoken = self.phrase0(Phrase::BlackoutStepThrough);
                         self.emit_cue(CueKind::ModeChanged, None, None, Some(spoken), VoiceLevel::Alerts, None, now_ms);
                     }
                 }
@@ -635,7 +795,7 @@ impl Trip {
                         self.enter_orient(tr_end_m, self.tracker.progress_m(), self.nav_view.matched_xyz, now_ms);
                     }
                     RideStage::Orient => {
-                        if !self.orient_wrong_way && self.orient_started_ms.is_some_and(|t| now_ms.saturating_sub(t) >= self.config.orient_duration_ms) {
+                        if self.orient_started_ms.is_some_and(|t| now_ms.saturating_sub(t) >= self.config.orient_duration_ms) {
                             self.finish_orient(ti, self.tracker.progress_m(), pkg.levels());
                         }
                     }
@@ -661,13 +821,7 @@ impl Trip {
             }
         }
 
-        let matched = self.nav_view.matched_xyz;
-        let raw = self.nav_view.raw_xyz;
-        let acc = self.nav_view.accuracy_m;
-        let lvl = self.nav_view.level;
-        let locked = (self.nav_view.flags & nav_view_flag::FLOOR_LOCKED) != 0;
-        self.state.seq += 1;
-        self.rebuild_snapshot(pkg, now_ms, matched, raw, acc, lvl, locked);
+        self.refresh_snapshot(pkg, now_ms);
         &self.state
     }
 
@@ -686,6 +840,7 @@ impl Trip {
                 if !matches!(self.state.phase, TripPhase::Paused { .. }) {
                     self.pre_pause_phase = Some(self.state.phase.clone());
                     self.pause_on_route_start_m = None;
+                    self.paused_at_ms = Some(now_ms);
                     self.drift_start_ms = None;
                     self.reroute_needed = false;
                     self.state.phase = TripPhase::Paused { resume: ResumeMode::ManualOrAuto };
@@ -696,6 +851,7 @@ impl Trip {
                     return Err(NavError::InvalidState("trip is not paused".into()));
                 }
                 self.pause_on_route_start_m = None;
+                self.shift_started_for_pause(now_ms);
                 self.state.phase = self.pre_pause_phase.take().unwrap_or(TripPhase::Guiding {
                     maneuver: next_decision_step(&self.route, &self.done_steps, self.tracker.progress_m(), self.config.maneuver_done_m) as u32,
                     stage: ManeuverStage::Cruise,
@@ -718,6 +874,7 @@ impl Trip {
                     self.state.undo_end_until_ms = None;
                     return Err(NavError::UndoExpired);
                 }
+                self.started_ms = self.started_ms.saturating_add(now_ms.saturating_sub(ended_at));
                 self.state.phase = self.pre_end_phase.take().unwrap_or(TripPhase::Guiding { maneuver: 1, stage: ManeuverStage::Cruise });
                 self.ended_at_ms = None;
                 self.state.undo_end_until_ms = None;
@@ -753,6 +910,7 @@ impl Trip {
                 self.pending_offer = None;
                 self.drift_start_ms = None;
                 self.reroute_needed = false;
+                self.declined_reroute_until_ms = Some(now_ms.saturating_add(self.config.reroute_decline_cooldown_ms));
                 let man = next_decision_step(&self.route, &self.done_steps, self.tracker.progress_m(), self.config.maneuver_done_m);
                 self.state.phase = TripPhase::Guiding { maneuver: man as u32, stage: ManeuverStage::Cruise };
             }
@@ -761,6 +919,13 @@ impl Trip {
                 self.wrong_floor_since_ms = None;
                 self.wrong_floor_observed = None;
                 self.wrong_floor_cue_emitted = false;
+                if let Some(ref mut est) = self.last_estimate {
+                    if !est.level.is_some_and(|l| pkg.levels().same_floor(l, confirmed)) {
+                        est.level = Some(confirmed);
+                        est.node_id = 0;
+                        est.edge_id = None;
+                    }
+                }
                 let expected = self.expected_level_at(self.tracker.progress_m());
                 if pkg.levels().same_floor(confirmed, expected) {
                     if matches!(self.state.phase, TripPhase::WrongFloor { .. }) {
@@ -782,6 +947,7 @@ impl Trip {
                 let last_seg = self.route.points.len().checked_sub(1).filter(|&i| i >= 1);
                 self.tracker.set_progress(total_m, last_seg);
                 self.state.phase = TripPhase::Arrived;
+                self.state.prompt = None;
                 if !self.arrived_emitted {
                     self.arrived_emitted = true;
                     let spoken = self.arrived_text();
@@ -803,6 +969,7 @@ impl Trip {
                         self.auto_step_through = false;
                         if m == NavMode::Demo {
                             self.started_ms = now_ms;
+                            self.paused_at_ms = None;
                             self.confidence = Confidence::High;
                         }
                     }
@@ -819,13 +986,7 @@ impl Trip {
             }
         }
 
-        let matched = self.nav_view.matched_xyz;
-        let raw = self.nav_view.raw_xyz;
-        let acc = self.nav_view.accuracy_m;
-        let lvl = self.nav_view.level;
-        let locked = (self.nav_view.flags & nav_view_flag::FLOOR_LOCKED) != 0;
-        self.state.seq += 1;
-        self.rebuild_snapshot(pkg, now_ms, matched, raw, acc, lvl, locked);
+        self.refresh_snapshot(pkg, now_ms);
         Ok(&self.state)
     }
 
@@ -838,7 +999,7 @@ impl Trip {
         let now_ms = now_ms.max(self.last_now_ms);
         self.last_now_ms = now_ms;
 
-        if !self.reroute_allowed() {
+        if !self.reroute_allowed() || self.declined_reroute_until_ms.is_some_and(|until| now_ms < until) {
             return RerouteDecision::Suppressed;
         }
 
@@ -869,24 +1030,20 @@ impl Trip {
         } else if !count_ok {
             // Two swaps inside 60 s: stop swapping, offer Fix instead of thrashing.
             self.drift_start_ms = None;
-            self.state.prompt = Some(Prompt::FixPosition);
+            self.reroute_rate_limited_prompt = true;
+            self.refresh_snapshot(pkg, now_ms);
+            RerouteDecision::Suppressed
+        } else if !spacing_ok {
+            // Within minimum spacing since the last swap: suppress rather than escalating to a warning offer.
+            self.drift_start_ms = None;
             RerouteDecision::Suppressed
         } else {
             let offer = RerouteOffer { delta_s, delta_m, new_duration_s: new_s, new_distance_m: new_m, fare_gate_change };
             self.pending_offer = Some(offer.clone());
             self.state.phase = TripPhase::OffRoute { offer: Some(offer.clone()) };
-            let spoken = match self.options.locale {
-                Locale::Ja => BannerText::new("ルートから外れました。新しいルートを確認してください", Locale::Ja),
-                Locale::En => BannerText::new("Off route. Review the new route", Locale::En),
-            };
+            let spoken = self.phrase0(Phrase::OffRouteSpoken);
             self.emit_cue(CueKind::OffRoute, None, Some(Haptic::Warning), Some(spoken), VoiceLevel::Alerts, None, now_ms);
-            let matched = self.nav_view.matched_xyz;
-            let raw = self.nav_view.raw_xyz;
-            let acc = self.nav_view.accuracy_m;
-            let lvl = self.nav_view.level;
-            let locked = (self.nav_view.flags & nav_view_flag::FLOOR_LOCKED) != 0;
-            self.state.seq += 1;
-            self.rebuild_snapshot(pkg, now_ms, matched, raw, acc, lvl, locked);
+            self.refresh_snapshot(pkg, now_ms);
             RerouteDecision::Offered(offer)
         }
     }
@@ -898,18 +1055,9 @@ impl Trip {
         self.last_now_ms = now_ms;
         self.reroute_needed = false;
         self.state.prompt = Some(Prompt::StepFreeBlocked);
-        let spoken = match self.options.locale {
-            Locale::Ja => BannerText::new("バリアフリールートが通行止めです。駅係員にお尋ねください", Locale::Ja),
-            Locale::En => BannerText::new("Step-free route is blocked. Ask station staff for assistance", Locale::En),
-        };
+        let spoken = self.phrase0(Phrase::StepFreeBlocked);
         self.emit_cue(CueKind::StepFreeBlocked, None, Some(Haptic::StepFreeBlocked), Some(spoken), VoiceLevel::Alerts, None, now_ms);
-        let matched = self.nav_view.matched_xyz;
-        let raw = self.nav_view.raw_xyz;
-        let acc = self.nav_view.accuracy_m;
-        let lvl = self.nav_view.level;
-        let locked = (self.nav_view.flags & nav_view_flag::FLOOR_LOCKED) != 0;
-        self.state.seq += 1;
-        self.rebuild_snapshot(pkg, now_ms, matched, raw, acc, lvl, locked);
+        self.refresh_snapshot(pkg, now_ms);
         &self.state
     }
 
@@ -922,6 +1070,9 @@ impl Trip {
         let tr_count = guided.transitions.len();
         let (destination_edge_ids, destination_node_id, destination_from_node_id) = destination_guard_metadata(pkg.graph(), &guided);
         self.demo = DemoTimeline::build(pkg.graph(), &guided);
+        if self.options.mode == NavMode::Demo {
+            self.started_ms = now_ms;
+        }
         self.strip_template = build_strip(pkg, &guided);
         self.route = guided;
         self.tracker.reset();
@@ -942,10 +1093,18 @@ impl Trip {
         self.orient_wrong_way_emitted = false;
         self.drift_start_ms = None;
         self.reroute_needed = false;
+        self.reroute_rate_limited_prompt = false;
+        self.declined_reroute_until_ms = None;
         self.pending_offer = None;
         self.wrong_floor_since_ms = None;
         self.wrong_floor_observed = None;
         self.wrong_floor_cue_emitted = false;
+        self.pre_pause_phase = None;
+        self.pause_on_route_start_m = None;
+        self.paused_at_ms = None;
+        self.pre_end_phase = None;
+        self.ended_at_ms = None;
+        self.state.undo_end_until_ms = None;
         self.destination_edge_ids = destination_edge_ids;
         self.destination_node_id = destination_node_id;
         self.destination_from_node_id = destination_from_node_id;
@@ -960,10 +1119,7 @@ impl Trip {
             reason,
             RerouteReason::SilentAuto | RerouteReason::AcceptedOffer | RerouteReason::OptionChange | RerouteReason::WrongFloor | RerouteReason::Detour
         ) {
-            let spoken = match self.options.locale {
-                Locale::Ja => BannerText::new("ルートを更新しました", Locale::Ja),
-                Locale::En => BannerText::new("Route updated", Locale::En),
-            };
+            let spoken = self.phrase0(Phrase::RouteUpdated);
             self.emit_cue(CueKind::RouteUpdated, None, Some(Haptic::Tick), Some(spoken), VoiceLevel::Alerts, None, now_ms);
         }
 
@@ -990,6 +1146,34 @@ impl Trip {
 
     // ---- Internal helpers -------------------------------------------------------
 
+    fn shift_started_for_pause(&mut self, now_ms: i64) {
+        if let Some(paused_at) = self.paused_at_ms.take() {
+            self.started_ms = self.started_ms.saturating_add(now_ms.saturating_sub(paused_at));
+        }
+    }
+
+    fn refresh_snapshot(&mut self, pkg: &LoadedPackage, now_ms: i64) {
+        let matched = self.nav_view.matched_xyz;
+        let raw = self.nav_view.raw_xyz;
+        let acc = self.nav_view.accuracy_m;
+        let lvl = self.nav_view.level;
+        let locked = (self.nav_view.flags & nav_view_flag::FLOOR_LOCKED) != 0;
+        self.state.seq += 1;
+        self.rebuild_snapshot(pkg, now_ms, matched, raw, acc, lvl, locked);
+    }
+
+    fn phrase0(&self, phrase: Phrase) -> BannerText {
+        render_phrase(phrase, self.options.locale, "", "")
+    }
+
+    fn phrase1(&self, phrase: Phrase, a0: &str) -> BannerText {
+        render_phrase(phrase, self.options.locale, a0, "")
+    }
+
+    fn phrase2(&self, phrase: Phrase, a0: &str, a1: &str) -> BannerText {
+        render_phrase(phrase, self.options.locale, a0, a1)
+    }
+
     fn tolerance(&self, accuracy_m: f32) -> f32 {
         let acc = if accuracy_m.is_finite() && accuracy_m >= 0.0 { accuracy_m } else { 0.0 };
         self.config.off_route_m.max(acc * self.config.off_route_accuracy_factor)
@@ -1013,10 +1197,7 @@ impl Trip {
         }
         let total_m = self.route.cumulative_m.last().copied().unwrap_or(0.0);
         let remaining_m = (total_m - self.tracker.progress_m()).max(0.0);
-        if remaining_m <= self.config.no_reroute_near_dest_m {
-            return false;
-        }
-        true
+        remaining_m > self.config.no_reroute_near_dest_m
     }
 
     fn classify_confidence(&self, now_ms: i64, estimate: Option<PositionEstimateView>) -> Confidence {
@@ -1042,15 +1223,6 @@ impl Trip {
     }
 
     fn update_confidence(&mut self, raw: Confidence, now_ms: i64, immediate: bool) {
-        if self.confidence == Confidence::None && raw != Confidence::None && self.last_fix_ms == Some(now_ms) && !self.auto_step_through {
-            // Very first fix seeds confidence immediately.
-            self.confidence = raw;
-            self.pending_confidence = None;
-            if raw == Confidence::High {
-                self.high_since_ms = Some(now_ms);
-            }
-            return;
-        }
         if raw == self.confidence {
             self.pending_confidence = None;
             if raw == Confidence::High {
@@ -1094,10 +1266,7 @@ impl Trip {
                     self.options.mode = NavMode::Live;
                     self.auto_step_through = false;
                     self.blackout_cue_emitted = false;
-                    let spoken = match self.options.locale {
-                        Locale::Ja => BannerText::new("位置情報が復帰しました", Locale::Ja),
-                        Locale::En => BannerText::new("Live positioning resumed", Locale::En),
-                    };
+                    let spoken = self.phrase0(Phrase::LiveResumed);
                     self.emit_cue(CueKind::ModeChanged, None, None, Some(spoken), VoiceLevel::Alerts, None, now_ms);
                 }
             }
@@ -1105,7 +1274,12 @@ impl Trip {
     }
 
     #[inline(never)]
-    fn step_transition(&mut self, pkg: &LoadedPackage, est: &PositionEstimateView, progress: &crate::guidance::tracker::Progress, now_ms: i64) -> bool {
+    fn step_transition(&mut self, pkg: &LoadedPackage, est: &PositionEstimateView, progress: &Progress, now_ms: i64) -> bool {
+        // Never clobber an active OffRoute offer by re-entering Approach.
+        if matches!(self.state.phase, TripPhase::OffRoute { .. }) {
+            return false;
+        }
+
         let levels = pkg.levels();
         let speed = f64::from(self.speed_mps.max(0.5));
         let approach_thresh = self.config.approach_m.max(self.config.approach_s * speed);
@@ -1114,17 +1288,28 @@ impl Trip {
         // Determine if we are currently in a transition or should enter one.
         let active_ti = match self.state.phase {
             TripPhase::Transition { transition, .. } => Some(transition as usize),
-            _ => self.route.transitions.iter().enumerate().find_map(|(ti, tr)| {
-                if self.completed_transitions.get(ti).copied().unwrap_or(false) {
-                    return None;
-                }
-                let to_start = tr.start_m - progress.progress_m;
-                if to_start <= approach_thresh && progress.progress_m < tr.end_m - 0.1 {
-                    Some(ti)
-                } else {
-                    None
-                }
-            }),
+            _ => {
+                let next_man = next_decision_step(&self.route, &self.done_steps, progress.progress_m, self.config.maneuver_done_m);
+                self.route.transitions.iter().enumerate().find_map(|(ti, tr)| {
+                    if self.completed_transitions.get(ti).copied().unwrap_or(false) {
+                        return None;
+                    }
+                    // Only enter Approach once this transition is the next decision step
+                    // (so a turn 10 m before an escalator keeps its Prepare/Imminent cues),
+                    // or if the traveller is already past the transition's entry mouth.
+                    let is_next = tr.step_indices.first().copied() == Some(next_man);
+                    let already_inside = progress.progress_m >= tr.start_m + 0.5;
+                    if !is_next && !already_inside {
+                        return None;
+                    }
+                    let to_start = tr.start_m - progress.progress_m;
+                    if to_start <= approach_thresh && progress.progress_m < tr.end_m - 0.1 {
+                        Some(ti)
+                    } else {
+                        None
+                    }
+                })
+            }
         };
 
         let Some(ti) = active_ti else {
@@ -1180,7 +1365,7 @@ impl Trip {
         match current_stage {
             RideStage::Approach => {
                 if on_to_floor && (est.floor_locked || est.tier.is_tier0() || est.baro_transition_confirmed || progress.progress_m >= tr_end_m - 0.5) {
-                    self.enter_alight(ti, now_ms);
+                    self.enter_alight(levels, ti, now_ms);
                 } else if progress.progress_m >= tr_start_m + 0.5 && progress.progress_m < tr_end_m - 0.2 || (to_start_m <= 3.0 && baro_moving) {
                     self.enter_riding(ti, est, progress.progress_m, (from_z, to_z), now_ms);
                 } else if tr_kind == ConnectorKind::Elevator
@@ -1203,7 +1388,7 @@ impl Trip {
             }
             RideStage::Board => {
                 if on_to_floor && (est.floor_locked || est.tier.is_tier0() || est.baro_transition_confirmed || progress.progress_m >= tr_end_m - 0.5) {
-                    self.enter_alight(ti, now_ms);
+                    self.enter_alight(levels, ti, now_ms);
                 } else if baro_moving || progress.progress_m >= tr_start_m + 0.5 || est.motion == MotionState::Riding {
                     self.enter_riding(ti, est, progress.progress_m, (from_z, to_z), now_ms);
                 } else if tr_kind == ConnectorKind::Elevator && on_from_floor && horiz_to_entry <= self.config.elevator_wait_radius_m && self.speed_mps <= 0.35
@@ -1217,7 +1402,7 @@ impl Trip {
                 self.drift_start_ms = None;
                 self.reroute_needed = false;
                 if on_to_floor && (est.floor_locked || est.tier.is_tier0() || est.baro_transition_confirmed) {
-                    self.enter_alight(ti, now_ms);
+                    self.enter_alight(levels, ti, now_ms);
                 } else if baro_moving || progress.progress_m >= tr_start_m + 0.5 || est.motion == MotionState::Riding {
                     self.waiting_since_ms = None;
                     self.state.prompt = None;
@@ -1246,7 +1431,7 @@ impl Trip {
                     && (est.floor_locked || est.baro_transition_confirmed || est.tier.is_tier0() || progress.progress_m >= tr_end_m - 0.5 || frac >= 0.92);
                 if arrived_floor {
                     self.wrong_stop_level = None;
-                    self.enter_alight(ti, now_ms);
+                    self.enter_alight(levels, ti, now_ms);
                 } else if tr_kind == ConnectorKind::Elevator {
                     // Check for intermediate floor WrongStop.
                     let intermediate = self.detect_wrong_stop(levels, &self.route.transitions[ti], est, now_ms);
@@ -1256,7 +1441,8 @@ impl Trip {
                         if self.wrong_stop_announced != Some(obs_lvl) {
                             self.wrong_stop_announced = Some(obs_lvl);
                             let obs_short = &levels.get(levels.canonical(obs_lvl)).short_name;
-                            let spoken = self.wrong_stop_text(obs_short, &self.route.transitions[ti].to_short_name);
+                            let target_short = self.route.transitions[ti].to_short_name(levels);
+                            let spoken = self.phrase2(Phrase::WrongStop, obs_short, target_short);
                             self.emit_cue(CueKind::WrongStop, Some(first_step as u32), Some(Haptic::Warning), Some(spoken), VoiceLevel::Alerts, None, now_ms);
                         }
                     } else if current_stage == RideStage::WrongStop {
@@ -1271,7 +1457,7 @@ impl Trip {
                 self.enter_orient(tr_end_m, progress.progress_m, progress.matched_xyz, now_ms);
             }
             RideStage::Orient => {
-                // Never reroute inside the Orient window!
+                // Suppress reroute inside the Orient window until it finishes or escalates.
                 self.drift_start_ms = None;
                 self.reroute_needed = false;
 
@@ -1290,10 +1476,7 @@ impl Trip {
                     self.orient_wrong_way = true;
                     if !self.orient_wrong_way_emitted {
                         self.orient_wrong_way_emitted = true;
-                        let spoken = match self.options.locale {
-                            Locale::Ja => BannerText::new("反対方向です。戻ってください", Locale::Ja),
-                            Locale::En => BannerText::new("Wrong way. Turn around", Locale::En),
-                        };
+                        let spoken = self.phrase0(Phrase::WrongWaySpoken);
                         self.emit_cue(CueKind::WrongWay, None, Some(Haptic::Warning), Some(spoken), VoiceLevel::Alerts, None, now_ms);
                     }
                 } else if progress.distance_from_route_m <= 3.0 && progress.progress_m >= self.orient_start_progress_m + 1.5 {
@@ -1303,7 +1486,8 @@ impl Trip {
 
                 let dist_done = progress.progress_m >= tr_end_m + self.config.orient_distance_m;
                 let time_done = self.orient_started_ms.is_some_and(|t| now_ms.saturating_sub(t) >= self.config.orient_duration_ms);
-                if !self.orient_wrong_way && (dist_done || time_done) {
+                let wrong_way_escalate = self.orient_wrong_way && (time_done || f64::from(moved_m) >= self.config.orient_distance_m);
+                if (!self.orient_wrong_way && (dist_done || time_done)) || wrong_way_escalate {
                     self.finish_orient(ti, progress.progress_m, levels);
                     return false;
                 }
@@ -1313,9 +1497,18 @@ impl Trip {
     }
 
     fn detect_wrong_stop(&self, levels: &Levels, tr: &RouteTransition, est: &PositionEstimateView, now_ms: i64) -> Option<LevelIdx> {
-        // Case A: estimate reports a level that is neither departure nor arrival floor.
+        let plateaued = est
+            .baro_altitude_m
+            .is_some_and(|alt| self.baro_plateau_alt.is_some_and(|(ref_alt, since)| (alt - ref_alt).abs() <= 0.4 && now_ms.saturating_sub(since) >= 1_500));
+        let stopped = est.motion == MotionState::Stationary || est.tier.is_tier0() || plateaued;
+        if !stopped {
+            return None;
+        }
+        // Case A: estimate reports an intermediate stop level while stationary/plateaued.
         if let Some(obs) = est.level {
-            if !levels.same_floor(obs, tr.from_level)
+            let is_intermediate_stop = tr.stop_levels.iter().any(|&stop| levels.same_floor(stop, obs));
+            if is_intermediate_stop
+                && !levels.same_floor(obs, tr.from_level)
                 && !levels.same_floor(obs, tr.to_level)
                 && (est.floor_locked || est.baro_transition_confirmed || est.floor_confidence >= 0.6 || est.tier.is_tier0())
             {
@@ -1324,15 +1517,11 @@ impl Trip {
         }
         // Case B: barometer altitude plateaus within 1.2 m of an intermediate stop for >= 1.5 s (or stationary).
         if let Some(alt) = est.baro_altitude_m {
-            let plateaued = est.motion == MotionState::Stationary
-                || self.baro_plateau_alt.is_some_and(|(ref_alt, since)| (alt - ref_alt).abs() <= 0.4 && now_ms.saturating_sub(since) >= 1_500);
-            if plateaued {
-                for &stop in &tr.stop_levels {
-                    if !levels.same_floor(stop, tr.from_level) && !levels.same_floor(stop, tr.to_level) {
-                        let stop_z = levels.get(stop).z_m as f32;
-                        if (alt - stop_z).abs() <= 1.2 {
-                            return Some(levels.canonical(stop));
-                        }
+            for &stop in &tr.stop_levels {
+                if !levels.same_floor(stop, tr.from_level) && !levels.same_floor(stop, tr.to_level) {
+                    let stop_z = levels.get(stop).z_m as f32;
+                    if (alt - stop_z).abs() <= 1.2 {
+                        return Some(levels.canonical(stop));
                     }
                 }
             }
@@ -1369,7 +1558,7 @@ impl Trip {
         self.state.phase = TripPhase::Transition { transition: ti as u32, stage: RideStage::Riding };
     }
 
-    fn enter_alight(&mut self, ti: usize, now_ms: i64) {
+    fn enter_alight(&mut self, levels: &Levels, ti: usize, now_ms: i64) {
         self.nav_view.ride_fraction = 1.0;
         let last_step = self.route.transitions[ti].step_indices.last().copied().map(|s| s as u32);
         for &si in &self.route.transitions[ti].step_indices {
@@ -1380,7 +1569,7 @@ impl Trip {
         if let Some(alighted) = self.alighted_transitions.get_mut(ti) {
             if !*alighted {
                 *alighted = true;
-                let spoken = self.alight_text(&self.route.transitions[ti]);
+                let spoken = self.alight_text(levels, &self.route.transitions[ti]);
                 self.emit_cue(CueKind::Alight, last_step, Some(Haptic::Double), Some(spoken), VoiceLevel::Alerts, None, now_ms);
             }
         }
@@ -1419,12 +1608,16 @@ impl Trip {
         }
     }
 
-    fn step_off_route(&mut self, est: &PositionEstimateView, progress: &crate::guidance::tracker::Progress, tolerance: f32, now_ms: i64) {
+    fn step_off_route(&mut self, est: &PositionEstimateView, progress: &Progress, tolerance: f32, now_ms: i64) {
         if !self.reroute_allowed() {
             self.drift_start_ms = None;
             return;
         }
         if progress.distance_from_route_m > tolerance && !progress.wrong_floor {
+            if self.declined_reroute_until_ms.is_some_and(|until| now_ms < until) {
+                self.drift_start_ms = None;
+                return;
+            }
             match self.drift_start_ms {
                 None => {
                     self.drift_start_ms = Some(now_ms);
@@ -1442,9 +1635,10 @@ impl Trip {
                 }
             }
         } else {
-            // Returned within tolerance: clear drift & any pending OffRoute offer.
+            // Returned within tolerance: clear drift, cooldown & any pending OffRoute offer.
             self.drift_start_ms = None;
             self.reroute_needed = false;
+            self.declined_reroute_until_ms = None;
             if matches!(self.state.phase, TripPhase::OffRoute { .. }) {
                 self.pending_offer = None;
                 let man = next_decision_step(&self.route, &self.done_steps, progress.progress_m, self.config.maneuver_done_m);
@@ -1454,7 +1648,7 @@ impl Trip {
     }
 
     #[inline(never)]
-    fn step_guiding_and_arrival(&mut self, pkg: &LoadedPackage, est: &PositionEstimateView, progress: &crate::guidance::tracker::Progress, now_ms: i64) {
+    fn step_guiding_and_arrival(&mut self, pkg: &LoadedPackage, est: &PositionEstimateView, progress: &Progress, now_ms: i64) {
         let levels = pkg.levels();
         let total_m = self.route.cumulative_m.last().copied().unwrap_or(0.0);
         let remaining_m = (total_m - progress.progress_m).max(0.0);
@@ -1535,7 +1729,7 @@ impl Trip {
 
     /// Destination-edge arrival guard: ensures a parallel corridor 4 m away
     /// cannot trigger premature arrival.
-    fn on_destination_edge(&self, est: &PositionEstimateView, progress: &crate::guidance::tracker::Progress) -> bool {
+    fn on_destination_edge(&self, est: &PositionEstimateView, progress: &Progress) -> bool {
         // Zero-length route (origin == destination).
         if self.destination_edge_ids.is_empty() {
             return true;
@@ -1579,6 +1773,22 @@ impl Trip {
         for (i, done) in self.done_steps.iter_mut().enumerate() {
             *done = i < step_idx;
         }
+        // Keep transition completion aligned with step index (so PrevStep past a
+        // completed transition resets it cleanly).
+        for (ti, tr) in self.route.transitions.iter().enumerate() {
+            let before = tr.step_indices.last().is_some_and(|&last| last < step_idx);
+            if let Some(slot) = self.completed_transitions.get_mut(ti) {
+                *slot = before;
+            }
+            if !before {
+                if let Some(slot) = self.boarded_transitions.get_mut(ti) {
+                    *slot = false;
+                }
+                if let Some(slot) = self.alighted_transitions.get_mut(ti) {
+                    *slot = false;
+                }
+            }
+        }
 
         if step.maneuver == Maneuver::Arrive {
             self.state.phase = TripPhase::Arrived;
@@ -1587,10 +1797,13 @@ impl Trip {
                 let spoken = self.arrived_text();
                 self.emit_cue(CueKind::Arrived, Some(step_idx as u32), Some(Haptic::Success), Some(spoken), VoiceLevel::Alerts, None, now_ms);
             }
-        } else if let Some(ti) = self.route.transitions.iter().position(|t| t.step_indices.contains(&step_idx)) {
-            self.state.phase = TripPhase::Transition { transition: ti as u32, stage: RideStage::Approach };
         } else {
-            self.state.phase = TripPhase::Guiding { maneuver: step_idx as u32, stage: ManeuverStage::Prepare };
+            self.arrived_emitted = false;
+            if let Some(ti) = self.route.transitions.iter().position(|t| t.step_indices.contains(&step_idx)) {
+                self.state.phase = TripPhase::Transition { transition: ti as u32, stage: RideStage::Approach };
+            } else {
+                self.state.phase = TripPhase::Guiding { maneuver: step_idx as u32, stage: ManeuverStage::Prepare };
+            }
         }
         let _ = pkg;
     }
@@ -1601,7 +1814,6 @@ impl Trip {
         if step_idx >= self.prepared_steps.len() || self.prepared_steps[step_idx] {
             return;
         }
-        // Never emit a cue for a maneuver already passed.
         if self.tracker.progress_m() > at_m + 1.0 {
             return;
         }
@@ -1713,7 +1925,6 @@ impl Trip {
                 };
                 let exit_turn_deg = tr.exit_bearing_deg.map(|exit_b| {
                     let next_b = tangent_bearing_deg(&self.route, tr.end_m, 4.0);
-                    // Positive = left turn (matching Step.turn_deg).
                     signed_angle_diff_deg(next_b, exit_b)
                 });
                 if matches!(stage, RideStage::Alight | RideStage::Orient) {
@@ -1724,15 +1935,15 @@ impl Trip {
                     asset_id: tr.asset_ids.first().cloned(),
                     kind: tr.kind,
                     direction: tr.direction,
-                    from: LevelRef { level_id: tr.from_level_id.clone(), short_name: tr.from_short_name.clone() },
-                    to: LevelRef { level_id: tr.to_level_id.clone(), short_name: tr.to_short_name.clone() },
+                    from: level_ref(levels, tr.from_level),
+                    to: level_ref(levels, tr.to_level),
                     stage,
                     ride_fraction,
                     flight_count: tr.flight_count,
                     observed_stop: self.wrong_stop_level.map(|l| level_ref(levels, l)),
                     exit_turn_deg,
                     door: tr.door_hint,
-                    stops: tr.stops.clone(),
+                    stops: tr.stop_names(levels),
                 }
             })
         } else {
@@ -1742,12 +1953,14 @@ impl Trip {
         // Build Banner & compute to_maneuver_m.
         let (banner, to_maneuver_m) = self.build_banner(levels, progress_m, step_index, transition_state.as_ref());
 
-        // Build Prompt.
+        // Build Prompt: deliberate rate-limit prompt is tracked separately so confidence-based
+        // FixPosition clears automatically once confidence recovers.
         let prompt = match &self.state.phase {
             TripPhase::OffRoute { offer: Some(o) } => Some(Prompt::RerouteOffer(o.clone())),
             TripPhase::WrongFloor { observed, expected } => Some(Prompt::WrongFloor { observed: observed.clone(), expected: expected.clone() }),
             TripPhase::Transition { stage: RideStage::Waiting, .. } => self.state.prompt.clone(),
-            _ if matches!(self.state.prompt, Some(Prompt::StepFreeBlocked | Prompt::ConfirmArrival | Prompt::FixPosition)) => self.state.prompt.clone(),
+            _ if matches!(self.state.prompt, Some(Prompt::StepFreeBlocked | Prompt::ConfirmArrival)) => self.state.prompt.clone(),
+            _ if self.reroute_rate_limited_prompt => Some(Prompt::FixPosition),
             _ if self.confidence == Confidence::Poor && self.options.mode == NavMode::Live => Some(Prompt::FixPosition),
             _ => None,
         };
@@ -1835,8 +2048,7 @@ impl Trip {
     }
 
     #[inline(never)]
-    fn build_banner(&self, _levels: &Levels, progress_m: f64, step_index: usize, tr_state: Option<&TransitionState>) -> (Banner, f64) {
-        let locale = self.options.locale;
+    fn build_banner(&self, levels: &Levels, progress_m: f64, step_index: usize, tr_state: Option<&TransitionState>) -> (Banner, f64) {
         let format_countdown = |dist_m: f64| -> (Option<u32>, bool) {
             if self.options.mode == NavMode::StepThrough || matches!(self.confidence, Confidence::Poor | Confidence::None) {
                 return (None, false);
@@ -1849,116 +2061,63 @@ impl Trip {
             }
         };
 
+        let simple = |glyph, primary, tone| Banner {
+            glyph,
+            chained: None,
+            countdown_m: None,
+            approximate: false,
+            primary,
+            lookahead: None,
+            tone,
+            anchors: [None, None],
+        };
+
         match &self.state.phase {
             TripPhase::Transition { stage: RideStage::WrongStop, .. } => {
                 let text = if let Some(ts) = tr_state {
                     let obs = ts.observed_stop.as_ref().map_or("?", |l| l.short_name.as_str());
-                    self.wrong_stop_text(obs, &ts.to.short_name)
+                    self.phrase2(Phrase::WrongStop, obs, &ts.to.short_name)
                 } else {
-                    BannerText::new("Stay on elevator", locale)
+                    self.phrase0(Phrase::StayOnElevator)
                 };
-                (
-                    Banner {
-                        glyph: Glyph::Warning,
-                        chained: None,
-                        countdown_m: None,
-                        approximate: false,
-                        primary: text,
-                        lookahead: None,
-                        tone: Tone::Attention,
-                        anchors: [None, None],
-                    },
-                    0.0,
-                )
+                (simple(Glyph::Warning, text, Tone::Attention), 0.0)
             }
             TripPhase::Transition { stage: RideStage::Orient, .. } if self.orient_wrong_way => {
-                let primary = match locale {
-                    Locale::Ja => BannerText::new("反対方向です・戻ってください", Locale::Ja),
-                    Locale::En => BannerText::new("Wrong way · turn around", Locale::En),
-                };
-                (
-                    Banner {
-                        glyph: Glyph::UTurn,
-                        chained: None,
-                        countdown_m: None,
-                        approximate: false,
-                        primary,
-                        lookahead: None,
-                        tone: Tone::Attention,
-                        anchors: [None, None],
-                    },
-                    0.0,
-                )
+                (simple(Glyph::UTurn, self.phrase0(Phrase::WrongWayBanner), Tone::Attention), 0.0)
             }
             TripPhase::Transition { transition, stage } => {
-                let tr = &self.route.transitions[*transition as usize];
+                let Some(tr) = self.route.transitions.get(*transition as usize) else {
+                    return (simple(Glyph::Continue, self.step_phrase(step_index), Tone::Route), 0.0);
+                };
                 let to_m = (tr.start_m - progress_m).max(0.0);
                 let glyph = connector_glyph(tr.kind, tr.direction);
                 let (countdown_m, approximate) = if matches!(stage, RideStage::Approach) { format_countdown(to_m) } else { (None, false) };
+                let to_name = tr.to_short_name(levels);
                 let primary = match stage {
-                    RideStage::Approach => self.transition_approach_text(tr),
-                    RideStage::Board | RideStage::Riding => self.transition_riding_text(tr),
-                    RideStage::Waiting => match locale {
-                        Locale::Ja => BannerText::new(format!("エレベーターを待機中（{}へ）", tr.to_short_name), Locale::Ja),
-                        Locale::En => BannerText::new(format!("Waiting for elevator to {}", tr.to_short_name), Locale::En),
-                    },
-                    RideStage::Alight | RideStage::Orient => self.alight_text(tr),
+                    RideStage::Approach => self.transition_approach_text(tr, to_name),
+                    RideStage::Board | RideStage::Riding => self.transition_riding_text(tr, to_name),
+                    RideStage::Waiting => self.phrase1(Phrase::WaitingElevator, to_name),
+                    RideStage::Alight | RideStage::Orient => self.alight_text(levels, tr),
                     RideStage::WrongStop => unreachable!(),
                 };
                 let lookahead = self.transition_lookahead(tr);
                 (Banner { glyph, chained: None, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None] }, to_m)
             }
             TripPhase::OffRoute { offer } => {
-                let primary = match (locale, offer) {
-                    (Locale::Ja, Some(o)) if o.delta_s >= 60.0 => {
-                        BannerText::new(format!("ルート外・新ルート +{}分", (o.delta_s / 60.0).round() as i64), Locale::Ja)
+                let primary = match offer {
+                    Some(o) if o.delta_s >= 60.0 => {
+                        let mut buf = [0u8; 10];
+                        let mins = fmt_u32((o.delta_s / 60.0).round().max(1.0) as u32, &mut buf);
+                        self.phrase1(Phrase::OffRouteMinBanner, mins)
                     }
-                    (Locale::Ja, _) => BannerText::new("ルートから外れました", Locale::Ja),
-                    (Locale::En, Some(o)) if o.delta_s >= 60.0 => {
-                        BannerText::new(format!("Off route · +{} min", (o.delta_s / 60.0).round() as i64), Locale::En)
-                    }
-                    (Locale::En, _) => BannerText::new("Off route", Locale::En),
+                    _ => self.phrase0(Phrase::OffRouteBanner),
                 };
-                (
-                    Banner {
-                        glyph: Glyph::Warning,
-                        chained: None,
-                        countdown_m: None,
-                        approximate: false,
-                        primary,
-                        lookahead: None,
-                        tone: Tone::Attention,
-                        anchors: [None, None],
-                    },
-                    0.0,
-                )
+                (simple(Glyph::Warning, primary, Tone::Attention), 0.0)
             }
-            TripPhase::WrongFloor { observed, expected } => (
-                Banner {
-                    glyph: Glyph::Warning,
-                    chained: None,
-                    countdown_m: None,
-                    approximate: false,
-                    primary: self.wrong_floor_text(&observed.short_name, &expected.short_name),
-                    lookahead: None,
-                    tone: Tone::Attention,
-                    anchors: [None, None],
-                },
-                0.0,
-            ),
-            TripPhase::Arrived => (
-                Banner {
-                    glyph: Glyph::Arrive,
-                    chained: None,
-                    countdown_m: None,
-                    approximate: false,
-                    primary: self.arrived_text(),
-                    lookahead: None,
-                    tone: Tone::Success,
-                    anchors: [None, None],
-                },
-                0.0,
-            ),
+            TripPhase::WrongFloor { observed, expected } => {
+                (simple(Glyph::Warning, self.phrase2(Phrase::WrongFloor, &observed.short_name, &expected.short_name), Tone::Attention), 0.0)
+            }
+            TripPhase::Arrived => (simple(Glyph::Arrive, self.arrived_text(), Tone::Success), 0.0),
             TripPhase::Arriving => {
                 let total_m = self.route.cumulative_m.last().copied().unwrap_or(0.0);
                 let rem = (total_m - progress_m).max(0.0);
@@ -1978,44 +2137,8 @@ impl Trip {
                     rem,
                 )
             }
-            TripPhase::Paused { .. } => {
-                let primary = match locale {
-                    Locale::Ja => BannerText::new("案内を一時停止中", Locale::Ja),
-                    Locale::En => BannerText::new("Navigation paused", Locale::En),
-                };
-                (
-                    Banner {
-                        glyph: Glyph::Continue,
-                        chained: None,
-                        countdown_m: None,
-                        approximate: false,
-                        primary,
-                        lookahead: None,
-                        tone: Tone::Route,
-                        anchors: [None, None],
-                    },
-                    0.0,
-                )
-            }
-            TripPhase::Ended => {
-                let primary = match locale {
-                    Locale::Ja => BannerText::new("案内を終了しました", Locale::Ja),
-                    Locale::En => BannerText::new("Navigation ended", Locale::En),
-                };
-                (
-                    Banner {
-                        glyph: Glyph::Arrive,
-                        chained: None,
-                        countdown_m: None,
-                        approximate: false,
-                        primary,
-                        lookahead: None,
-                        tone: Tone::Route,
-                        anchors: [None, None],
-                    },
-                    0.0,
-                )
-            }
+            TripPhase::Paused { .. } => (simple(Glyph::Continue, self.phrase0(Phrase::Paused), Tone::Route), 0.0),
+            TripPhase::Ended => (simple(Glyph::Arrive, self.phrase0(Phrase::Ended), Tone::Route), 0.0),
             TripPhase::Guiding { maneuver, .. } => {
                 let idx = (*maneuver as usize).min(self.route.steps.len().saturating_sub(1));
                 let step = &self.route.steps[idx];
@@ -2023,7 +2146,6 @@ impl Trip {
                 let to_m = (at_m - progress_m).max(0.0);
                 let (countdown_m, approximate) = format_countdown(to_m);
                 let glyph = step_glyph(step);
-                // Check for chained maneuver (< 12 m leg to the next decision step).
                 let next_idx = self.route.steps[idx + 1..].iter().position(is_decision_step).map(|off| idx + 1 + off);
                 let chained = next_idx.and_then(|ni| {
                     let next_step = &self.route.steps[ni];
@@ -2049,68 +2171,46 @@ impl Trip {
         let Some(step) = self.route.steps.get(idx) else {
             return BannerText::new("", locale);
         };
-        let text = match (step.maneuver, locale) {
-            (Maneuver::TurnLeft, Locale::Ja) => "左に曲がる".into(),
-            (Maneuver::TurnLeft, Locale::En) => "Turn left".into(),
-            (Maneuver::TurnRight, Locale::Ja) => "右に曲がる".into(),
-            (Maneuver::TurnRight, Locale::En) => "Turn right".into(),
-            (Maneuver::SlightLeft, Locale::Ja) => "斜め左へ".into(),
-            (Maneuver::SlightLeft, Locale::En) => "Bear left".into(),
-            (Maneuver::SlightRight, Locale::Ja) => "斜め右へ".into(),
-            (Maneuver::SlightRight, Locale::En) => "Bear right".into(),
-            (Maneuver::UTurn, Locale::Ja) => "Uターン".into(),
-            (Maneuver::UTurn, Locale::En) => "Make a U-turn".into(),
-            _ => step.instruction.get(locale).to_owned(),
+        let phrase = match step.maneuver {
+            Maneuver::TurnLeft => Some(Phrase::TurnLeft),
+            Maneuver::TurnRight => Some(Phrase::TurnRight),
+            Maneuver::SlightLeft => Some(Phrase::SlightLeft),
+            Maneuver::SlightRight => Some(Phrase::SlightRight),
+            Maneuver::UTurn => Some(Phrase::UTurn),
+            _ => None,
         };
-        BannerText::new(text, locale)
+        match phrase {
+            Some(p) => self.phrase0(p),
+            None => BannerText::new(step.instruction.get(locale), locale),
+        }
     }
 
-    fn transition_approach_text(&self, tr: &RouteTransition) -> BannerText {
-        let locale = self.options.locale;
-        let text = match (tr.kind, tr.direction, locale) {
-            (ConnectorKind::Elevator, _, Locale::Ja) => format!("エレベーターで{}へ", tr.to_short_name),
-            (ConnectorKind::Elevator, _, Locale::En) => format!("Elevator to {}", tr.to_short_name),
-            (ConnectorKind::Escalator, VerticalDirection::Up, Locale::Ja) if tr.flight_count > 1 => {
-                format!("エスカレーター{}本で{}へ", tr.flight_count, tr.to_short_name)
-            }
-            (ConnectorKind::Escalator, VerticalDirection::Up, Locale::En) if tr.flight_count > 1 => {
-                format!("{} escalators up to {}", tr.flight_count, tr.to_short_name)
-            }
-            (ConnectorKind::Escalator, VerticalDirection::Up, Locale::Ja) => format!("エスカレーターで{}へ上がる", tr.to_short_name),
-            (ConnectorKind::Escalator, VerticalDirection::Up, Locale::En) => format!("Escalator up to {}", tr.to_short_name),
-            (ConnectorKind::Escalator, VerticalDirection::Down, Locale::Ja) => format!("エスカレーターで{}へ下りる", tr.to_short_name),
-            (ConnectorKind::Escalator, VerticalDirection::Down, Locale::En) => format!("Escalator down to {}", tr.to_short_name),
-            (ConnectorKind::Stairs, VerticalDirection::Up, Locale::Ja) => format!("階段で{}へ上がる", tr.to_short_name),
-            (ConnectorKind::Stairs, VerticalDirection::Up, Locale::En) => format!("Stairs up to {}", tr.to_short_name),
-            (ConnectorKind::Stairs, VerticalDirection::Down, Locale::Ja) => format!("階段で{}へ下りる", tr.to_short_name),
-            (ConnectorKind::Stairs, VerticalDirection::Down, Locale::En) => format!("Stairs down to {}", tr.to_short_name),
-            (_, VerticalDirection::Up, Locale::Ja) => format!("{}へ上がる", tr.to_short_name),
-            (_, VerticalDirection::Up, Locale::En) => format!("Go up to {}", tr.to_short_name),
-            (_, VerticalDirection::Down, Locale::Ja) => format!("{}へ下りる", tr.to_short_name),
-            (_, VerticalDirection::Down, Locale::En) => format!("Go down to {}", tr.to_short_name),
+    fn transition_approach_text(&self, tr: &RouteTransition, to_name: &str) -> BannerText {
+        if tr.kind == ConnectorKind::Escalator && tr.direction == VerticalDirection::Up && tr.flight_count > 1 {
+            let mut buf = [0u8; 10];
+            let cnt = fmt_u32(u32::from(tr.flight_count), &mut buf);
+            return self.phrase2(Phrase::ApproachEscalatorMultiUp, to_name, cnt);
+        }
+        let phrase = match (tr.kind, tr.direction) {
+            (ConnectorKind::Elevator, _) => Phrase::ApproachElevator,
+            (ConnectorKind::Escalator, VerticalDirection::Up) => Phrase::ApproachEscalatorUp,
+            (ConnectorKind::Escalator, VerticalDirection::Down) => Phrase::ApproachEscalatorDown,
+            (ConnectorKind::Stairs, VerticalDirection::Up) => Phrase::ApproachStairsUp,
+            (ConnectorKind::Stairs, VerticalDirection::Down) => Phrase::ApproachStairsDown,
+            (_, VerticalDirection::Up) => Phrase::ApproachGenericUp,
+            (_, VerticalDirection::Down) => Phrase::ApproachGenericDown,
         };
-        BannerText::new(text, locale)
+        self.phrase1(phrase, to_name)
     }
 
-    fn transition_riding_text(&self, tr: &RouteTransition) -> BannerText {
-        let locale = self.options.locale;
-        let text = match (tr.kind, locale) {
-            (ConnectorKind::Elevator, Locale::Ja) => format!("{}で降ります", tr.to_short_name),
-            (ConnectorKind::Elevator, Locale::En) => format!("Get off at {}", tr.to_short_name),
-            (_, Locale::Ja) => format!("{}へ移動中", tr.to_short_name),
-            (_, Locale::En) => format!("Heading to {}", tr.to_short_name),
-        };
-        BannerText::new(text, locale)
+    fn transition_riding_text(&self, tr: &RouteTransition, to_name: &str) -> BannerText {
+        let phrase = if tr.kind == ConnectorKind::Elevator { Phrase::RidingElevator } else { Phrase::RidingGeneric };
+        self.phrase1(phrase, to_name)
     }
 
     fn transition_lookahead(&self, tr: &RouteTransition) -> Option<Lookahead> {
-        let locale = self.options.locale;
         if tr.kind == ConnectorKind::Elevator && tr.door_hint.and_then(|h| h.exit) == Some(DoorSide::Rear) {
-            let text = match locale {
-                Locale::Ja => BannerText::new("後ろのドアが開きます", Locale::Ja),
-                Locale::En => BannerText::new("Doors open behind you", Locale::En),
-            };
-            return Some(Lookahead { glyph: Glyph::Continue, text });
+            return Some(Lookahead { glyph: Glyph::Continue, text: self.phrase0(Phrase::DoorsBehind) });
         }
         let after = tr.step_indices.last().map(|&i| i + 1)?;
         let next_step = self.route.steps.get(after)?;
@@ -2120,37 +2220,18 @@ impl Trip {
         Some(Lookahead { glyph: step_glyph(next_step), text: self.step_phrase(after) })
     }
 
-    fn alight_text(&self, tr: &RouteTransition) -> BannerText {
-        let locale = self.options.locale;
+    fn alight_text(&self, levels: &Levels, tr: &RouteTransition) -> BannerText {
         let turn = tr.exit_bearing_deg.map(|exit_b| {
             let next_b = tangent_bearing_deg(&self.route, tr.end_m, 4.0);
             signed_angle_diff_deg(next_b, exit_b)
         });
-        let text = match (turn, locale) {
-            (Some(d), Locale::Ja) if (35.0..=150.0).contains(&d) => format!("{}です・降りて左へ", tr.to_short_name),
-            (Some(d), Locale::En) if (35.0..=150.0).contains(&d) => format!("{} · turn left", tr.to_short_name),
-            (Some(d), Locale::Ja) if (-150.0..=-35.0).contains(&d) => format!("{}です・降りて右へ", tr.to_short_name),
-            (Some(d), Locale::En) if (-150.0..=-35.0).contains(&d) => format!("{} · turn right", tr.to_short_name),
-            (Some(d), Locale::Ja) if d.abs() > 150.0 => format!("{}です・降りて反対へ", tr.to_short_name),
-            (Some(d), Locale::En) if d.abs() > 150.0 => format!("{} · turn around", tr.to_short_name),
-            (_, Locale::Ja) => format!("{}です・まっすぐ進む", tr.to_short_name),
-            (_, Locale::En) => format!("{} · continue straight", tr.to_short_name),
+        let phrase = match turn {
+            Some(d) if (35.0..=150.0).contains(&d) => Phrase::AlightLeft,
+            Some(d) if (-150.0..=-35.0).contains(&d) => Phrase::AlightRight,
+            Some(d) if d.abs() > 150.0 => Phrase::AlightTurnAround,
+            _ => Phrase::AlightStraight,
         };
-        BannerText::new(text, locale)
-    }
-
-    fn wrong_stop_text(&self, observed_short: &str, target_short: &str) -> BannerText {
-        match self.options.locale {
-            Locale::Ja => BannerText::new(format!("ここは{observed_short}です・{target_short}まで乗ったまま"), Locale::Ja),
-            Locale::En => BannerText::new(format!("This is {observed_short} · stay on for {target_short}"), Locale::En),
-        }
-    }
-
-    fn wrong_floor_text(&self, observed_short: &str, expected_short: &str) -> BannerText {
-        match self.options.locale {
-            Locale::Ja => BannerText::new(format!("{observed_short}にいます・ルートは{expected_short}"), Locale::Ja),
-            Locale::En => BannerText::new(format!("You seem to be on {observed_short} · route is on {expected_short}"), Locale::En),
-        }
+        self.phrase1(phrase, tr.to_short_name(levels))
     }
 
     fn arrived_text(&self) -> BannerText {
@@ -2158,10 +2239,7 @@ impl Trip {
         if let Some(last) = self.route.steps.last() {
             BannerText::new(last.instruction.get(locale), locale)
         } else {
-            match locale {
-                Locale::Ja => BannerText::new("目的地に到着", Locale::Ja),
-                Locale::En => BannerText::new("Arrived", Locale::En),
-            }
+            self.phrase0(Phrase::ArrivedFallback)
         }
     }
 }
@@ -2177,7 +2255,6 @@ fn destination_guard_metadata(graph: &Graph, route: &GuidedRoute) -> (Vec<u32>, 
         edge_ids.push(last_edge.id);
         let other = if last_edge.to == route.destination { last_edge.from } else { last_edge.to };
         from_node_id = Some(graph.node_id(other));
-        // If the very last hop is a tiny < 1 m stub on the same floor, also allow the hop right before it.
         if last_edge.geom_len_m < 1.0 && route.hop_edges.len() >= 2 {
             let prev_edge = graph.edge(route.hop_edges[route.hop_edges.len() - 2]);
             if graph.node_level(prev_edge.from) == graph.node_level(route.destination) || graph.node_level(prev_edge.to) == graph.node_level(route.destination)
@@ -2285,7 +2362,6 @@ fn tangent_bearing_deg(route: &GuidedRoute, at_m: f64, lookahead_m: f64) -> f32 
     let total = *route.cumulative_m.last().unwrap_or(&0.0);
     let target_m = (at_m + lookahead_m).min(total);
     let idx = route.cumulative_m.partition_point(|&c| c < target_m).clamp(1, route.points.len() - 1);
-    // Search outwards from `idx` for the nearest segment with non-zero horizontal span.
     for delta in 0..route.points.len() {
         for cand in [idx.saturating_add(delta), idx.saturating_sub(delta)] {
             if cand >= 1 && cand < route.points.len() {
@@ -2344,7 +2420,6 @@ fn build_strip(pkg: &LoadedPackage, route: &GuidedRoute) -> Vec<StripSegment> {
             connector: None,
         });
     }
-    // Annotate joints with connector kinds from transitions.
     for (idx, tr) in route.transitions.iter().enumerate() {
         if let Some(seg) = out.get_mut(idx) {
             seg.connector = Some(tr.kind);
@@ -2370,6 +2445,7 @@ fn step_glyph(step: &Step) -> Glyph {
         Maneuver::TakeMovingWalkway => Glyph::MovingWalkway,
         Maneuver::PassTicketGate => Glyph::Gate,
         Maneuver::Arrive => Glyph::Arrive,
+        _ => Glyph::Continue,
     }
 }
 

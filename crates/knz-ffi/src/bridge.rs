@@ -11,9 +11,9 @@
 
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
-pub use knz_core::nav::NavView;
 use knz_core::package::levels::LevelIdx;
 use knz_core::routing::{Fence, Route};
+pub use knz_nav::NavView;
 use knz_position::{PositionEstimate, Tier};
 
 /// The part of a [`PositionEstimate`] a map draws.

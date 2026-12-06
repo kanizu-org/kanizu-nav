@@ -134,9 +134,9 @@ pub struct Summary {
 
 /// One vertical transition along a guided route: one or more consecutive
 /// vertical connector hops (`stairs`, `escalator`, `elevator`, `ramp`)
-/// unioned into a single source of truth for `knz_core::nav::Trip` and
+/// unioned into a single source of truth for `knz_nav::Trip` and
 /// cutaway transition planning.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RouteTransition {
     /// Indices into [`GuidedRoute::steps`] covered by this transition.
     pub step_indices: Vec<usize>,
@@ -155,8 +155,6 @@ pub struct RouteTransition {
     pub to_level: LevelIdx,
     pub from_level_id: String,
     pub to_level_id: String,
-    pub from_short_name: String,
-    pub to_short_name: String,
     /// Inclusive range of [`GuidedRoute::points`] covered by this transition.
     pub point_range: (u32, u32),
     /// Cumulative route metres at the transition entry and exit.
@@ -173,10 +171,22 @@ pub struct RouteTransition {
     /// Ordered stop levels for elevators (`from_level` → intermediate stops → `to_level`).
     #[serde(skip)]
     pub stop_levels: Vec<LevelIdx>,
-    /// Short display names of [`stop_levels`](Self::stop_levels), in traversal order.
-    pub stops: Vec<String>,
     /// Number of consecutive connector flights unioned into this transition.
     pub flight_count: u8,
+}
+
+impl RouteTransition {
+    pub fn from_short_name<'a>(&self, levels: &'a crate::package::levels::Levels) -> &'a str {
+        &levels.get(levels.canonical(self.from_level)).short_name
+    }
+
+    pub fn to_short_name<'a>(&self, levels: &'a crate::package::levels::Levels) -> &'a str {
+        &levels.get(levels.canonical(self.to_level)).short_name
+    }
+
+    pub fn stop_names(&self, levels: &crate::package::levels::Levels) -> Vec<String> {
+        self.stop_levels.iter().map(|&l| levels.get(levels.canonical(l)).short_name.clone()).collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,16 +253,32 @@ fn is_vertical_connector(kind: ConnectorKind) -> bool {
     matches!(kind, ConnectorKind::Stairs | ConnectorKind::Escalator | ConnectorKind::Elevator | ConnectorKind::Ramp)
 }
 
+fn door_side_angle(side: DoorSide) -> i16 {
+    match side {
+        DoorSide::Front => 0,
+        DoorSide::Right => 90,
+        DoorSide::Rear => 180,
+        DoorSide::Left => 270,
+    }
+}
+
+fn angle_to_door_side(deg: i16) -> DoorSide {
+    match deg.rem_euclid(360) {
+        0 => DoorSide::Front,
+        90 => DoorSide::Right,
+        180 => DoorSide::Rear,
+        _ => DoorSide::Left,
+    }
+}
+
 fn oriented_door_hint(hint: DoorHint, reversed: bool) -> DoorHint {
     if !reversed {
         return hint;
     }
     let exit = match (hint.entry, hint.exit) {
-        (Some(DoorSide::Front), Some(DoorSide::Rear)) | (Some(DoorSide::Rear), Some(DoorSide::Front)) => Some(DoorSide::Rear),
-        (Some(a), Some(b)) if a == b => Some(DoorSide::Front),
-        (Some(DoorSide::Front), Some(DoorSide::Left)) | (Some(DoorSide::Left), Some(DoorSide::Front)) => Some(DoorSide::Right),
-        (Some(DoorSide::Front), Some(DoorSide::Right)) | (Some(DoorSide::Right), Some(DoorSide::Front)) => Some(DoorSide::Left),
-        (_, exit) => exit,
+        (Some(entry), Some(exit)) => Some(angle_to_door_side(door_side_angle(entry) - door_side_angle(exit))),
+        (Some(entry), None) => Some(entry),
+        (None, exit) => exit,
     };
     DoorHint { entry: hint.entry.or(hint.exit).map(|_| DoorSide::Front), exit }
 }
@@ -773,15 +799,19 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                         } else {
                             vec![pkg.levels().canonical(from_level), pkg.levels().canonical(to_level)]
                         };
-                        let stop_names: Vec<String> = stop_levels.iter().map(|&l| pkg.levels().get(l).short_name.clone()).collect();
                         let boarding_s = f64::from(first_edge.boarding_s);
                         let start_m = b.cumulative[a];
                         let end_m = b.cumulative[z];
 
                         // Union consecutive vertical connector steps of the same kind and direction
                         // (e.g. chained escalators or multi-flight stairs with distinct assets).
+                        // Elevators only union when they share the same physical car asset so two
+                        // distinct elevators keep their separate boarding_s / Waiting stages.
                         let can_union = transitions.last().is_some_and(|prev| {
-                            prev.kind == kind && prev.direction == change.direction && prev.step_indices.last().copied() == Some(step_idx - 1)
+                            prev.kind == kind
+                                && prev.direction == change.direction
+                                && prev.step_indices.last().copied() == Some(step_idx - 1)
+                                && (kind != ConnectorKind::Elevator || (primary_asset != NO_ASSET && prev.primary_asset == primary_asset))
                         });
                         if can_union {
                             let prev = transitions.last_mut().expect("checked");
@@ -794,7 +824,6 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                             }
                             prev.to_level = to_level;
                             prev.to_level_id = change.to_level_id;
-                            prev.to_short_name = change.to_short_name;
                             prev.point_range.1 = z as u32;
                             prev.end_m = end_m;
                             prev.duration_s += group_s;
@@ -808,10 +837,9 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                             if exit_bearing_deg.is_some() {
                                 prev.exit_bearing_deg = exit_bearing_deg;
                             }
-                            for (lvl, name) in stop_levels.into_iter().zip(stop_names) {
+                            for lvl in stop_levels {
                                 if prev.stop_levels.last().copied() != Some(lvl) {
                                     prev.stop_levels.push(lvl);
-                                    prev.stops.push(name);
                                 }
                             }
                             prev.flight_count = prev.flight_count.saturating_add(1);
@@ -827,8 +855,6 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                                 to_level,
                                 from_level_id: change.from_level_id,
                                 to_level_id: change.to_level_id,
-                                from_short_name: change.from_short_name,
-                                to_short_name: change.to_short_name,
                                 point_range: (a as u32, z as u32),
                                 start_m,
                                 end_m,
@@ -837,7 +863,6 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                                 door_hint,
                                 exit_bearing_deg,
                                 stop_levels,
-                                stops: stop_names,
                                 flight_count: 1,
                             });
                         }
@@ -911,5 +936,34 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         hop_edges,
         hop_durations_s,
         hop_boarding_s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oriented_door_hint_computes_reversed_pairs_by_angle() {
+        let rev = |entry, exit| oriented_door_hint(DoorHint { entry: Some(entry), exit: Some(exit) }, true);
+        // Same-door & through-cab
+        assert_eq!(rev(DoorSide::Front, DoorSide::Front).exit, Some(DoorSide::Front));
+        assert_eq!(rev(DoorSide::Front, DoorSide::Rear).exit, Some(DoorSide::Rear));
+        assert_eq!(rev(DoorSide::Rear, DoorSide::Front).exit, Some(DoorSide::Rear));
+        // Opposite side doors
+        assert_eq!(rev(DoorSide::Left, DoorSide::Right).exit, Some(DoorSide::Rear));
+        assert_eq!(rev(DoorSide::Right, DoorSide::Left).exit, Some(DoorSide::Rear));
+        // 90-degree pairs
+        assert_eq!(rev(DoorSide::Front, DoorSide::Left).exit, Some(DoorSide::Right));
+        assert_eq!(rev(DoorSide::Front, DoorSide::Right).exit, Some(DoorSide::Left));
+        assert_eq!(rev(DoorSide::Left, DoorSide::Front).exit, Some(DoorSide::Left));
+        assert_eq!(rev(DoorSide::Right, DoorSide::Front).exit, Some(DoorSide::Right));
+        assert_eq!(rev(DoorSide::Rear, DoorSide::Left).exit, Some(DoorSide::Left));
+        assert_eq!(rev(DoorSide::Rear, DoorSide::Right).exit, Some(DoorSide::Right));
+        assert_eq!(rev(DoorSide::Left, DoorSide::Rear).exit, Some(DoorSide::Right));
+        assert_eq!(rev(DoorSide::Right, DoorSide::Rear).exit, Some(DoorSide::Left));
+        // Forward direction is unchanged.
+        let fwd = oriented_door_hint(DoorHint { entry: Some(DoorSide::Left), exit: Some(DoorSide::Right) }, false);
+        assert_eq!(fwd, DoorHint { entry: Some(DoorSide::Left), exit: Some(DoorSide::Right) });
     }
 }

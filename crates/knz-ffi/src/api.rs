@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use knz_core::guidance::tracker::{Observation, RouteTracker, TrackerConfig};
 use knz_core::guidance::{GuidedRoute, Labels};
-use knz_core::nav::{NavError, NavMode, RerouteDecision, RerouteReason, Trip, TripCommand, TripOptions, VoiceMode};
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::manifest::{L10n, Locale};
 use knz_core::package::poi::Poi;
@@ -26,6 +25,7 @@ use knz_core::search::category::{stanavi_icon_of_poi, PoiCategory, QuickChip};
 use knz_core::search::{Near, PaidFilter, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
 use knz_core::PackageError;
+use knz_nav::{NavError, NavMode, RerouteDecision, RerouteReason, Trip, TripCommand, TripOptions, TripPhase, VoiceMode};
 use knz_position::{EngineConfig, PositionEngine, PositionEstimate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -573,24 +573,10 @@ struct NavOptionsCall {
     profile: Option<Profile>,
     prefer_indoor: Option<bool>,
     demo_speed: Option<f32>,
-    #[serde(default)]
-    now_ms: i64,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NavTimeCall {
-    #[serde(default)]
-    now_ms: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NavConfirmFloorCall {
-    level_id: String,
-    #[serde(default)]
-    now_ms: i64,
+    level_id: Option<String>,
     pressure_hpa: Option<f32>,
+    #[serde(default)]
+    now_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -785,6 +771,16 @@ impl Session {
                     fare_policy: call.fare_policy,
                     labels,
                 });
+                let new_dest = route.destination;
+                if let Some(trip) = self.trip.as_mut() {
+                    if !trip.is_ended() && trip.route().destination == new_dest {
+                        trip.update_route_profile(call.profile, call.prefer_indoor);
+                        let now = trip.last_now_ms();
+                        trip.replace_route(&pkg, guided.clone(), RerouteReason::Detour, now);
+                    } else {
+                        self.trip = None;
+                    }
+                }
                 self.guided = Some(guided);
                 // Kept, not consumed: the map draws the ribbon from the route itself.
                 self.route = Some(Arc::new(route));
@@ -992,6 +988,12 @@ impl Session {
         }
     }
 
+    fn sync_pending_reroute(&mut self) {
+        if !self.trip.as_ref().is_some_and(Trip::has_pending_offer) {
+            self.pending_reroute = None;
+        }
+    }
+
     fn feed_trip_estimate(&mut self, estimate: &PositionEstimate) -> Option<Value> {
         if !self.trip.as_ref().is_some_and(|t| !t.is_ended()) {
             return None;
@@ -1001,6 +1003,7 @@ impl Session {
         if let Some(trip) = self.trip.as_mut() {
             trip.on_estimate(&pkg, &view);
         }
+        self.sync_pending_reroute();
         self.maybe_handle_trip_reroute(estimate.timestamp_ms);
         self.trip.as_ref().map(|t| to_value(t.state()))
     }
@@ -1079,8 +1082,9 @@ impl Session {
             }
             "nav.state" => Ok(self.nav_ok()),
             "nav.tick" => {
-                let call: NavTimeCall = parse(payload)?;
+                let call: NavOptionsCall = parse(payload)?;
                 self.require_trip()?.tick(&pkg, call.now_ms);
+                self.sync_pending_reroute();
                 Ok(self.nav_ok())
             }
             "nav.pause"
@@ -1091,7 +1095,7 @@ impl Session {
             | "nav.step_through.next"
             | "nav.step_through.prev"
             | "nav.confirm_arrival" => {
-                let call: NavTimeCall = parse_or_default(payload)?;
+                let call: NavOptionsCall = parse_or_default(payload)?;
                 if method == "nav.reroute.decline" {
                     self.pending_reroute = None;
                 }
@@ -1106,13 +1110,15 @@ impl Session {
                     _ => TripCommand::ConfirmArrival,
                 };
                 self.require_trip()?.command(&pkg, cmd, call.now_ms)?;
+                self.sync_pending_reroute();
                 Ok(self.nav_ok())
             }
             "nav.reroute.accept" => {
-                let call: NavTimeCall = parse_or_default(payload)?;
+                let call: NavOptionsCall = parse_or_default(payload)?;
                 if self.trip.is_none() {
                     return Err(ApiError::new("no_active_trip", "no navigation trip is active"));
                 }
+                self.sync_pending_reroute();
                 if let Some((new_route, new_guided)) = self.pending_reroute.take() {
                     if let Some(trip) = self.trip.as_mut() {
                         trip.replace_route(&pkg, new_guided.clone(), RerouteReason::AcceptedOffer, call.now_ms);
@@ -1125,10 +1131,7 @@ impl Session {
                     out["guidance"] = guidance;
                     return Ok(out);
                 }
-                let can_replan = self
-                    .trip
-                    .as_ref()
-                    .is_some_and(|t| matches!(t.state().phase, knz_core::nav::TripPhase::OffRoute { .. } | knz_core::nav::TripPhase::WrongFloor { .. }));
+                let can_replan = self.trip.as_ref().is_some_and(|t| matches!(t.state().phase, TripPhase::OffRoute { .. } | TripPhase::WrongFloor { .. }));
                 if !can_replan {
                     return Err(NavError::NoRerouteOffer.into());
                 }
@@ -1138,12 +1141,25 @@ impl Session {
                 Ok(self.apply_replan_outcome(outcome, RerouteReason::AcceptedOffer, None, call.now_ms))
             }
             "nav.confirm_floor" => {
-                let call: NavConfirmFloorCall = parse(payload)?;
-                if let Some(engine) = self.position.as_mut() {
-                    let _ = engine.set_floor(self.nav.mask(), &call.level_id, call.now_ms, call.pressure_hpa);
+                let call: NavOptionsCall = parse(payload)?;
+                let level_id = call.level_id.ok_or_else(|| ApiError::new("invalid_request", "missing field `level_id`"))?;
+                if self.trip.is_none() {
+                    return Err(ApiError::new("no_active_trip", "no navigation trip is active"));
                 }
-                self.require_trip()?.command(&pkg, TripCommand::ConfirmFloor { level_id: call.level_id }, call.now_ms)?;
-                self.maybe_handle_trip_reroute(call.now_ms);
+                if let Some(engine) = self.position.as_mut() {
+                    if let Ok(est) = engine.set_floor(self.nav.mask(), &level_id, call.now_ms, call.pressure_hpa) {
+                        self.feed_trip_estimate(&est);
+                    }
+                }
+                self.require_trip()?.command(&pkg, TripCommand::ConfirmFloor { level_id }, call.now_ms)?;
+                if self.trip.as_ref().is_some_and(Trip::reroute_needed) {
+                    if let Some(outcome) = self.plan_trip_candidate(call.now_ms, None, None) {
+                        return Ok(self.apply_replan_outcome(outcome, RerouteReason::WrongFloor, None, call.now_ms));
+                    }
+                    if let Some(trip) = self.trip.as_mut() {
+                        trip.clear_reroute_needed();
+                    }
+                }
                 Ok(self.nav_ok())
             }
             "nav.set_options" => {
@@ -1401,5 +1417,94 @@ mod nav_tests {
         // Check nav.state works with empty payload too.
         let state: Value = serde_json::from_str(&session.call("nav.state", b"").unwrap()).unwrap();
         assert!(state["nav"].is_object());
+    }
+
+    #[test]
+    fn route_reroute_avoiding_updates_active_trip_and_new_destination_clears_old_trip() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let bridge = session.bridge();
+
+        // Start active navigation on 100 -> 241 (step_free, uses ev-a).
+        let initial =
+            call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        assert_eq!(initial["guidance"]["transitions"][0]["asset_ids"][0], "ev-a");
+        call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "now_ms": 1_000 }));
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 2_000 }));
+        let rev_before = bridge.revision();
+        assert!(bridge.read().nav.is_some_and(|v| v.active));
+
+        // B1 (case 1): route.reroute_avoiding avoiding ev-a with same destination 241 must replace the active trip's route!
+        let detour = call(
+            &mut session,
+            "route.reroute_avoiding",
+            json!({
+                "asset_id": "ev-a",
+                "request": { "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }
+            }),
+        );
+        assert_eq!(detour["outcome"], "route");
+        assert_eq!(detour["guidance"]["transitions"][0]["asset_ids"][0], "ev-b");
+        assert!(bridge.revision() > rev_before);
+        assert!(bridge.read().nav.is_some_and(|v| v.active));
+
+        let nav_after_detour = call(&mut session, "nav.state", json!({}));
+        assert_eq!(nav_after_detour["nav"]["fence"], json!(session.fence()));
+        assert!(nav_after_detour["nav"]["cues"].as_array().unwrap().iter().any(|c| c["kind"] == "route_updated"));
+        // Monotonic clock stays intact after detour (now_unix_ms did not corrupt Trip's clock domain).
+        let ticked = call(&mut session, "nav.tick", json!({ "now_ms": 3_000 }));
+        assert_eq!(ticked["nav"]["mode"], "live");
+
+        // B1 (case 2): route.plan to a DIFFERENT destination (100 -> 151) must clear the old trip!
+        let replanned =
+            call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 151 }, "profile": "fastest", "now_unix_ms": NOW_MS }));
+        assert_eq!(replanned["outcome"], "route");
+        assert_eq!(call(&mut session, "nav.state", json!({}))["nav"], Value::Null, "old trip must be cleared on new destination");
+        assert!(bridge.read().nav.is_none(), "NavView must be cleared when destination changes");
+    }
+
+    #[test]
+    fn nav_confirm_floor_feeds_new_floor_estimate_before_replanning() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let bridge = session.bridge();
+
+        // Route 100 (1F) -> 241 (2F) and pin on 1F (100 at (0, 0)).
+        call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "now_ms": 1_000 }));
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 2_000 }));
+
+        // B5: Traveller confirms they are actually on 2F -> engine.set_floor snaps (0,0) onto 2F (node 200),
+        // feeds estimate to Trip BEFORE ConfirmFloor, and replans starting on level-2f!
+        let confirmed = call(&mut session, "nav.confirm_floor", json!({ "level_id": "level-2f", "now_ms": 3_000 }));
+        assert_eq!(confirmed["outcome"], "route");
+        assert_eq!(confirmed["guidance"]["steps"][0]["level_id"], "level-2f", "replanned route must start on confirmed floor 2F");
+        assert!(confirmed["guidance"]["transitions"].as_array().unwrap().is_empty(), "already on 2F so no vertical transition needed");
+        let f2 = package.core.levels().index_of("level-2f").unwrap();
+        assert_eq!(bridge.read().nav.unwrap().level, Some(f2));
+    }
+
+    #[test]
+    fn stale_pending_reroute_is_cleared_when_traveller_returns_on_route() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+
+        // Short route 100 (0,0) -> 101 (20,0) (~16 s).
+        call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 101 }, "profile": "fastest", "now_unix_ms": NOW_MS }));
+        call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "now_ms": 0 }));
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 1_000 }));
+
+        // Drift far off-route (> 8 m, >= 4 s, >= 6 m moved) to node 151 (120,0) where replanning back to 101 costs +64 s (> 45 s) -> Offered!
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 150 }, "timestamp_ms": 2_000 }));
+        let offered = call(&mut session, "position.pin", json!({ "at": { "node_id": 151 }, "timestamp_ms": 7_000 }));
+        assert_eq!(offered["nav"]["phase"]["kind"], "off_route");
+        assert!(offered["nav"]["phase"]["offer"].is_object());
+
+        // Traveller returns on-route (node 100): trip clears OffRoute offer AND session clears pending_reroute!
+        let back = call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 8_000 }));
+        assert_ne!(back["nav"]["phase"]["kind"], "off_route");
+
+        // Stale tap on nav.reroute.accept must now fail with no_reroute_offer!
+        assert_eq!(session.call("nav.reroute.accept", b"{\"now_ms\":9000}").unwrap_err().code, "no_reroute_offer");
     }
 }
