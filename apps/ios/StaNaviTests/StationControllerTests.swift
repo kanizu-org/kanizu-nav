@@ -103,8 +103,12 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(controller.state.phase, .browse)
         XCTAssertEqual(session.count("route.clear"), 1)
         XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
-        // End undoes heading-up even when the map was already in 2D: the traveller's storey, north, flat, then re-frame.
-        XCTAssertEqual(map.calls.dropFirst(beforeEnd).map { $0.method }, ["map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"])
+        // End drops the destination's selection and undoes heading-up even when the map was already in 2D: the
+        // traveller's storey, north, flat, then re-frame.
+        XCTAssertEqual(
+            map.calls.dropFirst(beforeEnd).map { $0.method },
+            ["map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"]
+        )
         XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0, accuracy: 1e-9)
         XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("tilt_rad")), 0, accuracy: 1e-9)
         // The traveller stays where the walk ended.
@@ -185,8 +189,9 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(controller.state.phase, .detail(cafe))
         XCTAssertEqual(
             map.calls.dropFirst(before).map { $0.method },
-            ["map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station", "map.focus_poi"]
+            ["map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station", "map.focus_poi"]
         )
+        XCTAssertEqual(map.last("map.focus_poi")?.bool("select"), true, "the place is picked out again")
         XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
     }
 
@@ -236,6 +241,26 @@ final class StationControllerTests: XCTestCase {
         let searching = map.calls.count
         controller.back()
         XCTAssertEqual(map.calls.count, searching)
+    }
+
+    func testEndingATripLeavesNothingSelected() {
+        // The destination was picked out from its place sheet, through the preview and the trip.
+        controller.selectPoi("poi-cafe")
+        controller.directions(to: cafe)
+        controller.startNav()
+        let lastSelect = map.calls.lastIndex { $0.method == "map.focus_poi" } ?? -1
+        controller.endNav()
+        let clearedAt = map.calls.lastIndex { $0.method == "map.clear_selection" } ?? -1
+        XCTAssertGreaterThan(clearedAt, lastSelect, "the destination stays highlighted")
+        XCTAssertFalse(map.calls.dropFirst(clearedAt + 1).contains { $0.method == "map.focus_poi" || $0.method == "map.pick" })
+        // Ending it from the sheet's back gesture does the same.
+        controller.selectPoi("poi-cafe")
+        controller.directions(to: cafe)
+        controller.startNav()
+        let before = map.calls.count
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertEqual(map.calls.dropFirst(before).first?.method, "map.clear_selection")
     }
 
     func testBackingOutOfAPreviewClearsTheRouteAndReturnsToThePlace() {
@@ -339,8 +364,11 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "oblique_3d")
         let beforeSearch = map.calls.count
         controller.openSearch()
-        // The same plain station view a trip ends on: the traveller's storey, flat, north up, framed whole.
-        XCTAssertEqual(map.calls.dropFirst(beforeSearch).map { $0.method }, ["map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"])
+        // The same plain station view a trip ends on: nothing selected, the traveller's storey, flat, north up, framed whole.
+        XCTAssertEqual(
+            map.calls.dropFirst(beforeSearch).map { $0.method },
+            ["map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"]
+        )
         XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
         XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("tilt_rad")), 0, accuracy: 1e-9)
         XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0, accuracy: 1e-9)

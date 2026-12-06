@@ -300,6 +300,10 @@ pub struct LabelScratch {
     /// frame that keeps them all only slides the view.
     last_view: Option<[f32; 7]>,
     sides: Sides,
+    /// The sources of the POI labels this frame keeps under the chrome,
+    /// ascending, and the last frame's.
+    under_chrome: Vec<usize>,
+    was_under_chrome: Vec<usize>,
 }
 
 /// A label that survived decluttering this frame.
@@ -335,8 +339,17 @@ struct Placed {
     /// Takes part in the collision pass.
     candidate: bool,
     occluded: bool,
+    /// A POI label whose box reaches under the chrome: it keeps its room in
+    /// the collision pass, but is not drawn.
+    under_chrome: bool,
 }
 
+/// How far, in points, a POI label kept under the chrome in the last frame
+/// must get clear of it to be drawn again: a view jittering at the edge, or
+/// a label on it, must not flash it on and off.
+const CHROME_HYSTERESIS_PT: f32 = 4.0;
+
+#[allow(clippy::too_many_arguments)]
 fn place(
     source: &LabelSource,
     camera: &CameraSnapshot,
@@ -345,23 +358,24 @@ fn place(
     options: &LabelOptions,
     max_tier: u8,
     wanted: &impl Fn(&LabelSource) -> bool,
+    was_under_chrome: bool,
 ) -> Option<Placed> {
     let y_offset = floor_state(source.floor)?;
     let [w, h] = camera.viewport;
     let world = source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 };
     let p = camera.project(world);
-    let mut placed = Placed { x: p.x, y: p.y, depth: p.depth, candidate: false, occluded: false };
+    let mut placed = Placed { x: p.x, y: p.y, depth: p.depth, candidate: false, occluded: false, under_chrome: false };
     // A floor tag under the chrome is out of reach, so it must not push the tags above it either.
     let [x0, y0, x1, y1] = if matches!(source.kind, LabelKind::Floor(_)) { camera.free_area() } else { [0.0, 0.0, w, h] };
-    // A POI label reaching under the search bar or the sheet, both as wide as the view, is left out
-    // before it can push a neighbour off. The side padding is not chrome across the whole height (a
-    // floor rail is a short column), so labels beside it stay.
-    let [top, _, bottom, _] = camera.padding;
-    let half = options.box_pt[1] * 0.5;
-    let clear_of_chrome = !matches!(source.kind, LabelKind::Poi(_))
-        || options.pinned == Some(source.kind)
-        || ((top <= 0.0 || p.y - half >= top) && (bottom <= 0.0 || p.y + half <= h - bottom));
-    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 && clear_of_chrome {
+    // A POI label reaching under the search bar or the sheet, both as wide as the view, is not drawn,
+    // but keeps its room: a neighbour does not pop in as it pops out. The side padding is not chrome
+    // across the whole height (a floor rail is a short column), so labels beside it stay.
+    let [_, top, _, bottom] = camera.free_area();
+    let (half, slack) = (options.box_pt[1] * 0.5, if was_under_chrome { CHROME_HYSTERESIS_PT } else { 0.0 });
+    placed.under_chrome = matches!(source.kind, LabelKind::Poi(_))
+        && options.pinned != Some(source.kind)
+        && ((top > 0.0 && p.y - half < top + slack) || (bottom < h && p.y + half > bottom - slack));
+    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
         // A floor tag names its storey from the slab's corner and stays up while the
         // storey is on show; a POI label is only worth drawing if its subject can be seen.
         // The viewer's end of the sight line is the anchor's point on the near plane,
@@ -530,13 +544,16 @@ pub(crate) fn project_labels_where(
 ) -> Vec<LabelAnchor> {
     let max_tier = max_tier(camera, options);
     let mut anchors: Vec<LabelAnchor> = Vec::with_capacity(sources.len());
-    let mut candidates = Vec::new();
+    let (mut candidates, mut under_chrome) = (Vec::new(), Vec::new());
     for (i, source) in sources.iter().enumerate() {
         let mut anchor = LabelAnchor { kind: source.kind, x: 0.0, y: 0.0, depth: 1.0, tier: source.tier, visible: false, occluded: false };
-        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted) {
+        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted, false) {
             (anchor.x, anchor.y, anchor.depth, anchor.occluded) = (placed.x, placed.y, placed.depth, placed.occluded);
             if placed.candidate {
                 candidates.push((i, placed.x, placed.y, placed.depth));
+                if placed.under_chrome {
+                    under_chrome.push(i);
+                }
             }
         }
         anchors.push(anchor);
@@ -554,7 +571,7 @@ pub(crate) fn project_labels_where(
     grid.reset(camera.viewport, options.box_pt);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
     for (i, x, y, _) in candidates {
-        anchors[i].visible = grid.try_insert([x - hw, y - hh, x + hw, y + hh]);
+        anchors[i].visible = grid.try_insert([x - hw, y - hh, x + hw, y + hh]) && under_chrome.binary_search(&i).is_err();
     }
     anchors
 }
@@ -583,11 +600,17 @@ pub(crate) fn project_visible_labels_where(
 ) {
     out.clear();
     let max_tier = max_tier(camera, options);
-    let LabelScratch { candidates, tags, held, grid, last_tags, was_held, last_view, sides } = scratch;
+    let LabelScratch { candidates, tags, held, grid, last_tags, was_held, last_view, sides, under_chrome, was_under_chrome } = scratch;
     candidates.clear();
+    std::mem::swap(under_chrome, was_under_chrome);
+    under_chrome.clear();
     for (i, source) in sources.iter().enumerate() {
-        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted).filter(|p| p.candidate) {
+        let was_under = was_under_chrome.binary_search(&i).is_ok();
+        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted, was_under).filter(|p| p.candidate) {
             candidates.push((i, placed.x, placed.y, placed.depth));
+            if placed.under_chrome {
+                under_chrome.push(i);
+            }
         }
     }
     let floor_tags = candidates.iter().filter(|c| matches!(sources[c.0].kind, LabelKind::Floor(_))).map(|&(i, x, y, _)| (i, x, y));
@@ -610,7 +633,7 @@ pub(crate) fn project_visible_labels_where(
     grid.reset(camera.viewport, options.box_pt);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
     for &(i, x, y, depth) in candidates.iter() {
-        if grid.try_insert([x - hw, y - hh, x + hw, y + hh]) {
+        if grid.try_insert([x - hw, y - hh, x + hw, y + hh]) && under_chrome.binary_search(&i).is_err() {
             out.push(VisibleLabel { source: i as u32, x, y, depth, tier: sources[i].tier });
         }
     }
@@ -1036,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn poi_labels_reaching_under_the_chrome_are_left_out_and_free_their_room() {
+    fn poi_labels_reaching_under_the_chrome_are_left_out_and_keep_their_room() {
         // 10 pt a metre on a 1000 × 800 view, a search bar covering the top 100 pt and a sheet the bottom 200.
         let mut rig = Camera::new(1000, 800);
         assert!(rig.set_viewport(crate::camera::Viewport::new(1000, 800).with_padding_pt(100.0, 0.0, 200.0, 0.0)));
@@ -1051,7 +1074,8 @@ mod tests {
             // Reaching 8 pt under the sheet, at y = 595, and clear of it at y = 575.
             source(2, 0.0, -19.5, 0, 0, 1.0),
             source(3, 20.0, -17.5, 0, 0, 1.0),
-            // Below the first, overlapping its box: it gives way to it only while the first is on show.
+            // Below the first, overlapping its box: it gives way to it, shown or under the chrome, so it
+            // does not pop in as the first pops out.
             source(4, 2.0, 28.1, 0, 0, 1.0),
         ];
         let options = LabelOptions::default();
@@ -1063,11 +1087,34 @@ mod tests {
             assert_eq!(visible.len(), flags.iter().filter(|v| **v).count());
             flags
         };
-        assert_eq!(shown(&options), [false, true, false, true, true]);
+        assert_eq!(shown(&options), [false, true, false, true, false]);
         // The selected POI's label stays on show wherever it is.
         assert_eq!(shown(&LabelOptions { pinned: Some(LabelKind::Poi(0)), ..options }), [true, true, false, true, false]);
         // Without chrome, a label half off the edge of the screen is drawn as before.
         let edge = [source(0, 0.0, 39.5, 0, 0, 1.0), source(1, 0.0, -39.5, 0, 0, 1.0)];
         assert!(project_labels(&edge, &camera(80.0), |_| Some(0.0), &[], &options).iter().all(|a| a.visible));
+    }
+
+    #[test]
+    fn a_label_at_the_edge_of_the_chrome_does_not_flicker() {
+        // 10 pt a metre on a 1000 × 800 view, a search bar covering the top 100 pt. The label's box top
+        // goes 2 pt clear of the bar, 1 pt under it, then back out by 1, 3 and 5 pt, as a view sliding
+        // and jittering a point at a time puts it: once under, it is drawn again only 4 pt clear.
+        let options = LabelOptions::default();
+        let sources = [source(0, 0.0, 0.0, 0, 0, 1.0)];
+        let mut scratch = LabelScratch::default();
+        let mut shown = Vec::new();
+        for clear in [2.0, -1.0, 1.0, 3.0, 5.0, 3.0, 1.0] {
+            // The label's anchor is 13 pt below its box top: y = 400 + 10 × (camera north).
+            let y = 100.0 + clear + 13.0;
+            let mut rig = Camera::new(1000, 800);
+            assert!(rig.set_viewport(crate::camera::Viewport::new(1000, 800).with_padding_pt(100.0, 0.0, 0.0, 0.0)));
+            rig.fly_to(Some(0.0), Some((y - 400.0) / 10.0), None, Some(80.0), None, None);
+            rig.snap();
+            let mut visible = Vec::new();
+            project_visible_labels_where(&sources, &rig.snapshot(1.0), |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);
+            shown.push(!visible.is_empty());
+        }
+        assert_eq!(shown, [true, false, false, false, true, true, true]);
     }
 }

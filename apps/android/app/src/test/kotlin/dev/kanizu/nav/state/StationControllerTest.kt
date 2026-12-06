@@ -139,9 +139,10 @@ class StationControllerTest {
         assertEquals(Phase.Browse, controller.state.value.phase)
         assertEquals(1, session.count("route.clear"))
         assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
-        // End undoes heading-up even when the map was already in 2D: the traveller's storey, north, flat, then re-frame.
+        // End drops the destination's selection and undoes heading-up even when the map was already in 2D: the
+        // traveller's storey, north, flat, then re-frame.
         assertEquals(
-            listOf("map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
+            listOf("map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
             map.calls.drop(beforeEnd).map { it.first }.filter { it.startsWith("map.") },
         )
         assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
@@ -257,9 +258,9 @@ class StationControllerTest {
         assertEquals("oblique_3d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
         val beforeSearch = map.calls.size
         controller.openSearch()
-        // The same plain station view a trip ends on: the traveller's storey, flat, north up, framed whole.
+        // The same plain station view a trip ends on: nothing selected, the traveller's storey, flat, north up, framed whole.
         assertEquals(
-            listOf("map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
+            listOf("map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
             map.calls.drop(beforeSearch).map { it.first },
         )
         assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
@@ -290,6 +291,27 @@ class StationControllerTest {
     }
 
     @Test
+    fun ending_a_trip_leaves_nothing_selected() {
+        // The destination was picked out from its place sheet, through the preview and the trip.
+        controller.selectPoi("poi-cafe")
+        controller.directions(cafe)
+        controller.startNav()
+        val lastSelect = map.calls.indexOfLast { it.first == "map.focus_poi" }
+        controller.endNav()
+        val clearedAt = map.calls.indexOfLast { it.first == "map.clear_selection" }
+        assertTrue("the destination stays highlighted", clearedAt > lastSelect)
+        assertTrue(map.calls.drop(clearedAt + 1).none { it.first == "map.focus_poi" || it.first == "map.pick" })
+        // Ending it with the back gesture does the same.
+        controller.selectPoi("poi-cafe")
+        controller.directions(cafe)
+        controller.startNav()
+        val before = map.calls.size
+        assertTrue(controller.back())
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertEquals("map.clear_selection", map.calls.drop(before).first().first)
+    }
+
+    @Test
     fun opening_search_outside_a_preview_leaves_the_map_alone() {
         // A 3D view the user chose in the station view survives a search.
         val before = map.calls.size
@@ -304,9 +326,10 @@ class StationControllerTest {
         controller.back()
         assertTrue(controller.state.value.phase is Phase.Detail)
         assertEquals(
-            listOf("map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station", "map.focus_poi"),
+            listOf("map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station", "map.focus_poi"),
             map.calls.drop(before).map { it.first },
         )
+        assertEquals("the place is picked out again", true, map.last("map.focus_poi")!!["select"]!!.jsonPrimitive.boolean)
         assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
     }
 

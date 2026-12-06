@@ -355,10 +355,12 @@ final class StationController {
         state.phase = .browse
     }
 
-    /// The plain station view a route leaves behind: the traveller's storey, in plan, north up, framed whole.
+    /// The plain station view a route leaves behind: no selection, the traveller's storey, in plan, north up, framed whole.
     /// The storey is the traveller's, not whichever one the map was left on: once the user takes the map
     /// (a gesture, the floor rail, the overview) nothing follows the traveller across floors any more.
     private func showStationPlan() {
+        // Nothing stays picked out: a trip's destination, or the place a preview was for.
+        clearSelection()
         if let level = state.here?.levelId { mapCall("map.set_floor", ["level_id": level]) }
         mapCall("map.set_mode", ["mode": "plan_2d"])
         // set_mode is a no-op when the map is already in 2D, so undo heading-up and any tilt explicitly.

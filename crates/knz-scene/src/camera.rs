@@ -260,11 +260,23 @@ impl CameraSnapshot {
         self.rig.span / self.viewport[1]
     }
 
-    /// The area the padding leaves free, `[x0, y0, x1, y1]` in points.
+    /// The area the padding leaves free, `[x0, y0, x1, y1]` in points. See [`free_area`].
     pub fn free_area(&self) -> [f32; 4] {
-        let [top, right, bottom, left] = self.padding;
-        [left, top, self.viewport[0] - right, self.viewport[1] - bottom]
+        free_area(self.viewport, self.padding)
     }
+}
+
+/// The area `padding` (`[top, right, bottom, left]`) leaves free of a
+/// `viewport` (`[width, height]`), `[x0, y0, x1, y1]` in points. Padding that
+/// leaves no width, or no height, is taken as none across that axis: the
+/// chrome then covers the whole view, and the whole view is all there is to
+/// frame into.
+pub fn free_area(viewport: [f32; 2], padding: [f32; 4]) -> [f32; 4] {
+    let [w, h] = viewport;
+    let [top, right, bottom, left] = padding;
+    let (x0, x1) = if w - right > left { (left, w - right) } else { (0.0, w) };
+    let (y0, y1) = if h - bottom > top { (top, h - bottom) } else { (0.0, h) };
+    [x0, y0, x1, y1]
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -328,12 +340,17 @@ impl Camera {
 
     /// Adopts the size in points and the padding. An invalid viewport
     /// (see [`Viewport::is_valid`]) changes nothing and returns false.
+    ///
+    /// The zoom-out limit depends on the shape of the view: a view turned
+    /// from portrait to landscape while zoomed out past the new limit eases
+    /// in to it.
     pub fn set_viewport(&mut self, viewport: Viewport) -> bool {
         if !viewport.is_valid() {
             return false;
         }
         self.viewport = viewport.size_pt();
         self.padding = viewport.padding_pt();
+        self.goal.span = self.clamp_span(self.goal.span);
         true
     }
 
@@ -345,8 +362,8 @@ impl Camera {
     /// Centre of the area the padding leaves free, as an offset from the
     /// viewport centre in points.
     fn free_centre_offset(&self) -> [f32; 2] {
-        let [top, right, bottom, left] = self.padding;
-        [(left - right) * 0.5, (top - bottom) * 0.5]
+        let [x0, y0, x1, y1] = free_area(self.viewport, self.padding);
+        [(x0 + x1 - self.viewport[0]) * 0.5, (y0 + y1 - self.viewport[1]) * 0.5]
     }
 
     /// Adopts the station's world bounds: pan limits, zoom limit, clip range.
@@ -525,9 +542,9 @@ impl Camera {
         let up = bounds.center().z;
         let (u_mid, v_mid) = ((u_lo + u_hi) * 0.5, (v_lo + v_hi) * 0.5);
         let margin = options.margin_pt.unwrap_or(56.0);
-        let [top, right, bottom, left] = self.padding;
-        let free_h = (self.viewport[1] - top - bottom - margin * 2.0).max(120.0);
-        let free_w = (self.viewport[0] - left - right - margin * 2.0).max(120.0);
+        let [x0, y0, x1, y1] = free_area(self.viewport, self.padding);
+        let free_h = (y1 - y0 - margin * 2.0).max(120.0);
+        let free_w = (x1 - x0 - margin * 2.0).max(120.0);
         let [off_x, off_y] = self.free_centre_offset();
         let span_v = (v_hi - v_lo) / free_h * self.viewport[1];
         let span_h = (u_hi - u_lo) / free_w * self.viewport[1];
@@ -701,7 +718,9 @@ impl Camera {
 
     fn zoom_unchecked(&mut self, factor: f32, px: f32, py: f32) {
         let before = self.cur.span;
-        let after = self.clamp_span(before * factor);
+        // A view still beyond the zoom-out limit (one just turned to landscape) zooms in from where it is,
+        // never snapping to the limit, and no further out.
+        let after = (before * factor).clamp(MIN_SPAN_M, before.max(self.widest_span()));
         if after == before {
             return;
         }
@@ -1687,8 +1706,13 @@ mod tests {
     /// A phone in portrait with a 200 pt sheet, following a subject at the origin with a 48 m span,
     /// north up, at rest.
     fn following_on_a_phone(mode: ViewMode) -> Camera {
+        following_on_a_phone_padded(mode, [0.0, 0.0, 200.0, 0.0])
+    }
+
+    /// [`following_on_a_phone`] with this padding, `[top, right, bottom, left]`.
+    fn following_on_a_phone_padded(mode: ViewMode, [top, right, bottom, left]: [f32; 4]) -> Camera {
         let mut camera = Camera::new(390, 844);
-        assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 200.0, 0.0)));
+        assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(top, right, bottom, left)));
         camera.set_scene_bounds(&Aabb { min: vec3(-200.0, -10.0, -200.0), max: vec3(200.0, 20.0, 200.0) });
         camera.set_mode(mode);
         camera.fly_to(Some(0.0), Some(0.0), None, Some(48.0), Some(0.0), None);
@@ -1842,5 +1866,116 @@ mod tests {
         wide.set_scene_bounds(&bounds);
         wide.gesture(422.0, 195.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
         assert_eq!(wide.rig().span, 400.0);
+    }
+    #[test]
+    fn turning_the_phone_at_the_widest_zoom_eases_in_and_a_pinch_stays_proportional() {
+        // Portrait at the widest zoom (866 m of height: 400 m across), then landscape, where 400 m of height is the most.
+        let mut camera = Camera::new(390, 844);
+        camera.set_scene_bounds(&Aabb { min: vec3(-80.0, -7.0, -43.0), max: vec3(80.0, 14.0, 48.0) });
+        camera.gesture(195.0, 422.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
+        let widest = camera.rig().span;
+        assert!(widest > 800.0, "{widest}");
+        assert!(camera.set_viewport(Viewport::new(844, 390)));
+        let limit = camera.widest_span();
+        assert_eq!(limit, 400.0);
+        // Easing in: no single step takes a large part of the way, and it lands within the limit.
+        let mut last = camera.rig().span;
+        let mut steps = 0;
+        while camera.tick(1.0 / 60.0) {
+            let span = camera.rig().span;
+            assert!((last - span).abs() < (widest - limit) * 0.15, "a step from {last} to {span}");
+            last = span;
+            steps += 1;
+            if steps == 6 {
+                // A 2% pinch mid-way changes the span by about 2%, wherever the limit is.
+                let before = camera.rig().span;
+                assert!(before > limit, "{before}");
+                camera.gesture(422.0, 195.0, 0.0, 0.0, 1.02, 0.0, 0.0);
+                let ratio = before / camera.rig().span;
+                assert!((ratio - 1.02).abs() < 1e-3, "{before} to {}", camera.rig().span);
+                // Zooming out from beyond the limit goes no further out.
+                let held = camera.rig().span;
+                camera.gesture(422.0, 195.0, 0.0, 0.0, 0.9, 0.0, 0.0);
+                assert_eq!(camera.rig().span, held);
+            }
+            assert!(steps < 600, "never rests");
+        }
+        // Without the pinch the view eases all the way in to the limit.
+        let mut camera = Camera::new(390, 844);
+        camera.gesture(195.0, 422.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
+        assert!(camera.set_viewport(Viewport::new(844, 390)));
+        while camera.tick(1.0 / 60.0) {}
+        assert_eq!(camera.rig().span, 400.0);
+        // There, a 2% pinch is 2%.
+        camera.gesture(422.0, 195.0, 0.0, 0.0, 1.02, 0.0, 0.0);
+        assert!((400.0 / camera.rig().span - 1.02).abs() < 1e-3, "{}", camera.rig().span);
+    }
+
+    /// Heading-up behind a traveller walking north at `speed` for `seconds`, ticked at 120 Hz with a fix a
+    /// frame: how many catch-ups it set off.
+    fn catch_ups_behind_a_walker(camera: &mut Camera, speed: f32, seconds: f32) -> usize {
+        const HZ: f32 = 120.0;
+        let mut started = 0;
+        for frame in 0..(seconds * HZ) as usize {
+            let t = frame as f32 / HZ;
+            camera.follow(Some(0.0), Some(speed * t), Some(0.0));
+            camera.fly_to(None, None, None, Some(48.0), None, None);
+            let was = camera.catch_up;
+            camera.tick(1.0 / HZ);
+            started += usize::from(camera.catch_up && !was);
+        }
+        started
+    }
+
+    #[test]
+    fn a_walker_under_a_tall_sheet_sets_off_no_catch_up() {
+        // A 590 pt sheet leaves the top 254 pt: the spring's lag behind a fast walker carries the dot
+        // below that, but it stays on the view's centre line, where the caught-up subject sits.
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            for speed in [1.25, 10.0] {
+                let mut camera = following_on_a_phone_padded(mode, [0.0, 0.0, 590.0, 0.0]);
+                assert_eq!(catch_ups_behind_a_walker(&mut camera, speed, 10.0), 0, "{mode:?} at {speed} m/s");
+            }
+        }
+    }
+
+    #[test]
+    fn padding_taller_than_the_view_counts_as_none() {
+        // 500 pt at the top and 500 at the bottom of an 844 pt view leave no free area: the whole view is taken instead.
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            for speed in [0.0, 1.25, 10.0] {
+                let mut camera = following_on_a_phone_padded(mode, [500.0, 0.0, 500.0, 0.0]);
+                assert_eq!(catch_ups_behind_a_walker(&mut camera, speed, 20.0), 0, "{mode:?} at {speed} m/s");
+            }
+            let mut camera = following_on_a_phone_padded(mode, [0.0, 300.0, 0.0, 300.0]);
+            assert_eq!(catch_ups_behind_a_walker(&mut camera, 1.25, 20.0), 0, "{mode:?}, sides");
+        }
+        let snapshot = |padding: [f32; 4]| {
+            let mut camera = Camera::new(390, 844);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(padding[0], padding[1], padding[2], padding[3])));
+            camera.snapshot(1.0).free_area()
+        };
+        assert_eq!(snapshot([500.0, 0.0, 500.0, 0.0]), [0.0, 0.0, 390.0, 844.0]);
+        assert_eq!(snapshot([500.0, 300.0, 500.0, 300.0]), [0.0, 0.0, 390.0, 844.0]);
+        assert_eq!(snapshot([100.0, 200.0, 344.0, 190.0]), [0.0, 100.0, 390.0, 844.0 - 344.0]);
+        assert_eq!(snapshot([100.0, 64.0, 200.0, 0.0]), [0.0, 100.0, 326.0, 644.0]);
+    }
+
+    #[test]
+    fn a_subject_within_the_margin_of_the_free_area_is_caught_up() {
+        // 2D, north up, 844 / 48 pt a metre: a subject 10 pt inside the right edge, and one 10 pt above the
+        // sheet, are too near the edge for the spring, which would glide them in for seconds.
+        let pt_per_m = 844.0 / 48.0;
+        for (east, north) in [((195.0 - 10.0) / pt_per_m, 0.0), (0.0, -(644.0 - 10.0 - 422.0) / pt_per_m)] {
+            let mut camera = following_on_a_phone(ViewMode::Plan2d);
+            camera.follow(Some(east), Some(north), Some(0.0));
+            camera.tick(1.0 / 120.0);
+            assert!(camera.catch_up, "({east}, {north})");
+        }
+        // 30 pt inside the edge it is in the spring's reach.
+        let mut camera = following_on_a_phone(ViewMode::Plan2d);
+        camera.follow(Some((195.0 - 30.0) / pt_per_m), Some(0.0), Some(0.0));
+        camera.tick(1.0 / 120.0);
+        assert!(!camera.catch_up);
     }
 }

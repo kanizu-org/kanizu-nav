@@ -172,6 +172,24 @@ struct FlyToCall {
     follow: bool,
 }
 
+/// What a new padding frames again: the view is that framing, and no
+/// gesture or other camera command has moved it since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoFrame {
+    Off,
+    /// The first viewport's or `map.frame_station`'s framing of the station.
+    Station,
+    /// `map.focus_poi`'s, of this POI.
+    Poi(PoiIdx),
+}
+
+/// A padding leaving less of the view's height than this free is a sheet
+/// pulled up over the map: the place framed for the sheet's last resting
+/// point stays put, rather than being squeezed into a sliver. A quarter of
+/// the view is what the shells keep free at the most; a phone's medium
+/// detent leaves about a third.
+const MIN_REFRAME_HEIGHT: f32 = 0.3;
+
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new("invalid_request", message)
 }
@@ -193,9 +211,8 @@ pub struct Map {
     estimate: Option<BridgeEstimate>,
     /// The first valid viewport frames the station; later ones leave the view where the traveller put it.
     framed: bool,
-    /// The view is the station's framing, the first viewport's or `map.frame_station`'s, and no gesture
-    /// or camera command has moved it since: a new size or padding frames the station again.
-    station_framed: bool,
+    /// What a new size or padding frames again.
+    auto_frame: AutoFrame,
     /// No frame was rendered since the map was made: a framing then is snapped to, not eased into.
     unrendered: bool,
     suspended: bool,
@@ -238,7 +255,7 @@ impl Map {
             route: None,
             estimate: None,
             framed: false,
-            station_framed: false,
+            auto_frame: AutoFrame::Off,
             unrendered: true,
             suspended: false,
             dirty: true,
@@ -290,23 +307,41 @@ impl Map {
 
     /// Takes a viewport [`check_viewport`](Self::check_viewport) passed.
     ///
-    /// Until the user or a camera command moves the view, the station's
-    /// framing follows the room the chrome leaves: the chrome and the sheet
-    /// often report it a few frames after the first viewport, and a sheet
-    /// changes detent when a trip ends or a search is cancelled.
+    /// Until the user or a camera command moves the view, the framing of the
+    /// station or of a focused place follows the room the chrome leaves: the
+    /// chrome and the sheet often report it a few frames after the first
+    /// viewport, and a sheet changes detent when a trip ends, a search is
+    /// cancelled or a place is shown. A sheet that leaves less than
+    /// [`MIN_REFRAME_HEIGHT`] of the view free keeps the framing as it is.
     fn adopt_viewport(&mut self, viewport: Viewport) {
         let changed = self.scene.viewport() != viewport;
         self.scene.set_viewport(viewport);
         let sized = viewport.width_px > 0 && viewport.height_px > 0;
-        if sized && (!self.framed || (self.station_framed && changed)) {
+        if sized && !self.framed {
             self.scene.frame_station();
-            if !self.framed || self.unrendered {
+            self.scene.settle();
+            self.framed = true;
+            self.auto_frame = AutoFrame::Station;
+        } else if sized && changed && Self::roomy(&viewport) {
+            match self.auto_frame {
+                AutoFrame::Off => {}
+                AutoFrame::Station => self.scene.frame_station(),
+                AutoFrame::Poi(poi) => {
+                    self.scene.focus_poi(poi);
+                }
+            }
+            if self.unrendered {
                 self.scene.settle();
             }
-            self.framed = true;
-            self.station_framed = true;
         }
         self.dirty = true;
+    }
+
+    /// Whether the padding leaves enough of the view free to frame into; see [`MIN_REFRAME_HEIGHT`].
+    fn roomy(viewport: &Viewport) -> bool {
+        let size = viewport.size_pt();
+        let [_, y0, _, y1] = knz_scene::camera::free_area(size, viewport.padding_pt());
+        y1 - y0 >= size[1] * MIN_REFRAME_HEIGHT
     }
 
     /// Whether [`set_viewport`](Self::set_viewport) must reconfigure the
@@ -511,7 +546,7 @@ impl Map {
     #[allow(clippy::too_many_arguments)]
     pub fn gesture(&mut self, cx_pt: f32, cy_pt: f32, pan_dx_pt: f32, pan_dy_pt: f32, zoom_factor: f32, d_azimuth_rad: f32, d_tilt_rad: f32) {
         self.scene.camera_mut().gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
-        self.station_framed = false;
+        self.auto_frame = AutoFrame::Off;
         self.dirty = true;
     }
 
@@ -717,15 +752,15 @@ impl Map {
     ///
     /// | Method | Payload | Result |
     /// |---|---|---|
-    /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}`; a hit on a POI's label carries that POI's own `unit_id`, null for a point POI |
+    /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}`; a hit on a POI's label carries that POI's own `unit_id`, null for a point POI; a tap on a drawn floor tag is a miss |
     /// | `map.set_floor` | `{level_id \| floor}` | view state |
     /// | `map.set_mode` | `{mode: "plan_2d" \| "oblique_3d"}` | view state |
     /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` | view state |
     /// | `map.set_explode` | `{factor}` (clamped to 1–4) | view state |
     /// | `map.set_reduced_motion` | `{reduced}` | view state |
     /// | `map.frame_station` | — | view state; until a gesture or another camera command moves the view, a new padding frames the station again |
+    /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label; until a gesture, the floor rail or another camera command moves the view, a new padding centres the POI again |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
-    /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label |
     /// | `map.clear_selection` | — | view state; no unit highlighted, no label flagged selected |
     /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
@@ -740,6 +775,10 @@ impl Map {
             }
             "map.set_floor" => {
                 self.set_floor(&parse(payload)?)?;
+                // Framing the focused place again would take the map back to its storey.
+                if matches!(self.auto_frame, AutoFrame::Poi(_)) {
+                    self.auto_frame = AutoFrame::Off;
+                }
                 self.view_json()
             }
             "map.set_mode" => {
@@ -775,7 +814,7 @@ impl Map {
             }
             "map.frame_station" => {
                 self.scene.frame_station();
-                self.station_framed = true;
+                self.auto_frame = AutoFrame::Station;
                 self.view_json()
             }
             "map.frame_route" => {
@@ -783,7 +822,9 @@ impl Map {
                 self.sync_bridge();
                 self.scene.frame_route();
                 let framed = self.scene.route().is_some();
-                self.station_framed &= !framed;
+                if framed {
+                    self.auto_frame = AutoFrame::Off;
+                }
                 json!({ "framed": framed })
             }
             "map.clear_selection" => {
@@ -796,7 +837,9 @@ impl Map {
                 let pois = self.package.pois();
                 let poi = pois.index_of(&call.poi_id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {:?} is not in this package", call.poi_id)))?;
                 let focused = self.scene.focus_poi(poi);
-                self.station_framed &= !focused;
+                if focused {
+                    self.auto_frame = AutoFrame::Poi(poi);
+                }
                 if call.select {
                     self.selected_poi = Some(poi);
                     self.scene.select_unit(pois.get(poi).unit_id.as_deref());
@@ -809,7 +852,7 @@ impl Map {
                 if values.iter().flatten().any(|v| !v.is_finite()) {
                     return Err(invalid("every value given must be finite"));
                 }
-                self.station_framed = false;
+                self.auto_frame = AutoFrame::Off;
                 let camera = self.scene.camera_mut();
                 if call.follow {
                     camera.follow(call.east, call.north, call.azimuth_rad);

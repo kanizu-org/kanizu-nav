@@ -336,8 +336,11 @@ KnzStatus knz_map_attach_android_window(KnzMap *map, void *a_native_window, cons
 
 /* Adopts a new size, density or padding and resizes the swapchain. The view
  * stays where it is, but for the station's framing (the first viewport's or
- * "map.frame_station"'s), which follows the padding until a gesture or
- * another camera command moves the view; "map.frame_route" re-fits a route. A
+ * "map.frame_station"'s) and a place's ("map.focus_poi"'s), which follow the
+ * padding until a gesture, the floor rail or another camera command moves the
+ * view; a padding leaving less than 30% of the height free keeps the framing
+ * as it is. "map.frame_route" re-fits a route. Padding that leaves no width
+ * or no height counts as none across that axis. A
  * zero width or height parks the surface until a viewport with an area
  * arrives. Refused with "invalid_argument", changing nothing: a scale_factor
  * outside 0.05 to 64 (a NaN included), a width or height above 65536 points
@@ -390,7 +393,8 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            an exit) — never the unit that happens to lie under the finger. With
  *                            "select": true the POI's unit is highlighted (none for a point POI) and its
  *                            label flagged KNZ_LABEL_SELECTED; without a POI the unit under the tap is
- *                            highlighted; a miss clears the selection.
+ *                            highlighted; a miss clears the selection. A tap on a drawn floor tag
+ *                            (KNZ_LABEL_FLOOR_TAG) is a miss: neither the POI label nor the unit under it.
  *   "map.set_floor"          {level_id | floor}                    → view
  *   "map.set_mode"           {mode: "plan_2d" | "oblique_3d"}      → view
  *   "map.set_cutaway"        {mode: "cutaway" | "ghost"}           → view   storeys above the active one in 3D
@@ -399,7 +403,8 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.frame_station"      —                                     → view   fit the station into the unpadded area,
  *                            and again whenever the padding changes until the view is moved
  *   "map.frame_route"        —                                     → {framed}  false without an active route
- *   "map.focus_poi"          {poi_id, select?}                     → {focused}  switches storey and centres the POI
+ *   "map.focus_poi"          {poi_id, select?}                     → {focused}  switches storey and centres the POI,
+ *                            and again whenever the padding changes until the view is moved or the storey changed
  *   "map.clear_selection"    —                                     → view   no unit highlighted, no label selected
  *   "map.fly_to"             {east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}
  *                            → view   eases the camera towards any subset of its goal: the focus point
