@@ -29,6 +29,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.kanizu.nav.StationViewModel
@@ -123,7 +124,14 @@ fun StaNaviApp(vm: StationViewModel) {
             MapOverlay(frame, catalog, lang, Modifier.fillMaxSize())
 
             Column(
-                Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(horizontal = SnSpace.s3).padding(top = SnSpace.s2),
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = SnSpace.s3)
+                    .padding(top = SnSpace.s2)
+                    // Under a sheet pulled over the map nothing here can be reached by touch, so not by TalkBack either.
+                    .then(if (sheet.covering) Modifier.clearAndSetSemantics { } else Modifier),
                 verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
             ) {
                 Column(

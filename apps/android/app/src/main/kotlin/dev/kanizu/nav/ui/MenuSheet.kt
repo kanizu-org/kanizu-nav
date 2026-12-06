@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -88,6 +89,8 @@ fun MenuSheet(
     val close = { scope.launch { sheet.hide() }.invokeOnCompletion { onClose() }; Unit }
     ModalBottomSheet(
         onDismissRequest = onClose,
+        // Pulled all the way up it stops short of the status bar, as the station sheet does.
+        modifier = Modifier.statusBarsPadding().padding(top = SnSheet.largeGap),
         sheetState = sheet,
         shape = RoundedCornerShape(topStart = SnRadius.sheet, topEnd = SnRadius.sheet),
         containerColor = SnColor.paper,

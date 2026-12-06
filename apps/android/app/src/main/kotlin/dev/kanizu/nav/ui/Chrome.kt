@@ -170,7 +170,7 @@ private fun FloorRail(floors: List<FloorGroup>, activeFloor: Int, routeFloors: S
                     .semantics { contentDescription = label },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(name, style = SnText.sign, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 6.dp))
+                Text(name, style = SnText.sign, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 8.dp))
                 if (onRoute) {
                     Box(
                         Modifier

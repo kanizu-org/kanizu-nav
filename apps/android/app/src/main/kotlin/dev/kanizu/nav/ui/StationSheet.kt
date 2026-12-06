@@ -51,7 +51,6 @@ import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.state.Phase
@@ -233,7 +232,8 @@ fun StationSheet(kind: SheetKind, state: SheetState, lang: Lang, modifier: Modif
                 val medium = full * SnSheet.MEDIUM
                 val large = full - statusBar - SnSheet.largeGap.toPx()
                 // A fixed detent grows with the font scale (iOS `@ScaledMetric`) and stands on the gesture bar; it stops at medium.
-                fun fixed(height: Dp) = min(height.value.sp.toPx() + gestureBar, medium)
+                // By the scale itself: `sp` conversion is non-linear and leaves a size this large almost unscaled.
+                fun fixed(height: Dp) = min(height.toPx() * fontScale + gestureBar, medium)
                 val heights = when (kind) {
                     SheetKind.Browse -> listOf(fixed(SnSheet.browse), medium)
                     SheetKind.Search -> listOf(large)
