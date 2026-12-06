@@ -1,17 +1,42 @@
 # The iOS shell (apps/ios) on a macOS runner: the Rust XCFramework, the
 # simulator app, its unit tests and the UI test, with the simulator
-# screenshots and the .xcresult uploaded as an artifact.
+# screenshots and the .xcresult uploaded as an artifact, then an unsigned
+# Release build for a real iPhone (KanizuNav-unsigned.ipa) to sideload.
 #
 # macOS minutes on a private repository cost ten Linux minutes, so this runs
-# only when the iOS app, the Rust crates or this file change, keeps one job,
-# cancels a superseded run, and caches Cargo.
+# only when the iOS app, a crate knz-ffi is built from (`cargo tree -p knz-ffi
+# --features render`; knz-scene also writes the fixtures) or this file
+# changes, skips draft pull requests, keeps one job, cancels a superseded run,
+# and caches Cargo.
+#
+# A pull request can restore only its own caches and those of main, so a push
+# to main runs the Rust half alone to keep a warm Cargo cache for the next
+# pull request; it skips Xcode.
 name: iOS
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "apps/ios/**"
-      - "crates/**"
+      - "crates/knz-core/**"
+      - "crates/knz-ffi/**"
+      - "crates/knz-position/**"
+      - "crates/knz-render/**"
+      - "crates/knz-scene/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ios.yml"
+  push:
+    branches: [main]
+    # The same paths as above.
+    paths:
+      - "apps/ios/**"
+      - "crates/knz-core/**"
+      - "crates/knz-ffi/**"
+      - "crates/knz-position/**"
+      - "crates/knz-render/**"
+      - "crates/knz-scene/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/ios.yml"
@@ -27,6 +52,7 @@ permissions:
 jobs:
   simulator:
     name: Build and test (iOS simulator)
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -35,6 +61,8 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       BUILD: apps/ios/build
+      # A push to main only refreshes the Cargo cache.
+      XCODE_STEPS: ${{ github.event_name != 'push' }}
     steps:
       - uses: actions/checkout@v5
 
@@ -44,8 +72,10 @@ jobs:
           rustup default stable
           rustc --version
           xcodebuild -version
-          brew install xcodegen
-          xcodegen --version
+          if [ "$XCODE_STEPS" = true ]; then
+            brew install xcodegen
+            xcodegen --version
+          fi
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -56,10 +86,12 @@ jobs:
         run: apps/ios/scripts/build-native.sh
 
       - name: Generate the Xcode project
+        if: env.XCODE_STEPS == 'true'
         working-directory: apps/ios
         run: xcodegen generate
 
       - name: Pick a simulator
+        if: env.XCODE_STEPS == 'true'
         id: sim
         run: |
           xcrun simctl list devices available -j > "$RUNNER_TEMP/devices.json"
@@ -89,6 +121,7 @@ jobs:
           cat "$GITHUB_OUTPUT"
 
       - name: Build for testing
+        if: env.XCODE_STEPS == 'true'
         working-directory: apps/ios
         run: >
           xcodebuild build-for-testing -quiet
@@ -97,6 +130,7 @@ jobs:
           -derivedDataPath build/DerivedData
 
       - name: Unit tests and UI test
+        if: env.XCODE_STEPS == 'true'
         working-directory: apps/ios
         run: >
           xcodebuild test-without-building
@@ -106,7 +140,7 @@ jobs:
           -resultBundlePath build/StaNavi.xcresult
 
       - name: Screenshots
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.XCODE_STEPS == 'true' }}
         run: |
           mkdir -p "$BUILD/screenshots"
           if [ -d "$BUILD/StaNavi.xcresult" ]; then
@@ -132,7 +166,7 @@ jobs:
           fi
 
       - name: Sizes
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.XCODE_STEPS == 'true' }}
         run: |
           set -u
           target_dir=target
@@ -169,7 +203,7 @@ jobs:
           cat "$BUILD/sizes.md" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v5
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.XCODE_STEPS == 'true' }}
         with:
           name: ios-simulator-results
           path: |
@@ -177,4 +211,31 @@ jobs:
             apps/ios/build/StaNavi.xcresult
             apps/ios/build/sizes.md
           if-no-files-found: warn
+          retention-days: 14
+
+      # Only once the tests passed. Unsigned: Impactor or plumesign signs it with a free
+      # Apple ID on the way onto a phone (apps/ios/README.md, "Sideload onto an iPhone").
+      - name: Unsigned device build (IPA)
+        if: env.XCODE_STEPS == 'true'
+        working-directory: apps/ios
+        run: |
+          xcodebuild build -quiet -project StaNavi.xcodeproj -scheme StaNavi -configuration Release \
+            -destination "generic/platform=iOS" -derivedDataPath build/DerivedData \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS=""
+          app=build/DerivedData/Build/Products/Release-iphoneos/StaNavi.app
+          lipo -info "$app/StaNavi"
+          plutil -p "$app/Info.plist" | grep -E 'CFBundleIdentifier|MinimumOSVersion|UIRequiredDeviceCapabilities' -A2
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          ditto "$app" build/ipa/Payload/StaNavi.app
+          (cd build/ipa && zip -qry KanizuNav-unsigned.ipa Payload)
+          bytes=$(stat -f%z build/ipa/KanizuNav-unsigned.ipa)
+          echo "| \`KanizuNav-unsigned.ipa\` (Release, device arm64, unsigned) | $(( (bytes + 512) / 1024 )) KiB ($bytes bytes) |" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v5
+        if: env.XCODE_STEPS == 'true'
+        with:
+          name: KanizuNav-unsigned-ipa
+          path: apps/ios/build/ipa/KanizuNav-unsigned.ipa
+          if-no-files-found: error
           retention-days: 14

@@ -14,7 +14,8 @@ settings:
     SWIFT_VERSION: "5.0"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     TARGETED_DEVICE_FAMILY: "1"
-    # Simulator and local runs only: ad-hoc signing, no team, no provisioning.
+    # Simulator and local runs: ad-hoc signing, no team, no provisioning. CI's device build
+    # turns signing off instead; the IPA is signed when it is sideloaded (README.md).
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
     DEVELOPMENT_TEAM: ""
@@ -49,6 +50,8 @@ targets:
         CFBundleDevelopmentRegion: ja
         CFBundleLocalizations: [ja, en]
         UILaunchScreen: {}
+        # The Rust library is arm64 only and the map draws with Metal.
+        UIRequiredDeviceCapabilities: [arm64, metal]
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:

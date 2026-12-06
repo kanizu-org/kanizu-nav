@@ -42,7 +42,12 @@ Installed package files use `NSFileProtectionCompleteUntilFirstUserAuthenticatio
 each is copied to a temporary file, given the protection class, and then
 `rename()`d into place. A stamp of the bundle version, size and mtime skips the
 copy when nothing changed. Packages copied into the app's Documents folder
-(Finder or the Files app) appear under **Station data**.
+(Finder or the Files app) appear under **Station data**. Finder and Files can
+write over a file in Documents at any time, and an open package must stay
+unmodified, so a picked package is first copied the same way into Application
+Support (named after its size and mtime, so an unchanged file reuses its copy)
+and the copy is opened. Temporary files left by an interrupted install are
+removed at launch.
 
 ## Layout
 
@@ -89,8 +94,9 @@ xcodebuild test -project StaNavi.xcodeproj -scheme StaNavi \
 ```
 
 The deployment target is iOS 17 (for `@Observable` and the sheet and haptics
-modifiers). Only the simulator is set up: ad-hoc signing, no team, no
-provisioning profile. Bundle id `dev.kanizu.nav`.
+modifiers). Locally only the simulator is set up: ad-hoc signing, no team, no
+provisioning profile. Bundle id `dev.kanizu.nav`. For a real iPhone, see
+[Sideload onto an iPhone](#sideload-onto-an-iphone).
 
 [`scripts/build-native.sh`](scripts/build-native.sh) does three things:
 
@@ -114,8 +120,13 @@ attach error), launch with `-KNZDiagnostics YES`.
 
 There is no Mac in the project, so [`.github/workflows/ios.yml`](../../.github/workflows/ios.yml)
 is the build and test path. It runs on a `macos-15` (Apple Silicon) runner for pull
-requests that touch `apps/ios/**`, `crates/**`, `Cargo.toml`, `Cargo.lock` or the
-workflow, and on manual dispatch. A newer push cancels the running job.
+requests that touch `apps/ios/**`, a crate `knz-ffi` is built from (`knz-core`,
+`knz-ffi`, `knz-position`, `knz-render`, `knz-scene`), `Cargo.toml`, `Cargo.lock`
+or the workflow, and on manual dispatch. Draft pull requests are skipped until
+they are marked ready. A newer push cancels the running job. A push to `main`
+on the same paths builds only the Rust half, to keep a Cargo cache that new
+pull requests can restore (a pull request cannot read another pull request's
+cache).
 
 The job does the steps from the section above, then:
 
@@ -127,6 +138,9 @@ The job does the steps from the section above, then:
    simulator app) to the job summary.
 4. Uploads `ios-simulator-results` (screenshots, `.xcresult`, sizes) as
    an artifact, kept for 14 days.
+5. If the tests passed, builds the app for a real iPhone (Release, arm64,
+   signing off), packs it as `Payload/StaNavi.app` into `KanizuNav-unsigned.ipa`,
+   and uploads it as the `KanizuNav-unsigned-ipa` artifact, kept for 14 days.
 
 macOS runner minutes cost ten times Linux minutes on a private repository, so the
 workflow is one job, caches Cargo with `Swatinem/rust-cache`, and only runs on the
@@ -140,3 +154,23 @@ gh run download <run-id> -n ios-simulator-results -D /tmp/ios-results
 open /tmp/ios-results/screenshots          # 01-map-2d.png … 12-trip-ended.png
 open /tmp/ios-results/StaNavi.xcresult     # in Xcode, on a Mac
 ```
+
+## Sideload onto an iPhone
+
+The IPA from CI is unsigned. A free Apple ID is enough to sign it: the app needs
+no entitlements (no App Groups, push, iCloud or associated domains) and does not
+read its own bundle id, so it works under the bundle id the signing tool picks.
+
+1. Download the IPA from a green run:
+   `gh run download <run-id> -n KanizuNav-unsigned-ipa -D ~/Downloads/kanizu-ipa`.
+2. Connect the iPhone by USB, open [Impactor](https://github.com/khcrysalis/Impactor)
+   (or use its `plumesign` CLI), sign in with the Apple ID, and install
+   `KanizuNav-unsigned.ipa`. Impactor signs it with a free development
+   certificate and may change the bundle id.
+3. On the iPhone, trust the developer: Settings → General → VPN & Device
+   Management → your Apple ID → Trust.
+4. On iOS 16 and later, turn on Developer Mode: Settings → Privacy & Security →
+   Developer Mode, then restart and confirm.
+5. A free account's signature expires after 7 days. Install again from step 2 to
+   renew it. A free account can have at most 3 sideloaded
+   apps on a device at once.
