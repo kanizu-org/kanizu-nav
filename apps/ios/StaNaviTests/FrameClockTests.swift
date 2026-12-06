@@ -35,6 +35,24 @@ final class WalkPacerTests: XCTestCase {
         XCTAssertTrue(pairs.allSatisfy { $0 <= 2.0 / 120 * (1 + WalkPacer.catchUp) + 1e-12 }, "\(pairs)")
     }
 
+    func testTheWalkKeepsRealTimeAtEveryRefreshRate() {
+        for hz in [60.0, 90.0, 120.0, 144.0] {
+            var pacer = WalkPacer()
+            let steps = run(&pacer, Array(repeating: 1 / hz, count: Int(hz * 10)))
+            XCTAssertEqual(steps.reduce(0, +) / 10, 1, accuracy: WalkPacer.minStepS / 10, "\(hz) Hz")
+            XCTAssertTrue(steps.allSatisfy { $0 <= 2 / hz + 1e-12 }, "\(hz) Hz: no step of more than two frames")
+        }
+    }
+
+    func testJitterAtSixtyHertzNeverSkipsAFrame() {
+        var pacer = WalkPacer()
+        // Frames half a millisecond early and late about 1/60 s.
+        let frames = (0..<600).map { 1.0 / 60 + [-0.0005, 0.0005, -0.0004, 0.0003, 0.0005, -0.0005][$0 % 6] }
+        let steps = run(&pacer, frames)
+        XCTAssertEqual(steps.filter { $0 == 0 }.count, 0, "\(steps.prefix(12))")
+        XCTAssertEqual(steps.reduce(0, +), frames.reduce(0, +), accuracy: WalkPacer.minStepS)
+    }
+
     func testALongAbsenceIsForgottenAndBrokenFramesMoveNothing() {
         var pacer = WalkPacer()
         XCTAssertEqual(pacer.step(elapsedS: .nan), 0)

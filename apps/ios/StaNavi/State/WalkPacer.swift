@@ -7,8 +7,9 @@
 /// frames at `1 + catchUp` times the clock's pace: the walk keeps real time,
 /// up to `maxOwedS` behind, and the traveller never jumps.
 struct WalkPacer: Equatable {
-    /// The shortest step: on a 120 Hz screen the walk steps every other frame.
-    static let minStepS = 1.0 / 61
+    /// The shortest step: on a 120 Hz screen the walk steps every other frame. Three quarters of a
+    /// 60 Hz frame, so a frame half a millisecond early at 60 Hz still steps.
+    static let minStepS = 0.75 / 60
     /// The longest frame paid for in full in one step.
     static let longestFrameS = 1.0 / 30
     static let catchUp = 0.5

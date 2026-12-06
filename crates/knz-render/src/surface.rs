@@ -85,6 +85,13 @@ impl SurfacePresenter {
         self.surface.is_some()
     }
 
+    /// True once the swapchain is set up at a size with an area: frames can
+    /// be drawn. False with no surface, a zero size, while suspended, and
+    /// after a setup that failed.
+    pub fn is_configured(&self) -> bool {
+        self.configured
+    }
+
     pub fn is_suspended(&self) -> bool {
         self.suspended
     }
@@ -251,7 +258,7 @@ mod tests {
     #[test]
     fn a_presenter_with_no_surface_reports_nothing_attached() {
         let presenter = SurfacePresenter::new();
-        assert!(!presenter.is_attached() && !presenter.is_suspended());
+        assert!(!presenter.is_attached() && !presenter.is_suspended() && !presenter.is_configured());
         assert_eq!(presenter.format(), None);
     }
 }

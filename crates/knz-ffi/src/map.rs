@@ -174,6 +174,24 @@ struct FlyToCall {
     follow: bool,
 }
 
+/// What a new padding frames again: the view is that framing, and no
+/// gesture or other camera command has moved it since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoFrame {
+    Off,
+    /// The first viewport's or `map.frame_station`'s framing of the station.
+    Station,
+    /// `map.focus_poi`'s, of this POI.
+    Poi(PoiIdx),
+}
+
+/// A padding leaving less of the view's height than this free is a sheet
+/// pulled up over the map: the place framed for the sheet's last resting
+/// point stays put, rather than being squeezed into a sliver. A quarter of
+/// the view is what the shells keep free at the most; a phone's medium
+/// detent leaves about a third.
+const MIN_REFRAME_HEIGHT: f32 = 0.3;
+
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new("invalid_request", message)
 }
@@ -195,6 +213,10 @@ pub struct Map {
     estimate: Option<BridgeEstimate>,
     /// The first valid viewport frames the station; later ones leave the view where the traveller put it.
     framed: bool,
+    /// What a new size or padding frames again.
+    auto_frame: AutoFrame,
+    /// No frame was rendered since the map was made: a framing then is snapped to, not eased into.
+    unrendered: bool,
     suspended: bool,
     /// Something changed since the last frame that reached the screen.
     dirty: bool,
@@ -238,6 +260,8 @@ impl Map {
             route: None,
             estimate: None,
             framed: false,
+            auto_frame: AutoFrame::Off,
+            unrendered: true,
             suspended: false,
             dirty: true,
             selected_poi: None,
@@ -289,14 +313,51 @@ impl Map {
     }
 
     /// Takes a viewport [`check_viewport`](Self::check_viewport) passed.
+    ///
+    /// Until the user or a camera command moves the view, the framing of the
+    /// station or of a focused place follows the room the chrome leaves: the
+    /// chrome and the sheet often report it a few frames after the first
+    /// viewport, and a sheet changes detent when a trip ends, a search is
+    /// cancelled or a place is shown. A sheet that leaves less than
+    /// [`MIN_REFRAME_HEIGHT`] of the view free keeps the framing as it is.
     fn adopt_viewport(&mut self, viewport: Viewport) {
+        let changed = self.scene.viewport() != viewport;
         self.scene.set_viewport(viewport);
-        if !self.framed && viewport.width_px > 0 && viewport.height_px > 0 {
+        let sized = viewport.width_px > 0 && viewport.height_px > 0;
+        if sized && !self.framed {
             self.scene.frame_station();
             self.scene.settle();
             self.framed = true;
+            self.auto_frame = AutoFrame::Station;
+        } else if sized && changed && Self::roomy(&viewport) {
+            match self.auto_frame {
+                AutoFrame::Off => {}
+                AutoFrame::Station => self.scene.frame_station(),
+                AutoFrame::Poi(poi) => {
+                    self.scene.focus_poi(poi);
+                }
+            }
+            if self.unrendered {
+                self.scene.settle();
+            }
         }
         self.dirty = true;
+    }
+
+    /// Whether the padding leaves enough of the view free to frame into; see [`MIN_REFRAME_HEIGHT`].
+    fn roomy(viewport: &Viewport) -> bool {
+        let size = viewport.size_pt();
+        let [_, y0, _, y1] = knz_scene::camera::free_area(size, viewport.padding_pt());
+        y1 - y0 >= size[1] * MIN_REFRAME_HEIGHT
+    }
+
+    /// Whether [`set_viewport`](Self::set_viewport) must reconfigure the
+    /// swapchain: for a new size in pixels, and for one that is attached but
+    /// not configured (its setup failed, or a zero size parked it) whatever
+    /// the size. A host may send padding every frame a sheet moves, and a
+    /// reconfigure is slow on some drivers.
+    pub(crate) fn resize_due(was: (u32, u32), now: (u32, u32), attached: bool, configured: bool) -> bool {
+        was != now || (attached && !configured)
     }
 
     /// Adopts the view's size in physical pixels, its density, and the
@@ -304,13 +365,14 @@ impl Map {
     /// invalid viewport (see [`Viewport::is_valid`]) changes nothing and is
     /// an error.
     ///
-    /// Only a new size reconfigures the swapchain, which is slow on some
-    /// drivers: a host may send padding every frame a sheet moves.
+    /// Only a new size, or a swapchain left unconfigured, reconfigures the
+    /// swapchain (see [`resize_due`](Self::resize_due)).
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), ApiError> {
         Self::check_viewport(&viewport)?;
         let was = self.scene.viewport();
         self.adopt_viewport(viewport);
-        if (was.width_px, was.height_px) == (viewport.width_px, viewport.height_px) {
+        let size = |v: Viewport| (v.width_px, v.height_px);
+        if !Self::resize_due(size(was), size(viewport), self.presenter.is_attached(), self.presenter.is_configured()) {
             return Ok(());
         }
         #[cfg(test)]
@@ -506,6 +568,7 @@ impl Map {
     #[allow(clippy::too_many_arguments)]
     pub fn gesture(&mut self, cx_pt: f32, cy_pt: f32, pan_dx_pt: f32, pan_dy_pt: f32, zoom_factor: f32, d_azimuth_rad: f32, d_tilt_rad: f32) {
         self.scene.camera_mut().gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
+        self.auto_frame = AutoFrame::Off;
         self.dirty = true;
     }
 
@@ -558,6 +621,7 @@ impl Map {
     /// [`frame_labels`](Self::frame_labels) until the next call.
     pub fn render_frame(&mut self, dt_s: f32) -> Frame {
         self.sync_bridge();
+        self.unrendered = false;
         let animating = self.scene.tick(dt_s);
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
         let position = self.position();
@@ -637,7 +701,8 @@ impl Map {
         if let Some(radius) = call.hit_radius_pt.filter(|r| r.is_finite() && *r >= 0.0) {
             options.hit_radius_pt = radius;
         }
-        let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() { self.scene.pick_with(call.x_pt, call.y_pt, &options) } else { None };
+        // Against the labels the last frame drew: what the host shows is what a tap reaches.
+        let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() { self.scene.pick_among(call.x_pt, call.y_pt, &options, &self.visible) } else { None };
         if call.select {
             self.selected_poi = hit.as_ref().and_then(|h| h.poi_id.as_deref()).and_then(|id| self.package.pois().index_of(id));
             // The highlighted polygon is the selected POI's own, and none for a point POI: the
@@ -709,15 +774,16 @@ impl Map {
     ///
     /// | Method | Payload | Result |
     /// |---|---|---|
-    /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}`; a hit on a POI's label carries that POI's own `unit_id`, null for a point POI |
+    /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}`; a hit on a POI's label carries that POI's own `unit_id`, null for a point POI; a tap on a drawn floor tag is a miss |
     /// | `map.set_floor` | `{level_id \| floor}` | view state |
     /// | `map.set_mode` | `{mode: "plan_2d" \| "oblique_3d"}` | view state |
     /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` | view state |
     /// | `map.set_explode` | `{factor}` (clamped to 1–4) | view state |
     /// | `map.set_reduced_motion` | `{reduced}` | view state |
-    /// | `map.frame_station` | — | view state |
+    /// | `map.frame_station` | — | view state; until a gesture or another camera command moves the view, a new padding frames the station again |
+    /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label; until a gesture, the floor rail or another camera command moves the view, a new padding centres the POI again |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
-    /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label |
+    /// | `map.clear_selection` | — | view state; no unit highlighted, no label flagged selected |
     /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     ///
@@ -731,6 +797,10 @@ impl Map {
             }
             "map.set_floor" => {
                 self.set_floor(&parse(payload)?)?;
+                // Framing the focused place again would take the map back to its storey.
+                if matches!(self.auto_frame, AutoFrame::Poi(_)) {
+                    self.auto_frame = AutoFrame::Off;
+                }
                 self.view_json()
             }
             "map.set_mode" => {
@@ -766,19 +836,32 @@ impl Map {
             }
             "map.frame_station" => {
                 self.scene.frame_station();
+                self.auto_frame = AutoFrame::Station;
                 self.view_json()
             }
             "map.frame_route" => {
                 // A route planned since the last frame is framed too.
                 self.sync_bridge();
                 self.scene.frame_route();
-                json!({ "framed": self.scene.route().is_some() })
+                let framed = self.scene.route().is_some();
+                if framed {
+                    self.auto_frame = AutoFrame::Off;
+                }
+                json!({ "framed": framed })
+            }
+            "map.clear_selection" => {
+                self.selected_poi = None;
+                self.scene.select_unit(None);
+                self.view_json()
             }
             "map.focus_poi" => {
                 let call: FocusCall = parse(payload)?;
                 let pois = self.package.pois();
                 let poi = pois.index_of(&call.poi_id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {:?} is not in this package", call.poi_id)))?;
                 let focused = self.scene.focus_poi(poi);
+                if focused {
+                    self.auto_frame = AutoFrame::Poi(poi);
+                }
                 if call.select {
                     self.selected_poi = Some(poi);
                     self.scene.select_unit(pois.get(poi).unit_id.as_deref());
@@ -791,6 +874,7 @@ impl Map {
                 if values.iter().flatten().any(|v| !v.is_finite()) {
                     return Err(invalid("every value given must be finite"));
                 }
+                self.auto_frame = AutoFrame::Off;
                 let camera = self.scene.camera_mut();
                 if call.follow {
                     camera.follow(call.east, call.north, call.azimuth_rad);
@@ -808,6 +892,8 @@ impl Map {
             "map.labels_catalog" => self.labels_catalog(),
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };
+        // The selected POI's label stays on show under the chrome.
+        self.label_options.pinned = self.selected_poi.map(LabelKind::Poi);
         self.dirty = true;
         Ok(out.to_string())
     }
