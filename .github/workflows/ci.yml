@@ -1,0 +1,136 @@
+# Linux CI on ubuntu-latest: Rust workspace checks and FFI/WASM gates, Android
+# Kotlin compilation and JVM unit tests, and Web/Ops Console checks.
+#
+# Runs on pushes to main and non-draft pull requests, cancelling superseded PR
+# runs. Three jobs run in parallel.
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test, FFI & WASM gates)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy --target wasm32-unknown-unknown
+          rustup default stable
+          rustc --version
+          cargo --version
+          cargo clippy --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install wasm-pack
+        run: |
+          version=v0.13.1
+          archive="wasm-pack-${version}-x86_64-unknown-linux-musl"
+          bin_dir="$RUNNER_TEMP/bin"
+          mkdir -p "$bin_dir"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-pack/releases/download/${version}/${archive}.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP"
+          install -m 0755 "$RUNNER_TEMP/${archive}/wasm-pack" "$bin_dir/wasm-pack"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          "$bin_dir/wasm-pack" --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux
+          cache-on-failure: true
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p knz-ffi --features render --all-targets -- -D warnings
+          cargo clippy -p knz-ffi --target wasm32-unknown-unknown --no-default-features --features wasm -- -D warnings
+          cargo clippy -p knz-ffi --target wasm32-unknown-unknown --no-default-features --features web-gpu -- -D warnings
+          cargo clippy -p knz-ffi --target wasm32-unknown-unknown --no-default-features --features web-gl -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: FFI symbol parity
+        run: crates/knz-ffi/symbol-parity.sh
+
+      - name: FFI size gate
+        run: crates/knz-ffi/size-gate.sh
+
+      - name: WASM size gate
+        run: crates/knz-ffi/wasm-size-gate.sh
+
+  android:
+    name: Android (Kotlin compile & JVM unit tests)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Compile Kotlin and run JVM unit tests
+        working-directory: apps/android
+        run: ./gradlew compileDebugKotlin testDebugUnitTest -x knzNative
+
+  web:
+    name: Web & Ops Console
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Typecheck web
+        working-directory: apps/web
+        run: npx tsc --noEmit
+
+      - name: Routing tests
+        working-directory: apps/web
+        run: npm run test:routing
+
+      - name: Build web
+        working-directory: apps/web
+        run: npm run build
+
+      - name: Check ops-console design tokens
+        working-directory: apps/ops-console
+        run: npm run check:tokens
