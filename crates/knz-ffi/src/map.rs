@@ -162,7 +162,9 @@ struct FlyToCall {
     tilt_rad: Option<f32>,
     /// The point and bearing belong to a moving subject (a traveller's
     /// position fixes): they glide after it at a steady pace instead of
-    /// starting a fresh eased move per call.
+    /// starting a fresh eased move per call. Added without an ABI bump: an
+    /// older core rejects the unknown field with `invalid_request`, so a
+    /// host sends it only to a core that knows it.
     #[serde(default)]
     follow: bool,
 }

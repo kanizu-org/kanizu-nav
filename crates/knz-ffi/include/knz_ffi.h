@@ -403,7 +403,12 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            that follows the traveller, heading-up or north-up: pass follow: true with
  *                            each position fix, and the point and bearing glide after it at a steady pace
  *                            (whether fixes come every frame or once a second) instead of starting a
- *                            fresh 650 ms eased move per fix. Optional, default false.
+ *                            fresh 650 ms eased move per fix. A traveller far from the view (half its
+ *                            span or more away, or on another storey: the first fix after Start, a
+ *                            re-centre, a jump) is reached by one 650 ms move of the whole view that
+ *                            hands over to the glide as it lands. Optional, default false. A core
+ *                            older than this field rejects it with invalid_request (unknown field):
+ *                            send it only to a core built with it; the ABI version does not change.
  *   "map.labels_catalog"     —                                     → {package_generation, labels: [{label_id,
  *                                                                     kind: "poi" | "floor", floor, level_id, tier,
  *                                                                     name: {ja, en}, poi_id?, category?, icon_id?,

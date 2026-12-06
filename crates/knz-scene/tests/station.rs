@@ -935,3 +935,100 @@ fn floor_tags_glide_through_a_full_turn() {
         eprintln!("tilt {tilt}: largest per-step stack movement {largest_step:.2} pt, largest lift {largest_lift:.2} pt, {hidden} of {} tag-steps hidden by the stack", 630 * tags.len());
     }
 }
+
+/// A phone in portrait with all four storeys on show in 3D, as `floor_tags_glide_through_a_full_turn` sets it up.
+fn four_storeys_on_a_phone() -> (Scene, Vec<usize>) {
+    let mut scene = Scene::new(assets(&StationOptions::v1_2()), 390, 844);
+    scene.set_mode(ViewMode::Oblique3d);
+    assert!(scene.set_active_floor(F3));
+    scene.frame_station();
+    scene.settle();
+    let tags: Vec<usize> = scene.assets().labels.iter().enumerate().filter(|(_, s)| matches!(s.kind, LabelKind::Floor(_))).map(|(i, _)| i).collect();
+    assert_eq!(tags.len(), 4);
+    (scene, tags)
+}
+
+/// The floor tags of one per-frame label pass: source to point.
+fn shown_tags(scene: &Scene, options: &LabelOptions, scratch: &mut LabelScratch, tags: &[usize]) -> std::collections::HashMap<usize, (f32, f32)> {
+    let mut visible = Vec::new();
+    scene.visible_labels(options, scratch, &mut visible);
+    visible.iter().filter(|v| tags.contains(&(v.source as usize))).map(|v| (v.source as usize, (v.x, v.y))).collect()
+}
+
+#[test]
+fn a_still_view_shows_every_floor_tag_at_every_bearing() {
+    let (mut scene, tags) = four_storeys_on_a_phone();
+    let labels = LabelOptions::default();
+    let [w, h] = labels.box_pt;
+    let unstacked = LabelOptions { box_pt: [w, 0.0], ..labels };
+    let mut held_while_moving = 0;
+    for tilt in [0.02f32, 0.6, TILT_3D] {
+        let mut scratch = LabelScratch::default();
+        for i in 0..=629 {
+            let azimuth = -std::f32::consts::PI + 0.01 * i as f32;
+            scene.camera_mut().fly_to(None, None, None, None, Some(azimuth), Some(tilt));
+            scene.settle();
+            // The frame that turned the view here, then the next one, with nothing moving.
+            let moving = shown_tags(&scene, &labels, &mut scratch, &tags);
+            let still = shown_tags(&scene, &labels, &mut scratch, &tags);
+            let alone = scene.labels(&unstacked);
+            for &t in &tags {
+                assert_eq!(still.contains_key(&t), alone[t].visible, "tilt {tilt} azimuth {azimuth}: tag {t} shown {} in a still view", still.contains_key(&t));
+                held_while_moving += usize::from(alone[t].visible && !moving.contains_key(&t));
+                // Only a tag that was held back moves when the view stops: one on show stays put.
+                if let (Some(a), Some(b)) = (moving.get(&t), still.get(&t)) {
+                    assert_eq!(a, b, "tilt {tilt} azimuth {azimuth}: tag {t} jumps as the view stops");
+                }
+            }
+            let boxes: Vec<(f32, f32)> = still.values().copied().collect();
+            for (n, a) in boxes.iter().enumerate() {
+                for b in &boxes[..n] {
+                    assert!((a.0 - b.0).abs() >= w - 1e-3 || (a.1 - b.1).abs() >= h - 1e-3, "tilt {tilt} azimuth {azimuth}: tags at {a:?} and {b:?} overlap");
+                }
+            }
+        }
+    }
+    // The sweep does cross the bands it settles.
+    assert!(held_while_moving > 0);
+}
+
+#[test]
+fn jitter_at_the_edge_of_a_crossing_band_never_flashes_a_tag() {
+    let (mut scene, tags) = four_storeys_on_a_phone();
+    let labels = LabelOptions::default();
+    let mut edges = 0;
+    for tilt in [0.6f32, TILT_3D] {
+        // Turning at 0.01 rad a frame, find where a tag's held state changes: the edges of its band.
+        let mut scratch = LabelScratch::default();
+        let at = |scene: &mut Scene, azimuth: f32| {
+            scene.camera_mut().fly_to(None, None, None, None, Some(azimuth), Some(tilt));
+            scene.settle();
+        };
+        let mut last = None;
+        let mut found = Vec::new();
+        for i in 0..=629 {
+            let azimuth = -std::f32::consts::PI + 0.01 * i as f32;
+            at(&mut scene, azimuth);
+            let shown = shown_tags(&scene, &labels, &mut scratch, &tags);
+            if let Some(last) = last.replace(shown.clone()) {
+                found.extend(tags.iter().filter(|t| last.contains_key(t) != shown.contains_key(t)).map(|&t| (t, azimuth - 0.005)));
+            }
+        }
+        // At each edge, the view jitters ±0.005 rad, never twice the same, for a second at 60 Hz.
+        for (t, edge) in found {
+            let mut scratch = LabelScratch::default();
+            let mut flips = 0;
+            let mut was: Option<bool> = None;
+            for frame in 0..60 {
+                let wobble = [-0.005, 0.0049, -0.0042, 0.005, -0.0031, 0.0046][frame % 6];
+                at(&mut scene, edge + wobble);
+                let shown = shown_tags(&scene, &labels, &mut scratch, &tags).contains_key(&t);
+                flips += usize::from(was.is_some_and(|was| was != shown));
+                was = Some(shown);
+            }
+            assert!(flips <= 1, "tilt {tilt}: tag {t} flips {flips} times jittering about {edge}");
+            edges += 1;
+        }
+    }
+    assert!(edges > 0, "the turn crosses no band");
+}
