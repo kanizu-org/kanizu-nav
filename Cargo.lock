@@ -1124,6 +1124,7 @@ name = "knz-ffi"
 version = "0.1.0"
 dependencies = [
  "knz-core",
+ "knz-nav",
  "knz-position",
  "knz-render",
  "knz-scene",
@@ -1137,10 +1138,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "knz-nav"
+version = "0.1.0"
+dependencies = [
+ "knz-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "knz-position"
 version = "0.1.0"
 dependencies = [
  "knz-core",
+ "knz-nav",
  "knz-position",
  "serde",
  "serde_json",

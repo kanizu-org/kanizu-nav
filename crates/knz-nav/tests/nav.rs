@@ -1,0 +1,819 @@
+//! Comprehensive tests for `knz_nav::Trip`, `GuidedRoute.transitions`,
+//! step-summed ETA, hysteresis, elevator `Waiting`/`WrongStop`, destination-edge
+//! arrival guard, `Orient` wrong-way detection & escalation, demo pacing, and
+//! cue invariants. All inputs are synthetic.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use knz_core::guidance::tracker::{Observation, RouteTracker, TrackerConfig};
+use knz_core::guidance::{GuidedRoute, Labels, VerticalDirection};
+use knz_core::package::levels::LevelIdx;
+use knz_core::package::manifest::Locale;
+use knz_core::package::{LoadedPackage, OpenOptions};
+use knz_core::routing::graph::{ConnectorKind, DoorSide};
+use knz_core::routing::{Profile, Route, RouteOutcome, RouteRequest};
+use knz_core::session::NavSession;
+use knz_core::testkit::{demo_station, random_station, rfc3339, DemoOptions, Fixture, GraphAuthor, Rng, LEVEL_1F, LEVEL_2F, LEVEL_B1, NOW_MS};
+use knz_nav::{
+    camera_intent, BannerText, Confidence, Cue, CueKind, EstimateTier, Glyph, Haptic, MotionState, NavError, NavMode, PositionEstimateView, Prompt,
+    RerouteDecision, RideStage, Tone, Trip, TripCommand, TripConfig, TripOptions, TripPhase, VoiceLevel, VoiceMode,
+};
+use serde_json::json;
+
+fn open(fixture: &Fixture) -> Arc<LoadedPackage> {
+    Arc::new(LoadedPackage::from_bytes(fixture.build().into(), &OpenOptions::default()).expect("fixture opens"))
+}
+
+fn demo() -> Arc<LoadedPackage> {
+    open(&demo_station(&DemoOptions::v1_1()))
+}
+
+fn fresh_session(pkg: &Arc<LoadedPackage>) -> NavSession {
+    let mut session = NavSession::new(pkg.clone());
+    let overlay = serde_json::to_vec(&json!({
+        "station_id": "demo-central",
+        "generated_at": rfc3339(NOW_MS - 60_000),
+        "valid_until": rfc3339(NOW_MS + 900_000),
+        "outages": [],
+    }))
+    .unwrap();
+    session.apply_overlay_json(&overlay).unwrap();
+    session
+}
+
+fn expect_route(outcome: RouteOutcome) -> Route {
+    match outcome {
+        RouteOutcome::Route(r) => r,
+        other => panic!("expected Route, got {other:?}"),
+    }
+}
+
+fn guide(pkg: &Arc<LoadedPackage>, from: u32, to: u32, profile: Profile) -> GuidedRoute {
+    let mut session = fresh_session(pkg);
+    let from_idx = pkg.graph().node_index(from).unwrap();
+    let to_idx = pkg.graph().node_index(to).unwrap();
+    let route = expect_route(session.route(&RouteRequest::new(from_idx, to_idx, profile), NOW_MS).unwrap());
+    session.guide(&route, &Labels::default())
+}
+
+fn make_fix(seq: u64, timestamp_ms: i64, xyz: [f32; 3], level: LevelIdx, accuracy_m: f32, node_id: u32, edge_id: Option<u32>) -> PositionEstimateView {
+    PositionEstimateView {
+        seq,
+        timestamp_ms,
+        tier: EstimateTier::Sensor,
+        xyz,
+        level: Some(level),
+        floor_locked: true,
+        floor_confidence: 0.95,
+        accuracy_m,
+        heading_deg: None,
+        heading_confidence: 0.0,
+        speed_mps: Some(1.25),
+        motion: MotionState::Walking,
+        node_id,
+        edge_id,
+        baro_altitude_m: Some(xyz[2]),
+        baro_quarantined: false,
+        baro_transition_confirmed: false,
+        radio_accepted: true,
+        flags: 0,
+    }
+}
+
+#[test]
+fn step_summed_eta_does_not_smear_elevator_wait_across_walking_metres() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    let f1 = levels.index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let total_s = guided.summary.duration_s;
+    let total_m = guided.summary.distance_m;
+    let mut tracker = RouteTracker::new(TrackerConfig::default());
+
+    let p = tracker.update(&guided, levels, Observation { x: 20.0, y: 0.0, level: Some(f1), accuracy_m: Some(1.5) });
+    assert_eq!(p.step_index, 1);
+    let expected_s = total_s - 16.0;
+    let linear_buggy_s = total_s * (total_m - 20.0) / total_m;
+    assert!(
+        (p.remaining_s - expected_s).abs() < 0.2,
+        "step-summed ETA should be ~{expected_s:.2}s, got {:.2}s (buggy linear would be {linear_buggy_s:.2}s)",
+        p.remaining_s
+    );
+    assert!((p.remaining_s - linear_buggy_s).abs() > 3.0, "elevator wait must not be smeared linearly across walking metres");
+}
+
+#[test]
+fn guided_route_transitions_union_chained_escalators_preserve_door_hint_and_keep_distinct_elevators_separate() {
+    // 1. Chained escalators: B1F -> 1F (esc-a) immediately followed by 1F -> 2F (esc-b).
+    let mut g = GraphAuthor::new();
+    for (id, x, y, lvl, kind) in [
+        (1, 0.0, 0.0, LEVEL_B1, "walk"),
+        (2, 20.0, 0.0, LEVEL_B1, "landing"),
+        (3, 30.0, 0.0, LEVEL_1F, "landing"),
+        (4, 40.0, 0.0, LEVEL_2F, "landing"),
+        (5, 60.0, 0.0, LEVEL_2F, "walk"),
+    ] {
+        g.node(id, x, y, lvl, kind);
+    }
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-a" }));
+    g.edge(3, 4, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-b" }));
+    g.edge(4, 5, json!({}));
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+
+    let guided = guide(&pkg, 1, 5, Profile::Fastest);
+    assert_eq!(guided.transitions.len(), 1, "two consecutive escalators union into one transition");
+    let tr = &guided.transitions[0];
+    assert_eq!(tr.kind, ConnectorKind::Escalator);
+    assert_eq!(tr.direction, VerticalDirection::Up);
+    assert_eq!(tr.flight_count, 2);
+    assert_eq!(tr.step_indices.len(), 2);
+    assert_eq!(tr.edge_ids.len(), 2);
+    assert_eq!(tr.asset_ids, ["esc-a", "esc-b"]);
+    assert_eq!((tr.from_short_name(pkg.levels()), tr.to_short_name(pkg.levels())), ("B1F", "2F"));
+    assert_eq!(tr.stop_names(pkg.levels()), ["B1F", "1F", "2F"]);
+    assert!(tr.start_m > 19.0 && tr.end_m > tr.start_m + 15.0);
+    assert!((tr.exit_bearing_deg.unwrap() - 90.0).abs() < 1.0, "exit_bearing={:?}", tr.exit_bearing_deg);
+
+    // 2. Two distinct consecutive elevators (ev-a then ev-b) MUST NOT union so both keep boarding_s / Waiting!
+    let mut g2 = GraphAuthor::new();
+    for (id, x, y, lvl, kind) in [
+        (1, 0.0, 0.0, LEVEL_B1, "walk"),
+        (2, 15.0, 0.0, LEVEL_B1, "landing"),
+        (3, 15.0, 0.0, LEVEL_1F, "landing"),
+        (4, 15.0, 0.0, LEVEL_2F, "landing"),
+        (5, 35.0, 0.0, LEVEL_2F, "walk"),
+    ] {
+        g2.node(id, x, y, lvl, kind);
+    }
+    g2.edge(1, 2, json!({}));
+    g2.edge(2, 3, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-a" }));
+    g2.edge(3, 4, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-b" }));
+    g2.edge(4, 5, json!({}));
+    let mut fixture2 = demo_station(&DemoOptions::v1_1());
+    fixture2.graph = g2.graph("1.1");
+    fixture2.pois = json!({ "pois": [] });
+    fixture2.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg2 = open(&fixture2);
+
+    let ev2_guided = guide(&pkg2, 1, 5, Profile::StepFree);
+    assert_eq!(ev2_guided.transitions.len(), 2, "two distinct elevators must stay separate transitions");
+    assert_eq!(ev2_guided.transitions[0].asset_ids, ["ev-a"]);
+    assert_eq!(ev2_guided.transitions[1].asset_ids, ["ev-b"]);
+    assert!(ev2_guided.transitions[0].boarding_s >= 29.0 && ev2_guided.transitions[1].boarding_s >= 29.0);
+
+    // 3. Elevator with door_hint preserved and exit_bearing derived from approach + door_hint.exit.
+    let demo_pkg = demo();
+    let ev_guided = guide(&demo_pkg, 100, 241, Profile::StepFree);
+    assert_eq!(ev_guided.transitions.len(), 1);
+    let ev_tr = &ev_guided.transitions[0];
+    assert_eq!(ev_tr.kind, ConnectorKind::Elevator);
+    assert_eq!(ev_tr.asset_ids, ["ev-a"]);
+    let hint = ev_tr.door_hint.expect("elevator door_hint preserved");
+    assert_eq!(hint.entry, Some(DoorSide::Front));
+    assert_eq!(hint.exit, Some(DoorSide::Rear));
+    assert!(ev_tr.exit_bearing_deg.unwrap().abs() < 1.0 || (ev_tr.exit_bearing_deg.unwrap() - 360.0).abs() < 1.0);
+    assert_eq!(ev_tr.stop_names(demo_pkg.levels()), ["1F", "2F"]);
+    assert!((ev_tr.boarding_s - 30.0).abs() < 1e-3);
+}
+
+#[test]
+fn clean_walk_emits_exact_maneuver_cues_compact_json_and_arrives_once() {
+    let pkg = demo();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let opts =
+        TripOptions { mode: NavMode::Demo, locale: Locale::En, voice: VoiceMode::Full, profile: Profile::StepFree, prefer_indoor: false, demo_speed: 1.0 };
+    let mut trip = Trip::start(&pkg, guided.clone(), opts, 0);
+
+    let initial_json = serde_json::to_string(trip.state()).unwrap();
+    assert!(initial_json.len() <= 2048, "NavState JSON is {} bytes (> 2048)", initial_json.len());
+    assert!(!initial_json.contains("\"points\""), "NavState must not contain full polyline");
+
+    let mut all_cues: Vec<Cue> = Vec::new();
+    let mut saw_waiting = false;
+    let mut saw_riding = false;
+    let mut saw_orient = false;
+    let mut saw_arriving = false;
+    let mut max_json_bytes = initial_json.len();
+
+    for step_tick in 1..=320 {
+        let now_ms = step_tick * 500;
+        let state = trip.tick(&pkg, now_ms);
+        let bytes = serde_json::to_string(state).unwrap().len();
+        max_json_bytes = max_json_bytes.max(bytes);
+        all_cues.extend(state.cues.iter().cloned());
+        assert!(!matches!(state.phase, TripPhase::OffRoute { .. }), "clean walk must never go OffRoute");
+        match state.phase {
+            TripPhase::Transition { stage: RideStage::Waiting, .. } => saw_waiting = true,
+            TripPhase::Transition { stage: RideStage::Riding, .. } => saw_riding = true,
+            TripPhase::Transition { stage: RideStage::Orient, .. } => saw_orient = true,
+            TripPhase::Arriving => saw_arriving = true,
+            TripPhase::Arrived => break,
+            _ => {}
+        }
+    }
+
+    assert!(matches!(trip.state().phase, TripPhase::Arrived), "demo walk must arrive: {:?}", trip.state().phase);
+    assert!(saw_waiting, "demo walk must honestly rehearse elevator Waiting using boarding_s");
+    assert!(saw_riding, "demo walk must pass through Riding");
+    assert!(saw_orient, "demo walk must pass through Orient");
+    assert!(saw_arriving, "demo walk must pass through Arriving");
+    assert!(max_json_bytes <= 2048, "peak NavState JSON {max_json_bytes} bytes exceeds 2 KB");
+
+    for w in all_cues.windows(2) {
+        assert!(w[1].cue_seq > w[0].cue_seq, "cue_seq must strictly increase");
+    }
+    let arrived_count = all_cues.iter().filter(|c| c.kind == CueKind::Arrived).count();
+    assert_eq!(arrived_count, 1, "Arrived must fire exactly once");
+
+    for step_idx in [2u32, 5u32] {
+        let prep: Vec<_> = all_cues.iter().filter(|c| c.kind == CueKind::Prepare && c.step_index == Some(step_idx)).collect();
+        let imm: Vec<_> = all_cues.iter().filter(|c| c.kind == CueKind::Imminent && c.step_index == Some(step_idx)).collect();
+        assert_eq!(prep.len(), 1, "step {step_idx} should emit exactly 1 Prepare");
+        assert_eq!(imm.len(), 1, "step {step_idx} should emit exactly 1 Imminent");
+        assert!(prep[0].cue_seq < imm[0].cue_seq, "Prepare must precede Imminent for step {step_idx}");
+        assert!(prep[0].expires_at_m.is_some() && imm[0].expires_at_m.is_some());
+    }
+
+    let extra = trip.tick(&pkg, 200_000);
+    assert!(extra.cues.is_empty());
+}
+
+#[test]
+fn elevator_waiting_wrong_stop_and_express_pass_through_behave_cleanly() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    let (b1, f1, f2) = (levels.index_of("level-b1f").unwrap(), levels.index_of("level-1f").unwrap(), levels.index_of("level-2f").unwrap());
+    let guided = guide(&pkg, 241, 305, Profile::StepFree);
+    assert_eq!(guided.transitions.len(), 1);
+    assert_eq!(guided.transitions[0].stop_names(levels), ["2F", "1F", "B1F"]);
+
+    let opts = TripOptions { mode: NavMode::Live, locale: Locale::En, voice: VoiceMode::Alerts, profile: Profile::StepFree, ..TripOptions::default() };
+    let mut trip = Trip::start(&pkg, guided.clone(), opts, 0);
+
+    let entry_xyz = pkg.graph().node_xyz(pkg.graph().node_index(210).unwrap());
+    let mut fix = make_fix(1, 1_000, [40.0, 10.0, 5.0], f2, 1.5, 205, None);
+    trip.on_estimate(&pkg, &fix);
+    assert!(matches!(trip.state().phase, TripPhase::Transition { stage: RideStage::Approach, .. }));
+
+    // Stationary at elevator mouth -> enters Waiting.
+    fix = make_fix(2, 2_000, entry_xyz, f2, 1.5, 210, None);
+    fix.speed_mps = Some(0.0);
+    fix.motion = MotionState::Stationary;
+    trip.on_estimate(&pkg, &fix);
+    assert!(matches!(trip.state().phase, TripPhase::Transition { stage: RideStage::Waiting, .. }));
+
+    // Wait 95 s under StepFree: must NOT suggest stairs/escalator (ADR-05)!
+    for k in 1..=19 {
+        let mut wait_fix = make_fix(2 + k, 2_000 + k as i64 * 5_000, entry_xyz, f2, 1.5, 210, None);
+        wait_fix.speed_mps = Some(0.0);
+        wait_fix.motion = MotionState::Stationary;
+        trip.on_estimate(&pkg, &wait_fix);
+    }
+    trip.tick(&pkg, 97_500);
+    assert!(matches!(trip.state().phase, TripPhase::Transition { stage: RideStage::Waiting, .. }));
+    assert!(!matches!(trip.state().prompt, Some(Prompt::ElevatorWaitAlternative { .. })), "ADR-05: never suggest escalator under StepFree");
+
+    // Cab starts descending: barometer drops from 5.0 m to 3.0 m -> Riding.
+    fix = make_fix(30, 98_000, [40.0, 25.0, 3.0], f2, 1.5, 210, None);
+    fix.baro_altitude_m = Some(3.0);
+    fix.motion = MotionState::Riding;
+    trip.on_estimate(&pkg, &fix);
+    assert!(matches!(trip.state().phase, TripPhase::Transition { stage: RideStage::Riding, .. }));
+
+    // Express pass through 1F while still Riding (barometer moving, NOT stationary/plateaued): must NOT trigger false WrongStop!
+    fix = make_fix(31, 99_000, [40.0, 25.0, 0.2], f1, 1.5, 110, None);
+    fix.baro_altitude_m = Some(0.2);
+    fix.motion = MotionState::Riding;
+    let st_pass = trip.on_estimate(&pkg, &fix);
+    assert!(matches!(st_pass.phase, TripPhase::Transition { stage: RideStage::Riding, .. }), "express pass must stay in Riding, got {:?}", st_pass.phase);
+
+    // Cab actually stops on intermediate floor 1F (stationary) -> WrongStop!
+    fix = make_fix(32, 100_000, [40.0, 25.0, 0.0], f1, 1.5, 110, None);
+    fix.baro_altitude_m = Some(0.0);
+    fix.baro_transition_confirmed = true;
+    fix.motion = MotionState::Stationary;
+    let st = trip.on_estimate(&pkg, &fix);
+    assert!(matches!(st.phase, TripPhase::Transition { stage: RideStage::WrongStop, .. }));
+    assert_eq!(st.banner.tone, Tone::Attention);
+    assert!(st.banner.primary.text.contains("1F") && st.banner.primary.text.contains("B1F"), "banner: {}", st.banner.primary.text);
+    assert!(st.cues.iter().any(|c| c.kind == CueKind::WrongStop));
+    assert!(!trip.reroute_needed(), "never reroute during WrongStop/Riding");
+
+    // Cab continues descending to B1F (z = -5.0) -> Alight!
+    fix = make_fix(33, 105_000, [40.0, 25.0, -5.0], b1, 1.5, 310, None);
+    fix.baro_altitude_m = Some(-5.0);
+    fix.baro_transition_confirmed = true;
+    let st = trip.on_estimate(&pkg, &fix);
+    assert!(matches!(st.phase, TripPhase::Transition { stage: RideStage::Alight, .. }));
+    assert!(st.cues.iter().any(|c| c.kind == CueKind::Alight));
+}
+
+#[test]
+fn approach_off_route_triggers_reroute_and_turn_before_connector_keeps_cues() {
+    // Route: (0,0) -> (20,0) -> turn left north -> (20,10) -> escalator up to (20,20,5.0) -> (20,40,5.0).
+    // At x = 5 m, the turn is 15 m away and the escalator is 25 m away.
+    // At x = 14 m, the turn is 6 m away (Imminent!) and the escalator is 16 m away (< approach_m = 20 m)!
+    // B2: Must emit Prepare & Imminent for the turn BEFORE entering Approach for the escalator!
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 20.0, 10.0, LEVEL_1F, "landing");
+    g.node(4, 20.0, 20.0, LEVEL_2F, "landing");
+    g.node(5, 20.0, 40.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g.edge(3, 4, json!({ "connector": "escalator", "step_free": false, "asset_id": "esc-1" }));
+    g.edge(4, 5, json!({}));
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+
+    let guided = guide(&pkg, 1, 5, Profile::Fastest);
+    let turn_step = guided.steps.iter().position(|s| matches!(s.maneuver, knz_core::guidance::Maneuver::TurnLeft)).expect("turn before escalator") as u32;
+    let mut trip = Trip::start(&pkg, guided.clone(), TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+
+    // 1. Walk to x = 10 m (10 m before turn, 20 m before escalator): must be Guiding/Prepare for turn, NOT Approach!
+    let st1 = trip.on_estimate(&pkg, &make_fix(1, 1_000, [10.0, 0.0, 0.0], f1, 1.5, 1, None)).clone();
+    assert!(matches!(st1.phase, TripPhase::Guiding { maneuver, .. } if maneuver == turn_step), "got {:?}", st1.phase);
+    assert!(st1.cues.iter().any(|c| c.kind == CueKind::Prepare && c.step_index == Some(turn_step)));
+
+    // 2. Walk to x = 15 m (5 m before turn, 15 m before escalator): must emit Imminent for turn, NOT skip to Approach!
+    let st2 = trip.on_estimate(&pkg, &make_fix(2, 2_000, [15.0, 0.0, 0.0], f1, 1.5, 1, None)).clone();
+    assert!(matches!(st2.phase, TripPhase::Guiding { maneuver, .. } if maneuver == turn_step), "got {:?}", st2.phase);
+    assert!(st2.cues.iter().any(|c| c.kind == CueKind::Imminent && c.step_index == Some(turn_step)));
+
+    // 3. Pass the turn to (20, 4): now next_decision_step is the escalator -> enters Approach!
+    let st3 = trip.on_estimate(&pkg, &make_fix(3, 3_000, [20.0, 4.0, 0.0], f1, 1.5, 2, None)).clone();
+    assert!(matches!(st3.phase, TripPhase::Transition { stage: RideStage::Approach, .. }), "expected Approach after turn, got {:?}", st3.phase);
+
+    // 4. B2: Walk 30 m sideways during Approach over >= 4 s and >= 6 m moved -> MUST trigger reroute_needed instead of freezing!
+    trip.on_estimate(&pkg, &make_fix(4, 4_000, [50.0, 4.0, 0.0], f1, 1.5, 2, None));
+    trip.on_estimate(&pkg, &make_fix(5, 9_000, [60.0, 4.0, 0.0], f1, 1.5, 2, None));
+    assert!(trip.reroute_needed(), "walking 30 m sideways during Approach must trigger off-route reroute");
+}
+
+#[test]
+fn destination_edge_arrival_guard_blocks_parallel_corridor_and_allows_confirm_arrival() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 30.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 0.0, 4.0, LEVEL_1F, "walk");
+    g.node(4, 30.0, 4.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(1, 3, json!({}));
+    g.edge(3, 4, json!({}));
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 1, 2, Profile::Fastest);
+    let dest_edge_id = pkg.graph().edge(guided.hop_edges[0]).id;
+    let parallel_edge_id = pkg.graph().edges().iter().find(|e| e.id != dest_edge_id && (pkg.graph().node_xyz(e.from)[1] - 4.0).abs() < 0.1).unwrap().id;
+
+    let mut trip = Trip::start(&pkg, guided, TripOptions::default(), 0);
+
+    let parallel_fix = make_fix(1, 1_000, [29.5, 3.8, 0.0], f1, 4.0, 4, Some(parallel_edge_id));
+    let st = trip.on_estimate(&pkg, &parallel_fix);
+    assert!(!matches!(st.phase, TripPhase::Arrived), "parallel corridor 4 m away must NOT trigger premature arrival");
+
+    let on_dest_fix = make_fix(2, 2_000, [28.0, 0.2, 0.0], f1, 2.0, 2, Some(dest_edge_id));
+    let st = trip.on_estimate(&pkg, &on_dest_fix);
+    assert!(matches!(st.phase, TripPhase::Arrived));
+    assert!(st.cues.iter().any(|c| c.kind == CueKind::Arrived));
+
+    let guided2 = guide(&pkg, 1, 2, Profile::Fastest);
+    let mut trip2 = Trip::start(&pkg, guided2, TripOptions::default(), 0);
+    trip2.on_estimate(&pkg, &parallel_fix);
+    assert!(!matches!(trip2.state().phase, TripPhase::Arrived));
+    let confirmed = trip2.command(&pkg, TripCommand::ConfirmArrival, 3_000).unwrap();
+    assert!(matches!(confirmed.phase, TripPhase::Arrived));
+}
+
+#[test]
+fn orient_detects_wrong_way_suppresses_briefly_then_escalates_to_off_route_reroute() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    let (f1, f2) = (levels.index_of("level-1f").unwrap(), levels.index_of("level-2f").unwrap());
+    // 103 -> 203 via esc-1 (130 -> 230, then south to 203).
+    let guided = guide(&pkg, 103, 203, Profile::Fastest);
+    assert_eq!(guided.transitions.len(), 1);
+    let mut trip = Trip::start(&pkg, guided, TripOptions { locale: Locale::En, ..TripOptions::default() }, 0);
+
+    // Enter escalator -> Riding.
+    let mut fix = make_fix(1, 1_000, [60.0, 6.0, 1.0], f1, 1.5, 130, None);
+    fix.baro_altitude_m = Some(1.0);
+    trip.on_estimate(&pkg, &fix);
+    assert!(matches!(trip.state().phase, TripPhase::Transition { stage: RideStage::Riding, .. }));
+
+    // Wild off-route drift during Riding must NEVER request a reroute.
+    for k in 0..8 {
+        let mut drift = make_fix(2 + k, 2_000 + k as i64 * 1_000, [85.0 + k as f32 * 2.0, 10.0, 2.5], f1, 1.5, 130, None);
+        drift.baro_altitude_m = Some(2.5);
+        trip.on_estimate(&pkg, &drift);
+        assert!(!trip.reroute_needed(), "never reroute during Riding");
+    }
+
+    // Alight at 230 (60, 15, 5.0) on 2F -> Alight, then next fix enters Orient.
+    let mut alight_fix = make_fix(20, 10_000, [60.0, 15.0, 5.0], f2, 1.5, 230, None);
+    alight_fix.baro_transition_confirmed = true;
+    trip.on_estimate(&pkg, &alight_fix);
+    assert!(matches!(trip.state().phase, TripPhase::Transition { stage: RideStage::Alight, .. }));
+
+    let orient_start = make_fix(21, 10_500, [60.0, 15.0, 5.0], f2, 1.5, 230, None);
+    trip.on_estimate(&pkg, &orient_start);
+    assert!(matches!(trip.state().phase, TripPhase::Transition { stage: RideStage::Orient, .. }));
+    assert_eq!(trip.nav_view().camera_intent, camera_intent::EXIT_AXIS_UP);
+    assert!(trip.nav_view().exit_axis_deg.is_some());
+
+    // Route goes SOUTH (y: 15 -> 0), traveller walks NORTH (y: 15 -> 20, 5 m wrong way within 2 s)!
+    let mut wrong_fix = make_fix(22, 12_500, [60.0, 20.0, 5.0], f2, 1.5, 230, None);
+    wrong_fix.heading_deg = Some(0.0);
+    wrong_fix.heading_confidence = 0.8;
+    let st = trip.on_estimate(&pkg, &wrong_fix);
+    assert!(matches!(st.phase, TripPhase::Transition { stage: RideStage::Orient, .. }));
+    assert_eq!(st.banner.tone, Tone::Attention);
+    assert_eq!(st.banner.glyph, Glyph::UTurn);
+    assert!(st.cues.iter().any(|c| c.kind == CueKind::WrongWay), "must emit WrongWay within 6 m / 5 s");
+    assert!(!trip.reroute_needed(), "never reroute during initial Orient window");
+
+    // B3: Keep walking wrong-way past orient_distance_m (8 m -> 10 m north at y = 25) -> escalates out of Orient!
+    let mut keep_wrong = make_fix(23, 15_000, [60.0, 25.0, 5.0], f2, 1.5, 230, None);
+    keep_wrong.heading_deg = Some(0.0);
+    keep_wrong.heading_confidence = 0.8;
+    let st_esc = trip.on_estimate(&pkg, &keep_wrong);
+    assert!(!matches!(st_esc.phase, TripPhase::Transition { stage: RideStage::Orient, .. }), "persistent wrong-way must escalate out of Orient");
+
+    // Continuing off-route past 4 s & 6 m now cleanly triggers normal off-route rerouting!
+    trip.on_estimate(&pkg, &make_fix(24, 20_000, [60.0, 34.0, 5.0], f2, 1.5, 230, None));
+    assert!(trip.reroute_needed(), "normal off-route rerouting must take over after Orient escalation");
+}
+
+#[test]
+fn time_and_distance_off_route_hysteresis_rate_limits_and_decline_cooldown() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let mut trip = Trip::start(&pkg, guided, TripOptions { profile: Profile::StepFree, ..TripOptions::default() }, 0);
+
+    // On-route seed at (10, 0).
+    trip.on_estimate(&pkg, &make_fix(1, 1_000, [10.0, 0.0, 0.0], f1, 2.0, 100, None));
+
+    // High-rate off-route fixes for 1 s: must NOT trigger!
+    for k in 0..10 {
+        trip.on_estimate(&pkg, &make_fix(2 + k, 2_000 + k as i64 * 100, [10.0, -15.0, 0.0], f1, 2.0, 100, None));
+        assert!(!trip.reroute_needed(), "10 Hz burst < 4 s must not trigger off-route");
+    }
+
+    // Stationary off-route for 6 s (< 6 m moved): still must NOT trigger!
+    trip.on_estimate(&pkg, &make_fix(20, 8_000, [11.0, -15.0, 0.0], f1, 2.0, 100, None));
+    assert!(!trip.reroute_needed(), "stationary off-route (< 6 m moved) must not trigger");
+
+    // Move >= 6 m while off-route past 4 s -> triggers reroute_needed!
+    trip.on_estimate(&pkg, &make_fix(21, 9_000, [18.0, -15.0, 0.0], f1, 2.0, 100, None));
+    assert!(trip.reroute_needed(), "time >= 4 s AND moved >= 6 m must trigger reroute_needed");
+
+    // Case 1: Cheap detour (same gate, within +20% and +45 s) -> silent auto-reroute.
+    let cheap = guide(&pkg, 101, 241, Profile::StepFree);
+    assert_eq!(trip.evaluate_reroute(&pkg, cheap.clone(), 9_000), RerouteDecision::AppliedSilent);
+    assert!(trip.state().cues.iter().any(|c| c.kind == CueKind::RouteUpdated));
+
+    // Spacing failure (< 8 s after previous silent swap): MUST return Suppressed, NOT escalate to OffRoute warning!
+    let spacing_dec = trip.evaluate_reroute(&pkg, cheap.clone(), 12_000);
+    assert_eq!(spacing_dec, RerouteDecision::Suppressed);
+    assert!(!matches!(trip.state().phase, TripPhase::OffRoute { .. }), "spacing suppression must not enter OffRoute");
+
+    // Case 2: Fare-gate-changing detour after spacing (> 8 s) -> MUST offer explicitly.
+    trip.on_estimate(&pkg, &make_fix(30, 20_000, [10.0, -15.0, 0.0], f1, 2.0, 100, None));
+    trip.on_estimate(&pkg, &make_fix(31, 25_000, [20.0, -15.0, 0.0], f1, 2.0, 100, None));
+    assert!(trip.reroute_needed());
+    let gate_changed = guide(&pkg, 101, 201, Profile::StepFree);
+    match trip.evaluate_reroute(&pkg, gate_changed, 25_000) {
+        RerouteDecision::Offered(offer) => {
+            assert!(offer.fare_gate_change, "fare gate change must force explicit offer");
+            assert!(matches!(trip.state().phase, TripPhase::OffRoute { offer: Some(_) }));
+            assert!(trip.state().cues.iter().any(|c| c.kind == CueKind::OffRoute));
+        }
+        other => panic!("expected explicit Offered, got {other:?}"),
+    }
+
+    // Decline the offer: 20 s cooldown prevents re-offering 5 s later while still off-route!
+    trip.command(&pkg, TripCommand::DeclineReroute, 26_000).unwrap();
+    trip.on_estimate(&pkg, &make_fix(32, 27_000, [10.0, -15.0, 0.0], f1, 2.0, 100, None));
+    trip.on_estimate(&pkg, &make_fix(33, 32_000, [20.0, -15.0, 0.0], f1, 2.0, 100, None));
+    assert!(!trip.reroute_needed(), "DeclineReroute cooldown must suppress re-offer for 20 s");
+
+    // After the 20 s cooldown expires (> 46_000 ms), off-route triggers again cleanly.
+    trip.on_estimate(&pkg, &make_fix(34, 47_000, [10.0, -15.0, 0.0], f1, 2.0, 100, None));
+    trip.on_estimate(&pkg, &make_fix(35, 52_000, [20.0, -15.0, 0.0], f1, 2.0, 100, None));
+    assert!(trip.reroute_needed(), "off-route must trigger again after decline cooldown expires");
+}
+
+#[test]
+fn confidence_fix_position_prompt_clears_on_recovery_and_rate_limit_prompt_persists() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let mut trip = Trip::start(&pkg, guided, TripOptions { profile: Profile::StepFree, ..TripOptions::default() }, 0);
+
+    // Seed High confidence.
+    trip.on_estimate(&pkg, &make_fix(1, 1_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+    assert_eq!(trip.state().confidence, Confidence::High);
+    assert_eq!(trip.state().prompt, None);
+
+    // Drop confidence to Poor (accuracy = 20 m sustained >= 2 s).
+    trip.on_estimate(&pkg, &make_fix(2, 2_000, [6.0, 0.0, 0.0], f1, 20.0, 100, None));
+    trip.on_estimate(&pkg, &make_fix(3, 4_500, [7.0, 0.0, 0.0], f1, 20.0, 100, None));
+    assert_eq!(trip.state().confidence, Confidence::Poor);
+    assert_eq!(trip.state().prompt, Some(Prompt::FixPosition), "Poor confidence should show FixPosition prompt");
+
+    // B4: Recover to High confidence (sustained >= 4 s) -> FixPosition prompt MUST clear!
+    trip.on_estimate(&pkg, &make_fix(4, 5_000, [8.0, 0.0, 0.0], f1, 2.0, 100, None));
+    trip.on_estimate(&pkg, &make_fix(5, 9_500, [9.0, 0.0, 0.0], f1, 2.0, 100, None));
+    assert_eq!(trip.state().confidence, Confidence::High);
+    assert_eq!(trip.state().prompt, None, "confidence-based FixPosition prompt must clear on recovery to High");
+
+    // Deliberate rate-limit ("two swaps in 60 s") FixPosition prompt stays even at High confidence until resolved by Tier 0 fix.
+    let cheap = guide(&pkg, 101, 241, Profile::StepFree);
+    assert_eq!(trip.evaluate_reroute(&pkg, cheap.clone(), 10_000), RerouteDecision::AppliedSilent);
+    assert_eq!(trip.evaluate_reroute(&pkg, cheap.clone(), 20_000), RerouteDecision::AppliedSilent);
+    assert_eq!(trip.evaluate_reroute(&pkg, cheap, 30_000), RerouteDecision::Suppressed);
+    assert_eq!(trip.state().prompt, Some(Prompt::FixPosition), "rate-limit FixPosition prompt must appear");
+
+    // Regular sensor fix keeps the deliberate rate-limit prompt.
+    trip.on_estimate(&pkg, &make_fix(6, 31_000, [10.0, 0.0, 0.0], f1, 2.0, 100, None));
+    assert_eq!(trip.state().prompt, Some(Prompt::FixPosition));
+
+    // Tier 0 anchor/manual pin clears the deliberate rate-limit prompt.
+    let mut manual = make_fix(7, 32_000, [10.0, 0.0, 0.0], f1, 1.5, 100, None);
+    manual.tier = EstimateTier::Manual;
+    trip.on_estimate(&pkg, &manual);
+    assert_eq!(trip.state().prompt, None);
+}
+
+#[test]
+fn blackout_hysteresis_demo_pause_shift_prev_step_reset_and_undo_end() {
+    let pkg = demo();
+    let f1 = pkg.levels().index_of("level-1f").unwrap();
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let mut trip = Trip::start(&pkg, guided.clone(), TripOptions::default(), 0);
+
+    // Very first fix seeds High immediately.
+    trip.on_estimate(&pkg, &make_fix(1, 1_000, [5.0, 0.0, 0.0], f1, 2.0, 100, None));
+    assert_eq!(trip.state().confidence, Confidence::High);
+    assert_eq!(trip.state().mode, NavMode::Live);
+
+    // 20 s blackout -> Confidence::None, Mode::StepThrough, <= 1 cue.
+    let mut blackout_cues = 0usize;
+    for s in 2..=22 {
+        let st = trip.tick(&pkg, s * 1_000);
+        blackout_cues += st.cues.len();
+    }
+    assert_eq!(trip.state().confidence, Confidence::None);
+    assert_eq!(trip.state().mode, NavMode::StepThrough);
+    assert!(blackout_cues <= 1, "at most 1 cue in 20 s blackout, got {blackout_cues}");
+
+    // Polish: subsequent Sensor fix after blackout (had_fix == true) MUST respect up-hysteresis (not jump straight to High on first fix).
+    trip.on_estimate(&pkg, &make_fix(2, 23_000, [6.0, 0.0, 0.0], f1, 2.0, 100, None));
+    assert_eq!(trip.state().confidence, Confidence::None, "upgrade from None after first fix must respect up-hysteresis");
+    trip.on_estimate(&pkg, &make_fix(3, 27_500, [7.0, 0.0, 0.0], f1, 2.0, 100, None));
+    assert_eq!(trip.state().confidence, Confidence::High);
+
+    // End + UndoEnd within 5 s restores previous phase; after 5 s returns UndoExpired.
+    let ended = trip.command(&pkg, TripCommand::End, 30_000).unwrap();
+    assert!(matches!(ended.phase, TripPhase::Ended));
+    assert_eq!(ended.undo_end_until_ms, Some(35_000));
+    let undone = trip.command(&pkg, TripCommand::UndoEnd, 34_500).unwrap();
+    assert!(!matches!(undone.phase, TripPhase::Ended));
+
+    trip.command(&pkg, TripCommand::End, 36_000).unwrap();
+    assert_eq!(trip.command(&pkg, TripCommand::UndoEnd, 41_500).unwrap_err(), NavError::UndoExpired);
+
+    // Polish: Demo pause/resume shifts started_ms by pause duration (no jump ahead!).
+    let mut demo_trip = Trip::start(&pkg, guided.clone(), TripOptions { mode: NavMode::Demo, profile: Profile::StepFree, ..TripOptions::default() }, 0);
+    demo_trip.tick(&pkg, 5_000);
+    let progress_before_pause = demo_trip.progress_m();
+    demo_trip.command(&pkg, TripCommand::Pause, 5_000).unwrap();
+    demo_trip.tick(&pkg, 35_000); // paused for 30 s
+    demo_trip.command(&pkg, TripCommand::Resume, 35_000).unwrap();
+    demo_trip.tick(&pkg, 35_500); // only 0.5 s of active demo after resume
+    assert!(
+        (demo_trip.progress_m() - progress_before_pause).abs() < 3.0,
+        "resuming demo after 30 s pause must not jump ahead: before={progress_before_pause:.1}, after={:.1}",
+        demo_trip.progress_m()
+    );
+
+    // Polish: PrevStep past a completed transition resets completed_transitions so the transition can be re-entered in Live mode.
+    let mut step_trip = Trip::start(&pkg, guided.clone(), TripOptions { mode: NavMode::StepThrough, profile: Profile::StepFree, ..TripOptions::default() }, 0);
+    let tr_step = guided.transitions[0].step_indices[0];
+    // Step forward past the transition (step_index = tr_step + 1), marking completed_transitions[0] = true.
+    for _ in 0..=(tr_step) {
+        step_trip.command(&pkg, TripCommand::NextStep, 1_000).unwrap();
+    }
+    assert_eq!(step_trip.state().step_index as usize, tr_step + 1);
+    // Step backward onto the transition step (and one step before it) so completed_transitions[0] resets to false.
+    step_trip.command(&pkg, TripCommand::PrevStep, 2_000).unwrap();
+    assert!(matches!(step_trip.state().phase, TripPhase::Transition { stage: RideStage::Approach, .. }));
+    step_trip.command(&pkg, TripCommand::PrevStep, 2_500).unwrap();
+    step_trip.command(&pkg, TripCommand::SetOptions { mode: Some(NavMode::Live), locale: None, voice: None, demo_speed: None }, 3_000).unwrap();
+    let approach_fix = make_fix(1, 3_500, [40.0, 15.0, 0.0], f1, 1.5, 105, None);
+    let st_reenter = step_trip.on_estimate(&pkg, &approach_fix);
+    assert!(matches!(st_reenter.phase, TripPhase::Transition { stage: RideStage::Approach, .. }), "transition must re-enter after PrevStep reset");
+}
+
+#[test]
+fn heaviest_nav_state_json_stays_under_2kb() {
+    // 6-storey station with a 6-stop elevator, multi-floor strip, Japanese locale,
+    // Riding + WrongStop + 3 cues simultaneously!
+    let mut g = GraphAuthor::new();
+    let floors_json = json!([
+        { "level_id": "level-b3f", "short_name": "B3F", "ordinal": -3, "z_m": -15.0, "glb_path": "3d/floor_b3f.glb" },
+        { "level_id": "level-b2f", "short_name": "B2F", "ordinal": -2, "z_m": -10.0, "glb_path": "3d/floor_b2f.glb" },
+        { "level_id": "level-b1f", "short_name": "B1F", "ordinal": -1, "z_m": -5.0, "glb_path": "3d/floor_b1f.glb" },
+        { "level_id": "level-1f",  "short_name": "1F",  "ordinal": 1,  "z_m": 0.0, "glb_path": "3d/floor_1f.glb" },
+        { "level_id": "level-2f",  "short_name": "2F",  "ordinal": 2,  "z_m": 5.0, "glb_path": "3d/floor_2f.glb" },
+        { "level_id": "level-3f",  "short_name": "3F",  "ordinal": 3,  "z_m": 10.0, "glb_path": "3d/floor_3f.glb" },
+    ]);
+    g.node(1, 0.0, 0.0, ("level-b3f", -15.0), "walk");
+    g.node(2, 15.0, 0.0, ("level-b3f", -15.0), "landing");
+    g.node(3, 15.0, 0.0, ("level-b2f", -10.0), "landing");
+    g.node(4, 15.0, 0.0, ("level-b1f", -5.0), "landing");
+    g.node(5, 15.0, 0.0, ("level-1f", 0.0), "landing");
+    g.node(6, 15.0, 0.0, ("level-2f", 5.0), "landing");
+    g.node(7, 15.0, 0.0, ("level-3f", 10.0), "landing");
+    g.node(8, 35.0, 0.0, ("level-3f", 10.0), "walk");
+    g.edge(1, 2, json!({}));
+    for (a, b) in [(2, 3), (3, 4), (4, 5), (5, 6), (6, 7)] {
+        g.edge(a, b, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-tower-01", "door_hint": { "entry": "front", "exit": "rear" } }));
+    }
+    g.edge(7, 8, json!({}));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    for (i, path) in ["3d/floor_b3f.glb", "3d/floor_b2f.glb", "3d/floor_3f.glb"].into_iter().enumerate() {
+        fixture.blobs.push((path.to_owned(), knz_core::testkit::fake_glb(128, 20 + i as u8)));
+    }
+    fixture.manifest["floors"] = floors_json;
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    let pkg = open(&fixture);
+    let levels = pkg.levels();
+    let b3 = levels.index_of("level-b3f").unwrap();
+    let f1 = levels.index_of("level-1f").unwrap();
+
+    let guided = guide(&pkg, 1, 8, Profile::StepFree);
+    assert_eq!(guided.transitions.len(), 1);
+    assert_eq!(guided.transitions[0].stop_names(levels), ["B3F", "B2F", "B1F", "1F", "2F", "3F"]);
+
+    let mut trip =
+        Trip::start(&pkg, guided, TripOptions { locale: Locale::Ja, voice: VoiceMode::Full, profile: Profile::StepFree, ..TripOptions::default() }, 0);
+
+    // Enter Riding, then stop at 1F -> WrongStop!
+    let mut ride = make_fix(1, 1_000, [15.0, 0.0, -12.0], b3, 1.5, 2, None);
+    ride.baro_altitude_m = Some(-12.0);
+    ride.motion = MotionState::Riding;
+    trip.on_estimate(&pkg, &ride);
+
+    let mut wrong_stop = make_fix(2, 5_000, [15.0, 0.0, 0.0], f1, 1.5, 5, None);
+    wrong_stop.baro_altitude_m = Some(0.0);
+    wrong_stop.baro_transition_confirmed = true;
+    wrong_stop.motion = MotionState::Stationary;
+    let mut heaviest = trip.on_estimate(&pkg, &wrong_stop).clone();
+    assert!(matches!(heaviest.phase, TripPhase::Transition { stage: RideStage::WrongStop, .. }));
+    assert_eq!(heaviest.transition.as_ref().unwrap().stops.len(), 6);
+    assert_eq!(heaviest.hud.strip.len(), 6, "full 6-floor strip");
+
+    // Pad cues up to 3 worst-case Japanese cues + FixPosition prompt to verify peak budget.
+    while heaviest.cues.len() < 3 {
+        let next_seq = heaviest.cues.last().map_or(1, |c| c.cue_seq + 1);
+        heaviest.cues.push(Cue {
+            cue_seq: next_seq,
+            kind: CueKind::WrongStop,
+            step_index: Some(2),
+            haptic: Some(Haptic::Warning),
+            spoken: Some(BannerText::new("ここは1Fです・3Fまで乗ったまま", Locale::Ja)),
+            voice_level: VoiceLevel::Alerts,
+            expires_at_m: Some(45.0),
+            timestamp_ms: 5_000,
+        });
+    }
+    heaviest.prompt = Some(Prompt::FixPosition);
+    let json_bytes = serde_json::to_string(&heaviest).unwrap().len();
+    assert!(json_bytes <= 2048, "heaviest NavState JSON (Riding+WrongStop+ja+6 stops+full strip+3 cues) is {json_bytes} bytes (> 2048)");
+}
+
+#[test]
+fn cue_seq_monotonicity_cooldown_and_no_reroute_in_riding_or_orient_fuzzed() {
+    let pkg = demo();
+    let levels = pkg.levels();
+    let (b1, f1, f2) = (levels.index_of("level-b1f").unwrap(), levels.index_of("level-1f").unwrap(), levels.index_of("level-2f").unwrap());
+    let guided = guide(&pkg, 100, 241, Profile::StepFree);
+    let mut rng = Rng::new(0xC0DE_5EED);
+
+    for seed in 0..25u64 {
+        let mut trip = Trip::start(&pkg, guided.clone(), TripOptions { profile: Profile::StepFree, ..TripOptions::default() }, 0);
+        let mut last_cue_seq = 0u64;
+        let mut last_non_warning_haptic_ms: Option<i64> = None;
+        let total_m = guided.cumulative_m.last().copied().unwrap_or(100.0);
+        let mut t_ms = 0i64;
+        let mut m = 0.0f64;
+
+        for step in 0..120u64 {
+            t_ms += 250 + (rng.below(900) as i64);
+            m = (m + 0.4 + (rng.below(200) as f64) / 100.0).min(total_m);
+            let idx = guided.cumulative_m.partition_point(|&c| c < m).clamp(1, guided.points.len() - 1);
+            let pt = guided.points[idx];
+            let jitter_x = ((rng.below(100) as f32) - 50.0) * 0.06;
+            let jitter_y = ((rng.below(100) as f32) - 50.0) * 0.06;
+            let lvl = if seed % 5 == 0 && step == 40 {
+                b1
+            } else if pt.xyz[2] > 2.5 {
+                f2
+            } else {
+                f1
+            };
+            let fix = make_fix(step + 1, t_ms, [pt.xyz[0] + jitter_x, pt.xyz[1] + jitter_y, pt.xyz[2]], lvl, 2.5, 0, None);
+            let progress_before = trip.progress_m();
+            let state = trip.on_estimate(&pkg, &fix).clone();
+
+            if matches!(state.phase, TripPhase::Transition { stage: RideStage::Riding | RideStage::WrongStop | RideStage::Orient, .. }) {
+                assert!(!trip.reroute_needed(), "seed {seed} step {step}: reroute_needed in Riding/Orient");
+            }
+            for cue in &state.cues {
+                assert!(cue.cue_seq > last_cue_seq, "cue_seq must strictly increase");
+                last_cue_seq = cue.cue_seq;
+                if let Some(exp) = cue.expires_at_m {
+                    assert!(progress_before <= exp + 5.0, "seed {seed}: emitted stale cue past {exp} m (at {progress_before} m)");
+                }
+                if let Some(h) = cue.haptic {
+                    if !h.is_warning() {
+                        if let Some(prev_t) = last_non_warning_haptic_ms {
+                            assert!(
+                                cue.timestamp_ms - prev_t >= TripConfig::default().haptic_cooldown_ms,
+                                "seed {seed}: non-warning haptics {} ms apart (< 3000 ms)",
+                                cue.timestamp_ms - prev_t
+                            );
+                        }
+                        last_non_warning_haptic_ms = Some(cue.timestamp_ms);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn trip_on_estimate_stays_under_150_us_p99_on_large_synthetic_station() {
+    let pkg = open(&random_station(42, 6, 40, 30));
+    let graph = pkg.graph();
+    let levels = pkg.levels();
+    let mut session = NavSession::new(pkg.clone());
+
+    let mut best_route = None;
+    let mut rng = Rng::new(77);
+    for _ in 0..80 {
+        let a = rng.below(graph.node_count() as u64) as u32;
+        let b = rng.below(graph.node_count() as u64) as u32;
+        if levels.same_floor(graph.node_level(a), graph.node_level(b)) {
+            continue;
+        }
+        if let Ok(RouteOutcome::Route(r)) = session.route(&RouteRequest::new(a, b, Profile::Fastest), NOW_MS) {
+            if best_route.as_ref().is_none_or(|prev: &Route| r.hops.len() > prev.hops.len()) {
+                best_route = Some(r);
+            }
+        }
+    }
+    let route = best_route.expect("multi-floor route on 6-storey grid");
+    let guided = session.guide(&route, &Labels::default());
+    let mut trip = Trip::start(&pkg, guided.clone(), TripOptions::default(), 0);
+
+    let total_m = guided.cumulative_m.last().copied().unwrap_or(100.0);
+    let mut times_us = Vec::with_capacity(200);
+    for k in 0..200u64 {
+        let m = total_m * (k as f64 / 200.0);
+        let idx = guided.cumulative_m.partition_point(|&c| c < m).clamp(1, guided.points.len() - 1);
+        let pt = guided.points[idx];
+        let fix = make_fix(k + 1, (k as i64 + 1) * 500, pt.xyz, pt.level, 2.0, 0, None);
+        let started = Instant::now();
+        let _ = trip.on_estimate(&pkg, &fix);
+        let elapsed_us = started.elapsed().as_secs_f64() * 1e6;
+        if k >= 5 {
+            times_us.push(elapsed_us);
+        }
+    }
+    times_us.sort_by(f64::total_cmp);
+    let p99 = times_us[((times_us.len() - 1) as f64 * 0.99).round() as usize];
+    let limit_us = if cfg!(debug_assertions) { 1_500.0 } else { 150.0 };
+    assert!(p99 <= limit_us, "Trip::on_estimate p99 {p99:.1} us exceeds {limit_us:.0} us (hops={})", route.hops.len());
+}

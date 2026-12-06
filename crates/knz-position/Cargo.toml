@@ -21,6 +21,7 @@ serde_json = "1"
 [dev-dependencies]
 knz-position = { path = ".", features = ["sim"] }
 knz-core = { path = "../knz-core", features = ["testkit"] }
+knz-nav = { path = "../knz-nav" }
 
 [[example]]
 name = "knz_pos_bench"

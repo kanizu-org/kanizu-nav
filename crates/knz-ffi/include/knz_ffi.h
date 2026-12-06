@@ -180,6 +180,23 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.rtt.scan"          {timestamp_ms, ranges: [{id, range_m, range_std_m}]} → {estimate}
  *   "position.estimate"          —                                 → {estimate, stats}  the latest, and counters
  *   "position.reset"             —                                 → {}  forgets the position, keeps the registries
+ *   "position.set_floor"         {level_id, timestamp_ms, pressure_hpa?} → {estimate}  locks floor at current xy
+ *
+ * Active navigation state machine (`knz-nav::Trip`):
+ *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav}
+ *   "nav.state"                  —                                 → {nav}  compact snapshot (<= 2 KB, no step list)
+ *   "nav.tick"                   {now_ms}                          → {nav}  time-driven updates & demo pacing
+ *   "nav.pause"                  {now_ms?}                         → {nav}
+ *   "nav.resume"                 {now_ms?}                         → {nav}
+ *   "nav.end"                    {now_ms?}                         → {nav}  5 s undo_end window
+ *   "nav.undo_end"               {now_ms?}                         → {nav}
+ *   "nav.reroute.accept"         {now_ms?}                         → {nav, guidance?}
+ *   "nav.reroute.decline"        {now_ms?}                         → {nav}
+ *   "nav.step_through.next"      {now_ms?}                         → {nav}
+ *   "nav.step_through.prev"      {now_ms?}                         → {nav}
+ *   "nav.confirm_floor"          {level_id, now_ms?, pressure_hpa?} → {nav}
+ *   "nav.confirm_arrival"        {now_ms?}                         → {nav}
+ *   "nav.set_options"            {mode?, locale?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav, outcome?, guidance?, refusal?}
  *
  * An estimate is null until a position is fixed, else
  *   {fence, seq, timestamp_ms, tier: "manual" | "anchor" | "sensor" | "radio", xyz: [east, north, up],
@@ -189,7 +206,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  * any estimate older than one already shown. An input the engine drops (out of
  * order, faulty) hands back the previous estimate with its old `seq`.
  * While guidance is active, every result that carries a fresh estimate also
- * carries "route_progress", exactly as "track.update" returns it.
+ * carries "route_progress", exactly as "track.update" returns it, and while an
+ * active navigation trip is running also carries "nav".
  * Error codes: "unknown_node", "unknown_level", "unknown_poi", "unknown_anchor",
  * "no_node_nearby", "position_unknown", "step_out_of_range", "no_active_route",
  * "invalid_request".

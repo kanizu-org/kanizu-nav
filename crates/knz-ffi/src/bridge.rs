@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use knz_core::package::levels::LevelIdx;
 use knz_core::routing::{Fence, Route};
+pub use knz_nav::NavView;
 use knz_position::{PositionEstimate, Tier};
 
 /// The part of a [`PositionEstimate`] a map draws.
@@ -50,6 +51,9 @@ pub struct MapBridgeState {
     /// Metres walked along `route`.
     pub route_progress_m: f32,
     pub estimate: Option<BridgeEstimate>,
+    /// Lock-free `Copy` view of the active navigation trip (`G1`), ready for the
+    /// camera director and renderer without taking the session lock.
+    pub nav: Option<NavView>,
     /// Canonical ids of the assets out of service: server outages first, then the traveller's own blocks.
     pub blocked_assets: Arc<[Box<str>]>,
 }
@@ -60,7 +64,15 @@ pub struct MapBridge(Arc<RwLock<MapBridgeState>>);
 
 impl MapBridge {
     pub(crate) fn new(fence: Fence) -> Self {
-        Self(Arc::new(RwLock::new(MapBridgeState { revision: 0, fence, route: None, route_progress_m: 0.0, estimate: None, blocked_assets: Arc::from([]) })))
+        Self(Arc::new(RwLock::new(MapBridgeState {
+            revision: 0,
+            fence,
+            route: None,
+            route_progress_m: 0.0,
+            estimate: None,
+            nav: None,
+            blocked_assets: Arc::from([]),
+        })))
     }
 
     /// The current state. Hold the guard only to copy out of it.
@@ -86,6 +98,7 @@ impl MapBridge {
             && state.fence == next.fence
             && state.route_progress_m == next.route_progress_m
             && state.estimate == next.estimate
+            && state.nav == next.nav
             && Arc::ptr_eq(&state.blocked_assets, &next.blocked_assets);
         next.revision = state.revision + u64::from(!unchanged);
         *state = next;

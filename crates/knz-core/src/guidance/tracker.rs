@@ -74,23 +74,58 @@ pub struct Progress {
 
 /// Two candidate matches this close in lateral distance count as tied.
 const TIE_M: f32 = 1e-3;
+/// Forward window (metres) scanned around the last matched segment before falling back to a full scan.
+const LOCAL_WINDOW_AHEAD_M: f64 = 60.0;
+/// Minimum segment count searched on each side of the last matched segment.
+const LOCAL_WINDOW_MIN_SEGS: usize = 16;
+
+/// Accurate step-summed remaining duration: sums `Step.duration_s` across all
+/// remaining steps and interpolates only the step currently in progress, so
+/// fixed waits (e.g. a 30 s elevator call) are never smeared across walking legs.
+pub fn remaining_duration_s(route: &GuidedRoute, step_index: usize, progress_m: f64) -> f64 {
+    let Some(cur) = route.steps.get(step_index) else {
+        return 0.0;
+    };
+    let cur_rem = if cur.distance_m > 1e-6 {
+        let frac = ((cur.cumulative_m - progress_m) / cur.distance_m).clamp(0.0, 1.0);
+        cur.duration_s * frac
+    } else if progress_m + 1e-6 < cur.cumulative_m {
+        cur.duration_s
+    } else {
+        0.0
+    };
+    let tail: f64 = route.steps[step_index + 1..].iter().map(|s| s.duration_s).sum();
+    (cur_rem + tail).max(0.0)
+}
+
+#[derive(Clone, Copy)]
+struct SegmentHit {
+    distance: f32,
+    level_match: bool,
+    along: f64,
+    matched: [f32; 3],
+    seg: usize,
+}
 
 #[derive(Debug, Clone)]
 pub struct RouteTracker {
     config: TrackerConfig,
     progress_m: f64,
     off_route_streak: u32,
+    /// Last matched polyline segment index (`1..route.points.len()`), for O(1) local windowing.
+    last_seg: Option<usize>,
 }
 
 impl RouteTracker {
     pub fn new(config: TrackerConfig) -> Self {
-        Self { config, progress_m: 0.0, off_route_streak: 0 }
+        Self { config, progress_m: 0.0, off_route_streak: 0, last_seg: None }
     }
 
     /// Forgets all progress; call when a new route replaces the active one.
     pub fn reset(&mut self) {
         self.progress_m = 0.0;
         self.off_route_streak = 0;
+        self.last_seg = None;
     }
 
     /// Metres walked along the route as of the last [`update`](Self::update);
@@ -99,16 +134,23 @@ impl RouteTracker {
         self.progress_m
     }
 
-    pub fn update(&mut self, route: &GuidedRoute, levels: &Levels, fix: Observation) -> Progress {
-        let total_m = route.cumulative_m.last().copied().unwrap_or(0.0);
-        let floor_matches = |level: LevelIdx| fix.level.is_none_or(|observed| levels.same_floor(observed, level));
+    /// Polyline segment index (`1..route.points.len()`) matched by the last on-route fix.
+    pub fn matched_segment(&self) -> Option<usize> {
+        self.last_seg
+    }
 
-        // Closest point over all segments on the observed floor, ahead of
-        // (or just behind) the last matched position.
+    pub fn set_progress(&mut self, progress_m: f64, last_seg: Option<usize>) {
+        self.progress_m = progress_m.max(0.0);
+        self.off_route_streak = 0;
+        self.last_seg = last_seg;
+    }
+
+    fn scan_range(route: &GuidedRoute, levels: &Levels, fix: Observation, min_along: f64, range: std::ops::RangeInclusive<usize>) -> (Option<SegmentHit>, f32) {
+        let floor_matches = |level: LevelIdx| fix.level.is_none_or(|observed| levels.same_floor(observed, level));
         let on_floor = |level: LevelIdx| fix.level.is_some_and(|observed| levels.same_floor(observed, level));
-        let mut best: Option<(f32, bool, f64, [f32; 3])> = None;
+        let mut best: Option<SegmentHit> = None;
         let mut best_any_floor = f32::INFINITY;
-        for i in 1..route.points.len() {
+        for i in range {
             let (p, q) = (route.points[i - 1], route.points[i]);
             let (ax, ay) = (p.xyz[0], p.xyz[1]);
             let (dx, dy) = (q.xyz[0] - ax, q.xyz[1] - ay);
@@ -127,28 +169,70 @@ impl RouteTracker {
             best_any_floor = best_any_floor.min(distance);
 
             let along = route.cumulative_m[i - 1] + (route.cumulative_m[i] - route.cumulative_m[i - 1]) * f64::from(t);
-            if !(floor_matches(p.level) || floor_matches(q.level)) || along < self.progress_m - self.config.backtrack_m {
+            if !(floor_matches(p.level) || floor_matches(q.level)) || along < min_along {
                 continue;
             }
             // Passes stacked over each other tie on distance; the one whose
             // matched end is on the observed storey is where the traveller is.
             let level_match = on_floor(if t < 0.5 { p.level } else { q.level });
-            let better = |(d, m, ..): (f32, bool, f64, [f32; 3])| if (distance - d).abs() <= TIE_M && level_match != m { level_match } else { distance < d };
+            let better = |prev: SegmentHit| {
+                if (distance - prev.distance).abs() <= TIE_M && level_match != prev.level_match {
+                    level_match
+                } else {
+                    distance < prev.distance
+                }
+            };
             if best.is_none_or(better) {
-                best = Some((distance, level_match, along, matched));
+                best = Some(SegmentHit { distance, level_match, along, matched, seg: i });
             }
         }
+        (best, best_any_floor)
+    }
 
+    pub fn update(&mut self, route: &GuidedRoute, levels: &Levels, fix: Observation) -> Progress {
+        let total_m = route.cumulative_m.last().copied().unwrap_or(0.0);
         let tolerance = self.config.off_route_m.max(fix.accuracy_m.unwrap_or(0.0) * self.config.accuracy_factor);
+        let min_along = self.progress_m - self.config.backtrack_m;
+        let last_idx = route.points.len().saturating_sub(1);
+
+        let (best, best_any_floor) = if last_idx == 0 {
+            (None, f32::INFINITY)
+        } else if let Some(seg) = self.last_seg.filter(|&s| s >= 1 && s <= last_idx) {
+            let anchor_m = route.cumulative_m[seg];
+            let back_m = self.config.backtrack_m.max(20.0);
+            let mut lo = seg;
+            while lo > 1 && (seg - lo < LOCAL_WINDOW_MIN_SEGS || anchor_m - route.cumulative_m[lo - 1] <= back_m) {
+                lo -= 1;
+            }
+            let mut hi = seg;
+            while hi < last_idx && (hi - seg < LOCAL_WINDOW_MIN_SEGS || route.cumulative_m[hi] - anchor_m <= LOCAL_WINDOW_AHEAD_M) {
+                hi += 1;
+            }
+            let (local_best, local_any) = Self::scan_range(route, levels, fix, min_along, lo..=hi);
+            if local_best.is_some_and(|hit| hit.distance <= tolerance) || (lo == 1 && hi == last_idx) {
+                (local_best, local_any)
+            } else {
+                Self::scan_range(route, levels, fix, min_along, 1..=last_idx)
+            }
+        } else {
+            Self::scan_range(route, levels, fix, min_along, 1..=last_idx)
+        };
+
         let wrong_floor = best.is_none() && best_any_floor.is_finite();
-        let (distance, _, along, matched) = best.unwrap_or_else(|| {
-            let start = route.points.first().map_or([0.0; 3], |p| p.xyz);
-            (f32::INFINITY, false, self.progress_m, start)
-        });
+        let (distance, along, matched, matched_seg) = best.map_or_else(
+            || {
+                let start = route.points.first().map_or([0.0; 3], |p| p.xyz);
+                (f32::INFINITY, self.progress_m, start, 0)
+            },
+            |hit| (hit.distance, hit.along, hit.matched, hit.seg),
+        );
         let on_route = distance <= tolerance;
         if on_route {
             self.progress_m = along;
             self.off_route_streak = 0;
+            if matched_seg > 0 {
+                self.last_seg = Some(matched_seg);
+            }
         } else {
             self.off_route_streak += 1;
         }
@@ -167,7 +251,7 @@ impl RouteTracker {
 
         // The step in progress is the first one not yet completed.
         let step_index = route.steps.iter().position(|s| s.cumulative_m > progress_m + 1e-6).unwrap_or(route.steps.len().saturating_sub(1));
-        let remaining_s = if total_m > 0.0 { route.summary.duration_s * remaining_m / total_m } else { 0.0 };
+        let remaining_s = remaining_duration_s(route, step_index, progress_m);
         Progress {
             state,
             matched_xyz: matched,

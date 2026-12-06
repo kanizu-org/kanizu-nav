@@ -58,6 +58,14 @@ struct ScrubCall {
     timestamp_ms: i64,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetFloorCall {
+    level_id: String,
+    timestamp_ms: i64,
+    pressure_hpa: Option<f32>,
+}
+
 /// One batch of sensor input, applied in timestamp order.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +140,11 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             let mut out = estimate_json(nav, &mut guidance, Some(estimate), prev_seq);
             out["anchor"] = to_value(&anchor);
             out
+        }
+        "position.set_floor" => {
+            let call: SetFloorCall = parse(payload)?;
+            let estimate = engine.set_floor(mask, &call.level_id, call.timestamp_ms, call.pressure_hpa)?;
+            estimate_json(nav, &mut guidance, Some(estimate), prev_seq)
         }
         "position.scrub" => {
             let call: ScrubCall = parse(payload)?;

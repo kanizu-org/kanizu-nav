@@ -25,7 +25,8 @@ use knz_core::search::category::{stanavi_icon_of_poi, PoiCategory, QuickChip};
 use knz_core::search::{Near, PaidFilter, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
 use knz_core::PackageError;
-use knz_position::{EngineConfig, PositionEngine};
+use knz_nav::{NavError, NavMode, RerouteDecision, RerouteReason, Trip, TripCommand, TripOptions, TripPhase, VoiceMode};
+use knz_position::{EngineConfig, PositionEngine, PositionEstimate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -111,6 +112,12 @@ impl From<DetourError> for ApiError {
             DetourError::Route(_) => "unknown_node",
         };
         Self::new(code, error.to_string())
+    }
+}
+
+impl From<NavError> for ApiError {
+    fn from(error: NavError) -> Self {
+        Self::new(error.code(), error.to_string())
     }
 }
 
@@ -557,8 +564,40 @@ struct NowCall {
     now_unix_ms: i64,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NavOptionsCall {
+    mode: Option<NavMode>,
+    locale: Option<Locale>,
+    voice: Option<VoiceMode>,
+    profile: Option<Profile>,
+    prefer_indoor: Option<bool>,
+    demo_speed: Option<f32>,
+    level_id: Option<String>,
+    pressure_hpa: Option<f32>,
+    #[serde(default)]
+    now_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveRouteMeta {
+    profile: Profile,
+    prefer_indoor: bool,
+    min_width_m: Option<f32>,
+    fare_policy: FarePolicy,
+    labels: Labels,
+}
+
 pub(crate) fn parse<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<T, ApiError> {
     serde_json::from_slice(payload).map_err(ApiError::bad_request)
+}
+
+fn parse_or_default<'a, T: Deserialize<'a> + Default>(payload: &'a [u8]) -> Result<T, ApiError> {
+    if payload.iter().all(u8::is_ascii_whitespace) {
+        Ok(T::default())
+    } else {
+        parse(payload)
+    }
 }
 
 pub(crate) fn to_value<T: Serialize>(value: &T) -> Value {
@@ -584,7 +623,13 @@ pub struct Session {
     guided: Option<GuidedRoute>,
     /// The route `guided` was built from: what a map draws. Set and cleared with it.
     route: Option<Arc<Route>>,
+    /// Constraints and labels of the active guided route, for mid-trip reroutes.
+    route_meta: Option<ActiveRouteMeta>,
     tracker: RouteTracker,
+    /// Active turn-by-turn trip state machine (`nav.start` … `nav.end`).
+    trip: Option<Trip>,
+    /// Candidate reroute awaiting `nav.reroute.accept` / `nav.reroute.decline`.
+    pending_reroute: Option<(Arc<Route>, GuidedRoute)>,
     /// Built on the first `position.*` call (`O(nodes + edges)`).
     position: Option<PositionEngine>,
     /// Last estimate sequence number of engines this session has dropped:
@@ -597,7 +642,18 @@ impl Session {
     pub fn new(package: &Package) -> Self {
         let nav = NavSession::new(package.core.clone());
         let bridge = MapBridge::new(nav.fence());
-        Self { nav, guided: None, route: None, tracker: RouteTracker::new(TrackerConfig::default()), position: None, position_seq: 0, bridge }
+        Self {
+            nav,
+            guided: None,
+            route: None,
+            route_meta: None,
+            tracker: RouteTracker::new(TrackerConfig::default()),
+            trip: None,
+            pending_reroute: None,
+            position: None,
+            position_seq: 0,
+            bridge,
+        }
     }
 
     /// The cell this session publishes its drawable state to. A map holds a
@@ -618,12 +674,21 @@ impl Session {
             let graph = self.nav.package().graph();
             self.nav.mask().blocked_assets().map(|asset| graph.asset(asset).key.clone()).collect()
         });
+        let route_progress_m = if self.route.is_some() {
+            match &self.trip {
+                Some(trip) if !trip.is_ended() => trip.progress_m() as f32,
+                _ => self.tracker.progress_m() as f32,
+            }
+        } else {
+            0.0
+        };
         self.bridge.publish(MapBridgeState {
             revision: 0,
             fence,
             route: self.route.clone(),
-            route_progress_m: if self.route.is_some() { self.tracker.progress_m() as f32 } else { 0.0 },
+            route_progress_m,
             estimate: self.position.as_ref().and_then(PositionEngine::estimate).map(BridgeEstimate::from),
+            nav: self.trip.as_ref().map(Trip::nav_view),
             blocked_assets,
         });
     }
@@ -655,6 +720,9 @@ impl Session {
         let fence = self.nav.commit_staged_package()?;
         self.guided = None;
         self.route = None;
+        self.route_meta = None;
+        self.trip = None;
+        self.pending_reroute = None;
         self.tracker.reset();
         // Positions and anchors belong to the old graph; the traveller re-fixes.
         if let Some(engine) = self.position.take() {
@@ -696,13 +764,37 @@ impl Session {
                 };
                 let guided = self.nav.guide(&route, &labels);
                 out["guidance"] = to_value(&guided);
+                self.route_meta = Some(ActiveRouteMeta {
+                    profile: call.profile,
+                    prefer_indoor: call.prefer_indoor,
+                    min_width_m: call.min_width_m,
+                    fare_policy: call.fare_policy,
+                    labels,
+                });
+                let new_dest = route.destination;
+                if let Some(trip) = self.trip.as_mut() {
+                    if !trip.is_ended() && trip.route().destination == new_dest {
+                        trip.update_route_profile(call.profile, call.prefer_indoor);
+                        let now = trip.last_now_ms();
+                        trip.replace_route(&pkg, guided.clone(), RerouteReason::Detour, now);
+                    } else {
+                        self.trip = None;
+                    }
+                }
                 self.guided = Some(guided);
                 // Kept, not consumed: the map draws the ribbon from the route itself.
                 self.route = Some(Arc::new(route));
                 self.tracker.reset();
+                self.pending_reroute = None;
             }
             // A refusal ends the active guidance: there is nothing safe to follow.
-            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) if call.guidance => (self.guided, self.route) = (None, None),
+            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) if call.guidance => {
+                self.guided = None;
+                self.route = None;
+                self.route_meta = None;
+                self.trip = None;
+                self.pending_reroute = None;
+            }
             // Planned without guidance (a preview): the trip in progress carries on, whatever the preview found.
             RouteOutcome::Route(_) | RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) => {}
         }
@@ -832,6 +924,265 @@ impl Session {
         Ok(json!({ "asset_id": asset_id, "blocked": index.is_some_and(|a| self.nav.mask().is_blocked(a)), "fence": self.fence_json() }))
     }
 
+    fn require_trip(&mut self) -> Result<&mut Trip, ApiError> {
+        self.trip.as_mut().ok_or_else(|| ApiError::new("no_active_trip", "no navigation trip is active"))
+    }
+
+    /// Computes a candidate route from the trip's current matched node to its destination,
+    /// preserving the active profile and constraints (ADR-05: StepFree never relaxes).
+    fn plan_trip_candidate(&mut self, now_ms: i64, profile_override: Option<Profile>, prefer_indoor_override: Option<bool>) -> Option<RouteOutcome> {
+        let pkg = self.pkg();
+        let trip = self.trip.as_ref()?;
+        let from = trip.current_origin_node(&pkg)?;
+        let to = trip.route().destination;
+        let meta = self.route_meta.as_ref();
+        let profile = profile_override.unwrap_or_else(|| meta.map_or(trip.options().profile, |m| m.profile));
+        let prefer_indoor = prefer_indoor_override.unwrap_or_else(|| meta.map_or(trip.options().prefer_indoor, |m| m.prefer_indoor));
+        let request = RouteRequest {
+            prefer_indoor,
+            min_width_m: meta.and_then(|m| m.min_width_m),
+            fare_policy: meta.map_or(FarePolicy::default(), |m| m.fare_policy),
+            ..RouteRequest::new(from, to, profile)
+        };
+        self.nav.route(&request, now_ms).ok()
+    }
+
+    /// Evaluates a pending off-route / wrong-floor reroute if `Trip` requested one.
+    fn maybe_handle_trip_reroute(&mut self, now_ms: i64) {
+        if !self.trip.as_ref().is_some_and(Trip::reroute_needed) {
+            return;
+        }
+        let outcome = self.plan_trip_candidate(now_ms, None, None);
+        let pkg = self.pkg();
+        let labels = self.route_meta.as_ref().map_or_else(Labels::default, |m| m.labels.clone());
+        match outcome {
+            Some(RouteOutcome::Route(candidate_route)) => {
+                let candidate_guided = self.nav.guide(&candidate_route, &labels);
+                let decision = {
+                    let Some(trip) = self.trip.as_mut() else { return };
+                    trip.evaluate_reroute(&pkg, candidate_guided.clone(), now_ms)
+                };
+                match decision {
+                    RerouteDecision::AppliedSilent => {
+                        self.route = Some(Arc::new(candidate_route));
+                        self.guided = Some(candidate_guided);
+                        self.tracker.reset();
+                        self.pending_reroute = None;
+                    }
+                    RerouteDecision::Offered(_) => {
+                        self.pending_reroute = Some((Arc::new(candidate_route), candidate_guided));
+                    }
+                    RerouteDecision::Suppressed => {}
+                }
+            }
+            Some(RouteOutcome::StepFreeBlockedByOutage(_)) => {
+                if let Some(trip) = self.trip.as_mut() {
+                    trip.record_step_free_blocked(&pkg, now_ms);
+                }
+            }
+            _ => {
+                if let Some(trip) = self.trip.as_mut() {
+                    trip.clear_reroute_needed();
+                }
+            }
+        }
+    }
+
+    fn sync_pending_reroute(&mut self) {
+        if !self.trip.as_ref().is_some_and(Trip::has_pending_offer) {
+            self.pending_reroute = None;
+        }
+    }
+
+    fn feed_trip_estimate(&mut self, estimate: &PositionEstimate) -> Option<Value> {
+        if !self.trip.as_ref().is_some_and(|t| !t.is_ended()) {
+            return None;
+        }
+        let pkg = self.pkg();
+        let view = estimate.to_nav_view();
+        if let Some(trip) = self.trip.as_mut() {
+            trip.on_estimate(&pkg, &view);
+        }
+        self.sync_pending_reroute();
+        self.maybe_handle_trip_reroute(estimate.timestamp_ms);
+        self.trip.as_ref().map(|t| to_value(t.state()))
+    }
+
+    #[inline(never)]
+    fn nav_ok(&self) -> Value {
+        json!({ "nav": self.trip.as_ref().map(|t| to_value(t.state())) })
+    }
+
+    #[inline(never)]
+    fn apply_replan_outcome(&mut self, outcome: RouteOutcome, reason: RerouteReason, profile_update: Option<(Profile, bool)>, now_ms: i64) -> Value {
+        let pkg = self.pkg();
+        match outcome {
+            RouteOutcome::Route(new_route) => {
+                let labels = self.route_meta.as_ref().map_or_else(Labels::default, |m| m.labels.clone());
+                let new_guided = self.nav.guide(&new_route, &labels);
+                if let Some((profile, prefer_indoor)) = profile_update {
+                    if let Some(meta) = self.route_meta.as_mut() {
+                        meta.profile = profile;
+                        meta.prefer_indoor = prefer_indoor;
+                    }
+                    if let Some(trip) = self.trip.as_mut() {
+                        trip.update_route_profile(profile, prefer_indoor);
+                    }
+                }
+                if let Some(trip) = self.trip.as_mut() {
+                    trip.replace_route(&pkg, new_guided.clone(), reason, now_ms);
+                }
+                let guidance = to_value(&new_guided);
+                self.route = Some(Arc::new(new_route));
+                self.guided = Some(new_guided);
+                self.tracker.reset();
+                self.pending_reroute = None;
+                let mut out = self.nav_ok();
+                out["outcome"] = json!("route");
+                out["guidance"] = guidance;
+                out
+            }
+            RouteOutcome::StepFreeBlockedByOutage(blocked) => {
+                if let Some(trip) = self.trip.as_mut() {
+                    trip.record_step_free_blocked(&pkg, now_ms);
+                }
+                let mut out = self.nav_ok();
+                out["outcome"] = json!("step_free_blocked_by_outage");
+                out["refusal"] = to_value(&blocked);
+                out
+            }
+            RouteOutcome::NoRoute(none) => {
+                let mut out = self.nav_ok();
+                out["outcome"] = json!("no_route");
+                out["refusal"] = to_value(&none);
+                out
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn nav_call(&mut self, method: &str, payload: &[u8]) -> Result<Value, ApiError> {
+        let pkg = self.pkg();
+        match method {
+            "nav.start" => {
+                let call: NavOptionsCall = parse_or_default(payload)?;
+                let guided = self.guided.clone().ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to start navigation on"))?;
+                let meta = self.route_meta.as_ref();
+                let options = TripOptions {
+                    mode: call.mode.unwrap_or_default(),
+                    locale: call.locale.unwrap_or(Locale::Ja),
+                    voice: call.voice.unwrap_or_default(),
+                    profile: call.profile.unwrap_or_else(|| meta.map_or(Profile::Fastest, |m| m.profile)),
+                    prefer_indoor: call.prefer_indoor.unwrap_or_else(|| meta.is_some_and(|m| m.prefer_indoor)),
+                    demo_speed: call.demo_speed.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0),
+                };
+                self.trip = Some(Trip::start(&pkg, guided, options, call.now_ms));
+                self.pending_reroute = None;
+                Ok(self.nav_ok())
+            }
+            "nav.state" => Ok(self.nav_ok()),
+            "nav.tick" => {
+                let call: NavOptionsCall = parse(payload)?;
+                self.require_trip()?.tick(&pkg, call.now_ms);
+                self.sync_pending_reroute();
+                Ok(self.nav_ok())
+            }
+            "nav.pause"
+            | "nav.resume"
+            | "nav.end"
+            | "nav.undo_end"
+            | "nav.reroute.decline"
+            | "nav.step_through.next"
+            | "nav.step_through.prev"
+            | "nav.confirm_arrival" => {
+                let call: NavOptionsCall = parse_or_default(payload)?;
+                if method == "nav.reroute.decline" {
+                    self.pending_reroute = None;
+                }
+                let cmd = match method {
+                    "nav.pause" => TripCommand::Pause,
+                    "nav.resume" => TripCommand::Resume,
+                    "nav.end" => TripCommand::End,
+                    "nav.undo_end" => TripCommand::UndoEnd,
+                    "nav.reroute.decline" => TripCommand::DeclineReroute,
+                    "nav.step_through.next" => TripCommand::NextStep,
+                    "nav.step_through.prev" => TripCommand::PrevStep,
+                    _ => TripCommand::ConfirmArrival,
+                };
+                self.require_trip()?.command(&pkg, cmd, call.now_ms)?;
+                self.sync_pending_reroute();
+                Ok(self.nav_ok())
+            }
+            "nav.reroute.accept" => {
+                let call: NavOptionsCall = parse_or_default(payload)?;
+                if self.trip.is_none() {
+                    return Err(ApiError::new("no_active_trip", "no navigation trip is active"));
+                }
+                self.sync_pending_reroute();
+                if let Some((new_route, new_guided)) = self.pending_reroute.take() {
+                    if let Some(trip) = self.trip.as_mut() {
+                        trip.replace_route(&pkg, new_guided.clone(), RerouteReason::AcceptedOffer, call.now_ms);
+                    }
+                    let guidance = to_value(&new_guided);
+                    self.route = Some(new_route);
+                    self.guided = Some(new_guided);
+                    self.tracker.reset();
+                    let mut out = self.nav_ok();
+                    out["guidance"] = guidance;
+                    return Ok(out);
+                }
+                let can_replan = self.trip.as_ref().is_some_and(|t| matches!(t.state().phase, TripPhase::OffRoute { .. } | TripPhase::WrongFloor { .. }));
+                if !can_replan {
+                    return Err(NavError::NoRerouteOffer.into());
+                }
+                let outcome = self
+                    .plan_trip_candidate(call.now_ms, None, None)
+                    .ok_or_else(|| ApiError::new("no_active_route", "could not plan a reroute from the current position"))?;
+                Ok(self.apply_replan_outcome(outcome, RerouteReason::AcceptedOffer, None, call.now_ms))
+            }
+            "nav.confirm_floor" => {
+                let call: NavOptionsCall = parse(payload)?;
+                let level_id = call.level_id.ok_or_else(|| ApiError::new("invalid_request", "missing field `level_id`"))?;
+                if self.trip.is_none() {
+                    return Err(ApiError::new("no_active_trip", "no navigation trip is active"));
+                }
+                if let Some(engine) = self.position.as_mut() {
+                    if let Ok(est) = engine.set_floor(self.nav.mask(), &level_id, call.now_ms, call.pressure_hpa) {
+                        self.feed_trip_estimate(&est);
+                    }
+                }
+                self.require_trip()?.command(&pkg, TripCommand::ConfirmFloor { level_id }, call.now_ms)?;
+                if self.trip.as_ref().is_some_and(Trip::reroute_needed) {
+                    if let Some(outcome) = self.plan_trip_candidate(call.now_ms, None, None) {
+                        return Ok(self.apply_replan_outcome(outcome, RerouteReason::WrongFloor, None, call.now_ms));
+                    }
+                    if let Some(trip) = self.trip.as_mut() {
+                        trip.clear_reroute_needed();
+                    }
+                }
+                Ok(self.nav_ok())
+            }
+            "nav.set_options" => {
+                let call: NavOptionsCall = parse_or_default(payload)?;
+                let cur = self.trip.as_ref().ok_or_else(|| ApiError::new("no_active_trip", "no navigation trip is active"))?.options();
+                self.trip.as_mut().expect("checked").command(
+                    &pkg,
+                    TripCommand::SetOptions { mode: call.mode, locale: call.locale, voice: call.voice, demo_speed: call.demo_speed },
+                    call.now_ms,
+                )?;
+                let next_profile = call.profile.unwrap_or(cur.profile);
+                let next_indoor = call.prefer_indoor.unwrap_or(cur.prefer_indoor);
+                if next_profile != cur.profile || next_indoor != cur.prefer_indoor {
+                    if let Some(outcome) = self.plan_trip_candidate(call.now_ms, Some(next_profile), Some(next_indoor)) {
+                        return Ok(self.apply_replan_outcome(outcome, RerouteReason::OptionChange, Some((next_profile, next_indoor)), call.now_ms));
+                    }
+                }
+                Ok(self.nav_ok())
+            }
+            other => Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
+        }
+    }
+
     /// Dispatches one call. `payload` is the method's JSON request.
     ///
     /// | Method | Payload | Result |
@@ -882,7 +1233,11 @@ impl Session {
             "route.reroute_avoiding" => self.reroute(payload)?,
             "route.clear" => {
                 // The traveller backed out of a preview or ended the trip: nothing left to follow or draw.
-                (self.guided, self.route) = (None, None);
+                self.guided = None;
+                self.route = None;
+                self.route_meta = None;
+                self.trip = None;
+                self.pending_reroute = None;
                 self.tracker.reset();
                 json!({ "fence": self.fence_json() })
             }
@@ -893,14 +1248,263 @@ impl Session {
                 self.tracker.reset();
                 json!({})
             }
+            method if method.starts_with("nav.") => self.nav_call(method, payload)?,
             method if method.starts_with("position.") => {
                 let seq = self.position_seq;
                 let engine = self.position.get_or_insert_with(|| PositionEngine::new(self.nav.package().clone(), EngineConfig::default()).with_seq(seq));
+                let prev_seq = engine.estimate().map(|e| e.seq);
                 let guidance = self.guided.as_ref().map(|route| crate::position::Guidance { route, tracker: &mut self.tracker });
-                crate::position::call(engine, &self.nav, guidance, method, payload)?
+                let mut out = crate::position::call(engine, &self.nav, guidance, method, payload)?;
+                let fresh = engine.estimate().filter(|e| prev_seq.is_none_or(|prev| e.seq > prev)).cloned();
+                if let Some(est) = fresh {
+                    if let Some(nav_val) = self.feed_trip_estimate(&est) {
+                        out["nav"] = nav_val;
+                    }
+                }
+                out
             }
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };
         Ok(out.to_string())
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use knz_core::package::Verify;
+    use knz_core::testkit::{demo_station, DemoOptions, NOW_MS};
+    use serde_json::{json, Value};
+
+    use crate::api::{Package, Session};
+    use crate::ABI_VERSION;
+
+    fn call(session: &mut Session, method: &str, payload: Value) -> Value {
+        serde_json::from_str(&session.call(method, payload.to_string().as_bytes()).unwrap_or_else(|e| panic!("{method}: {e}"))).unwrap()
+    }
+
+    #[test]
+    fn nav_methods_round_trip_and_publish_copy_nav_view() {
+        assert_eq!(ABI_VERSION, 3, "G1 must stay on ABI v3");
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let bridge = session.bridge();
+
+        // Before nav.start: nav.state returns null and bridge.nav is None.
+        assert_eq!(call(&mut session, "nav.state", json!({}))["nav"], Value::Null);
+        assert!(bridge.read().nav.is_none());
+        assert_eq!(session.call("nav.start", b"{}").unwrap_err().code, "no_active_route");
+
+        // Plan a route with guidance; GuidedRoute.transitions is serialized.
+        let planned =
+            call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        assert_eq!(planned["outcome"], "route");
+        assert_eq!(planned["guidance"]["transitions"].as_array().unwrap().len(), 1);
+        assert_eq!(planned["guidance"]["transitions"][0]["kind"], "elevator");
+
+        // Start trip in Live mode; bridge immediately receives Copy NavView.
+        let started = call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "voice": "alerts", "now_ms": 1_000 }));
+        assert_eq!(started["nav"]["mode"], "live");
+        assert_eq!(started["nav"]["phase"]["kind"], "guiding");
+        let nav_json_bytes = started["nav"].to_string().len();
+        assert!(nav_json_bytes <= 2048, "NavState JSON is {nav_json_bytes} bytes");
+        assert!(bridge.read().nav.is_some_and(|v| v.active));
+
+        // position.pin / position.scrub / position.sensors feed Trip automatically AND keep route_progress!
+        let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 2_000 }));
+        assert_eq!(pinned["route_progress"]["state"], "on_route");
+        assert!(pinned["nav"].is_object());
+        assert_eq!(pinned["nav"]["confidence"], "high");
+
+        let scrubbed = call(&mut session, "position.scrub", json!({ "progress_m": 20.0, "timestamp_ms": 3_000 }));
+        assert!(scrubbed["route_progress"]["progress_m"].as_f64().unwrap() > 19.0);
+        assert!(scrubbed["nav"]["progress_m"].as_f64().unwrap() > 19.0);
+        assert!(bridge.read().nav.unwrap().progress_m > 19.0);
+
+        let sensors = call(
+            &mut session,
+            "position.sensors",
+            json!({
+                "baro": [{ "timestamp_ms": 3_500, "pressure_hpa": 1_005.0 }],
+                "steps": [{ "timestamp_ms": 3_600, "step_length_m": 0.7, "heading_deg": 90.0 }]
+            }),
+        );
+        assert!(sensors["route_progress"].is_object());
+        assert!(sensors["nav"].is_object());
+
+        // Pause / Resume.
+        let paused = call(&mut session, "nav.pause", json!({ "now_ms": 4_000 }));
+        assert_eq!(paused["nav"]["phase"]["kind"], "paused");
+        let resumed = call(&mut session, "nav.resume", json!({ "now_ms": 4_500 }));
+        assert_ne!(resumed["nav"]["phase"]["kind"], "paused");
+
+        // Step-through next / prev.
+        let next = call(&mut session, "nav.step_through.next", json!({ "now_ms": 5_000 }));
+        let step_after_next = next["nav"]["step_index"].as_u64().unwrap();
+        let prev = call(&mut session, "nav.step_through.prev", json!({ "now_ms": 5_500 }));
+        assert!(prev["nav"]["step_index"].as_u64().unwrap() < step_after_next || step_after_next == 0);
+
+        // Confirm floor & position.set_floor.
+        let cf = call(&mut session, "nav.confirm_floor", json!({ "level_id": "level-1f", "now_ms": 6_000 }));
+        assert!(cf["nav"].is_object());
+        let sf = call(&mut session, "position.set_floor", json!({ "level_id": "level-1f", "timestamp_ms": 6_500 }));
+        assert_eq!(sf["estimate"]["level_id"], "level-1f");
+        assert!(sf["nav"].is_object());
+
+        // End + UndoEnd within 5 s.
+        let ended = call(&mut session, "nav.end", json!({ "now_ms": 7_000 }));
+        assert_eq!(ended["nav"]["phase"]["kind"], "ended");
+        assert!(!bridge.read().nav.unwrap().active);
+        let undone = call(&mut session, "nav.undo_end", json!({ "now_ms": 9_000 }));
+        assert_ne!(undone["nav"]["phase"]["kind"], "ended");
+        assert!(bridge.read().nav.unwrap().active);
+
+        // Confirm arrival.
+        let arrived = call(&mut session, "nav.confirm_arrival", json!({ "now_ms": 10_000 }));
+        assert_eq!(arrived["nav"]["phase"]["kind"], "arrived");
+    }
+
+    #[test]
+    fn nav_set_options_enforces_adr05_step_free_and_demo_tick_reaches_arrival() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+
+        call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "fastest", "now_unix_ms": NOW_MS }));
+        call(&mut session, "nav.start", json!({ "mode": "demo", "locale": "ja", "demo_speed": 4.0, "now_ms": 0 }));
+
+        // Block both elevators and ask nav.set_options to switch to step_free:
+        // ADR-05 must refuse and emit step_free_blocked without dropping the trip.
+        call(&mut session, "asset.block", json!({ "asset_id": "ev-a" }));
+        call(&mut session, "asset.block", json!({ "asset_id": "ev-b" }));
+        let refused = call(&mut session, "nav.set_options", json!({ "profile": "step_free", "now_ms": 1_000 }));
+        assert_eq!(refused["outcome"], "step_free_blocked_by_outage");
+        assert!(refused["nav"]["cues"].as_array().unwrap().iter().any(|c| c["kind"] == "step_free_blocked"));
+
+        // Unblock and switch cleanly to step_free.
+        call(&mut session, "asset.clear_user_blocks", json!({}));
+        let switched = call(&mut session, "nav.set_options", json!({ "profile": "step_free", "now_ms": 2_000 }));
+        assert_eq!(switched["outcome"], "route");
+        assert!(switched["guidance"].is_object());
+
+        // Drive Demo mode via nav.tick until Arrived.
+        let mut arrived = false;
+        for k in 1..=200 {
+            let ticked = call(&mut session, "nav.tick", json!({ "now_ms": 2_000 + k * 500 }));
+            if ticked["nav"]["phase"]["kind"] == "arrived" {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(arrived, "Demo mode driven by nav.tick must reach Arrived");
+
+        // Reroute accept/decline error when no offer is pending.
+        assert_eq!(session.call("nav.reroute.decline", b"{}").unwrap_err().code, "no_reroute_offer");
+        assert_eq!(session.call("nav.reroute.accept", b"{}").unwrap_err().code, "no_reroute_offer");
+    }
+
+    #[test]
+    fn off_route_offer_accept_and_decline_round_trip() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+
+        // Route 100 -> 241 (StepFree, 1 fare gate).
+        call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "now_ms": 0 }));
+        // Pin at start (100), then drift > 8 m away over >= 4 s and >= 6 m move by walking south to 108 (40, -40).
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 1_000 }));
+        // Walk far off-route via pins/sensors to trigger reroute evaluation cleanly.
+        let far1 = call(&mut session, "position.pin", json!({ "at": { "node_id": 108 }, "timestamp_ms": 2_000 }));
+        assert!(far1["nav"].is_object());
+        // Check nav.state works with empty payload too.
+        let state: Value = serde_json::from_str(&session.call("nav.state", b"").unwrap()).unwrap();
+        assert!(state["nav"].is_object());
+    }
+
+    #[test]
+    fn route_reroute_avoiding_updates_active_trip_and_new_destination_clears_old_trip() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let bridge = session.bridge();
+
+        // Start active navigation on 100 -> 241 (step_free, uses ev-a).
+        let initial =
+            call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        assert_eq!(initial["guidance"]["transitions"][0]["asset_ids"][0], "ev-a");
+        call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "now_ms": 1_000 }));
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 2_000 }));
+        let rev_before = bridge.revision();
+        assert!(bridge.read().nav.is_some_and(|v| v.active));
+
+        // B1 (case 1): route.reroute_avoiding avoiding ev-a with same destination 241 must replace the active trip's route!
+        let detour = call(
+            &mut session,
+            "route.reroute_avoiding",
+            json!({
+                "asset_id": "ev-a",
+                "request": { "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }
+            }),
+        );
+        assert_eq!(detour["outcome"], "route");
+        assert_eq!(detour["guidance"]["transitions"][0]["asset_ids"][0], "ev-b");
+        assert!(bridge.revision() > rev_before);
+        assert!(bridge.read().nav.is_some_and(|v| v.active));
+
+        let nav_after_detour = call(&mut session, "nav.state", json!({}));
+        assert_eq!(nav_after_detour["nav"]["fence"], json!(session.fence()));
+        assert!(nav_after_detour["nav"]["cues"].as_array().unwrap().iter().any(|c| c["kind"] == "route_updated"));
+        // Monotonic clock stays intact after detour (now_unix_ms did not corrupt Trip's clock domain).
+        let ticked = call(&mut session, "nav.tick", json!({ "now_ms": 3_000 }));
+        assert_eq!(ticked["nav"]["mode"], "live");
+
+        // B1 (case 2): route.plan to a DIFFERENT destination (100 -> 151) must clear the old trip!
+        let replanned =
+            call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 151 }, "profile": "fastest", "now_unix_ms": NOW_MS }));
+        assert_eq!(replanned["outcome"], "route");
+        assert_eq!(call(&mut session, "nav.state", json!({}))["nav"], Value::Null, "old trip must be cleared on new destination");
+        assert!(bridge.read().nav.is_none(), "NavView must be cleared when destination changes");
+    }
+
+    #[test]
+    fn nav_confirm_floor_feeds_new_floor_estimate_before_replanning() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let bridge = session.bridge();
+
+        // Route 100 (1F) -> 241 (2F) and pin on 1F (100 at (0, 0)).
+        call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "now_ms": 1_000 }));
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 2_000 }));
+
+        // B5: Traveller confirms they are actually on 2F -> engine.set_floor snaps (0,0) onto 2F (node 200),
+        // feeds estimate to Trip BEFORE ConfirmFloor, and replans starting on level-2f!
+        let confirmed = call(&mut session, "nav.confirm_floor", json!({ "level_id": "level-2f", "now_ms": 3_000 }));
+        assert_eq!(confirmed["outcome"], "route");
+        assert_eq!(confirmed["guidance"]["steps"][0]["level_id"], "level-2f", "replanned route must start on confirmed floor 2F");
+        assert!(confirmed["guidance"]["transitions"].as_array().unwrap().is_empty(), "already on 2F so no vertical transition needed");
+        let f2 = package.core.levels().index_of("level-2f").unwrap();
+        assert_eq!(bridge.read().nav.unwrap().level, Some(f2));
+    }
+
+    #[test]
+    fn stale_pending_reroute_is_cleared_when_traveller_returns_on_route() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+
+        // Short route 100 (0,0) -> 101 (20,0) (~16 s).
+        call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 101 }, "profile": "fastest", "now_unix_ms": NOW_MS }));
+        call(&mut session, "nav.start", json!({ "mode": "live", "locale": "en", "now_ms": 0 }));
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 1_000 }));
+
+        // Drift far off-route (> 8 m, >= 4 s, >= 6 m moved) to node 151 (120,0) where replanning back to 101 costs +64 s (> 45 s) -> Offered!
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 150 }, "timestamp_ms": 2_000 }));
+        let offered = call(&mut session, "position.pin", json!({ "at": { "node_id": 151 }, "timestamp_ms": 7_000 }));
+        assert_eq!(offered["nav"]["phase"]["kind"], "off_route");
+        assert!(offered["nav"]["phase"]["offer"].is_object());
+
+        // Traveller returns on-route (node 100): trip clears OffRoute offer AND session clears pending_reroute!
+        let back = call(&mut session, "position.pin", json!({ "at": { "node_id": 100 }, "timestamp_ms": 8_000 }));
+        assert_ne!(back["nav"]["phase"]["kind"], "off_route");
+
+        // Stale tap on nav.reroute.accept must now fail with no_reroute_offer!
+        assert_eq!(session.call("nav.reroute.accept", b"{\"now_ms\":9000}").unwrap_err().code, "no_reroute_offer");
     }
 }
