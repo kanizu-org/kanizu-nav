@@ -54,15 +54,17 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
 # Each extractor prints `name #rrggbb`, name normalised, hex lower-case,
-# first definition wins.
+# first definition wins. A token counts only at the start of its line (after
+# indentation), so one commented out with `//` or `/*` never wins.
 norm='function norm(s) { s = tolower(s); gsub(/[-_]/, "", s); return s }
       function emit(n, h) { n = norm(n); h = tolower(h); if (!(n in seen)) { seen[n] = 1; print n, "#" h } }'
 
 awk "$norm"'
     /^enum SnColor[[:space:]]*\{/ { inside = 1; next }
     inside && /^\}/ { inside = 0 }
-    inside && match($0, /static let [A-Za-z0-9_]+ = Color\(hex: 0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f](, alpha: 0x[0-9A-Fa-f][0-9A-Fa-f])?\)/) {
+    inside && match($0, /^[[:space:]]*static let [A-Za-z0-9_]+ = Color\(hex: 0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f](, alpha: 0x[0-9A-Fa-f][0-9A-Fa-f])?\)/) {
         line = substr($0, RSTART, RLENGTH)
+        sub(/^[[:space:]]+/, "", line)
         split(line, words, " ")
         hex = line; sub(/.*hex: 0x/, "", hex); hex = substr(hex, 1, 6)
         alpha = "ff"; if (line ~ /alpha:/) { alpha = line; sub(/.*alpha: 0x/, "", alpha); alpha = tolower(substr(alpha, 1, 2)) }
@@ -72,8 +74,9 @@ awk "$norm"'
 awk "$norm"'
     /^object SnColor[[:space:]]*\{/ { inside = 1; next }
     inside && /^\}/ { inside = 0 }
-    inside && match($0, /val [A-Za-z0-9_]+ = Color\(0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\)/) {
+    inside && match($0, /^[[:space:]]*val [A-Za-z0-9_]+ = Color\(0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\)/) {
         line = substr($0, RSTART, RLENGTH)
+        sub(/^[[:space:]]+/, "", line)
         split(line, words, " ")
         argb = line; sub(/.*Color\(0x/, "", argb); argb = substr(argb, 1, 8)
         if (tolower(substr(argb, 1, 2)) == "ff") emit(words[2], substr(argb, 3, 6))
@@ -82,8 +85,9 @@ awk "$norm"'
 awk "$norm"'
     !done && /^:root[[:space:]]*\{/ { inside = 1; next }
     inside && /^\}/ { inside = 0; done = 1 }
-    inside && match($0, /--sn-color-[a-z0-9-]+:[[:space:]]*#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f];/) {
+    inside && match($0, /^[[:space:]]*--sn-color-[a-z0-9-]+:[[:space:]]*#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f];/) {
         line = substr($0, RSTART, RLENGTH)
+        sub(/^[[:space:]]+/, "", line)
         name = line; sub(/^--sn-color-/, "", name); sub(/:.*/, "", name)
         hex = line; sub(/.*#/, "", hex); hex = substr(hex, 1, 6)
         emit(name, hex)
@@ -92,8 +96,9 @@ awk "$norm"'
 awk "$norm"'
     /pub const STA_NAVI: Self = Self \{/ { inside = 1; next }
     inside && /^[[:space:]]*\};/ { inside = 0 }
-    inside && match($0, /[a-z_]+: Srgb\(0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\)/) {
+    inside && match($0, /^[[:space:]]*[a-z_]+: Srgb\(0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\)/) {
         line = substr($0, RSTART, RLENGTH)
+        sub(/^[[:space:]]+/, "", line)
         name = line; sub(/:.*/, "", name)
         hex = line; sub(/.*0x/, "", hex); hex = substr(hex, 1, 6)
         emit(name, hex)

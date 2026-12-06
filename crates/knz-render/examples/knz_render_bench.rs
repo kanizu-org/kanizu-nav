@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run --release -p knz-render --example knz_render_bench -- [options] [label=]<package.knznav>...
 //!
-//!   --frames N      frames of the orbit / tilt / explode run   (default 120)
+//!   --frames N      frames of the orbit / tilt run             (default 120)
 //!   --rays N        CPU pick rays                              (default 100)
 //!   --size WxH      offscreen target                           (default 1280x800)
 //!   --no-gles       skip the OpenGL ES backend pass
@@ -13,6 +13,8 @@
 //!                   fail when a steady-state frame makes more than N heap
 //!                   allocations of its own (implies --report-allocs)
 //! ```
+//!
+//! Any other argument starting with `-` is refused as an unknown flag.
 //!
 //! Packages are opened read-only. Nothing from inside a package is printed
 //! besides counts and timings — a package is referred to by the label given
@@ -36,11 +38,21 @@
 //! | render | [`Renderer::render`]: uniforms, encoding and submission, wgpu included |
 //! | wait | waiting for the GPU (driver and wgpu polling) |
 //!
-//! wgpu allocates in every submission whatever is drawn, so the same
-//! renderer drawing an empty frame (no draws, no route, no plan) is
-//! measured as the wgpu floor. A frame's own allocations are
-//! `scene + max(render - floor, 0)`; `--max-frame-allocs` gates their
+//! wgpu allocates in every submission whatever is drawn. Its share is
+//! measured apart, per view, as the floor: a throwaway one-triangle pipeline
+//! on the same device, drawn into the same kind of multisampled target with
+//! the same number of buffer writes, render passes and dynamic-offset draws
+//! as that view's frame, without [`Renderer::render`] (so nothing of ours is
+//! subtracted, and the renderer's state is left alone). A frame's own
+//! allocations are `scene allocations + scene reallocations +
+//! max(render - floor, 0)` — the scene part makes no wgpu call, so its
+//! reallocations are our heap growing — and `--max-frame-allocs` gates their
 //! maximum over the steady-state frames. The wait is reported, never gated.
+//!
+//! Each counted run follows a whole lap of the same camera trajectory, so
+//! every capacity has met its peak before counting, and holds the explode
+//! factor: spreading the storeys is a discrete transition, and each step of
+//! it rebuilds and re-uploads the route ribbon.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::error::Error;
@@ -53,7 +65,7 @@ use knz_core::{LoadedPackage, NavSession, OpenOptions, Profile, RouteRequest};
 use knz_render::{Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
 use knz_scene::route::RoutePath;
 use knz_scene::testkit::{self, StationOptions};
-use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
+use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
 
 /// The system allocator, counting what passes through it.
 struct Counting;
@@ -126,13 +138,15 @@ impl AllocMeter {
 /// A steady-state run's allocations, against the wgpu floor.
 #[derive(Debug, Clone, Copy, Default)]
 struct AllocSummary {
+    /// wgpu's own allocations for a frame of this view's shape ([`WgpuFloor`]).
+    floor: u64,
     scene_p50: u64,
     scene_max: u64,
     render_p50: u64,
     render_max: u64,
     wait_p50: u64,
     reallocs_p50: u64,
-    /// `scene + max(render - floor, 0)`, the frame's own: p50 and max.
+    /// `scene (allocations + reallocations) + max(render - floor, 0)`, the frame's own: p50 and max.
     own_p50: u64,
     own_max: u64,
 }
@@ -146,8 +160,10 @@ fn summarise(frames: &[FrameAllocs], floor: u64) -> AllocSummary {
     let column = |f: fn(&FrameAllocs) -> u64| frames.iter().map(f).collect::<Vec<u64>>();
     let (mut scene, mut render, mut wait) = (column(|a| a.scene[0]), column(|a| a.render[0]), column(|a| a.wait[0]));
     let mut reallocs = column(|a| a.scene[1] + a.render[1]);
-    let mut own: Vec<u64> = frames.iter().map(|a| a.scene[0] + a.render[0].saturating_sub(floor)).collect();
+    // The scene part makes no wgpu call, so a reallocation there is our own heap growing.
+    let mut own: Vec<u64> = frames.iter().map(|a| a.scene[0] + a.scene[1] + a.render[0].saturating_sub(floor)).collect();
     AllocSummary {
+        floor,
         scene_p50: median(&mut scene),
         scene_max: scene.iter().copied().max().unwrap_or(0),
         render_p50: median(&mut render),
@@ -159,25 +175,215 @@ fn summarise(frames: &[FrameAllocs], floor: u64) -> AllocSummary {
     }
 }
 
-/// The allocations wgpu makes to render and submit a frame with nothing in
-/// it, on this renderer: the median of a few such frames.
-fn wgpu_floor(gpu: &Gpu, renderer: &mut Renderer, target: &Offscreen, frame: &FrameSnapshot) -> u64 {
-    let mut empty = frame.clone();
-    empty.opaque.clear();
-    empty.ghost.clear();
-    empty.glass.clear();
-    empty.props.clear();
-    empty.route = None;
-    empty.highlight = None;
-    empty.plan = None;
-    let mut counts = Vec::with_capacity(16);
-    for _ in 0..20 {
-        let mut meter = AllocMeter::start();
-        renderer.render(gpu, &empty, &target.attachments);
-        counts.push(meter.lap()[0]);
-        gpu.wait_idle();
+/// What one view's frame asks of wgpu: the shape [`Renderer::render`] gives
+/// its frame, mirrored by [`WgpuFloor`].
+#[derive(Debug, Clone, Copy)]
+struct FrameShape {
+    /// `queue.write_buffer` calls: globals and draw uniforms, plus the plan inks in 2D.
+    writes: usize,
+    /// Indexed draws, each with its own dynamic-offset uniform slot.
+    draws: usize,
+}
+
+/// wgpu's own allocations per frame, measured on the bench's device without
+/// [`Renderer`]: a throwaway one-triangle pipeline drawn into the same kind
+/// of target (multisampled colour resolved into a single-sample texture,
+/// multisampled depth) with the same number of buffer writes, render passes
+/// and draws as a real frame. Nothing of `knz-render` runs, so every
+/// allocation counted here is wgpu's and nothing of ours is subtracted —
+/// and the renderer's state (its route buffers above all) is left as it was.
+struct WgpuFloor {
+    pipeline: wgpu::RenderPipeline,
+    globals: wgpu::Buffer,
+    globals_bind: wgpu::BindGroup,
+    draws: wgpu::Buffer,
+    draws_bind: wgpu::BindGroup,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    msaa: Option<wgpu::TextureView>,
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    /// Bytes written per frame, allocated up front.
+    scratch: Vec<u8>,
+}
+
+/// The stride of one dynamic-offset uniform slot, as the renderer's.
+const PROBE_SLOT: u64 = 256;
+const PROBE_SHADER: &str = "
+@group(0) @binding(0) var<uniform> globals: vec4<f32>;
+@group(1) @binding(0) var<uniform> draw: vec4<f32>;
+@vertex fn vs(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(p * globals.x + draw.xy, 0.5, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 1.0, 1.0); }
+";
+
+impl WgpuFloor {
+    fn new(gpu: &Gpu, width: u32, height: u32, samples: u32, max_draws: usize) -> Self {
+        let device = &gpu.device;
+        let uniform = |binding_dynamic: bool| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("bench floor"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: binding_dynamic,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                }],
+            })
+        };
+        let (globals_layout, draws_layout) = (uniform(false), uniform(true));
+        let buffer = |size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bench floor"),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let globals = buffer(PROBE_SLOT, wgpu::BufferUsages::UNIFORM);
+        let draws = buffer(PROBE_SLOT * max_draws.max(1) as u64, wgpu::BufferUsages::UNIFORM);
+        let vertices = buffer(64, wgpu::BufferUsages::VERTEX);
+        let indices = buffer(64, wgpu::BufferUsages::INDEX);
+        let bind = |layout: &wgpu::BindGroupLayout, buffer: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bench floor"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(16) }),
+                }],
+            })
+        };
+        let (globals_bind, draws_bind) = (bind(&globals_layout, &globals), bind(&draws_layout, &draws));
+        let module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("bench floor"), source: wgpu::ShaderSource::Wgsl(PROBE_SHADER.into()) });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bench floor"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&draws_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bench floor"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                }],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let texture = |format: wgpu::TextureFormat, sample_count: u32| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("bench floor"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let triangle: Vec<u8> = [0.0f32, 0.5, -0.5, -0.5, 0.5, -0.5].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let index: Vec<u8> = [0u16, 1, 2, 0].iter().flat_map(|i| i.to_le_bytes()).collect();
+        gpu.queue.write_buffer(&vertices, 0, &triangle);
+        gpu.queue.write_buffer(&indices, 0, &index);
+        Self {
+            pipeline,
+            globals,
+            globals_bind,
+            draws,
+            draws_bind,
+            vertices,
+            indices,
+            msaa: (samples > 1).then(|| texture(FORMAT, samples)),
+            color: texture(FORMAT, 1),
+            depth: texture(wgpu::TextureFormat::Depth32Float, samples),
+            scratch: vec![0; (PROBE_SLOT * max_draws.max(1) as u64) as usize],
+        }
     }
-    median(&mut counts[4..])
+
+    /// One frame of `shape`: the writes, then one render pass with a
+    /// pipeline, a dynamic-offset bind group, vertex and index buffers and an
+    /// indexed draw per draw, then the submission. Returns its allocations.
+    fn frame(&self, gpu: &Gpu, shape: FrameShape) -> u64 {
+        let draws = shape.draws.clamp(1, self.scratch.len() / PROBE_SLOT as usize);
+        let mut meter = AllocMeter::start();
+        gpu.queue.write_buffer(&self.globals, 0, &self.scratch[..PROBE_SLOT as usize]);
+        for _ in 1..shape.writes {
+            gpu.queue.write_buffer(&self.draws, 0, &self.scratch[..draws * PROBE_SLOT as usize]);
+        }
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bench floor") });
+        {
+            let (view, resolve_target, store) = match &self.msaa {
+                Some(msaa) => (msaa, Some(&self.color), wgpu::StoreOp::Discard),
+                None => (&self.color, None, wgpu::StoreOp::Store),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bench floor"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_bind, &[]);
+            for slot in 0..draws {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(1, &self.draws_bind, &[(slot as u64 * PROBE_SLOT) as u32]);
+                pass.set_vertex_buffer(0, self.vertices.slice(..));
+                pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..3, 0, 0..1);
+            }
+        }
+        gpu.queue.submit([encoder.finish()]);
+        let allocs = meter.lap()[0];
+        gpu.wait_idle();
+        allocs
+    }
+
+    /// The median allocations of a frame of `shape`, after a warm-up.
+    fn measure(&self, gpu: &Gpu, shape: FrameShape) -> u64 {
+        let mut counts: Vec<u64> = (0..24).map(|_| self.frame(gpu, shape)).collect();
+        median(&mut counts[8..])
+    }
 }
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -234,8 +440,7 @@ struct Report {
     coverage: f64,
     gles: Option<Result<f64, String>>,
     plan: Option<PlanReport>,
-    /// The wgpu floor and the 3D run's allocations, with `--report-allocs`.
-    wgpu_floor: u64,
+    /// The 3D run's allocations, with `--report-allocs`.
     allocs: Option<AllocSummary>,
 }
 
@@ -313,7 +518,8 @@ fn animate_plan(scene: &mut Scene, frame: usize, frames: usize) {
     scene.tick(1.0 / 60.0);
 }
 
-/// Frame times of `frames` frames of plan motion, after a short warm-up,
+/// Frame times of `frames` frames of plan motion, after a warm-up over the
+/// same trajectory (so every capacity has met its peak before counting),
 /// and the allocations of each into `allocs`.
 fn plan_frames(
     gpu: &Gpu,
@@ -327,7 +533,7 @@ fn plan_frames(
     let mut times = Vec::with_capacity(frames);
     allocs.clear();
     allocs.reserve(frames);
-    for i in 0..frames + 4 {
+    for i in 0..2 * frames {
         let start = Instant::now();
         let mut meter = AllocMeter::start();
         animate_plan(scene, i, frames);
@@ -337,7 +543,7 @@ fn plan_frames(
         let render_allocs = meter.lap();
         gpu.wait_idle();
         let wait_allocs = meter.lap();
-        if i >= 4 {
+        if i >= frames {
             times.push(ms(start.elapsed()));
             allocs.push(FrameAllocs { scene: scene_allocs, render: render_allocs, wait: wait_allocs });
         }
@@ -348,12 +554,20 @@ fn plan_frames(
     times
 }
 
-/// One frame of the continuous motion: orbit, tilt and floor explosion.
+/// The storey spacing held through the steady-state 3D runs.
+const STEADY_EXPLODE: f32 = 1.35;
+
+/// One frame of the continuous motion: orbit, tilt and route progress.
+///
+/// The explode factor is held (at [`STEADY_EXPLODE`], set once before the
+/// run): spreading the storeys is a discrete transition, not steady-state
+/// pan or orbit. Changing it changes the ribbon's key, so every such frame
+/// rebuilds the route ribbon (`Arc::new(build_ribbon(..))`) and uploads its
+/// vertices again — work a frame of camera motion never does.
 fn animate(scene: &mut Scene, frame: usize, frames: usize) {
     let t = frame as f32 / frames.max(1) as f32;
     let phase = t * std::f32::consts::TAU;
     scene.camera_mut().orbit(std::f32::consts::TAU / frames.max(1) as f32, 0.006 * phase.cos());
-    scene.set_explode(1.0 + 0.9 * (0.5 - 0.5 * phase.cos()));
     if let Some(length) = scene.route().map(|r| r.length_m) {
         scene.set_route_progress(length * t);
     }
@@ -420,16 +634,20 @@ fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<
     report.route_m = route.as_ref().map_or(0.0, |r| r.length_m);
     scene.set_route(route.clone());
 
-    // Continuous orbit + tilt + explode with the ribbon active. Each frame is
-    // timed until the GPU has finished it; any validation error fails the run.
+    // Continuous orbit + tilt with the ribbon active, the storeys spread.
+    // Each frame is timed until the GPU has finished it; any validation error
+    // fails the run. A whole lap of the same trajectory runs first, so every
+    // buffer, list and wgpu staging capacity has met its peak before counting.
     let (mut frame_ms, mut scene_ms) = (Vec::with_capacity(config.frames), Vec::with_capacity(config.frames));
     let mut allocs = Vec::with_capacity(config.frames);
+    scene.set_explode(STEADY_EXPLODE);
+    scene.settle();
     gpu.validated(|| {
-        for i in 0..8 {
+        for i in 0..config.frames {
             animate(&mut scene, i, config.frames);
             renderer.render(gpu, &scene.snapshot(), &target.attachments);
+            gpu.wait_idle();
         }
-        gpu.wait_idle();
         for i in 0..config.frames {
             let start = Instant::now();
             let mut meter = AllocMeter::start();
@@ -455,9 +673,13 @@ fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<
     report.frame_p95_ms = quantile(&frame_ms, 0.95);
     report.frame_max_ms = quantile(&frame_ms, 1.0);
     report.scene_p50_ms = quantile(&scene_ms, 0.5);
-    if config.report_allocs {
-        report.wgpu_floor = gpu.validated(|| wgpu_floor(gpu, &mut renderer, &target, &scene.snapshot()))?;
-        report.allocs = Some(summarise(&allocs, report.wgpu_floor));
+    // wgpu's own allocations for frames of each view's shape, on a probe of
+    // its own: the renderer and the scene are not touched.
+    let probe = config.report_allocs.then(|| WgpuFloor::new(gpu, width, height, renderer.options().sample_count, 1024));
+    if let Some(probe) = &probe {
+        // 3D: the globals and draw uniforms (the ribbon is unchanged, so not re-uploaded).
+        let floor = gpu.validated(|| probe.measure(gpu, FrameShape { writes: 2, draws: report.draw_calls as usize }))?;
+        report.allocs = Some(summarise(&allocs, floor));
     }
 
     // Cross-check of the timing method: the same frames, each one read back
@@ -504,8 +726,10 @@ fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<
         flat.settle();
         let (mut stats, mut allocs) = ((0, 0), Vec::new());
         let whole = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut stats, &mut allocs))?;
-        if config.report_allocs {
-            plan.allocs = Some(summarise(&allocs, report.wgpu_floor));
+        if let Some(probe) = &probe {
+            // 2D: the globals, draw uniforms and plan inks.
+            let floor = gpu.validated(|| probe.measure(gpu, FrameShape { writes: 3, draws: stats.0 as usize }))?;
+            plan.allocs = Some(summarise(&allocs, floor));
         }
         flat.camera_mut().zoom_by(0.25);
         flat.settle();
@@ -636,6 +860,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--max-frame-allocs" => {
                 config.max_frame_allocs = Some(args.next().ok_or("--max-frame-allocs needs a number")?.parse()?);
                 config.report_allocs = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag `{flag}`: flags are spelled out and take their value as the next argument (`--frames 60`, not `--frames=60`)"
+                )
+                .into())
             }
             _ => match arg.split_once('=') {
                 Some((label, path)) => packages.push((label.to_owned(), Source::File(PathBuf::from(path)))),
@@ -791,7 +1021,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
                 println!(
                     "| {} | {view} | {p50:.2} / {p95:.2} | {draws} | {} / {} | {} / {} | {} | {} / {} | {} | {} | {gate} |",
-                    r.label, a.scene_p50, a.scene_max, a.render_p50, a.render_max, r.wgpu_floor, a.own_p50, a.own_max, a.reallocs_p50, a.wait_p50
+                    r.label, a.scene_p50, a.scene_max, a.render_p50, a.render_max, a.floor, a.own_p50, a.own_max, a.reallocs_p50, a.wait_p50
                 );
             }
         }
