@@ -100,6 +100,8 @@ pub struct RouteFrame {
     pub progress_m: f32,
     /// Linear RGB.
     pub color: [f32; 3],
+    /// Linear RGB of the outer rim between the core and casing.
+    pub rim_color: [f32; 3],
     pub done_color: [f32; 3],
     pub casing_color: [f32; 3],
     /// Colour of the origin pin.
@@ -134,6 +136,8 @@ pub struct FrameSnapshot {
     /// Linear RGBA backdrop.
     pub clear_color: [f32; 4],
     pub light: LightRig,
+    /// `0.0` for daylight baked albedos, `1.0` to apply `dark_remap` in `mesh.wgsl`.
+    pub dark_remap: f32,
     /// `1` in plan, `0` in 3D: how far wall tops are inked in as plan poché.
     pub plan_ink: f32,
     /// Parallel to [`SceneAssets::floors`].
@@ -149,6 +153,31 @@ pub struct FrameSnapshot {
     pub highlight: Option<Highlight>,
     /// In plan view, the storeys drawn flat from IMDF in place of their meshes.
     pub plan: Option<PlanFrame>,
+}
+
+impl Default for FrameSnapshot {
+    fn default() -> Self {
+        Self {
+            camera: CameraSnapshot::default(),
+            mode: ViewMode::Plan2d,
+            cutaway: CutawayMode::Cutaway,
+            explode: 1.0,
+            active_floor: 0,
+            time_s: 0.0,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            light: Theme::STA_NAVI.light,
+            dark_remap: 0.0,
+            plan_ink: 0.0,
+            floors: Vec::new(),
+            opaque: Vec::new(),
+            ghost: Vec::new(),
+            glass: Vec::new(),
+            props: Vec::new(),
+            route: None,
+            highlight: None,
+            plan: None,
+        }
+    }
 }
 
 impl FrameSnapshot {
@@ -688,38 +717,57 @@ impl Scene {
 
     /// Builds the frame. Rebuilds the route ribbon only when its inputs changed.
     pub fn snapshot(&mut self) -> FrameSnapshot {
+        let mut frame = FrameSnapshot::default();
+        self.snapshot_into(&mut frame);
+        frame
+    }
+
+    /// Builds the frame into `out`, reusing every draw-list allocation so
+    /// steady-state frames make zero heap allocations.
+    pub fn snapshot_into(&mut self, out: &mut FrameSnapshot) {
         let ribbon = self.ribbon();
         let assets = &*self.assets;
         let k = self.explode.cur;
         let camera = self.camera.snapshot(k);
         let frustum = Frustum::from_view_proj(&camera.view_proj);
 
-        let floors: Vec<FloorFrame> = (0..assets.floors.len())
-            .map(|i| {
-                let opacity = self.fades[i].cur;
-                let state = if opacity <= HIDDEN {
-                    FloorState::Hidden
-                } else if opacity >= OPAQUE {
-                    FloorState::Opaque
-                } else {
-                    FloorState::Ghost
-                };
-                FloorFrame { state, opacity, y_offset: self.floor_offset(i) }
-            })
-            .collect();
+        out.floors.clear();
+        for i in 0..assets.floors.len() {
+            let opacity = self.fades[i].cur;
+            let state = if opacity <= HIDDEN {
+                FloorState::Hidden
+            } else if opacity >= OPAQUE {
+                FloorState::Opaque
+            } else {
+                FloorState::Ghost
+            };
+            out.floors.push(FloorFrame { state, opacity, y_offset: self.floor_offset(i) });
+        }
 
-        let plan = match self.camera.mode() {
+        let has_plan = match self.camera.mode() {
             ViewMode::Plan2d => {
-                PlanFrame::of(assets, &self.theme, |i| self.is_floor_shown(i), |i| assets.floors[i].y + floors[i].y_offset, self.selected, self.active)
+                let mut plan = out.plan.take().unwrap_or_default();
+                let filled =
+                    plan.fill(assets, &self.theme, |i| self.is_floor_shown(i), |i| assets.floors[i].y + out.floors[i].y_offset, self.selected, self.active);
+                if filled {
+                    out.plan = Some(plan);
+                    true
+                } else {
+                    false
+                }
             }
-            ViewMode::Oblique3d => None,
+            ViewMode::Oblique3d => {
+                out.plan = None;
+                false
+            }
         };
         // A storey drawn from its plan is not drawn from its meshes, even while it fades.
-        let flat = |i: usize| plan.is_some() && assets.plans.floor(i).is_some();
+        let flat = |i: usize| has_plan && assets.plans.floor(i).is_some();
 
-        let mut opaque = Vec::new();
-        let mut ghost = Vec::new();
-        let mut glass = Vec::new();
+        out.opaque.clear();
+        out.ghost.clear();
+        out.glass.clear();
+        let (opaque, ghost, glass) = (&mut out.opaque, &mut out.ghost, &mut out.glass);
         let mut emit = |mesh: u32, chunk: &MeshChunk, explode: Mat4, bounds: Aabb, highlight: u32, opacity_of: &dyn Fn(&IndexGroup) -> f32| {
             if !frustum.intersects(&bounds) {
                 return;
@@ -758,7 +806,7 @@ impl Scene {
 
         // Floors top-down: from above, the nearest slab draws first and culls what it covers.
         for i in (0..assets.floors.len()).rev() {
-            let frame = floors[i];
+            let frame = out.floors[i];
             if frame.state == FloorState::Hidden || flat(i) {
                 continue;
             }
@@ -778,62 +826,56 @@ impl Scene {
         }
         // Circulation stretches between its floors as they spread apart. A plan draws its own stairs.
         let explode = Mat4::explode_y(k, 0.0);
-        for mesh in assets.circulation.clone().filter(|_| plan.is_none()) {
-            let chunk = &assets.meshes[mesh as usize];
-            let bounds = Aabb {
-                min: vec3(chunk.bounds.min.x, chunk.bounds.min.y * k, chunk.bounds.min.z),
-                max: vec3(chunk.bounds.max.x, chunk.bounds.max.y * k, chunk.bounds.max.z),
-            };
-            let bounds = Aabb { min: bounds.min.min(bounds.max), max: bounds.max.max(bounds.min) };
-            emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, &|group| self.band_opacity(group));
+        if !has_plan {
+            for mesh in assets.circulation.clone() {
+                let chunk = &assets.meshes[mesh as usize];
+                let bounds = Aabb {
+                    min: vec3(chunk.bounds.min.x, chunk.bounds.min.y * k, chunk.bounds.min.z),
+                    max: vec3(chunk.bounds.max.x, chunk.bounds.max.y * k, chunk.bounds.max.z),
+                };
+                let bounds = Aabb { min: bounds.min.min(bounds.max), max: bounds.max.max(bounds.min) };
+                emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, &|group| self.band_opacity(group));
+            }
         }
 
         // Props: the storeys that are solid are contiguous in every batch.
-        let shown = assets.floors.iter().zip(&floors).filter(|(_, frame)| frame.opacity > 0.5).map(|(f, _)| f.y);
-        let (lo, hi) = shown.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
-        let props = assets
-            .props
-            .batches
-            .iter()
-            .enumerate()
-            .filter(|_| plan.is_none())
-            .filter_map(|(batch, b)| {
+        out.props.clear();
+        if !has_plan {
+            let shown = assets.floors.iter().zip(&out.floors).filter(|(_, frame)| frame.opacity > 0.5).map(|(f, _)| f.y);
+            let (lo, hi) = shown.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
+            for (batch, b) in assets.props.batches.iter().enumerate() {
                 let instances = b.range_between(lo, hi);
-                (!instances.is_empty()).then_some(PropDraw { catalog: b.catalog, batch, instances })
-            })
-            .collect();
+                if !instances.is_empty() {
+                    out.props.push(PropDraw { catalog: b.catalog, batch, instances });
+                }
+            }
+        }
 
         let theme = &self.theme;
         let [r, g, b] = theme.backdrop;
-        FrameSnapshot {
-            camera,
-            mode: self.camera.mode(),
-            cutaway: self.cutaway,
-            explode: k,
-            active_floor: self.active,
-            time_s: self.time_s as f32,
-            clear_color: [r, g, b, 1.0],
-            light: theme.light,
-            plan_ink: 1.0 - camera.rig.lens.clamp(0.0, 1.0),
-            floors,
-            opaque,
-            ghost,
-            glass,
-            props,
-            route: ribbon.map(|mesh| RouteFrame {
-                mesh,
-                generation: self.ribbon_generation,
-                progress_m: self.route_progress_m,
-                color: theme.route.linear(),
-                done_color: theme.route_done.linear(),
-                casing_color: theme.route_casing.linear(),
-                origin_color: theme.route_origin.linear(),
-                destination_color: theme.route_destination.linear(),
-                xray_alpha: theme.route_xray_alpha,
-            }),
-            highlight: self.selected.map(|(floor, feature)| Highlight { floor, feature, color: theme.selection.linear(), strength: theme.selection_strength }),
-            plan,
-        }
+        out.camera = camera;
+        out.mode = self.camera.mode();
+        out.cutaway = self.cutaway;
+        out.explode = k;
+        out.active_floor = self.active;
+        out.time_s = self.time_s as f32;
+        out.clear_color = [r, g, b, 1.0];
+        out.light = theme.light;
+        out.dark_remap = theme.dark_remap;
+        out.plan_ink = 1.0 - camera.rig.lens.clamp(0.0, 1.0);
+        out.route = ribbon.map(|mesh| RouteFrame {
+            mesh,
+            generation: self.ribbon_generation,
+            progress_m: self.route_progress_m,
+            color: theme.route.linear(),
+            rim_color: theme.route_rim.linear(),
+            done_color: theme.route_done.linear(),
+            casing_color: theme.route_casing.linear(),
+            origin_color: theme.route_origin.linear(),
+            destination_color: theme.route_destination.linear(),
+            xray_alpha: theme.route_xray_alpha,
+        });
+        out.highlight = self.selected.map(|(floor, feature)| Highlight { floor, feature, color: theme.selection.linear(), strength: theme.selection_strength });
     }
 
     /// Resolves a tap at `(px, py)`, in logical points, with the default

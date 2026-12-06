@@ -7,7 +7,7 @@ use knz_scene::math::Mat4;
 use knz_scene::mesh::{index_bytes, MeshChunk, Vertex, VERTEX_OFFSETS, VERTEX_STRIDE};
 use knz_scene::plan::{FloorPlan, PlanSegment, PlanVertex, INK_SLOTS, PLAN_SEGMENT_STRIDE, PLAN_VERTEX_STRIDE};
 use knz_scene::props::INSTANCE_STRIDE;
-use knz_scene::route::{RibbonVertex, RIBBON_VERTEX_STRIDE};
+use knz_scene::route::{screen_clamped_width_m, RibbonVertex, RIBBON_CHEVRON_RATIO, RIBBON_VERTEX_STRIDE};
 use knz_scene::scene::{DrawItem, FrameSnapshot, NO_HIGHLIGHT};
 use knz_scene::SceneAssets;
 
@@ -23,7 +23,7 @@ pub const SHADERS: [(&str, &str); 3] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 256;
+const GLOBALS_BYTES: u64 = 272;
 const DRAW_BYTES: u64 = 144;
 /// One per-draw slot: `DRAW_BYTES` rounded up to the 256-byte offset alignment
 /// every backend (including WebGL2) accepts.
@@ -163,7 +163,10 @@ impl SampleBuffers {
     pub fn new(gpu: &Gpu, width: u32, height: u32, format: wgpu::TextureFormat, sample_count: u32) -> Self {
         let (size, sample_count) = ((width.max(1), height.max(1)), sample_count.max(1));
         let view = |t: wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        // Both attachments are strictly cleared on load and discarded on store, so
+        // `TRANSIENT` keeps them memoryless/lazily-allocated on mobile TBDR GPUs
+        // (and is stripped cleanly by wgpu's WebGPU backend).
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT;
         let msaa_view = (sample_count > 1).then(|| view(texture(gpu, "knz msaa", size, format, sample_count, attachment)));
         let depth_view = view(texture(gpu, "knz depth", size, DEPTH_FORMAT, sample_count, attachment));
         Self { width: size.0, height: size.1, format, sample_count, msaa_view, depth_view }
@@ -248,6 +251,15 @@ impl PlanBuffers {
     }
 }
 
+/// One resolved plan draw entry queued in `Renderer::plan_draws` (zero per-frame alloc).
+#[derive(Clone, Copy)]
+struct PlanDrawSlot {
+    /// `None` = `Renderer::plan_shell`, `Some(i)` = `Renderer::plans[i]`.
+    floor: Option<usize>,
+    y: f32,
+    highlight: f32,
+}
+
 pub struct Renderer {
     options: RendererOptions,
     format: wgpu::TextureFormat,
@@ -257,6 +269,7 @@ pub struct Renderer {
     globals_bind: wgpu::BindGroup,
     inks: wgpu::Buffer,
     inks_bind: wgpu::BindGroup,
+    last_inks: Option<[[f32; 4]; INK_SLOTS]>,
     draws: wgpu::Buffer,
     draws_bind: wgpu::BindGroup,
     draw_capacity: u64,
@@ -273,6 +286,7 @@ pub struct Renderer {
     route: Option<RouteBuffers>,
     upload: UploadStats,
     scratch: Vec<u8>,
+    plan_draws: Vec<PlanDrawSlot>,
 }
 
 /// A station's meshes, prop catalog and instance batches on the GPU, apart
@@ -402,6 +416,12 @@ fn floats(out: &mut Vec<u8>, values: &[f32]) {
     }
 }
 
+fn write_floats(dst: &mut [u8], values: &[f32]) {
+    for (chunk, &v) in dst.chunks_exact_mut(4).zip(values) {
+        chunk.copy_from_slice(&v.to_le_bytes());
+    }
+}
+
 fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, dynamic: bool, size: u64) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -425,10 +445,11 @@ const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 4 },
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 16, shader_location: 5 },
 ];
-const ROUTE_ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+const ROUTE_ATTRIBUTES: [wgpu::VertexAttribute; 4] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 12, shader_location: 1 },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 16, shader_location: 2 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 24, shader_location: 2 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 28, shader_location: 3 },
 ];
 const PLAN_FILL_ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
     wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
@@ -607,6 +628,7 @@ impl Renderer {
             globals_bind,
             inks,
             inks_bind,
+            last_inks: None,
             draws,
             draws_bind,
             draw_capacity,
@@ -619,7 +641,8 @@ impl Renderer {
             plan_shell: None,
             route: None,
             upload: UploadStats::default(),
-            scratch: Vec::new(),
+            scratch: Vec::with_capacity(64 * DRAW_SLOT as usize),
+            plan_draws: Vec::with_capacity(8),
         }
     }
 
@@ -701,15 +724,22 @@ impl Renderer {
         let sun = light.sun_direction();
         let eye = frame.camera.eye;
         let v3 = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
-        let (route, done, casing, chevron_speed, pins) = match &frame.route {
-            Some(r) => (
-                v3(r.color, r.xray_alpha),
-                v3(r.done_color, r.progress_m),
-                v3(r.casing_color, r.mesh.chevron_spacing_m),
-                r.mesh.chevron_speed_mps,
-                [v3(r.origin_color, 0.0), v3(r.destination_color, 0.0)],
-            ),
-            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, [[0.0; 4]; 2]),
+        let scheme = frame.dark_remap.clamp(0.0, 1.0);
+        let (route, done, casing, chevron_speed, pins, rim) = match &frame.route {
+            Some(r) => {
+                let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
+                let half_width_m = width_m * 0.5;
+                let chevron_spacing_m = (width_m * RIBBON_CHEVRON_RATIO).max(0.5);
+                (
+                    v3(r.color, r.xray_alpha),
+                    v3(r.done_color, r.progress_m),
+                    v3(r.casing_color, chevron_spacing_m),
+                    r.mesh.chevron_speed_mps,
+                    [v3(r.origin_color, half_width_m), v3(r.destination_color, scheme)],
+                    v3(r.rim_color, 0.0),
+                )
+            }
+            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, [[0.0; 4], [0.0, 0.0, 0.0, scheme]], [0.0; 4]),
         };
         let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, h.strength));
         let backdrop = frame.clear_color;
@@ -730,6 +760,7 @@ impl Renderer {
             [chevron_speed, frame.time_s, frame.plan_ink, 0.0],
             pins[0],
             pins[1],
+            rim,
         ] {
             floats(&mut self.scratch, &block);
         }
@@ -790,26 +821,28 @@ impl Renderer {
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
         let lists: [&[DrawItem]; 3] = [&frame.opaque, &frame.ghost, &frame.glass];
-        // The plans this frame draws that are on the GPU, shell first: `(buffers, y, selected unit)`.
-        let plans: Vec<(&PlanBuffers, f32, f32)> = frame.plan.as_ref().map_or_else(Vec::new, |plan| {
-            let shell = self.plan_shell.as_ref().map(|buffers| (buffers, plan.shell_y, -8.0));
-            let floors = plan.floors.iter().filter_map(|draw| {
-                let highlight = if draw.highlight_unit == knz_scene::plan::NO_UNIT { -8.0 } else { f32::from(draw.highlight_unit) };
-                Some((self.plans.get(draw.floor)?.as_ref()?, draw.y, highlight))
-            });
-            shell.into_iter().chain(floors).collect()
-        });
-        let slot_count = lists.iter().map(|l| l.len()).sum::<usize>() + prop_draws + plans.len();
+        // The plans this frame draws that are on the GPU, shell first.
+        self.plan_draws.clear();
+        if let Some(plan) = &frame.plan {
+            if self.plan_shell.is_some() {
+                self.plan_draws.push(PlanDrawSlot { floor: None, y: plan.shell_y, highlight: -8.0 });
+            }
+            for draw in &plan.floors {
+                if self.plans.get(draw.floor).and_then(Option::as_ref).is_some() {
+                    let highlight = if draw.highlight_unit == knz_scene::plan::NO_UNIT { -8.0 } else { f32::from(draw.highlight_unit) };
+                    self.plan_draws.push(PlanDrawSlot { floor: Some(draw.floor), y: draw.y, highlight });
+                }
+            }
+        }
+        let slot_count = lists.iter().map(|l| l.len()).sum::<usize>() + prop_draws + self.plan_draws.len();
         self.scratch.clear();
         self.scratch.resize(slot_count.max(1) * DRAW_SLOT as usize, 0);
         let mut slot = 0usize;
-        let mut write = |scratch: &mut Vec<u8>, model: &Mat4, normal: &Mat4, params: [f32; 4]| {
+        let mut write = |scratch: &mut [u8], model: &Mat4, normal: &Mat4, params: [f32; 4]| {
             let at = slot * DRAW_SLOT as usize;
-            let mut block = Vec::with_capacity(DRAW_BYTES as usize);
-            floats(&mut block, &model.0);
-            floats(&mut block, &normal.0);
-            floats(&mut block, &params);
-            scratch[at..at + DRAW_BYTES as usize].copy_from_slice(&block);
+            write_floats(&mut scratch[at..at + 64], &model.0);
+            write_floats(&mut scratch[at + 64..at + 128], &normal.0);
+            write_floats(&mut scratch[at + 128..at + DRAW_BYTES as usize], &params);
             slot += 1;
         };
         for item in lists.iter().flat_map(|l| l.iter()) {
@@ -823,8 +856,8 @@ impl Renderer {
         // An outline's width in clip space: two units span the viewport.
         let [w, h] = frame.camera.viewport.map(|v| v.max(1.0));
         let outline = frame.plan.as_ref().map_or(0.0, |p| p.outline_pt);
-        for &(_, y, highlight) in &plans {
-            write(&mut self.scratch, &Mat4::explode_y(1.0, y), &Mat4::IDENTITY, [1.0, 2.0 * outline / w, highlight, 2.0 * outline / h]);
+        for &entry in &self.plan_draws {
+            write(&mut self.scratch, &Mat4::explode_y(1.0, entry.y), &Mat4::IDENTITY, [1.0, 2.0 * outline / w, entry.highlight, 2.0 * outline / h]);
         }
         if slot_count as u64 > self.draw_capacity {
             self.draw_capacity = (slot_count as u64).next_power_of_two();
@@ -839,9 +872,12 @@ impl Renderer {
         let (opaque_base, ghost_base, glass_base, prop_base) = (0, opaque, opaque + ghost, opaque + ghost + glass);
         let plan_base = prop_base + prop_draws;
         if let Some(plan) = &frame.plan {
-            self.scratch.clear();
-            plan.inks.iter().for_each(|ink| floats(&mut self.scratch, ink));
-            gpu.queue.write_buffer(&self.inks, 0, &self.scratch);
+            if self.last_inks.as_ref() != Some(&plan.inks) {
+                self.scratch.clear();
+                plan.inks.iter().for_each(|ink| floats(&mut self.scratch, ink));
+                gpu.queue.write_buffer(&self.inks, 0, &self.scratch);
+                self.last_inks = Some(plan.inks);
+            }
         }
 
         let draw_items = |pass: &mut wgpu::RenderPass<'_>, items: &[DrawItem], base: usize| -> (u32, u64) {
@@ -919,11 +955,16 @@ impl Renderer {
                 stats.triangles += triangles;
             };
 
-            if !plans.is_empty() {
+            if !self.plan_draws.is_empty() {
+                let plan_of = |slot: PlanDrawSlot| match slot.floor {
+                    None => self.plan_shell.as_ref(),
+                    Some(floor) => self.plans.get(floor).and_then(Option::as_ref),
+                };
                 // Kanizu's paint order: every fill, then every outline, the shell first each time.
                 pass.set_bind_group(2, &self.inks_bind, &[]);
                 pass.set_pipeline(&self.pipelines.plan_fill);
-                for (k, (plan, ..)) in plans.iter().enumerate().filter(|(_, (plan, ..))| plan.index_count > 0) {
+                for (k, &entry) in self.plan_draws.iter().enumerate() {
+                    let Some(plan) = plan_of(entry).filter(|p| p.index_count > 0) else { continue };
                     pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
                     pass.set_vertex_buffer(0, plan.vertices.slice(..));
                     pass.set_index_buffer(plan.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -931,7 +972,8 @@ impl Renderer {
                     count((1, u64::from(plan.index_count / 3)));
                 }
                 pass.set_pipeline(&self.pipelines.plan_segment);
-                for (k, (plan, ..)) in plans.iter().enumerate().filter(|(_, (plan, ..))| plan.segment_count > 0) {
+                for (k, &entry) in self.plan_draws.iter().enumerate() {
+                    let Some(plan) = plan_of(entry).filter(|p| p.segment_count > 0) else { continue };
                     pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
                     pass.set_vertex_buffer(0, plan.segments.slice(..));
                     pass.draw(0..6, 0..plan.segment_count);

@@ -561,6 +561,9 @@ fn map_calls_drive_the_view_and_report_typed_errors() {
 
     // With reduced motion nothing eases: one frame and the map is at rest.
     assert_eq!(host.ok("map.set_reduced_motion", json!({ "reduced": true }))["reduced_motion"], true);
+    assert_eq!(host.ok("map.set_theme", json!({ "scheme": "dark" }))["theme"], "dark");
+    assert_eq!(host.ok("map.set_theme", json!({ "scheme": "light" }))["theme"], "light");
+    assert_eq!(host.err("map.set_theme", json!({ "scheme": "sepia" })), "invalid_request");
     host.ok("map.set_mode", json!({ "mode": "plan_2d" }));
     let (frame, _) = host.frame(1.0 / 60.0);
     assert_eq!((frame.view_mode, frame.pacing), (KNZ_VIEW_PLAN_2D, KNZ_PACING_IDLE));

@@ -27,10 +27,12 @@ struct Globals {
     // x = chevron speed in m/s, y = time in seconds, z = plan ink (1 in plan,
     // 0 in 3D), w unused.
     params: vec4<f32>,
-    // rgb = origin pin colour.
+    // rgb = origin pin colour, w = screen-clamped ribbon half-width in metres.
     pin_origin: vec4<f32>,
-    // rgb = destination pin colour.
+    // rgb = destination pin colour, w = dark_remap scheme (0 light .. 1 dark).
     pin_destination: vec4<f32>,
+    // rgb = route outer rim colour, w unused.
+    route_rim: vec4<f32>,
 };
 
 struct Draw {
@@ -124,15 +126,34 @@ fn display(color: vec3<f32>) -> vec3<f32> {
     return mix(color, encoded, globals.backdrop.w);
 }
 
-// Kanizu's `shade_color`: a sky / ground hemisphere, the sun on faces turned
-// to it, a little of it on faces turned away, and no shadow anywhere. An
-// upward face comes out brighter than its albedo; an underside reads as a
-// faint warm shade.
+// Maps baked daylight linear RGB to dark mode without re-exporting station
+// geometry, mirroring `knz_scene::theme::dark_remap`. High-chroma accents
+// (sat > 0.35, smoothstep to 0.55) pass through so yellow tactile strips,
+// teal lift lids and green fare gates stay vivid.
+fn dark_remap(albedo: vec3<f32>, is_paper: bool) -> vec3<f32> {
+    let y = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    var yd = mix(0.20, 0.028, smoothstep(0.1, 0.8, y));
+    yd += 0.055 * f32(is_paper);
+    let remapped = max(vec3<f32>(yd) + (albedo - vec3<f32>(y)) * (yd / max(y, 0.05)) * 1.8, vec3<f32>(0.0));
+    let cmax = max(albedo.r, max(albedo.g, albedo.b));
+    let cmin = min(albedo.r, min(albedo.g, albedo.b));
+    let sat = (cmax - cmin) / max(cmax, 1e-5);
+    let keep = smoothstep(0.35, 0.55, sat);
+    return mix(remapped, albedo, keep);
+}
+
+// Kanizu's `shade_color` with exposure normalisation: a sky / ground hemisphere,
+// the sun on faces turned to it, and a little of it on faces turned away.
+// Up-facing light is scaled so its brightest channel is at most 1.0, keeping
+// the baked wall-vs-floor luminance gap intact instead of clipping near white.
 fn shade(n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     let hemisphere = mix(globals.ground_color.rgb, globals.sky_color.rgb, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
     let sun = dot(n, globals.sun_dir.xyz);
-    let light = hemisphere * globals.sun_dir.w + vec3<f32>(max(sun, 0.0) * globals.sky_color.w + abs(sun) * globals.ground_color.w);
-    return clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(1.0));
+    let raw = hemisphere * globals.sun_dir.w + vec3<f32>(max(sun, 0.0) * globals.sky_color.w + abs(sun) * globals.ground_color.w);
+    let up_direct = max(globals.sun_dir.y, 0.0) * globals.sky_color.w + abs(globals.sun_dir.y) * globals.ground_color.w;
+    let up = globals.sky_color.rgb * globals.sun_dir.w + vec3<f32>(up_direct);
+    let exposure = 1.0 / max(max(up.r, max(up.g, up.b)), 1.0);
+    return clamp(albedo * (raw * exposure), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @fragment
@@ -142,6 +163,10 @@ fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
     let material = in.feature.y;
     let selected = abs(f32(in.feature.x) - draw.params.z) < 0.5;
     var albedo = in.color.rgb;
+    let scheme = globals.pin_destination.w;
+    if (scheme > 0.0) {
+        albedo = mix(albedo, dark_remap(albedo, material == CLASS_PAPER), scheme);
+    }
     if (selected) {
         albedo = mix(albedo, globals.highlight.rgb, globals.highlight.w);
     }

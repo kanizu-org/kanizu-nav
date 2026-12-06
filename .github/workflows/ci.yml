@@ -67,7 +67,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Theme token parity
-        run: scripts/theme-parity.sh
+        run: scripts/theme-parity.sh --strict-map-route
 
       - name: Clippy
         run: |
