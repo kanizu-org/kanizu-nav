@@ -29,7 +29,7 @@ struct StationSheet: View {
     var body: some View {
         let state = store.controller?.state ?? UiState()
         let kind = SheetKind(state.phase)
-        let detents: Set<PresentationDetent> = kind.map { detents(for: $0) } ?? [detent]
+        let detents: Set<PresentationDetent> = kind.map { self.detents(for: $0) } ?? [detent]
         let fallback: PresentationDetent = kind.map { defaultDetent(for: $0) } ?? detent
         content(state)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
