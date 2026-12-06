@@ -16,7 +16,7 @@ use knz_core::guidance::{GuidedRoute, Labels};
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::manifest::{L10n, Locale};
 use knz_core::package::poi::Poi;
-use knz_core::package::{GlbSlice, LoadedPackage, OpenOptions, Verify};
+use knz_core::package::{GlbRange, GlbSlice, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::NodeIdx;
 use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
@@ -213,6 +213,16 @@ impl Package {
     /// The floor mesh of `level_id`. Levels sharing a storey share one mesh.
     pub fn floor_glb(&self, level_id: &str) -> Result<GlbSlice<'_>, ApiError> {
         Ok(self.core.floor_glb(level_of(&self.core, Some(level_id))?)?)
+    }
+
+    /// Where the GLB at `path` sits in the archive, reading its header only.
+    pub fn glb_range(&self, path: &str) -> Result<GlbRange, ApiError> {
+        Ok(self.core.glb_range(path)?)
+    }
+
+    /// As [`glb_range`](Self::glb_range), for the floor mesh of `level_id`.
+    pub fn floor_glb_range(&self, level_id: &str) -> Result<GlbRange, ApiError> {
+        Ok(self.core.floor_glb_range(level_of(&self.core, Some(level_id))?)?)
     }
 
     pub fn summary(&self) -> StationSummary {

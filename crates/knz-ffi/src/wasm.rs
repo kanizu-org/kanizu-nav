@@ -25,7 +25,7 @@
 
 use wasm_bindgen::prelude::*;
 
-use knz_core::package::{ArchiveSource, GlbSlice};
+use knz_core::package::{ArchiveSource, GlbRange};
 
 use crate::api::{parse_verify, ApiError, Package, Session};
 
@@ -36,8 +36,8 @@ pub mod map;
 /// `[byteOffset, byteLen, aligned64]` of a mesh within the `.knznav`
 /// archive, as a `Float64Array`. `aligned64` is 1 when `byteOffset` is a
 /// multiple of 64, which typed-array views of any element size need.
-fn range(glb: GlbSlice<'_>) -> Vec<f64> {
-    vec![glb.file_offset as f64, glb.bytes.len() as f64, f64::from(u8::from(glb.aligned))]
+fn range(glb: GlbRange) -> Vec<f64> {
+    vec![glb.file_offset as f64, glb.len as f64, f64::from(u8::from(glb.aligned))]
 }
 
 #[wasm_bindgen]
@@ -152,14 +152,14 @@ impl KnzPackage {
     /// Where the GLB at `path` sits in the archive: `[byteOffset, byteLen, aligned64]`.
     #[wasm_bindgen(js_name = glbRange)]
     pub fn glb_range(&self, path: &str) -> Result<Vec<f64>, JsError> {
-        Ok(range(self.inner.glb(path).map_err(js_error)?))
+        Ok(range(self.inner.glb_range(path).map_err(js_error)?))
     }
 
     /// As `glbRange`, for the floor mesh of `level_id`. Levels sharing a
     /// storey return the same range.
     #[wasm_bindgen(js_name = floorGlbRange)]
     pub fn floor_glb_range(&self, level_id: &str) -> Result<Vec<f64>, JsError> {
-        Ok(range(self.inner.floor_glb(level_id).map_err(js_error)?))
+        Ok(range(self.inner.floor_glb_range(level_id).map_err(js_error)?))
     }
 
     /// A copy of the GLB as a fresh `Uint8Array`, read back through the core.

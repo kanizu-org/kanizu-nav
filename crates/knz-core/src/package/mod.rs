@@ -164,6 +164,20 @@ pub struct GlbSlice<'a> {
     pub declared_len: u32,
 }
 
+/// Where one GLB sits in the archive, without its bytes: what a host that
+/// maps or slices the file itself needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlbRange {
+    /// Offset of the GLB in the archive file.
+    pub file_offset: u64,
+    /// Length of the stored entry in bytes.
+    pub len: u64,
+    /// `file_offset % 64 == 0`.
+    pub aligned: bool,
+    /// Total length the GLB header declares.
+    pub declared_len: u32,
+}
+
 pub struct LoadedPackage {
     backing: Backing,
     archive: ArchiveIndex,
@@ -529,13 +543,30 @@ impl LoadedPackage {
         glb_slice(&self.archive, self.backing.data(), path)
     }
 
+    /// Where the GLB at `path` sits, as [`glb`](Self::glb) checks it, but
+    /// reading its 12-byte header only: nothing of the entry is copied.
+    pub fn glb_range(&self, path: &str) -> Result<GlbRange, PackageError> {
+        let declared_len = glb_header(&self.archive, self.backing.data(), path)?;
+        let entry = self.archive.stored_entry(path)?;
+        Ok(GlbRange { file_offset: entry.data_offset, len: entry.compressed_size, aligned: entry.data_offset % zip::STORE_ALIGNMENT == 0, declared_len })
+    }
+
     /// The floor mesh for `level`; levels sharing a storey return the same slice.
     pub fn floor_glb(&self, level: LevelIdx) -> Result<GlbSlice<'_>, PackageError> {
+        self.glb(self.floor_glb_path(level)?)
+    }
+
+    /// As [`glb_range`](Self::glb_range), for the floor mesh of `level`.
+    pub fn floor_glb_range(&self, level: LevelIdx) -> Result<GlbRange, PackageError> {
+        self.glb_range(self.floor_glb_path(level)?)
+    }
+
+    fn floor_glb_path(&self, level: LevelIdx) -> Result<&str, PackageError> {
         let path = &self.levels.group_of(level).glb_path;
         if path.is_empty() {
             return Err(PackageError::MissingEntry(format!("floor mesh for level {}", self.levels.get(level).level_id)));
         }
-        self.glb(path)
+        Ok(path)
     }
 
     pub fn circulation_glb(&self) -> Option<Result<GlbSlice<'_>, PackageError>> {

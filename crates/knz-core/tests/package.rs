@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::{demo, demo_v1_0, node, open};
 use knz_core::geo::Frame;
 use knz_core::package::zip::{ArchiveIndex, Method, ZipLimits};
-use knz_core::package::{AlignmentPolicy, ArchiveSource, ContentHashCheck, LoadedPackage, OpenOptions, Verify};
+use knz_core::package::{AlignmentPolicy, ArchiveSource, ContentHashCheck, GlbRange, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::spatial::LevelScope;
 use knz_core::testkit::{demo_station, fake_glb, Compression, DemoOptions, Fixture, RawEntry, ZipWriter};
 use knz_core::PackageError;
@@ -344,6 +344,8 @@ fn buildings_sharing_a_storey_share_one_floor_mesh() {
     let (a, b) = (pkg.floor_glb(main).unwrap(), pkg.floor_glb(annex).unwrap());
     assert_eq!(a.bytes.as_ptr(), b.bytes.as_ptr());
     assert_eq!(a.file_offset, b.file_offset);
+    assert_eq!(pkg.floor_glb_range(main).unwrap(), pkg.floor_glb_range(annex).unwrap());
+    assert_eq!((pkg.floor_glb_range(main).unwrap().file_offset, pkg.floor_glb_range(main).unwrap().len), (a.file_offset, a.bytes.len() as u64));
     assert_ne!(a.bytes.as_ptr(), pkg.floor_glb(levels.index_of("level-2f").unwrap()).unwrap().bytes.as_ptr());
 }
 
@@ -420,6 +422,11 @@ fn a_source_backed_package_copies_in_one_entry_at_a_time() {
             assert_eq!(glb.bytes, &expected[..], "{path}");
             assert_eq!((glb.file_offset, glb.aligned, glb.declared_len), (there.file_offset, there.aligned, there.declared_len));
             assert_eq!(remote.reads().last(), Some(&(there.file_offset, expected.len())), "{path}: read when asked for");
+            // Its range takes the 12-byte header alone: nothing of the entry is copied.
+            let range = pkg.glb_range(path).expect("range");
+            let whole = GlbRange { file_offset: there.file_offset, len: expected.len() as u64, aligned: there.aligned, declared_len: there.declared_len };
+            assert_eq!((range, resident.glb_range(path).unwrap()), (whole, whole), "{path}");
+            assert_eq!(remote.reads(), [(there.file_offset, 12)], "{path}: the header only");
         }
         assert_eq!(pkg.read_text_entry("imdf/manifest.json").unwrap(), resident.read_text_entry("imdf/manifest.json").unwrap());
         assert_eq!(pkg.verify_full().expect("verifies").entries_hashed, resident.verify_full().unwrap().entries_hashed);
