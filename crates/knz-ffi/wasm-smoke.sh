@@ -208,7 +208,13 @@ const codeOf = (run) => {
   short.append(archive.subarray(0, 4));
   assert.equal(codeOf(() => short.finish("full")), "invalid_argument", "nothing opens before every byte is in");
   short.free();
-  assert.equal(codeOf(() => new KnzPackageBuilder(0xffff_0000)), "out_of_memory");
+  // The length is a JavaScript number: nothing but a whole number of bytes up to 512 MiB.
+  for (const len of [2 ** 32 + 10, 0xffff_0000, (512 << 20) + 1, NaN, Infinity, -1, -0.5, 10.5, undefined]) {
+    assert.equal(codeOf(() => new KnzPackageBuilder(len)), "invalid_argument", `new KnzPackageBuilder(${String(len)})`);
+  }
+  const empty = new KnzPackageBuilder(0);
+  assert.equal(empty.filled(), 0);
+  empty.free();
   const tampered = new KnzPackageBuilder(archive.length);
   tampered.append(archive.subarray(0, archive.length - 7));
   tampered.append(new Uint8Array(7));
