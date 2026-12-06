@@ -66,6 +66,9 @@ jobs:
       - name: Format check
         run: cargo fmt --check
 
+      - name: Theme token parity
+        run: scripts/theme-parity.sh
+
       - name: Clippy
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
