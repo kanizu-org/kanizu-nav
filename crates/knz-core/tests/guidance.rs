@@ -41,7 +41,9 @@ fn step_free_trip_to_a_platform_reads_as_a_handful_of_decisions() {
             Maneuver::Continue,
             Maneuver::TurnLeft,
             Maneuver::TakeElevator,
-            Maneuver::Continue,
+            // The cab is a through cab (`exit: rear`): the traveller steps out
+            // facing north and the corridor to the gate runs south.
+            Maneuver::UTurn,
             Maneuver::PassTicketGate,
             Maneuver::Continue,
             Maneuver::Arrive,
@@ -54,7 +56,7 @@ fn step_free_trip_to_a_platform_reads_as_a_handful_of_decisions() {
             ("エレベーター方面へ40m進む", "Walk 40 m toward the elevator"),
             ("左に曲がり、エレベーターまで25m進む", "Turn left and walk 25 m to the elevator"),
             ("エレベーターで2Fへ上がる", "Take the elevator up to 2F"),
-            ("そのまま中央改札まで25m進む", "Continue 25 m to the Central Gate"),
+            ("Uターンして、中央改札まで25m進む", "Make a U-turn and walk 25 m to the Central Gate"),
             ("中央改札を通る", "Pass through the Central Gate"),
             ("そのまま1番線ホームまで12m進む", "Continue 12 m to Platform 1"),
             ("1番線ホームに到着", "Arrive at Platform 1"),
@@ -318,7 +320,7 @@ fn tracker_follows_progress_and_recommends_reroute_only_after_sustained_drift() 
     let p = tracker.update(&guided, levels, fix(40.0, 10.0, f2));
     assert_eq!(p.state, TrackState::OnRoute);
     assert!((p.progress_m - 85.0).abs() < 0.01);
-    assert_eq!(guided.steps[p.step_index].maneuver, Maneuver::Continue);
+    assert_eq!(guided.steps[p.step_index].maneuver, Maneuver::UTurn, "out of the through cab's rear door, then back south");
     let p = tracker.update(&guided, levels, fix(40.0, 6.0, None));
     assert!((p.progress_m - 89.0).abs() < 0.01, "a level-less fix must not snap back to the 1F pass under it: {}", p.progress_m);
 

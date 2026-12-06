@@ -8,12 +8,14 @@ use knz_core::guidance::tracker::{remaining_duration_s, Progress, RouteTracker, 
 use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
 use knz_core::nav::{EstimateTier, MotionState, PositionEstimateView};
 use knz_core::package::levels::{LevelIdx, Levels};
-use knz_core::package::manifest::Locale;
+use knz_core::package::manifest::{EscalatorStandSide, Locale};
 use knz_core::package::LoadedPackage;
 use knz_core::routing::graph::{ConnectorKind, DoorSide, Graph, NodeIdx, NO_ASSET};
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::{Fence, Profile};
 
+use crate::landmarks::{self, EscalatorBank, Landmark, LandmarkIndex, Relation};
+use crate::phrases::{self, act_word, fmt_u32, side_word, Act, Phrase, Side};
 use crate::types::{
     camera_intent, nav_stage, nav_view_flag, Arrival, Banner, BannerText, Confidence, Cue, CueKind, Glyph, Haptic, Hud, LevelRef, Lookahead, ManeuverStage,
     NavError, NavMode, NavState, NavView, Prompt, RerouteDecision, RerouteOffer, RerouteReason, ResumeMode, RideStage, StripSegment, Tone, TransitionState,
@@ -21,134 +23,6 @@ use crate::types::{
 };
 
 const DEFAULT_SPEED_MPS: f32 = 1.25;
-
-// ---- Compact phrase table (avoids ~36 format! + Locale monomorphisations) ---
-
-#[derive(Clone, Copy)]
-#[repr(u8)]
-enum Phrase {
-    BlackoutStepThrough = 0,
-    LiveResumed,
-    OffRouteSpoken,
-    OffRouteBanner,
-    OffRouteMinBanner,
-    StepFreeBlocked,
-    RouteUpdated,
-    WrongWaySpoken,
-    WrongWayBanner,
-    StayOnElevator,
-    WaitingElevator,
-    Paused,
-    Ended,
-    TurnLeft,
-    TurnRight,
-    SlightLeft,
-    SlightRight,
-    UTurn,
-    ApproachElevator,
-    ApproachEscalatorMultiUp,
-    ApproachEscalatorUp,
-    ApproachEscalatorDown,
-    ApproachStairsUp,
-    ApproachStairsDown,
-    ApproachGenericUp,
-    ApproachGenericDown,
-    RidingElevator,
-    RidingGeneric,
-    DoorsBehind,
-    AlightLeft,
-    AlightRight,
-    AlightTurnAround,
-    AlightStraight,
-    WrongStop,
-    WrongFloor,
-    ArrivedFallback,
-}
-
-const PHRASES: &[(&str, &str)] = &[
-    ("位置情報が途切れました。手動案内に切り替えます", "Position signal lost. Switching to step-through"),
-    ("位置情報が復帰しました", "Live positioning resumed"),
-    ("ルートから外れました。新しいルートを確認してください", "Off route. Review the new route"),
-    ("ルートから外れました", "Off route"),
-    ("ルート外・新ルート +{0}分", "Off route · +{0} min"),
-    ("バリアフリールートが通行止めです。駅係員にお尋ねください", "Step-free route is blocked. Ask station staff for assistance"),
-    ("ルートを更新しました", "Route updated"),
-    ("反対方向です。戻ってください", "Wrong way. Turn around"),
-    ("反対方向です・戻ってください", "Wrong way · turn around"),
-    ("エレベーターに乗ったままお待ちください", "Stay on elevator"),
-    ("エレベーターを待機中（{0}へ）", "Waiting for elevator to {0}"),
-    ("案内を一時停止中", "Navigation paused"),
-    ("案内を終了しました", "Navigation ended"),
-    ("左に曲がる", "Turn left"),
-    ("右に曲がる", "Turn right"),
-    ("斜め左へ", "Bear left"),
-    ("斜め右へ", "Bear right"),
-    ("Uターン", "Make a U-turn"),
-    ("エレベーターで{0}へ", "Elevator to {0}"),
-    ("エスカレーター{1}本で{0}へ", "{1} escalators up to {0}"),
-    ("エスカレーターで{0}へ上がる", "Escalator up to {0}"),
-    ("エスカレーターで{0}へ下りる", "Escalator down to {0}"),
-    ("階段で{0}へ上がる", "Stairs up to {0}"),
-    ("階段で{0}へ下りる", "Stairs down to {0}"),
-    ("{0}へ上がる", "Go up to {0}"),
-    ("{0}へ下りる", "Go down to {0}"),
-    ("{0}で降ります", "Get off at {0}"),
-    ("{0}へ移動中", "Heading to {0}"),
-    ("後ろのドアが開きます", "Doors open behind you"),
-    ("{0}です・降りて左へ", "{0} · turn left"),
-    ("{0}です・降りて右へ", "{0} · turn right"),
-    ("{0}です・降りて反対へ", "{0} · turn around"),
-    ("{0}です・まっすぐ進む", "{0} · continue straight"),
-    ("ここは{0}です・{1}まで乗ったまま", "This is {0} · stay on for {1}"),
-    ("{0}にいます・ルートは{1}", "You seem to be on {0} · route is on {1}"),
-    ("目的地に到着", "Arrived"),
-];
-
-#[inline(never)]
-fn render_phrase(phrase: Phrase, locale: Locale, a0: &str, a1: &str) -> BannerText {
-    let (ja, en) = PHRASES[phrase as usize];
-    let tpl = match locale {
-        Locale::Ja => ja,
-        Locale::En => en,
-    };
-    if a0.is_empty() && a1.is_empty() {
-        return BannerText::owned(tpl.to_owned(), locale);
-    }
-    let mut out = String::with_capacity(tpl.len() + a0.len() + a1.len());
-    let mut rest = tpl;
-    while let Some(pos) = rest.find('{') {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 1..];
-        if let Some(tail) = after.strip_prefix("0}") {
-            out.push_str(a0);
-            rest = tail;
-        } else if let Some(tail) = after.strip_prefix("1}") {
-            out.push_str(a1);
-            rest = tail;
-        } else {
-            out.push('{');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    BannerText::owned(out, locale)
-}
-
-#[inline(never)]
-fn fmt_u32(mut val: u32, buf: &mut [u8; 10]) -> &str {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (val % 10) as u8;
-        val /= 10;
-        if val == 0 {
-            break;
-        }
-    }
-    // SAFETY: `buf[i..]` contains only ASCII digits `b'0'..=b'9'`.
-    // Avoid `unsafe` under `#![deny(unsafe_code)]` via `from_utf8`.
-    std::str::from_utf8(&buf[i..]).unwrap_or("0")
-}
 
 // ---- Demo timeline pacer ----------------------------------------------------
 
@@ -363,6 +237,12 @@ pub struct Trip {
 
     // Static HUD strip template
     strip_template: Vec<StripSegment>,
+
+    // Landmarks: the package index, then per step and per transition of the route.
+    landmark_index: LandmarkIndex,
+    landmarks: Vec<Option<Landmark>>,
+    banks: Vec<Option<EscalatorBank>>,
+    stand_side: Option<EscalatorStandSide>,
 }
 
 impl Trip {
@@ -383,6 +263,9 @@ impl Trip {
         let (destination_edge_ids, destination_node_id, destination_from_node_id) = destination_guard_metadata(pkg.graph(), &guided);
         let demo = DemoTimeline::build(pkg.graph(), &guided);
         let strip_template = build_strip(pkg, &guided);
+        let landmark_index = LandmarkIndex::build(pkg);
+        let landmarks = landmarks::select(pkg, &landmark_index, &guided);
+        let banks = landmarks::escalator_banks(pkg, &guided);
 
         let initial_phase = if step_count <= 2 && guided.summary.distance_m <= 1e-3 {
             TripPhase::Arriving
@@ -419,6 +302,7 @@ impl Trip {
                     lookahead: None,
                     tone: Tone::Route,
                     anchors: [None, None],
+                    anchor_ja: None,
                 },
                 hud: Hud { remaining_m: 0.0, remaining_s: 0.0, progress: 0.0, floor_changes_left: 0, strip: strip_template.clone(), strip_at: 0.0 },
                 transition: None,
@@ -508,6 +392,10 @@ impl Trip {
             demo,
             demo_seq: 0,
             strip_template,
+            landmark_index,
+            landmarks,
+            banks,
+            stand_side: pkg.manifest().conventions.escalator_stand_side,
         };
         trip.state.fence = trip.route.fence;
         trip.rebuild_snapshot(pkg, now_ms, start_xyz, start_xyz, 0.0, start_level, false);
@@ -1074,6 +962,8 @@ impl Trip {
             self.started_ms = now_ms;
         }
         self.strip_template = build_strip(pkg, &guided);
+        self.landmarks = landmarks::select(pkg, &self.landmark_index, &guided);
+        self.banks = landmarks::escalator_banks(pkg, &guided);
         self.route = guided;
         self.tracker.reset();
         self.done_steps = vec![false; step_count];
@@ -1163,15 +1053,15 @@ impl Trip {
     }
 
     fn phrase0(&self, phrase: Phrase) -> BannerText {
-        render_phrase(phrase, self.options.locale, "", "")
+        phrases::render(phrase, self.options.locale, "", "")
     }
 
     fn phrase1(&self, phrase: Phrase, a0: &str) -> BannerText {
-        render_phrase(phrase, self.options.locale, a0, "")
+        phrases::render(phrase, self.options.locale, a0, "")
     }
 
     fn phrase2(&self, phrase: Phrase, a0: &str, a1: &str) -> BannerText {
-        render_phrase(phrase, self.options.locale, a0, a1)
+        phrases::render(phrase, self.options.locale, a0, a1)
     }
 
     fn tolerance(&self, accuracy_m: f32) -> f32 {
@@ -1365,7 +1255,7 @@ impl Trip {
         match current_stage {
             RideStage::Approach => {
                 if on_to_floor && (est.floor_locked || est.tier.is_tier0() || est.baro_transition_confirmed || progress.progress_m >= tr_end_m - 0.5) {
-                    self.enter_alight(levels, ti, now_ms);
+                    self.enter_alight(ti, now_ms);
                 } else if progress.progress_m >= tr_start_m + 0.5 && progress.progress_m < tr_end_m - 0.2 || (to_start_m <= 3.0 && baro_moving) {
                     self.enter_riding(ti, est, progress.progress_m, (from_z, to_z), now_ms);
                 } else if tr_kind == ConnectorKind::Elevator
@@ -1388,7 +1278,7 @@ impl Trip {
             }
             RideStage::Board => {
                 if on_to_floor && (est.floor_locked || est.tier.is_tier0() || est.baro_transition_confirmed || progress.progress_m >= tr_end_m - 0.5) {
-                    self.enter_alight(levels, ti, now_ms);
+                    self.enter_alight(ti, now_ms);
                 } else if baro_moving || progress.progress_m >= tr_start_m + 0.5 || est.motion == MotionState::Riding {
                     self.enter_riding(ti, est, progress.progress_m, (from_z, to_z), now_ms);
                 } else if tr_kind == ConnectorKind::Elevator && on_from_floor && horiz_to_entry <= self.config.elevator_wait_radius_m && self.speed_mps <= 0.35
@@ -1402,7 +1292,7 @@ impl Trip {
                 self.drift_start_ms = None;
                 self.reroute_needed = false;
                 if on_to_floor && (est.floor_locked || est.tier.is_tier0() || est.baro_transition_confirmed) {
-                    self.enter_alight(levels, ti, now_ms);
+                    self.enter_alight(ti, now_ms);
                 } else if baro_moving || progress.progress_m >= tr_start_m + 0.5 || est.motion == MotionState::Riding {
                     self.waiting_since_ms = None;
                     self.state.prompt = None;
@@ -1431,7 +1321,7 @@ impl Trip {
                     && (est.floor_locked || est.baro_transition_confirmed || est.tier.is_tier0() || progress.progress_m >= tr_end_m - 0.5 || frac >= 0.92);
                 if arrived_floor {
                     self.wrong_stop_level = None;
-                    self.enter_alight(levels, ti, now_ms);
+                    self.enter_alight(ti, now_ms);
                 } else if tr_kind == ConnectorKind::Elevator {
                     // Check for intermediate floor WrongStop.
                     let intermediate = self.detect_wrong_stop(levels, &self.route.transitions[ti], est, now_ms);
@@ -1558,7 +1448,7 @@ impl Trip {
         self.state.phase = TripPhase::Transition { transition: ti as u32, stage: RideStage::Riding };
     }
 
-    fn enter_alight(&mut self, levels: &Levels, ti: usize, now_ms: i64) {
+    fn enter_alight(&mut self, ti: usize, now_ms: i64) {
         self.nav_view.ride_fraction = 1.0;
         let last_step = self.route.transitions[ti].step_indices.last().copied().map(|s| s as u32);
         for &si in &self.route.transitions[ti].step_indices {
@@ -1569,7 +1459,7 @@ impl Trip {
         if let Some(alighted) = self.alighted_transitions.get_mut(ti) {
             if !*alighted {
                 *alighted = true;
-                let spoken = self.alight_text(levels, &self.route.transitions[ti]);
+                let spoken = self.alight_text(&self.route.transitions[ti]);
                 self.emit_cue(CueKind::Alight, last_step, Some(Haptic::Double), Some(spoken), VoiceLevel::Alerts, None, now_ms);
             }
         }
@@ -1944,6 +1834,8 @@ impl Trip {
                     exit_turn_deg,
                     door: tr.door_hint,
                     stops: tr.stop_names(levels),
+                    bank: self.banks.get(ti).copied().flatten(),
+                    stand_side: if tr.kind == ConnectorKind::Escalator { self.stand_side } else { None },
                 }
             })
         } else {
@@ -1951,7 +1843,7 @@ impl Trip {
         };
 
         // Build Banner & compute to_maneuver_m.
-        let (banner, to_maneuver_m) = self.build_banner(levels, progress_m, step_index, transition_state.as_ref());
+        let (banner, to_maneuver_m, anchor_pois) = self.build_banner(levels, progress_m, step_index, transition_state.as_ref());
 
         // Build Prompt: deliberate rate-limit prompt is tracked separately so confidence-based
         // FixPosition clears automatically once confidence recovers.
@@ -2043,12 +1935,54 @@ impl Trip {
             mode: mode_u8(self.options.mode),
             camera_intent: cam_intent,
             flags,
-            anchors: [u32::MAX; 2],
+            anchors: anchor_pois,
         };
     }
 
+    /// The banner for the current phase, capped to the glanceable width, with
+    /// its landmarks; plus metres to the maneuver and the landmarks' POI indices.
+    fn build_banner(&self, levels: &Levels, progress_m: f64, step_index: usize, tr_state: Option<&TransitionState>) -> (Banner, f64, [u32; 2]) {
+        let (mut banner, to_m) = self.banner_body(levels, progress_m, step_index, tr_state);
+        phrases::cap(&mut banner.primary);
+        if let Some(lookahead) = banner.lookahead.as_mut() {
+            phrases::cap(&mut lookahead.text);
+        }
+        let (a, b) = self.anchor_steps();
+        let pick = |step: Option<usize>| step.and_then(|i| self.landmark(i));
+        let (a, b) = (pick(a), pick(b));
+        banner.anchors = [a.map(|l| l.id.clone()), b.map(|l| l.id.clone())];
+        // Non-Japanese UIs show the anchor as written on the station's signs, too.
+        banner.anchor_ja = a.filter(|l| self.options.locale != Locale::Ja && l.name.ja != l.name.en).map(|l| l.name.ja.clone());
+        (banner, to_m, [a.map_or(u32::MAX, |l| l.poi), b.map_or(u32::MAX, |l| l.poi)])
+    }
+
+    /// The steps whose landmarks the banner shows: its own and its lookahead's.
+    fn anchor_steps(&self) -> (Option<usize>, Option<usize>) {
+        let last = self.route.steps.len().saturating_sub(1);
+        match &self.state.phase {
+            TripPhase::Guiding { maneuver, .. } => {
+                let idx = (*maneuver as usize).min(last);
+                (Some(idx), self.route.steps.get(idx + 1..).and_then(|rest| rest.iter().position(is_decision_step)).map(|off| idx + 1 + off))
+            }
+            TripPhase::Transition { transition, stage } => {
+                let Some(tr) = self.route.transitions.get(*transition as usize) else { return (None, None) };
+                let after = tr.step_indices.last().map(|&i| i + 1);
+                match stage {
+                    RideStage::Alight | RideStage::Orient => (after, None),
+                    _ => (tr.step_indices.first().copied(), after),
+                }
+            }
+            TripPhase::Arriving | TripPhase::Arrived => (Some(last), None),
+            _ => (None, None),
+        }
+    }
+
+    fn landmark(&self, step: usize) -> Option<&Landmark> {
+        self.landmarks.get(step).and_then(Option::as_ref)
+    }
+
     #[inline(never)]
-    fn build_banner(&self, levels: &Levels, progress_m: f64, step_index: usize, tr_state: Option<&TransitionState>) -> (Banner, f64) {
+    fn banner_body(&self, levels: &Levels, progress_m: f64, step_index: usize, tr_state: Option<&TransitionState>) -> (Banner, f64) {
         let format_countdown = |dist_m: f64| -> (Option<u32>, bool) {
             if self.options.mode == NavMode::StepThrough || matches!(self.confidence, Confidence::Poor | Confidence::None) {
                 return (None, false);
@@ -2070,6 +2004,7 @@ impl Trip {
             lookahead: None,
             tone,
             anchors: [None, None],
+            anchor_ja: None,
         };
 
         match &self.state.phase {
@@ -2093,15 +2028,18 @@ impl Trip {
                 let glyph = connector_glyph(tr.kind, tr.direction);
                 let (countdown_m, approximate) = if matches!(stage, RideStage::Approach) { format_countdown(to_m) } else { (None, false) };
                 let to_name = tr.to_short_name(levels);
+                let ti = *transition as usize;
                 let primary = match stage {
-                    RideStage::Approach => self.transition_approach_text(tr, to_name),
+                    RideStage::Approach => self.transition_approach_text(ti, tr),
+                    RideStage::Board if tr.kind == ConnectorKind::Elevator => self.phrase1(Phrase::BoardElevator, to_name),
                     RideStage::Board | RideStage::Riding => self.transition_riding_text(tr, to_name),
                     RideStage::Waiting => self.phrase1(Phrase::WaitingElevator, to_name),
-                    RideStage::Alight | RideStage::Orient => self.alight_text(levels, tr),
+                    RideStage::Alight => self.alight_text(tr),
+                    RideStage::Orient => self.orient_text(tr),
                     RideStage::WrongStop => unreachable!(),
                 };
-                let lookahead = self.transition_lookahead(tr);
-                (Banner { glyph, chained: None, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None] }, to_m)
+                let lookahead = self.transition_lookahead(tr, *stage);
+                (Banner { glyph, chained: None, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None], anchor_ja: None }, to_m)
             }
             TripPhase::OffRoute { offer } => {
                 let primary = match offer {
@@ -2133,6 +2071,7 @@ impl Trip {
                         lookahead: None,
                         tone: Tone::Route,
                         anchors: [None, None],
+                        anchor_ja: None,
                     },
                     rem,
                 )
@@ -2156,36 +2095,70 @@ impl Trip {
                     let next_step = &self.route.steps[ni];
                     let leg = step_start_m(next_step) - at_m;
                     let show = leg <= 15.0 || next_step.floor_change.is_some();
-                    show.then(|| Lookahead { glyph: step_glyph(next_step), text: self.step_phrase(ni) })
+                    // A maneuver close behind this one reads as a quick "then".
+                    let text = match act_for(next_step.maneuver) {
+                        Some(act) if chained.is_some() => self.phrase2(Phrase::ThenAct, "", act_word(act, self.options.locale)),
+                        _ => self.step_phrase(ni),
+                    };
+                    show.then_some(Lookahead { glyph: step_glyph(next_step), text })
                 });
                 let primary = if self.options.mode == NavMode::StepThrough { self.step_phrase(step_index) } else { self.step_phrase(idx) };
-                (Banner { glyph, chained, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None] }, to_m)
+                (Banner { glyph, chained, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None], anchor_ja: None }, to_m)
             }
         }
     }
 
-    // ---- Concise localized G1 phrases (G2 enriches with POI landmark index) -----
+    // ---- Landmark-first phrases (wording lives in `phrases`) -------------------
 
+    /// The banner line for step `idx`: landmark first, metres never.
     fn step_phrase(&self, idx: usize) -> BannerText {
         let locale = self.options.locale;
         let Some(step) = self.route.steps.get(idx) else {
             return BannerText::new("", locale);
         };
-        let phrase = match step.maneuver {
-            Maneuver::TurnLeft => Some(Phrase::TurnLeft),
-            Maneuver::TurnRight => Some(Phrase::TurnRight),
-            Maneuver::SlightLeft => Some(Phrase::SlightLeft),
-            Maneuver::SlightRight => Some(Phrase::SlightRight),
-            Maneuver::UTurn => Some(Phrase::UTurn),
-            _ => None,
-        };
-        match phrase {
-            Some(p) => self.phrase0(p),
-            None => BannerText::new(step.instruction.get(locale), locale),
+        if let Some(act) = act_for(step.maneuver) {
+            return match self.landmark(idx) {
+                Some(lm) => self.landmark_phrase(lm, act),
+                None => self.phrase0(turn_phrase(act)),
+            };
+        }
+        match step.maneuver {
+            Maneuver::Continue => self.phrase0(Phrase::Straight),
+            Maneuver::PassTicketGate => {
+                let name = step.name.as_ref().or_else(|| self.landmark(idx).map(|l| &l.name));
+                match name {
+                    Some(name) => phrases::render_fit(Phrase::Gate, locale, name.get(locale), None, ""),
+                    None => self.phrase0(Phrase::GateDefault),
+                }
+            }
+            _ => match self.route.transitions.iter().position(|t| t.step_indices.first() == Some(&idx)) {
+                Some(ti) => self.transition_approach_text(ti, &self.route.transitions[ti]),
+                None => BannerText::new(step.instruction.get(locale), locale),
+            },
         }
     }
 
-    fn transition_approach_text(&self, tr: &RouteTransition, to_name: &str) -> BannerText {
+    fn landmark_phrase(&self, lm: &Landmark, act: Act) -> BannerText {
+        let locale = self.options.locale;
+        let phrase = match lm.relation {
+            Relation::At => Phrase::ActAt,
+            Relation::After => Phrase::ActAfter,
+        };
+        phrases::render_fit(phrase, locale, lm.name.get(locale), lm.code.as_deref(), act_word(act, locale))
+    }
+
+    /// The short name of the floor a transition ends on.
+    fn transition_to_name<'a>(&'a self, tr: &RouteTransition) -> &'a str {
+        let last = tr.step_indices.last().and_then(|&i| self.route.steps.get(i));
+        last.and_then(|s| s.floor_change.as_ref()).map_or("", |c| c.to_short_name.as_str())
+    }
+
+    fn transition_approach_text(&self, ti: usize, tr: &RouteTransition) -> BannerText {
+        let to_name = self.transition_to_name(tr);
+        if let Some(side) = self.banks.get(ti).copied().flatten().and_then(bank_side) {
+            let phrase = if tr.direction == VerticalDirection::Up { Phrase::BankEscalatorUp } else { Phrase::BankEscalatorDown };
+            return self.phrase2(phrase, side_word(side, self.options.locale), to_name);
+        }
         if tr.kind == ConnectorKind::Escalator && tr.direction == VerticalDirection::Up && tr.flight_count > 1 {
             let mut buf = [0u8; 10];
             let cnt = fmt_u32(u32::from(tr.flight_count), &mut buf);
@@ -2208,9 +2181,15 @@ impl Trip {
         self.phrase1(phrase, to_name)
     }
 
-    fn transition_lookahead(&self, tr: &RouteTransition) -> Option<Lookahead> {
+    fn transition_lookahead(&self, tr: &RouteTransition, stage: RideStage) -> Option<Lookahead> {
         if tr.kind == ConnectorKind::Elevator && tr.door_hint.and_then(|h| h.exit) == Some(DoorSide::Rear) {
             return Some(Lookahead { glyph: Glyph::Continue, text: self.phrase0(Phrase::DoorsBehind) });
+        }
+        if tr.kind == ConnectorKind::Escalator && matches!(stage, RideStage::Board | RideStage::Riding) {
+            if let Some(side) = self.stand_side {
+                let phrase = if side == EscalatorStandSide::Left { Phrase::StandLeft } else { Phrase::StandRight };
+                return Some(Lookahead { glyph: Glyph::Continue, text: self.phrase0(phrase) });
+            }
         }
         let after = tr.step_indices.last().map(|&i| i + 1)?;
         let next_step = self.route.steps.get(after)?;
@@ -2220,18 +2199,32 @@ impl Trip {
         Some(Lookahead { glyph: step_glyph(next_step), text: self.step_phrase(after) })
     }
 
-    fn alight_text(&self, levels: &Levels, tr: &RouteTransition) -> BannerText {
-        let turn = tr.exit_bearing_deg.map(|exit_b| {
-            let next_b = tangent_bearing_deg(&self.route, tr.end_m, 4.0);
-            signed_angle_diff_deg(next_b, exit_b)
-        });
-        let phrase = match turn {
-            Some(d) if (35.0..=150.0).contains(&d) => Phrase::AlightLeft,
-            Some(d) if (-150.0..=-35.0).contains(&d) => Phrase::AlightRight,
-            Some(d) if d.abs() > 150.0 => Phrase::AlightTurnAround,
-            _ => Phrase::AlightStraight,
+    /// The step after transition `tr`, when it says which way to walk off.
+    fn exit_step(&self, tr: &RouteTransition) -> Option<&Step> {
+        let after = tr.step_indices.last().map(|&i| i + 1)?;
+        self.route.steps.get(after).filter(|s| s.turn_deg.is_some())
+    }
+
+    /// "2F · turn left": the floor and the first move, read off the exit axis.
+    fn alight_text(&self, tr: &RouteTransition) -> BannerText {
+        let phrase = match self.exit_step(tr).map(|s| act_for(s.maneuver)) {
+            Some(Some(Act::Left | Act::BearLeft)) => Phrase::AlightLeft,
+            Some(Some(Act::Right | Act::BearRight)) => Phrase::AlightRight,
+            Some(Some(_)) => Phrase::AlightTurnAround,
+            Some(None) => Phrase::AlightStraight,
+            None => Phrase::AlightPlain,
         };
-        self.phrase1(phrase, tr.to_short_name(levels))
+        self.phrase1(phrase, self.transition_to_name(tr))
+    }
+
+    /// The first move off the connector, with its landmark when there is one.
+    fn orient_text(&self, tr: &RouteTransition) -> BannerText {
+        let Some(step) = self.exit_step(tr) else { return self.alight_text(tr) };
+        let after = tr.step_indices.last().map_or(0, |&i| i + 1);
+        match (act_for(step.maneuver), self.landmark(after)) {
+            (Some(act), Some(lm)) => self.landmark_phrase(lm, act),
+            (act, _) => self.phrase2(Phrase::ExitAct, "", act_word(act.unwrap_or(Act::Straight), self.options.locale)),
+        }
     }
 
     fn arrived_text(&self) -> BannerText {
@@ -2268,6 +2261,38 @@ fn destination_guard_metadata(graph: &Graph, route: &GuidedRoute) -> (Vec<u32>, 
 
 fn remaining_gates(route: &GuidedRoute, progress_m: f64) -> Vec<Option<String>> {
     route.steps.iter().filter(|s| s.maneuver == Maneuver::PassTicketGate && s.cumulative_m > progress_m + 1e-6).map(|s| s.asset_id.clone()).collect()
+}
+
+fn act_for(maneuver: Maneuver) -> Option<Act> {
+    match maneuver {
+        Maneuver::TurnLeft => Some(Act::Left),
+        Maneuver::TurnRight => Some(Act::Right),
+        Maneuver::SlightLeft => Some(Act::BearLeft),
+        Maneuver::SlightRight => Some(Act::BearRight),
+        Maneuver::UTurn => Some(Act::UTurn),
+        _ => None,
+    }
+}
+
+fn turn_phrase(act: Act) -> Phrase {
+    match act {
+        Act::Left => Phrase::TurnLeft,
+        Act::Right => Phrase::TurnRight,
+        Act::BearLeft => Phrase::SlightLeft,
+        Act::BearRight => Phrase::SlightRight,
+        Act::UTurn => Phrase::UTurn,
+        Act::Straight => Phrase::Straight,
+    }
+}
+
+/// Which escalator to name, for a bank of two or three.
+fn bank_side(bank: EscalatorBank) -> Option<Side> {
+    match (bank.count, bank.index) {
+        (2 | 3, 0) => Some(Side::Left),
+        (3, 1) => Some(Side::Center),
+        (2, 1) | (3, 2) => Some(Side::Right),
+        _ => None,
+    }
 }
 
 fn step_start_m(step: &Step) -> f64 {

@@ -1,0 +1,412 @@
+//! Landmark-first banners: the per-level POI index, at/after geometry, the
+//! phrase table and its caps, escalator banks, standing side, and elevator
+//! exits. All inputs are synthetic.
+
+use std::sync::Arc;
+
+use knz_core::guidance::{GuidedRoute, Labels, Maneuver};
+use knz_core::package::manifest::{EscalatorStandSide, Locale};
+use knz_core::package::{LoadedPackage, OpenOptions};
+use knz_core::routing::{Profile, RouteOutcome, RouteRequest};
+use knz_core::session::NavSession;
+use knz_core::testkit::{demo_station, random_station, rfc3339, DemoOptions, Fixture, GraphAuthor, LEVEL_1F, LEVEL_2F, NOW_MS};
+use knz_nav::landmarks::{escalator_banks, select};
+use knz_nav::phrases::{width, BANNER_CAP};
+use knz_nav::{Banner, EscalatorBank, LandmarkIndex, NavMode, NavState, Relation, RideStage, Trip, TripOptions, TripPhase};
+use serde_json::{json, Value};
+
+fn open(fixture: &Fixture) -> Arc<LoadedPackage> {
+    Arc::new(LoadedPackage::from_bytes(fixture.build().into(), &OpenOptions::default()).expect("fixture opens"))
+}
+
+fn station(g: &GraphAuthor, pois: Vec<Value>) -> Fixture {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": pois });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    fixture
+}
+
+fn guide(pkg: &Arc<LoadedPackage>, from: u32, to: u32, profile: Profile) -> GuidedRoute {
+    let mut session = NavSession::new(pkg.clone());
+    let overlay = json!({ "station_id": "demo-central", "generated_at": rfc3339(NOW_MS - 60_000), "valid_until": rfc3339(NOW_MS + 900_000), "outages": [] });
+    session.apply_overlay_json(&serde_json::to_vec(&overlay).unwrap()).unwrap();
+    let graph = pkg.graph();
+    let request = RouteRequest::new(graph.node_index(from).unwrap(), graph.node_index(to).unwrap(), profile);
+    match session.route(&request, NOW_MS).unwrap() {
+        RouteOutcome::Route(route) => session.guide(&route, &Labels::default()),
+        other => panic!("expected a route, got {other:?}"),
+    }
+}
+
+/// East along y = 0, then a left turn north at (30, 0).
+fn corner() -> GraphAuthor {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 30.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 30.0, 30.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g
+}
+
+fn poi(g: &GraphAuthor, id: &str, ja: &str, en: &str, category: &str, at: (f64, f64)) -> Value {
+    g.poi(id, json!({ "ja": ja, "en": en }), category, LEVEL_1F, at, 2)
+}
+
+/// The landmark the left turn at the corner names, if any.
+fn corner_landmark(pois: Vec<Value>) -> Option<(String, Relation, String, String)> {
+    let g = corner();
+    let pkg = open(&station(&g, pois));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+    let turn = guided.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
+    let picked = select(&pkg, &LandmarkIndex::build(&pkg), &guided);
+    picked[turn].as_ref().map(|lm| (lm.id.clone(), lm.relation, lm.name.ja.clone(), lm.name.en.clone()))
+}
+
+fn start(pkg: &Arc<LoadedPackage>, guided: GuidedRoute, locale: Locale, mode: NavMode) -> Trip {
+    Trip::start(pkg, guided, TripOptions { mode, locale, profile: Profile::Fastest, ..TripOptions::default() }, 0)
+}
+
+/// Every distinct state of a paced demo walk, start to arrival.
+fn demo_walk(pkg: &Arc<LoadedPackage>, guided: &GuidedRoute, locale: Locale) -> Vec<NavState> {
+    let mut trip = start(pkg, guided.clone(), locale, NavMode::Demo);
+    let mut states = vec![trip.state().clone()];
+    for tick in 1..=2_000 {
+        let state = trip.tick(pkg, tick * 250).clone();
+        let arrived = matches!(state.phase, TripPhase::Arrived);
+        if states.last().is_none_or(|s| s.banner != state.banner || s.phase != state.phase) {
+            states.push(state);
+        }
+        if arrived {
+            return states;
+        }
+    }
+    panic!("demo walk never arrived");
+}
+
+fn assert_banner_rules(banner: &Banner) {
+    for text in std::iter::once(&banner.primary).chain(banner.lookahead.as_ref().map(|l| &l.text)) {
+        let t = &text.text;
+        assert!(width(t) <= BANNER_CAP, "over the cap: {t:?} ({} units)", width(t));
+        if text.lang == "ja" {
+            assert!(t.chars().count() <= 14 || !t.chars().any(|c| c as u32 >= 0x3000), "ja over 14 characters: {t:?}");
+        }
+        let lower = t.to_lowercase();
+        assert!(!lower.contains("before") && !t.contains("手前"), "\"before\" is banned: {t:?}");
+        assert!(!has_metres(t), "metres belong in countdown_m: {t:?}");
+    }
+}
+
+/// "25 m", "25m" or "25メートル": a distance spelled out in the text.
+fn has_metres(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    chars.iter().enumerate().filter(|(_, c)| c.is_ascii_digit()).any(|(i, _)| {
+        let rest: String = chars[i + 1..].iter().skip_while(|c| **c == ' ').collect();
+        rest.starts_with("メートル") || (rest.starts_with('m') && !rest[1..].starts_with(|c: char| c.is_alphabetic()))
+    })
+}
+
+#[test]
+fn turn_names_a_landmark_at_the_corner() {
+    let g = corner();
+    let lm = corner_landmark(vec![poi(&g, "poi-info", "案内所", "Info Desk", "information", (31.0, -3.0))]);
+    assert_eq!(lm, Some(("poi-info".into(), Relation::At, "案内所".into(), "Info Desk".into())));
+}
+
+#[test]
+fn turn_names_a_landmark_just_passed_as_after() {
+    let g = corner();
+    let lm = corner_landmark(vec![poi(&g, "poi-info", "案内所", "Info Desk", "information", (23.0, 3.0))]);
+    assert_eq!(lm.map(|l| l.1), Some(Relation::After));
+}
+
+#[test]
+fn landmarks_past_the_turn_behind_or_off_the_path_are_never_named() {
+    let g = corner();
+    for at in [(36.0, 0.0), (15.0, 0.0), (5.0, 1.0), (30.0, -9.0), (22.0, 8.0)] {
+        assert_eq!(corner_landmark(vec![poi(&g, "poi-info", "案内所", "Info Desk", "information", at)]), None, "{at:?}");
+    }
+}
+
+#[test]
+fn generic_names_need_a_sign_code_and_machine_names_lose_to_human_ones() {
+    let g = corner();
+    let mut shop = g.poi("poi-shop", json!({ "ja": "店舗", "en": "Shop", "_generic": true }), "shop", LEVEL_1F, (31.0, -2.0), 2);
+    assert_eq!(corner_landmark(vec![shop.clone()]), None, "a generic \"Shop\" says nothing");
+    shop["signage_code"] = json!("S4");
+    let named = corner_landmark(vec![shop]).expect("the sign code stands in");
+    assert_eq!((named.2.as_str(), named.3.as_str()), ("S4", "S4"));
+
+    let mut atm = poi(&g, "poi-atm", "ATM", "ATM", "atm", (31.0, -2.0));
+    atm["name"]["_machine"] = json!(true);
+    let lockers = poi(&g, "poi-lockers", "ロッカー", "Lockers", "locker", (31.0, 2.0));
+    assert_eq!(corner_landmark(vec![atm, lockers]).unwrap().0, "poi-lockers");
+}
+
+#[test]
+fn salience_sign_codes_and_frontage_steer_the_choice() {
+    let g = corner();
+    let restroom = poi(&g, "poi-wc", "トイレ", "Restrooms", "restroom", (31.0, -2.0));
+    let mut kiosk = poi(&g, "poi-kiosk", "売店", "Kiosk", "shop", (31.0, 2.0));
+    assert_eq!(corner_landmark(vec![restroom.clone(), kiosk.clone()]).unwrap().0, "poi-wc", "restrooms outrank a kiosk by category");
+    kiosk["signage_code"] = json!("K2");
+    assert_eq!(corner_landmark(vec![restroom.clone(), kiosk.clone()]).unwrap().0, "poi-kiosk", "a sign code is worth reading");
+    kiosk["salience"] = json!(0.0);
+    assert_eq!(corner_landmark(vec![restroom, kiosk]).unwrap().0, "poi-wc", "authored salience overrides the tier");
+
+    // A deep room whose doorway opens onto the corner.
+    let mut room = poi(&g, "poi-room", "待合室", "Waiting Room", "waiting_room", (31.0, -25.0));
+    assert_eq!(corner_landmark(vec![room.clone()]), None);
+    let (lon, lat) = g.geo.lon_lat(31.0, -2.0);
+    room["frontage"] = json!([lon, lat]);
+    assert_eq!(corner_landmark(vec![room]).unwrap().0, "poi-room");
+}
+
+#[test]
+fn two_of_a_kind_at_one_corner_are_ambiguous() {
+    let g = corner();
+    let left = poi(&g, "poi-wc-a", "トイレ", "Restrooms", "restroom", (31.0, 2.0));
+    let right = poi(&g, "poi-wc-b", "トイレ", "Restrooms", "restroom", (31.0, -2.0));
+    let gate = poi(&g, "poi-exit", "東口", "East Exit", "exit", (29.0, 4.0));
+    assert_eq!(corner_landmark(vec![left, right, gate]).unwrap().0, "poi-exit");
+}
+
+#[test]
+fn banner_reads_landmark_first_and_pins_its_anchor() {
+    let g = corner();
+    let pkg = open(&station(&g, vec![poi(&g, "poi-info", "案内所", "Info Desk", "information", (31.0, -3.0))]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+    let info = pkg.pois().index_of("poi-info").unwrap();
+
+    let trip = start(&pkg, guided.clone(), Locale::En, NavMode::Live);
+    let banner = &trip.state().banner;
+    assert_eq!(banner.primary.text, "Turn left at Info Desk");
+    assert_eq!(banner.anchors[0].as_deref(), Some("poi-info"));
+    assert_eq!(banner.anchor_ja.as_deref(), Some("案内所"), "an English UI also shows the sign's own words");
+    assert_eq!(trip.nav_view().anchors[0], info);
+
+    let trip = start(&pkg, guided, Locale::Ja, NavMode::Live);
+    assert_eq!(trip.state().banner.primary.text, "案内所で左へ");
+    assert_eq!(trip.state().banner.anchor_ja, None, "already in Japanese");
+
+    let pkg = open(&station(&g, vec![poi(&g, "poi-info", "案内所", "Info Desk", "information", (23.0, 3.0))]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+    assert_eq!(start(&pkg, guided.clone(), Locale::En, NavMode::Live).state().banner.primary.text, "Turn left after Info Desk");
+    assert_eq!(start(&pkg, guided, Locale::Ja, NavMode::Live).state().banner.primary.text, "案内所を過ぎて左へ");
+}
+
+#[test]
+fn long_names_fall_back_to_the_sign_code_or_shrink_to_the_cap() {
+    let g = corner();
+    let mut long = poi(&g, "poi-long", "とても長い名前の待合スペース北側", "Extraordinarily Long Waiting Lounge North", "waiting_room", (31.0, -3.0));
+    let pkg = open(&station(&g, vec![long.clone()]));
+    for locale in [Locale::En, Locale::Ja] {
+        let trip = start(&pkg, guide(&pkg, 1, 3, Profile::Fastest), locale, NavMode::Live);
+        let text = &trip.state().banner.primary.text;
+        assert!(width(text) <= BANNER_CAP, "{text:?}");
+        assert!(text.contains('…'), "the name is shortened, not the verb: {text:?}");
+        assert_banner_rules(&trip.state().banner);
+    }
+    long["signage_code"] = json!("W2");
+    let pkg = open(&station(&g, vec![long]));
+    let trip = start(&pkg, guide(&pkg, 1, 3, Profile::Fastest), Locale::En, NavMode::Live);
+    assert_eq!(trip.state().banner.primary.text, "Turn left at W2");
+}
+
+#[test]
+fn a_turn_close_behind_another_reads_as_then() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 30.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 30.0, 8.0, LEVEL_1F, "walk");
+    g.node(4, 60.0, 8.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({}));
+    g.edge(3, 4, json!({}));
+    let pkg = open(&station(&g, Vec::new()));
+    let guided = guide(&pkg, 1, 4, Profile::Fastest);
+    for (locale, primary, then) in [(Locale::En, "Turn left", "Then turn right"), (Locale::Ja, "左に曲がる", "すぐ右へ")] {
+        let trip = start(&pkg, guided.clone(), locale, NavMode::Live);
+        let banner = &trip.state().banner;
+        assert_eq!(banner.primary.text, primary);
+        assert!(banner.chained.is_some());
+        assert_eq!(banner.lookahead.as_ref().map(|l| l.text.text.as_str()), Some(then));
+    }
+}
+
+#[test]
+fn fare_gate_banner_names_the_gate() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "gate");
+    g.node(3, 22.0, 0.0, LEVEL_1F, "gate");
+    g.node(4, 40.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-a", "name": { "ja": "中央改札", "en": "Central Gate" } }));
+    g.edge(3, 4, json!({ "fare_zone_id": "paid-a" }));
+    let pkg = open(&station(&g, Vec::new()));
+    let guided = guide(&pkg, 1, 4, Profile::Fastest);
+    let en: Vec<String> = demo_walk(&pkg, &guided, Locale::En).iter().map(|s| s.banner.primary.text.clone()).collect();
+    assert!(en.iter().any(|t| t == "Through Central Gate"), "{en:?}");
+    let ja: Vec<String> = demo_walk(&pkg, &guided, Locale::Ja).iter().map(|s| s.banner.primary.text.clone()).collect();
+    assert!(ja.iter().any(|t| t == "中央改札を通る"), "{ja:?}");
+}
+
+/// Three parallel up escalators at x = -2, 0, 2, riding north from y = 0 to 12.
+/// The walk starts and ends at `x`, so the router takes the escalator there.
+fn bank_station(x: f64, conventions: Option<Value>) -> Arc<LoadedPackage> {
+    let mut g = GraphAuthor::new();
+    g.node(1, x, -20.0, LEVEL_1F, "walk");
+    g.node(2, x, 30.0, LEVEL_2F, "walk");
+    for (k, ex) in [-2.0, 0.0, 2.0].into_iter().enumerate() {
+        let (entry, exit) = (10 + k as u64, 20 + k as u64);
+        g.node(entry, ex, 0.0, LEVEL_1F, "landing");
+        g.node(exit, ex, 12.0, LEVEL_2F, "landing");
+        g.edge(1, entry, json!({}));
+        g.edge(entry, exit, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": format!("es-{k}") }));
+        g.edge(exit, 2, json!({}));
+    }
+    let mut fixture = station(&g, Vec::new());
+    if let Some(c) = conventions {
+        fixture.manifest["conventions"] = c;
+    }
+    open(&fixture)
+}
+
+#[test]
+fn escalator_bank_says_which_escalator_to_take() {
+    for (x, index, en, ja) in [
+        (0.0, 1, "Center escalator, up", "中央のエスカレーター（上り）"),
+        (-2.0, 0, "Left escalator, up", "左のエスカレーター（上り）"),
+        (2.0, 2, "Right escalator, up", "右のエスカレーター（上り）"),
+    ] {
+        let pkg = bank_station(x, None);
+        let guided = guide(&pkg, 1, 2, Profile::Fastest);
+        assert_eq!(escalator_banks(&pkg, &guided), [Some(EscalatorBank { index, count: 3 })], "x = {x}");
+        for (locale, text) in [(Locale::En, en), (Locale::Ja, ja)] {
+            let states = demo_walk(&pkg, &guided, locale);
+            let approach = states.iter().find(|s| matches!(s.phase, TripPhase::Transition { stage: RideStage::Approach, .. })).expect("approach stage");
+            assert_eq!(approach.banner.primary.text, text);
+            assert_eq!(approach.transition.as_ref().unwrap().bank, Some(EscalatorBank { index, count: 3 }));
+        }
+    }
+}
+
+#[test]
+fn a_lone_escalator_is_no_bank() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, -20.0, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_1F, "landing");
+    g.node(3, 0.0, 12.0, LEVEL_2F, "landing");
+    // An escalator nearby but running the other way across the hall.
+    g.node(4, 3.0, 0.0, LEVEL_1F, "landing");
+    g.node(5, 15.0, 0.0, LEVEL_2F, "landing");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "es-a" }));
+    g.edge(4, 5, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "es-b" }));
+    g.edge(1, 4, json!({}));
+    let pkg = open(&station(&g, Vec::new()));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+    assert_eq!(escalator_banks(&pkg, &guided), [None]);
+}
+
+#[test]
+fn standing_side_rides_along_on_escalators() {
+    for (side, expected, en) in
+        [("left", Some(EscalatorStandSide::Left), Some("Stand on the left")), ("right", Some(EscalatorStandSide::Right), Some("Stand on the right"))]
+            .into_iter()
+            .chain([("", None, None)])
+    {
+        let conventions = (!side.is_empty()).then(|| json!({ "escalator_stand_side": side }));
+        let pkg = bank_station(0.0, conventions);
+        let guided = guide(&pkg, 1, 2, Profile::Fastest);
+        let states = demo_walk(&pkg, &guided, Locale::En);
+        let riding =
+            states.iter().find(|s| matches!(s.phase, TripPhase::Transition { stage: RideStage::Board | RideStage::Riding, .. })).expect("riding stage");
+        assert_eq!(riding.transition.as_ref().unwrap().stand_side, expected);
+        if let Some(en) = en {
+            assert_eq!(riding.banner.lookahead.as_ref().map(|l| l.text.text.as_str()), Some(en));
+        }
+    }
+}
+
+/// South-to-north approach to an elevator at the origin; the 2F corridor runs west.
+fn elevator_station(elevator: Value, pois: Vec<Value>) -> Arc<LoadedPackage> {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, -20.0, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_1F, "elevator");
+    g.node(3, 0.0, 0.0, LEVEL_2F, "elevator");
+    g.node(4, -20.0, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({}));
+    let mut extra = json!({ "connector": "elevator", "asset_id": "ev-x", "width_m": 0.9, "boarding_s": 6.0 });
+    for (k, v) in elevator.as_object().unwrap() {
+        extra[k] = v.clone();
+    }
+    g.edge(2, 3, extra);
+    g.edge(3, 4, json!({}));
+    open(&station(&g, pois))
+}
+
+fn stage_texts(states: &[NavState], stage: RideStage) -> Vec<String> {
+    states.iter().filter(|s| matches!(s.phase, TripPhase::Transition { stage: st, .. } if st == stage)).map(|s| s.banner.primary.text.clone()).collect()
+}
+
+#[test]
+fn elevator_banners_board_alight_and_orient_by_the_exit_bearing() {
+    let pkg = elevator_station(json!({ "start_bearing_deg": 180.0, "end_bearing_deg": 0.0 }), Vec::new());
+    let guided = guide(&pkg, 1, 4, Profile::StepFree);
+    let en = demo_walk(&pkg, &guided, Locale::En);
+    assert!(stage_texts(&en, RideStage::Approach).iter().all(|t| t == "Elevator to 2F"), "{:?}", stage_texts(&en, RideStage::Approach));
+    assert!(stage_texts(&en, RideStage::Board).iter().all(|t| t == "Board for 2F"));
+    assert!(stage_texts(&en, RideStage::Waiting).iter().all(|t| t == "Waiting for elevator to 2F"));
+    assert_eq!(stage_texts(&en, RideStage::Alight).first().map(String::as_str), Some("2F · turn left"));
+    assert_eq!(stage_texts(&en, RideStage::Orient).first().map(String::as_str), Some("Turn left as you exit"));
+
+    let ja = demo_walk(&pkg, &guided, Locale::Ja);
+    assert!(stage_texts(&ja, RideStage::Board).iter().all(|t| t == "乗って2Fへ"));
+    assert_eq!(stage_texts(&ja, RideStage::Alight).first().map(String::as_str), Some("2Fです・降りて左へ"));
+    assert_eq!(stage_texts(&ja, RideStage::Orient).first().map(String::as_str), Some("降りて左へ"));
+
+    // Walking it back down, the authored start bearing faces south: straight on.
+    let down = demo_walk(&pkg, &guide(&pkg, 4, 1, Profile::StepFree), Locale::En);
+    assert_eq!(stage_texts(&down, RideStage::Alight).first().map(String::as_str), Some("1F · continue straight"));
+}
+
+#[test]
+fn elevator_orient_names_the_landmark_off_the_doors() {
+    let mut g = GraphAuthor::new();
+    g.node(3, 0.0, 0.0, LEVEL_2F, "elevator");
+    let lockers = g.poi("poi-lockers", json!({ "ja": "ロッカー", "en": "Lockers" }), "locker", LEVEL_2F, (1.0, 2.0), 3);
+    let pkg = elevator_station(json!({ "end_bearing_deg": 0.0 }), vec![lockers]);
+    let states = demo_walk(&pkg, &guide(&pkg, 1, 4, Profile::StepFree), Locale::En);
+    assert_eq!(stage_texts(&states, RideStage::Orient).first().map(String::as_str), Some("Turn left at Lockers"));
+    let orient = states.iter().find(|s| matches!(s.phase, TripPhase::Transition { stage: RideStage::Orient, .. })).unwrap();
+    assert_eq!(orient.banner.anchors[0].as_deref(), Some("poi-lockers"));
+}
+
+#[test]
+fn every_banner_on_the_demo_and_random_stations_obeys_the_rules() {
+    let demo = open(&demo_station(&DemoOptions::v1_1()));
+    let mut walks = vec![(demo.clone(), guide(&demo, 100, 241, Profile::StepFree)), (demo.clone(), guide(&demo, 241, 305, Profile::StepFree))];
+    for seed in 1..=6 {
+        let pkg = open(&random_station(seed, 3, 5, 4));
+        let nodes = pkg.graph().node_count() as u32;
+        let ids: Vec<u32> = (0..nodes).map(|n| pkg.graph().node_id(n)).collect();
+        let (from, to) = (ids[0], ids[ids.len() - 1]);
+        let mut session = NavSession::new(pkg.clone());
+        let request = RouteRequest::new(pkg.graph().node_index(from).unwrap(), pkg.graph().node_index(to).unwrap(), Profile::Fastest);
+        if let Ok(RouteOutcome::Route(route)) = session.route(&request, NOW_MS) {
+            walks.push((pkg.clone(), session.guide(&route, &Labels::default())));
+        }
+    }
+    assert!(walks.len() >= 4, "enough walks to sweep");
+    for (pkg, guided) in &walks {
+        for locale in [Locale::En, Locale::Ja] {
+            for state in demo_walk(pkg, guided, locale) {
+                assert_banner_rules(&state.banner);
+                assert!(serde_json::to_string(&state).unwrap().len() <= 2048);
+            }
+        }
+    }
+}

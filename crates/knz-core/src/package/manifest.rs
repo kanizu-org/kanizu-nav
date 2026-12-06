@@ -52,16 +52,86 @@ pub enum Locale {
 #[serde(untagged)]
 pub(crate) enum RawL10n {
     Text(String),
-    Pair { ja: Option<String>, en: Option<String> },
+    Pair {
+        ja: Option<String>,
+        en: Option<String>,
+        /// Schema 1.4: the name is a generic label ("Shop"), not a sign.
+        #[serde(default, rename = "_generic", deserialize_with = "de_flag")]
+        generic: bool,
+        /// Schema 1.4: some of the text is machine-translated.
+        #[serde(default, rename = "_machine", deserialize_with = "de_flag")]
+        machine: bool,
+    },
+}
+
+/// `true`, a non-empty language list or a non-empty string read as set;
+/// anything else (including `null` and shapes this reader predates) as unset.
+fn de_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    struct Flag;
+    impl<'de> serde::de::Visitor<'de> for Flag {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a flag")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
+            Ok(v)
+        }
+        fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+            Ok(!v.is_empty())
+        }
+        fn visit_unit<E>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_none<E>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+            let mut any = false;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                any = true;
+            }
+            Ok(any)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+    }
+    deserializer.deserialize_any(Flag)
 }
 
 impl RawL10n {
+    /// `(generic, machine)` flags; both unset for a bare string.
+    pub(crate) fn flags(&self) -> (bool, bool) {
+        match self {
+            Self::Text(_) => (false, false),
+            Self::Pair { generic, machine, .. } => (*generic, *machine),
+        }
+    }
+
+    /// True when no language carries any text.
+    pub(crate) fn is_blank(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Pair { ja, en, .. } => ja.as_deref().unwrap_or("").is_empty() && en.as_deref().unwrap_or("").is_empty(),
+        }
+    }
+
     /// Same fallback chain as the web loader: `ja ← en ← fallback`, `en ← ja`.
     pub(crate) fn resolve(raw: Option<Self>, fallback: &str) -> L10n {
         let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
         match raw {
             Some(Self::Text(text)) if !text.is_empty() => L10n::same(text),
-            Some(Self::Pair { ja, en }) => {
+            Some(Self::Pair { ja, en, .. }) => {
                 let en = non_empty(en);
                 let ja = non_empty(ja).or_else(|| en.clone()).unwrap_or_else(|| fallback.to_owned());
                 L10n { en: en.unwrap_or_else(|| ja.clone()), ja }
@@ -143,6 +213,20 @@ pub struct MeshEncoding {
     pub vertex_stride_bytes: Option<u64>,
 }
 
+/// Which side riders stand on an escalator, where the station has a convention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscalatorStandSide {
+    Left,
+    Right,
+}
+
+/// Schema 1.4 `manifest.conventions`: station etiquette hints. Every member is optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct Conventions {
+    pub escalator_stand_side: Option<EscalatorStandSide>,
+}
+
 /// Boundary portal stitching this package to an adjacent station package.
 #[derive(Debug, Clone, Serialize)]
 pub struct Portal {
@@ -181,6 +265,7 @@ pub struct Manifest {
     pub checksums: BTreeMap<String, String>,
     pub portals: Vec<Portal>,
     pub credits: Vec<String>,
+    pub conventions: Conventions,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +288,13 @@ struct RawManifest {
     portals: Vec<RawPortal>,
     #[serde(default)]
     credits: Vec<String>,
+    #[serde(default)]
+    conventions: RawConventions,
+}
+
+#[derive(Deserialize, Default)]
+struct RawConventions {
+    escalator_stand_side: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +500,13 @@ impl Manifest {
             checksums: raw.checksums,
             portals,
             credits: raw.credits,
+            conventions: Conventions {
+                escalator_stand_side: match raw.conventions.escalator_stand_side.as_deref() {
+                    Some("left") => Some(EscalatorStandSide::Left),
+                    Some("right") => Some(EscalatorStandSide::Right),
+                    _ => None,
+                },
+            },
         })
     }
 }
@@ -474,11 +573,27 @@ mod tests {
 
     #[test]
     fn l10n_fallback_chain() {
-        let pair = |ja: Option<&str>, en: Option<&str>| RawL10n::Pair { ja: ja.map(Into::into), en: en.map(Into::into) };
+        let pair = |ja: Option<&str>, en: Option<&str>| RawL10n::Pair { ja: ja.map(Into::into), en: en.map(Into::into), generic: false, machine: false };
         assert_eq!(RawL10n::resolve(Some(pair(Some("改札"), None)), "x"), L10n::new("改札", "改札"));
         assert_eq!(RawL10n::resolve(Some(pair(None, Some("Gate"))), "x"), L10n::new("Gate", "Gate"));
         assert_eq!(RawL10n::resolve(Some(pair(None, None)), "x"), L10n::same("x"));
         assert_eq!(RawL10n::resolve(Some(RawL10n::Text("A".into())), "x"), L10n::same("A"));
         assert_eq!(RawL10n::resolve(None, "x"), L10n::same("x"));
+    }
+
+    #[test]
+    fn l10n_generic_and_machine_flags() {
+        let parse = |s: &str| serde_json::from_str::<RawL10n>(s).unwrap();
+        assert_eq!(parse(r#""店舗""#).flags(), (false, false));
+        assert_eq!(parse(r#"{"ja":"店舗","en":"Shop"}"#).flags(), (false, false));
+        assert_eq!(parse(r#"{"ja":"店舗","en":"Shop","_generic":true}"#).flags(), (true, false));
+        assert_eq!(parse(r#"{"ja":"店舗","en":"Shop","_machine":["en"]}"#).flags(), (false, true));
+        assert_eq!(parse(r#"{"ja":"店舗","_generic":false,"_machine":"en"}"#).flags(), (false, true));
+        assert_eq!(parse(r#"{"ja":"店舗","_generic":null,"_machine":[]}"#).flags(), (false, false));
+        assert_eq!(parse(r#"{"ja":"店舗","_generic":{"why":1},"_machine":3}"#).flags(), (false, false));
+        assert_eq!(RawL10n::resolve(Some(parse(r#"{"ja":"店舗","_generic":true}"#)), "x"), L10n::same("店舗"));
+        assert!(parse(r#"{"ja":"","en":null}"#).is_blank());
+        assert!(parse("\"\"").is_blank());
+        assert!(!parse(r#"{"en":"A"}"#).is_blank());
     }
 }

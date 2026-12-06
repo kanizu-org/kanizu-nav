@@ -50,6 +50,28 @@ pub struct Poi {
     pub hidden: bool,
     /// Extra search-only terms: readings, synonyms.
     pub keywords: Vec<String>,
+    /// Schema 1.4 `frontage`: the shopfront or doorway a traveller sees,
+    /// projected to `(east, north)` metres. See [`Poi::anchor_xy`].
+    pub frontage_xy: Option<[f32; 2]>,
+    /// Schema 1.4 authored visual salience, `0.0..=1.0`.
+    pub salience: Option<f32>,
+    /// Schema 1.4 code printed on the overhead sign (`A3`, `East 2`).
+    pub signage_code: Option<String>,
+    /// Schema 1.4 entrance nodes; unknown ids are dropped.
+    pub entrances: Vec<NodeIdx>,
+    /// The name is a generic label (`_generic`), or the package gave none
+    /// and [`Poi::name`] is a fallback id: nothing a traveller reads on a sign.
+    pub name_generic: bool,
+    /// Some of the name is machine-translated (`_machine`).
+    pub name_machine: bool,
+}
+
+impl Poi {
+    /// Where a traveller sees the POI from the walkway: its frontage when
+    /// authored, its position otherwise.
+    pub fn anchor_xy(&self) -> [f32; 2] {
+        self.frontage_xy.unwrap_or([self.xyz[0], self.xyz[1]])
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,6 +116,19 @@ struct RawPoi {
     search: Vec<String>,
     #[serde(default)]
     keywords: Vec<String>,
+    /// WGS84 `[lon, lat]`.
+    frontage: Option<[f64; 2]>,
+    salience: Option<f64>,
+    signage_code: Option<String>,
+    #[serde(default)]
+    entrances: Vec<u64>,
+}
+
+/// One out-of-line projection, so both POI positions share it.
+#[inline(never)]
+fn project(projector: &EnuProjector, [lon, lat]: [f64; 2], z_m: f64) -> [f32; 3] {
+    let [x, y, z] = projector.to_enu(lon, lat, z_m);
+    [x as f32, y as f32, z as f32]
 }
 
 impl PoiTable {
@@ -135,23 +170,22 @@ impl PoiTable {
             }
 
             let node_xyz = graph.node_xyz(node);
-            let position = match (p.lon, p.lat) {
-                (Some(lon), Some(lat)) if (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat) => Some([lon, lat]),
-                _ => None,
-            };
+            let in_range = |ll: Option<[f64; 2]>| ll.filter(|&[lon, lat]| (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat));
+            let position = in_range(p.lon.zip(p.lat).map(|(lon, lat)| [lon, lat]));
             let level = p.level_id.as_deref().and_then(|l| levels.index_of(l)).unwrap_or_else(|| graph.node_level(node));
-            let xyz = match position {
-                Some([lon, lat]) => {
-                    let z_m = p.z_m.filter(|z| z.is_finite()).unwrap_or(levels.get(level).z_m);
-                    let [x, y, z] = projector.to_enu(lon, lat, z_m);
-                    [x as f32, y as f32, z as f32]
-                }
-                None => node_xyz,
-            };
+            let z_m = p.z_m.filter(|z| z.is_finite()).unwrap_or(levels.get(level).z_m);
+            let xyz = position.map_or(node_xyz, |ll| project(projector, ll, z_m));
+            let frontage_xy = in_range(p.frontage).map(|ll| {
+                let [x, y, _] = project(projector, ll, z_m);
+                [x, y]
+            });
 
             let category_raw = non_empty(p.category).unwrap_or_else(|| "unspecified".to_owned()).to_lowercase();
             let class = classify(&category_raw);
             let fallback_name: String = id.chars().take(8).collect();
+            let (generic, name_machine) = p.name.as_ref().map_or((false, false), RawL10n::flags);
+            let name_generic = generic || p.name.as_ref().is_none_or(RawL10n::is_blank);
+            let entrances = p.entrances.iter().filter_map(|&n| u32::try_from(n).ok().and_then(|n| graph.node_index(n))).collect();
             let mut keywords = p.search;
             keywords.extend(p.keywords);
             let index = table.pois.len() as PoiIdx;
@@ -181,6 +215,12 @@ impl PoiTable {
                 hidden: class.hidden,
                 keywords,
                 category_raw,
+                frontage_xy,
+                salience: p.salience.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0) as f32),
+                signage_code: non_empty(p.signage_code),
+                entrances,
+                name_generic,
+                name_machine,
             });
         }
         if skipped > 0 {
