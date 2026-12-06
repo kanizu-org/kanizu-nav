@@ -184,6 +184,8 @@ pub struct CameraSnapshot {
     pub target: Vec3,
     /// Viewport size in logical points.
     pub viewport: [f32; 2],
+    /// Points covered by chrome: `[top, right, bottom, left]`.
+    pub padding: [f32; 4],
     pub near: f32,
     pub far: f32,
     pub rig: Rig,
@@ -227,6 +229,12 @@ impl CameraSnapshot {
     /// Metres one logical point covers at the focus plane.
     pub fn metres_per_point(&self) -> f32 {
         self.rig.span / self.viewport[1]
+    }
+
+    /// The area the padding leaves free, `[x0, y0, x1, y1]` in points.
+    pub fn free_area(&self) -> [f32; 4] {
+        let [top, right, bottom, left] = self.padding;
+        [left, top, self.viewport[0] - right, self.viewport[1] - bottom]
     }
 }
 
@@ -681,7 +689,19 @@ impl Camera {
         let persp = Mat4::perspective_rh(FOV_Y_RAD, aspect, near, far);
         let proj = ortho.lerp(persp, c.lens.clamp(0.0, 1.0));
         let view_proj = proj * view;
-        CameraSnapshot { view, proj, view_proj, inv_view_proj: view_proj.inverse(), eye, target, viewport: self.viewport, near, far, rig: *c }
+        CameraSnapshot {
+            view,
+            proj,
+            view_proj,
+            inv_view_proj: view_proj.inverse(),
+            eye,
+            target,
+            viewport: self.viewport,
+            padding: self.padding,
+            near,
+            far,
+            rig: *c,
+        }
     }
 }
 

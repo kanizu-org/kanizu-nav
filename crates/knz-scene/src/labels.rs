@@ -16,7 +16,8 @@
 //! of floating over a slab that hides its subject. Cut-away and ghosted
 //! storeys never occlude: cutting the building open is how those labels come
 //! back. Floor tags are exempt; they are the handles of the stack itself,
-//! so where two would overlap the upper one is lifted clear instead of hidden.
+//! so where two would overlap the upper one moves clear of the lower one
+//! instead of being hidden (see `stack_floor_tags`).
 
 use knz_core::package::poi::PoiIdx;
 use knz_core::search::category::PoiCategory;
@@ -278,6 +279,8 @@ pub struct LabelScratch {
     candidates: Vec<(usize, f32, f32, f32)>,
     /// Indices into `candidates` of the floor tags, lowest storey first.
     tags: Vec<usize>,
+    /// Parallel to `candidates`: a floor tag held back while it changes sides in the stack.
+    held: Vec<bool>,
     grid: Grid,
 }
 
@@ -330,7 +333,9 @@ fn place(
     let world = source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 };
     let p = camera.project(world);
     let mut placed = Placed { x: p.x, y: p.y, depth: p.depth, candidate: false, occluded: false };
-    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= 0.0 && p.x <= w && p.y >= 0.0 && p.y <= h {
+    // A floor tag under the chrome is out of reach, so it must not push the tags above it either.
+    let [x0, y0, x1, y1] = if matches!(source.kind, LabelKind::Floor(_)) { camera.free_area() } else { [0.0, 0.0, w, h] };
+    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
         // A floor tag names its storey from the slab's corner and stays up while the
         // storey is on show; a POI label is only worth drawing if its subject can be seen.
         // The viewer's end of the sight line is the anchor's point on the near plane,
@@ -342,23 +347,72 @@ fn place(
     Some(placed)
 }
 
+/// Half the width of the band in which an upper storey's tag changes sides
+/// of a lower one's it overlaps, in points.
+const SWAP_HALF_BAND_PT: f32 = 4.0;
+
 /// Floor tags are the handles of the stack, so none may hide another: where
-/// two would overlap, the upper storey's tag moves up the screen until it
-/// clears the one below. At a whole-station zoom storeys stand closer on
-/// screen than a tag is tall, and a hidden tag would be a storey out of reach.
-fn stack_floor_tags(sources: &[LabelSource], candidates: &mut [(usize, f32, f32, f32)], tags: &mut Vec<usize>, [w, h]: [f32; 2]) {
+/// two overlap, the upper storey's tag moves clear of the lower one's. At a
+/// whole-station zoom storeys stand closer on screen than a tag is tall, and
+/// a hidden tag would be a storey out of reach.
+///
+/// Storeys are taken lowest first, and each upper tag moves, never a lower
+/// one. Where it goes is a continuous function of where the two would sit,
+/// so a small camera move never makes a tag jump:
+/// - Only boxes that overlap vertically (`|dy| < h`) push at all.
+/// - An upper tag level with the lower one, above it, or less than half a
+///   box below it ends one box above it, as a stack reads. One further down
+///   ends one box below it instead: the shorter way out.
+/// - Between the two it changes sides within a band either side of half a
+///   box: [`SWAP_HALF_BAND_PT`] each way where the boxes overlap sideways,
+///   widening to half a box where they barely meet or only nearly meet, so
+///   a tag on show there glides. A tag crossing over sideways-overlapping
+///   ones moves fast and overlaps the tag it crosses, so it is `held` back
+///   (not drawn) until it is through, and so is every tag it pushes: they
+///   would move as fast as it does.
+/// - Sideways the push is full while the boxes overlap and fades out over
+///   one box height of clear space beside them.
+fn stack_floor_tags(sources: &[LabelSource], candidates: &mut [(usize, f32, f32, f32)], tags: &mut Vec<usize>, held: &mut Vec<bool>, [w, h]: [f32; 2]) {
+    held.clear();
+    held.resize(candidates.len(), false);
     tags.clear();
     tags.extend((0..candidates.len()).filter(|&j| matches!(sources[candidates[j].0].kind, LabelKind::Floor(_))));
-    tags.sort_by_key(|&j| sources[candidates[j].0].floor);
+    // Ties keep source order, so the stack is the same from frame to frame.
+    tags.sort_by_key(|&j| (sources[candidates[j].0].floor, candidates[j].0));
+    let fade = h.max(1.0);
+    let (wide, narrow) = (h * 0.5, SWAP_HALF_BAND_PT.min(h * 0.5));
     for (n, &j) in tags.iter().enumerate() {
         for &k in &tags[..n] {
             let below = candidates[k];
             let above = &mut candidates[j];
-            if (above.1 - below.1).abs() < w && above.2 > below.2 - h {
-                above.2 = below.2 - h;
+            let (dx, dy) = ((above.1 - below.1).abs(), above.2 - below.2);
+            let beside = ((w + fade - dx) / fade).clamp(0.0, 1.0);
+            if dy.abs() >= h || beside == 0.0 {
+                continue;
             }
+            let overlap = ((w - dx) / fade).clamp(0.0, 1.0);
+            let band = (wide + (narrow - wide) * overlap).max(f32::MIN_POSITIVE);
+            // -1: one box above the lower tag; +1: one box below it.
+            let side = ((dy - h * 0.5) / band).clamp(-1.0, 1.0);
+            above.2 += (below.2 + side * h - above.2) * beside;
+            held[j] |= held[k] || (dx < w && side.abs() < 1.0);
         }
     }
+}
+
+/// Drops the floor tags the stack holds back, and those it pushed out of the
+/// area the padding leaves free: a tag above the top of the screen or under
+/// the chrome cannot be drawn.
+fn drop_floor_tags(sources: &[LabelSource], candidates: &mut Vec<(usize, f32, f32, f32)>, held: &[bool], box_h: f32, camera: &CameraSnapshot) {
+    let [_, top, _, bottom] = camera.free_area();
+    let half = box_h * 0.5;
+    // `retain` visits in order, so `n` is each candidate's index.
+    let mut n = 0;
+    candidates.retain(|&(i, _, y, _)| {
+        let keep = !matches!(sources[i].kind, LabelKind::Floor(_)) || (!held[n] && y - half >= top && y + half <= bottom);
+        n += 1;
+        keep
+    });
 }
 
 /// Landmarks claim their space first; ties go to the authored priority, then to stable order.
@@ -405,15 +459,19 @@ pub(crate) fn project_labels_where(
         }
         anchors.push(anchor);
     }
-    stack_floor_tags(sources, &mut candidates, &mut Vec::new(), options.box_pt);
+    let mut held = Vec::new();
+    stack_floor_tags(sources, &mut candidates, &mut Vec::new(), &mut held, options.box_pt);
+    // A tag held back or pushed off the free area keeps the point it was pushed to, and is not drawn.
+    for &(i, _, y, _) in &candidates {
+        anchors[i].y = y;
+    }
+    drop_floor_tags(sources, &mut candidates, &held, options.box_pt[1], camera);
     candidates.sort_by(|a, b| claim_order(sources, a.0, b.0));
     let mut grid = Grid::default();
     grid.reset(camera.viewport, options.box_pt);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
     for (i, x, y, _) in candidates {
-        let a = &mut anchors[i];
-        a.y = y;
-        a.visible = grid.try_insert([x - hw, y - hh, x + hw, y + hh]);
+        anchors[i].visible = grid.try_insert([x - hw, y - hh, x + hw, y + hh]);
     }
     anchors
 }
@@ -436,14 +494,15 @@ pub(crate) fn project_visible_labels_where(
 ) {
     out.clear();
     let max_tier = max_tier(camera, options);
-    let LabelScratch { candidates, tags, grid } = scratch;
+    let LabelScratch { candidates, tags, held, grid } = scratch;
     candidates.clear();
     for (i, source) in sources.iter().enumerate() {
         if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted).filter(|p| p.candidate) {
             candidates.push((i, placed.x, placed.y, placed.depth));
         }
     }
-    stack_floor_tags(sources, candidates, tags, options.box_pt);
+    stack_floor_tags(sources, candidates, tags, held, options.box_pt);
+    drop_floor_tags(sources, candidates, held, options.box_pt[1], camera);
     candidates.sort_unstable_by(|a, b| claim_order(sources, a.0, b.0));
     grid.reset(camera.viewport, options.box_pt);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
@@ -558,6 +617,94 @@ mod tests {
             assert_eq!((v.x, v.y), (a.x, a.y));
         }
         assert_eq!(visible.len(), 4);
+    }
+
+    fn tag(floor: usize, x: f32, north: f32) -> LabelSource {
+        LabelSource { kind: LabelKind::Floor(floor), ..source(0, x, north, floor, 0, 1.0e6) }
+    }
+
+    #[test]
+    fn a_floor_tag_clear_of_the_others_is_not_moved() {
+        // 10 px per metre; a tag box is 112 × 26 pt.
+        let cam = camera(80.0);
+        let options = LabelOptions::default();
+        // The upper storey's tag sits 10 m (100 pt) lower on screen than the lower one's, right under it,
+        // and another sits 20 m (200 pt) to the side of it at the same height.
+        let sources = [tag(0, 0.0, 0.0), tag(1, 0.0, -10.0), tag(2, 20.0, 0.0)];
+        let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
+        assert!(anchors.iter().all(|a| a.visible), "{anchors:?}");
+        assert!((anchors[1].y - 500.0).abs() < 0.01, "a tag far below is left where it is: {:?}", anchors[1]);
+        assert!((anchors[2].y - 400.0).abs() < 0.01, "a tag far to the side is left where it is: {:?}", anchors[2]);
+    }
+
+    #[test]
+    fn a_stacked_tag_on_show_never_jumps() {
+        // Slide an upper storey's tag past a lower one's, 0.1 m (1 pt) at a time, sideways and up and down.
+        // Between two steps it is on show in, it moves no more than two and a half points.
+        let cam = camera(80.0);
+        let options = LabelOptions::default();
+        let place = |east: f32, north: f32| project_labels(&[tag(0, 0.0, 0.0), tag(1, east, north)], &cam, |_| Some(0.0), &[], &options)[1];
+        let check = |last: LabelAnchor, now: LabelAnchor, at: (f32, f32)| {
+            assert!(!(last.visible && now.visible) || (now.y - last.y).abs() <= 2.5, "at {at:?}: {} → {}", last.y, now.y);
+        };
+        let grid = |n: i32| (-n..=n).map(|i| i as f32 * 0.1);
+        let mut shown = 0;
+        for north in grid(60) {
+            let mut last = place(-20.1, north);
+            for east in grid(200) {
+                let now = place(east, north);
+                check(last, now, (east, north));
+                shown += usize::from(now.visible);
+                last = now;
+            }
+        }
+        for east in grid(200) {
+            let mut last = place(east, -6.1);
+            for north in grid(60) {
+                let now = place(east, north);
+                check(last, now, (east, north));
+                last = now;
+            }
+        }
+        // Most places leave the tag on show: hiding is for the crossing band only.
+        assert!(shown * 10 > 121 * 401 * 8, "{shown}");
+        // Level with or above the lower tag, or a little below it, it ends one box above; further below, one box below.
+        for (north, y) in [(0.0, 374.0), (1.0, 374.0), (-0.8, 374.0), (-2.0, 426.0), (-2.5, 426.0)] {
+            let a = place(0.0, north);
+            assert!(a.visible && (a.y - y).abs() < 0.01, "north {north}: {a:?}");
+        }
+    }
+
+    #[test]
+    fn a_tall_stack_never_shows_a_tag_outside_the_free_area() {
+        // Twenty-five storeys on one spot of a phone screen with a status bar and a half-height sheet.
+        let mut rig = Camera::new(390, 844);
+        assert!(rig.set_viewport(crate::camera::Viewport::new(390, 844).with_padding_pt(47.0, 0.0, 380.0, 0.0)));
+        rig.fly_to(Some(0.0), Some(0.0), None, Some(84.4), None, None);
+        rig.snap();
+        let cam = rig.snapshot(1.0);
+        let [x0, top, x1, bottom] = cam.free_area();
+        let options = LabelOptions::default();
+        let half = options.box_pt[1] * 0.5;
+        // Anchors from the bottom of the free area to the top of the screen, a storey every 5 pt.
+        let sources: Vec<LabelSource> = (0..25).map(|f| tag(f, 0.0, -10.0 + f as f32)).collect();
+        let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
+        let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+        project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, &mut scratch, &mut visible);
+        assert_eq!(visible.len(), anchors.iter().filter(|a| a.visible).count());
+        assert!(!visible.is_empty());
+        for a in anchors.iter().filter(|a| a.visible) {
+            assert!(a.y - half >= top && a.y + half <= bottom && a.x >= x0 && a.x <= x1, "{a:?} outside {:?}", cam.free_area());
+        }
+        // The ones that are shown do not overlap.
+        let mut shown: Vec<f32> = anchors.iter().filter(|a| a.visible).map(|a| a.y).collect();
+        shown.sort_by(f32::total_cmp);
+        assert!(shown.windows(2).all(|w| w[1] - w[0] >= options.box_pt[1] - 1e-3), "{shown:?}");
+        // A tag whose own anchor is under the sheet is left out before it can push the others.
+        // Here the lower storey's anchor is 6 pt under the sheet's edge, 20 pt below the upper storey's.
+        let under = [tag(0, 0.0, -4.8), tag(1, 0.0, -2.8)];
+        let anchors = project_labels(&under, &cam, |_| Some(0.0), &[], &options);
+        assert!(!anchors[0].visible && anchors[1].visible && (anchors[1].y - 450.0).abs() < 0.01, "{anchors:?}");
     }
 
     #[test]

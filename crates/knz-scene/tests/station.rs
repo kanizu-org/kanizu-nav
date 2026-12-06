@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use knz_scene::assets::CirculationSource;
-use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch};
+use knz_scene::camera::TILT_3D;
+use knz_scene::labels::{LabelAnchor, LabelKind, LabelOptions, LabelScratch};
 use knz_scene::math::Vec3;
 use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
@@ -876,4 +877,48 @@ fn focusing_a_poi_switches_storey_and_centres_it_in_the_free_area() {
     let (x, y) = label_point(&scene, &pkg, "poi-platform-3").expect("the focused POI is labelled");
     assert!((x - 196.5).abs() < 12.0 && (y - (852.0 - 400.0) * 0.5).abs() < 24.0, "({x}, {y})");
     assert!(!scene.focus_poi(9_999));
+}
+
+#[test]
+fn floor_tags_glide_through_a_full_turn() {
+    // A phone in portrait, all four storeys on show, turned through a full circle in 0.01 rad steps.
+    let options = StationOptions::v1_2();
+    let mut scene = Scene::new(assets(&options), 390, 844);
+    scene.set_mode(ViewMode::Oblique3d);
+    assert!(scene.set_active_floor(F3));
+    scene.frame_station();
+    scene.settle();
+    let labels = LabelOptions::default();
+    // A zero-height box never stacks: where each tag would sit on its own.
+    let unstacked = LabelOptions { box_pt: [labels.box_pt[0], 0.0], ..labels };
+    let tags: Vec<usize> = scene.assets().labels.iter().enumerate().filter(|(_, s)| matches!(s.kind, LabelKind::Floor(_))).map(|(i, _)| i).collect();
+    assert_eq!(tags.len(), 4);
+    for tilt in [0.02f32, 0.6, TILT_3D] {
+        let mut last: Option<(Vec<LabelAnchor>, Vec<LabelAnchor>)> = None;
+        let (mut largest_step, mut largest_lift, mut hidden) = (0.0f32, 0.0f32, 0);
+        for i in 0..=629 {
+            let azimuth = -std::f32::consts::PI + 0.01 * i as f32;
+            scene.camera_mut().fly_to(None, None, None, None, Some(azimuth), Some(tilt));
+            scene.settle();
+            let (anchors, alone) = (scene.labels(&labels), scene.labels(&unstacked));
+            for &t in &tags {
+                if !anchors[t].visible {
+                    hidden += usize::from(alone[t].visible);
+                    continue;
+                }
+                let lift = alone[t].y - anchors[t].y;
+                assert!(lift.abs() <= 4.0 * labels.box_pt[1], "tilt {tilt} azimuth {azimuth}: moved {lift} pt off its storey");
+                largest_lift = largest_lift.max(lift.abs());
+                let Some((was, was_alone)) = &last else { continue };
+                if was[t].visible {
+                    // How far the stack moved the tag this step, over and above the camera's own motion.
+                    let step: f32 = (lift - (was_alone[t].y - was[t].y)).abs();
+                    assert!(step <= 3.0, "tilt {tilt} azimuth {azimuth}: the stack moved a tag {step} pt in one step");
+                    largest_step = largest_step.max(step);
+                }
+            }
+            last = Some((anchors, alone));
+        }
+        eprintln!("tilt {tilt}: largest per-step stack movement {largest_step:.2} pt, largest lift {largest_lift:.2} pt, {hidden} of {} tag-steps hidden by the stack", 630 * tags.len());
+    }
 }
