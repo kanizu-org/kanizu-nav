@@ -22,7 +22,10 @@ struct MapOverlay: View {
             for label in frame.labels.reversed() {
                 guard label.labelId >= 0, label.labelId < catalog.count,
                       let name = catalog[label.labelId].name?.get(lang), !name.isBlank else { continue }
-                draw(label, name, scale: scale, clearOf: dot, in: &context)
+                // A copy draws to the same canvas, at the label's own opacity.
+                var faded = context
+                faded.opacity = label.alpha
+                draw(label, name, scale: scale, clearOf: dot, in: &faded)
             }
             if let position = frame.position {
                 drawPosition(position, in: &context, size: size)

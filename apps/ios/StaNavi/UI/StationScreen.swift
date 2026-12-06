@@ -87,8 +87,8 @@ struct StationScreen: View {
         .sheet(isPresented: .constant(true)) {
             StationSheet(store: store, menuOpen: $menuOpen, detent: $detent)
         }
-        .task(id: WalkClock(controller: controller.map { ObjectIdentifier($0) }, playing: navigation?.walk.playing == true && scenePhase == .active)) {
-            await runWalkClock()
+        .onChange(of: WalkClock(controller: controller.map { ObjectIdentifier($0) }, playing: navigation?.walk.playing == true && scenePhase == .active), initial: true) { _, clock in
+            runWalkClock(clock.playing)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { store.refreshPackages() }
@@ -111,18 +111,14 @@ struct StationScreen: View {
         var playing: Bool
     }
 
-    /// The demo walk's clock: about twenty position fixes a second while playing and in front.
-    private func runWalkClock() async {
-        guard let controller = store.controller, controller.state.phase.navigation?.walk.playing == true, scenePhase == .active else { return }
-        let clock = ContinuousClock()
-        var last = clock.now
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .milliseconds(50))
-            let now = clock.now
-            let elapsed = now - last
-            last = now
-            controller.tick(Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18)
+    /// The demo walk's clock while playing and in front: the map's display link, which moves the walk on
+    /// in the same callback that draws the frame, so the traveller and the camera step together.
+    private func runWalkClock(_ playing: Bool) {
+        guard playing, let controller = store.controller else {
+            store.mapHost.frameClock = nil
+            return
         }
+        store.mapHost.frameClock = { [weak controller] dt in controller?.tick(dt) }
     }
 
     private func isSearching(_ phase: Phase) -> Bool {
