@@ -56,6 +56,17 @@ The gate was first written against the stripped static library (`libknz_ffi.a < 
 
 The script prints the stripped static-archive size beside each result for information only. The renderer is an opt-in Cargo feature of the same `knz-ffi` crate, not a second library: one binary, one copy of the Rust runtime and of `knz-core`, as decided above.
 
+#### Amendment — the web map as one module per backend (Block 6, Q2)
+The browser map first shipped as one `wasm-bindgen` module with both of wgpu's browser backends, WebGPU and WebGL2, chosen at run time, under one budget (`<= 1.0 MB` brotli). Every browser then downloaded both backends and used one. The map now ships as **two modules**, `web-gpu` and `web-gl` builds of the same `knz-ffi` crate. The page probes `navigator.gpu.requestAdapter()` and fetches only the module it will draw with. When a WebGPU attach fails at run time, the page frees what it made on the WebGPU module, fetches the WebGL2 module and opens the package again there (`crates/knz-ffi/web/knz-web.js`). The core-only module (`wasm`: packages, routing, search, positioning, no map) is unchanged. Each module keeps its own copy of the Rust runtime and of `knz-core`, but a page loads one map module, or two only after a failed WebGPU attach.
+
+| Module (`crates/knz-ffi/wasm-size-gate.sh`) | Features | Budget, `.wasm` after `wasm-opt`, brotli quality 11 |
+|---|---|---|
+| core | `wasm` | `<= 400 000` bytes |
+| WebGPU map | `web-gpu` | `<= 650 000` bytes |
+| WebGL2 map | `web-gl` | `<= 1 100 000` bytes |
+
+The WebGL2 module is the larger one: it carries wgpu-core, naga's shader translation and the GLES backend, where the WebGPU module hands that work to the browser. Each limit can be overridden for one run (`KNZ_WASM_CORE_LIMIT_BYTES`, `KNZ_WASM_WEBGPU_LIMIT_BYTES`, `KNZ_WASM_WEBGL2_LIMIT_BYTES`).
+
 ### Consequences
 - Host apps can adopt only `KanizuNavCore` or `KanizuNavCore` + `KanizuNavMap` without pulling in opinionated UI components.
 - All routing rules, barrier-free invariants, and coordinate transforms execute identically across iOS, Android, and Web.

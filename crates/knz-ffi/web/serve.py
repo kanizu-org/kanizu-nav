@@ -5,9 +5,9 @@
 
 The page reads the picked file in the browser and uploads nothing.
 
-Only the harness is reachable: the page, its two scripts and the built
-module in pkg/, nothing else in this directory or outside it (no directory
-listings, no symlinks out). It listens on localhost and on this machine's
+Only the harness is reachable: the page, its two scripts and the two built
+modules in pkg-webgpu/ and pkg-webgl2/, nothing else in this directory or
+outside it (no directory listings, no symlinks out). It listens on localhost and on this machine's
 LAN address, not on every interface; --host replaces the LAN address.
 
 HTTPS by default, with a self-signed certificate made once with openssl and
@@ -37,8 +37,11 @@ FILES = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/harness.js": ("harness.js", "text/javascript; charset=utf-8"),
     "/knz-web.js": ("knz-web.js", "text/javascript; charset=utf-8"),
-    "/pkg/knz_ffi.js": ("pkg/knz_ffi.js", "text/javascript; charset=utf-8"),
-    "/pkg/knz_ffi_bg.wasm": ("pkg/knz_ffi_bg.wasm", "application/wasm"),
+    **{
+        f"/{pkg}/{name}": (f"{pkg}/{name}", kind)
+        for pkg in ("pkg-webgpu", "pkg-webgl2")
+        for name, kind in (("knz_ffi.js", "text/javascript; charset=utf-8"), ("knz_ffi_bg.wasm", "application/wasm"))
+    },
 }
 
 
@@ -158,13 +161,13 @@ def main():
     args = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
 
-    if not (ROOT / "pkg" / "knz_ffi_bg.wasm").exists():
-        sys.exit("no wasm module yet: run crates/knz-ffi/web/build.sh first")
+    if not all((ROOT / pkg / "knz_ffi_bg.wasm").exists() for pkg in ("pkg-webgpu", "pkg-webgl2")):
+        sys.exit("no wasm modules yet: run crates/knz-ffi/web/build.sh first")
     unservable = [path for path in FILES if resolve(path) is None]
     if unservable:
         sys.exit(
             f"cannot serve {', '.join(unservable)}: each must be a regular file inside {ROOT} once symlinks are"
-            " resolved (a pkg/ linked from elsewhere is not); run crates/knz-ffi/web/build.sh"
+            " resolved (a pkg-*/ linked from elsewhere is not); run crates/knz-ffi/web/build.sh"
         )
     port = args.port or (8080 if args.http else 8443)
     detected = lan_addresses()
@@ -179,7 +182,7 @@ def main():
     for host in hosts:
         servers.append(TLSServer((host, port), Handler, context) if context else http.server.ThreadingHTTPServer((host, port), Handler))
     scheme = "https" if context else "http"
-    print("serving the harness only: index.html, harness.js, knz-web.js and pkg/knz_ffi{.js,_bg.wasm}")
+    print("serving the harness only: index.html, harness.js, knz-web.js and pkg-{webgpu,webgl2}/knz_ffi{.js,_bg.wasm}")
     print("the page reads the picked file in the browser and uploads nothing")
     print(f"  this machine: {scheme}://localhost:{port}/")
     for host in hosts[1:]:

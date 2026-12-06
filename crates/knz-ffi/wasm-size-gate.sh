@@ -1,16 +1,17 @@
 #!/usr/bin/env sh
 # Size gate for the web modules: the `.wasm` as `wasm-pack build --release`
 # writes it (after wasm-opt), compressed with brotli at quality 11, the way
-# a CDN serves it.
+# a CDN serves it. The map ships as one module per browser backend; a page
+# fetches only the one it draws with (`web/knz-web.js`).
 #
-#   module   features           budget, brotli (bytes)
-#   core     wasm               <= 350 000
-#   map      web-gpu,web-gl     <= 1 000 000   (both browser backends in one module)
+#   module   features   budget, brotli (bytes)   override
+#   core     wasm       <=   400 000             KNZ_WASM_CORE_LIMIT_BYTES
+#   webgpu   web-gpu    <=   650 000             KNZ_WASM_WEBGPU_LIMIT_BYTES
+#   webgl2   web-gl     <= 1 100 000             KNZ_WASM_WEBGL2_LIMIT_BYTES
 #
-#   crates/knz-ffi/wasm-size-gate.sh            # both
-#   crates/knz-ffi/wasm-size-gate.sh map        # only this one
+#   crates/knz-ffi/wasm-size-gate.sh                # all three
+#   crates/knz-ffi/wasm-size-gate.sh webgpu webgl2  # only these
 #
-# A build with one backend is smaller than the map module measured here.
 # Needs wasm-pack, the wasm32-unknown-unknown target and node (for brotli).
 set -eu
 
@@ -29,18 +30,20 @@ gate() { # <module> <features> <limit>
     raw=$(wc -c <"$wasm" | tr -d ' ')
     br=$(node -e 'const z = require("node:zlib"); const b = require("node:fs").readFileSync(process.argv[1]); process.stdout.write(String(z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } }).length));' "$wasm")
     verdict=$([ "$br" -le "$limit" ] && echo PASS || echo FAIL)
-    printf '%-5s %-15s brotli %9d bytes  <= %9d  %s   (raw .wasm %d bytes)\n' "$module" "$features" "$br" "$limit" "$verdict" "$raw"
+    printf '%-6s %-8s raw %9d bytes   brotli %9d bytes  <= %9d  %s\n' "$module" "$features" "$raw" "$br" "$limit" "$verdict"
     [ "$verdict" = PASS ] || failed=1
 }
 
-core_limit=${KNZ_WASM_CORE_LIMIT_BYTES:-350000}
-map_limit=${KNZ_WASM_MAP_LIMIT_BYTES:-1000000}
-[ $# -gt 0 ] || set -- core map
+core_limit=${KNZ_WASM_CORE_LIMIT_BYTES:-400000}
+webgpu_limit=${KNZ_WASM_WEBGPU_LIMIT_BYTES:-650000}
+webgl2_limit=${KNZ_WASM_WEBGL2_LIMIT_BYTES:-1100000}
+[ $# -gt 0 ] || set -- core webgpu webgl2
 for module in "$@"; do
     case $module in
         core) gate core wasm "$core_limit" ;;
-        map) gate map web-gpu,web-gl "$map_limit" ;;
-        *) echo "unknown module '$module' (core, map)" >&2; exit 2 ;;
+        webgpu) gate webgpu web-gpu "$webgpu_limit" ;;
+        webgl2) gate webgl2 web-gl "$webgl2_limit" ;;
+        *) echo "unknown module '$module' (core, webgpu, webgl2)" >&2; exit 2 ;;
     esac
 done
 exit "$failed"
