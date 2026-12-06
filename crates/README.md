@@ -280,7 +280,7 @@ Checks:
 - `wasm-size-gate.sh`: the `.wasm` as `wasm-pack --release` writes it (after
   `wasm-opt`), brotli quality 11. Core module (`wasm`) at most 350 000 bytes,
   map module (`web-gpu,web-gl`, both backends) at most 1 000 000 bytes;
-  332 403 and 961 348 bytes when the gate was added.
+  332 403 and 960 385 bytes when the gate was added.
 
 ### Dev harness (`crates/knz-ffi/web/`)
 
