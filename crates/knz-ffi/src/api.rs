@@ -179,12 +179,16 @@ impl Package {
         Ok(Self::adopt(LoadedPackage::from_vec(bytes, &options(verify))?))
     }
 
-    /// The package's meshes, pick index and label sources, decoded on first
-    /// use from the archive memory already mapped and shared from then on.
-    /// A package that cannot be decoded fails the same way every time.
+    /// The package's pick index, label sources and the layout of its meshes,
+    /// decoded on first use from the archive memory already mapped and
+    /// shared from then on. The vertices and indices are not kept: a map
+    /// decodes them again for each renderer it builds
+    /// ([`SceneAssets::decode_geometry`](knz_scene::SceneAssets::decode_geometry)),
+    /// a floor at a time. A package that cannot be decoded fails the same way every time.
     #[cfg(feature = "map")]
     pub fn scene_assets(&self) -> Result<Arc<knz_scene::SceneAssets>, ApiError> {
-        self.scene.get_or_init(|| Ok(Arc::new(knz_scene::SceneAssets::from_package(&self.core, &knz_scene::SceneOptions::default())?))).clone()
+        let options = knz_scene::SceneOptions { keep_geometry: false, ..knz_scene::SceneOptions::default() };
+        self.scene.get_or_init(|| Ok(Arc::new(knz_scene::SceneAssets::from_package(&self.core, &options)?))).clone()
     }
 
     pub fn core(&self) -> &Arc<LoadedPackage> {

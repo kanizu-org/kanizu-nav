@@ -158,19 +158,49 @@ pub struct MeshChunk {
     pub model: Mat4,
     /// World-space bounds at explode factor 1.
     pub bounds: Aabb,
+    /// `(vertices, indices)` the chunk had when
+    /// [`release_geometry`](Self::release_geometry) let go of them.
+    released: Option<(u32, u32)>,
 }
 
 impl MeshChunk {
     pub fn triangle_count(&self) -> usize {
-        self.indices.len() / 3
+        self.index_count() / 3
+    }
+
+    /// Vertices of the chunk, whether it still holds them or not.
+    pub fn vertex_count(&self) -> usize {
+        self.released.map_or(self.vertices.len(), |(vertices, _)| vertices as usize)
+    }
+
+    /// Indices of the chunk, whether it still holds them or not.
+    pub fn index_count(&self) -> usize {
+        self.released.map_or(self.indices.len(), |(_, indices)| indices as usize)
     }
 
     pub fn vertex_bytes(&self) -> usize {
-        self.vertices.len() * VERTEX_STRIDE
+        self.vertex_count() * VERTEX_STRIDE
     }
 
     pub fn index_bytes(&self) -> usize {
-        self.indices.len() * 2
+        self.index_count() * 2
+    }
+
+    /// False once [`release_geometry`](Self::release_geometry) ran: the
+    /// groups, model and bounds are there, the vertices and indices are not.
+    pub fn has_geometry(&self) -> bool {
+        self.released.is_none()
+    }
+
+    /// Lets go of the vertices and indices, keeping their counts and
+    /// everything a draw list is made from. A backend that uploads the chunk
+    /// later decodes it again ([`SceneAssets::decode_geometry`](crate::SceneAssets::decode_geometry)).
+    pub fn release_geometry(&mut self) {
+        if self.released.is_none() {
+            self.released = Some((self.vertices.len() as u32, self.indices.len() as u32));
+            self.vertices = Vec::new();
+            self.indices = Vec::new();
+        }
     }
 
     /// World position of vertex `i` (explode factor 1).
@@ -553,7 +583,7 @@ impl MeshStats {
         let mut s = Self::default();
         for c in chunks {
             s.chunks += 1;
-            s.vertices += c.vertices.len();
+            s.vertices += c.vertex_count();
             s.triangles += c.triangle_count();
             s.vertex_bytes += c.vertex_bytes();
             s.index_bytes += c.index_bytes();

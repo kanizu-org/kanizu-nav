@@ -15,7 +15,7 @@ use knz_core::package::LoadedPackage;
 
 use crate::circulation::{synthesize, CirculationSpec};
 use crate::error::SceneError;
-use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, PickSoup};
+use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, MeshPart, PickSoup};
 use crate::labels::{tier_of, LabelKind, LabelSource, SlabMask};
 use crate::math::{vec3, Aabb, Vec3};
 use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
@@ -30,11 +30,16 @@ pub struct SceneOptions {
     pub pick_index: bool,
     /// Decode GLBs on several threads. Ignored on `wasm32`.
     pub parallel: bool,
+    /// Keep every chunk's vertices and indices. Without them (see
+    /// [`MeshChunk::release_geometry`]) the assets hold what drawing,
+    /// picking and labels need, a fraction of the size, and a backend
+    /// uploads the geometry from [`SceneAssets::decode_geometry`].
+    pub keep_geometry: bool,
 }
 
 impl Default for SceneOptions {
     fn default() -> Self {
-        Self { palette: Palette::STA_NAVI, pick_index: true, parallel: true }
+        Self { palette: Palette::STA_NAVI, pick_index: true, parallel: true, keep_geometry: true }
     }
 }
 
@@ -97,6 +102,8 @@ pub struct SceneAssets {
     pub meshes: Vec<MeshChunk>,
     /// Bottom-up.
     pub floors: Vec<FloorAsset>,
+    /// Context chunks of every floor together, as a range of `meshes`.
+    pub context_meshes: Range<u32>,
     /// Banded circulation chunks, as a range of `meshes`.
     pub circulation: Range<u32>,
     pub circulation_features: FeatureTable,
@@ -156,44 +163,250 @@ fn link_units<'a>(unit_ids: impl Iterator<Item = Option<&'a str>> + Clone, floor
     unit_ids.map(|id| found.get(id?).copied().flatten()).collect()
 }
 
-/// Runs `job(0..count)`, on a small thread pool when `parallel` is set.
-fn run_jobs<T: Send>(count: usize, parallel: bool, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// Most GLB bytes the parallel path decodes at once. A floor decodes to
+/// about two and a half times its GLB, so this holds the meshes in flight to
+/// some 30 MiB however many cores there are; a GLB over the budget runs alone.
+pub const DECODE_BUDGET_BYTES: usize = 12 << 20;
+/// Threads of the parallel path.
+const MAX_DECODE_WORKERS: usize = 8;
+
+/// Runs `job(i)` for every job and hands each result to `take` on the
+/// calling thread, as soon as it is ready. On the parallel path up to
+/// [`MAX_DECODE_WORKERS`] threads run jobs, heaviest first, and a job starts
+/// only while the `weights` of the jobs whose results `take` has not had yet
+/// fit [`DECODE_BUDGET_BYTES`] together (one job always runs).
+fn stream_jobs<T: Send>(weights: &[usize], parallel: bool, job: impl Fn(usize) -> T + Sync, mut take: impl FnMut(usize, T)) {
+    // Heaviest first: the longest job starts at once.
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(weights[i]));
     #[cfg(not(target_arch = "wasm32"))]
-    if parallel && count > 1 {
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(count).min(8);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    if parallel && weights.len() > 1 {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        use std::sync::{mpsc, Condvar, Mutex, PoisonError};
+
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(weights.len()).min(MAX_DECODE_WORKERS);
+        // (jobs of `order` started, weight not yet taken)
+        let state = Mutex::new((0usize, 0usize));
+        let room = Condvar::new();
+        let (done, results) = mpsc::channel();
+        let mut panicked = None;
         std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut done = Vec::new();
+            for _ in 0..workers {
+                let (done, state, room, order, job) = (done.clone(), &state, &room, &order, &job);
+                scope.spawn(move || loop {
+                    let i = {
+                        let mut s = state.lock().unwrap_or_else(PoisonError::into_inner);
                         loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if i >= count {
-                                break done;
+                            let Some(&i) = order.get(s.0) else { return };
+                            if s.1 == 0 || s.1 + weights[i] <= DECODE_BUDGET_BYTES {
+                                s.0 += 1;
+                                s.1 += weights[i];
+                                break i;
                             }
-                            done.push((i, job(i)));
+                            s = room.wait(s).unwrap_or_else(PoisonError::into_inner);
                         }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                for (i, value) in handle.join().expect("decode worker panicked") {
-                    slots[i] = Some(value);
+                    };
+                    // A panic is passed on once every job is done, not left to stall the others.
+                    if done.send((i, catch_unwind(AssertUnwindSafe(|| job(i))))).is_err() {
+                        return;
+                    }
+                });
+            }
+            drop(done);
+            for (i, result) in results {
+                match result {
+                    Ok(value) => take(i, value),
+                    Err(payload) => {
+                        panicked.get_or_insert(payload);
+                    }
                 }
+                state.lock().unwrap_or_else(PoisonError::into_inner).1 -= weights[i];
+                room.notify_all();
             }
         });
-        return slots.into_iter().map(|s| s.expect("every job ran")).collect();
+        if let Some(payload) = panicked {
+            resume_unwind(payload);
+        }
+        return;
     }
     let _ = parallel;
-    (0..count).map(job).collect()
+    for i in order {
+        take(i, job(i));
+    }
 }
 
 enum Job<'a> {
     Floor(&'a str),
     Context(&'a str),
-    Circulation(&'a str),
+    /// Synthesised from `spec` (v1.2), plus the meshes of `glb`: the
+    /// spec's fallback, or without a spec the baked v1.0 / v1.1 mesh.
+    Circulation {
+        spec: Option<&'a str>,
+        glb: Option<&'a str>,
+    },
+}
+
+impl Job<'_> {
+    /// The GLB (or spec) the job reads, for errors.
+    fn path(&self) -> String {
+        match *self {
+            Self::Floor(path) | Self::Context(path) => path,
+            Self::Circulation { spec, glb } => glb.or(spec).unwrap_or_default(),
+        }
+        .to_owned()
+    }
+
+    /// Roughly what decoding the job holds at its peak, in GLB bytes.
+    fn weight(&self, pkg: &LoadedPackage) -> usize {
+        let glb = |path: &str| pkg.glb(path).map_or(0, |glb| glb.bytes.len());
+        match *self {
+            Self::Floor(path) | Self::Context(path) => glb(path),
+            // Synthesis builds about as much as a large floor decodes to.
+            Self::Circulation { spec, glb: path } => path.map_or(0, glb) + spec.map_or(0, |_| DECODE_BUDGET_BYTES / 2),
+        }
+    }
+}
+
+/// The storeys with a mesh, bottom-up, still without anything decoded; their
+/// elevations; and the jobs that decode the package's meshes. The floors'
+/// jobs come first, in the floors' order.
+fn plan(pkg: &LoadedPackage) -> (Vec<FloorAsset>, Vec<FloorRef>, Vec<Job<'_>>) {
+    let levels = pkg.levels();
+    let manifest = pkg.manifest();
+    let datum = manifest.anchor.elev_m;
+    let mut floors: Vec<FloorAsset> = levels
+        .groups()
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.glb_path.is_empty())
+        .map(|(i, g)| FloorAsset {
+            group: i as GroupIdx,
+            level: g.canonical_level,
+            levels: g.members.clone(),
+            short_name: g.short_name.clone(),
+            ordinal: levels.get(g.canonical_level).ordinal,
+            y: (g.z_m - datum) as f32,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds: Aabb::EMPTY,
+            slab: SlabMask::default(),
+        })
+        .collect();
+    floors.sort_by(|a, b| a.y.total_cmp(&b.y));
+
+    let mut floor_refs: Vec<FloorRef> = Vec::new();
+    for f in &floors {
+        if !floor_refs.iter().any(|r| (r.y - f.y).abs() <= LEVEL_EPS) {
+            floor_refs.push(FloorRef { ordinal: f.ordinal, y: f.y });
+        }
+    }
+
+    let mut jobs: Vec<Job<'_>> = floors.iter().map(|f| Job::Floor(levels.groups()[f.group as usize].glb_path.as_str())).collect();
+    if let Some(path) = manifest.entries.context_glb.as_deref() {
+        jobs.push(Job::Context(path));
+    }
+    // v1.2 readers fall back to the baked GLB only when there is no parametric spec.
+    let spec = manifest.entries.circulation_spec.as_deref();
+    let glb = if spec.is_some() { manifest.entries.circulation_fallback_glb.as_deref() } else { manifest.entries.circulation_glb.as_deref() };
+    if spec.is_some() || glb.is_some() {
+        jobs.push(Job::Circulation { spec, glb });
+    }
+    (floors, floor_refs, jobs)
+}
+
+/// What one job decoded to, before it is placed in the assets.
+enum Decoded {
+    Floor {
+        chunks: Vec<MeshChunk>,
+        features: FeatureTable,
+        pick: Vec<PickSoup>,
+        slab: SlabMask,
+    },
+    Context(Vec<MeshPart>),
+    Circulation(Circulation),
+    /// The archive does not serve the job's GLB; knz-core already warned.
+    Missing(String),
+}
+
+struct Circulation {
+    chunks: Vec<MeshChunk>,
+    features: FeatureTable,
+    source: CirculationSource,
+    /// The GLB the job names and the archive does not serve.
+    missing: Option<String>,
+    /// Irregular stairs the spec leaves to the fallback GLB.
+    delegated: usize,
+    /// Fallback features past the feature id range.
+    dropped: usize,
+}
+
+impl Decoded {
+    fn release_geometry(&mut self) {
+        let chunks: Box<dyn Iterator<Item = &mut MeshChunk>> = match self {
+            Self::Floor { chunks, .. } | Self::Circulation(Circulation { chunks, .. }) => Box::new(chunks.iter_mut()),
+            Self::Context(parts) => Box::new(parts.iter_mut().flat_map(|p| p.chunks.iter_mut())),
+            Self::Missing(_) => return,
+        };
+        chunks.for_each(MeshChunk::release_geometry);
+    }
+}
+
+/// Decodes one job's meshes. `derive`: also what the assets keep besides the
+/// geometry (a floor's slab footprint, and with `pick` its pick triangles).
+fn decode_job(pkg: &LoadedPackage, job: &Job<'_>, floor_refs: &[FloorRef], palette: &Palette, derive: bool, pick: bool) -> Result<Decoded, SceneError> {
+    let decode = |path: &str, banding, collect_pick| -> Result<Option<DecodedGlb>, SceneError> {
+        match pkg.glb(path) {
+            Ok(slice) => decode_glb(path, &slice.bytes[..slice.declared_len as usize], &DecodeOptions { banding, collect_pick, palette }).map(Some),
+            // knz-core already reports the missing or compressed mesh as a package warning.
+            Err(_) => Ok(None),
+        }
+    };
+    match *job {
+        Job::Floor(path) => {
+            let Some(glb) = decode(path, Banding::None, derive && pick)? else { return Ok(Decoded::Missing(path.to_owned())) };
+            let chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
+            // From the floor GLB alone: tracks and trains are not storeys.
+            let slab = if derive { slab_mask(&chunks) } else { SlabMask::default() };
+            Ok(Decoded::Floor { chunks, features: glb.features, pick: glb.pick, slab })
+        }
+        Job::Context(path) => Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Context(glb.parts))),
+        Job::Circulation { spec, glb } => {
+            let mut out =
+                Circulation { chunks: Vec::new(), features: FeatureTable::default(), source: CirculationSource::None, missing: None, delegated: 0, dropped: 0 };
+            if let Some(path) = glb {
+                match decode(path, Banding::Circulation { floors: floor_refs }, false)? {
+                    Some(glb) => {
+                        out.chunks = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
+                        out.features = glb.features;
+                        out.source = CirculationSource::LegacyGlb;
+                    }
+                    None => out.missing = Some(path.to_owned()),
+                }
+            }
+            if let Some(path) = spec {
+                let spec = CirculationSpec::parse(path, &pkg.read_text_entry(path)?)?;
+                let synth = synthesize(&spec, floor_refs, palette);
+                out.delegated = synth.delegated_to_fallback;
+                // The spec's features keep their ids; the fallback GLB's follow them.
+                let mut features = synth.features;
+                out.dropped = append_fallback_features(&mut features, std::mem::take(&mut out.features), &mut out.chunks);
+                out.chunks.splice(0..0, synth.chunks);
+                out.features = features;
+                out.source = CirculationSource::ParametricSpec;
+            }
+            Ok(Decoded::Circulation(out))
+        }
+    }
+}
+
+/// Context parts that are drawn: with geometry, in a station with storeys.
+fn drawn_parts(parts: Vec<MeshPart>, floors: &[FloorAsset]) -> impl Iterator<Item = (MeshPart, Aabb)> + '_ {
+    parts.into_iter().filter_map(move |part| {
+        let mut bounds = Aabb::EMPTY;
+        part.chunks.iter().for_each(|c| bounds.union(&c.bounds));
+        (!bounds.is_empty() && !floors.is_empty()).then_some((part, bounds))
+    })
 }
 
 impl SceneAssets {
@@ -202,139 +415,83 @@ impl SceneAssets {
     pub fn from_package(pkg: &LoadedPackage, options: &SceneOptions) -> Result<Self, SceneError> {
         let levels = pkg.levels();
         let manifest = pkg.manifest();
-        let datum = manifest.anchor.elev_m;
         let palette = &options.palette;
         let mut warnings = Vec::new();
+        let (mut floors, floor_refs, jobs) = plan(pkg);
 
-        // Storeys with a mesh, bottom-up.
-        let mut floors: Vec<FloorAsset> = levels
-            .groups()
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| !g.glb_path.is_empty())
-            .map(|(i, g)| FloorAsset {
-                group: i as GroupIdx,
-                level: g.canonical_level,
-                levels: g.members.clone(),
-                short_name: g.short_name.clone(),
-                ordinal: levels.get(g.canonical_level).ordinal,
-                y: (g.z_m - datum) as f32,
-                meshes: 0..0,
-                context: Vec::new(),
-                features: FeatureTable::default(),
-                bounds: Aabb::EMPTY,
-                slab: SlabMask::default(),
-            })
-            .collect();
-        floors.sort_by(|a, b| a.y.total_cmp(&b.y));
-        let glb_paths: Vec<&str> = floors.iter().map(|f| levels.groups()[f.group as usize].glb_path.as_str()).collect();
-
-        let mut floor_refs: Vec<FloorRef> = Vec::new();
-        for f in &floors {
-            if !floor_refs.iter().any(|r| (r.y - f.y).abs() <= LEVEL_EPS) {
-                floor_refs.push(FloorRef { ordinal: f.ordinal, y: f.y });
-            }
-        }
-
-        let mut jobs: Vec<Job<'_>> = glb_paths.iter().map(|p| Job::Floor(p)).collect();
-        if let Some(path) = manifest.entries.context_glb.as_deref() {
-            jobs.push(Job::Context(path));
-        }
-        // v1.2 readers fall back to the baked GLB only when there is no parametric spec.
-        let spec_path = manifest.entries.circulation_spec.as_deref();
-        match (spec_path, manifest.entries.circulation_glb.as_deref()) {
-            (Some(_), _) => jobs.extend(manifest.entries.circulation_fallback_glb.as_deref().map(Job::Circulation)),
-            (None, Some(path)) => jobs.push(Job::Circulation(path)),
-            (None, None) => {}
-        }
-
-        let decoded: Vec<Result<Option<DecodedGlb>, SceneError>> = run_jobs(jobs.len(), options.parallel, |i| {
-            let (path, decode) = match &jobs[i] {
-                Job::Floor(path) => (*path, DecodeOptions { banding: Banding::None, collect_pick: options.pick_index, palette }),
-                Job::Context(path) => (*path, DecodeOptions { banding: Banding::None, collect_pick: false, palette }),
-                Job::Circulation(path) => (*path, DecodeOptions { banding: Banding::Circulation { floors: &floor_refs }, collect_pick: false, palette }),
-            };
-            match pkg.glb(path) {
-                Ok(slice) => decode_glb(path, &slice.bytes[..slice.declared_len as usize], &decode).map(Some),
-                // knz-core already reports the missing or compressed mesh as a package warning.
-                Err(_) => Ok(None),
-            }
-        });
+        let weights: Vec<usize> = jobs.iter().map(|job| job.weight(pkg)).collect();
+        let mut decoded: Vec<Option<Result<Decoded, SceneError>>> = jobs.iter().map(|_| None).collect();
+        stream_jobs(
+            &weights,
+            options.parallel,
+            |i| {
+                let mut done = decode_job(pkg, &jobs[i], &floor_refs, palette, true, options.pick_index)?;
+                if !options.keep_geometry {
+                    done.release_geometry();
+                }
+                Ok(done)
+            },
+            |i, done| decoded[i] = Some(done),
+        );
 
         let mut meshes: Vec<MeshChunk> = Vec::new();
         let mut pick_soups: Vec<Vec<PickSoup>> = vec![Vec::new(); floors.len()];
-        let mut circulation_chunks: Vec<MeshChunk> = Vec::new();
-        let mut circulation_features = FeatureTable::default();
-        let mut circulation_source = CirculationSource::None;
+        let mut circulation = None;
         let mut context_parts = Vec::new();
-        for (i, (job, result)) in jobs.iter().zip(decoded).enumerate() {
-            let Some(glb) = result? else {
-                let (Job::Floor(path) | Job::Context(path) | Job::Circulation(path)) = job;
-                warnings.push(format!("mesh not available: {path}"));
-                continue;
-            };
-            match job {
-                Job::Floor(_) => {
+        for (i, done) in decoded.into_iter().enumerate() {
+            match done.expect("every job ran")? {
+                Decoded::Missing(path) => warnings.push(format!("mesh not available: {path}")),
+                Decoded::Floor { chunks, features, pick, slab } => {
                     let floor = &mut floors[i];
                     let start = meshes.len() as u32;
-                    for part in glb.parts {
-                        for chunk in part.chunks {
-                            floor.bounds.union(&chunk.bounds);
-                            meshes.push(chunk);
-                        }
+                    for chunk in chunks {
+                        floor.bounds.union(&chunk.bounds);
+                        meshes.push(chunk);
                     }
                     floor.meshes = start..meshes.len() as u32;
-                    floor.features = glb.features;
-                    pick_soups[i] = glb.pick;
+                    floor.features = features;
+                    floor.slab = slab;
+                    pick_soups[i] = pick;
                 }
-                Job::Context(_) => context_parts = glb.parts,
-                Job::Circulation(_) => {
-                    circulation_chunks.extend(glb.parts.into_iter().flat_map(|p| p.chunks));
-                    circulation_features = glb.features;
-                    circulation_source = CirculationSource::LegacyGlb;
+                Decoded::Context(parts) => context_parts = parts,
+                Decoded::Circulation(c) => {
+                    if let Some(path) = &c.missing {
+                        warnings.push(format!("mesh not available: {path}"));
+                    }
+                    circulation = Some(c);
                 }
             }
         }
 
-        // Slab footprints, from the floor GLBs alone: tracks and trains are not storeys.
-        let slabs = run_jobs(floors.len(), options.parallel, |i| slab_mask(&meshes[floors[i].meshes.start as usize..floors[i].meshes.end as usize]));
-        floors.iter_mut().zip(slabs).for_each(|(floor, slab)| floor.slab = slab);
-
         // Context nodes carry the ordinal of the floor whose tracks they are.
-        for part in context_parts {
-            let mut bounds = Aabb::EMPTY;
-            part.chunks.iter().for_each(|c| bounds.union(&c.bounds));
-            if bounds.is_empty() || floors.is_empty() {
-                continue;
-            }
+        let context_start = meshes.len() as u32;
+        let mut context_parts: Vec<(MeshPart, Aabb)> = drawn_parts(context_parts, &floors).collect();
+        for (part, bounds) in &mut context_parts {
             let by_ordinal = part.tag.floor_ordinal.and_then(|o| floors.iter().position(|f| f.ordinal == o));
             let target = by_ordinal.unwrap_or_else(|| {
                 warnings.push("context node has no matching floor ordinal; attached by elevation".to_owned());
                 floors.iter().rposition(|f| f.y <= bounds.center().y + 1.0).unwrap_or(0)
             });
-            for chunk in part.chunks {
+            for chunk in std::mem::take(&mut part.chunks) {
                 floors[target].context.push(meshes.len() as u32);
                 floors[target].bounds.union(&chunk.bounds);
                 meshes.push(chunk);
             }
         }
+        let context_meshes = context_start..meshes.len() as u32;
 
-        if let Some(path) = spec_path {
-            let spec = CirculationSpec::parse(path, &pkg.read_text_entry(path)?)?;
-            let synth = synthesize(&spec, &floor_refs, palette);
-            if synth.delegated_to_fallback > 0 && manifest.entries.circulation_fallback_glb.is_none() {
-                warnings.push(format!("{} irregular stair(s) have no circulation_fallback_glb", synth.delegated_to_fallback));
+        let (circulation_chunks, circulation_features, circulation_source) = match circulation {
+            Some(c) => {
+                if c.delegated > 0 && manifest.entries.circulation_fallback_glb.is_none() {
+                    warnings.push(format!("{} irregular stair(s) have no circulation_fallback_glb", c.delegated));
+                }
+                if c.dropped > 0 {
+                    warnings.push(format!("{} circulation_fallback_glb feature(s) exceed the feature id range", c.dropped));
+                }
+                (c.chunks, c.features, c.source)
             }
-            // The spec's features keep their ids; the fallback GLB's (decoded above) follow them.
-            let mut features = synth.features;
-            let dropped = append_fallback_features(&mut features, std::mem::take(&mut circulation_features), &mut circulation_chunks);
-            if dropped > 0 {
-                warnings.push(format!("{dropped} circulation_fallback_glb feature(s) exceed the feature id range"));
-            }
-            circulation_chunks.splice(0..0, synth.chunks);
-            circulation_features = features;
-            circulation_source = CirculationSource::ParametricSpec;
-        }
+            None => (Vec::new(), FeatureTable::default(), CirculationSource::None),
+        };
         let circulation = meshes.len() as u32..(meshes.len() + circulation_chunks.len()) as u32;
         meshes.extend(circulation_chunks);
 
@@ -404,6 +561,7 @@ impl SceneAssets {
         Ok(Self {
             meshes,
             floors,
+            context_meshes,
             circulation,
             circulation_features,
             circulation_source,
@@ -418,6 +576,58 @@ impl SceneAssets {
             palette: options.palette,
             warnings,
         })
+    }
+
+    /// Decodes the package's meshes again and hands them to `sink` a job at
+    /// a time — one floor, the context, the circulation — as the index in
+    /// [`meshes`](Self::meshes) of the job's first chunk and its chunks,
+    /// whole. For assets built without their geometry
+    /// ([`SceneOptions::keep_geometry`]), from the package they were built
+    /// from. Each job's chunks are dropped once `sink` returns them, and on
+    /// the parallel path no more is decoded at once than
+    /// [`DECODE_BUDGET_BYTES`] allows, so a backend that uploads as they
+    /// come holds about one floor of geometry at a time.
+    ///
+    /// The chunks are byte for byte the ones the assets were built from. A
+    /// package that decodes to other chunk sizes than the assets record is
+    /// an error, and nothing more reaches `sink` after it.
+    pub fn decode_geometry(&self, pkg: &LoadedPackage, parallel: bool, mut sink: impl FnMut(u32, Vec<MeshChunk>)) -> Result<(), SceneError> {
+        let (floors, floor_refs, jobs) = plan(pkg);
+        let weights: Vec<usize> = jobs.iter().map(|job| job.weight(pkg)).collect();
+        let mut failed = None;
+        let empty = 0..0;
+        stream_jobs(
+            &weights,
+            parallel,
+            |i| decode_job(pkg, &jobs[i], &floor_refs, &self.palette, false, false),
+            |i, done| {
+                if failed.is_some() {
+                    return;
+                }
+                let (path, range, chunks) = match done {
+                    Ok(Decoded::Floor { chunks, .. }) => (jobs[i].path(), self.floors.get(i).map_or(&empty, |f| &f.meshes), chunks),
+                    Ok(Decoded::Context(parts)) => {
+                        (jobs[i].path(), &self.context_meshes, drawn_parts(parts, &floors).flat_map(|(part, _)| part.chunks).collect())
+                    }
+                    Ok(Decoded::Circulation(c)) => (jobs[i].path(), &self.circulation, c.chunks),
+                    Ok(Decoded::Missing(path)) => (path, &empty, Vec::new()),
+                    Err(error) => {
+                        failed = Some(error);
+                        return;
+                    }
+                };
+                let recorded = &self.meshes[range.start as usize..range.end as usize];
+                let same = |a: &MeshChunk, b: &MeshChunk| (a.vertex_count(), a.index_count()) == (b.vertex_count(), b.index_count());
+                if chunks.len() != recorded.len() || !chunks.iter().zip(recorded).all(|(a, b)| same(a, b)) {
+                    failed = Some(SceneError::glb(&path, "decodes to other meshes than when the scene was built"));
+                    return;
+                }
+                if !chunks.is_empty() {
+                    sink(range.start, chunks);
+                }
+            },
+        );
+        failed.map_or(Ok(()), Err)
     }
 
     pub fn mesh_stats(&self) -> MeshStats {

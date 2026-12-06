@@ -1,6 +1,6 @@
 //! Measures what opening a package costs in memory and time, the way a map
 //! opens one: package, scene decode (`knz_map_new`), then device, pipelines
-//! and upload (the first attach).
+//! decode and upload (the first attach).
 //!
 //! ```text
 //! cargo run --release -p knz-render --example knz_load_probe -- [--memory] [--no-gpu] [label=]<package.knznav>
@@ -170,12 +170,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let package = Arc::new(package);
     println!("  open: {index_ms:.1} ms Verify::Index, {:.1} MiB live", mib(live() - base));
 
-    let options = SceneOptions { parallel: !memory, ..SceneOptions::default() };
+    // As `knz_map_new` decodes: the geometry is let go of as soon as what the map keeps is derived.
+    let options = SceneOptions { parallel: !memory, keep_geometry: false, ..SceneOptions::default() };
     let (assets, decode_ms) = timed(|| SceneAssets::from_package(&package, &options));
     let assets = Arc::new(assets?);
     let stats = assets.mesh_stats();
     println!(
-        "  scene decode: {decode_ms:.1} ms; {} floors, {} vertices, {} triangles ({:.1} MiB of geometry)",
+        "  scene decode: {decode_ms:.1} ms; {} floors, {} vertices, {} triangles ({:.1} MiB of geometry, not kept)",
         assets.floors.len(),
         stats.vertices,
         stats.triangles,
@@ -189,21 +190,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let before_gpu = live();
     let gpu = Gpu::headless(&GpuOptions::default())?;
     let device_heap = live() - before_gpu;
-    let attach_base = reset_peak();
-    let (upload, upload_ms) = timed(|| {
+    // As a map builds a renderer, on every attach that needs one: decode the meshes again, upload them a job at a time.
+    let attach = || -> Result<(Renderer, knz_render::UploadStats), Box<dyn Error>> {
         let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, RendererOptions::default());
-        let upload = renderer.upload(&gpu, &assets);
+        let upload = renderer.upload_streamed(&gpu, &assets, |sink| assets.decode_geometry(&package, !memory, |first, chunks| sink(first, &chunks)))?;
         gpu.wait_idle();
-        (renderer, upload)
-    });
-    let (renderer, upload) = upload;
-    println!("  attach (pipelines + upload): {upload_ms:.1} ms, {:.1} MiB on the GPU, adapter {}", upload.mib(), gpu.describe());
+        Ok((renderer, upload))
+    };
+    let attach_base = reset_peak();
+    let (built, upload_ms) = timed(attach);
+    let (renderer, upload) = built?;
+    println!("  attach (pipelines + decode + upload): {upload_ms:.1} ms, {:.1} MiB on the GPU, adapter {}", upload.mib(), gpu.describe());
     println!(
         "  after attach: {:.1} MiB live heap (device excluded), attach peak +{:.1} MiB over {:.1}",
         mib(live() - base - device_heap),
         mib(peak() - attach_base),
         mib(attach_base - base - device_heap)
     );
-    drop((renderer, assets, package));
+    drop(renderer);
+    let (rebuilt, reattach_ms) = timed(attach);
+    drop(rebuilt?);
+    println!("  re-attach (a renderer built again): {reattach_ms:.1} ms");
+    drop((assets, package));
     Ok(())
 }

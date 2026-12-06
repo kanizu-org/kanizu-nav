@@ -29,6 +29,8 @@ use serde_json::{json, Value};
 use crate::api::{parse, ApiError, Package};
 
 pub mod records;
+#[cfg(test)]
+mod tests;
 use crate::bridge::{BridgeEstimate, MapBridge};
 
 /// How soon the host should call [`Map::render_frame`] again.
@@ -211,6 +213,9 @@ pub struct Map {
     /// How often [`Map::set_viewport`] resized the swapchain, counted for the same reason.
     #[cfg(test)]
     pub(crate) resize_calls: u32,
+    /// How often a renderer was built, each time decoding the meshes again.
+    #[cfg(test)]
+    pub(crate) geometry_decodes: u32,
 }
 
 impl Map {
@@ -245,6 +250,8 @@ impl Map {
             detach_calls: 0,
             #[cfg(test)]
             resize_calls: 0,
+            #[cfg(test)]
+            geometry_decodes: 0,
         })
     }
 
@@ -355,15 +362,30 @@ impl Map {
         // Before the swapchain exists: attaching in the background configures nothing until the app is active again.
         self.presenter.set_suspended(gpu, self.suspended);
         let format = self.presenter.attach_surface(gpu, surface, viewport.width_px, viewport.height_px)?;
-        if self.renderer.as_ref().is_none_or(|renderer| renderer.format() != format) {
-            let assets = &self.assets;
-            let renderer = gpu.validated(|| {
-                let mut renderer = Renderer::new(gpu, format, RendererOptions::default());
-                renderer.upload(gpu, assets);
-                renderer
-            })?;
-            self.renderer = Some(renderer);
+        self.build_renderer(format)
+    }
+
+    /// Builds the pipelines for `format` and uploads the meshes, unless the
+    /// renderer already has both. The scene keeps no vertices or indices:
+    /// every renderer built — the first, one for another format, one on a
+    /// new device after a loss — decodes them again from the package and
+    /// uploads them a floor at a time.
+    fn build_renderer(&mut self, format: wgpu::TextureFormat) -> Result<(), ApiError> {
+        let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
+        if self.renderer.as_ref().is_some_and(|renderer| renderer.format() == format) {
+            return Ok(());
         }
+        #[cfg(test)]
+        {
+            self.geometry_decodes += 1;
+        }
+        let (assets, package) = (&self.assets, &self.package);
+        let renderer = gpu.validated(|| {
+            let mut renderer = Renderer::new(gpu, format, RendererOptions::default());
+            renderer.upload_streamed(gpu, assets, |sink| assets.decode_geometry(package, true, |first, chunks| sink(first, &chunks)))?;
+            Ok::<_, ApiError>(renderer)
+        })??;
+        self.renderer = Some(renderer);
         Ok(())
     }
 

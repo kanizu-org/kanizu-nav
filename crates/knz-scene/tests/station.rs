@@ -1089,3 +1089,62 @@ fn decoded_geometry_is_byte_for_byte_what_it_was() {
         assert_eq!(geometry_hashes(&assets(options)), expected, "{name}\n{report}");
     }
 }
+
+#[test]
+fn assets_without_geometry_get_it_back_byte_for_byte_from_the_package() {
+    let variants = [
+        StationOptions::v1_2(),
+        StationOptions { meshopt: false, ..StationOptions::v1_2() },
+        StationOptions::legacy(),
+        StationOptions { context: false, ..StationOptions::v1_2() },
+    ];
+    for station in variants {
+        let pkg = open_station(&station);
+        let full = SceneAssets::from_package(&pkg, &SceneOptions::default()).unwrap();
+        for parallel in [true, false] {
+            let lean = SceneAssets::from_package(&pkg, &SceneOptions { keep_geometry: false, parallel, ..SceneOptions::default() }).unwrap();
+            assert!(lean.meshes.iter().all(|m| !m.has_geometry() && m.vertices.is_empty() && m.indices.is_empty()), "{station:?}");
+            // Everything but the geometry is what a full decode makes.
+            assert_eq!(lean.mesh_stats(), full.mesh_stats());
+            for (a, b) in lean.meshes.iter().zip(&full.meshes) {
+                assert_eq!(
+                    (&a.groups, a.model, a.bounds, a.vertex_count(), a.index_count()),
+                    (&b.groups, b.model, b.bounds, b.vertex_count(), b.index_count())
+                );
+            }
+            for (a, b) in lean.floors.iter().zip(&full.floors) {
+                assert_eq!((&a.meshes, &a.context, &a.slab, a.bounds, &a.features.ids), (&b.meshes, &b.context, &b.slab, b.bounds, &b.features.ids));
+            }
+            assert_eq!(
+                (&lean.context_meshes, &lean.circulation, &lean.circulation_features.ids),
+                (&full.context_meshes, &full.circulation, &full.circulation_features.ids)
+            );
+            assert_eq!((lean.labels.len(), &lean.poi_units, &lean.warnings), (full.labels.len(), &full.poi_units, &full.warnings));
+
+            let mut refilled = lean.clone();
+            let mut batches = 0;
+            lean.decode_geometry(&pkg, parallel, |first, chunks| {
+                batches += 1;
+                for (k, chunk) in chunks.into_iter().enumerate() {
+                    let slot = &mut refilled.meshes[first as usize + k];
+                    assert!(!slot.has_geometry(), "{station:?}: mesh {} handed over twice", first as usize + k);
+                    *slot = chunk;
+                }
+            })
+            .unwrap();
+            assert!(batches >= full.floors.len(), "a batch per storey at least");
+            assert_eq!(geometry_hashes(&refilled), geometry_hashes(&full), "{station:?}");
+        }
+    }
+}
+
+#[test]
+fn geometry_that_decodes_differently_is_refused() {
+    let pkg = open_station(&StationOptions::v1_2());
+    let mut lean = SceneAssets::from_package(&pkg, &SceneOptions { keep_geometry: false, ..SceneOptions::default() }).unwrap();
+    // As if the package had changed under the assets: the first storey recorded one chunk fewer.
+    lean.floors[0].meshes.end -= 1;
+    let mut handed = 0;
+    let error = lean.decode_geometry(&pkg, false, |_, chunks| handed += chunks.len()).unwrap_err();
+    assert!(error.to_string().contains("other meshes"), "{error}");
+}
