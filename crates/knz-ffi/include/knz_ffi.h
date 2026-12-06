@@ -340,8 +340,13 @@ KnzStatus knz_map_attach_android_window(KnzMap *map, void *a_native_window, cons
  * stays where it is, but for the station's framing (the first viewport's or
  * "map.frame_station"'s) and a place's ("map.focus_poi"'s), which follow the
  * padding until a gesture, the floor rail or another camera command moves the
- * view; a padding leaving less than 30% of the height free keeps the framing
- * as it is. "map.frame_route" re-fits a route. Padding that leaves no width
+ * view; a padding leaving less than 30% of the height free keeps the
+ * station's framing as it is (a place is centred again). A followed
+ * traveller ("map.fly_to" with follow) eases to the centre of the area the
+ * padding leaves free: the projection is shifted off-centre, so every point,
+ * label and tap the map reports is in that shifted view. Report controls that
+ * float over the map (a floor rail) with "map.set_obstacles", not as padding.
+ * "map.frame_route" re-fits a route. Padding that leaves no width
  * or no height counts as none across that axis. A
  * zero width or height parks the surface until a viewport with an area
  * arrives. Refused with "invalid_argument", changing nothing: a scale_factor
@@ -373,8 +378,9 @@ void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, flo
  * `labels` receives up to `labels_max` records, most important first
  * (landmarks, then by priority): a buffer smaller than the set on show keeps
  * the head of that order. A POI label whose box reaches into the top or the
- * bottom padding (a search bar, a sheet) is left out, but for the selected
- * one; the side padding does not hide labels. The whole buffer is zeroed first; it need not be
+ * bottom padding (a search bar, a sheet), or whose name (taken as 80 pt
+ * wide) reaches under a control given to "map.set_obstacles", is left out,
+ * but for the selected one; so is a floor tag under such a control. The side padding does not hide labels. The whole buffer is zeroed first; it need not be
  * aligned. `labels` may be NULL when `labels_max` is 0. A `labels_max` above
  * KNZ_MAX_LABELS is refused with "invalid_argument" and `labels` is not
  * written. Set out_frame->struct_size before the call.
@@ -421,12 +427,23 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            that follows the traveller, heading-up or north-up: pass follow: true with
  *                            each position fix, and the point and bearing glide after it at a steady pace
  *                            (whether fixes come every frame or once a second) instead of starting a
- *                            fresh 650 ms eased move per fix. A traveller far from the view (half its
- *                            span or more away, or on another storey: the first fix after Start, a
+ *                            fresh 650 ms eased move per fix. The traveller is kept at the centre of
+ *                            the area the padding leaves free, as the padding changes too. A traveller
+ *                            far from the view (at the edge of that area or past it, or on another storey: the first fix after Start, a
  *                            re-centre, a jump) is reached by one 650 ms move of the whole view that
  *                            hands over to the glide as it lands. Optional, default false. A core
  *                            older than this field rejects it with invalid_request (unknown field):
  *                            send it only to a core built with it; the ABI version does not change.
+ *   "map.set_obstacles"      {rects: [{x, y, w, h}]}               → view   the controls floating over the map (a
+ *                            floor rail, a 2D/3D or re-centre button), in the viewport's points like the
+ *                            padding, at most 8; each call replaces the last set and [] clears it. No label
+ *                            whose name (80 pt wide) reaches under one is drawn but the selected one; it
+ *                            keeps its room, so its neighbours do not pop in. Framing ("map.frame_station",
+ *                            "map.focus_poi", "map.frame_route") keeps clear of a control within 24 pt of an edge of the
+ *                            free area, keeping to whichever side of it (beside it, above or below it)
+ *                            shows the content largest; a control further in is left to the labels. New
+ *                            controls frame the station or a focused place again, as a new padding does.
+ *                            Added without an ABI bump: an older core answers "unknown_method".
  *   "map.labels_catalog"     —                                     → {package_generation, labels: [{label_id,
  *                                                                     kind: "poi" | "floor", floor, level_id, tier,
  *                                                                     name: {ja, en}, poi_id?, category?, icon_id?,

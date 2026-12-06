@@ -99,10 +99,13 @@ struct MapControls: View {
     let onFloor: (Int) -> Void
     let onMode: () -> Void
     let onRecenter: () -> Void
+    /// Each control's frame in window coordinates as it moves, by name, and nil once it is gone.
+    let onObstacle: (String, CGRect?) -> Void
 
     var body: some View {
         VStack(alignment: .trailing, spacing: SnSpace.s2) {
             FloorRail(floors: floors, activeFloor: activeFloor, routeFloors: routeFloors, lang: lang, onFloor: onFloor)
+                .reportRect { onObstacle("rail", $0) }
             Button(action: onMode) {
                 Text(is3D ? "2D" : "3D")
                     .font(SnText.sign)
@@ -118,10 +121,12 @@ struct MapControls: View {
             .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
             .accessibilityLabel((is3D ? Str.view2d : Str.view3d).get(lang))
             .accessibilityIdentifier("map.mode")
+            .reportRect { onObstacle("mode", $0) }
             if showRecenter {
                 IconButton(systemName: "location.north.line.fill", label: Str.recenter.get(lang), action: onRecenter)
                     .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
                     .accessibilityIdentifier("map.recenter")
+                    .reportRect { onObstacle("recenter", $0) }
             }
         }
     }

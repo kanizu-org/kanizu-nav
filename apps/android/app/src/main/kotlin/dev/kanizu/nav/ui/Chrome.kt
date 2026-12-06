@@ -18,11 +18,14 @@ import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -116,14 +119,17 @@ fun MapControls(
     onFloor: (Int) -> Unit,
     onMode: () -> Unit,
     onRecenter: () -> Unit,
+    /** Each control's bounds in the window as it moves, `[left, top, right, bottom]` in pixels, by name, and null once it is gone. */
+    onObstacle: (String, FloatArray?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(SnSpace.s2), horizontalAlignment = Alignment.End) {
-        FloorRail(floors, activeFloor, routeFloors, lang, onFloor)
+        FloorRail(floors, activeFloor, routeFloors, lang, onFloor, Modifier.obstacle("rail", onObstacle))
         val control = RoundedCornerShape(SnRadius.md)
         val modeLabel = (if (is3D) Str.view2d else Str.view3d).get(lang)
         Box(
             Modifier
+                .obstacle("mode", onObstacle)
                 .size(SnSpace.hit + SnSpace.s1)
                 .material(control)
                 .clickable(role = Role.Button, onClick = onMode)
@@ -135,9 +141,16 @@ fun MapControls(
             Text(if (is3D) "2D" else "3D", style = SnText.sign, color = SnColor.ink, maxLines = 1, autoSize = signAutoSize)
         }
         if (showRecenter) {
-            SnIconButton(SnIcons.headingUp, Str.recenter.get(lang), Modifier.material(control), onRecenter)
+            SnIconButton(SnIcons.headingUp, Str.recenter.get(lang), Modifier.obstacle("recenter", onObstacle).material(control), onRecenter)
         }
     }
+}
+
+/** Reports this element's bounds in the root (the window: the app draws edge to edge) to [report] under [name] as it moves, and null once it leaves. */
+@Composable
+private fun Modifier.obstacle(name: String, report: (String, FloatArray?) -> Unit): Modifier {
+    DisposableEffect(name) { onDispose { report(name, null) } }
+    return onGloballyPositioned { val b = it.boundsInRoot(); report(name, floatArrayOf(b.left, b.top, b.right, b.bottom)) }
 }
 
 private val signAutoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = SnText.sign.fontSize, stepSize = 0.5.sp)

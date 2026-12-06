@@ -255,10 +255,9 @@ fn without_a_surface_frames_are_skipped_and_detach_is_idempotent() {
         assert_eq!((frame.package_generation, frame.overlay_revision), (generation, 0));
         assert_eq!(frame.position.flags, 0, "no position has been fixed");
         // The host still gets its labels, to draw over a placeholder. No padding hides any: the whole
-        // station's framing is 487 m tall on a portrait phone (the zoom-out limit is taken across the
-        // shorter side, so the station's full width fits), and at that zoom the fixture's label 5 lands
-        // within a box of label 4 and gives way to it, leaving labels 0, 4 and 6.
-        assert!(labels.len() >= 3, "{} labels", labels.len());
+        // station's framing fills the width less a 23 pt margin either side (6% of a phone's width), close
+        // enough that four labels and more stand clear of each other.
+        assert!(labels.len() > 3, "{} labels", labels.len());
         assert!(labels.iter().all(|l| l.x_pt.is_finite() && l.y_pt.is_finite() && (0.0..=390.0).contains(&l.x_pt) && (0.0..=844.0).contains(&l.y_pt)));
     }
     // Null handles are ignored by the calls that cannot report an error.
@@ -1468,4 +1467,206 @@ fn a_focused_place_follows_the_sheet_until_the_map_is_moved() {
         host.set_viewport(&padded(140.0, 64.0, 300.0));
         assert_eq!(label_point(&host, "poi-gate"), held, "after {leave}");
     }
+}
+
+/// A floor rail and the 2D/3D button under it, at the right edge of a 390 × 844 phone, 12 pt in, as `x, y, w, h`.
+const CONTROLS: [[f32; 4]; 2] = [[322.0, 134.0, 56.0, 184.0], [326.0, 326.0, 52.0, 48.0]];
+
+fn set_controls(host: &Host, controls: &[[f32; 4]]) -> Value {
+    let rects: Vec<Value> = controls.iter().map(|&[x, y, w, h]| json!({ "x": x, "y": y, "w": w, "h": h })).collect();
+    host.ok("map.set_obstacles", json!({ "rects": rects }))
+}
+
+/// The station's extent on screen, `[x0, y0, x1, y1]`.
+fn station_extent(host: &Host) -> [f32; 4] {
+    station_corners(host)
+        .iter()
+        .fold([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY], |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)])
+}
+
+fn under_a_control(rect: [f32; 4], controls: &[[f32; 4]]) -> bool {
+    controls.iter().any(|&[x, y, w, h]| rect[0] < x + w && rect[2] > x && rect[1] < y + h && rect[3] > y)
+}
+
+#[test]
+fn the_station_fills_the_width_clear_of_the_floor_rail_and_its_labels_stay_out_from_under_it() {
+    // The browse sheet at rest (184 pt), the search bar's 126 pt, and the rail reported as what it is: a column
+    // down part of the right edge, not a strip the height of the screen.
+    let host = Host::open_without_viewport();
+    set_controls(&host, &CONTROLS);
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    let (_, labels) = host.settle();
+    let extent = station_extent(&host);
+    let free_width = 390.0;
+    eprintln!("the station spans {extent:?}: {:.0} pt of {free_width}", extent[2] - extent[0]);
+    assert!(station_fits(&host, [126.0, 0.0, 184.0, 0.0]), "{extent:?}");
+    assert!(!under_a_control(extent, &CONTROLS), "{extent:?} reaches under the rail");
+    assert!(extent[2] - extent[0] >= 0.85 * free_width, "{extent:?}");
+    // No label is drawn under the rail.
+    let boxes = |labels: &[KnzLabelAnchor]| labels.iter().map(|l| [l.x_pt - 56.0, l.y_pt - 13.0, l.x_pt + 56.0, l.y_pt + 13.0]).collect::<Vec<_>>();
+    assert!(boxes(&labels).iter().all(|&b| !under_a_control(b, &CONTROLS)), "{labels:?}");
+    // Dragged so the station runs under the rail: its labels there are left out, the selected one is not.
+    unsafe { knz_map_gesture(host.map, 195.0, 400.0, 100.0, -200.0, 1.0, 0.0, 0.0) };
+    let (_, labels) = host.settle();
+    assert!(!labels.is_empty() && boxes(&labels).iter().all(|&b| !under_a_control(b, &CONTROLS)), "{labels:?}");
+    let without = {
+        set_controls(&host, &[]);
+        host.settle().1
+    };
+    assert!(boxes(&without).iter().any(|&b| under_a_control(b, &CONTROLS)), "the drag puts some label under the rail: {without:?}");
+}
+
+#[test]
+fn obstacles_are_checked_replaced_and_cleared() {
+    let host = Host::open();
+    for bad in [
+        json!({}),
+        json!({ "rects": [{ "x": 0.0, "y": 0.0, "w": -1.0, "h": 1.0 }] }),
+        json!({ "rects": [{ "x": 0.0, "y": 0.0, "w": 1.0 }] }),
+        json!({ "rects": [{ "x": 1e30, "y": 0.0, "w": 1.0, "h": 1.0 }] }),
+        json!({ "rects": [{ "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0, "z": 0.0 }] }),
+        json!({ "rects": vec![json!({ "x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0 }); 9] }),
+    ] {
+        assert_eq!(host.err("map.set_obstacles", bad.clone()), "invalid_request", "{bad}");
+    }
+    let obstacles = |host: &Host| unsafe { &*host.map }.lock().scene().camera().obstacles().rects().to_vec();
+    set_controls(&host, &CONTROLS);
+    assert_eq!(obstacles(&host), [[322.0, 134.0, 378.0, 318.0], [326.0, 326.0, 378.0, 374.0]]);
+    set_controls(&host, &CONTROLS[..1]);
+    assert_eq!(obstacles(&host).len(), 1, "a new set replaces the old");
+    set_controls(&host, &[]);
+    assert!(obstacles(&host).is_empty());
+}
+
+#[test]
+fn new_obstacles_frame_the_station_again_until_the_map_is_moved() {
+    let host = Host::open();
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    host.settle();
+    let bare = station_extent(&host);
+    assert!(under_a_control(bare, &CONTROLS), "framed without the rail, the station reaches under it: {bare:?}");
+    set_controls(&host, &CONTROLS);
+    host.settle();
+    assert!(!under_a_control(station_extent(&host), &CONTROLS), "{:?}", station_extent(&host));
+    // Moved by the user, the view stays where it is.
+    unsafe { knz_map_gesture(host.map, 195.0, 400.0, 20.0, 0.0, 1.0, 0.0, 0.0) };
+    host.settle();
+    let held = station_corners(&host);
+    set_controls(&host, &[]);
+    host.settle();
+    assert_eq!(station_corners(&host), held);
+}
+
+#[test]
+fn new_obstacles_under_a_tall_sheet_leave_the_station_framing_as_it_is() {
+    // Framed for the browse sheet beside the rail, then a tall sheet keeps that framing; the controls hidden
+    // (a search opening) must not squeeze the station into the sliver above the sheet either.
+    let host = Host::open();
+    set_controls(&host, &CONTROLS);
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    host.settle();
+    host.set_viewport(&padded(126.0, 0.0, 620.0));
+    host.settle();
+    let held = station_corners(&host);
+    set_controls(&host, &[]);
+    host.settle();
+    assert_eq!(station_corners(&host), held);
+}
+
+#[test]
+fn obstacles_that_change_under_a_tall_sheet_are_framed_for_once_the_sheet_comes_down() {
+    // The rail is reported while a tall sheet is up: nothing moves then, and the sheet coming down frames the
+    // station clear of it.
+    let host = Host::open();
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    host.settle();
+    assert!(under_a_control(station_extent(&host), &CONTROLS), "framed without the rail, the station reaches under it");
+    host.set_viewport(&padded(126.0, 0.0, 620.0));
+    host.settle();
+    let held = station_corners(&host);
+    set_controls(&host, &CONTROLS);
+    host.settle();
+    assert_eq!(station_corners(&host), held);
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    host.settle();
+    let extent = station_extent(&host);
+    assert!(station_fits(&host, [126.0, 0.0, 184.0, 0.0]) && !under_a_control(extent, &CONTROLS), "{extent:?}");
+}
+
+#[test]
+fn a_focused_place_is_centred_again_above_a_tall_sheet() {
+    // A place is a pan at a fixed span, not a fit: under a sheet leaving a sliver it is centred again, in the
+    // largest room the controls leave. A wide control at the top right: with a low sheet the room below it is
+    // the larger, in the sliver the room beside it.
+    let host = Host::open();
+    let control = [250.0, 60.0, 128.0, 90.0];
+    set_controls(&host, &[control]);
+    host.set_viewport(&padded(60.0, 0.0, 120.0));
+    host.ok("map.focus_poi", json!({ "poi_id": "poi-gate", "select": true }));
+    let below = (195.0, (150.0 + 844.0 - 120.0) / 2.0);
+    let at = label_point(&host, "poi-gate");
+    let lift = at.1 - below.1;
+    assert!((at.0 - below.0).abs() < 2.0 && lift.abs() < 30.0, "{at:?}, expected near {below:?}");
+    host.set_viewport(&padded(60.0, 0.0, 600.0));
+    let beside = (125.0, (60.0 + 844.0 - 600.0) / 2.0 + lift);
+    let at = label_point(&host, "poi-gate");
+    assert!((at.0 - beside.0).abs() < 2.0 && (at.1 - beside.1).abs() < 2.0, "{at:?}, expected near {beside:?}");
+}
+
+#[test]
+fn following_keeps_the_traveller_at_the_centre_of_the_free_area() {
+    for bottom in [200.0, 590.0] {
+        for mode in ["plan_2d", "oblique_3d"] {
+            let host = Host::open();
+            host.set_viewport(&padded(0.0, 0.0, bottom));
+            host.ok("map.set_mode", json!({ "mode": mode }));
+            let at = host.session("position.pin", json!({ "at": { "poi_id": "poi-info" }, "timestamp_ms": 1_000 }))["estimate"]["xyz"].clone();
+            let (east, north) = (at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+            host.ok("map.fly_to", json!({ "east": east, "north": north, "span_m": 48.0, "follow": true }));
+            let (frame, _) = host.settle();
+            assert_ne!(frame.position.flags, 0);
+            let (x, y) = (frame.position.x_pt, frame.position.y_pt);
+            let centre = (195.0, (844.0 - bottom) / 2.0);
+            assert!((x - centre.0).abs() < 1.0 && (y - centre.1).abs() < 1.0, "{mode}, {bottom} pt sheet: the dot at ({x}, {y}), not {centre:?}");
+            // A tap on the dot reaches what is under it.
+            let hit = host.ok("map.pick", json!({ "x_pt": x, "y_pt": y }));
+            let enu = &hit["hit"]["enu"];
+            assert!((enu[0].as_f64().unwrap() as f32 - east).abs() < 0.5 && (enu[1].as_f64().unwrap() as f32 - north).abs() < 0.5, "{mode}: {hit}");
+        }
+    }
+}
+
+#[test]
+fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
+    // The iOS main flow's route preview to the cafe: a 402 × 874 phone, the search bar down to 126 pt, the preview
+    // sheet up to 411 pt, the rail and the 2D/3D button where its screenshot shows them, and the map framed while
+    // the route came into view, so labels passing under the rail on the way carry its hysteresis.
+    let host = Host::open_without_viewport();
+    let phone = |bottom: f32| KnzViewport { pad_top_pt: 126.0, pad_bottom_pt: bottom, ..viewport(402, 874, 1.0) };
+    let controls = [[334.0, 135.0, 56.0, 183.0], [342.0, 326.0, 48.0, 48.0]];
+    host.set_viewport(&phone(184.0));
+    set_controls(&host, &controls);
+    host.settle();
+    host.session("position.pin", json!({ "at": { "poi_id": "poi-entrance-sw" }, "timestamp_ms": 1_000 }));
+    host.ok("map.focus_poi", json!({ "poi_id": "poi-cafe", "select": true }));
+    host.set_viewport(&phone(463.0));
+    host.settle();
+    let to_cafe = json!({ "from": { "poi_id": "poi-entrance-sw" }, "to": { "poi_id": "poi-cafe" }, "profile": "shortest", "now_unix_ms": NOW_MS });
+    assert_eq!(host.session("route.plan", to_cafe)["outcome"], "route");
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    host.ok("map.frame_route", Value::Null);
+    let (frame, labels) = host.settle();
+    assert!((frame.position.x_pt - 147.0).abs() < 1.0 && (frame.position.y_pt - 336.0).abs() < 1.0, "the screenshot's state");
+    let catalog = host.catalog();
+    let name = |id: u32| catalog.iter().find(|c| c["label_id"].as_u64() == Some(id.into())).map(|c| c["name"]["en"].as_str().unwrap_or("").to_owned()).unwrap();
+    let shown: Vec<String> = labels.iter().map(|l| name(l.label_id)).collect();
+    // Main Gate's and the restrooms' collision boxes end 3 and 2 pt short of the rail, their names well clear of it.
+    for drawn in ["Main Gate", "Restrooms", "Information", "Clinic"] {
+        assert!(shown.iter().any(|n| n == drawn), "{drawn} is left out: {shown:?}");
+    }
+    let half = knz_scene::labels::CONTROL_CLEARANCE_WIDTH_PT * 0.5;
+    let clear = |l: &KnzLabelAnchor| [l.x_pt - half, l.y_pt - 13.0, l.x_pt + half, l.y_pt + 13.0];
+    assert!(labels.iter().all(|l| !under_a_control(clear(l), &controls)), "{labels:?}");
+    // The ticket office gives way to the restrooms beside it: their collision boxes overlap.
+    assert!(!shown.iter().any(|n| n == "Ticket Office"), "{shown:?}");
 }

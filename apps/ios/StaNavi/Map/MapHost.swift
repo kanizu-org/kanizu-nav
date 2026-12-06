@@ -62,7 +62,7 @@ final class MapHost {
     let frames = FrameStore()
     /// The map cannot draw: an attach failed, or the meshes the library builds after one could not be.
     var onError: (Error) -> Void = { _ in }
-    /// The map's size or the room the chrome and the sheet leave changed after the first attach.
+    /// The map's size, the room the chrome and the sheet leave, or the controls over it changed after the first attach.
     var onViewportChanged: () -> Void = {}
     /// The demo walk's clock: while set, called on every display-link frame before it is drawn, with
     /// the walk time to move on by (see `WalkPacer`), and the display link keeps running.
@@ -82,16 +82,22 @@ final class MapHost {
     private var suspended = false
     /// A map shows the whole station the first time it is attached.
     private weak var framed: Knz.Map?
-    /// Window y of the chrome's bottom edge and of the sheet's top edge, and window x of the map controls' leading edge.
+    /// Window y of the chrome's bottom edge and of the sheet's top edge.
     private var chromeBottom: CGFloat = 0
     private var sheetTop: CGFloat = .greatestFiniteMagnitude
-    private var controlsLeft: CGFloat = .greatestFiniteMagnitude
+    /// The controls floating over the map (the floor rail, the 2D/3D and re-centre buttons), by name, in window
+    /// coordinates. They go to the map as obstacles, not padding: each covers part of an edge, not the whole of it.
+    private var obstacles: [String: CGRect] = [:]
+    /// The `map.set_obstacles` payload the map has, or nil before it has any.
+    private var sentObstacles: String?
     /// The sheet's top edge goes to the map once the sheet rests (see `SheetSettle`).
     private var sheetSettle = SheetSettle()
     private var sheetSettleWork: DispatchWorkItem?
     private var viewport: Knz.Viewport?
-    /// A viewport the map refused (its swapchain could not be set up) is logged once an attach: the
-    /// retry runs on every layout, and a sheet lays out every frame it moves.
+    /// The viewport last offered to the map, taken or refused: a new size is measured against it.
+    private var offered: Knz.Viewport?
+    /// A viewport the map refused (its swapchain could not be set up) is logged once until one is taken:
+    /// the retry runs on every layout, and a sheet lays out every frame it moves.
     private var viewportErrorLogged = false
     private let labels = Knz.LabelBuffer(capacity: MapHost.maxLabels)
     private var walkPacer = WalkPacer()
@@ -103,8 +109,8 @@ final class MapHost {
     static let maxLabels = 96
     /// The most of the view's height the sheet may pad off; a taller sheet hides the rest of the map anyway.
     static let maxBottom: CGFloat = 0.7
-    /// The least of the view, as fractions of width and height, left to frame into after padding.
-    static let minFramed = CGSize(width: 0.5, height: 0.25)
+    /// The least of the view's height left to frame into after padding.
+    static let minFramed: CGFloat = 0.25
 
     init() {
         let center = NotificationCenter.default
@@ -124,6 +130,7 @@ final class MapHost {
         attached = false
         // knz_map_free detaches first and waits for the GPU: the layer is free for the new map after this.
         old?.close()
+        sentObstacles = nil
         frames.reset()
         labelFader.reset()
         attachIfReady()
@@ -145,12 +152,10 @@ final class MapHost {
         requestRender()
     }
 
-    /// Where the floating chrome ends, the sheet begins and the floor rail starts, in window coordinates;
-    /// framing fits what is between. `controlsLeft` of `.greatestFiniteMagnitude` means no controls on show.
-    /// The chrome and the floor rail count at once; the sheet once it rests at a detent.
-    func setInsets(chromeBottom: CGFloat? = nil, sheetTop: CGFloat? = nil, controlsLeft: CGFloat? = nil) {
+    /// Where the floating chrome ends and the sheet begins, in window coordinates; framing fits what is
+    /// between. The chrome counts at once; the sheet once it rests at a detent.
+    func setInsets(chromeBottom: CGFloat? = nil, sheetTop: CGFloat? = nil) {
         if let chromeBottom { self.chromeBottom = chromeBottom }
-        if let controlsLeft { self.controlsLeft = controlsLeft }
         if let sheetTop {
             let now = CACurrentMediaTime()
             let scale = Double(view?.traitCollection.displayScale ?? 1)
@@ -161,6 +166,41 @@ final class MapHost {
             }
         }
         updateViewport()
+    }
+
+    /// One control floating over the map, in window coordinates, or nil once it is gone. Labels are not drawn
+    /// under it, and framing keeps clear of it when it stands at an edge of the map's free area.
+    func setObstacle(_ name: String, _ frame: CGRect?) {
+        guard obstacles[name] != frame else { return }
+        obstacles[name] = frame
+        updateObstacles()
+    }
+
+    /// The obstacles as `map.set_obstacles` takes them: in the map view's points, with every edge on a whole
+    /// pixel, so a spring settling by fractions of one changes nothing.
+    private func obstaclesPayload() -> String? {
+        guard let view, view.window != nil else { return nil }
+        let origin = view.convert(view.bounds, to: nil).origin
+        let scale = max(view.traitCollection.displayScale, 1)
+        let pixel = { (value: CGFloat) in (value * scale).rounded() / scale }
+        let rects = obstacles.keys.sorted().compactMap { obstacles[$0] }.filter { !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite }.map { frame in
+            let (x0, y0) = (pixel(frame.minX - origin.x), pixel(frame.minY - origin.y))
+            let (x1, y1) = (pixel(frame.maxX - origin.x), pixel(frame.maxY - origin.y))
+            return "{\"x\":\(Double(x0)),\"y\":\(Double(y0)),\"w\":\(Double(x1 - x0)),\"h\":\(Double(y1 - y0))}"
+        }
+        return "{\"rects\":[\(rects.joined(separator: ","))]}"
+    }
+
+    private func updateObstacles() {
+        guard let map, let payload = obstaclesPayload(), payload != sentObstacles else { return }
+        do {
+            _ = try map.call("map.set_obstacles", payload)
+            sentObstacles = payload
+            requestRender()
+            if attached { onViewportChanged() }
+        } catch {
+            log.error("set_obstacles: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func scheduleSheetSettle(after delay: TimeInterval) {
@@ -223,8 +263,10 @@ final class MapHost {
 
     func viewDidLayout(_ view: MetalMapView) {
         self.view = view
-        // A new size (a rotation) is framed with the sheet where it is now, not where it last rested.
-        if let viewport, let next = currentViewport(), (next.widthPx, next.heightPx) != (viewport.widthPx, viewport.heightPx) {
+        // A new size (a rotation) is framed with the sheet where it is now, not where it last rested. Measured
+        // against the viewport last offered, so a size the map keeps refusing does not skip the sheet's wait on
+        // every layout.
+        if let offered = offered ?? viewport, let next = currentViewport(), (next.widthPx, next.heightPx) != (offered.widthPx, offered.heightPx) {
             settleSheet(force: true)
         }
         if attached {
@@ -232,6 +274,7 @@ final class MapHost {
         } else {
             attachIfReady()
         }
+        updateObstacles()
         requestRender()
     }
 
@@ -244,15 +287,14 @@ final class MapHost {
         // The sheet's real height (a route preview covers about half the view and more), but at most
         // `maxBottom` of the view, and never so much with the chrome that no map is left to frame into.
         let bottom = min(max(0, frame.maxY - sheetTop), size.height * MapHost.maxBottom)
-        let top = min(max(0, chromeBottom - frame.minY), size.height / 2, size.height * (1 - MapHost.minFramed.height) - bottom)
-        // The floor rail at the trailing edge: routes are framed clear of it.
-        let right = min(max(0, frame.maxX - controlsLeft), size.width * (1 - MapHost.minFramed.width))
+        let top = min(max(0, chromeBottom - frame.minY), size.height / 2, size.height * (1 - MapHost.minFramed) - bottom)
+        // The floor rail and the buttons under it are obstacles (`setObstacle`), not a strip down the right edge.
         return Knz.Viewport(
             widthPx: UInt32((size.width * scale).rounded()),
             heightPx: UInt32((size.height * scale).rounded()),
             scale: Float(scale),
             padTop: Float(max(0, top)),
-            padRight: Float(right),
+            padRight: 0,
             padBottom: Float(bottom),
             padLeft: 0
         )
@@ -260,9 +302,11 @@ final class MapHost {
 
     private func updateViewport() {
         guard attached, let map, let next = currentViewport(), next != viewport else { return }
+        offered = next
         do {
             try map.setViewport(next)
             viewport = next
+            viewportErrorLogged = false
             requestRender()
             onViewportChanged()
         } catch {
@@ -278,10 +322,13 @@ final class MapHost {
         do {
             try map.attach(layer: view.metalLayer, viewport: viewport)
             self.viewport = viewport
+            offered = viewport
             attached = true
             viewportErrorLogged = false
             frames.attachError = nil
             if suspended { map.setSuspended(true) }
+            // Before the station is framed: framing keeps clear of the controls.
+            updateObstacles()
             if framed !== map {
                 framed = map
                 _ = try? map.call("map.frame_station", "")

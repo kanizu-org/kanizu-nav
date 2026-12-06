@@ -52,6 +52,9 @@ class MapHost : SurfaceHolder.Callback {
     private var padding = floatArrayOf(0f, 0f, 0f, 0f)
     /** Set by the first [setPadding]. No surface is attached before: the first viewport frames the station, and must know what covers it. */
     private var paddingKnown = false
+    /** The `map.set_obstacles` payload for the controls floating over the map ([obstaclesJson]), and the one the map has. */
+    private var obstacles = obstaclesJson(emptyList(), 1f)
+    private var sentObstacles: String? = null
     var density = 1f
 
     // Render thread
@@ -92,6 +95,8 @@ class MapHost : SurfaceHolder.Callback {
         }
         old?.close()
         if (framed === old) framed = null
+        sentObstacles = null
+        sendObstacles()
         attached = false
         _frames.value = null
         handler.post { labelFader.reset() }
@@ -99,7 +104,30 @@ class MapHost : SurfaceHolder.Callback {
         requestRender()
     }
 
-    /** The points the chrome, the floor rail and the sheet cover at each edge; framing fits the rest. UI thread. */
+    /**
+     * The controls floating over the map, as [obstaclesJson] gives them: no label is drawn under one, and framing keeps
+     * clear of them. UI thread.
+     */
+    fun setObstacles(payload: String) {
+        if (payload == obstacles) return
+        obstacles = payload
+        if (sendObstacles() && attached) onViewportChanged()
+    }
+
+    /** Hands the map the obstacles it does not have yet; true when that changed them. */
+    private fun sendObstacles(): Boolean {
+        val m = map ?: return false
+        if (obstacles == sentObstacles) return false
+        return runCatching { m.call("map.set_obstacles", obstacles) }
+            .onSuccess {
+                sentObstacles = obstacles
+                requestRender()
+            }
+            .onFailure { Log.w(TAG, "set_obstacles", it) }
+            .isSuccess
+    }
+
+    /** The points the chrome and the sheet cover at each edge; framing fits the rest. UI thread. */
     fun setPadding(top: Float, right: Float, bottom: Float, left: Float) {
         val next = floatArrayOf(top, right, bottom, left)
         if (paddingKnown && next.contentEquals(padding)) return
@@ -182,6 +210,8 @@ class MapHost : SurfaceHolder.Callback {
         try {
             m.attach(surface, viewport())
             attached = true
+            // Before the station is framed: framing keeps clear of the controls.
+            sendObstacles()
             if (framed !== m) {
                 framed = m
                 runCatching { m.call("map.frame_station", "") }
