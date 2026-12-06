@@ -196,6 +196,14 @@ impl Default for PickOptions {
     }
 }
 
+/// The drawn label a tap lands on.
+#[derive(Debug, Clone, PartialEq)]
+enum LabelUnder {
+    /// A POI's label: its source, its POI and the POI's id.
+    Poi(LabelSource, PoiIdx, String),
+    FloorTag,
+}
+
 /// Where the traveller is, in the package frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UserPosition {
@@ -735,12 +743,28 @@ impl Scene {
     /// Otherwise the unit polygon under the tap answers, with the POI that
     /// names it.
     pub fn pick_with(&self, px: f32, py: f32, options: &PickOptions) -> Option<PickResult> {
+        let (mut scratch, mut labels) = (LabelScratch::default(), Vec::new());
+        self.visible_labels(&options.labels, &mut scratch, &mut labels);
+        self.pick_among(px, py, options, &labels)
+    }
+
+    /// [`pick_with`](Self::pick_with) against the labels a frame drew, as
+    /// [`visible_labels`](Self::visible_labels) gave them: a host taps what
+    /// it sees. A pass of its own would not remember how the last frames
+    /// stacked the floor tags, and could find a label the frame hid. The
+    /// label nearest the tap answers, a floor tag included: a tap on a floor
+    /// tag picks nothing, neither a POI label it hides nor the room under it.
+    pub fn pick_among(&self, px: f32, py: f32, options: &PickOptions, drawn: &[VisibleLabel]) -> Option<PickResult> {
         if !(px.is_finite() && py.is_finite()) {
             return None;
         }
         let camera = self.camera.snapshot(self.explode.cur);
         let ray = camera.screen_ray(px, py);
         let visible = (0..self.assets.floors.len()).filter(|&i| self.is_floor_shown(i)).map(|i| (i, self.floor_offset(i)));
+        let label = self.label_under(px, py, options, drawn);
+        if label == Some(LabelUnder::FloorTag) {
+            return None;
+        }
         let unit = self.assets.pick.pick(&ray, visible).map(|hit| {
             let floor = &self.assets.floors[hit.floor];
             let world = ray.at(hit.t);
@@ -754,7 +778,7 @@ impl Scene {
                 enu: [world.x, -world.z, world.y - self.floor_offset(hit.floor)],
             }
         });
-        let Some((source, poi, poi_id)) = self.label_under(px, py, options) else { return unit };
+        let Some(LabelUnder::Poi(source, poi, poi_id)) = label else { return unit };
         // The label's POI decides the unit, not the polygon the finger happens to be over.
         let own = self.assets.poi_units.get(poi as usize).copied().flatten();
         let (feature, unit_id) = match own {
@@ -780,21 +804,19 @@ impl Scene {
         }
     }
 
-    /// The visible POI label nearest `(px, py)` within the hit radius: its source, its POI and the POI's id.
-    fn label_under(&self, px: f32, py: f32, options: &PickOptions) -> Option<(LabelSource, PoiIdx, String)> {
-        let (mut scratch, mut labels) = (LabelScratch::default(), Vec::new());
-        self.visible_labels(&options.labels, &mut scratch, &mut labels);
+    /// The drawn label nearest `(px, py)` within the hit radius.
+    fn label_under(&self, px: f32, py: f32, options: &PickOptions, drawn: &[VisibleLabel]) -> Option<LabelUnder> {
         let reach = options.hit_radius_pt * options.hit_radius_pt;
-        labels
+        let (_, source) = drawn
             .iter()
             .filter_map(|label| {
-                let source = self.assets.labels[label.source as usize];
-                let LabelKind::Poi(poi) = source.kind else { return None };
+                let source = *self.assets.labels.get(label.source as usize)?;
                 let d2 = (label.x - px).powi(2) + (label.y - py).powi(2);
-                (d2 <= reach).then_some((d2, source, poi))
+                (d2 <= reach).then_some((d2, source))
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, source, poi)| Some((source, poi, self.assets.poi_ids.get(poi as usize)?.clone())))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let LabelKind::Poi(poi) = source.kind else { return Some(LabelUnder::FloorTag) };
+        Some(LabelUnder::Poi(source, poi, self.assets.poi_ids.get(poi as usize)?.clone()))
     }
 
     /// Projects the traveller's position for the current view. `None` for a
@@ -864,6 +886,7 @@ impl Scene {
         let k = self.explode.cur;
         let floors = &self.assets.floors;
         let floor_tags = self.camera.mode() == ViewMode::Oblique3d;
+        let spreading = self.explode.cur != self.explode.goal;
         project_visible_labels_where(
             &self.assets.labels,
             &camera,
@@ -871,6 +894,7 @@ impl Scene {
             &self.slabs(),
             options,
             |source| floor_tags || !matches!(source.kind, LabelKind::Floor(_)),
+            spreading,
             scratch,
             out,
         );
@@ -887,8 +911,122 @@ impl Scene {
 mod tests {
     use super::*;
     use crate::assets::FloorAsset;
-    use crate::glb::FeatureTable;
+    use crate::glb::{FeatureTable, PickSoup};
     use crate::labels::{LabelSource, SlabMask};
+    use crate::pick::PickIndex;
+
+    /// One room (feature 0) as wide as `bounds`, on the floor plane, for the pick index.
+    fn room(bounds: Aabb) -> PickSoup {
+        let half = 64.0f32;
+        let q = |v: f32| (v / half * 32_767.0).round() as i16;
+        let p = |x: f32, z: f32| [q(x), 0, q(z)];
+        let (a, b, c, d) = (p(bounds.min.x, bounds.min.z), p(bounds.max.x, bounds.min.z), p(bounds.max.x, bounds.max.z), p(bounds.min.x, bounds.max.z));
+        PickSoup { model: Mat4::scale(Vec3::splat(half)), triangles: vec![[a, b, c], [a, c, d]], features: vec![0, 0] }
+    }
+
+    fn storey(ordinal: i32, bounds: Aabb) -> FloorAsset {
+        FloorAsset {
+            group: 0,
+            level: 0,
+            levels: vec![0],
+            short_name: format!("{}F", ordinal + 1),
+            ordinal,
+            y: 0.0,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds,
+            slab: SlabMask::default(),
+        }
+    }
+
+    /// Two storeys of two buildings side by side, both on show in 3D, and three labels placed so that the
+    /// settled 3D view projects them to these points: the lower storey's floor tag, the upper one's 15 pt
+    /// below it (in its crossing band, a little nearer to ending one box below it), and a landmark POI
+    /// where that tag ends, one box below the lower one. Labels `[lower tag, upper tag, POI]`. The lower
+    /// storey is one room, named by that POI, under all of them.
+    fn crossing_tags_scene() -> Scene {
+        let bounds = Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 3.0, 30.0) };
+        let floors = vec![storey(0, bounds), storey(1, bounds)];
+        let build = |labels: Vec<LabelSource>| {
+            let assets = SceneAssets {
+                floors: floors.clone(),
+                labels,
+                bounds,
+                poi_ids: vec!["poi-hidden".to_owned()],
+                pick: PickIndex::build(vec![vec![room(bounds)], Vec::new()]),
+                unit_pois: [((0, 0), 0)].into_iter().collect(),
+                poi_units: vec![Some((0, 0))],
+                ..SceneAssets::default()
+            };
+            let mut scene = Scene::new(Arc::new(assets), 1280, 800);
+            scene.set_mode(ViewMode::Oblique3d);
+            scene.frame_station();
+            scene.settle();
+            scene
+        };
+        // Where a point of the screen is on the storeys' plane, under the label's lift.
+        let lift = LabelOptions::default().lift_m;
+        let camera = build(Vec::new()).camera().snapshot(1.0);
+        let at = |x: f32, y: f32| {
+            let ray = camera.screen_ray(x, y);
+            ray.at((lift - ray.origin.y) / ray.dir.y) - vec3(0.0, lift, 0.0)
+        };
+        build(vec![
+            LabelSource { kind: LabelKind::Floor(0), position: at(640.0, 400.0), floor: 0, tier: 0, priority: 1.0e6 },
+            LabelSource { kind: LabelKind::Floor(1), position: at(640.0, 415.0), floor: 1, tier: 0, priority: 1.0e6 },
+            LabelSource { kind: LabelKind::Poi(0), position: at(640.0, 426.0), floor: 0, tier: 0, priority: 1.0 },
+        ])
+    }
+
+    #[test]
+    fn a_tap_on_a_floor_tag_never_reaches_the_poi_label_it_hides() {
+        let scene = crossing_tags_scene();
+        let options = PickOptions::default();
+        // A pass on its own, as a tap used to make: it holds the upper tag back where it would end, and draws the POI.
+        let anchors = scene.labels(&options.labels);
+        assert!((anchors[0].y - 400.0).abs() < 0.05 && (anchors[2].y - 426.0).abs() < 0.05, "{anchors:?}");
+        assert!(!anchors[1].visible && anchors[2].visible, "{anchors:?}");
+        // The first frame holds the upper tag back while the view is new; the next, as still as the first,
+        // draws it one box below the lower one, over the POI, whose label it hides.
+        let (mut scratch, mut drawn) = (LabelScratch::default(), Vec::new());
+        for _ in 0..2 {
+            scene.visible_labels(&options.labels, &mut scratch, &mut drawn);
+        }
+        let tag = drawn.iter().find(|l| l.source == 1).expect("the upper tag is drawn");
+        assert!((tag.y - 426.0).abs() < 0.05 && drawn.iter().all(|l| l.source != 2), "{drawn:?}");
+        // The room is there to be picked beside the labels.
+        let room = scene.pick_among(tag.x + 200.0, tag.y, &options, &drawn).expect("the room is under the tap");
+        assert_eq!((room.feature, room.poi_id.as_deref()), (Some(0), Some("poi-hidden")));
+        // A tap on that tag is a tap on the tag: nothing under it is picked, neither the room nor the hidden POI.
+        assert_eq!(scene.pick_among(tag.x, tag.y, &options, &drawn), None);
+        // The nearest label drawn answers: a POI label 20 pt beside the tag is reached past its edge, not through the tag.
+        let beside = VisibleLabel { source: 2, x: tag.x + 20.0, ..*tag };
+        let both = [*tag, beside];
+        assert_eq!(scene.pick_among(tag.x + 2.0, tag.y, &options, &both), None);
+        let hit = scene.pick_among(tag.x + 18.0, tag.y, &options, &both).expect("the POI's label is in reach");
+        assert_eq!(hit.poi_id.as_deref(), Some("poi-hidden"));
+    }
+
+    #[test]
+    fn following_a_traveller_never_holds_a_floor_tag_back() {
+        // The camera glides after a traveller walking east, its bearing, tilt and zoom steady: the view
+        // only slides, so the upper tag waiting in its crossing band is drawn all the way, as in a still view.
+        let mut scene = crossing_tags_scene();
+        let options = LabelOptions::default();
+        let (mut scratch, mut drawn) = (LabelScratch::default(), Vec::new());
+        let start = scene.camera().rig();
+        let mut hidden = 0;
+        for frame in 0..240 {
+            let t = frame as f32 / 60.0;
+            scene.camera_mut().follow(Some(start.x + 1.25 * t), Some(start.n), None);
+            scene.tick(1.0 / 60.0);
+            scene.visible_labels(&options, &mut scratch, &mut drawn);
+            hidden += usize::from(drawn.iter().all(|l| l.source != 1));
+        }
+        assert!(scene.camera().rig().x > start.x + 3.0, "the view slid");
+        assert!(hidden <= 1, "the upper tag was held back for {hidden} frames");
+    }
 
     /// One 80 × 60 m storey with its floor tag at the south-west corner and a
     /// landmark POI at the very same spot.

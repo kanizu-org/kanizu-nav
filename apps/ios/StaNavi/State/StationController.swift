@@ -93,6 +93,8 @@ final class StationController {
     @ObservationIgnored private var clock: Int64 = 0
     @ObservationIgnored private var toastId = 0
     @ObservationIgnored private var followedLevel: String?
+    /// The user moved the map by hand since the previewed route was last framed: a new viewport leaves their view alone.
+    @ObservationIgnored private var previewMoved = false
 
     init(session: JSONCaller, requestRender: @escaping () -> Void = {}, now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
         self.session = session
@@ -134,6 +136,7 @@ final class StationController {
             clearRoute()
             showStationPlan()
         }
+        if case .detail = state.phase { clearSelection() }
         setQuery("")
     }
 
@@ -192,7 +195,11 @@ final class StationController {
         case .browse:
             guard state.teleportArmed else { return false }
             state.teleportArmed = false
-        case .search, .detail:
+        case .search:
+            state.phase = .browse
+        case .detail:
+            // The place is closed: its label and its room are no longer picked out.
+            clearSelection()
             state.phase = .browse
         case .preview(let preview):
             clearRoute()
@@ -232,16 +239,18 @@ final class StationController {
             preview.options[profile] = active
             state.phase = .preview(preview)
         }
+        previewMoved = false
         if active?.isRoute == true {
             mapCall("map.set_mode", ["mode": "oblique_3d"])
             mapCall("map.frame_route", nil)
         }
     }
 
-    /// The core does not re-frame when the viewport changes: a preview framed while the sheet was still
-    /// growing would leave the route's start under it. Frame the previewed route again for the new room.
+    /// The core does not re-frame a route when the viewport changes: a preview framed while the sheet was
+    /// still growing would leave the route's start under it. Frame the previewed route again for the new
+    /// room, unless the user has since moved the map: then the view they chose stays until the route changes.
     func onViewportChanged() {
-        guard state.phase.preview?.selected?.isRoute == true else { return }
+        guard !previewMoved, state.phase.preview?.selected?.isRoute == true else { return }
         mapCall("map.frame_route", nil)
     }
 
@@ -330,8 +339,9 @@ final class StationController {
         }
     }
 
-    /// The user moved the map by hand: stop following until asked again.
+    /// The user moved the map by hand: a preview stops re-framing, navigation stops following, until asked again.
     func onUserGesture() {
+        if state.phase.preview != nil { previewMoved = true }
         guard var navigation = state.phase.navigation, navigation.following else { return }
         navigation.following = false
         state.phase = .navigating(navigation)
@@ -345,10 +355,12 @@ final class StationController {
         state.phase = .browse
     }
 
-    /// The plain station view a route leaves behind: the traveller's storey, in plan, north up, framed whole.
+    /// The plain station view a route leaves behind: no selection, the traveller's storey, in plan, north up, framed whole.
     /// The storey is the traveller's, not whichever one the map was left on: once the user takes the map
     /// (a gesture, the floor rail, the overview) nothing follows the traveller across floors any more.
     private func showStationPlan() {
+        // Nothing stays picked out: a trip's destination, or the place a preview was for.
+        clearSelection()
         if let level = state.here?.levelId { mapCall("map.set_floor", ["level_id": level]) }
         mapCall("map.set_mode", ["mode": "plan_2d"])
         // set_mode is a no-op when the map is already in 2D, so undo heading-up and any tilt explicitly.
@@ -434,6 +446,10 @@ final class StationController {
     private func toast(_ text: L10n) {
         toastId += 1
         state.toast = Toast(id: toastId, text: text)
+    }
+
+    private func clearSelection() {
+        mapCall("map.clear_selection", nil)
     }
 
     private func clearRoute() {

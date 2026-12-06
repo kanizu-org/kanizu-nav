@@ -30,7 +30,8 @@ final class FrameStore {
         if next != frame { frame = next }
         if next.activeFloor != activeFloor { activeFloor = next.activeFloor }
         if next.is3D != is3D { is3D = next.is3D }
-        if time - lastDiagnostics > 0.5 || presented == 1 { refreshDiagnostics(time) }
+        // The frame the map comes to rest on is reported too: the UI test reads where things settled.
+        if time - lastDiagnostics > 0.5 || presented == 1 || next.pacing == .idle { refreshDiagnostics(time) }
     }
 
     func reset() {
@@ -40,7 +41,8 @@ final class FrameStore {
     func refreshDiagnostics(_ time: CFTimeInterval = CACurrentMediaTime()) {
         lastDiagnostics = time
         let attach = attachError.map { "error \($0)" } ?? "ok"
-        let text = "presented=\(presented) skipped=\(skipped) lost=\(lost) labels=\(frame?.labels.count ?? 0) position=\(frame?.position != nil) attach=\(attach)"
+        let dot = frame?.position.map { " dot=\(Int($0.x.rounded())),\(Int($0.y.rounded()))" } ?? ""
+        let text = "presented=\(presented) skipped=\(skipped) lost=\(lost) labels=\(frame?.labels.count ?? 0) position=\(frame?.position != nil)\(dot) attach=\(attach)"
         if text != diagnostics { diagnostics = text }
     }
 }
@@ -83,7 +85,13 @@ final class MapHost {
     private var chromeBottom: CGFloat = 0
     private var sheetTop: CGFloat = .greatestFiniteMagnitude
     private var controlsLeft: CGFloat = .greatestFiniteMagnitude
+    /// The sheet's top edge goes to the map once the sheet rests (see `SheetSettle`).
+    private var sheetSettle = SheetSettle()
+    private var sheetSettleWork: DispatchWorkItem?
     private var viewport: Knz.Viewport?
+    /// A viewport the map refused (its swapchain could not be set up) is logged once an attach: the
+    /// retry runs on every layout, and a sheet lays out every frame it moves.
+    private var viewportErrorLogged = false
     private let labels = Knz.LabelBuffer(capacity: MapHost.maxLabels)
     private var walkPacer = WalkPacer()
     private var labelFader = LabelFader()
@@ -138,10 +146,42 @@ final class MapHost {
 
     /// Where the floating chrome ends, the sheet begins and the floor rail starts, in window coordinates;
     /// framing fits what is between. `controlsLeft` of `.greatestFiniteMagnitude` means no controls on show.
+    /// The chrome and the floor rail count at once; the sheet once it rests at a detent.
     func setInsets(chromeBottom: CGFloat? = nil, sheetTop: CGFloat? = nil, controlsLeft: CGFloat? = nil) {
         if let chromeBottom { self.chromeBottom = chromeBottom }
-        if let sheetTop { self.sheetTop = sheetTop }
         if let controlsLeft { self.controlsLeft = controlsLeft }
+        if let sheetTop {
+            let now = CACurrentMediaTime()
+            let scale = Double(view?.traitCollection.displayScale ?? 1)
+            if let settled = sheetSettle.offer(Double(sheetTop), scale: scale, now: now) {
+                self.sheetTop = CGFloat(settled)
+            } else if let deadline = sheetSettle.deadline {
+                scheduleSheetSettle(after: deadline - now)
+            }
+        }
+        updateViewport()
+    }
+
+    private func scheduleSheetSettle(after delay: TimeInterval) {
+        sheetSettleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.settleSheet(force: false) }
+        }
+        sheetSettleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay), execute: work)
+    }
+
+    /// Passes the sheet's resting edge on to the map, if it is due (or at once with `force`).
+    private func settleSheet(force: Bool) {
+        let now = CACurrentMediaTime()
+        guard let settled = sheetSettle.take(now: now, force: force) else {
+            // Woken a little early, or nothing waits: try again when it is due.
+            if !force, let deadline = sheetSettle.deadline { scheduleSheetSettle(after: deadline - now) }
+            return
+        }
+        sheetSettleWork?.cancel()
+        sheetSettleWork = nil
+        sheetTop = CGFloat(settled)
         updateViewport()
     }
 
@@ -182,6 +222,10 @@ final class MapHost {
 
     func viewDidLayout(_ view: MetalMapView) {
         self.view = view
+        // A new size (a rotation) is framed with the sheet where it is now, not where it last rested.
+        if let viewport, let next = currentViewport(), (next.widthPx, next.heightPx) != (viewport.widthPx, viewport.heightPx) {
+            settleSheet(force: true)
+        }
         if attached {
             updateViewport()
         } else {
@@ -221,7 +265,10 @@ final class MapHost {
             requestRender()
             onViewportChanged()
         } catch {
-            log.error("set_viewport: \(error.localizedDescription, privacy: .public)")
+            if !viewportErrorLogged {
+                viewportErrorLogged = true
+                log.error("set_viewport: \(error.localizedDescription, privacy: .public)")
+            }
         }
     }
 
@@ -231,6 +278,7 @@ final class MapHost {
             try map.attach(layer: view.metalLayer, viewport: viewport)
             self.viewport = viewport
             attached = true
+            viewportErrorLogged = false
             frames.attachError = nil
             if suspended { map.setSuspended(true) }
             if framed !== map {

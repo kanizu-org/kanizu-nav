@@ -121,6 +121,7 @@ class StationController(
             clearRoute()
             showStationPlan()
         }
+        if (state.value.phase is Phase.Detail) clearSelection()
         setQuery("")
     }
 
@@ -184,7 +185,12 @@ class StationController(
         val s = state.value
         when (val phase = s.phase) {
             Phase.Browse -> if (s.teleportArmed) _state.update { it.copy(teleportArmed = false) } else return false
-            is Phase.Search, is Phase.Detail -> _state.update { it.copy(phase = Phase.Browse) }
+            is Phase.Search -> _state.update { it.copy(phase = Phase.Browse) }
+            is Phase.Detail -> {
+                // The place is closed: its label and its room are no longer picked out.
+                clearSelection()
+                _state.update { it.copy(phase = Phase.Browse) }
+            }
             is Phase.Preview -> {
                 clearRoute()
                 showStationPlan()
@@ -336,11 +342,13 @@ class StationController(
     }
 
     /**
-     * The plain station view a route leaves behind: the traveller's storey, in plan, north up, framed whole.
+     * The plain station view a route leaves behind: no selection, the traveller's storey, in plan, north up, framed whole.
      * The storey is the traveller's, not whichever one the map was left on: once the user takes the map
      * (a gesture, the floor rail, the overview) nothing follows the traveller across floors any more.
      */
     private fun showStationPlan() {
+        // Nothing stays picked out: a trip's destination, or the place a preview was for.
+        clearSelection()
         state.value.here?.levelId?.let { level -> mapCall("map.set_floor", buildJsonObject { put("level_id", level) }) }
         mapCall("map.set_mode", buildJsonObject { put("mode", "plan_2d") })
         // set_mode is a no-op when the map is already in 2D, so undo heading-up and any tilt explicitly.
@@ -423,6 +431,10 @@ class StationController(
     fun consumeToast(id: Int) = _state.update { if (it.toast?.id == id) it.copy(toast = null) else it }
 
     private fun toast(text: L10n) = _state.update { it.copy(toast = Toast(++toastId, text)) }
+
+    private fun clearSelection() {
+        mapCall("map.clear_selection", null)
+    }
 
     private fun clearRoute() {
         runCatching { mirrored("route.clear", null) }

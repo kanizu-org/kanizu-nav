@@ -34,6 +34,25 @@ class WalkPacerTest {
     }
 
     @Test
+    fun the_walk_keeps_real_time_at_every_refresh_rate() {
+        for (hz in listOf(60.0, 90.0, 120.0, 144.0)) {
+            val steps = WalkPacer().run(List((hz * 10).toInt()) { 1.0 / hz })
+            assertEquals("$hz Hz", 1.0, steps.sum() / 10, WalkPacer.MIN_STEP_S / 10)
+            assertTrue("$hz Hz: no step of more than two frames", steps.all { it <= 2 / hz + 1e-12 })
+        }
+    }
+
+    @Test
+    fun jitter_at_60_hz_never_skips_a_frame() {
+        // Frames half a millisecond early and late about 1/60 s.
+        val wobble = listOf(-0.0005, 0.0005, -0.0004, 0.0003, 0.0005, -0.0005)
+        val frames = List(600) { 1.0 / 60 + wobble[it % wobble.size] }
+        val steps = WalkPacer().run(frames)
+        assertEquals("${steps.take(12)}", 0, steps.count { it == 0.0 })
+        assertEquals(frames.sum(), steps.sum(), WalkPacer.MIN_STEP_S)
+    }
+
+    @Test
     fun a_long_absence_is_forgotten_and_broken_frames_move_nothing() {
         val pacer = WalkPacer()
         assertEquals(0.0, pacer.step(Double.NaN), 0.0)
