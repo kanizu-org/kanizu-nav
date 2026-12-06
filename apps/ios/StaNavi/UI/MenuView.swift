@@ -44,14 +44,17 @@ struct MenuView: View {
                     } else {
                         Text(Str.demoWalkStartHint.get(lang)).font(SnText.caption).foregroundStyle(SnColor.ink3)
                     }
+                    // A previewed route was planned from where the traveller stood, and a map tap means nothing
+                    // in a preview: the start point only moves from the plain station view.
+                    let startLocked = navigation != nil || state.phase.preview != nil
                     Button(Str.moveStartPoint.get(lang)) {
                         controller?.armTeleport()
                         onClose()
                     }
-                    .disabled(navigation != nil)
+                    .disabled(startLocked)
                     .accessibilityIdentifier("menu.teleport")
                     Button(Str.resetStartPoint.get(lang)) { controller?.resetHome() }
-                        .disabled(navigation != nil)
+                        .disabled(startLocked)
                         .accessibilityIdentifier("menu.resetHome")
                 } header: {
                     Text(Str.demoWalkSimulator.get(lang))
