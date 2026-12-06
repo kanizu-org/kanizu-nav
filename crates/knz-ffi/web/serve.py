@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Serves the wasm map harness (this directory) to the local network.
+"""Serves the wasm map harness to this machine and the local network.
 
-    python3 crates/knz-ffi/web/serve.py [--port 8443] [--http] [--host 0.0.0.0]
+    python3 crates/knz-ffi/web/serve.py [--port 8443] [--http] [--host ADDRESS ...]
+
+The page reads the picked file in the browser and uploads nothing.
+
+Only the harness is reachable: the page, its two scripts and the built
+module in pkg/, nothing else in this directory or outside it (no directory
+listings, no symlinks out). It listens on localhost and on this machine's
+LAN address, not on every interface; --host replaces the LAN address.
 
 HTTPS by default, with a self-signed certificate made once with openssl and
 kept outside the repository: browsers offer WebGPU only to a secure context,
 and a phone reaching this machine by its LAN address is not one over plain
 HTTP. The phone shows a certificate warning to click through once. With
 --http the harness still works, on WebGL2.
-
-Static files only. The server never sees a package: the page reads the
-.knznav the user picks inside the browser.
 """
 
 import argparse
@@ -21,21 +25,64 @@ import socket
 import ssl
 import subprocess
 import sys
+import threading
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
+# URL path -> file under ROOT, and its type. Nothing else is served.
+FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/harness.js": ("harness.js", "text/javascript; charset=utf-8"),
+    "/knz-web.js": ("knz-web.js", "text/javascript; charset=utf-8"),
+    "/pkg/knz_ffi.js": ("pkg/knz_ffi.js", "text/javascript; charset=utf-8"),
+    "/pkg/knz_ffi_bg.wasm": ("pkg/knz_ffi_bg.wasm", "application/wasm"),
+}
 
-class Handler(http.server.SimpleHTTPRequestHandler):
-    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript", ".mjs": "text/javascript"}
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=str(ROOT), **kwargs)
+def resolve(url_path):
+    """The file behind an allowed URL path, if it is a regular file inside ROOT once symlinks are resolved."""
+    entry = FILES.get(url_path)
+    if entry is None:
+        return None
+    try:
+        file = (ROOT / entry[0]).resolve(strict=True)
+    except OSError:
+        return None
+    if not file.is_relative_to(ROOT) or not file.is_file():
+        return None
+    return file, entry[1]
 
-    def end_headers(self):
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "knz-harness"
+    sys_version = ""
+
+    def do_GET(self):
+        self.respond(body=True)
+
+    def do_HEAD(self):
+        self.respond(body=False)
+
+    def respond(self, body):
+        found = resolve(urllib.parse.urlsplit(self.path).path)
+        if found is None:
+            self.send_error(404)
+            return
+        file, content_type = found
+        data = file.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
         # A rebuilt module must reach the phone without a cache flush.
         self.send_header("Cache-Control", "no-store")
-        super().end_headers()
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        if body:
+            self.wfile.write(data)
 
 
 def lan_addresses():
@@ -81,32 +128,45 @@ def certificate(addresses):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=None, help="default 8443 (HTTPS) or 8080 (--http)")
-    parser.add_argument("--host", default="0.0.0.0", help="address to listen on (default: every interface)")
+    parser.add_argument("--host", action="append", default=None, metavar="ADDRESS",
+                        help="address to listen on besides localhost (repeatable; default: this machine's LAN address)")
     parser.add_argument("--http", action="store_true", help="plain HTTP: WebGL2 only on another device")
     args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)
 
     if not (ROOT / "pkg" / "knz_ffi_bg.wasm").exists():
         sys.exit("no wasm module yet: run crates/knz-ffi/web/build.sh first")
     port = args.port or (8080 if args.http else 8443)
-    addresses = lan_addresses()
-    server = http.server.ThreadingHTTPServer((args.host, port), Handler)
-    scheme = "http"
+    detected = lan_addresses()
+    lan = args.host if args.host is not None else detected[:1]
+    hosts = ["127.0.0.1", *(host for host in lan if host != "127.0.0.1")]
+    context = None
     if not args.http:
-        cert, key = certificate(addresses)
+        cert, key = certificate(lan)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        scheme = "https"
-    print(f"serving {ROOT} (static files only; packages stay on the device that opens them)")
+    servers = []
+    for host in hosts:
+        server = http.server.ThreadingHTTPServer((host, port), Handler)
+        if context:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        servers.append(server)
+    scheme = "https" if context else "http"
+    print("serving the harness only: index.html, harness.js, knz-web.js and pkg/knz_ffi{.js,_bg.wasm}")
+    print("the page reads the picked file in the browser and uploads nothing")
     print(f"  this machine: {scheme}://localhost:{port}/")
-    for address in addresses:
-        print(f"  network:      {scheme}://{address}:{port}/")
-    if scheme == "https":
+    for host in hosts[1:]:
+        print(f"  network:      {scheme}://{host}:{port}/")
+    if len(hosts) == 1:
+        print("  no LAN address found: localhost only (pass --host ADDRESS)")
+    if context:
         print("  self-signed certificate: accept the warning once on each device")
     else:
         print("  plain HTTP: other devices get WebGL2 only (WebGPU needs a secure context)")
+    for server in servers[1:]:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        server.serve_forever()
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
 
