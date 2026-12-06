@@ -1,6 +1,5 @@
 import { toast } from 'sonner';
 import { STR } from '../i18n/strings.ts';
-import { disposeObject } from '../scene/content.ts';
 import {
   beginPackageLoad,
   finishPackageLoad,
@@ -8,6 +7,7 @@ import {
   useApp,
   type PackageLoadTicket,
 } from '../state/store.ts';
+import { knzRuntime } from '../wasm/runtime.ts';
 
 export interface DemoBundleEntry {
   file: string;
@@ -20,38 +20,70 @@ export interface DemoBundleEntry {
 
 const DEMO_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/;
 
-async function loadPackageWithTicket(
-  file: File,
+async function openBlobWithTicket(
+  blob: Blob,
   ticket: PackageLoadTicket,
-  bundleSlug: string | null = null,
-  opts?: { silent?: boolean },
+  opts: { source: 'synthetic' | 'knznav'; bundleSlug?: string | null; silent?: boolean },
 ): Promise<boolean> {
+  const s = useApp.getState();
   const t = (k: keyof typeof STR) => STR[k][useApp.getState().locale];
-  const { loadKnznav } = await import('./loader.ts');
-  if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
-
-  const pkg = await loadKnznav(file);
-  if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) {
-    disposeObject(pkg.content.root);
+  const opened = await knzRuntime.openBlob(blob, {
+    source: opts.source,
+    verify: 'full',
+    signal: ticket.signal,
+    initialViewMode: s.viewMode,
+    initialExplode: s.explode,
+    positionAvailable: s.positionAvailable,
+    deferMount: true,
+  });
+  if (!opened || !isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) {
     return false;
   }
 
-  useApp.getState().usePackage(pkg.station, pkg.content, bundleSlug);
-  if (!opts?.silent) toast(`${pkg.station.meta.name[useApp.getState().locale]}${t('loaded')}`);
-  if (pkg.warnings.length) console.warn('[knznav]', pkg.warnings.join('\n'));
+  useApp.getState().usePackage(opened.station, opts.bundleSlug ?? null);
+  // Let React commit the hydrated sheet/header before inserting <canvas> so controls are settled when interactive.
+  await new Promise<void>((r) => requestAnimationFrame(() => r()));
+  if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) {
+    return false;
+  }
+  knzRuntime.mountCanvas();
+  if (!opts.silent) {
+    toast(`${opened.station.meta.name[useApp.getState().locale]}${t('loaded')}`);
+  }
   return true;
 }
 
+/** Open the built-in synthetic `.knznav` station through the shared Rust wasm core. */
+export async function openSyntheticStation(opts?: { silent?: boolean }): Promise<boolean> {
+  const ticket = beginPackageLoad();
+  const t = (k: keyof typeof STR) => STR[k][useApp.getState().locale];
+  try {
+    const blob = await knzRuntime.fetchSyntheticBlob();
+    if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
+    return await openBlobWithTicket(blob, ticket, {
+      source: 'synthetic',
+      bundleSlug: null,
+      silent: opts?.silent ?? true,
+    });
+  } catch (err) {
+    if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
+    console.error('[knz-web] synthetic station open failed:', err);
+    if (!opts?.silent) toast.error(`${t('loadFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  } finally {
+    finishPackageLoad(ticket.gen);
+  }
+}
+
 /**
- * Open a `.knznav` package the user picked or dropped. The loader (unzip + glTF) is a
- * separate chunk, fetched only when someone actually loads a package. Nothing is uploaded:
- * the file is read in this tab and discarded with it.
+ * Open a `.knznav` package the user picked or dropped.
+ * Nothing is uploaded: the file is streamed into Rust `KnzPackageBuilder` in this tab.
  */
 export async function openPackage(file: File): Promise<boolean> {
   const ticket = beginPackageLoad();
   const t = (k: keyof typeof STR) => STR[k][useApp.getState().locale];
   try {
-    return await loadPackageWithTicket(file, ticket, null);
+    return await openBlobWithTicket(file, ticket, { source: 'knznav', bundleSlug: null, silent: false });
   } catch (err) {
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
     console.error(err);
@@ -60,6 +92,17 @@ export async function openPackage(file: File): Promise<boolean> {
   } finally {
     finishPackageLoad(ticket.gen);
   }
+}
+
+/** Download the currently loaded `.knznav` archive (used to export the synthetic fixture). */
+export async function downloadCurrentPackage(stationId: string): Promise<void> {
+  const blob = knzRuntime.getCurrentBlob() ?? (await knzRuntime.fetchSyntheticBlob());
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${stationId || 'synthetic-interchange'}.knznav`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function parseBundleName(raw: unknown): { ja: string; en: string } | null {
@@ -106,7 +149,7 @@ export async function listDemoBundles(): Promise<DemoBundleEntry[]> {
   }
 }
 
-/** Fetch `/__demo-bundles/<slug>.knznav` (dev/preview only) and load it through the standard `.knznav` loader. */
+/** Fetch `/__demo-bundles/<slug>.knznav` (dev/preview only) and open it through the Rust wasm core. */
 export async function openDemoBundle(slugOrFile: string, opts?: { silent?: boolean }): Promise<boolean> {
   const slug = slugOrFile.trim().replace(/\.knznav$/i, '');
   if (!DEMO_SLUG_RE.test(slug)) return false;
@@ -127,8 +170,11 @@ export async function openDemoBundle(slugOrFile: string, opts?: { silent?: boole
     const blob = await res.blob();
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
 
-    const file = new File([blob], fileName, { type: 'application/octet-stream' });
-    return await loadPackageWithTicket(file, ticket, slug, opts);
+    return await openBlobWithTicket(blob, ticket, {
+      source: 'knznav',
+      bundleSlug: slug,
+      silent: opts?.silent,
+    });
   } catch (err) {
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
     if (!opts?.silent) toast.error(`${t('loadFailed')}: ${err instanceof Error ? err.message : String(err)}`);

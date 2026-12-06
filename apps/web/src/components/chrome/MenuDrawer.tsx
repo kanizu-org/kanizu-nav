@@ -1,7 +1,7 @@
 import { Check, ChevronRight, Download, FileUp, Package, Star, Undo2 } from 'lucide-react';
 import { useEffect, useMemo, useRef } from 'react';
 import { countLabel, useT } from '../../i18n/index.ts';
-import { listDemoBundles, openDemoBundle, openPackage } from '../../knznav/open.ts';
+import { downloadCurrentPackage, listDemoBundles, openDemoBundle, openPackage, openSyntheticStation } from '../../knznav/open.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
@@ -22,11 +22,10 @@ export function MenuDrawer() {
   const stylePreset = useApp((s) => s.stylePreset);
   const station = useApp((s) => s.station);
   const saved = useApp((s) => s.saved);
-  const plan = useApp((s) => s.plan);
   const loading = useApp((s) => s.loadingPackage);
   const demoBundles = useApp((s) => s.demoBundles);
   const activeBundleSlug = useApp((s) => s.activeBundleSlug);
-  const { setMenuOpen, setLocale, setStylePreset, openCategory, setDemoBundles, useSynthetic: backToSynthetic } = useApp.getState();
+  const { setMenuOpen, setLocale, setStylePreset, openCategory, setDemoBundles } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
   const synthetic = station.meta.source === 'synthetic';
   const savedCount = useMemo(() => {
@@ -112,7 +111,7 @@ export function MenuDrawer() {
               <Pill tone={synthetic ? 'neutral' : 'ok'}>{synthetic ? 'SYNTHETIC' : '.knznav'}</Pill>
             </div>
             <p className="sn-sub m-0 mt-1">
-              {synthetic ? t('synthetic') : `${station.floors.length} ${t('floor')} · ${station.pois.length} POI · ${station.graph.nodes.length} nodes`}
+              {synthetic ? t('synthetic') : `${station.floors.length} ${t('floor')} · ${station.pois.length} POI · ${station.counts.nodes} nodes`}
             </p>
             <input
               ref={fileRef}
@@ -132,20 +131,26 @@ export function MenuDrawer() {
                 <FileUp size={18} strokeWidth={2.3} aria-hidden />
                 {loading ? t('loading') : t('loadPackage')}
               </Button>
-              {synthetic && plan ? (
+              {synthetic ? (
                 <Button
                   variant="soft"
                   block
-                  onClick={async () => {
-                    const { downloadSyntheticPackage } = await import('../../knznav/exportSample.ts');
-                    await downloadSyntheticPackage(station, plan);
+                  onClick={() => {
+                    void downloadCurrentPackage(station.meta.id);
                   }}
                 >
                   <Download size={18} strokeWidth={2.3} aria-hidden />
                   {t('exportSample')}
                 </Button>
               ) : (
-                <Button variant="soft" block onClick={backToSynthetic}>
+                <Button
+                  variant="soft"
+                  block
+                  disabled={loading}
+                  onClick={() => {
+                    void openSyntheticStation({ silent: true });
+                  }}
+                >
                   <Undo2 size={18} strokeWidth={2.3} aria-hidden />
                   {t('backToSynthetic')}
                 </Button>

@@ -18,8 +18,8 @@ import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
 import { useT } from './i18n/index.ts';
-import { listDemoBundles, openDemoBundle } from './knznav/open.ts';
-import { engineRef } from './scene/engineRef.ts';
+import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
+import { knzRuntime } from './wasm/runtime.ts';
 import { useActiveRoute } from './state/derived.ts';
 import { DEMO_SPEED_MULTIPLIERS, navState } from './state/nav.ts';
 import { useApp, type SheetMode } from './state/store.ts';
@@ -71,6 +71,7 @@ export function App() {
   const wide = useWide();
   const collapsed = useApp((s) => s.sidebarCollapsed);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
+  const sceneVersion = useApp((s) => s.sceneVersion);
   const endpointsOpen = useApp((s) => s.endpointsOpen);
   const stylePreset = useApp((s) => s.stylePreset);
   const selectedStore = useSelectedStoreProfile();
@@ -98,16 +99,18 @@ export function App() {
     const poiId = params.get('poi');
 
     if (bundle === 'synthetic') {
-      // Explicit synthetic fixture: still populate available local bundles for the TopBar switcher.
       void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
-      if (poiId) useApp.getState().selectPoi(poiId);
+      void openSyntheticStation({ silent: true }).then(() => {
+        if (poiId) useApp.getState().selectPoi(poiId);
+      });
       return;
     }
 
     if (bundle) {
       void listDemoBundles().then((bundles) => useApp.getState().setDemoBundles(bundles));
-      void openDemoBundle(bundle).then(() => {
-        if (poiId) useApp.getState().selectPoi(poiId);
+      void openDemoBundle(bundle).then((ok) => {
+        if (ok && poiId) useApp.getState().selectPoi(poiId);
+        if (!ok) void openSyntheticStation({ silent: true });
       });
       return;
     }
@@ -115,12 +118,15 @@ export function App() {
     void listDemoBundles().then((bundles) => {
       const s = useApp.getState();
       s.setDemoBundles(bundles);
-      if (bundles.length > 0 && !s.loadingPackage && s.station.meta.source === 'synthetic' && s.mode === 'home' && !s.query) {
-        void openDemoBundle(bundles[0].slug, { silent: true }).then(() => {
+      if (bundles.length > 0 && !s.loadingPackage && s.mode === 'home' && !s.query) {
+        void openDemoBundle(bundles[0].slug, { silent: true }).then((ok) => {
+          if (ok && poiId) useApp.getState().selectPoi(poiId);
+          if (!ok) void openSyntheticStation({ silent: true });
+        });
+      } else {
+        void openSyntheticStation({ silent: true }).then(() => {
           if (poiId) useApp.getState().selectPoi(poiId);
         });
-      } else if (poiId) {
-        s.selectPoi(poiId);
       }
     });
   }, []);
@@ -184,8 +190,8 @@ export function App() {
   const target = useRef({ visible: 180, half: 340 });
   const applyPadding = useCallback(() => {
     const { visible, half } = target.current;
-    if (wide) engineRef.current?.setPadding(16, 16, collapsed ? 0 : SIDEBAR_W, CLUSTER_PAD);
-    else engineRef.current?.setPadding(topPad, Math.min(visible, half), 0, RAIL_PAD);
+    if (wide) knzRuntime.setPadding(16, 16, collapsed ? 0 : SIDEBAR_W, CLUSTER_PAD);
+    else knzRuntime.setPadding(topPad, Math.min(visible, half), 0, RAIL_PAD);
   }, [wide, collapsed, topPad]);
   const onTarget = useCallback(
     (visible: number, m: SheetMetrics) => {
@@ -223,6 +229,7 @@ export function App() {
             <FloorRail />
             <MapControls ref={rideRef} />
             <BottomSheet
+              key={sceneVersion > 0 ? 'ready' : 'init'}
               detent={detent}
               onDetentChange={setDetent}
               topInset={topPad}

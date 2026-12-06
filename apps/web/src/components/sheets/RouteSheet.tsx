@@ -6,9 +6,9 @@ import type { RouteProfile } from '../../domain/types.ts';
 import { Picto, StepIcon } from '../../icons/index.tsx';
 import { useT } from '../../i18n/index.ts';
 import { PROFILE_LABEL, PROFILE_SHORT } from '../../i18n/strings.ts';
-import { engineRef } from '../../scene/engineRef.ts';
 import { floorOf, floorShort, useActiveRoute, useRouteNeeds, useRouteSet, type ActiveRoute } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
+import { knzRuntime } from '../../wasm/runtime.ts';
 import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
@@ -152,7 +152,11 @@ function NoRouteCard() {
   const profile = useApp((s) => s.profile);
   const station = useApp((s) => s.station);
   const { setAllowStairsPreview, selectPoi } = useApp.getState();
-  const staffed = station.pois.find((p) => p.category === 'gate' && !p.icOnly && p.levelId === station.defaultLevelId) ?? station.pois.find((p) => p.category === 'gate' && !p.icOnly);
+  const staffed =
+    (set?.staffPoiIds.length ? station.pois.find((p) => set.staffPoiIds.includes(p.id)) : null) ??
+    station.pois.find((p) => p.category === 'gate' && !p.icOnly && p.levelId === station.defaultLevelId) ??
+    station.pois.find((p) => p.category === 'gate' && !p.icOnly) ??
+    station.pois.find((p) => p.category === 'info');
   const stepfree = profile === 'stepfree';
   return (
     <div className="sn-card sn-card--danger sn-swap" role="alert">
@@ -244,10 +248,15 @@ export function RouteBody() {
     let level = step.levelId;
     if (viewMode === '3d' && step.toLevelId && zOf(step.toLevelId) > zOf(level)) level = step.toLevelId;
     setActiveLevel(level);
-    const z = zOf(step.levelId);
-    const pts = active.route.points.slice(a, b + 1).map((p) => ({ x: p.x, y: p.y, z: viewMode === '3d' ? p.z : z }));
-    if (pts.length > 1) engineRef.current?.frame3(pts, { minSpan: 42, margin: 72 });
-    else if (pts[0]) engineRef.current?.flyTo({ x: pts[0].x, y: pts[0].y, zM: pts[0].z, span: 46 });
+    const pts = active.route.points.slice(a, b + 1);
+    if (pts.length > 0) {
+      const xs = pts.map((p) => p.x);
+      const ys = pts.map((p) => p.y);
+      const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+      const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+      const span = Math.max(46, Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 1.5);
+      knzRuntime.flyTo({ east: cx, north: cy, span_m: span });
+    }
   };
 
   return (

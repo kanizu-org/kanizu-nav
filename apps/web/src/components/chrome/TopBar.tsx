@@ -14,7 +14,8 @@ import { OpsPanel, StationSwitcher, useElevatorStatus } from './OpsPanel.tsx';
 export function useStationLabel() {
   const { locale } = useT();
   const station = useApp((s) => s.station);
-  return `${station.meta.name[locale]}${locale === 'ja' && station.meta.source === 'synthetic' ? '駅' : ''}`;
+  const name = station.meta.name[locale];
+  return locale === 'ja' && station.meta.source === 'synthetic' && !name.endsWith('駅') ? `${name}駅` : name;
 }
 
 /** "EV 運転中" / "EV休止 1" — the one line of live status worth a permanent place. */

@@ -28,7 +28,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
   const active = useActiveRoute();
   const hasPosition = useHasPosition();
 
-  const hereLevel = useMemo(() => station.graph.nodes.find((n) => n.id === hereNodeId)?.levelId, [station, hereNodeId]);
+  const hereLevel = useMemo(() => station.nodeCoords[hereNodeId]?.levelId, [station, hereNodeId]);
   const routeLevels = useMemo(() => new Set(active?.route.summary.levels ?? []), [active]);
   const counts = useMemo(() => {
     const m = new Map<string, number>();

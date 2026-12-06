@@ -1,7 +1,7 @@
 import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
-import { findRoute } from '../domain/routing.ts';
-import type { NavNode, RouteProfile, Station } from '../domain/types.ts';
-import type { ViewMode } from '../scene/engine.ts';
+import type { NodeCoord, RouteProfile, Station } from '../domain/types.ts';
+import { knzRuntime } from '../wasm/runtime.ts';
+import type { ViewMode } from '../wasm/types.ts';
 
 export type DemoWalkSpeed = 1 | 2 | 4;
 
@@ -21,8 +21,8 @@ const progressListeners = new Set<() => void>();
 
 /**
  * Presentation state of live guidance: where the dot is along the route *right now*.
- * It changes every frame, so it lives outside React — the map, the ribbon and the
- * progress bar read it directly from the render loop.
+ * It changes every frame, so it lives outside React — the map, Rust `position.scrub`,
+ * and the progress bar read it directly from the render loop.
  */
 export const navState = {
   active: false,
@@ -124,7 +124,6 @@ export function pointAt(route: GuidedRoute, metres: number, out = { x: 0, y: 0, 
     return out;
   }
   const d = Math.min(Math.max(metres, 0), cumulative[last]);
-  // The polyline is short (tens of vertices); a linear scan is cheaper than bookkeeping.
   let i = 1;
   while (i < last && cumulative[i] < d) i++;
   const a = points[i - 1];
@@ -157,7 +156,6 @@ export function pointAt(route: GuidedRoute, metres: number, out = { x: 0, y: 0, 
     out.heading = heading;
     out.hasHeading = true;
   } else {
-    // Vertical connector segment (e.g. elevator): preserve nearest horizontal heading so the cone/camera stay steady.
     let fallback: number | null = null;
     for (let j = i + 1; j <= last && fallback == null; j++) fallback = segmentHeading(points, j);
     for (let j = i - 1; j >= 1 && fallback == null; j--) fallback = segmentHeading(points, j);
@@ -194,28 +192,22 @@ export function levelAtProgress(
   viewMode: ViewMode,
   zOf: (levelId: string) => number,
 ): string {
-  const { points, cumulative, path, steps } = route;
+  const { points, cumulative, steps } = route;
   const last = points.length - 1;
   if (last < 1) return steps[0]?.levelId ?? '';
   const d = Math.min(Math.max(metres, 0), cumulative[last]);
   let i = 1;
   while (i < last && cumulative[i] < d) i++;
-  const hopIdx = points[i].hop;
-  const hop = path.hops[hopIdx];
-  if (!hop) return steps[0]?.levelId ?? '';
-  if (hop.from.levelId === hop.to.levelId) return hop.from.levelId;
+  const a = points[i - 1];
+  const b = points[i];
+  if (!a || !b) return steps[0]?.levelId ?? '';
+  if (a.levelId === b.levelId) return a.levelId;
   if (viewMode === '3d') {
-    return zOf(hop.to.levelId) > zOf(hop.from.levelId) ? hop.to.levelId : hop.from.levelId;
+    return zOf(b.levelId) > zOf(a.levelId) ? b.levelId : a.levelId;
   }
-  let firstIdx = i;
-  while (firstIdx > 0 && points[firstIdx - 1].hop === hopIdx) firstIdx--;
-  const hopStartIdx = firstIdx > 0 ? firstIdx - 1 : 0;
-  let hopEndIdx = i;
-  while (hopEndIdx < last && points[hopEndIdx + 1].hop === hopIdx) hopEndIdx++;
-  const hopStartDist = cumulative[hopStartIdx];
-  const hopEndDist = cumulative[hopEndIdx];
-  const t = (d - hopStartDist) / Math.max(hopEndDist - hopStartDist, 1e-6);
-  return t >= 0.5 ? hop.to.levelId : hop.from.levelId;
+  const seg = cumulative[i] - cumulative[i - 1];
+  const t = seg > 1e-6 ? (d - cumulative[i - 1]) / seg : 0;
+  return t >= 0.5 ? b.levelId : a.levelId;
 }
 
 /** Compute remaining walking seconds and metres from an arbitrary progress distance. */
@@ -249,31 +241,15 @@ export function findNextElevatorOutageStep(route: GuidedRoute, stepIndex: number
   return upcoming.find((st) => st.kind === 'elevator' && Boolean(st.connectorId)) ?? null;
 }
 
-/**
- * Find the nearest graph node to the traveller's live route position at `progress`.
- * Uses `levelAtProgress` rather than `activeLevel` so inspecting another floor never corrupts origin lookup.
- */
+/** Find the current step's origin node id at `progress` along `route`. */
 export function nearestNodeAtProgress(station: Station, route: GuidedRoute, progress: number): number {
-  const zOf = (id: string) => station.floors.find((f) => f.levelId === id)?.zM ?? 0;
-  const level = levelAtProgress(route, progress, '2d', zOf);
-  const pos = pointAt(route, progress);
-  let bestId = route.path.hops[0]?.from.id ?? station.hereNodeId;
-  let bestD = Infinity;
-  for (const n of station.graph.nodes) {
-    if (level && n.levelId !== level) continue;
-    const d = Math.hypot(n.x - pos.x, n.y - pos.y);
-    if (d < bestD) {
-      bestD = d;
-      bestId = n.id;
-    }
-  }
-  return bestId;
+  const idx = stepIndexAtProgress(route, progress);
+  return route.steps[idx]?.fromNodeId ?? route.steps[0]?.fromNodeId ?? station.hereNodeId;
 }
 
 /**
- * Pick a valid nearby off-route node on the traveller's actual floor (`levelAtProgress`),
- * excluding `toNodeId`, and verified to have a non-empty route back to `toNodeId` under `profile`/`blocked`.
- * Returns null if already arrived or no reachable off-route node exists.
+ * Pick a valid nearby off-route POI/node on the traveller's actual floor,
+ * excluding `toNodeId`, and verified by Rust `KnzSession` to have a route back to `toNodeId`.
  */
 export function findOffRouteCandidate(
   station: Station,
@@ -281,31 +257,31 @@ export function findOffRouteCandidate(
   progress: number,
   toNodeId: number,
   profile: RouteProfile,
-  blocked: readonly string[],
-): NavNode | null {
+): NodeCoord | null {
   if (remainingAtProgress(route, progress).arrived) return null;
   const zOf = (id: string) => station.floors.find((f) => f.levelId === id)?.zM ?? 0;
   const level = levelAtProgress(route, progress, '2d', zOf);
   if (!level) return null;
   const pos = pointAt(route, progress);
   const curNodeId = nearestNodeAtProgress(station, route, progress);
-  const onPathNodeIds = new Set(route.path.hops.flatMap((h) => [h.from.id, h.to.id]));
-  const blockedSet = new Set(blocked);
 
-  const sameFloor = station.graph.nodes
+  const candidates = Object.values(station.nodeCoords)
     .filter((n) => n.levelId === level && n.id !== curNodeId && n.id !== toNodeId)
-    .map((n) => ({ n, d: Math.hypot(n.x - pos.x, n.y - pos.y), offPath: !onPathNodeIds.has(n.id) }));
+    .map((n) => ({ n, d: Math.hypot(n.x - pos.x, n.y - pos.y) }))
+    .sort((a, b) => Math.abs(a.d - 14) - Math.abs(b.d - 14));
 
-  const preferred = sameFloor
-    .filter((x) => x.offPath && x.d >= 4 && x.d <= 32)
-    .sort((a, b) => Math.abs(a.d - 10) - Math.abs(b.d - 10));
-  const fallback = sameFloor
-    .filter((x) => !(x.offPath && x.d >= 4 && x.d <= 32))
-    .sort((a, b) => Number(b.offPath) - Number(a.offPath) || Math.abs(a.d - 10) - Math.abs(b.d - 10));
-
-  for (const cand of [...preferred, ...fallback]) {
-    const res = findRoute(station.graph, cand.n.id, toNodeId, { profile, blocked: blockedSet });
-    if (res && res.hops.length > 0) return cand.n;
+  for (const cand of candidates) {
+    const check = knzRuntime.planRoute({
+      from: { node_id: cand.n.id },
+      to: { node_id: toNodeId },
+      profile,
+      originLabel: { ja: '現在地', en: 'Current location' },
+      destLabel: { ja: '目的地', en: 'Destination' },
+      guidance: false,
+    });
+    if (check?.outcome.outcome === 'route' && check.outcome.hops.length > 0) {
+      return cand.n;
+    }
   }
   return null;
 }

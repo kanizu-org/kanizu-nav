@@ -5,16 +5,17 @@ import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PoiTile } from '../../icons/index.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { compareCost, floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
+import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
-/** "青葉線 1番線（星見ヶ原方面）" → the part a hurrying person reads: the direction. */
+/** "青葉線 1番線（星見ヶ原方面）" or "１番線" → the part a hurrying person reads: the direction. */
 export function platformParts(p: Poi, locale: 'ja' | 'en') {
-  const ja = /^(.*?)\s*(\d+)番線(?:（(.+)）)?/.exec(p.name.ja);
-  const en = /Track (\d+)(?:\s*—\s*(.+))?/.exec(p.name.en);
+  const jaRaw = p.name.ja.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+  const ja = /^(.*?)\s*(\d+)番線(?:（(.+)）)?/.exec(jaRaw);
+  const en = /(?:Track|Platform)\s*(\d+)(?:\s*—\s*(.+))?/i.exec(p.name.en);
   return {
     track: ja?.[2] ?? en?.[1] ?? '',
     direction: (locale === 'ja' ? ja?.[3] : en?.[2]) ?? p.name[locale],
@@ -41,9 +42,8 @@ export function HomeHeader() {
   }, [station, saved]);
   const platforms = useMemo(() => {
     const list = station.pois.filter((p) => p.category === 'platform');
-    // nearest first while we know where you are; by track number when we do not
-    return hasPosition ? list.sort((a, b) => compareCost(costOf(a), costOf(b))) : list.sort((a, b) => Number(platformParts(a, 'ja').track) - Number(platformParts(b, 'ja').track));
-  }, [station, costOf, hasPosition]);
+    return list.sort((a, b) => Number(platformParts(a, 'ja').track || 999) - Number(platformParts(b, 'ja').track || 999));
+  }, [station]);
 
   return (
     <div className="pb-1.5">
@@ -120,8 +120,8 @@ export function HomeBody() {
     [station, costOf, hasPosition],
   );
   const savedPois = saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
-  const elevators = station.pois.filter((p) => p.category === 'elevator' && p.connectorId);
-  const down = elevators.filter((p) => blocked.includes(p.connectorId!));
+  const elevators = station.elevators;
+  const down = elevators.filter((e) => blocked.includes(e.assetId));
 
   return (
     <>
@@ -154,7 +154,7 @@ export function HomeBody() {
           <button type="button" className="sn-row" onClick={() => openCategory('elevator')}>
             <span className="sn-status-dot" data-tone={down.length ? 'danger' : 'ok'} aria-hidden="true" />
             <span className="sn-row__main">
-              <span className="block sn-row__title">{down.length ? `${down.map((p) => p.connectorId).join(' · ')} ${t('outOfService')}` : t('allElevatorsOk')}</span>
+              <span className="block sn-row__title">{down.length ? `${down.map((e) => e.assetId).join(' · ')} ${t('outOfService')}` : t('allElevatorsOk')}</span>
               <span className="sn-sub">
                 {t('elevatorCount')}{' '}
                 <span className="sn-sign">

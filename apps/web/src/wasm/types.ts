@@ -1,0 +1,302 @@
+import type { L10n } from '../domain/types.ts';
+
+export interface PkgLevelInfo {
+  level_id: string;
+  short_name: string;
+  name: L10n;
+  ordinal: number;
+  z_m: number;
+  floor: number;
+  in_manifest: boolean;
+}
+
+export interface PkgFloorInfo {
+  short_name: string;
+  z_m: number;
+  canonical_level_id: string;
+  level_ids: string[];
+  glb: { path: string; file_offset?: number; len?: number; aligned?: boolean; error?: string } | null;
+}
+
+export interface PkgAssetInfo {
+  asset_id: string;
+  connector: string | null;
+  fare_gate: boolean;
+  lower_level_id: string;
+  upper_level_id: string;
+  authored: boolean;
+  anonymous: boolean;
+}
+
+export interface PkgInfo {
+  generation: number;
+  schema_version: string;
+  station_id: string;
+  name: L10n;
+  generated_at: string;
+  content_hash: string | null;
+  levels: PkgLevelInfo[];
+  floors: PkgFloorInfo[];
+  assets: PkgAssetInfo[];
+  fare_zones: string[];
+  counts: { nodes: number; edges: number; pois: number };
+  warnings: string[];
+}
+
+export interface PkgPoi {
+  poi_id: string;
+  name: L10n;
+  category: string;
+  category_raw: string;
+  level_id: string;
+  node_id: number;
+  xyz: [number, number, number];
+  lon_lat: [number, number];
+  icon_id: string | null;
+  fare_zone_id: string | null;
+  accessible: boolean;
+  step_free_reachable: boolean;
+  hidden: boolean;
+}
+
+export interface QuickPickItem {
+  kind: string;
+  poi_id: string | null;
+  node_id: number;
+  level_id: string;
+  name?: L10n;
+}
+
+export interface RustFence {
+  package_generation: number;
+  overlay_revision: number;
+}
+
+export interface RustRouteHop {
+  edge: number;
+  reversed: boolean;
+  from: number;
+  to: number;
+  duration_s: number;
+}
+
+export interface RustFloorChange {
+  from_level_id: string;
+  to_level_id: string;
+  from_short_name: string;
+  to_short_name: string;
+  direction: 'up' | 'down';
+}
+
+export interface RustStep {
+  maneuver:
+    | 'start'
+    | 'continue'
+    | 'turn_left'
+    | 'turn_right'
+    | 'slight_left'
+    | 'slight_right'
+    | 'u_turn'
+    | 'take_elevator'
+    | 'take_escalator'
+    | 'take_stairs'
+    | 'take_ramp'
+    | 'take_moving_walkway'
+    | 'pass_ticket_gate'
+    | 'arrive';
+  level_id: string;
+  floor_change: RustFloorChange | null;
+  instruction: L10n;
+  detail: L10n | null;
+  distance_m: number;
+  duration_s: number;
+  cumulative_m: number;
+  point_range: [number, number];
+  from_node: number;
+  from_node_id: number;
+  asset_id: string | null;
+  step_free: boolean;
+  outdoor: boolean;
+  ic_only: boolean;
+  gate_direction: 'enter' | 'exit' | null;
+  turn_deg: number | null;
+}
+
+export interface RustRoutePoint {
+  xyz: [number, number, number];
+  lon_lat: [number, number];
+  level: number;
+  hop: number;
+}
+
+export interface RustConnectorUse {
+  kind: 'stairs' | 'escalator' | 'elevator' | 'ramp' | 'moving_walkway' | 'other';
+  asset_id: string | null;
+  from_level_id: string;
+  to_level_id: string;
+}
+
+export interface RustGuidanceSummary {
+  distance_m: number;
+  duration_s: number;
+  level_ids: string[];
+  connectors: RustConnectorUse[];
+  gates: number;
+  outdoor_m: number;
+  step_free: boolean;
+}
+
+export interface RustGuidedRoute {
+  fence: RustFence;
+  points: RustRoutePoint[];
+  cumulative_m: number[];
+  steps: RustStep[];
+  summary: RustGuidanceSummary;
+  destination: number;
+}
+
+export interface RustStaffPoi {
+  poi_id: string;
+  name: L10n;
+  category: string;
+  level_id: string;
+  node_id: number;
+  reachable_step_free: boolean;
+  eta_s: number | null;
+  straight_line_m: number;
+}
+
+export interface RustRouteSuccess {
+  outcome: 'route';
+  fence: RustFence;
+  profile: 'shortest' | 'fastest' | 'step_free';
+  stale_overlay_warning: boolean;
+  origin: number;
+  destination: number;
+  origin_node_id: number;
+  destination_node_id: number;
+  distance_m: number;
+  duration_s: number;
+  outdoor_m: number;
+  step_free: boolean;
+  width_unverified: boolean;
+  hops: RustRouteHop[];
+  guidance?: RustGuidedRoute;
+}
+
+export interface RustStepFreeBlocked {
+  outcome: 'step_free_blocked_by_outage';
+  fence: RustFence;
+  origin_node_id: number;
+  destination_node_id: number;
+  blocking_asset_ids: string[];
+  staff_assistance_pois: RustStaffPoi[];
+  non_step_free_alternative_available: boolean;
+}
+
+export interface RustNoRoute {
+  outcome: 'no_route';
+  fence: RustFence;
+  origin_node_id: number;
+  destination_node_id: number;
+  reason: string;
+  blocking_asset_ids: string[];
+}
+
+export type RustRouteOutcome = RustRouteSuccess | RustStepFreeBlocked | RustNoRoute;
+
+export interface RustSearchHit extends PkgPoi {
+  score: number;
+  match_range_utf16: [number, number] | null;
+  distance: number | null;
+}
+
+export interface RustSearchResponse {
+  fence: RustFence;
+  hits: RustSearchHit[];
+}
+
+export interface RustPositionEstimate {
+  seq: number;
+  tier: 'manual' | 'anchor' | 'sensor' | 'radio';
+  xyz: [number, number, number];
+  level_id: string;
+  node_id: number | null;
+  floor_locked: boolean;
+  accuracy_m: number;
+  heading_deg: number | null;
+  fence: RustFence;
+}
+
+export interface RustRouteProgress {
+  state: 'on_route' | 'drifting' | 'off_route' | 'arrived';
+  matched_xyz: [number, number, number];
+  distance_from_route_m: number | null;
+  progress_m: number;
+  remaining_m: number;
+  remaining_s: number;
+  step_index: number;
+  wrong_floor: boolean;
+  reroute_recommended: boolean;
+  route_is_current: boolean;
+}
+
+export interface RustPositionResponse {
+  estimate: RustPositionEstimate | null;
+  route_progress?: RustRouteProgress;
+}
+
+export interface RustLabelCatalogEntry {
+  label_id: number;
+  kind: 'poi' | 'floor';
+  floor: number;
+  tier: number;
+  poi_id?: string;
+  level_id?: string;
+  name?: L10n;
+  category?: string;
+  icon_id?: string | null;
+  accessible?: boolean;
+}
+
+export interface RustPickHit {
+  floor: number;
+  level_id: string;
+  unit_id: string | null;
+  poi_id: string | null;
+  enu: [number, number, number];
+}
+
+export interface RustMapView {
+  active_floor: number;
+  level_id: string | null;
+  mode: 'plan_2d' | 'oblique_3d';
+  cutaway: 'cutaway' | 'ghost';
+  explode: number;
+  reduced_motion: boolean;
+  azimuth_rad: number;
+  tilt_rad: number;
+  span_m: number;
+}
+
+export interface LocationInput {
+  node_id?: number;
+  poi_id?: string;
+  x?: number;
+  y?: number;
+  level_id?: string;
+  exact_level?: boolean;
+  max_distance_m?: number;
+}
+
+/** Position flags matching `KnzPositionAnchor` in `crates/knz-ffi/src/map/records.rs`. */
+export const POS_PRESENT = 1 << 0;
+export const POS_FLOOR_SHOWN = 1 << 1;
+export const POS_HAS_HEADING = 1 << 2;
+export const POS_FLOOR_LOCKED = 1 << 3;
+export const POS_ON_SCREEN = 1 << 4;
+
+/** Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`. */
+export const REST_AZIMUTH_3D = -0.42;
+
+export type ViewMode = '2d' | '3d';

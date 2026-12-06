@@ -3,9 +3,10 @@ import { motion } from 'motion/react';
 import { useEffect, useRef, useState, type Ref } from 'react';
 import { toast } from 'sonner';
 import { useT } from '../../i18n/index.ts';
-import { engineRef } from '../../scene/engineRef.ts';
-import { floorOf } from '../../state/derived.ts';
+import { wrapAngleRad } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
+import { knzRuntime } from '../../wasm/runtime.ts';
+import { REST_AZIMUTH_3D } from '../../wasm/types.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Slider } from '../ui/Slider.tsx';
 import { FloorRail, RAIL_SPRING } from './FloorRail.tsx';
@@ -17,17 +18,19 @@ function useLocate() {
     if (s.mode === 'nav') return s.setFollow(true);
     // No fix: say so rather than fly to a position we do not have.
     if (!s.positionAvailable) return void toast(t('noPosition'));
-    const node = s.station.graph.nodes.find((n) => n.id === s.hereNodeId);
+    const node = s.station.nodeCoords[s.hereNodeId];
     if (!node) return;
     s.setActiveLevel(node.levelId);
-    engineRef.current?.flyTo({ x: node.x, y: node.y, zM: floorOf(s.station, node.levelId)?.zM ?? node.z, span: Math.min(engineRef.current.getSpan(), 80) });
+    const curSpan = knzRuntime.getView()?.span_m ?? 80;
+    knzRuntime.flyTo({ east: node.x, north: node.y, span_m: Math.min(curSpan, 80) });
   };
 }
 
 function useNorthUp() {
   const viewMode = useApp((s) => s.viewMode);
   const bearing = useApp((s) => s.bearing);
-  return { bearing, northUp: viewMode === '3d' ? Math.abs(bearing + 0.52) < 0.03 : Math.abs(bearing) < 0.03 };
+  const rest = viewMode === '3d' ? REST_AZIMUTH_3D : 0;
+  return { bearing, northUp: Math.abs(wrapAngleRad(bearing - rest)) < 0.03 };
 }
 
 /**
@@ -100,8 +103,9 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
 
 function useResetNorth() {
   return () => {
-    useApp.getState().setHeadingUp(false);
-    engineRef.current?.resetNorth();
+    const s = useApp.getState();
+    s.setHeadingUp(false);
+    knzRuntime.resetNorth(s.viewMode);
   };
 }
 

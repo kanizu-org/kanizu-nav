@@ -151,6 +151,9 @@ button {
   position: absolute;
   inset: 0;
   z-index: var(--sn-z-map);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /*

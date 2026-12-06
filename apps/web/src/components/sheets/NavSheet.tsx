@@ -137,7 +137,10 @@ export function NavBody() {
   if (!active) return null;
 
   const reroute = (step: RouteStep) => {
-    rerouteAround(step.connectorId!, step.fromNodeId);
+    const prevElevators = active.route.summary.connectors
+      .filter((c) => c.kind === 'elevator' && c.connectorId)
+      .map((c) => c.connectorId!);
+    rerouteAround(step.connectorId!, step.fromNodeId, prevElevators);
     toast(locale === 'ja' ? `${step.connectorId} を避けて再検索しました` : `Rerouting around ${step.connectorId}`);
   };
 
