@@ -82,17 +82,22 @@ pub struct Rig {
     pub tilt: f32,
     /// `0` = orthographic, `1` = perspective.
     pub lens: f32,
+    /// Where the focus shows, as an offset from the viewport's centre in
+    /// points: the projection's principal point. A framed or followed view
+    /// puts it at the centre of the area the padding leaves free.
+    pub shift_x: f32,
+    pub shift_y: f32,
 }
 
 impl Rig {
-    const ZERO: Self = Self { x: 0.0, n: 0.0, y_m: 0.0, span: 0.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
+    const ZERO: Self = Self { x: 0.0, n: 0.0, y_m: 0.0, span: 0.0, azimuth: 0.0, tilt: 0.0, lens: 0.0, shift_x: 0.0, shift_y: 0.0 };
 
-    fn fields(&mut self) -> [&mut f32; 7] {
-        [&mut self.x, &mut self.n, &mut self.y_m, &mut self.span, &mut self.azimuth, &mut self.tilt, &mut self.lens]
+    fn fields(&mut self) -> [&mut f32; 9] {
+        [&mut self.x, &mut self.n, &mut self.y_m, &mut self.span, &mut self.azimuth, &mut self.tilt, &mut self.lens, &mut self.shift_x, &mut self.shift_y]
     }
 
-    fn values(&self) -> [f32; 7] {
-        [self.x, self.n, self.y_m, self.span, self.azimuth, self.tilt, self.lens]
+    fn values(&self) -> [f32; 9] {
+        [self.x, self.n, self.y_m, self.span, self.azimuth, self.tilt, self.lens, self.shift_x, self.shift_y]
     }
 }
 
@@ -102,6 +107,8 @@ const N: usize = 1;
 const SPAN: usize = 3;
 const AZIMUTH: usize = 4;
 const TILT: usize = 5;
+const SHIFT_X: usize = 7;
+const SHIFT_Y: usize = 8;
 
 /// Kanizu's camera easing (`CameraTween::sample`): ease-out quart.
 pub fn ease_out_quart(u: f32) -> f32 {
@@ -202,6 +209,41 @@ impl Viewport {
     }
 }
 
+/// Controls floating over the map, each `[x0, y0, x1, y1]` in the points of
+/// the viewport its padding is given in: a floor rail, a 2D/3D button, a
+/// re-centre button. Unlike padding they cover part of an edge, not the
+/// whole of it. No label is drawn under one, and framing keeps clear of the
+/// ones that stand at an edge of the free area (see [`clear_area`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Obstacles {
+    rects: [[f32; 4]; Obstacles::MAX],
+    len: usize,
+}
+
+impl Obstacles {
+    /// The most rectangles taken: the shells float three or four controls.
+    pub const MAX: usize = 8;
+
+    /// Rectangles `[x0, y0, x1, y1]`. `None` for more than [`MAX`](Self::MAX)
+    /// of them, or for one that is not finite, is inside out, or reaches
+    /// further than [`Viewport::MAX_SIZE_PT`] from the origin.
+    pub fn new(rects: &[[f32; 4]]) -> Option<Self> {
+        let limit = Viewport::MAX_SIZE_PT;
+        let valid = |r: &[f32; 4]| r.iter().all(|v| (-limit..=limit).contains(v)) && r[0] <= r[2] && r[1] <= r[3];
+        if rects.len() > Self::MAX || !rects.iter().all(valid) {
+            return None;
+        }
+        let mut out = Self::default();
+        out.rects[..rects.len()].copy_from_slice(rects);
+        out.len = rects.len();
+        Some(out)
+    }
+
+    pub fn rects(&self) -> &[[f32; 4]] {
+        &self.rects[..self.len]
+    }
+}
+
 /// Everything a backend or a picker needs about the view for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraSnapshot {
@@ -215,6 +257,8 @@ pub struct CameraSnapshot {
     pub viewport: [f32; 2],
     /// Points covered by chrome: `[top, right, bottom, left]`.
     pub padding: [f32; 4],
+    /// Controls floating over the view.
+    pub obstacles: Obstacles,
     pub near: f32,
     pub far: f32,
     pub rig: Rig,
@@ -279,6 +323,65 @@ pub fn free_area(viewport: [f32; 2], padding: [f32; 4]) -> [f32; 4] {
     [x0, y0, x1, y1]
 }
 
+/// A control this close to an edge of the free area, in points, stands at
+/// that edge: the shells inset theirs 8 to 16 pt from the screen's edge.
+pub const EDGE_REACH_PT: f32 = 24.0;
+
+/// The rectangle of the free area `free` (`[x0, y0, x1, y1]`) to fit
+/// `content` (`[width, height]`, in any unit) into, `margin` points inside
+/// it, clear of the `obstacles` that stand at an edge of the free area.
+///
+/// The rule: an obstacle within [`EDGE_REACH_PT`] of an edge is chrome along
+/// part of that edge, and the content keeps to one side of it — beside it,
+/// or in the band above or below it — whichever lets the content show
+/// largest, and of equals the larger rectangle. So a floor rail down the
+/// right edge narrows the frame only where the content would reach under
+/// it: a wide station goes below the rail at the full width, a tall one
+/// beside it. An obstacle out in the free area is left to the labels (they
+/// are not drawn under it); framing ignores it.
+pub fn clear_area(free: [f32; 4], obstacles: &[[f32; 4]], content: [f32; 2], margin: f32) -> [f32; 4] {
+    let [fx0, fy0, fx1, fy1] = free;
+    let mut edge = [[0.0f32; 4]; Obstacles::MAX];
+    let mut n = 0;
+    for o in obstacles.iter().take(Obstacles::MAX) {
+        let clipped = [o[0].max(fx0), o[1].max(fy0), o[2].min(fx1), o[3].min(fy1)];
+        let inside = clipped[0] < clipped[2] && clipped[1] < clipped[3];
+        let at_edge =
+            clipped[0] <= fx0 + EDGE_REACH_PT || clipped[2] >= fx1 - EDGE_REACH_PT || clipped[1] <= fy0 + EDGE_REACH_PT || clipped[3] >= fy1 - EDGE_REACH_PT;
+        if inside && at_edge {
+            edge[n] = clipped;
+            n += 1;
+        }
+    }
+    // Points of content per point of rectangle the fit needs (smaller is larger on screen), then the area.
+    let score = |r: [f32; 4]| {
+        let (w, h) = (r[2] - r[0] - margin * 2.0, r[3] - r[1] - margin * 2.0);
+        (w > 0.0 && h > 0.0).then(|| ((content[0] / w).max(content[1] / h), -(r[2] - r[0]) * (r[3] - r[1])))
+    };
+    let mut best: Option<((f32, f32), [f32; 4])> = None;
+    // At most four sides for each of eight obstacles: 65 536 rectangles, a millisecond at worst.
+    fn split(rect: [f32; 4], obstacles: &[[f32; 4]], visit: &mut dyn FnMut([f32; 4])) {
+        let Some((o, rest)) = obstacles.split_first() else { return visit(rect) };
+        if !(o[0] < rect[2] && o[2] > rect[0] && o[1] < rect[3] && o[3] > rect[1]) {
+            return split(rect, rest, visit);
+        }
+        let [x0, y0, x1, y1] = rect;
+        for side in [[x0, y0, o[0], y1], [o[2], y0, x1, y1], [x0, y0, x1, o[1]], [x0, o[3], x1, y1]] {
+            if side[0] < side[2] && side[1] < side[3] {
+                split(side, rest, visit);
+            }
+        }
+    }
+    split(free, &edge[..n], &mut |rect| {
+        if let Some(s) = score(rect) {
+            if best.is_none_or(|(b, _)| s.0 < b.0 || (s.0 == b.0 && s.1 < b.1)) {
+                best = Some((s, rect));
+            }
+        }
+    });
+    best.map_or(free, |(_, rect)| rect)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameOptions {
     /// Never zoom in further than this many metres across the viewport height.
@@ -295,7 +398,7 @@ pub struct Camera {
     /// Rig values driven by the follow spring instead of the tween, the
     /// spring's own position and its velocity. The view shows the spring
     /// itself, except during a catch-up.
-    chase: [bool; 7],
+    chase: [bool; 9],
     spring: Rig,
     vel: Rig,
     /// The followed values are easing from where the tween started towards
@@ -307,6 +410,11 @@ pub struct Camera {
     viewport: [f32; 2],
     /// Points covered by chrome: `[top, right, bottom, left]`.
     padding: [f32; 4],
+    obstacles: Obstacles,
+    /// The view is framed or follows a subject: the focus shows at the
+    /// centre of the free area, and a new padding eases it there. Otherwise
+    /// the picture stays where it is when the padding changes.
+    centred: bool,
     /// Station footprint `[x0, n0, x1, n1]` the focus point is kept near.
     bounds: [f32; 4],
     /// The most metres shown across the viewport's shorter side.
@@ -319,18 +427,20 @@ pub struct Camera {
 impl Camera {
     /// A camera over `width` × `height` logical points.
     pub fn new(width: u32, height: u32) -> Self {
-        let rig = Rig { x: 0.0, n: 0.0, y_m: 0.0, span: 120.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
+        let rig = Rig { span: 120.0, ..Rig::ZERO };
         Self {
             cur: rig,
             goal: rig,
             tween: Tween::at_rest(rig),
-            chase: [false; 7],
+            chase: [false; 9],
             spring: rig,
             vel: Rig::ZERO,
             catch_up: false,
             mode: ViewMode::Plan2d,
             viewport: [width.max(1) as f32, height.max(1) as f32],
             padding: [0.0; 4],
+            obstacles: Obstacles::default(),
+            centred: false,
             bounds: [-50.0, -50.0, 50.0, 50.0],
             max_span: 400.0,
             scene_center: Vec3::ZERO,
@@ -348,15 +458,57 @@ impl Camera {
         if !viewport.is_valid() {
             return false;
         }
+        let resized = self.viewport != viewport.size_pt();
         self.viewport = viewport.size_pt();
         self.padding = viewport.padding_pt();
-        self.goal.span = self.clamp_span(self.goal.span);
+        // A new padding alone leaves a zoom the user took beyond the limit alone.
+        if resized {
+            self.goal.span = self.clamp_span(self.goal.span);
+        }
+        if self.centred {
+            self.centre_on_free_area();
+        }
         true
+    }
+
+    /// Aims the projection's principal point at the centre of the free area,
+    /// where the focus then shows; see [`Rig::shift_x`].
+    fn centre_on_free_area(&mut self) {
+        self.centred = true;
+        [self.goal.shift_x, self.goal.shift_y] = self.free_centre_offset();
     }
 
     /// Size in logical points.
     pub fn viewport(&self) -> [f32; 2] {
         self.viewport
+    }
+
+    /// Adopts the controls floating over the view; returns whether they changed.
+    pub fn set_obstacles(&mut self, obstacles: Obstacles) -> bool {
+        let changed = self.obstacles != obstacles;
+        self.obstacles = obstacles;
+        changed
+    }
+
+    pub fn obstacles(&self) -> &Obstacles {
+        &self.obstacles
+    }
+
+    /// Leaves the focus where it shows now when the padding changes, rather
+    /// than at the centre of the free area: the view is the user's, or a
+    /// camera command's, until it is framed or follows a subject again.
+    pub fn release_centre(&mut self) {
+        self.centred = false;
+    }
+
+    /// Direct manipulation takes the view over: the focus is no longer kept
+    /// at the free area's centre, and a shift still easing there stops where
+    /// it is, so the map stays under the finger.
+    fn take_over(&mut self) {
+        self.centred = false;
+        (self.goal.shift_x, self.goal.shift_y) = (self.cur.shift_x, self.cur.shift_y);
+        self.hold(SHIFT_X);
+        self.hold(SHIFT_Y);
     }
 
     /// Centre of the area the padding leaves free, as an offset from the
@@ -478,6 +630,9 @@ impl Camera {
     /// the spring. A later `fly_to` that names one of these values hands it
     /// back to the tween. A non-finite value is ignored.
     pub fn follow(&mut self, x: Option<f32>, n: Option<f32>, azimuth: Option<f32>) {
+        if [x, n].iter().flatten().any(|v| v.is_finite()) {
+            self.centre_on_free_area();
+        }
         for (field, value) in [(X, x), (N, n), (AZIMUTH, azimuth)] {
             let Some(value) = value.filter(|v| v.is_finite()) else { continue };
             if !self.chase[field] {
@@ -522,6 +677,7 @@ impl Camera {
         if points.is_empty() {
             return;
         }
+        self.centre_on_free_area();
         let (az, tilt) = (self.goal.azimuth, self.goal.tilt);
         let (sin_a, cos_a) = az.sin_cos();
         let (mut u_lo, mut u_hi, mut v_lo, mut v_hi) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
@@ -538,14 +694,17 @@ impl Camera {
             bounds.grow(vec3(east, north, up));
         }
         // Focus at the mid elevation, placed so the screen-space extent is
-        // centred in the area the padding leaves free.
+        // centred in the clear part of the free area. The focus shows at the
+        // centre of the free area (the projection is shifted there), so only
+        // the clear part's offset from it moves the focus.
         let up = bounds.center().z;
         let (u_mid, v_mid) = ((u_lo + u_hi) * 0.5, (v_lo + v_hi) * 0.5);
-        let margin = options.margin_pt.unwrap_or(56.0);
-        let [x0, y0, x1, y1] = free_area(self.viewport, self.padding);
+        let margin = options.margin_pt.unwrap_or_else(|| self.default_margin());
+        let free = free_area(self.viewport, self.padding);
+        let [x0, y0, x1, y1] = clear_area(free, self.obstacles.rects(), [u_hi - u_lo, v_hi - v_lo], margin);
         let free_h = (y1 - y0 - margin * 2.0).max(120.0);
         let free_w = (x1 - x0 - margin * 2.0).max(120.0);
-        let [off_x, off_y] = self.free_centre_offset();
+        let [off_x, off_y] = [(x0 + x1 - free[0] - free[2]) * 0.5, (y0 + y1 - free[1] - free[3]) * 0.5];
         let span_v = (v_hi - v_lo) / free_h * self.viewport[1];
         let span_h = (u_hi - u_lo) / free_w * self.viewport[1];
         let min_span = options.min_span.unwrap_or(34.0);
@@ -561,7 +720,7 @@ impl Camera {
         // Perspective enlarges whatever is nearer than the focus, so the
         // orthographic fit above is only a first guess: refine it against the
         // real projection of the goal pose.
-        let (centre_x, centre_y) = (self.viewport[0] * 0.5 + off_x, self.viewport[1] * 0.5 + off_y);
+        let (centre_x, centre_y) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
         for _ in 0..4 {
             let mut probe = self.clone();
             probe.cur = probe.goal;
@@ -593,11 +752,19 @@ impl Camera {
         }
     }
 
+    /// Points kept free around framed points by default: 56, less on a
+    /// narrow view, where 56 either side would leave a phone a station two
+    /// thirds of its width.
+    fn default_margin(&self) -> f32 {
+        (self.viewport[0] * 0.06).min(56.0)
+    }
+
     /// Direct manipulation: rotate by `d_azimuth`, tilt by `d_tilt` (3D only).
     pub fn orbit(&mut self, d_azimuth: f32, d_tilt: f32) {
         if !d_azimuth.is_finite() || !d_tilt.is_finite() {
             return;
         }
+        self.take_over();
         // Only what the gesture moves leaves the move under way.
         if d_azimuth != 0.0 {
             self.cur.azimuth = wrap_angle(self.cur.azimuth + d_azimuth);
@@ -651,6 +818,7 @@ impl Camera {
         if ![cx, cy, pan_dx, pan_dy, zoom, d_azimuth, d_tilt].iter().all(|v| v.is_finite()) || !(MIN_ZOOM_STEP..=MAX_ZOOM_STEP).contains(&zoom) {
             return;
         }
+        self.take_over();
         self.checked(|camera| {
             // The unchecked halves: one that goes wrong must take the whole step with it, not only itself.
             if pan_dx != 0.0 || pan_dy != 0.0 {
@@ -672,6 +840,7 @@ impl Camera {
         if !(dx.is_finite() && dy.is_finite()) {
             return;
         }
+        self.take_over();
         self.checked(|camera| camera.pan_unchecked(dx, dy));
     }
 
@@ -713,6 +882,7 @@ impl Camera {
         if !(factor.is_finite() && factor > 0.0 && px.is_finite() && py.is_finite()) {
             return;
         }
+        self.take_over();
         self.checked(|camera| camera.zoom_unchecked(factor, px, py));
     }
 
@@ -741,7 +911,8 @@ impl Camera {
             }
             // No point to hold on to: scale about the cursor as a plan would.
             None => {
-                let (ox, oy) = (px - self.viewport[0] * 0.5, py - self.viewport[1] * 0.5);
+                // About where the focus shows.
+                let (ox, oy) = (px - self.viewport[0] * 0.5 - self.cur.shift_x, py - self.viewport[1] * 0.5 - self.cur.shift_y);
                 let k = 1.0 - after / before;
                 self.pan_unchecked(-ox * k * (before / after), -oy * k * (before / after));
             }
@@ -773,6 +944,14 @@ impl Camera {
     /// [`FAR_MARGIN_PT`] of the edge of the free area or past it. The area
     /// always takes in the focus itself, where a subject the view has caught
     /// up with sits.
+    ///
+    /// A subject moving at a steady pace leads the spring by `2 / FOLLOW_OMEGA`
+    /// seconds of its movement, which is the spring keeping up, not falling
+    /// behind: the subject is near when it, or it less that lead (the
+    /// spring's velocity times `2 / FOLLOW_OMEGA`), is in the area. A fast
+    /// walker under a tall sheet may then lead the dot out of the free area
+    /// without setting off a catch-up, whereas a jump, which the spring has
+    /// no speed for, does.
     fn subject_is_far(&self) -> bool {
         if !(self.chase[X] || self.chase[N]) {
             return false;
@@ -784,12 +963,16 @@ impl Camera {
         let mut probe = self.clone();
         probe.cur.span = cur.span.min(goal.span);
         let snap = probe.snapshot(1.0);
-        let p = snap.project(vec3(goal.x, cur.y_m, -goal.n));
         let [x0, y0, x1, y1] = snap.free_area();
         let (mx, my) = (FAR_MARGIN_PT.min((x1 - x0) * 0.25), FAR_MARGIN_PT.min((y1 - y0) * 0.25));
-        let [cx, cy] = [self.viewport[0] * 0.5, self.viewport[1] * 0.5];
-        let inside = p.in_depth_range && p.x >= (x0 + mx).min(cx) && p.x <= (x1 - mx).max(cx) && p.y >= (y0 + my).min(cy) && p.y <= (y1 - my).max(cy);
-        !inside
+        // Where the focus shows: the free area's centre once the projection's shift has eased there.
+        let [cx, cy] = [self.viewport[0] * 0.5 + cur.shift_x, self.viewport[1] * 0.5 + cur.shift_y];
+        let inside = |east: f32, north: f32| {
+            let p = snap.project(vec3(east, cur.y_m, -north));
+            p.in_depth_range && p.x >= (x0 + mx).min(cx) && p.x <= (x1 - mx).max(cx) && p.y >= (y0 + my).min(cy) && p.y <= (y1 - my).max(cy)
+        };
+        let lead = 2.0 / FOLLOW_OMEGA;
+        !(inside(goal.x, goal.n) || inside(goal.x - self.vel.x * lead, goal.n - self.vel.n * lead))
     }
 
     /// One eased move of the whole view, from where it is, onto the followed
@@ -901,7 +1084,12 @@ impl Camera {
         let far = (to_scene + radius).max(near + 60.0);
         let ortho = Mat4::orthographic_rh(c.span * 0.5 * aspect, c.span * 0.5, near, far);
         let persp = Mat4::perspective_rh(FOV_Y_RAD, aspect, near, far);
-        let proj = ortho.lerp(persp, c.lens.clamp(0.0, 1.0));
+        let mut proj = ortho.lerp(persp, c.lens.clamp(0.0, 1.0));
+        if c.shift_x != 0.0 || c.shift_y != 0.0 {
+            // Off-centre, as MapLibre's camera padding: the picture slides on the screen, the focus with it, and
+            // every projection, pick ray and frustum taken from these matrices slides alike.
+            proj = Mat4::translation(vec3(c.shift_x * 2.0 / self.viewport[0], -c.shift_y * 2.0 / self.viewport[1], 0.0)) * proj;
+        }
         let view_proj = proj * view;
         CameraSnapshot {
             view,
@@ -912,6 +1100,7 @@ impl Camera {
             target,
             viewport: self.viewport,
             padding: self.padding,
+            obstacles: self.obstacles,
             near,
             far,
             rig: *c,
@@ -1578,9 +1767,10 @@ mod tests {
         for (pose, start, expected_span) in cases {
             let (span, track) = nav_start_track(pose, start);
             assert!((span - expected_span).abs() < 0.1 * expected_span, "{pose:?}: the starting view spans {span} m");
-            // Where the dot rests once the view has caught up: a little ahead of the centre, as far as the spring trails a walk.
+            // Where the dot rests once the view has caught up: a little ahead of the free area's centre, (195, 322),
+            // as far as the spring trails a walk.
             let steady = *track.last().unwrap();
-            assert!((steady.0 - 195.0).abs() < 1.0 && (steady.1 - 422.0).abs() < 15.0, "{pose:?}: rests at {steady:?}");
+            assert!((steady.0 - 195.0).abs() < 1.0 && (steady.1 - 322.0).abs() < 15.0, "{pose:?}: rests at {steady:?}");
             let distance = |p: (f32, f32)| (p.0 - steady.0).hypot(p.1 - steady.1);
             let mut closest = f32::INFINITY;
             let mut entered = None;
@@ -1929,8 +2119,8 @@ mod tests {
 
     #[test]
     fn a_walker_under_a_tall_sheet_sets_off_no_catch_up() {
-        // A 590 pt sheet leaves the top 254 pt: the spring's lag behind a fast walker carries the dot
-        // below that, but it stays on the view's centre line, where the caught-up subject sits.
+        // A 590 pt sheet leaves the top 254 pt: at 10 m/s the walker leads the spring by 8 m, out of the top of
+        // that, which is the spring keeping pace, not a subject out of its reach.
         for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
             for speed in [1.25, 10.0] {
                 let mut camera = following_on_a_phone_padded(mode, [0.0, 0.0, 590.0, 0.0]);
@@ -1966,7 +2156,8 @@ mod tests {
         // 2D, north up, 844 / 48 pt a metre: a subject 10 pt inside the right edge, and one 10 pt above the
         // sheet, are too near the edge for the spring, which would glide them in for seconds.
         let pt_per_m = 844.0 / 48.0;
-        for (east, north) in [((195.0 - 10.0) / pt_per_m, 0.0), (0.0, -(644.0 - 10.0 - 422.0) / pt_per_m)] {
+        // The focus shows at the free area's centre, (195, 322).
+        for (east, north) in [((195.0 - 10.0) / pt_per_m, 0.0), (0.0, -(644.0 - 10.0 - 322.0) / pt_per_m)] {
             let mut camera = following_on_a_phone(ViewMode::Plan2d);
             camera.follow(Some(east), Some(north), Some(0.0));
             camera.tick(1.0 / 120.0);
@@ -1977,5 +2168,295 @@ mod tests {
         camera.follow(Some((195.0 - 30.0) / pt_per_m), Some(0.0), Some(0.0));
         camera.tick(1.0 / 120.0);
         assert!(!camera.catch_up);
+    }
+
+    /// The centre of the area `padding` leaves free on a 390 × 844 view.
+    fn free_centre(padding: [f32; 4]) -> (f32, f32) {
+        let [x0, y0, x1, y1] = free_area([390.0, 844.0], padding);
+        ((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+    }
+
+    #[test]
+    fn following_puts_the_traveller_at_the_centre_of_the_free_area() {
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            for bottom in [200.0, 590.0] {
+                let padding = [0.0, 0.0, bottom, 0.0];
+                let (cx, cy) = free_centre(padding);
+                let camera = following_on_a_phone_padded(mode, padding);
+                let p = camera.snapshot(1.0).project(vec3(0.0, 0.0, 0.0));
+                assert!(
+                    (p.x - cx).abs() < 0.5 && (p.y - cy).abs() < 0.5,
+                    "{mode:?}, {bottom} pt sheet: the dot at {p:?}, the free area's centre at ({cx}, {cy})"
+                );
+                // Walking north, heading-up: the focus stays on the free area's centre and the walker leads it by the
+                // spring's lag, 2 / FOLLOW_OMEGA s of the walk, straight up the screen.
+                for speed in [1.25, 10.0] {
+                    let mut camera = following_on_a_phone_padded(mode, padding);
+                    assert_eq!(catch_ups_behind_a_walker(&mut camera, speed, 6.0), 0, "{mode:?}, {bottom} pt sheet, {speed} m/s");
+                    let rig = camera.rig();
+                    let snap = camera.snapshot(1.0);
+                    let focus = snap.project(vec3(rig.x, 0.0, -rig.n));
+                    assert!((focus.x - cx).abs() < 0.5 && (focus.y - cy).abs() < 0.5, "{mode:?}, {bottom} pt sheet, {speed} m/s: focus at {focus:?}");
+                    let walker = speed * (6.0 - 1.0 / 120.0);
+                    let lag = walker - rig.n;
+                    assert!((lag - speed * 2.0 / FOLLOW_OMEGA).abs() < 0.05 * speed, "{mode:?}, {bottom} pt sheet, {speed} m/s: lags {lag} m");
+                    let dot = snap.project(vec3(0.0, 0.0, -walker));
+                    assert!((dot.x - cx).abs() < 0.5 && dot.y < cy, "{mode:?}, {bottom} pt sheet, {speed} m/s: the walker at {dot:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_padding_eases_a_followed_view_to_the_new_centre() {
+        const HZ: f32 = 120.0;
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = following_on_a_phone_padded(mode, [0.0, 0.0, 200.0, 0.0]);
+            let dot = |camera: &Camera| camera.snapshot(1.0).project(Vec3::ZERO);
+            let from = dot(&camera);
+            let to = free_centre([0.0, 0.0, 590.0, 0.0]);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 590.0, 0.0)));
+            // Nothing jumps when the padding comes: the first step is the first step of an eased move.
+            assert_eq!(dot(&camera), from, "{mode:?}");
+            let fastest = (to.1 - from.y).abs() * 4.0 / FLY_DURATION_S / HZ;
+            let (mut last, mut frames) = (from, 0);
+            while camera.tick(1.0 / HZ) {
+                let p = dot(&camera);
+                assert!((p.y - last.y).abs() <= fastest * 1.01 && (p.x - last.x).abs() < 1e-3, "{mode:?}: a step from {last:?} to {p:?}");
+                last = p;
+                frames += 1;
+                assert!(frames < 10 * HZ as usize);
+            }
+            assert!(frames as f32 / HZ <= FLY_DURATION_S + 0.02, "{mode:?}: {frames} frames");
+            assert!((last.x - to.0).abs() < 0.5 && (last.y - to.1).abs() < 0.5, "{mode:?}: rests at {last:?}, not {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_view_the_user_moved_stays_put_when_the_padding_changes() {
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = Camera::new(390, 844);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(140.0, 0.0, 120.0, 0.0)));
+            camera.set_mode(mode);
+            camera.frame_points(&[vec3(-60.0, 0.0, 30.0), vec3(80.0, 0.0, -45.0)], 1.0, FrameOptions::default());
+            camera.snap();
+            let probe = vec3(12.0, 0.0, -7.0);
+            // Framed: a new padding moves the picture with the free area's centre …
+            let framed = camera.snapshot(1.0).project(probe);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(140.0, 0.0, 300.0, 0.0)));
+            settle(&mut camera);
+            let moved = camera.snapshot(1.0).project(probe);
+            assert!((moved.y - framed.y + 90.0).abs() < 0.5, "{mode:?}: {framed:?} → {moved:?}");
+            // … but once the user drags it, the picture stays where it is.
+            camera.pan_points(10.0, 0.0);
+            settle(&mut camera);
+            let held = camera.snapshot(1.0).project(probe);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(140.0, 0.0, 120.0, 0.0)));
+            settle(&mut camera);
+            assert_eq!(camera.snapshot(1.0).project(probe), held, "{mode:?}");
+            // So does a view a camera command released.
+            camera.frame_points(&[vec3(-60.0, 0.0, 30.0), vec3(80.0, 0.0, -45.0)], 1.0, FrameOptions::default());
+            camera.release_centre();
+            settle(&mut camera);
+            let held = camera.snapshot(1.0).project(probe);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(140.0, 0.0, 300.0, 0.0)));
+            settle(&mut camera);
+            assert_eq!(camera.snapshot(1.0).project(probe), held, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_gesture_while_the_shift_eases_keeps_the_map_under_the_finger() {
+        // Following, the sheet rises from 200 to 590 pt, and three frames into the shift's ease a finger lands.
+        let start = |mode| {
+            let mut camera = following_on_a_phone_padded(mode, [0.0, 0.0, 200.0, 0.0]);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 590.0, 0.0)));
+            for _ in 0..3 {
+                camera.tick(1.0 / 60.0);
+            }
+            camera
+        };
+        let held = |camera: &mut Camera, world: Vec3, at: Projected, what: &str| {
+            for frame in 0..60 {
+                camera.tick(1.0 / 60.0);
+                let p = camera.snapshot(1.0).project(world);
+                assert!((p.x - at.x).abs() < 0.05 && (p.y - at.y).abs() < 0.05, "{what}: frame {frame}, {at:?} slid to {p:?}");
+            }
+        };
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            // A drag of 1 pt, then the finger holds still.
+            let mut camera = start(mode);
+            let grabbed = vec3(3.0, 0.0, -4.0);
+            camera.pan_points(0.0, 1.0);
+            let at = camera.snapshot(1.0).project(grabbed);
+            held(&mut camera, grabbed, at, &format!("{mode:?} drag"));
+            // A pinch through the touch gesture.
+            let mut camera = start(mode);
+            let (px, py) = (200.0, 150.0);
+            let ray = camera.snapshot(1.0).screen_ray(px, py);
+            let pinned = ray.at(-ray.origin.y / ray.dir.y);
+            camera.gesture(px, py, 0.0, 0.0, 1.05, 0.0, 0.0);
+            let at = camera.snapshot(1.0).project(pinned);
+            held(&mut camera, pinned, at, &format!("{mode:?} pinch"));
+            // A twist turns about the focus where it shows.
+            let mut camera = start(mode);
+            camera.orbit(0.2, 0.0);
+            let focus = vec3(camera.rig().x, 0.0, -camera.rig().n);
+            let at = camera.snapshot(1.0).project(focus);
+            held(&mut camera, focus, at, &format!("{mode:?} twist"));
+        }
+    }
+
+    #[test]
+    fn a_pinch_above_the_horizon_scales_about_where_the_focus_shows() {
+        // Shifted down by a tall top padding and tilted near level, the view has sky at the top: a pinch there has
+        // no ground point to hold, and scales about the focus as a plan would. The same view unshifted shows the
+        // same picture moved up by the shift, so a pinch at the same place in the picture moves it the same way.
+        let mut shifted = following_on_a_phone_padded(ViewMode::Oblique3d, [500.0, 0.0, 0.0, 0.0]);
+        shifted.orbit(0.0, MAX_TILT);
+        shifted.snap();
+        let mut bare = shifted.clone();
+        (bare.goal.shift_x, bare.goal.shift_y) = (0.0, 0.0);
+        bare.snap();
+        let [sx, sy] = [shifted.rig().shift_x, shifted.rig().shift_y];
+        assert!(sy > 200.0, "{:?}", shifted.rig());
+        let (px, py) = (100.0, 200.0);
+        assert!(shifted.focus_plane_point(px, py).is_none() && bare.focus_plane_point(px - sx, py - sy).is_none());
+        shifted.zoom_about(0.5, px, py);
+        bare.zoom_about(0.5, px - sx, py - sy);
+        let (a, b) = (shifted.rig(), bare.rig());
+        assert!(a.span < 40.0, "{a:?}");
+        assert!((a.x - b.x).abs() < 1e-3 && (a.n - b.n).abs() < 1e-3 && a.span == b.span, "{a:?} against {b:?}");
+    }
+
+    #[test]
+    fn taps_and_drags_are_exact_with_a_shifted_projection() {
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = following_on_a_phone_padded(mode, [0.0, 0.0, 590.0, 0.0]);
+            assert!(camera.rig().shift_y < -200.0, "{:?}", camera.rig());
+            let snap = camera.snapshot(1.0);
+            // A tap's ray passes through what is drawn under it.
+            let world = vec3(3.0, 0.0, -4.0);
+            let p = snap.project(world);
+            let ray = snap.screen_ray(p.x, p.y);
+            let t = (world - ray.origin).dot(ray.dir) / ray.dir.dot(ray.dir);
+            assert!((ray.at(t) - world).length() < 0.01, "{mode:?}: misses by {}", (ray.at(t) - world).length());
+            // A pinch keeps the point under the fingers where it is.
+            let (px, py) = (300.0, 120.0);
+            let ray = snap.screen_ray(px, py);
+            let pinned = ray.at(-ray.origin.y / ray.dir.y);
+            camera.zoom_about(0.6, px, py);
+            let after = camera.snapshot(1.0).project(pinned);
+            assert!((after.x - px).abs() < 0.25 && (after.y - py).abs() < 0.25, "{mode:?}: the pinched point drifted to {after:?}");
+        }
+        // A drag in the plan carries the point under the finger exactly.
+        let mut camera = following_on_a_phone_padded(ViewMode::Plan2d, [0.0, 0.0, 590.0, 0.0]);
+        let grabbed = vec3(3.0, 0.0, -4.0);
+        let start = camera.snapshot(1.0).project(grabbed);
+        camera.pan_points(37.0, -22.0);
+        let after = camera.snapshot(1.0).project(grabbed);
+        assert!((after.x - start.x - 37.0).abs() < 0.01 && (after.y - start.y + 22.0).abs() < 0.01, "{start:?} → {after:?}");
+    }
+
+    #[test]
+    fn no_padding_leaves_the_projection_as_it_was() {
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = Camera::new(1280, 800);
+            camera.set_mode(mode);
+            camera.frame_points(&[vec3(-60.0, 0.0, 30.0), vec3(80.0, 10.0, -45.0)], 1.0, FrameOptions::default());
+            camera.follow(Some(3.0), Some(4.0), None);
+            settle(&mut camera);
+            let snap = camera.snapshot(1.0);
+            assert_eq!((snap.rig.shift_x, snap.rig.shift_y), (0.0, 0.0));
+            let c = snap.rig;
+            let aspect = 1280.0 / 800.0;
+            let ortho = Mat4::orthographic_rh(c.span * 0.5 * aspect, c.span * 0.5, snap.near, snap.far);
+            let persp = Mat4::perspective_rh(FOV_Y_RAD, aspect, snap.near, snap.far);
+            assert_eq!(snap.proj, ortho.lerp(persp, c.lens.clamp(0.0, 1.0)), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn padding_alone_never_pulls_in_a_zoom_beyond_the_limit() {
+        // Turned to landscape at the widest portrait zoom, then pinched: the view is beyond the landscape limit,
+        // where the user put it. A sheet changing detent must not pull it in.
+        let mut camera = Camera::new(390, 844);
+        camera.set_scene_bounds(&Aabb { min: vec3(-80.0, -7.0, -43.0), max: vec3(80.0, 14.0, 48.0) });
+        camera.gesture(195.0, 422.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
+        assert!(camera.set_viewport(Viewport::new(844, 390)));
+        for _ in 0..6 {
+            camera.tick(1.0 / 60.0);
+        }
+        camera.gesture(422.0, 195.0, 0.0, 0.0, 1.02, 0.0, 0.0);
+        let span = camera.rig().span;
+        assert!(span > camera.widest_span(), "{span}");
+        assert!(camera.set_viewport(Viewport::new(844, 390).with_padding_pt(0.0, 0.0, 120.0, 0.0)));
+        settle(&mut camera);
+        assert_eq!(camera.rig().span, span);
+        // A new size still eases it in to the limit.
+        assert!(camera.set_viewport(Viewport::new(845, 390).with_padding_pt(0.0, 0.0, 120.0, 0.0)));
+        settle(&mut camera);
+        assert_eq!(camera.rig().span, camera.widest_span());
+    }
+
+    /// A 390 × 844 phone with typical chrome: a search bar, the browse sheet at rest (184 pt), and at the right
+    /// edge a floor rail with the 2D/3D button under it, standing 12 pt in from the edge.
+    const PHONE_PADDING: [f32; 4] = [126.0, 0.0, 184.0, 0.0];
+    const PHONE_CONTROLS: [[f32; 4]; 2] = [[322.0, 134.0, 378.0, 318.0], [326.0, 326.0, 378.0, 374.0]];
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+    }
+
+    #[test]
+    fn a_station_is_framed_large_and_clear_of_the_controls() {
+        // The synthetic station's footprint, about two to one, flat in the plan and stacked in 3D.
+        let corners = |top: f32| {
+            let mut out = Vec::new();
+            for y in [0.0, top] {
+                out.extend([vec3(-50.0, y, -25.0), vec3(50.0, y, -25.0), vec3(-50.0, y, 25.0), vec3(50.0, y, 25.0)]);
+            }
+            out
+        };
+        for (mode, points) in [(ViewMode::Plan2d, corners(0.0)), (ViewMode::Oblique3d, corners(-12.0))] {
+            let mut camera = Camera::new(390, 844);
+            let [t, r, b, l] = PHONE_PADDING;
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(t, r, b, l)));
+            camera.set_scene_bounds(&Aabb { min: vec3(-50.0, -12.0, -25.0), max: vec3(50.0, 10.0, 25.0) });
+            assert!(camera.set_obstacles(Obstacles::new(&PHONE_CONTROLS).unwrap()));
+            camera.set_mode(mode);
+            camera.frame_points(&points, 1.0, FrameOptions::default());
+            settle(&mut camera);
+            let snap = camera.snapshot(1.0);
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for p in &points {
+                let s = snap.project(*p);
+                (x0, y0, x1, y1) = (x0.min(s.x), y0.min(s.y), x1.max(s.x), y1.max(s.y));
+            }
+            let free = snap.free_area();
+            let extent = [x0, y0, x1, y1];
+            eprintln!("{mode:?}: the station spans {extent:?}, {:.0} pt across", x1 - x0);
+            assert!(x0 >= free[0] && y0 >= free[1] && x1 <= free[2] && y1 <= free[3], "{mode:?}: {extent:?} outside {free:?}");
+            assert!(PHONE_CONTROLS.iter().all(|&c| !overlaps(extent, c)), "{mode:?}: {extent:?} under a control");
+            // It fills the width, less a narrow margin either side: 85% and more of it.
+            assert!(x1 - x0 >= 0.85 * (free[2] - free[0]), "{mode:?}: {} pt of {}", x1 - x0, free[2] - free[0]);
+        }
+    }
+
+    #[test]
+    fn the_largest_clear_rectangle_keeps_to_one_side_of_each_control_at_an_edge() {
+        // A taller sheet than the browse one: 300 pt.
+        let free = [0.0, 126.0, 390.0, 544.0];
+        // Nothing at the edges: the free area itself, whatever the content.
+        assert_eq!(clear_area(free, &[], [2.0, 1.0], 24.0), free);
+        assert_eq!(clear_area(free, &[[150.0, 300.0, 200.0, 350.0]], [2.0, 1.0], 24.0), free, "a control in the middle is left to the labels");
+        // A wide station goes below the controls, at the full width; a tall one beside them.
+        assert_eq!(clear_area(free, &PHONE_CONTROLS, [2.0, 1.0], 24.0), [0.0, 318.0, 326.0, 544.0], "below the rail, beside the button under it");
+        assert_eq!(clear_area(free, &PHONE_CONTROLS, [4.0, 1.0], 24.0), [0.0, 374.0, 390.0, 544.0], "below both");
+        assert_eq!(clear_area(free, &PHONE_CONTROLS, [1.0, 3.0], 24.0), [0.0, 126.0, 322.0, 544.0]);
+        // A point goes where the room is largest.
+        assert_eq!(clear_area(free, &PHONE_CONTROLS, [0.0, 0.0], 24.0), [0.0, 126.0, 322.0, 544.0]);
+        // No room clear of the controls fits the margin: the whole free area, the control over part of it.
+        assert_eq!(clear_area(free, &[[0.0, 126.0, 390.0, 520.0]], [2.0, 1.0], 24.0), free);
     }
 }

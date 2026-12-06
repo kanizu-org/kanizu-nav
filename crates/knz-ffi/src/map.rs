@@ -20,6 +20,7 @@ use knz_core::routing::{Fence, Route};
 use knz_core::LoadedPackage;
 use knz_position::Tier;
 use knz_render::{FrameStatus, Gpu, GpuOptions, RenderError, Renderer, RendererOptions, SurfacePresenter};
+use knz_scene::camera::Obstacles;
 use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, VisibleLabel};
 use knz_scene::route::RoutePath;
 use knz_scene::{CutawayMode, PickOptions, PositionAnchor, Scene, SceneAssets, UserPosition, ViewMode, Viewport};
@@ -172,6 +173,23 @@ struct FlyToCall {
     follow: bool,
 }
 
+/// A control floating over the map, in the viewport's points.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RectCall {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Every control floating over the map; replaces the last set.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObstaclesCall {
+    rects: Vec<RectCall>,
+}
+
 /// What a new padding frames again: the view is that framing, and no
 /// gesture or other camera command has moved it since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,8 +202,9 @@ enum AutoFrame {
 }
 
 /// A padding leaving less of the view's height than this free is a sheet
-/// pulled up over the map: the place framed for the sheet's last resting
-/// point stays put, rather than being squeezed into a sliver. A quarter of
+/// pulled up over the map: the station framed for the sheet's last resting
+/// point stays put, rather than being squeezed into a sliver. A focused
+/// place is a pan at a fixed span, not a fit, and is centred again. A quarter of
 /// the view is what the shells keep free at the most; a phone's medium
 /// detent leaves about a third.
 const MIN_REFRAME_HEIGHT: f32 = 0.3;
@@ -315,6 +334,11 @@ impl Map {
     /// [`MIN_REFRAME_HEIGHT`] of the view free keeps the framing as it is.
     fn adopt_viewport(&mut self, viewport: Viewport) {
         let changed = self.scene.viewport() != viewport;
+        let sliver = self.auto_frame == AutoFrame::Station && !Self::roomy(&viewport);
+        if sliver {
+            // Before the padding: the station's picture stays where it is, not slid to the sliver's centre.
+            self.scene.camera_mut().release_centre();
+        }
         self.scene.set_viewport(viewport);
         let sized = viewport.width_px > 0 && viewport.height_px > 0;
         if sized && !self.framed {
@@ -322,19 +346,25 @@ impl Map {
             self.scene.settle();
             self.framed = true;
             self.auto_frame = AutoFrame::Station;
-        } else if sized && changed && Self::roomy(&viewport) {
-            match self.auto_frame {
-                AutoFrame::Off => {}
-                AutoFrame::Station => self.scene.frame_station(),
-                AutoFrame::Poi(poi) => {
-                    self.scene.focus_poi(poi);
-                }
-            }
-            if self.unrendered {
-                self.scene.settle();
-            }
+        } else if sized && changed && !sliver {
+            self.frame_again();
         }
         self.dirty = true;
+    }
+
+    /// Frames the station or the focused place again, if the view is still
+    /// that framing: for a new padding or new obstacles.
+    fn frame_again(&mut self) {
+        match self.auto_frame {
+            AutoFrame::Off => return,
+            AutoFrame::Station => self.scene.frame_station(),
+            AutoFrame::Poi(poi) => {
+                self.scene.focus_poi(poi);
+            }
+        }
+        if self.unrendered {
+            self.scene.settle();
+        }
     }
 
     /// Whether the padding leaves enough of the view free to frame into; see [`MIN_REFRAME_HEIGHT`].
@@ -762,7 +792,8 @@ impl Map {
     /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label; until a gesture, the floor rail or another camera command moves the view, a new padding centres the POI again |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
     /// | `map.clear_selection` | — | view state; no unit highlighted, no label flagged selected |
-    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead |
+    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead, shown at the centre of the free area as the padding changes |
+    /// | `map.set_obstacles` | `{rects: [{x, y, w, h}]}` (viewport points, at most 8; `[]` clears) | view state; the controls floating over the map replace the last set: no label is drawn under one (the selected one is), and framing keeps clear of those at an edge of the free area, framing the station or a focused place again |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     ///
     /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m}`;
@@ -778,6 +809,7 @@ impl Map {
                 // Framing the focused place again would take the map back to its storey.
                 if matches!(self.auto_frame, AutoFrame::Poi(_)) {
                     self.auto_frame = AutoFrame::Off;
+                    self.scene.camera_mut().release_centre();
                 }
                 self.view_json()
             }
@@ -823,7 +855,9 @@ impl Map {
                 self.scene.frame_route();
                 let framed = self.scene.route().is_some();
                 if framed {
+                    // The host frames a preview again itself; until then a new padding leaves the picture alone.
                     self.auto_frame = AutoFrame::Off;
+                    self.scene.camera_mut().release_centre();
                 }
                 json!({ "framed": framed })
             }
@@ -859,11 +893,26 @@ impl Map {
                     camera.fly_to(None, None, None, call.span_m, None, call.tilt_rad);
                 } else {
                     camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                    camera.release_centre();
                 }
                 // Huge finite coordinates would otherwise poison the camera. A bearing-only
                 // call keeps a framing that deliberately aims past the margin.
                 if call.east.is_some() || call.north.is_some() {
                     camera.clamp_target();
+                }
+                self.view_json()
+            }
+            "map.set_obstacles" => {
+                let call: ObstaclesCall = parse(payload)?;
+                let rects: Vec<[f32; 4]> = call.rects.iter().map(|r| [r.x, r.y, r.x + r.w, r.y + r.h]).collect();
+                let obstacles = Obstacles::new(&rects).ok_or_else(|| {
+                    invalid(format!("give at most {} rects of finite x, y and non-negative w, h within {} points", Obstacles::MAX, Viewport::MAX_SIZE_PT))
+                })?;
+                // Under a sheet leaving a sliver the station's framing stays put, as for a new padding; the next
+                // roomy padding frames it with these obstacles.
+                let sliver = self.auto_frame == AutoFrame::Station && !Self::roomy(&self.scene.viewport());
+                if self.scene.camera_mut().set_obstacles(obstacles) && self.framed && !sliver {
+                    self.frame_again();
                 }
                 self.view_json()
             }
