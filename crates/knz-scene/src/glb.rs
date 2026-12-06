@@ -26,7 +26,10 @@ use serde_json::Value;
 
 use crate::error::SceneError;
 use crate::math::{vec3, Mat4, Vec3};
-use crate::mesh::{quantize_normal, quantize_snorm16, snorm_position, Band, Chunker, Layer, MaterialClass, MeshChunk, Vertex, LEVEL_EPS, NO_FEATURE};
+use crate::mesh::{
+    quantize_normal, quantize_snorm16, snorm_position, Band, Chunker, Layer, MaterialClass, MeshChunk, Vertex, LEVEL_EPS, MAX_CHUNK_VERTICES, NO_FEATURE,
+    VERTEX_STRIDE,
+};
 use crate::meshopt;
 use crate::palette::Palette;
 
@@ -407,13 +410,33 @@ struct Reader<'a> {
     entry: &'a str,
     gltf: Gltf,
     bin: &'a [u8],
-    /// The inflated bytes of every compressed buffer view, by view index.
+    /// Every `EXT_meshopt_compression` view, checked, by view index.
+    packed: Vec<Option<Packed<'a>>>,
+    /// The inflated bytes of compressed views while something reads them
+    /// ([`inflate`](Self::inflate), [`release`](Self::release)), by view index.
     inflated: Vec<Option<Vec<u8>>>,
 }
 
-/// Inflates the `EXT_meshopt_compression` views of a GLB. Together they may
-/// inflate to at most `budget` bytes, however many views share the file.
-fn inflate_views(entry: &str, views: &[BufferView], bin: &[u8], mut budget: usize) -> Result<Vec<Option<Vec<u8>>>, SceneError> {
+/// A compressed view's stream and how to inflate it.
+#[derive(Clone, Copy)]
+struct Packed<'a> {
+    source: &'a [u8],
+    count: usize,
+    stride: usize,
+    mode: meshopt::Mode,
+    filter: meshopt::Filter,
+}
+
+impl Packed<'_> {
+    fn decode_into(&self, out: &mut [u8]) -> Result<(), meshopt::MeshoptError> {
+        meshopt::decode_into(self.source, self.stride, self.mode, self.filter, out)
+    }
+}
+
+/// Checks the `EXT_meshopt_compression` views of a GLB, without inflating
+/// any. Together they may inflate to at most `budget` bytes, however many
+/// views share the file.
+fn packed_views<'a>(entry: &str, views: &[BufferView], bin: &'a [u8], mut budget: usize) -> Result<Vec<Option<Packed<'a>>>, SceneError> {
     views
         .iter()
         .enumerate()
@@ -434,7 +457,21 @@ fn inflate_views(entry: &str, views: &[BufferView], bin: &[u8], mut budget: usiz
             budget = budget.checked_sub(view.byte_length).ok_or_else(|| fail(&meshopt::MeshoptError::TooLarge))?;
             let mode = meshopt::Mode::parse(&packed.mode).map_err(|e| fail(&e))?;
             let filter = meshopt::Filter::parse(packed.filter.as_deref()).map_err(|e| fail(&e))?;
-            meshopt::decode(source, packed.count, packed.byte_stride, mode, filter).map(Some).map_err(|e| fail(&e))
+            Ok(Some(Packed { source, count: packed.count, stride: packed.byte_stride, mode, filter }))
+        })
+        .collect()
+}
+
+/// Inflates every compressed view of `views` at once.
+#[cfg(test)]
+fn inflate_views(entry: &str, views: &[BufferView], bin: &[u8], budget: usize) -> Result<Vec<Option<Vec<u8>>>, SceneError> {
+    let packed = packed_views(entry, views, bin, budget)?;
+    packed
+        .iter()
+        .enumerate()
+        .map(|(index, packed)| {
+            let Some(p) = packed else { return Ok(None) };
+            meshopt::decode(p.source, p.count, p.stride, p.mode, p.filter).map(Some).map_err(|e| SceneError::glb(entry, format!("bufferView {index}: {e}")))
         })
         .collect()
 }
@@ -467,18 +504,51 @@ impl<'a> Reader<'a> {
         if let Some(extension) = gltf.extensions_required.iter().find(|e| UNSUPPORTED_COMPRESSION.contains(&e.as_str())) {
             return Err(SceneError::UnsupportedExtension { entry: entry.to_owned(), extension: extension.clone() });
         }
-        let inflated = inflate_views(entry, &gltf.buffer_views, bin, meshopt::MAX_DECODED_BYTES)?;
-        Ok(Self { entry, gltf, bin, inflated })
+        let packed = packed_views(entry, &gltf.buffer_views, bin, meshopt::MAX_DECODED_BYTES)?;
+        let inflated = gltf.buffer_views.iter().map(|_| None).collect();
+        Ok(Self { entry, gltf, bin, packed, inflated })
     }
 
     fn fail(&self, reason: impl Into<String>) -> SceneError {
         SceneError::glb(self.entry, reason)
     }
 
+    /// Inflates the compressed views among `views` that are not inflated yet.
+    fn inflate(&mut self, views: impl IntoIterator<Item = usize>) -> Result<(), SceneError> {
+        for index in views {
+            let Some(Some(packed)) = self.packed.get(index).copied() else { continue };
+            if self.inflated[index].is_none() {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(packed.count * packed.stride).map_err(|_| self.fail(format!("bufferView {index}: out of memory")))?;
+                bytes.resize(packed.count * packed.stride, 0);
+                packed.decode_into(&mut bytes).map_err(|e| self.fail(format!("bufferView {index}: {e}")))?;
+                self.inflated[index] = Some(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets go of the inflated bytes of `views`.
+    fn release(&mut self, views: impl IntoIterator<Item = usize>) {
+        for index in views {
+            if let Some(slot) = self.inflated.get_mut(index) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// The buffer views the accessors read.
+    fn views_of(&self, accessors: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        accessors.into_iter().filter_map(|a| self.gltf.accessors.get(a)?.buffer_view).collect()
+    }
+
     fn view_bytes(&self, index: usize) -> Result<(&[u8], Option<usize>), SceneError> {
         let view = self.gltf.buffer_views.get(index).ok_or_else(|| self.fail("bufferView index out of range"))?;
         if let Some(bytes) = &self.inflated[index] {
             return Ok((bytes, view.byte_stride));
+        }
+        if self.packed[index].is_some() {
+            return Err(self.fail(format!("bufferView {index} read before it was inflated")));
         }
         if view.buffer != 0 {
             return Err(self.fail("only the GLB-embedded buffer is supported"));
@@ -662,17 +732,27 @@ fn circulation_spans(
 
 /// Decodes one GLB. `entry` only labels errors.
 pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Result<DecodedGlb, SceneError> {
-    let reader = Reader::parse(entry, bytes)?;
+    let mut reader = Reader::parse(entry, bytes)?;
     let mut out = DecodedGlb::default();
 
-    let table = reader.gltf.extensions.as_ref().and_then(|e| e.structural.as_ref()).and_then(|s| s.property_tables.first());
+    let table_views: Vec<usize> = reader
+        .gltf
+        .extensions
+        .as_ref()
+        .and_then(|e| e.structural.as_ref())
+        .and_then(|s| s.property_tables.first())
+        .map(|table| table.properties.values().flat_map(|p| [Some(p.values), p.string_offsets]).flatten().collect())
+        .unwrap_or_default();
     let mut z_min = None;
     let mut z_max = None;
-    if let Some(table) = table {
+    if let Some(table) = reader.gltf.extensions.as_ref().and_then(|e| e.structural.as_ref()).and_then(|s| s.property_tables.first()) {
         // Checked before a single id is read or invented: the count sizes every table below.
         if table.count > MAX_FEATURES {
             return Err(reader.fail(format!("property table declares {} features, more than the {MAX_FEATURES} a vertex can address", table.count)));
         }
+    }
+    reader.inflate(table_views.iter().copied())?;
+    if let Some(table) = reader.gltf.extensions.as_ref().and_then(|e| e.structural.as_ref()).and_then(|s| s.property_tables.first()) {
         let ids = reader.strings(table, "kanizuId")?;
         let kinds = reader.strings(table, "kanizuKind")?;
         out.features.ids = ids.unwrap_or_else(|| (0..table.count).map(|i| i.to_string().into_boxed_str()).collect());
@@ -683,13 +763,16 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
         z_min = reader.floats(table, "minZMeters")?;
         z_max = reader.floats(table, "maxZMeters")?;
     }
+    reader.release(table_views);
     let authored_features = out.features.len();
     // Ids interned from node extras, which only a GLB without a property table has.
     let mut interned: HashMap<Box<str>, u32> = HashMap::new();
 
     for (node_index, world, unit) in reader.mesh_nodes()? {
-        let node = &reader.gltf.nodes[node_index];
-        let mesh = reader.gltf.meshes.get(node.mesh.unwrap_or(usize::MAX)).ok_or_else(|| reader.fail("mesh index out of range"))?;
+        let mesh_index = reader.gltf.nodes[node_index].mesh.unwrap_or(usize::MAX);
+        if reader.gltf.meshes.get(mesh_index).is_none() {
+            return Err(reader.fail("mesh index out of range"));
+        }
         let node_feature = match &unit {
             Some(unit) if authored_features == 0 => Some(out.features.intern(&mut interned, unit, FeatureKind::Unit)),
             _ => None,
@@ -701,8 +784,9 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
             Banding::None => None,
         };
 
-        let mut prims: Vec<(MaterialClass, DecodedPrimitive)> = Vec::new();
-        for prim in &mesh.primitives {
+        // The triangle primitives, with their material class and base colour.
+        let mut drawn: Vec<(MaterialClass, [f32; 4], usize)> = Vec::new();
+        for (k, prim) in reader.gltf.meshes[mesh_index].primitives.iter().enumerate() {
             if prim.mode.unwrap_or(MODE_TRIANGLES) != MODE_TRIANGLES {
                 out.skipped_primitives += 1;
                 continue;
@@ -713,8 +797,69 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                 MaterialClass::classify(m.name.as_deref(), m.alpha_mode.as_deref() == Some("BLEND"), unlit)
             });
             let base_color = material.and_then(|m| m.pbr.as_ref()).and_then(|p| p.base_color_factor).unwrap_or([1.0; 4]);
-            prims.push((class, decode_primitive(&reader, prim, class, base_color, node_feature)?));
+            drawn.push((class, base_color, k));
         }
+        let pickable = |features: &FeatureTable, f: u16| f != NO_FEATURE && (authored_features == 0 || features.kind(u32::from(f)) == FeatureKind::Unit);
+
+        // The exporter's own layout: decoded straight into the chunks.
+        let direct = match spans {
+            None => direct_node(&reader, &reader.gltf.meshes[mesh_index].primitives, &drawn),
+            Some(_) => None,
+        };
+        if let Some((frame, mut direct)) = direct {
+            // Opaque first so each chunk has at most one opaque and one glass run.
+            direct.sort_by_key(|(class, _)| class.layer());
+            let model = world * frame.matrix();
+            let mut chunker = Chunker::new(model);
+            let mut pick = PickSoup { model, ..PickSoup::default() };
+            for k in 0..direct.len() {
+                let (class, prim) = &direct[k];
+                // What the chunk this primitive opens will hold, should it open one.
+                let mut fresh = (0, 0);
+                for (_, next) in &direct[k..] {
+                    if fresh.0 + next.count > MAX_CHUNK_VERTICES {
+                        break;
+                    }
+                    fresh = (fresh.0 + next.count, fresh.1 + next.index_count() - next.index_count() % 3);
+                }
+                chunker.begin_group(class.layer(), None);
+                chunker.append_direct(prim.count, prim.index_count(), fresh, |vertices, indices| {
+                    prim.read(&reader, *class, vertices, indices)?;
+                    if options.collect_pick {
+                        let limit = prim.count;
+                        for t in indices.chunks_exact(3).filter(|t| t.iter().all(|&i| usize::from(i) < limit)) {
+                            let feature = vertices[usize::from(t[0])].feature[0];
+                            if pickable(&out.features, feature) {
+                                let p = |i: u16| {
+                                    let v = &vertices[usize::from(i)];
+                                    [v.position[0], v.position[1], v.position[2]]
+                                };
+                                pick.triangles.push([p(t[0]), p(t[1]), p(t[2])]);
+                                pick.features.push(u32::from(feature));
+                            }
+                        }
+                    }
+                    Ok::<(), SceneError>(())
+                })?;
+            }
+            out.parts.push(MeshPart { tag: node_tag(&reader.gltf.nodes[node_index]), chunks: chunker.finish() });
+            if options.collect_pick && !pick.triangles.is_empty() {
+                out.pick.push(pick);
+            }
+            continue;
+        }
+
+        let views = {
+            let primitives = &reader.gltf.meshes[mesh_index].primitives;
+            reader.views_of(drawn.iter().flat_map(|&(_, _, k)| primitives[k].attributes.values().copied().chain(primitives[k].indices)))
+        };
+        reader.inflate(views.iter().copied())?;
+        let mut prims: Vec<(MaterialClass, DecodedPrimitive)> = Vec::new();
+        for &(class, base_color, k) in &drawn {
+            prims.push((class, decode_primitive(&reader, &reader.gltf.meshes[mesh_index].primitives[k], class, base_color, node_feature)?));
+        }
+        // Copied out: the inflated views are not read again.
+        reader.release(views);
         // Opaque first so each chunk has at most one opaque and one glass run.
         prims.sort_by_key(|(class, _)| class.layer());
 
@@ -769,11 +914,10 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                 Some((floors, spans)) => band_primitive(&mut chunker, prim, layer, floors, spans, &model, options.palette),
             }
             if options.collect_pick {
-                let pickable = |f: u16| f != NO_FEATURE && (authored_features == 0 || out.features.kind(u32::from(f)) == FeatureKind::Unit);
                 for [a, b, c] in prim.triangles() {
                     let v = |i: u32| &prim.vertices[i as usize];
                     let feature = v(a).feature[0];
-                    if pickable(feature) {
+                    if pickable(&out.features, feature) {
                         let p = |i: u32| [v(i).position[0], v(i).position[1], v(i).position[2]];
                         pick.triangles.push([p(a), p(b), p(c)]);
                         pick.features.push(u32::from(feature));
@@ -781,12 +925,139 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
                 }
             }
         }
-        out.parts.push(MeshPart { tag: node_tag(node), chunks: chunker.finish() });
+        out.parts.push(MeshPart { tag: node_tag(&reader.gltf.nodes[node_index]), chunks: chunker.finish() });
         if options.collect_pick && !pick.triangles.is_empty() {
             out.pick.push(pick);
         }
     }
     Ok(out)
+}
+
+/// Where a direct primitive's vertex or index bytes are.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// A compressed view, inflated straight into its destination.
+    Packed { view: usize, packed: Packed<'a> },
+    /// Exactly the bytes, in the BIN chunk.
+    Plain(&'a [u8]),
+}
+
+impl Source<'_> {
+    fn read(&self, reader: &Reader<'_>, out: &mut [u8]) -> Result<(), SceneError> {
+        match self {
+            Self::Packed { view, packed } => packed.decode_into(out).map_err(|e| reader.fail(format!("bufferView {view}: {e}"))),
+            Self::Plain(bytes) => {
+                out.copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A primitive the exporter wrote in the shared vertex layout: `SHORT`
+/// positions, normalised `BYTE` normals, normalised `UNSIGNED_BYTE × 4`
+/// colours and `UNSIGNED_SHORT` feature ids interleaved in one 20-byte view
+/// of exactly its vertices, `UNSIGNED_SHORT` indices, and no more vertices
+/// than one chunk holds. Its bytes are the chunk's bytes but for the two pad
+/// lanes and the material class, so it is decoded straight into a chunk.
+struct DirectPrim<'a> {
+    count: usize,
+    vertices: Source<'a>,
+    /// `None`: unindexed.
+    indices: Option<(Source<'a>, usize)>,
+    /// The position accessor's `normalized`, which sets the quantisation frame.
+    normalized: bool,
+}
+
+impl DirectPrim<'_> {
+    fn index_count(&self) -> usize {
+        self.indices.as_ref().map_or(self.count, |&(_, count)| count)
+    }
+
+    /// Fills the primitive's vertices and its own (not yet rebased) indices.
+    fn read(&self, reader: &Reader<'_>, class: MaterialClass, vertices: &mut [Vertex], indices: &mut [u16]) -> Result<(), SceneError> {
+        self.vertices.read(reader, bytemuck::cast_slice_mut(vertices))?;
+        for v in vertices.iter_mut() {
+            v.position[3] = 0;
+            v.normal[3] = 0;
+            v.feature[1] = class as u16;
+        }
+        match &self.indices {
+            Some((source, _)) => source.read(reader, bytemuck::cast_slice_mut(indices))?,
+            None => indices.iter_mut().enumerate().for_each(|(i, index)| *index = i as u16),
+        }
+        Ok(())
+    }
+}
+
+/// The layout of `prim` when it is the exporter's own; see [`DirectPrim`].
+fn direct_prim<'a>(reader: &Reader<'a>, prim: &Primitive) -> Option<DirectPrim<'a>> {
+    let accessor = |name: &str| reader.gltf.accessors.get(*prim.attributes.get(name)?);
+    let (position, normal, color, feature) = (accessor("POSITION")?, accessor("NORMAL")?, accessor("COLOR_0")?, accessor("_FEATURE_ID_0")?);
+    let (count, view) = (position.count, position.buffer_view?);
+    // (accessor, componentType, type, byteOffset, normalized if it matters)
+    let lanes =
+        [(position, 5122, "VEC3", 0, None), (normal, 5120, "VEC3", 8, Some(true)), (color, 5121, "VEC4", 12, Some(true)), (feature, 5123, "SCALAR", 16, None)];
+    let interleaved = lanes.iter().all(|(a, component, kind, offset, normalized)| {
+        a.buffer_view == Some(view)
+            && a.component_type == *component
+            && a.kind == *kind
+            && a.byte_offset == *offset
+            && a.count == count
+            && normalized.is_none_or(|n| a.normalized == n)
+    });
+    if !interleaved || count > MAX_CHUNK_VERTICES || reader.gltf.buffer_views.get(view)?.byte_stride != Some(VERTEX_STRIDE) {
+        return None;
+    }
+    // Exactly `count` elements of `size` bytes, compressed or plain.
+    let exact = |view: usize, size: usize, count: usize, modes: &[meshopt::Mode]| -> Option<Source<'a>> {
+        let bytes = count.checked_mul(size)?;
+        match reader.packed.get(view)?.as_ref() {
+            Some(packed) => {
+                (packed.stride == size && packed.count == count && modes.contains(&packed.mode)).then_some(Source::Packed { view, packed: *packed })
+            }
+            None => {
+                let plain = reader.gltf.buffer_views.get(view)?;
+                (plain.buffer == 0 && plain.byte_length >= bytes)
+                    .then(|| reader.bin.get(plain.byte_offset..plain.byte_offset.checked_add(bytes)?))
+                    .flatten()
+                    .map(Source::Plain)
+            }
+        }
+    };
+    let vertices = exact(view, VERTEX_STRIDE, count, &[meshopt::Mode::Attributes])?;
+    let indices = match prim.indices {
+        None => None,
+        Some(index) => {
+            let a = reader.gltf.accessors.get(index)?;
+            let view = a.buffer_view?;
+            let stride = reader.gltf.buffer_views.get(view)?.byte_stride.unwrap_or(0);
+            if a.component_type != 5123 || a.kind != "SCALAR" || a.byte_offset != 0 || !(stride == 0 || stride == 2) {
+                return None;
+            }
+            let packed_ok = reader.packed.get(view)?.as_ref().is_none_or(|p| p.filter == meshopt::Filter::None);
+            Some((exact(view, 2, a.count, &[meshopt::Mode::Triangles, meshopt::Mode::Indices]).filter(|_| packed_ok)?, a.count))
+        }
+    };
+    Some(DirectPrim { count, vertices, indices, normalized: position.normalized })
+}
+
+/// The quantisation frame and the primitives of a node whose triangle
+/// primitives are all [direct](DirectPrim) and share one frame; `None`
+/// otherwise, and the node takes the general path.
+fn direct_node<'a>(
+    reader: &Reader<'a>,
+    primitives: &[Primitive],
+    drawn: &[(MaterialClass, [f32; 4], usize)],
+) -> Option<(Frame, Vec<(MaterialClass, DirectPrim<'a>)>)> {
+    let prims: Vec<(MaterialClass, DirectPrim<'a>)> =
+        drawn.iter().map(|&(class, _, k)| Some((class, direct_prim(reader, &primitives[k])?))).collect::<Option<_>>()?;
+    let normalized = prims.first()?.1.normalized;
+    if prims.iter().any(|(_, p)| p.normalized != normalized) {
+        return None;
+    }
+    // Non-normalised SHORT stores integer units; the GPU always reads snorm.
+    Some((Frame { center: Vec3::ZERO, half: if normalized { 1.0 } else { 32_767.0 } }, prims))
 }
 
 /// How a primitive's stored positions map to mesh-local units:

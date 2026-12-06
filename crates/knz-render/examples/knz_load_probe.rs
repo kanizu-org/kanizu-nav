@@ -12,7 +12,7 @@
 //!
 //! Heap figures come from a counting global allocator: live bytes and the
 //! high-water mark, both relative to the moment before the package is
-//! opened. Resident memory is read from `/proc/self/statm` (Linux), before
+//! opened. Resident memory is read from `/proc/self/status` (Linux), before
 //! and after `malloc_trim(0)` (glibc), which hands back what the allocator
 //! keeps but no longer uses. Nothing from inside a package is printed besides
 //! counts, sizes and timings.
@@ -102,11 +102,12 @@ fn timed<T>(work: impl FnOnce() -> T) -> (T, f64) {
     (value, start.elapsed().as_secs_f64() * 1e3)
 }
 
-/// Resident set size in MiB, where the platform says.
-fn resident_mib() -> Option<f64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages * 4096.0 / MIB)
+/// Resident memory in MiB, where the platform says: anonymous (heap, stacks)
+/// and file-backed (the binary, a memory-mapped archive).
+fn resident_mib() -> Option<(f64, f64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = |key: &str| -> Option<f64> { status.lines().find_map(|l| l.strip_prefix(key))?.trim().trim_end_matches("kB").trim().parse().ok() };
+    Some((kib("RssAnon:")? / 1024.0, kib("RssFile:")? / 1024.0))
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -126,7 +127,7 @@ fn rss() -> String {
     trim();
     let after = resident_mib();
     match (before, after) {
-        (Some(before), Some(after)) => format!("{before:.1} MiB, {after:.1} MiB after malloc_trim"),
+        (Some((anon, file)), Some((trimmed, _))) => format!("{anon:.1} MiB anonymous ({trimmed:.1} after malloc_trim) + {file:.1} MiB file-backed"),
         _ => "n/a".to_owned(),
     }
 }
