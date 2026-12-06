@@ -1016,6 +1016,12 @@ final class StationController {
             state.phase = .preview(preview)
         }
         mapCall("map.set_floor", ["floor": floor])
+        if case .results(let results) = state.phase,
+           results.filter.thisFloor,
+           let floors = state.station?.floors,
+           floors.indices.contains(floor) {
+            setResultFilter(results.filter, activeLevelId: floors[floor].canonicalLevelId)
+        }
         syncMarkers()
     }
 

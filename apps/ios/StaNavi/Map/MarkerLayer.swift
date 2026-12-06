@@ -22,7 +22,7 @@ struct MarkerLayer: View {
                     ResultPinView(info: info, selected: anchor.selected, lang: lang) {
                         onResultPinTap(anchor.id)
                     }
-                    .position(x: anchor.x, y: anchor.y)
+                    .position(x: anchor.x, y: anchor.y - ResultPinView.height / 2)
                 } else if let marker = markers.first(where: { $0.id == anchor.id }) {
                     // A frame drawn before the last set reached the map may still carry a marker since dropped.
                     switch marker.kind {
@@ -42,8 +42,10 @@ struct MarkerLayer: View {
     }
 }
 
-/// A search/category result pin anchored on the map (`KNZ_MARKER_RESULT_PIN`).
+/// A search/category result pin standing on its anchor (`KNZ_MARKER_RESULT_PIN`, `[y-32, y]` box).
 private struct ResultPinView: View {
+    /// Tap target height; the pin circle stands at its foot on `anchor.y`, matching core's `[y-32, y]` box.
+    static let height: CGFloat = SnSpace.hit
     let info: LabelInfo?
     let selected: Bool
     let lang: Lang
@@ -62,8 +64,9 @@ private struct ResultPinView: View {
                     .stroke(selected ? SnColor.brand : SnColor.surface, lineWidth: selected ? 2.5 : 1.5)
                     .frame(width: size, height: size)
             }
-            .frame(minWidth: SnSpace.hit, minHeight: SnSpace.hit)
-            .contentShape(Circle())
+            .frame(minWidth: SnSpace.hit)
+            .frame(height: Self.height, alignment: .bottom)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(info?.name?.get(lang) ?? Str.searchResults.get(lang))

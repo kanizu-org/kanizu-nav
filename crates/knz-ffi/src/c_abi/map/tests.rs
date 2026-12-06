@@ -1833,3 +1833,49 @@ fn result_set_projects_result_pins_quiets_labels_picks_and_clears() {
     let regular_after = after_clear.iter().filter(|l| l.flags & (KNZ_LABEL_MARKER | KNZ_LABEL_FLOOR_TAG) == 0).count();
     assert_eq!(regular_after, regular_before);
 }
+
+#[test]
+fn host_result_pin_marker_does_not_collide_with_catalog_pois() {
+    let host = Host::open();
+    let catalog = host.ok("map.labels_catalog", Value::Null)["labels"].as_array().unwrap().clone();
+    // Pick a catalog POI on 2F so it can never legitimately be picked on 1F.
+    let cafe_entry = catalog.iter().find(|l| l["poi_id"].as_str() == Some("poi-cafe")).expect("poi-cafe in catalog");
+    let cafe_label_id = cafe_entry["label_id"].as_u64().unwrap() as u32;
+    assert_eq!(cafe_entry["level_id"].as_str(), Some("level-2f"));
+
+    // Select poi-cafe (switches to 2F), then return to 1F while keeping poi-cafe selected.
+    host.ok("map.focus_poi", json!({ "poi_id": "poi-cafe", "select": true }));
+    host.ok("map.set_floor", json!({ "level_id": "level-1f" }));
+    host.ok("map.frame_station", Value::Null);
+
+    // Place a host-set `result_pin` marker on 1F whose id equals poi-cafe's catalog label_id.
+    let (level_id, east, north) = spot_of_a_label(&host);
+    assert_eq!(level_id, "level-1f");
+    host.ok(
+        "map.set_markers",
+        json!({ "markers": [{ "id": cafe_label_id, "class": "result_pin", "level_id": "level-1f", "east_m": east, "north_m": north }] }),
+    );
+
+    // 1. With no active result set, the host marker is neither flagged selected nor picked as poi-cafe.
+    let (_, labels) = host.settle();
+    let host_pin = labels
+        .iter()
+        .find(|l| l.flags & KNZ_LABEL_MARKER != 0 && l.tier == KNZ_MARKER_RESULT_PIN && l.label_id == cafe_label_id)
+        .copied()
+        .expect("host result_pin marker is visible on 1F");
+    assert_eq!(host_pin.flags & KNZ_LABEL_SELECTED, 0, "host result_pin must not inherit selected state from catalog label");
+    let picked = host.ok("map.pick", json!({ "x_pt": host_pin.x_pt, "y_pt": host_pin.y_pt }));
+    assert_ne!(picked["hit"]["poi_id"].as_str(), Some("poi-cafe"), "host result_pin must not mis-pick an unrelated catalog POI");
+
+    // 2. Even when poi-cafe IS in the active result set, the host-set marker on 1F stays distinct.
+    host.ok("map.set_result_set", json!({ "poi_ids": ["poi-cafe"] }));
+    let (_, labels_with_rs) = host.settle();
+    let host_pin_with_rs = labels_with_rs
+        .iter()
+        .find(|l| l.flags & KNZ_LABEL_MARKER != 0 && l.tier == KNZ_MARKER_RESULT_PIN && l.label_id == cafe_label_id)
+        .copied()
+        .expect("host result_pin marker stays visible on 1F");
+    assert_eq!(host_pin_with_rs.flags & KNZ_LABEL_SELECTED, 0, "host result_pin must stay unselected even when result_set contains the same id");
+    let picked_with_rs = host.ok("map.pick", json!({ "x_pt": host_pin_with_rs.x_pt, "y_pt": host_pin_with_rs.y_pt }));
+    assert_ne!(picked_with_rs["hit"]["poi_id"].as_str(), Some("poi-cafe"), "host result_pin must not mis-pick even when result_set is active");
+}

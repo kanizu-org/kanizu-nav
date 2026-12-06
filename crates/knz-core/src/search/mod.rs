@@ -294,13 +294,15 @@ impl SearchIndex {
     pub fn search(&self, pois: &PoiTable, levels: &Levels, query: &SearchQuery) -> Vec<SearchHit> {
         let plain = normalize(query.text);
         let browsing = plain.is_empty();
+        let has_zones = pois.has_zones();
+        let paid_filter_active = has_zones && query.paid != PaidFilter::All;
         if browsing
             && query.category.is_none()
             && query.chip.is_none()
             && query.near.is_none()
             && query.level.is_none()
             && query.zone.is_none()
-            && query.paid == PaidFilter::All
+            && !paid_filter_active
         {
             return Vec::new();
         }
@@ -356,7 +358,6 @@ impl SearchIndex {
         }
 
         let mut hits: Vec<SearchHit> = Vec::new();
-        let has_zones = pois.has_zones();
         for (i, poi) in pois.all().iter().enumerate() {
             if (!browsing && best[i] <= 0.0) || !passes(poi, levels, has_zones, query) {
                 continue;

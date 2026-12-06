@@ -372,12 +372,16 @@ fn quick_chips_and_paid_filter_match_package_zones_and_counts() {
     assert_eq!(all_restrooms.len(), 3);
     assert_eq!(paid_restrooms.len(), 3, "paid filter is a no-op when package has no zones");
     assert_eq!(free_restrooms.len(), 3, "free filter is a no-op when package has no zones");
+    // Empty text + paid filter on an unzoned station must stay empty instead of dumping every POI.
+    assert!(run(&zoneless, &SearchQuery { paid: PaidFilter::Paid, ..SearchQuery::new("") }).is_empty());
+    assert!(run(&zoneless, &SearchQuery { paid: PaidFilter::Free, ..SearchQuery::new("") }).is_empty());
 
     // 3. Canonical Sta.Navi icon mapping matches Kanizu's Icon::of conventions.
     assert_eq!(stanavi_icon_of_raw("restroom.wheelchair"), Some("toilet"));
     assert_eq!(stanavi_icon_of_raw("coinlocker"), Some("locker"));
     assert_eq!(stanavi_icon_of_raw("mothersroom"), Some("baby"));
     assert_eq!(stanavi_icon_of_raw("vendingmachine.trainticket"), Some("ticket"));
+    assert_eq!(stanavi_icon_of_raw("mv"), Some("ticket"));
     assert_eq!(stanavi_icon_of_raw("elevator_up"), Some("elevator_up"));
     assert_eq!(stanavi_icon_of_raw("stairs_down"), Some("stair"));
     let cafe_poi = pkg.pois().get(pkg.pois().index_of("poi-cafe").unwrap());

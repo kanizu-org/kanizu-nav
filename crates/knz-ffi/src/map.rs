@@ -877,9 +877,13 @@ impl Map {
     /// caller with room for only some of them keeps the head of the list.
     pub fn frame_labels(&self) -> impl ExactSizeIterator<Item = FrameLabel> + '_ {
         let markers = self.visible_markers();
+        let result_pins_start = self.scratch.result_pins_start();
+        let result_set = self.scene.result_set();
         (0..markers.len() + self.visible.len()).map(move |i| match markers.get(i) {
             Some(m) => {
-                let selected = m.class == MarkerClass::ResultPin
+                let selected = i >= result_pins_start
+                    && m.class == MarkerClass::ResultPin
+                    && result_set.contains_label(m.id)
                     && self.assets.labels.get(m.id as usize).is_some_and(|s| matches!(s.kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi));
                 FrameLabel { label_id: m.id, x_pt: m.x, y_pt: m.y, depth: m.depth, tier: m.class as u8, selected, floor_tag: false, marker: true }
             }
@@ -906,6 +910,14 @@ impl Map {
             return &[];
         }
         self.scratch.visible_markers()
+    }
+
+    /// Only the result-set pins on show in the last frame; excludes host-set markers.
+    fn visible_result_pins(&self) -> &[knz_scene::labels::VisibleMarker] {
+        if self.markers_hidden {
+            return &[];
+        }
+        self.scratch.visible_result_pins()
     }
 
     /// The storey index of a level id, for a call that names one.
@@ -1024,7 +1036,9 @@ impl Map {
         }
         // Against the visible result pins and labels the last frame drew: what the host shows is what a tap reaches.
         let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() {
-            if let Some((source, poi)) = result_pin_under(call.x_pt, call.y_pt, options.hit_radius_pt, self.visible_markers(), &self.assets.labels) {
+            if let Some((source, poi)) =
+                result_pin_under(call.x_pt, call.y_pt, options.hit_radius_pt, self.visible_result_pins(), self.scene.result_set(), &self.assets.labels)
+            {
                 let floor = &self.assets.floors[source.floor];
                 let own = self.assets.poi_units.get(poi as usize).copied().flatten();
                 let (feature, unit_id) = match own {

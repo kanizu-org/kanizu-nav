@@ -123,6 +123,8 @@ pub struct ResultSet {
     /// Resolved result pins in rank order (highest priority first).
     /// Each marker's `id` is the POI's catalog `label_id` (`SceneAssets::labels` index).
     pins: Vec<Marker>,
+    /// Sorted catalog `label_id`s belonging to this result set, for O(log N) membership checks.
+    label_ids: Vec<u32>,
 }
 
 impl ResultSet {
@@ -150,18 +152,23 @@ impl ResultSet {
         }
         let total = resolved.len().max(1) as f32;
         let base = MarkerClass::ResultPin.default_priority();
+        let mut label_ids = Vec::with_capacity(resolved.len());
         let pins = resolved
             .into_iter()
             .enumerate()
-            .map(|(rank, (label_id, source))| Marker {
-                id: label_id,
-                class: MarkerClass::ResultPin,
-                floor: source.floor,
-                position: source.position,
-                priority: base + (total - rank as f32) / total,
+            .map(|(rank, (label_id, source))| {
+                label_ids.push(label_id);
+                Marker {
+                    id: label_id,
+                    class: MarkerClass::ResultPin,
+                    floor: source.floor,
+                    position: source.position,
+                    priority: base + (total - rank as f32) / total,
+                }
             })
             .collect();
-        Self { pins }
+        label_ids.sort_unstable();
+        Self { pins, label_ids }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -175,16 +182,31 @@ impl ResultSet {
     pub fn pins(&self) -> &[Marker] {
         &self.pins
     }
+
+    /// True when `label_id` belongs to this active result set.
+    pub fn contains_label(&self, label_id: u32) -> bool {
+        self.label_ids.binary_search(&label_id).is_ok()
+    }
 }
 
-/// Finds the nearest visible [`MarkerClass::ResultPin`] within `hit_radius_pt`
-/// of `(px, py)` (checking both anchor tip and pin face centre).
-pub fn result_pin_under(px: f32, py: f32, hit_radius_pt: f32, markers: &[VisibleMarker], sources: &[LabelSource]) -> Option<(LabelSource, PoiIdx)> {
+/// Finds the nearest visible [`MarkerClass::ResultPin`] belonging to `result_set`
+/// within `hit_radius_pt` of `(px, py)` (checking both anchor tip and pin face centre).
+pub fn result_pin_under(
+    px: f32,
+    py: f32,
+    hit_radius_pt: f32,
+    markers: &[VisibleMarker],
+    result_set: &ResultSet,
+    sources: &[LabelSource],
+) -> Option<(LabelSource, PoiIdx)> {
+    if result_set.is_empty() {
+        return None;
+    }
     let reach = hit_radius_pt * hit_radius_pt;
     let half_h = RESULT_PIN_BOX_PT[1] * 0.5;
     let (_, source, poi) = markers
         .iter()
-        .filter(|m| m.class == MarkerClass::ResultPin)
+        .filter(|m| m.class == MarkerClass::ResultPin && result_set.contains_label(m.id))
         .filter_map(|m| {
             let source = *sources.get(m.id as usize)?;
             let LabelKind::Poi(poi) = source.kind else { return None };
@@ -490,13 +512,25 @@ pub struct LabelScratch {
     /// Indices of the markers in the order they claim room.
     marker_order: Vec<usize>,
     /// The markers on show in the last frame, in the order they claimed room.
+    /// Host markers occupy `0..result_pins_start`; result-set pins occupy `result_pins_start..`.
     markers: Vec<VisibleMarker>,
+    result_pins_start: usize,
 }
 
 impl LabelScratch {
     /// The markers the last pass put on show, the highest priority first.
     pub fn visible_markers(&self) -> &[VisibleMarker] {
         &self.markers
+    }
+
+    /// Start index of result-set pins inside [`Self::visible_markers`].
+    pub fn result_pins_start(&self) -> usize {
+        self.result_pins_start.min(self.markers.len())
+    }
+
+    /// Only the pins emitted from the active [`ResultSet`], excluding host-set markers.
+    pub fn visible_result_pins(&self) -> &[VisibleMarker] {
+        &self.markers[self.result_pins_start()..]
     }
 }
 
@@ -952,6 +986,7 @@ pub(crate) fn project_visible_labels_where(
         was_under_controls,
         marker_order,
         markers: visible_markers,
+        result_pins_start,
     } = scratch;
     candidates.clear();
     std::mem::swap(under_chrome, was_under_chrome);
@@ -997,6 +1032,7 @@ pub(crate) fn project_visible_labels_where(
     candidates.sort_unstable_by(|a, b| claim_order(sources, a.0, b.0));
     grid.reset(camera.viewport, options.box_pt);
     claim_markers(markers, camera, &floor_state, occluders, options, grid, marker_order, visible_markers);
+    *result_pins_start = visible_markers.len();
     let pinned_result = claim_result_pins(result_set, sources, camera, &floor_state, occluders, options, grid, visible_markers);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
     std::mem::swap(under_controls, was_under_controls);

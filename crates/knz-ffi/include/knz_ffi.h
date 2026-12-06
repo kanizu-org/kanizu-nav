@@ -141,7 +141,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "search.query"             {text?, locale?, level_id?, category?, step_free_only?,
  *                               accessible_only?, fare_zone_id?, paid?, near?, rank_by_walking?, limit?}
  *                              → {fence, hits: [...]}
- *                              `category` accepts a quick-chip id, canonical category or raw alias.
+ *                              `category` accepts a quick-chip id, canonical category or raw alias
+ *                              (note: "cafe" maps to the keyword-gated Cafe quick-chip, not the broader "food" category).
  *                              `paid` is "all" | "paid" | "free" (or bool); no-op when has_zones is false.
  *   "search.categories"        —                                   → {fence, has_zones, chips: [...], categories: [...]}
  *                              Ordered station quick-chips and full categories with {id, label: {ja, en}, icon_id, count}.

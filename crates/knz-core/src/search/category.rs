@@ -281,6 +281,38 @@ impl QuickChip {
         }
     }
 
+    /// Normalised substring needles for keyword-gated quick-chips.
+    /// Every needle must already satisfy `needle == normalize(needle)`.
+    pub fn needles(self) -> &'static [&'static str] {
+        match self {
+            Self::Restroom | Self::Locker | Self::TicketOffice | Self::Atm => &[],
+            Self::ReservedSeat => &["reserved", "reservedseat", "指定席", "していせき"],
+            Self::SouvenirBento => &["souvenir", "gift", "bento", "lunchbox", "土産", "みやげ", "弁当", "べんとう", "駅弁", "えきべん", "銘菓", "めいか"],
+            Self::Convenience => &["convenience", "kiosk", "cvs", "こんびに", "売店", "ばいてん"],
+            Self::Cafe => &["cafe", "coffee", "espresso", "teahouse", "かふぇ", "こひ", "珈琲", "喫茶", "きっさ"],
+            Self::Takeout => &[
+                "takeout",
+                "takeaway",
+                "bakery",
+                "deli",
+                "sandwich",
+                "onigiri",
+                "ていくあうと",
+                "持ち帰り",
+                "もちかえり",
+                "ぱんや",
+                "ぱん屋",
+                "ぱん工房",
+                "べかり",
+                "おにぎり",
+                "おむすび",
+                "惣菜",
+                "そうざい",
+                "でり",
+            ],
+        }
+    }
+
     /// True when `poi` belongs to this quick-chip. Used both to count chips in
     /// `search.categories` and to filter results in `search.query`, so counts
     /// and query hits always agree.
@@ -290,46 +322,16 @@ impl QuickChip {
             Self::Locker => poi.category == PoiCategory::Locker,
             Self::TicketOffice => poi.category == PoiCategory::Ticketing,
             Self::Atm => poi.category == PoiCategory::Atm,
-            Self::ReservedSeat => {
-                (poi.category == PoiCategory::Ticketing || poi.category_raw.contains("reserved"))
-                    && poi_has_any(poi, &["reserved", "reserved_seat", "reservedseat", "指定席", "していせき"])
-            }
+            Self::ReservedSeat => (poi.category == PoiCategory::Ticketing || poi.category_raw.contains("reserved")) && poi_has_any(poi, self.needles()),
             Self::SouvenirBento => {
-                matches!(poi.category, PoiCategory::Shop | PoiCategory::Food | PoiCategory::Room | PoiCategory::Other)
-                    && poi_has_any(poi, &["souvenir", "gift", "bento", "lunchbox", "土産", "みやげ", "弁当", "べんとう", "駅弁", "えきべん", "銘菓", "めいか"])
+                matches!(poi.category, PoiCategory::Shop | PoiCategory::Food | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles())
             }
-            Self::Convenience => {
-                matches!(poi.category, PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other)
-                    && poi_has_any(poi, &["convenience", "kiosk", "cvs", "こんびに", "売店", "ばいてん"])
-            }
+            Self::Convenience => matches!(poi.category, PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles()),
             Self::Cafe => {
-                matches!(poi.category, PoiCategory::Food | PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other)
-                    && poi_has_any(poi, &["cafe", "coffee", "espresso", "tea house", "かふぇ", "こーひー", "珈琲", "喫茶", "きっさ"])
+                matches!(poi.category, PoiCategory::Food | PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles())
             }
             Self::Takeout => {
-                matches!(poi.category, PoiCategory::Food | PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other)
-                    && poi_has_any(
-                        poi,
-                        &[
-                            "takeout",
-                            "take-out",
-                            "takeaway",
-                            "bakery",
-                            "deli",
-                            "sandwich",
-                            "onigiri",
-                            "ていくあうと",
-                            "持ち帰り",
-                            "もちかえり",
-                            "ぱん",
-                            "べーかりー",
-                            "おにぎり",
-                            "おむすび",
-                            "惣菜",
-                            "そうざい",
-                            "でり",
-                        ],
-                    )
+                matches!(poi.category, PoiCategory::Food | PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles())
             }
         }
     }
@@ -367,7 +369,7 @@ pub fn stanavi_icon_of_raw(raw: &str) -> Option<&'static str> {
     let direct = match lower.as_str() {
         "info" => Some("information"),
         "male" | "female" | "multipurpose" | "wc" => Some("toilet"),
-        "ticket" | "ticket_office" | "reserved_seat" => Some("ticket"),
+        "ticket" | "ticket_office" | "reserved_seat" | "mv" => Some("ticket"),
         "baby" => Some("baby"),
         "smoking" => Some("smoking"),
         "coin_locker" => Some("locker"),
@@ -561,5 +563,58 @@ mod tests {
         for category in PoiCategory::ALL {
             assert_eq!(PoiCategory::parse(category.as_str()), Some(category));
         }
+    }
+
+    #[test]
+    fn quick_chip_needles_are_all_normalized() {
+        for chip in QuickChip::ALL {
+            for &needle in chip.needles() {
+                assert!(!needle.is_empty(), "empty needle in {:?}", chip);
+                assert_eq!(needle, normalize(needle), "unnormalized needle {needle:?} in {:?}", chip);
+            }
+        }
+    }
+
+    #[test]
+    fn quick_chip_katakana_and_false_positive_guards() {
+        let make_poi = |ja: &str, en: &str| Poi {
+            id: "poi-test".to_owned(),
+            name: L10n::new(ja, en),
+            category: PoiCategory::Shop,
+            category_raw: "shop".to_owned(),
+            kind: None,
+            icon_id: None,
+            keywords: Vec::new(),
+            level: 0,
+            xyz: [0.0; 3],
+            lon_lat: None,
+            node: 0,
+            unit_id: None,
+            edge: None,
+            offset_t: None,
+            zone: 0,
+            accessible: false,
+            step_free_reachable: true,
+            hidden: false,
+            priority: 1.0,
+        };
+
+        let coffee_stand = make_poi("コーヒースタンド", "コーヒースタンド");
+        assert!(QuickChip::Cafe.matches(&coffee_stand), "katakana-only コーヒースタンド should match Cafe");
+
+        let tea_house = make_poi("ティーハウス", "Tea House");
+        assert!(QuickChip::Cafe.matches(&tea_house), "Tea House should match Cafe");
+
+        let bakery = make_poi("ベーカリーさくら", "ベーカリーさくら");
+        assert!(QuickChip::Takeout.matches(&bakery), "katakana-only ベーカリーさくら should match Takeout");
+
+        let japan_shop = make_poi("ジャパンショップ", "Japan Shop");
+        assert!(!QuickChip::Takeout.matches(&japan_shop), "ジャパンショップ must NOT false-match Takeout");
+    }
+
+    #[test]
+    fn stanavi_icon_of_raw_maps_mv_to_ticket() {
+        assert_eq!(stanavi_icon_of_raw("mv"), Some("ticket"));
+        assert_eq!(stanavi_icon_of_raw("MV"), Some("ticket"));
     }
 }

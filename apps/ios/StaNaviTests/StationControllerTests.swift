@@ -915,4 +915,34 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(controller.state.phase.results?.filter.paid, .free)
         XCTAssertEqual(session.last("search.query")?.string("paid"), "free")
     }
+
+    func testSwitchingFloorReQueriesResultsWhenThisFloorFilterIsActive() throws {
+        let chip = try XCTUnwrap(controller.state.categories.first)
+        controller.openCategory(chip)
+
+        // Without thisFloor active, switching floors does not re-query search.query.
+        let queriesBefore = session.count("search.query")
+        controller.setFloor(0)
+        XCTAssertEqual(session.count("search.query"), queriesBefore)
+
+        // Enable thisFloor on 1F (floor index 1 -> level-1f).
+        controller.setResultFilter(ResultFilter(thisFloor: true, paid: .all, accessibleOnly: false), activeLevelId: "level-1f")
+        XCTAssertEqual(session.last("search.query")?.string("level_id"), "level-1f")
+        XCTAssertEqual(sentResultSet(), ["poi-cafe"])
+
+        // Switching to B1F (floor index 0 -> level-b1f) re-queries Results for B1F and refreshes result pins.
+        session.searchHitsJSON = #"{"hits":[]}"#
+        controller.setFloor(0)
+        XCTAssertEqual(session.last("search.query")?.string("level_id"), "level-b1f")
+        XCTAssertEqual(session.last("search.query")?.string("category"), "cafe")
+        XCTAssertEqual(controller.state.phase.results?.results, [])
+        XCTAssertTrue(sentResultSet().isEmpty)
+
+        // Switching back to 1F restores the 1F results.
+        session.searchHitsJSON = nil
+        controller.setFloor(1)
+        XCTAssertEqual(session.last("search.query")?.string("level_id"), "level-1f")
+        XCTAssertEqual(controller.state.phase.results?.results.map(\.poiId), ["poi-cafe"])
+        XCTAssertEqual(sentResultSet(), ["poi-cafe"])
+    }
 }

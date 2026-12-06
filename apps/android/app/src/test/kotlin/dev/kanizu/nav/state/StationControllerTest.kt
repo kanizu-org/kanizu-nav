@@ -911,4 +911,36 @@ class StationControllerTest {
         assertEquals(PaidFilter.Free, filteredWithZones.filter.paid)
         assertEquals("free", session.calls.last { it.first == "search.query" }.second!!["paid"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun switching_floor_re_queries_results_when_this_floor_filter_is_active() {
+        val chip = controller.state.value.categories.first()
+        controller.openCategory(chip)
+
+        // Without thisFloor active, switching floors does not re-query search.query.
+        val queriesBefore = session.count("search.query")
+        controller.setFloor(0)
+        assertEquals(queriesBefore, session.count("search.query"))
+
+        // Enable thisFloor on 1F (floor index 1 -> level-1f).
+        controller.setResultFilter(ResultFilter(thisFloor = true), activeLevelId = "level-1f")
+        assertEquals("level-1f", session.calls.last { it.first == "search.query" }.second!!["level_id"]!!.jsonPrimitive.content)
+        assertEquals(listOf("poi-cafe"), sentResultSet())
+
+        // Switching to B1F (floor index 0 -> level-b1f) re-queries Results for B1F and refreshes result pins.
+        session.searchHitsJson = """{"hits":[]}"""
+        controller.setFloor(0)
+        val b1fQuery = session.calls.last { it.first == "search.query" }.second!!
+        assertEquals("level-b1f", b1fQuery["level_id"]!!.jsonPrimitive.content)
+        assertEquals("cafe", b1fQuery["category"]!!.jsonPrimitive.content)
+        assertTrue((controller.state.value.phase as Phase.Results).results.isEmpty())
+        assertTrue(sentResultSet().isEmpty())
+
+        // Switching back to 1F restores the 1F results.
+        session.searchHitsJson = null
+        controller.setFloor(1)
+        assertEquals("level-1f", session.calls.last { it.first == "search.query" }.second!!["level_id"]!!.jsonPrimitive.content)
+        assertEquals(listOf("poi-cafe"), (controller.state.value.phase as Phase.Results).results.map { it.poiId })
+        assertEquals(listOf("poi-cafe"), sentResultSet())
+    }
 }

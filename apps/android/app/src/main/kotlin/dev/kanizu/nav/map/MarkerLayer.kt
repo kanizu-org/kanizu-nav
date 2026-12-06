@@ -62,20 +62,18 @@ fun MarkerLayer(
     if (anchors.isEmpty()) return
     Box(modifier) {
         for (anchor in anchors) {
+            val standOn = Modifier.layout { measurable, constraints ->
+                val p = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+                layout(p.width, p.height) { p.place(anchor.xPt.dp.roundToPx() - p.width / 2, anchor.yPt.dp.roundToPx() - p.height) }
+            }
             if (anchor.markerClass == MapFrame.MARKER_RESULT_PIN) {
                 val info = catalog.getOrNull(anchor.id)
                 key(anchor.key) {
-                    val centeredOn = Modifier.layout { measurable, constraints ->
-                        val p = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
-                        layout(p.width, p.height) {
-                            p.place(anchor.xPt.dp.roundToPx() - p.width / 2, anchor.yPt.dp.roundToPx() - p.height / 2)
-                        }
-                    }
                     ResultPin(
                         info = info,
                         selected = anchor.selected,
                         lang = lang,
-                        modifier = centeredOn,
+                        modifier = standOn,
                         onClick = { onResultPinTap(anchor.id) },
                     )
                 }
@@ -84,10 +82,6 @@ fun MarkerLayer(
             // A frame drawn before the last set reached the map may still carry a marker since dropped.
             val marker = markers.firstOrNull { it.id == anchor.id } ?: continue
             key(anchor.key) {
-                val standOn = Modifier.layout { measurable, constraints ->
-                    val p = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
-                    layout(p.width, p.height) { p.place(anchor.xPt.dp.roundToPx() - p.width / 2, anchor.yPt.dp.roundToPx() - p.height) }
-                }
                 when (marker.kind) {
                     MarkerKind.DesignatedPoint -> DesignatedPin(standOn.semantics { contentDescription = Str.selectedPoint.get(lang) })
                     MarkerKind.TransitionNext, MarkerKind.TransitionBack -> FloorBubble(marker, lang, standOn) { onTap(marker.id) }
@@ -97,7 +91,7 @@ fun MarkerLayer(
     }
 }
 
-/** A search/category result pin anchored on the map (`KNZ_MARKER_RESULT_PIN`). */
+/** A search/category result pin standing on its anchor (`KNZ_MARKER_RESULT_PIN`, `[y-32, y]` box). */
 @Composable
 private fun ResultPin(
     info: LabelInfo?,
@@ -116,7 +110,7 @@ private fun ResultPin(
                 contentDescription = label
                 role = Role.Button
             },
-        contentAlignment = Alignment.Center,
+        contentAlignment = Alignment.BottomCenter,
     ) {
         Box(
             Modifier

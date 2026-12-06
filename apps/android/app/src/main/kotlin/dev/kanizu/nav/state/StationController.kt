@@ -994,6 +994,12 @@ class StationController(
             _state.update { it.copy(phase = preview.copy(leg = null)) }
         }
         mapCall("map.set_floor", buildJsonObject { put("floor", floor) })
+        val results = state.value.phase as? Phase.Results
+        if (results != null && results.filter.thisFloor) {
+            state.value.station?.floors?.getOrNull(floor)?.canonicalLevelId?.let { levelId ->
+                setResultFilter(results.filter, activeLevelId = levelId)
+            }
+        }
         syncMarkers()
     }
 
