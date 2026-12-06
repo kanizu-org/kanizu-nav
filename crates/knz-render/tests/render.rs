@@ -10,7 +10,7 @@ use knz_core::LoadedPackage;
 use knz_render::{render_to_png, render_to_rgba, FrameStats, FrameStatus, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions, SurfacePresenter};
 use knz_scene::camera::{AZIMUTH_3D, TILT_3D};
 use knz_scene::testkit::{self, nodes, StationOptions};
-use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
+use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const W: u32 = 640;
@@ -215,7 +215,7 @@ fn a_presenter_without_a_surface_skips_frames_and_detaches_any_number_of_times()
 #[test]
 fn props_take_one_draw_call_per_catalog_id() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
-    for (mode, y) in [(ViewMode::Oblique3d, 11.0), (ViewMode::Oblique3d, 0.0), (ViewMode::Plan2d, 0.0)] {
+    for (mode, y) in [(ViewMode::Oblique3d, 11.0), (ViewMode::Oblique3d, 0.0)] {
         let mut scene = bench.scene(mode, y);
         let (_, with_props, frame) = bench.shoot(&mut scene);
         let mut catalogs: Vec<_> = frame.props.iter().map(|p| p.catalog as usize).collect();
@@ -228,6 +228,68 @@ fn props_take_one_draw_call_per_catalog_id() {
         let massing = (frame.opaque.len() + frame.glass.len() + 2 * frame.ghost.len()) as u32;
         assert_eq!(with_props.draw_calls, massing + draws as u32);
     }
+}
+
+/// `rgb` as the 8-bit sRGB a target stores.
+fn srgb(rgb: u32) -> [u8; 3] {
+    [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]
+}
+
+/// Pixels of exactly `rgb`, give or take a step of rounding.
+fn ink(rgba: &[u8], rgb: u32) -> usize {
+    count(rgba, |p| near(p, srgb(rgb), 1))
+}
+
+#[test]
+fn the_plan_draws_kanizus_flat_light_colours() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    let (rgba, stats, frame) = bench.shoot(&mut scene);
+    let plan = frame.plan.as_ref().expect("an IMDF station draws its plan");
+    assert_eq!(plan.floors.len(), 1, "only the active storey");
+    // The plan replaces the storey's massing, its circulation and its props.
+    assert!(frame.props.is_empty() && stats.instances == 0);
+    assert!(frame.opaque.is_empty() && frame.glass.is_empty() && frame.ghost.is_empty(), "{} opaque draws", frame.opaque.len());
+    // Shell fills and outlines, then the storey's: four draws.
+    assert_eq!(stats.draw_calls, 4);
+    let area = (W * H) as usize;
+    // The concourse and the level under it, the facilities, the paid
+    // concourse, the venue around the building: unlit, so exactly their ink.
+    for (name, rgb, share) in
+        [("concourse", 0xffffff, 6), ("facilities", 0xddebec, 60), ("paid concourse", 0xf2f7fb, 30), ("venue", 0xf2f2f2, 60), ("unit outline", 0x657678, 2000)]
+    {
+        let n = ink(&rgba, rgb);
+        assert!(n * share > area, "{name} #{rgb:06x} covers {n} pixels");
+    }
+    // The backdrop shows around the venue.
+    assert!(near(pixel(&rgba, 0, 0), BACKDROP, 1));
+}
+
+#[test]
+fn the_dark_plan_uses_the_dark_inks_without_a_rebuild() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    let (light, _, _) = bench.shoot(&mut scene);
+    scene.set_theme(Theme::STA_NAVI_DARK);
+    let (dark, _, _) = bench.shoot(&mut scene);
+    let area = (W * H) as usize;
+    for (name, rgb, share) in [("concourse", 0x2a302e, 6), ("facilities", 0x24403f, 60), ("paid concourse", 0x26323b, 30), ("outline", 0x7f8c88, 2000)] {
+        let n = ink(&dark, rgb);
+        assert!(n * share > area, "{name} #{rgb:06x} covers {n} pixels");
+    }
+    assert_eq!(ink(&dark, 0xffffff), 0, "no light ink is left");
+    assert!(differing(&light, &dark, 40) > area / 2);
+}
+
+#[test]
+fn a_package_without_imdf_plans_with_its_floor_meshes() {
+    let Some(mut bench) = Bench::new(&StationOptions::legacy(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    let (rgba, stats, frame) = bench.shoot(&mut scene);
+    assert!(frame.plan.is_none());
+    assert!(!frame.opaque.is_empty() && stats.draw_calls as usize >= frame.opaque.len());
+    assert!(count(&rgba, |p| !near(p, BACKDROP, 6)) > (W * H / 8) as usize);
+    assert_eq!(ink(&rgba, 0x657678), 0, "no plan outlines");
 }
 
 #[test]
@@ -424,4 +486,12 @@ fn the_gles_backend_renders_the_same_frame() {
     let (reference, _, _) = primary.shoot(&mut scene);
     let far_off = differing(&rgba, &reference, 40);
     assert!(far_off < (W * H / 25) as usize, "{far_off} pixels disagree between backends");
+
+    // The plan, whose outlines are instanced quads, as WebGL2 draws them.
+    let mut plan = gles.scene(ViewMode::Plan2d, 0.0);
+    let (on_gles, _, _) = gles.shoot(&mut plan);
+    let (on_primary, _, _) = primary.shoot(&mut plan);
+    let far_off = differing(&on_gles, &on_primary, 40);
+    assert!(far_off < (W * H / 100) as usize, "{far_off} plan pixels disagree between backends");
+    assert!(ink(&on_gles, 0x657678) > 500, "outlines on GLES");
 }

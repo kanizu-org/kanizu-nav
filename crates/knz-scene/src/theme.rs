@@ -20,7 +20,7 @@
 //! | `crates/kanizu/src/map/view/interactive_3d.rs` (`assembly_ghost_alphas`) | ghost alphas |
 
 use crate::math::{vec3, Vec3};
-use crate::palette::Srgb;
+use crate::palette::{PlanPalette, Srgb};
 
 /// Kanizu's shadowless hemisphere light. A face lit by it is
 /// `albedo * (mix(ground, sky, n.up * 0.5 + 0.5) * ambient + sun * max(n·s, 0) + back * |n·s|)`,
@@ -73,6 +73,10 @@ pub struct Theme {
     pub route_xray_alpha: f32,
     /// Opacity of a ghosted floor: the storeys above the active one in ghost mode.
     pub ghost_alpha: f32,
+    /// The flat colours of the 2D plan.
+    pub plan: PlanPalette,
+    /// Width of every plan outline, in logical points.
+    pub plan_outline_pt: f32,
 }
 
 impl Theme {
@@ -105,6 +109,9 @@ impl Theme {
         route_xray_alpha: 0.32,
         // view/interactive_3d.rs `assembly_ghost_alphas`: floors above drop to 0.10.
         ghost_alpha: 0.10,
+        plan: PlanPalette::LIGHT,
+        // map/paint.rs `OUTLINE_WIDTH`: one logical pixel at every zoom.
+        plan_outline_pt: 1.0,
     };
 
     /// Kanizu's Sta.Navi 3D look on a dark canvas.
@@ -112,6 +119,7 @@ impl Theme {
         // view3d/gpu.rs `render_frame`: `wgpu::Color { r: 0.012, g: 0.015, b: 0.019 }`.
         backdrop: [0.012, 0.015, 0.019],
         light: LightRig { sky_color: [0.92, 0.95, 1.0], ground_color: [0.55, 0.56, 0.60], ambient: 0.62, ..Self::STA_NAVI.light },
+        plan: PlanPalette::DARK,
         ..Self::STA_NAVI
     };
 }

@@ -415,17 +415,19 @@ pub struct StationOptions {
     pub meshopt: bool,
     /// Ship `3d/context.glb` (railway tracks attached per floor).
     pub context: bool,
+    /// Ship the IMDF a 2D plan is drawn from ([`synthetic_imdf`]).
+    pub imdf: bool,
 }
 
 impl StationOptions {
     /// v1.2 with all three size layers: parametric circulation, instanced
     /// props, and meshopt-compressed 20-byte interleaved meshes.
     pub fn v1_2() -> Self {
-        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true }
+        Self { v1_2: true, encoding: GlbEncoding::Interleaved, meshopt: true, context: true, imdf: true }
     }
 
     pub fn legacy() -> Self {
-        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true }
+        Self { v1_2: false, encoding: GlbEncoding::Quantized, meshopt: false, context: true, imdf: false }
     }
 
     fn author(&self) -> GlbAuthor {
@@ -714,6 +716,163 @@ fn floor_3f(p: &Palette, options: &StationOptions) -> Vec<u8> {
     }
     plan.room([-12.0, 30.0, 2.0, 34.4], p.zone_restricted, "unit-3f-waiting-room", Side::East);
     plan.finish(2)
+}
+
+/// A closed GeoJSON ring around `r`, anticlockwise (`hole`: clockwise).
+fn geo_ring(geo: &knz_core::testkit::Geo, r: Rect, hole: bool) -> Value {
+    let [e0, n0, e1, n1] = r.map(f64::from);
+    let mut corners = [[e0, n0], [e1, n0], [e1, n1], [e0, n1], [e0, n0]];
+    if hole {
+        corners.reverse();
+    }
+    json!(corners.iter().map(|&[e, n]| geo.lon_lat(e, n)).map(|(lon, lat)| [lon, lat]).collect::<Vec<_>>())
+}
+
+/// A rectangle with rectangular holes, or the L-shaped outline `outline` (east, north corners) with them.
+fn geo_polygon(geo: &knz_core::testkit::Geo, outline: &[[f32; 2]], holes: &[Rect]) -> Value {
+    let mut outer: Vec<[f64; 2]> = outline.iter().map(|&[e, n]| geo.lon_lat(f64::from(e), f64::from(n))).map(|(lon, lat)| [lon, lat]).collect();
+    outer.push(outer[0]);
+    let mut rings = vec![json!(outer)];
+    rings.extend(holes.iter().map(|&h| geo_ring(geo, h, true)));
+    json!({ "type": "Polygon", "coordinates": rings })
+}
+
+fn corners(r: Rect) -> [[f32; 2]; 4] {
+    let [e0, n0, e1, n1] = r;
+    [[e0, n0], [e1, n0], [e1, n1], [e0, n1]]
+}
+
+fn geo_line(geo: &knz_core::testkit::Geo, points: &[[f32; 2]]) -> Value {
+    json!({ "type": "LineString", "coordinates": points.iter().map(|&[e, n]| { let (lon, lat) = geo.lon_lat(f64::from(e), f64::from(n)); [lon, lat] }).collect::<Vec<_>>() })
+}
+
+/// The station's IMDF, as the files `imdf/*.geojson` and `imdf/manifest.json`:
+/// a level polygon per level (with the stair, escalator and lift openings as
+/// holes), the units the floor meshes paint (each concourse with the same
+/// holes, the openings filled by stairs, escalator and lift units), ticket
+/// gates and machines as fixtures, fences, balustrades and tactile strips as
+/// details, and the doors as openings, under one venue.
+pub fn synthetic_imdf() -> Vec<(String, Vec<u8>)> {
+    let geo = knz_core::testkit::Geo::default();
+    let feature = |kind: &str, id: &str, properties: Value, geometry: Value| json!({ "type": "Feature", "id": id, "feature_type": kind, "geometry": geometry, "properties": properties });
+    let collection = |features: Vec<Value>| serde_json::to_vec(&json!({ "type": "FeatureCollection", "features": features })).expect("geojson");
+    let (mut levels, mut units, mut fixtures, mut details, mut openings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+    let mut level = |level: (&str, f64), ordinal: i32, outline: &[[f32; 2]], holes: &[Rect]| {
+        let properties = json!({ "category": "unspecified", "ordinal": ordinal, "outdoor": false, "short_name": { "en": level.0 } });
+        levels.push(feature("level", level.0, properties, geo_polygon(&geo, outline, holes)));
+    };
+    level(LEVEL_B1, -1, &[[-75.0, -24.0], [75.0, -24.0], [75.0, 36.0], [-75.0, 36.0]], &[]);
+    let holes_1f = [HOLE_STAIRS_C, HOLE_ESC_D, SHAFT_A, SHAFT_B];
+    level(LEVEL_1F, 0, &corners([-80.0, -40.0, 60.0, 40.0]), &holes_1f);
+    level(LEVEL_1F_ANNEX, 0, &corners([60.0, -40.0, 80.0, 40.0]), &[]);
+    let holes_2f = [HOLE_STAIRS_A, HOLE_ESC_AB, SHAFT_A, SHAFT_B];
+    level(LEVEL_2F, 1, &[[-60.0, 10.0], [30.0, 10.0], [30.0, -30.0], [70.0, -30.0], [70.0, 40.0], [-60.0, 40.0]], &holes_2f);
+    let holes_3f = [HOLE_STAIRS_B, HOLE_ESC_C, SHAFT_A];
+    level(LEVEL_3F, 2, &corners([-70.0, 26.0, 70.0, 38.0]), &holes_3f);
+
+    // A unit, and with `door` an opening across the middle of that side of it.
+    let mut unit = |level: (&str, f64), id: &str, category: &str, r: Rect, holes: &[Rect], door: Option<Side>| {
+        units.push(feature("unit", id, json!({ "category": category, "level_id": level.0, "name": null }), geo_polygon(&geo, &corners(r), holes)));
+        let Some(side) = door else { return };
+        let [e0, n0, e1, n1] = r;
+        let (a, b) = match side {
+            Side::North => ([e0, n1], [e1, n1]),
+            Side::South => ([e0, n0], [e1, n0]),
+            Side::East => ([e1, n0], [e1, n1]),
+            Side::West => ([e0, n0], [e0, n1]),
+        };
+        let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+        let length = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        let half = [(b[0] - a[0]) / length * 1.3, (b[1] - a[1]) / length * 1.3];
+        let line = geo_line(&geo, &[[mid[0] - half[0], mid[1] - half[1]], [mid[0] + half[0], mid[1] + half[1]]]);
+        openings.push(feature("opening", &format!("door-{id}"), json!({ "category": "pedestrian", "level_id": level.0 }), line));
+    };
+
+    // B1F: concourse, platform, three tenants.
+    unit(LEVEL_B1, "unit-b1f-concourse", "walkway", [-42.0, -10.0, 60.0, 36.0], &[], None);
+    unit(LEVEL_B1, "unit-b1f-platform", "platform", [-75.0, -24.0, 75.0, -10.0], &[], None);
+    unit(LEVEL_B1, "unit-b1f-bakery", "foodservice", [0.0, 25.0, 19.0, 35.8], &[], Some(Side::South));
+    unit(LEVEL_B1, "unit-b1f-noodles", "foodservice", [21.0, 25.0, 40.0, 35.8], &[], Some(Side::South));
+    unit(LEVEL_B1, "unit-b1f-restroom", "restroom.unisex", [-22.0, 26.0, -4.0, 35.8], &[], Some(Side::South));
+
+    // 1F: the concourse around the openings, the gated concourse, tenants, the annex.
+    unit(LEVEL_1F, "unit-1f-concourse", "walkway", [-80.0, -40.0, 60.0, 40.0], &holes_1f, None);
+    unit(LEVEL_1F, "unit-1f-paid-concourse", "walkway_sta", [20.0, -22.0, 60.0, 22.0], &[HOLE_ESC_D], None);
+    for i in 0..6 {
+        let e0 = -78.0 + 20.0 * i as f32;
+        unit(LEVEL_1F, &format!("unit-1f-shop-{}", i + 1), "retail", [e0, 30.0, e0 + 19.0, 39.8], &[], Some(Side::South));
+    }
+    unit(LEVEL_1F, UNIT_TICKET_OFFICE, "tickets", [-30.0, -39.8, -10.0, -30.0], &[], Some(Side::North));
+    unit(LEVEL_1F, "unit-1f-restroom", "restroom.female", [-8.0, -39.8, 8.0, -30.0], &[], Some(Side::North));
+    unit(LEVEL_1F, "unit-1f-lockers", "room", [10.0, -39.8, 24.0, -30.0], &[], Some(Side::North));
+    unit(LEVEL_1F, "unit-1f-stairs-c", "stairs", HOLE_STAIRS_C, &[], None);
+    unit(LEVEL_1F, "unit-1f-esc-d", "escalator", HOLE_ESC_D, &[], None);
+    unit(LEVEL_1F, "unit-1f-ev-a", "elevator", SHAFT_A, &[], None);
+    unit(LEVEL_1F, "unit-1f-ev-b", "elevator", SHAFT_B, &[], None);
+    unit(LEVEL_1F_ANNEX, "unit-1f-annex", "walkway", [60.0, -40.0, 80.0, 40.0], &[], None);
+
+    // 2F: the gallery and east wing, tenants, the openings.
+    unit(LEVEL_2F, "unit-2f-gallery", "walkway", [-60.0, 10.0, 70.0, 40.0], &holes_2f, None);
+    unit(LEVEL_2F, "unit-2f-east-wing", "walkway", [30.0, -30.0, 70.0, 10.0], &[], None);
+    unit(LEVEL_2F, "unit-2f-books", "retail", [-28.0, 34.5, -9.0, 39.8], &[], Some(Side::South));
+    unit(LEVEL_2F, "unit-2f-cafe", "foodservice", [-7.0, 34.5, 10.0, 39.8], &[], Some(Side::South));
+    unit(LEVEL_2F, "unit-2f-clinic", "clinic", [30.0, 34.5, 46.0, 39.8], &[], Some(Side::South));
+    unit(LEVEL_2F, "unit-2f-curry", "foodservice", [56.0, -28.0, 69.8, -14.0], &[], Some(Side::West));
+    unit(LEVEL_2F, "unit-2f-sushi", "foodservice", [56.0, -12.0, 69.8, 2.0], &[], Some(Side::West));
+    unit(LEVEL_2F, "unit-2f-stairs-a", "stairs", HOLE_STAIRS_A, &[], None);
+    unit(LEVEL_2F, "unit-2f-esc-ab", "escalator", HOLE_ESC_AB, &[], None);
+    unit(LEVEL_2F, "unit-2f-ev-a", "elevator", SHAFT_A, &[], None);
+    unit(LEVEL_2F, "unit-2f-ev-b", "elevator", SHAFT_B, &[], None);
+
+    // 3F: the platform around its openings and a waiting room.
+    unit(LEVEL_3F, "unit-3f-platform", "platform", [-70.0, 26.0, 70.0, 38.0], &holes_3f, None);
+    unit(LEVEL_3F, "unit-3f-waiting-room", "waitingroom", [-12.0, 30.0, 2.0, 34.4], &[], Some(Side::East));
+    unit(LEVEL_3F, "unit-3f-stairs-b", "stairs", HOLE_STAIRS_B, &[], None);
+    unit(LEVEL_3F, "unit-3f-esc-c", "escalator", HOLE_ESC_C, &[], None);
+    unit(LEVEL_3F, "unit-3f-ev-a", "elevator", SHAFT_A, &[], None);
+
+    // 1F fixtures: five gate cabinets on the gate line and two ticket machines.
+    let mut fixture = |id: String, category: &str, r: Rect| {
+        fixtures.push(feature("fixture", &id, json!({ "category": category, "level_id": LEVEL_1F.0 }), geo_polygon(&geo, &corners(r), &[])));
+    };
+    for k in 0..5 {
+        let n0 = 2.2 + 2.6 * k as f32;
+        fixture(format!("fixture-gate-{k}"), "obstruction", [19.6, n0, 20.4, n0 + 1.4]);
+    }
+    for k in 0..2 {
+        let e0 = -28.0 + 4.0 * k as f32;
+        fixture(format!("fixture-machine-{k}"), "obstruction", [e0, -29.6, e0 + 2.0, -28.8]);
+    }
+
+    let mut detail = |level: (&str, f64), id: &str, points: &[[f32; 2]]| {
+        details.push(feature("detail", id, json!({ "level_id": level.0 }), geo_line(&geo, points)));
+    };
+    detail(LEVEL_B1, "detail-b1f-tactile", &[[-75.0, -23.25], [75.0, -23.25]]);
+    detail(LEVEL_1F, "detail-1f-fence-south", &[[20.0, 1.6], [20.0, -22.0], [60.0, -22.0], [60.0, 22.0], [20.0, 22.0], [20.0, 14.4]]);
+    detail(LEVEL_2F, "detail-2f-balustrade", &[[-60.0, 40.0], [-60.0, 10.0], [30.0, 10.0], [30.0, -30.0], [70.0, -30.0]]);
+    detail(LEVEL_3F, "detail-3f-tactile-south", &[[-70.0, 26.85], [70.0, 26.85]]);
+    detail(LEVEL_3F, "detail-3f-tactile-north", &[[-70.0, 37.15], [70.0, 37.15]]);
+
+    for (id, a, b) in [("entrance-sw", [-56.0, -40.0], [-44.0, -40.0]), ("entrance-se", [30.0, -40.0], [40.0, -40.0])] {
+        openings.push(feature("opening", id, json!({ "category": "pedestrian", "level_id": LEVEL_1F.0 }), geo_line(&geo, &[a, b])));
+    }
+
+    let venue = feature(
+        "venue",
+        "venue-synthetic",
+        json!({ "category": "transitstation", "name": { "en": "Sample Interchange" } }),
+        geo_polygon(&geo, &corners([-82.0, -42.0, 82.0, 42.0]), &[]),
+    );
+    vec![
+        ("imdf/manifest.json".to_owned(), br#"{"version":"1.0.0","language":"en"}"#.to_vec()),
+        ("imdf/venue.geojson".to_owned(), collection(vec![venue])),
+        ("imdf/level.geojson".to_owned(), collection(levels)),
+        ("imdf/unit.geojson".to_owned(), collection(units)),
+        ("imdf/fixture.geojson".to_owned(), collection(fixtures)),
+        ("imdf/detail.geojson".to_owned(), collection(details)),
+        ("imdf/opening.geojson".to_owned(), collection(openings)),
+    ]
 }
 
 /// A straight ballasted track along the east axis, centred on `north`.
@@ -1099,6 +1258,10 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
     if options.context {
         entries["context_glb"] = json!("3d/context.glb");
         blobs.push(("3d/context.glb".to_owned(), context_glb(p, options)));
+    }
+    if options.imdf {
+        entries["imdf_manifest"] = json!("imdf/manifest.json");
+        texts.extend(synthetic_imdf());
     }
     let schema_version = if options.v1_2 { "1.2" } else { "1.1" };
     let mut manifest = json!({

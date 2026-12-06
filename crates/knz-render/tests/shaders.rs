@@ -37,8 +37,8 @@ fn every_entry_point_translates_to_glsl_es_300() {
             translated += 1;
         }
     }
-    // vs_mesh, vs_prop, fs_lit, fs_depth_only; route ×3.
-    assert_eq!(translated, 7);
+    // vs_mesh, vs_prop, fs_lit, fs_depth_only; route ×3; the plan's two vertex stages and one fragment.
+    assert_eq!(translated, 10);
 }
 
 #[test]

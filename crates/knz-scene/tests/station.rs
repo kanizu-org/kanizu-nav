@@ -364,7 +364,16 @@ fn plan_view_shows_exactly_the_active_storey() {
     // True orthographic top-down: the projection has no perspective term.
     assert_eq!(frame.camera.rig.tilt, 0.0);
     assert_eq!(frame.camera.proj.0[11], 0.0);
-    // A plan keeps both ends of the connectors that touch the floor.
+    // The storey is drawn from its IMDF plan, without its connectors.
+    assert_eq!(frame.plan.as_ref().map(|p| p.floors.iter().map(|d| d.floor).collect::<Vec<_>>()), Some(vec![F1]));
+    assert!(frame.opaque.iter().all(|i| !assets.circulation.contains(&i.mesh)));
+
+    // Drawn from the meshes instead, a plan keeps both ends of the connectors that touch the floor.
+    let options = SceneOptions { plans: false, ..SceneOptions::default() };
+    let assets = Arc::new(SceneAssets::from_package(&open_station(&StationOptions::v1_2()), &options).expect("scene assets"));
+    let mut scene = Scene::new(assets.clone(), 1280, 800);
+    let frame = scene.snapshot();
+    assert!(frame.plan.is_none());
     let feature = |id: &str| assets.circulation_features.find(id).unwrap() as u16;
     let has = |id: &str| frame.opaque.iter().filter(|i| assets.circulation.contains(&i.mesh)).flat_map(|i| drawn(&assets, i)).any(|(_, f)| f == feature(id));
     assert!(has("stairs-a") && has("stairs-c") && has("ev-a") && !has("stairs-b"));

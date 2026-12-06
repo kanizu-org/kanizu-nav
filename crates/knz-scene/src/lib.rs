@@ -12,7 +12,8 @@
 //! | [`assets`] | Package → immutable [`SceneAssets`] (shared-`glb_path` dedup, per-floor context tracks) |
 //! | [`camera`] | Eased orbit / tilt / pan / zoom (Kanizu's lens and timing), 2D ortho ↔ 3D perspective |
 //! | [`scene`] | Floor cutaway / ghost / explode state machine → [`FrameSnapshot`] |
-//! | [`theme`] | What the renderer colours by itself: backdrop, light, selection, route (Kanizu's Sta.Navi) |
+//! | [`theme`] | What the renderer colours by itself: backdrop, light, selection, route, the 2D plan palette (Kanizu's Sta.Navi) |
+//! | [`plan`] | IMDF → flat 2D plan of a storey in Kanizu's look: streaming GeoJSON scan, ear clipping, hairline outlines, fare-zone tint |
 //! | [`route`] | Route ribbon mesh, sliced at the cutaway plane |
 //! | [`pick`] | CPU BVH picking (no GPU readback) |
 //! | [`labels`] | Label anchor projection and collision culling (glyphs stay native, ADR-02) |
@@ -48,6 +49,7 @@ pub mod mesh;
 pub mod meshopt;
 pub mod palette;
 pub mod pick;
+pub mod plan;
 pub mod props;
 pub mod route;
 pub mod scene;
@@ -59,6 +61,7 @@ pub mod testkit;
 pub use assets::{SceneAssets, SceneOptions};
 pub use camera::{Camera, CameraSnapshot, ViewMode, Viewport};
 pub use error::SceneError;
-pub use palette::Palette;
+pub use palette::{Palette, PlanPalette};
+pub use plan::{build_level_plan, FloorPlan, PlanSet};
 pub use scene::{CutawayMode, DrawItem, FrameSnapshot, MarkerError, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};
 pub use theme::Theme;

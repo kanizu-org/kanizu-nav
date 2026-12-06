@@ -71,6 +71,20 @@ struct Report {
     route_m: f32,
     coverage: f64,
     gles: Option<Result<f64, String>>,
+    plan: Option<PlanReport>,
+}
+
+/// The 2D IMDF plan of the busiest storey, panned, turned and zoomed.
+#[derive(Default)]
+struct PlanReport {
+    p50_ms: f64,
+    p95_ms: f64,
+    closeup_p50_ms: f64,
+    closeup_p95_ms: f64,
+    draw_calls: u32,
+    triangles: u64,
+    gpu_mib: f64,
+    gles_p50_ms: Option<Result<f64, String>>,
 }
 
 impl Report {
@@ -122,6 +136,34 @@ fn find_route(package: &Arc<LoadedPackage>) -> Option<RoutePath> {
         }
     }
     best.map(|(_, path)| path)
+}
+
+/// One frame of plan motion: a slow turn, a pan out and back, a zoom in and out.
+fn animate_plan(scene: &mut Scene, frame: usize, frames: usize) {
+    let phase = frame as f32 / frames.max(1) as f32 * std::f32::consts::TAU;
+    scene.camera_mut().orbit(0.5 * std::f32::consts::TAU / frames.max(1) as f32, 0.0);
+    scene.camera_mut().pan_points(6.0 * phase.cos(), 4.0 * phase.sin());
+    scene.camera_mut().zoom_by(1.0 + 0.02 * phase.sin());
+    scene.tick(1.0 / 60.0);
+}
+
+/// Frame times of `frames` frames of plan motion, after a short warm-up.
+fn plan_frames(gpu: &Gpu, renderer: &mut Renderer, target: &Offscreen, scene: &mut Scene, frames: usize, stats: &mut (u32, u64)) -> Vec<f64> {
+    let mut times = Vec::with_capacity(frames);
+    for i in 0..frames + 4 {
+        let start = Instant::now();
+        animate_plan(scene, i, frames);
+        let frame = scene.snapshot();
+        let drawn = renderer.render(gpu, &frame, &target.attachments);
+        gpu.wait_idle();
+        if i >= 4 {
+            times.push(ms(start.elapsed()));
+        }
+        if drawn.draw_calls >= stats.0 {
+            *stats = (drawn.draw_calls, drawn.triangles);
+        }
+    }
+    times
 }
 
 /// One frame of the continuous motion: orbit, tilt and floor explosion.
@@ -242,6 +284,46 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
     })?;
     report.closeup_p50_ms = quantile(&closeup_ms, 0.5);
     report.closeup_p95_ms = quantile(&closeup_ms, 0.95);
+
+    // The 2D plan of the storey with the most plan triangles, framed whole
+    // and then zoomed in four times.
+    let busiest = (0..assets.floors.len()).filter_map(|f| Some((f, assets.plans.floor(f)?.triangle_count()))).max_by_key(|&(_, t)| t).map(|(f, _)| f);
+    if let Some(floor) = busiest {
+        let mut plan = PlanReport { gpu_mib: upload.plan_bytes as f64 / (1024.0 * 1024.0), ..PlanReport::default() };
+        let mut flat = Scene::new(assets.clone(), width, height);
+        flat.set_mode(ViewMode::Plan2d);
+        flat.set_active_floor(floor);
+        flat.set_route(route.clone());
+        flat.frame_station();
+        flat.settle();
+        let mut stats = (0, 0);
+        let whole = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut stats))?;
+        flat.camera_mut().zoom_by(0.25);
+        flat.settle();
+        let closeup = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut (0, 0)))?;
+        (plan.p50_ms, plan.p95_ms) = (quantile(&whole, 0.5), quantile(&whole, 0.95));
+        (plan.closeup_p50_ms, plan.closeup_p95_ms) = (quantile(&closeup, 0.5), quantile(&closeup, 0.95));
+        (plan.draw_calls, plan.triangles) = stats;
+        if let Some(gles) = gles {
+            plan.gles_p50_ms = Some(
+                gles.validated(|| {
+                    let mut renderer = Renderer::new(gles, FORMAT, RendererOptions::default());
+                    renderer.upload(gles, &assets);
+                    let target = Offscreen::new(gles, width, height, FORMAT, renderer.options().sample_count);
+                    let mut flat = Scene::new(assets.clone(), width, height);
+                    flat.set_mode(ViewMode::Plan2d);
+                    flat.set_active_floor(floor);
+                    flat.frame_station();
+                    flat.settle();
+                    let times = plan_frames(gles, &mut renderer, &target, &mut flat, config.frames.min(60), &mut (0, 0));
+                    target.read_rgba(gles).map(|_| quantile(&times, 0.5))
+                })
+                .and_then(|read| read)
+                .map_err(|e| e.to_string()),
+            );
+        }
+        report.plan = Some(plan);
+    }
 
     // What fraction of the frame the model covers. Cleared to magenta, the
     // backdrop and the studio floor have no green; everything else does.
@@ -439,6 +521,34 @@ fn main() -> Result<(), Box<dyn Error>> {
             r.gpu_mib,
             r.route_m,
             r.coverage * 100.0,
+            gles
+        );
+    }
+    println!();
+    println!("| package | 2D plan p50 / p95 ms | plan close-up p50 / p95 ms | plan draw calls | plan triangles / frame | plan GPU MiB (all storeys) | plan GLES p50 ms |");
+    println!("|---|---|---|---|---|---|---|");
+    for r in &reports {
+        let Some(p) = &r.plan else {
+            println!("| {} | no IMDF plan | | | | | |", r.label);
+            continue;
+        };
+        let pass = p.p50_ms.max(p.closeup_p50_ms) <= GATE_P50_MS && p.p95_ms.max(p.closeup_p95_ms) <= GATE_P95_MS;
+        let gles = match &p.gles_p50_ms {
+            None => "not run".to_owned(),
+            Some(Ok(p50)) => format!("{p50:.2} (valid)"),
+            Some(Err(error)) => format!("FAIL: {error}"),
+        };
+        println!(
+            "| {} | {:.2} / {:.2} {} | {:.2} / {:.2} | {} | {} | {:.2} | {} |",
+            r.label,
+            p.p50_ms,
+            p.p95_ms,
+            verdict(pass),
+            p.closeup_p50_ms,
+            p.closeup_p95_ms,
+            p.draw_calls,
+            p.triangles,
+            p.gpu_mib,
             gles
         );
     }
