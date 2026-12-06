@@ -84,7 +84,7 @@ object SnSpace {
     val s6 = 24.dp
     val s8 = 32.dp
     val gutter = 16.dp
-    /** Minimum touch target. */
+    /** The smallest a control is drawn. Its touch target is Android's 48 dp all the same: `minimumInteractiveComponentSize()` after the clickable. */
     val hit = 44.dp
 }
 

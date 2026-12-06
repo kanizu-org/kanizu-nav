@@ -33,14 +33,14 @@ The chrome, the sheets and the menu follow the [iOS shell](../ios/README.md), wh
 - Icons are drawn in `ui/Icons.kt` after the SF Symbols iOS uses in the same places. No icon font is bundled.
 - A press dims the control as the iOS button styles do; there is no ripple.
 
-What stays Android: system back (it steps back through the phases, closes the menu, and brings a
-pulled-up station sheet down) with the predictive back gesture, edge-to-edge insets and the gesture bar,
-TalkBack labels, roles and sheet actions, font scale, the animator duration scale (off means no sheet or
-camera animation), and the system font. Corners are circular arcs, not the continuous curve of iOS, and the
+What stays Android: system back (it closes the menu; in every phase it first brings a pulled-up station
+sheet down to where that phase opened it, then steps back through the phases) with the predictive back
+gesture, 48 dp touch targets around smaller controls, edge-to-edge insets and the gesture bar, TalkBack
+labels, roles and sheet actions, font scale, the animator duration scale (off means no sheet or camera
+animation), and the system font. Corners are circular arcs, not the continuous curve of iOS, and the
 floating chrome is the iOS material's tint without its blur (a `SurfaceView` cannot be blurred).
 
-On a phone (OPPO Find X9, Android 17), with the synthetic fixture. These screenshots are older than the
-design match above: they show the earlier sheet heights and step list order.
+On a phone (OPPO Find X9, Android 17), with the synthetic fixture.
 
 | Map | POI detail | Preview: shortest | Preview: step-free | Nav HUD | Walking |
 |---|---|---|---|---|---|

@@ -30,6 +30,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -109,7 +110,7 @@ fun MenuSheet(
                     .align(Alignment.CenterEnd)
                     .clip(RoundedCornerShape(SnRadius.sm))
                     .clickable(role = Role.Button, onClick = close)
-                    .defaultMinSize(minWidth = SnSpace.hit, minHeight = SnSpace.hit)
+                    .minimumInteractiveComponentSize()
                     .padding(horizontal = SnSpace.s3, vertical = 11.dp),
             )
         }
@@ -146,6 +147,7 @@ fun MenuSheet(
                     Text(Str.pushHint.get(lang))
                     Text("${Str.coreInfo.get(lang)}: knz-ffi ABI $abiVersion")
                 },
+                choice = true,
             ) {
                 for (entry in packages) {
                     row { PackageRow(entry, entry == current, lang) { onPackage(entry); close() } }
@@ -166,7 +168,7 @@ private class MenuRows {
 
 /** A group of the list: a small header, the rows on a white card, and notes under it. */
 @Composable
-private fun MenuSection(header: String, footer: (@Composable ColumnScope.() -> Unit)? = null, rows: MenuRows.() -> Unit) {
+private fun MenuSection(header: String, footer: (@Composable ColumnScope.() -> Unit)? = null, choice: Boolean = false, rows: MenuRows.() -> Unit) {
     val content = MenuRows().apply(rows).rows
     Text(
         header.uppercase(),
@@ -175,7 +177,7 @@ private fun MenuSection(header: String, footer: (@Composable ColumnScope.() -> U
         // The capitals are for the eye; TalkBack reads the word.
         modifier = Modifier.padding(start = SnSpace.s4, end = SnSpace.s4, top = SnSpace.s5, bottom = 6.dp).semantics { heading(); contentDescription = header },
     )
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(SnRadius.sm)).background(SnColor.surface).selectableGroup()) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(SnRadius.sm)).background(SnColor.surface).then(if (choice) Modifier.selectableGroup() else Modifier)) {
         content.forEachIndexed { i, row ->
             if (i > 0) HorizontalDivider(Modifier.padding(start = SnSpace.s4), thickness = 0.5.dp, color = SnColor.hairline)
             row()
@@ -195,7 +197,7 @@ private fun ButtonRow(text: String, enabled: Boolean = true, onClick: () -> Unit
         Modifier
             .fillMaxWidth()
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .defaultMinSize(minHeight = SnSpace.hit)
+            .minimumInteractiveComponentSize()
             .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2),
         contentAlignment = Alignment.CenterStart,
     ) {
@@ -209,7 +211,7 @@ private fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Uni
         Modifier
             .fillMaxWidth()
             .toggleable(checked, role = Role.Switch, onValueChange = onChange)
-            .defaultMinSize(minHeight = SnSpace.hit)
+            .minimumInteractiveComponentSize()
             .padding(horizontal = SnSpace.s4, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
@@ -268,7 +270,7 @@ private fun PackageRow(entry: PackageEntry, active: Boolean, lang: Lang, onClick
         Modifier
             .fillMaxWidth()
             .selectable(selected = active, role = Role.RadioButton, onClick = onClick)
-            .defaultMinSize(minHeight = SnSpace.hit)
+            .minimumInteractiveComponentSize()
             .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),

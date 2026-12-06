@@ -20,6 +20,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -139,9 +140,11 @@ fun SnButton(
     val fg = if (enabled) kind.fg else SnColor.ink3
     Row(
         modifier
+            // A small button is drawn 36 dp tall but takes a touch anywhere in the 48 dp around it.
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .minimumInteractiveComponentSize()
             .defaultMinSize(minHeight = if (small) 36.dp else SnSpace.hit + 4.dp)
             .clip(RoundedCornerShape(SnRadius.md))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .background(if (enabled) kind.bg else SnColor.fill)
             .padding(horizontal = if (small) 14.dp else SnSpace.s4, vertical = if (small) 4.dp else 6.dp),
         horizontalArrangement = Arrangement.spacedBy(SnSpace.s2, Alignment.CenterHorizontally),
@@ -173,14 +176,16 @@ fun Tag(text: String, bg: Color = SnColor.fill, fg: Color = SnColor.ink2, modifi
     )
 }
 
-/** An icon button: the icon on screen, [label] for TalkBack. The caller gives it its shape and fill. */
+/** An icon button: the icon on screen, [label] for TalkBack. [modifier] gives it its shape and fill, drawn [SnSpace.hit] across inside a 48 dp touch target. */
 @Composable
 fun SnIconButton(icon: ImageVector, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(
-        modifier
-            .defaultMinSize(SnSpace.hit, SnSpace.hit)
+        Modifier
             .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
+            .semantics { contentDescription = label }
+            .minimumInteractiveComponentSize()
+            .then(modifier)
+            .defaultMinSize(SnSpace.hit, SnSpace.hit),
         contentAlignment = Alignment.Center,
     ) {
         SnIcon(icon, SnColor.ink)

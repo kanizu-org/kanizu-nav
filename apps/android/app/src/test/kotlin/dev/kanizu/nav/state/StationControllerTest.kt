@@ -85,6 +85,28 @@ class StationControllerTest {
     }
 
     @Test
+    fun a_preview_the_user_moved_is_not_framed_again_until_the_route_changes() {
+        controller.directions(cafe)
+        controller.onUserGesture()
+        val moved = map.calls.size
+        controller.onViewportChanged()
+        assertEquals("the sheet settling leaves the user's view alone", moved, map.calls.size)
+        // A new route is framed, and from then on follows the room again.
+        controller.setProfile(RouteProfile.StepFree)
+        assertEquals("map.frame_route", map.calls.last().first)
+        val reframed = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(listOf("map.frame_route"), map.calls.drop(reframed).map { it.first })
+        // So does a new preview after leaving this one.
+        controller.onUserGesture()
+        controller.back()
+        controller.directions(cafe)
+        val again = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(listOf("map.frame_route"), map.calls.drop(again).map { it.first })
+    }
+
+    @Test
     fun navigation_walks_follows_heading_up_and_ends_cleanly() {
         controller.directions(cafe)
         controller.startNav()

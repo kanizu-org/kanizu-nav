@@ -50,6 +50,8 @@ class MapHost : SurfaceHolder.Callback {
     /** The map last framed on its first attach: a map shows the whole station when it first appears. */
     private var framed: KnzMap? = null
     private var padding = floatArrayOf(0f, 0f, 0f, 0f)
+    /** Set by the first [setPadding]. No surface is attached before: the first viewport frames the station, and must know what covers it. */
+    private var paddingKnown = false
     var density = 1f
 
     // Render thread
@@ -94,9 +96,15 @@ class MapHost : SurfaceHolder.Callback {
     /** The points the chrome, the floor rail and the sheet cover at each edge; framing fits the rest. UI thread. */
     fun setPadding(top: Float, right: Float, bottom: Float, left: Float) {
         val next = floatArrayOf(top, right, bottom, left)
-        if (next.contentEquals(padding)) return
+        if (paddingKnown && next.contentEquals(padding)) return
         padding = next
-        if (attached) updateViewport()
+        if (attached) {
+            updateViewport()
+        } else if (!paddingKnown) {
+            paddingKnown = true
+            surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
+            requestRender()
+        }
     }
 
     private fun updateViewport() {
@@ -163,6 +171,7 @@ class MapHost : SurfaceHolder.Callback {
     }
 
     private fun attach(surface: Surface) {
+        if (!paddingKnown) return
         val m = map ?: return
         try {
             m.attach(surface, viewport())

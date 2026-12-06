@@ -19,6 +19,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
@@ -92,7 +93,7 @@ fun SearchContent(phase: Phase.Search, lang: Lang, floorName: (String?) -> Strin
                     Modifier
                         .fillMaxWidth()
                         .clickable(role = Role.Button) { onPick(poi) }
-                        .defaultMinSize(minHeight = SnSpace.hit)
+                        .minimumInteractiveComponentSize()
                         .padding(horizontal = SnSpace.s4, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),

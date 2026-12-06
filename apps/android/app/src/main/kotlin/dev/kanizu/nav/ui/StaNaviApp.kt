@@ -17,6 +17,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,13 +36,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import dev.kanizu.nav.StationViewModel
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
-import dev.kanizu.nav.map.MapHost
 import dev.kanizu.nav.map.MapOverlay
 import dev.kanizu.nav.map.MapSurfaceView
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.UiState
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * The one screen: the map, the floating chrome over it, and a persistent
@@ -64,13 +65,15 @@ fun StaNaviApp(vm: StationViewModel) {
 
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     val sheet = rememberSheetState()
-    val density = LocalDensity.current
-    val insets = remember { MapInsets(vm.mapHost) }
-    insets.density = density.density
+    val density = LocalDensity.current.density
+    val insets = remember { MapInsets() }
 
-    // Framing fits what the chrome, the sheet and the floor rail leave of the map.
-    LaunchedEffect(sheet) {
-        snapshotFlow { sheet.height }.collect { insets.sheetHeight = it }
+    // Framing fits what the chrome, the sheet and the floor rail leave of the map. Only once the sheet rests: the
+    // map holds still while it is dragged or springs, and a phase change that moves the sheet, the chrome and the
+    // floor rail together is one new viewport, so a preview is framed again once, when its sheet settles.
+    LaunchedEffect(insets, density) {
+        snapshotFlow { if (sheet.settled) insets.padding(density, sheet.height) else null }
+            .collect { padding -> padding?.let { (top, right, bottom, left) -> vm.mapHost.setPadding(top, right, bottom, left) } }
     }
 
     // The demo walk's clock: frame time, so it stops when the app is not on screen.
@@ -92,10 +95,9 @@ fun StaNaviApp(vm: StationViewModel) {
     }
 
     // The menu sheet takes its own back press (and the predictive back gesture) while it is open.
-    val stepsBack = phase != Phase.Browse || state.teleportArmed
-    BackHandler(enabled = stepsBack) { controller?.back() }
-    // At the station view, back first brings a pulled-up sheet down again.
-    BackHandler(enabled = !stepsBack && sheet.expanded) { sheet.collapse() }
+    BackHandler(enabled = phase != Phase.Browse || state.teleportArmed) { controller?.back() }
+    // Composed later, so first: in any phase, back brings a pulled-up sheet down to where the phase opened it.
+    BackHandler(enabled = sheet.expanded) { sheet.lower() }
 
     val floorName = { levelId: String? -> info?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—" }
     val routeFloors = remember(phase, info) {
@@ -229,31 +231,28 @@ fun StaNaviApp(vm: StationViewModel) {
 }
 
 /**
- * Where the floating chrome ends, how tall the sheet is and where the floor rail starts, in pixels of the
- * window; the map frames into what is between. The same limits as the iOS shell's `MapHost.currentViewport`.
+ * Where the floating chrome ends and where the floor rail starts, in pixels of the window; with the sheet's
+ * height, the map frames into what is between. The same limits as the iOS shell's `MapHost.currentViewport`.
  */
-private class MapInsets(private val host: MapHost) {
-    var density = 1f
-        set(value) { field = value; apply() }
-    var size = IntSize.Zero
-        set(value) { field = value; apply() }
-    var chromeBottom = 0f
-        set(value) { field = value; apply() }
-    var sheetHeight = 0f
-        set(value) { field = value; apply() }
+private class MapInsets {
+    var size by mutableStateOf(IntSize.Zero)
+    var chromeBottom by mutableFloatStateOf(0f)
     /** Null while no controls are on show. */
-    var controlsLeft: Float? = null
-        set(value) { field = value; apply() }
+    var controlsLeft: Float? by mutableStateOf(null)
 
-    private fun apply() {
+    /**
+     * The points the chrome, the floor rail and a sheet [sheetHeight] pixels tall cover at the top, right,
+     * bottom and left, from whole pixels so that a spring's last fractions of one change nothing. Null before layout.
+     */
+    fun padding(density: Float, sheetHeight: Float): List<Float>? {
         val width = size.width.toFloat()
         val height = size.height.toFloat()
-        if (width < 1 || height < 1) return
+        if (width < 1 || height < 1) return null
         // The sheet's real height, but at most MAX_BOTTOM of the view, and never so much with the chrome that no map is left to frame into.
-        val bottom = min(max(0f, sheetHeight), height * MAX_BOTTOM)
-        val top = max(0f, minOf(chromeBottom, height / 2, height * (1 - MIN_FRAMED_HEIGHT) - bottom))
-        val right = controlsLeft?.let { min(max(0f, width - it), width * (1 - MIN_FRAMED_WIDTH)) } ?: 0f
-        host.setPadding(top / density, right / density, bottom / density, 0f)
+        val bottom = min(max(0f, sheetHeight), height * MAX_BOTTOM).roundToInt()
+        val top = max(0f, minOf(chromeBottom, height / 2, height * (1 - MIN_FRAMED_HEIGHT) - bottom)).roundToInt()
+        val right = (controlsLeft?.let { min(max(0f, width - it), width * (1 - MIN_FRAMED_WIDTH)) } ?: 0f).roundToInt()
+        return listOf(top / density, right / density, bottom / density, 0f)
     }
 
     private companion object {

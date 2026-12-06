@@ -21,7 +21,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -29,6 +29,9 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,9 +87,20 @@ internal data class Detents(val kind: SheetKind, val heights: List<Float>, val m
  * springs to one on release; a new phase opens at its lowest detent.
  */
 @Stable
-class SheetState internal constructor(private val scope: CoroutineScope) {
+class SheetState internal constructor(
+    private val scope: CoroutineScope,
+    /** The phase and detent a recreated activity's sheet was at: it comes back there, not at the lowest. */
+    private val restored: Pair<SheetKind, Int>? = null,
+) {
     /** The sheet's height on screen, in pixels. */
     var height by mutableFloatStateOf(0f)
+        private set
+
+    /**
+     * False while the sheet follows a finger or springs. What frames the map into the room the sheet
+     * leaves waits for it to rest, so it runs once a move, not once a frame.
+     */
+    var settled by mutableStateOf(true)
         private set
 
     private var detents: Detents? by mutableStateOf(null)
@@ -113,8 +127,8 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
         if (next == old) return
         detents = next
         if (old == null || old.kind != next.kind) {
-            index = 0
-            if (old == null) snapTo(next.heights[0]) else animateTo(next.heights[0], 0f)
+            index = restored?.takeIf { old == null && it.first == next.kind }?.second?.coerceIn(next.heights.indices) ?: 0
+            if (old == null) snapTo(next.heights[index]) else animateTo(next.heights[index], 0f)
         } else {
             // The screen, an inset or the font scale changed under the same phase.
             index = index.coerceAtMost(next.heights.lastIndex)
@@ -125,6 +139,9 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
     fun expand() = step(1)
 
     fun collapse() = step(-1)
+
+    /** Down to the detent the phase opened at: a back press. */
+    internal fun lower() = step(-index)
 
     /** To the next detent up, or from the highest back to the lowest: a tap on the grabber. */
     internal fun cycle() {
@@ -146,6 +163,7 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
         val used = height - next
         if (used != 0f) {
             job?.cancel()
+            settled = false
             height = next
         }
         return used
@@ -155,7 +173,10 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
     private fun resting(): Boolean {
         val heights = detents?.heights ?: return true
         val at = heights.indexOfFirst { abs(it - height) < 0.5f }
-        if (at >= 0) index = at
+        if (at >= 0) {
+            index = at
+            settled = true
+        }
         return at >= 0
     }
 
@@ -182,13 +203,18 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
     private fun snapTo(target: Float) {
         job?.cancel()
         height = target
+        settled = true
     }
 
     private fun animateTo(target: Float, velocity: Float) {
         job?.cancel()
+        settled = false
         // The scope carries the system's animator duration scale: with animations off this lands at once.
         job = scope.launch {
             animate(height, target, velocity, spring(SnMotion.SHEET_DAMPING, SnMotion.SHEET_STIFFNESS)) { value, _ -> height = value }
+            // Not reached when a drag or another move cancels this one.
+            height = target
+            settled = true
         }
     }
 
@@ -207,12 +233,19 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
 
         override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity = flung(available)
     }
+
+    internal companion object {
+        fun saver(scope: CoroutineScope): Saver<SheetState, Any> = listSaver(
+            save = { state -> state.detents?.let { listOf(it.kind.name, state.index) }.orEmpty() },
+            restore = { saved -> SheetState(scope, saved.takeIf { it.size == 2 }?.let { SheetKind.valueOf(it[0] as String) to it[1] as Int }) },
+        )
+    }
 }
 
 @Composable
 fun rememberSheetState(): SheetState {
     val scope = rememberCoroutineScope()
-    return remember { SheetState(scope) }
+    return rememberSaveable(saver = SheetState.saver(scope)) { SheetState(scope) }
 }
 
 /**
@@ -244,8 +277,11 @@ fun StationSheet(kind: SheetKind, state: SheetState, lang: Lang, modifier: Modif
                 Detents(kind, heights.distinct().sorted(), medium, large, SnMotion.flingVelocity.toPx())
             }
         }
-        // Before layout, so the first frame already has the sheet at its height.
-        SideEffect { state.setDetents(detents) }
+        // Applied with the composition, before layout, so the first frame already has the sheet at its height.
+        DisposableEffect(state, detents) {
+            state.setDetents(detents)
+            onDispose { }
+        }
 
         Box(
             Modifier
@@ -294,7 +330,8 @@ private fun Grabber(state: SheetState, lang: Lang, modifier: Modifier = Modifier
     } else {
         Modifier
     }
-    Box(modifier.size(width = 64.dp, height = SnSheet.grabberTop * 2 + SnSheet.grabberHeight).then(actions), contentAlignment = Alignment.TopCenter) {
+    // A 48 dp touch target with the bar drawn at its top, where the system sheet draws it.
+    Box(modifier.size(width = 64.dp, height = 48.dp).then(actions), contentAlignment = Alignment.TopCenter) {
         GrabberBar(Modifier.padding(top = SnSheet.grabberTop))
     }
 }
