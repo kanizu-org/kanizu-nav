@@ -395,7 +395,11 @@ function close() {
   for (const canvas of stage.querySelectorAll("canvas")) canvas.remove();
   Object.assign(harness, { map: null, session: null, pkg: null, canvas: null, backend: null, gpu: null });
   reader = null;
-  for (const el of pool) el.hidden = true;
+  // Label ids index the closed package's catalog: a pooled element must not keep showing its text.
+  for (const el of pool) {
+    el.hidden = true;
+    delete el.dataset.id;
+  }
   $("floors").hidden = true;
   $("mode").disabled = $("frame").disabled = true;
 }
