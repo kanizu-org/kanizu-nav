@@ -216,7 +216,8 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(map.calls.count, moved, "the sheet settling leaves the user's view alone")
         // A new route is framed, and from then on follows the room again.
         controller.setProfile(.stepFree)
-        XCTAssertEqual(map.calls.last?.method, "map.frame_route")
+        // Framed, then asked for the new route's floors.
+        XCTAssertEqual(map.calls.suffix(2).map { $0.method }, ["map.frame_route", "map.route_floors"])
         let reframed = map.calls.count
         controller.onViewportChanged()
         XCTAssertEqual(map.calls.dropFirst(reframed).map { $0.method }, ["map.frame_route"])
@@ -695,5 +696,132 @@ final class StationControllerTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(navigation).walk.progressM, 0)
         controller.endNav()
         XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    // MARK: Markers: the selected point and floor-by-floor route paging
+
+    private let spotJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":"unit-concourse","poi_id":null,"enu":[12.5,8.0,0.0]}}"#
+    private let spot = PickedPoint(x: 12.5, y: 8.0, levelId: "level-1f", floorShortName: "1F")
+
+    private func sentMarkers() -> [[String: Any]] {
+        (map.last("map.set_markers")?["markers"] as? [[String: Any]]) ?? []
+    }
+
+    func testATapOnAnEmptyStretchOfFloorDropsAPinAndOpensTheSelectedPoint() throws {
+        map.pickJSON = spotJSON
+        controller.onMapTap(x: 120, y: 300)
+        XCTAssertEqual(controller.state.phase, .designated(spot))
+        // The unit under the spot is not what was chosen.
+        XCTAssertEqual(map.calls.last { $0.method != "map.set_markers" }?.method, "map.clear_selection")
+        let marker = try XCTUnwrap(sentMarkers().first)
+        XCTAssertEqual(sentMarkers().count, 1)
+        XCTAssertEqual(marker.string("class"), "designated_point")
+        XCTAssertEqual((marker["id"] as? NSNumber)?.intValue, StationController.markerDesignated)
+        XCTAssertEqual(marker.string("level_id"), "level-1f")
+        XCTAssertEqual(try XCTUnwrap(marker.double("east_m")), 12.5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(marker.double("north_m")), 8.0, accuracy: 1e-9)
+        XCTAssertEqual(controller.state.markers.map(\.kind), [.designatedPoint])
+
+        // Another spot moves the pin; a place opens the place and the pin goes.
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[3.0,4.0,0.0]}}"#
+        controller.onMapTap(x: 10, y: 10)
+        XCTAssertEqual(try XCTUnwrap(sentMarkers().first?.double("east_m")), 3.0, accuracy: 1e-9)
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"#
+        controller.onMapTap(x: 100, y: 200)
+        XCTAssertEqual(controller.state.phase, .detail(cafe))
+        XCTAssertTrue(sentMarkers().isEmpty)
+    }
+
+    func testClosingTheSelectedPointClearsItsPinAndAMissSetsNothing() {
+        // Off the station: nothing to pin, and no marker call for an empty set the map already has.
+        controller.onMapTap(x: 1, y: 1)
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertEqual(map.count("map.set_markers"), 0)
+
+        map.pickJSON = spotJSON
+        controller.onMapTap(x: 120, y: 300)
+        XCTAssertEqual(sentMarkers().count, 1)
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertTrue(sentMarkers().isEmpty)
+        XCTAssertTrue(controller.state.markers.isEmpty)
+        XCTAssertEqual(map.count("map.set_markers"), 2)
+    }
+
+    func testTheSelectedPointFeedsARouteEitherWay() throws {
+        map.pickJSON = spotJSON
+        controller.onMapTap(x: 120, y: 300)
+        controller.directionsToPoint()
+        let shown = try XCTUnwrap(preview)
+        XCTAssertEqual(shown.destination, .picked(spot))
+        XCTAssertEqual(shown.origin, .currentLocation)
+        let to = try XCTUnwrap(session.last("route.plan")?.object("to"))
+        XCTAssertEqual(try XCTUnwrap(to.double("x")), 12.5, accuracy: 1e-9)
+        XCTAssertEqual(to.string("level_id"), "level-1f")
+        XCTAssertTrue(sentMarkers().isEmpty, "the pin gives way to the route")
+
+        controller.back()
+        controller.onMapTap(x: 120, y: 300)
+        controller.startFromPoint()
+        guard case .search(_, _, .pickEndpoint(let slot, let returnTo)) = controller.state.phase else {
+            return XCTFail("expected to pick a destination, got \(controller.state.phase)")
+        }
+        XCTAssertEqual(slot, .destination)
+        XCTAssertEqual(returnTo.origin, .picked(spot))
+        let from = try XCTUnwrap(session.last("route.plan")?.object("from"))
+        XCTAssertEqual(try XCTUnwrap(from.double("y")), 8.0, accuracy: 1e-9)
+    }
+
+    func testARoutePreviewPagesItsPlanFloorByFloor() throws {
+        map.responses["map.route_floors"] = routeFloorsJSON
+        controller.directions(to: cafe)
+        XCTAssertEqual(try XCTUnwrap(preview).floors.map(\.levelId), ["level-1f", "level-b1f"])
+        XCTAssertNil(try XCTUnwrap(preview).leg, "the 3D overview shows the whole trip")
+        XCTAssertEqual(map.count("map.set_markers"), 0)
+
+        // To the plan: the first leg, with a bubble on to B1F at its landing.
+        controller.setMapMode(threeD: false)
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
+        XCTAssertEqual((map.last("map.show_route_floor")?["leg_index"] as? NSNumber)?.intValue, 0)
+        var bubble = try XCTUnwrap(sentMarkers().first)
+        XCTAssertEqual(sentMarkers().count, 1)
+        XCTAssertEqual(bubble.string("class"), "transition_next")
+        XCTAssertEqual(try XCTUnwrap(bubble.double("east_m")), 40.0, accuracy: 1e-9)
+        XCTAssertEqual(bubble.string("level_id"), "level-1f")
+        XCTAssertEqual(controller.state.markers.map(\.floorName), ["B1F"])
+
+        // Tapping it pages to B1F, where a bubble leads back up.
+        controller.onMarkerTap(StationController.markerNext)
+        XCTAssertEqual(try XCTUnwrap(preview).leg, 1)
+        XCTAssertEqual((map.last("map.show_route_floor")?["leg_index"] as? NSNumber)?.intValue, 1)
+        bubble = try XCTUnwrap(sentMarkers().first)
+        XCTAssertEqual(bubble.string("class"), "transition_back")
+        XCTAssertEqual(bubble.string("level_id"), "level-b1f")
+        XCTAssertEqual(controller.state.markers.map(\.floorName), ["1F"])
+        // A new viewport frames the leg in view again, not the whole trip.
+        let framed = map.count("map.frame_route")
+        controller.onViewportChanged()
+        XCTAssertEqual(map.count("map.frame_route"), framed)
+        XCTAssertEqual((map.last("map.show_route_floor")?["leg_index"] as? NSNumber)?.intValue, 1)
+
+        // The floor rail pages too: 1F is the first leg.
+        let paged = map.count("map.show_route_floor")
+        controller.setFloor(1)
+        XCTAssertEqual(map.count("map.show_route_floor"), paged + 1)
+        XCTAssertEqual(try XCTUnwrap(preview).leg, 0)
+        controller.onMarkerTap(StationController.markerBack) // no leg before the first: nothing
+        XCTAssertEqual(try XCTUnwrap(preview).leg, 0)
+
+        // Back to 3D: the whole trip again, no bubbles.
+        controller.setMapMode(threeD: true)
+        XCTAssertNil(try XCTUnwrap(preview).leg)
+        XCTAssertEqual(map.count("map.frame_route"), framed + 1)
+        XCTAssertTrue(sentMarkers().isEmpty)
+
+        // Leaving the preview leaves no bubble behind.
+        controller.setMapMode(threeD: false)
+        XCTAssertEqual(sentMarkers().count, 1)
+        controller.back()
+        XCTAssertTrue(sentMarkers().isEmpty)
     }
 }

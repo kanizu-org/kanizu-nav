@@ -8,7 +8,7 @@ private enum SheetKind: Hashable {
         switch phase {
         case .browse: self = .browse
         case .search: self = .search
-        case .detail: self = .detail
+        case .detail, .designated: self = .detail
         case .preview: self = .preview
         case .pickOnMap: return nil
         case .navigating: self = .navigating
@@ -118,6 +118,16 @@ struct StationSheet: View {
                     onStartHere: { controller?.startFromHere(poi) }
                 )
             }
+        case .designated(let point):
+            ScrollView {
+                DesignatedContent(
+                    floorName: point.floorShortName ?? { let name = floorName(point.levelId); return name == "—" ? nil : name }(),
+                    lang: lang,
+                    onClose: { controller?.back() },
+                    onDirections: { controller?.directionsToPoint() },
+                    onStartHere: { controller?.startFromPoint() }
+                )
+            }
         case .preview(let preview):
             ScrollView {
                 PreviewContent(
@@ -225,6 +235,36 @@ private struct DetailContent: View {
                     .accessibilityIdentifier("detail.directions")
                 SnButton(Str.startHere.get(lang), .soft, action: onStartHere)
                     .accessibilityIdentifier("detail.startHere")
+            }
+            .padding(.horizontal, SnSpace.s4)
+        }
+    }
+}
+
+/// 指定した場所: a spot tapped on the floor, with the two ways a route can use it.
+private struct DesignatedContent: View {
+    let floorName: String?
+    let lang: Lang
+    let onClose: () -> Void
+    let onDirections: () -> Void
+    let onStartHere: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            BilingualTitle(name: Str.selectedPoint, lang: lang, closeLabel: Str.close.get(lang), onClose: onClose, identifier: "designated.title")
+            HStack(spacing: SnSpace.s2) {
+                if let floorName { Tag(text: floorName, background: SnColor.ink, foreground: SnColor.onAccent) }
+                Text(Str.selectedPointHint.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink3)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, SnSpace.s4)
+            HStack(spacing: SnSpace.s2) {
+                SnButton(Str.directionsHere.get(lang), .primary, action: onDirections)
+                    .accessibilityIdentifier("designated.directions")
+                SnButton(Str.startHere.get(lang), .soft, action: onStartHere)
+                    .accessibilityIdentifier("designated.startHere")
             }
             .padding(.horizontal, SnSpace.s4)
         }

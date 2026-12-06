@@ -69,4 +69,31 @@ class CoreModelsTest {
         assertEquals(listOf(10, 11), frame.labels.map { it.labelId })
         assertTrue(frame.labels[1].selected)
     }
+
+    @Test
+    fun marker_records_come_apart_from_the_catalog_labels() {
+        val b = ByteBuffer.allocate(MapFrame.FRAME_BYTES + 3 * MapFrame.LABEL_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        b.putInt(0, 72)
+        b.putInt(8, 3)
+        // Markers lead the records: a floor-change bubble and a pin, then a label whose catalog index is the pin's id.
+        val records = listOf(
+            Triple(MapFrame.MARKER_TRANSITION_NEXT, MapFrame.LABEL_MARKER, 2),
+            Triple(MapFrame.MARKER_DESIGNATED_POINT, MapFrame.LABEL_MARKER, 1),
+            Triple(0, MapFrame.LABEL_SELECTED, 1),
+        )
+        for ((i, r) in records.withIndex()) {
+            val at = 72 + i * 20
+            b.putShort(at, 20)
+            b.put(at + 2, r.first.toByte())
+            b.put(at + 3, r.second.toByte())
+            b.putInt(at + 4, r.third)
+            b.putFloat(at + 8, 10f * i)
+            b.putFloat(at + 12, 20f * i)
+        }
+        val frame = MapFrame.read(b)
+        assertEquals(listOf(2 to MapFrame.MARKER_TRANSITION_NEXT, 1 to MapFrame.MARKER_DESIGNATED_POINT), frame.markers.map { it.id to it.markerClass })
+        assertEquals(10f, frame.markers[1].xPt)
+        assertEquals(listOf(1), frame.labels.map { it.labelId })
+        assertTrue(frame.labels.single().selected)
+    }
 }

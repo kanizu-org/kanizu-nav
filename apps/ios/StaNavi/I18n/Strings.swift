@@ -36,6 +36,11 @@ enum Str {
     static let pickDestinationOnMapPrompt = L10n("地図で目的地を選択", "Choose destination on map")
     static let confirm = L10n("決定", "Confirm")
     static let pickedPoint = L10n("地図上の地点", "Picked point")
+    static let selectedPoint = L10n("指定した場所", "Selected point") // a spot tapped on the floor, not a place
+    static let selectedPointHint = L10n("地図上でタップした地点です。", "A spot you tapped on the map.")
+    static let directionsHere = L10n("ここへ案内", "Directions here")
+    static let nextFloor = L10n("次のフロアへ", "Next floor") // VoiceOver: a floor-change bubble on a route
+    static let previousFloor = L10n("前のフロアへ", "Previous floor") // VoiceOver: a floor-change bubble on a route
     static let pickOffMapToast = L10n("駅構内の地点に合わせてください", "Move the pin onto the station")
     static let sameEndpointsTitle = L10n("出発地と目的地が同じです", "Start and destination are the same")
     static let sameEndpointsBody = L10n("出発地または目的地を変更してください。", "Choose a different start or destination to plan a route.")

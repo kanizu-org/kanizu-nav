@@ -3,7 +3,7 @@
 The Native/Android leg of the Block 6 three-way UI shell comparison
 (Native vs Expo vs NitroUI, [ADR note](../../docs/architecture-decisions.md)).
 It is Kotlin and Jetpack Compose on top of the shared Rust core and renderer.
-Both are reached through the `knz-ffi` C ABI (`crates/knz-ffi/include/knz_ffi.h`, ABI 2, feature `render`).
+Both are reached through the `knz-ffi` C ABI (`crates/knz-ffi/include/knz_ffi.h`, ABI 3, feature `render`).
 
 What it does:
 

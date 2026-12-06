@@ -46,4 +46,8 @@ pub mod wasm;
 /// * 2 — every C struct that may grow leads with `struct_size`; out-parameters
 ///   are zeroed on entry; a null payload with a non-zero length is an error;
 ///   `knz_map_*` (feature `render`).
-pub const ABI_VERSION: u32 = 2;
+/// * 3 — a frame's `KnzLabelAnchor` records may be host markers
+///   (`KNZ_LABEL_MARKER`, set with `map.set_markers`): they lead the buffer,
+///   `label_id` is the marker's id and `tier` its class (`KNZ_MARKER_*`). A
+///   host built for 2 would read them as catalog labels.
+pub const ABI_VERSION: u32 = 3;

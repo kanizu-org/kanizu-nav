@@ -21,7 +21,11 @@
 //! from those two numbers and the constants in [`RibbonMesh`]. Pin vertices
 //! ride in the same mesh and are told apart by `|across| >= 2`.
 
+use std::ops::Range;
+
+use knz_core::package::levels::LevelIdx;
 use knz_core::package::LoadedPackage;
+use knz_core::routing::graph::ConnectorKind;
 use knz_core::routing::Route;
 
 use crate::camera::ViewMode;
@@ -39,28 +43,66 @@ pub struct RoutePoint {
     pub hop_floor_y: [f32; 2],
 }
 
+/// Where a route changes level, seen from one of its legs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegTransition {
+    /// `(east, north, up)` of the landing on this leg's level: where the
+    /// route leaves it for the next leg, or arrives on it from the previous one.
+    pub enu: [f32; 3],
+    /// The level of the leg on the other side of the change.
+    pub other_level: LevelIdx,
+    /// How the change is made: the connector leaving this leg, or the one
+    /// arriving on it. `None` for a plain edge between levels.
+    pub connector: Option<ConnectorKind>,
+}
+
+/// The stretch of a route walked on one level, between two level changes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteLeg {
+    pub level: LevelIdx,
+    /// The leg's points in [`RoutePath::points`], landings included.
+    pub points: Range<usize>,
+    /// Where the leg arrives from the previous one; `None` on the first leg.
+    pub entry: Option<LegTransition>,
+    /// Where the leg leaves for the next one; `None` on the last leg.
+    pub exit: Option<LegTransition>,
+}
+
 /// The polyline of a route, independent of any view state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RoutePath {
     pub points: Vec<RoutePoint>,
     pub length_m: f32,
+    /// The levels the route is walked on, in order (see [`RoutePath::from_route`]).
+    pub legs: Vec<RouteLeg>,
 }
 
 impl RoutePath {
     /// Expands a route's hops (including each edge's intermediate waypoints).
+    ///
+    /// Its legs are the levels it is walked on, in order: a hop between two
+    /// levels ends one leg and starts the next. A level the route only rides
+    /// or climbs through (a lift passing a storey, a flight of stairs straight
+    /// on to the next) is no leg of its own: the legs either side of it meet
+    /// across it. The first and last legs are always kept, even when the
+    /// route starts or ends on a landing.
     pub fn from_route(route: &Route, pkg: &LoadedPackage) -> Self {
         let graph = pkg.graph();
         let levels = pkg.levels();
         let datum = pkg.manifest().anchor.elev_m;
         let floor_y = |node| (levels.get(graph.node_level(node)).z_m - datum) as f32;
         let mut points: Vec<RoutePoint> = Vec::new();
+        // Each leg, and whether a hop on its own level was walked on it.
+        let mut legs: Vec<(RouteLeg, bool)> = Vec::new();
         let mut dist = 0.0f32;
         for hop in &route.hops {
             let hop_floor_y = [floor_y(hop.from), floor_y(hop.to)];
             let from = graph.node_xyz(hop.from);
             if points.is_empty() {
                 points.push(RoutePoint { enu: from, dist_m: 0.0, hop_floor_y: [hop_floor_y[0]; 2] });
+                legs.push((RouteLeg { level: graph.node_level(hop.from), points: 0..1, entry: None, exit: None }, false));
             }
+            let start = points.len() - 1;
             let via = graph.edge_via_xyz(hop.edge);
             let mut push = |enu: [f32; 3], points: &mut Vec<RoutePoint>| {
                 let prev = points[points.len() - 1].enu;
@@ -73,8 +115,44 @@ impl RoutePath {
                 via.iter().for_each(|p| push(*p, &mut points));
             }
             push(graph.node_xyz(hop.to), &mut points);
+            let end = points.len() - 1;
+            let (from_level, to_level) = (graph.node_level(hop.from), graph.node_level(hop.to));
+            let Some((leg, walked)) = legs.last_mut() else { continue };
+            if from_level == to_level && leg.level == from_level {
+                leg.points.end = end + 1;
+                *walked = true;
+            } else {
+                let connector = graph.edge(hop.edge).connector;
+                leg.exit = Some(LegTransition { enu: points[start].enu, other_level: to_level, connector });
+                let entry = LegTransition { enu: points[end].enu, other_level: leg.level, connector };
+                legs.push((RouteLeg { level: to_level, points: end..end + 1, entry: Some(entry), exit: None }, from_level == to_level));
+            }
         }
-        Self { points, length_m: dist }
+        Self { points, length_m: dist, legs: Self::walked_legs(legs) }
+    }
+
+    /// Drops the legs between the first and the last on which nothing was
+    /// walked, and joins their neighbours across them.
+    fn walked_legs(legs: Vec<(RouteLeg, bool)>) -> Vec<RouteLeg> {
+        let last = legs.len().saturating_sub(1);
+        let mut kept: Vec<RouteLeg> =
+            legs.into_iter().enumerate().filter(|(i, (_, walked))| *walked || *i == 0 || *i == last).map(|(_, (leg, _))| leg).collect();
+        for i in 1..kept.len() {
+            let (before, after) = kept.split_at_mut(i);
+            let (prev, next) = (&mut before[i - 1], &mut after[0]);
+            if let Some(exit) = &mut prev.exit {
+                exit.other_level = next.level;
+            }
+            if let Some(entry) = &mut next.entry {
+                entry.other_level = prev.level;
+            }
+        }
+        kept
+    }
+
+    /// The points of one leg, in world space (real metres): what framing it fits.
+    pub fn leg_points(&self, leg: usize) -> Vec<Vec3> {
+        self.legs.get(leg).and_then(|leg| self.points.get(leg.points.clone())).unwrap_or(&[]).iter().map(|p| Vec3::from_enu(p.enu)).collect()
     }
 
     /// World-space bounds (real metres), for framing the camera on the route.
@@ -466,7 +544,7 @@ mod tests {
             }
             points.push(RoutePoint { enu: *enu, dist_m: dist, hop_floor_y: *hop });
         }
-        RoutePath { points, length_m: dist }
+        RoutePath { points, length_m: dist, legs: Vec::new() }
     }
 
     fn params(mode: ViewMode, active: f32, max: f32) -> RibbonParams {
@@ -550,7 +628,11 @@ mod tests {
             ([5.0, 0.0, 0.0], 15.0, [10.0, 0.0]),
             ([15.0, 0.0, 0.0], 25.0, [0.0, 0.0]),
         ];
-        let down = RoutePath { points: hops.iter().map(|&(enu, dist_m, hop_floor_y)| RoutePoint { enu, dist_m, hop_floor_y }).collect(), length_m: 25.0 };
+        let down = RoutePath {
+            points: hops.iter().map(|&(enu, dist_m, hop_floor_y)| RoutePoint { enu, dist_m, hop_floor_y }).collect(),
+            length_m: 25.0,
+            legs: Vec::new(),
+        };
         let mesh = build_ribbon(&down, &params(ViewMode::Oblique3d, 0.0, 0.0));
         assert_eq!(kinds(&mesh), [PinKind::Destination]);
         assert!(mesh.vertices.iter().all(|v| v.across < PIN_ACROSS_CENTER));
@@ -574,6 +656,7 @@ mod tests {
                 RoutePoint { enu: [0.0, 6.0, 5.0], dist_m: 7.81, hop_floor_y: [0.0, 5.0] },
             ],
             length_m: 7.81,
+            legs: Vec::new(),
         };
         let mesh = build_ribbon(&climb, &params(ViewMode::Oblique3d, 0.0, 0.0));
         assert_eq!((mesh.runs, kinds(&mesh)), (0, vec![PinKind::Origin]));
@@ -584,7 +667,7 @@ mod tests {
         let mesh = build_ribbon(&path(), &p);
         assert_eq!(mesh.pins[1].position.y, 20.0 + p.lift_m + p.pin_height_m);
         // A route that goes nowhere has no ends to tell apart.
-        let still = RoutePath { points: vec![RoutePoint { enu: [0.0; 3], dist_m: 0.0, hop_floor_y: [0.0; 2] }], length_m: 0.0 };
+        let still = RoutePath { points: vec![RoutePoint { enu: [0.0; 3], dist_m: 0.0, hop_floor_y: [0.0; 2] }], length_m: 0.0, legs: Vec::new() };
         assert!(build_ribbon(&still, &p).pins.is_empty() && build_ribbon(&RoutePath::default(), &p).vertices.is_empty());
     }
 
@@ -649,6 +732,25 @@ mod tests {
     }
 
     #[test]
+    fn a_storey_only_passed_through_is_no_leg_and_its_neighbours_meet_across_it() {
+        let landing = |enu: [f32; 3], other_level: LevelIdx| Some(LegTransition { enu, other_level, connector: Some(ConnectorKind::Stairs) });
+        let leg = |level: LevelIdx, points: Range<usize>, entry, exit| RouteLeg { level, points, entry, exit };
+        // 1F, straight down the stairs past B1 to B2, back up to B1.
+        let legs = vec![
+            (leg(1, 0..3, None, landing([0.0, 0.0, 0.0], 0)), true),
+            (leg(0, 5..6, landing([0.0, 5.0, -6.0], 1), landing([0.0, 5.0, -6.0], 2)), false),
+            (leg(2, 8..10, landing([0.0, 10.0, -12.0], 0), landing([4.0, 10.0, -12.0], 0)), true),
+            (leg(0, 12..13, landing([4.0, 15.0, -6.0], 2), None), false),
+        ];
+        let kept = RoutePath::walked_legs(legs);
+        assert_eq!(kept.iter().map(|l| l.level).collect::<Vec<_>>(), [1, 2, 0], "the first and the last stay, walked or not");
+        assert_eq!(kept[0].exit.map(|t| (t.enu, t.other_level)), Some(([0.0, 0.0, 0.0], 2)), "1F leaves for B2");
+        assert_eq!(kept[1].entry.map(|t| (t.enu, t.other_level)), Some(([0.0, 10.0, -12.0], 1)), "B2 is reached from 1F");
+        assert_eq!(kept[2].entry.map(|t| t.other_level), Some(2));
+        assert!(RoutePath::walked_legs(Vec::new()).is_empty());
+    }
+
+    #[test]
     fn flat_ribbon_faces_up_and_keeps_its_width() {
         let path = RoutePath {
             points: vec![
@@ -656,6 +758,7 @@ mod tests {
                 RoutePoint { enu: [10.0, 0.0, 0.0], dist_m: 10.0, hop_floor_y: [0.0; 2] },
             ],
             length_m: 10.0,
+            legs: Vec::new(),
         };
         let p = params(ViewMode::Oblique3d, 0.0, 0.0);
         let mesh = build_ribbon(&path, &p);
@@ -680,6 +783,7 @@ mod tests {
                 RoutePoint { enu: [6.0, 0.0, 5.0], dist_m: 11.0, hop_floor_y: [0.0, 5.0] },
             ],
             length_m: 11.0,
+            legs: Vec::new(),
         };
         let mesh = build_ribbon(&path, &params(ViewMode::Oblique3d, 5.0, 5.0));
         // Upright ribbons have horizontal extent in both x and z around the shaft.

@@ -38,6 +38,9 @@ struct StationScreen: View {
             MapOverlay(frames: store.mapHost.frames, catalog: store.catalog, lang: lang)
                 .ignoresSafeArea()
 
+            MarkerLayer(frames: store.mapHost.frames, markers: state.markers, lang: lang) { store.controller?.onMarkerTap($0) }
+                .ignoresSafeArea()
+
             if let pickOnMap, safeFrame.width > 0, safeFrame.height > 0 {
                 Color.clear
                     .ignoresSafeArea()
@@ -96,6 +99,7 @@ struct StationScreen: View {
                             floors: info.floors,
                             activeFloor: store.mapHost.frames.activeFloor,
                             routeFloors: routeFloors(state),
+                            railFloors: railFloors(state),
                             is3D: store.mapHost.frames.is3D,
                             showRecenter: navigation.map { !$0.following && !$0.arrived } ?? false,
                             lang: lang,
@@ -190,6 +194,13 @@ struct StationScreen: View {
     }
 
     /// The storeys the route on show passes through: the floor rail marks them.
+    /// A route paged floor by floor in the plan: the rail offers only its storeys.
+    private func railFloors(_ state: UiState) -> Set<Int>? {
+        guard let floors = state.phase.preview?.floors, !store.mapHost.frames.is3D else { return nil }
+        let shown = Set(floors.compactMap(\.floorIndex))
+        return shown.isEmpty ? nil : shown
+    }
+
     private func routeFloors(_ state: UiState) -> Set<Int> {
         let plan = state.phase.preview?.selected ?? state.phase.navigation?.plan
         guard let points = plan?.guidance?.points, let levels = state.station?.levels else { return [] }

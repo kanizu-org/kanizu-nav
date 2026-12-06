@@ -53,7 +53,7 @@ const codeOf = (run) => {
 const connectorsOn = (route) => route.guidance.steps.map((step) => step.asset_id).filter(Boolean);
 const request = (profile) => ({ from: { node_id: 100 }, to: { node_id: 201 }, profile, now_unix_ms: NOW_MS });
 
-assert.equal(knzAbiVersion(), 2);
+assert.equal(knzAbiVersion(), 3);
 
 // info
 const info = JSON.parse(pkg.infoJson());
@@ -195,7 +195,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
 const [bindings, archivePath, webGlue, backend] = process.argv.slice(2);
-const { KnzMap, KnzPackage, KnzPackageBuilder, KnzSession, knzMemory } = require(bindings);
+const { KnzMap, KnzPackage, KnzPackageBuilder, KnzSession, knzMemory, knzAbiVersion } = require(bindings);
 
 const codeOf = (run) => {
   try {
@@ -208,7 +208,9 @@ const codeOf = (run) => {
 };
 
 (async () => {
-  const { FrameReader, FRAME_BYTES, LABEL_BYTES, SURFACE, LABEL_FLOOR_TAG } = await import(pathToFileURL(webGlue));
+  const { FrameReader, FRAME_BYTES, LABEL_BYTES, SURFACE, LABEL_FLOOR_TAG, LABEL_MARKER, MARKER, ABI_VERSION } = await import(pathToFileURL(webGlue));
+  assert.equal(knzAbiVersion(), 3);
+  assert.equal(ABI_VERSION, knzAbiVersion(), "the glue reads the records of the module's ABI");
   const archive = fs.readFileSync(archivePath);
   const memory = knzMemory();
   assert.ok(memory instanceof WebAssembly.Memory);
@@ -281,6 +283,22 @@ const codeOf = (run) => {
   let selected = 0;
   reader.eachLabel(map.renderFrame(0), (id, x, y, tier, flags) => (selected += flags & 1));
   assert.equal(selected, 1, "one label carries KNZ_LABEL_SELECTED");
+
+  // A host marker leads the records, flagged, with its id and class; [] clears it.
+  const view = JSON.parse(map.call("map.clear_selection", ""));
+  const spot = { id: 7, class: "designated_point", level_id: view.level_id, east_m: pick.hit.enu[0], north_m: pick.hit.enu[1] };
+  assert.equal(JSON.parse(map.call("map.set_markers", JSON.stringify({ markers: [spot] }))).markers, 1);
+  const marked = [];
+  reader.eachLabel(map.renderFrame(0), (id, x, y, tier, flags) => marked.push({ id, x, y, tier, flags }));
+  assert.ok(marked.length > 0 && marked[0].flags & LABEL_MARKER, JSON.stringify(marked[0]));
+  assert.deepEqual([marked[0].id, marked[0].tier], [7, MARKER.DESIGNATED_POINT]);
+  assert.equal(marked.filter((l) => l.flags & LABEL_MARKER).length, 1);
+  const many = Array.from({ length: 65 }, (_, id) => ({ ...spot, id }));
+  assert.equal(codeOf(() => map.call("map.set_markers", JSON.stringify({ markers: many }))), "invalid_request", "65 markers");
+  assert.equal(JSON.parse(map.call("map.set_markers", JSON.stringify({ markers: [] }))).markers, 0);
+  reader.eachLabel(map.renderFrame(0), (id, x, y, tier, flags) => assert.equal(flags & LABEL_MARKER, 0));
+  assert.deepEqual(JSON.parse(map.call("map.route_floors", "")).floors, [], "no route, no legs");
+  assert.equal(JSON.parse(map.call("map.show_route_floor", JSON.stringify({ leg_index: 0 }))).shown, false);
 
   // View calls: the camera comes back in the view state.
   const call = (method, payload) => JSON.parse(map.call(method, payload === undefined ? "" : JSON.stringify(payload)));

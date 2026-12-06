@@ -19,7 +19,8 @@ use knz_core::package::poi::PoiIdx;
 use crate::assets::SceneAssets;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
 use crate::labels::{
-    project_labels_where, project_visible_labels_where, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Occluder, VisibleLabel,
+    project_labels_where, project_visible_labels_where, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, VisibleLabel,
+    MAX_MARKERS,
 };
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
@@ -269,7 +270,34 @@ pub struct Scene {
     ribbon_generation: u64,
     time_s: f64,
     reduced_motion: bool,
+    markers: Vec<Marker>,
 }
+
+/// Why [`Scene::set_markers`] turned a set of markers down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerError {
+    /// More than [`MAX_MARKERS`].
+    TooMany(usize),
+    /// Two markers share this id.
+    DuplicateId(u32),
+    /// The marker with this id names a storey the scene does not have.
+    UnknownFloor(u32),
+    /// The marker with this id has a position or priority that is not finite.
+    NotFinite(u32),
+}
+
+impl std::fmt::Display for MarkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooMany(n) => write!(f, "{n} markers; the limit is {MAX_MARKERS}"),
+            Self::DuplicateId(id) => write!(f, "marker id {id} is given twice"),
+            Self::UnknownFloor(id) => write!(f, "marker {id} is on a storey this station does not have"),
+            Self::NotFinite(id) => write!(f, "marker {id} has a position or priority that is not finite"),
+        }
+    }
+}
+
+impl std::error::Error for MarkerError {}
 
 impl Scene {
     /// Starts in plan view on the ground floor (ordinal 0, else the lowest),
@@ -296,6 +324,7 @@ impl Scene {
             ribbon_generation: 0,
             time_s: 0.0,
             reduced_motion: false,
+            markers: Vec::new(),
         };
         scene.apply_visibility_goals();
         scene.camera.set_focus_elevation(scene.active_y());
@@ -463,6 +492,57 @@ impl Scene {
             let points: Vec<Vec3> = route.points.iter().map(|p| Vec3::from_enu(p.enu)).collect();
             self.camera.frame_points(&points, self.explode.goal, FrameOptions { min_span: Some(40.0), margin_pt: Some(72.0) });
         }
+    }
+
+    /// Switches to the storey of one leg of the active route (see
+    /// [`RoutePath::legs`]). In plan the leg is framed in the free area of
+    /// the viewport; in 3D the whole route stays framed, as
+    /// [`frame_route`](Self::frame_route) frames it. False, changing nothing,
+    /// without a route, for a leg it does not have, or for one on a level
+    /// with no storey.
+    pub fn show_route_leg(&mut self, leg: usize) -> bool {
+        let Some(route) = &self.route else { return false };
+        let Some(floor) = route.legs.get(leg).and_then(|l| self.assets.floor_of_level(l.level)) else { return false };
+        let points = route.leg_points(leg);
+        self.set_active_floor(floor);
+        match self.camera.mode() {
+            ViewMode::Plan2d => self.camera.frame_points(&points, self.explode.goal, FrameOptions { min_span: Some(40.0), margin_pt: Some(72.0) }),
+            ViewMode::Oblique3d => self.frame_route(),
+        }
+        true
+    }
+
+    /// Where a marker on `floor` at `(east, north)` stands, in world space
+    /// before explosion: on the storey's slab. `None` for an unknown storey.
+    pub fn marker_position(&self, floor: usize, east_m: f32, north_m: f32) -> Option<Vec3> {
+        self.assets.floors.get(floor).map(|f| vec3(east_m, f.y, -north_m))
+    }
+
+    /// Replaces the host's markers; an empty set clears them. A set that is
+    /// too large, repeats an id, names an unknown storey or carries a value
+    /// that is not finite changes nothing and is refused.
+    pub fn set_markers(&mut self, markers: Vec<Marker>) -> Result<(), MarkerError> {
+        if markers.len() > MAX_MARKERS {
+            return Err(MarkerError::TooMany(markers.len()));
+        }
+        for (i, m) in markers.iter().enumerate() {
+            if markers[..i].iter().any(|o| o.id == m.id) {
+                return Err(MarkerError::DuplicateId(m.id));
+            }
+            if m.floor >= self.assets.floors.len() {
+                return Err(MarkerError::UnknownFloor(m.id));
+            }
+            if !(m.position.x.is_finite() && m.position.y.is_finite() && m.position.z.is_finite() && m.priority.is_finite()) {
+                return Err(MarkerError::NotFinite(m.id));
+            }
+        }
+        self.markers = markers;
+        Ok(())
+    }
+
+    /// The host's markers, as last set.
+    pub fn markers(&self) -> &[Marker] {
+        &self.markers
     }
 
     /// Switches to a POI's storey and centres it in the free area of the
@@ -880,7 +960,9 @@ impl Scene {
     /// `out` keeps the most important. `source` indexes
     /// [`SceneAssets::labels`]. This is the per-frame path: a station with
     /// thousands of POIs costs one projection each and returns the few dozen
-    /// that are drawn.
+    /// that are drawn. The host's [`markers`](Self::markers) claim their room
+    /// first, and those on show are left in
+    /// [`scratch.visible_markers()`](LabelScratch::visible_markers).
     pub fn visible_labels(&self, options: &LabelOptions, scratch: &mut LabelScratch, out: &mut Vec<VisibleLabel>) {
         let camera = self.camera.snapshot(self.explode.cur);
         let k = self.explode.cur;
@@ -889,6 +971,7 @@ impl Scene {
         let spreading = self.explode.cur != self.explode.goal;
         project_visible_labels_where(
             &self.assets.labels,
+            &self.markers,
             &camera,
             |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
             &self.slabs(),

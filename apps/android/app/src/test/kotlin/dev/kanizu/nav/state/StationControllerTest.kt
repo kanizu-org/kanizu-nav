@@ -96,7 +96,8 @@ class StationControllerTest {
         assertEquals("the sheet settling leaves the user's view alone", moved, map.calls.size)
         // A new route is framed, and from then on follows the room again.
         controller.setProfile(RouteProfile.StepFree)
-        assertEquals("map.frame_route", map.calls.last().first)
+        // Framed, then asked for the new route's floors.
+        assertEquals(listOf("map.frame_route", "map.route_floors"), map.calls.takeLast(2).map { it.first })
         val reframed = map.calls.size
         controller.onViewportChanged()
         assertEquals(listOf("map.frame_route"), map.calls.drop(reframed).map { it.first })
@@ -681,5 +682,134 @@ class StationControllerTest {
         assertTrue((controller.state.value.phase as Phase.Navigating).walk.progressM > 0.0)
         controller.endNav()
         assertEquals(Phase.Browse, controller.state.value.phase)
+    }
+
+    // ── Markers: the selected point and floor-by-floor route paging ─────────
+
+    private val spotJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":"unit-concourse","poi_id":null,"enu":[12.5,8.0,0.0]}}"""
+
+    private fun sentMarkers(): List<kotlinx.serialization.json.JsonObject> =
+        (map.last("map.set_markers")!!["markers"] as kotlinx.serialization.json.JsonArray).map { it as kotlinx.serialization.json.JsonObject }
+
+    @Test
+    fun a_tap_on_an_empty_stretch_of_floor_drops_a_pin_and_opens_the_selected_point() {
+        map.pickJson = spotJson
+        controller.onMapTap(120f, 300f)
+        val phase = controller.state.value.phase as Phase.Designated
+        assertEquals(PickedPoint(12.5, 8.0, "level-1f", "1F"), phase.point)
+        // The unit under the spot is not what was chosen.
+        assertEquals("map.clear_selection", map.calls.last { it.first != "map.set_markers" }.first)
+        val marker = sentMarkers().single()
+        assertEquals("designated_point", marker["class"]!!.jsonPrimitive.content)
+        assertEquals(StationController.MARKER_DESIGNATED, marker["id"]!!.jsonPrimitive.content.toInt())
+        assertEquals("level-1f", marker["level_id"]!!.jsonPrimitive.content)
+        assertEquals(12.5, marker["east_m"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(8.0, marker["north_m"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(listOf(MarkerKind.DesignatedPoint), controller.state.value.markers.map { it.kind })
+
+        // Another spot moves the pin; a place opens the place and the pin goes.
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[3.0,4.0,0.0]}}"""
+        controller.onMapTap(10f, 10f)
+        assertEquals(3.0, sentMarkers().single()["east_m"]!!.jsonPrimitive.double, 1e-9)
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"""
+        controller.onMapTap(100f, 200f)
+        assertEquals(Phase.Detail(cafe), controller.state.value.phase)
+        assertTrue(sentMarkers().isEmpty())
+    }
+
+    @Test
+    fun closing_the_selected_point_clears_its_pin_and_a_miss_sets_nothing() {
+        // Off the station: nothing to pin, and no marker call for an empty set the map already has.
+        controller.onMapTap(1f, 1f)
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertEquals(0, map.count("map.set_markers"))
+
+        map.pickJson = spotJson
+        controller.onMapTap(120f, 300f)
+        assertEquals(1, sentMarkers().size)
+        assertTrue(controller.back())
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertTrue(sentMarkers().isEmpty())
+        assertTrue(controller.state.value.markers.isEmpty())
+        assertEquals(2, map.count("map.set_markers"))
+    }
+
+    @Test
+    fun the_selected_point_feeds_a_route_either_way() {
+        map.pickJson = spotJson
+        controller.onMapTap(120f, 300f)
+        controller.directionsToPoint()
+        val preview = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Picked(PickedPoint(12.5, 8.0, "level-1f", "1F")), preview.destination)
+        assertEquals(RouteEndpoint.CurrentLocation, preview.origin)
+        val to = session.calls.last { it.first == "route.plan" }.second!!["to"] as kotlinx.serialization.json.JsonObject
+        assertEquals(12.5, to["x"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals("level-1f", to["level_id"]!!.jsonPrimitive.content)
+        assertTrue("the pin gives way to the route", sentMarkers().isEmpty())
+
+        controller.back()
+        controller.onMapTap(120f, 300f)
+        controller.startFromPoint()
+        val search = controller.state.value.phase as Phase.Search
+        val purpose = search.purpose as SearchPurpose.PickEndpoint
+        assertEquals(RouteEndpointSlot.Destination, purpose.slot)
+        assertEquals(RouteEndpoint.Picked(PickedPoint(12.5, 8.0, "level-1f", "1F")), purpose.returnTo.origin)
+        val from = session.calls.last { it.first == "route.plan" }.second!!["from"] as kotlinx.serialization.json.JsonObject
+        assertEquals(8.0, from["y"]!!.jsonPrimitive.double, 1e-9)
+    }
+
+    @Test
+    fun a_route_preview_pages_its_plan_floor_by_floor() {
+        map.responses["map.route_floors"] = ROUTE_FLOORS_JSON
+        controller.directions(cafe)
+        var preview = controller.state.value.phase as Phase.Preview
+        assertEquals(listOf("level-1f", "level-b1f"), preview.floors.map { it.levelId })
+        assertNull("the 3D overview shows the whole trip", preview.leg)
+        assertEquals(0, map.count("map.set_markers"))
+
+        // To the plan: the first leg, with a bubble on to B1F at its landing.
+        controller.setMapMode(threeD = false)
+        assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+        assertEquals(0, map.last("map.show_route_floor")!!["leg_index"]!!.jsonPrimitive.content.toInt())
+        var bubble = sentMarkers().single()
+        assertEquals("transition_next", bubble["class"]!!.jsonPrimitive.content)
+        assertEquals(40.0, bubble["east_m"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals("level-1f", bubble["level_id"]!!.jsonPrimitive.content)
+        assertEquals("B1F", controller.state.value.markers.single().floorName)
+
+        // Tapping it pages to B1F, where a bubble leads back up.
+        controller.onMarkerTap(StationController.MARKER_NEXT)
+        preview = controller.state.value.phase as Phase.Preview
+        assertEquals(1, preview.leg)
+        assertEquals(1, map.last("map.show_route_floor")!!["leg_index"]!!.jsonPrimitive.content.toInt())
+        bubble = sentMarkers().single()
+        assertEquals("transition_back", bubble["class"]!!.jsonPrimitive.content)
+        assertEquals("level-b1f", bubble["level_id"]!!.jsonPrimitive.content)
+        assertEquals("1F", controller.state.value.markers.single().floorName)
+        // A new viewport frames the leg in view again, not the whole trip.
+        val framed = map.count("map.frame_route")
+        controller.onViewportChanged()
+        assertEquals(framed, map.count("map.frame_route"))
+        assertEquals(1, map.last("map.show_route_floor")!!["leg_index"]!!.jsonPrimitive.content.toInt())
+
+        // The floor rail pages too: 1F is the first leg.
+        val shown = map.count("map.show_route_floor")
+        controller.setFloor(1)
+        assertEquals(shown + 1, map.count("map.show_route_floor"))
+        assertEquals(0, (controller.state.value.phase as Phase.Preview).leg)
+        controller.onMarkerTap(StationController.MARKER_BACK) // no leg before the first: nothing
+        assertEquals(0, (controller.state.value.phase as Phase.Preview).leg)
+
+        // Back to 3D: the whole trip again, no bubbles.
+        controller.setMapMode(threeD = true)
+        assertNull((controller.state.value.phase as Phase.Preview).leg)
+        assertEquals(framed + 1, map.count("map.frame_route"))
+        assertTrue(sentMarkers().isEmpty())
+
+        // Leaving the preview leaves no bubble behind.
+        controller.setMapMode(threeD = false)
+        assertEquals(1, sentMarkers().size)
+        controller.back()
+        assertTrue(sentMarkers().isEmpty())
     }
 }

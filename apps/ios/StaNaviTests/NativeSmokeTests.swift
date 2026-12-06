@@ -12,7 +12,7 @@ final class NativeSmokeTests: XCTestCase {
     }
 
     func testOpensTheFixturePlansRoutesAndRendersWithoutASurface() throws {
-        XCTAssertEqual(Knz.abiVersion, 2)
+        XCTAssertEqual(Knz.abiVersion, 3)
         let package = try Knz.Package(path: try fixture().path)
         defer { package.close() }
         let info = try KnzJSON.decode(PackageInfo.self, package.describe("info"))

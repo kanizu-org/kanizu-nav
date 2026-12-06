@@ -93,6 +93,8 @@ struct MapControls: View {
     let floors: [FloorGroup]
     let activeFloor: Int
     let routeFloors: Set<Int>
+    /// Only these storeys on the rail (a route paged floor by floor), or nil for every storey.
+    var railFloors: Set<Int>? = nil
     let is3D: Bool
     let showRecenter: Bool
     let lang: Lang
@@ -104,7 +106,7 @@ struct MapControls: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: SnSpace.s2) {
-            FloorRail(floors: floors, activeFloor: activeFloor, routeFloors: routeFloors, lang: lang, onFloor: onFloor)
+            FloorRail(floors: floors, activeFloor: activeFloor, routeFloors: routeFloors, only: railFloors, lang: lang, onFloor: onFloor)
                 .reportRect { onObstacle("rail", $0) }
             Button(action: onMode) {
                 Text(is3D ? "2D" : "3D")
@@ -132,17 +134,18 @@ struct MapControls: View {
     }
 }
 
-/// Floor switcher (`FloorRail.tsx`): every storey always visible, top storey first;
+/// Floor switcher (`FloorRail.tsx`): every storey (or only `only`) always visible, top storey first;
 /// the one in view is an ink tag; storeys the route touches carry a route-blue bar.
 private struct FloorRail: View {
     let floors: [FloorGroup]
     let activeFloor: Int
     let routeFloors: Set<Int>
+    let only: Set<Int>?
     let lang: Lang
     let onFloor: (Int) -> Void
 
     var body: some View {
-        let order = floors.indices.sorted { floors[$0].zM > floors[$1].zM }
+        let order = floors.indices.filter { only?.contains($0) ?? true }.sorted { floors[$0].zM > floors[$1].zM }
         VStack(spacing: 0) {
             ForEach(order, id: \.self) { index in
                 FloorButton(

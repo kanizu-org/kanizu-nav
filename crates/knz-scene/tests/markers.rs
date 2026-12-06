@@ -1,0 +1,224 @@
+//! Host markers and route legs, against the synthetic four-storey station.
+
+use std::sync::Arc;
+
+use knz_core::routing::graph::ConnectorKind;
+use knz_scene::camera::Obstacles;
+use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, VisibleMarker, MAX_MARKERS};
+use knz_scene::testkit::{nodes, open_station, plan_route, StationOptions};
+use knz_scene::{MarkerError, Scene, SceneAssets, SceneOptions, ViewMode, Viewport};
+
+const F1: usize = 1;
+const F2: usize = 2;
+const F3: usize = 3;
+
+fn plan_scene() -> Scene {
+    let pkg = open_station(&StationOptions::v1_2());
+    let assets = Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("scene assets"));
+    let mut scene = Scene::new(assets, 390, 844);
+    assert!(scene.set_active_floor(F1));
+    scene.frame_station();
+    scene.settle();
+    scene
+}
+
+fn marker(scene: &Scene, id: u32, class: MarkerClass, floor: usize, east: f32, north: f32) -> Marker {
+    Marker { id, class, floor, position: scene.marker_position(floor, east, north).expect("a storey"), priority: class.default_priority() }
+}
+
+fn frame(scene: &Scene) -> (Vec<VisibleLabel>, Vec<VisibleMarker>) {
+    let (mut scratch, mut labels) = (LabelScratch::default(), Vec::new());
+    scene.visible_labels(&LabelOptions::default(), &mut scratch, &mut labels);
+    (labels, scratch.visible_markers().to_vec())
+}
+
+/// The centre of the station's footprint, in `(east, north)` metres.
+fn centre(scene: &Scene) -> (f32, f32) {
+    let b = scene.assets().bounds;
+    ((b.min.x + b.max.x) * 0.5, -(b.min.z + b.max.z) * 0.5)
+}
+
+#[test]
+fn a_marker_claims_its_room_before_any_label() {
+    let mut scene = plan_scene();
+    let (labels, markers) = frame(&scene);
+    assert!(markers.is_empty());
+    // A POI label on show in plan, and a pin dropped right under it.
+    let label = labels.iter().find(|l| matches!(scene.assets().labels[l.source as usize].kind, LabelKind::Poi(_))).copied().expect("a POI label on show");
+    let source = scene.assets().labels[label.source as usize];
+    let pin = marker(&scene, 7, MarkerClass::DesignatedPoint, source.floor, source.position.x, -source.position.z);
+    scene.set_markers(vec![pin]).expect("one marker");
+    let (labels, markers) = frame(&scene);
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    let m = markers[0];
+    assert_eq!((m.id, m.class), (7, MarkerClass::DesignatedPoint));
+    assert!((m.x - label.x).abs() < 1.0 && (m.y - label.y).abs() < 1.0, "the pin stands where the label was: {m:?} {label:?}");
+    assert!(labels.iter().all(|l| l.source != label.source), "the label under the pin gives way");
+    // Cleared, the label comes back.
+    scene.set_markers(Vec::new()).expect("cleared");
+    let (labels, markers) = frame(&scene);
+    assert!(markers.is_empty() && labels.iter().any(|l| l.source == label.source));
+}
+
+#[test]
+fn a_marker_under_a_floating_control_or_the_chrome_is_not_shown() {
+    let mut scene = plan_scene();
+    let (east, north) = centre(&scene);
+    scene.set_markers(vec![marker(&scene, 1, MarkerClass::DesignatedPoint, F1, east, north)]).expect("one marker");
+    let (_, shown) = frame(&scene);
+    let m = *shown.first().expect("the pin is on show");
+    // A floor rail over the pin's box.
+    let rail = [m.x - 10.0, m.y - 20.0, m.x + 10.0, m.y + 20.0];
+    assert!(scene.camera_mut().set_obstacles(Obstacles::new(&[rail]).expect("one rect")));
+    assert!(frame(&scene).1.is_empty(), "under a control");
+    // A control well clear of it hides nothing.
+    scene.camera_mut().set_obstacles(Obstacles::new(&[[0.0, 0.0, 10.0, 10.0]]).expect("one rect"));
+    assert_eq!(frame(&scene).1.len(), 1);
+    // A sheet over the bottom half: a pin projecting under it is not shown, one just above it is.
+    scene.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 422.0, 0.0));
+    scene.settle();
+    let camera = scene.camera().snapshot(scene.explode());
+    let y_of = |north: f32| camera.project(scene.marker_position(F1, east, north).expect("1F")).y;
+    let under = (0..400).map(|i| north - i as f32 * 0.5).find(|&n| y_of(n) > 422.0 + 20.0).expect("a spot under the sheet");
+    let above = (0..400).map(|i| north - i as f32 * 0.5).find(|&n| y_of(n) > 400.0).expect("a spot above the sheet");
+    assert!(y_of(above) <= 422.0);
+    scene
+        .set_markers(vec![marker(&scene, 1, MarkerClass::DesignatedPoint, F1, east, under), marker(&scene, 2, MarkerClass::SavedSpot, F1, east, above)])
+        .expect("two");
+    assert_eq!(frame(&scene).1.iter().map(|m| m.id).collect::<Vec<_>>(), [2], "the pin under the sheet is left out");
+}
+
+#[test]
+fn a_marker_on_a_storey_that_is_not_on_show_is_not_shown() {
+    let mut scene = plan_scene();
+    let (east, north) = centre(&scene);
+    scene
+        .set_markers(vec![
+            marker(&scene, 1, MarkerClass::TransitionNext, F2, east, north),
+            marker(&scene, 2, MarkerClass::TransitionBack, F1, east + 30.0, north),
+        ])
+        .expect("two markers");
+    // The plan shows 1F: only the 1F bubble.
+    assert_eq!(frame(&scene).1.iter().map(|m| m.id).collect::<Vec<_>>(), [2]);
+    // Paging to 2F swaps them.
+    scene.set_active_floor(F2);
+    scene.settle();
+    assert_eq!(frame(&scene).1.iter().map(|m| m.id).collect::<Vec<_>>(), [1]);
+    // 3D on 1F cuts 2F away.
+    scene.set_mode(ViewMode::Oblique3d);
+    scene.set_active_floor(F1);
+    scene.frame_station();
+    scene.settle();
+    assert!(frame(&scene).1.iter().all(|m| m.id != 1));
+}
+
+#[test]
+fn markers_that_meet_go_by_priority() {
+    let mut scene = plan_scene();
+    let (east, north) = centre(&scene);
+    let mut low = marker(&scene, 1, MarkerClass::ResultPin, F1, east, north);
+    let high = marker(&scene, 2, MarkerClass::DesignatedPoint, F1, east, north);
+    scene.set_markers(vec![low, high]).expect("two markers");
+    assert_eq!(frame(&scene).1.iter().map(|m| m.id).collect::<Vec<_>>(), [2]);
+    low.priority = 1_000.0;
+    scene.set_markers(vec![low, high]).expect("two markers");
+    assert_eq!(frame(&scene).1.iter().map(|m| m.id).collect::<Vec<_>>(), [1]);
+}
+
+#[test]
+fn markers_are_capped_and_a_refused_set_changes_nothing() {
+    let mut scene = plan_scene();
+    let (east, north) = centre(&scene);
+    let one = marker(&scene, 0, MarkerClass::SavedSpot, F1, east, north);
+    let set = |n: usize| (0..n as u32).map(|id| Marker { id, ..one }).collect::<Vec<_>>();
+    assert_eq!(MAX_MARKERS, 64);
+    scene.set_markers(set(MAX_MARKERS)).expect("64 markers");
+    assert_eq!(scene.markers().len(), 64);
+    // However many fit on screen, no more than 64 are ever reported.
+    assert!(frame(&scene).1.len() <= MAX_MARKERS);
+    assert_eq!(scene.set_markers(set(MAX_MARKERS + 1)), Err(MarkerError::TooMany(65)));
+    assert_eq!(scene.markers().len(), 64, "the last set stands");
+    let mut twice = set(2);
+    twice[1].id = 0;
+    assert_eq!(scene.set_markers(twice), Err(MarkerError::DuplicateId(0)));
+    let mut nowhere = set(1);
+    nowhere[0].floor = 9;
+    assert_eq!(scene.set_markers(nowhere), Err(MarkerError::UnknownFloor(0)));
+    let mut nan = set(1);
+    nan[0].position.x = f32::NAN;
+    assert_eq!(scene.set_markers(nan), Err(MarkerError::NotFinite(0)));
+    assert!(scene.marker_position(9, 0.0, 0.0).is_none());
+    assert_eq!(scene.markers().len(), 64);
+}
+
+#[test]
+fn a_route_has_a_leg_per_storey_walked_with_its_landings() {
+    let pkg = open_station(&StationOptions::v1_2());
+    let levels = pkg.levels();
+    let level = |id: &str| levels.index_of(id).expect("a level");
+    let route = plan_route(&pkg, nodes::ENTRANCE, nodes::PLATFORM_3F);
+    let walked: Vec<_> = route.legs.iter().map(|l| l.level).collect();
+    assert_eq!(walked, [level("level-1f"), level("level-2f"), level("level-3f")]);
+    for (i, leg) in route.legs.iter().enumerate() {
+        assert!(!leg.points.is_empty());
+        // The landings are the leg's own first and last points, on its level.
+        if let Some(entry) = leg.entry {
+            assert_eq!(entry.enu, route.points[leg.points.start].enu);
+            assert_eq!(entry.other_level, route.legs[i - 1].level);
+        }
+        if let Some(exit) = leg.exit {
+            assert_eq!(exit.enu, route.points[leg.points.end - 1].enu);
+            assert_eq!(exit.other_level, route.legs[i + 1].level);
+            assert_eq!(exit.connector, route.legs[i + 1].entry.expect("an entry").connector);
+        }
+    }
+    assert!(route.legs[0].entry.is_none() && route.legs[2].exit.is_none());
+    assert_eq!(route.legs[0].exit.expect("an exit").connector, Some(ConnectorKind::Escalator));
+    let up = route.legs[1].entry.expect("an entry");
+    assert!((up.enu[2] - 6.0).abs() < 0.01, "the 2F landing is on 2F: {up:?}");
+
+    // A lift from 1F straight to 3F: the storey between is no leg.
+    let ride = plan_route(&pkg, nodes::PLATFORM_B1, nodes::PLATFORM_3F);
+    let walked: Vec<_> = ride.legs.iter().map(|l| l.level).collect();
+    assert_eq!(walked, [level("level-b1f"), level("level-1f"), level("level-3f")]);
+    assert_eq!(ride.legs[1].exit.expect("an exit").connector, Some(ConnectorKind::Elevator));
+    assert_eq!(ride.legs[2].entry.expect("an entry").other_level, level("level-1f"));
+}
+
+#[test]
+fn showing_a_route_leg_pages_the_plan_to_its_storey_and_frames_it() {
+    let pkg = open_station(&StationOptions::v1_2());
+    let assets = Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("scene assets"));
+    let mut scene = Scene::new(assets, 390, 844);
+    // A sheet over the bottom third and a rail on the right.
+    scene.set_viewport(Viewport::new(390, 844).with_padding_pt(60.0, 0.0, 300.0, 0.0));
+    scene.camera_mut().set_obstacles(Obstacles::new(&[[340.0, 200.0, 390.0, 420.0]]).expect("a rail"));
+    assert!(!scene.show_route_leg(0), "no route, no leg");
+    let route = plan_route(&pkg, nodes::ENTRANCE, nodes::PLATFORM_3F);
+    scene.set_route(Some(route.clone()));
+    assert!(!scene.show_route_leg(3), "a leg it does not have");
+    assert_eq!(scene.active_floor(), F1);
+
+    for (leg, floor) in [(1, F2), (2, F3), (0, F1)] {
+        assert!(scene.show_route_leg(leg));
+        scene.settle();
+        assert_eq!(scene.active_floor(), floor);
+        let camera = scene.camera().snapshot(scene.explode());
+        let [x0, y0, x1, y1] = camera.free_area();
+        for p in route.leg_points(leg) {
+            let s = camera.project(p);
+            assert!(s.x >= x0 - 0.5 && s.x <= x1 + 0.5 && s.y >= y0 - 0.5 && s.y <= y1 + 0.5, "leg {leg}: {s:?} outside {:?}", [x0, y0, x1, y1]);
+        }
+    }
+
+    // In 3D the storey changes and the whole route stays framed.
+    scene.set_mode(ViewMode::Oblique3d);
+    scene.frame_route();
+    scene.settle();
+    let overview = scene.camera().goal();
+    assert!(scene.show_route_leg(1));
+    scene.settle();
+    assert_eq!(scene.active_floor(), F2);
+    let rig = scene.camera().goal();
+    assert!((rig.span - overview.span).abs() < 1e-3 && (rig.azimuth - overview.azimuth).abs() < 1e-5, "{rig:?} vs {overview:?}");
+}

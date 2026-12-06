@@ -46,6 +46,11 @@ object Str {
     val pickDestinationOnMapPrompt = L10n("地図で目的地を選択", "Choose destination on map")
     val confirm = L10n("決定", "Confirm")
     val pickedPoint = L10n("地図上の地点", "Picked point")
+    val selectedPoint = L10n("指定した場所", "Selected point") // a spot tapped on the floor, not a place
+    val selectedPointHint = L10n("地図上でタップした地点です。", "A spot you tapped on the map.")
+    val directionsHere = L10n("ここへ案内", "Directions here")
+    val nextFloor = L10n("次のフロアへ", "Next floor") // TalkBack: a floor-change bubble on a route
+    val previousFloor = L10n("前のフロアへ", "Previous floor") // TalkBack: a floor-change bubble on a route
     val pickOffMapToast = L10n("駅構内の地点に合わせてください", "Move the pin onto the station")
     val sameEndpointsTitle = L10n("出発地と目的地が同じです", "Start and destination are the same")
     val sameEndpointsBody = L10n("出発地または目的地を変更してください。", "Choose a different start or destination to plan a route.")

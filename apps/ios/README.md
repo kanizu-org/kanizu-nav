@@ -3,7 +3,7 @@
 The Native/iOS leg of the Block 6 three-way UI shell comparison
 (Native vs Expo vs NitroUI, [ADR note](../../docs/architecture-decisions.md)).
 It is SwiftUI on top of the shared Rust core and renderer, reached through the
-`knz-ffi` C ABI (`crates/knz-ffi/include/knz_ffi.h`, ABI 2, feature `render`).
+`knz-ffi` C ABI (`crates/knz-ffi/include/knz_ffi.h`, ABI 3, feature `render`).
 It has the same screens, flows and state rules as the [Android shell](../android/README.md).
 
 What it does:
