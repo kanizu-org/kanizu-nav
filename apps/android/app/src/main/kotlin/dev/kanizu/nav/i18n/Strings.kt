@@ -112,6 +112,20 @@ object Str {
     val sheetNextHeight = L10n("高さを切り替え", "change the sheet's height") // android: TalkBack, what a tap on the grabber does
     val sheetExpand = L10n("シートを広げる", "Expand sheet") // android: TalkBack action
     val sheetCollapse = L10n("シートを縮める", "Collapse sheet") // android: TalkBack action
+    val categoriesHeader = L10n("施設をさがす", "Browse places")
+    val searchResults = L10n("検索結果", "Search results")
+    val filterThisFloor = L10n("このフロア", "This floor")
+    val filterAccessible = L10n("多目的", "Accessible")
+    val filterAll = L10n("すべて", "All")
+    val filterPaid = L10n("改札内", "Inside gates")
+    val filterFree = L10n("改札外", "Outside gates")
+    val noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters")
+    val resetFilters = L10n("条件をリセット", "Reset filters")
+
+    fun resultCount(count: Int, lang: Lang): String = when (lang) {
+        Lang.Ja -> "${count}件"
+        Lang.En -> if (count == 1) "1 place" else "$count places"
+    }
 }
 
 /** Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them. */

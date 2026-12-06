@@ -2,6 +2,7 @@ package dev.kanizu.nav.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,12 +38,14 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
@@ -51,7 +54,9 @@ import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
 import dev.kanizu.nav.state.Format
+import dev.kanizu.nav.state.PaidFilter
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.ResultFilter
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.RouteProfile
 
@@ -81,14 +86,222 @@ private fun BilingualTitle(name: L10n, lang: Lang, closeLabel: String? = null, o
 }
 
 @Composable
-fun BrowseContent(station: PackageInfo?, here: String?, lang: Lang) {
-    SheetContent(SnSpace.s2) {
-        BilingualTitle(station?.name ?: Str.appName, lang)
-        Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
-            station?.let { Tag("${it.floors.size} ${Str.floorCountUnit.get(lang)}") }
-            here?.let { Tag("${Str.youAreHere.get(lang)} · $it", bg = SnColor.routeSoft, fg = SnColor.route) }
+fun BrowseContent(
+    station: PackageInfo?,
+    here: String?,
+    categories: List<CategoryChip>,
+    allCategories: List<CategoryChip>,
+    lang: Lang,
+    onCategory: (CategoryChip) -> Unit,
+) {
+    SheetContent(SnSpace.s3) {
+        if (categories.isNotEmpty()) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = SnSpace.s4),
+                horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
+                for (chip in categories) {
+                    Row(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(SnColor.fill)
+                            .clickable(role = Role.Button) { onCategory(chip) }
+                            .defaultMinSize(minHeight = 38.dp)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        StaNaviIcon(iconId = chip.iconId, size = 22.dp)
+                        Text(chip.label.get(lang), style = SnText.callout, color = SnColor.ink, maxLines = 1)
+                    }
+                }
+            }
         }
-        Text(Str.prototypeNote.get(lang), style = SnText.caption, color = SnColor.ink3, modifier = Modifier.padding(horizontal = SnSpace.s4))
+        Column(verticalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+            BilingualTitle(station?.name ?: Str.appName, lang)
+            Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                station?.let { Tag("${it.floors.size} ${Str.floorCountUnit.get(lang)}") }
+                here?.let { Tag("${Str.youAreHere.get(lang)} · $it", bg = SnColor.routeSoft, fg = SnColor.route) }
+            }
+            Text(Str.prototypeNote.get(lang), style = SnText.caption, color = SnColor.ink3, modifier = Modifier.padding(horizontal = SnSpace.s4))
+        }
+        if (allCategories.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                Text(
+                    Str.categoriesHeader.get(lang),
+                    style = SnText.micro,
+                    color = SnColor.ink3,
+                    modifier = Modifier.padding(horizontal = SnSpace.s4).semantics { heading() },
+                )
+                Column(
+                    Modifier
+                        .padding(horizontal = SnSpace.s4)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(SnRadius.md))
+                        .background(SnColor.fill),
+                ) {
+                    allCategories.forEachIndexed { index, chip ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) { onCategory(chip) }
+                                .defaultMinSize(minHeight = SnSpace.hit)
+                                .padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+                        ) {
+                            StaNaviIcon(iconId = chip.iconId, size = 26.dp)
+                            Text(
+                                chip.label.get(lang),
+                                style = SnText.body.copy(fontWeight = FontWeight.Medium),
+                                color = SnColor.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text("${chip.count}", style = SnText.caption, color = SnColor.ink3)
+                            SnIcon(SnIcons.chevronRight, SnColor.ink4, size = 16.sp)
+                        }
+                        if (index + 1 < allCategories.size) {
+                            HorizontalDivider(Modifier.padding(start = 26.dp + SnSpace.s3 * 2), thickness = 0.5.dp, color = SnColor.hairline)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ResultsContent(
+    phase: Phase.Results,
+    hasZones: Boolean,
+    floorName: (String?) -> String,
+    lang: Lang,
+    onFilter: (ResultFilter) -> Unit,
+    onPick: (Poi) -> Unit,
+    onClose: () -> Unit,
+) {
+    val filter = phase.filter
+    SheetContent(SnSpace.s3) {
+        Row(
+            Modifier.padding(horizontal = SnSpace.s4),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            phase.iconId?.let { iconId ->
+                StaNaviIcon(iconId = iconId, size = 30.dp, modifier = Modifier.padding(top = 2.dp))
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    phase.title.get(lang),
+                    style = SnText.title,
+                    color = SnColor.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(Str.resultCount(phase.results.size, lang), style = SnText.caption, color = SnColor.ink3)
+            }
+            CloseButton(Str.close.get(lang), onClose)
+        }
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = SnSpace.s4),
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            FilterChipPill(
+                title = Str.filterThisFloor.get(lang),
+                active = filter.thisFloor,
+                onClick = { onFilter(filter.copy(thisFloor = !filter.thisFloor)) },
+            )
+            if (phase.categoryId == "restroom") {
+                FilterChipPill(
+                    title = Str.filterAccessible.get(lang),
+                    active = filter.accessibleOnly,
+                    onClick = { onFilter(filter.copy(accessibleOnly = !filter.accessibleOnly)) },
+                )
+            }
+            if (hasZones) {
+                FilterChipPill(
+                    title = Str.filterFree.get(lang),
+                    active = filter.paid == PaidFilter.Free,
+                    onClick = { onFilter(filter.copy(paid = if (filter.paid == PaidFilter.Free) PaidFilter.All else PaidFilter.Free)) },
+                )
+                FilterChipPill(
+                    title = Str.filterPaid.get(lang),
+                    active = filter.paid == PaidFilter.Paid,
+                    onClick = { onFilter(filter.copy(paid = if (filter.paid == PaidFilter.Paid) PaidFilter.All else PaidFilter.Paid)) },
+                )
+            }
+        }
+        if (phase.results.isEmpty()) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4, vertical = SnSpace.s3),
+                verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
+                Text(
+                    (if (filter.isActive) Str.noMatchFilters else Str.noResults).get(lang),
+                    style = SnText.headline,
+                    color = SnColor.ink,
+                )
+                if (filter.isActive) {
+                    SnButton(Str.resetFilters.get(lang), ButtonKind.Soft, small = true, onClick = { onFilter(ResultFilter()) })
+                } else {
+                    Text(Str.noResultsHint.get(lang), style = SnText.callout, color = SnColor.ink3)
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxWidth()) {
+                phase.results.forEachIndexed { index, poi ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(role = Role.Button) { onPick(poi) }
+                            .minimumInteractiveComponentSize()
+                            .padding(horizontal = SnSpace.s4, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+                    ) {
+                        StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 28.dp)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                poi.name.get(lang),
+                                style = SnText.body.copy(fontWeight = FontWeight.Medium),
+                                color = SnColor.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                listOfNotNull(categoryLabel(poi.category).get(lang), poi.name.other(lang)).joinToString(" · "),
+                                style = SnText.caption,
+                                color = SnColor.ink3,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Tag(floorName(poi.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
+                    }
+                    if (index + 1 < phase.results.size) {
+                        HorizontalDivider(Modifier.padding(start = 28.dp + SnSpace.s3 + SnSpace.s4), thickness = 0.5.dp, color = SnColor.hairline)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterChipPill(title: String, active: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .clip(CircleShape)
+            .background(if (active) SnColor.brand else SnColor.fill)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { selected = active }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(title, style = SnText.caption, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1)
     }
 }
 
@@ -96,7 +309,12 @@ fun BrowseContent(station: PackageInfo?, here: String?, lang: Lang) {
 fun DetailContent(poi: Poi, floorName: String, lang: Lang, onClose: () -> Unit, onDirections: () -> Unit, onStartHere: () -> Unit) {
     SheetContent(SnSpace.s3) {
         BilingualTitle(poi.name, lang, Str.close.get(lang), onClose)
-        Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+        Row(
+            Modifier.padding(horizontal = SnSpace.s4),
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 22.dp)
             Tag(floorName, bg = SnColor.ink, fg = SnColor.onAccent)
             Tag(categoryLabel(poi.category).get(lang))
             if (poi.stepFreeReachable) Tag("♿ " + Str.stepFreeAccess.get(lang), bg = SnColor.stepfreeSoft, fg = SnColor.stepfreeInk, modifier = Modifier.weight(1f, fill = false))

@@ -66,12 +66,13 @@ import kotlin.math.roundToInt
 
 /** Which sheet the phase shows; the detents follow it. */
 enum class SheetKind {
-    Browse, Search, Detail, Preview, Navigating;
+    Browse, Search, Results, Detail, Preview, Navigating;
 
     companion object {
         fun of(phase: Phase): SheetKind = when (phase) {
             Phase.Browse -> Browse
             is Phase.Search -> Search
+            is Phase.Results -> Results
             is Phase.Detail, is Phase.Designated -> Detail
             is Phase.Preview, is Phase.PickOnMap -> Preview
             is Phase.Navigating -> Navigating
@@ -270,6 +271,7 @@ fun StationSheet(kind: SheetKind, state: SheetState, lang: Lang, modifier: Modif
                 val heights = when (kind) {
                     SheetKind.Browse -> listOf(fixed(SnSheet.browse), medium)
                     SheetKind.Search -> listOf(large)
+                    SheetKind.Results -> listOf(medium, large)
                     SheetKind.Detail -> listOf(fixed(SnSheet.detail), medium, large)
                     SheetKind.Preview -> listOf(medium, large)
                     SheetKind.Navigating -> listOf(fixed(SnSheet.navigating), medium)

@@ -6,6 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::normalize::normalize;
+use crate::package::manifest::L10n;
+use crate::package::poi::{Poi, PoiTable};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PoiCategory {
@@ -210,6 +214,305 @@ pub const WHEELCHAIR_SYNONYMS: &[&str] = &["バリアフリー", "車いす", "�
 /// Extra vocabulary for wheelchair-accessible restrooms specifically.
 pub const ACCESSIBLE_RESTROOM_SYNONYMS: &[&str] = &["多目的トイレ", "多機能トイレ", "だれでもトイレ", "accessible restroom", "accessible toilet"];
 
+/// The 9 station quick-chips shown at the top of the station browse sheet, in
+/// canonical display order. Shells show only chips with `count > 0` in the
+/// active package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickChip {
+    Restroom,
+    Locker,
+    TicketOffice,
+    Atm,
+    ReservedSeat,
+    SouvenirBento,
+    Convenience,
+    Cafe,
+    Takeout,
+}
+
+impl QuickChip {
+    pub const ALL: [Self; 9] =
+        [Self::Restroom, Self::Locker, Self::TicketOffice, Self::Atm, Self::ReservedSeat, Self::SouvenirBento, Self::Convenience, Self::Cafe, Self::Takeout];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Restroom => "restroom",
+            Self::Locker => "locker",
+            Self::TicketOffice => "ticket_office",
+            Self::Atm => "atm",
+            Self::ReservedSeat => "reserved_seat",
+            Self::SouvenirBento => "souvenir_bento",
+            Self::Convenience => "convenience",
+            Self::Cafe => "cafe",
+            Self::Takeout => "takeout",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let lower = text.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|chip| chip.id() == lower)
+    }
+
+    /// `(ja, en)` display label for the quick-chip.
+    pub fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Restroom => ("トイレ", "Restrooms"),
+            Self::Locker => ("コインロッカー", "Coin Lockers"),
+            Self::TicketOffice => ("きっぷうりば", "Ticket Office"),
+            Self::Atm => ("ATM", "ATM"),
+            Self::ReservedSeat => ("指定席うりば", "Reserved Seats"),
+            Self::SouvenirBento => ("お土産・弁当", "Souvenirs & Bento"),
+            Self::Convenience => ("コンビニ", "Convenience"),
+            Self::Cafe => ("カフェ", "Cafe"),
+            Self::Takeout => ("テイクアウト", "Takeout"),
+        }
+    }
+
+    /// Canonical Sta.Navi icon identifier (matches `assets/icons/stanavi/poi/poi_default_<id>.svg`).
+    pub fn icon_id(self) -> &'static str {
+        match self {
+            Self::Restroom => "toilet",
+            Self::Locker => "locker",
+            Self::TicketOffice => "ticket",
+            Self::Atm => "atm",
+            Self::ReservedSeat => "ticket",
+            Self::SouvenirBento | Self::Convenience | Self::Cafe | Self::Takeout => "shop",
+        }
+    }
+
+    /// Normalised substring needles for keyword-gated quick-chips.
+    /// Every needle must already satisfy `needle == normalize(needle)`.
+    pub fn needles(self) -> &'static [&'static str] {
+        match self {
+            Self::Restroom | Self::Locker | Self::TicketOffice | Self::Atm => &[],
+            Self::ReservedSeat => &["reserved", "reservedseat", "指定席", "していせき"],
+            Self::SouvenirBento => &["souvenir", "gift", "bento", "lunchbox", "土産", "みやげ", "弁当", "べんとう", "駅弁", "えきべん", "銘菓", "めいか"],
+            Self::Convenience => &["convenience", "kiosk", "cvs", "こんびに", "売店", "ばいてん"],
+            Self::Cafe => &["cafe", "coffee", "espresso", "teahouse", "かふぇ", "こひ", "珈琲", "喫茶", "きっさ"],
+            Self::Takeout => &[
+                "takeout",
+                "takeaway",
+                "bakery",
+                "deli",
+                "sandwich",
+                "onigiri",
+                "ていくあうと",
+                "持ち帰り",
+                "もちかえり",
+                "ぱんや",
+                "ぱん屋",
+                "ぱん工房",
+                "べかり",
+                "おにぎり",
+                "おむすび",
+                "惣菜",
+                "そうざい",
+                "でり",
+            ],
+        }
+    }
+
+    /// True when `poi` belongs to this quick-chip. Used both to count chips in
+    /// `search.categories` and to filter results in `search.query`, so counts
+    /// and query hits always agree.
+    pub fn matches(self, poi: &Poi) -> bool {
+        match self {
+            Self::Restroom => poi.category == PoiCategory::Restroom,
+            Self::Locker => poi.category == PoiCategory::Locker,
+            Self::TicketOffice => poi.category == PoiCategory::Ticketing,
+            Self::Atm => poi.category == PoiCategory::Atm,
+            Self::ReservedSeat => (poi.category == PoiCategory::Ticketing || poi.category_raw.contains("reserved")) && poi_has_any(poi, self.needles()),
+            Self::SouvenirBento => {
+                matches!(poi.category, PoiCategory::Shop | PoiCategory::Food | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles())
+            }
+            Self::Convenience => matches!(poi.category, PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles()),
+            Self::Cafe => {
+                matches!(poi.category, PoiCategory::Food | PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles())
+            }
+            Self::Takeout => {
+                matches!(poi.category, PoiCategory::Food | PoiCategory::Shop | PoiCategory::Room | PoiCategory::Other) && poi_has_any(poi, self.needles())
+            }
+        }
+    }
+}
+
+/// Checks whether any normalised text field of `poi` contains one of `needles`
+/// (which must already be in [`normalize`]d form).
+fn poi_has_any(poi: &Poi, needles: &[&str]) -> bool {
+    let check = |raw: &str| {
+        if raw.is_empty() {
+            return false;
+        }
+        let norm = normalize(raw);
+        needles.iter().any(|needle| norm.contains(needle))
+    };
+    check(&poi.category_raw)
+        || poi.icon_id.as_deref().is_some_and(check)
+        || check(&poi.name.ja)
+        || (poi.name.en != poi.name.ja && check(&poi.name.en))
+        || poi.kind.as_ref().is_some_and(|k| check(&k.ja) || (k.en != k.ja && check(&k.en)))
+        || poi.keywords.iter().any(|k| check(k))
+}
+
+/// Maps a raw IMDF / Sta.Navi category or icon string to its canonical Sta.Navi
+/// icon stem (`assets/icons/stanavi/{poi/poi_default_,floor_access/map_floor_access_}<id>.svg`),
+/// aligned with Kanizu's `Icon::of` mapping.
+pub fn stanavi_icon_of_raw(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower == "vendingmachine.trainticket" {
+        return Some("ticket");
+    }
+    let direct = match lower.as_str() {
+        "info" => Some("information"),
+        "male" | "female" | "multipurpose" | "wc" => Some("toilet"),
+        "ticket" | "ticket_office" | "reserved_seat" | "mv" => Some("ticket"),
+        "baby" => Some("baby"),
+        "smoking" => Some("smoking"),
+        "coin_locker" => Some("locker"),
+        "police_aed" | "kouban" => Some("police"),
+        "wr" | "waiting_room" => Some("waiting_room"),
+        "bt" => Some("bus"),
+        "gt" | "ticket_gate" => Some("gate"),
+        "hospital" | "clinic" => Some("clinic"),
+        "exchange" => Some("atm"),
+        "lost" => Some("lost"),
+        "elevator_up" => Some("elevator_up"),
+        "elevator_down" => Some("elevator_down"),
+        "escalator_up" | "escalator_down" => Some("escalator"),
+        "stairs_up" | "stairs_down" | "stair" => Some("stair"),
+        _ => None,
+    };
+    if direct.is_some() {
+        return direct;
+    }
+    let base = lower.split('.').next().unwrap_or(lower.as_str());
+    match base {
+        "restroom" | "restrooms" | "toilet" | "toilets" => Some("toilet"),
+        "information" | "informationdesk" | "concierge" | "guestservices" => Some("information"),
+        "atm" | "bank" | "cashmachine" | "moneyexchange" | "changemachine" => Some("atm"),
+        "coinlocker" | "lockers" | "locker" | "baggagestorage" | "storage" => Some("locker"),
+        "ticketing" | "ticketmachine" | "ticketoffice" => Some("ticket"),
+        "babychanging" | "nursery" | "mothersroom" | "nursingroom" | "nursing" | "babyroom" => Some("baby"),
+        "smokingarea" => Some("smoking"),
+        "aed" | "defibrillator" | "firstaid" | "first_aid" => Some("aed"),
+        "taxi" | "taxistand" | "carrental" | "rentacar" => Some("taxi"),
+        "bus" | "busstop" | "bus_stop" | "shuttle" => Some("bus"),
+        "parking" | "parkingspace" | "parkandride" => Some("parking"),
+        "wifi" => Some("wifi"),
+        "lostandfound" => Some("lost"),
+        "police" | "security" => Some("police"),
+        "waitingroom" | "seating" | "lounge" => Some("waiting_room"),
+        "powerchargingstation" | "charging" | "battery" => Some("battery"),
+        "gate" | "ticketgate" | "faregate" | "fare_gate" => Some("gate"),
+        "shop" | "store" | "retail" | "food" | "restaurant" | "cafe" | "foodservice" => Some("shop"),
+        "beacon" => Some("beacon"),
+        "clinic" | "hospital" | "medical" => Some("clinic"),
+        "elevator" | "lift" => Some("elevator"),
+        "escalator" | "movingwalkway" => Some("escalator"),
+        "stairs" | "steps" | "stairway" => Some("stair"),
+        "ramp" | "slope" => Some("slope"),
+        _ => None,
+    }
+}
+
+/// Canonical Sta.Navi icon stem for a closed [`PoiCategory`].
+pub fn stanavi_icon_of_category(category: PoiCategory) -> &'static str {
+    match category {
+        PoiCategory::Restroom => "toilet",
+        PoiCategory::Locker => "locker",
+        PoiCategory::Elevator => "elevator",
+        PoiCategory::Escalator => "escalator",
+        PoiCategory::Stairs => "stair",
+        PoiCategory::Gate => "gate",
+        PoiCategory::Ticketing => "ticket",
+        PoiCategory::Information => "information",
+        PoiCategory::Atm => "atm",
+        PoiCategory::Bus => "bus",
+        PoiCategory::Taxi => "taxi",
+        PoiCategory::FirstAid => "clinic",
+        PoiCategory::Aed => "aed",
+        PoiCategory::NursingRoom => "baby",
+        PoiCategory::WaitingRoom => "waiting_room",
+        PoiCategory::Food | PoiCategory::Shop | PoiCategory::Room => "shop",
+        PoiCategory::Platform | PoiCategory::Exit | PoiCategory::Walkway | PoiCategory::Other => "other",
+    }
+}
+
+/// Canonical Sta.Navi icon stem for a [`Poi`], checking its raw category and
+/// authored `icon_id` before falling back to its normalised [`PoiCategory`].
+pub fn stanavi_icon_of_poi(poi: &Poi) -> &'static str {
+    stanavi_icon_of_raw(&poi.category_raw)
+        .or_else(|| poi.icon_id.as_deref().and_then(stanavi_icon_of_raw))
+        .unwrap_or_else(|| stanavi_icon_of_category(poi.category))
+}
+
+/// One chip or category entry returned by `search.categories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CategoryChip {
+    pub id: &'static str,
+    pub label: L10n,
+    pub icon_id: &'static str,
+    pub count: u32,
+}
+
+/// Ordered quick-chips, full browseable categories, and zone availability for
+/// a loaded package (`search.categories`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CategoriesSummary {
+    pub chips: Vec<CategoryChip>,
+    pub categories: Vec<CategoryChip>,
+    pub has_zones: bool,
+}
+
+/// Additional station categories listed below the 9 quick-chips in the full
+/// browseable category list (no duplicates with `QuickChip`).
+const EXTRA_CATEGORIES: [PoiCategory; 13] = [
+    PoiCategory::Elevator,
+    PoiCategory::Gate,
+    PoiCategory::Platform,
+    PoiCategory::Exit,
+    PoiCategory::Information,
+    PoiCategory::NursingRoom,
+    PoiCategory::WaitingRoom,
+    PoiCategory::FirstAid,
+    PoiCategory::Aed,
+    PoiCategory::Bus,
+    PoiCategory::Taxi,
+    PoiCategory::Food,
+    PoiCategory::Shop,
+];
+
+/// Computes exact visible (non-hidden) POI counts for the 9 station quick-chips
+/// and the full ordered category list, plus whether the package defines fare zones.
+pub fn summarize_categories(pois: &PoiTable) -> CategoriesSummary {
+    let chips: Vec<CategoryChip> = QuickChip::ALL
+        .into_iter()
+        .map(|chip| {
+            let (ja, en) = chip.label();
+            let count = pois.all().iter().filter(|p| !p.hidden && chip.matches(p)).count();
+            CategoryChip { id: chip.id(), label: L10n::new(ja, en), icon_id: chip.icon_id(), count: u32::try_from(count).unwrap_or(u32::MAX) }
+        })
+        .collect();
+
+    let mut categories = chips.clone();
+    for category in EXTRA_CATEGORIES {
+        let (ja, en) = category.label();
+        let count = pois.all().iter().filter(|p| !p.hidden && p.category == category).count();
+        categories.push(CategoryChip {
+            id: category.as_str(),
+            label: L10n::new(ja, en),
+            icon_id: stanavi_icon_of_category(category),
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+        });
+    }
+
+    CategoriesSummary { chips, categories, has_zones: pois.has_zones() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +563,58 @@ mod tests {
         for category in PoiCategory::ALL {
             assert_eq!(PoiCategory::parse(category.as_str()), Some(category));
         }
+    }
+
+    #[test]
+    fn quick_chip_needles_are_all_normalized() {
+        for chip in QuickChip::ALL {
+            for &needle in chip.needles() {
+                assert!(!needle.is_empty(), "empty needle in {:?}", chip);
+                assert_eq!(needle, normalize(needle), "unnormalized needle {needle:?} in {:?}", chip);
+            }
+        }
+    }
+
+    #[test]
+    fn quick_chip_katakana_and_false_positive_guards() {
+        let make_poi = |ja: &str, en: &str| Poi {
+            id: "poi-test".to_owned(),
+            name: L10n::new(ja, en),
+            category: PoiCategory::Shop,
+            category_raw: "shop".to_owned(),
+            kind: None,
+            icon_id: None,
+            keywords: Vec::new(),
+            level: 0,
+            xyz: [0.0; 3],
+            lon_lat: None,
+            node: 0,
+            unit_id: None,
+            edge: None,
+            offset_t: None,
+            zone: 0,
+            accessible: false,
+            step_free_reachable: true,
+            hidden: false,
+            priority: 1.0,
+        };
+
+        let coffee_stand = make_poi("コーヒースタンド", "コーヒースタンド");
+        assert!(QuickChip::Cafe.matches(&coffee_stand), "katakana-only コーヒースタンド should match Cafe");
+
+        let tea_house = make_poi("ティーハウス", "Tea House");
+        assert!(QuickChip::Cafe.matches(&tea_house), "Tea House should match Cafe");
+
+        let bakery = make_poi("ベーカリーさくら", "ベーカリーさくら");
+        assert!(QuickChip::Takeout.matches(&bakery), "katakana-only ベーカリーさくら should match Takeout");
+
+        let japan_shop = make_poi("ジャパンショップ", "Japan Shop");
+        assert!(!QuickChip::Takeout.matches(&japan_shop), "ジャパンショップ must NOT false-match Takeout");
+    }
+
+    #[test]
+    fn stanavi_icon_of_raw_maps_mv_to_ticket() {
+        assert_eq!(stanavi_icon_of_raw("mv"), Some("ticket"));
+        assert_eq!(stanavi_icon_of_raw("MV"), Some("ticket"));
     }
 }

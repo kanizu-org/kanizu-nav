@@ -1,9 +1,12 @@
 package dev.kanizu.nav.state
 
+import dev.kanizu.nav.core.CategoriesResult
+import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.Estimate
 import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
+import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.PickResult
@@ -22,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -102,6 +106,20 @@ sealed interface SearchPurpose {
     data class PickEndpoint(val slot: RouteEndpointSlot, val returnTo: Phase.Preview) : SearchPurpose
 }
 
+enum class PaidFilter(val wire: String) {
+    All("all"),
+    Free("free"),
+    Paid("paid"),
+}
+
+data class ResultFilter(
+    val thisFloor: Boolean = false,
+    val paid: PaidFilter = PaidFilter.All,
+    val accessibleOnly: Boolean = false,
+) {
+    val isActive: Boolean get() = thisFloor || paid != PaidFilter.All || accessibleOnly
+}
+
 /** Where the traveller is in the app's flow; each phase owns the bottom sheet. */
 sealed interface Phase {
     data object Browse : Phase
@@ -110,6 +128,16 @@ sealed interface Phase {
         val query: String,
         val results: List<Poi>,
         val purpose: SearchPurpose = SearchPurpose.Browse,
+    ) : Phase
+
+    /** Active category or submitted keyword results shown on the map and in the results sheet. */
+    data class Results(
+        val title: L10n,
+        val categoryId: String? = null,
+        val iconId: String? = null,
+        val query: String? = null,
+        val results: List<Poi> = emptyList(),
+        val filter: ResultFilter = ResultFilter(),
     ) : Phase
 
     data class Detail(val poi: Poi) : Phase
@@ -153,6 +181,12 @@ data class UiState(
     val lang: Lang = Lang.Ja,
     val station: PackageInfo? = null,
     val pois: List<Poi> = emptyList(),
+    /** Data-driven quick-chips with `count > 0` in the active package. */
+    val categories: List<CategoryChip> = emptyList(),
+    /** Full category list with `count > 0` in the active package. */
+    val allCategories: List<CategoryChip> = emptyList(),
+    /** True when the active package has paid/free fare zones. */
+    val hasZones: Boolean = false,
     val phase: Phase = Phase.Browse,
     /** The traveller's position as the session last reported it. */
     val here: Estimate? = null,
@@ -202,6 +236,10 @@ class StationController(
     private var threeD = false
     /** The markers last handed to the map. */
     private var sentMarkers: List<MapMarker> = emptyList()
+    /** The result-set POI IDs last handed to `map.set_result_set`. */
+    private var sentResultSet: List<String> = emptyList()
+    /** One-level back stack: the result set a [Phase.Detail] sheet was opened from. */
+    private var returnToResults: Phase.Results? = null
 
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
@@ -211,10 +249,14 @@ class StationController(
     fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
         val visible = pois.filter { !it.hidden }
         val home = visible.firstOrNull { it.category == "exit" } ?: visible.firstOrNull()
+        val summary = runCatching { decode<CategoriesResult>(session.call("search.categories", "")) }.getOrNull()
         _state.value = UiState(
             lang = lang,
             station = info,
             pois = visible,
+            categories = summary?.chips?.filter { it.count > 0 }.orEmpty(),
+            allCategories = summary?.categories?.filter { it.count > 0 }.orEmpty(),
+            hasZones = summary?.hasZones ?: false,
             homePoiId = home?.poiId,
             preferIndoor = state.value.preferIndoor,
             autoWalk = state.value.autoWalk,
@@ -222,6 +264,8 @@ class StationController(
         )
         threeD = false
         sentMarkers = emptyList()
+        sentResultSet = emptyList()
+        returnToResults = null
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
     }
 
@@ -236,9 +280,96 @@ class StationController(
             showStationPlan()
         }
         if (state.value.phase is Phase.Detail) clearSelection()
+        returnToResults = null
         val s = state.value
         _state.update { it.copy(phase = Phase.Search("", s.pois.sortedBy { p -> p.name.get(s.lang) }, SearchPurpose.Browse)) }
         syncMarkers()
+        syncResultSet()
+    }
+
+    /** Opens a station category / quick-chip in result-set mode, pinning matching places on the map. */
+    fun openCategory(chip: CategoryChip) {
+        if (state.value.phase is Phase.Preview) {
+            clearRoute()
+            showStationPlan()
+        }
+        if (state.value.phase is Phase.Detail) clearSelection()
+        returnToResults = null
+        val filter = ResultFilter()
+        val hits = queryResultSet(categoryId = chip.id, query = null, filter = filter, activeLevelId = null)
+        _state.update {
+            it.copy(
+                phase = Phase.Results(
+                    title = chip.label,
+                    categoryId = chip.id,
+                    iconId = chip.iconId,
+                    query = null,
+                    results = hits,
+                    filter = filter,
+                ),
+            )
+        }
+        syncMarkers()
+        syncResultSet()
+    }
+
+    /** Submits the current browse search text into result-set mode so matching places appear as pins on the map. */
+    fun submitSearch() {
+        val current = state.value.phase as? Phase.Search ?: return
+        if (current.purpose !is SearchPurpose.Browse || current.query.isBlank()) return
+        returnToResults = null
+        val filter = ResultFilter()
+        val hits = queryResultSet(categoryId = null, query = current.query, filter = filter, activeLevelId = null)
+        _state.update {
+            it.copy(
+                phase = Phase.Results(
+                    title = L10n(current.query, current.query),
+                    categoryId = null,
+                    iconId = null,
+                    query = current.query,
+                    results = hits,
+                    filter = filter,
+                ),
+            )
+        }
+        syncMarkers()
+        syncResultSet()
+    }
+
+    /** Updates filters on the active result set, re-querying the core and refreshing map result pins. */
+    fun setResultFilter(filter: ResultFilter, activeLevelId: String? = null) {
+        val s = state.value
+        val current = s.phase as? Phase.Results ?: return
+        val effective = if (s.hasZones) filter else filter.copy(paid = PaidFilter.All)
+        val levelId = if (effective.thisFloor) activeLevelId ?: s.here?.levelId else null
+        val hits = queryResultSet(
+            categoryId = current.categoryId,
+            query = current.query,
+            filter = effective,
+            activeLevelId = levelId,
+        )
+        _state.update { it.copy(phase = current.copy(results = hits, filter = effective)) }
+        syncResultSet()
+    }
+
+    private fun queryResultSet(
+        categoryId: String?,
+        query: String?,
+        filter: ResultFilter,
+        activeLevelId: String?,
+    ): List<Poi> {
+        val s = state.value
+        val payload = buildJsonObject {
+            put("locale", s.lang.code)
+            put("limit", 200)
+            categoryId?.let { put("category", it) }
+            query?.takeIf { it.isNotBlank() }?.let { put("text", it) }
+            activeLevelId?.takeIf { it.isNotBlank() }?.let { put("level_id", it) }
+            if (s.hasZones && filter.paid != PaidFilter.All) put("paid", filter.paid.wire)
+            if (filter.accessibleOnly) put("accessible_only", true)
+        }
+        return runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }
+            .getOrDefault(emptyList())
     }
 
     /** Opens search to replace the origin or destination of the active route preview without dropping it. */
@@ -281,12 +412,20 @@ class StationController(
             applyEndpoint(pickPurpose.returnTo, pickPurpose.slot, RouteEndpoint.Place(poi))
             return
         }
+        (s.phase as? Phase.Results)?.let { returnToResults = it }
         mapCall("map.focus_poi", buildJsonObject {
             put("poi_id", poiId)
             put("select", true)
         })
         _state.update { it.copy(phase = Phase.Detail(poi)) }
         syncMarkers()
+        syncResultSet()
+    }
+
+    /** Tapping a result pin on the map opens that POI's detail sheet while keeping the result set active. */
+    fun onResultPinTap(labelId: Int, catalog: List<LabelInfo>) {
+        val poiId = catalog.getOrNull(labelId)?.poiId ?: return
+        selectPoi(poiId)
     }
 
     /** Fills the endpoint being edited with the traveller's current location (swapping cleanly if already on the other end). */
@@ -384,18 +523,30 @@ class StationController(
         }
         val poi = hit?.poiId?.let { id -> s.pois.firstOrNull { it.poiId == id } }
         val spot = if (poi == null && hit != null) pickedPoint(hit, s) else null
-        // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
-        if (spot != null) clearSelection()
-        _state.update {
-            it.copy(
-                phase = when {
-                    poi != null -> Phase.Detail(poi)
-                    spot != null -> Phase.Designated(spot)
-                    else -> Phase.Browse
-                },
-            )
+        val nextPhase: Phase = when {
+            poi != null -> {
+                (s.phase as? Phase.Results)?.let { returnToResults = it }
+                Phase.Detail(poi)
+            }
+            spot != null -> {
+                // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
+                returnToResults = null
+                clearSelection()
+                Phase.Designated(spot)
+            }
+            s.phase is Phase.Results -> s.phase
+            s.phase is Phase.Detail && returnToResults != null -> {
+                clearSelection()
+                returnToResults!!.also { returnToResults = null }
+            }
+            else -> {
+                returnToResults = null
+                Phase.Browse
+            }
         }
+        _state.update { it.copy(phase = nextPhase) }
         syncMarkers()
+        syncResultSet()
         // The selected point's sheet stands taller than the browse sheet: glide the pin clear of it,
         // or a spot tapped low on the map ends up under its own sheet.
         if (spot != null) mapCall("map.fly_to", buildJsonObject { put("east", spot.x); put("north", spot.y) })
@@ -424,13 +575,26 @@ class StationController(
                 is SearchPurpose.PickEndpoint -> _state.update { it.copy(phase = purpose.returnTo) }
             }
             is Phase.PickOnMap -> _state.update { it.copy(phase = phase.returnTo) }
+            is Phase.Results -> {
+                returnToResults = null
+                _state.update { it.copy(phase = Phase.Browse) }
+            }
             is Phase.Detail -> {
                 // The place is closed: its label and its room are no longer picked out.
                 clearSelection()
-                _state.update { it.copy(phase = Phase.Browse) }
+                val saved = returnToResults
+                if (saved != null) {
+                    returnToResults = null
+                    _state.update { it.copy(phase = saved) }
+                } else {
+                    _state.update { it.copy(phase = Phase.Browse) }
+                }
             }
             // The pin goes with its sheet (syncMarkers below).
-            is Phase.Designated -> _state.update { it.copy(phase = Phase.Browse) }
+            is Phase.Designated -> {
+                returnToResults = null
+                _state.update { it.copy(phase = Phase.Browse) }
+            }
             is Phase.Preview -> {
                 clearRoute()
                 showStationPlan()
@@ -448,6 +612,7 @@ class StationController(
             is Phase.Navigating -> endNav()
         }
         syncMarkers()
+        syncResultSet()
         return true
     }
 
@@ -491,10 +656,12 @@ class StationController(
     }
 
     private fun replanPreview(preview: Phase.Preview) {
+        returnToResults = null
         if (preview.sameEndpoints) {
             clearRoute()
             _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null)) }
             syncMarkers()
+            syncResultSet()
             return
         }
         // All profiles as previews (no guidance) for the profile switcher, then the chosen one as the active route.
@@ -504,6 +671,7 @@ class StationController(
             .mapValues { it.value!! }
         _state.update { it.copy(phase = preview.copy(options = options)) }
         showProfile(preview.profile)
+        syncResultSet()
     }
 
     private fun showProfile(profile: RouteProfile) {
@@ -592,6 +760,24 @@ class StationController(
                         put("north_m", m.northM)
                     }
                 }
+            }
+        })
+    }
+
+    private fun wantedResultSet(): List<String> = when (val phase = state.value.phase) {
+        is Phase.Results -> phase.results.map { it.poiId }
+        is Phase.Detail -> returnToResults?.results?.map { it.poiId }.orEmpty()
+        else -> emptyList()
+    }
+
+    /** Hands the map the active result-set POI IDs whenever they change. */
+    private fun syncResultSet() {
+        val wanted = wantedResultSet()
+        if (wanted == sentResultSet) return
+        sentResultSet = wanted
+        mapCall("map.set_result_set", buildJsonObject {
+            putJsonArray("poi_ids") {
+                for (id in wanted) add(id)
             }
         })
     }
@@ -735,10 +921,12 @@ class StationController(
 
     fun endNav() {
         if (state.value.phase !is Phase.Navigating) return
+        returnToResults = null
         clearRoute()
         showStationPlan()
         _state.update { it.copy(phase = Phase.Browse) }
         syncMarkers()
+        syncResultSet()
     }
 
     /**
@@ -806,6 +994,12 @@ class StationController(
             _state.update { it.copy(phase = preview.copy(leg = null)) }
         }
         mapCall("map.set_floor", buildJsonObject { put("floor", floor) })
+        val results = state.value.phase as? Phase.Results
+        if (results != null && results.filter.thisFloor) {
+            state.value.station?.floors?.getOrNull(floor)?.canonicalLevelId?.let { levelId ->
+                setResultFilter(results.filter, activeLevelId = levelId)
+            }
+        }
         syncMarkers()
     }
 

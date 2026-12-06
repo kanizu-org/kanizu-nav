@@ -14,7 +14,7 @@ export function SheetSearchBar() {
   const mode = useApp((s) => s.mode);
   const query = useApp((s) => s.query);
   const pick = useApp((s) => s.pick);
-  const { setQuery, openSearch, back } = useApp.getState();
+  const { setQuery, openSearch, submitSearch, back } = useApp.getState();
   const inputRef = useRef<HTMLInputElement>(null);
   const searching = mode === 'search';
 
@@ -67,7 +67,12 @@ export function SheetSearchBar() {
           }}
           onKeyDown={(e) => {
             if (e.key === 'Escape') back();
-            if (e.key === 'Enter') e.currentTarget.blur();
+            if (e.key === 'Enter') {
+              e.currentTarget.blur();
+              if (searching && !pick && query.trim()) {
+                submitSearch(query);
+              }
+            }
           }}
         />
         {searching && query !== '' && (

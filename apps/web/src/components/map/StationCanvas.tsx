@@ -120,6 +120,7 @@ export function StationCanvas() {
   const activeLevel = useApp((s) => s.activeLevel);
   const explode = useApp((s) => s.explode);
   const mode = useApp((s) => s.mode);
+  const returnMode = useApp((s) => s.returnMode);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
   const stepIndex = useApp((s) => s.stepIndex);
   const playing = useApp((s) => s.playing);
@@ -129,6 +130,11 @@ export function StationCanvas() {
   const positionAvailable = useApp((s) => s.positionAvailable);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const category = useApp((s) => s.category);
+  const resultQuery = useApp((s) => s.resultQuery);
+  const routeFrom = useApp((s) => s.routeFrom);
+  const routeTo = useApp((s) => s.routeTo);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const toMapPin = useApp((s) => s.toMapPin);
   const active = useActiveRoute();
   const results = useCategoryResults();
   const prevNavCam = useRef({ follow: false, navOverview: false, viewMode: '2d' as '2d' | '3d' });
@@ -362,6 +368,40 @@ export function StationCanvas() {
     }
   }, [selectedPoiId, mode, station, sceneVersion]);
 
+  // Result-set pins on the map (`map.set_result_set`): stay active while inspecting a detail opened from results.
+  useEffect(() => {
+    if (!knzRuntime.hasSession()) return;
+    const showingResults = mode === 'category' || (mode === 'detail' && returnMode === 'category');
+    knzRuntime.setResultSet(showingResults ? results.map((p) => p.id) : []);
+  }, [mode, returnMode, results, sceneVersion]);
+
+  // Web map-picked pins (`fromMapPin` / `toMapPin`) projected via `map.set_markers`.
+  useEffect(() => {
+    if (!knzRuntime.hasSession()) return;
+    const markers: import('../../wasm/types.ts').RustMarkerInput[] = [];
+    if (mode === 'route' || mode === 'nav') {
+      if (routeFrom === 'map' && fromMapPin) {
+        markers.push({
+          id: 1,
+          class: 'designated_point',
+          level_id: fromMapPin.levelId,
+          east_m: fromMapPin.x,
+          north_m: fromMapPin.y,
+        });
+      }
+      if (routeTo === 'map' && toMapPin) {
+        markers.push({
+          id: 2,
+          class: 'designated_point',
+          level_id: toMapPin.levelId,
+          east_m: toMapPin.x,
+          north_m: toMapPin.y,
+        });
+      }
+    }
+    knzRuntime.setMarkers(markers);
+  }, [mode, routeFrom, routeTo, fromMapPin, toMapPin, sceneVersion]);
+
   // Category: jump to a floor that has results and frame the station so results are visible.
   useEffect(() => {
     if (!knzRuntime.hasSession() || mode !== 'category' || !results.length) return;
@@ -383,7 +423,7 @@ export function StationCanvas() {
       knzRuntime.flyTo({ east: cx, north: cy, span_m: span });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, category, results]);
+  }, [mode, category, resultQuery, results]);
 
   // Route overview: frame the active route in Rust `KnzMap` (`map.frame_route`).
   useEffect(() => {

@@ -139,8 +139,13 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "route.clear"              —                                   → {fence}  ends the active guidance; its route
  *                                                                    leaves every map of the session
  *   "search.query"             {text?, locale?, level_id?, category?, step_free_only?,
- *                               accessible_only?, fare_zone_id?, near?, rank_by_walking?, limit?}
+ *                               accessible_only?, fare_zone_id?, paid?, near?, rank_by_walking?, limit?}
  *                              → {fence, hits: [...]}
+ *                              `category` accepts a quick-chip id, canonical category or raw alias
+ *                              (note: "cafe" maps to the keyword-gated Cafe quick-chip, not the broader "food" category).
+ *                              `paid` is "all" | "paid" | "free" (or bool); no-op when has_zones is false.
+ *   "search.categories"        —                                   → {fence, has_zones, chips: [...], categories: [...]}
+ *                              Ordered station quick-chips and full categories with {id, label: {ja, en}, icon_id, count}.
  *   "track.update"             {x, y | lon, lat, level_id?, accuracy_m?} → progress on the active guidance
  *   "track.reset"              —                                   → {}
  *
@@ -477,6 +482,11 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            back 80, result 50, saved 40) and decides between markers that meet. More than
  *                            KNZ_MAX_MARKERS, a repeated id, an unknown class, level or floor, or a value that
  *                            is not finite is refused ("invalid_request" / "unknown_level"), changing nothing.
+ *   "map.set_result_set"     {poi_ids: [...]}                      → {count, active}  replaces the active
+ *                            search/category result set; [] clears it. Matching POIs project on the marker
+ *                            channel (KNZ_LABEL_MARKER, tier KNZ_MARKER_RESULT_PIN, label_id = catalog index,
+ *                            up to KNZ_MAX_MARKERS visible per frame) while non-matching regular POI labels
+ *                            go quiet so the map highlights results.
  *   "map.route_floors"       —                                     → {floors: [{leg_index, level_id, floor_index,
  *                                                                     short_name, next_anchor?, prev_anchor?}]}
  *                            The levels the active route is walked on, in order; [] without a route. A level the

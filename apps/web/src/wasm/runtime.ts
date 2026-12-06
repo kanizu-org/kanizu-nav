@@ -3,7 +3,9 @@ import {
   FrameReader,
   initialised,
   LABEL_FLOOR_TAG,
+  LABEL_MARKER,
   LABEL_SELECTED,
+  MARKER,
   openMapWithFallback,
   PACING,
   SURFACE,
@@ -17,7 +19,7 @@ import {
   type WasmModules,
 } from '../../../../crates/knz-ffi/web/knz-web.js';
 
-export { LABEL_FLOOR_TAG, LABEL_SELECTED };
+export { LABEL_FLOOR_TAG, LABEL_MARKER, LABEL_SELECTED, MARKER };
 import type { L10n, RouteProfile, Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
 import {
@@ -33,8 +35,10 @@ import {
   type PkgInfo,
   type PkgPoi,
   type QuickPickItem,
+  type RustCategoriesResponse,
   type RustLabelCatalogEntry,
   type RustMapView,
+  type RustMarkerInput,
   type RustPickHit,
   type RustPositionResponse,
   type RustRouteOutcome,
@@ -135,6 +139,8 @@ class KnzWebRuntime {
   private padding: Padding = { top: 64, right: 68, bottom: 180, left: 0 };
   private lastViewportKey = '';
   private lastObstaclesKey = '';
+  private lastResultSetKey = '';
+  private lastMarkersKey = '';
   private reducedMotion = false;
   private suspended = false;
   private recovering = false;
@@ -467,6 +473,8 @@ class KnzWebRuntime {
       this.currentBlob = blob;
       this.lastViewportKey = '';
       this.lastObstaclesKey = '';
+      this.lastResultSetKey = '';
+      this.lastMarkersKey = '';
 
       if (this.container && !opts.deferMount) {
         this.mountCanvasInternal(result.canvas);
@@ -476,9 +484,16 @@ class KnzWebRuntime {
       const info = JSON.parse(result.pkg.infoJson()) as PkgInfo;
       const rawPois = JSON.parse(result.pkg.poisJson()) as PkgPoi[];
       const qpRes = JSON.parse(result.made.session.call('position.quick_picks', '')) as { picks?: QuickPickItem[] };
+      let categoriesRes: RustCategoriesResponse | null = null;
+      try {
+        categoriesRes = JSON.parse(result.made.session.call('search.categories', '')) as RustCategoriesResponse;
+      } catch {
+        categoriesRes = null;
+      }
       const station = buildStationFromPackage(info, rawPois, qpRes.picks ?? [], {
         source: opts.source,
         sizeBytes: blob.size,
+        categories: categoriesRes,
       });
 
       this.levelIdsByIndex = info.levels.map((l) => l.level_id);
@@ -582,6 +597,8 @@ class KnzWebRuntime {
     this.view = null;
     this.lastFrameOut = null;
     this.lastLabelCount = 0;
+    this.lastResultSetKey = '';
+    this.lastMarkersKey = '';
   }
 
   public dispose(): void {
@@ -778,6 +795,22 @@ class KnzWebRuntime {
     this.mapCall('map.clear_selection');
   }
 
+  public setResultSet(poiIds: readonly string[]): void {
+    if (!this.map) return;
+    const key = poiIds.join('\0');
+    if (key === this.lastResultSetKey) return;
+    this.lastResultSetKey = key;
+    this.mapCall('map.set_result_set', { poi_ids: poiIds });
+  }
+
+  public setMarkers(markers: readonly RustMarkerInput[]): void {
+    if (!this.map) return;
+    const key = JSON.stringify(markers);
+    if (key === this.lastMarkersKey) return;
+    this.lastMarkersKey = key;
+    this.mapCall('map.set_markers', { markers });
+  }
+
   public frameStation(): void {
     this.mapCall('map.frame_station');
   }
@@ -893,6 +926,52 @@ class KnzWebRuntime {
       });
       if (catRes && catRes.hits.length > 0) {
         return adaptSearchHits(catRes.hits, poiById);
+      }
+    }
+    return [];
+  }
+
+  public queryResultSet(
+    opts: {
+      category?: string | null;
+      text?: string | null;
+      locale: 'ja' | 'en';
+      levelId?: string | null;
+      paid?: 'paid' | 'free' | null;
+      accessibleOnly?: boolean;
+      fromNodeId?: number;
+    },
+    poiById: ReadonlyMap<string, import('../domain/types.ts').Poi>,
+  ): AdaptedSearchHit[] {
+    if (!this.session) return [];
+    const payload: Record<string, unknown> = {
+      locale: opts.locale,
+      limit: 200,
+    };
+    if (opts.category) payload.category = opts.category;
+    const trimmed = opts.text?.trim() ?? '';
+    if (trimmed) payload.text = trimmed;
+    if (opts.levelId) payload.level_id = opts.levelId;
+    if (opts.paid) payload.paid = opts.paid;
+    if (opts.accessibleOnly) payload.accessible_only = true;
+    if (opts.fromNodeId) {
+      payload.rank_by_walking = { from: { node_id: opts.fromNodeId }, profile: 'fastest' };
+    }
+    const res = this.sessionCall<RustSearchResponse>('search.query', payload);
+    if (res && res.hits.length > 0) {
+      return adaptSearchHits(res.hits, poiById);
+    }
+    if (!opts.category && trimmed) {
+      const fallbackCat = kanaFallbackCategory(trimmed);
+      if (fallbackCat) {
+        const catRes = this.sessionCall<RustSearchResponse>('search.query', {
+          ...payload,
+          text: '',
+          category: fallbackCat,
+        });
+        if (catRes && catRes.hits.length > 0) {
+          return adaptSearchHits(catRes.hits, poiById);
+        }
       }
     }
     return [];

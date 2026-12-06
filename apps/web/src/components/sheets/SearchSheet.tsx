@@ -2,6 +2,7 @@ import { ChevronRight, History, MapPin, SearchX } from 'lucide-react';
 import { useMemo } from 'react';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PictoTile, WayMark } from '../../icons/index.tsx';
+import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { useCostOf, useHasPosition } from '../../state/derived.ts';
@@ -122,15 +123,26 @@ export function SearchBody() {
       )}
       {!pick && (
         <ul className="sn-catlist" data-sheet-ignore>
-          {CATEGORY_ORDER.filter((c: CategoryId) => available.has(c)).map((c) => (
-            <li key={c}>
-              <button type="button" className="sn-catlist__item" onClick={() => openCategory(c)}>
-                <CategoryIcon category={c} size={22} />
-                <span className="flex-1 min-w-0 sn-clamp-1">{t(CATEGORY_LABEL[c])}</span>
-                <ChevronRight size={16} strokeWidth={2.2} aria-hidden className="sn-catlist__chev" />
-              </button>
-            </li>
-          ))}
+          {station.categories.length > 0
+            ? station.categories.map((c) => (
+                <li key={c.id}>
+                  <button type="button" className="sn-catlist__item" onClick={() => openCategory(c.id)}>
+                    <StaNaviIcon iconId={c.iconId} size={22} />
+                    <span className="flex-1 min-w-0 sn-clamp-1">{t(c.label)}</span>
+                    <span className="sn-sub sn-sign">{c.count}</span>
+                    <ChevronRight size={16} strokeWidth={2.2} aria-hidden className="sn-catlist__chev" />
+                  </button>
+                </li>
+              ))
+            : CATEGORY_ORDER.filter((c: CategoryId) => available.has(c)).map((c) => (
+                <li key={c}>
+                  <button type="button" className="sn-catlist__item" onClick={() => openCategory(c)}>
+                    <CategoryIcon category={c} size={22} />
+                    <span className="flex-1 min-w-0 sn-clamp-1">{t(CATEGORY_LABEL[c])}</span>
+                    <ChevronRight size={16} strokeWidth={2.2} aria-hidden className="sn-catlist__chev" />
+                  </button>
+                </li>
+              ))}
         </ul>
       )}
       {/* choosing where to start: your own places come first */}

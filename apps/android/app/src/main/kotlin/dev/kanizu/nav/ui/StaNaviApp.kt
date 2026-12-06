@@ -154,7 +154,15 @@ fun StaNaviApp(vm: StationViewModel) {
                 modifier = Modifier.fillMaxSize(),
             )
             MapOverlay(frame, catalog, lang, Modifier.fillMaxSize())
-            MarkerLayer(frame, state.markers, lang, onTap = { controller?.onMarkerTap(it) }, modifier = Modifier.fillMaxSize())
+            MarkerLayer(
+                frame = frame,
+                markers = state.markers,
+                catalog = catalog,
+                lang = lang,
+                onTap = { controller?.onMarkerTap(it) },
+                onResultPinTap = { controller?.onResultPinTap(it, catalog) },
+                modifier = Modifier.fillMaxSize(),
+            )
 
             val freeTopPx = insets.chromeBottom.coerceIn(0f, insets.size.height.toFloat())
             val freeBottomPx = (insets.size.height - navBarBottomPx).coerceAtLeast(freeTopPx)
@@ -234,9 +242,17 @@ fun StaNaviApp(vm: StationViewModel) {
             }
 
             if (pickOnMap == null) {
+                val activeLevelId = info?.floors?.getOrNull(frame?.activeFloor ?: 0)?.canonicalLevelId ?: state.here?.levelId
                 StationSheet(SheetKind.of(phase), sheet, lang) {
                     when (phase) {
-                        Phase.Browse -> BrowseContent(info, state.here?.floorShortName, lang)
+                        Phase.Browse -> BrowseContent(
+                            station = info,
+                            here = state.here?.floorShortName,
+                            categories = state.categories,
+                            allCategories = state.allCategories,
+                            lang = lang,
+                            onCategory = { controller?.openCategory(it) },
+                        )
                         is Phase.Search -> SearchContent(
                             phase = phase,
                             lang = lang,
@@ -244,10 +260,20 @@ fun StaNaviApp(vm: StationViewModel) {
                             canUseCurrentLocation = state.canUseCurrentLocation,
                             hereFloor = state.here?.floorShortName,
                             onQuery = { controller?.setQuery(it) },
+                            onSubmit = { controller?.submitSearch() },
                             onPick = { controller?.selectPoi(it.poiId) },
                             onCurrentLocation = { controller?.selectCurrentLocationForEndpoint() },
                             onPickOnMap = { controller?.beginMapPick() },
                             onCancel = { controller?.back() },
+                        )
+                        is Phase.Results -> ResultsContent(
+                            phase = phase,
+                            hasZones = state.hasZones,
+                            floorName = floorName,
+                            lang = lang,
+                            onFilter = { controller?.setResultFilter(it, activeLevelId = activeLevelId) },
+                            onPick = { controller?.selectPoi(it.poiId) },
+                            onClose = { controller?.back() },
                         )
                         is Phase.Detail -> DetailContent(
                             phase.poi,

@@ -2,12 +2,13 @@ import SwiftUI
 
 /// Which sheet the phase shows; the detents follow it.
 private enum SheetKind: Hashable {
-    case browse, search, detail, preview, navigating
+    case browse, search, results, detail, preview, navigating
 
     init?(_ phase: Phase) {
         switch phase {
         case .browse: self = .browse
         case .search: self = .search
+        case .results: self = .results
         case .detail, .designated: self = .detail
         case .preview: self = .preview
         case .pickOnMap: return nil
@@ -22,7 +23,7 @@ struct StationSheet: View {
     let store: StationStore
     @Binding var menuOpen: Bool
     @Binding var detent: PresentationDetent
-    @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 150
+    @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 196
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
     @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 200
 
@@ -64,6 +65,7 @@ struct StationSheet: View {
         switch kind {
         case .browse: return [.height(browseHeight), .medium]
         case .search: return [.large]
+        case .results: return [.medium, .large]
         case .detail: return [.height(detailHeight), .medium, .large]
         case .preview: return [.medium, .large]
         case .navigating: return [.height(navHeight), .medium]
@@ -74,6 +76,7 @@ struct StationSheet: View {
         switch kind {
         case .browse: return .height(browseHeight)
         case .search: return .large
+        case .results: return .medium
         case .detail: return .height(detailHeight)
         case .preview: return .medium
         case .navigating: return .height(navHeight)
@@ -87,10 +90,22 @@ struct StationSheet: View {
         let floorName = { (levelId: String?) -> String in
             state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
         }
+        let activeLevelId: String? = {
+            guard let floors = state.station?.floors else { return state.here?.levelId }
+            let idx = store.mapHost.frames.activeFloor
+            return floors.indices.contains(idx) ? floors[idx].canonicalLevelId : state.here?.levelId
+        }()
         switch state.phase {
         case .browse:
             ScrollView {
-                BrowseContent(station: state.station, here: state.here?.floorShortName, lang: lang)
+                BrowseContent(
+                    station: state.station,
+                    here: state.here?.floorShortName,
+                    categories: state.categories,
+                    allCategories: state.allCategories,
+                    lang: lang,
+                    onCategory: { controller?.openCategory($0) }
+                )
             }
         case .search(let query, let results, let purpose):
             SearchContent(
@@ -102,11 +117,24 @@ struct StationSheet: View {
                 canUseCurrentLocation: state.canUseCurrentLocation,
                 hereFloor: state.here?.floorShortName,
                 onQuery: { controller?.setQuery($0) },
+                onSubmit: { controller?.submitSearch() },
                 onPick: { controller?.selectPoi($0.poiId) },
                 onCurrentLocation: { controller?.selectCurrentLocationForEndpoint() },
                 onPickOnMap: { controller?.beginMapPick() },
                 onCancel: { controller?.back() }
             )
+        case .results(let resultSet):
+            ScrollView {
+                ResultsContent(
+                    resultSet: resultSet,
+                    hasZones: state.hasZones,
+                    floorName: floorName,
+                    lang: lang,
+                    onFilter: { controller?.setResultFilter($0, activeLevelId: activeLevelId) },
+                    onPick: { controller?.selectPoi($0.poiId) },
+                    onClose: { controller?.back() }
+                )
+            }
         case .detail(let poi):
             ScrollView {
                 DetailContent(
@@ -193,21 +221,258 @@ private struct BilingualTitle: View {
 private struct BrowseContent: View {
     let station: PackageInfo?
     let here: String?
+    let categories: [CategoryChip]
+    let allCategories: [CategoryChip]
     let lang: Lang
+    let onCategory: (CategoryChip) -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: SnSpace.s2) {
-            BilingualTitle(name: station?.name ?? Str.appName, lang: lang, identifier: "browse.title")
-            HStack(spacing: SnSpace.s2) {
-                if let station { Tag(text: "\(station.floors.count) \(Str.floorCountUnit.get(lang))") }
-                if let here { Tag(text: "\(Str.youAreHere.get(lang)) · \(here)", background: SnColor.routeSoft, foreground: SnColor.route) }
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            if !categories.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: SnSpace.s2) {
+                        ForEach(categories) { chip in
+                            Button { onCategory(chip) } label: {
+                                HStack(spacing: 6) {
+                                    StaNaviIcon(iconId: chip.iconId, size: 22)
+                                    Text(chip.label.get(lang))
+                                        .font(SnText.callout)
+                                        .foregroundStyle(SnColor.ink)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .frame(minHeight: 38)
+                                .background(SnColor.fill, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("browse.chip.\(chip.id)")
+                        }
+                    }
+                    .padding(.horizontal, SnSpace.s4)
+                }
+                .padding(.top, SnSpace.s3)
+            }
+
+            VStack(alignment: .leading, spacing: SnSpace.s2) {
+                BilingualTitle(name: station?.name ?? Str.appName, lang: lang, identifier: "browse.title")
+                HStack(spacing: SnSpace.s2) {
+                    if let station { Tag(text: "\(station.floors.count) \(Str.floorCountUnit.get(lang))") }
+                    if let here { Tag(text: "\(Str.youAreHere.get(lang)) · \(here)", background: SnColor.routeSoft, foreground: SnColor.route) }
+                }
+                .padding(.horizontal, SnSpace.s4)
+                Text(Str.prototypeNote.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink3)
+                    .padding(.horizontal, SnSpace.s4)
+            }
+
+            if !allCategories.isEmpty {
+                VStack(alignment: .leading, spacing: SnSpace.s2) {
+                    Text(Str.categoriesHeader.get(lang))
+                        .font(SnText.micro)
+                        .foregroundStyle(SnColor.ink3)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: 0) {
+                        ForEach(Array(allCategories.enumerated()), id: \.element.id) { index, chip in
+                            Button { onCategory(chip) } label: {
+                                HStack(spacing: SnSpace.s3) {
+                                    StaNaviIcon(iconId: chip.iconId, size: 26)
+                                    Text(chip.label.get(lang))
+                                        .font(SnText.body.weight(.medium))
+                                        .foregroundStyle(SnColor.ink)
+                                        .lineLimit(1)
+                                    Spacer(minLength: SnSpace.s2)
+                                    Text("\(chip.count)")
+                                        .font(SnText.caption)
+                                        .foregroundStyle(SnColor.ink3)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(SnColor.ink4)
+                                        .accessibilityHidden(true)
+                                }
+                                .padding(.horizontal, SnSpace.s3)
+                                .padding(.vertical, SnSpace.s2)
+                                .frame(minHeight: SnSpace.hit)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("browse.category.\(chip.id)")
+                            if index + 1 < allCategories.count {
+                                Divider().padding(.leading, 26 + SnSpace.s3 + SnSpace.s3)
+                            }
+                        }
+                    }
+                    .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                    .padding(.horizontal, SnSpace.s4)
+                }
+            }
+        }
+        .padding(.bottom, SnSpace.s4)
+    }
+}
+
+private struct ResultsContent: View {
+    let resultSet: ResultSetState
+    let hasZones: Bool
+    let floorName: (String?) -> String
+    let lang: Lang
+    let onFilter: (ResultFilter) -> Void
+    let onPick: (Poi) -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        let filter = resultSet.filter
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            HStack(alignment: .top, spacing: SnSpace.s2) {
+                if let iconId = resultSet.iconId {
+                    StaNaviIcon(iconId: iconId, size: 30)
+                        .padding(.top, 2)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(resultSet.title.get(lang))
+                        .font(SnText.title)
+                        .foregroundStyle(SnColor.ink)
+                        .lineLimit(2)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("results.title")
+                    Text(Str.resultCount(resultSet.results.count, lang))
+                        .font(SnText.caption)
+                        .foregroundStyle(SnColor.ink3)
+                }
+                Spacer(minLength: SnSpace.s2)
+                IconButton(systemName: "xmark", label: Str.close.get(lang), action: onClose)
+                    .background(SnColor.fill, in: Circle())
+                    .accessibilityIdentifier("sheet.close")
             }
             .padding(.horizontal, SnSpace.s4)
-            Text(Str.prototypeNote.get(lang))
-                .font(SnText.caption)
-                .foregroundStyle(SnColor.ink3)
+            .padding(.top, SnSpace.s4)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: SnSpace.s2) {
+                    FilterChipButton(
+                        title: Str.filterThisFloor.get(lang),
+                        active: filter.thisFloor,
+                        identifier: "results.filter.thisFloor"
+                    ) {
+                        var next = filter
+                        next.thisFloor.toggle()
+                        onFilter(next)
+                    }
+                    if resultSet.categoryId == "restroom" {
+                        FilterChipButton(
+                            title: Str.filterAccessible.get(lang),
+                            active: filter.accessibleOnly,
+                            identifier: "results.filter.accessible"
+                        ) {
+                            var next = filter
+                            next.accessibleOnly.toggle()
+                            onFilter(next)
+                        }
+                    }
+                    if hasZones {
+                        FilterChipButton(
+                            title: Str.filterFree.get(lang),
+                            active: filter.paid == .free,
+                            identifier: "results.filter.free"
+                        ) {
+                            var next = filter
+                            next.paid = filter.paid == .free ? .all : .free
+                            onFilter(next)
+                        }
+                        FilterChipButton(
+                            title: Str.filterPaid.get(lang),
+                            active: filter.paid == .paid,
+                            identifier: "results.filter.paid"
+                        ) {
+                            var next = filter
+                            next.paid = filter.paid == .paid ? .all : .paid
+                            onFilter(next)
+                        }
+                    }
+                }
                 .padding(.horizontal, SnSpace.s4)
+            }
+
+            if resultSet.results.isEmpty {
+                VStack(alignment: .leading, spacing: SnSpace.s2) {
+                    Text(filter.isActive ? Str.noMatchFilters.get(lang) : Str.noResults.get(lang))
+                        .font(SnText.headline)
+                        .foregroundStyle(SnColor.ink)
+                    if filter.isActive {
+                        SnButton(Str.resetFilters.get(lang), .soft, small: true, expand: false) {
+                            onFilter(ResultFilter())
+                        }
+                        .accessibilityIdentifier("results.resetFilters")
+                    } else {
+                        Text(Str.noResultsHint.get(lang))
+                            .font(SnText.callout)
+                            .foregroundStyle(SnColor.ink3)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, SnSpace.s4)
+                .padding(.vertical, SnSpace.s3)
+                .accessibilityIdentifier("results.empty")
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(resultSet.results.enumerated()), id: \.element.id) { index, poi in
+                        Button { onPick(poi) } label: {
+                            HStack(spacing: SnSpace.s3) {
+                                StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 28)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(poi.name.get(lang))
+                                        .font(SnText.body.weight(.medium))
+                                        .foregroundStyle(SnColor.ink)
+                                        .lineLimit(1)
+                                    let subtitle = ([categoryLabel(poi.category).get(lang)] + [poi.name.other(lang)].compactMap { $0 }).joined(separator: " · ")
+                                    Text(subtitle)
+                                        .font(SnText.caption)
+                                        .foregroundStyle(SnColor.ink3)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: SnSpace.s2)
+                                Tag(text: floorName(poi.levelId), background: SnColor.ink, foreground: SnColor.onAccent)
+                            }
+                            .padding(.horizontal, SnSpace.s4)
+                            .padding(.vertical, SnSpace.s2)
+                            .frame(minHeight: SnSpace.hit)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityIdentifier("results.item.\(poi.poiId)")
+                        if index + 1 < resultSet.results.count {
+                            Divider().padding(.leading, 28 + SnSpace.s3 + SnSpace.s4)
+                        }
+                    }
+                }
+            }
         }
+        .padding(.bottom, SnSpace.s4)
+    }
+}
+
+private struct FilterChipButton: View {
+    let title: String
+    let active: Bool
+    let identifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(SnText.caption)
+                .foregroundStyle(active ? SnColor.onAccent : SnColor.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(active ? SnColor.brand : SnColor.fill, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
     }
 }
 
@@ -223,6 +488,7 @@ private struct DetailContent: View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
             BilingualTitle(name: poi.name, lang: lang, closeLabel: Str.close.get(lang), onClose: onClose, identifier: "detail.title")
             HStack(spacing: SnSpace.s2) {
+                StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 22)
                 Tag(text: floorName, background: SnColor.ink, foreground: SnColor.onAccent)
                 Tag(text: categoryLabel(poi.category).get(lang))
                 if poi.stepFreeReachable {

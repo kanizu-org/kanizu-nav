@@ -21,8 +21,8 @@ use knz_core::routing::graph::NodeIdx;
 use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::{FarePolicy, Fence, Profile, Route, RouteError, RouteOutcome, RouteRequest};
-use knz_core::search::category::PoiCategory;
-use knz_core::search::{Near, SearchQuery};
+use knz_core::search::category::{stanavi_icon_of_poi, PoiCategory, QuickChip};
+use knz_core::search::{Near, PaidFilter, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
 use knz_core::PackageError;
 use knz_position::{EngineConfig, PositionEngine};
@@ -335,6 +335,7 @@ fn poi_json(pkg: &LoadedPackage, poi: &Poi) -> Value {
         "xyz": poi.xyz,
         "lon_lat": poi.lon_lat,
         "icon_id": poi.icon_id,
+        "stanavi_icon": stanavi_icon_of_poi(poi),
         "fare_zone_id": (!zone.is_empty()).then_some(&**zone),
         "accessible": poi.accessible,
         "step_free_reachable": poi.step_free_reachable,
@@ -480,6 +481,34 @@ struct NearIn {
     radius_m: Option<f32>,
 }
 
+/// Accepts `"all" | "paid" | "free"` (plus `"unpaid"` alias) or boolean `true`/`false`.
+#[derive(Debug, Clone, Copy, Default)]
+struct PaidIn(PaidFilter);
+
+impl<'de> Deserialize<'de> for PaidIn {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = PaidIn;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(r#""all", "paid", "free", or a boolean"#)
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(PaidIn(if v { PaidFilter::Paid } else { PaidFilter::Free }))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "" | "all" => Ok(PaidIn(PaidFilter::All)),
+                    "paid" => Ok(PaidIn(PaidFilter::Paid)),
+                    "free" | "unpaid" => Ok(PaidIn(PaidFilter::Free)),
+                    other => Err(E::unknown_variant(other, &["all", "paid", "free"])),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchCall {
@@ -489,13 +518,16 @@ struct SearchCall {
     level_id: Option<String>,
     #[serde(default)]
     exact_level: bool,
-    /// Canonical (`nursing_room`) or raw (`mothersroom`) category name.
+    /// Quick-chip id (`cafe`, `ticket_office`), canonical (`nursing_room`) or raw (`mothersroom`) category name.
     category: Option<String>,
     #[serde(default)]
     step_free_only: bool,
     #[serde(default)]
     accessible_only: bool,
     fare_zone_id: Option<String>,
+    /// `"all" | "paid" | "free"` or boolean (`true` = paid, `false` = free). No-op when the package has no zones.
+    #[serde(default)]
+    paid: PaidIn,
     near: Option<NearIn>,
     /// Rank by walking cost from a place instead of straight-line distance.
     rank_by_walking: Option<WalkingRank>,
@@ -712,9 +744,12 @@ impl Session {
         let call: SearchCall = parse(payload)?;
         let pkg = self.pkg();
         let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
-        let category = match call.category.as_deref() {
-            None => None,
-            Some(name) => Some(PoiCategory::parse(name).ok_or_else(|| ApiError::new("unknown_category", format!("unknown category {name:?}")))?),
+        let (chip, category) = match call.category.as_deref() {
+            None => (None, None),
+            Some(name) => match QuickChip::parse(name) {
+                Some(chip) => (Some(chip), None),
+                None => (None, Some(PoiCategory::parse(name).ok_or_else(|| ApiError::new("unknown_category", format!("unknown category {name:?}")))?)),
+            },
         };
         let zone = match call.fare_zone_id.as_deref() {
             None => None,
@@ -736,9 +771,11 @@ impl Session {
             level,
             level_scope: if call.exact_level { LevelScope::Exact } else { LevelScope::Floor },
             category,
+            chip,
             step_free_only: call.step_free_only,
             accessible_only: call.accessible_only,
             zone,
+            paid: call.paid.0,
             near,
             node_costs: costs.as_deref(),
             include_hidden: call.include_hidden,
@@ -759,6 +796,16 @@ impl Session {
             })
             .collect();
         Ok(json!({ "fence": self.fence_json(), "hits": hits }))
+    }
+
+    fn categories(&self) -> Value {
+        let summary = self.nav.categories();
+        json!({
+            "fence": self.fence_json(),
+            "has_zones": summary.has_zones,
+            "chips": summary.chips,
+            "categories": summary.categories,
+        })
     }
 
     fn track(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
@@ -799,6 +846,7 @@ impl Session {
     /// | `route.reroute_avoiding` | `{asset_id \| step_index, request}` | as `route.plan` |
     /// | `route.clear` | — | `{fence}`; ends the active guidance and takes its route off every map |
     /// | `search.query` | search request | `{fence, hits}` |
+    /// | `search.categories` | — | `{fence, has_zones, chips, categories}` |
     /// | `track.update` | `{x, y \| lon, lat, level_id?, accuracy_m?}` | progress along the active guidance |
     /// | `track.reset` | — | `{}` |
     /// | `position.*` | see [`crate::position::call`] | `{estimate, …}` |
@@ -839,6 +887,7 @@ impl Session {
                 json!({ "fence": self.fence_json() })
             }
             "search.query" => self.search(payload)?,
+            "search.categories" => self.categories(),
             "track.update" => self.track(payload)?,
             "track.reset" => {
                 self.tracker.reset();

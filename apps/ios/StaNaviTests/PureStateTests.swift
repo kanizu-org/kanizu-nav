@@ -143,18 +143,28 @@ final class CoreModelsTests: XCTestCase {
     }
 
     func testMarkerRecordsComeApartFromTheCatalogLabels() throws {
-        // Markers lead the records: a floor-change bubble and a pin, then a label whose catalog index is the pin's id.
+        // Markers lead the records: a floor-change bubble, a selected result pin, and a designated pin, then a catalog label.
         let records = [
             MapFrame.LabelAnchor(labelId: 2, tier: MapFrame.markerTransitionNext, flags: MapFrame.labelMarker, x: 0, y: 0),
+            MapFrame.LabelAnchor(labelId: 5, tier: MapFrame.markerResultPin, flags: MapFrame.labelMarker | MapFrame.labelSelected, x: 15, y: 25),
             MapFrame.LabelAnchor(labelId: 1, tier: MapFrame.markerDesignatedPoint, flags: MapFrame.labelMarker, x: 10, y: 20),
             MapFrame.LabelAnchor(labelId: 1, tier: 0, flags: MapFrame.labelSelected, x: 20, y: 40),
         ]
         let (labels, markers) = MapFrame.partition(records)
-        XCTAssertEqual(markers.map(\.id), [2, 1])
-        XCTAssertEqual(markers.map(\.markerClass), [MapFrame.markerTransitionNext, MapFrame.markerDesignatedPoint])
-        XCTAssertEqual(markers[1].x, 10)
-        XCTAssertEqual(markers[1].y, 20)
+        XCTAssertEqual(markers.map(\.id), [2, 5, 1])
+        XCTAssertEqual(markers.map(\.markerClass), [MapFrame.markerTransitionNext, MapFrame.markerResultPin, MapFrame.markerDesignatedPoint])
+        XCTAssertTrue(markers[1].selected)
+        XCTAssertFalse(markers[2].selected)
+        XCTAssertEqual(markers[2].x, 10)
+        XCTAssertEqual(markers[2].y, 20)
         XCTAssertEqual(labels.map(\.labelId), [1])
         XCTAssertTrue(try XCTUnwrap(labels.first).selected)
+    }
+
+    func testStaNaviIconResolvesCanonicalIdsAndFallbacks() {
+        XCTAssertEqual(StaNaviIcon.assetName(iconId: "poi_default_toilet"), "stanavi_toilet")
+        XCTAssertEqual(StaNaviIcon.assetName(iconId: "map_floor_access_elevator"), "stanavi_elevator")
+        XCTAssertEqual(StaNaviIcon.assetName(iconId: nil, category: "locker"), "stanavi_locker")
+        XCTAssertEqual(StaNaviIcon.assetName(iconId: "unknown_icon", category: nil), "stanavi_other")
     }
 }

@@ -1,6 +1,7 @@
 import type { GuidedRoute, RoutePoint, RouteStep, StepKind, Turn } from '../domain/guidance.ts';
 import {
   WALK_SPEED_MPS,
+  type CategoryChipInfo,
   type CategoryId,
   type ConnectorKind,
   type ElevatorAsset,
@@ -16,6 +17,8 @@ import type {
   PkgInfo,
   PkgPoi,
   QuickPickItem,
+  RustCategoriesResponse,
+  RustCategoryChip,
   RustRouteSuccess,
   RustSearchHit,
   RustStep,
@@ -164,6 +167,9 @@ export function emptyStation(): Station {
     lines: [],
     elevators: [],
     counts: { nodes: 0, edges: 0, pois: 0 },
+    hasZones: false,
+    quickChips: [],
+    categories: [],
     levelAlias: {},
     nodeCoords: {},
     hereNodeId: 0,
@@ -171,11 +177,24 @@ export function emptyStation(): Station {
   };
 }
 
+function adaptCategoryChips(raw: readonly RustCategoryChip[] | undefined): CategoryChipInfo[] {
+  if (!raw) return [];
+  return raw
+    .filter((c) => c.count > 0)
+    .map((c) => ({
+      id: c.id,
+      label: c.label,
+      iconId: c.icon_id,
+      count: c.count,
+      isQuick: c.is_quick,
+    }));
+}
+
 export function buildStationFromPackage(
   info: PkgInfo,
   rawPois: PkgPoi[],
   quickPicks: QuickPickItem[],
-  opts: { source: 'synthetic' | 'knznav'; sizeBytes?: number },
+  opts: { source: 'synthetic' | 'knznav'; sizeBytes?: number; categories?: RustCategoriesResponse | null },
 ): Station {
   const levelById = new Map(info.levels.map((l) => [l.level_id, l]));
   const levelAlias: Record<string, LevelId> = {};
@@ -241,6 +260,7 @@ export function buildStationFromPackage(
     const poi: Poi = {
       id: p.poi_id,
       category: mapped.category,
+      stanaviIcon: p.stanavi_icon ?? undefined,
       kind: mapped.kind,
       name: {
         ja: p.name?.ja || p.name?.en || p.poi_id,
@@ -307,6 +327,9 @@ export function buildStationFromPackage(
     lines: [],
     elevators: elevatorAssets,
     counts: info.counts,
+    hasZones: opts.categories?.has_zones ?? info.fare_zones.length > 1,
+    quickChips: adaptCategoryChips(opts.categories?.chips),
+    categories: adaptCategoryChips(opts.categories?.categories),
     levelAlias,
     nodeCoords,
     hereNodeId,

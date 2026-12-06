@@ -8,15 +8,23 @@ import SwiftUI
 struct MarkerLayer: View {
     let frames: FrameStore
     let markers: [MapMarker]
+    let catalog: [LabelInfo]
     let lang: Lang
     let onTap: (Int) -> Void
+    let onResultPinTap: (Int) -> Void
 
     var body: some View {
         let anchors = frames.frame?.markers ?? []
         ZStack(alignment: .topLeading) {
-            ForEach(anchors, id: \.id) { anchor in
-                // A frame drawn before the last set reached the map may still carry a marker since dropped.
-                if let marker = markers.first(where: { $0.id == anchor.id }) {
+            ForEach(anchors, id: \.key) { anchor in
+                if anchor.markerClass == MapFrame.markerResultPin {
+                    let info = (anchor.id >= 0 && anchor.id < catalog.count) ? catalog[anchor.id] : nil
+                    ResultPinView(info: info, selected: anchor.selected, lang: lang) {
+                        onResultPinTap(anchor.id)
+                    }
+                    .position(x: anchor.x, y: anchor.y - ResultPinView.height / 2)
+                } else if let marker = markers.first(where: { $0.id == anchor.id }) {
+                    // A frame drawn before the last set reached the map may still carry a marker since dropped.
                     switch marker.kind {
                     case .designatedPoint:
                         DesignatedPin()
@@ -31,6 +39,38 @@ struct MarkerLayer: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+/// A search/category result pin standing on its anchor (`KNZ_MARKER_RESULT_PIN`, `[y-32, y]` box).
+private struct ResultPinView: View {
+    /// Tap target height; the pin circle stands at its foot on `anchor.y`, matching core's `[y-32, y]` box.
+    static let height: CGFloat = SnSpace.hit
+    let info: LabelInfo?
+    let selected: Bool
+    let lang: Lang
+    let action: () -> Void
+
+    var body: some View {
+        let size: CGFloat = selected ? 34 : 28
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(SnColor.surface)
+                    .frame(width: size, height: size)
+                    .shadow(color: SnColor.ink.opacity(selected ? 0.28 : 0.18), radius: selected ? 4 : 2.5, y: 1.5)
+                StaNaviIcon(iconId: info?.stanaviIcon, category: info?.category, size: size - 4)
+                Circle()
+                    .stroke(selected ? SnColor.brand : SnColor.surface, lineWidth: selected ? 2.5 : 1.5)
+                    .frame(width: size, height: size)
+            }
+            .frame(minWidth: SnSpace.hit)
+            .frame(height: Self.height, alignment: .bottom)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(info?.name?.get(lang) ?? Str.searchResults.get(lang))
+        .accessibilityIdentifier("marker.resultPin.\(info?.poiId ?? String(info?.labelId ?? 0))")
     }
 }
 

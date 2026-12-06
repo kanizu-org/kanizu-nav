@@ -16,6 +16,15 @@ declare module '*knz-web.js' {
 
   export const LABEL_SELECTED: number;
   export const LABEL_FLOOR_TAG: number;
+  export const LABEL_MARKER: number;
+  export const MARKER: {
+    readonly DESIGNATED_POINT: 0;
+    readonly TRANSITION_NEXT: 1;
+    readonly TRANSITION_BACK: 2;
+    readonly RESULT_PIN: 3;
+    readonly SAVED_SPOT: 4;
+  };
+  export const ABI_VERSION: number;
 
   export type WasmBackend = 'webgpu' | 'webgl2';
   export const BACKENDS: readonly WasmBackend[];

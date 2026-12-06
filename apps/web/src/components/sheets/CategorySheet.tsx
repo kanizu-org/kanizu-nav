@@ -1,6 +1,8 @@
 import { ArrowUpDown, Check, CornerUpRight, Ellipsis, Pencil, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
+import type { CategoryId } from '../../domain/types.ts';
+import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { effectiveSort, sortsFor, useCategoryResults, useCostOf, useHasPosition } from '../../state/derived.ts';
@@ -13,24 +15,48 @@ import { PoiRow } from './PoiRow.tsx';
 
 export function CategoryHeader() {
   const { t, locale } = useT();
+  const station = useApp((s) => s.station);
   const category = useApp((s) => s.category);
+  const resultQuery = useApp((s) => s.resultQuery);
   const filters = useApp((s) => s.filters);
   const storedSort = useApp((s) => s.sort);
   const hasPosition = useHasPosition();
   const { setFilter, setSort, goHome } = useApp.getState();
   const results = useCategoryResults();
-  if (!category) return null;
+  if (!category && !resultQuery) return null;
+
+  const chipMeta =
+    category && category !== 'saved'
+      ? station.quickChips.find((c) => c.id === category) ?? station.categories.find((c) => c.id === category)
+      : undefined;
+  const heading = resultQuery
+    ? resultQuery
+    : category === 'saved'
+      ? t('mySpots')
+      : chipMeta
+        ? t(chipMeta.label)
+        : category && category in CATEGORY_LABEL
+          ? t(CATEGORY_LABEL[category as CategoryId])
+          : (category ?? '');
 
   const sorts = sortsFor(category, hasPosition);
   const sort = effectiveSort(storedSort, category, hasPosition);
   const sortLabel = { near: t('sortNear'), name: t('sortName'), vacancy: t('sortVacancy') }[sort];
-  const hasHours = category === 'food' || category === 'shop' || category === 'info';
+  const hasHours =
+    category === 'food' ||
+    category === 'shop' ||
+    category === 'info' ||
+    category === 'cafe' ||
+    category === 'convenience' ||
+    category === 'souvenir_bento' ||
+    category === 'takeout';
   const hasAccess = category === 'restroom';
 
   return (
     <div className="pb-1.5">
       <div className="flex items-center gap-2 pl-4 pr-2">
-        <h1 className="sn-h1 flex-1 sn-clamp-1">{category === 'saved' ? t('mySpots') : t(CATEGORY_LABEL[category])}</h1>
+        {chipMeta && <StaNaviIcon iconId={chipMeta.iconId} size={24} />}
+        <h1 className="sn-h1 flex-1 sn-clamp-1">{heading}</h1>
         <span className="sn-sub sn-sign" aria-live="polite">
           {countLabel(results.length, locale)}
         </span>
@@ -60,12 +86,16 @@ export function CategoryHeader() {
             {t('filterAccessible')}
           </Chip>
         )}
-        <Chip active={filters.zone === 'unpaid'} onClick={() => setFilter('zone', filters.zone === 'unpaid' ? null : 'unpaid')}>
-          {t('unpaid')}
-        </Chip>
-        <Chip active={filters.zone === 'paid'} onClick={() => setFilter('zone', filters.zone === 'paid' ? null : 'paid')}>
-          {t('paid')}
-        </Chip>
+        {station.hasZones && (
+          <>
+            <Chip active={filters.zone === 'unpaid'} onClick={() => setFilter('zone', filters.zone === 'unpaid' ? null : 'unpaid')}>
+              {t('unpaid')}
+            </Chip>
+            <Chip active={filters.zone === 'paid'} onClick={() => setFilter('zone', filters.zone === 'paid' ? null : 'paid')}>
+              {t('paid')}
+            </Chip>
+          </>
+        )}
       </div>
     </div>
   );

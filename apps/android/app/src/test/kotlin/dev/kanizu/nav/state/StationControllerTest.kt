@@ -828,4 +828,119 @@ class StationControllerTest {
         controller.back()
         assertTrue(sentMarkers().isEmpty())
     }
+
+    // ── Categories, result pins, and one-level back stack ─────────────────
+
+    private fun sentResultSet(): List<String> =
+        (map.last("map.set_result_set")!!["poi_ids"] as kotlinx.serialization.json.JsonArray).map { it.jsonPrimitive.content }
+
+    @Test
+    fun load_filters_zero_count_categories_and_reports_zones() {
+        assertEquals(listOf("cafe"), controller.state.value.categories.map { it.id })
+        assertEquals(listOf("cafe", "exit"), controller.state.value.allCategories.map { it.id })
+        assertFalse(controller.state.value.hasZones)
+
+        session.categoriesJson = """{"has_zones":true,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":2,"is_quick":true}],"categories":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":2,"is_quick":true}]}"""
+        controller.load(
+            KnzJson.decodeFromString(PACKAGE_INFO_JSON),
+            KnzJson.decodeFromString(POIS_JSON),
+            Lang.Ja,
+        )
+        assertTrue(controller.state.value.hasZones)
+        assertEquals(listOf("restroom"), controller.state.value.categories.map { it.id })
+    }
+
+    @Test
+    fun opening_category_pins_results_and_supports_one_level_back_stack() {
+        val chip = controller.state.value.categories.first()
+        controller.openCategory(chip)
+
+        val res = controller.state.value.phase as Phase.Results
+        assertEquals("cafe", res.categoryId)
+        assertEquals(listOf("poi-cafe"), res.results.map { it.poiId })
+        assertEquals("cafe", session.calls.last { it.first == "search.query" }.second!!["category"]!!.jsonPrimitive.content)
+        assertEquals(listOf("poi-cafe"), sentResultSet())
+        val resultSetCalls = map.count("map.set_result_set")
+
+        // Tapping a result opens Place Detail while keeping result pins active.
+        controller.selectPoi("poi-cafe")
+        assertEquals(Phase.Detail(cafe), controller.state.value.phase)
+        assertEquals("pins stay active while inspecting a result", resultSetCalls, map.count("map.set_result_set"))
+
+        // Closing Detail returns to the result list, keeping result pins active.
+        assertTrue(controller.back())
+        val returned = controller.state.value.phase as Phase.Results
+        assertEquals("cafe", returned.categoryId)
+        assertEquals("map.clear_selection", map.calls.last().first)
+        assertEquals("closing detail must not clear result pins", resultSetCalls, map.count("map.set_result_set"))
+
+        // Closing the result list clears map.set_result_set and returns to browse.
+        assertTrue(controller.back())
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        assertEquals(resultSetCalls + 1, map.count("map.set_result_set"))
+        assertTrue(sentResultSet().isEmpty())
+    }
+
+    @Test
+    fun submitting_search_enters_result_set_and_paid_filter_honors_has_zones() {
+        controller.openSearch()
+        controller.setQuery("cafe")
+        controller.submitSearch()
+        val submitted = controller.state.value.phase as Phase.Results
+        assertEquals("cafe", submitted.query)
+        assertEquals(listOf("poi-cafe"), sentResultSet())
+
+        // When hasZones is false, paid filter is coerced back to All and omitted from search.query.
+        controller.setResultFilter(ResultFilter(thisFloor = true, paid = PaidFilter.Paid), activeLevelId = "level-1f")
+        val filteredNoZones = controller.state.value.phase as Phase.Results
+        assertEquals(PaidFilter.All, filteredNoZones.filter.paid)
+        val lastQuery = session.calls.last { it.first == "search.query" }.second!!
+        assertEquals("level-1f", lastQuery["level_id"]!!.jsonPrimitive.content)
+        assertNull(lastQuery["paid"])
+
+        // When hasZones is true, paid filter is forwarded to search.query.
+        session.categoriesJson = """{"has_zones":true,"chips":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[]}"""
+        controller.load(
+            KnzJson.decodeFromString(PACKAGE_INFO_JSON),
+            KnzJson.decodeFromString(POIS_JSON),
+            Lang.Ja,
+        )
+        controller.openCategory(controller.state.value.categories.first())
+        controller.setResultFilter(ResultFilter(paid = PaidFilter.Free))
+        val filteredWithZones = controller.state.value.phase as Phase.Results
+        assertEquals(PaidFilter.Free, filteredWithZones.filter.paid)
+        assertEquals("free", session.calls.last { it.first == "search.query" }.second!!["paid"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun switching_floor_re_queries_results_when_this_floor_filter_is_active() {
+        val chip = controller.state.value.categories.first()
+        controller.openCategory(chip)
+
+        // Without thisFloor active, switching floors does not re-query search.query.
+        val queriesBefore = session.count("search.query")
+        controller.setFloor(0)
+        assertEquals(queriesBefore, session.count("search.query"))
+
+        // Enable thisFloor on 1F (floor index 1 -> level-1f).
+        controller.setResultFilter(ResultFilter(thisFloor = true), activeLevelId = "level-1f")
+        assertEquals("level-1f", session.calls.last { it.first == "search.query" }.second!!["level_id"]!!.jsonPrimitive.content)
+        assertEquals(listOf("poi-cafe"), sentResultSet())
+
+        // Switching to B1F (floor index 0 -> level-b1f) re-queries Results for B1F and refreshes result pins.
+        session.searchHitsJson = """{"hits":[]}"""
+        controller.setFloor(0)
+        val b1fQuery = session.calls.last { it.first == "search.query" }.second!!
+        assertEquals("level-b1f", b1fQuery["level_id"]!!.jsonPrimitive.content)
+        assertEquals("cafe", b1fQuery["category"]!!.jsonPrimitive.content)
+        assertTrue((controller.state.value.phase as Phase.Results).results.isEmpty())
+        assertTrue(sentResultSet().isEmpty())
+
+        // Switching back to 1F restores the 1F results.
+        session.searchHitsJson = null
+        controller.setFloor(1)
+        assertEquals("level-1f", session.calls.last { it.first == "search.query" }.second!!["level_id"]!!.jsonPrimitive.content)
+        assertEquals(listOf("poi-cafe"), (controller.state.value.phase as Phase.Results).results.map { it.poiId })
+        assertEquals(listOf("poi-cafe"), sentResultSet())
+    }
 }

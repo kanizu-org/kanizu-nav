@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use knz_core::routing::graph::ConnectorKind;
 use knz_scene::camera::Obstacles;
-use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, VisibleMarker, MAX_MARKERS};
+use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, VisibleMarker, MAX_MARKERS, MAX_RESULT_PINS};
 use knz_scene::testkit::{nodes, open_station, plan_route, StationOptions};
 use knz_scene::{MarkerError, Scene, SceneAssets, SceneOptions, ViewMode, Viewport};
 
@@ -234,4 +234,90 @@ fn showing_a_route_leg_pages_the_plan_to_its_storey_and_frames_it() {
     assert_eq!(scene.active_floor(), F2);
     let rig = scene.camera().goal();
     assert!((rig.span - overview.span).abs() < 1e-3 && (rig.azimuth - overview.azimuth).abs() < 1e-5, "{rig:?} vs {overview:?}");
+}
+
+#[test]
+fn result_set_emits_result_pins_quiets_other_labels_and_clears_cleanly() {
+    let mut scene = plan_scene();
+    let (baseline_labels, baseline_markers) = frame(&scene);
+    assert!(baseline_labels.len() > 2, "normal map shows multiple POI labels");
+    assert!(baseline_markers.is_empty());
+
+    // Pick two POIs on 1F to put into the active result set.
+    let f1_pois: Vec<u32> = scene
+        .assets()
+        .labels
+        .iter()
+        .filter_map(|s| match s.kind {
+            LabelKind::Poi(poi) if s.floor == F1 => Some(poi),
+            _ => None,
+        })
+        .take(2)
+        .collect();
+    assert_eq!(f1_pois.len(), 2);
+
+    assert_eq!(scene.set_result_set(&f1_pois), 2);
+    let (quiet_labels, result_markers) = frame(&scene);
+    assert!(quiet_labels.is_empty(), "non-matching regular POI labels go quiet: {quiet_labels:?}");
+    assert!(!result_markers.is_empty());
+    assert!(result_markers.iter().all(|m| m.class == MarkerClass::ResultPin));
+    for m in &result_markers {
+        let src = scene.assets().labels[m.id as usize];
+        assert!(matches!(src.kind, LabelKind::Poi(p) if f1_pois.contains(&p)));
+    }
+
+    // Clearing restores regular POI labels immediately.
+    assert_eq!(scene.set_result_set(&[]), 0);
+    let (restored_labels, restored_markers) = frame(&scene);
+    assert!(restored_markers.is_empty());
+    assert_eq!(restored_labels.len(), baseline_labels.len());
+}
+
+#[test]
+fn dense_500_pin_result_set_stays_bounded_and_within_frame_budget() {
+    use knz_scene::labels::LabelSource;
+    use knz_scene::math::vec3;
+
+    let pkg = open_station(&StationOptions::v1_2());
+    let mut assets = SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("scene assets");
+    let base_poi_count = assets.poi_ids.len() as u32;
+    let mut result_pois = Vec::with_capacity(500);
+    for i in 0..500u32 {
+        let poi_idx = base_poi_count + i;
+        let col = (i % 25) as f32;
+        let row = (i / 25) as f32;
+        assets.poi_ids.push(format!("poi-dense-{i}"));
+        assets.poi_units.push(None);
+        assets.labels.push(LabelSource {
+            kind: LabelKind::Poi(poi_idx),
+            position: vec3(-60.0 + col * 5.0, 0.0, -35.0 + row * 3.5),
+            floor: F1,
+            tier: 1,
+            priority: 3.0,
+        });
+        result_pois.push(poi_idx);
+    }
+
+    let mut scene = Scene::new(Arc::new(assets), 390, 844);
+    assert!(scene.set_active_floor(F1));
+    scene.frame_station();
+    scene.settle();
+
+    assert_eq!(scene.set_result_set(&result_pois), 500);
+
+    let mut scratch = LabelScratch::default();
+    let mut visible = Vec::new();
+    let options = LabelOptions::default();
+    // Warm up scratch buffers.
+    scene.visible_labels(&options, &mut scratch, &mut visible);
+    assert!(scratch.visible_markers().len() <= MAX_RESULT_PINS, "capped at {MAX_RESULT_PINS}");
+    assert!(!scratch.visible_markers().is_empty(), "visible pins emitted");
+    assert!(visible.is_empty(), "regular POI labels stay quiet");
+
+    let start = std::time::Instant::now();
+    for _ in 0..120 {
+        scene.visible_labels(&options, &mut scratch, &mut visible);
+    }
+    let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / 120.0;
+    assert!(avg_ms < 5.0, "500-pin result set label pass took {avg_ms:.3} ms/frame (budget < 5 ms debug)");
 }

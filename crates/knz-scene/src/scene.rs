@@ -19,8 +19,8 @@ use knz_core::package::poi::PoiIdx;
 use crate::assets::SceneAssets;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
 use crate::labels::{
-    project_labels_where, project_visible_labels_where, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, VisibleLabel,
-    MAX_MARKERS,
+    project_labels_where, project_visible_labels_where, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, ResultSet,
+    VisibleLabel, MAX_MARKERS,
 };
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
@@ -271,6 +271,7 @@ pub struct Scene {
     time_s: f64,
     reduced_motion: bool,
     markers: Vec<Marker>,
+    result_set: ResultSet,
 }
 
 /// Why [`Scene::set_markers`] turned a set of markers down.
@@ -325,6 +326,7 @@ impl Scene {
             time_s: 0.0,
             reduced_motion: false,
             markers: Vec::new(),
+            result_set: ResultSet::default(),
         };
         scene.apply_visibility_goals();
         scene.camera.set_focus_elevation(scene.active_y());
@@ -543,6 +545,19 @@ impl Scene {
     /// The host's markers, as last set.
     pub fn markers(&self) -> &[Marker] {
         &self.markers
+    }
+
+    /// Replaces the active search/category result set; an empty slice clears it.
+    /// Matching POIs project as [`MarkerClass::ResultPin`](crate::labels::MarkerClass::ResultPin)
+    /// while non-matching regular POI labels go quiet.
+    pub fn set_result_set(&mut self, pois: &[PoiIdx]) -> usize {
+        self.result_set = ResultSet::from_pois(&self.assets.labels, pois);
+        self.result_set.len()
+    }
+
+    /// The active search/category result set.
+    pub fn result_set(&self) -> &ResultSet {
+        &self.result_set
     }
 
     /// Switches to a POI's storey and centres it in the free area of the
@@ -972,6 +987,7 @@ impl Scene {
         project_visible_labels_where(
             &self.assets.labels,
             &self.markers,
+            &self.result_set,
             &camera,
             |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
             &self.slabs(),

@@ -1,8 +1,9 @@
-import { Star } from 'lucide-react';
+import { ChevronRight, Star } from 'lucide-react';
 import { useMemo } from 'react';
 import { formatWalk } from '../../domain/format.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PoiTile } from '../../icons/index.tsx';
+import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
@@ -64,11 +65,17 @@ export function HomeHeader() {
           <span>{t('mySpots')}</span>
           {savedCount > 0 && <span className="sn-chip__badge sn-sign">{savedCount}</span>}
         </Chip>
-        {CATEGORY_ORDER.filter((c) => available.has(c)).map((c) => (
-          <Chip key={c} icon={<CategoryIcon category={c} size={17} />} onClick={() => openCategory(c)}>
-            {t(CATEGORY_LABEL[c])}
-          </Chip>
-        ))}
+        {station.quickChips.length > 0
+          ? station.quickChips.map((chip) => (
+              <Chip key={chip.id} icon={<StaNaviIcon iconId={chip.iconId} size={19} />} onClick={() => openCategory(chip.id)}>
+                {t(chip.label)}
+              </Chip>
+            ))
+          : CATEGORY_ORDER.filter((c) => available.has(c)).map((c) => (
+              <Chip key={c} icon={<CategoryIcon category={c} size={17} />} onClick={() => openCategory(c)}>
+                {t(CATEGORY_LABEL[c])}
+              </Chip>
+            ))}
       </div>
 
       {platforms.length > 0 && (
@@ -131,6 +138,24 @@ export function HomeBody() {
           <PoiRow key={p.id} poi={p} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} />
         ))}
       </section>
+
+      {station.categories.length > 0 && (
+        <section className="mt-5">
+          <h2 className="sn-sec__title px-4">{t('categories')}</h2>
+          <ul className="sn-catlist" data-sheet-ignore>
+            {station.categories.map((c) => (
+              <li key={c.id}>
+                <button type="button" className="sn-catlist__item" onClick={() => openCategory(c.id)}>
+                  <StaNaviIcon iconId={c.iconId} size={22} />
+                  <span className="flex-1 min-w-0 sn-clamp-1">{t(c.label)}</span>
+                  <span className="sn-sub sn-sign">{c.count}</span>
+                  <ChevronRight size={16} strokeWidth={2.2} aria-hidden className="sn-catlist__chev" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section className="mt-5">
         <h2 className="sn-sec__title px-4">
