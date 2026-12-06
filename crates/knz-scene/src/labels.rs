@@ -18,9 +18,10 @@
 //! back. Floor tags are exempt; they are the handles of the stack itself,
 //! so where two would overlap the upper one moves clear of the lower one
 //! instead of being hidden (see `stack_floor_tags`). A tag held back while it
-//! crosses another is only ever held while the view moves: the per-frame
-//! pass remembers the last frame, so a still view settles every tag, and a
-//! held tag stays held through jitter at the edge of its crossing band.
+//! crosses another is only ever held while the view turns, tilts or zooms:
+//! the per-frame pass remembers the last frame, so a still view, or one that
+//! only slides, settles every tag, and a held tag stays held through jitter
+//! at the edge of its crossing band.
 
 use knz_core::package::poi::PoiIdx;
 use knz_core::search::category::PoiCategory;
@@ -80,11 +81,15 @@ pub struct LabelOptions {
     pub tier2_max_mpp: f32,
     /// Lift of the anchor above its floor, metres.
     pub lift_m: f32,
+    /// The one POI label left on show when its box reaches under the chrome
+    /// at the top or the bottom of the view (the viewport's padding there):
+    /// the selected one. Every other one is left out.
+    pub pinned: Option<LabelKind>,
 }
 
 impl Default for LabelOptions {
     fn default() -> Self {
-        Self { box_pt: [112.0, 26.0], tier1_max_mpp: 0.45, tier2_max_mpp: 0.2, lift_m: 1.2 }
+        Self { box_pt: [112.0, 26.0], tier1_max_mpp: 0.45, tier2_max_mpp: 0.2, lift_m: 1.2, pinned: None }
     }
 }
 
@@ -291,6 +296,9 @@ pub struct LabelScratch {
     last_tags: Vec<(usize, f32, f32)>,
     /// The sources of the floor tags held back in the last frame.
     was_held: Vec<usize>,
+    /// The last frame's bearing, tilt, span, lens, focus height and size: a
+    /// frame that keeps them all only slides the view.
+    last_view: Option<[f32; 7]>,
     sides: Sides,
 }
 
@@ -345,7 +353,15 @@ fn place(
     let mut placed = Placed { x: p.x, y: p.y, depth: p.depth, candidate: false, occluded: false };
     // A floor tag under the chrome is out of reach, so it must not push the tags above it either.
     let [x0, y0, x1, y1] = if matches!(source.kind, LabelKind::Floor(_)) { camera.free_area() } else { [0.0, 0.0, w, h] };
-    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
+    // A POI label reaching under the search bar or the sheet, both as wide as the view, is left out
+    // before it can push a neighbour off. The side padding is not chrome across the whole height (a
+    // floor rail is a short column), so labels beside it stay.
+    let [top, _, bottom, _] = camera.padding;
+    let half = options.box_pt[1] * 0.5;
+    let clear_of_chrome = !matches!(source.kind, LabelKind::Poi(_))
+        || options.pinned == Some(source.kind)
+        || ((top <= 0.0 || p.y - half >= top) && (bottom <= 0.0 || p.y + half <= h - bottom));
+    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 && clear_of_chrome {
         // A floor tag names its storey from the slab's corner and stays up while the
         // storey is on show; a POI label is only worth drawing if its subject can be seen.
         // The viewer's end of the sight line is the anchor's point on the near plane,
@@ -400,8 +416,9 @@ const HOLD_HYSTERESIS_PT: f32 = 3.0;
 /// - Pushed past one tag, a tag can land on another: it is lifted clear of
 ///   every tag below it, and held.
 ///
-/// Held tags are not drawn while the view moves; a still view draws them
-/// where they wait (see [`project_visible_labels_where`]).
+/// Held tags are not drawn while the view turns, tilts or zooms; a still
+/// view, or one that only slides, draws them where they wait (see
+/// [`project_visible_labels_where`]).
 /// - Sideways the push is full while the boxes overlap and fades out over
 ///   one box height of clear space beside them.
 fn stack_floor_tags(
@@ -548,7 +565,10 @@ pub(crate) fn project_labels_where(
 /// most important by truncating. Nothing proportional to the number of
 /// sources is allocated or returned; `scratch` keeps its buffers between
 /// frames, and remembers the last one: a floor tag held back while the view
-/// moves is settled once it stops (see `stack_floor_tags`).
+/// moves is settled once it stops (see `stack_floor_tags`). A view that only
+/// slides since the last frame (a camera following a traveller) is settled
+/// as a still one is, unless `spreading` says the storeys move apart or
+/// together this frame.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_visible_labels_where(
     sources: &[LabelSource],
@@ -557,12 +577,13 @@ pub(crate) fn project_visible_labels_where(
     occluders: &[Occluder<'_>],
     options: &LabelOptions,
     wanted: impl Fn(&LabelSource) -> bool,
+    spreading: bool,
     scratch: &mut LabelScratch,
     out: &mut Vec<VisibleLabel>,
 ) {
     out.clear();
     let max_tier = max_tier(camera, options);
-    let LabelScratch { candidates, tags, held, grid, last_tags, was_held, sides } = scratch;
+    let LabelScratch { candidates, tags, held, grid, last_tags, was_held, last_view, sides } = scratch;
     candidates.clear();
     for (i, source) in sources.iter().enumerate() {
         if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted).filter(|p| p.candidate) {
@@ -570,7 +591,10 @@ pub(crate) fn project_visible_labels_where(
         }
     }
     let floor_tags = candidates.iter().filter(|c| matches!(sources[c.0].kind, LabelKind::Floor(_))).map(|&(i, x, y, _)| (i, x, y));
-    let still = floor_tags.clone().eq(last_tags.iter().copied());
+    let rig = &camera.rig;
+    let view = [rig.azimuth, rig.tilt, rig.span, rig.lens, camera.target.y, camera.viewport[0], camera.viewport[1]];
+    let slides = last_view.replace(view) == Some(view) && !spreading;
+    let still = slides || floor_tags.clone().eq(last_tags.iter().copied());
     last_tags.clear();
     last_tags.extend(floor_tags);
     stack_floor_tags(sources, candidates, tags, held, options.box_pt, was_held, sides);
@@ -646,7 +670,7 @@ mod tests {
             let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default());
             assert_eq!(anchors.len(), sources.len());
             let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default(), |_| true, &mut scratch, &mut visible);
+            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default(), |_| true, true, &mut scratch, &mut visible);
             assert!(scratch.grid.cells.len() <= Grid::MAX_CELLS, "{viewport:?}");
             assert_eq!(visible.len(), anchors.iter().filter(|a| a.visible).count(), "{viewport:?}");
         }
@@ -690,7 +714,7 @@ mod tests {
         // Nothing overlaps it, so the far tag stays where it was.
         assert!((anchors[3].y - 400.0).abs() < 0.1, "{:?}", anchors[3]);
         let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-        project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, &mut scratch, &mut visible);
+        project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
         for v in &visible {
             let a = &anchors[v.source as usize];
             assert_eq!((v.x, v.y), (a.x, a.y));
@@ -769,7 +793,7 @@ mod tests {
         let sources: Vec<LabelSource> = (0..25).map(|f| tag(f, 0.0, -10.0 + f as f32)).collect();
         let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
         let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-        project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, &mut scratch, &mut visible);
+        project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
         assert_eq!(visible.len(), anchors.iter().filter(|a| a.visible).count());
         assert!(!visible.is_empty());
         for a in anchors.iter().filter(|a| a.visible) {
@@ -932,7 +956,7 @@ mod tests {
         let full = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
         let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
         for _ in 0..2 {
-            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, &mut scratch, &mut visible);
+            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
             let mut expected: Vec<usize> = (0..sources.len()).filter(|&i| full[i].visible).collect();
             assert!(expected.len() > 20 && expected.len() < sources.len() / 2, "{} visible", expected.len());
             expected.sort_by(|&a, &b| claim_order(&sources, a, b));
@@ -954,7 +978,7 @@ mod tests {
         let sources = |north: f32| [tag(0, 0.0, 0.0), tag(1, 0.0, north)];
         let pass = |scratch: &mut LabelScratch, north: f32| {
             let mut visible = Vec::new();
-            project_visible_labels_where(&sources(north), &cam, |_| Some(0.0), &[], &options, |_| true, scratch, &mut visible);
+            project_visible_labels_where(&sources(north), &cam, |_| Some(0.0), &[], &options, |_| true, true, scratch, &mut visible);
             visible.iter().find(|v| v.source == 1).map(|v| v.y)
         };
         // Arriving there: held back while the view moves, then one box below the lower tag once it stops.
@@ -969,5 +993,81 @@ mod tests {
         // Through the band and out the other side, it is shown where it is.
         assert_eq!(pass(&mut scratch, -1.9), None, "past the band (6 pt from its middle, the band is 4) but held: the hysteresis is 3");
         assert_eq!(pass(&mut scratch, -2.5), Some(426.0));
+    }
+
+    fn camera_at(east: f32, north: f32, span: f32) -> CameraSnapshot {
+        let mut camera = Camera::new(1000, 800);
+        camera.fly_to(Some(east), Some(north), None, Some(span), None, None);
+        camera.snap();
+        camera.snapshot(1.0)
+    }
+
+    #[test]
+    fn a_crossing_tag_is_shown_while_the_view_only_slides() {
+        // The upper storey's tag waits in the crossing band, 15 pt below the lower one's, while the view
+        // slides a point and a half a frame, as one following a traveller does, without turning, tilting
+        // or zooming. Sliding changes no tag's side of another, so none is held back once the view is
+        // known to slide: it sits one box below the lower tag, where a still view puts it.
+        let options = LabelOptions::default();
+        let sources = [tag(0, 0.0, 0.0), tag(1, 0.0, -1.5)];
+        let mut scratch = LabelScratch::default();
+        for frame in 0..120 {
+            let cam = camera_at(frame as f32 * 0.1, frame as f32 * 0.05, 80.0);
+            let mut visible = Vec::new();
+            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);
+            if frame == 0 {
+                assert!(visible.iter().all(|v| v.source != 1), "a view new to the pass is taken to move");
+                continue;
+            }
+            let lower = visible.iter().find(|v| v.source == 0).expect("the lower tag is on show");
+            let upper = visible.iter().find(|v| v.source == 1).unwrap_or_else(|| panic!("frame {frame}: the upper tag is held back"));
+            assert!((upper.y - (lower.y + 26.0)).abs() < 0.01, "frame {frame}: {upper:?} under {lower:?}");
+        }
+        // A view that zooms, or one that slides while the storeys spread, holds it back while it moves, as before.
+        for (zooms, spreading) in [(0.01, false), (0.0, true)] {
+            let mut scratch = LabelScratch::default();
+            for frame in 0..3 {
+                let cam = camera_at(frame as f32 * 0.1, 0.0, 80.0 + frame as f32 * zooms);
+                let mut visible = Vec::new();
+                project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, spreading, &mut scratch, &mut visible);
+                assert!(visible.iter().all(|v| v.source != 1), "frame {frame}: {visible:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn poi_labels_reaching_under_the_chrome_are_left_out_and_free_their_room() {
+        // 10 pt a metre on a 1000 × 800 view, a search bar covering the top 100 pt and a sheet the bottom 200.
+        let mut rig = Camera::new(1000, 800);
+        assert!(rig.set_viewport(crate::camera::Viewport::new(1000, 800).with_padding_pt(100.0, 0.0, 200.0, 0.0)));
+        rig.fly_to(Some(0.0), Some(0.0), None, Some(80.0), None, None);
+        rig.snap();
+        let cam = rig.snapshot(1.0);
+        let sources = [
+            // Its box (13 pt either side of y = 105) reaches 8 pt under the search bar.
+            source(0, 0.0, 29.5, 0, 0, 9.0),
+            // Clear of it, at y = 125, away to the side.
+            source(1, 40.0, 27.5, 0, 0, 1.0),
+            // Reaching 8 pt under the sheet, at y = 595, and clear of it at y = 575.
+            source(2, 0.0, -19.5, 0, 0, 1.0),
+            source(3, 20.0, -17.5, 0, 0, 1.0),
+            // Below the first, overlapping its box: it gives way to it only while the first is on show.
+            source(4, 2.0, 28.1, 0, 0, 1.0),
+        ];
+        let options = LabelOptions::default();
+        let shown = |options: &LabelOptions| -> Vec<bool> {
+            let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], options);
+            let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+            project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], options, |_| true, false, &mut scratch, &mut visible);
+            let flags: Vec<bool> = anchors.iter().map(|a| a.visible).collect();
+            assert_eq!(visible.len(), flags.iter().filter(|v| **v).count());
+            flags
+        };
+        assert_eq!(shown(&options), [false, true, false, true, true]);
+        // The selected POI's label stays on show wherever it is.
+        assert_eq!(shown(&LabelOptions { pinned: Some(LabelKind::Poi(0)), ..options }), [true, true, false, true, false]);
+        // Without chrome, a label half off the edge of the screen is drawn as before.
+        let edge = [source(0, 0.0, 39.5, 0, 0, 1.0), source(1, 0.0, -39.5, 0, 0, 1.0)];
+        assert!(project_labels(&edge, &camera(80.0), |_| Some(0.0), &[], &options).iter().all(|a| a.visible));
     }
 }

@@ -239,7 +239,7 @@ typedef struct KnzMap KnzMap;
 #define KNZ_VIEW_OBLIQUE_3D 1
 
 /* KnzLabelAnchor.flags */
-#define KNZ_LABEL_SELECTED 0x01  /* the POI last selected by "map.pick" / "map.focus_poi" */
+#define KNZ_LABEL_SELECTED 0x01  /* the POI last selected by "map.pick" / "map.focus_poi", until "map.clear_selection" */
 #define KNZ_LABEL_FLOOR_TAG 0x02 /* a storey's name tag, not a POI */
 
 /* KnzPositionAnchor.flags */
@@ -335,7 +335,9 @@ KnzStatus knz_map_attach_metal_layer(KnzMap *map, void *ca_metal_layer, const Kn
 KnzStatus knz_map_attach_android_window(KnzMap *map, void *a_native_window, const KnzViewport *viewport, KnzBuffer *out);
 
 /* Adopts a new size, density or padding and resizes the swapchain. The view
- * stays where it is; "map.frame_route" / "map.frame_station" re-fit it. A
+ * stays where it is, but for the station's framing (the first viewport's or
+ * "map.frame_station"'s), which follows the padding until a gesture or
+ * another camera command moves the view; "map.frame_route" re-fits a route. A
  * zero width or height parks the surface until a viewport with an area
  * arrives. Refused with "invalid_argument", changing nothing: a scale_factor
  * outside 0.05 to 64 (a NaN included), a width or height above 65536 points
@@ -365,7 +367,9 @@ void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, flo
  *
  * `labels` receives up to `labels_max` records, most important first
  * (landmarks, then by priority): a buffer smaller than the set on show keeps
- * the head of that order. The whole buffer is zeroed first; it need not be
+ * the head of that order. A POI label whose box reaches into the top or the
+ * bottom padding (a search bar, a sheet) is left out, but for the selected
+ * one; the side padding does not hide labels. The whole buffer is zeroed first; it need not be
  * aligned. `labels` may be NULL when `labels_max` is 0. A `labels_max` above
  * KNZ_MAX_LABELS is refused with "invalid_argument" and `labels` is not
  * written. Set out_frame->struct_size before the call.
@@ -392,9 +396,11 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.set_cutaway"        {mode: "cutaway" | "ghost"}           → view   storeys above the active one in 3D
  *   "map.set_explode"        {factor}                              → view   vertical spread, clamped to 1–4
  *   "map.set_reduced_motion" {reduced}                             → view   snap instead of easing; chevrons stand still
- *   "map.frame_station"      —                                     → view   fit the station into the unpadded area
+ *   "map.frame_station"      —                                     → view   fit the station into the unpadded area,
+ *                            and again whenever the padding changes until the view is moved
  *   "map.frame_route"        —                                     → {framed}  false without an active route
  *   "map.focus_poi"          {poi_id, select?}                     → {focused}  switches storey and centres the POI
+ *   "map.clear_selection"    —                                     → view   no unit highlighted, no label selected
  *   "map.fly_to"             {east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}
  *                            → view   eases the camera towards any subset of its goal: the focus point
  *                            (station metres east and north), the metres shown across the view's

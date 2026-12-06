@@ -255,7 +255,7 @@ fn without_a_surface_frames_are_skipped_and_detach_is_idempotent() {
         assert_eq!((frame.package_generation, frame.overlay_revision), (generation, 0));
         assert_eq!(frame.position.flags, 0, "no position has been fixed");
         // The host still gets its labels, to draw over a placeholder.
-        assert!(labels.len() > 3, "{} labels", labels.len());
+        assert!(labels.len() >= 3, "{} labels", labels.len());
         assert!(labels.iter().all(|l| l.x_pt.is_finite() && l.y_pt.is_finite() && (0.0..=390.0).contains(&l.x_pt) && (0.0..=844.0).contains(&l.y_pt)));
     }
     // Null handles are ignored by the calls that cannot report an error.
@@ -1208,4 +1208,134 @@ fn following_round_a_corner_turns_the_view_without_a_jump() {
             assert!(biggest < 1.0 && jerk < 0.06, "{biggest} pt in a frame, velocity change {jerk}");
         }
     }
+}
+
+/// The corners of the station's footprint on the active storey, as the map shows them now, in points.
+fn station_corners(host: &Host) -> Vec<(f32, f32)> {
+    let map = unsafe { &*host.map }.lock();
+    let scene = map.scene();
+    let (b, y) = (scene.assets().bounds, scene.assets().floors[scene.active_floor()].y);
+    let camera = scene.camera().snapshot(scene.explode());
+    [(b.min.x, b.min.z), (b.max.x, b.min.z), (b.min.x, b.max.z), (b.max.x, b.max.z)]
+        .into_iter()
+        .map(|(x, z)| {
+            let p = camera.project(knz_scene::math::vec3(x, y, z));
+            (p.x, p.y)
+        })
+        .collect()
+}
+
+/// True when every corner of the station lies inside the area `padding` (`[top, right, bottom, left]`) leaves on a 390 × 844 view.
+fn station_fits(host: &Host, [top, right, bottom, left]: [f32; 4]) -> bool {
+    station_corners(host).iter().all(|&(x, y)| x >= left - 0.5 && x <= 390.0 - right + 0.5 && y >= top - 0.5 && y <= 844.0 - bottom + 0.5)
+}
+
+fn padded(top: f32, right: f32, bottom: f32) -> KnzViewport {
+    KnzViewport { pad_top_pt: top, pad_right_pt: right, pad_bottom_pt: bottom, ..viewport(390, 844, 1.0) }
+}
+
+#[test]
+fn the_station_framing_follows_the_padding_until_the_map_is_moved() {
+    // A phone whose chrome reports its room only after the first frames: the station is framed in the
+    // bare view first, then fitted to what the search bar, the floor rail and the sheet leave.
+    let host = Host::open_without_viewport();
+    host.set_viewport(&viewport(390, 844, 1.0));
+    host.settle();
+    let room = [140.0, 64.0, 300.0, 0.0];
+    assert!(!station_fits(&host, room), "the bare framing spills under the chrome: {:?}", station_corners(&host));
+    host.set_viewport(&padded(140.0, 64.0, 300.0));
+    host.settle();
+    assert!(station_fits(&host, room), "{:?}", station_corners(&host));
+    let centre_y = |host: &Host| station_corners(host).iter().map(|c| c.1).sum::<f32>() / 4.0;
+    let above_the_sheet = centre_y(&host);
+    // A sheet changing detent, as at the end of a trip or a cancelled search, frames it again.
+    host.set_viewport(&padded(140.0, 64.0, 120.0));
+    host.settle();
+    assert!(station_fits(&host, [140.0, 64.0, 120.0, 0.0]), "{:?}", station_corners(&host));
+    assert!(centre_y(&host) > above_the_sheet + 80.0, "the station moves into the room the sheet gave back: {:?}", station_corners(&host));
+
+    // Once the user drags the map, a new padding leaves their view alone …
+    unsafe { knz_map_gesture(host.map, 195.0, 400.0, 30.0, 0.0, 1.0, 0.0, 0.0) };
+    host.settle();
+    let moved = station_corners(&host);
+    host.set_viewport(&padded(140.0, 64.0, 300.0));
+    host.settle();
+    assert_eq!(station_corners(&host), moved);
+    // … until the station is framed again, which follows the padding as before.
+    host.ok("map.frame_station", Value::Null);
+    host.set_viewport(&padded(140.0, 64.0, 120.0));
+    host.settle();
+    assert!(station_fits(&host, [140.0, 64.0, 120.0, 0.0]), "{:?}", station_corners(&host));
+    // A camera command takes the view over too.
+    for (method, payload) in [("map.fly_to", json!({ "span_m": 80.0 })), ("map.focus_poi", json!({ "poi_id": "poi-gate" }))] {
+        host.ok("map.frame_station", Value::Null);
+        host.ok(method, payload);
+        host.settle();
+        let held = station_corners(&host);
+        host.set_viewport(&padded(140.0, 64.0, 300.0));
+        host.settle();
+        assert_eq!(station_corners(&host), held, "after {method}");
+        host.set_viewport(&padded(140.0, 64.0, 120.0));
+    }
+}
+
+#[test]
+fn padding_that_arrives_before_the_first_frame_is_framed_at_once() {
+    let host = Host::open_without_viewport();
+    host.set_viewport(&viewport(390, 844, 1.0));
+    host.set_viewport(&padded(140.0, 64.0, 300.0));
+    // No glide from the bare framing: nothing was drawn before the padding came.
+    assert!(station_fits(&host, [140.0, 64.0, 300.0, 0.0]), "{:?}", station_corners(&host));
+}
+
+#[test]
+fn labels_under_the_chrome_are_not_drawn_but_the_selected_one_is() {
+    let host = Host::open_without_viewport();
+    let (top, bottom) = (140.0, 300.0);
+    host.set_viewport(&padded(top, 0.0, bottom));
+    host.ok("map.focus_poi", json!({ "poi_id": "poi-gate", "select": true }));
+    let (_, labels) = host.settle();
+    let gate_id = host.label_id("poi-gate");
+    let gate = *labels.iter().find(|l| l.label_id == gate_id).expect("the gate is labelled");
+    // Drag the gate's label half under the search bar.
+    unsafe { knz_map_gesture(host.map, 195.0, 400.0, 0.0, top - gate.y_pt, 1.0, 0.0, 0.0) };
+    let (_, labels) = host.settle();
+    let under = |l: &KnzLabelAnchor| l.y_pt - 13.0 < top || l.y_pt + 13.0 > 844.0 - bottom;
+    let shown = labels.iter().find(|l| l.label_id == gate_id).expect("the selected label stays on show");
+    assert!(under(shown) && shown.flags & KNZ_LABEL_SELECTED != 0, "{shown:?}");
+    assert!(labels.iter().filter(|l| l.label_id != gate_id && l.flags & KNZ_LABEL_FLOOR_TAG == 0).all(|l| !under(l)), "{labels:?}");
+    // Cleared, it goes the way of the others.
+    host.ok("map.clear_selection", Value::Null);
+    let (_, labels) = host.settle();
+    assert!(labels.iter().all(|l| l.flags & KNZ_LABEL_SELECTED == 0 && !under(l)), "{labels:?}");
+    // A POI with a room of its own loses its highlight too.
+    let selection = || unsafe { &*host.map }.lock().scene().selection();
+    host.ok("map.focus_poi", json!({ "poi_id": "poi-ticket-office", "select": true }));
+    assert!(selection().is_some());
+    host.ok("map.clear_selection", Value::Null);
+    assert_eq!(selection(), None);
+    assert!(host.settle().1.iter().all(|l| l.flags & KNZ_LABEL_SELECTED == 0));
+}
+
+#[test]
+fn a_tap_reaches_the_labels_the_last_frame_drew() {
+    let host = Host::open();
+    let (_, labels) = host.settle();
+    let gate = *labels.iter().find(|l| l.label_id == host.label_id("poi-gate")).expect("the gate is labelled");
+    // The view moves on before the next frame is drawn: the tap lands on the label the host shows.
+    unsafe { knz_map_gesture(host.map, 195.0, 400.0, 60.0, 0.0, 1.0, 0.0, 0.0) };
+    let hit = host.ok("map.pick", json!({ "x_pt": gate.x_pt, "y_pt": gate.y_pt }));
+    assert_eq!(hit["hit"]["poi_id"], "poi-gate", "{hit}");
+}
+
+#[test]
+fn only_a_new_size_or_an_unconfigured_swapchain_resizes() {
+    let size = (1170, 2532);
+    // Padding alone, with no surface or a configured one: nothing to do.
+    assert!(!Map::resize_due(size, size, false, false));
+    assert!(!Map::resize_due(size, size, true, true));
+    // A swapchain whose setup failed, or that was parked, is set up again even at the same size.
+    assert!(Map::resize_due(size, size, true, false));
+    assert!(Map::resize_due(size, (1170, 2400), true, true));
+    assert!(Map::resize_due(size, (1170, 2400), false, false));
 }

@@ -49,10 +49,10 @@ pub const FLY_DURATION_S: f32 = 0.65;
 pub const FOLLOW_OMEGA: f32 = 2.5;
 /// A rig value this close to its goal has arrived.
 const SETTLED: f32 = 1e-3;
-/// A followed subject further from the focus than this many spans (the
-/// smaller of the current and the goal span) is out of the spring's reach: it
-/// would glide across the station for seconds, the dot off-screen.
-const FAR_SPANS: f32 = 0.5;
+/// A followed subject this close to the edge of the area the padding leaves
+/// free, in points, or past it, is out of the spring's reach: it would glide
+/// in for seconds, the dot at the edge of the screen or off it.
+const FAR_MARGIN_PT: f32 = 24.0;
 /// A goal elevation this far from the view's, in metres, is another storey.
 const FAR_ELEVATION_M: f32 = 1.0;
 /// A pick ray falling less steeply than this (sine of its angle to the
@@ -297,6 +297,7 @@ pub struct Camera {
     padding: [f32; 4],
     /// Station footprint `[x0, n0, x1, n1]` the focus point is kept near.
     bounds: [f32; 4],
+    /// The most metres shown across the viewport's shorter side.
     max_span: f32,
     /// Centre and half-extent of the station (explode factor 1), for the clip planes.
     scene_center: Vec3,
@@ -396,8 +397,16 @@ impl Camera {
         }
     }
 
+    /// The span (metres across the viewport's height) is at most
+    /// [`max_span`](Self::max_span) across the shorter side: a portrait phone
+    /// may zoom out as far across as a landscape screen, and frame as wide a
+    /// station.
     fn clamp_span(&self, span: f32) -> f32 {
-        span.clamp(MIN_SPAN_M, self.max_span)
+        span.clamp(MIN_SPAN_M, self.widest_span())
+    }
+
+    fn widest_span(&self) -> f32 {
+        self.max_span * (self.viewport[1] / self.viewport[0]).max(1.0)
     }
 
     /// Pulls the goal focus back inside the station (plus a margin). Internal
@@ -446,7 +455,7 @@ impl Camera {
     /// Restarting a [`fly_to`](Self::fly_to) move for each fix would instead
     /// surge at the start of every one of them. A value taken over from a
     /// move under way keeps that move's speed. A subject far from the view
-    /// (more than [`FAR_SPANS`] of the span away, or on another storey) is
+    /// (at the edge of the free area or off it, or on another storey) is
     /// not chased: the next [`tick`](Self::tick) starts one eased move of the
     /// whole view, span and tilt included, that lands on it and hands over to
     /// the spring. A later `fly_to` that names one of these values hands it
@@ -474,6 +483,14 @@ impl Camera {
         let cur = self.cur.values()[field];
         for rig in [&mut self.tween.from, &mut self.tween.to, &mut self.tween.aim] {
             *rig.fields()[field] = cur;
+        }
+        if self.catch_up && !(self.chase[X] || self.chase[N]) {
+            // The subject is no longer followed, so no move is catching up with it: a later follow
+            // must be measured afresh. A bearing still followed carries on from where it is shown.
+            self.catch_up = false;
+            for (i, spring) in self.spring.fields().into_iter().enumerate().filter(|(i, _)| self.chase[*i]) {
+                *spring = self.cur.values()[i];
+            }
         }
     }
 
@@ -732,15 +749,28 @@ impl Camera {
         self.tween = Tween::at_rest(self.goal);
     }
 
-    /// The followed subject is out of the spring's reach: further than
-    /// [`FAR_SPANS`] from the focus, or on another storey.
+    /// The followed subject is out of the spring's reach: on another storey,
+    /// or, seen at the smaller of the current and the goal span, within
+    /// [`FAR_MARGIN_PT`] of the edge of the free area or past it. The area
+    /// always takes in the focus itself, where a subject the view has caught
+    /// up with sits.
     fn subject_is_far(&self) -> bool {
         if !(self.chase[X] || self.chase[N]) {
             return false;
         }
         let (cur, goal) = (&self.cur, &self.goal);
-        let distance = (goal.x - cur.x).hypot(goal.n - cur.n);
-        distance > FAR_SPANS * cur.span.min(goal.span) || (goal.y_m - cur.y_m).abs() > FAR_ELEVATION_M
+        if (goal.y_m - cur.y_m).abs() > FAR_ELEVATION_M {
+            return true;
+        }
+        let mut probe = self.clone();
+        probe.cur.span = cur.span.min(goal.span);
+        let snap = probe.snapshot(1.0);
+        let p = snap.project(vec3(goal.x, cur.y_m, -goal.n));
+        let [x0, y0, x1, y1] = snap.free_area();
+        let (mx, my) = (FAR_MARGIN_PT.min((x1 - x0) * 0.25), FAR_MARGIN_PT.min((y1 - y0) * 0.25));
+        let [cx, cy] = [self.viewport[0] * 0.5, self.viewport[1] * 0.5];
+        let inside = p.in_depth_range && p.x >= (x0 + mx).min(cx) && p.x <= (x1 - mx).max(cx) && p.y >= (y0 + my).min(cy) && p.y <= (y1 - my).max(cy);
+        !inside
     }
 
     /// One eased move of the whole view, from where it is, onto the followed
@@ -1447,7 +1477,7 @@ mod tests {
             camera.gesture(195.0, 422.0, 0.0, 0.0, MAX_ZOOM_STEP, 0.0, 0.0);
             assert_eq!(camera.rig().span, MIN_SPAN_M);
             camera.gesture(195.0, 422.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
-            assert_eq!(camera.rig().span, camera.max_span);
+            assert_eq!(camera.rig().span, camera.widest_span());
             finite(&camera);
             for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
                 let held = (camera.rig(), camera.goal());
@@ -1652,5 +1682,165 @@ mod tests {
         let step = camera.rig().azimuth - here;
         let fresh = (1.0 - here) * ease_out_quart(1.0 / 60.0 / FLY_DURATION_S);
         assert!((step - fresh).abs() < 1e-4, "a step of {step} rad, where a move started from here takes {fresh}");
+    }
+
+    /// A phone in portrait with a 200 pt sheet, following a subject at the origin with a 48 m span,
+    /// north up, at rest.
+    fn following_on_a_phone(mode: ViewMode) -> Camera {
+        let mut camera = Camera::new(390, 844);
+        assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 200.0, 0.0)));
+        camera.set_scene_bounds(&Aabb { min: vec3(-200.0, -10.0, -200.0), max: vec3(200.0, 20.0, 200.0) });
+        camera.set_mode(mode);
+        camera.fly_to(Some(0.0), Some(0.0), None, Some(48.0), Some(0.0), None);
+        camera.snap();
+        camera.follow(Some(0.0), Some(0.0), Some(0.0));
+        settle(&mut camera);
+        assert!(!camera.catch_up);
+        camera
+    }
+
+    /// Ticks at 120 Hz until the camera rests, the subject at `at` standing still. Returns the seconds it
+    /// took and the longest the subject spent off the free area on the way.
+    fn time_to_reach(camera: &mut Camera, at: [f32; 2]) -> (f32, f32) {
+        const HZ: f32 = 120.0;
+        let (mut frames, mut out_since, mut longest_out) = (0usize, None::<usize>, 0usize);
+        loop {
+            let p = camera.snapshot(1.0).project(vec3(at[0], 0.0, -at[1]));
+            if in_free_area((p.x, p.y)) {
+                if let Some(since) = out_since.take() {
+                    longest_out = longest_out.max(frames - since);
+                }
+            } else {
+                out_since.get_or_insert(frames);
+            }
+            if !camera.tick(1.0 / HZ) {
+                break;
+            }
+            frames += 1;
+            assert!(frames < 10 * HZ as usize, "never comes to rest");
+        }
+        assert!(out_since.is_none(), "the subject ends off the free area");
+        (frames as f32 / HZ, longest_out as f32 / HZ)
+    }
+
+    #[test]
+    fn a_subject_off_the_side_of_a_portrait_screen_is_caught_up_not_glided_to() {
+        // Half the span is 24 m, but a portrait phone shows only about 11 m either side of the centre at
+        // span 48: each of these is off the screen, and gliding there would take seconds.
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            for east in [12.0, 20.0, 23.9] {
+                let mut camera = following_on_a_phone(mode);
+                camera.follow(Some(east), Some(0.0), Some(0.0));
+                let (arrived, off) = time_to_reach(&mut camera, [east, 0.0]);
+                assert!(arrived <= FLY_DURATION_S + 0.02, "{mode:?}, {east} m east: arrives after {arrived} s");
+                assert!(off <= FLY_DURATION_S, "{mode:?}, {east} m east: off the free area for {off} s");
+                assert_eq!((camera.rig().x, camera.rig().n), (east, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_walker_never_sets_off_a_catch_up() {
+        // Heading-up behind a traveller walking north, at a walking pace and at the demo's fastest (8×).
+        const HZ: f32 = 120.0;
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            for speed in [1.25, 10.0] {
+                let mut camera = following_on_a_phone(mode);
+                for frame in 0..(10.0 * HZ) as usize {
+                    let t = frame as f32 / HZ;
+                    camera.follow(Some(0.0), Some(speed * t), Some(0.0));
+                    camera.fly_to(None, None, None, Some(48.0), None, None);
+                    camera.tick(1.0 / HZ);
+                    assert!(!camera.catch_up, "{mode:?} at {speed} m/s: a catch-up at {t:.3} s");
+                }
+                let p = camera.snapshot(1.0).project(vec3(0.0, 0.0, -speed * 10.0));
+                assert!(in_free_area((p.x, p.y)), "{mode:?} at {speed} m/s: the walker is at {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_overview_and_a_follow_straight_after_a_catch_up_catch_up_again() {
+        // A far follow starts a catch-up; the overview (`map.frame_route`) takes the focus over before it
+        // lands, and following resumes at once: the subject, far from the overview, is one move away again.
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = following_on_a_phone(mode);
+            camera.follow(Some(60.0), Some(0.0), Some(0.0));
+            for _ in 0..12 {
+                camera.tick(1.0 / 120.0);
+            }
+            assert!(camera.catch_up);
+            let route = [vec3(-120.0, 0.0, 0.0), vec3(-80.0, 0.0, -20.0)];
+            camera.frame_points(&route, 1.0, FrameOptions { min_span: Some(40.0), margin_pt: Some(72.0) });
+            for _ in 0..12 {
+                camera.tick(1.0 / 120.0);
+            }
+            camera.follow(Some(60.0), Some(0.0), Some(0.0));
+            camera.fly_to(None, None, None, Some(48.0), None, None);
+            let (arrived, off) = time_to_reach(&mut camera, [60.0, 0.0]);
+            assert!(arrived <= FLY_DURATION_S + 0.02, "{mode:?}: arrives after {arrived} s");
+            assert!(off <= FLY_DURATION_S, "{mode:?}: off the free area for {off} s");
+        }
+    }
+
+    #[test]
+    fn a_catch_up_from_a_view_already_moving_lands_without_overshoot() {
+        // Behind a traveller at 10 m/s, the view glides north at that pace; the traveller is then put
+        // 60 m east and stays there. The move starts from where the view is, at no jump, and lands on the
+        // subject with the move, without carrying the glide past it.
+        const HZ: f32 = 120.0;
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut camera = following_on_a_phone(mode);
+            let mut north = 0.0;
+            for frame in 0..(3.0 * HZ) as usize {
+                north = 10.0 * frame as f32 / HZ;
+                camera.follow(Some(0.0), Some(north), Some(0.0));
+                camera.tick(1.0 / HZ);
+            }
+            assert!(camera.vel.n > 9.0, "{mode:?}: gliding at {} m/s", camera.vel.n);
+            let at = [60.0, north];
+            camera.follow(Some(at[0]), Some(at[1]), Some(0.0));
+            let start = camera.rig();
+            let (mut last, mut frames) = (start, 0);
+            let fastest = (at[0] - start.x).hypot(at[1] - start.n) * 4.0 / FLY_DURATION_S / HZ;
+            while camera.tick(1.0 / HZ) {
+                let rig = camera.rig();
+                let step = (rig.x - last.x).hypot(rig.n - last.n);
+                assert!(step <= fastest * 1.05 + 0.1 / HZ * 10.0, "{mode:?}: a step of {step} m at frame {frames}");
+                // Straight in: neither value ever goes past the subject.
+                assert!(rig.x <= at[0] + 1e-3 && rig.n <= at[1] + 1e-3, "{mode:?}: past the subject at {:?}", (rig.x, rig.n));
+                last = rig;
+                frames += 1;
+                assert!(frames < 10 * HZ as usize, "never comes to rest");
+            }
+            assert!(frames as f32 / HZ <= FLY_DURATION_S + 0.02, "{mode:?}: {} s to land", frames as f32 / HZ);
+            assert_eq!((camera.rig().x, camera.rig().n), (at[0], at[1]));
+        }
+    }
+
+    #[test]
+    fn a_wide_station_fits_a_portrait_phone_beside_its_floor_rail() {
+        // A station 160 m east to west on a phone in portrait, a floor rail covering the right 64 pt:
+        // the zoom-out limit, 400 m of height, shows only 185 m across, less than the station and its margins.
+        let mut camera = Camera::new(390, 844);
+        assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(140.0, 64.0, 120.0, 0.0)));
+        let bounds = Aabb { min: vec3(-80.0, -7.0, -43.0), max: vec3(80.0, 14.0, 48.0) };
+        camera.set_scene_bounds(&bounds);
+        let corners = [vec3(-80.0, 0.0, -43.0), vec3(80.0, 0.0, -43.0), vec3(-80.0, 0.0, 48.0), vec3(80.0, 0.0, 48.0)];
+        camera.frame_points(&corners, 1.0, FrameOptions::default());
+        camera.snap();
+        let snap = camera.snapshot(1.0);
+        let [x0, y0, x1, y1] = snap.free_area();
+        for c in corners {
+            let p = snap.project(c);
+            assert!(p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1, "{c:?} at {p:?} outside {:?}", snap.free_area());
+        }
+        // A pinch can zoom out that far too, and no further than the same limit on a landscape screen.
+        camera.gesture(195.0, 422.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
+        assert!(camera.rig().span * 390.0 / 844.0 >= 400.0 - 1e-3, "{} m across", camera.rig().span * 390.0 / 844.0);
+        let mut wide = Camera::new(844, 390);
+        wide.set_scene_bounds(&bounds);
+        wide.gesture(422.0, 195.0, 0.0, 0.0, MIN_ZOOM_STEP, 0.0, 0.0);
+        assert_eq!(wide.rig().span, 400.0);
     }
 }
