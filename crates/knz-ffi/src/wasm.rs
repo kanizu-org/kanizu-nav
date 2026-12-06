@@ -16,7 +16,8 @@
 //! const glb = new Uint8Array(archive, byteOffset, byteLen);
 //!
 //! // Or, having dropped `archive`, a view into the core's own copy;
-//! // re-create it if the WASM memory has grown since.
+//! // re-create it if the WASM memory has grown since. It is invalid after
+//! // `pkg.free()`: the memory behind it is reused.
 //! const mesh = new Uint8Array(wasm.memory.buffer, pkg.glbPtr(path), pkg.glbLen(path));
 //! ```
 

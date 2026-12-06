@@ -72,6 +72,13 @@ pub struct Gpu {
     /// The limits the device was created with.
     pub limits: wgpu::Limits,
     pub webgl2_limits: bool,
+    /// Whether a linear swapchain format may be drawn through an sRGB view
+    /// ([`SurfacePresenter`](crate::SurfacePresenter)); where it is false the
+    /// renderer draws to the linear format and the shaders encode. Set from
+    /// the backend's downlevel flags. An embedder that finds the views not
+    /// honoured clears it before attaching: a browser on a fallback WebGPU
+    /// adapter (SwiftShader) shows a canvas drawn through one unencoded.
+    pub srgb_views: bool,
 }
 
 fn rank(info: &wgpu::AdapterInfo) -> (u8, u8) {
@@ -100,7 +107,8 @@ async fn open(instance: &wgpu::Instance, adapter: wgpu::Adapter, limits: wgpu::L
     match adapter.request_device(&descriptor).await {
         Ok((device, queue)) => {
             let (instance, info, downlevel) = (instance.clone(), adapter.get_info(), adapter.get_downlevel_capabilities());
-            Ok(Gpu { instance, adapter, device, queue, info, downlevel, limits, webgl2_limits })
+            let srgb_views = downlevel.flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
+            Ok(Gpu { instance, adapter, device, queue, info, downlevel, limits, webgl2_limits, srgb_views })
         }
         Err(e) => Err(format!("{}: {e}", adapter.get_info().name)),
     }
@@ -195,8 +203,10 @@ impl Gpu {
     ///
     /// In a browser nothing may block. WebGL2 (wgpu-core) settles the scope
     /// on its first poll, as natively. WebGPU settles it only on a later turn
-    /// of the event loop, so there no scope is pushed: an error reaches the
-    /// device's uncaptured-error handler instead, which the embedder sets.
+    /// of the event loop, so there no scope is pushed here and this returns
+    /// `Ok`: the embedder wraps the work in a scope of its own and awaits it
+    /// (the wasm map's `attach` does), and an error outside any scope reaches
+    /// the device's uncaptured-error handler.
     pub fn validated<T>(&self, work: impl FnOnce() -> T) -> Result<T, RenderError> {
         #[cfg(target_arch = "wasm32")]
         if self.info.backend == wgpu::Backend::BrowserWebGpu {

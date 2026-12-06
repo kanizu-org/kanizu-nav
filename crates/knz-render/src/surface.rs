@@ -55,9 +55,9 @@ pub struct SurfacePresenter {
 /// configured with when the two differ.
 ///
 /// An sRGB swapchain format is taken as is. A surface that only offers a
-/// linear format (common on GLES) is given an sRGB view where the backend
-/// supports one; failing that the renderer targets the linear format and
-/// encodes in the shader.
+/// linear format (common on GLES, and every WebGPU canvas) is given an sRGB
+/// view where the device's sRGB views encode ([`Gpu::srgb_views`]); failing
+/// that the renderer targets the linear format and encodes in the shader.
 fn negotiate(formats: &[wgpu::TextureFormat], srgb_views: bool) -> Option<(wgpu::TextureFormat, wgpu::TextureFormat)> {
     use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
     if let Some(&srgb) = [Bgra8UnormSrgb, Rgba8UnormSrgb].iter().find(|f| formats.contains(f)) {
@@ -65,17 +65,6 @@ fn negotiate(formats: &[wgpu::TextureFormat], srgb_views: bool) -> Option<(wgpu:
     }
     let linear = *[Bgra8Unorm, Rgba8Unorm].iter().find(|f| formats.contains(f))?;
     Some((linear, if srgb_views { linear.add_srgb_suffix() } else { linear }))
-}
-
-/// [`negotiate`] for a WebGPU canvas. A browser composites a canvas from
-/// `rgba8unorm` or `bgra8unorm` and takes the values written as already
-/// encoded, whatever view format the frame was drawn through: frames are
-/// drawn straight to the browser's preferred format (listed first) and the
-/// shaders encode sRGB.
-fn negotiate_canvas(formats: &[wgpu::TextureFormat]) -> Option<(wgpu::TextureFormat, wgpu::TextureFormat)> {
-    use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
-    let linear = *formats.iter().find(|f| matches!(f, Bgra8Unorm | Rgba8Unorm))?;
-    Some((linear, linear))
 }
 
 impl SurfacePresenter {
@@ -107,13 +96,8 @@ impl SurfacePresenter {
     pub fn attach_surface(&mut self, gpu: &Gpu, surface: wgpu::Surface<'static>, width_px: u32, height_px: u32) -> Result<wgpu::TextureFormat, RenderError> {
         self.detach_surface(gpu);
         let capabilities = surface.get_capabilities(&gpu.adapter);
-        let srgb_views = gpu.downlevel.flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
-        let negotiated = if gpu.info.backend == wgpu::Backend::BrowserWebGpu {
-            negotiate_canvas(&capabilities.formats)
-        } else {
-            negotiate(&capabilities.formats, srgb_views)
-        };
-        let (format, view_format) = negotiated.ok_or_else(|| RenderError::Surface(format!("no 8-bit RGBA or BGRA format among {:?}", capabilities.formats)))?;
+        let (format, view_format) = negotiate(&capabilities.formats, gpu.srgb_views)
+            .ok_or_else(|| RenderError::Surface(format!("no 8-bit RGBA or BGRA format among {:?}", capabilities.formats)))?;
         let alpha_mode = if capabilities.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
             wgpu::CompositeAlphaMode::Opaque
         } else {
@@ -241,14 +225,6 @@ mod tests {
         assert_eq!(negotiate(&[Rgba8Unorm], false), Some((Rgba8Unorm, Rgba8Unorm)));
         assert_eq!(negotiate(&[Rgba16Float], true), None);
         assert_eq!(negotiate(&[], true), None);
-    }
-
-    #[test]
-    fn a_webgpu_canvas_is_drawn_in_the_browsers_preferred_format_and_encoded_in_the_shader() {
-        // The browser's preferred format comes first: `bgra8unorm` on most desktops, `rgba8unorm` on Android.
-        assert_eq!(negotiate_canvas(&[Bgra8Unorm, Rgba8Unorm, Rgba16Float]), Some((Bgra8Unorm, Bgra8Unorm)));
-        assert_eq!(negotiate_canvas(&[Rgba8Unorm, Bgra8Unorm, Rgba16Float]), Some((Rgba8Unorm, Rgba8Unorm)));
-        assert_eq!(negotiate_canvas(&[Rgba16Float]), None);
     }
 
     #[test]

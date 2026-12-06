@@ -48,7 +48,8 @@ knz-render = { path = "../knz-render", optional = true }
 # Named only to create a surface from the host's raw handle; native backends are
 # knz-render's choice, browser backends `web-gpu` / `web-gl` above.
 wgpu = { version = "29", default-features = false, optional = true }
-web-sys = { version = "0.3", default-features = false, features = ["HtmlCanvasElement"], optional = true }
+# The 2D canvas reads back the one-pixel probe of a WebGPU canvas's sRGB view (`wasm::map`).
+web-sys = { version = "0.3", default-features = false, features = ["HtmlCanvasElement", "Window", "Document", "Element", "CanvasRenderingContext2d", "ImageData"], optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 
 [lints.rust]

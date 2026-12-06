@@ -31,7 +31,9 @@ export async function webgpuAvailable() {
  * canvas from `makeCanvas()`: a canvas that once had a WebGPU context
  * cannot get a WebGL2 one. `only` restricts the order to one backend.
  * Resolves to `{ backend, canvas, describe, tried }`; rejects with every
- * backend's error when none worked.
+ * backend's error when none worked. When a later `attach`, `detach`,
+ * `resetGpu` or `free()` superseded this one, resolves to
+ * `{ cancelled: true, tried }` with its canvas removed: nothing to do.
  */
 export async function attachBest(map, makeCanvas, { only } = {}) {
   const compiled = map.constructor.compiledBackends();
@@ -45,6 +47,10 @@ export async function attachBest(map, makeCanvas, { only } = {}) {
     const canvas = makeCanvas();
     try {
       const describe = JSON.parse(await map.attach(canvas, backend));
+      if (describe.cancelled) {
+        canvas.remove();
+        return { cancelled: true, tried };
+      }
       return { backend, canvas, describe, tried };
     } catch (error) {
       tried.push({ backend, error: String(error?.message ?? error) });
@@ -77,6 +83,8 @@ export async function openPackage(wasm, blob, verify = "full", onProgress = () =
 /**
  * Reads the records `renderFrame` wrote. The views are re-created whenever
  * `memory.buffer` is a new object: a grown wasm memory detaches the old one.
+ * They are invalid once the map is freed (`map.free()`): its records are
+ * gone and the memory will be reused. Make a new reader for a new map.
  */
 export class FrameReader {
   constructor(memory, map) {

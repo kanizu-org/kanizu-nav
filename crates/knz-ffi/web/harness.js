@@ -3,9 +3,10 @@
 // screen as DOM, and prints where the time went. The file never leaves the page.
 //
 // Query parameters: backend=webgpu|webgl2 (only that one), verify=full|index|none,
-// lang=ja|en (label names).
+// lang=ja|en (label names), motion=reduced (no easing, and the route's chevrons
+// stand still from the first frame, as in the native reference shots).
 
-import init, { KnzMap } from "./pkg/knz_ffi.js";
+import init, { KnzMap, KnzSession } from "./pkg/knz_ffi.js";
 import * as wasmExports from "./pkg/knz_ffi.js";
 import { attachBest, openPackage, FrameReader, SURFACE, PACING, LABEL_FLOOR_TAG, LABEL_SELECTED } from "./knz-web.js";
 
@@ -13,6 +14,7 @@ const params = new URLSearchParams(location.search);
 const only = params.get("backend") || undefined;
 const verify = params.get("verify") || "full";
 const lang = params.get("lang") || (navigator.language.startsWith("ja") ? "ja" : "en");
+const reducedMotion = params.get("motion") === "reduced";
 
 const $ = (id) => document.getElementById(id);
 const stage = $("stage");
@@ -26,6 +28,8 @@ const harness = {
   memory: null,
   map: null,
   pkg: null,
+  /** The map mirrors this session: plan a route with `session.call("route.plan", …)`. */
+  session: null,
   canvas: null,
   backend: null,
   gpu: null,
@@ -286,9 +290,11 @@ function makeCanvas() {
   return canvas;
 }
 
+/** Attaches the map; `null` when something newer (another file, a reset) took over meanwhile. */
 async function attach() {
   const start = performance.now();
   const result = await attachBest(harness.map, makeCanvas, { only });
+  if (result.cancelled) return null;
   harness.canvas = result.canvas;
   harness.backend = result.backend;
   harness.gpu = harness.map.gpuDescription();
@@ -305,6 +311,7 @@ async function recover(why) {
   harness.canvas = null;
   try {
     const took = await attach();
+    if (took === null) return;
     harness.timings.recoveries = (harness.timings.recoveries || 0) + 1;
     harness.timings.lastRecoveryMs = took;
     status(`recovered on ${harness.backend} in ${ms(took)}`);
@@ -318,7 +325,12 @@ async function recover(why) {
 
 // ---- opening a package -------------------------------------------------------
 
+/** Bumped by every `open`: an open that finds it moved on after an `await` was superseded and stops. */
+let opened = 0;
+
 async function open(file) {
+  const seq = ++opened;
+  const stale = () => seq !== opened;
   let resolveReady, rejectReady;
   harness.ready = new Promise((resolve, reject) => ([resolveReady, rejectReady] = [resolve, reject]));
   harness.ready.catch(() => {});
@@ -328,13 +340,18 @@ async function open(file) {
     const t = { initMs: harness.timings.initMs, fileBytes: file.size };
     status(`reading ${file.name}…`);
     let start = performance.now();
-    harness.pkg = await openPackage(wasmExports, file, verify, (n) => status(`reading ${file.name}: ${mib(n)} of ${mib(file.size)}`));
+    const pkg = await openPackage(wasmExports, file, verify, (n) => stale() || status(`reading ${file.name}: ${mib(n)} of ${mib(file.size)}`));
+    if (stale()) return pkg.free();
+    harness.pkg = pkg;
     t.openMs = performance.now() - start;
 
     status("decoding the scene…");
     await new Promise(requestAnimationFrame); // let the status paint
+    if (stale()) return;
     start = performance.now();
-    harness.map = new KnzMap(harness.pkg);
+    harness.session = new KnzSession(harness.pkg);
+    harness.map = KnzMap.withSession(harness.pkg, harness.session);
+    if (reducedMotion) harness.map.call("map.set_reduced_motion", JSON.stringify({ reduced: true }));
     t.mapMs = performance.now() - start;
     reader = new FrameReader(harness.memory, harness.map);
     const described = JSON.parse(harness.map.describe());
@@ -343,7 +360,9 @@ async function open(file) {
     applyViewport();
 
     status("opening the GPU and uploading the station…");
+    // A newer open frees this map, which cancels its attach: `attach` then resolves to null.
     t.gpuMs = await attach();
+    if (stale() || t.gpuMs === null) return;
 
     start = performance.now();
     const out = renderOnce(0);
@@ -358,6 +377,7 @@ async function open(file) {
     wake();
     resolveReady(t);
   } catch (error) {
+    if (stale()) return;
     const message = String(error?.message ?? error);
     harness.errors.push(message);
     status(message);
@@ -367,10 +387,14 @@ async function open(file) {
 
 function close() {
   running = false;
+  // Freeing the map also cancels an attach it still waits on, and lets go of its device.
   harness.map?.free();
+  harness.session?.free();
   harness.pkg?.free();
-  harness.canvas?.remove();
-  Object.assign(harness, { map: null, pkg: null, canvas: null, backend: null, gpu: null });
+  // Every canvas, not only the attached one: an attach still pending has put one up too.
+  for (const canvas of stage.querySelectorAll("canvas")) canvas.remove();
+  Object.assign(harness, { map: null, session: null, pkg: null, canvas: null, backend: null, gpu: null });
+  reader = null;
   for (const el of pool) el.hidden = true;
   $("floors").hidden = true;
   $("mode").disabled = $("frame").disabled = true;

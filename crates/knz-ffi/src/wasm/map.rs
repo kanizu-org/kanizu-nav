@@ -20,12 +20,18 @@
 //! const frame = new DataView(memory.buffer, map.framePtr(), 72);
 //! const labels = new DataView(memory.buffer, map.labelsPtr(), shown * 20);
 //! // Re-create both views whenever `memory.buffer` is a new object: memory grew.
+//! // Both are invalid after `map.free()`: the memory behind them is reused.
 //! ```
 //!
 //! The frame loop and the JSON calls are those of the C ABI: `renderFrame`
 //! writes a `KnzFrameOut` (72 bytes) and up to `labelCapacity()`
 //! `KnzLabelAnchor` records (20 bytes each, most important first), and
 //! `call` takes the `map.*` methods of [`Map::call`].
+//!
+//! `attach` resolves only once the device has accepted everything it made:
+//! on WebGPU a validation error rejects it, so the page can fall back to
+//! WebGL2. An attach superseded while it waited for its device resolves to
+//! `{"cancelled":true}` and leaves the map alone.
 //!
 //! A browser cannot block, so the parts of the native lifecycle that wait
 //! for the GPU are not here: `setSuspended(true)` and `detach` return at
@@ -35,14 +41,14 @@
 //! `resetGpu()`. Either way, attach a fresh canvas: the device is opened
 //! again and the station uploaded again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 use wasm_bindgen_futures::js_sys::{Promise, Uint8Array};
 
-use knz_render::{Gpu, GpuOptions};
+use knz_render::{Gpu, GpuOptions, RenderError, RendererOptions};
 use knz_scene::Viewport;
 
 use super::{js_error, KnzPackage, KnzSession};
@@ -54,6 +60,8 @@ use crate::map::Map;
 const DEFAULT_LABEL_CAPACITY: usize = 256;
 /// The most a label buffer may hold: as in the C ABI, 1 MiB of records.
 const MAX_LABEL_CAPACITY: usize = (1 << 20) / std::mem::size_of::<KnzLabelAnchor>();
+/// The largest archive a builder takes, as `KNZ_MAX_PACKAGE_BYTES` in the C ABI.
+const MAX_PACKAGE_BYTES: usize = 512 << 20;
 
 /// The `WebAssembly.Memory` the frame records live in, on every wasm-bindgen
 /// target (the Node.js glue does not export it otherwise).
@@ -74,10 +82,18 @@ pub struct KnzPackageBuilder {
 
 #[wasm_bindgen]
 impl KnzPackageBuilder {
-    /// Reserves `len` bytes. Fails with `out_of_memory` when the wasm heap
-    /// cannot grow that far.
+    /// Reserves `len` bytes. `len` is a JavaScript number: anything but a
+    /// whole number from 0 to 512 MiB fails with `invalid_argument` (a
+    /// conversion to an integer would wrap `2 ** 32 + 10` to 10 and turn
+    /// `NaN` into 0). Fails with `out_of_memory` when the wasm heap cannot
+    /// grow that far.
     #[wasm_bindgen(constructor)]
-    pub fn new(len: usize) -> Result<KnzPackageBuilder, JsError> {
+    pub fn new(len: f64) -> Result<KnzPackageBuilder, JsError> {
+        if !(len.is_finite() && len >= 0.0 && len.fract() == 0.0 && len <= MAX_PACKAGE_BYTES as f64) {
+            return Err(js_error(ApiError::new("invalid_argument", format!("len is {len}; it must be a whole number of bytes from 0 to {MAX_PACKAGE_BYTES}"))));
+        }
+        // Exact: a whole number no larger than 2^29.
+        let len = len as usize;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(len).map_err(|_| js_error(ApiError::new("out_of_memory", format!("cannot reserve {len} bytes for the package"))))?;
         bytes.resize(len, 0);
@@ -126,8 +142,123 @@ impl KnzPackageBuilder {
 pub struct KnzMap {
     /// Shared with an `attach` still waiting for its device.
     map: Rc<RefCell<Map>>,
+    /// Bumped by every `attach`, `detach`, `resetGpu` and `free`: an attach
+    /// that finds it moved on after an `await` was superseded.
+    attaches: Rc<Cell<u64>>,
     frame: Box<KnzFrameOut>,
     labels: Box<[KnzLabelAnchor]>,
+}
+
+/// What a superseded `attach` resolves to, in place of `describe()`.
+const CANCELLED: &str = r#"{"cancelled":true}"#;
+
+impl KnzMap {
+    /// Cancels any attach still waiting; returns the ticket of a new one.
+    fn supersede(&self) -> u64 {
+        let ticket = self.attaches.get().wrapping_add(1);
+        self.attaches.set(ticket);
+        ticket
+    }
+}
+
+impl Drop for KnzMap {
+    fn drop(&mut self) {
+        self.supersede();
+        // `free()` lets go of the GPU at once rather than when the garbage collector runs.
+        if let Ok(mut map) = self.map.try_borrow_mut() {
+            map.drop_gpu();
+        }
+    }
+}
+
+/// Whether `gpu` can show a WebGPU canvas drawn the way the renderer draws
+/// it: multisampled, resolved into an sRGB view of the canvas's format. The
+/// spec says it can, and on a hardware adapter it does; on a fallback adapter
+/// (SwiftShader) the resolve stores the linear values unencoded. So this
+/// clears to 0.5 the same way on a 1 × 1 canvas and reads that canvas back
+/// the way the page will see it, through a 2D canvas: 188 when the view is
+/// honoured, 128 when it is not. Synchronous: a WebGPU canvas can be read
+/// in the task that drew it. Assumes the views work when it cannot tell (no
+/// `document`, as in a worker).
+fn canvas_srgb_views(gpu: &Gpu) -> bool {
+    use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+    let probe = || -> Option<bool> {
+        let document = web_sys::window()?.document()?;
+        let canvas = |side: u32| -> Option<web_sys::HtmlCanvasElement> {
+            let canvas: web_sys::HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
+            canvas.set_width(side);
+            canvas.set_height(side);
+            Some(canvas)
+        };
+        let drawn = canvas(1)?;
+        let surface = gpu.instance.create_surface(wgpu::SurfaceTarget::Canvas(drawn.clone())).ok()?;
+        let capabilities = surface.get_capabilities(&gpu.adapter);
+        let format = [Bgra8Unorm, Rgba8Unorm].into_iter().find(|format| capabilities.formats.contains(format))?;
+        let view_format = format.add_srgb_suffix();
+        surface.configure(
+            &gpu.device,
+            &wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: 1,
+                height: 1,
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: capabilities.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
+                view_formats: vec![view_format],
+            },
+        );
+        let (wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = surface.get_current_texture() else { return None };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
+        let sample_count = RendererOptions::default().sample_count;
+        let samples = (sample_count > 1).then(|| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("knz srgb probe"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count,
+                dimension: wgpu::TextureDimension::D2,
+                format: view_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        });
+        let samples_view = samples.as_ref().map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let (target, resolve_target, store) = match &samples_view {
+            Some(samples) => (samples, Some(&view), wgpu::StoreOp::Discard),
+            None => (&view, None, wgpu::StoreOp::Store),
+        };
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz srgb probe") });
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("knz srgb probe"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }), store },
+            })],
+            ..Default::default()
+        });
+        gpu.queue.submit([encoder.finish()]);
+        frame.present();
+        // Dropping a WebGPU texture frees nothing until the garbage collector runs.
+        if let Some(samples) = samples {
+            samples.destroy();
+        }
+        let read = canvas(1)?;
+        let context: web_sys::CanvasRenderingContext2d = read.get_context("2d").ok()??.dyn_into().ok()?;
+        context.draw_image_with_html_canvas_element(&drawn, 0.0, 0.0).ok()?;
+        let pixel = context.get_image_data(0.0, 0.0, 1.0, 1.0).ok()?.data();
+        Some(pixel[0] >= 160)
+    };
+    probe().unwrap_or(true)
+}
+
+/// Lets go of a device opened for an attach that will not use it.
+fn discard(gpu: Option<Gpu>) {
+    if let Some(gpu) = gpu.filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu) {
+        gpu.device.destroy();
+    }
 }
 
 fn backends(backend: &str) -> Result<wgpu::Backends, ApiError> {
@@ -144,26 +275,59 @@ fn compiled_backends() -> Vec<&'static str> {
     [(cfg!(feature = "web-gpu"), "webgpu"), (cfg!(feature = "web-gl"), "webgl2")].into_iter().filter_map(|(on, name)| on.then_some(name)).collect()
 }
 
-/// Opens a device for `canvas` unless the map's own can draw to it, then attaches.
-async fn attach(map: Rc<RefCell<Map>>, canvas: web_sys::HtmlCanvasElement, backend: String) -> Result<String, ApiError> {
+/// Opens a device for `canvas` unless the map's own can draw to it, then
+/// attaches. `ticket` is this attach's place in `attaches`: if another took
+/// its place while the browser was answering, this one gives up its device
+/// and resolves to [`CANCELLED`].
+///
+/// On WebGPU, everything the attach makes (swapchain, pipelines, the upload)
+/// runs inside error scopes that are awaited before it resolves: a device
+/// that rejects any of it fails the attach, so the page can fall back to
+/// WebGL2, instead of resolving to a canvas that stays blank.
+async fn attach(map: Rc<RefCell<Map>>, attaches: Rc<Cell<u64>>, ticket: u64, canvas: web_sys::HtmlCanvasElement, backend: String) -> Result<String, ApiError> {
+    let current = || attaches.get() == ticket;
     let backends = backends(&backend)?;
-    let reusable = {
+    let (reusable, device) = {
         let mut map = map.borrow_mut();
         // As natively: whatever happens next, the canvas attached before is let go of first.
         map.detach_surface();
-        map.reusable_instance(backends)
+        (map.reusable_instance(backends), map.gpu().map(|gpu| gpu.device.clone()))
     };
     let instance = reusable.clone().unwrap_or_else(|| Gpu::instance(backends));
     let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(|e| ApiError::new("surface_unusable", e.to_string()))?;
-    let gpu = match reusable {
+    let mut gpu = match reusable {
         Some(_) => None,
         // The map is not borrowed while the browser answers: frames and calls go on meanwhile.
         None => Some(Gpu::for_surface_async(&instance, &surface, &GpuOptions { backends, ..GpuOptions::default() }).await?),
     };
-    let mut map = map.borrow_mut();
-    let viewport = map.scene().viewport();
-    map.attach_opened(viewport, gpu, surface)?;
-    Ok(map.describe().to_string())
+    if !current() {
+        discard(gpu);
+        return Ok(CANCELLED.to_owned());
+    }
+    let device = gpu.as_ref().map(|gpu| gpu.device.clone()).or(device).filter(|_| backends == wgpu::Backends::BROWSER_WEBGPU);
+    let scopes = device.map(|device| (device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Validation)));
+    if let Some(gpu) = gpu.as_mut().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu && gpu.srgb_views) {
+        // Once per device: a reused device keeps what its first attach found.
+        gpu.srgb_views = canvas_srgb_views(gpu);
+    }
+    let attached = {
+        let mut map = map.borrow_mut();
+        let viewport = map.scene().viewport();
+        map.attach_opened(viewport, gpu, surface).map(|()| map.describe().to_string())
+    };
+    if let Some((out_of_memory, validation)) = scopes {
+        // Popped in the reverse order of pushing, before anything else can run.
+        let (validation, out_of_memory) = (validation.pop(), out_of_memory.pop());
+        let (validation, out_of_memory) = (validation.await, out_of_memory.await);
+        if !current() {
+            return Ok(CANCELLED.to_owned());
+        }
+        if let Some(error) = validation.or(out_of_memory) {
+            map.borrow_mut().drop_gpu();
+            return Err(RenderError::Validation(error.to_string()).into());
+        }
+    }
+    attached
 }
 
 #[wasm_bindgen]
@@ -189,7 +353,12 @@ impl KnzMap {
         }
         let map = Map::new(&package.inner, session.map(|session| session.inner.bridge()))?;
         let empty = KnzLabelAnchor { struct_size: 0, tier: 0, flags: 0, label_id: 0, x_pt: 0.0, y_pt: 0.0, depth: 0.0 };
-        Ok(Self { map: Rc::new(RefCell::new(map)), frame: Box::new(KnzFrameOut::ZERO), labels: vec![empty; capacity].into_boxed_slice() })
+        Ok(Self {
+            map: Rc::new(RefCell::new(map)),
+            attaches: Rc::default(),
+            frame: Box::new(KnzFrameOut::ZERO),
+            labels: vec![empty; capacity].into_boxed_slice(),
+        })
     }
 
     /// `{package_generation, label_count, view}`.
@@ -201,19 +370,26 @@ impl KnzMap {
     /// viewport last set: call `setViewport` first. Resolves to `describe()`.
     /// Rejects with `code: message`: `unsupported_platform` for a backend
     /// this build lacks, `gpu_unavailable` when the browser has no adapter,
-    /// `surface_unusable` for a canvas that already has another context.
+    /// `surface_unusable` for a canvas that already has another context,
+    /// `gpu_validation` when the device rejected the swapchain, a pipeline
+    /// or the upload (the device is dropped: try WebGL2 on a fresh canvas).
     /// A canvas attached before is let go of first, whatever the outcome.
+    ///
+    /// A later `attach`, `detach`, `resetGpu` or `free()` supersedes an
+    /// attach still waiting for its device: that one drops the device it
+    /// opened and resolves to `{"cancelled":true}`, leaving the map alone.
     ///
     /// A WebGPU device is kept for later attaches; a WebGL2 device belongs
     /// to its canvas, and every WebGL2 attach opens a new one and uploads
     /// the station again.
     pub fn attach(&self, canvas: web_sys::HtmlCanvasElement, backend: String) -> Promise {
-        let map = self.map.clone();
-        future_to_promise(async move { attach(map, canvas, backend).await.map(JsValue::from).map_err(|e| js_error(e).into()) })
+        let (map, attaches, ticket) = (self.map.clone(), self.attaches.clone(), self.supersede());
+        future_to_promise(async move { attach(map, attaches, ticket, canvas, backend).await.map(JsValue::from).map_err(|e| js_error(e).into()) })
     }
 
     /// Lets go of the canvas. The device, pipelines and meshes are kept.
     pub fn detach(&self) {
+        self.supersede();
         self.map.borrow_mut().detach_surface();
     }
 
@@ -221,6 +397,7 @@ impl KnzMap {
     /// `webglcontextlost` event with this, then attach a fresh canvas.
     #[wasm_bindgen(js_name = resetGpu)]
     pub fn reset_gpu(&self) {
+        self.supersede();
         self.map.borrow_mut().drop_gpu();
     }
 

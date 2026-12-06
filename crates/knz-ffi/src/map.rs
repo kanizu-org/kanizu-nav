@@ -366,16 +366,18 @@ impl Map {
         Self::check_viewport(&viewport)?;
         if let Some(gpu) = gpu {
             self.drop_gpu();
-            let (lost, error) = (Arc::new(AtomicBool::new(false)), self.gpu_error.clone());
-            let report = move |message: String| *error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
+            // Each device reports to its own flag and error sink: one dropped on purpose
+            // must neither report its successor lost nor show its late errors under it.
+            let (lost, error) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
+            let sink = error.clone();
+            let report = move |message: String| *sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
             let (flag, on_lost) = (lost.clone(), report.clone());
             gpu.device.set_device_lost_callback(move |reason, message| {
                 flag.store(true, Ordering::Relaxed);
                 on_lost(format!("device lost ({reason:?}): {message}"));
             });
             gpu.device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| report(e.to_string())));
-            // Each device has its own flag: one dropped on purpose must not report its successor lost.
-            self.gpu_lost = lost;
+            (self.gpu_lost, self.gpu_error) = (lost, error);
             self.gpu = Some(gpu);
         }
         if self.gpu.is_none() {
@@ -397,7 +399,14 @@ impl Map {
         self.detach_surface();
         self.presenter = SurfacePresenter::new();
         self.renderer = None;
+        // wgpu's web device does nothing when dropped: the browser keeps it until told otherwise.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(gpu) = self.gpu.as_ref().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu) {
+            gpu.device.destroy();
+        }
         self.gpu = None;
+        // Whatever the old device still reports goes to sinks nobody reads.
+        (self.gpu_lost, self.gpu_error) = (Arc::default(), Arc::default());
         self.dirty = true;
     }
 
@@ -406,9 +415,16 @@ impl Map {
         self.gpu_lost.swap(false, Ordering::Relaxed)
     }
 
-    /// The last error the device raised outside an error scope since this was last asked.
+    /// The last error the current device raised outside an error scope since
+    /// this was last asked. A lost device is reported by the frame's status,
+    /// and nothing of a device that was dropped shows here.
     pub fn take_gpu_error(&self) -> Option<String> {
         self.gpu_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+
+    /// The device drawing this map, once one is open.
+    pub fn gpu(&self) -> Option<&Gpu> {
+        self.gpu.as_ref()
     }
 
     /// The adapter drawing this map, for logs and reports.
