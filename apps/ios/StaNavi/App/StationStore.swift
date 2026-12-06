@@ -4,7 +4,7 @@ import os
 
 /// Owns the native handles of the station on show — package, session, map —
 /// and the `MapHost` that draws it. A package switch builds the new set off
-/// the main thread (opening verifies every byte, and the map decodes the
+/// the main thread (opening verifies the package, and the map decodes the
 /// meshes), then swaps it in on the main thread and frees the old one there.
 /// The latest pick wins: a set built for a superseded pick is freed unused.
 @MainActor
@@ -129,7 +129,8 @@ final class StationStore {
     private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool) throws -> Loaded {
         // Documents is shared with Finder and Files: open a private copy that nothing else writes to.
         let url = try entry.bundled ? entry.url : Packages.openableCopy(of: entry.url)
-        let package = try Knz.Package(path: url.path, verify: .full)
+        // Every byte the first time a file is opened, the index on later opens of the same file.
+        let package = try VerifiedPackages.open(url) { try Knz.Package(path: url.path, verify: $0) }
         var session: Knz.Session?
         var map: Knz.Map?
         do {

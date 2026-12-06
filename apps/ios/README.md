@@ -47,7 +47,9 @@ write over a file in Documents at any time, and an open package must stay
 unmodified, so a picked package is first copied the same way into Application
 Support (named after its size and mtime, so an unchanged file reuses its copy)
 and the copy is opened. Temporary files left by an interrupted install are
-removed at launch.
+removed at launch. The first open of a file verifies every byte. Later opens of
+the same file (same size and modification time) check only the index; the
+verified files are kept in the user defaults (`VerifiedPackages`).
 
 ## Layout
 

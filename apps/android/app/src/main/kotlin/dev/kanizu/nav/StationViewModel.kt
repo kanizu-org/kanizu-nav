@@ -15,7 +15,6 @@ import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
-import dev.kanizu.nav.core.Verify
 import dev.kanizu.nav.map.MapHost
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.ui.PackageEntry
@@ -32,7 +31,7 @@ import java.util.Locale
 /**
  * Owns the native handles of the station on show — package, session, map —
  * and the [MapHost] that draws it. A package switch builds the new set off the
- * main thread (opening verifies every byte, and the map decodes the meshes),
+ * main thread (opening verifies the package, and the map decodes the meshes),
  * then swaps it in on the main thread and frees the old one there. The latest
  * pick wins: a set built for a superseded or cancelled pick is freed unused.
  */
@@ -49,6 +48,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private var loaded: Loaded? = null
+    private val verified = VerifiedPackages.of(app)
     private val loads = LatestLoad<Loaded>(viewModelScope, Dispatchers.Default)
 
     private val _controller = MutableStateFlow<StationController?>(null)
@@ -116,7 +116,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun build(entry: PackageEntry): Loaded {
-        val pkg = KnzPackage.open(entry.file, Verify.Full)
+        // Every byte the first time a file is opened, the index on later opens of the same file.
+        val pkg = verified.open(entry.file) { KnzPackage.open(entry.file, it) }
         var session: KnzSession? = null
         var map: KnzMap? = null
         try {

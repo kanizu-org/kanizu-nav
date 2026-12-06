@@ -128,8 +128,9 @@ To try another package, push it to the app's external files directory and pick i
 adb push my-station.knznav /sdcard/Android/data/dev.kanizu.nav/files/
 ```
 
-The list is refreshed every time the app comes to the foreground. Packages are opened
-with full verification and memory-mapped. Real station packages belong on the device
+The list is refreshed every time the app comes to the foreground. Packages are
+memory-mapped. The first open of a file verifies every byte. Later opens of the same file
+(same size and modification time) check only the index (`VerifiedPackages`). Real station packages belong on the device
 (or in the gitignored `local-data/`), never in this repository or the APK.
 
 ## Layout
