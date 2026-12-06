@@ -69,14 +69,15 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
                     topLeft = topLeft - pad,
                     size = Size(fill.size.width + pad.x * 2, fill.size.height + pad.y * 2),
                     cornerRadius = CornerRadius(6.dp.toPx()),
+                    alpha = label.alpha,
                 )
             }
             // The halo: the name in paper, nudged a point and a half round all eight ways.
             halo?.let { h ->
                 val r = 1.5.dp.toPx()
-                for ((dx, dy) in HALO) drawText(h, topLeft = topLeft + Offset(dx * r, dy * r))
+                for ((dx, dy) in HALO) drawText(h, topLeft = topLeft + Offset(dx * r, dy * r), alpha = label.alpha)
             }
-            drawText(fill, topLeft = topLeft)
+            drawText(fill, topLeft = topLeft, alpha = label.alpha)
         }
         frame.position?.let { drawPosition(it) }
     }

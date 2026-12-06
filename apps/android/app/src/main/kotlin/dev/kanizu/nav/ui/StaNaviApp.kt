@@ -40,6 +40,7 @@ import dev.kanizu.nav.map.MapOverlay
 import dev.kanizu.nav.map.MapSurfaceView
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.UiState
+import dev.kanizu.nav.state.WalkPacer
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -76,21 +77,18 @@ fun StaNaviApp(vm: StationViewModel) {
             .collect { padding -> padding?.let { (top, right, bottom, left) -> vm.mapHost.setPadding(top, right, bottom, left) } }
     }
 
-    // The demo walk's clock: frame time, so it stops when the app is not on screen.
+    // The demo walk's clock: frame time, so it stops when the app is not on screen. One step a frame, and a
+    // stall of the UI thread is paid back over the next frames, not in one jump (WalkPacer).
     LaunchedEffect(controller, nav?.walk?.playing == true) {
         val c = controller ?: return@LaunchedEffect
         if (nav?.walk?.playing != true) return@LaunchedEffect
+        val pacer = WalkPacer()
         var last = withFrameNanos { it }
-        var owed = 0.0
         while (true) {
             val now = withFrameNanos { it }
-            owed += (now - last) / 1e9
+            val step = pacer.step((now - last) / 1e9)
             last = now
-            // About twenty position fixes a second: smooth enough under a springy camera.
-            if (owed >= 0.05) {
-                c.tick(owed)
-                owed = 0.0
-            }
+            if (step > 0.0) c.tick(step)
         }
     }
 
