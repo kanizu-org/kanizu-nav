@@ -199,16 +199,29 @@ fn showing_a_route_leg_pages_the_plan_to_its_storey_and_frames_it() {
     assert!(!scene.show_route_leg(3), "a leg it does not have");
     assert_eq!(scene.active_floor(), F1);
 
+    // The whole trip, for scale: a leg framed on its own is closer in than this.
+    scene.frame_route();
+    scene.settle();
+    let whole = scene.camera().goal().span;
+
     for (leg, floor) in [(1, F2), (2, F3), (0, F1)] {
         assert!(scene.show_route_leg(leg));
         scene.settle();
         assert_eq!(scene.active_floor(), floor);
+        let span = scene.camera().goal().span;
+        assert!(span < whole * 0.5, "leg {leg} is framed on its own, not with the whole trip: span {span} vs {whole}");
         let camera = scene.camera().snapshot(scene.explode());
         let [x0, y0, x1, y1] = camera.free_area();
+        let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
         for p in route.leg_points(leg) {
             let s = camera.project(p);
             assert!(s.x >= x0 - 0.5 && s.x <= x1 + 0.5 && s.y >= y0 - 0.5 && s.y <= y1 + 0.5, "leg {leg}: {s:?} outside {:?}", [x0, y0, x1, y1]);
+            assert!(!(s.x > 340.5 && s.y > 200.5 && s.y < 419.5), "leg {leg}: {s:?} under the rail");
+            (lo, hi) = ([lo[0].min(s.x), lo[1].min(s.y)], [hi[0].max(s.x), hi[1].max(s.y)]);
         }
+        // Fitted: the leg fills the clear part of the free area across one axis or the other.
+        let fill = ((hi[0] - lo[0]) / (340.0 - x0)).max((hi[1] - lo[1]) / (y1 - y0));
+        assert!(fill > 0.5, "leg {leg} fills {fill} of the clear area");
     }
 
     // In 3D the storey changes and the whole route stays framed.

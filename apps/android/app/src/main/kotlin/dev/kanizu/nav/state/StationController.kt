@@ -396,6 +396,9 @@ class StationController(
             )
         }
         syncMarkers()
+        // The selected point's sheet stands taller than the browse sheet: glide the pin clear of it,
+        // or a spot tapped low on the map ends up under its own sheet.
+        if (spot != null) mapCall("map.fly_to", buildJsonObject { put("east", spot.x); put("north", spot.y) })
     }
 
     /** 指定した場所 → ここへ案内: a route from where the traveller is to the pinned spot. */
@@ -817,6 +820,11 @@ class StationController(
             if (threeD) {
                 _state.update { it.copy(phase = preview.copy(leg = null)) }
                 previewMoved = false
+                // Cut the building above the route's top storey, not at the leg the plan was paged to:
+                // a lower cut would hide the legs walked above it.
+                preview.floors.mapNotNull { it.floorIndex }.maxOrNull()?.let { top ->
+                    mapCall("map.set_floor", buildJsonObject { put("floor", top) })
+                }
                 mapCall("map.frame_route", null)
             } else {
                 return showRouteLeg(0)

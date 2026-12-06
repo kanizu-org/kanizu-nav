@@ -70,7 +70,9 @@ private struct Teardrop: Shape {
 /// `→ B1F` where the route leaves the storey in view, `← 1F` where it arrived: a pill with a
 /// tail onto the landing. Next is filled in the brand colour, back is quieter.
 private struct FloorBubble: View {
-    static let height: CGFloat = 37
+    /// The tap target's: the 37 pt pill and tail stand at its foot, under a clear band that makes a
+    /// finger-sized 44 pt target without making the pill itself any larger.
+    static let height: CGFloat = 44
     let marker: MapMarker
     let lang: Lang
     let action: () -> Void
@@ -93,7 +95,9 @@ private struct FloorBubble: View {
                 Tail().fill(SnColor.brand).frame(width: 12, height: 7)
             }
             .fixedSize()
-            .frame(height: Self.height)
+            .frame(minWidth: 44)
+            .frame(height: Self.height, alignment: .bottom)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(floor.isEmpty ? what : "\(what): \(floor)")

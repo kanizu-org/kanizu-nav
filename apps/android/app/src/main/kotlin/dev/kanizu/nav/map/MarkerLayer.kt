@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.defaultMinSize
@@ -102,11 +103,15 @@ private fun FloorBubble(marker: MapMarker, lang: Lang, modifier: Modifier, onCli
     val what = (if (next) Str.nextFloor else Str.previousFloor).get(lang)
     Column(
         modifier
+            // A finger-sized target: the pill and tail stand at its foot, under a clear band, so the
+            // tail still meets the landing and the pill stays compact.
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .clickable(role = Role.Button, onClickLabel = what, onClick = onClick)
             .clearAndSetSemantics {
                 contentDescription = if (floor.isBlank()) what else "$what: $floor"
                 role = Role.Button
             },
+        verticalArrangement = Arrangement.Bottom,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(

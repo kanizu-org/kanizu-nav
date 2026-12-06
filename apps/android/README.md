@@ -163,7 +163,7 @@ map or draw it forgets the file, so its next open verifies every byte again. Rea
 
 ## Additions to the C ABI made for this shell
 
-Both are JSON methods, so the ABI version (2) and the exported symbols are unchanged.
+Both are JSON methods, so the ABI version (3) and the exported symbols are unchanged.
 Both are tested in `knz-ffi`.
 
 - `"map.fly_to" {east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` eases the camera to a

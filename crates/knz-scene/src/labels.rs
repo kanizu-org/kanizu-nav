@@ -1160,6 +1160,40 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_under_an_upper_slab_is_left_out_until_it_is_cut_away() {
+        let mask = slab_with_a_well();
+        let slab = [Occluder { mask: &mask, y: 5.0 }];
+        let mut rig = Camera::new(1000, 800);
+        rig.set_mode(crate::camera::ViewMode::Oblique3d);
+        rig.fly_to(Some(0.0), Some(0.0), None, Some(80.0), None, None);
+        rig.snap();
+        let oblique = rig.snapshot(1.0);
+        let class = MarkerClass::DesignatedPoint;
+        let pin = |id: u32, x: f32, z: f32| Marker { id, class, floor: 0, position: vec3(x, 0.0, z), priority: class.default_priority() };
+        // On the ground floor: under the middle of the slab, and out in the open beside the building.
+        let markers = [pin(1, -6.0, 0.0), pin(2, 0.0, -24.0)];
+        let shown = |occluders: &[Occluder<'_>]| {
+            let (mut scratch, mut labels) = (LabelScratch::default(), Vec::new());
+            project_visible_labels_where(
+                &[],
+                &markers,
+                &oblique,
+                |_| Some(0.0),
+                occluders,
+                &LabelOptions::default(),
+                |_| true,
+                true,
+                &mut scratch,
+                &mut labels,
+            );
+            scratch.visible_markers().iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&slab), [2], "the pin under the slab is hidden by it");
+        // With the upper storey cut away (it is no longer an occluder) the pin is back.
+        assert_eq!(shown(&[]), [1, 2]);
+    }
+
+    #[test]
     fn off_screen_anchors_are_not_visible() {
         let cam = camera(80.0);
         let anchors = project_labels(&[source(0, 500.0, 0.0, 0, 0, 1.0)], &cam, |_| Some(0.0), &[], &LabelOptions::default());

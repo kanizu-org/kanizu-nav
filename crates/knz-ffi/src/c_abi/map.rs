@@ -5,7 +5,7 @@
 //! * Every struct starts with `struct_size`. The caller sets it to the size
 //!   it compiled against; the library reads and writes no further than the
 //!   smaller of that and its own. A struct too small to hold the fields of
-//!   ABI 2 is refused. [`KnzLabelAnchor`] is written by the library only,
+//!   ABI 3 is refused. [`KnzLabelAnchor`] is written by the library only,
 //!   which stamps each record with its size.
 //! * Positions and lengths are logical points; only [`KnzViewport`] carries
 //!   physical pixels.

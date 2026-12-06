@@ -415,6 +415,9 @@ final class StationController {
             state.phase = .browse
         }
         syncMarkers()
+        // The selected point's sheet stands taller than the browse sheet: glide the pin clear of it,
+        // or a spot tapped low on the map ends up under its own sheet.
+        if let spot { mapCall("map.fly_to", ["east": spot.x, "north": spot.y]) }
     }
 
     /// 指定した場所 → ここへ案内: a route from where the traveller is to the pinned spot.
@@ -839,6 +842,9 @@ final class StationController {
                 preview.leg = nil
                 state.phase = .preview(preview)
                 previewMoved = false
+                // Cut the building above the route's top storey, not at the leg the plan was paged to:
+                // a lower cut would hide the legs walked above it.
+                if let top = preview.floors.compactMap(\.floorIndex).max() { mapCall("map.set_floor", ["floor": top]) }
                 mapCall("map.frame_route", nil)
             } else {
                 showRouteLeg(0)

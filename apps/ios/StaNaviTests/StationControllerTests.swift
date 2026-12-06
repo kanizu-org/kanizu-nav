@@ -712,7 +712,12 @@ final class StationControllerTests: XCTestCase {
         controller.onMapTap(x: 120, y: 300)
         XCTAssertEqual(controller.state.phase, .designated(spot))
         // The unit under the spot is not what was chosen.
-        XCTAssertEqual(map.calls.last { $0.method != "map.set_markers" }?.method, "map.clear_selection")
+        XCTAssertEqual(map.calls.last { $0.method != "map.set_markers" && $0.method != "map.fly_to" }?.method, "map.clear_selection")
+        // The camera glides the pin clear of the taller sheet the selected point opens.
+        let flown = try XCTUnwrap(map.last("map.fly_to"))
+        XCTAssertEqual(try XCTUnwrap(flown.double("east")), 12.5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(flown.double("north")), 8.0, accuracy: 1e-9)
+        XCTAssertEqual(Set(flown.keys), ["east", "north"])
         let marker = try XCTUnwrap(sentMarkers().first)
         XCTAssertEqual(sentMarkers().count, 1)
         XCTAssertEqual(marker.string("class"), "designated_point")
@@ -726,10 +731,13 @@ final class StationControllerTests: XCTestCase {
         map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[3.0,4.0,0.0]}}"#
         controller.onMapTap(x: 10, y: 10)
         XCTAssertEqual(try XCTUnwrap(sentMarkers().first?.double("east_m")), 3.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("north")), 4.0, accuracy: 1e-9)
+        let flights = map.count("map.fly_to")
         map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"#
         controller.onMapTap(x: 100, y: 200)
         XCTAssertEqual(controller.state.phase, .detail(cafe))
         XCTAssertTrue(sentMarkers().isEmpty)
+        XCTAssertEqual(map.count("map.fly_to"), flights, "only a bare spot moves the camera")
     }
 
     func testClosingTheSelectedPointClearsItsPinAndAMissSetsNothing() {
@@ -812,8 +820,14 @@ final class StationControllerTests: XCTestCase {
         controller.onMarkerTap(StationController.markerBack) // no leg before the first: nothing
         XCTAssertEqual(try XCTUnwrap(preview).leg, 0)
 
-        // Back to 3D: the whole trip again, no bubbles.
+        // Back to 3D from the lower storey: the cut goes above the route's top storey (1F) before the
+        // whole trip is framed, or the legs above B1F would be sliced off.
+        controller.onMarkerTap(StationController.markerNext)
+        XCTAssertEqual(try XCTUnwrap(preview).leg, 1)
         controller.setMapMode(threeD: true)
+        XCTAssertEqual((map.last("map.set_floor")?["floor"] as? NSNumber)?.intValue, 1)
+        let framing = map.calls.map { $0.method }.filter { ["map.set_floor", "map.frame_route", "map.show_route_floor"].contains($0) }
+        XCTAssertEqual(Array(framing.suffix(2)), ["map.set_floor", "map.frame_route"])
         XCTAssertNil(try XCTUnwrap(preview).leg)
         XCTAssertEqual(map.count("map.frame_route"), framed + 1)
         XCTAssertTrue(sentMarkers().isEmpty)

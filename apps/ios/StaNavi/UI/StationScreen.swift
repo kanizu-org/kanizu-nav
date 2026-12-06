@@ -193,7 +193,6 @@ struct StationScreen: View {
         return !selected.isRoute
     }
 
-    /// The storeys the route on show passes through: the floor rail marks them.
     /// A route paged floor by floor in the plan: the rail offers only its storeys.
     private func railFloors(_ state: UiState) -> Set<Int>? {
         guard let floors = state.phase.preview?.floors, !store.mapHost.frames.is3D else { return nil }
@@ -201,6 +200,7 @@ struct StationScreen: View {
         return shown.isEmpty ? nil : shown
     }
 
+    /// The storeys the route on show passes through: the floor rail marks them.
     private func routeFloors(_ state: UiState) -> Set<Int> {
         let plan = state.phase.preview?.selected ?? state.phase.navigation?.plan
         guard let points = plan?.guidance?.points, let levels = state.station?.levels else { return [] }

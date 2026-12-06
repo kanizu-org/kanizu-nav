@@ -698,7 +698,12 @@ class StationControllerTest {
         val phase = controller.state.value.phase as Phase.Designated
         assertEquals(PickedPoint(12.5, 8.0, "level-1f", "1F"), phase.point)
         // The unit under the spot is not what was chosen.
-        assertEquals("map.clear_selection", map.calls.last { it.first != "map.set_markers" }.first)
+        assertEquals("map.clear_selection", map.calls.last { it.first != "map.set_markers" && it.first != "map.fly_to" }.first)
+        // The camera glides the pin clear of the taller sheet the selected point opens.
+        val flown = map.last("map.fly_to")!!
+        assertEquals(12.5, flown["east"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(8.0, flown["north"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(setOf("east", "north"), flown.keys)
         val marker = sentMarkers().single()
         assertEquals("designated_point", marker["class"]!!.jsonPrimitive.content)
         assertEquals(StationController.MARKER_DESIGNATED, marker["id"]!!.jsonPrimitive.content.toInt())
@@ -711,10 +716,13 @@ class StationControllerTest {
         map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[3.0,4.0,0.0]}}"""
         controller.onMapTap(10f, 10f)
         assertEquals(3.0, sentMarkers().single()["east_m"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(4.0, map.last("map.fly_to")!!["north"]!!.jsonPrimitive.double, 1e-9)
+        val flights = map.count("map.fly_to")
         map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"""
         controller.onMapTap(100f, 200f)
         assertEquals(Phase.Detail(cafe), controller.state.value.phase)
         assertTrue(sentMarkers().isEmpty())
+        assertEquals("only a bare spot moves the camera", flights, map.count("map.fly_to"))
     }
 
     @Test
@@ -800,8 +808,16 @@ class StationControllerTest {
         controller.onMarkerTap(StationController.MARKER_BACK) // no leg before the first: nothing
         assertEquals(0, (controller.state.value.phase as Phase.Preview).leg)
 
-        // Back to 3D: the whole trip again, no bubbles.
+        // Back to 3D from the lower storey: the cut goes above the route's top storey (1F) before the
+        // whole trip is framed, or the legs above B1F would be sliced off.
+        controller.onMarkerTap(StationController.MARKER_NEXT)
+        assertEquals(1, (controller.state.value.phase as Phase.Preview).leg)
         controller.setMapMode(threeD = true)
+        assertEquals(1, map.last("map.set_floor")!!["floor"]!!.jsonPrimitive.content.toInt())
+        assertEquals(
+            listOf("map.set_floor", "map.frame_route"),
+            map.calls.map { it.first }.filter { it == "map.set_floor" || it == "map.frame_route" || it == "map.show_route_floor" }.takeLast(2),
+        )
         assertNull((controller.state.value.phase as Phase.Preview).leg)
         assertEquals(framed + 1, map.count("map.frame_route"))
         assertTrue(sentMarkers().isEmpty())
