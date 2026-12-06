@@ -125,7 +125,7 @@ fn every_estimate_is_fenced_and_sequenced() {
             revision = mask.revision();
         }
         let estimate = if k % 2 == 0 {
-            engine.on_step(&mask, PdrStep { timestamp_ms: k * 500, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 15.0 })
+            engine.on_step(&mask, PdrStep::simple(k * 500, 0.7, 90.0, 15.0))
         } else {
             engine.on_barometer(&mask, BaroSample { timestamp_ms: k * 500, pressure_hpa: 1_008.0 })
         }
@@ -158,21 +158,21 @@ fn stale_inputs_are_dropped_not_rewound() {
     let mask = GraphOverlayMask::new(pkg.graph());
     let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
     engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 2)), 10_000);
-    let before = engine.on_step(&mask, PdrStep { timestamp_ms: 10_500, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 10.0 }).unwrap();
+    let before = engine.on_step(&mask, PdrStep::simple(10_500, 0.7, 90.0, 10.0)).unwrap();
     // Two seconds late: beyond the reorder tolerance.
-    let stale = engine.on_step(&mask, PdrStep { timestamp_ms: 8_500, step_length_m: 5.0, heading_deg: 270.0, heading_accuracy_deg: 10.0 }).unwrap();
+    let stale = engine.on_step(&mask, PdrStep::simple(8_500, 5.0, 270.0, 10.0)).unwrap();
     assert_eq!(stale.xyz, before.xyz);
     assert_eq!(engine.stats().dropped_out_of_order, 1);
     // Slightly late (within tolerance) is still used.
-    let late = engine.on_step(&mask, PdrStep { timestamp_ms: 10_200, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 10.0 }).unwrap();
+    let late = engine.on_step(&mask, PdrStep::simple(10_200, 0.7, 90.0, 10.0)).unwrap();
     assert!(late.seq > before.seq && late.xyz[0] > before.xyz[0]);
     // After a reset a new timeline may start anywhere, even earlier.
     engine.reset();
     engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 2)), 0);
-    let restarted = engine.on_step(&mask, PdrStep { timestamp_ms: 500, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 10.0 }).unwrap();
+    let restarted = engine.on_step(&mask, PdrStep::simple(500, 0.7, 90.0, 10.0)).unwrap();
     assert!(restarted.seq > late.seq && restarted.timestamp_ms == 500, "{restarted:?}");
     // Garbage is ignored.
-    assert!(engine.on_step(&mask, PdrStep { timestamp_ms: 11_000, step_length_m: f32::NAN, heading_deg: 0.0, heading_accuracy_deg: 10.0 }).is_some());
+    assert!(engine.on_step(&mask, PdrStep::simple(11_000, f32::NAN, 0.0, 10.0)).is_some());
     assert!(engine.on_barometer(&mask, BaroSample { timestamp_ms: 11_100, pressure_hpa: f32::INFINITY }).is_some());
 }
 

@@ -29,21 +29,23 @@ use knz_core::routing::{Profile, Route, RouteOutcome, RouteRequest};
 use knz_core::session::NavSession;
 use knz_core::testkit::{random_station, Rng};
 use knz_core::LoadedPackage;
-use knz_position::sim::{self, replay, SimConfig};
+use knz_position::sim::{self, replay_with_update_timer, SimConfig};
 use knz_position::topology::{Motion, Topology};
 use knz_position::{EngineConfig, PositionEngine};
 
 const TICK_BUDGET_US: u128 = 5_000;
+const DEFAULT_UPDATE_BUDGET_US: u128 = 200;
 
 struct Args {
     runs: usize,
     ticks: usize,
     train_every_ms: i64,
+    update_budget_us: u128,
     packages: Vec<(Option<String>, String)>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { runs: 5, ticks: 300, train_every_ms: 9_000, packages: Vec::new() };
+    let mut args = Args { runs: 5, ticks: 300, train_every_ms: 9_000, update_budget_us: DEFAULT_UPDATE_BUDGET_US, packages: Vec::new() };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut number = |name: &str| -> Result<i64, String> { it.next().and_then(|v| v.parse().ok()).ok_or_else(|| format!("{name} needs a number")) };
@@ -51,6 +53,7 @@ fn parse_args() -> Result<Args, String> {
             "--runs" => args.runs = number("--runs")?.max(1) as usize,
             "--ticks" => args.ticks = number("--ticks")?.max(20) as usize,
             "--train-every-ms" => args.train_every_ms = number("--train-every-ms")?.max(2_000),
+            "--update-budget-us" => args.update_budget_us = number("--update-budget-us")?.max(1) as u128,
             "-h" | "--help" => return Err(String::new()),
             _ => match arg.split_once('=') {
                 Some((label, path)) if !label.is_empty() && !label.contains('/') => args.packages.push((Some(label.to_owned()), path.to_owned())),
@@ -65,6 +68,7 @@ fn parse_args() -> Result<Args, String> {
 struct Totals {
     runs: usize,
     ticks_us: Vec<u128>,
+    updates_us: Vec<u128>,
     false_jumps: u32,
     floor_changes: u32,
     missed: u32,
@@ -129,7 +133,7 @@ fn bench(pkg: &Arc<LoadedPackage>, args: &Args) -> (Totals, f64) {
         engine.reset();
         let rejected_before = engine.stats().spikes_rejected;
         let mask = GraphOverlayMask::new(pkg.graph());
-        let m = replay(
+        let m = replay_with_update_timer(
             &mut engine,
             &mask,
             &scenario,
@@ -138,6 +142,12 @@ fn bench(pkg: &Arc<LoadedPackage>, args: &Args) -> (Totals, f64) {
                 let start = Instant::now();
                 let out = work();
                 totals.ticks_us.push(start.elapsed().as_micros());
+                out
+            },
+            |work| {
+                let start = Instant::now();
+                let out = work();
+                totals.updates_us.push(start.elapsed().as_micros());
                 out
             },
             |_, _| {},
@@ -154,6 +164,7 @@ fn bench(pkg: &Arc<LoadedPackage>, args: &Args) -> (Totals, f64) {
         totals.rejected += m.spikes_rejected - rejected_before;
     }
     totals.ticks_us.sort_unstable();
+    totals.updates_us.sort_unstable();
     totals.latencies_ms.sort_unstable();
     (totals, build_ms)
 }
@@ -165,7 +176,7 @@ fn main() -> ExitCode {
             if !message.is_empty() {
                 eprintln!("{message}");
             }
-            eprintln!("usage: knz_pos_bench [--runs N] [--ticks N] [--train-every-ms N] [LABEL=]PACKAGE.knznav ...");
+            eprintln!("usage: knz_pos_bench [--runs N] [--ticks N] [--train-every-ms N] [--update-budget-us N] [LABEL=]PACKAGE.knznav ...");
             return ExitCode::from(2);
         }
     };
@@ -202,19 +213,23 @@ fn main() -> ExitCode {
         packages.push((label, pkg));
     }
 
-    println!("{} runs per package, ~{} ticks per run, a train every {} ms", args.runs, args.ticks, args.train_every_ms);
+    println!(
+        "{} runs per package, ~{} ticks per run, a train every {} ms, update p95 budget {} µs",
+        args.runs, args.ticks, args.train_every_ms, args.update_budget_us
+    );
     println!();
-    println!("| package | nodes | storeys | engine build ms | runs | ticks | tick p50 µs | tick p95 µs | tick max µs | storey changes | false floor jumps | missed | change latency p50/max ms | floor-lock accuracy % | RMSE m | waves rejected |");
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("| package | nodes | storeys | engine build ms | runs | ticks | upd p50/p95/max µs | tick p50/p95/max µs | storey changes | false floor jumps | missed | change latency p50/max ms | floor-lock accuracy % | RMSE m | waves rejected |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     let mut ok = true;
     for (label, pkg) in &packages {
         let (t, build_ms) = bench(pkg, &args);
         let storeys = pkg.levels().groups().len();
         if t.runs == 0 {
-            println!("| {label} | {} | {storeys} | {build_ms:.1} | 0 | — | — | — | — | — | — | — | — | — | — | — |", pkg.graph().node_count());
+            println!("| {label} | {} | {storeys} | {build_ms:.1} | 0 | — | — | — | — | — | — | — | — | — | — |", pkg.graph().node_count());
             continue;
         }
         let (p50, p95, max) = (Totals::pct(&t.ticks_us, 50), Totals::pct(&t.ticks_us, 95), t.ticks_us.last().copied().unwrap_or(0));
+        let (up50, up95, umax) = (Totals::pct(&t.updates_us, 50), Totals::pct(&t.updates_us, 95), t.updates_us.last().copied().unwrap_or(0));
         let accuracy = if t.settled > 0 { 100.0 * t.correct / t.settled as f64 } else { 100.0 };
         let rmse = if t.settled > 0 { (t.sq_error / t.settled as f64).sqrt() } else { 0.0 };
         let latency = match (t.latencies_ms.get(t.latencies_ms.len() / 2), t.latencies_ms.last()) {
@@ -222,7 +237,7 @@ fn main() -> ExitCode {
             _ => "—".to_owned(),
         };
         println!(
-            "| {label} | {} | {storeys} | {build_ms:.1} | {} | {} | {p50} | {p95} | {max} | {} | {} | {} | {latency} | {accuracy:.1} | {rmse:.2} | {}/{} |",
+            "| {label} | {} | {storeys} | {build_ms:.1} | {} | {} | {up50}/{up95}/{umax} | {p50}/{p95}/{max} | {} | {} | {} | {latency} | {accuracy:.1} | {rmse:.2} | {}/{} |",
             pkg.graph().node_count(),
             t.runs,
             t.ticks_us.len(),
@@ -232,12 +247,15 @@ fn main() -> ExitCode {
             t.rejected,
             t.waves,
         );
-        ok &= p95 < TICK_BUDGET_US && t.false_jumps == 0 && t.missed == 0;
+        ok &= p95 < TICK_BUDGET_US && up95 < args.update_budget_us && t.false_jumps == 0 && t.missed == 0;
     }
     if ok {
         ExitCode::SUCCESS
     } else {
-        eprintln!("gate failed: tick p95 must stay under {TICK_BUDGET_US} µs with zero false floor jumps and zero missed storey changes");
+        eprintln!(
+            "gate failed: tick p95 must stay under {TICK_BUDGET_US} µs and update p95 under {} µs with zero false floor jumps and zero missed storey changes",
+            args.update_budget_us
+        );
         ExitCode::FAILURE
     }
 }

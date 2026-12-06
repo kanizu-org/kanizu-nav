@@ -109,7 +109,7 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.anchors.set` | `[{anchor_id, node_id?, unit_id?, poi_id?, external_codes?, level_id?, lon?, lat?, facing_deg?}]` | `{anchors}` |
 /// | `position.scan_anchor` | `{payload, timestamp_ms, pressure_hpa?}` | `{anchor, estimate}` (position + floor lock + barometer calibration) |
 /// | `position.scrub` | `{step_index \| progress_m, timestamp_ms}` | `{estimate}` along the active guidance |
-/// | `position.sensors` | `{baro?: [{timestamp_ms, pressure_hpa}], steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?}], radio?: [observation]}` | `{estimate}` after the batch |
+/// | `position.sensors` | `{baro?: [{timestamp_ms, pressure_hpa}], steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?, yaw_rel_deg?, pose_changed?, heading_true?}], radio?: [observation]}` | `{estimate}` after the batch |
 /// | `position.ble.beacons` / `position.ble.scan` | `[beacon]` / `{timestamp_ms, readings}` | `{beacons}` / `{estimate}` |
 /// | `position.rtt.access_points` / `position.rtt.scan` | `[ap]` / `{timestamp_ms, ranges}` | `{access_points}` / `{estimate}` |
 /// | `position.estimate` | — | `{estimate, stats}` |
@@ -168,14 +168,21 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             inputs.extend(call.steps.iter().map(|&s| (s.timestamp_ms, Input::Step(s))));
             inputs.extend(call.radio.iter().map(|r| (r.timestamp_ms, Input::Radio(r))));
             inputs.sort_by_key(|&(t, _)| t);
-            let mut last = None;
+            let mut last: Option<PositionEstimate> = None;
+            let mut relocated = false;
             for (_, input) in inputs {
                 let out = match input {
                     Input::Baro(b) => engine.on_barometer(mask, b),
                     Input::Step(s) => engine.on_step(mask, s),
                     Input::Radio(r) => engine.on_radio(mask, r),
                 };
-                last = out.or(last);
+                if let Some(est) = out {
+                    relocated |= est.relocated;
+                    last = Some(est);
+                }
+            }
+            if let Some(est) = &mut last {
+                est.relocated |= relocated;
             }
             match last {
                 Some(estimate) => estimate_json(nav, &mut guidance, Some(estimate), prev_seq),
@@ -235,7 +242,10 @@ mod tests {
 
         let sensors = json!({
             "baro": (0..20).map(|k| json!({ "timestamp_ms": 1_100 + k * 100, "pressure_hpa": 1_005.0 })).collect::<Vec<_>>(),
-            "steps": [{ "timestamp_ms": 2_000, "step_length_m": 0.7, "heading_deg": 90.0 }],
+            "steps": [
+                { "timestamp_ms": 2_000, "step_length_m": 0.7, "heading_deg": 90.0 },
+                { "timestamp_ms": 2_500, "step_length_m": 0.7, "heading_deg": 90.0, "yaw_rel_deg": 12.5, "pose_changed": false, "heading_true": true },
+            ],
         });
         let after = call(&mut session, "position.sensors", sensors);
         assert!(after["estimate"]["seq"].as_u64().unwrap() > seq);

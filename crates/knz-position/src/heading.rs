@@ -1,0 +1,423 @@
+//! Circular Kalman heading-offset filter (`F-4`, `F-5`, `F-12`).
+//!
+//! Learns a single scalar offset `b` mapping the phone's yaw (magnetometer-free
+//! `yaw_rel_deg` when present, or magnetic `heading_deg` otherwise) to
+//! map-frame walking direction. Corridor alignment, sign anchors, connector
+//! exit axes, and outdoor GNSS course correct `b`; a 3-step pocket-swing
+//! filter prevents phone carry-pose transitions from corrupting it.
+//!
+//! Pure `f32`, zero heap allocations.
+
+use std::f32::consts::PI;
+
+use crate::types::PdrStep;
+
+const DEG: f32 = PI / 180.0;
+/// Steps suppressed while the phone settles into a new carry pose.
+const POSE_SETTLE_STEPS: u8 = 3;
+/// Minimum posterior standard deviation so the filter stays responsive to drift.
+const MIN_VAR_RAD2: f32 = (2.5 * DEG) * (2.5 * DEG);
+/// Maximum posterior variance.
+const MAX_VAR_RAD2: f32 = (70.0 * DEG) * (70.0 * DEG);
+/// Gyro random-walk variance rate (~3.8°/sqrt(min)).
+const GYRO_Q_RAD2_PER_S: f32 = (0.5 * DEG) * (0.5 * DEG);
+/// Magnetic bias spatial random-walk when no gyro channel is available (3°/m).
+const MAG_Q_RAD_PER_M: f32 = 3.0 * DEG;
+/// Magnetometer innovation RMS above which we treat the area as steel-biased.
+const STEEL_RMS_RAD: f32 = 25.0 * DEG;
+/// Minimum interval between magnetometer updates once corridor-locked on gyro.
+const LOCKED_MAG_INTERVAL_MS: i64 = 5_000;
+
+/// Wraps an angle in radians into `[-π, π)`.
+#[inline]
+pub(crate) fn wrap_rad(mut a: f32) -> f32 {
+    while a >= PI {
+        a -= 2.0 * PI;
+    }
+    while a < -PI {
+        a += 2.0 * PI;
+    }
+    a
+}
+
+/// Signed angular difference `a - b` in degrees, wrapped into `[-180, 180)`.
+#[inline]
+pub(crate) fn angle_diff_deg(a: f32, b: f32) -> f32 {
+    let mut d = (a - b).rem_euclid(360.0);
+    if d >= 180.0 {
+        d -= 360.0;
+    }
+    d
+}
+
+#[derive(Debug, Clone)]
+pub struct HeadingFilter {
+    /// Circular offset `b` (rad).
+    /// - With gyro: `θ_map = yaw_rel + b`.
+    /// - Without gyro: `θ_map = heading_true - b`.
+    bias_rad: f32,
+    var_rad2: f32,
+    declination_rad: f32,
+    initialized: bool,
+    has_gyro: bool,
+    corridor_locked: bool,
+    last_step_ms: Option<i64>,
+    last_mag_update_ms: Option<i64>,
+    last_yaw_rad: Option<f32>,
+    last_mag_rad: Option<f32>,
+    last_theta_rad: Option<f32>,
+    /// Remaining steps in the 3-step pocket-swing / pose-switch settling window.
+    pose_settle_steps: u8,
+    /// Re-anchor provisional offset on the first step after the swing finishes.
+    reanchor_after_pose: bool,
+    /// Steps to suppress magnetometer updates after a pose change so carry-mode
+    /// offset is learned from corridor/anchor/GNSS rather than rotated mag.
+    mag_suppress_steps: u8,
+    /// Pending anchor facing angle observed before the next step.
+    pending_anchor: Option<(f32, i64)>,
+    /// Ring of last 4 step yaws (rad) for straight-walk spread check.
+    recent_yaws: [f32; 4],
+    recent_yaw_len: u8,
+    recent_yaw_idx: u8,
+    /// Ring of last 10 magnetometer innovations (rad) for steel-zone detection.
+    mag_innovs: [f32; 10],
+    mag_innov_len: u8,
+    mag_innov_idx: u8,
+}
+
+impl Default for HeadingFilter {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
+impl HeadingFilter {
+    pub fn new(declination_deg: f32) -> Self {
+        let decl = if declination_deg.is_finite() { declination_deg * DEG } else { 0.0 };
+        Self {
+            bias_rad: 0.0,
+            var_rad2: (30.0 * DEG).powi(2),
+            declination_rad: decl,
+            initialized: false,
+            has_gyro: false,
+            corridor_locked: false,
+            last_step_ms: None,
+            last_mag_update_ms: None,
+            last_yaw_rad: None,
+            last_mag_rad: None,
+            last_theta_rad: None,
+            pose_settle_steps: 0,
+            reanchor_after_pose: false,
+            mag_suppress_steps: 0,
+            pending_anchor: None,
+            recent_yaws: [0.0; 4],
+            recent_yaw_len: 0,
+            recent_yaw_idx: 0,
+            mag_innovs: [0.0; 10],
+            mag_innov_len: 0,
+            mag_innov_idx: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new(self.declination_rad / DEG);
+    }
+
+    /// Current learned offset in degrees (wrapped into `[-180, 180)`).
+    pub fn offset_deg(&self) -> f32 {
+        wrap_rad(self.bias_rad) / DEG
+    }
+
+    /// Processes one PDR step and returns `(map_heading_deg, sigma_deg)` for the HMM.
+    #[inline(never)]
+    pub fn on_step(&mut self, step: &PdrStep, step_length_m: f32, in_elevator: bool) -> (f32, f32) {
+        let mag_acc_deg = if step.heading_accuracy_deg.is_finite() { step.heading_accuracy_deg.clamp(5.0, 180.0) } else { 180.0 };
+        let mag_rad = step.heading_deg.to_radians() + if step.heading_true { 0.0 } else { self.declination_rad };
+        let yaw_rel = step.yaw_rel_deg.filter(|y| y.is_finite()).map(f32::to_radians);
+        let dt_s = self.last_step_ms.map_or(0.5, |prev| (step.timestamp_ms.saturating_sub(prev) as f32 / 1_000.0).clamp(0.0, 60.0));
+        self.last_step_ms = Some(step.timestamp_ms);
+        self.last_mag_rad = Some(mag_rad);
+
+        // Pose-switch / pocket-swing handling (3-step settling filter).
+        if step.pose_changed {
+            self.pose_settle_steps = POSE_SETTLE_STEPS;
+            self.reanchor_after_pose = true;
+            self.mag_suppress_steps = 40;
+            self.corridor_locked = false;
+            self.var_rad2 = MAX_VAR_RAD2;
+            self.recent_yaw_len = 0;
+            self.recent_yaw_idx = 0;
+        }
+
+        if let Some(yaw) = yaw_rel {
+            if !self.has_gyro {
+                // Switch into gyro-yaw mode; seed offset from previous map heading or magnetometer.
+                let ref_theta = self.last_theta_rad.unwrap_or(mag_rad);
+                self.bias_rad = wrap_rad(ref_theta - yaw);
+                self.var_rad2 = if self.initialized { self.var_rad2.max((25.0 * DEG).powi(2)) } else { (35.0 * DEG).powi(2) };
+                self.has_gyro = true;
+                self.initialized = true;
+                self.last_mag_update_ms = Some(step.timestamp_ms);
+                self.recent_yaw_len = 0;
+                self.recent_yaw_idx = 0;
+                self.pose_settle_steps = 0;
+                self.reanchor_after_pose = false;
+                self.push_yaw(yaw);
+            } else if self.pose_settle_steps > 0 {
+                // Phone is mid-swing: ignore raw yaw for 3 steps while holding last map heading.
+                self.pose_settle_steps -= 1;
+                self.last_yaw_rad = Some(yaw);
+                let theta = self.last_theta_rad.unwrap_or_else(|| wrap_rad(yaw + self.bias_rad));
+                return (theta.to_degrees().rem_euclid(360.0), 60.0);
+            } else {
+                if self.reanchor_after_pose {
+                    self.reanchor_after_pose = false;
+                    if let Some(prev_theta) = self.last_theta_rad {
+                        self.bias_rad = wrap_rad(prev_theta - yaw);
+                        self.var_rad2 = (55.0 * DEG).powi(2);
+                    }
+                } else {
+                    self.var_rad2 = (self.var_rad2 + GYRO_Q_RAD2_PER_S * dt_s).min(MAX_VAR_RAD2);
+                }
+                self.push_yaw(yaw);
+            }
+            self.last_yaw_rad = Some(yaw);
+
+            // Apply any pending sign anchor facing angle.
+            self.apply_pending_anchor(step.timestamp_ms);
+
+            // Magnetometer innovation tracking + steel-zone detection.
+            let z_mag = wrap_rad(mag_rad - yaw);
+            let innov = wrap_rad(z_mag - self.bias_rad);
+            if !in_elevator && self.mag_suppress_steps == 0 {
+                self.push_mag_innov(innov);
+                let due = self.last_mag_update_ms.is_none_or(|t| step.timestamp_ms.saturating_sub(t) >= LOCKED_MAG_INTERVAL_MS);
+                if due {
+                    let mut sigma_mag = mag_acc_deg.max(25.0) * DEG;
+                    if self.in_steel_zone() {
+                        sigma_mag *= 2.0;
+                    }
+                    if self.corridor_locked {
+                        sigma_mag = sigma_mag.max(60.0 * DEG);
+                    }
+                    self.kalman_update(z_mag, sigma_mag, false);
+                    self.last_mag_update_ms = Some(step.timestamp_ms);
+                }
+            } else {
+                self.mag_suppress_steps = self.mag_suppress_steps.saturating_sub(1);
+            }
+
+            let theta = wrap_rad(yaw + self.bias_rad);
+            self.last_theta_rad = Some(theta);
+            let sigma_theta = (self.var_rad2 + (4.0 * DEG).powi(2)).sqrt() / DEG;
+            (theta.to_degrees().rem_euclid(360.0), sigma_theta.clamp(5.0, 90.0))
+        } else {
+            // Magnetometer-only mode (no gyro yaw_rel_deg).
+            if self.has_gyro {
+                // Fell back from gyro to mag-only.
+                self.has_gyro = false;
+                self.bias_rad = 0.0;
+                self.var_rad2 = (30.0 * DEG).powi(2);
+                self.recent_yaw_len = 0;
+            }
+            if !self.initialized {
+                self.initialized = true;
+                self.bias_rad = 0.0;
+                self.var_rad2 = (30.0 * DEG).powi(2);
+            }
+            if self.pose_settle_steps > 0 {
+                self.pose_settle_steps -= 1;
+                let theta = self.last_theta_rad.unwrap_or(mag_rad);
+                return (theta.to_degrees().rem_euclid(360.0), 60.0);
+            }
+            self.var_rad2 = (self.var_rad2 + (MAG_Q_RAD_PER_M * step_length_m.clamp(0.1, 2.0)).powi(2)).min((45.0 * DEG).powi(2));
+            self.push_yaw(mag_rad);
+            self.apply_pending_anchor(step.timestamp_ms);
+            let theta = wrap_rad(mag_rad - self.bias_rad);
+            self.last_theta_rad = Some(theta);
+            let sigma_deg = if self.corridor_locked { (self.var_rad2.sqrt() / DEG).max(8.0).min(mag_acc_deg) } else { mag_acc_deg };
+            (theta.to_degrees().rem_euclid(360.0), sigma_deg)
+        }
+    }
+
+    /// Corridor-alignment measurement along a straight flat corridor
+    /// (`>= 8 m` run, `< 10°` bend, best-cluster mass `>= 0.85`).
+    pub fn observe_corridor(&mut self, edge_bearing_deg: f32, width_m: Option<f32>, cluster_mass: f32) -> bool {
+        if self.pose_settle_steps > 0
+            || cluster_mass < 0.85
+            || !edge_bearing_deg.is_finite()
+            || self.recent_yaw_len < 4
+            || self.recent_yaw_spread_rad() >= 15.0 * DEG
+        {
+            return false;
+        }
+        let width = width_m.unwrap_or(3.0).clamp(1.0, 20.0);
+        // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.05, 1.0]; avoids linking libm::atanf.
+        let x = width * 0.05;
+        let sigma_rad = (6.0 * DEG + x / (1.0 + 0.28 * x * x)).clamp(6.0 * DEG, 18.0 * DEG);
+        let cap_45 = self.var_rad2 < (20.0 * DEG).powi(2);
+        if self.observe_bearing(edge_bearing_deg.to_radians(), sigma_rad, cap_45) {
+            self.corridor_locked = true;
+            self.mag_suppress_steps = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sign anchor `facing_deg` observation (`σ = 10°`).
+    pub fn observe_anchor(&mut self, facing_deg: f32, timestamp_ms: i64) {
+        if !facing_deg.is_finite() {
+            return;
+        }
+        let facing_rad = facing_deg.to_radians();
+        self.last_theta_rad = Some(facing_rad);
+        self.pose_settle_steps = 0;
+        self.mag_suppress_steps = 0;
+        let fresh = self.last_step_ms.is_some_and(|t| timestamp_ms.saturating_sub(t).abs() <= 5_000);
+        if !(fresh && self.observe_bearing(facing_rad, 10.0 * DEG, false)) {
+            self.pending_anchor = Some((facing_rad, timestamp_ms));
+        }
+    }
+
+    /// Connector exit-axis observation on the first steps after finishing a ride (`σ = 20°`).
+    pub fn observe_exit_axis(&mut self, exit_bearing_deg: f32) {
+        if self.pose_settle_steps == 0 && exit_bearing_deg.is_finite() {
+            self.observe_bearing(exit_bearing_deg.to_radians(), 20.0 * DEG, false);
+        }
+    }
+
+    /// Outdoor GNSS course observation (`σ = 15°`).
+    pub fn observe_gnss_course(&mut self, course_deg: f32) {
+        if self.pose_settle_steps == 0 && course_deg.is_finite() && self.observe_bearing(course_deg.to_radians(), 15.0 * DEG, false) {
+            self.mag_suppress_steps = 0;
+        }
+    }
+
+    fn apply_pending_anchor(&mut self, timestamp_ms: i64) {
+        if let Some((facing_rad, anchor_ms)) = self.pending_anchor.take() {
+            if timestamp_ms.saturating_sub(anchor_ms).abs() <= 5_000 && self.observe_bearing(facing_rad, 10.0 * DEG, false) {
+                self.mag_suppress_steps = 0;
+            }
+        }
+    }
+
+    fn observe_bearing(&mut self, bearing_rad: f32, sigma_rad: f32, cap_45_deg: bool) -> bool {
+        let z = if self.has_gyro {
+            let Some(yaw) = self.last_yaw_rad else { return false };
+            wrap_rad(bearing_rad - yaw)
+        } else {
+            let Some(mag) = self.last_mag_rad else { return false };
+            wrap_rad(mag - bearing_rad)
+        };
+        self.kalman_update(z, sigma_rad, cap_45_deg)
+    }
+
+    fn kalman_update(&mut self, z_rad: f32, sigma_rad: f32, cap_45_deg: bool) -> bool {
+        let r = sigma_rad * sigma_rad;
+        let s = self.var_rad2 + r;
+        let innov = wrap_rad(z_rad - self.bias_rad);
+        let mut gate = 3.0 * s.sqrt();
+        if cap_45_deg {
+            gate = gate.min(45.0 * DEG);
+        }
+        if innov.abs() > gate {
+            return false;
+        }
+        let k = self.var_rad2 / s;
+        self.bias_rad = wrap_rad(self.bias_rad + k * innov);
+        self.var_rad2 = ((1.0 - k) * self.var_rad2).max(MIN_VAR_RAD2);
+        true
+    }
+
+    fn push_yaw(&mut self, yaw_rad: f32) {
+        self.recent_yaws[self.recent_yaw_idx as usize] = yaw_rad;
+        self.recent_yaw_idx = (self.recent_yaw_idx + 1) % 4;
+        self.recent_yaw_len = (self.recent_yaw_len + 1).min(4);
+    }
+
+    fn recent_yaw_spread_rad(&self) -> f32 {
+        let n = self.recent_yaw_len as usize;
+        if n < 2 {
+            return 0.0;
+        }
+        let base = self.recent_yaws[0];
+        let (mut lo, mut hi) = (0.0f32, 0.0f32);
+        for &y in &self.recent_yaws[1..n] {
+            let d = wrap_rad(y - base);
+            lo = lo.min(d);
+            hi = hi.max(d);
+        }
+        hi - lo
+    }
+
+    fn push_mag_innov(&mut self, innov_rad: f32) {
+        self.mag_innovs[self.mag_innov_idx as usize] = innov_rad;
+        self.mag_innov_idx = (self.mag_innov_idx + 1) % 10;
+        self.mag_innov_len = (self.mag_innov_len + 1).min(10);
+    }
+
+    fn in_steel_zone(&self) -> bool {
+        let n = self.mag_innov_len as usize;
+        if n < 4 {
+            return false;
+        }
+        let mean_sq = self.mag_innovs[..n].iter().map(|v| v * v).sum::<f32>() / n as f32;
+        mean_sq.sqrt() > STEEL_RMS_RAD
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gyro_filter_learns_steel_bias_and_pocket_switch() {
+        let mut f = HeadingFilter::new(0.0);
+        // True walking direction: 90° (east). Gyro zero: -140°. Magnetometer bias: +30°.
+        let gyro_zero = -140.0f32;
+        let true_dir = 90.0f32;
+        let mut t = 0i64;
+        for k in 0..20 {
+            t += 500;
+            let yaw_rel = (true_dir - gyro_zero).rem_euclid(360.0);
+            let step = PdrStep {
+                timestamp_ms: t,
+                step_length_m: 0.7,
+                heading_deg: (true_dir + 30.0).rem_euclid(360.0),
+                heading_accuracy_deg: 25.0,
+                yaw_rel_deg: Some(yaw_rel),
+                pose_changed: false,
+                heading_true: false,
+            };
+            let (h, _) = f.on_step(&step, 0.7, false);
+            if k >= 4 {
+                f.observe_corridor(true_dir, Some(3.0), 0.95);
+            }
+            if k == 19 {
+                assert!(angle_diff_deg(h, true_dir).abs() < 3.0, "converged heading {h} vs {true_dir}");
+            }
+        }
+        // Pocket switch: +90° added to phone yaw and heading.
+        for k in 0..20 {
+            t += 500;
+            let yaw_rel = (true_dir - gyro_zero + 90.0).rem_euclid(360.0);
+            let step = PdrStep {
+                timestamp_ms: t,
+                step_length_m: 0.7,
+                heading_deg: (true_dir + 30.0 + 90.0).rem_euclid(360.0),
+                heading_accuracy_deg: 25.0,
+                yaw_rel_deg: Some(yaw_rel),
+                pose_changed: k == 0,
+                heading_true: false,
+            };
+            let (h, _) = f.on_step(&step, 0.7, false);
+            if k >= 6 {
+                f.observe_corridor(true_dir, Some(3.0), 0.95);
+            }
+            if k == 19 {
+                assert!(angle_diff_deg(h, true_dir).abs() < 3.0, "post-pocket heading {h} vs {true_dir}");
+            }
+        }
+    }
+}

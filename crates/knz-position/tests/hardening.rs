@@ -93,7 +93,7 @@ fn a_closed_connector_that_names_its_landing_is_never_taken() {
             let p = ambient + (up - ambient) * (k as f32 / 40.0).min(1.0);
             engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p });
             if k % 5 == 0 {
-                engine.on_step(&mask, PdrStep { timestamp_ms: t, step_length_m: 0.7, heading_deg: 0.0, heading_accuracy_deg: 20.0 });
+                engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 20.0));
             }
             assert_eq!(on_assets(&pkg, engine.hmm(), &closed), 0, "start {start}, t {t}: a closed connector carries a hypothesis");
             let gate = gate_for(graph, &mask);
@@ -171,7 +171,7 @@ fn extreme_timestamps_neither_panic_nor_wedge() {
         accuracy_m: 3.0,
         source: RadioSource::BleBeacon,
     };
-    let step = |timestamp_ms| PdrStep { timestamp_ms, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 };
+    let step = |timestamp_ms| PdrStep::simple(timestamp_ms, 0.7, 90.0, 20.0);
     for times in [[i64::MIN, i64::MIN + 100], [i64::MAX - 10, i64::MAX], [i64::MIN, i64::MAX], [i64::MAX, i64::MIN]] {
         engine.reset();
         let mut last = engine.pin_node(&mask, start, times[0]);
@@ -223,11 +223,11 @@ fn faulty_pressures_never_reach_the_estimate() {
 fn malformed_steps_and_radio_fixes_change_nothing() {
     let (pkg, mask, mut engine) = setup();
     let pinned = engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 1_000);
-    let walked = engine.on_step(&mask, PdrStep { timestamp_ms: 1_100, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 }).unwrap();
+    let walked = engine.on_step(&mask, PdrStep::simple(1_100, 0.7, 90.0, 20.0)).unwrap();
     assert!(walked.seq > pinned.seq);
     let before = (engine.stats(), walked.heading_deg);
     for length in [0.0, -0.5, f32::NAN, f32::INFINITY] {
-        let estimate = engine.on_step(&mask, PdrStep { timestamp_ms: 1_200, step_length_m: length, heading_deg: 270.0, heading_accuracy_deg: 20.0 }).unwrap();
+        let estimate = engine.on_step(&mask, PdrStep::simple(1_200, length, 270.0, 20.0)).unwrap();
         assert_eq!((estimate.seq, estimate.heading_deg), (walked.seq, walked.heading_deg), "a {length} m step moved the estimate");
     }
     let [lon, lat] = to_lon_lat(&pkg, 30.0, 0.0);
@@ -299,7 +299,7 @@ fn a_lagging_barometer_sample_is_dropped_like_any_late_input() {
     for k in 0..10 {
         engine.on_barometer(&mask, BaroSample { timestamp_ms: 1_000 + k * 100, pressure_hpa: 1_000.0 });
     }
-    let walked = engine.on_step(&mask, PdrStep { timestamp_ms: 10_000, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 }).unwrap();
+    let walked = engine.on_step(&mask, PdrStep::simple(10_000, 0.7, 90.0, 20.0)).unwrap();
     let dropped = engine.stats().dropped_out_of_order;
     // Five seconds behind the newest input, well past the reorder tolerance.
     let late = engine.on_barometer(&mask, BaroSample { timestamp_ms: 5_000, pressure_hpa: 999.0 }).unwrap();
@@ -343,7 +343,7 @@ fn a_fix_after_a_barometer_pause_calibrates_on_the_next_live_sample() {
 #[test]
 fn one_far_future_timestamp_cannot_wedge_the_input_clock() {
     let (pkg, mask, mut engine) = setup();
-    let step = |timestamp_ms| PdrStep { timestamp_ms, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 };
+    let step = |timestamp_ms| PdrStep::simple(timestamp_ms, 0.7, 90.0, 20.0);
     engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 1_000);
     let mut last = engine.on_step(&mask, step(1_500)).unwrap();
 
@@ -381,7 +381,7 @@ fn one_far_future_timestamp_cannot_wedge_the_input_clock() {
 #[test]
 fn a_pin_after_a_long_pause_moves_the_input_clock_at_once() {
     let (pkg, mask, mut engine) = setup();
-    let step = |timestamp_ms| PdrStep { timestamp_ms, step_length_m: 0.7, heading_deg: 90.0, heading_accuracy_deg: 20.0 };
+    let step = |timestamp_ms| PdrStep::simple(timestamp_ms, 0.7, 90.0, 20.0);
     engine.pin_node(&mask, sim::node(&pkg, corridor_a(B1F, 3)), 1_000);
     for k in 0..10 {
         engine.on_barometer(&mask, BaroSample { timestamp_ms: 1_000 + k * 100, pressure_hpa: 1_000.0 });

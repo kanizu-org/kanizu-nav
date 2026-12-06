@@ -24,6 +24,7 @@
 pub mod anchors;
 pub mod baro;
 pub mod engine;
+pub mod heading;
 pub mod hmm;
 pub mod radio;
 pub mod topology;

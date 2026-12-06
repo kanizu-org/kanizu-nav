@@ -357,7 +357,7 @@ fn a_floor_switch_committed_by_a_step_clears_the_divergence_cap() {
     assert!(before.floor_confidence <= defaults.diverged_floor_confidence + 1e-6, "capped while diverged: {before:?}");
     let mut switched = None;
     for k in 1..=10 {
-        let step = PdrStep { timestamp_ms: t + k * 100, step_length_m: 0.7, heading_deg: 0.0, heading_accuracy_deg: 20.0 };
+        let step = PdrStep::simple(t + k * 100, 0.7, 0.0, 20.0);
         let out = engine.on_step(&mask, step).unwrap();
         if engine.locked_floor() == Some(b1f) {
             switched = Some(out);
