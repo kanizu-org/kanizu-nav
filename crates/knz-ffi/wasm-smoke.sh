@@ -2,13 +2,16 @@
 # Builds the wasm-bindgen surface for Node and drives it end to end against
 # the synthetic demo station: info, search, routing under every profile, the
 # one-tap detour, the step-free refusal, zero-copy mesh ranges and a staged
-# package swap. Then builds the map module (feature `wasm-map`, both browser
-# backends) and drives a map with no surface over the synthetic interchange:
-# the chunked package builder (the archive kept in JavaScript, out of wasm
-# memory), frame and label records in wasm memory, pick,
-# view calls, gestures and a session's route. A panic inside the core would
-# surface as a WebAssembly RuntimeError; any of those fails the run. Drawing
-# is `browser-smoke.sh`'s.
+# package swap. Then builds the two map modules (`web-gpu`, `web-gl`) and
+# drives a map with no surface on each over the synthetic interchange: the
+# chunked package builder (the archive kept in JavaScript, out of wasm
+# memory), frame and label records in wasm memory, pick, view calls,
+# gestures and a session's route. Last, `web/knz-web.js` opens the package
+# with both modules, their attach stood in for: only the WebGPU module is
+# loaded when WebGPU draws, a failed WebGPU attach frees what it made and
+# reopens the package on the WebGL2 module, and an abort frees everything.
+# A panic inside the core would surface as a WebAssembly RuntimeError; any
+# of those fails the run. Drawing is `browser-smoke.sh`'s.
 #
 #   crates/knz-ffi/wasm-smoke.sh
 #
@@ -183,13 +186,15 @@ console.log(`wasm smoke: ok (${meshes.length} mesh ranges, ${info.counts.nodes} 
 JS
 
 cargo run --quiet -p knz-scene --features testkit --example knz_scene_fixture -- "$work/station.knznav" >/dev/null
-wasm-pack build crates/knz-ffi --release --target nodejs --out-dir "$work/map-pkg" -- --no-default-features --features web-gpu,web-gl
+wasm-pack build crates/knz-ffi --release --target nodejs --out-dir "$work/webgpu" -- --no-default-features --features web-gpu
+wasm-pack build crates/knz-ffi --release --target nodejs --out-dir "$work/webgl2" -- --no-default-features --features web-gl
 
-node - "$work/map-pkg/knz_ffi.js" "$work/station.knznav" "$PWD/crates/knz-ffi/web/knz-web.js" <<'JS'
+for backend in webgpu webgl2; do
+node - "$work/$backend/knz_ffi.js" "$work/station.knznav" "$PWD/crates/knz-ffi/web/knz-web.js" "$backend" <<'JS'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
-const [bindings, archivePath, webGlue] = process.argv.slice(2);
+const [bindings, archivePath, webGlue, backend] = process.argv.slice(2);
 const { KnzMap, KnzPackage, KnzPackageBuilder, KnzSession, knzMemory } = require(bindings);
 
 const codeOf = (run) => {
@@ -245,7 +250,7 @@ const codeOf = (run) => {
   assert.equal(described.package_generation, pkg.generation());
   assert.ok(described.label_count > 0);
   for (const key of ["azimuth_rad", "tilt_rad", "span_m"]) assert.ok(Number.isFinite(described.view[key]), `view.${key}`);
-  assert.deepEqual(KnzMap.compiledBackends(), ["webgpu", "webgl2"]);
+  assert.deepEqual(KnzMap.compiledBackends(), [backend], "one backend per module");
   assert.equal(map.gpuDescription(), undefined);
   assert.equal(codeOf(() => map.setViewport(780, 1688, 0, 0, 0, 0, 0)), "invalid_argument", "a scale factor of 0");
   map.setViewport(780, 1688, 2, 0, 0, 0, 0);
@@ -305,8 +310,9 @@ const codeOf = (run) => {
   narrow.free();
   assert.equal(codeOf(() => new KnzMap(pkg, 1 << 20)), "invalid_argument");
 
-  // Attaching needs a browser: a backend this build lacks is a typed refusal.
+  // Attaching needs a browser: a backend this build lacks is a typed refusal, the other module's included.
   await assert.rejects(map.attach(undefined, "vulkan"), /^Error: unsupported_platform/);
+  await assert.rejects(map.attach(undefined, backend === "webgpu" ? "webgl2" : "webgpu"), /^Error: unsupported_platform/);
 
   // The builder's array is JavaScript memory: reserving 64 MiB leaves the wasm memory as it was.
   const wasmBytes = memory.buffer.byteLength;
@@ -334,7 +340,141 @@ const codeOf = (run) => {
   routed.free();
   map.free();
 
-  console.log(`wasm map smoke: ok (${shown} labels of ${catalog.length}, pick ${catalog[poi.id].poi_id})`);
+  console.log(`wasm map smoke (${backend} module): ok (${shown} labels of ${catalog.length}, pick ${catalog[poi.id].poi_id})`);
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+JS
+done
+
+node - "$work/webgpu/knz_ffi.js" "$work/webgl2/knz_ffi.js" "$work/station.knznav" "$PWD/crates/knz-ffi/web/knz-web.js" <<'JS'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
+const [webgpuPath, webgl2Path, archivePath, webGlue] = process.argv.slice(2);
+const glue = { webgpu: require(webgpuPath), webgl2: require(webgl2Path) };
+
+(async () => {
+  const { openMapWithFallback, loadMapModule } = await import(pathToFileURL(webGlue));
+  const blob = new Blob([fs.readFileSync(archivePath)]);
+
+  // Node has no canvas and no GPU: each module's attach is stood in for. `attaches[backend]` says how it ends.
+  let attaches;
+  const freedMaps = new WeakSet();
+  const packagesFreed = { webgpu: 0, webgl2: 0 };
+  for (const [backend, g] of Object.entries(glue)) {
+    g.KnzMap.prototype.attach = function () {
+      return attaches[backend](this);
+    };
+    const free = g.KnzPackage.prototype.free;
+    g.KnzPackage.prototype.free = function () {
+      packagesFreed[backend]++;
+      return free.call(this);
+    };
+  }
+  const draws = (map) => Promise.resolve(map.describe());
+  const rejects = (map) => Promise.reject(new Error("gpu_validation: a pipeline was rejected"));
+  // An attach the map's `free()` supersedes, as the real one: it resolves cancelled.
+  const waits = (map) => new Promise((resolve) => (waits.pending = () => resolve(freedMaps.has(map) ? '{"cancelled":true}' : map.describe())));
+
+  const setAdapter = (adapter) => {
+    globalThis.isSecureContext = adapter;
+    Object.defineProperty(globalThis.navigator, "gpu", { value: adapter ? { requestAdapter: async () => ({}) } : undefined, configurable: true });
+  };
+  const fresh = () => {
+    const loads = [];
+    const modules = Object.fromEntries(Object.keys(glue).map((backend) => [backend, async () => (loads.push(backend), glue[backend])]));
+    const canvases = [];
+    const makeCanvas = () => {
+      const canvas = { removed: false, remove() { this.removed = true; } };
+      canvases.push(canvas);
+      return canvas;
+    };
+    const made = [];
+    const create = (module, pkg) => {
+      const session = new module.glue.KnzSession(pkg);
+      const map = module.glue.KnzMap.withSession(pkg, session);
+      map.setViewport(780, 1688, 2, 0, 0, 0, 0);
+      const entry = { backend: module.backend, map, freed: 0 };
+      made.push(entry);
+      return { map, session, free() { entry.freed++; freedMaps.add(map); map.free(); session.free(); } };
+    };
+    for (const backend of Object.keys(packagesFreed)) packagesFreed[backend] = 0;
+    return { loads, modules, canvases, makeCanvas, made, create };
+  };
+
+  // 1. A WebGPU adapter, and WebGPU draws: the WebGL2 module is never loaded.
+  setAdapter(true);
+  attaches = { webgpu: draws, webgl2: draws };
+  let t = fresh();
+  let opened = await openMapWithFallback({ modules: t.modules, blob, makeCanvas: t.makeCanvas, create: t.create });
+  assert.equal(opened.backend, "webgpu");
+  assert.deepEqual(t.loads, ["webgpu"], "the WebGL2 module was loaded on the WebGPU path");
+  assert.ok(opened.pkg instanceof glue.webgpu.KnzPackage && opened.map instanceof glue.webgpu.KnzMap);
+  assert.deepEqual(opened.tried, []);
+  assert.equal(opened.canvas, t.canvases[0]);
+  assert.ok(!opened.canvas.removed);
+  assert.ok(opened.describe.label_count > 0);
+  assert.equal(opened.map.renderFrame(0) > 0, true, "the map on the WebGPU module runs");
+  assert.equal((await loadMapModule(t.modules)).backend, "webgpu", "loaded once, then cached");
+  assert.deepEqual(t.loads, ["webgpu"]);
+  opened.made.free();
+  opened.pkg.free();
+
+  // 2. The WebGPU attach fails: its map, session and package are freed, its canvas removed, and the
+  // package is read again into the WebGL2 module, which draws on a fresh canvas.
+  attaches = { webgpu: rejects, webgl2: draws };
+  t = fresh();
+  opened = await openMapWithFallback({ modules: t.modules, blob, makeCanvas: t.makeCanvas, create: t.create });
+  assert.equal(opened.backend, "webgl2");
+  assert.deepEqual(t.loads, ["webgpu", "webgl2"]);
+  assert.deepEqual(opened.tried, [{ backend: "webgpu", error: "gpu_validation: a pipeline was rejected" }]);
+  assert.deepEqual(t.made.map((m) => [m.backend, m.freed]), [["webgpu", 1], ["webgl2", 0]], "the WebGPU map and session are freed once");
+  assert.deepEqual(packagesFreed, { webgpu: 1, webgl2: 0 }, "the WebGPU package is freed, the WebGL2 one kept");
+  assert.deepEqual(t.canvases.map((c) => c.removed), [true, false], "the WebGPU canvas is removed, the WebGL2 one attached");
+  assert.ok(opened.pkg instanceof glue.webgl2.KnzPackage && opened.map instanceof glue.webgl2.KnzMap);
+  assert.equal(JSON.parse(opened.pkg.infoJson()).verification.content_hash, "verified", "reopened from the same bytes");
+  assert.ok(opened.map.renderFrame(0) > 0, "the map on the WebGL2 module runs");
+  opened.made.free();
+  opened.pkg.free();
+
+  // 3. No WebGPU adapter: the WebGPU module is not even loaded.
+  setAdapter(false);
+  t = fresh();
+  opened = await openMapWithFallback({ modules: t.modules, blob, makeCanvas: t.makeCanvas, create: t.create });
+  assert.equal(opened.backend, "webgl2");
+  assert.deepEqual(t.loads, ["webgl2"]);
+  opened.made.free();
+  opened.pkg.free();
+
+  // 4. Only WebGPU, with no adapter: nothing to fall back to, nothing loaded.
+  t = fresh();
+  await assert.rejects(openMapWithFallback({ modules: t.modules, blob, makeCanvas: t.makeCanvas, create: t.create, only: "webgpu" }), /^Error: no backend could draw: webgpu: no WebGPU adapter$/);
+  assert.deepEqual(t.loads, []);
+
+  // 5. Aborted during the attach: the map is freed (which cancels its attach), then the package and the
+  // canvas; no fallback is tried.
+  setAdapter(true);
+  attaches = { webgpu: waits, webgl2: draws };
+  t = fresh();
+  const controller = new AbortController();
+  const pending = openMapWithFallback({ modules: t.modules, blob, makeCanvas: t.makeCanvas, create: t.create, signal: controller.signal });
+  while (!t.canvases.length) await new Promise((resolve) => setTimeout(resolve, 1));
+  controller.abort();
+  waits.pending();
+  assert.deepEqual(await pending, { cancelled: true, tried: [] });
+  assert.deepEqual(t.loads, ["webgpu"]);
+  assert.deepEqual(t.made.map((m) => m.freed), [1]);
+  assert.deepEqual(packagesFreed, { webgpu: 1, webgl2: 0 });
+  assert.ok(t.canvases[0].removed);
+
+  // 6. A package that does not open fails the open on the first backend: no other module is tried.
+  t = fresh();
+  await assert.rejects(openMapWithFallback({ modules: t.modules, blob: new Blob([new Uint8Array(64)]), makeCanvas: t.makeCanvas, create: t.create }), /^Error: not_a_zip/);
+  assert.deepEqual(t.loads, ["webgpu"]);
+
+  console.log("wasm loader smoke: ok (WebGPU alone, runtime fallback to WebGL2 with the package reopened, no adapter, abort)");
 })().catch((error) => {
   console.error(error);
   process.exit(1);

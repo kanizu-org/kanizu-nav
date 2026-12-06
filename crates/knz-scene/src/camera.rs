@@ -702,8 +702,9 @@ impl Camera {
         let margin = options.margin_pt.unwrap_or_else(|| self.default_margin());
         let free = free_area(self.viewport, self.padding);
         let [x0, y0, x1, y1] = clear_area(free, self.obstacles.rects(), [u_hi - u_lo, v_hi - v_lo], margin);
-        let free_h = (y1 - y0 - margin * 2.0).max(120.0);
-        let free_w = (x1 - x0 - margin * 2.0).max(120.0);
+        // Never more than the clear rectangle: content fitted to more would spill over an obstacle or off the view.
+        let fit = |len: f32| if len > margin * 2.0 { len - margin * 2.0 } else { len }.max(1.0);
+        let (free_w, free_h) = (fit(x1 - x0), fit(y1 - y0));
         let [off_x, off_y] = [(x0 + x1 - free[0] - free[2]) * 0.5, (y0 + y1 - free[1] - free[3]) * 0.5];
         let span_v = (v_hi - v_lo) / free_h * self.viewport[1];
         let span_h = (u_hi - u_lo) / free_w * self.viewport[1];
@@ -2458,5 +2459,27 @@ mod tests {
         assert_eq!(clear_area(free, &PHONE_CONTROLS, [0.0, 0.0], 24.0), [0.0, 126.0, 322.0, 544.0]);
         // No room clear of the controls fits the margin: the whole free area, the control over part of it.
         assert_eq!(clear_area(free, &[[0.0, 126.0, 390.0, 520.0]], [2.0, 1.0], 24.0), free);
+    }
+
+    #[test]
+    fn a_clear_band_narrower_than_120_points_still_holds_the_whole_station() {
+        // A 200 × 100 m station under a control that leaves only the bottom 100 pt of a 390 × 400 view clear.
+        let obstacle = [60.0, 0.0, 390.0, 300.0];
+        let points: Vec<Vec3> = [(-100.0, -50.0), (100.0, -50.0), (-100.0, 50.0), (100.0, 50.0)].map(|(x, z)| vec3(x, 0.0, z)).into();
+        let mut camera = Camera::new(390, 400);
+        camera.set_scene_bounds(&Aabb { min: vec3(-100.0, 0.0, -50.0), max: vec3(100.0, 0.0, 50.0) });
+        assert!(camera.set_obstacles(Obstacles::new(&[obstacle]).unwrap()));
+        camera.set_mode(ViewMode::Plan2d);
+        camera.frame_points(&points, 1.0, FrameOptions::default());
+        settle(&mut camera);
+        let snap = camera.snapshot(1.0);
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for p in &points {
+            let s = snap.project(*p);
+            (x0, y0, x1, y1) = (x0.min(s.x), y0.min(s.y), x1.max(s.x), y1.max(s.y));
+        }
+        let extent = [x0, y0, x1, y1];
+        assert!(x0 > 0.0 && x1 < 390.0 && y0 > 300.0 && y1 < 400.0, "the station spans {extent:?}, outside the clear band [0, 300, 390, 400]");
+        assert!(!overlaps(extent, obstacle), "{extent:?} under the control");
     }
 }

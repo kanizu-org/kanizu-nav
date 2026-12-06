@@ -8,15 +8,19 @@
 // DIR holds `plan_2d_plain.png`, `ghost_1f_route_plain.png` and
 // `ghost_1f_route_plain_encoded.png` from `knz_render_synthetic`. For each browser and backend: open the package
 // through the harness's file picker (`KnzPackageBuilder`), check the backend
-// that was chosen, the first frame, the label records and a pick, then put
-// the map in the views the native references show and compare every pixel;
-// last, lose the device or the WebGL context and check that the harness comes
-// back drawing the same pixels, with no frame asked for meanwhile. Then, in
-// Chromium: a WebGPU attach that hits a validation error falls back to WebGL2,
-// and one superseded before its errors arrive still drops its device;
-// overlapping attaches leave the newest one drawing; a second file opened
-// during an attach leaves one canvas; a second package's labels never show the
-// first one's text; a new pixel ratio alone resizes the canvas.
+// that was chosen and that only its wasm module was fetched (a WebGPU page
+// never fetches the WebGL2 module), the first frame, the label records and a
+// pick, then put the map in the views the native references show and compare
+// every pixel; last, lose the device or the WebGL context and check that the
+// harness comes back drawing the same pixels, with no frame asked for
+// meanwhile. Then, in Chromium: a WebGPU attach that hits a validation error
+// frees the WebGPU module's map and package, loads the WebGL2 module, reopens
+// the package there and draws; a WebGPU attach superseded before its errors
+// arrive still drops its device, and one superseded while the browser refuses
+// it a device resolves cancelled, not failed; overlapping attaches leave the newest one
+// drawing; a second file opened during an attach leaves one canvas; a second
+// package's labels never show the first one's text; a new pixel ratio alone
+// resizes the canvas.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -42,6 +46,8 @@ const { chromium, firefox } = require(process.env.PLAYWRIGHT_MODULE ? path.join(
 // SwiftShader for both APIs. Without an ANGLE backend the headless shell has no
 // shared-image backing for a WebGPU canvas and destroys the device after a frame.
 const CHROMIUM_SWIFTSHADER = ["--enable-unsafe-webgpu", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader", "--enable-features=Vulkan"];
+// SwiftShader for WebGL2, and WebGPU left as Chromium ships it on Linux: `navigator.gpu` is there, but it hands out no adapter.
+const CHROMIUM_NO_WEBGPU = ["--use-angle=swiftshader"];
 // The machine's own GPU through Vulkan, when it has one Chromium will use.
 const CHROMIUM_HARDWARE = ["--enable-unsafe-webgpu", "--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist"];
 
@@ -214,15 +220,27 @@ function comparePixels(label, shot, result, rasteriser) {
 /**
  * Test hooks, installed before the page's scripts: every WebGPU device the
  * page opens (and how it was lost), every canvas configuration, a delay
- * before a device is handed over (`?knz-delay-device=ms`), and a validation
- * error inside every render pipeline creation (`?knz-test=fail-webgpu-pipelines`),
- * after which `__knz.afterPipeline`, when set, runs once as a microtask: as
- * soon as the attach that made the pipeline awaits its error scopes. Every
- * `matchMedia` query the page makes, in `__knz.mediaQueries`.
+ * before every device is handed over (`?knz-delay-device=ms`) or only the
+ * next one (`__knz.delayNextDeviceMs`), the next device refused
+ * (`__knz.failNextDevice`, after that delay), and a validation error inside every
+ * render pipeline creation while `__knz.failPipelines` is set
+ * (`?knz-test=fail-webgpu-pipelines` sets it from the start), after which
+ * `__knz.afterPipeline`, when set, runs once as a microtask: as soon as the
+ * attach that made the pipeline awaits its error scopes. Every `matchMedia`
+ * query the page makes, in `__knz.mediaQueries`.
  */
 function installHooks() {
   const params = new URLSearchParams(location.search);
-  const knz = (globalThis.__knz = { devices: [], configures: [], mediaQueries: [], delayDeviceMs: Number(params.get("knz-delay-device") ?? 0) });
+  const knz = (globalThis.__knz = {
+    devices: [],
+    requested: 0,
+    configures: [],
+    mediaQueries: [],
+    delayDeviceMs: Number(params.get("knz-delay-device") ?? 0),
+    delayNextDeviceMs: 0,
+    failNextDevice: false,
+    failPipelines: params.get("knz-test") === "fail-webgpu-pipelines",
+  });
   const matchMedia = window.matchMedia.bind(window);
   window.matchMedia = (query) => {
     const list = matchMedia(query);
@@ -232,11 +250,18 @@ function installHooks() {
   if (!globalThis.GPUAdapter) return;
   const requestDevice = GPUAdapter.prototype.requestDevice;
   GPUAdapter.prototype.requestDevice = async function (descriptor) {
+    knz.requested++;
+    const [delay, fail] = [knz.delayNextDeviceMs || knz.delayDeviceMs, knz.failNextDevice];
+    [knz.delayNextDeviceMs, knz.failNextDevice] = [0, false];
+    if (fail) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      throw new DOMException("knz test: no device", "OperationError");
+    }
     const device = await requestDevice.call(this, descriptor);
     const entry = { device, lost: null };
     device.lost.then((info) => (entry.lost = info.reason));
     knz.devices.push(entry);
-    if (knz.delayDeviceMs) await new Promise((resolve) => setTimeout(resolve, knz.delayDeviceMs));
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     return device;
   };
   const configure = GPUCanvasContext.prototype.configure;
@@ -244,21 +269,29 @@ function installHooks() {
     knz.configures.push({ format: config.format, viewFormats: [...(config.viewFormats ?? [])] });
     return configure.call(this, config);
   };
-  if (params.get("knz-test") === "fail-webgpu-pipelines") {
-    const createRenderPipeline = GPUDevice.prototype.createRenderPipeline;
-    GPUDevice.prototype.createRenderPipeline = function (descriptor) {
+  const createRenderPipeline = GPUDevice.prototype.createRenderPipeline;
+  GPUDevice.prototype.createRenderPipeline = function (descriptor) {
+    if (knz.failPipelines) {
       this.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.MAP_WRITE }); // invalid usage: a validation error
       if (knz.afterPipeline) queueMicrotask(knz.afterPipeline);
       knz.afterPipeline = null;
-      return createRenderPipeline.call(this, descriptor);
-    };
-  }
+    }
+    return createRenderPipeline.call(this, descriptor);
+  };
 }
 
-/** A page of the harness with the hooks, `query` added to the URL. Page errors land in `errors`. */
+/**
+ * A page of the harness with the hooks, `query` added to the URL. Page errors land in `errors`; the backend
+ * of every map module the page fetched, in order, in `page.modulesFetched`.
+ */
 async function harnessPage(browser, query, errors) {
   const page = await browser.newPage({ viewport: { width: WIDTH, height: HEIGHT }, deviceScaleFactor: 1 });
   page.on("pageerror", (error) => errors.push(error.message));
+  page.modulesFetched = [];
+  page.on("request", (request) => {
+    const fetched = /\/pkg-(webgpu|webgl2)\/knz_ffi_bg\.wasm$/.exec(new URL(request.url()).pathname);
+    if (fetched) page.modulesFetched.push(fetched[1]);
+  });
   await page.addInitScript(installHooks);
   await page.goto(`${origin}/index.html?lang=en&motion=reduced${query}`);
   await page.waitForFunction(() => window.knzHarness?.memory);
@@ -274,23 +307,31 @@ async function openPackage(page, label) {
   return timings;
 }
 
-/** How each WebGPU device the page opened was lost (`null`: not lost), after giving the browser up to `ms` to report it. */
+/**
+ * How each WebGPU device the page opened was lost (`null`: not lost), after giving the browser up to `ms` to
+ * report all but one of them, in the order the browser handed them over.
+ */
 async function devicesLost(page, ms = 2000) {
   return page.evaluate(async (ms) => {
     const deadline = performance.now() + ms;
-    while (__knz.devices.some((d, i) => i < __knz.devices.length - 1 && d.lost === null) && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    while (__knz.devices.filter((d) => d.lost === null).length > 1 && performance.now() < deadline) await new Promise((r) => setTimeout(r, 20));
     return __knz.devices.map((d) => d.lost);
   }, ms);
 }
 
-async function run({ browserType, launch, backend, hardware, rasteriser }) {
-  const label = `${browserType.name()} ${backend}${hardware ? " (hardware adapter)" : ""}`;
+/**
+ * One browser drawing with `backend`: chosen by the harness itself unless `only`, when the page is told to
+ * use that backend alone. Only that backend's module may be fetched.
+ */
+async function run({ browserType, launch, backend, only, hardware, rasteriser }) {
+  const label = `${browserType.name()} ${backend}${only ? " only" : ""}${hardware ? " (hardware adapter)" : ""}`;
   const browser = await browserType.launch(launch);
   const errors = [];
   try {
-    const page = await harnessPage(browser, `&backend=${backend}`, errors);
+    const page = await harnessPage(browser, only ? `&backend=${only}` : "", errors);
     const timings = await openPackage(page, label);
     assert.equal(timings.backend, backend, `${label}: chose ${timings.backend}`);
+    assert.deepEqual(page.modulesFetched, [backend], `${label}: wasm modules fetched`);
 
     // Labels: records in wasm memory, mirrored as DOM, and a pick on one of them.
     const labels = await page.evaluate(() => {
@@ -370,9 +411,10 @@ async function run({ browserType, launch, backend, hardware, rasteriser }) {
     const gpuErrors = await page.evaluate(() => window.knzHarness.errors);
     assert.deepEqual(gpuErrors, [], `${label}: GPU errors`);
     assert.deepEqual(errors, [], `${label}: page errors`);
+    assert.deepEqual(page.modulesFetched, [backend], `${label}: wasm modules fetched by the end`);
     const t = timings;
     console.log(
-      `${label}: ok. init ${t.initMs.toFixed(1)} ms, open ${t.openMs.toFixed(1)} ms, map ${t.mapMs.toFixed(1)} ms, gpu ${t.gpuMs.toFixed(1)} ms, first frame ${t.firstFrameMs.toFixed(1)} ms; ` +
+      `${label}: ok. only the ${backend} module fetched; init ${t.initMs.toFixed(1)} ms, open ${t.openMs.toFixed(1)} ms, map ${t.mapMs.toFixed(1)} ms, gpu ${t.gpuMs.toFixed(1)} ms, first frame ${t.firstFrameMs.toFixed(1)} ms; ` +
         `${labels.shown} labels${colour}; recovered in ${lost.ms.toFixed(1)} ms\n  ${[...before, `after recovery ${after}`].join("\n  ")}`,
     );
   } finally {
@@ -380,73 +422,114 @@ async function run({ browserType, launch, backend, hardware, rasteriser }) {
   }
 }
 
-/** Chromium only (it has both backends): fallback on a validation error, overlapping attaches, a second file during an attach. */
+/**
+ * Chromium only (it has both backends): the runtime fallback from WebGPU to WebGL2 across modules, a superseded
+ * WebGPU attach, overlapping attaches, a second file during an attach, a second package's labels, a pixel ratio change.
+ */
 async function attachChecks() {
   const label = "chromium attach";
   const browser = await chromium.launch({ args: CHROMIUM_SWIFTSHADER });
   const errors = [];
   try {
-    // 1. Every WebGPU render pipeline raises a validation error: the attach must fail and the harness fall back to WebGL2.
+    // 1. Every WebGPU render pipeline raises a validation error. The harness chose WebGPU (SwiftShader hands out an
+    // adapter) and loaded only its module; the attach fails, the WebGPU module's map and package are freed, the
+    // WebGL2 module is loaded, the package reopened on it, and the map drawn on a fresh canvas.
     let page = await harnessPage(browser, "&knz-test=fail-webgpu-pipelines", errors);
+    assert.deepEqual(page.modulesFetched, ["webgpu"], `${label}: the page loaded the WebGPU module alone`);
     const timings = await openPackage(page, `${label} fallback`);
-    const fallback = await page.evaluate(() => ({ tried: window.knzHarness.fallbacks, canvases: document.querySelectorAll("#stage canvas").length }));
+    const fallback = await page.evaluate(() => {
+      const h = window.knzHarness;
+      return { tried: h.fallbacks, canvases: document.querySelectorAll("#stage canvas").length, module: h.module.backend, compiled: h.module.glue.KnzMap.compiledBackends() };
+    });
     assert.equal(timings.backend, "webgl2", `${label}: a WebGPU attach with validation errors resolved: ${JSON.stringify(fallback.tried)}`);
+    assert.deepEqual(page.modulesFetched, ["webgpu", "webgl2"], `${label}: modules fetched`);
+    assert.deepEqual([fallback.module, fallback.compiled], ["webgl2", ["webgl2"]], `${label}: the map is on the WebGL2 module`);
     assert.equal(fallback.tried.length, 1);
     assert.equal(fallback.tried[0].backend, "webgpu");
     assert.match(fallback.tried[0].error, /^gpu_validation: /);
     assert.equal(fallback.canvases, 1, `${label}: the failed WebGPU canvas is still in the page`);
     assert.deepEqual(await devicesLost(page), ["destroyed"], `${label}: the rejected WebGPU device was not destroyed`);
     const fell = comparePixels(`${label} fallback`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"), "swiftshader");
+    await page.close();
 
     // 1b. A WebGPU attach whose pipelines fail, superseded (detach) right after it made them, before its error
     // scopes answer: it resolves cancelled but still drops the device, so the next attach opens a new one and
     // fails too, instead of reusing the bad pipelines and resolving to a blank canvas.
+    page = await harnessPage(browser, "&backend=webgpu", errors);
+    await openPackage(page, `${label} superseded`);
     const superseded = await page.evaluate(async ({ width, height }) => {
-      const h = window.knzHarness;
-      const canvas = () => {
+      const make = () => {
         const c = document.createElement("canvas");
         [c.width, c.height] = [width, height];
         return c;
       };
+      const h = window.knzHarness;
+      h.map.resetGpu(); // the next attach opens a new device, whose pipelines fail
+      h.canvas.remove();
+      __knz.failPipelines = true;
       __knz.afterPipeline = () => h.map.detach();
-      const first = await h.map.attach(canvas(), "webgpu");
+      const first = await h.map.attach(make(), "webgpu");
       const detached = __knz.afterPipeline === null;
-      const next = await h.map.attach(canvas(), "webgpu").then(
+      const next = await h.map.attach(make(), "webgpu").then(
         (describe) => ({ describe }),
         (error) => ({ error: String(error?.message ?? error) }),
       );
-      return { first, detached, next };
+      // The browser refuses a device to an attach superseded while it waited: cancelled all the same, not a
+      // failure a page would fall back on.
+      __knz.failPipelines = false;
+      const requested = __knz.requested;
+      [__knz.delayNextDeviceMs, __knz.failNextDevice] = [200, true];
+      const refused = h.map.attach(make(), "webgpu");
+      while (__knz.requested === requested) await new Promise((resolve) => setTimeout(resolve, 1));
+      h.map.detach();
+      const refusedSuperseded = await refused.then(
+        (describe) => describe,
+        (error) => `rejected: ${error?.message ?? error}`,
+      );
+      // Not superseded, the same refusal is an error.
+      __knz.failNextDevice = true;
+      const refusedAlone = await h.map.attach(make(), "webgpu").then(
+        (describe) => describe,
+        (error) => `rejected: ${error?.message ?? error}`,
+      );
+      return { first, detached, next, refusedSuperseded, refusedAlone };
     }, { width: WIDTH, height: HEIGHT });
     assert.ok(superseded.detached, `${label}: the superseded attach made no pipeline`);
     assert.equal(superseded.first, '{"cancelled":true}', `${label}: the superseded attach resolved ${superseded.first}`);
     assert.match(superseded.next.error ?? "", /^gpu_validation: /, `${label}: an attach after a superseded one with validation errors: ${JSON.stringify(superseded.next)}`);
+    assert.equal(superseded.refusedSuperseded, '{"cancelled":true}', `${label}: a superseded attach refused a device`);
+    assert.match(superseded.refusedAlone, /^rejected: /, `${label}: an attach refused a device`);
     await page.close();
 
-    // 2. Two overlapping attaches: a WebGPU one held up 400 ms in requestDevice, then a WebGL2 one that is ready first.
+    // 2. Two overlapping WebGPU attaches: the older one held up 400 ms in requestDevice, the newer one ready first.
     page = await harnessPage(browser, "&backend=webgpu", errors);
     await openPackage(page, `${label} overlap`);
     const overlap = await page.evaluate(async ({ width, height }) => {
+      const make = () => {
+        const c = document.createElement("canvas");
+        [c.width, c.height] = [width, height];
+        return c;
+      };
       const h = window.knzHarness;
       h.map.resetGpu(); // the device of the first attach: destroyed, not left to the garbage collector
       h.canvas.remove();
-      const canvas = () => {
-        const c = document.createElement("canvas");
-        [c.width, c.height] = [width, height];
-        document.getElementById("stage").prepend(c);
-        return c;
-      };
-      const [older, newer] = [canvas(), canvas()];
-      __knz.delayDeviceMs = 400;
-      const results = await Promise.all([h.map.attach(older, "webgpu"), h.map.attach(newer, "webgl2")]);
-      __knz.delayDeviceMs = 0;
+      const stage = document.getElementById("stage");
+      const [older, newer] = [make(), make()];
+      stage.prepend(older, newer);
+      const requested = __knz.requested;
+      __knz.delayNextDeviceMs = 400;
+      const first = h.map.attach(older, "webgpu");
+      while (__knz.requested === requested) await new Promise((resolve) => setTimeout(resolve, 1));
+      const results = await Promise.all([first, h.map.attach(newer, "webgpu")]);
       older.remove();
-      Object.assign(h, { canvas: newer, backend: "webgl2" });
-      return { results, gpu: h.map.gpuDescription() };
+      h.canvas = newer;
+      return { results };
     }, { width: WIDTH, height: HEIGHT });
     assert.equal(overlap.results[0], '{"cancelled":true}', `${label}: the older attach resolved ${overlap.results[0]}`);
     assert.ok(JSON.parse(overlap.results[1]).view, `${label}: the newer attach resolved ${overlap.results[1]}`);
-    assert.match(overlap.gpu, /\bGl\b/, `${label}: the older attach replaced the newer one: ${overlap.gpu}`);
-    assert.deepEqual(await devicesLost(page), ["destroyed", "destroyed"], `${label}: the reset device and the superseded attach's device are destroyed`);
+    const lostInOverlap = await devicesLost(page);
+    assert.deepEqual(lostInOverlap.map((l) => l ?? "kept").sort(), ["destroyed", "destroyed", "kept"], `${label}: the reset device and the superseded attach's device are destroyed, the newer one's kept: ${lostInOverlap}`);
+    // The newer canvas shows the station: the older attach did not take the map from it.
     const overlapped = comparePixels(`${label} overlap`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"), "swiftshader");
     await page.close();
 
@@ -470,8 +553,8 @@ async function attachChecks() {
     // text. The second opening of the file gets every name replaced by "B<label id>".
     page = await harnessPage(browser, "&backend=webgl2", errors);
     await openPackage(page, `${label} first package`);
-    await page.evaluate(async () => {
-      const { KnzMap } = await import("./pkg/knz_ffi.js");
+    await page.evaluate(() => {
+      const { KnzMap } = window.knzHarness.module.glue;
       const call = KnzMap.prototype.call;
       KnzMap.prototype.call = function (method, payload) {
         const result = call.call(this, method, payload);
@@ -507,8 +590,8 @@ async function attachChecks() {
 
     assert.deepEqual(errors, [], `${label}: page errors`);
     console.log(
-      `${label}: ok. a WebGPU validation error falls back to WebGL2 (${fallback.tried[0].error.slice(0, 60)}…), ` +
-        `and one superseded before its errors arrive still drops its device; overlapping attaches: the older resolves cancelled, ` +
+      `${label}: ok. a WebGPU validation error falls back to the WebGL2 module, the package reopened there (${fallback.tried[0].error.slice(0, 60)}…); ` +
+        `a WebGPU attach superseded before its errors arrive still drops its device, and one refused a device resolves cancelled; overlapping attaches: the older resolves cancelled, ` +
         `the newer draws; a second file during an attach leaves one canvas; a second package shows its own labels; ` +
         `a pixel ratio change resizes the canvas\n  ` +
         [`fallback ${fell}`, `overlap ${overlapped}`, `reopen ${reopenedPixels}`].join("\n  "),
@@ -536,9 +619,12 @@ async function hardwareAdapter() {
 }
 
 const loud = (lines) => console.log(["", "!".repeat(78), ...lines.map((l) => `!!  ${l}`), "!".repeat(78), ""].join("\n"));
+// Every browser is left to choose its backend. Chromium on SwiftShader with WebGPU enabled has an adapter and
+// takes WebGPU; Chromium as it ships on Linux has `navigator.gpu` but no adapter, and Firefox headless no
+// `navigator.gpu`: both must draw with the WebGL2 module alone. (`backend=` pages are in the attach checks.)
 const runs = [
   { name: "chromium-webgpu", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_SWIFTSHADER }, backend: "webgpu", rasteriser: "swiftshader" }) },
-  { name: "chromium-webgl2", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_SWIFTSHADER }, backend: "webgl2", rasteriser: "swiftshader" }) },
+  { name: "chromium-webgl2", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_NO_WEBGPU }, backend: "webgl2", rasteriser: "swiftshader" }) },
   { name: "chromium-attach", go: attachChecks },
 ];
 if (flag("skip-firefox")) loud(["FIREFOX SKIPPED (--skip-firefox): Firefox WebGL2 was NOT tested."]);

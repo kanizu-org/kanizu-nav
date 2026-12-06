@@ -1,9 +1,11 @@
 //! The map on the web (feature `wasm-map`): `KnzMap` draws a package to a
-//! canvas with WebGPU or WebGL2, and `KnzPackageBuilder` takes a large
-//! archive in chunks into one JavaScript array, outside the wasm memory.
+//! canvas with WebGPU (feature `web-gpu`) or WebGL2 (`web-gl`), one backend
+//! per module, and `KnzPackageBuilder` takes a large archive in chunks into
+//! one JavaScript array, outside the wasm memory. `web/knz-web.js` picks the
+//! module and falls back from one to the other.
 //!
 //! ```js
-//! import init, { KnzPackageBuilder, KnzMap, knzMemory } from "./pkg/knz_ffi.js";
+//! import init, { KnzPackageBuilder, KnzMap, knzMemory } from "./pkg-webgpu/knz_ffi.js";
 //! await init();
 //!
 //! const builder = new KnzPackageBuilder(file.size);
@@ -12,7 +14,7 @@
 //!
 //! const map = new KnzMap(pkg);
 //! map.setViewport(canvas.width, canvas.height, devicePixelRatio, 0, 0, 0, 0);
-//! await map.attach(canvas, "webgpu"); // or "webgl2", on a canvas that has no WebGPU context
+//! await map.attach(canvas, "webgpu"); // "webgl2" with the `web-gl` module, on a canvas that has no WebGPU context
 //!
 //! // Each frame: the records are in wasm memory, in their C layout.
 //! const shown = map.renderFrame(dtSeconds);
@@ -49,7 +51,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 use wasm_bindgen_futures::js_sys::{Function, Promise};
 
-use knz_render::{Gpu, GpuOptions, RenderError, RendererOptions};
+use knz_render::{Gpu, GpuOptions, RenderError};
 use knz_scene::Viewport;
 
 use super::{checked_len, js_error, open_js, JsBytes, KnzPackage, KnzSession, MAX_PACKAGE_BYTES};
@@ -208,6 +210,7 @@ impl Drop for KnzMap {
 /// worker), means the shaders encode. Run it inside an error scope of its
 /// own: a browser that rejects the canvas's `viewFormats` raises a
 /// validation error here, which must not fail the attach.
+#[cfg(feature = "web-gpu")]
 fn canvas_srgb_views(gpu: &Gpu) -> bool {
     let probe = || -> Option<bool> {
         let document = web_sys::window()?.document()?;
@@ -238,7 +241,7 @@ fn canvas_srgb_views(gpu: &Gpu) -> bool {
         );
         let (wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame)) = surface.get_current_texture() else { return None };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(view_format), ..Default::default() });
-        let sample_count = RendererOptions::default().sample_count;
+        let sample_count = knz_render::RendererOptions::default().sample_count;
         let samples = (sample_count > 1).then(|| {
             gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("knz srgb probe"),
@@ -323,15 +326,20 @@ async fn attach(map: Rc<RefCell<Map>>, attaches: Rc<Cell<u64>>, ticket: u64, can
     };
     let instance = reusable.clone().unwrap_or_else(|| Gpu::instance(backends));
     let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(|e| ApiError::new("surface_unusable", e.to_string()))?;
-    let mut gpu = match reusable {
+    let opened = match reusable {
         Some(_) => None,
         // The map is not borrowed while the browser answers: frames and calls go on meanwhile.
-        None => Some(Gpu::for_surface_async(&instance, &surface, &GpuOptions { backends, ..GpuOptions::default() }).await?),
+        None => Some(Gpu::for_surface_async(&instance, &surface, &GpuOptions { backends, ..GpuOptions::default() }).await),
     };
+    // Superseded first, failed second: a superseded attach resolves cancelled whatever the browser answered,
+    // so the page never falls back to another backend on a map a newer call has taken over.
     if !current() {
-        discard(gpu);
+        discard(opened.and_then(Result::ok));
         return Ok(CANCELLED.to_owned());
     }
+    #[cfg_attr(not(feature = "web-gpu"), allow(unused_mut))]
+    let mut gpu = opened.transpose()?;
+    #[cfg(feature = "web-gpu")]
     if let Some(fresh) = gpu.as_mut().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu && gpu.srgb_views) {
         // Once per device: a reused device keeps what its first attach found.
         let scope = fresh.device.push_error_scope(wgpu::ErrorFilter::Validation);

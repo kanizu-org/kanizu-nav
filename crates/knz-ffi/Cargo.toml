@@ -28,12 +28,14 @@ map = ["dep:knz-scene", "dep:knz-render", "dep:wgpu"]
 # a renderer (ADR-01 size budgets, `size-gate.sh`).
 render = ["c-abi", "map"]
 # The map in the wasm-bindgen surface (`KnzMap`, `KnzPackageBuilder`), drawing
-# to a canvas. Pick the browser backends with `web-gpu` and / or `web-gl`:
-#   wasm-pack build crates/knz-ffi --target web -- --no-default-features --features web-gpu,web-gl
+# to a canvas. Pick the browser backend with `web-gpu` or `web-gl`, one per
+# module (`web/build.sh` builds both; a page fetches only the one it draws with):
+#   wasm-pack build crates/knz-ffi --target web -- --no-default-features --features web-gpu
 # wgpu's types are not Send or Sync on wasm32 without atomics; the browser
 # runs the map on one thread, which `fragile-send-sync-non-atomic-wasm` asserts.
 wasm-map = ["wasm", "map", "dep:web-sys", "dep:wasm-bindgen-futures", "wgpu/fragile-send-sync-non-atomic-wasm"]
-web-gpu = ["wasm-map", "wgpu/webgpu"]
+# The sRGB probe of a WebGPU canvas (`wasm::map`) reads it back through a 2D canvas.
+web-gpu = ["wasm-map", "wgpu/webgpu", "web-sys/Window", "web-sys/Document", "web-sys/Element", "web-sys/CanvasRenderingContext2d", "web-sys/ImageData"]
 web-gl = ["wasm-map", "wgpu/webgl"]
 
 [dependencies]
@@ -48,8 +50,8 @@ knz-render = { path = "../knz-render", optional = true }
 # Named only to create a surface from the host's raw handle; native backends are
 # knz-render's choice, browser backends `web-gpu` / `web-gl` above.
 wgpu = { version = "29", default-features = false, optional = true }
-# The 2D canvas reads back the one-pixel probe of a WebGPU canvas's sRGB view (`wasm::map`).
-web-sys = { version = "0.3", default-features = false, features = ["HtmlCanvasElement", "Window", "Document", "Element", "CanvasRenderingContext2d", "ImageData"], optional = true }
+# The canvas `KnzMap.attach` takes; `web-gpu` adds what its sRGB probe needs.
+web-sys = { version = "0.3", default-features = false, features = ["HtmlCanvasElement"], optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 
 [lints.rust]

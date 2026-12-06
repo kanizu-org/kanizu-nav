@@ -17,6 +17,9 @@ struct Control {
     /// Batches submitted.
     #[cfg(test)]
     batches: u32,
+    /// Calls that have started waiting for the worker to be quiet.
+    #[cfg(test)]
+    quiet_waits: u32,
 }
 
 #[derive(Default)]
@@ -96,6 +99,8 @@ impl Gate {
     }
 
     fn wait_quiet(&self) {
+        #[cfg(test)]
+        self.update(|c| c.quiet_waits += 1);
         drop(self.changed.wait_while(self.lock(), |c| c.submitting && !c.done).unwrap_or_else(PoisonError::into_inner));
     }
 
@@ -113,5 +118,63 @@ impl Gate {
     #[cfg(test)]
     pub(crate) fn wait_done(&self, timeout: std::time::Duration) -> bool {
         self.changed.wait_timeout_while(self.lock(), timeout, |c| !c.done).unwrap_or_else(PoisonError::into_inner).0.done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+
+    use super::Gate;
+
+    /// Suspending and cancelling return only once the batch being submitted
+    /// has finished. The worker is held inside `submit` until the caller is
+    /// seen waiting, so the order is fixed, with no sleep: a `wait_quiet`
+    /// that returned at once would report the batch unfinished.
+    #[test]
+    fn suspending_and_cancelling_wait_for_the_batch_being_submitted() {
+        type Stop = fn(&Gate);
+        let stops: [(&str, Stop); 2] = [("set_suspended(true)", |gate| gate.set_suspended(true)), ("cancel", Gate::cancel)];
+        for (name, stop) in stops {
+            let gate = Arc::new(Gate::new(false));
+            let finished = Arc::new(AtomicBool::new(false));
+            let (entered_tx, entered) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel::<()>();
+            let worker = thread::spawn({
+                let (gate, finished) = (gate.clone(), finished.clone());
+                move || {
+                    gate.submit(|| {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        finished.store(true, Ordering::SeqCst);
+                    })
+                }
+            });
+            entered.recv().unwrap();
+
+            let (returned_tx, returned) = mpsc::channel();
+            let stopper = thread::spawn({
+                let (gate, finished) = (gate.clone(), finished.clone());
+                move || {
+                    stop(&gate);
+                    returned_tx.send(finished.load(Ordering::SeqCst)).unwrap();
+                }
+            });
+            // Until the stopper waits, or returns early.
+            while gate.lock().quiet_waits == 0 {
+                if let Ok(batch_finished) = returned.try_recv() {
+                    assert!(batch_finished, "{name} returned while the worker was still submitting");
+                }
+                thread::yield_now();
+            }
+            assert!(returned.try_recv().is_err(), "{name} returned while the worker was still submitting");
+            release.send(()).unwrap();
+            assert!(returned.recv().unwrap(), "{name} returned before the batch had finished");
+            stopper.join().unwrap();
+            assert!(worker.join().unwrap(), "{name}: the batch was submitted");
+            assert_eq!(gate.batches(), 1);
+        }
     }
 }

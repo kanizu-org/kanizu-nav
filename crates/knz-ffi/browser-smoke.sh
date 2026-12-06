@@ -2,11 +2,14 @@
 # Draws the synthetic interchange in headless browsers through the dev harness
 # (`web/`) and compares every pixel with the native renderer: Chromium on
 # WebGPU and on WebGL2 (SwiftShader for both), Firefox on WebGL2, and Chromium
-# on WebGPU with the machine's own GPU when it has one. Fails on a wrong colour
-# pipeline (the clear colour, sRGB encoding, blending of the translucent
-# ghost and route x-ray), a missing frame, label records that do not match
-# the DOM, a lost device or context the page does not come back from, a
-# WebGPU attach that resolves despite a validation error, or an older attach
+# on WebGPU with the machine's own GPU when it has one. Each backend is its
+# own wasm module. Fails on a wrong colour pipeline (the clear colour, sRGB
+# encoding, blending of the translucent ghost and route x-ray), a missing
+# frame, label records that do not match the DOM, a page that fetches a
+# module it does not draw with (a WebGPU page fetching the WebGL2 module), a
+# lost device or context the page does not come back from, a WebGPU attach
+# that resolves despite a validation error, a failed WebGPU attach that does
+# not reopen the package on the WebGL2 module and draw, or an older attach
 # that wins over a newer one.
 #
 #   crates/knz-ffi/browser-smoke.sh [--skip-firefox] [--require-hardware] [--only RUN]
@@ -21,7 +24,8 @@
 #   (cd crates/knz-ffi/web && npm i --no-save playwright && npx playwright install chromium firefox)
 #   # or: PLAYWRIGHT_MODULE=/path/to/dir-with-node_modules/playwright
 #
-# Builds `web/pkg/` (gitignored); everything else goes to a temporary directory.
+# Builds `web/pkg-webgpu/` and `web/pkg-webgl2/` (gitignored); everything else
+# goes to a temporary directory.
 set -eu
 
 cd "$(dirname "$0")/../.."

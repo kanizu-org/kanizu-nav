@@ -1,10 +1,14 @@
 #!/usr/bin/env sh
-# Builds the map module for the browser into `crates/knz-ffi/web/pkg/`:
-# both backends (WebGPU, with WebGL2 as the fallback), `--target web`.
+# Builds the map for the browser, `--target web`, as two modules, one per
+# backend: the page loads only the one it draws with (`knz-web.js`).
 #
-#   crates/knz-ffi/web/build.sh [extra wasm-pack args]
+#   crates/knz-ffi/web/pkg-webgpu/    features web-gpu (WebGPU)
+#   crates/knz-ffi/web/pkg-webgl2/    features web-gl  (WebGL2, the fallback)
 #
-# Needs wasm-pack 0.13 and the wasm32-unknown-unknown target.
+#   crates/knz-ffi/web/build.sh [webgpu|webgl2 ...] [-- extra wasm-pack args]
+#
+# Both unless backends are named. Needs wasm-pack 0.13 and the
+# wasm32-unknown-unknown target.
 set -eu
 
 cd "$(dirname "$0")/../../.."
@@ -12,4 +16,21 @@ cd "$(dirname "$0")/../../.."
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 [ -x "$cargo_bin/cargo" ] && PATH=$cargo_bin:$PATH
 
-wasm-pack build crates/knz-ffi --release --target web --out-dir web/pkg --no-pack "$@" -- --no-default-features --features web-gpu,web-gl
+backends=
+while [ $# -gt 0 ] && [ "$1" != -- ]; do
+    case $1 in
+        webgpu | webgl2) backends="$backends $1" ;;
+        *) echo "build.sh: unknown backend '$1' (webgpu, webgl2)" >&2; exit 2 ;;
+    esac
+    shift
+done
+[ $# -gt 0 ] && shift
+[ -n "$backends" ] || backends="webgpu webgl2"
+
+for backend in $backends; do
+    case $backend in
+        webgpu) features=web-gpu ;;
+        webgl2) features=web-gl ;;
+    esac
+    wasm-pack build crates/knz-ffi --release --target web --out-dir "web/pkg-$backend" --no-pack "$@" -- --no-default-features --features "$features"
+done

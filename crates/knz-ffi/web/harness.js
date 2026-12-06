@@ -1,14 +1,19 @@
 // Dev harness for the wasm map. Opens a .knznav from the file picker or a drop,
 // draws it with WebGPU (WebGL2 as the fallback), puts the label records on
 // screen as DOM, and prints where the time went. The file never leaves the page.
+// Each backend is its own wasm module: only the one drawing is fetched, the
+// WebGL2 one only when WebGPU has no adapter or its attach fails.
 //
 // Query parameters: backend=webgpu|webgl2 (only that one), verify=full|index|none,
 // lang=ja|en (label names), motion=reduced (no easing, and the route's chevrons
 // stand still from the first frame, as in the native reference shots).
 
-import init, { KnzMap, KnzSession } from "./pkg/knz_ffi.js";
-import * as wasmExports from "./pkg/knz_ffi.js";
-import { attachBest, openPackage, FrameReader, SURFACE, PACING, LABEL_FLOOR_TAG, LABEL_SELECTED } from "./knz-web.js";
+import { attachFresh, loadMapModule, openMapWithFallback, webModule, FrameReader, SURFACE, PACING, LABEL_FLOOR_TAG, LABEL_SELECTED } from "./knz-web.js";
+
+const modules = {
+  webgpu: webModule(new URL("./pkg-webgpu/knz_ffi.js", import.meta.url).href),
+  webgl2: webModule(new URL("./pkg-webgl2/knz_ffi.js", import.meta.url).href),
+};
 
 const params = new URLSearchParams(location.search);
 const only = params.get("backend") || undefined;
@@ -24,7 +29,8 @@ const ms = (t) => `${t.toFixed(1)} ms`;
 const mib = (bytes) => `${(bytes / 1048576).toFixed(1)} MiB`;
 
 const harness = {
-  wasm: null,
+  /** The loaded module the map draws with (`{ backend, glue, memory }`; see `knz-web.js`). */
+  module: null,
   memory: null,
   map: null,
   pkg: null,
@@ -302,18 +308,7 @@ function makeCanvas() {
   return canvas;
 }
 
-/** Attaches the map; `null` when something newer (another file, a reset) took over meanwhile. */
-async function attach() {
-  const start = performance.now();
-  const result = await attachBest(harness.map, makeCanvas, { only });
-  if (result.cancelled) return null;
-  harness.canvas = result.canvas;
-  harness.backend = result.backend;
-  harness.gpu = harness.map.gpuDescription();
-  harness.fallbacks = result.tried;
-  return performance.now() - start;
-}
-
+/** Attaches a fresh canvas with the backend drawing now. */
 async function recover(why) {
   if (recovering || !harness.map) return;
   recovering = true;
@@ -322,8 +317,13 @@ async function recover(why) {
   harness.canvas?.remove();
   harness.canvas = null;
   try {
-    const took = await attach();
-    if (took === null) return;
+    const start = performance.now();
+    const result = await attachFresh(harness.map, harness.backend, makeCanvas);
+    // Something newer (another file, a reset) took over meanwhile.
+    if (result.cancelled) return;
+    const took = performance.now() - start;
+    harness.canvas = result.canvas;
+    harness.gpu = harness.map.gpuDescription();
     harness.timings.recoveries = (harness.timings.recoveries || 0) + 1;
     harness.timings.lastRecoveryMs = took;
     status(`recovered on ${harness.backend} in ${ms(took)}`);
@@ -339,6 +339,29 @@ async function recover(why) {
 
 /** Bumped by every `open`: an open that finds it moved on after an `await` was superseded and stops. */
 let opened = 0;
+/** Aborts the open in flight: what it made is freed and its attach superseded. */
+let opening = null;
+
+const STAGES = { module: "loading the {} module…", package: "reading the package into the {} module…", map: "decoding the scene…", gpu: "opening the GPU ({}), decoding and uploading the station…" };
+
+/** The map, its session and their setup, on `module`: `openMapWithFallback` calls it once per backend it tries. */
+function createMap(module, pkg) {
+  const session = new module.glue.KnzSession(pkg);
+  const map = module.glue.KnzMap.withSession(pkg, session);
+  if (reducedMotion) map.call("map.set_reduced_motion", JSON.stringify({ reduced: true }));
+  // A device lost while the loop is idle: the next frame reports it, so run one now.
+  map.onGpuLost(wake);
+  const { w, h, dpr } = viewportSize();
+  map.setViewport(w, h, dpr, 0, 0, 0, 0);
+  return {
+    map,
+    session,
+    free() {
+      map.free();
+      session.free();
+    },
+  };
+}
 
 async function open(file) {
   const seq = ++opened;
@@ -348,43 +371,48 @@ async function open(file) {
   harness.ready.catch(() => {});
   try {
     close();
+    const controller = (opening = new AbortController());
     $("empty").hidden = true;
     const t = { initMs: harness.timings.initMs, fileBytes: file.size };
     status(`reading ${file.name}…`);
-    let start = performance.now();
-    const pkg = await openPackage(wasmExports, file, verify, (n) => stale() || status(`reading ${file.name}: ${mib(n)} of ${mib(file.size)}`));
-    if (stale()) return pkg.free();
-    harness.pkg = pkg;
-    t.openMs = performance.now() - start;
-
-    status("decoding the scene…");
-    await new Promise(requestAnimationFrame); // let the status paint
-    if (stale()) return;
-    start = performance.now();
-    harness.session = new KnzSession(harness.pkg);
-    harness.map = KnzMap.withSession(harness.pkg, harness.session);
-    if (reducedMotion) harness.map.call("map.set_reduced_motion", JSON.stringify({ reduced: true }));
-    // A device lost while the loop is idle: the next frame reports it, so run one now.
-    harness.map.onGpuLost(wake);
-    t.mapMs = performance.now() - start;
+    // A newer open aborts this one: everything it made is freed, and it resolves cancelled.
+    const result = await openMapWithFallback({
+      modules,
+      blob: file,
+      only,
+      verify,
+      signal: controller.signal,
+      makeCanvas,
+      create: createMap,
+      onStage: (stage, backend) => stale() || status(STAGES[stage].replace("{}", backend)),
+      onProgress: (n) => stale() || status(`reading ${file.name}: ${mib(n)} of ${mib(file.size)}`),
+    });
+    if (result.cancelled || stale()) return;
+    opening = null;
+    Object.assign(harness, {
+      module: result.module,
+      memory: result.module.memory,
+      pkg: result.pkg,
+      session: result.made.session,
+      map: result.map,
+      canvas: result.canvas,
+      backend: result.backend,
+      gpu: result.map.gpuDescription(),
+      fallbacks: result.tried,
+    });
+    Object.assign(t, result.timings);
     reader = new FrameReader(harness.memory, harness.map);
-    const described = JSON.parse(harness.map.describe());
     catalog = JSON.parse(harness.map.call("map.labels_catalog", "")).labels.map((entry) => ({ ...entry, text: nameOf(entry) }));
     buildFloors();
     applyViewport();
 
-    status("opening the GPU, decoding and uploading the station…");
-    // A newer open frees this map, which cancels its attach: `attach` then resolves to null.
-    t.gpuMs = await attach();
-    if (stale() || t.gpuMs === null) return;
-
-    start = performance.now();
+    const start = performance.now();
     const out = renderOnce(0);
     t.firstFrameMs = performance.now() - start;
     t.firstFrameStatus = out.surfaceStatus;
     t.backend = harness.backend;
     t.gpu = harness.gpu;
-    t.labels = described.label_count;
+    t.labels = result.describe.label_count;
     harness.timings = t;
     $("mode").disabled = $("frame").disabled = false;
     status(`${file.name}: ${harness.backend}`);
@@ -401,7 +429,9 @@ async function open(file) {
 
 function close() {
   running = false;
-  // Freeing the map also cancels an attach it still waits on, and lets go of its device.
+  // Frees whatever an open in flight made, which cancels its attach and lets go of its device.
+  opening?.abort();
+  opening = null;
   harness.map?.free();
   harness.session?.free();
   harness.pkg?.free();
@@ -442,7 +472,7 @@ setInterval(() => {
   if ($("stats").hidden) return;
   const t = harness.timings;
   const lines = [
-    `init        ${t.initMs !== undefined ? ms(t.initMs) : "…"}`,
+    `init        ${t.initMs !== undefined ? ms(t.initMs) : "…"}${t.moduleMs > 1 ? `  (+ ${ms(t.moduleMs)} for the ${harness.backend} module)` : ""}`,
     `open        ${t.openMs !== undefined ? `${ms(t.openMs)}  (${mib(t.fileBytes)}, verify ${verify})` : "—"}`,
     `map         ${t.mapMs !== undefined ? ms(t.mapMs) : "—"}  (scene decode, meshes let go)`,
     `gpu         ${t.gpuMs !== undefined ? ms(t.gpuMs) : "—"}  (adapter, device, pipelines, mesh decode and upload)`,
@@ -461,12 +491,13 @@ setInterval(() => {
 
 // ---- start -------------------------------------------------------------------
 
+// The module this browser will most likely draw with, loaded now so that opening a file does not wait for it.
 const initStart = performance.now();
 try {
-  harness.wasm = await init();
-  harness.memory = wasmExports.knzMemory();
+  harness.module = await loadMapModule(modules, { only });
+  harness.memory = harness.module.memory;
   harness.timings.initMs = performance.now() - initStart;
-  status(`ready: ${KnzMap.compiledBackends().join(" + ")}${globalThis.isSecureContext ? "" : " (not a secure context: no WebGPU)"}`);
+  status(`ready: the ${harness.module.backend} module${globalThis.isSecureContext ? "" : " (not a secure context: no WebGPU)"}`);
 } catch (error) {
   status(`wasm failed to load: ${error.message ?? error}`);
   throw error;
