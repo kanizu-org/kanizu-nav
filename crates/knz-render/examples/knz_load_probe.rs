@@ -1,0 +1,209 @@
+//! Measures what opening a package costs in memory and time, the way a map
+//! opens one: package, scene decode (`knz_map_new`), then device, pipelines
+//! and upload (the first attach).
+//!
+//! ```text
+//! cargo run --release -p knz-render --example knz_load_probe -- [--memory] [--no-gpu] [label=]<package.knznav>
+//!
+//!   --memory   the browser's way: the archive read into memory (counted as
+//!              the browser build counts it), decoded on one thread
+//!   --no-gpu   stop after the scene decode
+//! ```
+//!
+//! Heap figures come from a counting global allocator: live bytes and the
+//! high-water mark, both relative to the moment before the package is
+//! opened. Resident memory is read from `/proc/self/statm` (Linux), before
+//! and after `malloc_trim(0)` (glibc), which hands back what the allocator
+//! keeps but no longer uses. Nothing from inside a package is printed besides
+//! counts, sizes and timings.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::error::Error;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use knz_core::package::Verify;
+use knz_core::{LoadedPackage, OpenOptions};
+use knz_render::{Gpu, GpuOptions, Renderer, RendererOptions};
+use knz_scene::{SceneAssets, SceneOptions};
+
+struct Counting;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn grew(bytes: usize) {
+    let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    PEAK.fetch_max(live, Ordering::Relaxed);
+}
+
+// SAFETY: every call is forwarded to the system allocator unchanged; only counters are added.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            grew(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            grew(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let out = unsafe { System.realloc(ptr, layout, new_size) };
+        if !out.is_null() {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            grew(new_size);
+        }
+        out
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const MIB: f64 = 1024.0 * 1024.0;
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / MIB
+}
+
+fn live() -> usize {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Starts a new high-water mark at the current live size.
+fn reset_peak() -> usize {
+    let now = live();
+    PEAK.store(now, Ordering::Relaxed);
+    now
+}
+
+fn peak() -> usize {
+    PEAK.load(Ordering::Relaxed)
+}
+
+fn timed<T>(work: impl FnOnce() -> T) -> (T, f64) {
+    let start = Instant::now();
+    let value = work();
+    (value, start.elapsed().as_secs_f64() * 1e3)
+}
+
+/// Resident set size in MiB, where the platform says.
+fn resident_mib() -> Option<f64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: f64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * 4096.0 / MIB)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: glibc's `malloc_trim` takes a byte count and touches only the allocator's own state.
+    unsafe { malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim() {}
+
+fn rss() -> String {
+    let before = resident_mib();
+    trim();
+    let after = resident_mib();
+    match (before, after) {
+        (Some(before), Some(after)) => format!("{before:.1} MiB, {after:.1} MiB after malloc_trim"),
+        _ => "n/a".to_owned(),
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let (mut memory, mut gpu_pass, mut target) = (false, true, None);
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--memory" => memory = true,
+            "--no-gpu" => gpu_pass = false,
+            _ => target = Some(arg),
+        }
+    }
+    let target = target.ok_or("usage: knz_load_probe [--memory] [--no-gpu] [label=]<package.knznav>")?;
+    let (label, path) = match target.split_once('=') {
+        Some((label, path)) => (label.to_owned(), path.to_owned()),
+        None => ("package".to_owned(), target),
+    };
+    let path = Path::new(&path);
+    let file_mib = std::fs::metadata(path)?.len() as f64 / MIB;
+    println!("{label}: {file_mib:.1} MiB archive, {}", if memory { "in memory, serial" } else { "memory-mapped, parallel" });
+
+    // Warm the page cache, then time both verification modes.
+    drop(LoadedPackage::open_mmap(path, &OpenOptions { verify: Verify::None, ..OpenOptions::default() })?);
+    let open = |verify: Verify| -> Result<(LoadedPackage, f64), Box<dyn Error>> {
+        let options = OpenOptions { verify, ..OpenOptions::default() };
+        let (package, ms) = if memory {
+            let bytes = std::fs::read(path)?;
+            timed(|| LoadedPackage::from_vec(bytes, &options))
+        } else {
+            timed(|| LoadedPackage::open_mmap(path, &options))
+        };
+        Ok((package?, ms))
+    };
+    let (full, full_ms) = open(Verify::Full)?;
+    drop(full);
+    println!("  open: {full_ms:.1} ms Verify::Full");
+
+    let base = reset_peak();
+    let (package, index_ms) = open(Verify::Index)?;
+    let package = Arc::new(package);
+    println!("  open: {index_ms:.1} ms Verify::Index, {:.1} MiB live", mib(live() - base));
+
+    let options = SceneOptions { parallel: !memory, ..SceneOptions::default() };
+    let (assets, decode_ms) = timed(|| SceneAssets::from_package(&package, &options));
+    let assets = Arc::new(assets?);
+    let stats = assets.mesh_stats();
+    println!(
+        "  scene decode: {decode_ms:.1} ms; {} floors, {} vertices, {} triangles ({:.1} MiB of geometry)",
+        assets.floors.len(),
+        stats.vertices,
+        stats.triangles,
+        mib(stats.vertex_bytes + stats.index_bytes)
+    );
+    println!("  after map_new: {:.1} MiB live heap, peak {:.1} MiB; resident {}", mib(live() - base), mib(peak() - base), rss());
+    if !gpu_pass {
+        return Ok(());
+    }
+
+    let before_gpu = live();
+    let gpu = Gpu::headless(&GpuOptions::default())?;
+    let device_heap = live() - before_gpu;
+    let attach_base = reset_peak();
+    let (upload, upload_ms) = timed(|| {
+        let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, RendererOptions::default());
+        let upload = renderer.upload(&gpu, &assets);
+        gpu.wait_idle();
+        (renderer, upload)
+    });
+    let (renderer, upload) = upload;
+    println!("  attach (pipelines + upload): {upload_ms:.1} ms, {:.1} MiB on the GPU, adapter {}", upload.mib(), gpu.describe());
+    println!(
+        "  after attach: {:.1} MiB live heap (device excluded), attach peak +{:.1} MiB over {:.1}",
+        mib(live() - base - device_heap),
+        mib(peak() - attach_base),
+        mib(attach_base - base - device_heap)
+    );
+    drop((renderer, assets, package));
+    Ok(())
+}
