@@ -216,7 +216,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let attach = || -> Result<(Renderer, f64, knz_render::UploadStats, f64), Box<dyn Error>> {
         let (mut renderer, pipelines_ms) = timed(|| Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, RendererOptions::default()));
         let (meshes, meshes_ms) = timed(|| -> Result<MeshUpload, Box<dyn Error>> {
-            let meshes = MeshUpload::stream(&gpu, &assets, |sink| assets.decode_geometry(&package, !memory, |first, chunks| sink(first, &chunks)))?;
+            let meshes = MeshUpload::stream(&gpu, &assets, |sink| {
+                assets.decode_geometry(&package, !memory, |first, chunks| {
+                    sink(first, &chunks);
+                    std::ops::ControlFlow::Continue(())
+                })
+            })?;
             gpu.wait_idle();
             Ok(meshes)
         });

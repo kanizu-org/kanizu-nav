@@ -651,8 +651,9 @@ impl SceneAssets {
     ///
     /// The chunks are byte for byte the ones the assets were built from. A
     /// package that decodes to other chunk sizes than the assets record is
-    /// an error, and nothing more reaches `sink` after it.
-    pub fn decode_geometry(&self, pkg: &LoadedPackage, parallel: bool, mut sink: impl FnMut(u32, Vec<MeshChunk>)) -> Result<(), SceneError> {
+    /// an error, and nothing more reaches `sink` after it. A `sink` that
+    /// breaks stops the decode: no job starts after it, and it returns `Ok`.
+    pub fn decode_geometry(&self, pkg: &LoadedPackage, parallel: bool, mut sink: impl FnMut(u32, Vec<MeshChunk>) -> ControlFlow<()>) -> Result<(), SceneError> {
         let (floors, floor_refs, jobs) = plan(pkg);
         let weights: Vec<usize> = jobs.iter().map(|job| job.weight(pkg)).collect();
         let mut failed = None;
@@ -680,10 +681,10 @@ impl SceneAssets {
                     failed = Some(SceneError::glb(&path, "decodes to other meshes than when the scene was built"));
                     return ControlFlow::Break(());
                 }
-                if !chunks.is_empty() {
-                    sink(range.start, chunks);
+                if chunks.is_empty() {
+                    return ControlFlow::Continue(());
                 }
-                ControlFlow::Continue(())
+                sink(range.start, chunks)
             },
         );
         failed.map_or(Ok(()), Err)

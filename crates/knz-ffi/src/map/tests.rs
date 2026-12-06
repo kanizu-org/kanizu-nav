@@ -177,12 +177,17 @@ fn an_attach_returns_before_the_meshes_are_in_and_frames_show_no_labels_meanwhil
 
     // A build still running: no labels over a station not drawn yet, and a frame is still owed.
     let (done, running) = std::sync::mpsc::channel();
-    map.meshes = Some(running);
+    map.meshes = Some(super::MeshBuild { built: running, gate: Arc::default() });
     map.render_frame(0.0);
     assert_eq!(map.frame_labels().len(), 0);
     assert!(map.dirty);
     let gpu = map.gpu.clone().expect("device");
-    let meshes = MeshUpload::stream(&gpu, &map.assets, |sink| map.assets.decode_geometry(&map.package, true, |first, chunks| sink(first, &chunks)));
+    let meshes = MeshUpload::stream(&gpu, &map.assets, |sink| {
+        map.assets.decode_geometry(&map.package, true, |first, chunks| {
+            sink(first, &chunks);
+            std::ops::ControlFlow::Continue(())
+        })
+    });
     done.send(meshes.map_err(crate::api::ApiError::from)).expect("send");
     map.render_frame(0.0);
     assert!(map.meshes.is_none(), "taken in by the next frame");
@@ -213,4 +218,85 @@ fn a_mesh_build_that_fails_is_reported_once_and_drops_the_renderer() {
 
 fn package_of_other_layout() -> Package {
     package(&StationOptions::legacy())
+}
+
+/// Long enough for an unchecked worker to submit the whole station.
+const UNCHECKED: std::time::Duration = std::time::Duration::from_millis(300);
+const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn build_gate(map: &Map) -> Arc<super::gate::Gate> {
+    map.meshes.as_ref().expect("a build on its own thread").gate.clone()
+}
+
+#[test]
+fn a_suspended_map_submits_no_mesh_batch_until_it_resumes() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+    let expected = reference(&package, &mut map, &device);
+    map.gpu = Some(device);
+
+    // Attached in the background: the worker parks before its first batch.
+    map.set_suspended(true);
+    map.build_renderer(RGBA).expect("the pipelines");
+    let gate = build_gate(&map);
+    std::thread::sleep(UNCHECKED);
+    assert_eq!(gate.batches(), 0, "nothing reaches the GPU while suspended");
+    assert!(!gate.is_done() && map.meshes_pending(), "the build waits");
+    map.set_suspended(false);
+    map.finish_build().expect("the build resumes");
+    assert!(gate.batches() > 0);
+    assert!(shoot(&mut map, RGBA) == expected);
+
+    // Suspended mid-build: when that returns, the worker submits nothing more.
+    map.build_renderer(BGRA).expect("another format");
+    let gate = build_gate(&map);
+    map.set_suspended(true);
+    let parked = gate.batches();
+    std::thread::sleep(UNCHECKED);
+    assert_eq!(gate.batches(), parked, "nothing reaches the GPU while suspended");
+    if !gate.is_done() {
+        assert!(map.meshes_pending());
+    }
+    map.set_suspended(false);
+    map.finish_build().expect("the build resumes");
+    assert!(shoot(&mut map, BGRA) == expected, "the station is whole after a suspension");
+}
+
+#[test]
+fn a_detach_or_a_drop_stops_a_mesh_build_for_good() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+    map.gpu = Some(device);
+
+    // A parked build: a detach stops it before it submits anything.
+    map.set_suspended(true);
+    map.build_renderer(RGBA).expect("the pipelines");
+    let gate = build_gate(&map);
+    map.detach_surface();
+    assert!(gate.wait_done(PROMPTLY), "the worker returns");
+    assert_eq!(gate.batches(), 0);
+    assert!(map.meshes.is_none() && map.renderer.is_none(), "the next attach builds again");
+    assert!(map.take_build_error().is_none(), "a stopped build is no failure");
+
+    // A running build: nothing is submitted after the detach returns.
+    map.set_suspended(false);
+    map.build_renderer(RGBA).expect("the pipelines again");
+    let gate = build_gate(&map);
+    map.detach_surface();
+    let stopped = gate.batches();
+    assert!(gate.wait_done(PROMPTLY), "the worker returns");
+    assert_eq!(gate.batches(), stopped, "nothing reaches the GPU after the detach");
+    assert!(map.take_build_error().is_none());
+
+    // Dropping the map stops a parked build too.
+    map.set_suspended(true);
+    map.build_renderer(RGBA).expect("the pipelines once more");
+    let gate = build_gate(&map);
+    drop(map);
+    assert!(gate.wait_done(PROMPTLY), "the worker returns");
+    assert_eq!(gate.batches(), 0);
 }

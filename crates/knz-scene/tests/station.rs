@@ -1,5 +1,6 @@
 //! Package → assets → scene, against the synthetic four-storey station.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1157,6 +1158,7 @@ fn assets_without_geometry_get_it_back_byte_for_byte_from_the_package() {
                     assert!(!slot.has_geometry(), "{station:?}: mesh {} handed over twice", first as usize + k);
                     *slot = chunk;
                 }
+                ControlFlow::Continue(())
             })
             .unwrap();
             assert!(batches >= full.floors.len(), "a batch per storey at least");
@@ -1172,6 +1174,11 @@ fn geometry_that_decodes_differently_is_refused() {
     // As if the package had changed under the assets: the first storey recorded one chunk fewer.
     lean.floors[0].meshes.end -= 1;
     let mut handed = 0;
-    let error = lean.decode_geometry(&pkg, false, |_, chunks| handed += chunks.len()).unwrap_err();
+    let error = lean
+        .decode_geometry(&pkg, false, |_, chunks| {
+            handed += chunks.len();
+            ControlFlow::Continue(())
+        })
+        .unwrap_err();
     assert!(error.to_string().contains("other meshes"), "{error}");
 }
