@@ -44,6 +44,21 @@ class PackagesTest {
     }
 
     @Test
+    fun tempFilesLeftByAnInterruptedCopyArePrunedButNotOneStillBeingWritten() {
+        val source = pkg("a.knznav", byteArrayOf(1, 2, 3))
+        val copy = Packages.openableCopy(source, private)
+        val leftBehind = File(copy.parentFile, "a.knznav123.tmp").apply {
+            writeBytes(byteArrayOf(1))
+            setLastModified(System.currentTimeMillis() - Packages.STALE_TMP_MS - 1_000)
+        }
+        val writing = File(copy.parentFile, "a.knznav456.tmp").apply { writeBytes(byteArrayOf(1)) }
+        assertEquals(copy, Packages.openableCopy(source, private))
+        assertFalse("a copy killed midway leaves nothing behind for long", leftBehind.exists())
+        assertTrue("a copy still running keeps its temp file", writing.exists())
+        assertTrue(copy.exists())
+    }
+
+    @Test
     fun copiesOfPackagesNoLongerPushedArePruned() {
         val (a, b) = pkg("a.knznav", byteArrayOf(1)) to pkg("b.knznav", byteArrayOf(2))
         val copyA = Packages.openableCopy(a, private)

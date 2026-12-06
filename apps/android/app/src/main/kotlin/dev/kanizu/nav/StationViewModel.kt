@@ -197,7 +197,8 @@ object Packages {
      * copy, a changed one gets a new copy and the older copies of it go (one
      * still open stays readable through its mapping until closed). Costs one
      * copy of each pushed package in the app's storage, and the copy's time
-     * on its first open.
+     * on its first open. Temp files a copy killed midway left behind go too;
+     * one written within [STALE_TMP_MS] is taken for a copy still running.
      */
     fun openableCopy(source: File, root: File): File {
         val dir = File(File(root, OPENED), source.name).apply { mkdirs() }
@@ -211,9 +212,13 @@ object Packages {
                 tmp.delete()
             }
         }
-        dir.listFiles { f -> f.extension == "knznav" && f.name != target.name }?.forEach { it.delete() }
+        val stale = System.currentTimeMillis() - STALE_TMP_MS
+        dir.listFiles { f -> (f.extension == "knznav" && f.name != target.name) || (f.extension == "tmp" && f.lastModified() < stale) }?.forEach { it.delete() }
         return target
     }
+
+    /** How long a temp file may go unwritten before it counts as left behind. */
+    const val STALE_TMP_MS = 60_000L
 
     /** Removes the private copies of packages no longer pushed ([keep]: the names still there). */
     fun pruneCopies(root: File, keep: Set<String>) {
