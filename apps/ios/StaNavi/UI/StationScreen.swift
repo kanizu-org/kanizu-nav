@@ -64,11 +64,10 @@ struct StationScreen: View {
                                 controller?.setFloor(floor)
                             },
                             onMode: { controller?.setMapMode(threeD: !store.mapHost.frames.is3D) },
-                            onRecenter: { controller?.setFollowing(true) }
+                            onRecenter: { controller?.setFollowing(true) },
+                            // Labels stay out from under the controls, and framing keeps clear of them.
+                            onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) }
                         )
-                        // Framing keeps routes clear of the floor rail.
-                        .reportFrame(\.minX) { store.mapHost.setInsets(controlsLeft: $0) }
-                        .onDisappear { store.mapHost.setInsets(controlsLeft: .greatestFiniteMagnitude) }
                     }
                 }
                 if diagnosticsEnabled {
@@ -140,6 +139,20 @@ struct StationScreen: View {
 }
 
 extension View {
+    /// Calls `action` with this view's frame in window coordinates, now and whenever it moves, and with nil
+    /// once it leaves the screen.
+    func reportRect(action: @escaping (CGRect?) -> Void) -> some View {
+        background(
+            GeometryReader { geometry in
+                let frame = geometry.frame(in: .global)
+                Color.clear
+                    .onAppear { action(frame) }
+                    .onChange(of: frame) { _, next in action(next) }
+                    .onDisappear { action(nil) }
+            }
+        )
+    }
+
     /// Calls `action` with one edge of this view's frame in window coordinates, now and whenever it moves.
     func reportFrame(_ edge: KeyPath<CGRect, CGFloat>, action: @escaping (CGFloat) -> Void) -> some View {
         background(

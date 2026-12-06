@@ -13,11 +13,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -41,6 +41,7 @@ import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.map.MapOverlay
 import dev.kanizu.nav.map.MapSurfaceView
+import dev.kanizu.nav.map.obstaclesJson
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.UiState
 import dev.kanizu.nav.state.WalkPacer
@@ -72,17 +73,26 @@ fun StaNaviApp(vm: StationViewModel) {
     val density = LocalDensity.current.density
     val insets = remember { MapInsets() }
 
-    // Framing fits what the chrome, the sheet and the floor rail leave of the map. Only once the sheet rests: the
-    // map holds still while it is dragged or springs, and a phase change that moves the sheet, the chrome and the
-    // floor rail together is one new viewport, so a preview is framed again once, when its sheet settles.
+    // Framing fits what the chrome and the sheet leave of the map, clear of the controls floating over it. Only once
+    // the sheet rests: the map holds still while it is dragged or springs, and a phase change that moves the sheet,
+    // the chrome and the controls together is framed again once, when its sheet settles.
     LaunchedEffect(insets, density) {
-        snapshotFlow { if (sheet.settled) insets.padding(density, sheet.height) else null }
-            .collect { padding -> padding?.let { (top, right, bottom, left) -> vm.mapHost.setPadding(top, right, bottom, left) } }
+        snapshotFlow { if (sheet.settled) insets.padding(density, sheet.height)?.let { it to obstaclesJson(insets.obstacles.values.toList(), density) } else null }
+            .collect { chrome ->
+                val (padding, obstacles) = chrome ?: return@collect
+                // Obstacles first: the padding's framing then keeps clear of them.
+                vm.mapHost.setObstacles(obstacles)
+                val (top, right, bottom, left) = padding
+                vm.mapHost.setPadding(top, right, bottom, left)
+            }
     }
 
     // The demo walk's clock: frame time, so it stops when the app is not on screen. One step a frame, and a
     // stall of the UI thread is paid back over the next frames, not in one jump (WalkPacer). It starts afresh
     // when the app comes back to the front, as the iOS shell's does: time spent in the background is not owed.
+    // It also stops while the app is paused but visible (a system dialog over it): the map is suspended then
+    // (MapHost.onPause) and draws nothing, as on iOS, where the display link that clocks the walk stops when the
+    // app resigns active. A walk going on unseen would jump when the dialog closes.
     val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
     LaunchedEffect(controller, nav?.walk?.playing == true, resumed) {
         val c = controller ?: return@LaunchedEffect
@@ -168,10 +178,9 @@ fun StaNaviApp(vm: StationViewModel) {
                             onFloor = { controller?.setFloor(it) },
                             onMode = { controller?.setMapMode(!in3d) },
                             onRecenter = { controller?.setFollowing(true) },
-                            // Framing keeps routes clear of the floor rail.
-                            modifier = Modifier.onGloballyPositioned { insets.controlsLeft = it.positionInRoot().x },
+                            // Labels stay out from under the controls, and framing keeps clear of them.
+                            onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
                         )
-                        DisposableEffect(insets) { onDispose { insets.controlsLeft = null } }
                     }
                 }
             }
@@ -234,18 +243,19 @@ fun StaNaviApp(vm: StationViewModel) {
 }
 
 /**
- * Where the floating chrome ends and where the floor rail starts, in pixels of the window; with the sheet's
- * height, the map frames into what is between. The same limits as the iOS shell's `MapHost.currentViewport`.
+ * Where the floating chrome ends, in pixels of the window; with the sheet's height, the map frames into what is
+ * below it. The same limits as the iOS shell's `MapHost.currentViewport`. The controls floating over the map
+ * (the floor rail, the 2D/3D and re-centre buttons) are obstacles, not padding: each covers part of an edge.
  */
 private class MapInsets {
     var size by mutableStateOf(IntSize.Zero)
     var chromeBottom by mutableFloatStateOf(0f)
-    /** Null while no controls are on show. */
-    var controlsLeft: Float? by mutableStateOf(null)
+    /** Each control on show by name, `[left, top, right, bottom]` in pixels of the window (the map fills it). */
+    val obstacles = mutableStateMapOf<String, FloatArray>()
 
     /**
-     * The points the chrome, the floor rail and a sheet [sheetHeight] pixels tall cover at the top, right,
-     * bottom and left, from whole pixels so that a spring's last fractions of one change nothing. Null before layout.
+     * The points the chrome and a sheet [sheetHeight] pixels tall cover at the top, right, bottom and left, from
+     * whole pixels so that a spring's last fractions of one change nothing. Null before layout.
      */
     fun padding(density: Float, sheetHeight: Float): List<Float>? {
         val width = size.width.toFloat()
@@ -254,15 +264,13 @@ private class MapInsets {
         // The sheet's real height, but at most MAX_BOTTOM of the view, and never so much with the chrome that no map is left to frame into.
         val bottom = min(max(0f, sheetHeight), height * MAX_BOTTOM).roundToInt()
         val top = max(0f, minOf(chromeBottom, height / 2, height * (1 - MIN_FRAMED_HEIGHT) - bottom)).roundToInt()
-        val right = (controlsLeft?.let { min(max(0f, width - it), width * (1 - MIN_FRAMED_WIDTH)) } ?: 0f).roundToInt()
-        return listOf(top / density, right / density, bottom / density, 0f)
+        return listOf(top / density, 0f, bottom / density, 0f)
     }
 
     private companion object {
         /** The most of the view's height the sheet may pad off; a taller sheet hides the rest of the map anyway. */
         const val MAX_BOTTOM = 0.7f
-        /** The least of the view, as fractions of width and height, left to frame into after padding. */
-        const val MIN_FRAMED_WIDTH = 0.5f
+        /** The least of the view's height left to frame into after padding. */
         const val MIN_FRAMED_HEIGHT = 0.25f
     }
 }

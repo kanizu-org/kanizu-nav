@@ -40,22 +40,34 @@ final class SheetSettleTests: XCTestCase {
     func testANewSizeTakesTheEdgeAtOnce() {
         var settle = SheetSettle()
         _ = settle.offer(700, scale: 3, now: 0)
-        XCTAssertNil(settle.offer(300, scale: 3, now: 1))
-        XCTAssertEqual(settle.take(now: 1, force: true), 300)
-        XCTAssertNil(settle.take(now: 1, force: true), "nothing more waits")
+        // A drag under way when the phone turns.
+        XCTAssertNil(settle.offer(690, scale: 3, now: 1))
+        XCTAssertNil(settle.offer(680, scale: 3, now: 1.01))
+        XCTAssertEqual(settle.take(now: 1.01, force: true), 680)
+        XCTAssertNil(settle.take(now: 1.01, force: true), "nothing more waits")
     }
 
-    func testEachRestAfterTheFirstIsPassedOn() {
-        // A phase change moves the sheet without a drag: one new edge, passed on once it holds.
+    func testADetentSetInCodeGoesAtOnce() {
+        // A phase change moves the sheet without a drag: one report, at its final value, passed on at once.
         var settle = SheetSettle()
         _ = settle.offer(694, scale: 3, now: 0)
-        XCTAssertNil(settle.offer(422, scale: 3, now: 10))
-        XCTAssertEqual(settle.deadline ?? 0, 10 + SheetSettle.delay, accuracy: 1e-9)
-        XCTAssertEqual(settle.take(now: 10.3), 422)
-        // The keyboard lifts it, then drops it back: each rest is framed.
-        XCTAssertNil(settle.offer(120, scale: 3, now: 20))
-        XCTAssertEqual(settle.take(now: 20.3), 120)
-        XCTAssertNil(settle.offer(422, scale: 3, now: 30))
-        XCTAssertEqual(settle.take(now: 30.3), 422)
+        XCTAssertEqual(settle.offer(422, scale: 3, now: 10), 422)
+        XCTAssertNil(settle.deadline)
+        XCTAssertNil(settle.take(now: 10.3), "nothing waits")
+        // The keyboard lifts it, then drops it back: each rest is framed at once.
+        XCTAssertEqual(settle.offer(120, scale: 3, now: 20), 120)
+        XCTAssertEqual(settle.offer(422, scale: 3, now: 30), 422)
+    }
+
+    func testTheStartOfADragStillWaits() {
+        var settle = SheetSettle()
+        _ = settle.offer(694, scale: 3, now: 0)
+        // A finger starts with a small step after a quiet spell: a stream follows, held back until it rests.
+        XCTAssertNil(settle.offer(690, scale: 3, now: 10))
+        XCTAssertNil(settle.offer(600, scale: 3, now: 10.2), "a jump mid-stream is part of the drag")
+        XCTAssertEqual(settle.take(now: 10.2 + SheetSettle.delay), 600)
+        // A jump of no more than `jump` after a quiet spell is not taken for a detent set in code.
+        XCTAssertNil(settle.offer(600 - SheetSettle.jump, scale: 3, now: 20))
+        XCTAssertEqual(settle.take(now: 20 + SheetSettle.delay), 600 - SheetSettle.jump)
     }
 }
