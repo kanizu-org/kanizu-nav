@@ -21,6 +21,7 @@ use crate::math::{vec3, Aabb, Vec3};
 use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
 use crate::palette::Palette;
 use crate::pick::PickIndex;
+use crate::plan::PlanSet;
 use crate::props::{PropCatalog, PropInstances, CATALOG_VERSION};
 
 #[derive(Debug, Clone, Copy)]
@@ -35,11 +36,15 @@ pub struct SceneOptions {
     /// picking and labels need, a fraction of the size, and a backend
     /// uploads the geometry from [`SceneAssets::decode_geometry`].
     pub keep_geometry: bool,
+    /// Build the 2D plan of every storey from the package's IMDF
+    /// ([`SceneAssets::plans`]). On the parallel path it is built on a
+    /// thread of its own while the GLBs decode.
+    pub plans: bool,
 }
 
 impl Default for SceneOptions {
     fn default() -> Self {
-        Self { palette: Palette::STA_NAVI, pick_index: true, parallel: true, keep_geometry: true }
+        Self { palette: Palette::STA_NAVI, pick_index: true, parallel: true, keep_geometry: true, plans: true }
     }
 }
 
@@ -124,6 +129,9 @@ pub struct SceneAssets {
     /// World bounds of all geometry at explode factor 1.
     pub bounds: Aabb,
     pub palette: Palette,
+    /// The flat 2D plan of every storey, drawn in place of its massing in
+    /// plan view; empty for a storey the package has no IMDF for.
+    pub plans: PlanSet,
     /// Recoverable oddities (a missing mesh, an unattached context node).
     pub warnings: Vec<String>,
 }
@@ -192,6 +200,22 @@ fn stream_jobs<T: Send>(weights: &[usize], parallel: bool, job: impl Fn(usize) -
             return;
         }
     }
+}
+
+/// Runs `side` beside `main`, on a thread of its own when `parallel` (not
+/// on `wasm32`), and returns what `side` returned once both are done.
+fn beside<S: Send>(parallel: bool, side: impl FnOnce() -> S + Send, main: impl FnOnce()) -> S {
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel {
+        return std::thread::scope(|scope| {
+            let side = scope.spawn(side);
+            main();
+            side.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+    }
+    let _ = parallel;
+    main();
+    side()
 }
 
 /// The parallel path of [`stream_jobs`], on `workers` threads within `budget`.
@@ -469,31 +493,40 @@ impl SceneAssets {
         let weights: Vec<usize> = jobs.iter().map(|job| job.weight(pkg)).collect();
         let mut decoded: Vec<Option<Decoded>> = jobs.iter().map(|_| None).collect();
         let mut failed = None;
-        stream_jobs(
-            &weights,
-            options.parallel,
-            |i| {
-                let mut done = decode_job(pkg, &jobs[i], &floor_refs, palette, true, options.pick_index)?;
-                if !options.keep_geometry {
-                    done.release_geometry();
-                }
-                Ok(done)
-            },
-            |i, done| match done {
-                Ok(done) => {
-                    decoded[i] = Some(done);
-                    ControlFlow::Continue(())
-                }
-                // No other job starts: the package is refused whatever they decode to.
-                Err(error) => {
-                    failed = Some(error);
-                    ControlFlow::Break(())
-                }
-            },
-        );
+        let decode = || {
+            stream_jobs(
+                &weights,
+                options.parallel,
+                |i| {
+                    let mut done = decode_job(pkg, &jobs[i], &floor_refs, palette, true, options.pick_index)?;
+                    if !options.keep_geometry {
+                        done.release_geometry();
+                    }
+                    Ok(done)
+                },
+                |i, done| match done {
+                    Ok(done) => {
+                        decoded[i] = Some(done);
+                        ControlFlow::Continue(())
+                    }
+                    // No other job starts: the package is refused whatever they decode to.
+                    Err(error) => {
+                        failed = Some(error);
+                        ControlFlow::Break(())
+                    }
+                },
+            )
+        };
+        let plans = || if options.plans { PlanSet::from_package(pkg, &floors) } else { Ok(PlanSet::default()) };
+        let plans = beside(options.parallel, plans, decode);
         if let Some(error) = failed {
             return Err(error);
         }
+        // A plan that cannot be built leaves its storeys drawn from their meshes.
+        let plans = plans.unwrap_or_else(|error| {
+            warnings.push(format!("no 2D plan: {error}"));
+            PlanSet::default()
+        });
 
         let mut meshes: Vec<MeshChunk> = Vec::new();
         let mut pick_soups: Vec<Vec<PickSoup>> = vec![Vec::new(); floors.len()];
@@ -635,6 +668,7 @@ impl SceneAssets {
             poi_units,
             bounds,
             palette: options.palette,
+            plans,
             warnings,
         })
     }

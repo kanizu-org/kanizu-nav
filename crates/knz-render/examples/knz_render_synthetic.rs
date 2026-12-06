@@ -1,7 +1,9 @@
 //! Renders the synthetic four-storey interchange from `knz_scene::testkit`
-//! in five views (plus a ghosted variant of the cutaway, and the plan and
-//! the ghosted 3D view as the browser smoke test sets a fresh map up, the
-//! latter also shader-encoded) and writes them as PNGs.
+//! in five views (plus a ghosted variant of the cutaway, the 2D plan of 1F
+//! and 2F in light and dark, and the plan and the ghosted 3D view as the
+//! browser smoke test sets a fresh map up, the latter also shader-encoded)
+//! and writes them as PNGs. With `--legacy` the station ships no IMDF and
+//! the plan falls back to the floor meshes seen from above.
 //!
 //! ```text
 //! cargo run --release -p knz-render --example knz_render_synthetic -- <out-dir> [--legacy] [--size WxH]
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use knz_render::{render_to_png, FrameStats, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
 use knz_scene::camera::{AZIMUTH_3D, TILT_3D};
 use knz_scene::testkit::{self, nodes, StationOptions};
-use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
+use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -103,6 +105,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     plan.select_unit(Some(testkit::UNIT_TICKET_OFFICE));
     plan.frame_station();
     shoot("plan_2d.png", &mut plan)?;
+
+    // The 2D plan in Kanizu's dark plan colours, and the gallery storey above.
+    plan.set_theme(Theme::STA_NAVI_DARK);
+    shoot("plan_2d_dark.png", &mut plan)?;
+    let mut gallery = Scene::new(assets.clone(), width, height);
+    gallery.set_mode(ViewMode::Plan2d);
+    gallery.set_active_floor(floor_at(6.0)?);
+    gallery.frame_station();
+    shoot("plan_2d_2f.png", &mut gallery)?;
+    gallery.set_theme(Theme::STA_NAVI_DARK);
+    shoot("plan_2d_2f_dark.png", &mut gallery)?;
 
     // What a fresh map shows after `map.set_mode` plan_2d and `map.set_floor` 1F:
     // no route, nothing selected. The browser smoke test compares its canvas with this.

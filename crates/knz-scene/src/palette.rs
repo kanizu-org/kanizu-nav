@@ -179,6 +179,104 @@ impl Default for Palette {
     }
 }
 
+/// The flat colours of the 2D plan: one fill per area a unit is drawn as,
+/// one fill per other IMDF feature type, and the hairlines around them.
+///
+/// Values are Kanizu's floor-plan style table, `style()` in
+/// `crates/kanizu/src/map/style.rs` (`dev`): its light table for
+/// [`LIGHT`](Self::LIGHT), its `dark_plan` table for [`DARK`](Self::DARK).
+/// Every colour is drawn as is, unlit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanPalette {
+    /// The free area outside the gates.
+    pub free: Srgb,
+    /// The paid area inside the gates.
+    pub paid: Srgb,
+    /// A paid area of its own inside the paid area (an express line's).
+    pub express_paid: Srgb,
+    /// Shops, restrooms, ticket offices, clinics.
+    pub facilities: Srgb,
+    /// Waiting rooms, offices, lifts, back of house.
+    pub restricted: Srgb,
+    pub stairs_escalators: Srgb,
+    /// Roads and parking.
+    pub road: Srgb,
+    /// A unit category the area table does not list.
+    pub other: Srgb,
+    pub venue: Srgb,
+    /// A building's footprint.
+    pub building: Srgb,
+    /// A level's own polygon, under its units.
+    pub level: Srgb,
+    /// Sections and facilities.
+    pub section: Srgb,
+    /// Fixtures and kiosks.
+    pub fixture: Srgb,
+    /// The venue's outline.
+    pub venue_line: Srgb,
+    /// Outline of a building, a level, a fixture or a kiosk.
+    pub shell_line: Srgb,
+    /// Outline of a unit, a section or a facility.
+    pub area_line: Srgb,
+    /// Detail lines.
+    pub detail_line: Srgb,
+    /// Doors and openings.
+    pub opening_line: Srgb,
+}
+
+impl PlanPalette {
+    /// Kanizu's light plan: the Sta.Navi map design's area colours.
+    pub const LIGHT: Self = Self {
+        free: Srgb(0xffffff),
+        paid: Srgb(0xf2f7fb),
+        express_paid: Srgb(0xe5eff7),
+        facilities: Srgb(0xddebec),
+        restricted: Srgb(0xf2f2f2),
+        stairs_escalators: Srgb(0xffffff),
+        road: Srgb(0xe4e5e5),
+        other: Srgb(0xe5e5e5),
+        venue: Srgb(0xf2f2f2),
+        building: Srgb(0xf2f2f2),
+        level: Srgb(0xffffff),
+        section: Srgb(0xddebec),
+        fixture: Srgb(0xe5e5e5),
+        venue_line: Srgb(0xcccccc),
+        shell_line: Srgb(0x939fa1),
+        area_line: Srgb(0x657678),
+        detail_line: Srgb(0x999999),
+        opening_line: Srgb(0x197982),
+    };
+
+    /// Kanizu's dark plan: the same tonal relationships on a dark sheet.
+    /// Its table outlines shells and units alike in `#7f8c88`.
+    pub const DARK: Self = Self {
+        free: Srgb(0x2a302e),
+        paid: Srgb(0x26323b),
+        express_paid: Srgb(0x212d36),
+        facilities: Srgb(0x24403f),
+        restricted: Srgb(0x343b38),
+        stairs_escalators: Srgb(0x2a302e),
+        road: Srgb(0x303734),
+        other: Srgb(0x343b38),
+        venue: Srgb(0x252b29),
+        building: Srgb(0x252b29),
+        level: Srgb(0x2a302e),
+        section: Srgb(0x24403f),
+        fixture: Srgb(0x3a423f),
+        venue_line: Srgb(0x5c6663),
+        shell_line: Srgb(0x7f8c88),
+        area_line: Srgb(0x7f8c88),
+        detail_line: Srgb(0x7f8c88),
+        opening_line: Srgb(0x4fb3bd),
+    };
+}
+
+impl Default for PlanPalette {
+    fn default() -> Self {
+        Self::LIGHT
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,7 @@ use crate::labels::{
 };
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
+use crate::plan::PlanFrame;
 use crate::props::CatalogId;
 use crate::route::{build_ribbon, RibbonMesh, RibbonParams, RoutePath};
 use crate::theme::{LightRig, Theme};
@@ -146,6 +147,8 @@ pub struct FrameSnapshot {
     pub props: Vec<PropDraw>,
     pub route: Option<RouteFrame>,
     pub highlight: Option<Highlight>,
+    /// In plan view, the storeys drawn flat from IMDF in place of their meshes.
+    pub plan: Option<PlanFrame>,
 }
 
 impl FrameSnapshot {
@@ -705,6 +708,15 @@ impl Scene {
             })
             .collect();
 
+        let plan = match self.camera.mode() {
+            ViewMode::Plan2d => {
+                PlanFrame::of(assets, &self.theme, |i| self.is_floor_shown(i), |i| assets.floors[i].y + floors[i].y_offset, self.selected, self.active)
+            }
+            ViewMode::Oblique3d => None,
+        };
+        // A storey drawn from its plan is not drawn from its meshes, even while it fades.
+        let flat = |i: usize| plan.is_some() && assets.plans.floor(i).is_some();
+
         let mut opaque = Vec::new();
         let mut ghost = Vec::new();
         let mut glass = Vec::new();
@@ -747,7 +759,7 @@ impl Scene {
         // Floors top-down: from above, the nearest slab draws first and culls what it covers.
         for i in (0..assets.floors.len()).rev() {
             let frame = floors[i];
-            if frame.state == FloorState::Hidden {
+            if frame.state == FloorState::Hidden || flat(i) {
                 continue;
             }
             let floor = &assets.floors[i];
@@ -764,9 +776,9 @@ impl Scene {
                 emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, &|_| opacity);
             }
         }
-        // Circulation stretches between its floors as they spread apart.
+        // Circulation stretches between its floors as they spread apart. A plan draws its own stairs.
         let explode = Mat4::explode_y(k, 0.0);
-        for mesh in assets.circulation.clone() {
+        for mesh in assets.circulation.clone().filter(|_| plan.is_none()) {
             let chunk = &assets.meshes[mesh as usize];
             let bounds = Aabb {
                 min: vec3(chunk.bounds.min.x, chunk.bounds.min.y * k, chunk.bounds.min.z),
@@ -784,6 +796,7 @@ impl Scene {
             .batches
             .iter()
             .enumerate()
+            .filter(|_| plan.is_none())
             .filter_map(|(batch, b)| {
                 let instances = b.range_between(lo, hi);
                 (!instances.is_empty()).then_some(PropDraw { catalog: b.catalog, batch, instances })
@@ -819,6 +832,7 @@ impl Scene {
                 xray_alpha: theme.route_xray_alpha,
             }),
             highlight: self.selected.map(|(floor, feature)| Highlight { floor, feature, color: theme.selection.linear(), strength: theme.selection_strength }),
+            plan,
         }
     }
 
