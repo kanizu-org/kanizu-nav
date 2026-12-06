@@ -908,7 +908,10 @@ impl Map {
                 let obstacles = Obstacles::new(&rects).ok_or_else(|| {
                     invalid(format!("give at most {} rects of finite x, y and non-negative w, h within {} points", Obstacles::MAX, Viewport::MAX_SIZE_PT))
                 })?;
-                if self.scene.camera_mut().set_obstacles(obstacles) && self.framed {
+                // Under a sheet leaving a sliver the station's framing stays put, as for a new padding; the next
+                // roomy padding frames it with these obstacles.
+                let sliver = self.auto_frame == AutoFrame::Station && !Self::roomy(&self.scene.viewport());
+                if self.scene.camera_mut().set_obstacles(obstacles) && self.framed && !sliver {
                     self.frame_again();
                 }
                 self.view_json()

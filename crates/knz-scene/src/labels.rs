@@ -391,11 +391,19 @@ fn place(
     Some(placed)
 }
 
-/// A label's box reaches under a control floating over the view (see
-/// [`Obstacles`](crate::camera::Obstacles)), widened by `slack` on every side
+/// Width, in points, of the box a label keeps clear of the controls floating
+/// over the view: narrower than the collision box, about what a name is drawn
+/// as (a dozen Latin letters, or six kanji, at 12 to 13 pt), so a name that
+/// clears a floor rail is not left out for its collision box reaching under it.
+pub const CONTROL_CLEARANCE_WIDTH_PT: f32 = 80.0;
+
+/// A label at `(x, y)`, `height` tall, reaches under a control floating over
+/// the view (see [`Obstacles`](crate::camera::Obstacles)), its box
+/// [`CONTROL_CLEARANCE_WIDTH_PT`] wide and widened by `slack` on every side
 /// for a label left out in the last frame, as at the edge of the chrome.
-fn under_a_control(rect: [f32; 4], camera: &CameraSnapshot, slack: f32) -> bool {
-    camera.obstacles.rects().iter().any(|o| rect[0] < o[2] + slack && rect[2] > o[0] - slack && rect[1] < o[3] + slack && rect[3] > o[1] - slack)
+fn under_a_control(x: f32, y: f32, height: f32, camera: &CameraSnapshot, slack: f32) -> bool {
+    let (hw, hh) = (CONTROL_CLEARANCE_WIDTH_PT * 0.5 + slack, height * 0.5 + slack);
+    camera.obstacles.rects().iter().any(|o| x - hw < o[2] && x + hw > o[0] && y - hh < o[3] && y + hh > o[1])
 }
 
 /// Boxes that meet by less than this, in points, only touch: a floor tag
@@ -584,7 +592,7 @@ pub(crate) fn project_labels_where(
     for (i, x, y, _) in candidates {
         // Under a floating control, a POI label or a floor tag keeps its room, as under the chrome, but is not drawn.
         let rect = [x - hw, y - hh, x + hw, y + hh];
-        let covered = options.pinned != Some(sources[i].kind) && under_a_control(rect, camera, 0.0);
+        let covered = options.pinned != Some(sources[i].kind) && under_a_control(x, y, options.box_pt[1], camera, 0.0);
         anchors[i].visible = grid.try_insert(rect) && under_chrome.binary_search(&i).is_err() && !covered;
     }
     anchors
@@ -664,7 +672,7 @@ pub(crate) fn project_visible_labels_where(
     for &(i, x, y, depth) in candidates.iter() {
         let rect = [x - hw, y - hh, x + hw, y + hh];
         let slack = if was_under_controls.binary_search(&i).is_ok() { CHROME_HYSTERESIS_PT } else { 0.0 };
-        let covered = options.pinned != Some(sources[i].kind) && under_a_control(rect, camera, slack);
+        let covered = options.pinned != Some(sources[i].kind) && under_a_control(x, y, options.box_pt[1], camera, slack);
         if covered {
             under_controls.push(i);
         }
@@ -1154,6 +1162,30 @@ mod tests {
         assert_eq!(shown, [true, false, false, false, true, true, true]);
     }
 
+    #[test]
+    fn labels_land_where_a_shifted_view_draws_their_points() {
+        // A 400 pt sheet over a 1000 × 800 view following the origin, 10 pt a metre: the focus shows at the free
+        // area's centre, (500, 200), and a label there clears the sheet. Unshifted, it would sit on the sheet's edge.
+        let mut rig = Camera::new(1000, 800);
+        assert!(rig.set_viewport(crate::camera::Viewport::new(1000, 800).with_padding_pt(0.0, 0.0, 400.0, 0.0)));
+        rig.fly_to(Some(0.0), Some(0.0), None, Some(80.0), None, None);
+        rig.follow(Some(0.0), Some(0.0), None);
+        rig.snap();
+        let cam = rig.snapshot(1.0);
+        // At the focus, 15 m north of it, and 21 m south of it, under the sheet.
+        let sources = [source(0, 0.0, 0.0, 0, 0, 1.0), source(1, 0.0, 15.0, 0, 0, 1.0), source(2, 0.0, -21.0, 0, 0, 1.0)];
+        let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default());
+        let at: Vec<(f32, f32, bool)> = anchors.iter().map(|a| (a.x, a.y, a.visible)).collect();
+        for (got, want) in at.iter().zip([(500.0, 200.0, true), (500.0, 50.0, true), (500.0, 410.0, false)]) {
+            assert!((got.0 - want.0).abs() < 0.1 && (got.1 - want.1).abs() < 0.1 && got.2 == want.2, "{at:?}");
+        }
+        let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+        project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default(), |_| true, false, &mut scratch, &mut visible);
+        let mut drawn: Vec<u32> = visible.iter().map(|v| v.source).collect();
+        drawn.sort_unstable();
+        assert_eq!(drawn, [0, 1]);
+    }
+
     /// 10 pt a metre on a 1000 × 800 view, north up: `(east, north)` lands at `(500 + 10 east, 400 - 10 north)`.
     /// A floor rail floats at x 900 to 960, y 200 to 500.
     fn railed() -> CameraSnapshot {
@@ -1168,8 +1200,8 @@ mod tests {
     fn labels_under_a_floating_control_are_left_out_and_keep_their_room() {
         let cam = railed();
         let sources = [
-            // Its box (56 pt either side of x = 852) reaches 8 pt under the rail.
-            source(0, 35.2, 10.0, 0, 0, 9.0),
+            // Its box kept clear of controls (40 pt either side of x = 868) reaches 8 pt under the rail.
+            source(0, 36.8, 10.0, 0, 0, 9.0),
             // Away to the left of it.
             source(1, 20.0, 10.0, 0, 0, 1.0),
             // Beside the rail's foot, below it: clear.
@@ -1179,6 +1211,9 @@ mod tests {
             source(3, 30.0, 9.0, 0, 0, 1.0),
             // A storey's tag under the rail.
             tag(1, 43.0, 5.0),
+            // Beside the rail, its collision box (56 pt either side of x = 854) 10 pt under it, but the name 6 pt
+            // clear of it: drawn.
+            source(5, 35.4, -6.0, 0, 0, 1.0),
         ];
         let options = LabelOptions::default();
         let shown = |options: &LabelOptions| -> Vec<bool> {
@@ -1191,25 +1226,25 @@ mod tests {
             assert_eq!(drawn, (0..flags.len()).filter(|&i| flags[i]).collect::<Vec<_>>());
             flags
         };
-        assert_eq!(shown(&options), [false, true, true, false, false]);
+        assert_eq!(shown(&options), [false, true, true, false, false, true]);
         // The selected POI's label stays on show over it.
-        assert_eq!(shown(&LabelOptions { pinned: Some(LabelKind::Poi(0)), ..options }), [true, true, true, false, false]);
+        assert_eq!(shown(&LabelOptions { pinned: Some(LabelKind::Poi(0)), ..options }), [true, true, true, false, false, true]);
         // Without the rail, all but the one giving way are drawn.
         let bare = camera(80.0);
         let anchors = project_labels(&sources, &bare, |_| Some(0.0), &[], &options);
-        assert_eq!(anchors.iter().map(|a| a.visible).collect::<Vec<_>>(), [true, true, true, false, true]);
+        assert_eq!(anchors.iter().map(|a| a.visible).collect::<Vec<_>>(), [true, true, true, false, true, true]);
     }
 
     #[test]
     fn a_label_at_the_edge_of_a_floating_control_does_not_flicker() {
-        // The label's box's right edge goes 2 pt clear of the rail, 1 pt under it, then back out by 1, 3 and 5 pt:
+        // The right edge of the label's box kept clear of controls goes 2 pt clear of the rail, 1 pt under it, then back out by 1, 3 and 5 pt:
         // once under, it is drawn again only 4 pt clear, as at the edge of the chrome.
         let cam = railed();
         let options = LabelOptions::default();
         let mut scratch = LabelScratch::default();
         let mut shown = Vec::new();
         for clear in [2.0, -1.0, 1.0, 3.0, 5.0, 3.0, 1.0] {
-            let x = 900.0 - clear - 56.0;
+            let x = 900.0 - clear - CONTROL_CLEARANCE_WIDTH_PT * 0.5;
             let sources = [source(0, (x - 500.0) / 10.0, 10.0, 0, 0, 1.0)];
             let mut visible = Vec::new();
             project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);

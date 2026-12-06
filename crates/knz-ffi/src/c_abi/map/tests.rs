@@ -1545,6 +1545,42 @@ fn new_obstacles_frame_the_station_again_until_the_map_is_moved() {
 }
 
 #[test]
+fn new_obstacles_under_a_tall_sheet_leave_the_station_framing_as_it_is() {
+    // Framed for the browse sheet beside the rail, then a tall sheet keeps that framing; the controls hidden
+    // (a search opening) must not squeeze the station into the sliver above the sheet either.
+    let host = Host::open();
+    set_controls(&host, &CONTROLS);
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    host.settle();
+    host.set_viewport(&padded(126.0, 0.0, 620.0));
+    host.settle();
+    let held = station_corners(&host);
+    set_controls(&host, &[]);
+    host.settle();
+    assert_eq!(station_corners(&host), held);
+}
+
+#[test]
+fn obstacles_that_change_under_a_tall_sheet_are_framed_for_once_the_sheet_comes_down() {
+    // The rail is reported while a tall sheet is up: nothing moves then, and the sheet coming down frames the
+    // station clear of it.
+    let host = Host::open();
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    host.settle();
+    assert!(under_a_control(station_extent(&host), &CONTROLS), "framed without the rail, the station reaches under it");
+    host.set_viewport(&padded(126.0, 0.0, 620.0));
+    host.settle();
+    let held = station_corners(&host);
+    set_controls(&host, &CONTROLS);
+    host.settle();
+    assert_eq!(station_corners(&host), held);
+    host.set_viewport(&padded(126.0, 0.0, 184.0));
+    host.settle();
+    let extent = station_extent(&host);
+    assert!(station_fits(&host, [126.0, 0.0, 184.0, 0.0]) && !under_a_control(extent, &CONTROLS), "{extent:?}");
+}
+
+#[test]
 fn a_focused_place_is_centred_again_above_a_tall_sheet() {
     // A place is a pan at a fixed span, not a fit: under a sheet leaving a sliver it is centred again, in the
     // largest room the controls leave. A wide control at the top right: with a low sheet the room below it is
@@ -1585,4 +1621,39 @@ fn following_keeps_the_traveller_at_the_centre_of_the_free_area() {
             assert!((enu[0].as_f64().unwrap() as f32 - east).abs() < 0.5 && (enu[1].as_f64().unwrap() as f32 - north).abs() < 0.5, "{mode}: {hit}");
         }
     }
+}
+
+#[test]
+fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
+    // The iOS main flow's route preview to the cafe: a 402 × 874 phone, the search bar down to 126 pt, the preview
+    // sheet up to 411 pt, the rail and the 2D/3D button where its screenshot shows them, and the map framed while
+    // the route came into view, so labels passing under the rail on the way carry its hysteresis.
+    let host = Host::open_without_viewport();
+    let phone = |bottom: f32| KnzViewport { pad_top_pt: 126.0, pad_bottom_pt: bottom, ..viewport(402, 874, 1.0) };
+    let controls = [[334.0, 135.0, 56.0, 183.0], [342.0, 326.0, 48.0, 48.0]];
+    host.set_viewport(&phone(184.0));
+    set_controls(&host, &controls);
+    host.settle();
+    host.session("position.pin", json!({ "at": { "poi_id": "poi-entrance-sw" }, "timestamp_ms": 1_000 }));
+    host.ok("map.focus_poi", json!({ "poi_id": "poi-cafe", "select": true }));
+    host.set_viewport(&phone(463.0));
+    host.settle();
+    let to_cafe = json!({ "from": { "poi_id": "poi-entrance-sw" }, "to": { "poi_id": "poi-cafe" }, "profile": "shortest", "now_unix_ms": NOW_MS });
+    assert_eq!(host.session("route.plan", to_cafe)["outcome"], "route");
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    host.ok("map.frame_route", Value::Null);
+    let (frame, labels) = host.settle();
+    assert!((frame.position.x_pt - 147.0).abs() < 1.0 && (frame.position.y_pt - 336.0).abs() < 1.0, "the screenshot's state");
+    let catalog = host.catalog();
+    let name = |id: u32| catalog.iter().find(|c| c["label_id"].as_u64() == Some(id.into())).map(|c| c["name"]["en"].as_str().unwrap_or("").to_owned()).unwrap();
+    let shown: Vec<String> = labels.iter().map(|l| name(l.label_id)).collect();
+    // Main Gate's and the restrooms' collision boxes end 3 and 2 pt short of the rail, their names well clear of it.
+    for drawn in ["Main Gate", "Restrooms", "Information", "Clinic"] {
+        assert!(shown.iter().any(|n| n == drawn), "{drawn} is left out: {shown:?}");
+    }
+    let half = knz_scene::labels::CONTROL_CLEARANCE_WIDTH_PT * 0.5;
+    let clear = |l: &KnzLabelAnchor| [l.x_pt - half, l.y_pt - 13.0, l.x_pt + half, l.y_pt + 13.0];
+    assert!(labels.iter().all(|l| !under_a_control(clear(l), &controls)), "{labels:?}");
+    // The ticket office gives way to the restrooms beside it: their collision boxes overlap.
+    assert!(!shown.iter().any(|n| n == "Ticket Office"), "{shown:?}");
 }

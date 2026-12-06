@@ -107,6 +107,8 @@ const N: usize = 1;
 const SPAN: usize = 3;
 const AZIMUTH: usize = 4;
 const TILT: usize = 5;
+const SHIFT_X: usize = 7;
+const SHIFT_Y: usize = 8;
 
 /// Kanizu's camera easing (`CameraTween::sample`): ease-out quart.
 pub fn ease_out_quart(u: f32) -> f32 {
@@ -499,6 +501,16 @@ impl Camera {
         self.centred = false;
     }
 
+    /// Direct manipulation takes the view over: the focus is no longer kept
+    /// at the free area's centre, and a shift still easing there stops where
+    /// it is, so the map stays under the finger.
+    fn take_over(&mut self) {
+        self.centred = false;
+        (self.goal.shift_x, self.goal.shift_y) = (self.cur.shift_x, self.cur.shift_y);
+        self.hold(SHIFT_X);
+        self.hold(SHIFT_Y);
+    }
+
     /// Centre of the area the padding leaves free, as an offset from the
     /// viewport centre in points.
     fn free_centre_offset(&self) -> [f32; 2] {
@@ -752,7 +764,7 @@ impl Camera {
         if !d_azimuth.is_finite() || !d_tilt.is_finite() {
             return;
         }
-        self.centred = false;
+        self.take_over();
         // Only what the gesture moves leaves the move under way.
         if d_azimuth != 0.0 {
             self.cur.azimuth = wrap_angle(self.cur.azimuth + d_azimuth);
@@ -806,7 +818,7 @@ impl Camera {
         if ![cx, cy, pan_dx, pan_dy, zoom, d_azimuth, d_tilt].iter().all(|v| v.is_finite()) || !(MIN_ZOOM_STEP..=MAX_ZOOM_STEP).contains(&zoom) {
             return;
         }
-        self.centred = false;
+        self.take_over();
         self.checked(|camera| {
             // The unchecked halves: one that goes wrong must take the whole step with it, not only itself.
             if pan_dx != 0.0 || pan_dy != 0.0 {
@@ -828,7 +840,7 @@ impl Camera {
         if !(dx.is_finite() && dy.is_finite()) {
             return;
         }
-        self.centred = false;
+        self.take_over();
         self.checked(|camera| camera.pan_unchecked(dx, dy));
     }
 
@@ -870,7 +882,7 @@ impl Camera {
         if !(factor.is_finite() && factor > 0.0 && px.is_finite() && py.is_finite()) {
             return;
         }
-        self.centred = false;
+        self.take_over();
         self.checked(|camera| camera.zoom_unchecked(factor, px, py));
     }
 
@@ -2254,6 +2266,70 @@ mod tests {
     }
 
     #[test]
+    fn a_gesture_while_the_shift_eases_keeps_the_map_under_the_finger() {
+        // Following, the sheet rises from 200 to 590 pt, and three frames into the shift's ease a finger lands.
+        let start = |mode| {
+            let mut camera = following_on_a_phone_padded(mode, [0.0, 0.0, 200.0, 0.0]);
+            assert!(camera.set_viewport(Viewport::new(390, 844).with_padding_pt(0.0, 0.0, 590.0, 0.0)));
+            for _ in 0..3 {
+                camera.tick(1.0 / 60.0);
+            }
+            camera
+        };
+        let held = |camera: &mut Camera, world: Vec3, at: Projected, what: &str| {
+            for frame in 0..60 {
+                camera.tick(1.0 / 60.0);
+                let p = camera.snapshot(1.0).project(world);
+                assert!((p.x - at.x).abs() < 0.05 && (p.y - at.y).abs() < 0.05, "{what}: frame {frame}, {at:?} slid to {p:?}");
+            }
+        };
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            // A drag of 1 pt, then the finger holds still.
+            let mut camera = start(mode);
+            let grabbed = vec3(3.0, 0.0, -4.0);
+            camera.pan_points(0.0, 1.0);
+            let at = camera.snapshot(1.0).project(grabbed);
+            held(&mut camera, grabbed, at, &format!("{mode:?} drag"));
+            // A pinch through the touch gesture.
+            let mut camera = start(mode);
+            let (px, py) = (200.0, 150.0);
+            let ray = camera.snapshot(1.0).screen_ray(px, py);
+            let pinned = ray.at(-ray.origin.y / ray.dir.y);
+            camera.gesture(px, py, 0.0, 0.0, 1.05, 0.0, 0.0);
+            let at = camera.snapshot(1.0).project(pinned);
+            held(&mut camera, pinned, at, &format!("{mode:?} pinch"));
+            // A twist turns about the focus where it shows.
+            let mut camera = start(mode);
+            camera.orbit(0.2, 0.0);
+            let focus = vec3(camera.rig().x, 0.0, -camera.rig().n);
+            let at = camera.snapshot(1.0).project(focus);
+            held(&mut camera, focus, at, &format!("{mode:?} twist"));
+        }
+    }
+
+    #[test]
+    fn a_pinch_above_the_horizon_scales_about_where_the_focus_shows() {
+        // Shifted down by a tall top padding and tilted near level, the view has sky at the top: a pinch there has
+        // no ground point to hold, and scales about the focus as a plan would. The same view unshifted shows the
+        // same picture moved up by the shift, so a pinch at the same place in the picture moves it the same way.
+        let mut shifted = following_on_a_phone_padded(ViewMode::Oblique3d, [500.0, 0.0, 0.0, 0.0]);
+        shifted.orbit(0.0, MAX_TILT);
+        shifted.snap();
+        let mut bare = shifted.clone();
+        (bare.goal.shift_x, bare.goal.shift_y) = (0.0, 0.0);
+        bare.snap();
+        let [sx, sy] = [shifted.rig().shift_x, shifted.rig().shift_y];
+        assert!(sy > 200.0, "{:?}", shifted.rig());
+        let (px, py) = (100.0, 200.0);
+        assert!(shifted.focus_plane_point(px, py).is_none() && bare.focus_plane_point(px - sx, py - sy).is_none());
+        shifted.zoom_about(0.5, px, py);
+        bare.zoom_about(0.5, px - sx, py - sy);
+        let (a, b) = (shifted.rig(), bare.rig());
+        assert!(a.span < 40.0, "{a:?}");
+        assert!((a.x - b.x).abs() < 1e-3 && (a.n - b.n).abs() < 1e-3 && a.span == b.span, "{a:?} against {b:?}");
+    }
+
+    #[test]
     fn taps_and_drags_are_exact_with_a_shifted_projection() {
         for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
             let mut camera = following_on_a_phone_padded(mode, [0.0, 0.0, 590.0, 0.0]);
@@ -2380,5 +2456,7 @@ mod tests {
         assert_eq!(clear_area(free, &PHONE_CONTROLS, [1.0, 3.0], 24.0), [0.0, 126.0, 322.0, 544.0]);
         // A point goes where the room is largest.
         assert_eq!(clear_area(free, &PHONE_CONTROLS, [0.0, 0.0], 24.0), [0.0, 126.0, 322.0, 544.0]);
+        // No room clear of the controls fits the margin: the whole free area, the control over part of it.
+        assert_eq!(clear_area(free, &[[0.0, 126.0, 390.0, 520.0]], [2.0, 1.0], 24.0), free);
     }
 }
