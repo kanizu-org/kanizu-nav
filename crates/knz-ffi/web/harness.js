@@ -373,7 +373,7 @@ async function open(file) {
     buildFloors();
     applyViewport();
 
-    status("opening the GPU and uploading the station…");
+    status("opening the GPU, decoding and uploading the station…");
     // A newer open frees this map, which cancels its attach: `attach` then resolves to null.
     t.gpuMs = await attach();
     if (stale() || t.gpuMs === null) return;
@@ -444,8 +444,8 @@ setInterval(() => {
   const lines = [
     `init        ${t.initMs !== undefined ? ms(t.initMs) : "…"}`,
     `open        ${t.openMs !== undefined ? `${ms(t.openMs)}  (${mib(t.fileBytes)}, verify ${verify})` : "—"}`,
-    `map         ${t.mapMs !== undefined ? ms(t.mapMs) : "—"}  (scene decode)`,
-    `gpu         ${t.gpuMs !== undefined ? ms(t.gpuMs) : "—"}  (adapter, device, pipelines, upload)`,
+    `map         ${t.mapMs !== undefined ? ms(t.mapMs) : "—"}  (scene decode, meshes let go)`,
+    `gpu         ${t.gpuMs !== undefined ? ms(t.gpuMs) : "—"}  (adapter, device, pipelines, mesh decode and upload)`,
     `first frame ${t.firstFrameMs !== undefined ? ms(t.firstFrameMs) : "—"}`,
     `backend     ${harness.backend ?? "—"}${harness.fallbacks?.length ? `  (after ${harness.fallbacks.map((f) => `${f.backend}: ${f.error}`).join("; ")})` : ""}`,
     `adapter     ${harness.gpu ?? "—"}`,

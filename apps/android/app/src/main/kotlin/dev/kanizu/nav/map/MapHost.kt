@@ -69,7 +69,11 @@ class MapHost : SurfaceHolder.Callback {
     /** The latest frame's labels and position, for the overlay. Updated from the render thread. */
     val frames: StateFlow<MapFrame?> = _frames.asStateFlow()
 
-    /** Called on the UI thread when attaching a surface fails (no usable GPU, a refused viewport). */
+    /**
+     * Called on the UI thread when the map cannot draw: attaching a surface
+     * failed (no usable GPU, a refused viewport), or the meshes the library
+     * decodes and uploads after an attach could not be built.
+     */
     var onError: (KnzException) -> Unit = {}
 
     /** Called on the UI thread when the map's size or the room the chrome and the sheet leave changed after the first attach. */
@@ -209,6 +213,7 @@ class MapHost : SurfaceHolder.Callback {
                 MapFrame.read(frameBuffer.buffer).let { it.copy(labels = labelFader.update(it.labels, dt)) }
             } catch (e: KnzException) {
                 Log.e(TAG, "render_frame", e)
+                if (e.code == "map_build_failed") Handler(android.os.Looper.getMainLooper()).post { onError(e) }
                 null
             }
         } ?: return

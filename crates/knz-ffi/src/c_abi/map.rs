@@ -198,7 +198,8 @@ unsafe fn attach_surface(
 
 /// Attaches a `CAMetalLayer` (iOS, macOS) and adopts `viewport`. The device,
 /// pipelines and meshes are created on the first attach of a map and kept
-/// across detaches. A surface attached before is detached first, with the
+/// across detaches; the meshes are decoded and uploaded on another thread,
+/// after this returns (see [`knz_map_render_frame`]). A surface attached before is detached first, with the
 /// same guarantee as [`knz_map_detach_surface`].
 ///
 /// Fails with `invalid_argument` for a null layer or a viewport
@@ -380,6 +381,11 @@ pub unsafe extern "C" fn knz_map_gesture(
 /// and position stay current for a host that draws them over a placeholder.
 /// `out_err` is written only on failure.
 ///
+/// After an attach the meshes are decoded and uploaded on a thread of the
+/// library's own: until they are in, frames show the backdrop and no labels.
+/// If that fails, the next call fails once with `map_build_failed` and the
+/// map draws nothing until a surface is attached again.
+///
 /// # Safety
 /// `map` must be a live handle. `labels` must be valid for writes of
 /// `labels_max` records (null only when `labels_max` is zero). `out_frame`
@@ -433,6 +439,9 @@ pub unsafe extern "C" fn knz_map_render_frame(
         }
         let mut map = map.lock();
         let frame = map.render_frame(dt_s);
+        if let Some(error) = map.take_build_error() {
+            return Err(error);
+        }
         let shown = map.frame_labels();
         let total = shown.len();
         let mut written = 0;

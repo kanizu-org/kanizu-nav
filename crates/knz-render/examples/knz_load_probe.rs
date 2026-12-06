@@ -10,6 +10,8 @@
 //!              `ArchiveSource`, each entry copied in as it is read; decoded on
 //!              one thread
 //!   --no-gpu   stop after the scene decode
+//!   --keep     then also time the way before the scene let go of its
+//!              geometry: kept from `knz_map_new`, uploaded whole at attach
 //! ```
 //!
 //! Heap figures come from a counting global allocator: live bytes and the
@@ -28,7 +30,7 @@ use std::time::Instant;
 
 use knz_core::package::{ArchiveSource, Verify};
 use knz_core::{LoadedPackage, OpenOptions};
-use knz_render::{Gpu, GpuOptions, Renderer, RendererOptions};
+use knz_render::{Gpu, GpuOptions, MeshUpload, Renderer, RendererOptions};
 use knz_scene::{SceneAssets, SceneOptions};
 
 struct Counting;
@@ -148,15 +150,16 @@ impl ArchiveSource for Outside {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let (mut memory, mut gpu_pass, mut target) = (false, true, None);
+    let (mut memory, mut gpu_pass, mut keep, mut target) = (false, true, false, None);
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--memory" => memory = true,
+            "--keep" => keep = true,
             "--no-gpu" => gpu_pass = false,
             _ => target = Some(arg),
         }
     }
-    let target = target.ok_or("usage: knz_load_probe [--memory] [--no-gpu] [label=]<package.knznav>")?;
+    let target = target.ok_or("usage: knz_load_probe [--memory] [--no-gpu] [--keep] [label=]<package.knznav>")?;
     let (label, path) = match target.split_once('=') {
         Some((label, path)) => (label.to_owned(), path.to_owned()),
         None => ("package".to_owned(), target),
@@ -207,17 +210,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let before_gpu = live();
     let gpu = Gpu::headless(&GpuOptions::default())?;
     let device_heap = live() - before_gpu;
-    // As a map builds a renderer, on every attach that needs one: decode the meshes again, upload them a job at a time.
-    let attach = || -> Result<(Renderer, knz_render::UploadStats), Box<dyn Error>> {
-        let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, RendererOptions::default());
-        let upload = renderer.upload_streamed(&gpu, &assets, |sink| assets.decode_geometry(&package, !memory, |first, chunks| sink(first, &chunks)))?;
-        gpu.wait_idle();
-        Ok((renderer, upload))
+    // As a map builds a renderer, on every attach that needs one: the
+    // pipelines on the calling thread, then the meshes decoded again and
+    // uploaded a job at a time (natively on a worker thread of the map's).
+    let attach = || -> Result<(Renderer, f64, knz_render::UploadStats, f64), Box<dyn Error>> {
+        let (mut renderer, pipelines_ms) = timed(|| Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, RendererOptions::default()));
+        let (meshes, meshes_ms) = timed(|| -> Result<MeshUpload, Box<dyn Error>> {
+            let meshes = MeshUpload::stream(&gpu, &assets, |sink| assets.decode_geometry(&package, !memory, |first, chunks| sink(first, &chunks)))?;
+            gpu.wait_idle();
+            Ok(meshes)
+        });
+        let upload = renderer.install(meshes?);
+        Ok((renderer, pipelines_ms, upload, meshes_ms))
     };
     let attach_base = reset_peak();
-    let (built, upload_ms) = timed(attach);
-    let (renderer, upload) = built?;
-    println!("  attach (pipelines + decode + upload): {upload_ms:.1} ms, {:.1} MiB on the GPU, adapter {}", upload.mib(), gpu.describe());
+    let (renderer, pipelines_ms, upload, meshes_ms) = attach()?;
+    println!(
+        "  attach: {pipelines_ms:.1} ms pipelines (the calling thread), {meshes_ms:.1} ms decode + upload ({}), {:.1} MiB on the GPU, adapter {}",
+        if memory { "the calling thread: a browser has one" } else { "a worker thread" },
+        upload.mib(),
+        gpu.describe()
+    );
     println!(
         "  after attach: {:.1} MiB live heap (device excluded), attach peak +{:.1} MiB over {:.1}",
         mib(live() - base - device_heap),
@@ -225,9 +238,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         mib(attach_base - base - device_heap)
     );
     drop(renderer);
-    let (rebuilt, reattach_ms) = timed(attach);
-    drop(rebuilt?);
-    println!("  re-attach (a renderer built again): {reattach_ms:.1} ms");
+    let (_, pipelines_ms, _, meshes_ms) = attach()?;
+    println!("  re-attach (a renderer built again): {pipelines_ms:.1} ms pipelines + {meshes_ms:.1} ms decode + upload");
     drop((assets, package));
+    if keep {
+        // Before the scene let go of its geometry: decoded once in `knz_map_new`, uploaded whole at the first attach, on the calling thread.
+        let base = reset_peak();
+        let options = SceneOptions { parallel: !memory, keep_geometry: true, ..SceneOptions::default() };
+        let package = Arc::new(open(Verify::Index)?.0);
+        let (kept, decode_ms) = timed(|| SceneAssets::from_package(&package, &options));
+        let kept = kept?;
+        println!("  kept geometry: decode {decode_ms:.1} ms, {:.1} MiB live, peak {:.1} MiB", mib(live() - base), mib(peak() - base));
+        let ((), attach_ms) = timed(|| {
+            let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, RendererOptions::default());
+            renderer.upload(&gpu, &kept);
+            gpu.wait_idle();
+        });
+        println!("  kept geometry: attach (pipelines + upload, the calling thread) {attach_ms:.1} ms, peak {:.1} MiB", mib(peak() - base));
+    }
     Ok(())
 }

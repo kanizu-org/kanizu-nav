@@ -2,13 +2,16 @@
 //! or indices, so every renderer a map builds decodes them again from the
 //! package, and draws what a renderer of a fully decoded scene draws.
 //!
+//! Natively the meshes are decoded and uploaded on a thread of their own;
+//! the tests wait for it with `finish_build`.
+//!
 //! Without any adapter the tests skip (and say so); set `KNZ_REQUIRE_GPU=1`
 //! to turn a missing adapter into a failure.
 
 use std::sync::Arc;
 
 use knz_core::Verify;
-use knz_render::{render_to_rgba, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
+use knz_render::{render_to_rgba, Gpu, GpuOptions, MeshUpload, Offscreen, Renderer, RendererOptions};
 use knz_scene::testkit::{synthetic_station, StationOptions};
 use knz_scene::{SceneAssets, SceneOptions, ViewMode, Viewport};
 
@@ -85,14 +88,17 @@ fn every_renderer_a_map_builds_decodes_the_meshes_again_and_draws_the_same_frame
     // The first attach.
     map.gpu = Some(device);
     map.build_renderer(RGBA).expect("first build");
+    map.finish_build().expect("first build: meshes");
     assert_eq!(map.geometry_decodes, 1);
     assert!(shoot(&mut map, RGBA) == expected, "the first renderer draws what a fully decoded scene draws");
     // A second attach to a surface of the same format keeps the renderer.
     map.build_renderer(RGBA).expect("same format");
+    map.finish_build().expect("same format: meshes");
     assert_eq!(map.geometry_decodes, 1, "nothing is decoded for a renderer that is kept");
 
     // A surface of another format: new pipelines, the meshes decoded and uploaded again.
     map.build_renderer(BGRA).expect("other format");
+    map.finish_build().expect("other format: meshes");
     assert_eq!(map.geometry_decodes, 2);
     assert!(shoot(&mut map, BGRA) == expected, "the same frame, read back in RGBA order");
 
@@ -101,6 +107,7 @@ fn every_renderer_a_map_builds_decodes_the_meshes_again_and_draws_the_same_frame
     assert!(map.renderer.is_none() && map.gpu.is_none());
     map.gpu = gpu(&GpuOptions::default());
     map.build_renderer(RGBA).expect("after the loss");
+    map.finish_build().expect("after the loss: meshes");
     assert_eq!(map.geometry_decodes, 3);
     assert!(shoot(&mut map, RGBA) == expected, "after a device loss the station is whole again");
 }
@@ -116,8 +123,10 @@ fn a_second_map_of_a_package_decodes_for_its_own_renderer() {
     let expected = reference(&package, &mut first, &device);
     first.gpu = Some(device);
     first.build_renderer(RGBA).expect("first map");
+    first.finish_build().expect("first map: meshes");
     second.gpu = gpu(&GpuOptions::default());
     second.build_renderer(RGBA).expect("second map");
+    second.finish_build().expect("second map: meshes");
     assert_eq!((first.geometry_decodes, second.geometry_decodes), (1, 1));
     assert!(shoot(&mut first, RGBA) == expected);
     assert!(shoot(&mut second, RGBA) == expected, "the second map's renderer has the whole station too");
@@ -132,6 +141,7 @@ fn a_legacy_package_and_the_gles_backend_rebuild_from_the_package_too() {
     let expected = reference(&package, &mut map, &device);
     map.gpu = Some(device);
     map.build_renderer(RGBA).expect("legacy package");
+    map.finish_build().expect("legacy package: meshes");
     assert!(shoot(&mut map, RGBA) == expected);
     // The GLES / WebGL2 fallback: a device of another backend after the first one is dropped.
     map.drop_gpu();
@@ -141,9 +151,66 @@ fn a_legacy_package_and_the_gles_backend_rebuild_from_the_package_too() {
     };
     map.gpu = Some(gles);
     map.build_renderer(RGBA).expect("GLES");
+    map.finish_build().expect("GLES: meshes");
     assert_eq!(map.geometry_decodes, 2);
     let gles = shoot(&mut map, RGBA);
     // Another backend rasterises a little differently: the station is there, nearly to the pixel.
     let differing = gles.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 24)).count();
     assert!(differing * 100 < (W * H) as usize, "{differing} of {} pixels differ", W * H);
+}
+
+#[test]
+fn an_attach_returns_before_the_meshes_are_in_and_frames_show_no_labels_meanwhile() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+    let expected = reference(&package, &mut map, &device);
+    map.gpu = Some(device);
+    map.build_renderer(RGBA).expect("first build");
+    assert!(map.meshes.is_some(), "the decode and the upload run on another thread");
+    assert!(map.renderer.is_some(), "the pipelines are made on the calling thread");
+    map.finish_build().expect("meshes");
+    map.render_frame(0.0);
+    let labels = map.frame_labels().len();
+    assert!(labels > 0);
+
+    // A build still running: no labels over a station not drawn yet, and a frame is still owed.
+    let (done, running) = std::sync::mpsc::channel();
+    map.meshes = Some(running);
+    map.render_frame(0.0);
+    assert_eq!(map.frame_labels().len(), 0);
+    assert!(map.dirty);
+    let gpu = map.gpu.clone().expect("device");
+    let meshes = MeshUpload::stream(&gpu, &map.assets, |sink| map.assets.decode_geometry(&map.package, true, |first, chunks| sink(first, &chunks)));
+    done.send(meshes.map_err(crate::api::ApiError::from)).expect("send");
+    map.render_frame(0.0);
+    assert!(map.meshes.is_none(), "taken in by the next frame");
+    assert_eq!(map.frame_labels().len(), labels);
+    assert!(shoot(&mut map, RGBA) == expected);
+}
+
+#[test]
+fn a_mesh_build_that_fails_is_reported_once_and_drops_the_renderer() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = map_of(&package);
+    // The archive under the map is not the one its scene was built from: its meshes do not decode to the recorded layout.
+    map.package = package_of_other_layout().core().clone();
+    map.gpu = Some(device);
+    map.build_renderer(RGBA).expect("the pipelines");
+    let error = map.finish_build().expect_err("the meshes do not match");
+    assert_eq!(error.code, "map_build_failed", "{error:?}");
+    assert!(map.renderer.is_none(), "nothing to draw with");
+    assert!(map.take_build_error().is_none(), "reported once");
+    let frame = map.render_frame(0.0);
+    assert_eq!(frame.pacing, super::Pacing::Idle, "no frame is owed by a map that cannot draw");
+    // The next attach builds again.
+    map.build_renderer(RGBA).expect("the pipelines again");
+    assert_eq!(map.geometry_decodes, 2);
+}
+
+fn package_of_other_layout() -> Package {
+    package(&StationOptions::legacy())
 }

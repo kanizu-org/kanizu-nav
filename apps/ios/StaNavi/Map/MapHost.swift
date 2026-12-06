@@ -60,6 +60,7 @@ final class FrameStore {
 @MainActor
 final class MapHost {
     let frames = FrameStore()
+    /// The map cannot draw: an attach failed, or the meshes the library builds after one could not be.
     var onError: (Error) -> Void = { _ in }
     /// The map's size or the room the chrome and the sheet leave changed after the first attach.
     var onViewportChanged: () -> Void = {}
@@ -326,6 +327,8 @@ final class MapHost {
         } catch {
             log.error("render_frame: \(error.localizedDescription, privacy: .public)")
             link.isPaused = true
+            // The meshes the library builds after an attach could not be: the map draws nothing.
+            if (error as? KnzError)?.code == "map_build_failed" { onError(error) }
             return
         }
         frame.labels = labelFader.update(frame.labels, dt: dt)

@@ -317,7 +317,9 @@ void knz_map_free(KnzMap *map);
 
 /* Attaches a CAMetalLayer* (iOS, macOS) and adopts `viewport`. The device,
  * pipelines and meshes are created on a map's first attach and kept across
- * detaches. A surface attached before is detached first (as
+ * detaches; the meshes are decoded and uploaded on a library thread after
+ * this returns (see knz_map_render_frame). A surface attached before is
+ * detached first (as
  * knz_map_detach_surface), before anything else of the call is looked at.
  * `out` receives the same JSON as knz_map_new. "invalid_argument" for a NULL
  * layer or viewport, or a viewport knz_map_set_viewport would refuse;
@@ -380,7 +382,12 @@ void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, flo
  * Without a surface, with a zero-sized one, or while suspended, the frame is
  * KNZ_SURFACE_SKIPPED and labels, position and fence are reported all the
  * same. `out_err` is written only on failure. No JSON, and no allocation in
- * steady state. */
+ * steady state.
+ *
+ * Until the meshes of the last attach are uploaded, frames show the backdrop
+ * and no labels. If decoding or uploading them failed, the next call fails
+ * once with "map_build_failed" and the map draws nothing until a surface is
+ * attached again. */
 KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, size_t labels_max, KnzFrameOut *out_frame, KnzBuffer *out_err);
 
 /*
