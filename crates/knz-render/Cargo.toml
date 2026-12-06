@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 knz-scene = { path = "../knz-scene" }
-wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "gles", "metal", "dx12", "webgl"] }
+# The browser backends (`webgpu`, `webgl`) are the embedder's choice: `knz-ffi`'s
+# `web-gpu` and `web-gl` features turn them on for a wasm build.
+wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "gles", "metal", "dx12"] }
 pollster = "0.4"
 miniz_oxide = "0.8"
 crc32fast = "1"

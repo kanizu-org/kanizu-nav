@@ -1,5 +1,6 @@
 //! Renders the synthetic four-storey interchange from `knz_scene::testkit`
-//! in three views (plus a ghosted variant of the cutaway) and writes them as PNGs.
+//! in three views (plus a ghosted variant of the cutaway, and the plan as a
+//! fresh map shows it) and writes them as PNGs.
 //!
 //! ```text
 //! cargo run --release -p knz-render --example knz_render_synthetic -- <out-dir> [--legacy] [--size WxH]
@@ -89,5 +90,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     plan.select_unit(Some(testkit::UNIT_TICKET_OFFICE));
     plan.frame_station();
     shoot("plan_2d.png", &mut plan)?;
+
+    // What a fresh map shows after `map.set_mode` plan_2d and `map.set_floor` 1F:
+    // no route, nothing selected. The browser smoke test compares its canvas with this.
+    let mut fresh = Scene::new(assets.clone(), width, height);
+    fresh.set_mode(ViewMode::Plan2d);
+    fresh.set_active_floor(ground);
+    fresh.frame_station();
+    shoot("plan_2d_plain.png", &mut fresh)?;
     Ok(())
 }

@@ -67,6 +67,17 @@ fn negotiate(formats: &[wgpu::TextureFormat], srgb_views: bool) -> Option<(wgpu:
     Some((linear, if srgb_views { linear.add_srgb_suffix() } else { linear }))
 }
 
+/// [`negotiate`] for a WebGPU canvas. A browser composites a canvas from
+/// `rgba8unorm` or `bgra8unorm` and takes the values written as already
+/// encoded, whatever view format the frame was drawn through: frames are
+/// drawn straight to the browser's preferred format (listed first) and the
+/// shaders encode sRGB.
+fn negotiate_canvas(formats: &[wgpu::TextureFormat]) -> Option<(wgpu::TextureFormat, wgpu::TextureFormat)> {
+    use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+    let linear = *formats.iter().find(|f| matches!(f, Bgra8Unorm | Rgba8Unorm))?;
+    Some((linear, linear))
+}
+
 impl SurfacePresenter {
     pub fn new() -> Self {
         Self::default()
@@ -97,8 +108,12 @@ impl SurfacePresenter {
         self.detach_surface(gpu);
         let capabilities = surface.get_capabilities(&gpu.adapter);
         let srgb_views = gpu.downlevel.flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS);
-        let (format, view_format) = negotiate(&capabilities.formats, srgb_views)
-            .ok_or_else(|| RenderError::Surface(format!("no 8-bit RGBA or BGRA format among {:?}", capabilities.formats)))?;
+        let negotiated = if gpu.info.backend == wgpu::Backend::BrowserWebGpu {
+            negotiate_canvas(&capabilities.formats)
+        } else {
+            negotiate(&capabilities.formats, srgb_views)
+        };
+        let (format, view_format) = negotiated.ok_or_else(|| RenderError::Surface(format!("no 8-bit RGBA or BGRA format among {:?}", capabilities.formats)))?;
         let alpha_mode = if capabilities.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
             wgpu::CompositeAlphaMode::Opaque
         } else {
@@ -226,6 +241,14 @@ mod tests {
         assert_eq!(negotiate(&[Rgba8Unorm], false), Some((Rgba8Unorm, Rgba8Unorm)));
         assert_eq!(negotiate(&[Rgba16Float], true), None);
         assert_eq!(negotiate(&[], true), None);
+    }
+
+    #[test]
+    fn a_webgpu_canvas_is_drawn_in_the_browsers_preferred_format_and_encoded_in_the_shader() {
+        // The browser's preferred format comes first: `bgra8unorm` on most desktops, `rgba8unorm` on Android.
+        assert_eq!(negotiate_canvas(&[Bgra8Unorm, Rgba8Unorm, Rgba16Float]), Some((Bgra8Unorm, Bgra8Unorm)));
+        assert_eq!(negotiate_canvas(&[Rgba8Unorm, Bgra8Unorm, Rgba16Float]), Some((Rgba8Unorm, Rgba8Unorm)));
+        assert_eq!(negotiate_canvas(&[Rgba16Float]), None);
     }
 
     #[test]
