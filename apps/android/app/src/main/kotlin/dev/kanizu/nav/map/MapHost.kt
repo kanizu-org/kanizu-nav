@@ -50,6 +50,8 @@ class MapHost : SurfaceHolder.Callback {
     /** The map last framed on its first attach: a map shows the whole station when it first appears. */
     private var framed: KnzMap? = null
     private var padding = floatArrayOf(0f, 0f, 0f, 0f)
+    /** Set by the first [setPadding]. No surface is attached before: the first viewport frames the station, and must know what covers it. */
+    private var paddingKnown = false
     var density = 1f
 
     // Render thread
@@ -68,6 +70,9 @@ class MapHost : SurfaceHolder.Callback {
 
     /** Called on the UI thread when attaching a surface fails (no usable GPU, a refused viewport). */
     var onError: (KnzException) -> Unit = {}
+
+    /** Called on the UI thread when the map's size or the room the chrome and the sheet leave changed after the first attach. */
+    var onViewportChanged: () -> Unit = {}
 
     init {
         handler.post { choreographer = Choreographer.getInstance() }
@@ -88,15 +93,27 @@ class MapHost : SurfaceHolder.Callback {
         requestRender()
     }
 
-    /** The points the chrome covers at each edge; framing fits the rest. UI thread. */
+    /** The points the chrome, the floor rail and the sheet cover at each edge; framing fits the rest. UI thread. */
     fun setPadding(top: Float, right: Float, bottom: Float, left: Float) {
         val next = floatArrayOf(top, right, bottom, left)
-        if (next.contentEquals(padding)) return
+        if (paddingKnown && next.contentEquals(padding)) return
         padding = next
         if (attached) {
-            runCatching { map?.setViewport(viewport()) }.onFailure { Log.w(TAG, "set_viewport", it) }
+            updateViewport()
+        } else if (!paddingKnown) {
+            paddingKnown = true
+            surface?.takeIf { it.isValid && widthPx > 0 && heightPx > 0 }?.let { attach(it) }
             requestRender()
         }
+    }
+
+    private fun updateViewport() {
+        runCatching { map?.setViewport(viewport()) }
+            .onSuccess {
+                requestRender()
+                onViewportChanged()
+            }
+            .onFailure { Log.w(TAG, "set_viewport", it) }
     }
 
     fun gesture(cxPt: Float, cyPt: Float, panDxPt: Float, panDyPt: Float, zoom: Float, dAzimuthRad: Float, dTiltRad: Float) {
@@ -141,7 +158,7 @@ class MapHost : SurfaceHolder.Callback {
         if (!attached) {
             attach(holder.surface)
         } else {
-            runCatching { map?.setViewport(viewport()) }.onFailure { Log.w(TAG, "set_viewport", it) }
+            updateViewport()
         }
         requestRender()
     }
@@ -154,6 +171,7 @@ class MapHost : SurfaceHolder.Callback {
     }
 
     private fun attach(surface: Surface) {
+        if (!paddingKnown) return
         val m = map ?: return
         try {
             m.attach(surface, viewport())

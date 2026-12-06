@@ -201,6 +201,9 @@ pub struct Map {
     /// surface with, and checks the detach an attach owes by counting it.
     #[cfg(test)]
     pub(crate) detach_calls: u32,
+    /// How often [`Map::set_viewport`] resized the swapchain, counted for the same reason.
+    #[cfg(test)]
+    pub(crate) resize_calls: u32,
 }
 
 impl Map {
@@ -231,6 +234,8 @@ impl Map {
             visible: Vec::new(),
             #[cfg(test)]
             detach_calls: 0,
+            #[cfg(test)]
+            resize_calls: 0,
         })
     }
 
@@ -282,9 +287,20 @@ impl Map {
     /// logical padding other UI covers (a bottom sheet, a search bar). An
     /// invalid viewport (see [`Viewport::is_valid`]) changes nothing and is
     /// an error.
+    ///
+    /// Only a new size reconfigures the swapchain, which is slow on some
+    /// drivers: a host may send padding every frame a sheet moves.
     pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), ApiError> {
         Self::check_viewport(&viewport)?;
+        let was = self.scene.viewport();
         self.adopt_viewport(viewport);
+        if (was.width_px, was.height_px) == (viewport.width_px, viewport.height_px) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.resize_calls += 1;
+        }
         match &self.gpu {
             Some(gpu) => Ok(self.presenter.resize(gpu, viewport.width_px, viewport.height_px)?),
             None => Ok(()),
