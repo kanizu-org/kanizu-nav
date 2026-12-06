@@ -12,7 +12,7 @@ use knz_scene::props::CatalogId;
 use knz_scene::route::PinKind;
 use knz_scene::scene::{FloorState, NO_HIGHLIGHT};
 use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_TICKET_OFFICE};
-use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, UserPosition, ViewMode, Viewport};
+use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, Theme, UserPosition, ViewMode, Viewport};
 
 const B1: usize = 0;
 const F1: usize = 1;
@@ -318,6 +318,19 @@ fn ghost_mode_keeps_upper_floors_as_one_translucent_layer() {
     }
     // Ghosted floors are not interactive.
     assert!(!scene.is_floor_shown(F2) && scene.is_floor_shown(F1));
+}
+
+#[test]
+fn a_new_theme_refades_the_ghosted_floors() {
+    let mut scene = scene_3d(&StationOptions::v1_2(), F1);
+    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.settle();
+    let fainter = Theme { ghost_alpha: 0.3, ..*scene.theme() };
+    scene.set_theme(fainter);
+    scene.settle();
+    let frame = scene.snapshot();
+    assert_eq!((frame.floors[F2].opacity, frame.floors[F3].opacity), (0.3, 0.3));
+    assert!(frame.ghost.iter().all(|i| i.opacity == 0.3));
 }
 
 #[test]

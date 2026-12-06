@@ -386,7 +386,7 @@ final class StationController {
             mapCall("map.set_floor", ["level_id": level])
             followedLevel = level
         }
-        var payload: [String: Any] = ["east": at[0], "north": at[1], "span_m": StationController.followSpanM]
+        var payload: [String: Any] = ["east": at[0], "north": at[1], "span_m": StationController.followSpanM, "follow": true]
         if let heading { payload["azimuth_rad"] = -heading * .pi / 180 }
         mapCall("map.fly_to", payload)
     }

@@ -365,6 +365,7 @@ class StationController(
             put("north", at[1])
             put("span_m", FOLLOW_SPAN_M)
             heading?.let { put("azimuth_rad", -Math.toRadians(it)) }
+            put("follow", true)
         })
     }
 

@@ -160,6 +160,11 @@ struct FlyToCall {
     span_m: Option<f32>,
     azimuth_rad: Option<f32>,
     tilt_rad: Option<f32>,
+    /// The point and bearing belong to a moving subject (a traveller's
+    /// position fixes): they glide after it at a steady pace instead of
+    /// starting a fresh eased move per call.
+    #[serde(default)]
+    follow: bool,
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
@@ -560,7 +565,7 @@ impl Map {
     /// | `map.frame_station` | — | view state |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
     /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label |
-    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?}` | view state; eases the camera there (snaps with reduced motion) |
+    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     ///
     /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion}`.
@@ -633,7 +638,12 @@ impl Map {
                     return Err(invalid("every value given must be finite"));
                 }
                 let camera = self.scene.camera_mut();
-                camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                if call.follow {
+                    camera.follow(call.east, call.north, call.azimuth_rad);
+                    camera.fly_to(None, None, None, call.span_m, None, call.tilt_rad);
+                } else {
+                    camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                }
                 // Huge finite coordinates would otherwise poison the camera. A bearing-only
                 // call keeps a framing that deliberately aims past the margin.
                 if call.east.is_some() || call.north.is_some() {
