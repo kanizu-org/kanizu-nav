@@ -4,15 +4,20 @@ import { lockerFree } from '../../domain/format.ts';
 import { capLabel, markerLabel } from '../../domain/labels.ts';
 import type { Floor, Locale, Poi } from '../../domain/types.ts';
 import { PoiTile, poiTileStyle } from '../../icons/index.tsx';
+import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 import { floorShort, mapPinName, useCategoryResults, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
-import { knzRuntime, LABEL_FLOOR_TAG, LABEL_SELECTED, type FrameSnapshot } from '../../wasm/runtime.ts';
+import {
+  knzRuntime,
+  LABEL_FLOOR_TAG,
+  LABEL_MARKER,
+  LABEL_SELECTED,
+  MARKER,
+  type FrameSnapshot,
+} from '../../wasm/runtime.ts';
 import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT } from '../../wasm/types.ts';
-
-/** `KNZ_LABEL_MARKER` bit emitted by ABI v3+ for `map.set_markers` anchors (not label catalog indices). */
-const LABEL_MARKER = 4;
 
 /** Short architectural floor title for the floating 3D slab labels. */
 function slabSubtitle(f: Floor, locale: Locale): string {
@@ -70,9 +75,10 @@ export function MarkersLayer() {
     return null;
   }, [pinPoi, routing, routeTo, toMapPin, station, locale]);
 
+  const returnMode = useApp((s) => s.returnMode);
   const categoryIds = useMemo(
-    () => (mode === 'category' ? new Set(results.map((p) => p.id)) : null),
-    [mode, results],
+    () => (mode === 'category' || (mode === 'detail' && returnMode === 'category') ? new Set(results.map((p) => p.id)) : null),
+    [mode, returnMode, results],
   );
 
   const floorsDesc = useMemo(() => [...station.floors].sort((a, b) => b.zM - a.zM || b.ordinal - a.ordinal), [station]);
@@ -129,7 +135,55 @@ export function MarkersLayer() {
 
     for (let i = 0; i < snap.labelCount; i++) {
       const rec = snap.labels[i];
-      if ((rec.flags & LABEL_MARKER) !== 0) continue;
+      if ((rec.flags & LABEL_MARKER) !== 0) {
+        if (rec.tier === MARKER.DESIGNATED_POINT) {
+          if (s.pinPos && s.pinPos.id === 'map-dest' && rec.labelId === 2) {
+            const pinEl = pinRef.current;
+            if (pinEl) {
+              pinEl.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
+              if (pinEl.dataset.hidden !== 'false') pinEl.dataset.hidden = 'false';
+              const lbl = pinLabelRef.current;
+              if (lbl) {
+                const side = rec.x > w - 140 ? 'left' : 'right';
+                if (lbl.dataset.side !== side) lbl.dataset.side = side;
+              }
+              pinPlaced = true;
+            }
+          }
+          continue;
+        }
+        if (rec.tier !== MARKER.RESULT_PIN) continue;
+        // ResultPin carries the POI's catalog index in `labelId`.
+        const entry = snap.catalog[rec.labelId];
+        if (!entry || entry.kind !== 'poi' || !entry.poi_id) continue;
+        const poiId = entry.poi_id;
+        if (s.pinPos && s.pinPos.id === poiId) {
+          const pinEl = pinRef.current;
+          if (pinEl) {
+            pinEl.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
+            if (pinEl.dataset.hidden !== 'false') pinEl.dataset.hidden = 'false';
+            const lbl = pinLabelRef.current;
+            if (lbl) {
+              const side = rec.x > w - 140 ? 'left' : 'right';
+              if (lbl.dataset.side !== side) lbl.dataset.side = side;
+            }
+            pinPlaced = true;
+          }
+          continue;
+        }
+        if (s.routing || !s.poiById.has(poiId)) continue;
+        nextVisibleIds.push(poiId);
+        const el = markerEls.current.get(poiId);
+        if (el) {
+          el.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
+          const tier = (rec.flags & LABEL_SELECTED) || !narrow ? 'label' : 'icon';
+          const side = rec.x > w - 130 ? 'left' : 'right';
+          if (el.dataset.tier !== tier) el.dataset.tier = tier;
+          if (el.dataset.side !== side) el.dataset.side = side;
+          shownMarkers.add(poiId);
+        }
+        continue;
+      }
       const entry = snap.catalog[rec.labelId];
       if (!entry) continue;
 
@@ -306,7 +360,11 @@ export function MarkersLayer() {
           >
             <span className="sn-marker__dot" aria-hidden="true" />
             <span className="sn-marker__icon">
-              <PoiTile poi={p} line={line} blocked={out} surface="map" size={26} />
+              {p.stanaviIcon && p.category !== 'platform' && !out ? (
+                <StaNaviIcon iconId={p.stanaviIcon} category={p.category} size={28} />
+              ) : (
+                <PoiTile poi={p} line={line} blocked={out} surface="map" size={26} />
+              )}
               {free != null && (
                 <span className="sn-marker__badge sn-sign" data-tone={free === 0 ? 'danger' : undefined}>
                   {free === 0 ? t('fullShort') : free}

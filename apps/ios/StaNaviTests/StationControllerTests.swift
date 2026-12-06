@@ -838,4 +838,81 @@ final class StationControllerTests: XCTestCase {
         controller.back()
         XCTAssertTrue(sentMarkers().isEmpty)
     }
+
+    // MARK: Categories, result pins, and one-level back stack
+
+    private func sentResultSet() -> [String] {
+        (map.last("map.set_result_set")?["poi_ids"] as? [String]) ?? []
+    }
+
+    func testLoadFiltersZeroCountCategoriesAndReportsZones() throws {
+        XCTAssertEqual(controller.state.categories.map(\.id), ["cafe"])
+        XCTAssertEqual(controller.state.allCategories.map(\.id), ["cafe", "exit"])
+        XCTAssertFalse(controller.state.hasZones)
+
+        session.categoriesJSON = #"{"has_zones":true,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":2,"is_quick":true}],"categories":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":2,"is_quick":true}]}"#
+        controller.load(
+            info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
+            pois: try KnzJSON.decode([Poi].self, poisJSON),
+            lang: .ja
+        )
+        XCTAssertTrue(controller.state.hasZones)
+        XCTAssertEqual(controller.state.categories.map(\.id), ["restroom"])
+    }
+
+    func testOpeningCategoryPinsResultsAndSupportsOneLevelBackStack() throws {
+        let chip = try XCTUnwrap(controller.state.categories.first)
+        controller.openCategory(chip)
+
+        let res = try XCTUnwrap(controller.state.phase.results)
+        XCTAssertEqual(res.categoryId, "cafe")
+        XCTAssertEqual(res.results.map(\.poiId), ["poi-cafe"])
+        XCTAssertEqual(session.last("search.query")?.string("category"), "cafe")
+        XCTAssertEqual(sentResultSet(), ["poi-cafe"])
+        let resultSetCallsAfterOpen = map.count("map.set_result_set")
+
+        // Tapping a result opens Place Detail while keeping result pins active.
+        controller.selectPoi("poi-cafe")
+        XCTAssertEqual(controller.state.phase, .detail(cafe))
+        XCTAssertEqual(map.count("map.set_result_set"), resultSetCallsAfterOpen, "pins stay active while inspecting a result")
+
+        // Closing Detail returns to the result list, keeping result pins active.
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase.results?.categoryId, "cafe")
+        XCTAssertEqual(map.calls.last?.method, "map.clear_selection")
+        XCTAssertEqual(map.count("map.set_result_set"), resultSetCallsAfterOpen, "closing detail must not clear result pins")
+
+        // Closing the result list clears map.set_result_set and returns to browse.
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertEqual(map.count("map.set_result_set"), resultSetCallsAfterOpen + 1)
+        XCTAssertTrue(sentResultSet().isEmpty)
+    }
+
+    func testSubmittingSearchEntersResultSetAndPaidFilterHonorsHasZones() throws {
+        controller.openSearch()
+        controller.setQuery("cafe")
+        controller.submitSearch()
+        XCTAssertEqual(controller.state.phase.results?.query, "cafe")
+        XCTAssertEqual(sentResultSet(), ["poi-cafe"])
+
+        // When hasZones is false, paid filter is coerced back to .all and omitted from search.query.
+        controller.setResultFilter(ResultFilter(thisFloor: true, paid: .paid, accessibleOnly: false), activeLevelId: "level-1f")
+        XCTAssertEqual(controller.state.phase.results?.filter.paid, .all)
+        XCTAssertEqual(session.last("search.query")?.string("level_id"), "level-1f")
+        XCTAssertNil(session.last("search.query")?.string("paid"))
+
+        // When hasZones is true, paid filter is forwarded to search.query.
+        session.categoriesJSON = #"{"has_zones":true,"chips":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[]}"#
+        controller.load(
+            info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
+            pois: try KnzJSON.decode([Poi].self, poisJSON),
+            lang: .ja
+        )
+        let chip = try XCTUnwrap(controller.state.categories.first)
+        controller.openCategory(chip)
+        controller.setResultFilter(ResultFilter(thisFloor: false, paid: .free, accessibleOnly: false))
+        XCTAssertEqual(controller.state.phase.results?.filter.paid, .free)
+        XCTAssertEqual(session.last("search.query")?.string("paid"), "free")
+    }
 }

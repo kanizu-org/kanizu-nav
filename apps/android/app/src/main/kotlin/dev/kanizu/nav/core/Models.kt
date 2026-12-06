@@ -67,12 +67,30 @@ data class Poi(
     @SerialName("poi_id") val poiId: String,
     val name: L10n = L10n(),
     val category: String = "",
+    @SerialName("stanavi_icon") val stanaviIcon: String? = null,
     @SerialName("level_id") val levelId: String = "",
     @SerialName("node_id") val nodeId: Long? = null,
+    @SerialName("fare_zone_id") val fareZoneId: String? = null,
     val xyz: List<Double> = emptyList(),
     val accessible: Boolean = false,
     @SerialName("step_free_reachable") val stepFreeReachable: Boolean = false,
     val hidden: Boolean = false,
+)
+
+@Serializable
+data class CategoryChip(
+    val id: String,
+    val label: L10n = L10n(),
+    @SerialName("icon_id") val iconId: String = "poi_default_other",
+    val count: Int = 0,
+    @SerialName("is_quick") val isQuick: Boolean = false,
+)
+
+@Serializable
+data class CategoriesResult(
+    @SerialName("has_zones") val hasZones: Boolean = false,
+    val chips: List<CategoryChip> = emptyList(),
+    val categories: List<CategoryChip> = emptyList(),
 )
 
 @Serializable
@@ -175,6 +193,7 @@ data class LabelInfo(
     val name: L10n? = null,
     @SerialName("poi_id") val poiId: String? = null,
     val category: String? = null,
+    @SerialName("stanavi_icon") val stanaviIcon: String? = null,
 )
 
 @Serializable

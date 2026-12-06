@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use knz_core::package::poi::PoiIdx;
 use knz_core::routing::{Fence, Route};
+use knz_core::search::category::stanavi_icon_of_poi;
 use knz_core::LoadedPackage;
 use knz_position::Tier;
 use knz_render::{FrameStatus, Gpu, GpuOptions, MeshUpload, RenderError, Renderer, RendererOptions, SurfacePresenter};
 use knz_scene::camera::Obstacles;
-use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
+use knz_scene::labels::{result_pin_under, LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
 use knz_scene::route::RoutePath;
 use knz_scene::{CutawayMode, PickOptions, PositionAnchor, Scene, SceneAssets, UserPosition, ViewMode, Viewport};
 use serde::Deserialize;
@@ -215,6 +216,12 @@ struct MarkerCall {
 #[serde(deny_unknown_fields)]
 struct MarkersCall {
     markers: Vec<MarkerCall>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultSetCall {
+    poi_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -872,7 +879,9 @@ impl Map {
         let markers = self.visible_markers();
         (0..markers.len() + self.visible.len()).map(move |i| match markers.get(i) {
             Some(m) => {
-                FrameLabel { label_id: m.id, x_pt: m.x, y_pt: m.y, depth: m.depth, tier: m.class as u8, selected: false, floor_tag: false, marker: true }
+                let selected = m.class == MarkerClass::ResultPin
+                    && self.assets.labels.get(m.id as usize).is_some_and(|s| matches!(s.kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi));
+                FrameLabel { label_id: m.id, x_pt: m.x, y_pt: m.y, depth: m.depth, tier: m.class as u8, selected, floor_tag: false, marker: true }
             }
             None => {
                 let label = &self.visible[i - markers.len()];
@@ -924,6 +933,13 @@ impl Map {
             markers.push(Marker { id: m.id, class, floor, position, priority: m.priority.unwrap_or_else(|| class.default_priority()) });
         }
         self.scene.set_markers(markers).map_err(|e| invalid(e.to_string()))
+    }
+
+    fn set_result_set(&mut self, call: &ResultSetCall) -> Value {
+        let pois = self.package.pois();
+        let resolved: Vec<PoiIdx> = call.poi_ids.iter().filter_map(|id| pois.index_of(id)).collect();
+        let count = self.scene.set_result_set(&resolved);
+        json!({ "count": count, "active": count > 0 })
     }
 
     /// The legs of the active route, as `map.route_floors` reports them.
@@ -1006,8 +1022,31 @@ impl Map {
         if let Some(radius) = call.hit_radius_pt.filter(|r| r.is_finite() && *r >= 0.0) {
             options.hit_radius_pt = radius;
         }
-        // Against the labels the last frame drew: what the host shows is what a tap reaches.
-        let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() { self.scene.pick_among(call.x_pt, call.y_pt, &options, &self.visible) } else { None };
+        // Against the visible result pins and labels the last frame drew: what the host shows is what a tap reaches.
+        let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() {
+            if let Some((source, poi)) = result_pin_under(call.x_pt, call.y_pt, options.hit_radius_pt, self.visible_markers(), &self.assets.labels) {
+                let floor = &self.assets.floors[source.floor];
+                let own = self.assets.poi_units.get(poi as usize).copied().flatten();
+                let (feature, unit_id) = match own {
+                    Some((f, feat)) => (Some(feat), self.assets.floors[f].features.id(feat).map(str::to_owned)),
+                    None => (None, None),
+                };
+                let p = source.position;
+                Some(knz_scene::PickResult {
+                    floor: source.floor,
+                    level: floor.level,
+                    feature,
+                    unit_id,
+                    poi_id: self.assets.poi_ids.get(poi as usize).cloned(),
+                    world: p,
+                    enu: [p.x, -p.z, p.y],
+                })
+            } else {
+                self.scene.pick_among(call.x_pt, call.y_pt, &options, &self.visible)
+            }
+        } else {
+            None
+        };
         if call.select {
             self.selected_poi = hit.as_ref().and_then(|h| h.poi_id.as_deref()).and_then(|id| self.package.pois().index_of(id));
             // The highlighted polygon is the selected POI's own, and none for a point POI: the
@@ -1058,6 +1097,7 @@ impl Map {
                         out["name"] = json!(poi.name);
                         out["category"] = json!(poi.category);
                         out["icon_id"] = json!(poi.icon_id);
+                        out["stanavi_icon"] = json!(stanavi_icon_of_poi(poi));
                         out["accessible"] = json!(poi.accessible);
                     }
                     LabelKind::Floor(_) => {
@@ -1090,6 +1130,7 @@ impl Map {
     /// | `map.set_obstacles` | `{rects: [{x, y, w, h}]}` (viewport points, at most 8; `[]` clears) | view state; the controls floating over the map replace the last set: no label is drawn under one (the selected one is), and framing keeps clear of those at an edge of the free area, framing the station or a focused place again |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     /// | `map.set_markers` | `{markers: [{id, class, level_id \| floor, east_m, north_m, priority?}]}` (at most 64, unique ids; `[]` clears) | `{markers}`: how many are set; more than 64 is refused, changing nothing |
+    /// | `map.set_result_set` | `{poi_ids: [...]}` (`[]` clears) | `{count, active}`: matching POIs project as `KNZ_MARKER_RESULT_PIN` (with catalog `label_id`) while non-matching regular labels go quiet |
     /// | `map.route_floors` | — | `{floors: [{leg_index, level_id, floor_index, short_name, next_anchor?, prev_anchor?}]}`; each anchor `{east_m, north_m, to_level_id, to_floor_index, connector}`; `[]` without a route |
     /// | `map.show_route_floor` | `{leg_index \| floor}` | `{shown, leg_index, view}`: the leg's storey becomes the active one; in plan its leg is framed, in 3D the whole route |
     ///
@@ -1218,6 +1259,7 @@ impl Map {
                 self.set_markers(parse(payload)?)?;
                 json!({ "markers": self.scene.markers().len() })
             }
+            "map.set_result_set" => self.set_result_set(&parse(payload)?),
             "map.route_floors" => {
                 // A route planned since the last frame has its legs too.
                 self.sync_bridge();

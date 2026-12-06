@@ -12,14 +12,14 @@
 pub mod category;
 pub mod normalize;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::package::levels::{LevelIdx, Levels};
 use crate::package::manifest::Locale;
 use crate::package::poi::{Poi, PoiIdx, PoiTable};
-use crate::routing::graph::ZoneIdx;
+use crate::routing::graph::{ZoneIdx, UNPAID_ZONE};
 use crate::routing::spatial::LevelScope;
-use category::{PoiCategory, ACCESSIBLE_RESTROOM_SYNONYMS, WHEELCHAIR_SYNONYMS};
+use category::{PoiCategory, QuickChip, ACCESSIBLE_RESTROOM_SYNONYMS, WHEELCHAIR_SYNONYMS};
 use normalize::{has_kana, kana_to_romaji, normalize, romaji_fold};
 
 const SCORE_EXACT: f32 = 100.0;
@@ -152,6 +152,17 @@ pub struct Near {
     pub radius_m: Option<f32>,
 }
 
+/// Fare-zone filter for [`SearchQuery`]. When the active package defines no
+/// fare zones (`pois.has_zones() == false`), this filter is a no-op.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaidFilter {
+    #[default]
+    All,
+    Paid,
+    Free,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchQuery<'a> {
     pub text: &'a str,
@@ -160,11 +171,15 @@ pub struct SearchQuery<'a> {
     pub level: Option<LevelIdx>,
     pub level_scope: LevelScope,
     pub category: Option<PoiCategory>,
+    /// Quick-chip filter (one of the 9 station quick-chips).
+    pub chip: Option<QuickChip>,
     /// Keep only POIs in the station's main step-free area.
     pub step_free_only: bool,
     /// Keep only wheelchair-accessible POIs.
     pub accessible_only: bool,
     pub zone: Option<ZoneIdx>,
+    /// Filter by paid vs free concourse when the package defines fare zones.
+    pub paid: PaidFilter,
     pub near: Option<Near>,
     /// Network travel cost per graph node (see [`crate::routing::costs_from`]).
     /// Ranks by walking cost instead of straight-line distance.
@@ -181,9 +196,11 @@ impl<'a> SearchQuery<'a> {
             level: None,
             level_scope: LevelScope::Floor,
             category: None,
+            chip: None,
             step_free_only: false,
             accessible_only: false,
             zone: None,
+            paid: PaidFilter::All,
             near: None,
             node_costs: None,
             include_hidden: false,
@@ -277,7 +294,14 @@ impl SearchIndex {
     pub fn search(&self, pois: &PoiTable, levels: &Levels, query: &SearchQuery) -> Vec<SearchHit> {
         let plain = normalize(query.text);
         let browsing = plain.is_empty();
-        if browsing && query.category.is_none() && query.near.is_none() && query.level.is_none() && query.zone.is_none() {
+        if browsing
+            && query.category.is_none()
+            && query.chip.is_none()
+            && query.near.is_none()
+            && query.level.is_none()
+            && query.zone.is_none()
+            && query.paid == PaidFilter::All
+        {
             return Vec::new();
         }
 
@@ -332,8 +356,9 @@ impl SearchIndex {
         }
 
         let mut hits: Vec<SearchHit> = Vec::new();
+        let has_zones = pois.has_zones();
         for (i, poi) in pois.all().iter().enumerate() {
-            if (!browsing && best[i] <= 0.0) || !passes(poi, levels, query) {
+            if (!browsing && best[i] <= 0.0) || !passes(poi, levels, has_zones, query) {
                 continue;
             }
             let straight = query.near.map(|near| {
@@ -387,7 +412,7 @@ fn term_quality(query: &str, term: &str) -> f32 {
     }
 }
 
-fn passes(poi: &Poi, levels: &Levels, query: &SearchQuery) -> bool {
+fn passes(poi: &Poi, levels: &Levels, has_zones: bool, query: &SearchQuery) -> bool {
     if poi.hidden && !query.include_hidden {
         return false;
     }
@@ -400,8 +425,19 @@ fn passes(poi: &Poi, levels: &Levels, query: &SearchQuery) -> bool {
             return false;
         }
     }
+    let paid_ok = if !has_zones {
+        true
+    } else {
+        match query.paid {
+            PaidFilter::All => true,
+            PaidFilter::Paid => poi.zone != UNPAID_ZONE,
+            PaidFilter::Free => poi.zone == UNPAID_ZONE,
+        }
+    };
     query.category.is_none_or(|c| poi.category == c)
+        && query.chip.is_none_or(|chip| chip.matches(poi))
         && (!query.step_free_only || poi.step_free_reachable)
         && (!query.accessible_only || poi.accessible)
         && query.zone.is_none_or(|z| poi.zone == z)
+        && paid_ok
 }

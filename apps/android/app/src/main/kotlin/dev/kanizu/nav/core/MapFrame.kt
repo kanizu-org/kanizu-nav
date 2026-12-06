@@ -18,8 +18,16 @@ data class MapFrame(
     val labels: List<LabelAnchor>,
     val markers: List<MarkerAnchor> = emptyList(),
 ) {
-    /** A marker set with `map.set_markers`, on show this frame: [id] is the shell's own, [markerClass] a `MARKER_*`. */
-    data class MarkerAnchor(val id: Int, val markerClass: Int, val xPt: Float, val yPt: Float)
+    /** A marker set with `map.set_markers` or `map.set_result_set`, on show this frame: [id] is the shell's own (or catalog `labelId` for result pins), [markerClass] a `MARKER_*`. */
+    data class MarkerAnchor(
+        val id: Int,
+        val markerClass: Int,
+        val xPt: Float,
+        val yPt: Float,
+        val selected: Boolean = false,
+    ) {
+        val key: Long get() = (markerClass.toLong() shl 32) xor (id.toLong() and 0xffffffffL)
+    }
 
     /** `KnzLabelAnchor`: where to draw catalog label [labelId], in points, at opacity [alpha] (set by [dev.kanizu.nav.map.LabelFader]). */
     data class LabelAnchor(val labelId: Int, val tier: Int, val flags: Int, val xPt: Float, val yPt: Float, val alpha: Float = 1f) {
@@ -96,7 +104,13 @@ data class MapFrame(
                 val at = FRAME_BYTES + i * LABEL_BYTES
                 val flags = u8(at + 3)
                 if (flags and LABEL_MARKER != 0) {
-                    markers += MarkerAnchor(id = b.getInt(at + 4), markerClass = u8(at + 2), xPt = b.getFloat(at + 8), yPt = b.getFloat(at + 12))
+                    markers += MarkerAnchor(
+                        id = b.getInt(at + 4),
+                        markerClass = u8(at + 2),
+                        xPt = b.getFloat(at + 8),
+                        yPt = b.getFloat(at + 12),
+                        selected = flags and LABEL_SELECTED != 0,
+                    )
                     continue
                 }
                 labels += LabelAnchor(

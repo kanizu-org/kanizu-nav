@@ -10,7 +10,7 @@ import { cancelPendingOffRoute, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
-export type CategoryKey = CategoryId | 'saved';
+export type CategoryKey = CategoryId | 'saved' | (string & {});
 export type SortKey = 'near' | 'name' | 'vacancy';
 export type StylePreset = 'evolved' | 'reference';
 
@@ -98,6 +98,8 @@ export interface AppState {
   returnMode: SheetMode;
   detent: Detent;
   query: string;
+  /** Submitted keyword query currently shown in result-set (`category`) mode, or null. */
+  resultQuery: string | null;
   category: CategoryKey | null;
   filters: Filters;
   sort: SortKey;
@@ -170,6 +172,7 @@ export interface AppState {
   teleportHere(nodeId: number, coord?: NodeCoord): void;
   resetHere(): void;
   setQuery(q: string): void;
+  submitSearch(q?: string): void;
   openCategory(c: CategoryKey): void;
   setFilter<K extends keyof Filters>(k: K, v: Filters[K]): void;
   resetFilters(): void;
@@ -244,6 +247,7 @@ export const useApp = create<AppState>((set, get) => ({
   returnMode: 'home',
   detent: 'peek',
   query: '',
+  resultQuery: null,
   category: null,
   filters: NO_FILTERS,
   sort: 'near',
@@ -314,6 +318,7 @@ export const useApp = create<AppState>((set, get) => ({
       returnMode: 'home',
       detent: 'peek',
       query: '',
+      resultQuery: null,
       category: null,
       selectedPoiId: null,
       pick: null,
@@ -438,6 +443,30 @@ export const useApp = create<AppState>((set, get) => ({
     });
   },
   setQuery: (query) => set({ query }),
+  submitSearch(explicit) {
+    const s = get();
+    const trimmed = (explicit ?? s.query).trim();
+    if (!trimmed) return;
+    cancelPendingOffRoute();
+    set({
+      ...exitRouteView(s),
+      mode: 'category',
+      returnMode: 'category',
+      category: null,
+      resultQuery: trimmed,
+      detent: 'half',
+      query: trimmed,
+      selectedPoiId: null,
+      pick: null,
+      mapPick: null,
+      filters: NO_FILTERS,
+      sort: 'near',
+      playing: false,
+      navOverview: false,
+      preNavEndpoints: null,
+      opsOpen: false,
+    });
+  },
   openCategory: (category) => {
     cancelPendingOffRoute();
     const s = get();
@@ -446,6 +475,7 @@ export const useApp = create<AppState>((set, get) => ({
       mode: 'category',
       returnMode: 'category',
       category,
+      resultQuery: null,
       detent: 'half',
       query: '',
       selectedPoiId: null,
@@ -519,7 +549,7 @@ export const useApp = create<AppState>((set, get) => ({
         ? set({ ...exitRouteView(s), mode: 'detail', detent: 'half', rerouteNote: null })
         : s.goHome();
     }
-    if (s.mode === 'detail' && s.returnMode === 'category' && s.category) {
+    if (s.mode === 'detail' && s.returnMode === 'category' && (s.category || s.resultQuery)) {
       return set({ mode: 'category', detent: 'half', selectedPoiId: null });
     }
     s.goHome();
@@ -783,6 +813,7 @@ export const useApp = create<AppState>((set, get) => ({
       preNavEndpoints: null,
       allowStairsPreview: false,
       category: null,
+      resultQuery: null,
       query: '',
       blocked: [],
       rerouteNote: null,

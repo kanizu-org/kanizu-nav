@@ -10,6 +10,7 @@ struct SearchContent: View {
     let canUseCurrentLocation: Bool
     let hereFloor: String?
     let onQuery: (String) -> Void
+    let onSubmit: () -> Void
     let onPick: (Poi) -> Void
     let onCurrentLocation: () -> Void
     let onPickOnMap: () -> Void
@@ -44,6 +45,12 @@ struct SearchContent: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.search)
+                        .onSubmit {
+                            if endpointSlot == nil && !query.isBlank {
+                                focused = false
+                                onSubmit()
+                            }
+                        }
                         .focused($focused)
                         .accessibilityIdentifier("search.field")
                 }
@@ -104,7 +111,7 @@ struct SearchContent: View {
                 ForEach(results) { poi in
                     Button { onPick(poi) } label: {
                         HStack(spacing: SnSpace.s3) {
-                            Tag(text: floorName(poi.levelId), background: SnColor.ink, foreground: SnColor.onAccent)
+                            StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 28)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(poi.name.get(lang)).font(SnText.body.weight(.medium)).foregroundStyle(SnColor.ink).lineLimit(1)
                                 Text(([categoryLabel(poi.category).get(lang)] + [poi.name.other(lang)].compactMap { $0 }).joined(separator: " · "))
@@ -113,6 +120,7 @@ struct SearchContent: View {
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 0)
+                            Tag(text: floorName(poi.levelId), background: SnColor.ink, foreground: SnColor.onAccent)
                         }
                         .contentShape(Rectangle())
                     }

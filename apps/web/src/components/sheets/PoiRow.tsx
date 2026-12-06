@@ -3,6 +3,7 @@ import { matchStoreProfile, resolveHeroImageUrl } from '../../data/storePages.ts
 import { formatMetres, formatWalk, lockerFree, openState, yen } from '../../domain/format.ts';
 import type { Poi } from '../../domain/types.ts';
 import { PoiTile } from '../../icons/index.tsx';
+import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { useT } from '../../i18n/index.ts';
 import { CROWD_LABEL } from '../../i18n/strings.ts';
 import { floorShort, useHasPosition } from '../../state/derived.ts';
@@ -10,10 +11,13 @@ import { useApp } from '../../state/store.ts';
 import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { AmenityStrip, LockerStrip } from './Facility.tsx';
 
-/** A place as its boxed pictogram, with the line colour and outage state looked up for it. */
+/** A place as its canonical Sta.Navi pictogram, falling back to boxed picto for line badges or outages. */
 export function PoiBadge({ poi, size = 36, surface = 'list' }: { poi: Poi; size?: number; surface?: 'map' | 'list' }) {
   const line = useApp((s) => (poi.lineId ? s.station.lines.find((l) => l.id === poi.lineId) : undefined));
   const blocked = useApp((s) => (poi.connectorId ? s.blocked.includes(poi.connectorId) : false));
+  if (poi.stanaviIcon && poi.category !== 'platform' && !blocked) {
+    return <StaNaviIcon iconId={poi.stanaviIcon} category={poi.category} size={size} />;
+  }
   return <PoiTile poi={poi} line={line} blocked={blocked} surface={surface} size={size} />;
 }
 
@@ -90,7 +94,7 @@ export function PoiRow({
         {alias && alias !== official && <span className="sn-sub sn-clamp-1 block">{official}</span>}
         <span className="sn-row__meta">
           <FloorTag>{store?.floor_label || floorShort(station, poi.levelId)}</FloorTag>
-          <span>{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>
+          {station.hasZones && <span>{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>}
           {inlineTime && hasPosition && Number.isFinite(cost) && <span className="sn-sign">{formatWalk(cost, locale)}</span>}
           {storeBadge ? <span className="sn-row__store-badge">{storeBadge}</span> : <PoiStatus poi={poi} />}
         </span>

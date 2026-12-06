@@ -139,8 +139,10 @@ struct Poi: Decodable, Hashable, Identifiable {
     var poiId: String
     var name: L10n
     var category: String
+    var stanaviIcon: String?
     var levelId: String
     var nodeId: Int64?
+    var fareZoneId: String?
     var xyz: [Double]
     var accessible: Bool
     var stepFreeReachable: Bool
@@ -148,19 +150,65 @@ struct Poi: Decodable, Hashable, Identifiable {
 
     var id: String { poiId }
 
-    enum CodingKeys: String, CodingKey { case poiId, name, category, levelId, nodeId, xyz, accessible, stepFreeReachable, hidden }
+    enum CodingKeys: String, CodingKey {
+        case poiId, name, category, stanaviIcon, levelId, nodeId, fareZoneId, xyz, accessible, stepFreeReachable, hidden
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         poiId = try c.decode(String.self, forKey: .poiId)
         name = try c.value(.name, or: L10n("", ""))
         category = try c.value(.category, or: "")
+        stanaviIcon = try c.decodeIfPresent(String.self, forKey: .stanaviIcon)
         levelId = try c.value(.levelId, or: "")
         nodeId = try c.decodeIfPresent(Int64.self, forKey: .nodeId)
+        fareZoneId = try c.decodeIfPresent(String.self, forKey: .fareZoneId)
         xyz = try c.value(.xyz, or: [])
         accessible = try c.value(.accessible, or: false)
         stepFreeReachable = try c.value(.stepFreeReachable, or: false)
         hidden = try c.value(.hidden, or: false)
+    }
+}
+
+struct CategoryChip: Decodable, Hashable, Identifiable {
+    var id: String
+    var label: L10n
+    var iconId: String
+    var count: Int
+    var isQuick: Bool
+
+    enum CodingKeys: String, CodingKey { case id, label, iconId, count, isQuick }
+
+    init(id: String, label: L10n, iconId: String, count: Int, isQuick: Bool = true) {
+        self.id = id
+        self.label = label
+        self.iconId = iconId
+        self.count = count
+        self.isQuick = isQuick
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.value(.label, or: L10n("", ""))
+        iconId = try c.value(.iconId, or: "poi_default_other")
+        count = try c.value(.count, or: 0)
+        isQuick = try c.value(.isQuick, or: false)
+    }
+}
+
+struct CategoriesResult: Decodable {
+    var hasZones: Bool
+    var chips: [CategoryChip]
+    var categories: [CategoryChip]
+
+    enum CodingKeys: String, CodingKey { case hasZones, chips, categories }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        hasZones = try c.value(.hasZones, or: false)
+        chips = try c.value(.chips, or: [])
+        categories = try c.value(.categories, or: [])
     }
 }
 
@@ -346,8 +394,9 @@ struct LabelInfo: Decodable, Equatable {
     var name: L10n?
     var poiId: String?
     var category: String?
+    var stanaviIcon: String?
 
-    enum CodingKeys: String, CodingKey { case labelId, kind, floor, levelId, tier, name, poiId, category }
+    enum CodingKeys: String, CodingKey { case labelId, kind, floor, levelId, tier, name, poiId, category, stanaviIcon }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -359,6 +408,7 @@ struct LabelInfo: Decodable, Equatable {
         name = try c.decodeIfPresent(L10n.self, forKey: .name)
         poiId = try c.decodeIfPresent(String.self, forKey: .poiId)
         category = try c.decodeIfPresent(String.self, forKey: .category)
+        stanaviIcon = try c.decodeIfPresent(String.self, forKey: .stanaviIcon)
     }
 }
 

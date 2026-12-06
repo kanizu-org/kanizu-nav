@@ -339,22 +339,56 @@ export function poisOfCategory(station: Station, category: CategoryKey, saved: s
   return station.pois.filter((p) => p.category === category);
 }
 
-/** The list the category browser shows — shared by the sheet, the markers and the floor rail. */
+/** The list the category / submitted-search result browser shows — shared by the sheet, map result pins, and floor rail. */
 export function useCategoryResults(): Poi[] {
   const station = useApp((s) => s.station);
-  const category = useApp((s) => (s.mode === 'category' ? s.category : null));
+  const sceneVersion = useApp((s) => s.sceneVersion);
+  const active = useApp((s) => s.mode === 'category' || (s.mode === 'detail' && s.returnMode === 'category'));
+  const category = useApp((s) => (active ? s.category : null));
+  const resultQuery = useApp((s) => (active ? s.resultQuery : null));
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
   const saved = useApp((s) => s.saved);
   const activeLevel = useApp((s) => s.activeLevel);
   const locale = useApp((s) => s.locale);
+  const hereNodeId = useApp((s) => s.hereNodeId);
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
+  const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
   return useMemo(() => {
-    if (!category) return [];
+    if (!category && !resultQuery) return [];
     const by = effectiveSort(sort, category, hasPosition);
-    return sortPois(applyFilters(poisOfCategory(station, category, saved), filters, activeLevel), by, costOf, locale);
-  }, [station, category, filters, sort, saved, locale, costOf, activeLevel, hasPosition]);
+    const effectiveFilters: Filters = station.hasZones ? filters : { ...filters, zone: null };
+    if (category === 'saved') {
+      return sortPois(applyFilters(poisOfCategory(station, 'saved', saved), effectiveFilters, activeLevel), by, costOf, locale);
+    }
+    if (knzRuntime.hasSession()) {
+      const paid: 'paid' | 'free' | null =
+        effectiveFilters.zone === 'paid' ? 'paid' : effectiveFilters.zone === 'unpaid' ? 'free' : null;
+      const hits = knzRuntime.queryResultSet(
+        {
+          category,
+          text: resultQuery,
+          locale,
+          levelId: effectiveFilters.thisFloor ? activeLevel : null,
+          paid,
+          accessibleOnly: effectiveFilters.accessible,
+          fromNodeId: hasPosition ? hereNodeId : undefined,
+        },
+        poiById,
+      );
+      const clientFiltered = hits
+        .map((h) => h.poi)
+        .filter((p) => {
+          if (effectiveFilters.open && openState(p.hours)?.open === false) return false;
+          if (effectiveFilters.vacant && (lockerFree(p.locker) ?? 1) <= 0) return false;
+          return true;
+        });
+      return sortPois(clientFiltered, by, costOf, locale);
+    }
+    if (!category) return [];
+    return sortPois(applyFilters(poisOfCategory(station, category, saved), effectiveFilters, activeLevel), by, costOf, locale);
+  }, [station, sceneVersion, category, resultQuery, filters, sort, saved, locale, costOf, activeLevel, hasPosition, hereNodeId, poiById]);
 }
 
 export function floorOf(station: Station, levelId: string) {

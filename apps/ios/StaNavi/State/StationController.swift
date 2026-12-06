@@ -132,10 +132,35 @@ struct Navigation: Equatable {
     var arrived: Bool { walk.arrived }
 }
 
+enum PaidFilter: String, CaseIterable, Hashable {
+    case all = "all"
+    case free = "free"
+    case paid = "paid"
+}
+
+struct ResultFilter: Equatable, Hashable {
+    var thisFloor = false
+    var paid: PaidFilter = .all
+    var accessibleOnly = false
+
+    var isActive: Bool { thisFloor || paid != .all || accessibleOnly }
+}
+
+/// Active category or submitted keyword results shown on the map and in the results sheet.
+struct ResultSetState: Equatable {
+    var title: L10n
+    var categoryId: String?
+    var iconId: String?
+    var query: String?
+    var results: [Poi]
+    var filter: ResultFilter = ResultFilter()
+}
+
 /// Where the traveller is in the app's flow; each phase owns the bottom sheet.
 enum Phase: Equatable {
     case browse
     case search(query: String, results: [Poi], purpose: SearchPurpose)
+    case results(ResultSetState)
     case detail(Poi)
     /// A spot tapped on an empty stretch of floor (指定した場所): a pin, with directions to or from it.
     case designated(PickedPoint)
@@ -150,6 +175,11 @@ enum Phase: Equatable {
 
     var preview: RoutePreview? {
         if case .preview(let preview) = self { return preview }
+        return nil
+    }
+
+    var results: ResultSetState? {
+        if case .results(let res) = self { return res }
         return nil
     }
 
@@ -168,6 +198,12 @@ struct UiState: Equatable {
     var lang: Lang = .ja
     var station: PackageInfo?
     var pois: [Poi] = []
+    /// Data-driven quick-chips with `count > 0` in the active package.
+    var categories: [CategoryChip] = []
+    /// Full category list with `count > 0` in the active package.
+    var allCategories: [CategoryChip] = []
+    /// True when the active package has paid/free fare zones.
+    var hasZones = false
     var phase: Phase = .browse
     /// The traveller's position as the session last reported it.
     var here: Estimate?
@@ -215,6 +251,10 @@ final class StationController {
     @ObservationIgnored private var threeD = false
     /// The markers last handed to the map.
     @ObservationIgnored private var sentMarkers: [MapMarker] = []
+    /// The result-set POI IDs last handed to `map.set_result_set`.
+    @ObservationIgnored private var sentResultSet: [String] = []
+    /// One-level back stack: the result set a `.detail` sheet was opened from.
+    @ObservationIgnored private var returnToResults: ResultSetState?
 
     /// The ids of the shell's markers.
     static let markerDesignated = 1
@@ -238,10 +278,14 @@ final class StationController {
     func load(info: PackageInfo, pois: [Poi], lang: Lang) {
         let visible = pois.filter { !$0.hidden }
         let home = visible.first { $0.category == "exit" } ?? visible.first
+        let summary = try? KnzJSON.decode(CategoriesResult.self, session.call("search.categories", ""))
         var next = UiState()
         next.lang = lang
         next.station = info
         next.pois = visible
+        next.categories = summary?.chips.filter { $0.count > 0 } ?? []
+        next.allCategories = summary?.categories.filter { $0.count > 0 } ?? []
+        next.hasZones = summary?.hasZones ?? false
         next.homePoiId = home?.poiId
         next.preferIndoor = state.preferIndoor
         next.autoWalk = state.autoWalk
@@ -249,6 +293,8 @@ final class StationController {
         state = next
         threeD = false
         sentMarkers = []
+        sentResultSet = []
+        returnToResults = nil
         if let home { pin(at: ["poi_id": home.poiId]) }
     }
 
@@ -265,10 +311,87 @@ final class StationController {
             showStationPlan()
         }
         if case .detail = state.phase { clearSelection() }
+        returnToResults = nil
         let s = state
         let sorted = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         state.phase = .search(query: "", results: sorted, purpose: .browse)
         syncMarkers()
+        syncResultSet()
+    }
+
+    /// Opens a station category / quick-chip in result-set mode, pinning matching places on the map.
+    func openCategory(_ chip: CategoryChip) {
+        if state.phase.preview != nil {
+            clearRoute()
+            showStationPlan()
+        }
+        if case .detail = state.phase { clearSelection() }
+        returnToResults = nil
+        let filter = ResultFilter()
+        let hits = queryResultSet(categoryId: chip.id, query: nil, filter: filter, activeLevelId: nil)
+        state.phase = .results(
+            ResultSetState(
+                title: chip.label,
+                categoryId: chip.id,
+                iconId: chip.iconId,
+                query: nil,
+                results: hits,
+                filter: filter
+            )
+        )
+        syncMarkers()
+        syncResultSet()
+    }
+
+    /// Submits the current browse search text into result-set mode so matching places appear as pins on the map.
+    func submitSearch() {
+        guard case .search(let query, _, .browse) = state.phase, !query.isBlank else { return }
+        returnToResults = nil
+        let filter = ResultFilter()
+        let hits = queryResultSet(categoryId: nil, query: query, filter: filter, activeLevelId: nil)
+        state.phase = .results(
+            ResultSetState(
+                title: L10n(query, query),
+                categoryId: nil,
+                iconId: nil,
+                query: query,
+                results: hits,
+                filter: filter
+            )
+        )
+        syncMarkers()
+        syncResultSet()
+    }
+
+    /// Updates filters on the active result set, re-querying the core and refreshing map result pins.
+    func setResultFilter(_ filter: ResultFilter, activeLevelId: String? = nil) {
+        guard case .results(var current) = state.phase else { return }
+        var effective = filter
+        if !state.hasZones {
+            effective.paid = .all
+        }
+        let levelId = effective.thisFloor ? (activeLevelId ?? state.here?.levelId) : nil
+        let hits = queryResultSet(
+            categoryId: current.categoryId,
+            query: current.query,
+            filter: effective,
+            activeLevelId: levelId
+        )
+        current.filter = effective
+        current.results = hits
+        state.phase = .results(current)
+        syncResultSet()
+    }
+
+    private func queryResultSet(categoryId: String?, query: String?, filter: ResultFilter, activeLevelId: String?) -> [Poi] {
+        var payload: [String: Any] = ["locale": state.lang.code, "limit": 200]
+        if let categoryId { payload["category"] = categoryId }
+        if let query, !query.isBlank { payload["text"] = query }
+        if let activeLevelId, !activeLevelId.isBlank { payload["level_id"] = activeLevelId }
+        if state.hasZones && filter.paid != .all { payload["paid"] = filter.paid.rawValue }
+        if filter.accessibleOnly { payload["accessible_only"] = true }
+        let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
+        return found?.hits.filter { !$0.hidden } ?? []
     }
 
     /// Opens search to replace the origin or destination of the active route preview without dropping it.
@@ -300,9 +423,19 @@ final class StationController {
             applyEndpoint(returnTo, slot: slot, endpoint: .place(poi))
             return
         }
+        if case .results(let current) = state.phase {
+            returnToResults = current
+        }
         mapCall("map.focus_poi", ["poi_id": poiId, "select": true])
         state.phase = .detail(poi)
         syncMarkers()
+        syncResultSet()
+    }
+
+    /// Tapping a result pin on the map opens that POI's detail sheet while keeping the result set active.
+    func onResultPinTap(_ labelId: Int, catalog: [LabelInfo]) {
+        guard labelId >= 0, labelId < catalog.count, let poiId = catalog[labelId].poiId else { return }
+        selectPoi(poiId)
     }
 
     /// Fills the endpoint being edited with the traveller's current location (swapping cleanly if already on the other end).
@@ -406,15 +539,34 @@ final class StationController {
         let poi = hit?.poiId.flatMap { id in s.pois.first { $0.poiId == id } }
         let spot = poi == nil ? hit.flatMap { pickedPoint($0, s) } : nil
         if let poi {
+            if case .results(let current) = s.phase {
+                returnToResults = current
+            }
             state.phase = .detail(poi)
         } else if let spot {
             // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
+            returnToResults = nil
             clearSelection()
             state.phase = .designated(spot)
         } else {
-            state.phase = .browse
+            switch s.phase {
+            case .results:
+                break
+            case .detail:
+                if let saved = returnToResults {
+                    clearSelection()
+                    returnToResults = nil
+                    state.phase = .results(saved)
+                } else {
+                    state.phase = .browse
+                }
+            default:
+                returnToResults = nil
+                state.phase = .browse
+            }
         }
         syncMarkers()
+        syncResultSet()
         // The selected point's sheet stands taller than the browse sheet: glide the pin clear of it,
         // or a spot tapped low on the map ends up under its own sheet.
         if let spot { mapCall("map.fly_to", ["east": spot.x, "north": spot.y]) }
@@ -449,12 +601,21 @@ final class StationController {
             }
         case .pickOnMap(_, let returnTo):
             state.phase = .preview(returnTo)
+        case .results:
+            returnToResults = nil
+            state.phase = .browse
         case .detail:
             // The place is closed: its label and its room are no longer picked out.
             clearSelection()
-            state.phase = .browse
+            if let saved = returnToResults {
+                returnToResults = nil
+                state.phase = .results(saved)
+            } else {
+                state.phase = .browse
+            }
         case .designated:
             // The pin goes with its sheet (syncMarkers below).
+            returnToResults = nil
             state.phase = .browse
         case .preview(let preview):
             clearRoute()
@@ -469,6 +630,7 @@ final class StationController {
             endNav()
         }
         syncMarkers()
+        syncResultSet()
         return true
     }
 
@@ -517,6 +679,7 @@ final class StationController {
     }
 
     private func replanPreview(_ preview: RoutePreview) {
+        returnToResults = nil
         if preview.sameEndpoints {
             clearRoute()
             var empty = preview
@@ -525,6 +688,7 @@ final class StationController {
             empty.leg = nil
             state.phase = .preview(empty)
             syncMarkers()
+            syncResultSet()
             return
         }
         // All profiles as previews (no guidance) for the profile switcher, then the chosen one as the active route.
@@ -538,6 +702,7 @@ final class StationController {
         updated.options = options
         state.phase = .preview(updated)
         showProfile(preview.profile)
+        syncResultSet()
     }
 
     private func showProfile(_ profile: RouteProfile) {
@@ -628,6 +793,25 @@ final class StationController {
             ["id": $0.id, "class": $0.kind.rawValue, "level_id": $0.levelId, "east_m": $0.eastM, "north_m": $0.northM]
         }
         mapCall("map.set_markers", ["markers": records])
+    }
+
+    private func wantedResultSet() -> [String] {
+        switch state.phase {
+        case .results(let current):
+            return current.results.map(\.poiId)
+        case .detail:
+            return returnToResults?.results.map(\.poiId) ?? []
+        default:
+            return []
+        }
+    }
+
+    /// Hands the map the active result-set POI IDs whenever they change.
+    private func syncResultSet() {
+        let wanted = wantedResultSet()
+        guard wanted != sentResultSet else { return }
+        sentResultSet = wanted
+        mapCall("map.set_result_set", ["poi_ids": wanted])
     }
 
     /// The core does not re-frame a route when the viewport changes: a preview framed while the sheet was
@@ -761,10 +945,12 @@ final class StationController {
     /// Ends the trip and goes back to the 2D station view, north up.
     func endNav() {
         guard state.phase.navigation != nil else { return }
+        returnToResults = nil
         clearRoute()
         showStationPlan()
         state.phase = .browse
         syncMarkers()
+        syncResultSet()
     }
 
     /// The plain station view a route leaves behind: no selection, the traveller's storey, in plan, north up, framed whole.

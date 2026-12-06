@@ -57,6 +57,8 @@ pub struct PoiTable {
     pois: Vec<Poi>,
     by_id: HashMap<String, PoiIdx>,
     staff_desks: Vec<PoiIdx>,
+    /// True when the package's routing graph defines at least one paid fare zone.
+    has_zones: bool,
 }
 
 #[derive(Deserialize)]
@@ -118,7 +120,7 @@ impl PoiTable {
 
         let step_free_core = graph.step_free_core();
         let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
-        let mut table = Self::default();
+        let mut table = Self { has_zones: graph.zones().len() > 1, ..Self::default() };
         let (mut skipped, mut duplicates) = (0usize, 0usize);
         for p in list {
             let id = non_empty(p.poi_id).or_else(|| non_empty(p.amenity_id)).or_else(|| non_empty(p.id));
@@ -157,6 +159,8 @@ impl PoiTable {
                 table.staff_desks.push(index);
             }
             table.by_id.insert(id.clone(), index);
+            let edge = p.edge_id.and_then(|e| u32::try_from(e).ok()).and_then(|e| graph.edge_index(e));
+            let zone = edge.map(|e| graph.edge(e)).filter(|e| !e.fare_gate).map_or_else(|| graph.node_zone(node), |e| e.zone);
             table.pois.push(Poi {
                 name: RawL10n::resolve(p.name, &fallback_name),
                 kind: p.kind.or(p.category_name).map(|k| RawL10n::resolve(Some(k), &category_raw)),
@@ -168,9 +172,9 @@ impl PoiTable {
                 lon_lat: position,
                 unit_id: non_empty(p.unit_id),
                 icon_id: non_empty(p.icon_id),
-                edge: p.edge_id.and_then(|e| u32::try_from(e).ok()).and_then(|e| graph.edge_index(e)),
+                edge,
                 offset_t: p.offset_t.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 1.0) as f32),
-                zone: graph.node_zone(node),
+                zone,
                 accessible: p.accessible.unwrap_or(class.wheelchair || class.category == PoiCategory::Elevator),
                 step_free_reachable: step_free_core[node as usize],
                 priority: p.priority.filter(|v| v.is_finite()).map_or(DEFAULT_PRIORITY, |v| v as f32),
@@ -211,5 +215,10 @@ impl PoiTable {
     /// Ticket offices, information desks and first-aid rooms.
     pub fn staff_desks(&self) -> &[PoiIdx] {
         &self.staff_desks
+    }
+
+    /// True when the package defines paid fare zones beyond the unpaid concourse.
+    pub fn has_zones(&self) -> bool {
+        self.has_zones
     }
 }

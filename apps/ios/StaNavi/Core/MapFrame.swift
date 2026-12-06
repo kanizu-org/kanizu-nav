@@ -38,12 +38,15 @@ struct MapFrame: Equatable {
         var floorTag: Bool { flags & MapFrame.labelFloorTag != 0 }
     }
 
-    /// A marker set with `map.set_markers`, on show this frame: `id` is the shell's own, `markerClass` a `marker*`.
+    /// A marker set with `map.set_markers` or `map.set_result_set`, on show this frame: `id` is the shell's own (or catalog `labelId` for result pins), `markerClass` a `marker*`.
     struct MarkerAnchor: Equatable {
         var id: Int
         var markerClass: UInt8
         var x: CGFloat
         var y: CGFloat
+        var selected: Bool = false
+
+        var key: Int { (Int(markerClass) << 24) ^ id }
     }
 
     /// `KnzPositionAnchor`, present only when the session has an estimate.
@@ -95,7 +98,15 @@ struct MapFrame: Equatable {
         labels.reserveCapacity(records.count)
         for record in records {
             if record.flags & labelMarker != 0 {
-                markers.append(MarkerAnchor(id: record.labelId, markerClass: record.tier, x: record.x, y: record.y))
+                markers.append(
+                    MarkerAnchor(
+                        id: record.labelId,
+                        markerClass: record.tier,
+                        x: record.x,
+                        y: record.y,
+                        selected: record.flags & labelSelected != 0
+                    )
+                )
             } else {
                 labels.append(record)
             }

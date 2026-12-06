@@ -82,6 +82,8 @@ export interface Hours {
 export interface Poi {
   id: PoiId;
   category: CategoryId;
+  /** Canonical Sta.Navi icon ID from the Rust core (e.g. `poi_default_toilet`). */
+  stanaviIcon?: string;
   /** Finer label shown under the name ("Cafe", "Bento", "Multipurpose restroom"). */
   kind: L10n;
   name: L10n;
@@ -141,6 +143,14 @@ export interface StationMeta {
   sizeBytes?: number;
 }
 
+export interface CategoryChipInfo {
+  id: string;
+  label: L10n;
+  iconId: string;
+  count: number;
+  isQuick: boolean;
+}
+
 export interface Station {
   meta: StationMeta;
   floors: Floor[]; // sorted by zM / ordinal ascending (one per distinct storey)
@@ -148,6 +158,12 @@ export interface Station {
   lines: Line[];
   elevators: ElevatorAsset[];
   counts: { nodes: number; edges: number; pois: number };
+  /** True when the active package has paid/free fare zones (`search.categories`). */
+  hasZones: boolean;
+  /** Data-driven quick-chips with `count > 0` from `search.categories`. */
+  quickChips: CategoryChipInfo[];
+  /** Full category list with `count > 0` from `search.categories`. */
+  categories: CategoryChipInfo[];
   /** Maps any raw package level_id (e.g. an annex sharing a floor mesh) to its canonical floor levelId. */
   levelAlias: Record<string, LevelId>;
   /** Known node coordinates (POIs, quick-picks, entrance) for camera targeting. */

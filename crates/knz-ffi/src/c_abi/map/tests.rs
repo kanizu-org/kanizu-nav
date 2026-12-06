@@ -1791,3 +1791,45 @@ fn a_route_is_paged_floor_by_floor_with_its_landings() {
     assert_eq!(host.err("map.show_route_floor", json!({ "leg_index": 1, "floor": 2 })), "invalid_request");
     assert_eq!(host.err("map.show_route_floor", json!({})), "invalid_request");
 }
+
+#[test]
+fn result_set_projects_result_pins_quiets_labels_picks_and_clears() {
+    let host = Host::open();
+    let catalog = host.ok("map.labels_catalog", Value::Null)["labels"].as_array().unwrap().clone();
+    let (_, before) = host.settle();
+    let regular_before = before.iter().filter(|l| l.flags & (KNZ_LABEL_MARKER | KNZ_LABEL_FLOOR_TAG) == 0).count();
+    assert!(regular_before > 2);
+
+    let set = host.ok("map.set_result_set", json!({ "poi_ids": ["poi-restroom-1f", "poi-lockers", "poi-nonexistent"] }));
+    assert_eq!((set["count"].as_u64(), set["active"].as_bool()), (Some(2), Some(true)));
+
+    let (_, active) = host.settle();
+    let pins: Vec<_> = active.iter().filter(|l| l.flags & KNZ_LABEL_MARKER != 0 && l.tier == KNZ_MARKER_RESULT_PIN).copied().collect();
+    let regular_during = active.iter().filter(|l| l.flags & (KNZ_LABEL_MARKER | KNZ_LABEL_FLOOR_TAG) == 0).count();
+    assert_eq!(regular_during, 0, "regular POI labels go quiet while a result set is active");
+    assert!(!pins.is_empty());
+
+    // Tapping a result pin via map.pick resolves to its POI and marks it selected.
+    let first_pin = pins[0];
+    let expected_poi = catalog[first_pin.label_id as usize]["poi_id"].as_str().unwrap();
+    assert!(matches!(expected_poi, "poi-restroom-1f" | "poi-lockers"));
+    assert!(catalog[first_pin.label_id as usize]["stanavi_icon"].is_string());
+    let picked = host.ok("map.pick", json!({ "x_pt": first_pin.x_pt, "y_pt": first_pin.y_pt, "select": true }));
+    assert_eq!(picked["hit"]["poi_id"].as_str(), Some(expected_poi));
+
+    let (_, after_select) = host.settle();
+    let selected_pin = after_select
+        .iter()
+        .find(|l| l.flags & KNZ_LABEL_MARKER != 0 && l.tier == KNZ_MARKER_RESULT_PIN && l.label_id == first_pin.label_id)
+        .expect("selected result pin stays visible");
+    assert_ne!(selected_pin.flags & KNZ_LABEL_SELECTED, 0);
+
+    // Clearing restores regular labels.
+    let cleared = host.ok("map.set_result_set", json!({ "poi_ids": [] }));
+    assert_eq!((cleared["count"].as_u64(), cleared["active"].as_bool()), (Some(0), Some(false)));
+    host.ok("map.clear_selection", Value::Null);
+    let (_, after_clear) = host.settle();
+    assert!(after_clear.iter().all(|l| l.flags & KNZ_LABEL_MARKER == 0));
+    let regular_after = after_clear.iter().filter(|l| l.flags & (KNZ_LABEL_MARKER | KNZ_LABEL_FLOOR_TAG) == 0).count();
+    assert_eq!(regular_after, regular_before);
+}

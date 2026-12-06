@@ -38,8 +38,15 @@ struct StationScreen: View {
             MapOverlay(frames: store.mapHost.frames, catalog: store.catalog, lang: lang)
                 .ignoresSafeArea()
 
-            MarkerLayer(frames: store.mapHost.frames, markers: state.markers, lang: lang) { store.controller?.onMarkerTap($0) }
-                .ignoresSafeArea()
+            MarkerLayer(
+                frames: store.mapHost.frames,
+                markers: state.markers,
+                catalog: store.catalog,
+                lang: lang,
+                onTap: { store.controller?.onMarkerTap($0) },
+                onResultPinTap: { store.controller?.onResultPinTap($0, catalog: store.catalog) }
+            )
+            .ignoresSafeArea()
 
             if let pickOnMap, safeFrame.width > 0, safeFrame.height > 0 {
                 Color.clear

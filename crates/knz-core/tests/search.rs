@@ -10,8 +10,8 @@ use knz_core::package::manifest::Locale;
 use knz_core::package::LoadedPackage;
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::{Profile, RouteRequest};
-use knz_core::search::category::PoiCategory;
-use knz_core::search::{Near, SearchHit, SearchQuery};
+use knz_core::search::category::{stanavi_icon_of_poi, stanavi_icon_of_raw, summarize_categories, PoiCategory, QuickChip};
+use knz_core::search::{Near, PaidFilter, SearchHit, SearchQuery};
 use knz_core::testkit::{demo_station, DemoOptions, GraphAuthor, LEVEL_1F};
 use serde_json::json;
 
@@ -321,4 +321,65 @@ fn search_stays_fast_on_a_large_synthetic_index() {
     assert!(per_query.as_millis() < 100, "search took {per_query:?} per query on 5k POIs (debug build)");
     assert_eq!(top(&pkg, "カフェ1230号店"), "poi-bulk-1230");
     assert_eq!(top(&pkg, "pharmacy no 4242"), "poi-bulk-4242");
+}
+
+#[test]
+fn quick_chips_and_paid_filter_match_package_zones_and_counts() {
+    // 1. Zoned package (demo_station defines zone-a and zone-b).
+    let pkg = demo();
+    let summary = summarize_categories(pkg.pois());
+    assert!(summary.has_zones);
+    assert_eq!(summary.chips.len(), QuickChip::ALL.len());
+    assert_eq!(summary.chips.len(), 9);
+
+    let count_of = |id: &str| summary.chips.iter().find(|c| c.id == id).expect("chip").count;
+    assert_eq!(count_of("restroom"), 3);
+    assert_eq!(count_of("locker"), 1);
+    assert_eq!(count_of("ticket_office"), 1);
+    assert_eq!(count_of("atm"), 1);
+    assert_eq!(count_of("reserved_seat"), 0);
+    assert_eq!(count_of("souvenir_bento"), 0);
+    assert_eq!(count_of("convenience"), 1); // poi-annex-kiosk
+    assert_eq!(count_of("cafe"), 1); // poi-cafe
+    assert_eq!(count_of("takeout"), 1); // poi-bakery
+
+    // Every quick-chip count must match the exact number of hits from SearchQuery.
+    for chip in QuickChip::ALL {
+        let hits = run(&pkg, &SearchQuery { chip: Some(chip), limit: 200, ..SearchQuery::new("") });
+        assert_eq!(hits.len() as u32, count_of(chip.id()), "chip {}", chip.id());
+    }
+
+    // Paid filter on a zoned package separates paid vs free POIs.
+    let paid_only = run(&pkg, &SearchQuery { paid: PaidFilter::Paid, limit: 200, ..SearchQuery::new("") });
+    let free_only = run(&pkg, &SearchQuery { paid: PaidFilter::Free, limit: 200, ..SearchQuery::new("") });
+    assert_eq!(ids(&pkg, &paid_only), ["poi-platform-1", "poi-gate"]);
+    assert!(!free_only.is_empty());
+    assert!(!ids(&pkg, &free_only).iter().any(|id| id == "poi-platform-1"));
+
+    // 2. Zoneless package: strip all fare zones; has_zones is false and paid filter is a no-op.
+    let mut zoneless_fixture = demo_station(&DemoOptions::v1_1());
+    for edge in zoneless_fixture.graph["edges"].as_array_mut().unwrap() {
+        let obj = edge.as_object_mut().unwrap();
+        obj.remove("fare_zone_id");
+        obj["paid_zone"] = json!(false);
+    }
+    let zoneless = open(&zoneless_fixture);
+    let zoneless_summary = summarize_categories(zoneless.pois());
+    assert!(!zoneless_summary.has_zones);
+    let all_restrooms = run(&zoneless, &SearchQuery { chip: Some(QuickChip::Restroom), ..SearchQuery::new("") });
+    let paid_restrooms = run(&zoneless, &SearchQuery { chip: Some(QuickChip::Restroom), paid: PaidFilter::Paid, ..SearchQuery::new("") });
+    let free_restrooms = run(&zoneless, &SearchQuery { chip: Some(QuickChip::Restroom), paid: PaidFilter::Free, ..SearchQuery::new("") });
+    assert_eq!(all_restrooms.len(), 3);
+    assert_eq!(paid_restrooms.len(), 3, "paid filter is a no-op when package has no zones");
+    assert_eq!(free_restrooms.len(), 3, "free filter is a no-op when package has no zones");
+
+    // 3. Canonical Sta.Navi icon mapping matches Kanizu's Icon::of conventions.
+    assert_eq!(stanavi_icon_of_raw("restroom.wheelchair"), Some("toilet"));
+    assert_eq!(stanavi_icon_of_raw("coinlocker"), Some("locker"));
+    assert_eq!(stanavi_icon_of_raw("mothersroom"), Some("baby"));
+    assert_eq!(stanavi_icon_of_raw("vendingmachine.trainticket"), Some("ticket"));
+    assert_eq!(stanavi_icon_of_raw("elevator_up"), Some("elevator_up"));
+    assert_eq!(stanavi_icon_of_raw("stairs_down"), Some("stair"));
+    let cafe_poi = pkg.pois().get(pkg.pois().index_of("poi-cafe").unwrap());
+    assert_eq!(stanavi_icon_of_poi(cafe_poi), "shop");
 }

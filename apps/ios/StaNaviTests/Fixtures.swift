@@ -55,6 +55,8 @@ final class FakeSession: JSONCaller {
     var stepFreeRefused = false
     var turnToB1f = false
     var routePlanErrorCode: String? = nil
+    var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
+    var searchHitsJSON: String? = nil
     private(set) var calls: [Call] = []
     private var seq = 0
 
@@ -90,8 +92,11 @@ final class FakeSession: JSONCaller {
                 ? estimateJSON(x, y, seq: seq, level: "level-b1f", floor: "B1F")
                 : estimateJSON(x, y, seq: seq)
             return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}}"#
+        case "search.categories":
+            return categoriesJSON
         case "search.query":
-            return #"{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","score":80.0}]}"#
+            if let custom = searchHitsJSON { return custom }
+            return #"{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"#
         case "route.clear":
             return #"{"fence":{"package_generation":1,"overlay_revision":0}}"#
         default:

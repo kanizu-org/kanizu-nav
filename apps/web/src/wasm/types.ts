@@ -53,6 +53,7 @@ export interface PkgPoi {
   xyz: [number, number, number];
   lon_lat: [number, number];
   icon_id: string | null;
+  stanavi_icon?: string;
   fare_zone_id: string | null;
   accessible: boolean;
   step_free_reachable: boolean;
@@ -216,6 +217,29 @@ export interface RustSearchResponse {
   hits: RustSearchHit[];
 }
 
+export interface RustCategoryChip {
+  id: string;
+  label: L10n;
+  icon_id: string;
+  count: number;
+  is_quick: boolean;
+}
+
+export interface RustCategoriesResponse {
+  fence: RustFence;
+  has_zones: boolean;
+  chips: RustCategoryChip[];
+  categories: RustCategoryChip[];
+}
+
+export interface RustMarkerInput {
+  id: number;
+  class: 'designated_point' | 'transition_next' | 'transition_back' | 'result_pin' | 'saved_spot';
+  level_id: string;
+  east_m: number;
+  north_m: number;
+}
+
 export interface RustPositionEstimate {
   seq: number;
   tier: 'manual' | 'anchor' | 'sensor' | 'radio';
@@ -256,6 +280,7 @@ export interface RustLabelCatalogEntry {
   name?: L10n;
   category?: string;
   icon_id?: string | null;
+  stanavi_icon?: string;
   accessible?: boolean;
 }
 

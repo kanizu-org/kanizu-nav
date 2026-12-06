@@ -243,6 +243,20 @@ fn locations_search_and_tracking() {
     assert_eq!(ids(&walking)[0], "poi-restroom-acc");
     let costs: Vec<f64> = walking["hits"].as_array().unwrap().iter().map(|hit| hit["distance"].as_f64().unwrap()).collect();
     assert!(costs.windows(2).all(|w| w[0] <= w[1]));
+
+    // Categories and paid filter.
+    let cats = h.ok("search.categories", Value::Null);
+    assert_eq!(cats["has_zones"], true);
+    let chips = cats["chips"].as_array().unwrap();
+    assert_eq!(chips.len(), 9);
+    assert_eq!(chips[0]["id"], "restroom");
+    assert_eq!(chips[0]["icon_id"], "toilet");
+    assert_eq!(chips[0]["count"], 3);
+    assert_eq!(ids(&h.ok("search.query", json!({ "category": "cafe" }))), ["poi-cafe"]);
+    assert_eq!(ids(&h.ok("search.query", json!({ "category": "ticket_office" }))), ["poi-ticket-office"]);
+    assert_eq!(ids(&h.ok("search.query", json!({ "paid": "paid" }))), ["poi-platform-1", "poi-gate"]);
+    assert_eq!(ids(&h.ok("search.query", json!({ "paid": true }))), ["poi-platform-1", "poi-gate"]);
+    assert!(!ids(&h.ok("search.query", json!({ "paid": "free" }))).contains(&"poi-platform-1".to_owned()));
 }
 
 #[test]

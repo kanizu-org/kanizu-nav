@@ -51,6 +51,7 @@ import type {
   PkgInfo,
   PkgPoi,
   QuickPickItem,
+  RustCategoriesResponse,
   RustRouteOutcome,
   RustSearchResponse,
 } from '../src/wasm/types.ts';
@@ -85,7 +86,7 @@ async function loadNodeWasm(backend: 'webgpu' | 'webgl2') {
   return glue;
 }
 
-const { FrameReader, LABEL_FLOOR_TAG, SURFACE } = await import(pathToFileURL(KNZ_WEB_PATH).href);
+const { FrameReader, LABEL_FLOOR_TAG, LABEL_MARKER, MARKER, SURFACE } = await import(pathToFileURL(KNZ_WEB_PATH).href);
 const archive = fs.readFileSync(SYNTHETIC_PATH);
 
 console.log(`\nRust Wasm Core + Web Verification (${(archive.byteLength / 1024).toFixed(0)} KiB synthetic.knznav)`);
@@ -118,9 +119,14 @@ const callSession = <T,>(method: string, payload?: unknown): T =>
 const info = JSON.parse(pkg.infoJson()) as PkgInfo;
 const rawPois = JSON.parse(pkg.poisJson()) as PkgPoi[];
 const quickPicks = callSession<{ picks?: QuickPickItem[] }>('position.quick_picks').picks ?? [];
+const categoriesRes = callSession<RustCategoriesResponse>('search.categories');
 const levelIdsByIndex = info.levels.map((l) => l.level_id);
 const station = hydrateStationLockers(
-  buildStationFromPackage(info, rawPois, quickPicks, { source: 'synthetic', sizeBytes: archive.byteLength }),
+  buildStationFromPackage(info, rawPois, quickPicks, {
+    source: 'synthetic',
+    sizeBytes: archive.byteLength,
+    categories: categoriesRes,
+  }),
 );
 const poiById = new Map(station.pois.map((p) => [p.id, p]));
 
@@ -283,7 +289,7 @@ await check('6. KnzMap.withSession headless frame, FrameReader labels, pick & po
   reader.eachLabel(shown, (id: number, x: number, y: number, _tier: number, flags: number) =>
     labels.push({ id, x, y, flags }),
   );
-  const poiLabel = labels.find((l) => !(l.flags & (LABEL_FLOOR_TAG | 4)) && catalog[l.id]?.kind === 'poi');
+  const poiLabel = labels.find((l) => !(l.flags & (LABEL_FLOOR_TAG | LABEL_MARKER)) && catalog[l.id]?.kind === 'poi');
   assert.ok(poiLabel, 'expected at least one visible POI label');
   const picked = JSON.parse(map.call('map.pick', JSON.stringify({ x_pt: poiLabel.x, y_pt: poiLabel.y, select: true })));
   assert.equal(picked.hit?.poi_id, catalog[poiLabel.id].poi_id);
@@ -334,6 +340,85 @@ await check('7. nav helpers, comparators, and store endpoint/load guards', () =>
   assert.equal(t1.signal.aborted, true);
   assert.equal(isCurrentPackageLoad(t2.gen), true);
   finishPackageLoad(t2.gen);
+  useApp.getState().goHome();
+});
+
+await check('8. search.categories, map.set_result_set pins/quiet mode, and one-level back stack', () => {
+  assert.equal(categoriesRes.has_zones, false, 'synthetic station has no fare zones');
+  assert.ok(categoriesRes.chips.length === 9, `expected 9 quick chips, got ${categoriesRes.chips.length}`);
+  assert.ok(station.quickChips.every((c) => c.count > 0), 'hydrated quickChips must omit count === 0');
+  assert.ok(station.categories.every((c) => c.count > 0), 'hydrated categories must omit count === 0');
+  assert.ok(station.quickChips.some((c) => c.id === 'restroom'), 'synthetic station should have restroom chip');
+
+  // paid filter is a no-op when has_zones === false
+  const restroomAll = callSession<RustSearchResponse>('search.query', { category: 'restroom', locale: 'en', limit: 50 });
+  const restroomPaid = callSession<RustSearchResponse>('search.query', {
+    category: 'restroom',
+    paid: 'paid',
+    locale: 'en',
+    limit: 50,
+  });
+  assert.equal(restroomPaid.hits.length, restroomAll.hits.length);
+  assert.ok(restroomAll.hits.length > 0);
+  assert.ok(restroomAll.hits.every((h) => h.stanavi_icon === 'toilet'));
+
+  // map.set_result_set emits MARKER.RESULT_PIN records, quiets regular labels, and clears cleanly
+  const map = webgpuGlue.KnzMap.withSession(pkg, session);
+  map.setViewport(780, 1688, 2, 64, 68, 180, 0);
+  const reader = new FrameReader(webgpuGlue.knzMemory(), map);
+  const targetIds = restroomAll.hits.map((h) => h.poi_id);
+  const setRes = JSON.parse(map.call('map.set_result_set', JSON.stringify({ poi_ids: targetIds })));
+  assert.equal(setRes.active, true);
+  assert.equal(setRes.count, targetIds.length);
+  const shown = map.renderFrame(0);
+  const recs: { id: number; tier: number; flags: number }[] = [];
+  reader.eachLabel(shown, (id: number, _x: number, _y: number, tier: number, flags: number) =>
+    recs.push({ id, tier, flags }),
+  );
+  const resultPins = recs.filter((r) => (r.flags & LABEL_MARKER) !== 0 && r.tier === MARKER.RESULT_PIN);
+  const regularPoiLabels = recs.filter((r) => (r.flags & (LABEL_MARKER | LABEL_FLOOR_TAG)) === 0);
+  assert.ok(resultPins.length > 0, 'expected visible result pins when result set is active');
+  assert.equal(regularPoiLabels.length, 0, 'regular POI labels must go quiet while result set is active');
+
+  const cleared = JSON.parse(map.call('map.set_result_set', JSON.stringify({ poi_ids: [] })));
+  assert.equal(cleared.active, false);
+  const afterShown = map.renderFrame(0);
+  const afterRecs: { id: number; tier: number; flags: number }[] = [];
+  reader.eachLabel(afterShown, (id: number, _x: number, _y: number, tier: number, flags: number) =>
+    afterRecs.push({ id, tier, flags }),
+  );
+  assert.equal(
+    afterRecs.filter((r) => (r.flags & LABEL_MARKER) !== 0 && r.tier === MARKER.RESULT_PIN).length,
+    0,
+    'clearing result set must remove result pins',
+  );
+  assert.ok(
+    afterRecs.filter((r) => (r.flags & (LABEL_MARKER | LABEL_FLOOR_TAG)) === 0).length > 0,
+    'clearing result set must restore regular POI labels',
+  );
+  map.free();
+
+  // One-level back stack in web store: category/submitted search -> detail -> category -> home
+  useApp.getState().usePackage(station, null);
+  useApp.getState().openCategory('restroom');
+  assert.equal(useApp.getState().mode, 'category');
+  useApp.getState().selectPoi(targetIds[0]);
+  assert.equal(useApp.getState().mode, 'detail');
+  assert.equal(useApp.getState().returnMode, 'category');
+  useApp.getState().back();
+  assert.equal(useApp.getState().mode, 'category', 'closing detail must return to category results');
+  useApp.getState().back();
+  assert.equal(useApp.getState().mode, 'home', 'closing category results must return to home');
+
+  useApp.getState().openSearch();
+  useApp.getState().submitSearch('toilet');
+  assert.equal(useApp.getState().mode, 'category');
+  assert.equal(useApp.getState().resultQuery, 'toilet');
+  useApp.getState().selectPoi(targetIds[0]);
+  assert.equal(useApp.getState().mode, 'detail');
+  useApp.getState().back();
+  assert.equal(useApp.getState().mode, 'category');
+  assert.equal(useApp.getState().resultQuery, 'toilet');
   useApp.getState().goHome();
 });
 

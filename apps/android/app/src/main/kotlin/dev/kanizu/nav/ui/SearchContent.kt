@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
@@ -62,6 +63,7 @@ fun SearchContent(
     canUseCurrentLocation: Boolean,
     hereFloor: String?,
     onQuery: (String) -> Unit,
+    onSubmit: () -> Unit,
     onPick: (Poi) -> Unit,
     onCurrentLocation: () -> Unit,
     onPickOnMap: () -> Unit,
@@ -106,6 +108,14 @@ fun SearchContent(
                         textStyle = SnText.body.copy(color = SnColor.ink),
                         cursorBrush = SolidColor(SnColor.brand),
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                if (pickPurpose == null && phase.query.isNotBlank()) {
+                                    keyboard?.hide()
+                                    onSubmit()
+                                }
+                            },
+                        ),
                         modifier = Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDescription = placeholder },
                     )
                 }
@@ -162,7 +172,7 @@ fun SearchContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
                 ) {
-                    Tag(floorName(poi.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
+                    StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 28.dp)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(poi.name.get(lang), style = SnText.body.copy(fontWeight = FontWeight.Medium), color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
@@ -173,6 +183,7 @@ fun SearchContent(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Tag(floorName(poi.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
                 }
                 // As a plain system list rules its rows: from the row's first text to the trailing edge.
                 HorizontalDivider(Modifier.padding(start = SnSpace.s4 + SnSpace.s2), thickness = 0.5.dp, color = SnColor.hairline)

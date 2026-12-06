@@ -30,6 +30,8 @@
 //! claim their room before any label does, so a marker is never hidden by a
 //! name and a name under a marker gives way.
 
+use std::collections::{HashMap, HashSet};
+
 use knz_core::package::poi::PoiIdx;
 use knz_core::search::category::PoiCategory;
 
@@ -106,6 +108,94 @@ impl Default for LabelOptions {
 /// The most markers a host may hand over at once; more are refused, so the
 /// records a frame reports stay bounded.
 pub const MAX_MARKERS: usize = 64;
+
+/// Maximum visible result pins emitted per frame from a [`ResultSet`], keeping
+/// dense result sets (500+ POIs) bounded within the marker channel cap.
+pub const MAX_RESULT_PINS: usize = MAX_MARKERS;
+
+/// Collision box reserved for a result pin, in logical points (standing on its anchor).
+const RESULT_PIN_BOX_PT: [f32; 2] = [32.0, 32.0];
+
+/// Active search or category result set projected as [`MarkerClass::ResultPin`]
+/// markers while non-matching regular POI labels go quiet.
+#[derive(Debug, Clone, Default)]
+pub struct ResultSet {
+    /// Resolved result pins in rank order (highest priority first).
+    /// Each marker's `id` is the POI's catalog `label_id` (`SceneAssets::labels` index).
+    pins: Vec<Marker>,
+}
+
+impl ResultSet {
+    /// Resolves an ordered slice of POIs against the scene's label sources,
+    /// deduplicating while preserving rank order. POIs with no label source
+    /// (hidden or on a storey with no mesh) are skipped.
+    pub fn from_pois(sources: &[LabelSource], pois: &[PoiIdx]) -> Self {
+        if pois.is_empty() {
+            return Self::default();
+        }
+        let mut by_poi: HashMap<PoiIdx, (u32, &LabelSource)> = HashMap::with_capacity(sources.len());
+        for (idx, source) in sources.iter().enumerate() {
+            if let LabelKind::Poi(poi) = source.kind {
+                by_poi.entry(poi).or_insert((idx as u32, source));
+            }
+        }
+        let mut seen: HashSet<PoiIdx> = HashSet::with_capacity(pois.len());
+        let mut resolved: Vec<(u32, &LabelSource)> = Vec::with_capacity(pois.len());
+        for &poi in pois {
+            if seen.insert(poi) {
+                if let Some(&entry) = by_poi.get(&poi) {
+                    resolved.push(entry);
+                }
+            }
+        }
+        let total = resolved.len().max(1) as f32;
+        let base = MarkerClass::ResultPin.default_priority();
+        let pins = resolved
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (label_id, source))| Marker {
+                id: label_id,
+                class: MarkerClass::ResultPin,
+                floor: source.floor,
+                position: source.position,
+                priority: base + (total - rank as f32) / total,
+            })
+            .collect();
+        Self { pins }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pins.len()
+    }
+
+    pub fn pins(&self) -> &[Marker] {
+        &self.pins
+    }
+}
+
+/// Finds the nearest visible [`MarkerClass::ResultPin`] within `hit_radius_pt`
+/// of `(px, py)` (checking both anchor tip and pin face centre).
+pub fn result_pin_under(px: f32, py: f32, hit_radius_pt: f32, markers: &[VisibleMarker], sources: &[LabelSource]) -> Option<(LabelSource, PoiIdx)> {
+    let reach = hit_radius_pt * hit_radius_pt;
+    let half_h = RESULT_PIN_BOX_PT[1] * 0.5;
+    let (_, source, poi) = markers
+        .iter()
+        .filter(|m| m.class == MarkerClass::ResultPin)
+        .filter_map(|m| {
+            let source = *sources.get(m.id as usize)?;
+            let LabelKind::Poi(poi) = source.kind else { return None };
+            let d_anchor = (m.x - px).powi(2) + (m.y - py).powi(2);
+            let d_head = (m.x - px).powi(2) + (m.y - half_h - py).powi(2);
+            let d2 = d_anchor.min(d_head);
+            (d2 <= reach).then_some((d2, source, poi))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some((source, poi))
+}
 
 /// What a host-drawn [`Marker`] stands for. The discriminants are the
 /// ABI's `KNZ_MARKER_*` values and never change; new classes take new ones.
@@ -553,6 +643,80 @@ fn claim_markers(
     }
 }
 
+/// Places up to [`MAX_RESULT_PINS`] pins from `result_set` after host markers.
+/// Pins are pre-sorted in rank order at `set_result_set` time so this pass does
+/// zero sorting and short-circuits once the visible cap is reached. If the
+/// selected POI (`pinned`) is in the result set, it claims room first so it
+/// stays visible when opening Place Detail. Returns the selected pin's catalog
+/// index when it was placed.
+#[allow(clippy::too_many_arguments)]
+fn claim_result_pins(
+    result_set: &ResultSet,
+    sources: &[LabelSource],
+    camera: &CameraSnapshot,
+    floor_state: &impl Fn(usize) -> Option<f32>,
+    occluders: &[Occluder<'_>],
+    options: &LabelOptions,
+    grid: &mut Grid,
+    out: &mut Vec<VisibleMarker>,
+) -> Option<u32> {
+    if result_set.is_empty() {
+        return None;
+    }
+    let [w, _] = camera.viewport;
+    let [_, top, _, bottom] = camera.free_area();
+    let [bw, bh] = RESULT_PIN_BOX_PT;
+    let mut emitted = 0usize;
+    let mut pinned_id: Option<u32> = None;
+
+    let mut try_place = |marker: &Marker, is_pinned: bool| -> bool {
+        let Some(y_offset) = floor_state(marker.floor) else { return false };
+        let world = marker.position + Vec3 { x: 0.0, y: y_offset, z: 0.0 };
+        let p = camera.project(world);
+        let rect = [p.x - bw * 0.5, p.y - bh, p.x + bw * 0.5, p.y];
+        let in_view = p.in_depth_range && p.x >= 0.0 && p.x <= w;
+        let clear_of_ui = is_pinned || (rect[1] >= top && p.y <= bottom && !rect_under_a_control(rect, camera));
+        if !in_view || !clear_of_ui {
+            return false;
+        }
+        if !occluders.is_empty() && is_occluded(world, camera.screen_ray(p.x, p.y).origin, occluders) {
+            return false;
+        }
+        if is_pinned {
+            let _ = grid.try_insert(rect);
+            out.push(VisibleMarker { id: marker.id, class: marker.class, x: p.x, y: p.y, depth: p.depth });
+            true
+        } else if grid.try_insert(rect) {
+            out.push(VisibleMarker { id: marker.id, class: marker.class, x: p.x, y: p.y, depth: p.depth });
+            true
+        } else {
+            false
+        }
+    };
+
+    if let Some(pinned) = options.pinned {
+        if let Some(pin) = result_set.pins().iter().find(|m| sources.get(m.id as usize).is_some_and(|s| s.kind == pinned)) {
+            if try_place(pin, true) {
+                pinned_id = Some(pin.id);
+                emitted += 1;
+            }
+        }
+    }
+
+    for marker in result_set.pins() {
+        if emitted >= MAX_RESULT_PINS {
+            break;
+        }
+        if Some(marker.id) == pinned_id {
+            continue;
+        }
+        if try_place(marker, false) {
+            emitted += 1;
+        }
+    }
+    pinned_id
+}
+
 /// Boxes that meet by less than this, in points, only touch: a floor tag
 /// stacked one box above another lands there give or take a rounding.
 const TOUCH_PT: f32 = 1e-3;
@@ -761,6 +925,7 @@ pub(crate) fn project_labels_where(
 pub(crate) fn project_visible_labels_where(
     sources: &[LabelSource],
     markers: &[Marker],
+    result_set: &ResultSet,
     camera: &CameraSnapshot,
     floor_state: impl Fn(usize) -> Option<f32>,
     occluders: &[Occluder<'_>],
@@ -791,9 +956,22 @@ pub(crate) fn project_visible_labels_where(
     candidates.clear();
     std::mem::swap(under_chrome, was_under_chrome);
     under_chrome.clear();
+    let quiet = !result_set.is_empty();
+    let keep = |source: &LabelSource| {
+        if !wanted(source) {
+            return false;
+        }
+        if quiet {
+            // While a result set is active, non-matching regular POI labels go quiet
+            // so result pins stand out cleanly; floor tags and a pinned POI stay.
+            matches!(source.kind, LabelKind::Floor(_)) || options.pinned == Some(source.kind)
+        } else {
+            true
+        }
+    };
     for (i, source) in sources.iter().enumerate() {
         let was_under = was_under_chrome.binary_search(&i).is_ok();
-        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted, was_under).filter(|p| p.candidate) {
+        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &keep, was_under).filter(|p| p.candidate) {
             candidates.push((i, placed.x, placed.y, placed.depth));
             if placed.under_chrome {
                 under_chrome.push(i);
@@ -819,10 +997,15 @@ pub(crate) fn project_visible_labels_where(
     candidates.sort_unstable_by(|a, b| claim_order(sources, a.0, b.0));
     grid.reset(camera.viewport, options.box_pt);
     claim_markers(markers, camera, &floor_state, occluders, options, grid, marker_order, visible_markers);
+    let pinned_result = claim_result_pins(result_set, sources, camera, &floor_state, occluders, options, grid, visible_markers);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
     std::mem::swap(under_controls, was_under_controls);
     under_controls.clear();
     for &(i, x, y, depth) in candidates.iter() {
+        // Avoid duplicating a selected POI that is already shown as a result pin.
+        if pinned_result == Some(i as u32) {
+            continue;
+        }
         let rect = [x - hw, y - hh, x + hw, y + hh];
         let slack = if was_under_controls.binary_search(&i).is_ok() { CHROME_HYSTERESIS_PT } else { 0.0 };
         let covered = options.pinned != Some(sources[i].kind) && under_a_control(x, y, options.box_pt[1], camera, slack);
@@ -890,7 +1073,19 @@ mod tests {
             let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &LabelOptions::default());
             assert_eq!(anchors.len(), sources.len());
             let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-            project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &LabelOptions::default(), |_| true, true, &mut scratch, &mut visible);
+            project_visible_labels_where(
+                &sources,
+                &[],
+                &ResultSet::default(),
+                &cam,
+                |_| Some(0.0),
+                &[],
+                &LabelOptions::default(),
+                |_| true,
+                true,
+                &mut scratch,
+                &mut visible,
+            );
             assert!(scratch.grid.cells.len() <= Grid::MAX_CELLS, "{viewport:?}");
             assert_eq!(visible.len(), anchors.iter().filter(|a| a.visible).count(), "{viewport:?}");
         }
@@ -934,7 +1129,7 @@ mod tests {
         // Nothing overlaps it, so the far tag stays where it was.
         assert!((anchors[3].y - 400.0).abs() < 0.1, "{:?}", anchors[3]);
         let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-        project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
+        project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
         for v in &visible {
             let a = &anchors[v.source as usize];
             assert_eq!((v.x, v.y), (a.x, a.y));
@@ -1013,7 +1208,7 @@ mod tests {
         let sources: Vec<LabelSource> = (0..25).map(|f| tag(f, 0.0, -10.0 + f as f32)).collect();
         let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
         let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-        project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
+        project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
         assert_eq!(visible.len(), anchors.iter().filter(|a| a.visible).count());
         assert!(!visible.is_empty());
         for a in anchors.iter().filter(|a| a.visible) {
@@ -1177,6 +1372,7 @@ mod tests {
             project_visible_labels_where(
                 &[],
                 &markers,
+                &ResultSet::default(),
                 &oblique,
                 |_| Some(0.0),
                 occluders,
@@ -1210,7 +1406,7 @@ mod tests {
         let full = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
         let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
         for _ in 0..2 {
-            project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
+            project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
             let mut expected: Vec<usize> = (0..sources.len()).filter(|&i| full[i].visible).collect();
             assert!(expected.len() > 20 && expected.len() < sources.len() / 2, "{} visible", expected.len());
             expected.sort_by(|&a, &b| claim_order(&sources, a, b));
@@ -1232,7 +1428,19 @@ mod tests {
         let sources = |north: f32| [tag(0, 0.0, 0.0), tag(1, 0.0, north)];
         let pass = |scratch: &mut LabelScratch, north: f32| {
             let mut visible = Vec::new();
-            project_visible_labels_where(&sources(north), &[], &cam, |_| Some(0.0), &[], &options, |_| true, true, scratch, &mut visible);
+            project_visible_labels_where(
+                &sources(north),
+                &[],
+                &ResultSet::default(),
+                &cam,
+                |_| Some(0.0),
+                &[],
+                &options,
+                |_| true,
+                true,
+                scratch,
+                &mut visible,
+            );
             visible.iter().find(|v| v.source == 1).map(|v| v.y)
         };
         // Arriving there: held back while the view moves, then one box below the lower tag once it stops.
@@ -1268,7 +1476,7 @@ mod tests {
         for frame in 0..120 {
             let cam = camera_at(frame as f32 * 0.1, frame as f32 * 0.05, 80.0);
             let mut visible = Vec::new();
-            project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);
+            project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);
             if frame == 0 {
                 assert!(visible.iter().all(|v| v.source != 1), "a view new to the pass is taken to move");
                 continue;
@@ -1283,7 +1491,19 @@ mod tests {
             for frame in 0..3 {
                 let cam = camera_at(frame as f32 * 0.1, 0.0, 80.0 + frame as f32 * zooms);
                 let mut visible = Vec::new();
-                project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &options, |_| true, spreading, &mut scratch, &mut visible);
+                project_visible_labels_where(
+                    &sources,
+                    &[],
+                    &ResultSet::default(),
+                    &cam,
+                    |_| Some(0.0),
+                    &[],
+                    &options,
+                    |_| true,
+                    spreading,
+                    &mut scratch,
+                    &mut visible,
+                );
                 assert!(visible.iter().all(|v| v.source != 1), "frame {frame}: {visible:?}");
             }
         }
@@ -1313,7 +1533,7 @@ mod tests {
         let shown = |options: &LabelOptions| -> Vec<bool> {
             let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], options);
             let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-            project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], options, |_| true, false, &mut scratch, &mut visible);
+            project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], options, |_| true, false, &mut scratch, &mut visible);
             let flags: Vec<bool> = anchors.iter().map(|a| a.visible).collect();
             assert_eq!(visible.len(), flags.iter().filter(|v| **v).count());
             flags
@@ -1343,7 +1563,19 @@ mod tests {
             rig.fly_to(Some(0.0), Some((y - 400.0) / 10.0), None, Some(80.0), None, None);
             rig.snap();
             let mut visible = Vec::new();
-            project_visible_labels_where(&sources, &[], &rig.snapshot(1.0), |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);
+            project_visible_labels_where(
+                &sources,
+                &[],
+                &ResultSet::default(),
+                &rig.snapshot(1.0),
+                |_| Some(0.0),
+                &[],
+                &options,
+                |_| true,
+                false,
+                &mut scratch,
+                &mut visible,
+            );
             shown.push(!visible.is_empty());
         }
         assert_eq!(shown, [true, false, false, false, true, true, true]);
@@ -1367,7 +1599,19 @@ mod tests {
             assert!((got.0 - want.0).abs() < 0.1 && (got.1 - want.1).abs() < 0.1 && got.2 == want.2, "{at:?}");
         }
         let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-        project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &LabelOptions::default(), |_| true, false, &mut scratch, &mut visible);
+        project_visible_labels_where(
+            &sources,
+            &[],
+            &ResultSet::default(),
+            &cam,
+            |_| Some(0.0),
+            &[],
+            &LabelOptions::default(),
+            |_| true,
+            false,
+            &mut scratch,
+            &mut visible,
+        );
         let mut drawn: Vec<u32> = visible.iter().map(|v| v.source).collect();
         drawn.sort_unstable();
         assert_eq!(drawn, [0, 1]);
@@ -1406,7 +1650,7 @@ mod tests {
         let shown = |options: &LabelOptions| -> Vec<bool> {
             let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], options);
             let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
-            project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], options, |_| true, false, &mut scratch, &mut visible);
+            project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], options, |_| true, false, &mut scratch, &mut visible);
             let flags: Vec<bool> = anchors.iter().map(|a| a.visible).collect();
             let mut drawn: Vec<usize> = visible.iter().map(|v| v.source as usize).collect();
             drawn.sort_unstable();
@@ -1434,7 +1678,7 @@ mod tests {
             let x = 900.0 - clear - CONTROL_CLEARANCE_WIDTH_PT * 0.5;
             let sources = [source(0, (x - 500.0) / 10.0, 10.0, 0, 0, 1.0)];
             let mut visible = Vec::new();
-            project_visible_labels_where(&sources, &[], &cam, |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);
+            project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], &options, |_| true, false, &mut scratch, &mut visible);
             shown.push(!visible.is_empty());
         }
         assert_eq!(shown, [true, false, false, false, true, true, true]);

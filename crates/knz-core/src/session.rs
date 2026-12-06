@@ -29,6 +29,7 @@ use crate::package::LoadedPackage;
 use crate::routing::graph::NodeIdx;
 use crate::routing::overlay::{GraphOverlayMask, Overlay, OverlayError, OverlayReport, OverlayStatus};
 use crate::routing::{self, Fence, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch};
+use crate::search::category::{summarize_categories, CategoriesSummary};
 use crate::search::{SearchHit, SearchQuery};
 use crate::time::UnixMillis;
 
@@ -196,6 +197,11 @@ impl NavSession {
 
     pub fn search(&self, query: &SearchQuery) -> Vec<SearchHit> {
         self.pkg.search_index().search(self.pkg.pois(), self.pkg.levels(), query)
+    }
+
+    /// Ordered quick-chips, browseable categories with exact counts, and fare-zone availability.
+    pub fn categories(&self) -> CategoriesSummary {
+        summarize_categories(self.pkg.pois())
     }
 
     /// One-tap "Elevator blocked? Reroute", fully offline: blocks `asset_id`

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,6 +32,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
@@ -38,6 +40,7 @@ import dev.kanizu.nav.state.MapMarker
 import dev.kanizu.nav.state.MarkerKind
 import dev.kanizu.nav.ui.SnColor
 import dev.kanizu.nav.ui.SnText
+import dev.kanizu.nav.ui.StaNaviIcon
 
 /**
  * The shell's own markers, drawn where the latest frame projected them (`KNZ_LABEL_MARKER`
@@ -46,14 +49,41 @@ import dev.kanizu.nav.ui.SnText
  * its box. A marker the core left out (under the chrome, on a storey not on show) is not here.
  */
 @Composable
-fun MarkerLayer(frame: MapFrame?, markers: List<MapMarker>, lang: Lang, onTap: (Int) -> Unit, modifier: Modifier = Modifier) {
+fun MarkerLayer(
+    frame: MapFrame?,
+    markers: List<MapMarker>,
+    catalog: List<LabelInfo>,
+    lang: Lang,
+    onTap: (Int) -> Unit,
+    onResultPinTap: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val anchors = frame?.markers.orEmpty()
-    if (anchors.isEmpty() || markers.isEmpty()) return
+    if (anchors.isEmpty()) return
     Box(modifier) {
         for (anchor in anchors) {
+            if (anchor.markerClass == MapFrame.MARKER_RESULT_PIN) {
+                val info = catalog.getOrNull(anchor.id)
+                key(anchor.key) {
+                    val centeredOn = Modifier.layout { measurable, constraints ->
+                        val p = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+                        layout(p.width, p.height) {
+                            p.place(anchor.xPt.dp.roundToPx() - p.width / 2, anchor.yPt.dp.roundToPx() - p.height / 2)
+                        }
+                    }
+                    ResultPin(
+                        info = info,
+                        selected = anchor.selected,
+                        lang = lang,
+                        modifier = centeredOn,
+                        onClick = { onResultPinTap(anchor.id) },
+                    )
+                }
+                continue
+            }
             // A frame drawn before the last set reached the map may still carry a marker since dropped.
             val marker = markers.firstOrNull { it.id == anchor.id } ?: continue
-            key(marker.id) {
+            key(anchor.key) {
                 val standOn = Modifier.layout { measurable, constraints ->
                     val p = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
                     layout(p.width, p.height) { p.place(anchor.xPt.dp.roundToPx() - p.width / 2, anchor.yPt.dp.roundToPx() - p.height) }
@@ -63,6 +93,41 @@ fun MarkerLayer(frame: MapFrame?, markers: List<MapMarker>, lang: Lang, onTap: (
                     MarkerKind.TransitionNext, MarkerKind.TransitionBack -> FloorBubble(marker, lang, standOn) { onTap(marker.id) }
                 }
             }
+        }
+    }
+}
+
+/** A search/category result pin anchored on the map (`KNZ_MARKER_RESULT_PIN`). */
+@Composable
+private fun ResultPin(
+    info: LabelInfo?,
+    selected: Boolean,
+    lang: Lang,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val pinSize = if (selected) 34.dp else 28.dp
+    val label = info?.name?.get(lang) ?: Str.searchResults.get(lang)
+    Box(
+        modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = label
+                role = Role.Button
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(pinSize)
+                .shadow(if (selected) 4.dp else 2.5.dp, CircleShape)
+                .clip(CircleShape)
+                .background(SnColor.surface)
+                .border(if (selected) 2.5.dp else 1.5.dp, if (selected) SnColor.brand else SnColor.surface, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            StaNaviIcon(iconId = info?.stanaviIcon, category = info?.category, size = pinSize - 4.dp)
         }
     }
 }

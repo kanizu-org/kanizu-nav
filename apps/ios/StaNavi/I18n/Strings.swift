@@ -100,6 +100,22 @@ enum Str {
     static let stationMap = L10n("駅構内マップ", "Station map") // ios: VoiceOver label of the map
     static let onRoute = L10n("経路が通るフロア", "on the route") // ios: VoiceOver hint of a floor the route touches
     static let selected = L10n("選択中", "selected") // ios
+    static let categoriesHeader = L10n("施設をさがす", "Browse places")
+    static let searchResults = L10n("検索結果", "Search results")
+    static let filterThisFloor = L10n("このフロア", "This floor")
+    static let filterAccessible = L10n("多目的", "Accessible")
+    static let filterAll = L10n("すべて", "All")
+    static let filterPaid = L10n("改札内", "Inside gates")
+    static let filterFree = L10n("改札外", "Outside gates")
+    static let noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters")
+    static let resetFilters = L10n("条件をリセット", "Reset filters")
+
+    static func resultCount(_ count: Int, _ lang: Lang) -> String {
+        switch lang {
+        case .ja: return "\(count)件"
+        case .en: return count == 1 ? "1 place" : "\(count) places"
+        }
+    }
 }
 
 /// Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them.
