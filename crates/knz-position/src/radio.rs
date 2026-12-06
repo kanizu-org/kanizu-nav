@@ -33,6 +33,17 @@ impl RadioSource {
         }
     }
 
+    /// Dense index `0..4` for fixed-size per-source tables (zero allocations).
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::BleBeacon => 0,
+            Self::WifiRtt => 1,
+            Self::AppleIndoor => 2,
+            Self::GnssOutdoor => 3,
+        }
+    }
+
     /// Reported accuracies are optimistic underground and near steel; this
     /// is the floor under the 1-sigma the engine assumes.
     pub fn min_sigma_m(self) -> f32 {

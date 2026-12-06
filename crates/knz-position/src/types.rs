@@ -25,12 +25,32 @@ fn default_heading_accuracy() -> f32 {
 pub struct PdrStep {
     pub timestamp_ms: i64,
     pub step_length_m: f32,
-    /// Direction of travel, degrees clockwise from north.
+    /// Direction of travel, degrees clockwise from north (magnetic by default;
+    /// true north when [`heading_true`](Self::heading_true) is set).
     pub heading_deg: f32,
     /// 1-sigma heading uncertainty. Magnetometers inside steel-framed
     /// stations are poor; 20–40° is typical, 180° means "no idea".
     #[serde(default = "default_heading_accuracy")]
     pub heading_accuracy_deg: f32,
+    /// Magnetometer-free gyro yaw, degrees clockwise, arbitrary zero
+    /// (iOS `xArbitraryZVertical`, Android `TYPE_GAME_ROTATION_VECTOR`).
+    #[serde(default)]
+    pub yaw_rel_deg: Option<f32>,
+    /// True when gravity direction shifted > 40° since the previous step
+    /// (e.g. moving the phone between hand and pocket).
+    #[serde(default)]
+    pub pose_changed: bool,
+    /// True when [`heading_deg`](Self::heading_deg) is already referenced to
+    /// true north rather than magnetic north.
+    #[serde(default)]
+    pub heading_true: bool,
+}
+
+impl PdrStep {
+    /// Convenience constructor for magnetic-only steps without gyro or pose flags.
+    pub fn simple(timestamp_ms: i64, step_length_m: f32, heading_deg: f32, heading_accuracy_deg: f32) -> Self {
+        Self { timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg, yaw_rel_deg: None, pose_changed: false, heading_true: false }
+    }
 }
 
 /// Which tier produced the latest correction to the estimate.
@@ -115,6 +135,9 @@ pub struct PositionEstimate {
     pub heading_deg: Option<f32>,
     /// Hypotheses alive in the HMM beam.
     pub hypotheses: u32,
+    /// True when the reported position jumped discontinuously (relocalisation
+    /// or decisive mode switch) and callers should fade instead of gliding.
+    pub relocated: bool,
     pub baro: Option<BaroTelemetry>,
     pub radio: Option<RadioTelemetry>,
 }
@@ -169,6 +192,9 @@ impl PositionEstimate {
         }
         if self.heading_deg.is_some() {
             flags |= estimate_flag::HAS_HEADING;
+        }
+        if self.relocated {
+            flags |= estimate_flag::RELOCATED;
         }
         PositionEstimateView {
             seq: self.seq,

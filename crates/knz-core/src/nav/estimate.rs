@@ -46,6 +46,7 @@ pub mod estimate_flag {
     pub const HAS_RADIO: u32 = 1 << 5;
     pub const RADIO_ACCEPTED: u32 = 1 << 6;
     pub const HAS_HEADING: u32 = 1 << 7;
+    pub const RELOCATED: u32 = 1 << 8;
 }
 
 /// Narrow, `Copy` view of a positioning fix consumed by `knz-nav::Trip`.

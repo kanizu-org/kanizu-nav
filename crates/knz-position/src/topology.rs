@@ -15,9 +15,9 @@ use knz_core::package::levels::{GroupIdx, Levels};
 use knz_core::routing::graph::{ConnectorKind, EdgeIdx, Graph, NodeIdx, NO_ASSET};
 use knz_core::routing::overlay::GraphOverlayMask;
 
-/// Height difference above which an edge changes storey.
 /// Horizontal walk per metre of rise on a typical station staircase (~32°).
 pub const STAIR_RUN_PER_RISE: f32 = 1.6;
+/// Height difference above which an edge changes storey.
 pub const VERTICAL_DZ_M: f32 = 1.0;
 /// Below this horizontal run a storey-changing edge cannot be walked by steps.
 const MIN_CLIMB_RUN_M: f32 = 1.0;
@@ -53,6 +53,8 @@ pub struct Topology {
     pub(crate) wlen: Vec<f32>,
     pub(crate) motion: Vec<Motion>,
     pub(crate) node_group: Vec<GroupIdx>,
+    /// Smallest vertical gap between distinct storey groups in this package.
+    pub(crate) min_storey_gap_m: f32,
 }
 
 impl Topology {
@@ -75,15 +77,31 @@ impl Topology {
         let mut motion = Vec::with_capacity(graph.edge_count());
         for (i, e) in graph.edges().iter().enumerate() {
             let (a, b) = (graph.node_xyz(e.from), graph.node_xyz(e.to));
-            let run = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let via = graph.edge_via_xyz(i as EdgeIdx);
+            let run = if via.is_empty() {
+                (b[0] - a[0]).hypot(b[1] - a[1])
+            } else {
+                let mut total = 0.0f32;
+                let mut prev = a;
+                for &pt in via {
+                    total += (pt[0] - prev[0]).hypot(pt[1] - prev[1]);
+                    prev = pt;
+                }
+                total + (b[0] - prev[0]).hypot(b[1] - prev[1])
+            };
             let dz = (b[2] - a[2]).abs();
             hlen.push(run);
+            let elevator = e.connector == Some(ConnectorKind::Elevator);
             let riding = matches!(e.connector, Some(ConnectorKind::Elevator | ConnectorKind::Escalator));
             let cross_storey = dz > VERTICAL_DZ_M || !levels.same_floor(graph.node_level(e.from), graph.node_level(e.to)) && dz > 0.3;
-            let m = match (cross_storey, riding || run < MIN_CLIMB_RUN_M) {
-                (false, _) => Motion::Flat,
-                (true, false) => Motion::Climb,
-                (true, true) => Motion::Ride,
+            let m = if elevator {
+                Motion::Ride
+            } else {
+                match (cross_storey, riding || run < MIN_CLIMB_RUN_M) {
+                    (false, _) => Motion::Flat,
+                    (true, false) => Motion::Climb,
+                    (true, true) => Motion::Ride,
+                }
             };
             motion.push(m);
             wlen.push(if m == Motion::Climb { run.max(dz * STAIR_RUN_PER_RISE) } else { run });
@@ -94,8 +112,21 @@ impl Topology {
                 cursor[e.to as usize] += 1;
             }
         }
-        let node_group = (0..n as NodeIdx).map(|node| levels.get(graph.node_level(node)).group).collect();
-        Self { adj_offsets: degree, adj, hlen, wlen, motion, node_group }
+        let node_group: Vec<GroupIdx> = (0..n as NodeIdx).map(|node| levels.get(graph.node_level(node)).group).collect();
+        let groups = levels.groups();
+        let mut min_gap = f32::INFINITY;
+        for i in 0..groups.len() {
+            let zi = levels.get(groups[i].canonical_level).z_m as f32;
+            for gj in &groups[i + 1..] {
+                let zj = levels.get(gj.canonical_level).z_m as f32;
+                let gap = (zi - zj).abs();
+                if gap > 0.5 {
+                    min_gap = min_gap.min(gap);
+                }
+            }
+        }
+        let min_storey_gap_m = if min_gap.is_finite() { min_gap } else { 5.0 };
+        Self { adj_offsets: degree, adj, hlen, wlen, motion, node_group, min_storey_gap_m }
     }
 
     /// Edges incident to `node`, with the node at their other end.

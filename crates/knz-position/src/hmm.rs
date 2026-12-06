@@ -35,10 +35,10 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use knz_core::package::levels::GroupIdx;
-use knz_core::routing::graph::{EdgeIdx, Graph, NodeIdx};
+use knz_core::routing::graph::{ConnectorKind, EdgeIdx, Graph, NodeIdx};
 use serde::{Deserialize, Serialize};
 
-use crate::topology::{EdgeGate, Motion, Topology};
+use crate::topology::{EdgeGate, Motion, Topology, STAIR_RUN_PER_RISE};
 
 /// A ride this close (in height) to an end has arrived there.
 const RIDE_END_SNAP_M: f32 = 0.6;
@@ -46,12 +46,116 @@ const RIDE_END_SNAP_M: f32 = 0.6;
 const STEP_SCALES: [f32; 3] = [0.7, 1.0, 1.3];
 /// States this close to the best one form the reported cluster.
 const CLUSTER_M: f32 = 4.0;
+/// Stack capacity for per-storey accumulators in `summary()` (zero heap alloc).
+const MAX_GROUPS: usize = 32;
+
+fn hyp_order(a: &Hyp, b: &Hyp) -> Ordering {
+    b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t))
+}
+
+/// Compact deterministic Shell sort (Ciura gaps) for small hypothesis slices
+/// (`N <= ~500`). Avoids monomorphizing two `core::slice::sort` quicksorts in Wasm.
+#[inline(never)]
+fn shell_sort<T: Copy>(s: &mut [T], lt: impl Fn(&T, &T) -> bool) {
+    const GAPS: [usize; 7] = [301, 132, 57, 23, 10, 4, 1];
+    let n = s.len();
+    for gap in GAPS {
+        if gap >= n {
+            continue;
+        }
+        for i in gap..n {
+            let v = s[i];
+            let mut j = i;
+            while j >= gap && lt(&v, &s[j - gap]) {
+                s[j] = s[j - gap];
+                j -= gap;
+            }
+            s[j] = v;
+        }
+    }
+}
+
+#[inline(never)]
+fn sort_hyps_by_weight(s: &mut [Hyp]) {
+    shell_sort(s, |a, b| hyp_order(a, b) == Ordering::Less);
+}
+
+#[inline]
+fn dist3(p: [f32; 3], q: [f32; 3]) -> f32 {
+    ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)).sqrt()
+}
+
+/// Evaluates point and segment tangent `(pos, seg_delta)` at arc-length fraction `t`
+/// along a curved polyline `a -> via... -> b` without iterator monomorphization.
+#[inline(never)]
+fn eval_polyline(a: [f32; 3], via: &[[f32; 3]], b: [f32; 3], t: f32) -> ([f32; 3], [f32; 2]) {
+    let mut total = 0.0f32;
+    let mut prev = a;
+    for &pt in via {
+        total += dist3(prev, pt);
+        prev = pt;
+    }
+    total += dist3(prev, b);
+    if total <= 1e-6 {
+        return (a, [b[0] - a[0], b[1] - a[1]]);
+    }
+    let target = t.clamp(0.0, 1.0) * total;
+    let mut acc = 0.0f32;
+    prev = a;
+    let mut seg = |p: [f32; 3], q: [f32; 3]| -> Option<([f32; 3], [f32; 2])> {
+        let l = dist3(p, q);
+        if acc + l >= target {
+            let u = if l > 1e-6 { ((target - acc) / l).clamp(0.0, 1.0) } else { 0.0 };
+            let (dx, dy, dz) = (q[0] - p[0], q[1] - p[1], q[2] - p[2]);
+            return Some(([p[0] + dx * u, p[1] + dy * u, p[2] + dz * u], [dx, dy]));
+        }
+        acc += l;
+        None
+    };
+    for &pt in via {
+        if let Some(hit) = seg(prev, pt) {
+            return hit;
+        }
+        prev = pt;
+    }
+    seg(prev, b).unwrap_or((b, [b[0] - prev[0], b[1] - prev[1]]))
+}
+
+#[inline(never)]
+fn project_polyline(a: [f32; 3], via: &[[f32; 3]], b: [f32; 3], xy: [f32; 2]) -> (f32, f32) {
+    let curved = !via.is_empty();
+    let mut total = 0.0f32;
+    let mut best_d2 = f32::INFINITY;
+    let mut best_s = 0.0f32;
+    let mut visit = |p: [f32; 3], q: [f32; 3]| {
+        let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+        let len2 = dx * dx + dy * dy;
+        let u = if len2 > 1e-6 { (((xy[0] - p[0]) * dx + (xy[1] - p[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let (px, py) = (p[0] + dx * u, p[1] + dy * u);
+        let d2 = (px - xy[0]).powi(2) + (py - xy[1]).powi(2);
+        let l3 = if curved { dist3(p, q) } else { 1.0 };
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_s = total + l3 * u;
+        }
+        total += l3;
+    };
+    let mut prev = a;
+    for &pt in via {
+        visit(prev, pt);
+        prev = pt;
+    }
+    visit(prev, b);
+    (if total > 1e-6 { (best_s / total).clamp(0.0, 1.0) } else { 0.0 }, best_d2)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HmmConfig {
     /// States kept after each update.
     pub beam: usize,
+    /// Maximum hypotheses retained on any single edge (preserves parallel-corridor modes).
+    pub max_per_edge: usize,
     /// States closer than this along one edge merge.
     pub merge_m: f32,
     /// Lateral slack per step: corridors are wider than their centre line.
@@ -78,6 +182,7 @@ impl Default for HmmConfig {
     fn default() -> Self {
         Self {
             beam: 64,
+            max_per_edge: 12,
             merge_m: 0.75,
             step_sigma_floor_m: 0.45,
             step_length_sigma: 0.15,
@@ -130,7 +235,22 @@ impl Ctx<'_> {
     pub fn pos(&self, edge: EdgeIdx, t: f32) -> [f32; 3] {
         let e = self.graph.edge(edge);
         let (a, b) = (self.graph.node_xyz(e.from), self.graph.node_xyz(e.to));
-        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+        let via = self.graph.edge_via_xyz(edge);
+        if via.is_empty() {
+            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+        } else {
+            eval_polyline(a, via, b, t).0
+        }
+    }
+
+    /// Horizontal tangent bearing of `edge` (from `from` toward `to`) at `t`,
+    /// in degrees clockwise from north. `None` for vertical/degenerate edges.
+    pub fn edge_bearing_deg(&self, edge: EdgeIdx, t: f32) -> Option<f32> {
+        let e = self.graph.edge(edge);
+        let (a, b) = (self.graph.node_xyz(e.from), self.graph.node_xyz(e.to));
+        let via = self.graph.edge_via_xyz(edge);
+        let [dx, dy] = if via.is_empty() { [b[0] - a[0], b[1] - a[1]] } else { eval_polyline(a, via, b, t).1 };
+        (dx.hypot(dy) > 1e-3).then(|| dx.atan2(dy).to_degrees().rem_euclid(360.0))
     }
 
     /// The node at the nearer end of `edge`.
@@ -147,6 +267,25 @@ impl Ctx<'_> {
     #[inline]
     pub fn group(&self, edge: EdgeIdx, t: f32) -> GroupIdx {
         self.topo.node_group[self.near_node(edge, t) as usize]
+    }
+
+    /// The storey a state is genuinely standing on; `None` while it sits
+    /// part-way along a storey-changing edge (`F-1` settled-mass floor lock).
+    /// A riding connector within `RIDE_END_SNAP_M` of a landing has arrived.
+    #[inline]
+    pub fn settled_group(&self, edge: EdgeIdx, t: f32) -> Option<GroupIdx> {
+        let motion = self.topo.motion(edge);
+        if !motion.vertical() || at_end(t) {
+            return Some(self.group(edge, t));
+        }
+        if motion == Motion::Ride {
+            let e = self.graph.edge(edge);
+            let rise = (self.graph.node_xyz(e.to)[2] - self.graph.node_xyz(e.from)[2]).abs();
+            if t.min(1.0 - t) * rise < RIDE_END_SNAP_M {
+                return Some(self.group(edge, t));
+            }
+        }
+        None
     }
 
     /// The state "standing on `node`", in its one canonical form: on the
@@ -174,17 +313,42 @@ impl Ctx<'_> {
     }
 }
 
+/// One spatial mode cluster on the reported storey.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModeCluster {
+    pub edge: EdgeIdx,
+    pub t: f32,
+    pub xyz: [f32; 3],
+    /// Fraction of the storey's posterior mass belonging to this cluster.
+    pub mass_frac: f32,
+}
+
 /// Where the beam is and how sure it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Summary {
     pub edge: EdgeIdx,
     pub t: f32,
     pub group: GroupIdx,
-    /// Posterior mass of `group`.
+    /// Posterior mass of `group` (all hypotheses on `group`).
     pub group_mass: f32,
+    /// Posterior mass of hypotheses *settled* on `group` (excluding mid-connector).
+    pub settled_mass: f32,
+    /// Weighted mean elevation of settled hypotheses on `group` (true storey z).
+    pub settled_z: Option<f32>,
+    /// Fraction of total beam mass currently mid-way on vertical edges.
+    pub transit_mass: f32,
     /// Weighted mean of the states clustered around the best one.
     pub xyz: [f32; 3],
     pub spread_m: f32,
+    /// Fraction of total beam mass in the primary cluster.
+    pub cluster_mass: f32,
+    /// Primary cluster on `group`.
+    pub mode_a: ModeCluster,
+    /// Optional secondary cluster on `group` (> `CLUSTER_M` away from `mode_a`).
+    pub mode_b: Option<ModeCluster>,
+    /// Most probable *settled* storey `(group, settled_mass_frac, settled_z)` across
+    /// the entire beam (mid-connector states excluded; `F-1` settled-mass floor lock).
+    pub best_settled: Option<(GroupIdx, f32, f32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -319,13 +483,8 @@ impl Hmm {
                     continue;
                 }
                 let e = ctx.graph.edge(edge);
-                let (a, b) = (ctx.graph.node_xyz(e.from), ctx.graph.node_xyz(e.to));
-                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                let len2 = dx * dx + dy * dy;
-                let t = if len2 > 1e-6 { (((xy[0] - a[0]) * dx + (xy[1] - a[1]) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-                let (px, py) = (a[0] + dx * t, a[1] + dy * t);
-                let d2 = (px - xy[0]).powi(2) + (py - xy[1]).powi(2);
-                self.hyps.push(Hyp { edge, t, logw: base - d2 * inv });
+                let (t, best_d2) = project_polyline(ctx.graph.node_xyz(e.from), ctx.graph.edge_via_xyz(edge), ctx.graph.node_xyz(e.to), xy);
+                self.hyps.push(Hyp { edge, t, logw: base - best_d2 * inv });
             }
         }
         let added = self.hyps.len() > before;
@@ -340,18 +499,28 @@ impl Hmm {
     /// PDR step: walk every state one step along the graph.
     ///
     /// Candidates land at 0.7, 1.0 and 1.3 step lengths so along-track
-    /// uncertainty spreads symmetrically. The likelihood is anisotropic:
-    /// along the PDR vector the error is step-length error; across it,
-    /// corridor width plus heading error.
+    /// uncertainty spreads symmetrically. The likelihood is polar (length +
+    /// bearing chord) with `Edge.width_m` lateral slack (`F-4`, `F-12`), so
+    /// heading bias never leaks into systematic stride inflation.
     pub fn step(&mut self, ctx: Ctx, step_length_m: f32, heading_deg: f32, heading_accuracy_deg: f32) {
         let cfg = self.config;
         let length = step_length_m.clamp(0.05, 2.5);
-        let (sin, cos) = heading_deg.to_radians().sin_cos();
-        let u = [sin, cos];
-        let sigma_heading = heading_accuracy_deg.abs().to_radians().min(std::f32::consts::PI);
-        let var_along = (length * cfg.step_length_sigma).powi(2) + (length * (1.0 - sigma_heading.cos())).powi(2) + 0.05 * 0.05;
-        let var_across = cfg.step_sigma_floor_m.powi(2) + (length * sigma_heading.min(std::f32::consts::FRAC_PI_2).sin()).powi(2);
-        let (inv_along, inv_across) = (0.5 / var_along, 0.5 / var_across);
+        let (sin_t, cos_t) = heading_deg.rem_euclid(360.0).to_radians().sin_cos();
+        let acc_deg = if heading_accuracy_deg.is_finite() { heading_accuracy_deg.abs() } else { 180.0 };
+        let sigma_theta = acc_deg.to_radians().min(std::f32::consts::FRAC_PI_2);
+        // Smoothly fade the polar heading penalty to 0 as `heading_accuracy_deg`
+        // approaches 180° ("no idea"), so unknown heading never penalizes walking.
+        let heading_weight = if acc_deg >= 180.0 {
+            0.0
+        } else if acc_deg <= 90.0 {
+            1.0
+        } else {
+            let u = (180.0 - acc_deg) / 90.0;
+            u * u
+        };
+        let var_len = (length * cfg.step_length_sigma).powi(2) + 0.05 * 0.05;
+        let inv_len = 0.5 / var_len;
+        let heading_var = sigma_theta * sigma_theta + 0.08 * 0.08;
 
         let mut next = std::mem::take(&mut self.next);
         let mut cand = std::mem::take(&mut self.cand);
@@ -366,10 +535,28 @@ impl Hmm {
                 let p = ctx.pos(edge, t);
                 // A flight drawn shorter than it walks still advances the
                 // traveller along its own direction.
-                let (ex, ey) = (p[0] + hidden[0] - p0[0] - length * u[0], p[1] + hidden[1] - p0[1] - length * u[1]);
-                let along = ex * u[0] + ey * u[1];
-                let across = ex * u[1] - ey * u[0];
-                next.push(Hyp { edge, t, logw: h.logw - along * along * inv_along - across * across * inv_across });
+                let (dx, dy) = (p[0] + hidden[0] - p0[0], p[1] + hidden[1] - p0[1]);
+                let r = (dx * dx + dy * dy).sqrt();
+                let e_len = r - length;
+                let ang_pen = if r > 1e-4 && heading_weight > 0.0 {
+                    // cos(bearing(dx, dy) - theta) = (dx * sin_t + dy * cos_t) / r.
+                    let cos_dphi = ((dx * sin_t + dy * cos_t) / r).clamp(-1.0, 1.0);
+                    let sigma_lat = ctx
+                        .graph
+                        .edge(edge)
+                        .width_m
+                        .filter(|w| w.is_finite())
+                        .map_or(cfg.step_sigma_floor_m, |w| (w * 0.25).clamp(cfg.step_sigma_floor_m, 2.0));
+                    // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.1, 0.5] (error < 0.002 rad); avoids linking libm::atanf.
+                    let x = sigma_lat * 0.25;
+                    let sigma_width = x / (1.0 + 0.28 * x * x);
+                    let var_phi = heading_var + sigma_width * sigma_width;
+                    let w_r = (r / (0.3 * length)).min(1.0);
+                    heading_weight * w_r * (1.0 - cos_dphi) / var_phi
+                } else {
+                    0.0
+                };
+                next.push(Hyp { edge, t, logw: h.logw - e_len * e_len * inv_len - ang_pen });
             }
             next.push(Hyp { logw: h.logw - cfg.stand_still_penalty, ..*h });
         }
@@ -388,9 +575,35 @@ impl Hmm {
             return;
         }
         if ctx.topo.motion(h.edge) == Motion::Ride {
-            // Steps during a ride mean the ride is over (the barometer lags
-            // the last metre or so): leave from the nearer end.
-            if h.t <= 0.25 || h.t >= 0.75 {
+            if e.connector == Some(ConnectorKind::Escalator) {
+                // Walking along a running escalator (`F-8`): advance only in the
+                // allowed running direction (honouring overlay flips). Belt motion
+                // plus walking carries the traveller along the flight, so advance
+                // by `length` along `len` and compensate compressed draw length in `hidden`.
+                let (a, b) = (ctx.graph.node_xyz(e.from), ctx.graph.node_xyz(e.to));
+                let rise = (b[2] - a[2]).abs();
+                let run = ctx.topo.hlen[h.edge as usize];
+                let len = run.max(rise * STAIR_RUN_PER_RISE);
+                let (ux, uy) = if run > 1e-3 { ((b[0] - a[0]) / run, (b[1] - a[1]) / run) } else { (0.0, 0.0) };
+                for forward in [true, false] {
+                    if !ctx.may_move(h.edge, h.t, forward) {
+                        continue;
+                    }
+                    let sign = if forward { 1.0 } else { -1.0 };
+                    let room = if forward { (1.0 - h.t) * len } else { h.t * len };
+                    if room >= length && len > 0.0 {
+                        let dt = length / len;
+                        let extra = length * (1.0 - run / len);
+                        out.push((h.edge, if forward { h.t + dt } else { h.t - dt }, [sign * ux * extra, sign * uy * extra]));
+                    } else {
+                        let node = if forward { e.to } else { e.from };
+                        let extra = room * (1.0 - run / len.max(1e-3));
+                        self.walk_from(ctx, node, Some(h.edge), (length - room).max(0.0), [sign * ux * extra, sign * uy * extra], 1, out);
+                    }
+                }
+            } else if h.t <= 0.25 || h.t >= 0.75 {
+                // Steps during an elevator ride mean the ride is over (the
+                // barometer lags the last metre or so): leave from the nearer end.
                 let node = ctx.near_node(h.edge, h.t);
                 self.walk_from(ctx, node, Some(h.edge), length, [0.0; 2], 1, out);
             }
@@ -421,7 +634,8 @@ impl Hmm {
             if out.len() >= cap {
                 return;
             }
-            if Some(edge) == came || !ctx.topo.motion(edge).walkable() || !ctx.gate.can_enter(ctx.graph, edge, node) {
+            let can_walk = ctx.topo.motion(edge).walkable() || ctx.graph.edge(edge).connector == Some(ConnectorKind::Escalator);
+            if Some(edge) == came || !can_walk || !ctx.gate.can_enter(ctx.graph, edge, node) {
                 continue;
             }
             moved = true;
@@ -449,26 +663,45 @@ impl Hmm {
     /// Barometric height update. `branch` lets states change storey via a
     /// nearby connector; leave it off while the barometer is unsure.
     pub fn altitude(&mut self, ctx: Ctx, z_obs: f32, sigma_m: f32, branch: bool) {
-        // Rides and climbs in progress follow the barometer along their
-        // connector: on a flight, height says how far up it the traveller
-        // is better than a step count does (stair strides are short and
-        // a package may draw the flight shorter than it walks).
+        self.altitude_with_climb_budget(ctx, z_obs, sigma_m, branch, f32::INFINITY);
+    }
+
+    /// Barometric height update with a `climb_budget_m` cap on `Motion::Climb`
+    /// edges (`F-1`, `F-9`): a standing traveller (`climb_budget_m == 0`) cannot
+    /// advance or branch onto stairs from barometer offsets alone, and shallow
+    /// wheelchair ramps (`rise / hlen < 0.25`) ignore barometer `t`-snapping.
+    pub fn altitude_with_climb_budget(&mut self, ctx: Ctx, z_obs: f32, sigma_m: f32, branch: bool, climb_budget_m: f32) {
         for h in &mut self.hyps {
-            if ctx.topo.motion(h.edge) == Motion::Flat || at_end(h.t) {
+            let motion = ctx.topo.motion(h.edge);
+            if motion == Motion::Flat || at_end(h.t) {
                 continue;
             }
             let e = ctx.graph.edge(h.edge);
             let (za, zb) = (ctx.graph.node_xyz(e.from)[2], ctx.graph.node_xyz(e.to)[2]);
-            if (zb - za).abs() < 0.1 {
+            let rise = (zb - za).abs();
+            if rise < 0.1 {
+                continue;
+            }
+            // Shallow wheelchair ramp steepness guard: barometer noise (±1 m)
+            // must not jump `t` by ±8 m along a gentle ramp.
+            let hlen = ctx.topo.hlen[h.edge as usize];
+            if motion == Motion::Climb && hlen > 0.0 && rise / hlen < 0.25 {
+                continue;
+            }
+            if motion == Motion::Climb && climb_budget_m <= 0.0 {
                 continue;
             }
             let mut target = ((z_obs - za) / (zb - za)).clamp(0.0, 1.0);
             // Within the barometer's lag of an end, the ride is over.
-            let rise = (zb - za).abs();
             if (1.0 - target) * rise < RIDE_END_SNAP_M {
                 target = 1.0;
             } else if target * rise < RIDE_END_SNAP_M {
                 target = 0.0;
+            }
+            if motion == Motion::Climb && climb_budget_m.is_finite() {
+                let wlen = ctx.topo.wlen[h.edge as usize].max(1e-3);
+                let max_dt = climb_budget_m / wlen;
+                target = target.clamp((h.t - max_dt).max(0.0), (h.t + max_dt).min(1.0));
             }
             if (target > h.t && ctx.may_move(h.edge, h.t, true)) || (target < h.t && ctx.may_move(h.edge, h.t, false)) {
                 h.t = target;
@@ -476,7 +709,7 @@ impl Hmm {
         }
 
         if branch {
-            self.branch(ctx, z_obs);
+            self.branch(ctx, z_obs, climb_budget_m > 0.0);
         }
         let inv = 0.5 / (sigma_m * sigma_m);
         for h in &mut self.hyps {
@@ -486,7 +719,7 @@ impl Hmm {
         self.normalize(ctx);
     }
 
-    fn branch(&mut self, ctx: Ctx, z_obs: f32) {
+    fn branch(&mut self, ctx: Ctx, z_obs: f32, allow_climb: bool) {
         let cfg = self.config;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
@@ -546,7 +779,7 @@ impl Hmm {
         for &node in &self.touched {
             let (d, source) = (self.dist[node as usize], self.source[node as usize]);
             let base = self.hyps[source as usize].logw - d * d * inv - cfg.branch_penalty;
-            chain(ctx, node, None, z_obs, base, cfg.branch_gate_m, 0, &mut born);
+            chain(ctx, node, None, z_obs, base, cfg.branch_gate_m, allow_climb, 0, &mut born);
         }
         self.hyps.append(&mut born);
         self.next = born;
@@ -567,6 +800,25 @@ impl Hmm {
     /// them outweigh the stranded beam. Returns how many states were added.
     #[allow(clippy::too_many_arguments)]
     pub fn reseed_vertical(&mut self, ctx: Ctx, from: GroupIdx, xy: [f32; 2], z_obs: f32, sigma_m: f32, penalty: f32, max_connectors: usize) -> usize {
+        self.reseed_vertical_filtered(ctx, from, xy, z_obs, sigma_m, penalty, max_connectors, true, self.config.branch_gate_m)
+    }
+
+    /// Filtered divergence reseed: optionally excludes `Motion::Climb` edges
+    /// when the traveller has taken zero recent steps (`F-1` climb-needs-steps)
+    /// and enforces `landing_gate_m` on `|far_z - z_obs|`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reseed_vertical_filtered(
+        &mut self,
+        ctx: Ctx,
+        from: GroupIdx,
+        xy: [f32; 2],
+        z_obs: f32,
+        sigma_m: f32,
+        penalty: f32,
+        max_connectors: usize,
+        allow_climb: bool,
+        landing_gate_m: f32,
+    ) -> usize {
         let gate_m = self.config.branch_gate_m;
         let top = if self.hyps.is_empty() { 0.0 } else { self.max_logw() };
         let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
@@ -574,7 +826,13 @@ impl Hmm {
         born.clear();
         // Connector feet on the locked storey, nearest first.
         let mut feet: Vec<(f32, NodeIdx)> = (0..ctx.graph.node_count() as NodeIdx)
-            .filter(|&node| ctx.topo.node_group[node as usize] == from && ctx.topo.incident(node).iter().any(|&(edge, _)| ctx.topo.motion(edge).vertical()))
+            .filter(|&node| {
+                ctx.topo.node_group[node as usize] == from
+                    && ctx.topo.incident(node).iter().any(|&(edge, _)| {
+                        let m = ctx.topo.motion(edge);
+                        m.vertical() && (allow_climb || m != Motion::Climb)
+                    })
+            })
             .map(|node| {
                 let p = ctx.graph.node_xyz(node);
                 ((p[0] - xy[0]).powi(2) + (p[1] - xy[1]).powi(2), node)
@@ -586,7 +844,7 @@ impl Hmm {
             let Some(i) = (0..feet.len()).min_by(|&a, &b| feet[a].0.total_cmp(&feet[b].0).then_with(|| feet[a].1.cmp(&feet[b].1))) else { break };
             let (d2, node) = feet.swap_remove(i);
             let start = born.len();
-            chain(ctx, node, None, z_obs, top - d2 * inv - penalty, gate_m, 0, &mut born);
+            chain(ctx, node, None, z_obs, top - d2 * inv - penalty, gate_m, allow_climb, 0, &mut born);
             // Only connectors whose far end is at the observed height: not a
             // shaft's intermediate stops, not the middle of a longer flight.
             // The state stands on that far end, the landing: a barometer
@@ -599,7 +857,7 @@ impl Hmm {
                 let (z_from, z_to) = (ctx.graph.node_xyz(e.from)[2], ctx.graph.node_xyz(e.to)[2]);
                 let forward = if up { z_to > z_from } else { z_to < z_from };
                 let far_z = if forward { z_to } else { z_from };
-                if (far_z - z_obs).abs() <= gate_m {
+                if (far_z - z_obs).abs() <= landing_gate_m {
                     born[keep] = Hyp { t: if forward { 1.0 } else { 0.0 }, ..born[i] };
                     keep += 1;
                 }
@@ -666,8 +924,9 @@ impl Hmm {
             let len = ctx.topo.hlen[h.edge as usize].max(dz);
             (h.t * len / cfg.merge_m).round() as i32
         };
-        self.hyps.sort_unstable_by(|a, b| {
+        shell_sort(&mut self.hyps, |a, b| {
             a.edge.cmp(&b.edge).then_with(|| bucket(a).cmp(&bucket(b))).then_with(|| b.logw.total_cmp(&a.logw)).then_with(|| a.t.total_cmp(&b.t))
+                == Ordering::Less
         });
         let mut merged: Vec<Hyp> = std::mem::take(&mut self.next);
         merged.clear();
@@ -691,12 +950,33 @@ impl Hmm {
             return 0.0;
         }
         self.hyps.retain(|h| h.logw >= max - cfg.prune_log);
-        let order = |a: &Hyp, b: &Hyp| b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t));
-        if self.hyps.len() > cfg.beam {
-            self.hyps.select_nth_unstable_by(cfg.beam, order);
-            self.hyps.truncate(cfg.beam);
+        // Enforce `max_per_edge` quota while `self.hyps` is still grouped by `edge`
+        // (zero allocations, reusing `self.next`), preserving parallel-corridor modes.
+        let quota = cfg.max_per_edge;
+        if quota > 0 && self.hyps.len() > quota {
+            let mut capped = std::mem::take(&mut self.next);
+            capped.clear();
+            let mut i = 0;
+            while i < self.hyps.len() {
+                let edge = self.hyps[i].edge;
+                let mut j = i + 1;
+                while j < self.hyps.len() && self.hyps[j].edge == edge {
+                    j += 1;
+                }
+                let slice = &mut self.hyps[i..j];
+                if slice.len() > quota {
+                    sort_hyps_by_weight(slice);
+                    capped.extend_from_slice(&slice[..quota]);
+                } else {
+                    capped.extend_from_slice(slice);
+                }
+                i = j;
+            }
+            std::mem::swap(&mut self.hyps, &mut capped);
+            self.next = capped;
         }
-        self.hyps.sort_unstable_by(order);
+        sort_hyps_by_weight(&mut self.hyps);
+        self.hyps.truncate(cfg.beam);
         for h in &mut self.hyps {
             h.logw -= max;
         }
@@ -704,60 +984,160 @@ impl Hmm {
     }
 
     /// Posterior per storey and the estimate on `prefer` (when any state is
-    /// on it) or on the most probable storey.
+    /// on it) or on the most probable storey. Zero heap allocations.
+    #[inline(never)]
     pub fn summary(&self, ctx: Ctx, prefer: Option<GroupIdx>) -> Option<Summary> {
-        let mut masses: Vec<(GroupIdx, f32)> = Vec::new();
-        let mut total = 0.0;
+        let mut raw_masses = [(0u16, 0.0f32, 0.0f32); MAX_GROUPS];
+        let mut n_raw = 0usize;
+        let mut settled_masses = [(0u16, 0.0f32, 0.0f32); MAX_GROUPS];
+        let mut n_settled = 0usize;
+        let mut total = 0.0f32;
+        let mut transit_w = 0.0f32;
         for h in &self.hyps {
             let w = h.logw.exp();
             total += w;
-            let g = ctx.group(h.edge, h.t);
-            match masses.iter_mut().find(|(group, _)| *group == g) {
-                Some((_, m)) => *m += w,
-                None => masses.push((g, w)),
+            add_slot3(&mut raw_masses, &mut n_raw, ctx.group(h.edge, h.t), w, 0.0);
+            if let Some(sg) = ctx.settled_group(h.edge, h.t) {
+                let z = ctx.graph.node_xyz(ctx.near_node(h.edge, h.t))[2];
+                add_slot3(&mut settled_masses, &mut n_settled, sg, w, w * z);
+            } else {
+                transit_w += w;
             }
         }
-        if total <= 0.0 {
+        if total <= 0.0 || n_raw == 0 {
             return None;
         }
-        let best = masses.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
-        let (group, mass) = prefer.and_then(|g| masses.iter().copied().find(|(m, _)| *m == g)).unwrap_or(best);
+        let mut best = (raw_masses[0].0, raw_masses[0].1);
+        let mut pref = None;
+        for &(g, w, _) in &raw_masses[..n_raw] {
+            if w > best.1 || (w == best.1 && g < best.0) {
+                best = (g, w);
+            }
+            if prefer == Some(g) {
+                pref = Some((g, w));
+            }
+        }
+        let (group, mass) = pref.unwrap_or(best);
+        let mut settled_w = 0.0f32;
+        let mut settled_z = None;
+        let mut best_settled_slot: Option<(GroupIdx, f32, f32)> = None;
+        for &(g, w, wz) in &settled_masses[..n_settled] {
+            if g == group && w > 0.0 {
+                settled_w = w;
+                settled_z = Some(wz / w);
+            }
+            if best_settled_slot.is_none_or(|b| w > b.1 || (w == b.1 && g < b.0)) {
+                best_settled_slot = Some((g, w, wz));
+            }
+        }
+        let best_settled = best_settled_slot.filter(|b| b.1 > 0.0).map(|(g, w, wz)| (g, w / total, wz / w));
         // `hyps` is sorted best first.
-        let top = self.hyps.iter().find(|h| ctx.group(h.edge, h.t) == group)?;
-        let anchor = ctx.pos(top.edge, top.t);
-        let (mut sw, mut sum, mut sq) = (0.0f32, [0.0f32; 3], 0.0f32);
-        for h in self.hyps.iter().filter(|h| ctx.group(h.edge, h.t) == group) {
-            let p = ctx.pos(h.edge, h.t);
-            if (p[0] - anchor[0]).hypot(p[1] - anchor[1]) > CLUSTER_M {
+        let mut top_a = None;
+        let mut anchor_a = [0.0f32; 3];
+        let mut top_b = None;
+        let mut anchor_b = [0.0f32; 3];
+        for h in &self.hyps {
+            if ctx.group(h.edge, h.t) != group {
                 continue;
             }
-            let w = h.logw.exp();
-            sw += w;
-            for k in 0..3 {
-                sum[k] += w * p[k];
+            let p = ctx.pos(h.edge, h.t);
+            if top_a.is_none() {
+                top_a = Some(*h);
+                anchor_a = p;
+            } else if top_b.is_none() && (p[0] - anchor_a[0]).hypot(p[1] - anchor_a[1]) > CLUSTER_M {
+                top_b = Some(*h);
+                anchor_b = p;
+                break;
             }
         }
-        let mean = [sum[0] / sw, sum[1] / sw, sum[2] / sw];
-        for h in self.hyps.iter().filter(|h| ctx.group(h.edge, h.t) == group) {
+        let top_a = top_a?;
+        let (mut sw_a, mut sum_a) = (0.0f32, [0.0f32; 3]);
+        let (mut sw_b, mut sum_b) = (0.0f32, [0.0f32; 3]);
+        for h in &self.hyps {
+            if ctx.group(h.edge, h.t) != group {
+                continue;
+            }
             let p = ctx.pos(h.edge, h.t);
-            let d2 = (p[0] - mean[0]).powi(2) + (p[1] - mean[1]).powi(2);
-            sq += h.logw.exp() * d2;
+            let w = h.logw.exp();
+            if (p[0] - anchor_a[0]).hypot(p[1] - anchor_a[1]) <= CLUSTER_M {
+                sw_a += w;
+                sum_a[0] += w * p[0];
+                sum_a[1] += w * p[1];
+                sum_a[2] += w * p[2];
+            } else if top_b.is_some() && (p[0] - anchor_b[0]).hypot(p[1] - anchor_b[1]) <= CLUSTER_M {
+                sw_b += w;
+                sum_b[0] += w * p[0];
+                sum_b[1] += w * p[1];
+                sum_b[2] += w * p[2];
+            }
         }
-        Some(Summary { edge: top.edge, t: top.t, group, group_mass: mass / total, xyz: mean, spread_m: (sq / mass.max(1e-12)).sqrt() })
+        let inv_a = 1.0 / sw_a.max(1e-12);
+        let mean_a = [sum_a[0] * inv_a, sum_a[1] * inv_a, sum_a[2] * inv_a];
+        let mut sq = 0.0f32;
+        for h in &self.hyps {
+            if ctx.group(h.edge, h.t) != group {
+                continue;
+            }
+            let p = ctx.pos(h.edge, h.t);
+            sq += h.logw.exp() * ((p[0] - mean_a[0]).powi(2) + (p[1] - mean_a[1]).powi(2));
+        }
+        let mass_denom = mass.max(1e-12);
+        let mode_a = ModeCluster { edge: top_a.edge, t: top_a.t, xyz: mean_a, mass_frac: sw_a / mass_denom };
+        let mode_b = top_b.filter(|_| sw_b / mass_denom >= 0.05).and_then(|tb| {
+            let mean_b = [sum_b[0] / sw_b, sum_b[1] / sw_b, sum_b[2] / sw_b];
+            ((mean_b[0] - mean_a[0]).hypot(mean_b[1] - mean_a[1]) >= 4.5).then_some(ModeCluster {
+                edge: tb.edge,
+                t: tb.t,
+                xyz: mean_b,
+                mass_frac: sw_b / mass_denom,
+            })
+        });
+        Some(Summary {
+            edge: top_a.edge,
+            t: top_a.t,
+            group,
+            group_mass: mass / total,
+            settled_mass: settled_w / total,
+            settled_z,
+            transit_mass: transit_w / total,
+            xyz: mean_a,
+            spread_m: (sq / mass_denom).sqrt(),
+            cluster_mass: sw_a / total,
+            mode_a,
+            mode_b,
+            best_settled,
+        })
+    }
+}
+
+fn add_slot3(table: &mut [(GroupIdx, f32, f32); MAX_GROUPS], len: &mut usize, g: GroupIdx, w: f32, wz: f32) {
+    for slot in &mut table[..*len] {
+        if slot.0 == g {
+            slot.1 += w;
+            slot.2 += wz;
+            return;
+        }
+    }
+    if *len < MAX_GROUPS {
+        table[*len] = (g, w, wz);
+        *len += 1;
+    } else {
+        debug_assert!(false, "storey group count exceeded MAX_GROUPS ({MAX_GROUPS})");
     }
 }
 
 /// States entering vertical connectors at `node` toward `z_obs`, following
 /// a shaft or flight onward while the barometer is still further away.
 #[allow(clippy::too_many_arguments)]
-fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, gate_m: f32, depth: u8, out: &mut Vec<Hyp>) {
+fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, gate_m: f32, allow_climb: bool, depth: u8, out: &mut Vec<Hyp>) {
     let zn = ctx.graph.node_xyz(node)[2];
     let want = z_obs - zn;
     if want.abs() <= gate_m || depth > 3 {
         return;
     }
     for &(edge, other) in ctx.topo.incident(node) {
-        if Some(edge) == came || !ctx.topo.motion(edge).vertical() || !ctx.gate.can_enter(ctx.graph, edge, node) {
+        let motion = ctx.topo.motion(edge);
+        if Some(edge) == came || !motion.vertical() || (!allow_climb && motion == Motion::Climb) || !ctx.gate.can_enter(ctx.graph, edge, node) {
             continue;
         }
         let zo = ctx.graph.node_xyz(other)[2];
@@ -768,7 +1148,7 @@ fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, 
         let forward = ctx.graph.edge(edge).from == node;
         out.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw });
         if frac >= 1.0 {
-            chain(ctx, other, Some(edge), z_obs, logw - 0.5, gate_m, depth + 1, out);
+            chain(ctx, other, Some(edge), z_obs, logw - 0.5, gate_m, allow_climb, depth + 1, out);
         }
     }
 }

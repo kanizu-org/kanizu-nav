@@ -109,7 +109,7 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.anchors.set` | `[{anchor_id, node_id?, unit_id?, poi_id?, external_codes?, level_id?, lon?, lat?, facing_deg?}]` | `{anchors}` |
 /// | `position.scan_anchor` | `{payload, timestamp_ms, pressure_hpa?}` | `{anchor, estimate}` (position + floor lock + barometer calibration) |
 /// | `position.scrub` | `{step_index \| progress_m, timestamp_ms}` | `{estimate}` along the active guidance |
-/// | `position.sensors` | `{baro?: [{timestamp_ms, pressure_hpa}], steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?}], radio?: [observation]}` | `{estimate}` after the batch |
+/// | `position.sensors` | `{baro?: [{timestamp_ms, pressure_hpa}], steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?, yaw_rel_deg?, pose_changed?, heading_true?}], radio?: [observation]}` | `{estimate}` after the batch |
 /// | `position.ble.beacons` / `position.ble.scan` | `[beacon]` / `{timestamp_ms, readings}` | `{beacons}` / `{estimate}` |
 /// | `position.rtt.access_points` / `position.rtt.scan` | `[ap]` / `{timestamp_ms, ranges}` | `{access_points}` / `{estimate}` |
 /// | `position.estimate` | — | `{estimate, stats}` |
@@ -168,14 +168,29 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             inputs.extend(call.steps.iter().map(|&s| (s.timestamp_ms, Input::Step(s))));
             inputs.extend(call.radio.iter().map(|r| (r.timestamp_ms, Input::Radio(r))));
             inputs.sort_by_key(|&(t, _)| t);
-            let mut last = None;
+            let mut last: Option<PositionEstimate> = None;
+            let mut relocated = false;
+            let mut seen_seq = prev_seq.unwrap_or(0);
             for (_, input) in inputs {
                 let out = match input {
                     Input::Baro(b) => engine.on_barometer(mask, b),
                     Input::Step(s) => engine.on_step(mask, s),
                     Input::Radio(r) => engine.on_radio(mask, r),
                 };
-                last = out.or(last);
+                if let Some(est) = out {
+                    if est.seq > seen_seq {
+                        relocated |= est.relocated;
+                        seen_seq = est.seq;
+                    }
+                    last = Some(est);
+                }
+            }
+            if let Some(est) = &mut last {
+                if prev_seq.is_none_or(|prev| est.seq > prev) {
+                    est.relocated |= relocated;
+                } else {
+                    est.relocated = false;
+                }
             }
             match last {
                 Some(estimate) => estimate_json(nav, &mut guidance, Some(estimate), prev_seq),
@@ -235,7 +250,10 @@ mod tests {
 
         let sensors = json!({
             "baro": (0..20).map(|k| json!({ "timestamp_ms": 1_100 + k * 100, "pressure_hpa": 1_005.0 })).collect::<Vec<_>>(),
-            "steps": [{ "timestamp_ms": 2_000, "step_length_m": 0.7, "heading_deg": 90.0 }],
+            "steps": [
+                { "timestamp_ms": 2_000, "step_length_m": 0.7, "heading_deg": 90.0 },
+                { "timestamp_ms": 2_500, "step_length_m": 0.7, "heading_deg": 90.0, "yaw_rel_deg": 12.5, "pose_changed": false, "heading_true": true },
+            ],
         });
         let after = call(&mut session, "position.sensors", sensors);
         assert!(after["estimate"]["seq"].as_u64().unwrap() > seq);
@@ -383,5 +401,57 @@ mod tests {
             let out = call(&mut session, "position.sensors", json!({ "baro": [{ "timestamp_ms": 1_200, "pressure_hpa": 1_005.0 }] }));
             assert!(out["estimate"]["baro"]["altitude_m"].as_f64().is_some_and(f64::is_finite), "{bad} hPa: {out}");
         }
+    }
+
+    #[test]
+    fn dropped_sensor_batch_never_re_emits_stale_relocated_flag() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let graph = package.core().graph();
+        let start = graph.node_id(0);
+        let far_node = (0..graph.node_count() as u32)
+            .find(|&n| {
+                let a = graph.node_xyz(0);
+                let b = graph.node_xyz(n);
+                graph.node_level(n) == graph.node_level(0) && (b[0] - a[0]).hypot(b[1] - a[1]) > 20.0
+            })
+            .expect("demo station has nodes > 20 m apart on start floor");
+        let far_xyz = graph.node_xyz(far_node);
+        let [lon, lat] = knz_position::radio::to_lon_lat(package.core(), far_xyz[0], far_xyz[1]);
+        let level_id = package.core().levels().get(graph.node_level(far_node)).level_id.clone();
+
+        call(&mut session, "position.pin", json!({ "at": { "node_id": start }, "timestamp_ms": 1_000 }));
+        let mut reloc = Value::Null;
+        for k in 0..4i64 {
+            reloc = call(
+                &mut session,
+                "position.sensors",
+                json!({
+                    "radio": [{
+                        "timestamp_ms": 2_000 + k * 1_000,
+                        "lon": lon,
+                        "lat": lat,
+                        "level_id": level_id,
+                        "accuracy_m": 1.5,
+                        "source": "wifi_rtt"
+                    }]
+                }),
+            );
+        }
+        assert_eq!(reloc["estimate"]["relocated"], true, "expected relocalization: {reloc}");
+        let reloc_seq = reloc["estimate"]["seq"].as_u64().unwrap();
+
+        // A subsequent batch containing only rejected inputs must not re-emit `relocated: true`.
+        let dropped = call(
+            &mut session,
+            "position.sensors",
+            json!({
+                "baro": [{ "timestamp_ms": 100, "pressure_hpa": 1_005.0 }],
+                "steps": [{ "timestamp_ms": 6_000, "step_length_m": 0.0, "heading_deg": 90.0 }],
+                "radio": [{ "timestamp_ms": 6_100, "lon": lon, "lat": lat, "accuracy_m": -1.0, "source": "wifi_rtt" }]
+            }),
+        );
+        assert_eq!(dropped["estimate"]["seq"].as_u64().unwrap(), reloc_seq);
+        assert_eq!(dropped["estimate"]["relocated"], false, "stale relocated must not re-emit: {dropped}");
     }
 }
