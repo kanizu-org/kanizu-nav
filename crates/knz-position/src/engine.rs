@@ -289,6 +289,10 @@ pub struct PositionEngine {
     rtt: Option<WifiRttProvider>,
     /// `(reference pressure, package-frame height where it was read)`.
     baro_ref: Option<(f32, f32)>,
+    /// True while `baro_ref` was seeded solely from an uncorroborated Tier 2 radio cold start.
+    baro_ref_provisional: bool,
+    /// Count of agreeing radio fixes on `locked` while `baro_ref_provisional` is true.
+    baro_ref_confirm_count: u8,
     /// A Tier 0 fix arrived before any barometer sample: calibrate on the first.
     pending_calibration_z: Option<f32>,
     last_baro: Option<BaroOutput>,
@@ -342,6 +346,8 @@ impl PositionEngine {
             ble: None,
             rtt: None,
             baro_ref: None,
+            baro_ref_provisional: false,
+            baro_ref_confirm_count: 0,
             pending_calibration_z: None,
             last_baro: None,
             last_baro_sample_ms: None,
@@ -464,6 +470,8 @@ impl PositionEngine {
         self.exit_axis_steps_left = 0;
         self.baro.reset();
         self.baro_ref = None;
+        self.baro_ref_provisional = false;
+        self.baro_ref_confirm_count = 0;
         self.pending_calibration_z = None;
         self.last_baro = None;
         self.last_baro_sample_ms = None;
@@ -557,6 +565,15 @@ impl PositionEngine {
         Some(z_ref + height_above_m(last.filtered_hpa, p_ref)).filter(|z| z.is_finite())
     }
 
+    /// Returns the last emitted estimate on a rejected/dropped input with
+    /// `relocated` cleared so callers never trigger a second fade-in.
+    fn cached_estimate(&self) -> Option<PositionEstimate> {
+        self.last.clone().map(|mut e| {
+            e.relocated = false;
+            e
+        })
+    }
+
     fn summary(&self, prefer: Option<GroupIdx>) -> Option<Summary> {
         self.hmm.summary(ctx(&self.pkg, &self.topo, &self.gate), prefer)
     }
@@ -598,6 +615,8 @@ impl PositionEngine {
         self.force_relocated = false;
         self.corridor_run = CorridorRun::default();
         self.exit_axis_steps_left = 0;
+        self.baro_ref_provisional = false;
+        self.baro_ref_confirm_count = 0;
         self.calibrate_baro(timestamp_ms, z, pressure_hpa, true);
         self.emit(mask, timestamp_ms, tier, None)
     }
@@ -831,7 +850,7 @@ impl PositionEngine {
         self.sync(mask);
         // A faulty reading must not move the input clock either.
         if !plausible_hpa(sample.pressure_hpa) || !self.admit(sample.timestamp_ms) {
-            return self.last.clone();
+            return self.cached_estimate();
         }
         // Detect long barometer silence (> 60 s) so we widen sigma for 30 s on resume.
         if self.last_baro_sample_ms.is_some_and(|prev| sample.timestamp_ms.saturating_sub(prev) > LONG_GAP_MS) {
@@ -840,7 +859,7 @@ impl PositionEngine {
         let out = self.baro.push(sample.timestamp_ms, sample.pressure_hpa);
         if out.out_of_order {
             self.stats.dropped_out_of_order += 1;
-            return self.last.clone();
+            return self.cached_estimate();
         }
         self.last_baro_sample_ms = Some(sample.timestamp_ms);
         self.last_baro = Some(out);
@@ -861,29 +880,32 @@ impl PositionEngine {
         // a traveller who really is climbing. Steps alone carry the beam
         // until the filter decides.
         if let (true, false, Some(z)) = (due, out.quarantined, self.baro_height(sample.timestamp_ms)) {
-            let reacquire = self.baro_reacquire_until_ms.is_some_and(|until| sample.timestamp_ms <= until);
-            let baro_sigma = if reacquire { self.config.baro_sigma_m * 1.5 } else { self.config.baro_sigma_m };
-            // Climb edges need actual steps (`F-1`, `F-9`): a standing traveller
-            // (`steps_since_altitude == 0`) cannot climb stairs on an HVAC offset.
-            let climb_budget_m = if self.steps_since_altitude == 0 { 0.0 } else { 0.6 * self.steps_since_altitude as f32 + 0.3 };
-            self.hmm.altitude_with_climb_budget(ctx(&self.pkg, &self.topo, &self.gate), z, baro_sigma, true, climb_budget_m);
-            self.hmm_version = self.hmm_version.wrapping_add(1);
-            self.steps_since_altitude = 0;
-            // A slow climb (stairs, an escalator) may never trip the filter's
-            // transition detector: a settled reading the beam cannot follow
-            // arms the same watch. `check_divergence` disarms it as soon as
-            // the best state agrees again, and only a mismatch lasting
-            // `divergence_ms` of consecutive updates reseeds.
-            if self.divergence.is_none() && self.best_z().is_some_and(|best| (best - z).abs() > self.config.hmm.branch_gate_m) {
-                self.divergence = Some(Divergence::default());
+            let baro_moved = self.baro_ref.is_some_and(|(_, z_ref)| (z - z_ref).abs() > self.config.hmm.branch_gate_m);
+            if !self.baro_ref_provisional || out.transition_confirmed || baro_moved {
+                let reacquire = self.baro_reacquire_until_ms.is_some_and(|until| sample.timestamp_ms <= until);
+                let baro_sigma = if reacquire { self.config.baro_sigma_m * 1.5 } else { self.config.baro_sigma_m };
+                // Climb edges need actual steps (`F-1`, `F-9`): a standing traveller
+                // (`steps_since_altitude == 0`) cannot climb stairs on an HVAC offset.
+                let climb_budget_m = if self.steps_since_altitude == 0 { 0.0 } else { 0.6 * self.steps_since_altitude as f32 + 0.3 };
+                self.hmm.altitude_with_climb_budget(ctx(&self.pkg, &self.topo, &self.gate), z, baro_sigma, true, climb_budget_m);
+                self.hmm_version = self.hmm_version.wrapping_add(1);
+                self.steps_since_altitude = 0;
+                // A slow climb (stairs, an escalator) may never trip the filter's
+                // transition detector: a settled reading the beam cannot follow
+                // arms the same watch. `check_divergence` disarms it as soon as
+                // the best state agrees again, and only a mismatch lasting
+                // `divergence_ms` of consecutive updates reseeds.
+                if self.divergence.is_none() && self.best_z().is_some_and(|best| (best - z).abs() > self.config.hmm.branch_gate_m) {
+                    self.divergence = Some(Divergence::default());
+                }
+                if self.check_divergence(sample.timestamp_ms, z) {
+                    // Score the reseeded states against the same reading.
+                    self.hmm.altitude_with_climb_budget(ctx(&self.pkg, &self.topo, &self.gate), z, baro_sigma, false, 0.0);
+                }
+                self.last_baro_hmm_ms = Some(sample.timestamp_ms);
+                self.update_floor_lock(sample.timestamp_ms, out.transition_confirmed);
+                self.adapt_drift(sample.timestamp_ms, z, out.raw_hpa, out.filtered_hpa);
             }
-            if self.check_divergence(sample.timestamp_ms, z) {
-                // Score the reseeded states against the same reading.
-                self.hmm.altitude_with_climb_budget(ctx(&self.pkg, &self.topo, &self.gate), z, baro_sigma, false, 0.0);
-            }
-            self.last_baro_hmm_ms = Some(sample.timestamp_ms);
-            self.update_floor_lock(sample.timestamp_ms, out.transition_confirmed);
-            self.adapt_drift(sample.timestamp_ms, z, out.raw_hpa, out.filtered_hpa);
         }
         Some(self.emit(mask, sample.timestamp_ms, Tier::Sensor, None))
     }
@@ -893,7 +915,7 @@ impl PositionEngine {
         // Validate before admitting: a malformed step must not move the input clock.
         let valid = step.step_length_m.is_finite() && step.step_length_m > 0.0 && step.heading_deg.is_finite();
         if !valid || !self.admit(step.timestamp_ms) || self.hmm.is_empty() {
-            return self.last.clone();
+            return self.cached_estimate();
         }
         let length = step.step_length_m * self.stride_scale;
         let in_elevator = self
@@ -978,9 +1000,9 @@ impl PositionEngine {
             return;
         }
         let baro_z = self.baro_height(now_ms);
-        let consistent = match baro_z {
+        let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
+        let baro_agrees = match baro_z {
             Some(z) => {
-                let quarantined = self.last_baro.is_some_and(|b| b.quarantined);
                 let locked_z = self.pkg.levels().get(self.pkg.levels().groups()[locked as usize].canonical_level).z_m as f32;
                 let gap = (locked_z - cand_z).abs().max(1.0);
                 let tolerance = (0.35 * gap).clamp(1.2, 2.5);
@@ -988,6 +1010,7 @@ impl PositionEngine {
             }
             None => true,
         };
+        let consistent = baro_agrees || (self.baro_ref_provisional && !quarantined);
         let in_dwell = self.last_commit_ms.is_some_and(|t| now_ms.saturating_sub(t) < FLOOR_DWELL_MS);
         let mass_threshold = if in_dwell { 0.95_f32.max(self.config.floor_switch_mass) } else { self.config.floor_switch_mass };
         // A confirmed barometer plateau (`max_spike_ms` + `plateau_ms`) with >= 95 %
@@ -1008,6 +1031,15 @@ impl PositionEngine {
                 self.commit_floor(cand_group, now_ms);
                 self.stats.floor_switches += 1;
                 self.exit_axis_steps_left = 3;
+                if self.baro_ref_provisional {
+                    if baro_confirmed && baro_agrees {
+                        self.baro_ref_provisional = false;
+                        self.baro_ref_confirm_count = 0;
+                    } else if !baro_agrees {
+                        self.calibrate_baro(now_ms, cand_z, None, false);
+                        self.baro_ref_confirm_count = 1;
+                    }
+                }
             } else {
                 self.switch_candidate = Some((cand_group, count));
             }
@@ -1085,7 +1117,7 @@ impl PositionEngine {
     fn adapt_drift(&mut self, timestamp_ms: i64, z_baro: f32, raw_hpa: f32, filtered_hpa: f32) {
         let previous = self.last_drift_ms.replace(timestamp_ms);
         let (Some(locked), Some((p_ref, z_ref)), Some(previous)) = (self.locked, self.baro_ref, previous) else { return };
-        if self.last_baro.is_some_and(|b| b.quarantined) || self.mode_ambiguous {
+        if self.baro_ref_provisional || self.last_baro.is_some_and(|b| b.quarantined) || self.mode_ambiguous {
             return;
         }
         // Suspend during slow vertical starts (raw pressure already diverging from median).
@@ -1121,11 +1153,11 @@ impl PositionEngine {
         self.sync(mask);
         let accuracy_ok = (0.0..=MAX_RADIO_ACCURACY_M).contains(&obs.accuracy_m);
         if !accuracy_ok || !obs.lon.is_finite() || !obs.lat.is_finite() || !self.admit(obs.timestamp_ms) {
-            return self.last.clone();
+            return self.cached_estimate();
         }
         let xy = to_xy(&self.pkg, obs.lon, obs.lat);
         if !xy.iter().all(|v| v.is_finite()) {
-            return self.last.clone();
+            return self.cached_estimate();
         }
         let gnss = obs.source == RadioSource::GnssOutdoor;
         // Gate on the accuracy the source claims; an inflated sigma would
@@ -1150,9 +1182,13 @@ impl PositionEngine {
             self.streaks = [None; 4];
             self.reported_mode = None;
             self.challenger_ticks = 0;
-            // Calibrate barometer reference on Tier 2 radio cold start.
+            // Calibrate barometer reference provisionally on Tier 2 radio cold start:
+            // promoted once corroborated by an anchor, confirmed barometric transition,
+            // or >= 3 agreeing radio fixes on the locked floor.
             let z = self.summary(obs_group).map_or_else(|| self.pkg.levels().get(level).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
             self.calibrate_baro(obs.timestamp_ms, z, None, false);
+            self.baro_ref_provisional = true;
+            self.baro_ref_confirm_count = 1;
             self.stats.radio_accepted += 1;
             let telemetry = RadioTelemetry { source: obs.source, verdict: RadioVerdict::Accepted, mahalanobis_d2: 0.0 };
             return Some(self.emit(mask, obs.timestamp_ms, Tier::Radio, Some(telemetry)));
@@ -1164,12 +1200,18 @@ impl PositionEngine {
         // Veto wrong-floor radio claims even during barometer quarantine (`F-7`):
         // while quarantined, `filtered_hpa` holds the last settled pre-wave height.
         // Stale barometers (`> BARO_STALE_MS`) return `None` and never veto (`F-6`).
-        let floor_contradicted = match (obs_group, self.locked, self.baro_height(obs.timestamp_ms)) {
-            (Some(g), Some(locked), Some(z)) if g != locked => {
-                let here_z = here.settled_z.unwrap_or(here.xyz[2]);
-                here.group == locked && (z - here_z).abs() < 1.5
+        // Provisional radio cold-start references never hard-veto so true-floor fixes
+        // can correct a wrong-floor cold start instead of locking it in.
+        let floor_contradicted = if self.baro_ref_provisional {
+            false
+        } else {
+            match (obs_group, self.locked, self.baro_height(obs.timestamp_ms)) {
+                (Some(g), Some(locked), Some(z)) if g != locked => {
+                    let here_z = here.settled_z.unwrap_or(here.xyz[2]);
+                    here.group == locked && (z - here_z).abs() < 1.5
+                }
+                _ => false,
             }
-            _ => false,
         };
         let src_idx = obs.source.index();
         let verdict = if floor_contradicted {
@@ -1199,6 +1241,18 @@ impl PositionEngine {
                     if let Some(course) = obs.heading_deg {
                         self.heading_filter.observe_gnss_course(course);
                     }
+                } else if self.baro_ref_provisional {
+                    if let Some(g) = obs_group {
+                        if self.locked == Some(g) {
+                            self.baro_ref_confirm_count = self.baro_ref_confirm_count.saturating_add(1);
+                            if self.baro_ref_confirm_count >= 3 {
+                                self.baro_ref_provisional = false;
+                                self.baro_ref_confirm_count = 0;
+                            }
+                        } else {
+                            self.baro_ref_confirm_count = 0;
+                        }
+                    }
                 }
                 let floor = obs_group.filter(|_| !gnss).map(|g| (g, obs.source.wrong_floor_rate().max(1e-3).ln()));
                 let shift = self.hmm.radio(ctx(&self.pkg, &self.topo, &self.gate), xy, sigma, floor);
@@ -1227,8 +1281,24 @@ impl PositionEngine {
                 let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
                 if let Some(seed_level) = seed_level {
                     let seeds = self.seeds_around(xy, seed_level, sigma);
-                    if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true) && self.baro_ref.is_none() {
-                        self.locked = obs_group.or(self.locked);
+                    if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true)
+                        && (self.baro_ref.is_none() || self.baro_ref_provisional)
+                    {
+                        if let Some(new_group) = obs_group {
+                            if self.locked != Some(new_group) {
+                                self.commit_floor(new_group, obs.timestamp_ms);
+                                let z = self
+                                    .summary(Some(new_group))
+                                    .map_or_else(|| self.pkg.levels().get(seed_level).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
+                                self.calibrate_baro(obs.timestamp_ms, z, None, false);
+                            }
+                            if self.baro_ref_provisional {
+                                self.baro_ref_provisional = false;
+                                self.baro_ref_confirm_count = 0;
+                            }
+                        } else {
+                            self.locked = obs_group.or(self.locked);
+                        }
                     }
                     self.walked_since_fix_m = 0.0;
                 }

@@ -8,7 +8,7 @@
 //!
 //! Pure `f32`, zero heap allocations.
 
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 
 use crate::types::PdrStep;
 
@@ -28,22 +28,48 @@ const STEEL_RMS_RAD: f32 = 25.0 * DEG;
 /// Minimum interval between magnetometer updates once corridor-locked on gyro.
 const LOCKED_MAG_INTERVAL_MS: i64 = 5_000;
 
-/// Wraps an angle in radians into `[-π, π)`.
+/// Wraps an angle in radians into `[-π, π)` in constant time.
 #[inline]
-pub(crate) fn wrap_rad(mut a: f32) -> f32 {
-    while a >= PI {
-        a -= 2.0 * PI;
+pub(crate) fn wrap_rad(a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a < -PI {
-        a += 2.0 * PI;
+    let w = (a + PI).rem_euclid(TAU) - PI;
+    if w >= PI {
+        w - TAU
+    } else {
+        w
     }
-    a
+}
+
+/// Reduces degrees into `[0, 360)` before converting to radians so huge finite
+/// angles never lose precision or overflow downstream arithmetic.
+#[inline]
+fn deg_to_rad(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    deg.rem_euclid(360.0) * DEG
+}
+
+/// Converts radians to `[0, 360)`, clamping the `-eps + 360 == 360` float edge to `0.0`.
+#[inline]
+fn rad_to_deg_360(rad: f32) -> f32 {
+    let d = rad.to_degrees().rem_euclid(360.0);
+    if d >= 360.0 {
+        0.0
+    } else {
+        d
+    }
 }
 
 /// Signed angular difference `a - b` in degrees, wrapped into `[-180, 180)`.
 #[inline]
 pub(crate) fn angle_diff_deg(a: f32, b: f32) -> f32 {
-    let mut d = (a - b).rem_euclid(360.0);
+    if !a.is_finite() || !b.is_finite() {
+        return 0.0;
+    }
+    let mut d = (a.rem_euclid(360.0) - b.rem_euclid(360.0)).rem_euclid(360.0);
     if d >= 180.0 {
         d -= 360.0;
     }
@@ -93,7 +119,7 @@ impl Default for HeadingFilter {
 
 impl HeadingFilter {
     pub fn new(declination_deg: f32) -> Self {
-        let decl = if declination_deg.is_finite() { declination_deg * DEG } else { 0.0 };
+        let decl = if declination_deg.is_finite() { wrap_rad(deg_to_rad(declination_deg)) } else { 0.0 };
         Self {
             bias_rad: 0.0,
             var_rad2: (30.0 * DEG).powi(2),
@@ -132,8 +158,8 @@ impl HeadingFilter {
     #[inline(never)]
     pub fn on_step(&mut self, step: &PdrStep, step_length_m: f32, in_elevator: bool) -> (f32, f32) {
         let mag_acc_deg = if step.heading_accuracy_deg.is_finite() { step.heading_accuracy_deg.clamp(5.0, 180.0) } else { 180.0 };
-        let mag_rad = step.heading_deg.to_radians() + if step.heading_true { 0.0 } else { self.declination_rad };
-        let yaw_rel = step.yaw_rel_deg.filter(|y| y.is_finite()).map(f32::to_radians);
+        let mag_rad = wrap_rad(deg_to_rad(step.heading_deg) + if step.heading_true { 0.0 } else { self.declination_rad });
+        let yaw_rel = step.yaw_rel_deg.filter(|y| y.is_finite()).map(|y| wrap_rad(deg_to_rad(y)));
         let dt_s = self.last_step_ms.map_or(0.5, |prev| (step.timestamp_ms.saturating_sub(prev) as f32 / 1_000.0).clamp(0.0, 60.0));
         self.last_step_ms = Some(step.timestamp_ms);
         self.last_mag_rad = Some(mag_rad);
@@ -168,7 +194,7 @@ impl HeadingFilter {
                 self.pose_settle_steps -= 1;
                 self.last_yaw_rad = Some(yaw);
                 let theta = self.last_theta_rad.unwrap_or_else(|| wrap_rad(yaw + self.bias_rad));
-                return (theta.to_degrees().rem_euclid(360.0), 60.0);
+                return (rad_to_deg_360(theta), 60.0);
             } else {
                 if self.reanchor_after_pose {
                     self.reanchor_after_pose = false;
@@ -210,7 +236,7 @@ impl HeadingFilter {
             let theta = wrap_rad(yaw + self.bias_rad);
             self.last_theta_rad = Some(theta);
             let sigma_theta = (self.var_rad2 + (4.0 * DEG).powi(2)).sqrt() / DEG;
-            (theta.to_degrees().rem_euclid(360.0), sigma_theta.clamp(5.0, 90.0))
+            (rad_to_deg_360(theta), sigma_theta.clamp(5.0, 90.0))
         } else {
             // Magnetometer-only mode (no gyro yaw_rel_deg).
             if self.has_gyro {
@@ -228,7 +254,7 @@ impl HeadingFilter {
             if self.pose_settle_steps > 0 {
                 self.pose_settle_steps -= 1;
                 let theta = self.last_theta_rad.unwrap_or(mag_rad);
-                return (theta.to_degrees().rem_euclid(360.0), 60.0);
+                return (rad_to_deg_360(theta), 60.0);
             }
             self.var_rad2 = (self.var_rad2 + (MAG_Q_RAD_PER_M * step_length_m.clamp(0.1, 2.0)).powi(2)).min((45.0 * DEG).powi(2));
             self.push_yaw(mag_rad);
@@ -236,7 +262,7 @@ impl HeadingFilter {
             let theta = wrap_rad(mag_rad - self.bias_rad);
             self.last_theta_rad = Some(theta);
             let sigma_deg = if self.corridor_locked { (self.var_rad2.sqrt() / DEG).max(8.0).min(mag_acc_deg) } else { mag_acc_deg };
-            (theta.to_degrees().rem_euclid(360.0), sigma_deg)
+            (rad_to_deg_360(theta), sigma_deg)
         }
     }
 
@@ -251,12 +277,11 @@ impl HeadingFilter {
         {
             return false;
         }
-        let width = width_m.unwrap_or(3.0).clamp(1.0, 20.0);
+        let width = width_m.filter(|w| w.is_finite()).unwrap_or(3.0).clamp(1.0, 20.0);
         // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.05, 1.0]; avoids linking libm::atanf.
         let x = width * 0.05;
         let sigma_rad = (6.0 * DEG + x / (1.0 + 0.28 * x * x)).clamp(6.0 * DEG, 18.0 * DEG);
-        let cap_45 = self.var_rad2 < (20.0 * DEG).powi(2);
-        if self.observe_bearing(edge_bearing_deg.to_radians(), sigma_rad, cap_45) {
+        if self.observe_bearing(deg_to_rad(edge_bearing_deg), sigma_rad, true) {
             self.corridor_locked = true;
             self.mag_suppress_steps = 0;
             true
@@ -270,7 +295,7 @@ impl HeadingFilter {
         if !facing_deg.is_finite() {
             return;
         }
-        let facing_rad = facing_deg.to_radians();
+        let facing_rad = wrap_rad(deg_to_rad(facing_deg));
         self.last_theta_rad = Some(facing_rad);
         self.pose_settle_steps = 0;
         self.mag_suppress_steps = 0;
@@ -283,13 +308,13 @@ impl HeadingFilter {
     /// Connector exit-axis observation on the first steps after finishing a ride (`σ = 20°`).
     pub fn observe_exit_axis(&mut self, exit_bearing_deg: f32) {
         if self.pose_settle_steps == 0 && exit_bearing_deg.is_finite() {
-            self.observe_bearing(exit_bearing_deg.to_radians(), 20.0 * DEG, false);
+            self.observe_bearing(deg_to_rad(exit_bearing_deg), 20.0 * DEG, false);
         }
     }
 
     /// Outdoor GNSS course observation (`σ = 15°`).
     pub fn observe_gnss_course(&mut self, course_deg: f32) {
-        if self.pose_settle_steps == 0 && course_deg.is_finite() && self.observe_bearing(course_deg.to_radians(), 15.0 * DEG, false) {
+        if self.pose_settle_steps == 0 && course_deg.is_finite() && self.observe_bearing(deg_to_rad(course_deg), 15.0 * DEG, false) {
             self.mag_suppress_steps = 0;
         }
     }
@@ -419,5 +444,67 @@ mod tests {
                 assert!(angle_diff_deg(h, true_dir).abs() < 3.0, "post-pocket heading {h} vs {true_dir}");
             }
         }
+    }
+
+    #[test]
+    fn wrap_rad_and_extreme_angles_finish_instantly_and_remain_finite() {
+        for a in [1e10f32, -1e10, 1e30, -1e30, f32::MAX, f32::MIN, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, PI, -PI] {
+            let w = wrap_rad(a);
+            assert!(w.is_finite(), "wrap_rad({a}) = {w}");
+            assert!((-PI..PI).contains(&w), "wrap_rad({a}) = {w} out of [-pi, pi)");
+        }
+
+        let mut f = HeadingFilter::new(1e10);
+        for (k, (hdg, yaw)) in [(1e10f32, Some(1e9f32)), (-1e10, Some(-1e9)), (1e10, None), (-1e10, Some(1e9))].into_iter().enumerate() {
+            let step = PdrStep {
+                timestamp_ms: (k as i64 + 1) * 500,
+                step_length_m: 0.7,
+                heading_deg: hdg,
+                heading_accuracy_deg: 25.0,
+                yaw_rel_deg: yaw,
+                pose_changed: false,
+                heading_true: false,
+            };
+            let (h, s) = f.on_step(&step, 0.7, false);
+            assert!(h.is_finite() && (0.0..360.0).contains(&h), "step {k}: heading {h}");
+            assert!(s.is_finite() && s > 0.0, "step {k}: sigma {s}");
+        }
+        f.observe_anchor(1e10, 2_500);
+        assert!(f.offset_deg().is_finite());
+        let step = PdrStep {
+            timestamp_ms: 3_000,
+            step_length_m: 0.7,
+            heading_deg: -1e10,
+            heading_accuracy_deg: 25.0,
+            yaw_rel_deg: Some(1e9),
+            pose_changed: false,
+            heading_true: true,
+        };
+        let (h, s) = f.on_step(&step, 0.7, false);
+        assert!(h.is_finite() && s.is_finite());
+    }
+
+    #[test]
+    fn corridor_alignment_always_gates_45_deg_even_at_high_variance() {
+        let mut f = HeadingFilter::new(0.0);
+        // Walk steadily at 50° (diagonal across a 0°/90° grid hall).
+        for k in 0..6i64 {
+            let step = PdrStep {
+                timestamp_ms: (k + 1) * 500,
+                step_length_m: 0.7,
+                heading_deg: 50.0,
+                heading_accuracy_deg: 25.0,
+                yaw_rel_deg: Some(50.0),
+                pose_changed: false,
+                heading_true: true,
+            };
+            f.on_step(&step, 0.7, false);
+        }
+        // Variance is still high (> 20°), yet a 50° corridor mismatch must be gated out.
+        assert!(!f.observe_corridor(0.0, Some(6.0), 0.95));
+        assert!(!f.corridor_locked);
+        // A corridor within 45° (e.g. 20° offset) is accepted.
+        assert!(f.observe_corridor(70.0, Some(3.0), 0.95));
+        assert!(f.corridor_locked);
     }
 }

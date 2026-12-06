@@ -505,8 +505,19 @@ impl Hmm {
     pub fn step(&mut self, ctx: Ctx, step_length_m: f32, heading_deg: f32, heading_accuracy_deg: f32) {
         let cfg = self.config;
         let length = step_length_m.clamp(0.05, 2.5);
-        let (sin_t, cos_t) = heading_deg.to_radians().sin_cos();
-        let sigma_theta = heading_accuracy_deg.abs().to_radians().min(std::f32::consts::FRAC_PI_2);
+        let (sin_t, cos_t) = heading_deg.rem_euclid(360.0).to_radians().sin_cos();
+        let acc_deg = if heading_accuracy_deg.is_finite() { heading_accuracy_deg.abs() } else { 180.0 };
+        let sigma_theta = acc_deg.to_radians().min(std::f32::consts::FRAC_PI_2);
+        // Smoothly fade the polar heading penalty to 0 as `heading_accuracy_deg`
+        // approaches 180° ("no idea"), so unknown heading never penalizes walking.
+        let heading_weight = if acc_deg >= 180.0 {
+            0.0
+        } else if acc_deg <= 90.0 {
+            1.0
+        } else {
+            let u = (180.0 - acc_deg) / 90.0;
+            u * u
+        };
         let var_len = (length * cfg.step_length_sigma).powi(2) + 0.05 * 0.05;
         let inv_len = 0.5 / var_len;
         let heading_var = sigma_theta * sigma_theta + 0.08 * 0.08;
@@ -527,16 +538,21 @@ impl Hmm {
                 let (dx, dy) = (p[0] + hidden[0] - p0[0], p[1] + hidden[1] - p0[1]);
                 let r = (dx * dx + dy * dy).sqrt();
                 let e_len = r - length;
-                let ang_pen = if r > 1e-4 {
+                let ang_pen = if r > 1e-4 && heading_weight > 0.0 {
                     // cos(bearing(dx, dy) - theta) = (dx * sin_t + dy * cos_t) / r.
                     let cos_dphi = ((dx * sin_t + dy * cos_t) / r).clamp(-1.0, 1.0);
-                    let sigma_lat = ctx.graph.edge(edge).width_m.map_or(cfg.step_sigma_floor_m, |w| (w * 0.25).clamp(cfg.step_sigma_floor_m, 2.0));
+                    let sigma_lat = ctx
+                        .graph
+                        .edge(edge)
+                        .width_m
+                        .filter(|w| w.is_finite())
+                        .map_or(cfg.step_sigma_floor_m, |w| (w * 0.25).clamp(cfg.step_sigma_floor_m, 2.0));
                     // atan(x) ≈ x / (1 + 0.28 x²) for x ∈ [0.1, 0.5] (error < 0.002 rad); avoids linking libm::atanf.
                     let x = sigma_lat * 0.25;
                     let sigma_width = x / (1.0 + 0.28 * x * x);
                     let var_phi = heading_var + sigma_width * sigma_width;
                     let w_r = (r / (0.3 * length)).min(1.0);
-                    w_r * (1.0 - cos_dphi) / var_phi
+                    heading_weight * w_r * (1.0 - cos_dphi) / var_phi
                 } else {
                     0.0
                 };
@@ -1105,6 +1121,8 @@ fn add_slot3(table: &mut [(GroupIdx, f32, f32); MAX_GROUPS], len: &mut usize, g:
     if *len < MAX_GROUPS {
         table[*len] = (g, w, wz);
         *len += 1;
+    } else {
+        debug_assert!(false, "storey group count exceeded MAX_GROUPS ({MAX_GROUPS})");
     }
 }
 

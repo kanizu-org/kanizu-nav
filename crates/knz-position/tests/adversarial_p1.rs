@@ -1,17 +1,19 @@
 //! Deterministic adversarial simulation gates for PR-P1 positioning hardening.
 
 use knz_core::nav::estimate_flag;
+use knz_core::routing::graph::ConnectorKind;
 use knz_core::routing::overlay::GraphOverlayMask;
 use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
 use knz_position::baro::pressure_at_height;
 use knz_position::hmm::{Ctx, Hmm, HmmConfig};
 use knz_position::radio::to_lon_lat;
 use knz_position::sim::{
-    self, corridor_a, corridor_b, landing, replay, ScenarioBuilder, SimConfig, ESC_1F_2F_UP, ESC_B2_B1, LEVEL_1F, LEVEL_B1F, STAIRS_B1_1F, STAIRS_B2_B1,
+    self, corridor_a, corridor_b, landing, replay, ScenarioBuilder, SimConfig, SimEvent, ESC_1F_2F_UP, ESC_B2_B1, EV_MAIN, LEVEL_1F, LEVEL_2F, LEVEL_B1F,
+    STAIRS_B1_1F, STAIRS_B2_B1,
 };
 use knz_position::topology::{EdgeGate, Topology};
 use knz_position::types::RadioVerdict;
-use knz_position::{BaroSample, EngineConfig, PositionEngine, RadioObservation, RadioSource};
+use knz_position::{BaroSample, EngineConfig, PdrStep, PositionEngine, RadioObservation, RadioSource};
 use serde_json::json;
 
 const B2F: usize = 0;
@@ -555,4 +557,298 @@ fn adapt_drift_suspends_during_slow_vertical_start() {
     // After 6 s at 0.25 m/s, the 6 s median should read ~0.75 m (3 s lag), NOT
     // drifted down toward 0 by `adapt_drift`.
     assert!(last_alt > 0.65, "adapt_drift absorbed slow vertical start: altitude_m={last_alt}");
+}
+
+/// B2: A wrong-floor radio cold start while the barometer is active must NOT
+/// poison `baro_ref` and lock itself in by vetoing subsequent true-floor fixes.
+#[test]
+fn g_wrong_floor_radio_cold_start() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let f1 = sim::group_of(&pkg, sim::node(&pkg, corridor_a(F1, 4)));
+    let z_1f = pkg.graph().node_xyz(sim::node(&pkg, corridor_a(F1, 4)))[2];
+    let p_1f = pressure_at_height(1_008.0, z_1f);
+
+    // Case A: wrong-floor cold start (2F) at same XY as true floor (1F), followed
+    // by true-floor radio fixes interleaved with 10 Hz barometer readings.
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    for k in 0..15 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: k * 100, pressure_hpa: p_1f });
+    }
+    let [lon, lat] = to_lon_lat(&pkg, 40.0, 0.0);
+    let bad_cold = RadioObservation {
+        timestamp_ms: 1_500,
+        lon,
+        lat,
+        level_id: Some(LEVEL_2F.0.into()),
+        heading_deg: None,
+        accuracy_m: 2.5,
+        source: RadioSource::BleBeacon,
+    };
+    let est = engine.on_radio(&mask, &bad_cold).expect("cold start produces estimate");
+    assert_eq!(est.level_id, LEVEL_2F.0);
+
+    let mut t = 1_500i64;
+    for _ in 0..8 {
+        for _ in 0..10 {
+            t += 100;
+            engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+        }
+        let good = RadioObservation {
+            timestamp_ms: t,
+            lon,
+            lat,
+            level_id: Some(LEVEL_1F.0.into()),
+            heading_deg: None,
+            accuracy_m: 2.5,
+            source: RadioSource::BleBeacon,
+        };
+        let out = engine.on_radio(&mask, &good).unwrap();
+        assert_ne!(out.radio.unwrap().verdict, RadioVerdict::WrongFloor, "provisional baro_ref must not veto true-floor radio fix at t={t}");
+    }
+    let recovered = engine.estimate().unwrap();
+    assert_eq!(engine.locked_floor(), Some(f1), "must recover locked floor to 1F");
+    assert_eq!(recovered.level_id, LEVEL_1F.0);
+    let alt = recovered.baro.and_then(|b| b.altitude_m).expect("re-calibrated baro altitude");
+    assert!((alt - z_1f).abs() < 0.2, "baro_ref must re-calibrate to 1F ({z_1f}), got {alt}");
+
+    // Once corroborated by >= 3 agreeing fixes on 1F, a wrong-floor bleed IS vetoed.
+    for _ in 0..3 {
+        t += 1_000;
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+        let good = RadioObservation {
+            timestamp_ms: t,
+            lon,
+            lat,
+            level_id: Some(LEVEL_1F.0.into()),
+            heading_deg: None,
+            accuracy_m: 2.5,
+            source: RadioSource::BleBeacon,
+        };
+        engine.on_radio(&mask, &good).unwrap();
+    }
+    t += 500;
+    engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+    let bleed =
+        RadioObservation { timestamp_ms: t, lon, lat, level_id: Some(LEVEL_2F.0.into()), heading_deg: None, accuracy_m: 2.5, source: RadioSource::BleBeacon };
+    let vetoed = engine.on_radio(&mask, &bleed).unwrap();
+    assert_eq!(vetoed.radio.unwrap().verdict, RadioVerdict::WrongFloor, "confirmed baro_ref must veto wrong-floor bleed");
+    assert_eq!(vetoed.level_id, LEVEL_1F.0);
+
+    // Case B: wrong-floor cold start (2F) far away horizontally, followed by
+    // true-floor (1F) fixes that must relocalize via streak instead of WrongFloor.
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    for k in 0..15 {
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: k * 100, pressure_hpa: p_1f });
+    }
+    let [bad_lon, bad_lat] = to_lon_lat(&pkg, 110.0, 20.0);
+    let bad_cold = RadioObservation {
+        timestamp_ms: 1_500,
+        lon: bad_lon,
+        lat: bad_lat,
+        level_id: Some(LEVEL_2F.0.into()),
+        heading_deg: None,
+        accuracy_m: 2.0,
+        source: RadioSource::BleBeacon,
+    };
+    assert_eq!(engine.on_radio(&mask, &bad_cold).unwrap().level_id, LEVEL_2F.0);
+
+    let mut t = 1_500i64;
+    for k in 0..4 {
+        for _ in 0..10 {
+            t += 100;
+            engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+        }
+        let good = RadioObservation {
+            timestamp_ms: t,
+            lon,
+            lat,
+            level_id: Some(LEVEL_1F.0.into()),
+            heading_deg: None,
+            accuracy_m: 2.0,
+            source: RadioSource::BleBeacon,
+        };
+        let out = engine.on_radio(&mask, &good).unwrap();
+        let expected = if k < 3 { RadioVerdict::Outlier } else { RadioVerdict::Relocalized };
+        assert_eq!(out.radio.unwrap().verdict, expected, "Case B fix {k}");
+    }
+    let recovered = engine.estimate().unwrap();
+    assert_eq!(engine.locked_floor(), Some(f1), "Case B: must recover locked floor to 1F");
+    assert_eq!(recovered.level_id, LEVEL_1F.0);
+    let alt = recovered.baro.and_then(|b| b.altitude_m).expect("Case B: re-calibrated baro altitude");
+    assert!((alt - z_1f).abs() < 0.2, "Case B: baro_ref must re-calibrate to 1F ({z_1f}), got {alt}");
+}
+
+/// Stair climb with NO barometer at all must still commit cleanly via PDR steps
+/// (`floor_switch_ticks_no_baro`), while holding the old lock mid-flight (`F-1`).
+#[test]
+fn stair_commit_without_barometer() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let b1f = sim::group_of(&pkg, sim::node(&pkg, corridor_a(B1F, 0)));
+    let f1 = sim::group_of(&pkg, sim::node(&pkg, corridor_a(F1, 0)));
+
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    // Pin at the stair foot with NO barometer samples ever fed to the engine.
+    let foot = sim::node(&pkg, landing(B1F, STAIRS_B1_1F));
+    engine.pin_node(&mask, foot, 1_000);
+    assert_eq!(engine.locked_floor(), Some(b1f));
+    assert!(engine.estimate().unwrap().baro.is_none());
+
+    // Walk due north (0°) up STAIRS_B1_1F (y=5 -> 15, z=-5.5 -> 0.0, wlen ~10 m)
+    // then north to corridor_b(1F, 9) (y=15 -> 20) and east (90°) along 1F.
+    let mut t = 1_000i64;
+    for _ in 0..8 {
+        t += 500;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 15.0));
+    }
+    // Halfway up the flight (~5.6 m): settled-mass floor lock must still hold B1F.
+    assert_eq!(engine.locked_floor(), Some(b1f), "must not commit early while mid-stairs");
+
+    // Finish climbing onto 1F landing and walk onto 1F corridor B.
+    for _ in 0..16 {
+        t += 500;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 15.0));
+    }
+    for _ in 0..12 {
+        t += 500;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 90.0, 15.0));
+    }
+    assert_eq!(engine.locked_floor(), Some(f1), "must commit 1F without a barometer");
+    assert_eq!(engine.estimate().unwrap().level_id, LEVEL_1F.0);
+    assert_eq!(engine.stats().floor_switches, 1);
+}
+
+/// Zero-step elevator ride must still branch and commit under `F-1`
+/// climb-needs-steps gating (`Motion::Ride` does not require PDR steps).
+#[test]
+fn zero_step_elevator_ride_commits_under_climb_needs_steps() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let f1 = sim::group_of(&pkg, sim::node(&pkg, corridor_a(F1, 0)));
+    for seed in 1..=4u64 {
+        let mut b = ScenarioBuilder::new(&pkg, SimConfig { seed, ..SimConfig::default() }, sim::node(&pkg, landing(B2F, EV_MAIN)));
+        b.wait(5_000);
+        b.ride_id(landing(F1, EV_MAIN), ConnectorKind::Elevator);
+        b.wait(12_000);
+        let scenario = b.finish();
+        assert!(!scenario.events.iter().any(|ev| matches!(ev, SimEvent::Step(_))), "scenario must contain zero PDR steps");
+        let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+        let m = replay(&mut engine, &mask, &scenario, 500, |w| w(), |_, _| {});
+        assert_eq!(m.false_floor_jumps, 0, "seed {seed}: {:?}", m.floor_trace);
+        assert_eq!(m.missed_transitions, 0, "seed {seed}: {:?}", m.floor_trace);
+        assert_eq!(engine.locked_floor(), Some(f1), "seed {seed}: zero-step elevator failed to commit 1F");
+        assert_eq!(m.floor_trace.iter().map(|&(_, g)| g).collect::<Vec<_>>(), vec![f1], "seed {seed}: {:?}", m.floor_trace);
+    }
+}
+
+/// When `heading_accuracy_deg = 180` ("no idea"), `Hmm::step` must impose zero
+/// backwards-steering penalty (and fade smoothly between 90° and 180°).
+#[test]
+fn heading_accuracy_180_has_zero_backwards_steering_penalty() {
+    let mut g = GraphAuthor::new();
+    // 12 m segments = exact multiple of merge_m (0.75 m), so both directions
+    // experience identical bucket boundaries.
+    g.node(1, -12.0, 0.0, ("level-1f", 0.0), "walk");
+    g.node(2, 0.0, 0.0, ("level-1f", 0.0), "walk");
+    g.node(3, 12.0, 0.0, ("level-1f", 0.0), "walk");
+    g.edge(1, 2, json!({ "width_m": 3.0, "indoor": true }));
+    g.edge(2, 3, json!({ "width_m": 3.0, "indoor": true }));
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-heading-fade",
+            "name": { "ja": "模擬方位", "en": "Simulated Heading" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": [{ "level_id": "level-1f", "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": 0.0, "glb_path": "3d/0.glb" }],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic heading fade fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/0.glb".into(), fake_glb(64, 0))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let graph = pkg.graph();
+    let topo = Topology::build(graph, pkg.levels());
+    let mask = GraphOverlayMask::new(graph);
+    let mut gate = EdgeGate::default();
+    gate.sync(graph, &mask);
+    let c = Ctx { graph, topo: &topo, gate: &gate };
+    let center = graph.node_index(2).unwrap();
+
+    let backward_log_ratio = |acc_deg: f32| -> f32 {
+        let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
+        assert!(hmm.reset_to(c, &[(center, 0.0)]));
+        // Reported heading = 90° (east). Compare total posterior mass east (+x) vs west (-x).
+        hmm.step(c, 0.7, 90.0, acc_deg);
+        let mass_east: f32 = hmm.hypotheses().iter().filter(|h| c.pos(h.edge, h.t)[0] > 0.2).map(|h| h.logw.exp()).sum();
+        let mass_west: f32 = hmm.hypotheses().iter().filter(|h| c.pos(h.edge, h.t)[0] < -0.2).map(|h| h.logw.exp()).sum();
+        assert!(mass_east > 0.0 && mass_west > 0.0, "acc={acc_deg}: east={mass_east}, west={mass_west}");
+        (mass_east / mass_west).ln()
+    };
+
+    let gap_180 = backward_log_ratio(180.0);
+    assert!(gap_180.abs() < 1e-5, "heading_accuracy_deg=180 must have zero backwards penalty, got {gap_180}");
+    let gap_nan = backward_log_ratio(f32::NAN);
+    assert!(gap_nan.abs() < 1e-5, "heading_accuracy_deg=NaN must have zero backwards penalty, got {gap_nan}");
+    let gap_135 = backward_log_ratio(135.0);
+    let gap_90 = backward_log_ratio(90.0);
+    assert!(gap_135 > 0.0 && gap_135 < gap_90, "expected 0 < gap_135 ({gap_135}) < gap_90 ({gap_90})");
+}
+
+/// Rejected/dropped sensor inputs returned after a relocalization must clear
+/// `relocated` so callers never trigger a second fade-in.
+#[test]
+fn rejected_inputs_clear_stale_relocated_flag() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let z = pkg.graph().node_xyz(sim::node(&pkg, corridor_a(F1, 1)))[2];
+    let p = pressure_at_height(1_008.0, z);
+    engine.scan_anchor(&mask, &format!("node:{}", corridor_a(F1, 1)), 0, Some(p)).unwrap();
+    let [lon, lat] = to_lon_lat(&pkg, 110.0, 20.0);
+    let mut reloc = None;
+    for k in 0..4i64 {
+        let fix = RadioObservation {
+            timestamp_ms: 1_000 + k * 1_000,
+            lon,
+            lat,
+            level_id: Some(LEVEL_1F.0.into()),
+            heading_deg: None,
+            accuracy_m: 2.0,
+            source: RadioSource::WifiRtt,
+        };
+        reloc = engine.on_radio(&mask, &fix);
+    }
+    assert!(reloc.unwrap().relocated, "4th outlier must emit relocated=true");
+
+    // Subsequent rejected inputs return the cached estimate with `relocated = false`.
+    let bad_baro = engine.on_barometer(&mask, BaroSample { timestamp_ms: 5_000, pressure_hpa: -1.0 }).unwrap();
+    assert!(!bad_baro.relocated, "rejected baro must not re-emit relocated=true");
+    let ooo_baro = engine.on_barometer(&mask, BaroSample { timestamp_ms: 100, pressure_hpa: p }).unwrap();
+    assert!(!ooo_baro.relocated, "out-of-order baro must not re-emit relocated=true");
+    let bad_step = engine.on_step(&mask, PdrStep::simple(5_100, 0.0, 90.0, 20.0)).unwrap();
+    assert!(!bad_step.relocated, "rejected step must not re-emit relocated=true");
+    let bad_radio = engine
+        .on_radio(
+            &mask,
+            &RadioObservation {
+                timestamp_ms: 5_200,
+                lon,
+                lat,
+                level_id: Some(LEVEL_1F.0.into()),
+                heading_deg: None,
+                accuracy_m: -1.0,
+                source: RadioSource::WifiRtt,
+            },
+        )
+        .unwrap();
+    assert!(!bad_radio.relocated, "rejected radio must not re-emit relocated=true");
 }
