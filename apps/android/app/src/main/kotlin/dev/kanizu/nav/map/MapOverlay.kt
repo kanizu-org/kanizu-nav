@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -33,7 +34,9 @@ import kotlin.math.min
 @Composable
 fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier: Modifier = Modifier) {
     val measurer = rememberTextMeasurer(cacheSize = 256)
-    val layouts = remember(catalog, lang) { HashMap<Int, Pair<TextLayoutResult, TextLayoutResult?>>() }
+    // Map labels follow the font scale, but no further than half again their size: the map stays legible.
+    val scale = LocalDensity.current.fontScale.coerceAtMost(MAX_LABEL_SCALE)
+    val layouts = remember(catalog, lang, scale) { HashMap<Int, Pair<TextLayoutResult, TextLayoutResult?>>() }
     Canvas(modifier) {
         frame ?: return@Canvas
         // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
@@ -43,7 +46,7 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
             val info = catalog.getOrNull(label.labelId) ?: continue
             val text = info.name?.get(lang)?.takeIf { it.isNotBlank() } ?: continue
             val (fill, halo) = layouts.getOrPut(label.labelId * 4 + (if (label.selected) 1 else 0) + (if (label.floorTag) 2 else 0)) {
-                val style = styleFor(label)
+                val style = styleFor(label, scale / fontScale)
                 if (label.floorTag) {
                     measurer.measure(text, style.copy(color = SnColor.onAccent)) to null
                 } else {
@@ -94,12 +97,15 @@ internal fun boxNearPoint(cx: Float, cy: Float, halfW: Float, halfH: Float, px: 
 
 private val HALO = listOf(-1f to -1f, 0f to -1f, 1f to -1f, -1f to 0f, 1f to 0f, -1f to 1f, 0f to 1f, 1f to 1f)
 
-private fun styleFor(label: MapFrame.LabelAnchor): TextStyle = when {
-    label.floorTag -> TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold)
-    label.selected -> TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold)
-    label.tier == 0 -> TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold)
-    label.tier == 1 -> TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium)
-    else -> TextStyle(fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+private const val MAX_LABEL_SCALE = 1.5f
+
+/** [capped] is what is left of the font scale after the cap: 1 up to a scale of 1.5, less above it. */
+private fun styleFor(label: MapFrame.LabelAnchor, capped: Float): TextStyle = when {
+    label.floorTag -> TextStyle(fontSize = 12.sp * capped, fontWeight = FontWeight.Bold)
+    label.selected -> TextStyle(fontSize = 13.sp * capped, fontWeight = FontWeight.Bold)
+    label.tier == 0 -> TextStyle(fontSize = 13.sp * capped, fontWeight = FontWeight.Bold)
+    label.tier == 1 -> TextStyle(fontSize = 12.sp * capped, fontWeight = FontWeight.Medium)
+    else -> TextStyle(fontSize = 11.5.sp * capped, fontWeight = FontWeight.Medium)
 }
 
 /** The you-are-here puck: accuracy disc, white ring, route-blue dot, and a heading cone when there is one. */

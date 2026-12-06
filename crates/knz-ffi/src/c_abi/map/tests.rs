@@ -443,6 +443,24 @@ fn non_finite_gestures_viewports_and_time_steps_change_nothing() {
 }
 
 #[test]
+fn only_a_new_size_resizes_the_swapchain() {
+    // A sheet sends padding every frame it moves; a swapchain reconfigure per frame is a dropped frame.
+    let host = Host::open_without_viewport();
+    let map = || unsafe { &*host.map }.lock();
+    host.set_viewport(&viewport(1170, 2532, 3.0));
+    let resized = map().resize_calls;
+    for pad_bottom_pt in [120.0, 120.002, 422.0, 0.0] {
+        host.set_viewport(&KnzViewport { pad_bottom_pt, pad_top_pt: 47.0, ..viewport(1170, 2532, 3.0) });
+        assert_eq!(map().scene().viewport().pad_bottom_pt, pad_bottom_pt, "the padding is adopted all the same");
+    }
+    assert_eq!(map().resize_calls, resized, "padding alone resizes nothing");
+    host.set_viewport(&viewport(1170, 2400, 3.0));
+    assert_eq!(map().resize_calls, resized + 1, "a new height does");
+    host.set_viewport(&viewport(2532, 2400, 3.0));
+    assert_eq!(map().resize_calls, resized + 2, "and a new width");
+}
+
+#[test]
 fn labels_framing_and_taps_are_the_same_in_points_at_any_density() {
     let (one, three) = (Host::open(), Host::open_without_viewport());
     three.set_viewport(&viewport(1170, 2532, 3.0));

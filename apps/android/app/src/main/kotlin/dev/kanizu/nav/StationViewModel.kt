@@ -72,6 +72,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         mapHost.onError = { _error.value = it.message }
+        mapHost.onViewportChanged = { _controller.value?.onViewportChanged() }
         viewModelScope.launch {
             val entries = withContext(Dispatchers.IO) { Packages.list(getApplication()) }
             _packages.value = entries
