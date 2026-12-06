@@ -1,0 +1,846 @@
+//! The 2D plan: a storey drawn flat from the package's IMDF, in Kanizu's look.
+//!
+//! In plan view a storey is not its 3D model seen from above but its IMDF
+//! features painted as Kanizu paints them: flat fills by area, then 1 pt
+//! hairlines, unlit (`crates/kanizu/src/map/paint.rs`, `style.rs`, `dev`).
+//!
+//! | Order | Feature | Fill | Outline |
+//! |---|---|---|---|
+//! | 0 | venue | `venue` | `venue_line` |
+//! | 1 | building, footprint | `building` | `shell_line` |
+//! | 2 | level | `level` | `shell_line` |
+//! | 3 | section, facility | `section` | `area_line` |
+//! | 4 | unit | its [`Area`] | `area_line` |
+//! | 5 | fixture, kiosk | `fixture` | `shell_line` |
+//! | 7 | detail | — | `detail_line` |
+//! | 8 | opening | — | `opening_line` |
+//!
+//! Every fill is painted before every outline, each by order. A unit's area
+//! comes from its category ([`Area::of`]); a walkway or platform whose
+//! routing-graph nodes lie mostly in a paid fare zone is drawn paid
+//! ([`UnitZones`]).
+//!
+//! The GeoJSON is scanned, not parsed into a document ([`json`]): a scan
+//! keeps the features of the levels it is asked for and skips the rest.
+//! Polygons are triangulated by ear clipping ([`triangulate`]); outlines
+//! are segments the renderer widens to a constant width on screen.
+
+mod earcut;
+pub mod json;
+
+use std::collections::HashMap;
+
+use bytemuck::{Pod, Zeroable};
+use knz_core::geo::EnuProjector;
+use knz_core::package::LoadedPackage;
+use knz_core::routing::graph::{Graph, UNPAID_ZONE};
+
+pub use earcut::triangulate;
+
+use crate::assets::{FloorAsset, SceneAssets};
+use crate::error::SceneError;
+use crate::math::{vec3, Aabb};
+use crate::palette::{PlanPalette, Srgb};
+use crate::theme::Theme;
+use json::{parse_geometry, scan_features, FeatureRef, JsonError, Shape, ShapeKind};
+
+/// What a unit is drawn as: the area-colour table's areas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Area {
+    /// Outside the gates.
+    Free,
+    /// Inside the gates.
+    Paid,
+    /// A paid area inside the paid area: an express line's own gates.
+    ExpressPaid,
+    /// Shops, restrooms, ticket offices, clinics.
+    Facilities,
+    /// Waiting rooms, offices, lifts, back of house.
+    Restricted,
+    StairsEscalators,
+    /// Roads and parking.
+    Road,
+    /// A category the table does not list.
+    Other,
+}
+
+impl Area {
+    pub const ALL: [Area; 8] = [Area::Free, Area::Paid, Area::ExpressPaid, Area::Facilities, Area::Restricted, Area::StairsEscalators, Area::Road, Area::Other];
+
+    /// The area of a unit category, by the part before its first `.` (so
+    /// every `restroom.*` is a restroom), ignoring ASCII case. Kanizu's
+    /// `Area::of`, `crates/kanizu/src/map/style.rs`.
+    pub fn of(category: &str) -> Area {
+        Area::listed(category).unwrap_or(Area::Other)
+    }
+
+    /// The area the table lists `category` under, or `None`.
+    pub fn listed(category: &str) -> Option<Area> {
+        let lower = category.trim().to_ascii_lowercase();
+        let base = lower.split('.').next().unwrap_or(&lower);
+        Some(match base {
+            "walkway" | "ramp" | "footbridge" => Area::Free,
+            "road" | "parking" => Area::Road,
+            "platform" | "walkway_sta" | "ramp_sta" => Area::Paid,
+            "restroom"
+            | "accessible restroom"
+            | "theater"
+            | "retail"
+            | "store"
+            | "store_sta"
+            | "publicfacility"
+            | "tickets"
+            | "ticket office"
+            | "atm"
+            | "clinic"
+            | "pharmacy"
+            | "information"
+            | "firstaid"
+            | "foodservice" => Area::Facilities,
+            "elevator" | "auditorium" | "information desk" | "mothersroom" | "nonpublic" | "smokingarea" | "unenclosedarea" | "unspecified" | "waitingroom"
+            | "office" | "room" => Area::Restricted,
+            "stairs" | "escalator" | "movingwalkway" | "opentobelow" => Area::StairsEscalators,
+            _ => return None,
+        })
+    }
+
+    /// Circulation space: the areas a fare zone can turn paid.
+    fn is_concourse(self) -> bool {
+        matches!(self, Area::Free | Area::Paid)
+    }
+}
+
+/// One colour of the plan: an index into [`ink_table`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum Ink {
+    Free,
+    Paid,
+    ExpressPaid,
+    Facilities,
+    Restricted,
+    StairsEscalators,
+    Road,
+    Other,
+    Venue,
+    Building,
+    Level,
+    Section,
+    Fixture,
+    VenueLine,
+    ShellLine,
+    AreaLine,
+    DetailLine,
+    OpeningLine,
+}
+
+/// Entries of [`ink_table`]: every [`Ink`], then unused room.
+pub const INK_SLOTS: usize = 32;
+
+impl Ink {
+    pub const ALL: [Ink; 18] = [
+        Ink::Free,
+        Ink::Paid,
+        Ink::ExpressPaid,
+        Ink::Facilities,
+        Ink::Restricted,
+        Ink::StairsEscalators,
+        Ink::Road,
+        Ink::Other,
+        Ink::Venue,
+        Ink::Building,
+        Ink::Level,
+        Ink::Section,
+        Ink::Fixture,
+        Ink::VenueLine,
+        Ink::ShellLine,
+        Ink::AreaLine,
+        Ink::DetailLine,
+        Ink::OpeningLine,
+    ];
+
+    pub fn of_area(area: Area) -> Ink {
+        match area {
+            Area::Free => Ink::Free,
+            Area::Paid => Ink::Paid,
+            Area::ExpressPaid => Ink::ExpressPaid,
+            Area::Facilities => Ink::Facilities,
+            Area::Restricted => Ink::Restricted,
+            Area::StairsEscalators => Ink::StairsEscalators,
+            Area::Road => Ink::Road,
+            Area::Other => Ink::Other,
+        }
+    }
+
+    pub fn color(self, p: &PlanPalette) -> Srgb {
+        match self {
+            Ink::Free => p.free,
+            Ink::Paid => p.paid,
+            Ink::ExpressPaid => p.express_paid,
+            Ink::Facilities => p.facilities,
+            Ink::Restricted => p.restricted,
+            Ink::StairsEscalators => p.stairs_escalators,
+            Ink::Road => p.road,
+            Ink::Other => p.other,
+            Ink::Venue => p.venue,
+            Ink::Building => p.building,
+            Ink::Level => p.level,
+            Ink::Section => p.section,
+            Ink::Fixture => p.fixture,
+            Ink::VenueLine => p.venue_line,
+            Ink::ShellLine => p.shell_line,
+            Ink::AreaLine => p.area_line,
+            Ink::DetailLine => p.detail_line,
+            Ink::OpeningLine => p.opening_line,
+        }
+    }
+}
+
+/// Linear RGBA of every [`Ink`], indexed by `Ink as usize`: what the
+/// renderer looks a plan vertex's colour up in.
+pub fn ink_table(palette: &PlanPalette) -> [[f32; 4]; INK_SLOTS] {
+    let mut table = [[0.0; 4]; INK_SLOTS];
+    for ink in Ink::ALL {
+        let [r, g, b] = ink.color(palette).linear();
+        table[ink as usize] = [r, g, b, 1.0];
+    }
+    table
+}
+
+/// A plan vertex carries no unit: it is not part of one.
+pub const NO_UNIT: u16 = u16::MAX;
+
+/// One corner of a plan fill: 12 bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct PlanVertex {
+    /// World `(x, z)`: `(east, -north)` in metres.
+    pub position: [f32; 2],
+    pub ink: u16,
+    /// Index into [`FloorPlan::units`], or [`NO_UNIT`].
+    pub unit: u16,
+}
+
+pub const PLAN_VERTEX_STRIDE: usize = std::mem::size_of::<PlanVertex>();
+
+/// One outline segment: 20 bytes. The renderer draws it as a quad of two
+/// triangles, [`Theme::plan_outline_pt`](crate::Theme::plan_outline_pt)
+/// wide on screen and lengthened by half that at each end so corners close.
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+#[repr(C)]
+pub struct PlanSegment {
+    /// World `(x, z)` of each end.
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    pub ink: u16,
+    pub pad: u16,
+}
+
+pub const PLAN_SEGMENT_STRIDE: usize = std::mem::size_of::<PlanSegment>();
+
+impl PlanVertex {
+    pub fn as_bytes(vertices: &[Self]) -> &[u8] {
+        bytemuck::cast_slice(vertices)
+    }
+}
+
+impl PlanSegment {
+    pub fn as_bytes(segments: &[Self]) -> &[u8] {
+        bytemuck::cast_slice(segments)
+    }
+}
+
+/// The flat geometry of one storey (or of the shell under every storey),
+/// at `y = 0`: the renderer lifts it to the storey's slab.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FloorPlan {
+    /// Fill corners, in paint order.
+    pub vertices: Vec<PlanVertex>,
+    /// Fill triangles, three per triangle, in paint order.
+    pub indices: Vec<u32>,
+    /// Outlines, in paint order, all after every fill.
+    pub segments: Vec<PlanSegment>,
+    /// Ids of the units drawn, indexed by [`PlanVertex::unit`].
+    pub units: Vec<Box<str>>,
+    /// World bounds, `y = 0`.
+    pub bounds: Aabb,
+}
+
+impl FloorPlan {
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty() && self.segments.is_empty()
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3 + 2 * self.segments.len()
+    }
+
+    /// Bytes a renderer uploads: fill vertices, fill indices and segments.
+    pub fn gpu_bytes(&self) -> usize {
+        self.vertices.len() * PLAN_VERTEX_STRIDE + self.indices.len() * 4 + self.segments.len() * PLAN_SEGMENT_STRIDE
+    }
+
+    pub fn index_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.indices)
+    }
+
+    /// The plan's index of unit `unit_id`, as its vertices carry it.
+    pub fn unit_index(&self, unit_id: &str) -> Option<u16> {
+        self.units.iter().position(|u| &**u == unit_id).map(|i| i as u16)
+    }
+
+    /// FNV-1a over the geometry (positions to the centimetre), for pinning
+    /// what a package builds.
+    pub fn geometry_hash(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut eat = |bytes: &[u8]| {
+            for &b in bytes {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        // Positions to the centimetre, so the last bit of a float never moves it.
+        let cm = |x: f32| ((x * 100.0).round() as i32).to_le_bytes();
+        for v in &self.vertices {
+            v.position.iter().for_each(|&c| eat(&cm(c)));
+            eat(&v.ink.to_le_bytes());
+            eat(&v.unit.to_le_bytes());
+        }
+        eat(self.index_bytes());
+        for s in &self.segments {
+            s.a.iter().chain(&s.b).for_each(|&c| eat(&cm(c)));
+            eat(&s.ink.to_le_bytes());
+        }
+        for unit in &self.units {
+            eat(unit.as_bytes());
+        }
+        h
+    }
+}
+
+/// What one frame draws of the plans: the storeys drawn flat, in plan view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanFrame {
+    /// World `y` the [shell](PlanSet::shell) is drawn at: the active storey's.
+    pub shell_y: f32,
+    /// The storeys drawn from their plans, bottom-up. Their meshes, the
+    /// circulation and the props are not drawn.
+    pub floors: Vec<PlanDraw>,
+    /// Linear RGBA of every [`Ink`] in this frame's theme.
+    pub inks: [[f32; 4]; INK_SLOTS],
+    /// Width of every outline, in logical points.
+    pub outline_pt: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanDraw {
+    /// Index into [`PlanSet::floors`].
+    pub floor: usize,
+    /// World `y` of the storey's slab.
+    pub y: f32,
+    /// The unit drawn selected, as [`PlanVertex::unit`] numbers it, or [`NO_UNIT`].
+    pub highlight_unit: u16,
+}
+
+impl PlanFrame {
+    /// The plan frame of a scene in plan view: every storey `shown` that has a
+    /// plan, each at `y_of(floor)`, with the selected unit `(floor, feature)`
+    /// of the floor meshes' feature tables highlighted. `None` when no storey
+    /// on show has a plan.
+    pub(crate) fn of(
+        assets: &SceneAssets,
+        theme: &Theme,
+        shown: impl Fn(usize) -> bool,
+        y_of: impl Fn(usize) -> f32,
+        selected: Option<(usize, u32)>,
+        active: usize,
+    ) -> Option<Self> {
+        let floors: Vec<PlanDraw> = (0..assets.floors.len())
+            .filter(|&floor| shown(floor))
+            .filter_map(|floor| {
+                let plan = assets.plans.floor(floor)?;
+                let highlight_unit = selected
+                    .filter(|&(f, _)| f == floor)
+                    .and_then(|(_, feature)| assets.floors[floor].features.id(feature))
+                    .and_then(|id| plan.unit_index(id))
+                    .unwrap_or(NO_UNIT);
+                Some(PlanDraw { floor, y: y_of(floor), highlight_unit })
+            })
+            .collect();
+        if floors.is_empty() {
+            return None;
+        }
+        Some(Self { shell_y: y_of(active), floors, inks: ink_table(&theme.plan), outline_pt: theme.plan_outline_pt })
+    }
+}
+
+/// The plans of a package's storeys.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlanSet {
+    /// Parallel to [`SceneAssets::floors`](crate::SceneAssets::floors); an
+    /// empty plan where the package has no IMDF for the storey.
+    pub floors: Vec<FloorPlan>,
+    /// What lies under every storey: the venue, and the buildings and
+    /// footprints that are not tied to one storey.
+    pub shell: FloorPlan,
+}
+
+impl PlanSet {
+    /// The plan of storey `floor`, if the package draws it.
+    pub fn floor(&self, floor: usize) -> Option<&FloorPlan> {
+        self.floors.get(floor).filter(|p| !p.is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.floors.iter().all(FloorPlan::is_empty)
+    }
+
+    /// Builds the plan of every storey in `floors` (each the union of its
+    /// member levels) in one scan of each IMDF file. A package without
+    /// IMDF builds an empty set.
+    pub fn from_package(pkg: &LoadedPackage, floors: &[FloorAsset]) -> Result<Self, SceneError> {
+        let levels = pkg.levels();
+        let mut slots = HashMap::new();
+        let mut ordinals = HashMap::new();
+        for (f, floor) in floors.iter().enumerate() {
+            for &level in &floor.levels {
+                let level = levels.get(level);
+                slots.insert(level.level_id.as_str(), (f, level.z_m));
+            }
+            ordinals.entry(floor.ordinal).or_insert_with(Vec::new).push(f);
+        }
+        let mut builders: Vec<Builder> = floors.iter().map(|_| Builder::default()).collect();
+        let mut shell = Builder::default();
+        let mut scan = Scan::new(pkg);
+        scan.levels(&mut |id| slots.get(id).copied(), &mut builders)?;
+        scan.shell(
+            &mut shell,
+            |ordinal| match ordinal {
+                Some(o) => ordinals.get(&(o as i32)).map_or(&[][..], |f| &f[..]),
+                None => &[],
+            },
+            &mut builders,
+        )?;
+        let floors: Vec<FloorPlan> = builders.into_iter().map(Builder::finish).collect();
+        // A storey with neither a level polygon nor a unit is not drawn from IMDF.
+        let floors = floors.into_iter().map(|p| if p.indices.is_empty() { FloorPlan::default() } else { p }).collect();
+        Ok(Self { floors, shell: shell.finish() })
+    }
+}
+
+/// The plan of the one level `level_id`: its level polygon, units,
+/// sections, fixtures, details and openings, without the shell. The scan
+/// keeps that level's features and skips every other level's. An unknown
+/// level, or a package without IMDF, builds an empty plan.
+pub fn build_level_plan(pkg: &LoadedPackage, level_id: &str) -> Result<FloorPlan, SceneError> {
+    let Some(level) = pkg.levels().index_of(level_id) else { return Ok(FloorPlan::default()) };
+    let z = pkg.levels().get(level).z_m;
+    let mut builders = [Builder::default()];
+    Scan::new(pkg).levels(&mut |id| (id == level_id).then_some((0, z)), &mut builders)?;
+    let [builder] = builders;
+    Ok(builder.finish())
+}
+
+/// The fare-zone area of every unit the routing graph walks through.
+///
+/// A unit whose graph nodes lie mostly in paid fare zones is paid: express
+/// paid when most of those are zones named `express…` (any case), paid
+/// otherwise. A package with no fare zones, a unit no node names, and a
+/// unit mostly outside the gates keep the area of their category, so a zone
+/// only ever turns a concourse paid.
+#[derive(Debug, Clone, Default)]
+pub struct UnitZones {
+    paid: HashMap<Box<str>, Area>,
+}
+
+impl UnitZones {
+    pub fn from_graph(graph: &Graph) -> Self {
+        let zones = graph.zones();
+        if zones.len() <= 1 {
+            return Self::default();
+        }
+        let express: Vec<bool> = zones.iter().map(|z| z.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("express"))).collect();
+        let nodes = (0..graph.node_count() as u32).filter_map(|n| {
+            let zone = graph.node_zone(n);
+            let kind = if zone == UNPAID_ZONE {
+                Area::Free
+            } else if express[zone as usize] {
+                Area::ExpressPaid
+            } else {
+                Area::Paid
+            };
+            Some((graph.node_unit_id(n)?, kind))
+        });
+        Self::from_nodes(nodes)
+    }
+
+    /// From `(unit id, zone area of one of its nodes)` pairs.
+    pub fn from_nodes<'a>(nodes: impl Iterator<Item = (&'a str, Area)>) -> Self {
+        let mut counts: HashMap<&str, [u32; 3]> = HashMap::new();
+        for (unit, area) in nodes {
+            let slot = match area {
+                Area::Paid => 1,
+                Area::ExpressPaid => 2,
+                _ => 0,
+            };
+            counts.entry(unit).or_default()[slot] += 1;
+        }
+        let paid = counts
+            .into_iter()
+            .filter_map(|(unit, [free, paid, express])| {
+                let area = if free > paid + express {
+                    return None;
+                } else if express > paid {
+                    Area::ExpressPaid
+                } else {
+                    Area::Paid
+                };
+                Some((Box::from(unit), area))
+            })
+            .collect();
+        Self { paid }
+    }
+
+    /// The area a unit of `category` is drawn as.
+    pub fn area(&self, unit_id: Option<&str>, category: &str) -> Area {
+        let area = Area::of(category);
+        match unit_id.and_then(|id| self.paid.get(id)) {
+            Some(&zone) if area.is_concourse() => zone,
+            _ => area,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paid.is_empty()
+    }
+}
+
+/// Paint orders, as Kanizu's style table numbers them.
+const ORDERS: usize = 9;
+const ORDER_VENUE: usize = 0;
+const ORDER_BUILDING: usize = 1;
+const ORDER_LEVEL: usize = 2;
+const ORDER_SECTION: usize = 3;
+const ORDER_UNIT: usize = 4;
+const ORDER_FIXTURE: usize = 5;
+const ORDER_DETAIL: usize = 7;
+const ORDER_OPENING: usize = 8;
+
+/// One plan under construction: fills and outlines bucketed by paint order.
+#[derive(Default)]
+struct Builder {
+    fills: [(Vec<PlanVertex>, Vec<u32>); ORDERS],
+    lines: [Vec<PlanSegment>; ORDERS],
+    units: Vec<Box<str>>,
+    /// Scratch: one polygon's projected rings and its triangles.
+    ring: Vec<[f64; 2]>,
+    starts: Vec<usize>,
+    triangles: Vec<u32>,
+}
+
+/// How one kind of feature is painted.
+#[derive(Clone, Copy)]
+struct Paint {
+    order: usize,
+    fill: Option<Ink>,
+    line: Ink,
+}
+
+impl Builder {
+    /// Adds `shape` projected through `project`, which maps `[lon, lat]` to world `(x, z)`.
+    fn add(&mut self, shape: &Shape, paint: Paint, unit: u16, project: &dyn Fn([f64; 2]) -> [f64; 2]) {
+        let order = paint.order;
+        match shape.kind {
+            ShapeKind::None => {}
+            ShapeKind::Lines => {
+                for k in 0..shape.parts.len() {
+                    let points: Vec<[f64; 2]> = shape.part(k).iter().map(|&p| project(p)).collect();
+                    for pair in points.windows(2) {
+                        segment(&mut self.lines[order], pair[0], pair[1], paint.line);
+                    }
+                }
+            }
+            ShapeKind::Polygons => {
+                for polygon in 0..shape.polygons.len() {
+                    self.ring.clear();
+                    self.starts.clear();
+                    for part in shape.polygon(polygon) {
+                        let points = shape.part(part);
+                        // GeoJSON closes a ring by repeating its first point.
+                        let open = match points {
+                            [first, .., last] if first == last => &points[..points.len() - 1],
+                            _ => points,
+                        };
+                        if open.is_empty() {
+                            // Without its outline a polygon has nothing to hold its holes.
+                            if part == shape.polygon(polygon).start {
+                                break;
+                            }
+                            continue;
+                        }
+                        let start = self.ring.len();
+                        self.starts.push(start);
+                        self.ring.extend(open.iter().map(|&p| project(p)));
+                        let ring = &self.ring[start..];
+                        for (k, &a) in ring.iter().enumerate() {
+                            segment(&mut self.lines[order], a, ring[(k + 1) % ring.len()], paint.line);
+                        }
+                    }
+                    let Some(ink) = paint.fill else { continue };
+                    self.triangles.clear();
+                    triangulate(&self.ring, &self.starts, &mut self.triangles);
+                    if self.triangles.is_empty() {
+                        continue;
+                    }
+                    let (vertices, indices) = &mut self.fills[order];
+                    let base = vertices.len() as u32;
+                    vertices.extend(self.ring.iter().map(|p| PlanVertex { position: [p[0] as f32, p[1] as f32], ink: ink as u16, unit }));
+                    indices.extend(self.triangles.iter().map(|&i| base + i));
+                }
+            }
+        }
+    }
+
+    /// The index the next unit's vertices carry.
+    fn unit(&mut self, id: Option<&str>) -> u16 {
+        match id {
+            Some(id) if self.units.len() < usize::from(NO_UNIT) => {
+                self.units.push(Box::from(id));
+                (self.units.len() - 1) as u16
+            }
+            _ => NO_UNIT,
+        }
+    }
+
+    fn finish(self) -> FloorPlan {
+        let mut plan = FloorPlan { units: self.units, bounds: Aabb::EMPTY, ..FloorPlan::default() };
+        for (vertices, indices) in self.fills {
+            let base = plan.vertices.len() as u32;
+            plan.indices.extend(indices.into_iter().map(|i| base + i));
+            plan.vertices.extend(vertices);
+        }
+        plan.segments = self.lines.into_iter().flatten().collect();
+        let corners = plan.vertices.iter().map(|v| v.position).chain(plan.segments.iter().flat_map(|s| [s.a, s.b]));
+        for [x, z] in corners {
+            plan.bounds.grow(vec3(x, 0.0, z));
+        }
+        plan
+    }
+}
+
+fn segment(out: &mut Vec<PlanSegment>, a: [f64; 2], b: [f64; 2], ink: Ink) {
+    if a != b {
+        out.push(PlanSegment { a: [a[0] as f32, a[1] as f32], b: [b[0] as f32, b[1] as f32], ink: ink as u16, pad: 0 });
+    }
+}
+
+/// Which builder a level's features go to, and the level's elevation.
+type LevelSlot<'s> = dyn FnMut(&str) -> Option<(usize, f64)> + 's;
+
+/// Which property names a feature's level.
+#[derive(Clone, Copy)]
+enum LevelKey {
+    /// The feature's own `id` (a level).
+    Id,
+    LevelId,
+}
+
+/// Reads a package's IMDF files, one at a time.
+struct Scan<'p> {
+    pkg: &'p LoadedPackage,
+    projector: EnuProjector,
+    dir: String,
+    shape: Shape,
+}
+
+impl From<JsonError> for SceneError {
+    fn from(e: JsonError) -> Self {
+        SceneError::Schema { entry: String::new(), message: e.to_string() }
+    }
+}
+
+impl SceneError {
+    /// A schema error of a scan, filed under the entry scanned.
+    fn in_entry(self, entry: &str) -> Self {
+        match self {
+            SceneError::Schema { message, .. } => SceneError::schema(entry, message),
+            other => other,
+        }
+    }
+}
+
+impl<'p> Scan<'p> {
+    fn new(pkg: &'p LoadedPackage) -> Self {
+        let manifest = pkg.manifest();
+        let dir = manifest.entries.imdf_manifest.as_deref().and_then(|m| m.rsplit_once('/')).map_or("imdf", |(dir, _)| dir).to_owned();
+        Self { pkg, projector: *pkg.projector(), dir, shape: Shape::default() }
+    }
+
+    /// The bytes of `imdf/<name>.geojson`, or `None` when the package has no such file.
+    fn file(&self, name: &str) -> Result<Option<std::borrow::Cow<'p, [u8]>>, SceneError> {
+        let path = format!("{}/{name}.geojson", self.dir);
+        if self.pkg.archive().get(&path).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(self.pkg.read_text_entry(&path)?))
+    }
+
+    /// Projects `[lon, lat]` at elevation `z` to world `(x, z)`.
+    fn projection(projector: EnuProjector, z: f64) -> impl Fn([f64; 2]) -> [f64; 2] {
+        move |[lon, lat]| {
+            let [east, north, _] = projector.to_enu(lon, lat, z);
+            [east, -north]
+        }
+    }
+
+    /// Scans `name`, adding each feature whose level `slot` maps to a builder.
+    fn level_file(
+        &mut self,
+        name: &str,
+        key: LevelKey,
+        paint: impl Fn(&FeatureRef<'_>, &UnitZones) -> Paint,
+        slot: &mut LevelSlot<'_>,
+        builders: &mut [Builder],
+    ) -> Result<(), SceneError> {
+        let Some(bytes) = self.file(name)? else { return Ok(()) };
+        let units = name == "unit";
+        let zones = if units { UnitZones::from_graph(self.pkg.graph()) } else { UnitZones::default() };
+        let (projector, shape) = (self.projector, &mut self.shape);
+        let entry = format!("{}/{name}.geojson", self.dir);
+        scan_features(&bytes, |feature| -> Result<(), SceneError> {
+            let level = match key {
+                LevelKey::Id => feature.id.as_deref(),
+                LevelKey::LevelId => feature.level_id.as_deref(),
+            };
+            let (Some((target, z)), Some(geometry)) = (level.and_then(&mut *slot), feature.geometry) else { return Ok(()) };
+            parse_geometry(geometry, shape)?;
+            let builder = &mut builders[target];
+            let unit = if units { builder.unit(feature.id.as_deref()) } else { NO_UNIT };
+            builder.add(shape, paint(&feature, &zones), unit, &Self::projection(projector, z));
+            Ok(())
+        })
+        .map_err(|e| e.in_entry(&entry))
+    }
+
+    /// Every per-level layer, into the builders `slot` names.
+    fn levels(&mut self, slot: &mut LevelSlot<'_>, builders: &mut [Builder]) -> Result<(), SceneError> {
+        let fixed = |order, fill, line| move |_: &FeatureRef<'_>, _: &UnitZones| Paint { order, fill, line };
+        // A level is its own feature: its id is the level id.
+        self.level_file("level", LevelKey::Id, fixed(ORDER_LEVEL, Some(Ink::Level), Ink::ShellLine), slot, builders)?;
+        for name in ["section", "facility"] {
+            self.level_file(name, LevelKey::LevelId, fixed(ORDER_SECTION, Some(Ink::Section), Ink::AreaLine), slot, builders)?;
+        }
+        let unit = |f: &FeatureRef<'_>, zones: &UnitZones| Paint {
+            order: ORDER_UNIT,
+            fill: Some(Ink::of_area(zones.area(f.id.as_deref(), f.category.as_deref().unwrap_or("")))),
+            line: Ink::AreaLine,
+        };
+        self.level_file("unit", LevelKey::LevelId, unit, slot, builders)?;
+        for name in ["fixture", "kiosk"] {
+            self.level_file(name, LevelKey::LevelId, fixed(ORDER_FIXTURE, Some(Ink::Fixture), Ink::ShellLine), slot, builders)?;
+        }
+        self.level_file("detail", LevelKey::LevelId, fixed(ORDER_DETAIL, None, Ink::DetailLine), slot, builders)?;
+        self.level_file("opening", LevelKey::LevelId, fixed(ORDER_OPENING, None, Ink::OpeningLine), slot, builders)
+    }
+
+    /// The venue, buildings and footprints. A footprint that names its
+    /// `ordinal` goes to the storeys of that ordinal; everything else to the shell.
+    fn shell<'o>(&mut self, shell: &mut Builder, storeys: impl Fn(Option<f64>) -> &'o [usize], floors: &mut [Builder]) -> Result<(), SceneError> {
+        let z = self.pkg.manifest().anchor.elev_m;
+        for (name, paint) in [
+            ("venue", Paint { order: ORDER_VENUE, fill: Some(Ink::Venue), line: Ink::VenueLine }),
+            ("building", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine }),
+            ("footprint", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine }),
+        ] {
+            let Some(bytes) = self.file(name)? else { continue };
+            let entry = format!("{}/{name}.geojson", self.dir);
+            let (project, shape) = (Self::projection(self.projector, z), &mut self.shape);
+            scan_features(&bytes, |feature| -> Result<(), SceneError> {
+                let Some(geometry) = feature.geometry else { return Ok(()) };
+                parse_geometry(geometry, shape)?;
+                let targets = if name == "footprint" { storeys(feature.ordinal) } else { &[] };
+                if targets.is_empty() && (name != "footprint" || feature.ordinal.is_none()) {
+                    shell.add(shape, paint, NO_UNIT, &project);
+                }
+                for &f in targets {
+                    floors[f].add(shape, paint, NO_UNIT, &project);
+                }
+                Ok(())
+            })
+            .map_err(|e| e.in_entry(&entry))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_polygon_with_an_empty_outline_draws_nothing_not_its_hole() {
+        let mut shape = Shape::default();
+        parse_geometry(br#"{"type":"Polygon","coordinates":[[],[[1,1],[2,1],[2,2],[1,2],[1,1]]]}"#, &mut shape).expect("parses");
+        let mut builder = Builder::default();
+        builder.add(&shape, Paint { order: ORDER_UNIT, fill: Some(Ink::Level), line: Ink::AreaLine }, NO_UNIT, &|p| p);
+        assert!(builder.lines.iter().all(Vec::is_empty));
+        assert!(builder.fills.iter().all(|(v, i)| v.is_empty() && i.is_empty()));
+    }
+
+    #[test]
+    fn categories_map_to_kanizu_areas() {
+        assert_eq!(Area::of("walkway"), Area::Free);
+        assert_eq!(Area::of("Platform"), Area::Paid);
+        assert_eq!(Area::of("restroom.female"), Area::Facilities);
+        assert_eq!(Area::of(" room "), Area::Restricted);
+        assert_eq!(Area::of("escalator"), Area::StairsEscalators);
+        assert_eq!(Area::of("parking"), Area::Road);
+        assert_eq!(Area::of("vegetation"), Area::Other);
+        assert_eq!(Area::listed("vegetation"), None);
+    }
+
+    #[test]
+    fn every_ink_has_its_own_slot_in_both_palettes() {
+        assert!(Ink::ALL.len() <= INK_SLOTS);
+        for (k, ink) in Ink::ALL.iter().enumerate() {
+            assert_eq!(*ink as usize, k);
+        }
+        let light = ink_table(&PlanPalette::LIGHT);
+        let dark = ink_table(&PlanPalette::DARK);
+        assert_eq!(light[Ink::AreaLine as usize][..3], Srgb(0x657678).linear());
+        assert_eq!(dark[Ink::AreaLine as usize][..3], Srgb(0x7f8c88).linear());
+        assert_eq!(light[Ink::ExpressPaid as usize][..3], Srgb(0xe5eff7).linear());
+        assert_eq!(dark[Ink::ExpressPaid as usize][..3], Srgb(0x212d36).linear());
+        assert_eq!(light[Ink::Free as usize], [1.0; 4]);
+        assert!(light.iter().zip(&dark).skip(Ink::ALL.len()).all(|(a, b)| *a == [0.0; 4] && *b == [0.0; 4]));
+    }
+
+    #[test]
+    fn zones_turn_a_concourse_paid_and_leave_everything_else_alone() {
+        let nodes = [
+            ("concourse", Area::Free),
+            ("concourse", Area::Free),
+            ("inside", Area::Paid),
+            ("inside", Area::Paid),
+            ("inside", Area::Free),
+            ("express", Area::ExpressPaid),
+            ("express", Area::ExpressPaid),
+            ("express", Area::Paid),
+            ("shop", Area::Paid),
+            ("edge", Area::Free),
+            ("edge", Area::Paid),
+        ];
+        let zones = UnitZones::from_nodes(nodes.into_iter());
+        assert_eq!(zones.area(Some("concourse"), "walkway"), Area::Free);
+        assert_eq!(zones.area(Some("inside"), "walkway"), Area::Paid);
+        assert_eq!(zones.area(Some("express"), "platform"), Area::ExpressPaid);
+        // A tie sits on the gate line: paid.
+        assert_eq!(zones.area(Some("edge"), "ramp"), Area::Paid);
+        // Only concourses take a zone's colour; a shop inside the gates stays a facility.
+        assert_eq!(zones.area(Some("shop"), "retail"), Area::Facilities);
+        // A zone never turns a paid platform free, and an unzoned unit keeps its category.
+        assert_eq!(zones.area(Some("concourse"), "platform"), Area::Paid);
+        assert_eq!(zones.area(Some("nowhere"), "walkway"), Area::Free);
+        assert_eq!(zones.area(None, "platform"), Area::Paid);
+        assert!(UnitZones::from_nodes(std::iter::empty()).is_empty());
+    }
+}

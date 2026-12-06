@@ -1,0 +1,131 @@
+// The 2D plan: flat IMDF fills and outlines of constant width on screen,
+// unlit, so every pixel is its ink exactly (Kanizu's map/paint.rs).
+//
+// `Globals` and `Draw` are the blocks of mesh.wgsl, member for member.
+// WebGL2-safe: uniform buffers only, no base vertex or first instance.
+
+struct Globals {
+    view_proj: mat4x4<f32>,
+    sun_dir: vec4<f32>,
+    sky_color: vec4<f32>,
+    ground_color: vec4<f32>,
+    eye: vec4<f32>,
+    // rgb = selection tint, w = tint strength.
+    highlight: vec4<f32>,
+    // rgb = backdrop, w = 1 when the target does not encode sRGB itself.
+    backdrop: vec4<f32>,
+    route_color: vec4<f32>,
+    route_done: vec4<f32>,
+    route_casing: vec4<f32>,
+    params: vec4<f32>,
+    pin_origin: vec4<f32>,
+    pin_destination: vec4<f32>,
+};
+
+struct Draw {
+    // Lifts the plan to its storey's slab.
+    model: mat4x4<f32>,
+    normal: mat4x4<f32>,
+    // x unused, y = outline width as a fraction of half the viewport's
+    // width, z = selected unit (or a value no unit reaches), w = the same
+    // width as a fraction of half the viewport's height.
+    params: vec4<f32>,
+};
+
+// Linear RGBA of every ink, indexed by `knz_scene::plan::Ink`.
+struct Inks {
+    colors: array<vec4<f32>, 32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(1) @binding(0) var<uniform> draw: Draw;
+@group(2) @binding(0) var<uniform> inks: Inks;
+
+struct FillIn {
+    // World (x, z).
+    @location(0) position: vec2<f32>,
+    // x = ink, y = unit.
+    @location(1) ink: vec2<u32>,
+};
+
+struct SegmentIn {
+    // World (x, z) of both ends.
+    @location(0) ends: vec4<f32>,
+    // x = ink.
+    @location(1) ink: vec2<u32>,
+};
+
+struct Varyings {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+};
+
+fn on_slab(xz: vec2<f32>) -> vec4<f32> {
+    return globals.view_proj * (draw.model * vec4<f32>(xz.x, 0.0, xz.y, 1.0));
+}
+
+@vertex
+fn vs_plan_fill(in: FillIn) -> Varyings {
+    var out: Varyings;
+    out.clip = on_slab(in.position);
+    var color = inks.colors[min(in.ink.x, 31u)].rgb;
+    if (abs(f32(in.ink.y) - draw.params.z) < 0.5) {
+        color = mix(color, globals.highlight.rgb, globals.highlight.w);
+    }
+    out.color = vec4<f32>(color, 1.0);
+    return out;
+}
+
+// One segment as two triangles, six vertices: the outline's width either
+// side of it on screen, and half that past each end so corners close.
+@vertex
+fn vs_plan_segment(@builtin(vertex_index) corner: u32, in: SegmentIn) -> Varyings {
+    var out: Varyings;
+    var a = on_slab(in.ends.xy);
+    var b = on_slab(in.ends.zw);
+    // Clip to the near plane before the divide: while the lens eases from
+    // perspective to flat, a long segment can run behind the eye, and an end
+    // with w <= 0 would flip or twist the quad. Under every blend of the
+    // camera's lenses z >= 0 keeps w >= the near distance (at least 0.5).
+    let behind = a.z < 0.0 && b.z < 0.0;
+    if (!behind && a.z < 0.0) {
+        a = mix(a, b, a.z / (a.z - b.z));
+    } else if (!behind && b.z < 0.0) {
+        b = mix(b, a, b.z / (b.z - a.z));
+    }
+    if (behind || a.w <= 0.0 || b.w <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+    // Corners 0 1 2 / 3 4 5 of the quad a- b- b+ / a- b+ a+.
+    let at_b = corner == 1u || corner == 2u || corner == 4u;
+    let side = select(-0.5, 0.5, corner == 2u || corner == 4u || corner == 5u);
+    let width = draw.params.yw;
+    // The segment's direction on screen, in outline widths, so x and y agree.
+    let d = (b.xy / b.w - a.xy / a.w) / width;
+    let len = length(d);
+    var t = vec2<f32>(0.0, 0.0);
+    if (len > 1e-6) {
+        t = d / len;
+    }
+    let n = vec2<f32>(-t.y, t.x);
+    let offset = (n * side + t * select(-0.5, 0.5, at_b)) * width;
+    let p = select(a, b, at_b);
+    out.clip = vec4<f32>(p.xy + offset * p.w, p.zw);
+    out.color = vec4<f32>(inks.colors[min(in.ink.x, 31u)].rgb, 1.0);
+    return out;
+}
+
+// What reaches the target. An sRGB target encodes linear light in hardware;
+// a linear one (backdrop.w = 1) stores what it is given, so it is encoded here.
+fn display(color: vec3<f32>) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    let encoded = select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
+    return mix(color, encoded, globals.backdrop.w);
+}
+
+@fragment
+fn fs_plan(in: Varyings) -> @location(0) vec4<f32> {
+    return vec4<f32>(display(in.color.rgb), 1.0);
+}
