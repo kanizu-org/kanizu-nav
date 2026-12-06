@@ -314,6 +314,7 @@ final class StationControllerTests: XCTestCase {
 
     func testSearchQueriesTheCoreInTheReadingLanguage() {
         controller.setLang(.en)
+        controller.openSearch()
         controller.setQuery("caf")
         XCTAssertEqual(session.last("search.query")?.string("locale"), "en")
         guard case .search(_, let results, _) = controller.state.phase else { return XCTFail("not searching") }
@@ -347,6 +348,7 @@ final class StationControllerTests: XCTestCase {
         assertRedraws("moving the start point") { controller.resetHome() }
         // A search touches neither the route nor the map: nothing to redraw.
         renders = 0
+        controller.openSearch()
         controller.setQuery("caf")
         XCTAssertEqual(renders, 0)
     }
@@ -542,6 +544,23 @@ final class StationControllerTests: XCTestCase {
         controller.confirmMapPick(x: 180, y: 300)
         let afterTo = try XCTUnwrap(preview)
         XCTAssertEqual(afterTo.destination, .place(exitPoi))
+    }
+
+    func testSetQueryOutsideSearchDoesNotClobberPickOnMap() throws {
+        controller.directions(to: cafe)
+        let beforePick = try XCTUnwrap(preview)
+
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        let pickPhase = controller.state.phase
+        XCTAssertEqual(pickPhase, .pickOnMap(slot: .origin, returnTo: beforePick))
+
+        let queriesBefore = session.count("search.query")
+        controller.setQuery("")
+        XCTAssertEqual(controller.state.phase, pickPhase, "late TextField flush must not overwrite PickOnMap")
+        controller.setQuery("cafe")
+        XCTAssertEqual(controller.state.phase, pickPhase, "late search query must not overwrite PickOnMap")
+        XCTAssertEqual(session.count("search.query"), queriesBefore, "ignored setQuery must not query the core")
     }
 
     func testSameOriginAndDestinationShowsCalmEmptyStateWithoutRouting() throws {

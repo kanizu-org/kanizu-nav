@@ -208,6 +208,7 @@ class StationControllerTest {
     @Test
     fun search_queries_the_core_in_the_reading_language() {
         controller.setLang(Lang.En)
+        controller.openSearch()
         controller.setQuery("caf")
         val query = session.calls.last { it.first == "search.query" }.second!!
         assertEquals("en", query["locale"]!!.jsonPrimitive.content)
@@ -239,6 +240,7 @@ class StationControllerTest {
         assertRedraws("moving the start point") { controller.resetHome() }
         // A search touches neither the route nor the map: nothing to redraw.
         renders = 0
+        controller.openSearch()
         controller.setQuery("caf")
         assertEquals(0, renders)
     }
@@ -518,6 +520,24 @@ class StationControllerTest {
         controller.confirmMapPick(180f, 300f)
         val afterTo = controller.state.value.phase as Phase.Preview
         assertEquals(RouteEndpoint.Place(exitPoi), afterTo.destination)
+    }
+
+    @Test
+    fun set_query_outside_search_does_not_clobber_pick_on_map() {
+        controller.directions(cafe)
+        val beforePick = controller.state.value.phase as Phase.Preview
+
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.beginMapPick()
+        val pickPhase = controller.state.value.phase
+        assertEquals(Phase.PickOnMap(RouteEndpointSlot.Origin, beforePick), pickPhase)
+
+        val queriesBefore = session.count("search.query")
+        controller.setQuery("")
+        assertEquals("late input flush must not overwrite PickOnMap", pickPhase, controller.state.value.phase)
+        controller.setQuery("cafe")
+        assertEquals("late search query must not overwrite PickOnMap", pickPhase, controller.state.value.phase)
+        assertEquals("ignored setQuery must not query the core", queriesBefore, session.count("search.query"))
     }
 
     @Test

@@ -242,12 +242,7 @@ final class StationController {
 
     func setQuery(_ query: String) {
         let s = state
-        let purpose: SearchPurpose
-        if case .search(_, _, let currentPurpose) = s.phase {
-            purpose = currentPurpose
-        } else {
-            purpose = .browse
-        }
+        guard case .search(_, _, let purpose) = s.phase else { return }
         let results: [Poi]
         if query.isBlank {
             results = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }

@@ -216,7 +216,7 @@ class StationController(
 
     fun setQuery(query: String) {
         val s = state.value
-        val purpose = (s.phase as? Phase.Search)?.purpose ?: SearchPurpose.Browse
+        val current = s.phase as? Phase.Search ?: return
         val results = if (query.isBlank()) {
             s.pois.sortedBy { it.name.get(s.lang) }
         } else {
@@ -227,7 +227,7 @@ class StationController(
             }
             runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }.getOrDefault(emptyList())
         }
-        _state.update { it.copy(phase = Phase.Search(query, results, purpose)) }
+        _state.update { it.copy(phase = Phase.Search(query, results, current.purpose)) }
     }
 
     fun selectPoi(poiId: String) {
