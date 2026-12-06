@@ -143,14 +143,29 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
     /** Moves the sheet with the finger; [delta] is the finger's travel, down positive. Returns what it used. */
     internal fun dragBy(delta: Float): Float {
         val heights = detents?.heights ?: return 0f
-        job?.cancel()
         val next = (height - delta).coerceIn(heights.first(), heights.last())
         val used = height - next
-        height = next
+        if (used != 0f) {
+            job?.cancel()
+            height = next
+        }
         return used
     }
 
-    private val atRest: Boolean get() = job?.isActive != true && detents?.heights?.any { abs(it - height) < 0.5f } != false
+    /** True when the sheet sits on a detent, which it then notes: a list can drag it all the way to one. */
+    private fun resting(): Boolean {
+        val heights = detents?.heights ?: return true
+        val at = heights.indexOfFirst { abs(it - height) < 0.5f }
+        if (at >= 0) index = at
+        return at >= 0
+    }
+
+    /** A list inside the sheet was let go: if it left the sheet between detents, the sheet takes the fling. */
+    private fun flung(velocity: Velocity): Velocity {
+        if (job?.isActive == true || resting()) return Velocity.Zero
+        settle(velocity.y)
+        return velocity
+    }
 
     /** The finger let go at [velocity] pixels a second, down positive: on to the next detent that way, or the nearest. */
     internal fun settle(velocity: Float) {
@@ -189,17 +204,9 @@ class SheetState internal constructor(private val scope: CoroutineScope) {
         override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
             if (source == NestedScrollSource.UserInput && available.y > 0) Offset(0f, dragBy(available.y)) else Offset.Zero
 
-        override suspend fun onPreFling(available: Velocity): Velocity {
-            if (atRest) return Velocity.Zero
-            settle(available.y)
-            return available
-        }
+        override suspend fun onPreFling(available: Velocity): Velocity = flung(available)
 
-        override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-            if (atRest) return Velocity.Zero
-            settle(available.y)
-            return available
-        }
+        override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity = flung(available)
     }
 }
 
