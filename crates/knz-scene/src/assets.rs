@@ -140,6 +140,22 @@ fn append_fallback_features(features: &mut FeatureTable, mut fallback: FeatureTa
     dropped
 }
 
+/// The unit polygon each of `unit_ids` names, as `(floor, feature)`: the
+/// lowest floor that has the id, and the first feature of that floor with it,
+/// as [`SceneAssets::find_unit`] answers. One pass over the floors' feature
+/// tables, whatever the number of POIs.
+fn link_units<'a>(unit_ids: impl Iterator<Item = Option<&'a str>> + Clone, floors: &[FloorAsset]) -> Vec<Option<(usize, u32)>> {
+    let mut found: HashMap<&str, Option<(usize, u32)>> = unit_ids.clone().flatten().map(|id| (id, None)).collect();
+    for (f, floor) in floors.iter().enumerate() {
+        for (feature, id) in floor.features.ids.iter().enumerate() {
+            if let Some(slot @ None) = found.get_mut(&**id) {
+                *slot = Some((f, feature as u32));
+            }
+        }
+    }
+    unit_ids.map(|id| found.get(id?).copied().flatten()).collect()
+}
+
 /// Runs `job(0..count)`, on a small thread pool when `parallel` is set.
 fn run_jobs<T: Send>(count: usize, parallel: bool, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -375,10 +391,7 @@ impl SceneAssets {
         // A tap on a unit resolves to the most prominent visible POI that names it.
         let mut unit_pois: HashMap<(usize, u32), PoiIdx> = HashMap::new();
         let all_pois = pkg.pois().all();
-        let poi_units: Vec<Option<(usize, u32)>> = all_pois
-            .iter()
-            .map(|poi| poi.unit_id.as_deref().and_then(|id| floors.iter().enumerate().find_map(|(f, floor)| Some((f, floor.features.find(id)?)))))
-            .collect();
+        let poi_units = link_units(all_pois.iter().map(|poi| poi.unit_id.as_deref()), &floors);
         for (i, poi) in all_pois.iter().enumerate().filter(|(_, poi)| !poi.hidden) {
             let Some(unit) = poi_units[i] else { continue };
             let holder = unit_pois.entry(unit).or_insert(i as PoiIdx);
@@ -424,5 +437,39 @@ impl SceneAssets {
     /// Finds a unit by its stable id across all floors: `(floor, feature)`.
     pub fn find_unit(&self, unit_id: &str) -> Option<(usize, u32)> {
         self.floors.iter().enumerate().find_map(|(i, f)| f.features.find(unit_id).map(|feature| (i, feature)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn floor(ids: &[&str]) -> FloorAsset {
+        FloorAsset {
+            group: 0,
+            level: 0,
+            levels: Vec::new(),
+            short_name: String::new(),
+            ordinal: 0,
+            y: 0.0,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable { ids: ids.iter().map(|&id| id.into()).collect(), kinds: vec![Default::default(); ids.len()] },
+            bounds: Aabb::EMPTY,
+            slab: SlabMask::default(),
+        }
+    }
+
+    #[test]
+    fn a_unit_id_on_several_floors_links_to_the_lowest_and_its_first_feature() {
+        let floors = [floor(&["a", "dup", "dup"]), floor(&["dup", "b"]), floor(&["b", "c", "c"])];
+        let assets = SceneAssets { floors: floors.to_vec(), ..SceneAssets::default() };
+        let asked = [Some("dup"), Some("b"), Some("c"), None, Some("missing"), Some("dup"), Some("a")];
+        let linked = link_units(asked.iter().copied(), &floors);
+        assert_eq!(linked, [Some((0, 1)), Some((1, 1)), Some((2, 1)), None, None, Some((0, 1)), Some((0, 0))]);
+        // The same answer as the linear search a tap makes.
+        for (id, unit) in asked.iter().zip(&linked) {
+            assert_eq!(id.and_then(|id| assets.find_unit(id)), *unit, "{id:?}");
+        }
     }
 }

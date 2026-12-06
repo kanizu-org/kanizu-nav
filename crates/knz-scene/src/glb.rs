@@ -322,13 +322,17 @@ impl FeatureTable {
         self.ids.iter().position(|s| &**s == id).map(|i| i as u32)
     }
 
-    fn intern(&mut self, id: &str, kind: FeatureKind) -> u32 {
-        if let Some(i) = self.find(id) {
+    /// The feature `id`, added with `kind` if the table lacks it. `index`
+    /// maps every id of the table to its feature and grows with it.
+    fn intern(&mut self, index: &mut HashMap<Box<str>, u32>, id: &str, kind: FeatureKind) -> u32 {
+        if let Some(&i) = index.get(id) {
             return i;
         }
+        let i = self.ids.len() as u32;
         self.ids.push(id.into());
         self.kinds.push(kind);
-        (self.ids.len() - 1) as u32
+        index.insert(id.into(), i);
+        i
     }
 }
 
@@ -680,12 +684,14 @@ pub fn decode_glb(entry: &str, bytes: &[u8], options: &DecodeOptions<'_>) -> Res
         z_max = reader.floats(table, "maxZMeters")?;
     }
     let authored_features = out.features.len();
+    // Ids interned from node extras, which only a GLB without a property table has.
+    let mut interned: HashMap<Box<str>, u32> = HashMap::new();
 
     for (node_index, world, unit) in reader.mesh_nodes()? {
         let node = &reader.gltf.nodes[node_index];
         let mesh = reader.gltf.meshes.get(node.mesh.unwrap_or(usize::MAX)).ok_or_else(|| reader.fail("mesh index out of range"))?;
         let node_feature = match &unit {
-            Some(unit) if authored_features == 0 => Some(out.features.intern(unit, FeatureKind::Unit)),
+            Some(unit) if authored_features == 0 => Some(out.features.intern(&mut interned, unit, FeatureKind::Unit)),
             _ => None,
         };
         let spans = match options.banding {

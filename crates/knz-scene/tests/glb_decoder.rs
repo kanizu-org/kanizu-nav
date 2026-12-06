@@ -482,3 +482,30 @@ fn oversized_property_tables_are_refused_before_anything_is_allocated() {
     unnamed["extensions"]["EXT_structural_metadata"]["propertyTables"][0].as_object_mut().unwrap().remove("properties");
     assert_eq!(decode_glb("x.glb", &glb_container(&unnamed, bin), &DecodeOptions::default()).unwrap().features.len(), 65_535);
 }
+
+#[test]
+fn units_named_by_node_extras_are_interned_once_each() {
+    // No property table: each node's `unit_id` becomes a feature, and a second node
+    // naming the same unit shares the first one's feature.
+    let mut author = GlbAuthor::new(GlbEncoding::Quantized);
+    for (i, unit) in ["unit-a", "unit-b", "unit-a", "unit-c", "unit-b"].iter().enumerate() {
+        let mut soup = TriSoup::new();
+        let x = i as f32 * 10.0;
+        soup.quad(vec3(x, 0.0, 4.0), vec3(x + 8.0, 0.0, 4.0), vec3(x + 8.0, 0.0, -4.0), vec3(x, 0.0, -4.0), TILE, MaterialClass::Matte);
+        author.node(json!({ "unit_id": unit }), soup);
+    }
+    // Feature ids from the node alone: no `_FEATURE_ID_0` attribute.
+    let glb = author.build();
+    let mut gltf = json_chunk(&glb);
+    for mesh in gltf["meshes"].as_array_mut().unwrap() {
+        for primitive in mesh["primitives"].as_array_mut().unwrap() {
+            primitive["attributes"].as_object_mut().unwrap().remove("_FEATURE_ID_0");
+        }
+    }
+    let decoded = decode_glb("u.glb", &glb_container(&gltf, bin_chunk(&glb)), &DecodeOptions::default()).unwrap();
+    let ids: Vec<&str> = decoded.features.ids.iter().map(|id| &**id).collect();
+    assert_eq!(ids, ["unit-a", "unit-b", "unit-c"]);
+    assert!(decoded.features.kinds.iter().all(|&k| k == FeatureKind::Unit));
+    let per_node: Vec<u16> = decoded.parts.iter().map(|p| p.chunks[0].vertices[0].feature[0]).collect();
+    assert_eq!(per_node, [0, 1, 0, 2, 1]);
+}
