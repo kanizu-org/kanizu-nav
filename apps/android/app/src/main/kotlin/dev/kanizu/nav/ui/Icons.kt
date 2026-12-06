@@ -79,6 +79,44 @@ object SnIcons {
         }.build()
     }
 
+    /** `arrow.up.arrow.down`: swap origin and destination. */
+    val swap: ImageVector by lazy {
+        stroked("swap", MEDIUM) {
+            moveTo(8f, 18.5f); verticalLineTo(5.5f)
+            moveTo(4.8f, 8.7f); lineTo(8f, 5.5f); lineTo(11.2f, 8.7f)
+            moveTo(16f, 5.5f); verticalLineTo(18.5f)
+            moveTo(12.8f, 15.3f); lineTo(16f, 18.5f); lineTo(19.2f, 15.3f)
+        }
+    }
+
+    /** `chevron.right`: disclosure indicator for tappable rows. */
+    val chevronRight: ImageVector by lazy {
+        stroked("chevronRight", MEDIUM) {
+            moveTo(9.5f, 6f); lineTo(15.5f, 12f); lineTo(9.5f, 18f)
+        }
+    }
+
+    /** `location.fill`: current location shortcut. */
+    val location: ImageVector by lazy {
+        ImageVector.Builder("location", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black), stroke = SolidColor(Color.Black), strokeLineWidth = 1.4f, strokeLineJoin = StrokeJoin.Round, pathFillType = PathFillType.NonZero) {
+                moveTo(20.2f, 3.8f); lineTo(12.8f, 20.6f); lineTo(10.8f, 13.2f); lineTo(3.4f, 11.2f); close()
+            }
+        }.build()
+    }
+
+    /** `mappin.and.ellipse`: pick a spot directly on the map. */
+    val mapPin: ImageVector by lazy {
+        stroked("mapPin", MEDIUM) {
+            moveTo(16f, 8f)
+            arcToRelative(4f, 4f, 0f, true, true, -8f, 0f)
+            arcToRelative(4f, 4f, 0f, true, true, 8f, 0f)
+            moveTo(12f, 12f); verticalLineTo(18.5f)
+            moveTo(6.5f, 18.5f)
+            arcToRelative(5.5f, 2.2f, 0f, true, false, 11f, 0f)
+        }
+    }
+
     private const val REGULAR = 1.7f
     private const val MEDIUM = 1.9f
     private const val SEMIBOLD = 2.2f

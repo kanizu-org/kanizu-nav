@@ -10,6 +10,8 @@ struct StationScreen: View {
     @State private var detent: PresentationDetent = .large
     @State private var menuOpen = false
     @State private var floorTaps = 0
+    @State private var chromeBottom: CGFloat = 0
+    @State private var safeFrame: CGRect = .zero
 
     private var diagnosticsEnabled: Bool { UserDefaults.standard.bool(forKey: "KNZDiagnostics") }
 
@@ -18,6 +20,11 @@ struct StationScreen: View {
         let state = controller?.state ?? UiState()
         let lang = state.lang
         let navigation = state.phase.navigation
+        let pickOnMap = state.phase.mapPick
+        let freeTop = min(max(chromeBottom, safeFrame.minY), safeFrame.maxY)
+        let freeBottom = max(safeFrame.maxY, freeTop)
+        let pickCenterX = safeFrame.midX
+        let pickCenterY = (freeTop + freeBottom) / 2
         ZStack(alignment: .top) {
             MapViewRepresentable(
                 host: store.mapHost,
@@ -30,11 +37,32 @@ struct StationScreen: View {
             MapOverlay(frames: store.mapHost.frames, catalog: store.catalog, lang: lang)
                 .ignoresSafeArea()
 
+            if let pickOnMap, safeFrame.width > 0, safeFrame.height > 0 {
+                Color.clear
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .overlay {
+                        MapPickCrosshair(slot: pickOnMap.slot)
+                            .position(x: pickCenterX, y: pickCenterY)
+                    }
+            }
+
             VStack(alignment: .leading, spacing: SnSpace.s2) {
                 VStack(alignment: .leading, spacing: SnSpace.s2) {
-                    TopChrome(state: state, onMenu: { menuOpen = true }, onSearch: { controller?.openSearch() })
-                    if state.teleportArmed {
-                        PromptBar(text: Str.pickTeleportPrompt.get(lang), cancel: Str.cancel.get(lang)) { controller?.armTeleport(false) }
+                    if let pickOnMap {
+                        let prompt = (pickOnMap.slot == .origin ? Str.pickStartOnMapPrompt : Str.pickDestinationOnMapPrompt).get(lang)
+                        PromptBar(
+                            text: prompt,
+                            cancel: Str.cancel.get(lang),
+                            confirm: Str.confirm.get(lang),
+                            onConfirm: { controller?.confirmMapPick(x: Double(pickCenterX), y: Double(pickCenterY)) },
+                            onCancel: { controller?.back() }
+                        )
+                    } else {
+                        TopChrome(state: state, onMenu: { menuOpen = true }, onSearch: { controller?.openSearch() })
+                        if state.teleportArmed {
+                            PromptBar(text: Str.pickTeleportPrompt.get(lang), cancel: Str.cancel.get(lang), onCancel: { controller?.armTeleport(false) })
+                        }
                     }
                     if let error = store.error {
                         ErrorBanner(text: "\(Str.loadFailed.get(lang)): \(error)")
@@ -44,7 +72,10 @@ struct StationScreen: View {
                             .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
                     }
                 }
-                .reportFrame(\.maxY) { store.mapHost.setInsets(chromeBottom: $0) }
+                .reportFrame(\.maxY) { bottom in
+                    chromeBottom = bottom
+                    store.mapHost.setInsets(chromeBottom: bottom)
+                }
 
                 HStack(alignment: .top) {
                     if let toast = state.toast {
@@ -82,9 +113,21 @@ struct StationScreen: View {
             .padding(.horizontal, SnSpace.s3)
             .padding(.top, SnSpace.s2)
         }
-        .background(SnColor.paper)
-        .sheet(isPresented: .constant(true)) {
+        .background(
+            GeometryReader { geo in
+                let frame = geo.frame(in: .global)
+                SnColor.paper
+                    .onAppear { safeFrame = frame }
+                    .onChange(of: frame) { _, next in safeFrame = next }
+            }
+        )
+        .sheet(isPresented: Binding(get: { pickOnMap == nil }, set: { _ in })) {
             StationSheet(store: store, menuOpen: $menuOpen, detent: $detent)
+        }
+        .onChange(of: pickOnMap != nil) { _, picking in
+            if picking && safeFrame.maxY > 0 {
+                store.mapHost.setInsets(sheetTop: safeFrame.maxY + 200)
+            }
         }
         .onChange(of: WalkClock(controller: controller.map { ObjectIdentifier($0) }, playing: navigation?.walk.playing == true && scenePhase == .active), initial: true) { _, clock in
             runWalkClock(clock.playing)

@@ -202,20 +202,43 @@ struct RoutePlan: Decodable, Equatable {
     }
 }
 
+struct RouteSummary: Decodable, Equatable {
+    var distanceM: Double
+    var durationS: Double
+    var levelIds: [String]
+    var gates: Int
+    var outdoorM: Double
+    var stepFree: Bool
+
+    enum CodingKeys: String, CodingKey { case distanceM, durationS, levelIds, gates, outdoorM, stepFree }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        distanceM = try c.value(.distanceM, or: 0)
+        durationS = try c.value(.durationS, or: 0)
+        levelIds = try c.value(.levelIds, or: [])
+        gates = try c.value(.gates, or: 0)
+        outdoorM = try c.value(.outdoorM, or: 0)
+        stepFree = try c.value(.stepFree, or: false)
+    }
+}
+
 struct Guidance: Decodable, Equatable {
     var cumulativeM: [Double]
     var points: [GuidePoint]
     var steps: [GuideStep]
+    var summary: RouteSummary?
 
     var totalM: Double { cumulativeM.last ?? 0 }
 
-    enum CodingKeys: String, CodingKey { case cumulativeM, points, steps }
+    enum CodingKeys: String, CodingKey { case cumulativeM, points, steps, summary }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         cumulativeM = try c.value(.cumulativeM, or: [])
         points = try c.value(.points, or: [])
         steps = try c.value(.steps, or: [])
+        summary = try c.decodeIfPresent(RouteSummary.self, forKey: .summary)
     }
 }
 

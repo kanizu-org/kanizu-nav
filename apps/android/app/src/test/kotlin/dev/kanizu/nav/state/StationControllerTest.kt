@@ -28,6 +28,7 @@ class StationControllerTest {
         it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.Ja)
     }
     private val cafe get() = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+    private val exitPoi get() = controller.state.value.pois.first { it.poiId == "poi-exit" }
 
     @Test
     fun loading_pins_the_traveller_at_an_exit_and_hides_hidden_pois() {
@@ -39,18 +40,19 @@ class StationControllerTest {
     }
 
     @Test
-    fun directions_preview_both_profiles_then_draw_the_chosen_one() {
+    fun directions_preview_all_profiles_then_draw_the_chosen_one() {
         controller.directions(cafe)
         val plans = session.calls.filter { it.first == "route.plan" }.map { it.second!! }
-        // Two previews without guidance, then the chosen profile as the active route.
-        assertEquals(listOf("false", "false", "true"), plans.map { it["guidance"]!!.jsonPrimitive.content })
-        assertEquals("shortest", plans.last()["profile"]!!.jsonPrimitive.content)
+        // All profiles without guidance, then the chosen profile as the active route.
+        assertEquals(listOf("false", "false", "false", "true"), plans.map { it["guidance"]!!.jsonPrimitive.content })
+        assertEquals("fastest", plans.last()["profile"]!!.jsonPrimitive.content)
+        assertEquals(false, plans.last()["prefer_indoor"]!!.jsonPrimitive.boolean)
         // From where the traveller stands, not from a POI.
         assertEquals("level-1f", plans.last()["from"]!!.let { (it as kotlinx.serialization.json.JsonObject)["level_id"]!!.jsonPrimitive.content })
         val phase = controller.state.value.phase as Phase.Preview
         assertTrue(phase.selected!!.isRoute)
         assertNotNull(phase.selected!!.guidance)
-        assertEquals(setOf(RouteProfile.Shortest, RouteProfile.StepFree), phase.options.keys)
+        assertEquals(setOf(RouteProfile.Fastest, RouteProfile.Shortest, RouteProfile.StepFree), phase.options.keys)
         assertEquals(1, map.count("map.frame_route"))
     }
 
@@ -392,5 +394,201 @@ class StationControllerTest {
         assertFalse((controller.state.value.phase as Phase.Navigating).walk.playing)
         controller.endNav()
         assertEquals(Phase.Browse, controller.state.value.phase)
+    }
+
+    @Test
+    fun swap_endpoints_reverses_current_location_and_poi_as_well_as_poi_to_poi() {
+        controller.directions(cafe)
+        controller.swapEndpoints()
+        val swapped = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(cafe), swapped.origin)
+        assertEquals(RouteEndpoint.CurrentLocation, swapped.destination)
+        val lastPlan = session.calls.last { it.first == "route.plan" }.second!!
+        assertEquals("poi-cafe", (lastPlan["from"] as kotlinx.serialization.json.JsonObject)["poi_id"]!!.jsonPrimitive.content)
+        assertEquals("level-1f", (lastPlan["to"] as kotlinx.serialization.json.JsonObject)["level_id"]!!.jsonPrimitive.content)
+
+        // Backing out when destination is CurrentLocation returns cleanly to Browse.
+        assertTrue(controller.back())
+        assertEquals(Phase.Browse, controller.state.value.phase)
+
+        // POI ↔ POI swap.
+        controller.directions(cafe)
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.selectPoi("poi-exit")
+        val poiToPoi = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(exitPoi), poiToPoi.origin)
+        assertEquals(RouteEndpoint.Place(cafe), poiToPoi.destination)
+
+        controller.swapEndpoints()
+        val reversed = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(cafe), reversed.origin)
+        assertEquals(RouteEndpoint.Place(exitPoi), reversed.destination)
+        val reversedPlan = session.calls.last { it.first == "route.plan" }.second!!
+        assertEquals("poi-cafe", (reversedPlan["from"] as kotlinx.serialization.json.JsonObject)["poi_id"]!!.jsonPrimitive.content)
+        assertEquals("poi-exit", (reversedPlan["to"] as kotlinx.serialization.json.JsonObject)["poi_id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun editing_from_and_to_via_search_and_cancelling_preserves_preview() {
+        controller.directions(cafe)
+        val initial = controller.state.value.phase as Phase.Preview
+
+        // Cancel endpoint search returns to the intact preview without dropping the route.
+        val clearsBefore = session.count("route.clear")
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        val searching = controller.state.value.phase as Phase.Search
+        assertTrue(searching.purpose is SearchPurpose.PickEndpoint)
+        assertEquals(RouteEndpointSlot.Origin, (searching.purpose as SearchPurpose.PickEndpoint).slot)
+        // Typing a query preserves the endpoint-picking purpose.
+        controller.setQuery("caf")
+        assertTrue((controller.state.value.phase as Phase.Search).purpose is SearchPurpose.PickEndpoint)
+        assertTrue(controller.back())
+        assertEquals(initial, controller.state.value.phase)
+        assertEquals(clearsBefore, session.count("route.clear"))
+
+        // Pick From via search.
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.selectPoi("poi-exit")
+        val afterFrom = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(exitPoi), afterFrom.origin)
+        assertEquals(RouteEndpoint.Place(cafe), afterFrom.destination)
+
+        // Pick To via search -> Current location shortcut (not on the other end).
+        controller.editEndpoint(RouteEndpointSlot.Destination)
+        controller.selectCurrentLocationForEndpoint()
+        val afterToCurrent = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(exitPoi), afterToCurrent.origin)
+        assertEquals(RouteEndpoint.CurrentLocation, afterToCurrent.destination)
+
+        // Selecting Current location when already on the other end swaps cleanly.
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.selectCurrentLocationForEndpoint()
+        val swappedCurrent = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.CurrentLocation, swappedCurrent.origin)
+        assertEquals(RouteEndpoint.Place(exitPoi), swappedCurrent.destination)
+    }
+
+    @Test
+    fun pick_on_map_sets_from_and_to_and_off_map_shows_toast_without_closing() {
+        controller.directions(cafe)
+        val beforePick = controller.state.value.phase as Phase.Preview
+
+        // Enter map pick for From.
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.beginMapPick()
+        assertTrue(controller.state.value.phase is Phase.PickOnMap)
+
+        // Random map taps are ignored while picking with centre pin.
+        val picksBeforeTap = map.count("map.pick")
+        controller.onMapTap(50f, 60f)
+        assertEquals(picksBeforeTap, map.count("map.pick"))
+
+        // Off-map confirm keeps PickOnMap open and shows a gentle toast.
+        map.pickJson = """{"hit":null}"""
+        controller.confirmMapPick(180f, 300f)
+        assertTrue(controller.state.value.phase is Phase.PickOnMap)
+        assertNotNull(controller.state.value.toast)
+
+        // Cancelling returns to the preview intact.
+        assertTrue(controller.back())
+        assertEquals(beforePick, controller.state.value.phase)
+
+        // Confirming an on-map coordinate sets From and replans.
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.beginMapPick()
+        map.pickJson = """{"hit":{"floor":0,"level_id":"level-b1f","unit_id":null,"poi_id":null,"enu":[14.5,8.25,-6.0]}}"""
+        controller.confirmMapPick(180f, 300f)
+        val afterFrom = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Picked(PickedPoint(14.5, 8.25, "level-b1f", "B1F")), afterFrom.origin)
+        val fromObj = session.calls.last { it.first == "route.plan" }.second!!["from"] as kotlinx.serialization.json.JsonObject
+        assertEquals(14.5, fromObj["x"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(8.25, fromObj["y"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals("level-b1f", fromObj["level_id"]!!.jsonPrimitive.content)
+
+        // Confirming a map pick for To with a POI hit resolves to that POI.
+        controller.editEndpoint(RouteEndpointSlot.Destination)
+        controller.beginMapPick()
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-exit","enu":[0.0,0.0,0.0]}}"""
+        controller.confirmMapPick(180f, 300f)
+        val afterTo = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(exitPoi), afterTo.destination)
+    }
+
+    @Test
+    fun same_origin_and_destination_shows_calm_empty_state_without_routing() {
+        controller.directions(cafe)
+        val plansBefore = session.count("route.plan")
+        val clearsBefore = session.count("route.clear")
+
+        // Set From to the same POI as To.
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.selectPoi("poi-cafe")
+        val samePoi = controller.state.value.phase as Phase.Preview
+        assertTrue(samePoi.sameEndpoints)
+        assertNull(samePoi.selected)
+        assertEquals(plansBefore, session.count("route.plan"))
+        assertEquals(clearsBefore + 1, session.count("route.clear"))
+        controller.startNav()
+        assertTrue("cannot start nav when origin equals destination", controller.state.value.phase is Phase.Preview)
+
+        // Swapping identical endpoints does not crash or call route.plan.
+        controller.swapEndpoints()
+        assertEquals(plansBefore, session.count("route.plan"))
+        assertTrue((controller.state.value.phase as Phase.Preview).sameEndpoints)
+
+        // Identical picked points also trigger sameEndpoints.
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[10.0,20.0,0.0]}}"""
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.beginMapPick()
+        controller.confirmMapPick(100f, 100f)
+        val plansAfterOne = session.count("route.plan")
+        assertFalse((controller.state.value.phase as Phase.Preview).sameEndpoints)
+
+        controller.editEndpoint(RouteEndpointSlot.Destination)
+        controller.beginMapPick()
+        controller.confirmMapPick(100f, 100f)
+        assertTrue((controller.state.value.phase as Phase.Preview).sameEndpoints)
+        assertEquals(plansAfterOne, session.count("route.plan"))
+    }
+
+    @Test
+    fun step_free_refusal_survives_swap_and_prefer_indoor_toggle() {
+        session.stepFreeRefused = true
+        controller.directions(cafe)
+        controller.setProfile(RouteProfile.StepFree)
+        val framedBefore = map.count("map.frame_route")
+        assertEquals("step_free_blocked_by_outage", (controller.state.value.phase as Phase.Preview).selected!!.outcome)
+
+        controller.swapEndpoints()
+        val afterSwap = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteProfile.StepFree, afterSwap.profile)
+        assertEquals("step_free_blocked_by_outage", afterSwap.selected!!.outcome)
+        assertEquals("no stepped route framed after swap", framedBefore, map.count("map.frame_route"))
+        controller.startNav()
+        assertTrue(controller.state.value.phase is Phase.Preview)
+
+        controller.setPreferIndoor(true)
+        val afterIndoor = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteProfile.StepFree, afterIndoor.profile)
+        assertTrue(afterIndoor.preferIndoor)
+        assertEquals("step_free_blocked_by_outage", afterIndoor.selected!!.outcome)
+        assertEquals("no stepped route framed after preferIndoor toggle", framedBefore, map.count("map.frame_route"))
+    }
+
+    @Test
+    fun prefer_indoor_toggle_and_fastest_profile_are_passed_in_route_plan() {
+        controller.directions(cafe, profile = RouteProfile.Shortest)
+        assertEquals("shortest", session.calls.last { it.first == "route.plan" }.second!!["profile"]!!.jsonPrimitive.content)
+        assertEquals(false, session.calls.last { it.first == "route.plan" }.second!!["prefer_indoor"]!!.jsonPrimitive.boolean)
+
+        controller.setProfile(RouteProfile.Fastest)
+        assertEquals("fastest", session.calls.last { it.first == "route.plan" }.second!!["profile"]!!.jsonPrimitive.content)
+
+        controller.setPreferIndoor(true)
+        val preview = controller.state.value.phase as Phase.Preview
+        assertTrue(preview.preferIndoor)
+        val latestPlans = session.calls.filter { it.first == "route.plan" }.takeLast(4).map { it.second!! }
+        assertTrue(latestPlans.all { it["prefer_indoor"]!!.jsonPrimitive.boolean })
+        assertEquals("fastest", latestPlans.last()["profile"]!!.jsonPrimitive.content)
     }
 }

@@ -2,7 +2,6 @@
 
 package dev.kanizu.nav.ui
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,15 +32,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -122,7 +118,7 @@ fun MenuSheet(
             val nav = state.phase as? Phase.Navigating
             // A previewed route was planned from where the traveller stood, and a map tap means nothing
             // in a preview: the start point only moves from the plain station view.
-            val startLocked = nav != null || state.phase is Phase.Preview
+            val startLocked = nav != null || state.phase is Phase.Preview || state.phase is Phase.PickOnMap
             MenuSection(Str.demoWalkSimulator.get(lang), footer = { Text(Str.demoWalkHint.get(lang)) }) {
                 row { SwitchRow(Str.autoDemoWalk.get(lang), state.autoWalk, onAutoWalk) }
                 row { SpeedRow(state.walkSpeed, lang, onSpeed) }
@@ -218,19 +214,6 @@ private fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Uni
     ) {
         Text(text, style = SnText.row, color = SnColor.ink, modifier = Modifier.weight(1f))
         SnSwitch(checked)
-    }
-}
-
-/** The system switch of iOS: a capsule track, brand when on, with a round white knob. The row it sits in is what toggles. */
-@Composable
-private fun SnSwitch(checked: Boolean, modifier: Modifier = Modifier) {
-    val on by animateFloatAsState(if (checked) 1f else 0f, label = "switch")
-    Canvas(modifier.size(width = 51.dp, height = 31.dp)) {
-        drawRoundRect(lerp(SnColor.fillPress, SnColor.brand, on), cornerRadius = CornerRadius(size.height / 2))
-        val radius = size.height / 2 - 2.dp.toPx()
-        val centre = Offset(size.height / 2 + (size.width - size.height) * on, size.height / 2)
-        drawCircle(SnShadow.knob.color, radius + 0.5.dp.toPx(), centre + Offset(0f, SnShadow.knob.y.toPx()))
-        drawCircle(SnColor.surface, radius, centre)
     }
 }
 

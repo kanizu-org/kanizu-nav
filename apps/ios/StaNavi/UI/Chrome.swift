@@ -70,7 +70,7 @@ private struct NavBanner: View {
         VStack(alignment: .leading, spacing: 2) {
             if navigation.arrived {
                 Text(Str.arrived.get(lang)).font(SnText.title)
-                Text(navigation.destination.name.get(lang)).font(SnText.callout).opacity(0.9)
+                Text(navigation.destination.label(lang)).font(SnText.callout).opacity(0.9)
             } else {
                 Text(Format.metres((step?.cumulativeM ?? 0) - progressM)).font(SnText.display.monospacedDigit())
                 Text(step?.instruction.get(lang) ?? "").font(SnText.headline).lineLimit(2)
@@ -195,23 +195,94 @@ private struct FloorButton: View {
     }
 }
 
-/// The prompt shown while the next tap moves the demo traveller.
+/// The prompt shown while the next tap moves the demo traveller, or while confirming a map-picked endpoint.
 struct PromptBar: View {
     let text: String
     let cancel: String
+    var confirm: String? = nil
+    var onConfirm: (() -> Void)? = nil
     let onCancel: () -> Void
 
     var body: some View {
-        HStack(spacing: SnSpace.s2) {
-            Text(text).font(SnText.callout).foregroundStyle(SnColor.ink)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 10)
-            SnButton(cancel, .soft, small: true, expand: false, action: onCancel)
-                .accessibilityIdentifier("teleport.cancel")
+        if let confirm, let onConfirm {
+            VStack(alignment: .leading, spacing: SnSpace.s2) {
+                Text(text)
+                    .font(SnText.callout)
+                    .foregroundStyle(SnColor.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: SnSpace.s2) {
+                    SnButton(cancel, .soft, small: true, action: onCancel)
+                        .accessibilityIdentifier("pick.cancel")
+                    SnButton(confirm, .primary, small: true, action: onConfirm)
+                        .accessibilityIdentifier("pick.confirm")
+                }
+            }
+            .padding(.horizontal, SnSpace.s3)
+            .padding(.vertical, SnSpace.s2)
+            .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        } else {
+            HStack(spacing: SnSpace.s2) {
+                Text(text).font(SnText.callout).foregroundStyle(SnColor.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 10)
+                SnButton(cancel, .soft, small: true, expand: false, action: onCancel)
+                    .accessibilityIdentifier("teleport.cancel")
+            }
+            .padding(.leading, SnSpace.s4)
+            .padding(.trailing, SnSpace.s1)
+            .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
         }
-        .padding(.leading, SnSpace.s4)
-        .padding(.trailing, SnSpace.s1)
-        .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+    }
+}
+
+/// Fixed centre-pin crosshair drawn over the centre of the free map area during map-pick mode.
+struct MapPickCrosshair: View {
+    let slot: RouteEndpointSlot
+
+    var body: some View {
+        let accent = slot == .origin ? SnColor.route : SnColor.brand
+        Canvas { context, size in
+            let cx = size.width / 2
+            let cy = size.height / 2
+            let gap: CGFloat = 6
+            let arm: CGFloat = 14
+            let strokes: [(Color, CGFloat)] = [
+                (SnColor.surface.opacity(0.85), 3),
+                (SnColor.ink.opacity(0.55), 1.5),
+            ]
+            for (color, width) in strokes {
+                var path = Path()
+                path.move(to: CGPoint(x: cx - arm, y: cy))
+                path.addLine(to: CGPoint(x: cx - gap, y: cy))
+                path.move(to: CGPoint(x: cx + gap, y: cy))
+                path.addLine(to: CGPoint(x: cx + arm, y: cy))
+                path.move(to: CGPoint(x: cx, y: cy + gap))
+                path.addLine(to: CGPoint(x: cx, y: cy + arm))
+                context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
+            }
+            let outerDot = CGRect(x: cx - 5, y: cy - 5, width: 10, height: 10)
+            context.fill(Path(ellipseIn: outerDot), with: .color(SnColor.surface))
+            let innerDot = CGRect(x: cx - 3.5, y: cy - 3.5, width: 7, height: 7)
+            context.fill(Path(ellipseIn: innerDot), with: .color(accent))
+
+            let headY = cy - 14
+            var stem = Path()
+            stem.move(to: CGPoint(x: cx, y: cy - 3))
+            stem.addLine(to: CGPoint(x: cx, y: headY + 5))
+            context.stroke(stem, with: .color(SnColor.surface), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+            context.stroke(stem, with: .color(accent), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+
+            let shadowRect = CGRect(x: cx - 8, y: headY + 1.5 - 8, width: 16, height: 16)
+            context.fill(Path(ellipseIn: shadowRect), with: .color(SnColor.ink.opacity(0.22)))
+            let headRect = CGRect(x: cx - 7.5, y: headY - 7.5, width: 15, height: 15)
+            context.fill(Path(ellipseIn: headRect), with: .color(accent))
+            context.stroke(Path(ellipseIn: headRect), with: .color(SnColor.surface), lineWidth: 2)
+            let centerHole = CGRect(x: cx - 2.5, y: headY - 2.5, width: 5, height: 5)
+            context.fill(Path(ellipseIn: centerHole), with: .color(SnColor.surface))
+        }
+        .frame(width: 48, height: 48)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

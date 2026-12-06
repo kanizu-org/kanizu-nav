@@ -1,5 +1,6 @@
 package dev.kanizu.nav.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,7 +24,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -39,6 +43,7 @@ import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.RouteGeometry
 import dev.kanizu.nav.state.Toast
 import dev.kanizu.nav.state.UiState
@@ -99,7 +104,7 @@ private fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Mo
     ) {
         if (nav.arrived) {
             Text(Str.arrived.get(lang), style = SnText.title, color = SnColor.onAccent)
-            Text(nav.destination.name.get(lang), style = SnText.callout, color = SnColor.onAccent.copy(alpha = 0.9f))
+            Text(nav.destination.label(lang), style = SnText.callout, color = SnColor.onAccent.copy(alpha = 0.9f))
         } else {
             Text(Format.metres((step?.cumulativeM ?: 0.0) - progressM), style = SnText.display.copy(fontFeatureSettings = "tnum"), color = SnColor.onAccent)
             Text(step?.instruction?.get(lang).orEmpty(), style = SnText.headline, color = SnColor.onAccent, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -199,16 +204,67 @@ private fun FloorRail(floors: List<FloorGroup>, activeFloor: Int, routeFloors: S
     }
 }
 
-/** The prompt shown while the next tap moves the demo traveller. */
+/** The prompt shown while the next tap moves the demo traveller, or while confirming a map-picked endpoint. */
 @Composable
-fun PromptBar(text: String, cancel: String, onCancel: () -> Unit, modifier: Modifier = Modifier) {
-    Row(
-        modifier.fillMaxWidth().material(RoundedCornerShape(SnRadius.md)).padding(start = SnSpace.s4, end = SnSpace.s1),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
-    ) {
-        Text(text, style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f).padding(vertical = 10.dp))
-        SnButton(cancel, ButtonKind.Soft, small = true, onClick = onCancel)
+fun PromptBar(
+    text: String,
+    cancel: String,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+    confirm: String? = null,
+    onConfirm: (() -> Unit)? = null,
+) {
+    if (confirm != null && onConfirm != null) {
+        Column(
+            modifier.fillMaxWidth().material(RoundedCornerShape(SnRadius.md)).padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
+            verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Text(text, style = SnText.callout, color = SnColor.ink)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                SnButton(cancel, ButtonKind.Soft, Modifier.weight(1f), small = true, onClick = onCancel)
+                SnButton(confirm, ButtonKind.Primary, Modifier.weight(1f), small = true, onClick = onConfirm)
+            }
+        }
+    } else {
+        Row(
+            modifier.fillMaxWidth().material(RoundedCornerShape(SnRadius.md)).padding(start = SnSpace.s4, end = SnSpace.s1),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Text(text, style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f).padding(vertical = 10.dp))
+            SnButton(cancel, ButtonKind.Soft, small = true, onClick = onCancel)
+        }
+    }
+}
+
+/** Fixed centre-pin crosshair drawn over the centre of the free map area during map-pick mode. */
+@Composable
+fun MapPickCrosshair(slot: RouteEndpointSlot, modifier: Modifier = Modifier) {
+    val accent = if (slot == RouteEndpointSlot.Origin) SnColor.route else SnColor.brand
+    Canvas(modifier.size(48.dp)) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val gap = 6.dp.toPx()
+        val arm = 14.dp.toPx()
+        // Subtle light halo under crosshair lines so it reads on both light floor and dark structures.
+        val haloWidth = 3.dp.toPx()
+        val lineWidth = 1.5.dp.toPx()
+        for ((color, width) in listOf(SnColor.surface.copy(alpha = 0.85f) to haloWidth, SnColor.ink.copy(alpha = 0.55f) to lineWidth)) {
+            drawLine(color, Offset(cx - arm, cy), Offset(cx - gap, cy), strokeWidth = width, cap = StrokeCap.Round)
+            drawLine(color, Offset(cx + gap, cy), Offset(cx + arm, cy), strokeWidth = width, cap = StrokeCap.Round)
+            drawLine(color, Offset(cx, cy + gap), Offset(cx, cy + arm), strokeWidth = width, cap = StrokeCap.Round)
+        }
+        // Target point at exact centre (cx, cy).
+        drawCircle(SnColor.surface, radius = 5.dp.toPx(), center = Offset(cx, cy))
+        drawCircle(accent, radius = 3.5.dp.toPx(), center = Offset(cx, cy))
+        // Elevated pin head pointing directly at (cx, cy).
+        val headY = cy - 14.dp.toPx()
+        drawLine(SnColor.surface, Offset(cx, cy - 3.dp.toPx()), Offset(cx, headY + 5.dp.toPx()), strokeWidth = 4.dp.toPx(), cap = StrokeCap.Round)
+        drawLine(accent, Offset(cx, cy - 3.dp.toPx()), Offset(cx, headY + 5.dp.toPx()), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+        drawCircle(SnColor.ink.copy(alpha = 0.22f), radius = 8.dp.toPx(), center = Offset(cx, headY + 1.5.dp.toPx()))
+        drawCircle(accent, radius = 7.5.dp.toPx(), center = Offset(cx, headY))
+        drawCircle(SnColor.surface, radius = 7.5.dp.toPx(), center = Offset(cx, headY), style = Stroke(width = 2.dp.toPx()))
+        drawCircle(SnColor.surface, radius = 2.5.dp.toPx(), center = Offset(cx, headY))
     }
 }
 

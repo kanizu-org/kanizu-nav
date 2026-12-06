@@ -2,23 +2,103 @@ import Foundation
 import Observation
 
 enum RouteProfile: String, CaseIterable, Hashable {
+    case fastest = "fastest"
     case shortest = "shortest"
     case stepFree = "step_free"
 
-    var label: L10n { self == .shortest ? Str.shortest : Str.stepFree }
+    var label: L10n {
+        switch self {
+        case .fastest: return Str.fastest
+        case .shortest: return Str.shortest
+        case .stepFree: return Str.stepFree
+        }
+    }
 }
 
-/// Both profiles planned as previews; `profile`'s is the session's active route, drawn on the map.
-struct RoutePreview: Equatable {
-    var destination: Poi
-    var profile: RouteProfile
-    var options: [RouteProfile: RoutePlan]
+/// A coordinate chosen directly on the map, in package-frame metres on a level.
+struct PickedPoint: Equatable, Hashable {
+    var x: Double
+    var y: Double
+    var levelId: String
+    var floorShortName: String? = nil
+}
 
-    var selected: RoutePlan? { options[profile] }
+/// One end of a route: the traveller's current location, a station POI, or a map-picked point.
+enum RouteEndpoint: Equatable, Hashable {
+    case currentLocation
+    case place(Poi)
+    case picked(PickedPoint)
+
+    func label(_ lang: Lang, floorName: (String?) -> String = { _ in "—" }) -> String {
+        switch self {
+        case .currentLocation:
+            return Str.here.get(lang)
+        case .place(let poi):
+            return poi.name.get(lang)
+        case .picked(let point):
+            let resolved: String?
+            if let short = point.floorShortName, !short.isBlank {
+                resolved = short
+            } else {
+                let fallback = floorName(point.levelId)
+                resolved = (!fallback.isBlank && fallback != "—") ? fallback : nil
+            }
+            if let floor = resolved {
+                return "\(Str.pickedPoint.get(lang)) · \(floor)"
+            }
+            return Str.pickedPoint.get(lang)
+        }
+    }
+
+    func l10n(floorName: (String?) -> String = { _ in "—" }) -> L10n {
+        switch self {
+        case .currentLocation:
+            return Str.here
+        case .place(let poi):
+            return poi.name
+        case .picked:
+            return L10n(label(.ja, floorName: floorName), label(.en, floorName: floorName))
+        }
+    }
+
+    func isSamePlace(as other: RouteEndpoint) -> Bool {
+        switch (self, other) {
+        case (.currentLocation, .currentLocation):
+            return true
+        case (.place(let lhs), .place(let rhs)):
+            return lhs.poiId == rhs.poiId
+        case (.picked(let lhs), .picked(let rhs)):
+            return lhs.levelId == rhs.levelId && hypot(lhs.x - rhs.x, lhs.y - rhs.y) < 0.5
+        default:
+            return false
+        }
+    }
+}
+
+enum RouteEndpointSlot: Equatable, Hashable {
+    case origin
+    case destination
+}
+
+enum SearchPurpose: Equatable {
+    case browse
+    case pickEndpoint(slot: RouteEndpointSlot, returnTo: RoutePreview)
+}
+
+/// All profiles planned as previews; `profile`'s is the session's active route, drawn on the map.
+struct RoutePreview: Equatable {
+    var origin: RouteEndpoint
+    var destination: RouteEndpoint
+    var profile: RouteProfile
+    var preferIndoor = false
+    var options: [RouteProfile: RoutePlan] = [:]
+
+    var sameEndpoints: Bool { origin.isSamePlace(as: destination) }
+    var selected: RoutePlan? { sameEndpoints ? nil : options[profile] }
 }
 
 struct Navigation: Equatable {
-    var destination: Poi
+    var destination: RouteEndpoint
     var profile: RouteProfile
     var plan: RoutePlan
     var walk: DemoWalk
@@ -32,9 +112,10 @@ struct Navigation: Equatable {
 /// Where the traveller is in the app's flow; each phase owns the bottom sheet.
 enum Phase: Equatable {
     case browse
-    case search(query: String, results: [Poi])
+    case search(query: String, results: [Poi], purpose: SearchPurpose)
     case detail(Poi)
     case preview(RoutePreview)
+    case pickOnMap(slot: RouteEndpointSlot, returnTo: RoutePreview)
     case navigating(Navigation)
 
     var navigation: Navigation? {
@@ -44,6 +125,11 @@ enum Phase: Equatable {
 
     var preview: RoutePreview? {
         if case .preview(let preview) = self { return preview }
+        return nil
+    }
+
+    var mapPick: (slot: RouteEndpointSlot, returnTo: RoutePreview)? {
+        if case .pickOnMap(let slot, let returnTo) = self { return (slot, returnTo) }
         return nil
     }
 }
@@ -62,11 +148,14 @@ struct UiState: Equatable {
     var here: Estimate?
     /// The POI the demo traveller starts from until moved.
     var homePoiId: String?
+    var preferIndoor = false
     var autoWalk = true
     var walkSpeed = 1.0
     /// The next map tap moves the traveller instead of selecting.
     var teleportArmed = false
     var toast: Toast?
+
+    var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
 }
 
 /// The app's state machine over one session and one map. Everything it does
@@ -118,6 +207,7 @@ final class StationController {
         next.station = info
         next.pois = visible
         next.homePoiId = home?.poiId
+        next.preferIndoor = state.preferIndoor
         next.autoWalk = state.autoWalk
         next.walkSpeed = state.walkSpeed
         state = next
@@ -137,11 +227,27 @@ final class StationController {
             showStationPlan()
         }
         if case .detail = state.phase { clearSelection() }
-        setQuery("")
+        let s = state
+        let sorted = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
+        state.phase = .search(query: "", results: sorted, purpose: .browse)
+    }
+
+    /// Opens search to replace the origin or destination of the active route preview without dropping it.
+    func editEndpoint(_ slot: RouteEndpointSlot) {
+        guard let preview = state.phase.preview else { return }
+        let s = state
+        let sorted = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
+        state.phase = .search(query: "", results: sorted, purpose: .pickEndpoint(slot: slot, returnTo: preview))
     }
 
     func setQuery(_ query: String) {
         let s = state
+        let purpose: SearchPurpose
+        if case .search(_, _, let currentPurpose) = s.phase {
+            purpose = currentPurpose
+        } else {
+            purpose = .browse
+        }
         let results: [Poi]
         if query.isBlank {
             results = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
@@ -150,20 +256,95 @@ final class StationController {
             let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
             results = found?.hits.filter { !$0.hidden } ?? []
         }
-        state.phase = .search(query: query, results: results)
+        state.phase = .search(query: query, results: results, purpose: purpose)
     }
 
     func selectPoi(_ poiId: String) {
         guard let poi = state.pois.first(where: { $0.poiId == poiId }) else { return }
+        if case .search(_, _, .pickEndpoint(let slot, let returnTo)) = state.phase {
+            applyEndpoint(returnTo, slot: slot, endpoint: .place(poi))
+            return
+        }
         mapCall("map.focus_poi", ["poi_id": poiId, "select": true])
         state.phase = .detail(poi)
+    }
+
+    /// Fills the endpoint being edited with the traveller's current location (swapping cleanly if already on the other end).
+    func selectCurrentLocationForEndpoint() {
+        let s = state
+        guard case .search(_, _, .pickEndpoint(let slot, let preview)) = s.phase,
+              s.canUseCurrentLocation else { return }
+        var next = preview
+        switch slot {
+        case .origin:
+            if preview.destination == .currentLocation && preview.origin != .currentLocation {
+                next.origin = .currentLocation
+                next.destination = preview.origin
+            } else {
+                next.origin = .currentLocation
+            }
+        case .destination:
+            if preview.origin == .currentLocation && preview.destination != .currentLocation {
+                next.origin = preview.destination
+                next.destination = .currentLocation
+            } else {
+                next.destination = .currentLocation
+            }
+        }
+        replanPreview(next)
+    }
+
+    /// Enters map-pick mode for the endpoint currently being chosen.
+    func beginMapPick() {
+        guard case .search(_, _, .pickEndpoint(let slot, let returnTo)) = state.phase else { return }
+        state.phase = .pickOnMap(slot: slot, returnTo: returnTo)
+    }
+
+    /// Resolves the fixed centre-pin coordinate in points via `map.pick` and applies it to the edited endpoint.
+    func confirmMapPick(x: Double, y: Double) {
+        let s = state
+        guard case .pickOnMap(let slot, let returnTo) = s.phase else { return }
+        let raw = mapCall("map.pick", ["x_pt": x, "y_pt": y, "select": false])
+        let pick = raw.flatMap { try? KnzJSON.decode(PickResult.self, $0) }
+        guard let hit = pick?.hit else {
+            toast(Str.pickOffMapToast)
+            return
+        }
+        let endpoint: RouteEndpoint?
+        if let poiId = hit.poiId, let poi = s.pois.first(where: { $0.poiId == poiId }) {
+            endpoint = .place(poi)
+        } else if hit.enu.count >= 2 {
+            let floors = s.station?.floors ?? []
+            let floorGroup = floors.indices.contains(hit.floor) ? floors[hit.floor] : nil
+            if let levelId = hit.levelId ?? floorGroup?.canonicalLevelId {
+                let levelShort = s.station?.levels.first { $0.levelId == levelId }?.shortName
+                let resolvedFloor: String?
+                if let short = levelShort, !short.isBlank {
+                    resolvedFloor = short
+                } else if let groupShort = floorGroup?.shortName, !groupShort.isBlank {
+                    resolvedFloor = groupShort
+                } else {
+                    resolvedFloor = nil
+                }
+                endpoint = .picked(PickedPoint(x: hit.enu[0], y: hit.enu[1], levelId: levelId, floorShortName: resolvedFloor))
+            } else {
+                endpoint = nil
+            }
+        } else {
+            endpoint = nil
+        }
+        guard let endpoint else {
+            toast(Str.pickOffMapToast)
+            return
+        }
+        applyEndpoint(returnTo, slot: slot, endpoint: endpoint)
     }
 
     /// A tap on the map, in points.
     func onMapTap(x: Double, y: Double) {
         let s = state
         switch s.phase {
-        case .navigating, .preview: return
+        case .navigating, .preview, .pickOnMap: return
         default: break
         }
         guard let raw = mapCall("map.pick", ["x_pt": x, "y_pt": y, "select": !s.teleportArmed]),
@@ -195,8 +376,15 @@ final class StationController {
         case .browse:
             guard state.teleportArmed else { return false }
             state.teleportArmed = false
-        case .search:
-            state.phase = .browse
+        case .search(_, _, let purpose):
+            switch purpose {
+            case .browse:
+                state.phase = .browse
+            case .pickEndpoint(_, let returnTo):
+                state.phase = .preview(returnTo)
+            }
+        case .pickOnMap(_, let returnTo):
+            state.phase = .preview(returnTo)
         case .detail:
             // The place is closed: its label and its room are no longer picked out.
             clearSelection()
@@ -204,8 +392,12 @@ final class StationController {
         case .preview(let preview):
             clearRoute()
             showStationPlan()
-            mapCall("map.focus_poi", ["poi_id": preview.destination.poiId, "select": true])
-            state.phase = .detail(preview.destination)
+            if case .place(let poi) = preview.destination {
+                mapCall("map.focus_poi", ["poi_id": poi.poiId, "select": true])
+                state.phase = .detail(poi)
+            } else {
+                state.phase = .browse
+            }
         case .navigating:
             endNav()
         }
@@ -214,27 +406,73 @@ final class StationController {
 
     // MARK: Route preview
 
-    func directions(to destination: Poi, profile: RouteProfile = .shortest) {
-        // Both options as previews (no guidance) for the profile switcher, then the chosen one as the active route.
-        var options: [RouteProfile: RoutePlan] = [:]
-        for option in RouteProfile.allCases {
-            if let plan = plan(to: destination, profile: option, guidance: false) { options[option] = plan }
-        }
-        state.phase = .preview(RoutePreview(destination: destination, profile: profile, options: options))
-        showProfile(profile)
+    func directions(to destination: Poi, profile: RouteProfile = .fastest) {
+        replanPreview(
+            RoutePreview(
+                origin: .currentLocation,
+                destination: .place(destination),
+                profile: profile,
+                preferIndoor: state.preferIndoor
+            )
+        )
     }
 
     func setProfile(_ profile: RouteProfile) {
         guard var preview = state.phase.preview else { return }
         preview.profile = profile
         state.phase = .preview(preview)
-        showProfile(profile)
+        if !preview.sameEndpoints { showProfile(profile) }
+    }
+
+    func setPreferIndoor(_ preferIndoor: Bool) {
+        state.preferIndoor = preferIndoor
+        guard var preview = state.phase.preview else { return }
+        preview.preferIndoor = preferIndoor
+        replanPreview(preview)
+    }
+
+    func swapEndpoints() {
+        guard var preview = state.phase.preview else { return }
+        let previousOrigin = preview.origin
+        preview.origin = preview.destination
+        preview.destination = previousOrigin
+        replanPreview(preview)
+    }
+
+    private func applyEndpoint(_ preview: RoutePreview, slot: RouteEndpointSlot, endpoint: RouteEndpoint) {
+        var next = preview
+        switch slot {
+        case .origin: next.origin = endpoint
+        case .destination: next.destination = endpoint
+        }
+        replanPreview(next)
+    }
+
+    private func replanPreview(_ preview: RoutePreview) {
+        if preview.sameEndpoints {
+            clearRoute()
+            var empty = preview
+            empty.options = [:]
+            state.phase = .preview(empty)
+            return
+        }
+        // All profiles as previews (no guidance) for the profile switcher, then the chosen one as the active route.
+        var options: [RouteProfile: RoutePlan] = [:]
+        for option in RouteProfile.allCases {
+            if let plan = plan(from: preview.origin, to: preview.destination, profile: option, preferIndoor: preview.preferIndoor, guidance: false) {
+                options[option] = plan
+            }
+        }
+        var updated = preview
+        updated.options = options
+        state.phase = .preview(updated)
+        showProfile(preview.profile)
     }
 
     private func showProfile(_ profile: RouteProfile) {
-        guard var preview = state.phase.preview else { return }
+        guard var preview = state.phase.preview, !preview.sameEndpoints else { return }
         // A refused step-free request ends the active route: the map shows no ribbon, never a stepped one.
-        let active = plan(to: preview.destination, profile: profile, guidance: true)
+        let active = plan(from: preview.origin, to: preview.destination, profile: profile, preferIndoor: preview.preferIndoor, guidance: true)
         if let active {
             preview.options[profile] = active
             state.phase = .preview(preview)
@@ -254,22 +492,42 @@ final class StationController {
         mapCall("map.frame_route", nil)
     }
 
-    private func plan(to destination: Poi, profile: RouteProfile, guidance: Bool) -> RoutePlan? {
-        let payload: [String: Any] = [
-            "from": origin(state),
-            "to": ["poi_id": destination.poiId],
+    private func plan(from origin: RouteEndpoint, to destination: RouteEndpoint, profile: RouteProfile, preferIndoor: Bool, guidance: Bool) -> RoutePlan? {
+        let s = state
+        let floorName = { (levelId: String?) -> String in
+            s.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+        }
+        var payload: [String: Any] = [
+            "from": endpointPayload(origin, s),
+            "to": endpointPayload(destination, s),
             "profile": profile.rawValue,
+            "prefer_indoor": preferIndoor,
             "now_unix_ms": now(),
             "guidance": guidance,
         ]
+        if guidance {
+            let originLabel = origin.l10n(floorName: floorName)
+            let destLabel = destination.l10n(floorName: floorName)
+            payload["labels"] = [
+                "origin": ["ja": originLabel.ja, "en": originLabel.en],
+                "destination": ["ja": destLabel.ja, "en": destLabel.en],
+            ]
+        }
         return try? KnzJSON.decode(RoutePlan.self, mirrored("route.plan", payload))
     }
 
-    private func origin(_ s: UiState) -> [String: Any] {
-        if let here = s.here, here.xyz.count >= 2, let level = here.levelId {
-            return ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
+    private func endpointPayload(_ endpoint: RouteEndpoint, _ s: UiState) -> [String: Any] {
+        switch endpoint {
+        case .currentLocation:
+            if let here = s.here, here.xyz.count >= 2, let level = here.levelId {
+                return ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
+            }
+            return ["poi_id": s.homePoiId ?? ""]
+        case .place(let poi):
+            return ["poi_id": poi.poiId]
+        case .picked(let point):
+            return ["x": point.x, "y": point.y, "level_id": point.levelId]
         }
-        return ["poi_id": s.homePoiId ?? ""]
     }
 
     // MARK: Navigation
@@ -277,6 +535,7 @@ final class StationController {
     func startNav() {
         let s = state
         guard let preview = s.phase.preview,
+              !preview.sameEndpoints,
               let plan = preview.selected, plan.isRoute,
               let guidance = plan.guidance else { return }
         let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: s.autoWalk, speed: s.walkSpeed)

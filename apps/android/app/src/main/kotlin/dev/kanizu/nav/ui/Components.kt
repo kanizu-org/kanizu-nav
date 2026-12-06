@@ -1,5 +1,7 @@
 package dev.kanizu.nav.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -15,6 +17,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -22,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +40,7 @@ import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.node.DelegatableNode
@@ -220,5 +225,18 @@ fun <T> Segmented(options: List<T>, selected: T, onSelect: (T) -> Unit, modifier
                 contentAlignment = Alignment.CenterStart,
             ) { content(option, active) }
         }
+    }
+}
+
+/** The system switch of iOS: a capsule track, brand when on, with a round white knob. The row it sits in is what toggles. */
+@Composable
+fun SnSwitch(checked: Boolean, modifier: Modifier = Modifier) {
+    val on by animateFloatAsState(if (checked) 1f else 0f, label = "switch")
+    Canvas(modifier.size(width = 51.dp, height = 31.dp)) {
+        drawRoundRect(lerp(SnColor.fillPress, SnColor.brand, on), cornerRadius = CornerRadius(size.height / 2))
+        val radius = size.height / 2 - 2.dp.toPx()
+        val centre = Offset(size.height / 2 + (size.width - size.height) * on, size.height / 2)
+        drawCircle(SnShadow.knob.color, radius + 0.5.dp.toPx(), centre + Offset(0f, SnShadow.knob.y.toPx()))
+        drawCircle(SnColor.surface, radius, centre)
     }
 }

@@ -10,7 +10,8 @@ let guidanceJSON = """
   {"instruction":{"ja":"現在地から出発","en":"Start from your location"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
   {"instruction":{"ja":"30m進む","en":"Walk 30 m"},"maneuver":"continue","distance_m":30.0,"cumulative_m":30.0,"level_id":"level-1f"},
   {"instruction":{"ja":"右に曲がり40m進む","en":"Turn right, walk 40 m"},"maneuver":"turn","distance_m":40.0,"cumulative_m":70.0,"level_id":"level-1f"},
-  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":70.0,"level_id":"level-1f"}]}
+  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":70.0,"level_id":"level-1f"}],
+ "summary":{"distance_m":70.0,"duration_s":60.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":false}}
 """
 
 let packageInfoJSON = """
@@ -66,9 +67,11 @@ final class FakeSession: JSONCaller {
         case "route.plan":
             let profile = body?["profile"] as? String ?? ""
             let guided = body?["guidance"] as? Bool ?? true
-            // The traveller starts at the exit, so a route there has no length.
+            let fromObj = body?["from"] as? [String: Any]
+            let fromAtOrigin = fromObj?.string("poi_id") == "poi-exit" ||
+                (fromObj?.double("x") == 0.0 && fromObj?.double("y") == 0.0)
             let toExit = (body?["to"] as? [String: Any])?["poi_id"] as? String == "poi-exit"
-            let (distance, guidance) = toExit ? (0.0, zeroLengthGuidanceJSON) : (70.0, guidanceJSON)
+            let (distance, guidance) = (fromAtOrigin && toExit) ? (0.0, zeroLengthGuidanceJSON) : (70.0, guidanceJSON)
             if profile == "step_free" && stepFreeRefused {
                 return #"{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"#
             }

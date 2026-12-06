@@ -1,6 +1,7 @@
 package dev.kanizu.nav.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,23 +9,31 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -33,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
@@ -42,6 +52,7 @@ import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
 import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.RouteProfile
 
 /** What a phase puts in the station sheet: it scrolls when the sheet is shorter than it. */
@@ -97,31 +108,52 @@ fun DetailContent(poi: Poi, floorName: String, lang: Lang, onClose: () -> Unit, 
     }
 }
 
+private val profileSummaryAutoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = SnText.sign.fontSize, stepSize = 0.5.sp)
+
 @Composable
 fun PreviewContent(
     phase: Phase.Preview,
     floorNames: (String?) -> String,
     lang: Lang,
     onClose: () -> Unit,
+    onEditEndpoint: (RouteEndpointSlot) -> Unit,
+    onSwap: () -> Unit,
     onProfile: (RouteProfile) -> Unit,
+    onPreferIndoor: (Boolean) -> Unit,
     onStart: () -> Unit,
 ) {
     SheetContent(SnSpace.s3) {
-        Row(Modifier.padding(horizontal = SnSpace.s4), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("${Str.from.get(lang)}  ${Str.here.get(lang)}", style = SnText.caption, color = SnColor.ink3)
-                // A long name, or a large font scale, takes a second line.
-                Text(
-                    "${Str.to.get(lang)}  ${phase.destination.name.get(lang)}",
-                    style = SnText.headline,
-                    color = SnColor.ink,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.semantics { heading() },
+        Row(
+            Modifier.padding(horizontal = SnSpace.s4),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Column(Modifier.weight(1f).clip(RoundedCornerShape(SnRadius.md)).background(SnColor.fill)) {
+                EndpointRow(
+                    dotColor = SnColor.route,
+                    prefix = Str.from.get(lang),
+                    value = phase.origin.label(lang, floorNames),
+                    primary = false,
+                    onClick = { onEditEndpoint(RouteEndpointSlot.Origin) },
+                )
+                HorizontalDivider(Modifier.padding(start = SnSpace.s4 + SnSpace.s2), thickness = 0.5.dp, color = SnColor.hairline)
+                EndpointRow(
+                    dotColor = SnColor.brand,
+                    prefix = Str.to.get(lang),
+                    value = phase.destination.label(lang, floorNames),
+                    primary = true,
+                    onClick = { onEditEndpoint(RouteEndpointSlot.Destination) },
                 )
             }
-            Spacer(Modifier.width(SnSpace.s2))
-            CloseButton(Str.close.get(lang), onClose)
+            Column(verticalArrangement = Arrangement.spacedBy(SnSpace.s2), horizontalAlignment = Alignment.CenterHorizontally) {
+                CloseButton(Str.close.get(lang), onClose)
+                SnIconButton(
+                    SnIcons.swap,
+                    Str.swapEndpoints.get(lang),
+                    Modifier.clip(CircleShape).background(SnColor.fill),
+                    onSwap,
+                )
+            }
         }
         Segmented(
             options = RouteProfile.entries,
@@ -129,21 +161,51 @@ fun PreviewContent(
             onSelect = onProfile,
             modifier = Modifier.padding(horizontal = SnSpace.s4).fillMaxWidth().semantics { contentDescription = Str.profile.get(lang) },
         ) { profile, active ->
-            val plan = phase.options[profile]
+            val plan = if (phase.sameEndpoints) null else phase.options[profile]
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(profile.label.get(lang), style = SnText.caption, color = if (profile == RouteProfile.StepFree) SnColor.stepfreeInk else SnColor.ink2)
+                Text(
+                    profile.label.get(lang),
+                    style = SnText.caption,
+                    color = if (profile == RouteProfile.StepFree) SnColor.stepfreeInk else SnColor.ink2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(
                     if (plan?.isRoute == true) "${Format.minutes(plan.durationS, lang)} · ${Format.metres(plan.distanceM)}" else "—",
                     style = SnText.sign,
                     color = if (active) SnColor.ink else SnColor.ink2,
+                    maxLines = 1,
+                    autoSize = profileSummaryAutoSize,
                 )
             }
         }
+        Row(
+            Modifier
+                .padding(horizontal = SnSpace.s4)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(SnRadius.md))
+                .background(SnColor.fill)
+                .toggleable(phase.preferIndoor, role = Role.Switch, onValueChange = onPreferIndoor)
+                .minimumInteractiveComponentSize()
+                .padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Text(Str.preferIndoor.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f))
+            SnSwitch(phase.preferIndoor)
+        }
         val selected = phase.selected
         when {
+            phase.sameEndpoints -> SameEndpointsNotice(lang)
             selected == null -> Unit
             !selected.isRoute -> RefusalNotice(selected, phase.profile, lang)
             else -> {
+                Text(
+                    Format.routeSummary(selected, floorNames, lang),
+                    style = SnText.sign,
+                    color = SnColor.ink,
+                    modifier = Modifier.padding(horizontal = SnSpace.s4),
+                )
                 if (selected.stepFree) {
                     Tag("♿ " + Str.noStairs.get(lang), bg = SnColor.stepfreeSoft, fg = SnColor.stepfreeInk, modifier = Modifier.padding(horizontal = SnSpace.s4))
                 }
@@ -151,6 +213,50 @@ fun PreviewContent(
                 StepList(selected, floorNames, lang)
             }
         }
+    }
+}
+
+@Composable
+private fun EndpointRow(dotColor: Color, prefix: String, value: String, primary: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .defaultMinSize(minHeight = SnSpace.hit)
+            .padding(horizontal = SnSpace.s3, vertical = SnSpace.s2)
+            .semantics(mergeDescendants = true) { if (primary) heading() },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(prefix, style = SnText.micro, color = SnColor.ink3, maxLines = 1)
+            Text(
+                value,
+                style = if (primary) SnText.headline else SnText.callout,
+                color = SnColor.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        SnIcon(SnIcons.chevronRight, SnColor.ink3, size = 16.sp)
+    }
+}
+
+@Composable
+private fun SameEndpointsNotice(lang: Lang) {
+    Column(
+        Modifier
+            .padding(horizontal = SnSpace.s4)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(SnRadius.md))
+            .background(SnColor.fill)
+            .padding(SnSpace.s3)
+            .semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s1),
+    ) {
+        Text(Str.sameEndpointsTitle.get(lang), style = SnText.headline, color = SnColor.ink)
+        Text(Str.sameEndpointsBody.get(lang), style = SnText.callout, color = SnColor.ink2)
     }
 }
 

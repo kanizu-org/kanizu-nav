@@ -7,8 +7,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.Composable
@@ -31,7 +34,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -43,6 +48,7 @@ import dev.kanizu.nav.map.MapOverlay
 import dev.kanizu.nav.map.MapSurfaceView
 import dev.kanizu.nav.map.obstaclesJson
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.UiState
 import dev.kanizu.nav.state.WalkPacer
 import kotlin.math.max
@@ -67,17 +73,27 @@ fun StaNaviApp(vm: StationViewModel) {
     val info = state.station
     val phase = state.phase
     val nav = phase as? Phase.Navigating
+    val pickOnMap = phase as? Phase.PickOnMap
 
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     val sheet = rememberSheetState()
-    val density = LocalDensity.current.density
+    val localDensity = LocalDensity.current
+    val density = localDensity.density
     val insets = remember { MapInsets() }
+    val navBarBottomPx = WindowInsets.navigationBars.getBottom(localDensity).toFloat()
 
     // Framing fits what the chrome and the sheet leave of the map, clear of the controls floating over it. Only once
     // the sheet rests: the map holds still while it is dragged or springs, and a phase change that moves the sheet,
     // the chrome and the controls together is framed again once, when its sheet settles.
-    LaunchedEffect(insets, density) {
-        snapshotFlow { if (sheet.settled) insets.padding(density, sheet.height)?.let { it to obstaclesJson(insets.obstacles.values.toList(), density) } else null }
+    LaunchedEffect(insets, density, pickOnMap != null) {
+        snapshotFlow {
+            val effectiveSheetHeight = if (pickOnMap != null) 0f else sheet.height
+            if (pickOnMap != null || sheet.settled) {
+                insets.padding(density, effectiveSheetHeight)?.let { it to obstaclesJson(insets.obstacles.values.toList(), density) }
+            } else {
+                null
+            }
+        }
             .collect { chrome ->
                 val (padding, obstacles) = chrome ?: return@collect
                 // Obstacles first: the padding's framing then keeps clear of them.
@@ -110,7 +126,7 @@ fun StaNaviApp(vm: StationViewModel) {
     // The menu sheet takes its own back press (and the predictive back gesture) while it is open.
     BackHandler(enabled = phase != Phase.Browse || state.teleportArmed) { controller?.back() }
     // Composed later, so first: in any phase, back brings a pulled-up sheet down to where the phase opened it.
-    BackHandler(enabled = sheet.expanded) { sheet.lower() }
+    BackHandler(enabled = pickOnMap == null && sheet.expanded) { sheet.lower() }
 
     val floorName = { levelId: String? -> info?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—" }
     val routeFloors = remember(phase, info) {
@@ -138,6 +154,20 @@ fun StaNaviApp(vm: StationViewModel) {
             )
             MapOverlay(frame, catalog, lang, Modifier.fillMaxSize())
 
+            val freeTopPx = insets.chromeBottom.coerceIn(0f, insets.size.height.toFloat())
+            val freeBottomPx = (insets.size.height - navBarBottomPx).coerceAtLeast(freeTopPx)
+            val pickCenterXPx = insets.size.width / 2f
+            val pickCenterYPx = (freeTopPx + freeBottomPx) / 2f
+            if (pickOnMap != null && insets.size.width > 0 && insets.size.height > 0) {
+                val crosshairHalfPx = with(localDensity) { 24.dp.toPx() }
+                MapPickCrosshair(
+                    slot = pickOnMap.slot,
+                    modifier = Modifier.offset {
+                        IntOffset((pickCenterXPx - crosshairHalfPx).roundToInt(), (pickCenterYPx - crosshairHalfPx).roundToInt())
+                    },
+                )
+            }
+
             Column(
                 Modifier
                     .align(Alignment.TopCenter)
@@ -146,15 +176,29 @@ fun StaNaviApp(vm: StationViewModel) {
                     .padding(horizontal = SnSpace.s3)
                     .padding(top = SnSpace.s2)
                     // Under a sheet pulled over the map nothing here can be reached by touch, so not by TalkBack either.
-                    .then(if (sheet.covering) Modifier.clearAndSetSemantics { } else Modifier),
+                    .then(if (pickOnMap == null && sheet.covering) Modifier.clearAndSetSemantics { } else Modifier),
                 verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
             ) {
                 Column(
                     Modifier.onGloballyPositioned { insets.chromeBottom = it.positionInRoot().y + it.size.height },
                     verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
                 ) {
-                    TopChrome(state, onMenu = { menuOpen = true }, onSearch = { controller?.openSearch() })
-                    if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
+                    if (pickOnMap != null) {
+                        val prompt = when (pickOnMap.slot) {
+                            RouteEndpointSlot.Origin -> Str.pickStartOnMapPrompt
+                            RouteEndpointSlot.Destination -> Str.pickDestinationOnMapPrompt
+                        }.get(lang)
+                        PromptBar(
+                            text = prompt,
+                            cancel = Str.cancel.get(lang),
+                            onCancel = { controller?.back() },
+                            confirm = Str.confirm.get(lang),
+                            onConfirm = { controller?.confirmMapPick(pickCenterXPx / density, pickCenterYPx / density) },
+                        )
+                    } else {
+                        TopChrome(state, onMenu = { menuOpen = true }, onSearch = { controller?.openSearch() })
+                        if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
+                    }
                     val failure = error
                     if (failure != null) {
                         ErrorBanner("${Str.loadFailed.get(lang)}: $failure")
@@ -185,40 +229,50 @@ fun StaNaviApp(vm: StationViewModel) {
                 }
             }
 
-            StationSheet(SheetKind.of(phase), sheet, lang) {
-                when (phase) {
-                    Phase.Browse -> BrowseContent(info, state.here?.floorShortName, lang)
-                    is Phase.Search -> SearchContent(
-                        phase,
-                        lang,
-                        floorName,
-                        onQuery = { controller?.setQuery(it) },
-                        onPick = { controller?.selectPoi(it.poiId) },
-                        onCancel = { controller?.back() },
-                    )
-                    is Phase.Detail -> DetailContent(
-                        phase.poi,
-                        floorName(phase.poi.levelId),
-                        lang,
-                        onClose = { controller?.back() },
-                        onDirections = { controller?.directions(phase.poi) },
-                        onStartHere = { controller?.startFromHere(phase.poi) },
-                    )
-                    is Phase.Preview -> PreviewContent(
-                        phase,
-                        floorName,
-                        lang,
-                        onClose = { controller?.back() },
-                        onProfile = { controller?.setProfile(it) },
-                        onStart = { controller?.startNav() },
-                    )
-                    is Phase.Navigating -> NavHud(
-                        phase,
-                        System.currentTimeMillis(),
-                        lang,
-                        onOverview = { following -> controller?.setFollowing(following) },
-                        onEnd = { controller?.endNav() },
-                    )
+            if (pickOnMap == null) {
+                StationSheet(SheetKind.of(phase), sheet, lang) {
+                    when (phase) {
+                        Phase.Browse -> BrowseContent(info, state.here?.floorShortName, lang)
+                        is Phase.Search -> SearchContent(
+                            phase = phase,
+                            lang = lang,
+                            floorName = floorName,
+                            canUseCurrentLocation = state.canUseCurrentLocation,
+                            hereFloor = state.here?.floorShortName,
+                            onQuery = { controller?.setQuery(it) },
+                            onPick = { controller?.selectPoi(it.poiId) },
+                            onCurrentLocation = { controller?.selectCurrentLocationForEndpoint() },
+                            onPickOnMap = { controller?.beginMapPick() },
+                            onCancel = { controller?.back() },
+                        )
+                        is Phase.Detail -> DetailContent(
+                            phase.poi,
+                            floorName(phase.poi.levelId),
+                            lang,
+                            onClose = { controller?.back() },
+                            onDirections = { controller?.directions(phase.poi) },
+                            onStartHere = { controller?.startFromHere(phase.poi) },
+                        )
+                        is Phase.Preview -> PreviewContent(
+                            phase = phase,
+                            floorNames = floorName,
+                            lang = lang,
+                            onClose = { controller?.back() },
+                            onEditEndpoint = { controller?.editEndpoint(it) },
+                            onSwap = { controller?.swapEndpoints() },
+                            onProfile = { controller?.setProfile(it) },
+                            onPreferIndoor = { controller?.setPreferIndoor(it) },
+                            onStart = { controller?.startNav() },
+                        )
+                        is Phase.Navigating -> NavHud(
+                            phase,
+                            System.currentTimeMillis(),
+                            lang,
+                            onOverview = { following -> controller?.setFollowing(following) },
+                            onEnd = { controller?.endNav() },
+                        )
+                        is Phase.PickOnMap -> Unit
+                    }
                 }
             }
 

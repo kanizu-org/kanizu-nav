@@ -3,6 +3,7 @@ package dev.kanizu.nav.state
 import dev.kanizu.nav.core.Guidance
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.RoutePlan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -77,5 +78,32 @@ class FormatTest {
         assertEquals("1分未満", Format.remaining(20.0, Lang.Ja))
         assertTrue(Format.arrival(0, 60.0, Lang.Ja).endsWith(" 着"))
         assertTrue(Format.arrival(0, 60.0, Lang.En).startsWith("arrive "))
+    }
+
+    @Test
+    fun route_summary_formats_floors_time_distance_and_optional_gates() {
+        val floors = mapOf("level-1f" to "1F", "level-1f-east" to "1F", "level-b2f" to "B2F")
+        val floorName = { id: String? -> floors[id] ?: "—" }
+
+        val noGates = KnzJson.decodeFromString<RoutePlan>(
+            """{"outcome":"route","distance_m":180,"duration_s":180,"profile":"fastest",
+                "guidance":{"summary":{"distance_m":180,"duration_s":180,"level_ids":["level-1f","level-1f-east","level-b2f"],"gates":0,"outdoor_m":0,"step_free":false}}}""",
+        )
+        assertEquals("1F → B2F · 3分 · 180 m", Format.routeSummary(noGates, floorName, Lang.Ja))
+        assertEquals("1F → B2F · 3 min · 180 m", Format.routeSummary(noGates, floorName, Lang.En))
+
+        val oneGate = KnzJson.decodeFromString<RoutePlan>(
+            """{"outcome":"route","distance_m":180,"duration_s":180,"profile":"fastest",
+                "guidance":{"summary":{"distance_m":180,"duration_s":180,"level_ids":["level-1f","level-b2f"],"gates":1,"outdoor_m":0,"step_free":false}}}""",
+        )
+        assertEquals("1F → B2F · 3分 · 180 m · 改札通過", Format.routeSummary(oneGate, floorName, Lang.Ja))
+        assertEquals("1F → B2F · 3 min · 180 m · 1 ticket gate", Format.routeSummary(oneGate, floorName, Lang.En))
+
+        val multiGates = KnzJson.decodeFromString<RoutePlan>(
+            """{"outcome":"route","distance_m":240,"duration_s":240,"profile":"fastest",
+                "guidance":{"summary":{"distance_m":240,"duration_s":240,"level_ids":["level-1f","level-b2f"],"gates":2,"outdoor_m":0,"step_free":false}}}""",
+        )
+        assertEquals("1F → B2F · 4分 · 240 m · 改札 2か所", Format.routeSummary(multiGates, floorName, Lang.Ja))
+        assertEquals("1F → B2F · 4 min · 240 m · 2 ticket gates", Format.routeSummary(multiGates, floorName, Lang.En))
     }
 }

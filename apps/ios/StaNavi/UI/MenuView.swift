@@ -46,7 +46,7 @@ struct MenuView: View {
                     }
                     // A previewed route was planned from where the traveller stood, and a map tap means nothing
                     // in a preview: the start point only moves from the plain station view.
-                    let startLocked = navigation != nil || state.phase.preview != nil
+                    let startLocked = navigation != nil || state.phase.preview != nil || state.phase.mapPick != nil
                     Button(Str.moveStartPoint.get(lang)) {
                         controller?.armTeleport()
                         onClose()

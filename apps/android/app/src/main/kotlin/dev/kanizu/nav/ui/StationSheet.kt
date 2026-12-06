@@ -73,7 +73,7 @@ enum class SheetKind {
             Phase.Browse -> Browse
             is Phase.Search -> Search
             is Phase.Detail -> Detail
-            is Phase.Preview -> Preview
+            is Phase.Preview, is Phase.PickOnMap -> Preview
             is Phase.Navigating -> Navigating
         }
     }

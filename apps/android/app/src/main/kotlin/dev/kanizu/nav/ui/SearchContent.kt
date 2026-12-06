@@ -11,9 +11,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,10 +31,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -45,19 +50,45 @@ import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.RouteEndpointSlot
+import dev.kanizu.nav.state.SearchPurpose
 
 /** Search over the station's POIs (`search.query`, bilingual prefix and fuzzy match in the core), in the sheet at its large detent. */
 @Composable
-fun SearchContent(phase: Phase.Search, lang: Lang, floorName: (String?) -> String, onQuery: (String) -> Unit, onPick: (Poi) -> Unit, onCancel: () -> Unit) {
+fun SearchContent(
+    phase: Phase.Search,
+    lang: Lang,
+    floorName: (String?) -> String,
+    canUseCurrentLocation: Boolean,
+    hereFloor: String?,
+    onQuery: (String) -> Unit,
+    onPick: (Poi) -> Unit,
+    onCurrentLocation: () -> Unit,
+    onPickOnMap: () -> Unit,
+    onCancel: () -> Unit,
+) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val list = rememberLazyListState()
+    val pickPurpose = phase.purpose as? SearchPurpose.PickEndpoint
     LaunchedEffect(Unit) { focus.requestFocus() }
     // Scrolling the results puts the keyboard away.
     LaunchedEffect(list) {
         snapshotFlow { list.isScrollInProgress }.collect { scrolling -> if (scrolling) keyboard?.hide() }
     }
     Column(Modifier.fillMaxSize().imePadding()) {
+        if (pickPurpose != null) {
+            val title = when (pickPurpose.slot) {
+                RouteEndpointSlot.Origin -> Str.chooseStart
+                RouteEndpointSlot.Destination -> Str.chooseDestination
+            }.get(lang)
+            Text(
+                title,
+                style = SnText.headline,
+                color = SnColor.ink,
+                modifier = Modifier.padding(start = SnSpace.s4, end = SnSpace.s4, top = SnSpace.s4).semantics { heading() },
+            )
+        }
         Row(Modifier.padding(SnSpace.s3), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
             Row(
                 Modifier.weight(1f).defaultMinSize(minHeight = SnSpace.hit).clip(RoundedCornerShape(SnRadius.md)).background(SnColor.fill).padding(horizontal = SnSpace.s3),
@@ -81,13 +112,46 @@ fun SearchContent(phase: Phase.Search, lang: Lang, floorName: (String?) -> Strin
             }
             SnButton(Str.cancel.get(lang), ButtonKind.Soft, small = true, onClick = onCancel)
         }
-        if (phase.results.isEmpty()) {
+        val showShortcuts = pickPurpose != null && phase.query.isBlank()
+        if (phase.results.isEmpty() && !showShortcuts) {
             Column(Modifier.fillMaxWidth().padding(SnSpace.s6).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
                 Text(Str.noResults.get(lang), style = SnText.headline, color = SnColor.ink)
                 Text(Str.noResultsHint.get(lang), style = SnText.callout, color = SnColor.ink3)
             }
         }
         LazyColumn(Modifier.fillMaxSize(), state = list) {
+            if (showShortcuts) {
+                if (canUseCurrentLocation) {
+                    item(key = "__shortcut_current_location") {
+                        ShortcutRow(
+                            icon = SnIcons.location,
+                            iconBg = SnColor.routeSoft,
+                            iconTint = SnColor.route,
+                            title = Str.here.get(lang),
+                            subtitle = hereFloor,
+                            onClick = {
+                                keyboard?.hide()
+                                onCurrentLocation()
+                            },
+                        )
+                        HorizontalDivider(Modifier.padding(start = SnSpace.s4 + SnSpace.s2), thickness = 0.5.dp, color = SnColor.hairline)
+                    }
+                }
+                item(key = "__shortcut_pick_on_map") {
+                    ShortcutRow(
+                        icon = SnIcons.mapPin,
+                        iconBg = SnColor.brandSoft,
+                        iconTint = SnColor.brand,
+                        title = Str.pickOnMap.get(lang),
+                        subtitle = null,
+                        onClick = {
+                            keyboard?.hide()
+                            onPickOnMap()
+                        },
+                    )
+                    HorizontalDivider(thickness = 0.5.dp, color = SnColor.hairline)
+                }
+            }
             items(phase.results, key = { it.poiId }) { poi ->
                 Row(
                     Modifier
@@ -114,5 +178,29 @@ fun SearchContent(phase: Phase.Search, lang: Lang, floorName: (String?) -> Strin
                 HorizontalDivider(Modifier.padding(start = SnSpace.s4 + SnSpace.s2), thickness = 0.5.dp, color = SnColor.hairline)
             }
         }
+    }
+}
+
+@Composable
+private fun ShortcutRow(icon: ImageVector, iconBg: Color, iconTint: Color, title: String, subtitle: String?, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+    ) {
+        Box(Modifier.size(34.dp).clip(CircleShape).background(iconBg), contentAlignment = Alignment.Center) {
+            SnIcon(icon, iconTint, size = 18.sp)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = SnText.body.copy(fontWeight = FontWeight.Medium), color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            subtitle?.takeIf { it.isNotBlank() }?.let {
+                Text(it, style = SnText.caption, color = SnColor.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        SnIcon(SnIcons.chevronRight, SnColor.ink3, size = 16.sp)
     }
 }

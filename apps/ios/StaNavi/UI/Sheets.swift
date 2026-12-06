@@ -9,7 +9,7 @@ private enum SheetKind: Hashable {
         case .browse: self = .browse
         case .search: self = .search
         case .detail: self = .detail
-        case .preview: self = .preview
+        case .preview, .pickOnMap: self = .preview
         case .navigating: self = .navigating
         }
     }
@@ -83,14 +83,19 @@ struct StationSheet: View {
             ScrollView {
                 BrowseContent(station: state.station, here: state.here?.floorShortName, lang: lang)
             }
-        case .search(let query, let results):
+        case .search(let query, let results, let purpose):
             SearchContent(
                 query: query,
                 results: results,
+                purpose: purpose,
                 lang: lang,
                 floorName: floorName,
+                canUseCurrentLocation: state.canUseCurrentLocation,
+                hereFloor: state.here?.floorShortName,
                 onQuery: { controller?.setQuery($0) },
                 onPick: { controller?.selectPoi($0.poiId) },
+                onCurrentLocation: { controller?.selectCurrentLocationForEndpoint() },
+                onPickOnMap: { controller?.beginMapPick() },
                 onCancel: { controller?.back() }
             )
         case .detail(let poi):
@@ -111,10 +116,15 @@ struct StationSheet: View {
                     floorName: floorName,
                     lang: lang,
                     onClose: { controller?.back() },
+                    onEditEndpoint: { controller?.editEndpoint($0) },
+                    onSwap: { controller?.swapEndpoints() },
                     onProfile: { controller?.setProfile($0) },
+                    onPreferIndoor: { controller?.setPreferIndoor($0) },
                     onStart: { controller?.startNav() }
                 )
             }
+        case .pickOnMap:
+            EmptyView()
         case .navigating(let navigation):
             ScrollView {
                 NavHud(
@@ -217,28 +227,47 @@ private struct PreviewContent: View {
     let floorName: (String?) -> String
     let lang: Lang
     let onClose: () -> Void
+    let onEditEndpoint: (RouteEndpointSlot) -> Void
+    let onSwap: () -> Void
     let onProfile: (RouteProfile) -> Void
+    let onPreferIndoor: (Bool) -> Void
     let onStart: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(Str.from.get(lang))  \(Str.here.get(lang))").font(SnText.caption).foregroundStyle(SnColor.ink3)
-                    Text("\(Str.to.get(lang))  \(preview.destination.name.get(lang))")
-                        .font(SnText.headline)
-                        .foregroundStyle(SnColor.ink)
-                        // A long name, or large Dynamic Type, takes a second line before it shrinks.
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.8)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityIdentifier("preview.title")
+            HStack(alignment: .top, spacing: SnSpace.s2) {
+                VStack(spacing: 0) {
+                    EndpointRow(
+                        dotColor: SnColor.route,
+                        prefix: Str.from.get(lang),
+                        value: preview.origin.label(lang, floorName: floorName),
+                        primary: false,
+                        identifier: "preview.from",
+                        action: { onEditEndpoint(.origin) }
+                    )
+                    Divider()
+                        .padding(.leading, SnSpace.s4 + SnSpace.s2)
+                    EndpointRow(
+                        dotColor: SnColor.brand,
+                        prefix: Str.to.get(lang),
+                        value: preview.destination.label(lang, floorName: floorName),
+                        primary: true,
+                        identifier: "preview.to",
+                        action: { onEditEndpoint(.destination) }
+                    )
                 }
-                Spacer(minLength: SnSpace.s2)
-                IconButton(systemName: "xmark", label: Str.close.get(lang), action: onClose)
-                    .background(SnColor.fill, in: Circle())
-                    .accessibilityIdentifier("sheet.close")
+                .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("preview.title")
+
+                VStack(spacing: SnSpace.s2) {
+                    IconButton(systemName: "xmark", label: Str.close.get(lang), action: onClose)
+                        .background(SnColor.fill, in: Circle())
+                        .accessibilityIdentifier("sheet.close")
+                    IconButton(systemName: "arrow.up.arrow.down", label: Str.swapEndpoints.get(lang), action: onSwap)
+                        .background(SnColor.fill, in: Circle())
+                        .accessibilityIdentifier("preview.swap")
+                }
             }
             .padding(.horizontal, SnSpace.s4)
             .padding(.top, SnSpace.s4)
@@ -249,16 +278,40 @@ private struct PreviewContent: View {
                 onSelect: onProfile,
                 identifier: { "preview.profile.\($0.rawValue)" }
             ) { profile, active in
-                ProfileOption(profile: profile, plan: preview.options[profile], active: active, lang: lang)
+                ProfileOption(
+                    profile: profile,
+                    plan: preview.sameEndpoints ? nil : preview.options[profile],
+                    active: active,
+                    lang: lang
+                )
             }
             .padding(.horizontal, SnSpace.s4)
             .accessibilityElement(children: .contain)
             .accessibilityLabel(Str.profile.get(lang))
 
-            if let selected = preview.selected {
+            Toggle(isOn: Binding(get: { preview.preferIndoor }, set: onPreferIndoor)) {
+                Text(Str.preferIndoor.get(lang))
+                    .font(SnText.callout)
+                    .foregroundStyle(SnColor.ink)
+            }
+            .tint(SnColor.brand)
+            .padding(.horizontal, SnSpace.s3)
+            .padding(.vertical, SnSpace.s2)
+            .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+            .padding(.horizontal, SnSpace.s4)
+            .accessibilityIdentifier("preview.preferIndoor")
+
+            if preview.sameEndpoints {
+                SameEndpointsNotice(lang: lang)
+            } else if let selected = preview.selected {
                 if !selected.isRoute {
                     RefusalNotice(plan: selected, profile: preview.profile, lang: lang)
                 } else {
+                    Text(Format.routeSummary(selected, floorName: floorName, lang))
+                        .font(SnText.sign)
+                        .foregroundStyle(SnColor.ink)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityIdentifier("preview.summary")
                     if selected.stepFree {
                         Tag(text: "♿ " + Str.noStairs.get(lang), background: SnColor.stepfreeSoft, foreground: SnColor.stepfreeInk)
                             .padding(.horizontal, SnSpace.s4)
@@ -274,6 +327,68 @@ private struct PreviewContent: View {
     }
 }
 
+private struct EndpointRow: View {
+    let dotColor: Color
+    let prefix: String
+    let value: String
+    let primary: Bool
+    let identifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: SnSpace.s2) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(prefix)
+                        .font(SnText.micro)
+                        .foregroundStyle(SnColor.ink3)
+                        .lineLimit(1)
+                    Text(value)
+                        .font(primary ? SnText.headline : SnText.callout)
+                        .foregroundStyle(SnColor.ink)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: SnSpace.s1)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SnColor.ink3)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, SnSpace.s3)
+            .padding(.vertical, SnSpace.s2)
+            .frame(minHeight: SnSpace.hit)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(primary ? [.isButton, .isHeader] : .isButton)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct SameEndpointsNotice: View {
+    let lang: Lang
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s1) {
+            Text(Str.sameEndpointsTitle.get(lang)).font(SnText.headline).foregroundStyle(SnColor.ink)
+            Text(Str.sameEndpointsBody.get(lang)).font(SnText.callout).foregroundStyle(SnColor.ink2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(SnSpace.s3)
+        .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .padding(.horizontal, SnSpace.s4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("preview.sameEndpoints")
+    }
+}
+
 private struct ProfileOption: View {
     let profile: RouteProfile
     let plan: RoutePlan?
@@ -286,9 +401,13 @@ private struct ProfileOption: View {
             Text(profile.label.get(lang))
                 .font(SnText.caption)
                 .foregroundStyle(profile == .stepFree ? SnColor.stepfreeInk : SnColor.ink2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
             Text(summary)
                 .font(SnText.sign)
                 .foregroundStyle(active ? SnColor.ink : SnColor.ink2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
         .accessibilityElement(children: .combine)
     }

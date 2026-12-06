@@ -188,4 +188,47 @@ final class MainFlowUITests: XCTestCase {
         XCTAssertLessThan(start.y, title.frame.minY - 24, "the route's start is above the sheet: \(previewed), sheet title at \(title.frame)")
         XCTAssertGreaterThan(start.y, 0, previewed)
     }
+
+    func testRouteEndpointPickerSwapAndOptions() throws {
+        waitFor("topbar.search", timeout: 60)
+        tap("topbar.search")
+        let field = waitFor("search.field")
+        field.tap()
+        field.typeText("cafe")
+        tap("search.result.poi-cafe")
+        waitFor("detail.title")
+        tap("detail.directions")
+
+        // Preview opens with interactive From/To rows, Swap, Fastest/Shortest/Step-free, Prefer indoors, and summary.
+        waitFor("preview.from")
+        waitFor("preview.to")
+        waitFor("preview.swap")
+        waitFor("preview.summary")
+
+        // Edit From via endpoint search -> pick gate.
+        tap("preview.from")
+        waitFor("search.purposeTitle")
+        waitFor("search.shortcut.currentLocation")
+        waitFor("search.shortcut.pickOnMap")
+        let fromField = waitFor("search.field")
+        fromField.tap()
+        fromField.typeText("gate")
+        tap("search.result.poi-gate")
+        waitFor("preview.start")
+
+        // Swap From and To, toggle Prefer indoors, and select Fastest.
+        tap("preview.swap")
+        waitFor("preview.start")
+        tap("preview.profile.fastest")
+        let indoor = waitFor("preview.preferIndoor")
+        (indoor.switches.firstMatch.exists ? indoor.switches.firstMatch : indoor).tap()
+        waitFor("preview.start")
+
+        // Enter Pick on map for To, then cancel back to preview.
+        tap("preview.to")
+        tap("search.shortcut.pickOnMap")
+        waitFor("pick.confirm")
+        tap("pick.cancel")
+        waitFor("preview.start")
+    }
 }
