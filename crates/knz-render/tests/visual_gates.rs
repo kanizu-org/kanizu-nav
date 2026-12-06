@@ -1,0 +1,496 @@
+//! Visual gates: golden frames, and contrast after shading.
+//!
+//! Three checks, each recording today's look so a later change to the theme,
+//! the light or the shaders is a reviewed decision and not an accident:
+//!
+//! 1. **Contrast model** (no GPU, runs everywhere): the light rig of
+//!    [`Theme`] applied to the massing [`Palette`] exactly as `mesh.wgsl`
+//!    shades an upward face, then the luminance gap between the wall and every
+//!    floor fill, and the WCAG contrast of the route core on every floor fill.
+//! 2. **Contrast as rendered** (GPU): the same numbers read back from a
+//!    rendered three-quarter frame, by finding the pixels each floor fill and
+//!    the route core turned into. The model and the frame must agree.
+//! 3. **Golden frames** (GPU): `{light, dark} × {2D plan, 3D oblique}` of the
+//!    synthetic station against PNGs under `tests/golden/`, compared in
+//!    CIEDE2000.
+//!
+//! Today the theme misses one target the route-colour and exposure change
+//! (`PR-V1`) sets: an upward face is lit 1.18× and clips, so the wall and the
+//! free floor end up 0.035 apart in luminance after shading (0.109 as
+//! albedo). The route target (3.0:1 on every floor fill) holds for today's
+//! pine at about 9:1; it is there for the blue route, which sits near 3.4:1
+//! on the blue-tinted paid floor. The targets are checked only in strict
+//! mode ([`STRICT`], or `KNZ_STRICT_VISUAL_GATES=1`); without it the numbers
+//! are printed (`--nocapture`) and the harness itself is held to account:
+//! model and GPU agree, and the frames match their goldens.
+//!
+//! GPU tests skip when no adapter is usable (as in `render.rs`); set
+//! `KNZ_REQUIRE_GPU=1` to make that a failure. Rewrite the goldens after an
+//! intended change with `KNZ_UPDATE_GOLDENS=1`; a failing comparison leaves
+//! the frame it got and a difference mask under the cargo target's
+//! integration-test scratch directory.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use knz_render::{png, render_to_rgba, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
+use knz_scene::palette::{srgb_to_linear, Srgb};
+use knz_scene::testkit::{self, nodes, StationOptions};
+use knz_scene::{Palette, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
+
+/// `PR-V1` turns this on: the wall (`Palette::wall`) ≥ 0.08 luminance over every floor fill after
+/// shading, and the route core ≥ 3.0:1 on every floor fill.
+const STRICT: bool = false;
+const WALL_GAP_MIN: f32 = 0.08;
+const ROUTE_CONTRAST_MIN: f32 = 3.0;
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// Golden comparison: at most this share of pixels more than ΔE00 2 off, and
+/// at most this share more than ΔE00 12 off (antialiased edges differ a
+/// little between adapters).
+const GOLDEN_SHARE_OVER_2: f64 = 0.005;
+const GOLDEN_SHARE_OVER_12: f64 = 0.001;
+
+fn strict() -> bool {
+    STRICT || std::env::var_os("KNZ_STRICT_VISUAL_GATES").is_some()
+}
+
+fn acquire() -> Option<Gpu> {
+    match Gpu::headless(&GpuOptions::default()) {
+        Ok(gpu) => Some(gpu),
+        Err(error) => {
+            assert!(std::env::var_os("KNZ_REQUIRE_GPU").is_none(), "KNZ_REQUIRE_GPU is set but no adapter is usable: {error}");
+            eprintln!("skipped: {error}");
+            None
+        }
+    }
+}
+
+// ── Colour science ──────────────────────────────────────────────────────────
+
+fn linear_to_srgb8(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let e = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (e * 255.0 + 0.5) as u8
+}
+
+fn luminance_linear([r, g, b]: [f32; 3]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn luminance8(p: [u8; 3]) -> f32 {
+    luminance_linear(p.map(srgb_to_linear))
+}
+
+/// WCAG 2 contrast ratio of two relative luminances.
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// sRGB8 → CIE L*a*b* (D65).
+fn lab(p: [u8; 3]) -> [f64; 3] {
+    let [r, g, b] = p.map(|c| f64::from(srgb_to_linear(c)));
+    let x = (0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b) / 0.950_47;
+    let y = 0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b;
+    let z = (0.019_333_9 * r + 0.119_192 * g + 0.950_304_1 * b) / 1.088_83;
+    let f = |t: f64| if t > 216.0 / 24_389.0 { t.cbrt() } else { (24_389.0 / 27.0 * t + 16.0) / 116.0 };
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// CIEDE2000 colour difference of two sRGB8 pixels.
+fn delta_e00(a: [u8; 3], b: [u8; 3]) -> f64 {
+    if a == b {
+        return 0.0;
+    }
+    delta_e00_lab(lab(a), lab(b))
+}
+
+/// CIEDE2000 colour difference (Sharma, Wu & Dalal 2005), unit weights.
+fn delta_e00_lab([l1, a1, b1]: [f64; 3], [l2, a2, b2]: [f64; 3]) -> f64 {
+    let c_bar = (a1.hypot(b1) + a2.hypot(b2)) * 0.5;
+    let c7 = c_bar.powi(7);
+    let g = 0.5 * (1.0 - (c7 / (c7 + 25f64.powi(7))).sqrt());
+    let (a1p, a2p) = (a1 * (1.0 + g), a2 * (1.0 + g));
+    let (c1p, c2p) = (a1p.hypot(b1), a2p.hypot(b2));
+    let hue = |b: f64, a: f64| if b == 0.0 && a == 0.0 { 0.0 } else { b.atan2(a).to_degrees().rem_euclid(360.0) };
+    let (h1p, h2p) = (hue(b1, a1p), hue(b2, a2p));
+    let dl = l2 - l1;
+    let dc = c2p - c1p;
+    let dh = if c1p * c2p == 0.0 {
+        0.0
+    } else if (h2p - h1p).abs() <= 180.0 {
+        h2p - h1p
+    } else if h2p <= h1p {
+        h2p - h1p + 360.0
+    } else {
+        h2p - h1p - 360.0
+    };
+    let dh_big = 2.0 * (c1p * c2p).sqrt() * (dh.to_radians() * 0.5).sin();
+    let l_bar = (l1 + l2) * 0.5;
+    let c_bar_p = (c1p + c2p) * 0.5;
+    let h_bar = if c1p * c2p == 0.0 {
+        h1p + h2p
+    } else if (h1p - h2p).abs() <= 180.0 {
+        (h1p + h2p) * 0.5
+    } else if h1p + h2p < 360.0 {
+        (h1p + h2p + 360.0) * 0.5
+    } else {
+        (h1p + h2p - 360.0) * 0.5
+    };
+    let t = 1.0 - 0.17 * (h_bar - 30.0).to_radians().cos() + 0.24 * (2.0 * h_bar).to_radians().cos() + 0.32 * (3.0 * h_bar + 6.0).to_radians().cos()
+        - 0.20 * (4.0 * h_bar - 63.0).to_radians().cos();
+    let d_theta = 30.0 * (-((h_bar - 275.0) / 25.0).powi(2)).exp();
+    let c7p = c_bar_p.powi(7);
+    let r_c = 2.0 * (c7p / (c7p + 25f64.powi(7))).sqrt();
+    let s_l = 1.0 + 0.015 * (l_bar - 50.0).powi(2) / (20.0 + (l_bar - 50.0).powi(2)).sqrt();
+    let s_c = 1.0 + 0.045 * c_bar_p;
+    let s_h = 1.0 + 0.015 * c_bar_p * t;
+    let r_t = -(2.0 * d_theta).to_radians().sin() * r_c;
+    let (l, c, h) = (dl / s_l, dc / s_c, dh_big / s_h);
+    (l * l + c * c + h * h + r_t * c * h).sqrt()
+}
+
+#[test]
+fn ciede2000_matches_the_published_reference_pairs() {
+    // Sharma, Wu & Dalal (2005), table 1: pairs 1, 7, 17 and 25.
+    for (a, b, want) in [
+        ([50.0, 2.6772, -79.7751], [50.0, 0.0, -82.7485], 2.0425),
+        ([50.0, 0.0, 0.0], [50.0, -1.0, 2.0], 2.3669),
+        ([50.0, 2.5, 0.0], [73.0, 25.0, -18.0], 27.1492),
+        ([60.2574, -34.0099, 36.2677], [60.4626, -34.1751, 39.4387], 1.2644),
+    ] {
+        let got = delta_e00_lab(a, b);
+        assert!((got - want).abs() < 1e-4, "{a:?} {b:?}: {got:.4}, want {want}");
+        assert!((delta_e00_lab(b, a) - got).abs() < 1e-9, "symmetric");
+    }
+    // Through sRGB: one 8-bit step of grey is well under the threshold of 2; black to white is 100.
+    assert!(delta_e00([128, 128, 128], [129, 129, 129]) < 0.6);
+    assert!((delta_e00([0, 0, 0], [255, 255, 255]) - 100.0).abs() < 0.5);
+}
+
+// ── Contrast model ──────────────────────────────────────────────────────────
+
+/// What `mesh.wgsl`'s `shade` multiplies an upward face's albedo by.
+fn up_light(theme: &Theme) -> [f32; 3] {
+    let rig = theme.light;
+    let sun = rig.sun_direction().y;
+    let direct = sun.max(0.0) * rig.sun + sun.abs() * rig.back;
+    rig.sky_color.map(|c| c * rig.ambient + direct)
+}
+
+/// An upward face of `albedo` as the sRGB8 pixel it renders to: the vertex
+/// colour quantised to linear 8-bit (as `Srgb::vertex` bakes it), lit, clamped and encoded.
+fn shaded_up(albedo: Srgb, theme: &Theme) -> [u8; 3] {
+    let light = up_light(theme);
+    let v = albedo.vertex();
+    [0, 1, 2].map(|i| linear_to_srgb8(f32::from(v[i]) / 255.0 * light[i]))
+}
+
+fn floor_fills(p: &Palette) -> [(&'static str, Srgb); 6] {
+    [
+        ("free", p.zone_free),
+        ("paid", p.zone_paid),
+        ("platform", p.zone_platform),
+        ("outdoor", p.zone_outdoor),
+        ("facilities", p.zone_facilities),
+        ("restricted", p.zone_restricted),
+    ]
+}
+
+#[test]
+fn contrast_after_shading_is_recorded_and_held_in_strict_mode() {
+    let (theme, palette) = (Theme::STA_NAVI, Palette::STA_NAVI);
+    let light = up_light(&theme);
+    // The rig as Arena 1 measured it: an upward face is lit about 1.18x, so it clips.
+    assert!((light[0] - 1.180).abs() < 0.005 && (light[1] - 1.173).abs() < 0.005 && (light[2] - 1.151).abs() < 0.005, "{light:?}");
+    let wall = luminance8(shaded_up(palette.wall, &theme));
+    let wall_top = luminance8(shaded_up(palette.wall_cap, &theme));
+    let route = luminance8(theme.route.rgb8());
+    println!();
+    println!(
+        "Up-face light {:.3} / {:.3} / {:.3}; wall #{:06x} → L {:.4}; wall top #{:06x} → L {:.4}",
+        light[0], light[1], light[2], palette.wall.0, wall, palette.wall_cap.0, wall_top
+    );
+    println!("| floor fill | albedo | shaded L | albedo L | wall − floor (shaded) | wall − floor (albedo) | route #{:06x} on it |", theme.route.0);
+    println!("|---|---|---|---|---|---|---|");
+    let mut misses = Vec::new();
+    for (name, fill) in floor_fills(&palette) {
+        let shaded = luminance8(shaded_up(fill, &theme));
+        let albedo = luminance_linear(fill.linear());
+        let gap = wall - shaded;
+        let ratio = contrast(route, shaded);
+        println!(
+            "| {name} | #{:06x} | {shaded:.4} | {albedo:.4} | {gap:+.4} | {:+.4} | {ratio:.2}:1 |",
+            fill.0,
+            luminance_linear(palette.wall.linear()) - albedo
+        );
+        assert!(shaded.is_finite() && (0.0..=1.0).contains(&shaded));
+        if gap < WALL_GAP_MIN {
+            misses.push(format!("wall − {name} floor = {gap:.4} after shading (needs ≥ {WALL_GAP_MIN})"));
+        }
+        if ratio < ROUTE_CONTRAST_MIN {
+            misses.push(format!("route on {name} floor = {ratio:.2}:1 (needs ≥ {ROUTE_CONTRAST_MIN}:1)"));
+        }
+    }
+    println!("strict-mode misses today: {}", misses.len());
+    misses.iter().for_each(|m| println!("  {m}"));
+    if strict() {
+        assert!(misses.is_empty(), "contrast after shading: {misses:#?}");
+    }
+}
+
+// ── Rendering ───────────────────────────────────────────────────────────────
+
+struct Station {
+    gpu: Gpu,
+    package: Arc<knz_core::LoadedPackage>,
+    assets: Arc<SceneAssets>,
+    renderer: Renderer,
+}
+
+impl Station {
+    fn new() -> Option<Self> {
+        let gpu = acquire()?;
+        let package = testkit::open_station(&StationOptions::v1_2());
+        let assets = Arc::new(SceneAssets::from_package(&package, &SceneOptions::default()).expect("decode"));
+        let renderer = gpu
+            .validated(|| {
+                let mut renderer = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+                renderer.upload(&gpu, &assets);
+                renderer
+            })
+            .expect("pipelines and upload are valid under WebGL2 limits");
+        Some(Self { gpu, package, assets, renderer })
+    }
+
+    /// The fixed views of the matrix: the concourse plan, and the hero three-quarter view
+    /// of the upper platform with the storeys spread; both with the long route.
+    fn scene(&self, mode: ViewMode, theme: Theme, width: u32, height: u32) -> Scene {
+        let mut scene = Scene::new(self.assets.clone(), width, height);
+        scene.set_theme(theme);
+        scene.set_mode(mode);
+        let (y, explode) = match mode {
+            ViewMode::Plan2d => (0.0, 1.0),
+            ViewMode::Oblique3d => (11.0, 1.8),
+        };
+        scene.set_active_floor(self.assets.floor_at(y).expect("floor"));
+        scene.frame_station();
+        scene.settle();
+        scene.set_explode(explode);
+        scene.set_route(Some(testkit::plan_route(&self.package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+        scene.frame_station();
+        scene.settle();
+        scene
+    }
+
+    fn shoot(&mut self, scene: &mut Scene, width: u32, height: u32) -> Vec<u8> {
+        scene.settle();
+        let frame = scene.snapshot();
+        let target = Offscreen::new(&self.gpu, width, height, FORMAT, self.renderer.options().sample_count);
+        let (rgba, _) = self.gpu.validated(|| render_to_rgba(&self.gpu, &mut self.renderer, &frame, &target)).expect("no validation error").expect("readback");
+        rgba
+    }
+}
+
+fn rgb(p: &[u8]) -> [u8; 3] {
+    [p[0], p[1], p[2]]
+}
+
+/// The pixels within one 8-bit step per channel of `want`: how many, and their mean luminance.
+fn cluster(rgba: &[u8], want: [u8; 3]) -> (usize, f32) {
+    let hits: Vec<f32> = rgba.chunks_exact(4).map(rgb).filter(|p| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1)).map(luminance8).collect();
+    (hits.len(), hits.iter().sum::<f32>() / hits.len().max(1) as f32)
+}
+
+#[test]
+fn contrast_as_rendered_matches_the_model() {
+    const W: u32 = 640;
+    const H: u32 = 400;
+    let Some(mut station) = Station::new() else { return };
+    let theme = Theme::STA_NAVI;
+    let palette = station.assets.palette;
+    let total = (W * H) as usize;
+    // The floors: the hero three-quarter view, where every fill shows.
+    let mut scene = station.scene(ViewMode::Oblique3d, theme, W, H);
+    let overview = station.shoot(&mut scene, W, H);
+    // The route: framed whole its ribbon is a few pixels wide and its core
+    // never resolves, so close up on the middle of its run on the active storey.
+    let route = scene.route().expect("a route").clone();
+    let active_y = station.assets.floors[scene.active_floor()].y;
+    let on_active: Vec<_> = route.points.iter().filter(|p| p.hop_floor_y.iter().all(|y| (y - active_y).abs() < 0.5)).collect();
+    let middle = on_active[on_active.len() / 2].enu;
+    scene.camera_mut().fly_to(Some(middle[0]), Some(middle[1]), Some(middle[2]), Some(16.0), None, None);
+    let close = station.shoot(&mut scene, W, H);
+
+    let (route_px, route_l) = cluster(&close, theme.route.rgb8());
+    let (top_px, top_l) = cluster(&overview, shaded_up(palette.wall_cap, &theme));
+    println!();
+    println!("Rendered 3D oblique {W}x{H}, light theme: route core {route_px} px at L {route_l:.4} (close-up); wall tops {top_px} px at L {top_l:.4}");
+    println!("| floor fill | model pixel | rendered px | rendered L | model L | wall top − floor | route core on it |");
+    println!("|---|---|---|---|---|---|---|");
+    let mut seen = 0;
+    for (name, fill) in floor_fills(&palette) {
+        let want = shaded_up(fill, &theme);
+        let (n, l) = cluster(&overview, want);
+        let model = luminance8(want);
+        let shown = n * 1000 > total;
+        println!(
+            "| {name} | #{:02x}{:02x}{:02x} | {n} | {} | {model:.4} | {} | {} |",
+            want[0],
+            want[1],
+            want[2],
+            if shown { format!("{l:.4}") } else { "–".into() },
+            if shown && top_px > 0 { format!("{:+.4}", top_l - l) } else { "–".into() },
+            if shown && route_px > 0 { format!("{:.2}:1", contrast(route_l, l)) } else { "–".into() }
+        );
+        if shown {
+            seen += 1;
+            // The frame is the model, to within the step of rounding the cluster allows.
+            assert!((l - model).abs() < 0.01, "{name}: rendered L {l:.4}, model {model:.4}");
+        }
+    }
+    assert!(route_px > 200, "the route core resolves in the close-up: {route_px} px");
+    assert!((route_l - luminance8(theme.route.rgb8())).abs() < 0.005, "the route core is drawn unlit: L {route_l:.4}");
+    assert!(seen >= 4, "most floor fills are found in the frame");
+    let (free_px, _) = cluster(&overview, shaded_up(palette.zone_free, &theme));
+    let (paid_px, _) = cluster(&overview, shaded_up(palette.zone_paid, &theme));
+    assert!(free_px * 50 > total && paid_px * 200 > total, "free {free_px} px, paid {paid_px} px");
+}
+
+// ── Golden frames ───────────────────────────────────────────────────────────
+
+const GOLDEN_W: u32 = 320;
+const GOLDEN_H: u32 = 200;
+
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
+}
+
+/// Decodes an 8-bit RGBA, non-interlaced PNG, the kind [`png::encode_rgba`] writes.
+fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+    let (mut at, mut idat, mut size) = (8, Vec::new(), (0, 0));
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let data = &bytes[at + 8..at + 8 + len];
+        match kind {
+            b"IHDR" => {
+                size = (u32::from_be_bytes(data[0..4].try_into().unwrap()), u32::from_be_bytes(data[4..8].try_into().unwrap()));
+                assert_eq!((data[8], data[9], data[12]), (8, 6, 0), "8-bit RGBA, not interlaced");
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).expect("zlib stream");
+    let (w, h) = size;
+    let row = w as usize * 4;
+    let mut out = vec![0u8; row * h as usize];
+    for y in 0..h as usize {
+        let filter = raw[y * (row + 1)];
+        let line = &raw[y * (row + 1) + 1..(y + 1) * (row + 1)];
+        for x in 0..row {
+            let a = if x >= 4 { out[y * row + x - 4] } else { 0 };
+            let b = if y > 0 { out[(y - 1) * row + x] } else { 0 };
+            let c = if x >= 4 && y > 0 { out[(y - 1) * row + x - 4] } else { 0 };
+            let predicted = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => {
+                    let p = i16::from(a) + i16::from(b) - i16::from(c);
+                    let (pa, pb, pc) = ((p - i16::from(a)).abs(), (p - i16::from(b)).abs(), (p - i16::from(c)).abs());
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+                other => panic!("PNG filter {other}"),
+            };
+            out[y * row + x] = line[x].wrapping_add(predicted);
+        }
+    }
+    (w, h, out)
+}
+
+#[test]
+fn the_png_decoder_reads_what_the_encoder_writes() {
+    let rgba: Vec<u8> = (0..7 * 5 * 4).map(|i| (i * 37 % 251) as u8).collect();
+    assert_eq!(decode_png(&png::encode_rgba(7, 5, &rgba)), (7, 5, rgba));
+}
+
+struct Comparison {
+    over_2: f64,
+    over_12: f64,
+    max: f64,
+}
+
+fn compare(golden: &[u8], frame: &[u8]) -> (Comparison, Vec<u8>) {
+    let (mut over_2, mut over_12, mut max) = (0usize, 0usize, 0f64);
+    let mut mask = Vec::with_capacity(frame.len());
+    for (g, f) in golden.chunks_exact(4).zip(frame.chunks_exact(4)) {
+        let d = delta_e00(rgb(g), rgb(f));
+        over_2 += usize::from(d > 2.0);
+        over_12 += usize::from(d > 12.0);
+        max = max.max(d);
+        let v = (d * 20.0).min(255.0) as u8;
+        mask.extend_from_slice(&[v, v, v, 255]);
+    }
+    let n = (golden.len() / 4).max(1) as f64;
+    (Comparison { over_2: over_2 as f64 / n, over_12: over_12 as f64 / n, max }, mask)
+}
+
+#[test]
+fn golden_frames_match_light_dark_plan_and_oblique() {
+    let Some(mut station) = Station::new() else { return };
+    let update = std::env::var_os("KNZ_UPDATE_GOLDENS").is_some();
+    let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("visual-gates");
+    println!();
+    println!("Adapter: {}", station.gpu.describe());
+    println!("| golden | ΔE00 > 2 | ΔE00 > 12 | max ΔE00 | verdict |");
+    println!("|---|---|---|---|---|");
+    let mut failures = Vec::new();
+    for (theme_name, theme) in [("light", Theme::STA_NAVI), ("dark", Theme::STA_NAVI_DARK)] {
+        for (mode_name, mode) in [("plan", ViewMode::Plan2d), ("oblique", ViewMode::Oblique3d)] {
+            let name = format!("{theme_name}-{mode_name}");
+            let mut scene = station.scene(mode, theme, GOLDEN_W, GOLDEN_H);
+            let frame = station.shoot(&mut scene, GOLDEN_W, GOLDEN_H);
+            let path = golden_dir().join(format!("{name}.png"));
+            if update {
+                std::fs::create_dir_all(golden_dir()).expect("golden dir");
+                std::fs::write(&path, png::encode_rgba(GOLDEN_W, GOLDEN_H, &frame)).expect("write golden");
+                println!("| {name} | – | – | – | written |");
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}; record it with KNZ_UPDATE_GOLDENS=1", path.display()));
+            let (w, h, golden) = decode_png(&bytes);
+            assert_eq!((w, h), (GOLDEN_W, GOLDEN_H), "{name}: golden size");
+            let (c, mask) = compare(&golden, &frame);
+            let pass = c.over_2 <= GOLDEN_SHARE_OVER_2 && c.over_12 <= GOLDEN_SHARE_OVER_12;
+            println!("| {name} | {:.3}% | {:.3}% | {:.2} | {} |", c.over_2 * 100.0, c.over_12 * 100.0, c.max, if pass { "PASS" } else { "FAIL" });
+            if !pass {
+                std::fs::create_dir_all(&out_dir).expect("scratch dir");
+                std::fs::write(out_dir.join(format!("{name}.actual.png")), png::encode_rgba(GOLDEN_W, GOLDEN_H, &frame)).expect("write actual");
+                std::fs::write(out_dir.join(format!("{name}.diff.png")), png::encode_rgba(GOLDEN_W, GOLDEN_H, &mask)).expect("write diff");
+                failures.push(format!(
+                    "{name}: {:.3}% of pixels over ΔE00 2 (max {:.1}%), {:.3}% over 12 (max {:.1}%); frame and mask in {}",
+                    c.over_2 * 100.0,
+                    GOLDEN_SHARE_OVER_2 * 100.0,
+                    c.over_12 * 100.0,
+                    GOLDEN_SHARE_OVER_12 * 100.0,
+                    out_dir.display()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "golden frames differ (rewrite with KNZ_UPDATE_GOLDENS=1 if intended): {failures:#?}");
+}

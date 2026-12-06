@@ -7,6 +7,11 @@
 //!   --rays N        CPU pick rays                              (default 100)
 //!   --size WxH      offscreen target                           (default 1280x800)
 //!   --no-gles       skip the OpenGL ES backend pass
+//!   --synthetic     also bench the synthetic four-storey station (label `synthetic`)
+//!   --report-allocs count heap allocations per steady-state frame
+//!   --max-frame-allocs N
+//!                   fail when a steady-state frame makes more than N heap
+//!                   allocations of its own (implies --report-allocs)
 //! ```
 //!
 //! Packages are opened read-only. Nothing from inside a package is printed
@@ -16,16 +21,164 @@
 //!
 //! Gates: open + decode + upload + first frame `< 800 ms`; frame time
 //! `p50 <= 20 ms` (50 fps) and `p95 <= 25 ms`; CPU pick `< 1 ms`.
+//!
+//! # Allocations per frame
+//!
+//! This binary, and only this binary, installs a counting global allocator.
+//! With `--report-allocs` each steady-state frame of the 3D orbit run and of
+//! the 2D plan run is split in three, and the allocations of each part are
+//! counted (fresh allocations; a `Vec` growing in place is counted apart as a
+//! reallocation):
+//!
+//! | Part | What runs |
+//! |---|---|
+//! | scene | camera and scene tick, [`Scene::snapshot`] |
+//! | render | [`Renderer::render`]: uniforms, encoding and submission, wgpu included |
+//! | wait | waiting for the GPU (driver and wgpu polling) |
+//!
+//! wgpu allocates in every submission whatever is drawn, so the same
+//! renderer drawing an empty frame (no draws, no route, no plan) is
+//! measured as the wgpu floor. A frame's own allocations are
+//! `scene + max(render - floor, 0)`; `--max-frame-allocs` gates their
+//! maximum over the steady-state frames. The wait is reported, never gated.
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use knz_core::{LoadedPackage, NavSession, OpenOptions, Profile, RouteRequest};
 use knz_render::{Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
 use knz_scene::route::RoutePath;
-use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
+use knz_scene::testkit::{self, StationOptions};
+use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
+
+/// The system allocator, counting what passes through it.
+struct Counting;
+
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static REALLOCS: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: every call is forwarded unchanged to `System`, which upholds the
+// `GlobalAlloc` contract; the counters are plain relaxed atomics.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the caller's obligations for `layout` are passed on as they are.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: as for `alloc`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from this allocator, which is `System`, with this `layout`.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        REALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: as for `dealloc`, and `new_size` is the caller's to uphold.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+/// `(allocations, reallocations)` so far, process-wide.
+fn alloc_counts() -> [u64; 2] {
+    [ALLOCS.load(Ordering::Relaxed), REALLOCS.load(Ordering::Relaxed)]
+}
+
+/// Allocations (and reallocations) in the scene, render and wait parts of one frame.
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameAllocs {
+    scene: [u64; 2],
+    render: [u64; 2],
+    wait: [u64; 2],
+}
+
+/// Counts the allocations around each part of a frame.
+struct AllocMeter {
+    last: [u64; 2],
+}
+
+impl AllocMeter {
+    fn start() -> Self {
+        Self { last: alloc_counts() }
+    }
+
+    /// The allocations since the last call.
+    fn lap(&mut self) -> [u64; 2] {
+        let now = alloc_counts();
+        let lap = [now[0] - self.last[0], now[1] - self.last[1]];
+        self.last = now;
+        lap
+    }
+}
+
+/// A steady-state run's allocations, against the wgpu floor.
+#[derive(Debug, Clone, Copy, Default)]
+struct AllocSummary {
+    scene_p50: u64,
+    scene_max: u64,
+    render_p50: u64,
+    render_max: u64,
+    wait_p50: u64,
+    reallocs_p50: u64,
+    /// `scene + max(render - floor, 0)`, the frame's own: p50 and max.
+    own_p50: u64,
+    own_max: u64,
+}
+
+fn median(values: &mut [u64]) -> u64 {
+    values.sort_unstable();
+    values.get(values.len() / 2).copied().unwrap_or(0)
+}
+
+fn summarise(frames: &[FrameAllocs], floor: u64) -> AllocSummary {
+    let column = |f: fn(&FrameAllocs) -> u64| frames.iter().map(f).collect::<Vec<u64>>();
+    let (mut scene, mut render, mut wait) = (column(|a| a.scene[0]), column(|a| a.render[0]), column(|a| a.wait[0]));
+    let mut reallocs = column(|a| a.scene[1] + a.render[1]);
+    let mut own: Vec<u64> = frames.iter().map(|a| a.scene[0] + a.render[0].saturating_sub(floor)).collect();
+    AllocSummary {
+        scene_p50: median(&mut scene),
+        scene_max: scene.iter().copied().max().unwrap_or(0),
+        render_p50: median(&mut render),
+        render_max: render.iter().copied().max().unwrap_or(0),
+        wait_p50: median(&mut wait),
+        reallocs_p50: median(&mut reallocs),
+        own_p50: median(&mut own),
+        own_max: own.iter().copied().max().unwrap_or(0),
+    }
+}
+
+/// The allocations wgpu makes to render and submit a frame with nothing in
+/// it, on this renderer: the median of a few such frames.
+fn wgpu_floor(gpu: &Gpu, renderer: &mut Renderer, target: &Offscreen, frame: &FrameSnapshot) -> u64 {
+    let mut empty = frame.clone();
+    empty.opaque.clear();
+    empty.ghost.clear();
+    empty.glass.clear();
+    empty.props.clear();
+    empty.route = None;
+    empty.highlight = None;
+    empty.plan = None;
+    let mut counts = Vec::with_capacity(16);
+    for _ in 0..20 {
+        let mut meter = AllocMeter::start();
+        renderer.render(gpu, &empty, &target.attachments);
+        counts.push(meter.lap()[0]);
+        gpu.wait_idle();
+    }
+    median(&mut counts[4..])
+}
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const GATE_COLD_MS: f64 = 800.0;
@@ -39,6 +192,15 @@ struct Config {
     width: u32,
     height: u32,
     gles: bool,
+    report_allocs: bool,
+    max_frame_allocs: Option<u64>,
+}
+
+/// Where a package comes from.
+enum Source {
+    File(PathBuf),
+    /// The testkit's synthetic four-storey station, built in memory.
+    Synthetic,
 }
 
 #[derive(Default)]
@@ -72,6 +234,9 @@ struct Report {
     coverage: f64,
     gles: Option<Result<f64, String>>,
     plan: Option<PlanReport>,
+    /// The wgpu floor and the 3D run's allocations, with `--report-allocs`.
+    wgpu_floor: u64,
+    allocs: Option<AllocSummary>,
 }
 
 /// The 2D IMDF plan of the busiest storey, panned, turned and zoomed.
@@ -85,6 +250,7 @@ struct PlanReport {
     triangles: u64,
     gpu_mib: f64,
     gles_p50_ms: Option<Result<f64, String>>,
+    allocs: Option<AllocSummary>,
 }
 
 impl Report {
@@ -147,17 +313,33 @@ fn animate_plan(scene: &mut Scene, frame: usize, frames: usize) {
     scene.tick(1.0 / 60.0);
 }
 
-/// Frame times of `frames` frames of plan motion, after a short warm-up.
-fn plan_frames(gpu: &Gpu, renderer: &mut Renderer, target: &Offscreen, scene: &mut Scene, frames: usize, stats: &mut (u32, u64)) -> Vec<f64> {
+/// Frame times of `frames` frames of plan motion, after a short warm-up,
+/// and the allocations of each into `allocs`.
+fn plan_frames(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    target: &Offscreen,
+    scene: &mut Scene,
+    frames: usize,
+    stats: &mut (u32, u64),
+    allocs: &mut Vec<FrameAllocs>,
+) -> Vec<f64> {
     let mut times = Vec::with_capacity(frames);
+    allocs.clear();
+    allocs.reserve(frames);
     for i in 0..frames + 4 {
         let start = Instant::now();
+        let mut meter = AllocMeter::start();
         animate_plan(scene, i, frames);
         let frame = scene.snapshot();
+        let scene_allocs = meter.lap();
         let drawn = renderer.render(gpu, &frame, &target.attachments);
+        let render_allocs = meter.lap();
         gpu.wait_idle();
+        let wait_allocs = meter.lap();
         if i >= 4 {
             times.push(ms(start.elapsed()));
+            allocs.push(FrameAllocs { scene: scene_allocs, render: render_allocs, wait: wait_allocs });
         }
         if drawn.draw_calls >= stats.0 {
             *stats = (drawn.draw_calls, drawn.triangles);
@@ -178,15 +360,26 @@ fn animate(scene: &mut Scene, frame: usize, frames: usize) {
     scene.tick(1.0 / 60.0);
 }
 
-fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu>) -> Result<Report, Box<dyn Error>> {
-    let mut report = Report { label: label.to_owned(), file_mib: std::fs::metadata(path)?.len() as f64 / (1024.0 * 1024.0), ..Report::default() };
+fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<&Gpu>) -> Result<Report, Box<dyn Error>> {
+    let mut report = Report { label: label.to_owned(), ..Report::default() };
     let (width, height) = (config.width, config.height);
 
     // Cold start: the first open of the file in this process, index-verified —
     // the launch path for a package that was fully verified when downloaded.
-    let (package, open_ms) = timed(|| LoadedPackage::open_mmap(path, &OpenOptions::trusted_reopen()));
-    let package = Arc::new(package?);
-    report.open_ms = open_ms;
+    // The synthetic station is written and opened in memory instead.
+    let package = match source {
+        Source::File(path) => {
+            report.file_mib = std::fs::metadata(path)?.len() as f64 / (1024.0 * 1024.0);
+            let (package, open_ms) = timed(|| LoadedPackage::open_mmap(path, &OpenOptions::trusted_reopen()));
+            report.open_ms = open_ms;
+            Arc::new(package?)
+        }
+        Source::Synthetic => {
+            let (package, open_ms) = timed(|| testkit::open_station(&StationOptions::v1_2()));
+            report.open_ms = open_ms;
+            package
+        }
+    };
     let (assets, decode_ms) = timed(|| SceneAssets::from_package(&package, &SceneOptions::default()));
     let assets = Arc::new(assets?);
     report.decode_ms = decode_ms;
@@ -217,9 +410,11 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
     report.first_frame_ms = first_frame_ms;
 
     // The same package with every checksum verified, for reference.
-    let (verified, verify_ms) = timed(|| LoadedPackage::open_mmap(path, &OpenOptions::default()));
-    drop(verified?);
-    report.verify_ms = verify_ms;
+    if let Source::File(path) = source {
+        let (verified, verify_ms) = timed(|| LoadedPackage::open_mmap(path, &OpenOptions::default()));
+        drop(verified?);
+        report.verify_ms = verify_ms;
+    }
 
     let route = find_route(&package);
     report.route_m = route.as_ref().map_or(0.0, |r| r.length_m);
@@ -228,6 +423,7 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
     // Continuous orbit + tilt + explode with the ribbon active. Each frame is
     // timed until the GPU has finished it; any validation error fails the run.
     let (mut frame_ms, mut scene_ms) = (Vec::with_capacity(config.frames), Vec::with_capacity(config.frames));
+    let mut allocs = Vec::with_capacity(config.frames);
     gpu.validated(|| {
         for i in 0..8 {
             animate(&mut scene, i, config.frames);
@@ -236,12 +432,18 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
         gpu.wait_idle();
         for i in 0..config.frames {
             let start = Instant::now();
+            let mut meter = AllocMeter::start();
             animate(&mut scene, i, config.frames);
             let frame = scene.snapshot();
-            scene_ms.push(ms(start.elapsed()));
+            let scene_allocs = meter.lap();
+            let scene_elapsed = ms(start.elapsed());
             let stats = renderer.render(gpu, &frame, &target.attachments);
+            let render_allocs = meter.lap();
             gpu.wait_idle();
+            let wait_allocs = meter.lap();
             frame_ms.push(ms(start.elapsed()));
+            scene_ms.push(scene_elapsed);
+            allocs.push(FrameAllocs { scene: scene_allocs, render: render_allocs, wait: wait_allocs });
             if stats.draw_calls >= report.draw_calls {
                 report.draw_calls = stats.draw_calls;
                 report.triangles = stats.triangles;
@@ -253,6 +455,10 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
     report.frame_p95_ms = quantile(&frame_ms, 0.95);
     report.frame_max_ms = quantile(&frame_ms, 1.0);
     report.scene_p50_ms = quantile(&scene_ms, 0.5);
+    if config.report_allocs {
+        report.wgpu_floor = gpu.validated(|| wgpu_floor(gpu, &mut renderer, &target, &scene.snapshot()))?;
+        report.allocs = Some(summarise(&allocs, report.wgpu_floor));
+    }
 
     // Cross-check of the timing method: the same frames, each one read back
     // to the CPU, which cannot return before the GPU has drawn it.
@@ -296,11 +502,14 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
         flat.set_route(route.clone());
         flat.frame_station();
         flat.settle();
-        let mut stats = (0, 0);
-        let whole = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut stats))?;
+        let (mut stats, mut allocs) = ((0, 0), Vec::new());
+        let whole = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut stats, &mut allocs))?;
+        if config.report_allocs {
+            plan.allocs = Some(summarise(&allocs, report.wgpu_floor));
+        }
         flat.camera_mut().zoom_by(0.25);
         flat.settle();
-        let closeup = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut (0, 0)))?;
+        let closeup = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut (0, 0), &mut allocs))?;
         (plan.p50_ms, plan.p95_ms) = (quantile(&whole, 0.5), quantile(&whole, 0.95));
         (plan.closeup_p50_ms, plan.closeup_p95_ms) = (quantile(&closeup, 0.5), quantile(&closeup, 0.95));
         (plan.draw_calls, plan.triangles) = stats;
@@ -315,7 +524,7 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
                     flat.set_active_floor(floor);
                     flat.frame_station();
                     flat.settle();
-                    let times = plan_frames(gles, &mut renderer, &target, &mut flat, config.frames.min(60), &mut (0, 0));
+                    let times = plan_frames(gles, &mut renderer, &target, &mut flat, config.frames.min(60), &mut (0, 0), &mut Vec::new());
                     target.read_rgba(gles).map(|_| quantile(&times, 0.5))
                 })
                 .and_then(|read| read)
@@ -409,8 +618,8 @@ fn verdict(pass: bool) -> &'static str {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut config = Config { frames: 120, rays: 100, width: 1280, height: 800, gles: true };
-    let mut packages: Vec<(String, PathBuf)> = Vec::new();
+    let mut config = Config { frames: 120, rays: 100, width: 1280, height: 800, gles: true, report_allocs: false, max_frame_allocs: None };
+    let mut packages: Vec<(String, Source)> = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -422,14 +631,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 (config.width, config.height) = (w.parse()?, h.parse()?);
             }
             "--no-gles" => config.gles = false,
+            "--synthetic" => packages.push(("synthetic".to_owned(), Source::Synthetic)),
+            "--report-allocs" => config.report_allocs = true,
+            "--max-frame-allocs" => {
+                config.max_frame_allocs = Some(args.next().ok_or("--max-frame-allocs needs a number")?.parse()?);
+                config.report_allocs = true;
+            }
             _ => match arg.split_once('=') {
-                Some((label, path)) => packages.push((label.to_owned(), PathBuf::from(path))),
-                None => packages.push((format!("pkg-{}", packages.len() + 1), PathBuf::from(arg))),
+                Some((label, path)) => packages.push((label.to_owned(), Source::File(PathBuf::from(path)))),
+                None => packages.push((format!("pkg-{}", packages.len() + 1), Source::File(PathBuf::from(arg)))),
             },
         }
     }
     if packages.is_empty() {
-        return Err("usage: knz_render_bench [--frames N] [--rays N] [--size WxH] [--no-gles] [label=]<package.knznav>...".into());
+        return Err("usage: knz_render_bench [--frames N] [--rays N] [--size WxH] [--no-gles] [--synthetic] [--report-allocs] [--max-frame-allocs N] [label=]<package.knznav>...".into());
     }
 
     let (gpu, device_ms) = timed(|| Gpu::headless(&GpuOptions::default()));
@@ -450,9 +665,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let mut reports = Vec::new();
-    for (label, path) in &packages {
+    for (label, source) in &packages {
         // Errors name the label, never the path or anything from inside the package.
-        match bench(label, path, &config, &gpu, gles.as_ref()) {
+        match bench(label, source, &config, &gpu, gles.as_ref()) {
             Ok(report) => reports.push(report),
             Err(error) => println!("{label}: failed: {error}"),
         }
@@ -552,10 +767,42 @@ fn main() -> Result<(), Box<dyn Error>> {
             gles
         );
     }
+    let mut over_budget = Vec::new();
+    if config.report_allocs {
+        println!();
+        println!("Steady-state baseline: frame time, draw calls and heap allocations per frame (fresh allocations; reallocations apart).");
+        println!();
+        println!("| package | view | frame p50 / p95 ms | draw calls (peak) | scene allocs p50 / max | render allocs p50 / max (wgpu incl.) | wgpu floor | own allocs p50 / max | reallocs p50 | wait allocs p50 | gate |");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|");
+        for r in &reports {
+            let rows = [("3D oblique", r.frame_p50_ms, r.frame_p95_ms, r.draw_calls, r.allocs)]
+                .into_iter()
+                .chain(r.plan.as_ref().map(|p| ("2D plan", p.p50_ms, p.p95_ms, p.draw_calls, p.allocs)));
+            for (view, p50, p95, draws, allocs) in rows {
+                let Some(a) = allocs else { continue };
+                let gate = match config.max_frame_allocs {
+                    None => "not gated".to_owned(),
+                    Some(max) => {
+                        if a.own_max > max {
+                            over_budget.push(format!("{} {view}: {} allocations in a frame, budget {max}", r.label, a.own_max));
+                        }
+                        format!("<= {max} {}", verdict(a.own_max <= max))
+                    }
+                };
+                println!(
+                    "| {} | {view} | {p50:.2} / {p95:.2} | {draws} | {} / {} | {} / {} | {} | {} / {} | {} | {} | {gate} |",
+                    r.label, a.scene_p50, a.scene_max, a.render_p50, a.render_max, r.wgpu_floor, a.own_p50, a.own_max, a.reallocs_p50, a.wait_p50
+                );
+            }
+        }
+    }
     println!();
     println!("webgl2 limits: device created with Limits::downlevel_webgl2_defaults(); every frame above ran inside a validation error scope with no error.");
     if reports.len() != packages.len() {
         return Err("at least one package failed".into());
+    }
+    if !over_budget.is_empty() {
+        return Err(format!("per-frame allocations over budget: {over_budget:?}").into());
     }
     Ok(())
 }
