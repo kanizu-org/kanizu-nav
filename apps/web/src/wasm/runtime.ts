@@ -144,6 +144,8 @@ class KnzWebRuntime {
   private running = false;
   private lastTime = 0;
   private openSeq = 0;
+  private routeEpoch = 0;
+  private lastRouteFramed: boolean | null = null;
   private activeOpenController: AbortController | null = null;
 
   /** Pre-allocated label anchor buffer to avoid per-frame allocations. */
@@ -181,6 +183,10 @@ class KnzWebRuntime {
 
   public hasSession(): boolean {
     return this.session !== null && this.map !== null;
+  }
+
+  public getRouteEpoch(): number {
+    return this.routeEpoch;
   }
 
   public setBearingListener(fn: BearingListener | null): void {
@@ -309,30 +315,40 @@ class KnzWebRuntime {
     canvas.style.height = '100%';
     canvas.style.display = 'block';
     canvas.addEventListener('webglcontextlost', (e) => {
+      if (canvas !== this.canvas || !this.map) return;
       e.preventDefault();
-      void this.recover('WebGL context lost');
+      void this.recover('WebGL context lost', canvas);
     });
     return canvas;
   };
 
-  private async recover(why: string): Promise<void> {
+  private async recover(why: string, canvas: HTMLCanvasElement | null = this.canvas): Promise<void> {
     if (this.recovering || !this.map || !this.backend) return;
+    if (canvas && canvas !== this.canvas) return;
+    const targetMap = this.map;
+    const lostCanvas = canvas;
+    const targetBackend = this.backend;
     this.recovering = true;
     this.stopLoop();
-    console.warn(`[knz-web] ${why}; recovering on ${this.backend}`);
+    console.warn(`[knz-web] ${why}; recovering on ${targetBackend}`);
     try {
-      this.map.resetGpu();
-      this.canvas?.remove();
-      this.canvas = null;
-      const result = await attachFresh(this.map, this.backend, this.makeCanvas);
+      targetMap.resetGpu();
+      lostCanvas?.remove();
+      if (this.canvas === lostCanvas) this.canvas = null;
+      const result = await attachFresh(targetMap, targetBackend, this.makeCanvas);
       if (result.cancelled) return;
+      if (this.map !== targetMap) {
+        result.canvas.remove();
+        return;
+      }
       this.canvas = result.canvas;
       if (this.container && result.canvas.parentElement !== this.container) {
-        this.container.appendChild(result.canvas);
+        this.mountCanvasInternal(result.canvas);
       }
-      this.gpuDesc = this.map.gpuDescription() ?? null;
+      this.gpuDesc = targetMap.gpuDescription() ?? null;
       this.applyViewport(true);
       this.renderOnce(0);
+      this.publishDebugHandle();
       this.wake();
     } catch (err) {
       console.error('[knz-web] GPU recovery failed:', err);
@@ -391,19 +407,28 @@ class KnzWebRuntime {
         makeCanvas: this.makeCanvas,
         create: (module, pkg) => {
           const session = new module.glue.KnzSession(pkg);
-          const map = module.glue.KnzMap.withSession(pkg, session);
-          if (this.reducedMotion) {
-            map.call('map.set_reduced_motion', JSON.stringify({ reduced: true }));
+          let map: KnzMap | null = null;
+          try {
+            map = module.glue.KnzMap.withSession(pkg, session);
+            if (this.reducedMotion) {
+              map.call('map.set_reduced_motion', JSON.stringify({ reduced: true }));
+            }
+            map.onGpuLost(() => this.wake());
+            const { w, h, dpr } = this.viewportMetrics();
+            const { top, right, bottom, left } = this.padding;
+            map.setViewport(w, h, dpr, top, right, bottom, left);
+          } catch (err) {
+            map?.onGpuLost(null);
+            map?.free();
+            session.free();
+            throw err;
           }
-          map.onGpuLost(() => this.wake());
-          const { w, h, dpr } = this.viewportMetrics();
-          const { top, right, bottom, left } = this.padding;
-          map.setViewport(w, h, dpr, top, right, bottom, left);
+          const createdMap = map;
           return {
-            map,
+            map: createdMap,
             session,
             free() {
-              map.free();
+              createdMap.free();
               session.free();
             },
           };
@@ -533,6 +558,8 @@ class KnzWebRuntime {
   }
 
   private releaseCurrent(): void {
+    this.routeEpoch++;
+    this.lastRouteFramed = null;
     this.stopLoop();
     this.map?.onGpuLost(null);
     this.map?.free();
@@ -575,6 +602,8 @@ class KnzWebRuntime {
       labelCount: this.catalog.length,
       canvas: this.canvas,
       view: () => this.view,
+      routeEpoch: () => this.routeEpoch,
+      lastRouteFramed: () => this.lastRouteFramed,
     };
   }
 
@@ -755,7 +784,9 @@ class KnzWebRuntime {
 
   public frameRoute(): boolean {
     const res = this.mapCall<{ framed: boolean }>('map.frame_route');
-    return res?.framed ?? false;
+    const framed = res?.framed ?? false;
+    this.lastRouteFramed = framed;
+    return framed;
   }
 
   public flyTo(opts: {
@@ -827,6 +858,8 @@ class KnzWebRuntime {
   }
 
   public clearRoute(): void {
+    this.routeEpoch++;
+    this.lastRouteFramed = null;
     this.sessionCall('route.clear');
   }
 

@@ -93,9 +93,12 @@ console.log(`\nRust Wasm Core + Web Verification (${(archive.byteLength / 1024).
 const webgpuGlue = await loadNodeWasm('webgpu');
 const webgl2Glue = await loadNodeWasm('webgl2');
 
-await check('1. split wasm modules compile one backend each & ABI v2', () => {
-  assert.equal(webgpuGlue.knzAbiVersion(), 2);
-  assert.equal(webgl2Glue.knzAbiVersion(), 2);
+await check('1. split wasm modules compile one backend each & ABI >= v2', () => {
+  assert.equal(webgpuGlue.knzAbiVersion(), webgl2Glue.knzAbiVersion());
+  assert.ok(
+    webgpuGlue.knzAbiVersion() >= 2,
+    `expected ABI >= 2, got ${webgpuGlue.knzAbiVersion()}`,
+  );
   assert.deepEqual(webgpuGlue.KnzMap.compiledBackends(), ['webgpu']);
   assert.deepEqual(webgl2Glue.KnzMap.compiledBackends(), ['webgl2']);
 });
@@ -280,7 +283,7 @@ await check('6. KnzMap.withSession headless frame, FrameReader labels, pick & po
   reader.eachLabel(shown, (id: number, x: number, y: number, _tier: number, flags: number) =>
     labels.push({ id, x, y, flags }),
   );
-  const poiLabel = labels.find((l) => !(l.flags & LABEL_FLOOR_TAG) && catalog[l.id]?.kind === 'poi');
+  const poiLabel = labels.find((l) => !(l.flags & (LABEL_FLOOR_TAG | 4)) && catalog[l.id]?.kind === 'poi');
   assert.ok(poiLabel, 'expected at least one visible POI label');
   const picked = JSON.parse(map.call('map.pick', JSON.stringify({ x_pt: poiLabel.x, y_pt: poiLabel.y, select: true })));
   assert.equal(picked.hit?.poi_id, catalog[poiLabel.id].poi_id);

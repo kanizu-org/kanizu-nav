@@ -11,6 +11,9 @@ import { useApp } from '../../state/store.ts';
 import { knzRuntime, LABEL_FLOOR_TAG, LABEL_SELECTED, type FrameSnapshot } from '../../wasm/runtime.ts';
 import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT } from '../../wasm/types.ts';
 
+/** `KNZ_LABEL_MARKER` bit emitted by ABI v3+ for `map.set_markers` anchors (not label catalog indices). */
+const LABEL_MARKER = 4;
+
 /** Short architectural floor title for the floating 3D slab labels. */
 function slabSubtitle(f: Floor, locale: Locale): string {
   const raw = f.name[locale];
@@ -126,6 +129,7 @@ export function MarkersLayer() {
 
     for (let i = 0; i < snap.labelCount; i++) {
       const rec = snap.labels[i];
+      if ((rec.flags & LABEL_MARKER) !== 0) continue;
       const entry = snap.catalog[rec.labelId];
       if (!entry) continue;
 

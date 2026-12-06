@@ -250,8 +250,11 @@ export function StationCanvas() {
       pointers.delete(e.pointerId);
       if (pointers.size < 2) two = null;
       if (tap && e.type === 'pointerup' && performance.now() - tap.t < 350 && knzRuntime.hasSession()) {
-        const hit = knzRuntime.pick(tap.x, tap.y, true);
-        handlePick(hit);
+        const s = useApp.getState();
+        if (s.mode !== 'nav' || s.mapPick) {
+          const hit = knzRuntime.pick(tap.x, tap.y, s.mode !== 'nav' && !s.mapPick);
+          handlePick(hit);
+        }
       }
       tap = null;
     };
@@ -403,8 +406,9 @@ export function StationCanvas() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, navOverview, active, viewMode, sceneVersion]);
 
-  // Clear Rust route when leaving route/nav mode.
-  useEffect(() => {
+  // Clear Rust route synchronously when leaving route/nav mode so `routeEpoch` bumps
+  // before any subsequent re-entry can read `routeMemo`.
+  useLayoutEffect(() => {
     if (!knzRuntime.hasSession()) return;
     if (mode !== 'route' && mode !== 'nav') {
       knzRuntime.clearRoute();

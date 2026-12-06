@@ -70,11 +70,14 @@ for (const backend of ['webgpu', 'webgl2']) {
   const srcDir = path.join(FFI_WEB_DIR, `pkg-${backend}`);
   const dstDir = path.join(OUT_DIR, `pkg-${backend}`);
   fs.mkdirSync(dstDir, { recursive: true });
-  for (const name of ['knz_ffi.js', 'knz_ffi_bg.wasm', 'knz_ffi.d.ts', 'knz_ffi_bg.wasm.d.ts']) {
+  for (const name of ['knz_ffi.js', 'knz_ffi_bg.wasm']) {
     const src = path.join(srcDir, name);
     if (fs.existsSync(src)) {
       fs.copyFileSync(src, path.join(dstDir, name));
     }
+  }
+  for (const stale of ['knz_ffi.d.ts', 'knz_ffi_bg.wasm.d.ts']) {
+    fs.rmSync(path.join(dstDir, stale), { force: true });
   }
 }
 

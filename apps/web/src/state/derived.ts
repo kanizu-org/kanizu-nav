@@ -87,7 +87,7 @@ export interface RouteSet {
   staffPoiIds: string[];
 }
 
-let routeMemo: { key: string; sceneVersion: number; value: RouteSet } | null = null;
+let routeMemo: { key: string; sceneVersion: number; routeEpoch: number; value: RouteSet } | null = null;
 
 const sameEdges = (a: RoutePreviewEntry | null, b: RoutePreviewEntry | null) =>
   !!a &&
@@ -106,6 +106,7 @@ function metricsFromSuccess(res: RustRouteSuccess): RouteMetrics {
 
 function getRouteSet(
   sceneVersion: number,
+  routeEpoch: number,
   fromLocation: LocationInput,
   origin: Poi | null,
   originName: L10n,
@@ -119,8 +120,8 @@ function getRouteSet(
 ): RouteSet {
   const desiredGuidedProfile: RouteProfile =
     activeProfile === 'stepfree' && allowStairsPreview ? 'fastest' : activeProfile;
-  const key = `${JSON.stringify(fromLocation)}>${JSON.stringify(toLocation)}|${originName.en}|${toName.en}|${blocked.join('|')}|${desiredGuidedProfile}|${publishToMap}`;
-  if (routeMemo && routeMemo.sceneVersion === sceneVersion && routeMemo.key === key) {
+  const key = `${JSON.stringify(fromLocation)}>${JSON.stringify(toLocation)}|${originName.en}|${toName.en}|${blocked.join('|')}|${desiredGuidedProfile}|${publishToMap}|${routeEpoch}`;
+  if (routeMemo && routeMemo.sceneVersion === sceneVersion && routeMemo.routeEpoch === routeEpoch && routeMemo.key === key) {
     return routeMemo.value;
   }
 
@@ -184,7 +185,7 @@ function getRouteSet(
     stepFreeSameAsFastest: sameEdges(routes.fastest, routes.stepfree),
     staffPoiIds,
   };
-  routeMemo = { key, sceneVersion, value };
+  routeMemo = { key, sceneVersion, routeEpoch, value };
   return value;
 }
 
@@ -201,6 +202,7 @@ export function useRouteSet(): RouteSet | null {
   const allowStairsPreview = useApp((s) => s.allowStairsPreview);
   const showing = useApp((s) => s.mode === 'route' || s.mode === 'nav');
   const hasPosition = useHasPosition();
+  const routeEpoch = knzRuntime.getRouteEpoch();
 
   return useMemo(() => {
     if (!knzRuntime.hasSession() || !showing) return null;
@@ -226,6 +228,7 @@ export function useRouteSet(): RouteSet | null {
 
     return getRouteSet(
       sceneVersion,
+      routeEpoch,
       fromR.loc,
       fromR.poi,
       fromR.name,
@@ -240,6 +243,7 @@ export function useRouteSet(): RouteSet | null {
   }, [
     station,
     sceneVersion,
+    routeEpoch,
     routeTo,
     routeFrom,
     fromMapPin,
