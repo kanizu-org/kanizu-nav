@@ -33,6 +33,15 @@ enum Packages {
             .filter { $0.pathExtension == "knznav" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         for url in mine { protect(url, fileManager: fileManager) }
+        // Private copies of packages that are no longer in Documents: the user cannot see or delete them.
+        if let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let opened = support.appendingPathComponent("opened", isDirectory: true)
+            let kept = Set(mine.map { $0.lastPathComponent })
+            for dir in (try? fileManager.contentsOfDirectory(at: opened, includingPropertiesForKeys: nil)) ?? []
+            where !kept.contains(dir.lastPathComponent) {
+                try? fileManager.removeItem(at: dir)
+            }
+        }
         return bundled.map { PackageEntry(url: $0, bundled: true) } + mine.map { PackageEntry(url: $0, bundled: false) }
     }
 

@@ -238,6 +238,13 @@ final class StationController {
         }
     }
 
+    /// The core does not re-frame when the viewport changes: a preview framed while the sheet was still
+    /// growing would leave the route's start under it. Frame the previewed route again for the new room.
+    func onViewportChanged() {
+        guard state.phase.preview?.selected?.isRoute == true else { return }
+        mapCall("map.frame_route", nil)
+    }
+
     private func plan(to destination: Poi, profile: RouteProfile, guidance: Bool) -> RoutePlan? {
         let payload: [String: Any] = [
             "from": origin(state),

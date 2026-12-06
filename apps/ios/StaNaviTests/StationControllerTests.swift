@@ -190,6 +190,17 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
     }
 
+    func testAViewportChangeDuringAPreviewFramesTheRouteAgain() {
+        // Outside a preview a new size leaves the view alone.
+        let idle = map.calls.count
+        controller.onViewportChanged()
+        XCTAssertEqual(map.calls.count, idle)
+        controller.directions(to: cafe)
+        let before = map.calls.count
+        controller.onViewportChanged()
+        XCTAssertEqual(map.calls.dropFirst(before).map { $0.method }, ["map.frame_route"])
+    }
+
     func testBackingOutOfAPreviewClearsTheRouteAndReturnsToThePlace() {
         controller.directions(to: cafe)
         XCTAssertTrue(controller.back())

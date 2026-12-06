@@ -57,6 +57,8 @@ final class FrameStore {
 final class MapHost {
     let frames = FrameStore()
     var onError: (Error) -> Void = { _ in }
+    /// The map's size or the room the chrome and the sheet leave changed after the first attach.
+    var onViewportChanged: () -> Void = {}
 
     private(set) var map: Knz.Map?
     private weak var view: MetalMapView?
@@ -153,6 +155,12 @@ final class MapHost {
             displayLink?.invalidate()
             displayLink = nil
         } else {
+            // A new view taking over while the old one is still in the window: let go of the old layer first,
+            // or the map keeps drawing into a layer nobody sees.
+            if attached, let old = self.view, old !== view {
+                map?.detach()
+                attached = false
+            }
             self.view = view
             attachIfReady()
             requestRender()
@@ -198,6 +206,7 @@ final class MapHost {
             try map.setViewport(next)
             viewport = next
             requestRender()
+            onViewportChanged()
         } catch {
             log.error("set_viewport: \(error.localizedDescription, privacy: .public)")
         }

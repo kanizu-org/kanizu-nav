@@ -56,6 +56,7 @@ final class StationStore {
 
     init() {
         mapHost.onError = { [weak self] error in self?.error = error.localizedDescription }
+        mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let entries = await Self.listPackages(removingStaleTemporaries: true)
