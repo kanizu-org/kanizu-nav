@@ -43,8 +43,10 @@ extern "C" {
 #endif
 
 /* 2: `struct_size` on growable structs, out-parameters zeroed on entry,
- *    (NULL, n > 0) payloads refused, knz_map_* (feature `render`). */
-#define KNZ_ABI_VERSION 2u
+ *    (NULL, n > 0) payloads refused, knz_map_* (feature `render`).
+ * 3: a frame's KnzLabelAnchor records may be host markers (KNZ_LABEL_MARKER,
+ *    "map.set_markers"); they lead the buffer. Record layouts are unchanged. */
+#define KNZ_ABI_VERSION 3u
 
 typedef int32_t KnzStatus;
 #define KNZ_OK 0
@@ -241,6 +243,17 @@ typedef struct KnzMap KnzMap;
 /* KnzLabelAnchor.flags */
 #define KNZ_LABEL_SELECTED 0x01  /* the POI last selected by "map.pick" / "map.focus_poi", until "map.clear_selection" */
 #define KNZ_LABEL_FLOOR_TAG 0x02 /* a storey's name tag, not a POI */
+#define KNZ_LABEL_MARKER 0x04    /* a host marker ("map.set_markers"), not a catalog label: label_id is the
+                                    marker's id, tier its class (KNZ_MARKER_*) */
+
+/* KnzLabelAnchor.tier of a KNZ_LABEL_MARKER record: the marker's class. Values never change; new
+ * classes take new ones, so a host draws a class it does not know as a plain pin or not at all. */
+#define KNZ_MARKER_DESIGNATED_POINT 0 /* "designated_point": a spot picked on the floor */
+#define KNZ_MARKER_TRANSITION_NEXT 1  /* "transition_next": where the route leaves this storey */
+#define KNZ_MARKER_TRANSITION_BACK 2  /* "transition_back": where it arrived on it */
+#define KNZ_MARKER_RESULT_PIN 3       /* "result_pin": a search or category result */
+#define KNZ_MARKER_SAVED_SPOT 4       /* "saved_spot": a place the traveller saved */
+#define KNZ_MAX_MARKERS 64            /* "map.set_markers" refuses more */
 
 /* KnzPositionAnchor.flags */
 #define KNZ_POSITION_PRESENT 0x01      /* there is an estimate; the other fields are meaningful */
@@ -262,12 +275,12 @@ typedef struct KnzViewport {
   float pad_left_pt;
 } KnzViewport;
 
-/* One label to draw: exactly 20 bytes. Written by the library only. */
+/* One label or marker to draw: exactly 20 bytes. Written by the library only. */
 typedef struct KnzLabelAnchor {
   uint16_t struct_size; /* 20 */
-  uint8_t tier;         /* 0 landmark, 1 facility, 2 tenant */
+  uint8_t tier;         /* 0 landmark, 1 facility, 2 tenant; with KNZ_LABEL_MARKER, KNZ_MARKER_* */
   uint8_t flags;        /* KNZ_LABEL_* */
-  uint32_t label_id;    /* index into the "map.labels_catalog" array */
+  uint32_t label_id;    /* index into the "map.labels_catalog" array; with KNZ_LABEL_MARKER, the marker's id */
   float x_pt;           /* points from the left edge of the view */
   float y_pt;           /* points from the top edge */
   float depth;          /* normalised depth, for ordering against the position dot */
@@ -375,9 +388,15 @@ void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, flo
 /* Advances the map by dt_s seconds (non-finite counts as zero), applies what
  * the session published since the last frame, and draws to the surface.
  *
- * `labels` receives up to `labels_max` records, most important first
+ * `labels` receives up to `labels_max` records, most important first: the
+ * markers on show (KNZ_LABEL_MARKER, highest priority first), then the labels
  * (landmarks, then by priority): a buffer smaller than the set on show keeps
- * the head of that order. A POI label whose box reaches into the top or the
+ * the head of that order. A marker's point is the anchor its pin or bubble
+ * stands on; it is on show when its storey is, when its box (64 × 36 pt,
+ * standing on the anchor) is clear of the top and bottom padding, of every
+ * control given to "map.set_obstacles" and of the markers placed before it,
+ * and when no slab of a storey above hides it. Markers claim their room
+ * before any label, so a label under one is left out. A POI label whose box reaches into the top or the
  * bottom padding (a search bar, a sheet), or whose name (taken as 80 pt
  * wide) reaches under a control given to "map.set_obstacles", is left out,
  * but for the selected one; so is a floor tag under such a control. The side padding does not hide labels. The whole buffer is zeroed first; it need not be
@@ -450,6 +469,26 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                                                                     accessible?}]}
  *                            Fetch once per map: `labels` is indexed by KnzLabelAnchor.label_id and does not
  *                            change for the life of the package.
+ *   "map.set_markers"        {markers: [{id, class, level_id | floor, east_m, north_m, priority?}]}
+ *                            → {markers}  replaces the host's markers; [] clears them. `class` is
+ *                            "designated_point", "transition_next", "transition_back", "result_pin" or
+ *                            "saved_spot" (KNZ_MARKER_*); `id` is the host's own and comes back as the
+ *                            record's label_id; `priority` defaults by class (designated point 100, next 90,
+ *                            back 80, result 50, saved 40) and decides between markers that meet. More than
+ *                            KNZ_MAX_MARKERS, a repeated id, an unknown class, level or floor, or a value that
+ *                            is not finite is refused ("invalid_request" / "unknown_level"), changing nothing.
+ *   "map.route_floors"       —                                     → {floors: [{leg_index, level_id, floor_index,
+ *                                                                     short_name, next_anchor?, prev_anchor?}]}
+ *                            The levels the active route is walked on, in order; [] without a route. A level the
+ *                            route only rides or climbs through is no leg of its own. next_anchor is where the
+ *                            leg leaves for the next one, prev_anchor where it arrived from the previous one,
+ *                            each {east_m, north_m, to_level_id, to_floor_index, connector} (connector:
+ *                            "stairs" | "escalator" | "elevator" | "ramp" | "moving_walkway" | "other" | null).
+ *   "map.show_route_floor"   {leg_index | floor}                   → {shown, leg_index, view}  makes the leg's storey
+ *                            (by floor: the first leg on it) the active one; in plan frames that leg in the free
+ *                            area, keeping clear of the padding and the obstacles; in 3D frames the whole route
+ *                            as "map.frame_route" does. shown is false, changing nothing, without a route or
+ *                            for a leg it does not have.
  * view is {active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m};
  * the last three are where the camera is headed, in map.fly_to's units.
  * Error codes: "invalid_request", "unknown_method", "unknown_level", "unknown_poi".

@@ -402,3 +402,67 @@ struct PickHit: Decodable {
         enu = try c.value(.enu, or: [])
     }
 }
+
+/// `map.route_floors`: the levels the active route is walked on, in order.
+struct RouteFloors: Decodable {
+    var floors: [RouteFloor]
+
+    enum CodingKeys: String, CodingKey { case floors }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        floors = try c.value(.floors, or: [])
+    }
+}
+
+struct RouteFloor: Decodable, Equatable {
+    var legIndex: Int
+    var levelId: String
+    var floorIndex: Int?
+    var shortName: String?
+    /// Where the leg leaves for the next one.
+    var nextAnchor: RouteAnchor?
+    /// Where the leg arrived from the previous one.
+    var prevAnchor: RouteAnchor?
+
+    enum CodingKeys: String, CodingKey { case legIndex, levelId, floorIndex, shortName, nextAnchor, prevAnchor }
+
+    init(legIndex: Int, levelId: String, floorIndex: Int?, shortName: String?, nextAnchor: RouteAnchor?, prevAnchor: RouteAnchor?) {
+        self.legIndex = legIndex
+        self.levelId = levelId
+        self.floorIndex = floorIndex
+        self.shortName = shortName
+        self.nextAnchor = nextAnchor
+        self.prevAnchor = prevAnchor
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        legIndex = try c.value(.legIndex, or: 0)
+        levelId = try c.value(.levelId, or: "")
+        floorIndex = try c.decodeIfPresent(Int.self, forKey: .floorIndex)
+        shortName = try c.decodeIfPresent(String.self, forKey: .shortName)
+        nextAnchor = try c.decodeIfPresent(RouteAnchor.self, forKey: .nextAnchor)
+        prevAnchor = try c.decodeIfPresent(RouteAnchor.self, forKey: .prevAnchor)
+    }
+}
+
+/// A landing where a route changes level, on the leg's own level.
+struct RouteAnchor: Decodable, Equatable {
+    var eastM: Double
+    var northM: Double
+    var toLevelId: String
+    var toFloorIndex: Int?
+    var connector: String?
+
+    enum CodingKeys: String, CodingKey { case eastM, northM, toLevelId, toFloorIndex, connector }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        eastM = try c.value(.eastM, or: 0)
+        northM = try c.value(.northM, or: 0)
+        toLevelId = try c.value(.toLevelId, or: "")
+        toFloorIndex = try c.decodeIfPresent(Int.self, forKey: .toFloorIndex)
+        connector = try c.decodeIfPresent(String.self, forKey: .connector)
+    }
+}

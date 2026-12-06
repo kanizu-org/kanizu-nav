@@ -4,7 +4,9 @@ import java.nio.ByteBuffer
 
 /**
  * One frame's report (`KnzFrameOut` + the label records), copied out of the
- * render thread's [FrameBuffer] so the UI thread can draw it.
+ * render thread's [FrameBuffer] so the UI thread can draw it. Records flagged
+ * `KNZ_LABEL_MARKER` (ABI 3) are the shell's own markers and come apart from
+ * the catalog labels: their ids are the shell's, not catalog indices.
  */
 data class MapFrame(
     val pacing: Int,
@@ -14,7 +16,11 @@ data class MapFrame(
     val packageGeneration: Long,
     val position: PositionAnchor?,
     val labels: List<LabelAnchor>,
+    val markers: List<MarkerAnchor> = emptyList(),
 ) {
+    /** A marker set with `map.set_markers`, on show this frame: [id] is the shell's own, [markerClass] a `MARKER_*`. */
+    data class MarkerAnchor(val id: Int, val markerClass: Int, val xPt: Float, val yPt: Float)
+
     /** `KnzLabelAnchor`: where to draw catalog label [labelId], in points, at opacity [alpha] (set by [dev.kanizu.nav.map.LabelFader]). */
     data class LabelAnchor(val labelId: Int, val tier: Int, val flags: Int, val xPt: Float, val yPt: Float, val alpha: Float = 1f) {
         val selected: Boolean get() = flags and LABEL_SELECTED != 0
@@ -54,6 +60,14 @@ data class MapFrame(
 
         const val LABEL_SELECTED = 0x01
         const val LABEL_FLOOR_TAG = 0x02
+        const val LABEL_MARKER = 0x04
+
+        /** `KNZ_MARKER_*`: a marker record's class, carried where a label's tier goes. */
+        const val MARKER_DESIGNATED_POINT = 0
+        const val MARKER_TRANSITION_NEXT = 1
+        const val MARKER_TRANSITION_BACK = 2
+        const val MARKER_RESULT_PIN = 3
+        const val MARKER_SAVED_SPOT = 4
 
         const val POSITION_PRESENT = 0x01
         const val POSITION_FLOOR_SHOWN = 0x02
@@ -76,12 +90,19 @@ data class MapFrame(
                 accuracyM = b.getFloat(56),
                 seq = b.getLong(64),
             )
-            val labels = List(visible) { i ->
+            val labels = ArrayList<LabelAnchor>(visible)
+            val markers = ArrayList<MarkerAnchor>()
+            for (i in 0 until visible) {
                 val at = FRAME_BYTES + i * LABEL_BYTES
-                LabelAnchor(
+                val flags = u8(at + 3)
+                if (flags and LABEL_MARKER != 0) {
+                    markers += MarkerAnchor(id = b.getInt(at + 4), markerClass = u8(at + 2), xPt = b.getFloat(at + 8), yPt = b.getFloat(at + 12))
+                    continue
+                }
+                labels += LabelAnchor(
                     labelId = b.getInt(at + 4),
                     tier = u8(at + 2),
-                    flags = u8(at + 3),
+                    flags = flags,
                     xPt = b.getFloat(at + 8),
                     yPt = b.getFloat(at + 12),
                 )
@@ -94,6 +115,7 @@ data class MapFrame(
                 packageGeneration = b.getLong(16),
                 position = position,
                 labels = labels,
+                markers = markers,
             )
         }
     }

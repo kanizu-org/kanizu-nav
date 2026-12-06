@@ -44,7 +44,7 @@ struct KnzError: Error, LocalizedError, Equatable {
     var errorDescription: String? { "\(code): \(message)" }
 }
 
-/// Swift handles over `knz_ffi.h` (ABI 2, feature `render`).
+/// Swift handles over `knz_ffi.h` (ABI 3, feature `render`).
 ///
 /// Every handle is closed exactly once: by `close()` when its owner decides
 /// (the order matters for a map, see `MapHost`), or by `deinit` as a backstop.
@@ -301,6 +301,7 @@ private extension MapFrame {
                 seq: p.seq
             )
         }
+        let records = MapFrame.partition(labels.map { LabelAnchor(labelId: Int($0.label_id), tier: $0.tier, flags: $0.flags, x: CGFloat($0.x_pt), y: CGFloat($0.y_pt)) })
         self.init(
             pacing: Pacing(rawValue: out.pacing) ?? .full,
             activeFloor: Int(out.active_floor),
@@ -308,7 +309,8 @@ private extension MapFrame {
             surfaceStatus: SurfaceStatus(rawValue: out.surface_status) ?? .skipped,
             packageGeneration: out.package_generation,
             position: position,
-            labels: labels.map { LabelAnchor(labelId: Int($0.label_id), tier: $0.tier, flags: $0.flags, x: CGFloat($0.x_pt), y: CGFloat($0.y_pt)) }
+            labels: records.labels,
+            markers: records.markers
         )
     }
 }

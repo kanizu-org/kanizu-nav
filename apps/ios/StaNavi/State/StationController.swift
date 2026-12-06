@@ -80,6 +80,25 @@ enum RouteEndpointSlot: Equatable, Hashable {
     case destination
 }
 
+/// What a shell-drawn map marker stands for; the raw value is its `map.set_markers` class.
+enum MarkerKind: String, Equatable {
+    case designatedPoint = "designated_point"
+    case transitionNext = "transition_next"
+    case transitionBack = "transition_back"
+}
+
+/// A marker the shell draws over the map: the core projects it each frame (`KNZ_LABEL_MARKER`
+/// records keyed by `id`) and the shell draws `kind` there. `floorName` is the storey a
+/// floor-change bubble leads to.
+struct MapMarker: Equatable {
+    var id: Int
+    var kind: MarkerKind
+    var levelId: String
+    var eastM: Double
+    var northM: Double
+    var floorName: String?
+}
+
 enum SearchPurpose: Equatable {
     case browse
     case pickEndpoint(slot: RouteEndpointSlot, returnTo: RoutePreview)
@@ -92,6 +111,10 @@ struct RoutePreview: Equatable {
     var profile: RouteProfile
     var preferIndoor = false
     var options: [RouteProfile: RoutePlan] = [:]
+    /// The levels the active route is walked on (`map.route_floors`), in order.
+    var floors: [RouteFloor] = []
+    /// The leg the 2D plan is paged to; nil for the whole route.
+    var leg: Int?
 
     var sameEndpoints: Bool { origin.isSamePlace(as: destination) }
     var selected: RoutePlan? { sameEndpoints ? nil : options[profile] }
@@ -114,6 +137,8 @@ enum Phase: Equatable {
     case browse
     case search(query: String, results: [Poi], purpose: SearchPurpose)
     case detail(Poi)
+    /// A spot tapped on an empty stretch of floor (指定した場所): a pin, with directions to or from it.
+    case designated(PickedPoint)
     case preview(RoutePreview)
     case pickOnMap(slot: RouteEndpointSlot, returnTo: RoutePreview)
     case navigating(Navigation)
@@ -154,6 +179,8 @@ struct UiState: Equatable {
     /// The next map tap moves the traveller instead of selecting.
     var teleportArmed = false
     var toast: Toast?
+    /// The markers the shell draws over the map, as last handed to `map.set_markers`.
+    var markers: [MapMarker] = []
 
     var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
 }
@@ -184,6 +211,15 @@ final class StationController {
     @ObservationIgnored private var followedLevel: String?
     /// The user moved the map by hand since the previewed route was last framed: a new viewport leaves their view alone.
     @ObservationIgnored private var previewMoved = false
+    /// The map's view mode, as this controller last set it: a new map starts in plan.
+    @ObservationIgnored private var threeD = false
+    /// The markers last handed to the map.
+    @ObservationIgnored private var sentMarkers: [MapMarker] = []
+
+    /// The ids of the shell's markers.
+    static let markerDesignated = 1
+    static let markerNext = 2
+    static let markerBack = 3
 
     init(session: JSONCaller, requestRender: @escaping () -> Void = {}, now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
         self.session = session
@@ -211,6 +247,8 @@ final class StationController {
         next.autoWalk = state.autoWalk
         next.walkSpeed = state.walkSpeed
         state = next
+        threeD = false
+        sentMarkers = []
         if let home { pin(at: ["poi_id": home.poiId]) }
     }
 
@@ -230,6 +268,7 @@ final class StationController {
         let s = state
         let sorted = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         state.phase = .search(query: "", results: sorted, purpose: .browse)
+        syncMarkers()
     }
 
     /// Opens search to replace the origin or destination of the active route preview without dropping it.
@@ -238,6 +277,7 @@ final class StationController {
         let s = state
         let sorted = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         state.phase = .search(query: "", results: sorted, purpose: .pickEndpoint(slot: slot, returnTo: preview))
+        syncMarkers()
     }
 
     func setQuery(_ query: String) {
@@ -262,6 +302,7 @@ final class StationController {
         }
         mapCall("map.focus_poi", ["poi_id": poiId, "select": true])
         state.phase = .detail(poi)
+        syncMarkers()
     }
 
     /// Fills the endpoint being edited with the traveller's current location (swapping cleanly if already on the other end).
@@ -308,25 +349,8 @@ final class StationController {
         let endpoint: RouteEndpoint?
         if let poiId = hit.poiId, let poi = s.pois.first(where: { $0.poiId == poiId }) {
             endpoint = .place(poi)
-        } else if hit.enu.count >= 2 {
-            let floors = s.station?.floors ?? []
-            let floorGroup = floors.indices.contains(hit.floor) ? floors[hit.floor] : nil
-            if let levelId = hit.levelId ?? floorGroup?.canonicalLevelId {
-                let levelShort = s.station?.levels.first { $0.levelId == levelId }?.shortName
-                let resolvedFloor: String?
-                if let short = levelShort, !short.isBlank {
-                    resolvedFloor = short
-                } else if let groupShort = floorGroup?.shortName, !groupShort.isBlank {
-                    resolvedFloor = groupShort
-                } else {
-                    resolvedFloor = nil
-                }
-                endpoint = .picked(PickedPoint(x: hit.enu[0], y: hit.enu[1], levelId: levelId, floorShortName: resolvedFloor))
-            } else {
-                endpoint = nil
-            }
         } else {
-            endpoint = nil
+            endpoint = pickedPoint(hit, s).map { .picked($0) }
         }
         guard let endpoint else {
             toast(Str.pickOffMapToast)
@@ -335,7 +359,26 @@ final class StationController {
         applyEndpoint(returnTo, slot: slot, endpoint: endpoint)
     }
 
-    /// A tap on the map, in points.
+    /// The floor spot a pick hit, with its level and storey name; nil without a position or a level.
+    private func pickedPoint(_ hit: PickHit, _ s: UiState) -> PickedPoint? {
+        guard hit.enu.count >= 2 else { return nil }
+        let floors = s.station?.floors ?? []
+        let floorGroup = floors.indices.contains(hit.floor) ? floors[hit.floor] : nil
+        guard let levelId = hit.levelId ?? floorGroup?.canonicalLevelId else { return nil }
+        let levelShort = s.station?.levels.first { $0.levelId == levelId }?.shortName
+        let resolvedFloor: String?
+        if let short = levelShort, !short.isBlank {
+            resolvedFloor = short
+        } else if let groupShort = floorGroup?.shortName, !groupShort.isBlank {
+            resolvedFloor = groupShort
+        } else {
+            resolvedFloor = nil
+        }
+        return PickedPoint(x: hit.enu[0], y: hit.enu[1], levelId: levelId, floorShortName: resolvedFloor)
+    }
+
+    /// A tap on the map, in points. A place's label or room opens the place; an empty stretch of
+    /// floor drops a pin there and opens the selected point (指定した場所); off the station, nothing.
     func onMapTap(x: Double, y: Double) {
         let s = state
         switch s.phase {
@@ -361,7 +404,33 @@ final class StationController {
             return
         }
         let poi = hit?.poiId.flatMap { id in s.pois.first { $0.poiId == id } }
-        state.phase = poi.map { Phase.detail($0) } ?? Phase.browse
+        let spot = poi == nil ? hit.flatMap { pickedPoint($0, s) } : nil
+        if let poi {
+            state.phase = .detail(poi)
+        } else if let spot {
+            // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
+            clearSelection()
+            state.phase = .designated(spot)
+        } else {
+            state.phase = .browse
+        }
+        syncMarkers()
+        // The selected point's sheet stands taller than the browse sheet: glide the pin clear of it,
+        // or a spot tapped low on the map ends up under its own sheet.
+        if let spot { mapCall("map.fly_to", ["east": spot.x, "north": spot.y]) }
+    }
+
+    /// 指定した場所 → ここへ案内: a route from where the traveller is to the pinned spot.
+    func directionsToPoint() {
+        guard case .designated(let point) = state.phase else { return }
+        replanPreview(RoutePreview(origin: .currentLocation, destination: .picked(point), profile: .fastest, preferIndoor: state.preferIndoor))
+    }
+
+    /// 指定した場所 → ここから出発: the pinned spot becomes the start, and search opens for where to go.
+    func startFromPoint() {
+        guard case .designated(let point) = state.phase else { return }
+        replanPreview(RoutePreview(origin: .picked(point), destination: .currentLocation, profile: .fastest, preferIndoor: state.preferIndoor))
+        editEndpoint(.destination)
     }
 
     /// The close button of a sheet, or Cancel: one step up the flow. Returns false at the top.
@@ -384,6 +453,9 @@ final class StationController {
             // The place is closed: its label and its room are no longer picked out.
             clearSelection()
             state.phase = .browse
+        case .designated:
+            // The pin goes with its sheet (syncMarkers below).
+            state.phase = .browse
         case .preview(let preview):
             clearRoute()
             showStationPlan()
@@ -396,6 +468,7 @@ final class StationController {
         case .navigating:
             endNav()
         }
+        syncMarkers()
         return true
     }
 
@@ -448,7 +521,10 @@ final class StationController {
             clearRoute()
             var empty = preview
             empty.options = [:]
+            empty.floors = []
+            empty.leg = nil
             state.phase = .preview(empty)
+            syncMarkers()
             return
         }
         // All profiles as previews (no guidance) for the profile switcher, then the chosen one as the active route.
@@ -478,18 +554,93 @@ final class StationController {
             }
         }
         previewMoved = false
-        if active?.isRoute == true, active?.guidance != nil {
-            mapCall("map.set_mode", ["mode": "oblique_3d"])
+        let routed = active?.isRoute == true && active?.guidance != nil
+        if routed {
+            // The whole trip in 3D first; the 2D plan pages through it a storey at a time (setMapMode).
+            setMode(threeD: true)
             mapCall("map.frame_route", nil)
         }
+        let floors = routed ? routeFloors() : []
+        if var current = state.phase.preview {
+            current.floors = floors
+            current.leg = nil
+            state.phase = .preview(current)
+        }
+        syncMarkers()
+    }
+
+    /// The legs of the session's active route, as the map reports them.
+    private func routeFloors() -> [RouteFloor] {
+        guard let raw = mapCall("map.route_floors", nil), let found = try? KnzJSON.decode(RouteFloors.self, raw) else { return [] }
+        return found.floors
+    }
+
+    /// Pages the 2D plan of a previewed route to leg `leg`: its storey, framed on that stretch, with the
+    /// floor-change bubbles at its landings. Out of range, nothing changes.
+    func showRouteLeg(_ leg: Int) {
+        guard var preview = state.phase.preview, preview.floors.indices.contains(leg) else { return }
+        mapCall("map.show_route_floor", ["leg_index": leg])
+        previewMoved = false
+        preview.leg = leg
+        state.phase = .preview(preview)
+        syncMarkers()
+    }
+
+    /// A tap on a marker the shell drew: a floor-change bubble pages the route to the storey it names.
+    func onMarkerTap(_ id: Int) {
+        guard let leg = state.phase.preview?.leg else { return }
+        switch id {
+        case StationController.markerNext: showRouteLeg(leg + 1)
+        case StationController.markerBack: showRouteLeg(leg - 1)
+        default: break
+        }
+    }
+
+    /// The markers the phase calls for: the selected point's pin, or the landings of the route leg in view.
+    private func wantedMarkers() -> [MapMarker] {
+        switch state.phase {
+        case .designated(let point):
+            return [MapMarker(id: StationController.markerDesignated, kind: .designatedPoint, levelId: point.levelId, eastM: point.x, northM: point.y)]
+        case .preview(let preview):
+            guard !threeD, let leg = preview.leg, preview.floors.indices.contains(leg) else { return [] }
+            let floor = preview.floors[leg]
+            let name = { (i: Int) in preview.floors.indices.contains(i) ? preview.floors[i].shortName : nil }
+            var markers: [MapMarker] = []
+            if let a = floor.nextAnchor {
+                markers.append(MapMarker(id: StationController.markerNext, kind: .transitionNext, levelId: floor.levelId, eastM: a.eastM, northM: a.northM, floorName: name(leg + 1)))
+            }
+            if let a = floor.prevAnchor {
+                markers.append(MapMarker(id: StationController.markerBack, kind: .transitionBack, levelId: floor.levelId, eastM: a.eastM, northM: a.northM, floorName: name(leg - 1)))
+            }
+            return markers
+        default:
+            return []
+        }
+    }
+
+    /// Hands the map the markers the phase calls for, when they changed.
+    private func syncMarkers() {
+        let wanted = wantedMarkers()
+        if state.markers != wanted { state.markers = wanted }
+        guard wanted != sentMarkers else { return }
+        sentMarkers = wanted
+        let records: [[String: Any]] = wanted.map {
+            ["id": $0.id, "class": $0.kind.rawValue, "level_id": $0.levelId, "east_m": $0.eastM, "north_m": $0.northM]
+        }
+        mapCall("map.set_markers", ["markers": records])
     }
 
     /// The core does not re-frame a route when the viewport changes: a preview framed while the sheet was
     /// still growing would leave the route's start under it. Frame the previewed route again for the new
     /// room, unless the user has since moved the map: then the view they chose stays until the route changes.
+    /// A plan paged to one leg frames that leg again.
     func onViewportChanged() {
-        guard !previewMoved, state.phase.preview?.selected?.isRoute == true else { return }
-        mapCall("map.frame_route", nil)
+        guard !previewMoved, let preview = state.phase.preview, preview.selected?.isRoute == true else { return }
+        if let leg = preview.leg, !threeD {
+            mapCall("map.show_route_floor", ["leg_index": leg])
+        } else {
+            mapCall("map.frame_route", nil)
+        }
     }
 
     private func plan(from origin: RouteEndpoint, to destination: RouteEndpoint, profile: RouteProfile, preferIndoor: Bool, guidance: Bool) -> RoutePlan? {
@@ -541,7 +692,8 @@ final class StationController {
         let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: s.autoWalk, speed: s.walkSpeed)
         followedLevel = nil
         state.phase = .navigating(Navigation(destination: preview.destination, profile: preview.profile, plan: plan, walk: walk))
-        mapCall("map.set_mode", ["mode": "oblique_3d"])
+        setMode(threeD: true)
+        syncMarkers()
         scrub(to: 0)
     }
 
@@ -612,6 +764,7 @@ final class StationController {
         clearRoute()
         showStationPlan()
         state.phase = .browse
+        syncMarkers()
     }
 
     /// The plain station view a route leaves behind: no selection, the traveller's storey, in plan, north up, framed whole.
@@ -621,7 +774,7 @@ final class StationController {
         // Nothing stays picked out: a trip's destination, or the place a preview was for.
         clearSelection()
         if let level = state.here?.levelId { mapCall("map.set_floor", ["level_id": level]) }
-        mapCall("map.set_mode", ["mode": "plan_2d"])
+        setMode(threeD: false)
         // set_mode is a no-op when the map is already in 2D, so undo heading-up and any tilt explicitly.
         mapCall("map.fly_to", ["azimuth_rad": 0.0, "tilt_rad": 0.0])
         mapCall("map.frame_station", [:])
@@ -664,13 +817,45 @@ final class StationController {
 
     // MARK: Map controls
 
-    /// The floor rail: shows storey `floor`; while navigating, the camera stops following.
+    /// The floor rail: shows storey `floor`; while navigating, the camera stops following. In a route
+    /// preview's plan, a storey the route is walked on pages to its leg.
     func setFloor(_ floor: Int) {
         onUserGesture()
+        if var preview = state.phase.preview, !threeD, !preview.floors.isEmpty {
+            if let leg = preview.floors.firstIndex(where: { $0.floorIndex == floor }) {
+                showRouteLeg(leg)
+                return
+            }
+            preview.leg = nil
+            state.phase = .preview(preview)
+        }
         mapCall("map.set_floor", ["floor": floor])
+        syncMarkers()
     }
 
+    /// The 2D / 3D button. A route preview keeps its whole-trip overview in 3D; its plan starts on the
+    /// first leg and pages from storey to storey.
     func setMapMode(threeD: Bool) {
+        setMode(threeD: threeD)
+        if var preview = state.phase.preview, preview.selected?.isRoute == true, !preview.floors.isEmpty {
+            if threeD {
+                preview.leg = nil
+                state.phase = .preview(preview)
+                previewMoved = false
+                // Cut the building above the route's top storey, not at the leg the plan was paged to:
+                // a lower cut would hide the legs walked above it.
+                if let top = preview.floors.compactMap(\.floorIndex).max() { mapCall("map.set_floor", ["floor": top]) }
+                mapCall("map.frame_route", nil)
+            } else {
+                showRouteLeg(0)
+                return
+            }
+        }
+        syncMarkers()
+    }
+
+    private func setMode(threeD: Bool) {
+        self.threeD = threeD
         mapCall("map.set_mode", ["mode": threeD ? "oblique_3d" : "plan_2d"])
     }
 

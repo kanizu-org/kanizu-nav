@@ -26,6 +26,12 @@ export const SURFACE = { PRESENTED: 0, SKIPPED: 1, LOST: 2 };
 export const PACING = { IDLE: 0, SLOW: 1, FULL: 2 };
 export const LABEL_SELECTED = 1 << 0;
 export const LABEL_FLOOR_TAG = 1 << 1;
+/** A host marker (`map.set_markers`): `id` is the marker's id, `tier` its class (`MARKER`). ABI 3. */
+export const LABEL_MARKER = 1 << 2;
+/** `KNZ_MARKER_*`: the class a marker record carries in its `tier` byte. */
+export const MARKER = { DESIGNATED_POINT: 0, TRANSITION_NEXT: 1, TRANSITION_BACK: 2, RESULT_PIN: 3, SAVED_SPOT: 4 };
+/** The ABI these offsets and flags are for; compare with the module's `knz_abi_version()`. */
+export const ABI_VERSION = 3;
 
 /** The backends, in the order they are tried. */
 export const BACKENDS = ["webgpu", "webgl2"];

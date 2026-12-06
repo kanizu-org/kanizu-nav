@@ -191,3 +191,29 @@ data class PickHit(
     @SerialName("poi_id") val poiId: String? = null,
     val enu: List<Double> = emptyList(),
 )
+
+/** `map.route_floors`: the levels the active route is walked on, in order. */
+@Serializable
+data class RouteFloors(val floors: List<RouteFloor> = emptyList())
+
+@Serializable
+data class RouteFloor(
+    @SerialName("leg_index") val legIndex: Int = 0,
+    @SerialName("level_id") val levelId: String = "",
+    @SerialName("floor_index") val floorIndex: Int? = null,
+    @SerialName("short_name") val shortName: String? = null,
+    /** Where the leg leaves for the next one. */
+    @SerialName("next_anchor") val nextAnchor: RouteAnchor? = null,
+    /** Where the leg arrived from the previous one. */
+    @SerialName("prev_anchor") val prevAnchor: RouteAnchor? = null,
+)
+
+/** A landing where a route changes level, on the leg's own level. */
+@Serializable
+data class RouteAnchor(
+    @SerialName("east_m") val eastM: Double = 0.0,
+    @SerialName("north_m") val northM: Double = 0.0,
+    @SerialName("to_level_id") val toLevelId: String = "",
+    @SerialName("to_floor_index") val toFloorIndex: Int? = null,
+    val connector: String? = null,
+)

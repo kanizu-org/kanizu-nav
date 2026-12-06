@@ -5,7 +5,7 @@
 //! * Every struct starts with `struct_size`. The caller sets it to the size
 //!   it compiled against; the library reads and writes no further than the
 //!   smaller of that and its own. A struct too small to hold the fields of
-//!   ABI 2 is refused. [`KnzLabelAnchor`] is written by the library only,
+//!   ABI 3 is refused. [`KnzLabelAnchor`] is written by the library only,
 //!   which stamps each record with its size.
 //! * Positions and lengths are logical points; only [`KnzViewport`] carries
 //!   physical pixels.
@@ -81,7 +81,10 @@ unsafe fn viewport_arg(viewport: *const KnzViewport) -> Result<Viewport, ApiErro
     // SAFETY: non-null; `struct_size` is the first field of every version of the struct.
     let given = unsafe { viewport.cast::<u32>().read_unaligned() } as usize;
     if given < size_of::<KnzViewport>() {
-        return Err(ApiError::new("invalid_argument", format!("viewport.struct_size is {given}; ABI 2 needs {}", size_of::<KnzViewport>())));
+        return Err(ApiError::new(
+            "invalid_argument",
+            format!("viewport.struct_size is {given}; ABI {} needs {}", crate::ABI_VERSION, size_of::<KnzViewport>()),
+        ));
     }
     // SAFETY: readable for `given >= size_of::<KnzViewport>()` bytes per this function's contract.
     let v = unsafe { viewport.read_unaligned() };
@@ -435,7 +438,10 @@ pub unsafe extern "C" fn knz_map_render_frame(
             return Err(null_argument("out_frame"));
         }
         if frame_size < size_of::<KnzFrameOut>() {
-            return Err(ApiError::new("invalid_argument", format!("out_frame.struct_size is too small; ABI 2 needs {}", size_of::<KnzFrameOut>())));
+            return Err(ApiError::new(
+                "invalid_argument",
+                format!("out_frame.struct_size is too small; ABI {} needs {}", crate::ABI_VERSION, size_of::<KnzFrameOut>()),
+            ));
         }
         let mut map = map.lock();
         let frame = map.render_frame(dt_s);

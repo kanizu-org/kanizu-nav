@@ -2,6 +2,8 @@ import CoreGraphics
 
 /// One frame's report: `KnzFrameOut` plus the label records, copied out of
 /// the reused label buffer so SwiftUI can draw it. Built in `Knz.swift`.
+/// Records flagged `KNZ_LABEL_MARKER` (ABI 3) are the shell's own markers and
+/// come apart from the catalog labels: their ids are the shell's.
 struct MapFrame: Equatable {
     /// `KNZ_PACING_*`: how soon to draw again.
     enum Pacing: UInt8 {
@@ -36,6 +38,14 @@ struct MapFrame: Equatable {
         var floorTag: Bool { flags & MapFrame.labelFloorTag != 0 }
     }
 
+    /// A marker set with `map.set_markers`, on show this frame: `id` is the shell's own, `markerClass` a `marker*`.
+    struct MarkerAnchor: Equatable {
+        var id: Int
+        var markerClass: UInt8
+        var x: CGFloat
+        var y: CGFloat
+    }
+
     /// `KnzPositionAnchor`, present only when the session has an estimate.
     struct PositionAnchor: Equatable {
         var flags: UInt8
@@ -60,6 +70,7 @@ struct MapFrame: Equatable {
     var packageGeneration: UInt64
     var position: PositionAnchor?
     var labels: [LabelAnchor]
+    var markers: [MarkerAnchor] = []
 
     var is3D: Bool { viewMode == MapFrame.viewOblique3D }
 
@@ -68,6 +79,29 @@ struct MapFrame: Equatable {
 
     static let labelSelected: UInt8 = 0x01
     static let labelFloorTag: UInt8 = 0x02
+    static let labelMarker: UInt8 = 0x04
+
+    /// `KNZ_MARKER_*`: a marker record's class, carried where a label's tier goes.
+    static let markerDesignatedPoint: UInt8 = 0
+    static let markerTransitionNext: UInt8 = 1
+    static let markerTransitionBack: UInt8 = 2
+    static let markerResultPin: UInt8 = 3
+    static let markerSavedSpot: UInt8 = 4
+
+    /// Splits a frame's records into catalog labels and the shell's markers, each in the order reported.
+    static func partition(_ records: [LabelAnchor]) -> (labels: [LabelAnchor], markers: [MarkerAnchor]) {
+        var labels: [LabelAnchor] = []
+        var markers: [MarkerAnchor] = []
+        labels.reserveCapacity(records.count)
+        for record in records {
+            if record.flags & labelMarker != 0 {
+                markers.append(MarkerAnchor(id: record.labelId, markerClass: record.tier, x: record.x, y: record.y))
+            } else {
+                labels.append(record)
+            }
+        }
+        return (labels, markers)
+    }
 
     static let positionPresent: UInt8 = 0x01
     static let positionFloorShown: UInt8 = 0x02

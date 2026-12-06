@@ -8,6 +8,7 @@ use std::mem::size_of;
 
 use knz_position::Tier;
 use knz_render::FrameStatus;
+use knz_scene::labels::MarkerClass;
 use knz_scene::ViewMode;
 
 use super::{Frame, FrameLabel};
@@ -33,6 +34,17 @@ pub const KNZ_VIEW_OBLIQUE_3D: u8 = 1;
 pub const KNZ_LABEL_SELECTED: u8 = 1 << 0;
 /// A storey's name tag rather than a POI.
 pub const KNZ_LABEL_FLOOR_TAG: u8 = 1 << 1;
+/// One of the host's markers (`map.set_markers`), not a catalog label:
+/// `label_id` is the marker's id and `tier` its class (`KNZ_MARKER_*`).
+pub const KNZ_LABEL_MARKER: u8 = 1 << 2;
+
+/// [`KnzLabelAnchor::tier`] of a [`KNZ_LABEL_MARKER`] record: the marker's
+/// class, as `knz_scene::labels::MarkerClass` numbers it.
+pub const KNZ_MARKER_DESIGNATED_POINT: u8 = MarkerClass::DesignatedPoint as u8;
+pub const KNZ_MARKER_TRANSITION_NEXT: u8 = MarkerClass::TransitionNext as u8;
+pub const KNZ_MARKER_TRANSITION_BACK: u8 = MarkerClass::TransitionBack as u8;
+pub const KNZ_MARKER_RESULT_PIN: u8 = MarkerClass::ResultPin as u8;
+pub const KNZ_MARKER_SAVED_SPOT: u8 = MarkerClass::SavedSpot as u8;
 
 /// [`KnzPositionAnchor::flags`]: the session has a position estimate; the other fields are meaningful.
 pub const KNZ_POSITION_PRESENT: u8 = 1 << 0;
@@ -53,11 +65,11 @@ pub const KNZ_FLOOR_NONE: u8 = 0xff;
 pub struct KnzLabelAnchor {
     /// 20, written by the library.
     pub struct_size: u16,
-    /// `0` landmark, `1` facility, `2` tenant.
+    /// `0` landmark, `1` facility, `2` tenant; a marker's class (`KNZ_MARKER_*`).
     pub tier: u8,
     /// `KNZ_LABEL_*` bits.
     pub flags: u8,
-    /// Index into the `map.labels_catalog` array.
+    /// Index into the `map.labels_catalog` array; a marker's own id.
     pub label_id: u32,
     /// Logical points from the left and top edges of the view.
     pub x_pt: f32,
@@ -127,7 +139,7 @@ impl KnzLabelAnchor {
         Self {
             struct_size: size_of::<Self>() as u16,
             tier: label.tier,
-            flags: bit(label.selected, KNZ_LABEL_SELECTED) | bit(label.floor_tag, KNZ_LABEL_FLOOR_TAG),
+            flags: bit(label.selected, KNZ_LABEL_SELECTED) | bit(label.floor_tag, KNZ_LABEL_FLOOR_TAG) | bit(label.marker, KNZ_LABEL_MARKER),
             label_id: label.label_id,
             x_pt: label.x_pt,
             y_pt: label.y_pt,

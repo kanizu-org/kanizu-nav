@@ -1670,3 +1670,124 @@ fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
     // The ticket office gives way to the restrooms beside it: their collision boxes overlap.
     assert!(!shown.iter().any(|n| n == "Ticket Office"), "{shown:?}");
 }
+
+#[test]
+fn abi_3_carries_markers_in_the_same_twenty_byte_record() {
+    assert_eq!(crate::ABI_VERSION, 3);
+    assert_eq!(super::super::knz_abi_version(), 3);
+    assert_eq!(size_of::<KnzLabelAnchor>(), 20);
+    let header = include_str!("../../../include/knz_ffi.h");
+    assert!(header.contains("#define KNZ_LABEL_MARKER 0x04") && KNZ_LABEL_MARKER == 0x04);
+    for (name, value) in [
+        ("KNZ_MARKER_DESIGNATED_POINT", KNZ_MARKER_DESIGNATED_POINT),
+        ("KNZ_MARKER_TRANSITION_NEXT", KNZ_MARKER_TRANSITION_NEXT),
+        ("KNZ_MARKER_TRANSITION_BACK", KNZ_MARKER_TRANSITION_BACK),
+        ("KNZ_MARKER_RESULT_PIN", KNZ_MARKER_RESULT_PIN),
+        ("KNZ_MARKER_SAVED_SPOT", KNZ_MARKER_SAVED_SPOT),
+    ] {
+        assert!(header.contains(&format!("#define {name} {value} ")), "{name} is {value} in knz_ffi.h");
+    }
+    assert!(header.contains(&format!("#define KNZ_MAX_MARKERS {}", knz_scene::labels::MAX_MARKERS)));
+    // A marker's record: its id where a label's catalog index goes, its class where a tier goes.
+    let marker = crate::map::FrameLabel {
+        label_id: 4242,
+        x_pt: 1.0,
+        y_pt: 2.0,
+        depth: 0.5,
+        tier: KNZ_MARKER_TRANSITION_NEXT,
+        selected: false,
+        floor_tag: false,
+        marker: true,
+    };
+    let record = KnzLabelAnchor::new(&marker);
+    assert_eq!((record.struct_size, record.flags, record.tier, record.label_id), (20, KNZ_LABEL_MARKER, KNZ_MARKER_TRANSITION_NEXT, 4242));
+}
+
+/// The level and `(east, north)` of the first POI label on show, as a tap on it reports them.
+fn spot_of_a_label(host: &Host) -> (String, f64, f64) {
+    let (_, labels) = host.settle();
+    let label = labels.iter().find(|l| l.flags & KNZ_LABEL_FLOOR_TAG == 0).expect("a POI label");
+    let hit = host.ok("map.pick", json!({ "x_pt": label.x_pt, "y_pt": label.y_pt }))["hit"].clone();
+    (hit["level_id"].as_str().unwrap().to_owned(), hit["enu"][0].as_f64().unwrap(), hit["enu"][1].as_f64().unwrap())
+}
+
+#[test]
+fn markers_lead_the_frame_flagged_and_clear_with_an_empty_set() {
+    let host = Host::open();
+    let (level_id, east, north) = spot_of_a_label(&host);
+    let pin = json!({ "id": 42, "class": "designated_point", "level_id": level_id, "east_m": east, "north_m": north });
+    assert_eq!(host.ok("map.set_markers", json!({ "markers": [pin] }))["markers"], 1);
+    let (frame, labels) = host.settle();
+    let first = labels[0];
+    assert_eq!((first.flags, first.tier, first.label_id), (KNZ_LABEL_MARKER, KNZ_MARKER_DESIGNATED_POINT, 42));
+    assert_eq!(labels.iter().filter(|l| l.flags & KNZ_LABEL_MARKER != 0).count(), 1);
+    assert_eq!(frame.labels_total, labels.len() as u32, "the marker counts among the records on show");
+    // A buffer with room for one record keeps the marker.
+    let mut one = vec![blank_label(); 1];
+    let frame = render(host.map, 0.0, &mut one);
+    assert_eq!((frame.visible_labels, one[0].flags, one[0].label_id), (1, KNZ_LABEL_MARKER, 42));
+
+    // Refused sets change nothing.
+    let many: Vec<Value> = (0..65).map(|id| json!({ "id": id, "class": "saved_spot", "floor": 1, "east_m": east, "north_m": north })).collect();
+    assert_eq!(host.err("map.set_markers", json!({ "markers": many })), "invalid_request");
+    assert_eq!(host.err("map.set_markers", json!({ "markers": [{ "id": 1, "class": "balloon", "floor": 1, "east_m": 0, "north_m": 0 }] })), "invalid_request");
+    assert_eq!(
+        host.err("map.set_markers", json!({ "markers": [{ "id": 1, "class": "result_pin", "level_id": "level-9f", "east_m": 0, "north_m": 0 }] })),
+        "unknown_level"
+    );
+    assert_eq!(
+        host.err("map.set_markers", json!({ "markers": [{ "id": 1, "class": "result_pin", "floor": 99, "east_m": 0, "north_m": 0 }] })),
+        "unknown_level"
+    );
+    let both = json!({ "id": 1, "class": "result_pin", "floor": 1, "level_id": level_id, "east_m": 0, "north_m": 0 });
+    assert_eq!(host.err("map.set_markers", json!({ "markers": [both] })), "invalid_request");
+    let twice = json!({ "id": 1, "class": "result_pin", "floor": 1, "east_m": 0, "north_m": 0 });
+    assert_eq!(host.err("map.set_markers", json!({ "markers": [twice, twice] })), "invalid_request");
+    assert_eq!(host.settle().1.iter().filter(|l| l.flags & KNZ_LABEL_MARKER != 0).map(|l| l.label_id).collect::<Vec<_>>(), [42]);
+    // 64 are taken.
+    let full: Vec<Value> = (0..64).map(|id| json!({ "id": id, "class": "saved_spot", "floor": 1, "east_m": east, "north_m": north })).collect();
+    assert_eq!(host.ok("map.set_markers", json!({ "markers": full }))["markers"], 64);
+
+    assert_eq!(host.ok("map.set_markers", json!({ "markers": [] }))["markers"], 0);
+    assert!(host.settle().1.iter().all(|l| l.flags & KNZ_LABEL_MARKER == 0));
+}
+
+#[test]
+fn a_route_is_paged_floor_by_floor_with_its_landings() {
+    let host = Host::open();
+    assert_eq!(host.ok("map.route_floors", Value::Null)["floors"], json!([]), "no route, no legs");
+    assert_eq!(host.ok("map.show_route_floor", json!({ "leg_index": 0 }))["shown"], false);
+    host.session(
+        "route.plan",
+        json!({ "from": { "node_id": nodes::ENTRANCE }, "to": { "node_id": nodes::PLATFORM_3F }, "profile": "shortest", "now_unix_ms": NOW_MS }),
+    );
+    let floors = host.ok("map.route_floors", Value::Null)["floors"].as_array().unwrap().clone();
+    let levels: Vec<&str> = floors.iter().map(|f| f["level_id"].as_str().unwrap()).collect();
+    assert_eq!(levels, ["level-1f", "level-2f", "level-3f"]);
+    assert_eq!(floors.iter().map(|f| f["leg_index"].as_u64().unwrap()).collect::<Vec<_>>(), [0, 1, 2]);
+    assert!(floors[0]["prev_anchor"].is_null() && floors[2]["next_anchor"].is_null());
+    let next = &floors[0]["next_anchor"];
+    assert_eq!((next["to_level_id"].as_str(), next["connector"].as_str()), (Some("level-2f"), Some("escalator")));
+    assert_eq!(floors[1]["prev_anchor"]["to_level_id"], "level-1f");
+    assert_eq!(floors[1]["next_anchor"]["to_floor_index"], floors[2]["floor_index"]);
+    assert!(floors.iter().all(|f| f["short_name"].is_string()));
+
+    // Paging to 2F: the plan shows that storey, with the leg's landings framed.
+    let shown = host.ok("map.show_route_floor", json!({ "leg_index": 1 }));
+    assert_eq!((shown["shown"].as_bool(), shown["leg_index"].as_u64(), shown["view"]["level_id"].as_str()), (Some(true), Some(1), Some("level-2f")));
+    let leg = &floors[1];
+    let bubble = |id: u32, class: &str, anchor: &Value| json!({ "id": id, "class": class, "level_id": leg["level_id"], "east_m": anchor["east_m"], "north_m": anchor["north_m"] });
+    host.ok("map.set_markers", json!({ "markers": [bubble(1, "transition_next", &leg["next_anchor"]), bubble(2, "transition_back", &leg["prev_anchor"])] }));
+    let (frame, labels) = host.settle();
+    assert_eq!(frame.view_mode, KNZ_VIEW_PLAN_2D);
+    let mut bubbles: Vec<(u32, u8)> = labels.iter().filter(|l| l.flags & KNZ_LABEL_MARKER != 0).map(|l| (l.label_id, l.tier)).collect();
+    bubbles.sort_unstable();
+    assert_eq!(bubbles, [(1, KNZ_MARKER_TRANSITION_NEXT), (2, KNZ_MARKER_TRANSITION_BACK)], "both landings of the 2F leg are in view");
+    // Back on 1F the 2F bubbles are on a storey not on show.
+    assert_eq!(host.ok("map.show_route_floor", json!({ "floor": frame.active_floor - 1 }))["leg_index"], 0);
+    assert!(host.settle().1.iter().all(|l| l.flags & KNZ_LABEL_MARKER == 0));
+
+    assert_eq!(host.ok("map.show_route_floor", json!({ "leg_index": 9 }))["shown"], false);
+    assert_eq!(host.err("map.show_route_floor", json!({ "leg_index": 1, "floor": 2 })), "invalid_request");
+    assert_eq!(host.err("map.show_route_floor", json!({})), "invalid_request");
+}

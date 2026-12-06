@@ -45,6 +45,7 @@ import dev.kanizu.nav.StationViewModel
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.map.MapOverlay
+import dev.kanizu.nav.map.MarkerLayer
 import dev.kanizu.nav.map.MapSurfaceView
 import dev.kanizu.nav.map.obstaclesJson
 import dev.kanizu.nav.state.Phase
@@ -153,6 +154,7 @@ fun StaNaviApp(vm: StationViewModel) {
                 modifier = Modifier.fillMaxSize(),
             )
             MapOverlay(frame, catalog, lang, Modifier.fillMaxSize())
+            MarkerLayer(frame, state.markers, lang, onTap = { controller?.onMarkerTap(it) }, modifier = Modifier.fillMaxSize())
 
             val freeTopPx = insets.chromeBottom.coerceIn(0f, insets.size.height.toFloat())
             val freeBottomPx = (insets.size.height - navBarBottomPx).coerceAtLeast(freeTopPx)
@@ -216,6 +218,8 @@ fun StaNaviApp(vm: StationViewModel) {
                             floors = info.floors,
                             activeFloor = frame?.activeFloor ?: 0,
                             routeFloors = routeFloors,
+                            // A route paged floor by floor in the plan: the rail offers only its storeys.
+                            railFloors = (phase as? Phase.Preview)?.floors?.mapNotNull { it.floorIndex }?.toSet()?.takeIf { it.isNotEmpty() && !in3d },
                             is3D = in3d,
                             showRecenter = nav != null && !nav.following && !nav.arrived,
                             lang = lang,
@@ -252,6 +256,13 @@ fun StaNaviApp(vm: StationViewModel) {
                             onClose = { controller?.back() },
                             onDirections = { controller?.directions(phase.poi) },
                             onStartHere = { controller?.startFromHere(phase.poi) },
+                        )
+                        is Phase.Designated -> DesignatedContent(
+                            floorName = phase.point.floorShortName ?: floorName(phase.point.levelId).takeIf { it != "—" },
+                            lang = lang,
+                            onClose = { controller?.back() },
+                            onDirections = { controller?.directionsToPoint() },
+                            onStartHere = { controller?.startFromPoint() },
                         )
                         is Phase.Preview -> PreviewContent(
                             phase = phase,

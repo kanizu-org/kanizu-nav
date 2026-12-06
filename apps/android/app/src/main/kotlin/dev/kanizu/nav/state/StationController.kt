@@ -8,7 +8,10 @@ import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.PickResult
 import dev.kanizu.nav.core.Poi
+import dev.kanizu.nav.core.PickHit
 import dev.kanizu.nav.core.PositionResult
+import dev.kanizu.nav.core.RouteFloor
+import dev.kanizu.nav.core.RouteFloors
 import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.RouteProgress
 import dev.kanizu.nav.core.SearchResult
@@ -19,8 +22,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import kotlin.math.hypot
 
@@ -71,6 +76,27 @@ sealed interface RouteEndpoint {
 
 enum class RouteEndpointSlot { Origin, Destination }
 
+/** What a shell-drawn map marker stands for; [wire] is its `map.set_markers` class. */
+enum class MarkerKind(val wire: String) {
+    DesignatedPoint("designated_point"),
+    TransitionNext("transition_next"),
+    TransitionBack("transition_back"),
+}
+
+/**
+ * A marker the shell draws over the map: the core projects it each frame
+ * (`KNZ_LABEL_MARKER` records keyed by [id]) and the shell draws [kind] there.
+ * [floorName] is the storey a floor-change bubble leads to.
+ */
+data class MapMarker(
+    val id: Int,
+    val kind: MarkerKind,
+    val levelId: String,
+    val eastM: Double,
+    val northM: Double,
+    val floorName: String? = null,
+)
+
 sealed interface SearchPurpose {
     data object Browse : SearchPurpose
     data class PickEndpoint(val slot: RouteEndpointSlot, val returnTo: Phase.Preview) : SearchPurpose
@@ -88,6 +114,9 @@ sealed interface Phase {
 
     data class Detail(val poi: Poi) : Phase
 
+    /** A spot tapped on an empty stretch of floor (指定した場所): a pin, with directions to or from it. */
+    data class Designated(val point: PickedPoint) : Phase
+
     /** All profiles planned as previews; [profile]'s is the session's active route, drawn on the map. */
     data class Preview(
         val origin: RouteEndpoint,
@@ -95,6 +124,10 @@ sealed interface Phase {
         val profile: RouteProfile,
         val preferIndoor: Boolean = false,
         val options: Map<RouteProfile, RoutePlan> = emptyMap(),
+        /** The levels the active route is walked on (`map.route_floors`), in order. */
+        val floors: List<RouteFloor> = emptyList(),
+        /** The leg the 2D plan is paged to; null for the whole route. */
+        val leg: Int? = null,
     ) : Phase {
         val sameEndpoints: Boolean get() = origin.isSamePlaceAs(destination)
         val selected: RoutePlan? get() = if (sameEndpoints) null else options[profile]
@@ -131,6 +164,8 @@ data class UiState(
     /** The next map tap moves the traveller instead of selecting. */
     val teleportArmed: Boolean = false,
     val toast: Toast? = null,
+    /** The markers the shell draws over the map, as last handed to `map.set_markers`. */
+    val markers: List<MapMarker> = emptyList(),
 ) {
     val canUseCurrentLocation: Boolean get() = here != null || homePoiId != null
 }
@@ -163,6 +198,10 @@ class StationController(
     private var followedLevel: String? = null
     /** The user moved the map by hand since the previewed route was last framed: a new viewport leaves their view alone. */
     private var previewMoved = false
+    /** The map's view mode, as this controller last set it: a new map starts in plan. */
+    private var threeD = false
+    /** The markers last handed to the map. */
+    private var sentMarkers: List<MapMarker> = emptyList()
 
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
@@ -181,6 +220,8 @@ class StationController(
             autoWalk = state.value.autoWalk,
             walkSpeed = state.value.walkSpeed,
         )
+        threeD = false
+        sentMarkers = emptyList()
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
     }
 
@@ -197,6 +238,7 @@ class StationController(
         if (state.value.phase is Phase.Detail) clearSelection()
         val s = state.value
         _state.update { it.copy(phase = Phase.Search("", s.pois.sortedBy { p -> p.name.get(s.lang) }, SearchPurpose.Browse)) }
+        syncMarkers()
     }
 
     /** Opens search to replace the origin or destination of the active route preview without dropping it. */
@@ -212,6 +254,7 @@ class StationController(
                 ),
             )
         }
+        syncMarkers()
     }
 
     fun setQuery(query: String) {
@@ -243,6 +286,7 @@ class StationController(
             put("select", true)
         })
         _state.update { it.copy(phase = Phase.Detail(poi)) }
+        syncMarkers()
     }
 
     /** Fills the endpoint being edited with the traveller's current location (swapping cleanly if already on the other end). */
@@ -289,13 +333,7 @@ class StationController(
             return
         }
         val endpoint: RouteEndpoint? = hit.poiId?.let { id -> s.pois.firstOrNull { it.poiId == id } }?.let { RouteEndpoint.Place(it) }
-            ?: run {
-                if (hit.enu.size < 2) return@run null
-                val levelId = hit.levelId ?: s.station?.floors?.getOrNull(hit.floor)?.canonicalLevelId ?: return@run null
-                val floorShort = s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName?.takeIf { it.isNotBlank() }
-                    ?: s.station?.floors?.getOrNull(hit.floor)?.shortName?.takeIf { it.isNotBlank() }
-                RouteEndpoint.Picked(PickedPoint(hit.enu[0], hit.enu[1], levelId, floorShort))
-            }
+            ?: pickedPoint(hit, s)?.let { RouteEndpoint.Picked(it) }
         if (endpoint == null) {
             toast(Str.pickOffMapToast)
             return
@@ -303,7 +341,19 @@ class StationController(
         applyEndpoint(pickPhase.returnTo, pickPhase.slot, endpoint)
     }
 
-    /** A tap on the map, in points. */
+    /** The floor spot a pick hit, with its level and storey name; null without a position or a level. */
+    private fun pickedPoint(hit: PickHit, s: UiState): PickedPoint? {
+        if (hit.enu.size < 2) return null
+        val levelId = hit.levelId ?: s.station?.floors?.getOrNull(hit.floor)?.canonicalLevelId ?: return null
+        val floorShort = s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName?.takeIf { it.isNotBlank() }
+            ?: s.station?.floors?.getOrNull(hit.floor)?.shortName?.takeIf { it.isNotBlank() }
+        return PickedPoint(hit.enu[0], hit.enu[1], levelId, floorShort)
+    }
+
+    /**
+     * A tap on the map, in points. A place's label or room opens the place; an empty stretch of
+     * floor drops a pin there and opens the selected point (指定した場所); off the station, nothing.
+     */
     fun onMapTap(xPt: Float, yPt: Float) {
         val s = state.value
         if (s.phase is Phase.Navigating || s.phase is Phase.Preview || s.phase is Phase.PickOnMap ||
@@ -333,7 +383,35 @@ class StationController(
             return
         }
         val poi = hit?.poiId?.let { id -> s.pois.firstOrNull { it.poiId == id } }
-        _state.update { it.copy(phase = if (poi != null) Phase.Detail(poi) else Phase.Browse) }
+        val spot = if (poi == null && hit != null) pickedPoint(hit, s) else null
+        // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
+        if (spot != null) clearSelection()
+        _state.update {
+            it.copy(
+                phase = when {
+                    poi != null -> Phase.Detail(poi)
+                    spot != null -> Phase.Designated(spot)
+                    else -> Phase.Browse
+                },
+            )
+        }
+        syncMarkers()
+        // The selected point's sheet stands taller than the browse sheet: glide the pin clear of it,
+        // or a spot tapped low on the map ends up under its own sheet.
+        if (spot != null) mapCall("map.fly_to", buildJsonObject { put("east", spot.x); put("north", spot.y) })
+    }
+
+    /** 指定した場所 → ここへ案内: a route from where the traveller is to the pinned spot. */
+    fun directionsToPoint() {
+        val spot = state.value.phase as? Phase.Designated ?: return
+        replanPreview(Phase.Preview(RouteEndpoint.CurrentLocation, RouteEndpoint.Picked(spot.point), RouteProfile.Fastest, state.value.preferIndoor))
+    }
+
+    /** 指定した場所 → ここから出発: the pinned spot becomes the start, and search opens for where to go. */
+    fun startFromPoint() {
+        val spot = state.value.phase as? Phase.Designated ?: return
+        replanPreview(Phase.Preview(RouteEndpoint.Picked(spot.point), RouteEndpoint.CurrentLocation, RouteProfile.Fastest, state.value.preferIndoor))
+        editEndpoint(RouteEndpointSlot.Destination)
     }
 
     /** The system back gesture or a sheet's close button: one step up the flow. Returns false at the top. */
@@ -351,6 +429,8 @@ class StationController(
                 clearSelection()
                 _state.update { it.copy(phase = Phase.Browse) }
             }
+            // The pin goes with its sheet (syncMarkers below).
+            is Phase.Designated -> _state.update { it.copy(phase = Phase.Browse) }
             is Phase.Preview -> {
                 clearRoute()
                 showStationPlan()
@@ -367,6 +447,7 @@ class StationController(
             }
             is Phase.Navigating -> endNav()
         }
+        syncMarkers()
         return true
     }
 
@@ -412,7 +493,8 @@ class StationController(
     private fun replanPreview(preview: Phase.Preview) {
         if (preview.sameEndpoints) {
             clearRoute()
-            _state.update { it.copy(phase = preview.copy(options = emptyMap())) }
+            _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null)) }
+            syncMarkers()
             return
         }
         // All profiles as previews (no guidance) for the profile switcher, then the chosen one as the active route.
@@ -438,10 +520,80 @@ class StationController(
             }
         }
         previewMoved = false
-        if (active?.isRoute == true && active.guidance != null) {
-            mapCall("map.set_mode", buildJsonObject { put("mode", "oblique_3d") })
+        val routed = active?.isRoute == true && active.guidance != null
+        if (routed) {
+            // The whole trip in 3D first; the 2D plan pages through it a storey at a time (setMapMode).
+            setMode(threeD = true)
             mapCall("map.frame_route", null)
         }
+        val floors = if (routed) routeFloors() else emptyList()
+        _state.update { s -> (s.phase as? Phase.Preview)?.let { s.copy(phase = it.copy(floors = floors, leg = null)) } ?: s }
+        syncMarkers()
+    }
+
+    /** The legs of the session's active route, as the map reports them. */
+    private fun routeFloors(): List<RouteFloor> =
+        mapCall("map.route_floors", null)?.let { runCatching { decode<RouteFloors>(it).floors }.getOrNull() }.orEmpty()
+
+    /**
+     * Pages the 2D plan of a previewed route to leg [leg]: its storey, framed on that stretch, with the
+     * floor-change bubbles at its landings. Out of range, nothing changes.
+     */
+    fun showRouteLeg(leg: Int) {
+        val preview = state.value.phase as? Phase.Preview ?: return
+        if (leg !in preview.floors.indices) return
+        mapCall("map.show_route_floor", buildJsonObject { put("leg_index", leg) })
+        previewMoved = false
+        _state.update { it.copy(phase = preview.copy(leg = leg)) }
+        syncMarkers()
+    }
+
+    /** A tap on a marker the shell drew: a floor-change bubble pages the route to the storey it names. */
+    fun onMarkerTap(id: Int) {
+        val preview = state.value.phase as? Phase.Preview ?: return
+        val leg = preview.leg ?: return
+        when (id) {
+            MARKER_NEXT -> showRouteLeg(leg + 1)
+            MARKER_BACK -> showRouteLeg(leg - 1)
+        }
+    }
+
+    /** The markers the phase calls for: the selected point's pin, or the landings of the route leg in view. */
+    private fun wantedMarkers(): List<MapMarker> = when (val phase = state.value.phase) {
+        is Phase.Designated -> listOf(MapMarker(MARKER_DESIGNATED, MarkerKind.DesignatedPoint, phase.point.levelId, phase.point.x, phase.point.y))
+        is Phase.Preview -> {
+            val floor = phase.leg?.takeIf { !threeD }?.let { phase.floors.getOrNull(it) }
+            listOfNotNull(
+                floor?.nextAnchor?.let { a ->
+                    MapMarker(MARKER_NEXT, MarkerKind.TransitionNext, floor.levelId, a.eastM, a.northM, phase.floors.getOrNull(floor.legIndex + 1)?.shortName)
+                },
+                floor?.prevAnchor?.let { a ->
+                    MapMarker(MARKER_BACK, MarkerKind.TransitionBack, floor.levelId, a.eastM, a.northM, phase.floors.getOrNull(floor.legIndex - 1)?.shortName)
+                },
+            )
+        }
+        else -> emptyList()
+    }
+
+    /** Hands the map the markers the phase calls for, when they changed. */
+    private fun syncMarkers() {
+        val wanted = wantedMarkers()
+        if (state.value.markers != wanted) _state.update { it.copy(markers = wanted) }
+        if (wanted == sentMarkers) return
+        sentMarkers = wanted
+        mapCall("map.set_markers", buildJsonObject {
+            putJsonArray("markers") {
+                for (m in wanted) {
+                    addJsonObject {
+                        put("id", m.id)
+                        put("class", m.kind.wire)
+                        put("level_id", m.levelId)
+                        put("east_m", m.eastM)
+                        put("north_m", m.northM)
+                    }
+                }
+            }
+        })
     }
 
     /**
@@ -451,7 +603,10 @@ class StationController(
      */
     fun onViewportChanged() {
         if (previewMoved) return
-        if ((state.value.phase as? Phase.Preview)?.selected?.isRoute == true) mapCall("map.frame_route", null)
+        val preview = state.value.phase as? Phase.Preview ?: return
+        if (preview.selected?.isRoute != true) return
+        val leg = preview.leg?.takeIf { !threeD }
+        if (leg != null) mapCall("map.show_route_floor", buildJsonObject { put("leg_index", leg) }) else mapCall("map.frame_route", null)
     }
 
     private fun plan(
@@ -520,7 +675,8 @@ class StationController(
         val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = s.autoWalk, speed = s.walkSpeed)
         followedLevel = null
         _state.update { it.copy(phase = Phase.Navigating(phase.destination, phase.profile, plan, walk)) }
-        mapCall("map.set_mode", buildJsonObject { put("mode", "oblique_3d") })
+        setMode(threeD = true)
+        syncMarkers()
         scrub(0.0)
     }
 
@@ -582,6 +738,7 @@ class StationController(
         clearRoute()
         showStationPlan()
         _state.update { it.copy(phase = Phase.Browse) }
+        syncMarkers()
     }
 
     /**
@@ -593,7 +750,7 @@ class StationController(
         // Nothing stays picked out: a trip's destination, or the place a preview was for.
         clearSelection()
         state.value.here?.levelId?.let { level -> mapCall("map.set_floor", buildJsonObject { put("level_id", level) }) }
-        mapCall("map.set_mode", buildJsonObject { put("mode", "plan_2d") })
+        setMode(threeD = false)
         // set_mode is a no-op when the map is already in 2D, so undo heading-up and any tilt explicitly.
         mapCall("map.fly_to", buildJsonObject { put("azimuth_rad", 0.0); put("tilt_rad", 0.0) })
         mapCall("map.frame_station", buildJsonObject { })
@@ -636,13 +793,48 @@ class StationController(
 
     // ── Map controls ─────────────────────────────────────────────────────
 
-    /** The floor rail: shows storey [floor]; while navigating, the camera stops following. */
+    /**
+     * The floor rail: shows storey [floor]; while navigating, the camera stops following. In a route
+     * preview's plan, a storey the route is walked on pages to its leg.
+     */
     fun setFloor(floor: Int) {
         onUserGesture()
+        val preview = state.value.phase as? Phase.Preview
+        if (preview != null && !threeD && preview.floors.isNotEmpty()) {
+            val leg = preview.floors.indexOfFirst { it.floorIndex == floor }
+            if (leg >= 0) return showRouteLeg(leg)
+            _state.update { it.copy(phase = preview.copy(leg = null)) }
+        }
         mapCall("map.set_floor", buildJsonObject { put("floor", floor) })
+        syncMarkers()
     }
 
+    /**
+     * The 2D / 3D button. A route preview keeps its whole-trip overview in 3D; its plan starts on the
+     * first leg and pages from storey to storey.
+     */
     fun setMapMode(threeD: Boolean) {
+        setMode(threeD)
+        val preview = state.value.phase as? Phase.Preview
+        if (preview?.selected?.isRoute == true && preview.floors.isNotEmpty()) {
+            if (threeD) {
+                _state.update { it.copy(phase = preview.copy(leg = null)) }
+                previewMoved = false
+                // Cut the building above the route's top storey, not at the leg the plan was paged to:
+                // a lower cut would hide the legs walked above it.
+                preview.floors.mapNotNull { it.floorIndex }.maxOrNull()?.let { top ->
+                    mapCall("map.set_floor", buildJsonObject { put("floor", top) })
+                }
+                mapCall("map.frame_route", null)
+            } else {
+                return showRouteLeg(0)
+            }
+        }
+        syncMarkers()
+    }
+
+    private fun setMode(threeD: Boolean) {
+        this.threeD = threeD
         mapCall("map.set_mode", buildJsonObject { put("mode", if (threeD) "oblique_3d" else "plan_2d") })
     }
 
@@ -698,5 +890,10 @@ class StationController(
     companion object {
         /** Metres across the view's height while following: a few shopfronts either side. */
         const val FOLLOW_SPAN_M = 48.0
+
+        /** The ids of the shell's markers. */
+        const val MARKER_DESIGNATED = 1
+        const val MARKER_NEXT = 2
+        const val MARKER_BACK = 3
     }
 }

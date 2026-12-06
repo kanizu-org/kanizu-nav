@@ -100,12 +100,23 @@ class FakeSession(
     fun count(method: String) = calls.count { it.first == method }
 }
 
-/** Records map calls; answers picks with [pickJson]. */
+/** What `map.route_floors` reports for a trip that walks 1F, then takes the stairs down to B1F. */
+const val ROUTE_FLOORS_JSON = """
+{"floors":[
+  {"leg_index":0,"level_id":"level-1f","floor_index":1,"short_name":"1F","prev_anchor":null,
+   "next_anchor":{"east_m":40.0,"north_m":30.0,"to_level_id":"level-b1f","to_floor_index":0,"connector":"stairs"}},
+  {"leg_index":1,"level_id":"level-b1f","floor_index":0,"short_name":"B1F",
+   "prev_anchor":{"east_m":42.0,"north_m":30.0,"to_level_id":"level-1f","to_floor_index":1,"connector":"stairs"},"next_anchor":null}]}
+"""
+
+/** Records map calls; answers picks with [pickJson], and any method in [responses] with its answer. */
 class FakeMap(var pickJson: String = """{"hit":null}""") : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
+    val responses = mutableMapOf<String, String>()
 
     override fun call(method: String, payload: String): String {
         calls += method to payload.takeIf { it.isNotBlank() }?.let { KnzJson.parseToJsonElement(it).jsonObject }
+        responses[method]?.let { return it }
         return if (method == "map.pick") pickJson else """{"active_floor":1,"level_id":"level-1f","mode":"plan_2d"}"""
     }
 

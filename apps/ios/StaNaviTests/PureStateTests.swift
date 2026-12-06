@@ -141,4 +141,20 @@ final class CoreModelsTests: XCTestCase {
         XCTAssertEqual(error.errorDescription, "unknown_poi: no such poi")
         XCTAssertEqual(KnzError(status: KnzError.panicStatus, json: Data()).code, "panic")
     }
+
+    func testMarkerRecordsComeApartFromTheCatalogLabels() throws {
+        // Markers lead the records: a floor-change bubble and a pin, then a label whose catalog index is the pin's id.
+        let records = [
+            MapFrame.LabelAnchor(labelId: 2, tier: MapFrame.markerTransitionNext, flags: MapFrame.labelMarker, x: 0, y: 0),
+            MapFrame.LabelAnchor(labelId: 1, tier: MapFrame.markerDesignatedPoint, flags: MapFrame.labelMarker, x: 10, y: 20),
+            MapFrame.LabelAnchor(labelId: 1, tier: 0, flags: MapFrame.labelSelected, x: 20, y: 40),
+        ]
+        let (labels, markers) = MapFrame.partition(records)
+        XCTAssertEqual(markers.map(\.id), [2, 1])
+        XCTAssertEqual(markers.map(\.markerClass), [MapFrame.markerTransitionNext, MapFrame.markerDesignatedPoint])
+        XCTAssertEqual(markers[1].x, 10)
+        XCTAssertEqual(markers[1].y, 20)
+        XCTAssertEqual(labels.map(\.labelId), [1])
+        XCTAssertTrue(try XCTUnwrap(labels.first).selected)
+    }
 }

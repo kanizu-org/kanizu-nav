@@ -60,5 +60,5 @@ pub use assets::{SceneAssets, SceneOptions};
 pub use camera::{Camera, CameraSnapshot, ViewMode, Viewport};
 pub use error::SceneError;
 pub use palette::Palette;
-pub use scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};
+pub use scene::{CutawayMode, DrawItem, FrameSnapshot, MarkerError, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};
 pub use theme::Theme;

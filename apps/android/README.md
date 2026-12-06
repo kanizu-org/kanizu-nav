@@ -3,7 +3,7 @@
 The Native/Android leg of the Block 6 three-way UI shell comparison
 (Native vs Expo vs NitroUI, [ADR note](../../docs/architecture-decisions.md)).
 It is Kotlin and Jetpack Compose on top of the shared Rust core and renderer.
-Both are reached through the `knz-ffi` C ABI (`crates/knz-ffi/include/knz_ffi.h`, ABI 2, feature `render`).
+Both are reached through the `knz-ffi` C ABI (`crates/knz-ffi/include/knz_ffi.h`, ABI 3, feature `render`).
 
 What it does:
 
@@ -163,7 +163,7 @@ map or draw it forgets the file, so its next open verifies every byte again. Rea
 
 ## Additions to the C ABI made for this shell
 
-Both are JSON methods, so the ABI version (2) and the exported symbols are unchanged.
+Both are JSON methods, so the ABI version (3) and the exported symbols are unchanged.
 Both are tested in `knz-ffi`.
 
 - `"map.fly_to" {east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` eases the camera to a

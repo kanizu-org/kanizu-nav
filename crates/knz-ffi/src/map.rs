@@ -22,7 +22,7 @@ use knz_core::LoadedPackage;
 use knz_position::Tier;
 use knz_render::{FrameStatus, Gpu, GpuOptions, MeshUpload, RenderError, Renderer, RendererOptions, SurfacePresenter};
 use knz_scene::camera::Obstacles;
-use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, VisibleLabel};
+use knz_scene::labels::{LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
 use knz_scene::route::RoutePath;
 use knz_scene::{CutawayMode, PickOptions, PositionAnchor, Scene, SceneAssets, UserPosition, ViewMode, Viewport};
 use serde::Deserialize;
@@ -75,19 +75,22 @@ pub struct Frame {
     pub position: Option<FramePosition>,
 }
 
-/// One label to draw this frame.
+/// One label, or one of the host's markers, to draw this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameLabel {
-    /// Index into the catalog `map.labels_catalog` returns.
+    /// Index into the catalog `map.labels_catalog` returns; for a marker, the host's marker id.
     pub label_id: u32,
     pub x_pt: f32,
     pub y_pt: f32,
     pub depth: f32,
+    /// The label's tier; for a marker, its class (`KNZ_MARKER_*`).
     pub tier: u8,
     /// The label of the POI last selected by `map.pick` or `map.focus_poi`.
     pub selected: bool,
     /// A storey's name tag rather than a POI.
     pub floor_tag: bool,
+    /// One of the markers `map.set_markers` set, not a catalog label.
+    pub marker: bool,
 }
 
 impl From<RenderError> for ApiError {
@@ -195,6 +198,32 @@ struct ObstaclesCall {
     rects: Vec<RectCall>,
 }
 
+/// One marker of `map.set_markers`, on a storey given by level or index.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkerCall {
+    id: u32,
+    class: String,
+    level_id: Option<String>,
+    floor: Option<usize>,
+    east_m: f32,
+    north_m: f32,
+    priority: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarkersCall {
+    markers: Vec<MarkerCall>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteFloorCall {
+    leg_index: Option<usize>,
+    floor: Option<usize>,
+}
+
 /// What a new padding frames again: the view is that framing, and no
 /// gesture or other camera command has moved it since.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +284,8 @@ pub struct Map {
     label_options: LabelOptions,
     scratch: LabelScratch,
     visible: Vec<VisibleLabel>,
+    /// The last frame showed no markers: the station was not drawn yet.
+    markers_hidden: bool,
     /// Set by the device's lost callback, which only [`attach_opened`](Self::attach_opened) installs.
     gpu_lost: Arc<AtomicBool>,
     /// The last error the device raised outside an error scope, likewise.
@@ -304,6 +335,7 @@ impl Map {
             label_options: LabelOptions::default(),
             scratch: LabelScratch::default(),
             visible: Vec::new(),
+            markers_hidden: false,
             gpu_lost: Arc::default(),
             gpu_error: Arc::default(),
             meshes: None,
@@ -807,6 +839,7 @@ impl Map {
             // Labels over a station not drawn yet would float over nothing.
             self.visible.clear();
         }
+        self.markers_hidden = pending;
         if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
             let mut frame = self.scene.snapshot();
             if pending {
@@ -832,21 +865,114 @@ impl Map {
         Frame { status, pacing, active_floor: self.scene.active_floor(), view_mode: self.scene.mode(), fence: self.fence, position }
     }
 
-    /// The labels on show in the last frame, most important first: a caller
-    /// with room for only some of them keeps the head of the list.
+    /// The markers and labels on show in the last frame, most important
+    /// first: the markers lead, highest priority first, then the labels. A
+    /// caller with room for only some of them keeps the head of the list.
     pub fn frame_labels(&self) -> impl ExactSizeIterator<Item = FrameLabel> + '_ {
-        self.visible.iter().map(|label| {
-            let kind = self.assets.labels[label.source as usize].kind;
-            FrameLabel {
-                label_id: label.source,
-                x_pt: label.x,
-                y_pt: label.y,
-                depth: label.depth,
-                tier: label.tier,
-                selected: matches!(kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi),
-                floor_tag: matches!(kind, LabelKind::Floor(_)),
+        let markers = self.visible_markers();
+        (0..markers.len() + self.visible.len()).map(move |i| match markers.get(i) {
+            Some(m) => {
+                FrameLabel { label_id: m.id, x_pt: m.x, y_pt: m.y, depth: m.depth, tier: m.class as u8, selected: false, floor_tag: false, marker: true }
+            }
+            None => {
+                let label = &self.visible[i - markers.len()];
+                let kind = self.assets.labels[label.source as usize].kind;
+                FrameLabel {
+                    label_id: label.source,
+                    x_pt: label.x,
+                    y_pt: label.y,
+                    depth: label.depth,
+                    tier: label.tier,
+                    selected: matches!(kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi),
+                    floor_tag: matches!(kind, LabelKind::Floor(_)),
+                    marker: false,
+                }
             }
         })
+    }
+
+    /// The markers on show in the last frame; none while the station is not drawn yet.
+    fn visible_markers(&self) -> &[knz_scene::labels::VisibleMarker] {
+        if self.markers_hidden {
+            return &[];
+        }
+        self.scratch.visible_markers()
+    }
+
+    /// The storey index of a level id, for a call that names one.
+    fn floor_of_level_id(&self, id: &str) -> Result<usize, ApiError> {
+        let level = self.package.levels().index_of(id).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} is not in this package")))?;
+        self.assets.floor_of_level(level).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} has no floor mesh")))
+    }
+
+    fn set_markers(&mut self, call: MarkersCall) -> Result<(), ApiError> {
+        if call.markers.len() > MAX_MARKERS {
+            return Err(invalid(format!("{} markers; the limit is {MAX_MARKERS}", call.markers.len())));
+        }
+        let mut markers = Vec::with_capacity(call.markers.len());
+        for m in &call.markers {
+            let class = MarkerClass::from_name(&m.class).ok_or_else(|| invalid(format!("unknown marker class {:?}", m.class)))?;
+            let floor = match (&m.level_id, m.floor) {
+                (Some(id), None) => self.floor_of_level_id(id)?,
+                (None, Some(floor)) => floor,
+                _ => return Err(invalid(format!("marker {}: give exactly one of level_id and floor", m.id))),
+            };
+            let position = self
+                .scene
+                .marker_position(floor, m.east_m, m.north_m)
+                .ok_or_else(|| ApiError::new("unknown_level", format!("floor {floor} is not in this package")))?;
+            markers.push(Marker { id: m.id, class, floor, position, priority: m.priority.unwrap_or_else(|| class.default_priority()) });
+        }
+        self.scene.set_markers(markers).map_err(|e| invalid(e.to_string()))
+    }
+
+    /// The legs of the active route, as `map.route_floors` reports them.
+    fn route_floors(&self) -> Value {
+        let Some(route) = self.scene.route() else { return json!({ "floors": [] }) };
+        let levels = self.package.levels();
+        let anchor = |t: &knz_scene::route::LegTransition| {
+            json!({
+                "east_m": t.enu[0],
+                "north_m": t.enu[1],
+                "to_level_id": levels.get(t.other_level).level_id,
+                "to_floor_index": self.assets.floor_of_level(t.other_level),
+                "connector": t.connector,
+            })
+        };
+        let floors: Vec<Value> = route
+            .legs
+            .iter()
+            .enumerate()
+            .map(|(leg_index, leg)| {
+                let floor = self.assets.floor_of_level(leg.level);
+                json!({
+                    "leg_index": leg_index,
+                    "level_id": levels.get(leg.level).level_id,
+                    "floor_index": floor,
+                    "short_name": floor.map(|f| self.assets.floors[f].short_name.as_str()),
+                    "next_anchor": leg.exit.as_ref().map(anchor),
+                    "prev_anchor": leg.entry.as_ref().map(anchor),
+                })
+            })
+            .collect();
+        json!({ "floors": floors })
+    }
+
+    fn show_route_floor(&mut self, call: &RouteFloorCall) -> Result<Value, ApiError> {
+        let legs = self.scene.route().map_or(&[][..], |r| &r.legs[..]);
+        let leg = match (call.leg_index, call.floor) {
+            (Some(leg), None) => leg,
+            // The first leg on that storey.
+            (None, Some(floor)) => legs.iter().position(|l| self.assets.floor_of_level(l.level) == Some(floor)).unwrap_or(usize::MAX),
+            _ => return Err(invalid("give exactly one of leg_index and floor")),
+        };
+        let shown = self.scene.show_route_leg(leg);
+        if shown {
+            // As for a framed route: the host frames it again itself.
+            self.auto_frame = AutoFrame::Off;
+            self.scene.camera_mut().release_centre();
+        }
+        Ok(json!({ "shown": shown, "leg_index": shown.then_some(leg), "view": self.view_json() }))
     }
 
     fn level_id(&self, floor: usize) -> Option<&str> {
@@ -903,10 +1029,7 @@ impl Map {
 
     fn set_floor(&mut self, call: &FloorCall) -> Result<(), ApiError> {
         let floor = match (&call.level_id, call.floor) {
-            (Some(id), None) => {
-                let level = self.package.levels().index_of(id).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} is not in this package")))?;
-                self.assets.floor_of_level(level).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} has no floor mesh")))?
-            }
+            (Some(id), None) => self.floor_of_level_id(id)?,
             (None, Some(floor)) => floor,
             _ => return Err(invalid("give exactly one of level_id and floor")),
         };
@@ -966,6 +1089,9 @@ impl Map {
     /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead, shown at the centre of the free area as the padding changes |
     /// | `map.set_obstacles` | `{rects: [{x, y, w, h}]}` (viewport points, at most 8; `[]` clears) | view state; the controls floating over the map replace the last set: no label is drawn under one (the selected one is), and framing keeps clear of those at an edge of the free area, framing the station or a focused place again |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
+    /// | `map.set_markers` | `{markers: [{id, class, level_id \| floor, east_m, north_m, priority?}]}` (at most 64, unique ids; `[]` clears) | `{markers}`: how many are set; more than 64 is refused, changing nothing |
+    /// | `map.route_floors` | — | `{floors: [{leg_index, level_id, floor_index, short_name, next_anchor?, prev_anchor?}]}`; each anchor `{east_m, north_m, to_level_id, to_floor_index, connector}`; `[]` without a route |
+    /// | `map.show_route_floor` | `{leg_index \| floor}` | `{shown, leg_index, view}`: the leg's storey becomes the active one; in plan its leg is framed, in 3D the whole route |
     ///
     /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m}`;
     /// the last three are where the camera is headed: what it shows once the current animation settles.
@@ -1088,6 +1214,19 @@ impl Map {
                 self.view_json()
             }
             "map.labels_catalog" => self.labels_catalog(),
+            "map.set_markers" => {
+                self.set_markers(parse(payload)?)?;
+                json!({ "markers": self.scene.markers().len() })
+            }
+            "map.route_floors" => {
+                // A route planned since the last frame has its legs too.
+                self.sync_bridge();
+                self.route_floors()
+            }
+            "map.show_route_floor" => {
+                self.sync_bridge();
+                self.show_route_floor(&parse(payload)?)?
+            }
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };
         // The selected POI's label stays on show under the chrome.

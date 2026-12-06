@@ -118,6 +118,8 @@ fun MapControls(
     floors: List<FloorGroup>,
     activeFloor: Int,
     routeFloors: Set<Int>,
+    /** Only these storeys on the rail (a route paged floor by floor), or null for every storey. */
+    railFloors: Set<Int>?,
     is3D: Boolean,
     showRecenter: Boolean,
     lang: Lang,
@@ -129,7 +131,7 @@ fun MapControls(
     modifier: Modifier = Modifier,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(SnSpace.s2), horizontalAlignment = Alignment.End) {
-        FloorRail(floors, activeFloor, routeFloors, lang, onFloor, Modifier.obstacle("rail", onObstacle))
+        FloorRail(floors, activeFloor, routeFloors, railFloors, lang, onFloor, Modifier.obstacle("rail", onObstacle))
         val control = RoundedCornerShape(SnRadius.md)
         val modeLabel = (if (is3D) Str.view2d else Str.view3d).get(lang)
         Box(
@@ -161,12 +163,12 @@ private fun Modifier.obstacle(name: String, report: (String, FloatArray?) -> Uni
 private val signAutoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = SnText.sign.fontSize, stepSize = 0.5.sp)
 
 /**
- * Floor switcher (`FloorRail.tsx`): every storey always visible, top storey first;
+ * Floor switcher (`FloorRail.tsx`): every storey (or only [only]) always visible, top storey first;
  * the one in view is an ink tag; storeys the route touches carry a route-blue bar.
  */
 @Composable
-private fun FloorRail(floors: List<FloorGroup>, activeFloor: Int, routeFloors: Set<Int>, lang: Lang, onFloor: (Int) -> Unit, modifier: Modifier = Modifier) {
-    val order = floors.indices.sortedByDescending { floors[it].zM }
+private fun FloorRail(floors: List<FloorGroup>, activeFloor: Int, routeFloors: Set<Int>, only: Set<Int>?, lang: Lang, onFloor: (Int) -> Unit, modifier: Modifier = Modifier) {
+    val order = floors.indices.filter { only == null || it in only }.sortedByDescending { floors[it].zM }
     Column(
         modifier
             .material(RoundedCornerShape(SnRadius.rail))

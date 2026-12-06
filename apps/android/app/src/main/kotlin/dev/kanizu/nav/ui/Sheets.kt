@@ -108,6 +108,22 @@ fun DetailContent(poi: Poi, floorName: String, lang: Lang, onClose: () -> Unit, 
     }
 }
 
+/** 指定した場所: a spot tapped on the floor, with the two ways a route can use it. */
+@Composable
+fun DesignatedContent(floorName: String?, lang: Lang, onClose: () -> Unit, onDirections: () -> Unit, onStartHere: () -> Unit) {
+    SheetContent(SnSpace.s3) {
+        BilingualTitle(Str.selectedPoint, lang, Str.close.get(lang), onClose)
+        Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2), verticalAlignment = Alignment.CenterVertically) {
+            floorName?.let { Tag(it, bg = SnColor.ink, fg = SnColor.onAccent) }
+            Text(Str.selectedPointHint.get(lang), style = SnText.caption, color = SnColor.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Row(Modifier.padding(horizontal = SnSpace.s4).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+            SnButton(Str.directionsHere.get(lang), ButtonKind.Primary, Modifier.weight(1f).fillMaxHeight(), onClick = onDirections)
+            SnButton(Str.startHere.get(lang), ButtonKind.Soft, Modifier.weight(1f).fillMaxHeight(), onClick = onStartHere)
+        }
+    }
+}
+
 private val profileSummaryAutoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = SnText.sign.fontSize, stepSize = 0.5.sp)
 
 @Composable

@@ -72,7 +72,7 @@ enum class SheetKind {
         fun of(phase: Phase): SheetKind = when (phase) {
             Phase.Browse -> Browse
             is Phase.Search -> Search
-            is Phase.Detail -> Detail
+            is Phase.Detail, is Phase.Designated -> Detail
             is Phase.Preview, is Phase.PickOnMap -> Preview
             is Phase.Navigating -> Navigating
         }
