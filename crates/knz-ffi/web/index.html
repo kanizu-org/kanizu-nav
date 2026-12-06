@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>KnzMap web harness</title>
+<style>
+  :root { color-scheme: light; --ink: #1d232b; --muted: #5d6773; --panel: rgba(255, 255, 255, 0.92); --line: #d8dce1; --accent: #1565c0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #f4f2ee; color: var(--ink); font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  .label { position: absolute; left: 0; top: 0; white-space: nowrap; font-size: 11px; padding: 1px 5px; border-radius: 9px; background: rgba(255, 255, 255, 0.85); border: 1px solid var(--line); transform-origin: 0 0; will-change: transform; }
+  .label.t0 { font-weight: 600; font-size: 12px; }
+  .label.t2 { color: var(--muted); }
+  .label.floor { background: var(--ink); color: #fff; border-color: var(--ink); font-weight: 600; }
+  .label.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+  .bar { position: fixed; display: flex; gap: 6px; align-items: center; padding: 6px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  #top { top: max(8px, env(safe-area-inset-top)); left: 8px; right: 8px; flex-wrap: wrap; }
+  #floors { right: 8px; top: 50%; transform: translateY(-50%); flex-direction: column; }
+  button, label.button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); cursor: pointer; }
+  button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button:disabled { opacity: 0.45; }
+  #file { display: none; }
+  #status { color: var(--muted); flex: 1 1 160px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #stats { position: fixed; left: 8px; bottom: max(8px, env(safe-area-inset-bottom)); max-width: min(360px, calc(100% - 16px)); padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; }
+  #stats[hidden] { display: none; }
+  #drop { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: rgba(21, 101, 192, 0.12); border: 3px dashed var(--accent); font-size: 18px; pointer-events: none; }
+  body.dragging #drop { display: flex; }
+  #empty[hidden], #floors[hidden] { display: none; }
+  #empty { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--muted); padding: 24px; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage"><div id="labels"></div></div>
+<div id="empty">Open a <code>.knznav</code> with the button above, or drop one here.<br>The file is read in this browser; nothing is uploaded.</div>
+<div id="top" class="bar">
+  <label class="button" for="file">Open .knznav</label>
+  <input id="file" type="file" accept=".knznav,application/zip">
+  <button id="mode" disabled>3D</button>
+  <button id="frame" disabled>Fit</button>
+  <button id="toggle-stats" aria-pressed="true">Stats</button>
+  <span id="status">Loading wasm…</span>
+</div>
+<div id="floors" class="bar" hidden></div>
+<pre id="stats"></pre>
+<div id="drop">Drop the .knznav to open it</div>
+<script type="module" src="./harness.js"></script>
+</body>
+</html>

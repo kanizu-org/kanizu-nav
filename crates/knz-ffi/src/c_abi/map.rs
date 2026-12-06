@@ -23,51 +23,15 @@ use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard};
 
-use knz_position::Tier;
-use knz_render::FrameStatus;
-use knz_scene::{ViewMode, Viewport};
+use knz_scene::Viewport;
 
 use super::{bytes_arg, clear, guard, guard_quiet, null_argument, str_arg, KnzBuffer, KnzPackage, KnzSession, KnzStatus, KNZ_MAX_CALL_BYTES};
 use crate::api::ApiError;
-use crate::map::{Frame, Map};
+pub use crate::map::records::*;
+use crate::map::Map;
 
 /// Most records a label buffer may have room for: [`KNZ_MAX_CALL_BYTES`] of them.
 pub const KNZ_MAX_LABELS: usize = KNZ_MAX_CALL_BYTES / size_of::<KnzLabelAnchor>();
-
-/// [`KnzFrameOut::pacing`]: nothing moves; pause the display link.
-pub const KNZ_PACING_IDLE: u8 = 0;
-/// Only route chevrons flow, or a frame is still owed: 30 fps.
-pub const KNZ_PACING_SLOW: u8 = 1;
-/// The camera or a storey is animating: every refresh.
-pub const KNZ_PACING_FULL: u8 = 2;
-
-/// [`KnzFrameOut::surface_status`]: drawn and handed to the compositor.
-pub const KNZ_SURFACE_PRESENTED: u8 = 0;
-/// Not drawn: no surface, a zero-sized one, suspended or occluded.
-pub const KNZ_SURFACE_SKIPPED: u8 = 1;
-/// The surface is gone: detach it and attach a new one.
-pub const KNZ_SURFACE_LOST: u8 = 2;
-
-pub const KNZ_VIEW_PLAN_2D: u8 = 0;
-pub const KNZ_VIEW_OBLIQUE_3D: u8 = 1;
-
-/// [`KnzLabelAnchor::flags`]: the POI last selected by `map.pick` or `map.focus_poi`.
-pub const KNZ_LABEL_SELECTED: u8 = 1 << 0;
-/// A storey's name tag rather than a POI.
-pub const KNZ_LABEL_FLOOR_TAG: u8 = 1 << 1;
-
-/// [`KnzPositionAnchor::flags`]: the session has a position estimate; the other fields are meaningful.
-pub const KNZ_POSITION_PRESENT: u8 = 1 << 0;
-/// Its storey is on show (not cut away or ghosted): draw the dot solid.
-pub const KNZ_POSITION_FLOOR_SHOWN: u8 = 1 << 1;
-/// `heading_screen_rad` is meaningful.
-pub const KNZ_POSITION_HAS_HEADING: u8 = 1 << 2;
-/// The engine is committed to the storey.
-pub const KNZ_POSITION_FLOOR_LOCKED: u8 = 1 << 3;
-/// The anchor is inside the viewport.
-pub const KNZ_POSITION_ON_SCREEN: u8 = 1 << 4;
-/// [`KnzPositionAnchor::floor`] when the position's storey has no mesh.
-pub const KNZ_FLOOR_NONE: u8 = 0xff;
 
 /// The view's size, density and the logical padding other UI covers.
 #[repr(C)]
@@ -87,158 +51,7 @@ pub struct KnzViewport {
     pub pad_left_pt: f32,
 }
 
-/// One label to draw this frame. Exactly 20 bytes.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KnzLabelAnchor {
-    /// 20, written by the library.
-    pub struct_size: u16,
-    /// `0` landmark, `1` facility, `2` tenant.
-    pub tier: u8,
-    /// `KNZ_LABEL_*` bits.
-    pub flags: u8,
-    /// Index into the `map.labels_catalog` array.
-    pub label_id: u32,
-    /// Logical points from the left and top edges of the view.
-    pub x_pt: f32,
-    pub y_pt: f32,
-    /// Normalised depth, for ordering against the position dot.
-    pub depth: f32,
-}
-
-/// The traveller's position projected for this frame.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KnzPositionAnchor {
-    pub struct_size: u32,
-    /// `KNZ_POSITION_*` bits; zero when the session has no estimate.
-    pub flags: u8,
-    /// `0` manual, `1` anchor, `2` sensor, `3` radio.
-    pub tier: u8,
-    /// Index of the position's storey, or [`KNZ_FLOOR_NONE`].
-    pub floor: u8,
-    pub reserved: u8,
-    pub x_pt: f32,
-    pub y_pt: f32,
-    /// Radius of the accuracy disc on screen.
-    pub accuracy_radius_pt: f32,
-    /// Heading on screen, radians clockwise from straight up.
-    pub heading_screen_rad: f32,
-    /// 1-sigma horizontal uncertainty in metres.
-    pub accuracy_m: f32,
-    pub reserved2: u32,
-    /// Sequence number of the estimate: unchanged means only the camera moved.
-    pub seq: u64,
-}
-
-/// What [`knz_map_render_frame`] did and found.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct KnzFrameOut {
-    /// In: `sizeof(KnzFrameOut)` as the caller compiled it. Out: the bytes written.
-    pub struct_size: u32,
-    /// `KNZ_PACING_*`: how soon to call again.
-    pub pacing: u8,
-    pub active_floor: u8,
-    /// `KNZ_VIEW_*`.
-    pub view_mode: u8,
-    /// `KNZ_SURFACE_*`.
-    pub surface_status: u8,
-    /// Records written to the caller's label buffer.
-    pub visible_labels: u32,
-    /// Labels on show before the buffer's capacity cut them off.
-    pub labels_total: u32,
-    /// The session's fence. A generation other than the map's package means
-    /// the session committed an update: build a new map from the new package.
-    pub package_generation: u64,
-    pub overlay_revision: u64,
-    pub position: KnzPositionAnchor,
-}
-
-const _: () = {
-    assert!(size_of::<KnzViewport>() == 32);
-    assert!(size_of::<KnzLabelAnchor>() == 20);
-    assert!(size_of::<KnzPositionAnchor>() == 40);
-    assert!(size_of::<KnzFrameOut>() == 72);
-};
-
-impl KnzFrameOut {
-    const ZERO: Self = Self {
-        struct_size: 0,
-        pacing: 0,
-        active_floor: 0,
-        view_mode: 0,
-        surface_status: 0,
-        visible_labels: 0,
-        labels_total: 0,
-        package_generation: 0,
-        overlay_revision: 0,
-        position: KnzPositionAnchor {
-            struct_size: 0,
-            flags: 0,
-            tier: 0,
-            floor: 0,
-            reserved: 0,
-            x_pt: 0.0,
-            y_pt: 0.0,
-            accuracy_radius_pt: 0.0,
-            heading_screen_rad: 0.0,
-            accuracy_m: 0.0,
-            reserved2: 0,
-            seq: 0,
-        },
-    };
-
-    fn new(frame: &Frame, visible_labels: u32, labels_total: u32) -> Self {
-        let narrow = |v: usize| u8::try_from(v).unwrap_or(u8::MAX);
-        let mut out = Self {
-            struct_size: size_of::<Self>() as u32,
-            pacing: frame.pacing as u8,
-            active_floor: narrow(frame.active_floor),
-            view_mode: match frame.view_mode {
-                ViewMode::Plan2d => KNZ_VIEW_PLAN_2D,
-                ViewMode::Oblique3d => KNZ_VIEW_OBLIQUE_3D,
-            },
-            surface_status: match frame.status {
-                FrameStatus::Presented => KNZ_SURFACE_PRESENTED,
-                FrameStatus::Skipped => KNZ_SURFACE_SKIPPED,
-                FrameStatus::SurfaceLost => KNZ_SURFACE_LOST,
-            },
-            visible_labels,
-            labels_total,
-            package_generation: frame.fence.package_generation,
-            overlay_revision: frame.fence.overlay_revision,
-            ..Self::ZERO
-        };
-        out.position.struct_size = size_of::<KnzPositionAnchor>() as u32;
-        if let Some(p) = &frame.position {
-            let a = &p.anchor;
-            let bit = |on: bool, flag: u8| if on { flag } else { 0 };
-            out.position = KnzPositionAnchor {
-                flags: KNZ_POSITION_PRESENT
-                    | bit(a.floor_shown, KNZ_POSITION_FLOOR_SHOWN)
-                    | bit(a.heading_screen_rad.is_some(), KNZ_POSITION_HAS_HEADING)
-                    | bit(p.floor_locked, KNZ_POSITION_FLOOR_LOCKED)
-                    | bit(a.on_screen, KNZ_POSITION_ON_SCREEN),
-                tier: match p.tier {
-                    Tier::Manual => 0,
-                    Tier::Anchor => 1,
-                    Tier::Sensor => 2,
-                    Tier::Radio => 3,
-                },
-                floor: a.floor.map_or(KNZ_FLOOR_NONE, |f| narrow(f).min(KNZ_FLOOR_NONE - 1)),
-                x_pt: a.x,
-                y_pt: a.y,
-                accuracy_radius_pt: a.accuracy_radius_pt,
-                heading_screen_rad: a.heading_screen_rad.unwrap_or(0.0),
-                accuracy_m: p.accuracy_m,
-                seq: p.seq,
-                ..out.position
-            };
-        }
-        out
-    }
-}
+const _: () = assert!(size_of::<KnzViewport>() == 32);
 
 /// Opaque map handle.
 pub struct KnzMap(Mutex<Map>);
@@ -624,18 +437,8 @@ pub unsafe extern "C" fn knz_map_render_frame(
         let total = shown.len();
         let mut written = 0;
         for (slot, label) in shown.take(labels_max).enumerate() {
-            let bit = |on: bool, flag: u8| if on { flag } else { 0 };
-            let record = KnzLabelAnchor {
-                struct_size: size_of::<KnzLabelAnchor>() as u16,
-                tier: label.tier,
-                flags: bit(label.selected, KNZ_LABEL_SELECTED) | bit(label.floor_tag, KNZ_LABEL_FLOOR_TAG),
-                label_id: label.label_id,
-                x_pt: label.x_pt,
-                y_pt: label.y_pt,
-                depth: label.depth,
-            };
             // SAFETY: `slot < labels_max`, inside the buffer the caller vouched for.
-            unsafe { labels.add(slot).write_unaligned(record) };
+            unsafe { labels.add(slot).write_unaligned(KnzLabelAnchor::new(&label)) };
             written = slot + 1;
         }
         write_frame(KnzFrameOut::new(&frame, written as u32, u32::try_from(total).unwrap_or(u32::MAX)));

@@ -1,5 +1,7 @@
 //! Renders the synthetic four-storey interchange from `knz_scene::testkit`
-//! in five views (plus a ghosted variant of the cutaway) and writes them as PNGs.
+//! in five views (plus a ghosted variant of the cutaway, and the plan and
+//! the ghosted 3D view as the browser smoke test sets a fresh map up, the
+//! latter also shader-encoded) and writes them as PNGs.
 //!
 //! ```text
 //! cargo run --release -p knz-render --example knz_render_synthetic -- <out-dir> [--legacy] [--size WxH]
@@ -101,5 +103,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     plan.select_unit(Some(testkit::UNIT_TICKET_OFFICE));
     plan.frame_station();
     shoot("plan_2d.png", &mut plan)?;
+
+    // What a fresh map shows after `map.set_mode` plan_2d and `map.set_floor` 1F:
+    // no route, nothing selected. The browser smoke test compares its canvas with this.
+    let mut fresh = Scene::new(assets.clone(), width, height);
+    fresh.set_mode(ViewMode::Plan2d);
+    fresh.set_active_floor(ground);
+    fresh.frame_station();
+    shoot("plan_2d_plain.png", &mut fresh)?;
+
+    // The same map next, as the browser smoke test sets it up: 3D at the default
+    // heading, the storeys above as a ghost, a route down to B1 as an x-ray
+    // through the slab, framed so the x-ray is wide. Translucent draws,
+    // blended on linear values everywhere.
+    fresh.set_mode(ViewMode::Oblique3d);
+    fresh.set_cutaway_mode(CutawayMode::Ghost);
+    fresh.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
+    fresh.frame_route();
+    shoot("ghost_1f_route_plain.png", &mut fresh)?;
+
+    // That frame as a browser on a fallback WebGPU adapter draws it (see
+    // `canvas_srgb_views` in knz-ffi): to a linear target with the shaders
+    // encoding sRGB, so blending and the multisample resolve work on encoded values.
+    let linear = wgpu::TextureFormat::Rgba8Unorm;
+    let mut encoding = Renderer::new(&gpu, linear, RendererOptions::default());
+    encoding.upload(&gpu, &assets);
+    let target = Offscreen::new(&gpu, width, height, linear, encoding.options().sample_count);
+    let path = out.join("ghost_1f_route_plain_encoded.png");
+    gpu.validated(|| render_to_png(&gpu, &mut encoding, &fresh.snapshot(), &target, &path))??;
+    println!("{}: shader-encoded", path.display());
     Ok(())
 }

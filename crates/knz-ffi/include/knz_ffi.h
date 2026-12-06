@@ -421,7 +421,8 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                                                                     accessible?}]}
  *                            Fetch once per map: `labels` is indexed by KnzLabelAnchor.label_id and does not
  *                            change for the life of the package.
- * view is {active_floor, level_id, mode, cutaway, explode, reduced_motion}.
+ * view is {active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m};
+ * the last three are where the camera is headed, in map.fly_to's units.
  * Error codes: "invalid_request", "unknown_method", "unknown_level", "unknown_poi".
  */
 KnzStatus knz_map_call(KnzMap *map, const char *method, const uint8_t *payload, size_t payload_len, KnzBuffer *out);

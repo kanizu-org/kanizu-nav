@@ -8,7 +8,7 @@ the same C ABI as the core ([below](#the-map-view-behind-the-c-abi-knzmap)).
 | Crate | Role |
 |---|---|
 | `knz-core` | Pure-compute, synchronous core: `.knznav` reader, CSR graph + overlay mask + A*, bilingual POI search, guidance and route tracking. No async runtime, no network, no text shaping, no clock. |
-| `knz-ffi` | The one native library clients link: C ABI (default), UniFFI (`--features uniffi`), wasm-bindgen (`--features wasm`). All three are shells over one JSON bridge. `--features render` adds `knz_map_*` to the C ABI: the map view over a `CAMetalLayer` or an `ANativeWindow`, linking `knz-scene` and `knz-render` into the same library. |
+| `knz-ffi` | The one native library clients link: C ABI (default), UniFFI (`--features uniffi`), wasm-bindgen (`--features wasm`). All three are shells over one JSON bridge. `--features render` adds `knz_map_*` to the C ABI: the map view over a `CAMetalLayer` or an `ANativeWindow`, linking `knz-scene` and `knz-render` into the same library. `--features web-gpu,web-gl` adds the same map to the wasm surface, on a canvas ([below](#the-map-on-the-web-knzmap-in-wasm)). |
 | `knz-scene` | Pure-Rust scene layer (Block 3): GLB / `.knznav` v1.0–v1.2 geometry decoder with a native `EXT_meshopt_compression` decoder, parametric circulation and prop instances, camera, cutaway / ghost / explode state, route ribbon with origin / destination pins, CPU picking of units and POI labels, label anchors with slab occlusion, the traveller's position anchor. Works in logical points: a `Viewport` carries physical pixels, a scale factor and the padding other UI covers. Emits a GPU-agnostic `FrameSnapshot`. No GPU dependency, no C or C++, no `unsafe`. |
 | `knz-position` | Tiered indoor positioning (Block 5, ADR-05): Tier 0 manual pin, platform / gate quick-pick, QR / NFC sign anchors (prefix forms and `knznav://anchor?…` / `stanavi://anchor?…` URIs) with barometer calibration, route scrubbing; Tier 1 train-piston-hardened barometer filter (time-weighted 6 s median, so irregular burst sampling cannot bias it) and a topology-locked HMM over the CSR graph and the live overlay mask, fed by PDR steps; Tier 2 radio fusion (BLE, Wi-Fi RTT with a dual-start range solver and area-equivalent accuracy, Apple Indoor, GNSS) behind Mahalanobis and wrong-floor gates. Every input carries the caller's timestamp; every estimate carries the fence and a sequence number. Pure compute, no clock, no `unsafe`; builds for `wasm32-unknown-unknown`. Exposed through `knz-ffi` as `position.*`; while guidance is active every fresh estimate also returns `route_progress` (`PositionEstimate::to_tracker_observation()` feeds the session's `RouteTracker`). |
 | `knz-render` | wgpu backend (Block 3): turns `SceneAssets` + `FrameSnapshot` into the sunlit maquette, offscreen (headless PNG export) or through a `SurfacePresenter` to a swapchain the host owns, in whatever colour format that swapchain speaks. Runs inside WebGL2 downlevel limits. No `unsafe`. |
@@ -24,10 +24,18 @@ cargo clippy -p knz-ffi --features render --all-targets -- -D warnings
 cargo build --release                  # libknz_ffi.a / libknz_ffi.so
 crates/knz-ffi/size-gate.sh            # ADR-01: linked size, core <= 2.0 MB, core + render < 6.0 MB
 crates/knz-ffi/symbol-parity.sh        # exported knz_* symbols == include/knz_ffi.h
-crates/knz-ffi/wasm-smoke.sh           # builds the WASM surface and drives it under Node
+crates/knz-ffi/wasm-smoke.sh           # builds the WASM surfaces (core, map) and drives them under Node
+crates/knz-ffi/browser-smoke.sh        # the map in headless Chromium (WebGPU, WebGL2) and Firefox (WebGL2)
+crates/knz-ffi/wasm-size-gate.sh       # brotli size of the web modules: core <= 350 kB, map <= 1.0 MB
 cargo check -p knz-ffi --features render --target aarch64-linux-android   # and aarch64-apple-ios
 wasm-pack build crates/knz-ffi --target web -- --no-default-features --features wasm
+crates/knz-ffi/web/build.sh            # the map module for the browser, into crates/knz-ffi/web/pkg
 ```
+
+On a machine whose `cargo` is a wrapper that forces a native linker (mold),
+wasm32 does not link through it: the scripts above put rustup's
+`~/.cargo/bin` first on `PATH` when it exists, and so should a manual
+`wasm-pack` build.
 
 `cargo run -p knz-scene --features testkit --example knz_scene_fixture -- OUT.knznav` writes
 the synthetic four-storey interchange, with real floor meshes, for a map view to draw; the
@@ -195,6 +203,172 @@ fast path, tinting of out-of-service connectors from the bridge's blocked
 list, and measured label sizes from the platform's text stack. Presenting to
 a real `CAMetalLayer` / `ANativeWindow` is compiled for both targets and
 exercised without a surface in tests; its first on-device run is Gate B6.0.
+
+## The map on the web (`KnzMap` in wasm)
+
+The map of the native shells, compiled to WebAssembly: the same `Map`, scene
+and renderer, drawing to a canvas with wgpu's WebGPU backend or, where the
+browser has no WebGPU adapter, its WebGL2 backend. `apps/web` does not use it
+yet.
+
+| Feature | Adds |
+|---|---|
+| `map` | `map::Map` and its records, no binding surface (`render` and `wasm-map` both turn it on) |
+| `wasm-map` | `KnzMap`, `KnzPackageBuilder`, `knzMemory` in the wasm-bindgen surface |
+| `web-gpu` / `web-gl` | wgpu's `webgpu` / `webgl` backends; each implies `wasm-map` |
+
+```sh
+wasm-pack build crates/knz-ffi --release --target web -- --no-default-features --features web-gpu,web-gl
+```
+
+- **One module, both backends, chosen at run time.** `web/knz-web.js`
+  (`attachBest`) tries WebGPU when `navigator.gpu.requestAdapter()` resolves
+  to an adapter (the presence of `navigator.gpu` is not enough), and WebGL2
+  otherwise, each try on a fresh canvas: a canvas that once had a WebGPU
+  context cannot get a WebGL2 one. `KnzMap.attach(canvas, "webgpu" |
+  "webgl2")` returns a promise; call `setViewport` first.
+- **The C ABI's frame loop and JSON.** `renderFrame(dt)` writes a
+  `KnzFrameOut` (72 bytes) and the `KnzLabelAnchor` records (20 bytes each),
+  in their C layout, to buffers in wasm memory at `framePtr()` and
+  `labelsPtr()`; JavaScript reads them through `DataView`s over
+  `knzMemory().buffer`, made again whenever that buffer is a new object
+  (memory grew). `call(method, json)` takes the `map.*` methods of the C ABI.
+  `gesture(...)` takes the seven floats of `knz_map_gesture`.
+- **A large package is copied once.** `new KnzPackageBuilder(len)` reserves
+  the archive in wasm memory, `append(chunk)` copies each chunk of
+  `file.stream()` straight into it, and `finish(verify)` hands the buffer to
+  the package (`LoadedPackage::from_vec`) without a second copy. `len` must
+  be a whole number of bytes from 0 to 512 MiB (`KNZ_MAX_PACKAGE_BYTES`);
+  anything else (`NaN`, a fraction, `2 ** 32 + 10`) is `invalid_argument`.
+- **Views into wasm memory end with their object.** A typed array or
+  `DataView` over `knzMemory().buffer` (the frame and label records, a mesh
+  at `glbPtr`) is invalid once the object it points into is freed
+  (`free()`): the memory is reused. Make new views for a new map.
+- **Nothing blocks.** The device is requested with
+  `Gpu::for_surface_async`. `setSuspended(true)` and `detach()` return at
+  once: the browser orders GPU work against the canvas itself. WebGL2
+  (wgpu-core) settles error scopes at once, as natively. WebGPU settles them
+  on a later turn of the event loop, so `attach` wraps the swapchain, the
+  pipelines and the upload in error scopes and awaits them before it
+  resolves: a validation or out-of-memory error rejects it with
+  `gpu_validation`, the device is dropped, and `attachBest` falls back to
+  WebGL2. An attach superseded while it waits still drops a device that
+  failed it, so the next attach opens a new one rather than reusing broken
+  pipelines. Errors after that go to the device's uncaptured-error handler,
+  which the map keeps for `takeGpuError()`; each device has its own, so a
+  dropped device's late errors never show under the next one.
+- **The newest attach wins.** A later `attach`, `detach`, `resetGpu` or
+  `free()` supersedes an attach still waiting for its device: that one
+  destroys the device it opened and resolves to `{"cancelled":true}`, and
+  `attachBest` removes its canvas.
+- **sRGB as natively, except where the browser gets it wrong.** A WebGPU
+  canvas offers `bgra8unorm` and `rgba8unorm`, the browser's preferred one
+  first; the map takes that one (any other costs the browser a copy per
+  frame) and draws through an sRGB view of it, as on every other backend,
+  so blending and the multisample resolve work on linear values. Before the
+  first attach of a new WebGPU device, the map draws 0.5 to a 1 × 1 canvas
+  of the same format the way the renderer draws (4× multisampled, resolved
+  through the sRGB view), in an error scope of its own, and reads it back
+  through a 2D canvas. A hardware adapter gives 188, encoded. On a fallback
+  adapter (SwiftShader) the resolve stores 128, the linear value. Only 180
+  to 196 counts as honoured; anything else, a probe that cannot run (no
+  `document`, as in a worker) or a browser that rejects the view format
+  means the renderer draws to the linear format and encodes in the shaders
+  instead, so translucent draws and edges blend on encoded values. The
+  opaque view is unchanged. WebGL2 needs nothing.
+- **Losing the GPU.** A lost WebGPU device calls the listener given to
+  `onGpuLost(fn)` (not for a device the map dropped itself), so a page whose
+  frame loop is idle draws a frame at once, and shows as `surface_status` 2
+  (`KNZ_SURFACE_LOST`) on that frame; a lost WebGL context is the
+  canvas's `webglcontextlost` event, answered with `resetGpu()`. Either way
+  the page attaches a fresh canvas: a new device, the pipelines built and the
+  station uploaded again. The scene, camera and labels are kept. A WebGPU
+  device is otherwise kept across attaches; a WebGL2 device belongs to its
+  canvas.
+- **View state** (`map.*` results, all targets) also carries
+  `azimuth_rad`, `tilt_rad` and `span_m`: where the camera is headed.
+
+Checks:
+
+- `wasm-smoke.sh` drives a map with no surface under Node: the builder, the
+  frame and label records, pick, view calls, gestures, a session's route, a
+  grown memory.
+- `browser-smoke.sh` opens the synthetic interchange in the dev harness in
+  headless Chromium on WebGPU and on WebGL2 (SwiftShader for both), in
+  Firefox on WebGL2 (required; `--skip-firefox` skips it and says so
+  loudly), and in Chromium on WebGPU with the machine's own GPU when it has
+  one (skipped loudly when not; `--require-hardware` makes that a failure).
+  It checks the wasm-pack version first (0.13). Each run checks the backend
+  chosen, the first frame, the label records against the DOM and a pick,
+  then compares every pixel of two views with the native
+  `knz_render_synthetic` references, rendered for the run: the plan
+  (`plan_2d_plain.png`) and the 3D view with the storeys above as a ghost and
+  the route x-ray (`ghost_1f_route_plain.png`; `_encoded.png` for a canvas
+  whose sRGB view is not honoured; a hardware adapter must match the
+  linear one). Pass: no interior pixel (where the reference's 3 × 3
+  neighbourhood is flat) more than 3 levels off on a real GPU (hardware
+  WebGPU, Firefox WebGL2), at most 1 in 1 000 on SwiftShader, and 90 % of
+  edge pixels within 24. Then, with the frame loop idle, it loses the device
+  (`GPUDevice.destroy()`) or the context (`WEBGL_lose_context`) and compares
+  again after the page has recovered on its own. In Chromium it also checks
+  that a WebGPU validation error during attach falls back to WebGL2, that an
+  attach superseded before its validation errors arrive still drops the
+  device (the next attach fails rather than drawing nothing), that of two
+  overlapping attaches the newer one draws and the older one's device is
+  destroyed, that a second file opened during an attach leaves one canvas,
+  that a second package's labels never show the first one's text, and that a
+  change of pixel ratio alone resizes the canvas. `--dump DIR` writes what
+  each canvas showed. Playwright is not a repo dependency:
+  `(cd crates/knz-ffi/web && npm i --no-save playwright && npx playwright install chromium firefox)`,
+  or `PLAYWRIGHT_MODULE=/dir/with/node_modules`.
+- `wasm-size-gate.sh`: the `.wasm` as `wasm-pack --release` writes it (after
+  `wasm-opt`), brotli quality 11. Core module (`wasm`) at most 350 000 bytes,
+  map module (`web-gpu,web-gl`, both backends) at most 1 000 000 bytes;
+  332 403 and 966 848 bytes now. `wasm-opt -Oz` instead of wasm-pack's
+  default `-O` saves 254 bytes on the core and costs 281 on the map, so it is
+  not used; wasm32 already builds with `panic = "abort"`.
+
+### Dev harness (`crates/knz-ffi/web/`)
+
+A plain HTML and JavaScript page, no framework and no bundler: open a
+`.knznav` with the file picker or by dropping it on the page, then pan
+(one finger, or drag), zoom (pinch, or the wheel), twist (two fingers),
+tilt (two fingers sliding up or down together, or shift-drag), switch floors
+and 2D / 3D, and tap a label or a room to pick it. Labels are DOM elements
+placed from the label records. The stats panel shows the time to load the
+wasm (init), read the package (open), decode the scene (map), open the GPU
+and upload the station (gpu) and draw the first frame, the backend chosen
+and why, frame times and wasm memory. The page reads the picked file in the
+browser and uploads nothing. Query parameters: `backend=webgpu|webgl2`
+(only that one), `verify=full|index|none`, `lang=ja|en`, `motion=reduced`.
+
+On a phone, on the same Wi-Fi network as this machine:
+
+```sh
+crates/knz-ffi/web/serve.sh          # builds, then serves https://<LAN address>:8443/
+crates/knz-ffi/web/serve.sh --http   # http://<LAN address>:8080/: WebGL2 only on the phone
+```
+
+`serve.sh` prints the addresses to open. It listens on localhost and on this
+machine's LAN address only, not on every interface (`--host ADDRESS`
+replaces the LAN address), and serves nothing but the harness: the page,
+its two scripts and the module in `pkg/`, with no directory listings and no
+symlinks followed out of `web/` (a `pkg/` linked from elsewhere stops it at
+startup). Each connection's TLS handshake runs in its own thread, so an idle
+client blocks nothing else. Browsers offer WebGPU only to a
+secure context, so it serves HTTPS with a self-signed certificate, made once
+with `openssl` and kept in `~/.cache/knz-web-harness/`, not in the repo.
+Accept the warning once per device: on iPhone Safari, *Show Details* then
+*visit this website*; on Android Chrome, *Advanced* then *Proceed*. With USB
+debugging an Android phone can skip the certificate: run
+`serve.sh --http`, then `adb reverse tcp:8080 tcp:8080`, and open
+`http://localhost:8080/` on the phone (localhost is a secure context). If
+the phone cannot connect, allow the port through this machine's firewall.
+Then tap *Open .knznav* and pick the file from the phone's storage.
+
+Not verified yet: Safari (macOS or iOS) and real phones. Everything above was
+run in headless Chromium and Firefox on Linux: software rasterisers, and
+Chromium's WebGPU on one desktop GPU (AMD RDNA3, Vulkan).
 
 ## Renderer design notes
 

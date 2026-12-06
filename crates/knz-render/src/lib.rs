@@ -41,4 +41,4 @@ pub use gpu::{Gpu, GpuOptions, RenderError};
 pub use renderer::{
     render_to_png, render_to_rgba, Attachments, FrameStats, Offscreen, Renderer, RendererOptions, UploadStats, MESH_WGSL, OVERLAY_WGSL, SHADERS,
 };
-pub use surface::{FrameStatus, SurfacePresenter};
+pub use surface::{canvas_format, FrameStatus, SurfacePresenter};

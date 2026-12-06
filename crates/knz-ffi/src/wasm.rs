@@ -16,7 +16,8 @@
 //! const glb = new Uint8Array(archive, byteOffset, byteLen);
 //!
 //! // Or, having dropped `archive`, a view into the core's own copy;
-//! // re-create it if the WASM memory has grown since.
+//! // re-create it if the WASM memory has grown since. It is invalid after
+//! // `pkg.free()`: the memory behind it is reused.
 //! const mesh = new Uint8Array(wasm.memory.buffer, pkg.glbPtr(path), pkg.glbLen(path));
 //! ```
 
@@ -25,6 +26,10 @@ use wasm_bindgen::prelude::*;
 use knz_core::package::GlbSlice;
 
 use crate::api::{parse_verify, ApiError, Package, Session};
+
+/// `KnzMap` and `KnzPackageBuilder`: the map on a canvas.
+#[cfg(feature = "wasm-map")]
+pub mod map;
 
 /// `[byteOffset, byteLen, aligned64]` of a mesh within the `.knznav`
 /// archive, as a `Float64Array`. `aligned64` is 1 when `byteOffset` is a

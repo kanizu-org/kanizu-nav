@@ -2,8 +2,12 @@
 # Builds the wasm-bindgen surface for Node and drives it end to end against
 # the synthetic demo station: info, search, routing under every profile, the
 # one-tap detour, the step-free refusal, zero-copy mesh ranges and a staged
-# package swap. A panic inside the core would surface as a WebAssembly
-# RuntimeError; any of those fails the run.
+# package swap. Then builds the map module (feature `wasm-map`, both browser
+# backends) and drives a map with no surface over the synthetic interchange:
+# the chunked package builder, frame and label records in wasm memory, pick,
+# view calls, gestures and a session's route. A panic inside the core would
+# surface as a WebAssembly RuntimeError; any of those fails the run. Drawing
+# is `browser-smoke.sh`'s.
 #
 #   crates/knz-ffi/wasm-smoke.sh
 #
@@ -12,6 +16,9 @@
 set -eu
 
 cd "$(dirname "$0")/../.."
+# rustup's own cargo first: a wrapper that forces a native linker (mold) cannot link wasm32.
+cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
+[ -x "$cargo_bin/cargo" ] && PATH=$cargo_bin:$PATH
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -160,4 +167,151 @@ tampered[pkg.glbRange(meshes[0])[0] + 30] ^= 0xff;
 assert.equal(codeOf(() => new KnzPackage(tampered, "full")), "checksum_mismatch", "a flipped mesh byte fails full verification");
 
 console.log(`wasm smoke: ok (${meshes.length} mesh ranges, ${info.counts.nodes} nodes)`);
+JS
+
+cargo run --quiet -p knz-scene --features testkit --example knz_scene_fixture -- "$work/station.knznav" >/dev/null
+wasm-pack build crates/knz-ffi --release --target nodejs --out-dir "$work/map-pkg" -- --no-default-features --features web-gpu,web-gl
+
+node - "$work/map-pkg/knz_ffi.js" "$work/station.knznav" "$PWD/crates/knz-ffi/web/knz-web.js" <<'JS'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { pathToFileURL } = require("node:url");
+const [bindings, archivePath, webGlue] = process.argv.slice(2);
+const { KnzMap, KnzPackage, KnzPackageBuilder, KnzSession, knzMemory } = require(bindings);
+
+const codeOf = (run) => {
+  try {
+    run();
+  } catch (error) {
+    assert.ok(!(error instanceof WebAssembly.RuntimeError), `the core panicked: ${error}`);
+    return String(error.message).split(":")[0];
+  }
+  return "ok";
+};
+
+(async () => {
+  const { FrameReader, FRAME_BYTES, LABEL_BYTES, SURFACE, LABEL_FLOOR_TAG } = await import(pathToFileURL(webGlue));
+  const archive = fs.readFileSync(archivePath);
+  const memory = knzMemory();
+  assert.ok(memory instanceof WebAssembly.Memory);
+
+  // The builder: chunks straight into wasm memory, adopted by the package on finish.
+  const builder = new KnzPackageBuilder(archive.length);
+  for (let at = 0; at < archive.length; at += 4093) builder.append(archive.subarray(at, at + 4093));
+  assert.equal(builder.filled(), archive.length);
+  const pkg = builder.finish("full");
+  assert.equal(JSON.parse(pkg.infoJson()).verification.content_hash, "verified");
+  assert.equal(codeOf(() => builder.finish("full")), "invalid_argument", "a builder is empty once finished");
+  builder.free();
+  const short = new KnzPackageBuilder(8);
+  assert.equal(codeOf(() => short.append(archive.subarray(0, 9))), "invalid_argument", "no more than was reserved");
+  short.append(archive.subarray(0, 4));
+  assert.equal(codeOf(() => short.finish("full")), "invalid_argument", "nothing opens before every byte is in");
+  short.free();
+  // The length is a JavaScript number: nothing but a whole number of bytes up to 512 MiB.
+  for (const len of [2 ** 32 + 10, 0xffff_0000, (512 << 20) + 1, NaN, Infinity, -1, -0.5, 10.5, undefined]) {
+    assert.equal(codeOf(() => new KnzPackageBuilder(len)), "invalid_argument", `new KnzPackageBuilder(${String(len)})`);
+  }
+  const empty = new KnzPackageBuilder(0);
+  assert.equal(empty.filled(), 0);
+  empty.free();
+  const tampered = new KnzPackageBuilder(archive.length);
+  tampered.append(archive.subarray(0, archive.length - 7));
+  tampered.append(new Uint8Array(7));
+  assert.equal(codeOf(() => tampered.finish("full")), "not_a_zip");
+
+  // A map with no surface: everything but the drawing.
+  const map = new KnzMap(pkg);
+  const described = JSON.parse(map.describe());
+  assert.equal(described.package_generation, pkg.generation());
+  assert.ok(described.label_count > 0);
+  for (const key of ["azimuth_rad", "tilt_rad", "span_m"]) assert.ok(Number.isFinite(described.view[key]), `view.${key}`);
+  assert.deepEqual(KnzMap.compiledBackends(), ["webgpu", "webgl2"]);
+  assert.equal(map.gpuDescription(), undefined);
+  assert.equal(codeOf(() => map.setViewport(780, 1688, 0, 0, 0, 0, 0)), "invalid_argument", "a scale factor of 0");
+  map.setViewport(780, 1688, 2, 0, 0, 0, 0);
+
+  const reader = new FrameReader(memory, map);
+  const shown = map.renderFrame(0);
+  const frame = reader.frameOut();
+  assert.equal(new DataView(memory.buffer, map.framePtr(), FRAME_BYTES).getUint32(0, true), FRAME_BYTES);
+  assert.equal(frame.surfaceStatus, SURFACE.SKIPPED, "no surface, nothing drawn");
+  assert.ok(shown > 0 && frame.visibleLabels === shown && frame.labelsTotal >= shown);
+  assert.equal(frame.packageGeneration, BigInt(pkg.generation()));
+  const catalog = JSON.parse(map.call("map.labels_catalog", "")).labels;
+  assert.equal(catalog.length, described.label_count);
+  const labels = [];
+  reader.eachLabel(shown, (id, x, y, tier, flags) => labels.push({ id, x, y, tier, flags }));
+  const raw = new DataView(memory.buffer, map.labelsPtr(), shown * LABEL_BYTES);
+  for (const [i, label] of labels.entries()) {
+    assert.equal(raw.getUint16(i * LABEL_BYTES, true), LABEL_BYTES);
+    assert.ok(label.id < catalog.length && label.x >= 0 && label.x <= 390 && label.y >= 0 && label.y <= 844, JSON.stringify(label));
+    assert.equal(Boolean(label.flags & LABEL_FLOOR_TAG), catalog[label.id].kind === "floor");
+  }
+
+  // A tap on a POI's label picks and highlights that POI.
+  const poi = labels.find((label) => catalog[label.id].kind === "poi");
+  const pick = JSON.parse(map.call("map.pick", JSON.stringify({ x_pt: poi.x, y_pt: poi.y, select: true })));
+  assert.equal(pick.hit.poi_id, catalog[poi.id].poi_id);
+  map.renderFrame(0);
+  let selected = 0;
+  reader.eachLabel(map.renderFrame(0), (id, x, y, tier, flags) => (selected += flags & 1));
+  assert.equal(selected, 1, "one label carries KNZ_LABEL_SELECTED");
+
+  // View calls: the camera comes back in the view state.
+  const call = (method, payload) => JSON.parse(map.call(method, payload === undefined ? "" : JSON.stringify(payload)));
+  assert.equal(call("map.set_reduced_motion", { reduced: true }).reduced_motion, true);
+  assert.equal(call("map.set_mode", { mode: "oblique_3d" }).mode, "oblique_3d");
+  const flown = call("map.fly_to", { azimuth_rad: 0.7, tilt_rad: 0.9, span_m: 120 });
+  assert.ok(Math.abs(flown.azimuth_rad - 0.7) < 1e-4 && Math.abs(flown.span_m - 120) < 1e-3, JSON.stringify(flown));
+  map.renderFrame(0.016); // reduced motion: the camera is there on the next frame
+  map.gesture(195, 422, 0, 0, 1, 0.25, 0);
+  assert.ok(Math.abs(call("map.set_explode", { factor: 1 }).azimuth_rad - 0.95) < 1e-4, "a twist turns the camera");
+  assert.equal(call("map.set_floor", { level_id: "level-2f" }).level_id, "level-2f");
+  assert.equal(codeOf(() => map.call("map.set_floor", JSON.stringify({ level_id: "level-9f" }))), "unknown_level");
+  assert.equal(codeOf(() => map.call("map.no_such_method", "")), "unknown_method");
+  map.gesture(NaN, 0, 0, 0, 1, 0, 0); // ignored, not a trap
+  map.setSuspended(true);
+  assert.equal((map.renderFrame(0), reader.frameOut().pacing), 0, "suspended: idle");
+  map.setSuspended(false);
+  map.detach(); // nothing attached: nothing happens
+  map.resetGpu();
+
+  // A short label buffer keeps the head of the list.
+  const narrow = new KnzMap(pkg, 2);
+  narrow.setViewport(780, 1688, 2, 0, 0, 0, 0);
+  assert.equal(narrow.labelCapacity(), 2);
+  assert.equal(narrow.renderFrame(0), 2);
+  assert.ok(new FrameReader(memory, narrow).frameOut().labelsTotal > 2);
+  narrow.free();
+  assert.equal(codeOf(() => new KnzMap(pkg, 1 << 20)), "invalid_argument");
+
+  // Attaching needs a browser: a backend this build lacks is a typed refusal.
+  await assert.rejects(map.attach(undefined, "vulkan"), /^Error: unsupported_platform/);
+
+  // A grown memory detaches old views; the reader makes new ones.
+  const before = memory.buffer;
+  const ballast = new KnzPackageBuilder(64 << 20);
+  assert.notEqual(memory.buffer, before, "64 MiB more grew the memory");
+  map.renderFrame(0);
+  assert.ok(reader.frameOut().visibleLabels > 0);
+  ballast.free();
+
+  // With a session: its route and fence reach the map without a lock.
+  const session = new KnzSession(pkg);
+  const routed = KnzMap.withSession(pkg, session);
+  routed.setViewport(780, 1688, 2, 0, 0, 0, 0);
+  const plan = JSON.parse(session.call("route.plan", JSON.stringify({ from: { node_id: 100 }, to: { node_id: 411 }, profile: "shortest", now_unix_ms: 0 })));
+  assert.equal(plan.outcome, "route");
+  assert.equal(JSON.parse(routed.call("map.frame_route", "")).framed, true);
+  routed.renderFrame(0);
+  assert.equal(new FrameReader(memory, routed).frameOut().packageGeneration, BigInt(pkg.generation()));
+  routed.free();
+  map.free();
+
+  console.log(`wasm map smoke: ok (${shown} labels of ${catalog.length}, pick ${catalog[poi.id].poi_id})`);
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
 JS

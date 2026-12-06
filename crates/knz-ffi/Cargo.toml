@@ -20,11 +20,21 @@ c-abi = []
 uniffi = ["dep:uniffi"]
 # JS bindings for the web target. Build with `wasm-pack build crates/knz-ffi -- --no-default-features --features wasm`.
 wasm = ["dep:wasm-bindgen"]
-# The map: `knz_map_*` in the C ABI, drawing a package to a CAMetalLayer or an
-# ANativeWindow. Off by default: it links knz-scene, knz-render and wgpu into
-# this same library (one binary, one copy of knz-core), and a client that only
-# routes should not pay for a renderer (ADR-01 size budgets, `size-gate.sh`).
-render = ["c-abi", "dep:knz-scene", "dep:knz-render", "dep:wgpu"]
+# The map itself (`map::Map`), with no binding surface: knz-scene, knz-render
+# and wgpu linked into this same library (one binary, one copy of knz-core).
+map = ["dep:knz-scene", "dep:knz-render", "dep:wgpu"]
+# The map in the C ABI: `knz_map_*`, drawing a package to a CAMetalLayer or an
+# ANativeWindow. Off by default: a client that only routes should not pay for
+# a renderer (ADR-01 size budgets, `size-gate.sh`).
+render = ["c-abi", "map"]
+# The map in the wasm-bindgen surface (`KnzMap`, `KnzPackageBuilder`), drawing
+# to a canvas. Pick the browser backends with `web-gpu` and / or `web-gl`:
+#   wasm-pack build crates/knz-ffi --target web -- --no-default-features --features web-gpu,web-gl
+# wgpu's types are not Send or Sync on wasm32 without atomics; the browser
+# runs the map on one thread, which `fragile-send-sync-non-atomic-wasm` asserts.
+wasm-map = ["wasm", "map", "dep:web-sys", "dep:wasm-bindgen-futures", "wgpu/fragile-send-sync-non-atomic-wasm"]
+web-gpu = ["wasm-map", "wgpu/webgpu"]
+web-gl = ["wasm-map", "wgpu/webgl"]
 
 [dependencies]
 knz-core = { path = "../knz-core" }
@@ -35,8 +45,12 @@ uniffi = { version = "0.33", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 knz-scene = { path = "../knz-scene", optional = true }
 knz-render = { path = "../knz-render", optional = true }
-# Named only to create a surface from the host's raw handle; backends are knz-render's choice.
+# Named only to create a surface from the host's raw handle; native backends are
+# knz-render's choice, browser backends `web-gpu` / `web-gl` above.
 wgpu = { version = "29", default-features = false, optional = true }
+# The 2D canvas reads back the one-pixel probe of a WebGPU canvas's sRGB view (`wasm::map`).
+web-sys = { version = "0.3", default-features = false, features = ["HtmlCanvasElement", "Window", "Document", "Element", "CanvasRenderingContext2d", "ImageData"], optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
 
 [lints.rust]
 # `knz_size_gate` is passed by `size-gate.sh` alone; see `c_abi::map`.
