@@ -56,6 +56,30 @@ def resolve(url_path):
     return file, entry[1]
 
 
+# How long a connection may take to finish the TLS handshake.
+HANDSHAKE_TIMEOUT_S = 10
+
+
+class TLSServer(http.server.ThreadingHTTPServer):
+    """HTTPS with the handshake in each connection's own thread: a client that
+    connects and says nothing holds up its thread, not the listener."""
+
+    def __init__(self, address, handler, context):
+        super().__init__(address, handler)
+        self.context = context
+
+    def finish_request(self, request, client_address):
+        request.settimeout(HANDSHAKE_TIMEOUT_S)
+        try:
+            tls = self.context.wrap_socket(request, server_side=True)
+        except OSError:
+            return
+        try:
+            super().finish_request(tls, client_address)
+        finally:
+            self.shutdown_request(tls)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "knz-harness"
     sys_version = ""
@@ -136,6 +160,12 @@ def main():
 
     if not (ROOT / "pkg" / "knz_ffi_bg.wasm").exists():
         sys.exit("no wasm module yet: run crates/knz-ffi/web/build.sh first")
+    unservable = [path for path in FILES if resolve(path) is None]
+    if unservable:
+        sys.exit(
+            f"cannot serve {', '.join(unservable)}: each must be a regular file inside {ROOT} once symlinks are"
+            " resolved (a pkg/ linked from elsewhere is not); run crates/knz-ffi/web/build.sh"
+        )
     port = args.port or (8080 if args.http else 8443)
     detected = lan_addresses()
     lan = args.host if args.host is not None else detected[:1]
@@ -147,10 +177,7 @@ def main():
         context.load_cert_chain(cert, key)
     servers = []
     for host in hosts:
-        server = http.server.ThreadingHTTPServer((host, port), Handler)
-        if context:
-            server.socket = context.wrap_socket(server.socket, server_side=True)
-        servers.append(server)
+        servers.append(TLSServer((host, port), Handler, context) if context else http.server.ThreadingHTTPServer((host, port), Handler))
     scheme = "https" if context else "http"
     print("serving the harness only: index.html, harness.js, knz-web.js and pkg/knz_ffi{.js,_bg.wasm}")
     print("the page reads the picked file in the browser and uploads nothing")

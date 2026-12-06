@@ -270,6 +270,18 @@ function applyViewport() {
   wake();
 }
 new ResizeObserver(applyViewport).observe(stage);
+// A new pixel ratio alone (browser zoom, a move to another screen) resizes no element: watch for it.
+function watchPixelRatio() {
+  matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`).addEventListener(
+    "change",
+    () => {
+      applyViewport();
+      watchPixelRatio();
+    },
+    { once: true },
+  );
+}
+watchPixelRatio();
 document.addEventListener("visibilitychange", () => {
   if (!harness.map) return;
   harness.map.setSuspended(document.hidden);
@@ -352,6 +364,8 @@ async function open(file) {
     harness.session = new KnzSession(harness.pkg);
     harness.map = KnzMap.withSession(harness.pkg, harness.session);
     if (reducedMotion) harness.map.call("map.set_reduced_motion", JSON.stringify({ reduced: true }));
+    // A device lost while the loop is idle: the next frame reports it, so run one now.
+    harness.map.onGpuLost(wake);
     t.mapMs = performance.now() - start;
     reader = new FrameReader(harness.memory, harness.map);
     const described = JSON.parse(harness.map.describe());

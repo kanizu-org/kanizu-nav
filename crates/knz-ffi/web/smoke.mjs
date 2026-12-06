@@ -11,9 +11,12 @@
 // that was chosen, the first frame, the label records and a pick, then put
 // the map in the views the native references show and compare every pixel;
 // last, lose the device or the WebGL context and check that the harness comes
-// back drawing the same pixels. Then, in Chromium: a WebGPU attach that hits a
-// validation error falls back to WebGL2, overlapping attaches leave the newest
-// one drawing, and a second file opened during an attach leaves one canvas.
+// back drawing the same pixels, with no frame asked for meanwhile. Then, in
+// Chromium: a WebGPU attach that hits a validation error falls back to WebGL2,
+// and one superseded before its errors arrive still drops its device;
+// overlapping attaches leave the newest one drawing; a second file opened
+// during an attach leaves one canvas; a second package's labels never show the
+// first one's text; a new pixel ratio alone resizes the canvas.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -30,6 +33,7 @@ const packagePath = option("package");
 const referenceDir = option("references");
 assert.ok(packagePath && referenceDir, "usage: smoke.mjs --package STATION.knznav --references DIR");
 const [WIDTH, HEIGHT] = (option("size") ?? "640x400").split("x").map(Number);
+if (option("dump")) fs.mkdirSync(option("dump"), { recursive: true });
 
 // Playwright is not a dependency of the repo: `npm i --no-save playwright` next to this file, or PLAYWRIGHT_MODULE.
 const require = createRequire(import.meta.url);
@@ -74,9 +78,10 @@ const references = Object.fromEntries(SHOTS.map((name) => [name, fs.readFileSync
 // whole surface. Edge pixels are where rasterisers legitimately differ
 // (coverage, multisample positions, shadow filtering).
 //
-// Pass: at most MAX_INTERIOR_OVER of the interior pixels (1 in 1 000, about
-// 200) differ by more than INTERIOR_TOLERANCE levels, and at least
-// MIN_EDGE_MATCHING of the edge pixels are within EDGE_TOLERANCE.
+// Pass: no interior pixel differs by more than INTERIOR_TOLERANCE levels on a
+// real GPU (hardware WebGPU, Firefox WebGL2), at most MAX_INTERIOR_OVER of them
+// (1 in 1 000, about 200) on SwiftShader, and at least MIN_EDGE_MATCHING of the
+// edge pixels are within EDGE_TOLERANCE.
 //
 // Why: the old rule (164 samples, 90 % within 6 levels) let 16 samples be
 // anything. Measured in the ghost shot, interior pixels over 3 levels:
@@ -84,11 +89,13 @@ const references = Object.fromEntries(SHOTS.map((name) => [name, fs.readFileSync
 // SwiftShader WebGPU against its shader-encoded reference 50 (isolated
 // one-pixel seams); blending on encoded values instead of linear ones (the
 // shaders encoding on a hardware adapter) 1 243, and a wrong sRGB encoding
-// moves every one. The budget is 4 times the worst seams and a sixth of the
+// moves every one. On a real GPU nothing may differ, so a single wrong pixel
+// fails. SwiftShader's budget is 4 times its worst seams and a sixth of the
 // smallest pipeline error, and nothing larger than a small patch hides in it.
 const FLAT_RANGE = 2;
 const INTERIOR_TOLERANCE = 3;
-const MAX_INTERIOR_OVER = 1 / 1000;
+/** Interior pixels over INTERIOR_TOLERANCE allowed, as a share of them: SwiftShader's seams. */
+const MAX_INTERIOR_OVER = { swiftshader: 1 / 1000, gpu: 0 };
 const EDGE_TOLERANCE = 24;
 const MIN_EDGE_MATCHING = 0.9;
 /** Interior pixels a reference must have for the check to mean something. */
@@ -180,8 +187,12 @@ async function shotPixels(page, shot) {
   );
 }
 
-/** Checks a `shotPixels` result against the rule above; returns a one-line summary. With `--dump DIR`, writes what the canvas showed there first. */
-function comparePixels(label, shot, result) {
+/**
+ * Checks a `shotPixels` result against the rule above, drawn by `rasteriser`
+ * ("swiftshader" or "gpu"); returns a one-line summary. With `--dump DIR`,
+ * writes what the canvas showed there first.
+ */
+function comparePixels(label, shot, result, rasteriser) {
   if (result.dump) fs.writeFileSync(path.join(option("dump"), `${label.replaceAll(/[^a-z0-9]+/gi, "-")}-${shot}.png`), Buffer.from(result.dump, "base64"));
   assert.equal(result.status, 0, `${label} ${shot}: the frame was not presented`);
   assert.deepEqual(result.size, [WIDTH, HEIGHT], `${label} ${shot}: canvas size`);
@@ -195,7 +206,7 @@ function comparePixels(label, shot, result) {
     `edges ${edge.count} px, ${(100 * edgeMatching).toFixed(1)}% within ${EDGE_TOLERANCE}, max ${edge.max}`;
   const worst = interior.worst.map((w) => `(${w.x},${w.y}) got ${w.got} want ${w.want}`).join("; ");
   assert.ok(interior.count / total >= MIN_INTERIOR_SHARE, `${label}: too few interior pixels to judge: ${summary}`);
-  assert.ok(interior.over <= MAX_INTERIOR_OVER * interior.count, `${label}: interior pixels differ from the native reference: ${summary}; worst ${worst}`);
+  assert.ok(interior.over <= MAX_INTERIOR_OVER[rasteriser] * interior.count, `${label}: interior pixels differ from the native reference: ${summary}; worst ${worst}`);
   assert.ok(edgeMatching >= MIN_EDGE_MATCHING, `${label}: edges differ from the native reference: ${summary}`);
   return summary;
 }
@@ -204,11 +215,20 @@ function comparePixels(label, shot, result) {
  * Test hooks, installed before the page's scripts: every WebGPU device the
  * page opens (and how it was lost), every canvas configuration, a delay
  * before a device is handed over (`?knz-delay-device=ms`), and a validation
- * error inside every render pipeline creation (`?knz-test=fail-webgpu-pipelines`).
+ * error inside every render pipeline creation (`?knz-test=fail-webgpu-pipelines`),
+ * after which `__knz.afterPipeline`, when set, runs once as a microtask: as
+ * soon as the attach that made the pipeline awaits its error scopes. Every
+ * `matchMedia` query the page makes, in `__knz.mediaQueries`.
  */
 function installHooks() {
   const params = new URLSearchParams(location.search);
-  const knz = (globalThis.__knz = { devices: [], configures: [], delayDeviceMs: Number(params.get("knz-delay-device") ?? 0) });
+  const knz = (globalThis.__knz = { devices: [], configures: [], mediaQueries: [], delayDeviceMs: Number(params.get("knz-delay-device") ?? 0) });
+  const matchMedia = window.matchMedia.bind(window);
+  window.matchMedia = (query) => {
+    const list = matchMedia(query);
+    knz.mediaQueries.push(list);
+    return list;
+  };
   if (!globalThis.GPUAdapter) return;
   const requestDevice = GPUAdapter.prototype.requestDevice;
   GPUAdapter.prototype.requestDevice = async function (descriptor) {
@@ -228,6 +248,8 @@ function installHooks() {
     const createRenderPipeline = GPUDevice.prototype.createRenderPipeline;
     GPUDevice.prototype.createRenderPipeline = function (descriptor) {
       this.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.MAP_WRITE }); // invalid usage: a validation error
+      if (knz.afterPipeline) queueMicrotask(knz.afterPipeline);
+      knz.afterPipeline = null;
       return createRenderPipeline.call(this, descriptor);
     };
   }
@@ -261,7 +283,7 @@ async function devicesLost(page, ms = 2000) {
   }, ms);
 }
 
-async function run({ browserType, launch, backend, hardware }) {
+async function run({ browserType, launch, backend, hardware, rasteriser }) {
   const label = `${browserType.name()} ${backend}${hardware ? " (hardware adapter)" : ""}`;
   const browser = await browserType.launch(launch);
   const errors = [];
@@ -327,24 +349,22 @@ async function run({ browserType, launch, backend, hardware }) {
     // path taken, except on a hardware adapter: there it must match the native, linear one whatever the path.
     const ghost = encoded && !hardware ? "ghost_1f_route_plain_encoded" : "ghost_1f_route_plain";
     const before = [];
-    for (const shot of ["plan_2d_plain", ghost]) before.push(comparePixels(label, shot, await shotPixels(page, shot)));
+    for (const shot of ["plan_2d_plain", ghost]) before.push(comparePixels(label, shot, await shotPixels(page, shot), rasteriser));
 
-    // Lose the device (WebGPU) or the context (WebGL2); the harness attaches a fresh canvas.
+    // Lose the device (WebGPU) or the context (WebGL2) while the frame loop is idle: the harness
+    // must notice on its own, with no frame asked for, and attach a fresh canvas.
     const lost = await page.evaluate(async (backend) => {
       const h = window.knzHarness;
       const recoveries = h.timings.recoveries ?? 0;
       if (backend === "webgpu") __knz.devices.at(-1).device.destroy();
       else h.canvas.getContext("webgl2").getExtension("WEBGL_lose_context").loseContext();
       const deadline = performance.now() + 10_000;
-      while ((h.timings.recoveries ?? 0) === recoveries && performance.now() < deadline) {
-        h.wake(); // the next frame reports a lost device; the harness's own loop may be idle
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      while ((h.timings.recoveries ?? 0) === recoveries && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
       return { recovered: (h.timings.recoveries ?? 0) > recoveries, ms: h.timings.lastRecoveryMs, backend: h.backend };
     }, backend);
     assert.ok(lost.recovered, `${label}: no recovery after the ${backend === "webgpu" ? "device" : "context"} was lost`);
     assert.equal(lost.backend, backend, `${label}: recovered on ${lost.backend}`);
-    const after = comparePixels(`${label} after recovery`, ghost, await shotPixels(page, ghost));
+    const after = comparePixels(`${label} after recovery`, ghost, await shotPixels(page, ghost), rasteriser);
 
     // No filter: a dropped device's late errors and its loss never reach the new device's sink.
     const gpuErrors = await page.evaluate(() => window.knzHarness.errors);
@@ -376,7 +396,30 @@ async function attachChecks() {
     assert.match(fallback.tried[0].error, /^gpu_validation: /);
     assert.equal(fallback.canvases, 1, `${label}: the failed WebGPU canvas is still in the page`);
     assert.deepEqual(await devicesLost(page), ["destroyed"], `${label}: the rejected WebGPU device was not destroyed`);
-    const fell = comparePixels(`${label} fallback`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"));
+    const fell = comparePixels(`${label} fallback`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"), "swiftshader");
+
+    // 1b. A WebGPU attach whose pipelines fail, superseded (detach) right after it made them, before its error
+    // scopes answer: it resolves cancelled but still drops the device, so the next attach opens a new one and
+    // fails too, instead of reusing the bad pipelines and resolving to a blank canvas.
+    const superseded = await page.evaluate(async ({ width, height }) => {
+      const h = window.knzHarness;
+      const canvas = () => {
+        const c = document.createElement("canvas");
+        [c.width, c.height] = [width, height];
+        return c;
+      };
+      __knz.afterPipeline = () => h.map.detach();
+      const first = await h.map.attach(canvas(), "webgpu");
+      const detached = __knz.afterPipeline === null;
+      const next = await h.map.attach(canvas(), "webgpu").then(
+        (describe) => ({ describe }),
+        (error) => ({ error: String(error?.message ?? error) }),
+      );
+      return { first, detached, next };
+    }, { width: WIDTH, height: HEIGHT });
+    assert.ok(superseded.detached, `${label}: the superseded attach made no pipeline`);
+    assert.equal(superseded.first, '{"cancelled":true}', `${label}: the superseded attach resolved ${superseded.first}`);
+    assert.match(superseded.next.error ?? "", /^gpu_validation: /, `${label}: an attach after a superseded one with validation errors: ${JSON.stringify(superseded.next)}`);
     await page.close();
 
     // 2. Two overlapping attaches: a WebGPU one held up 400 ms in requestDevice, then a WebGL2 one that is ready first.
@@ -404,7 +447,7 @@ async function attachChecks() {
     assert.ok(JSON.parse(overlap.results[1]).view, `${label}: the newer attach resolved ${overlap.results[1]}`);
     assert.match(overlap.gpu, /\bGl\b/, `${label}: the older attach replaced the newer one: ${overlap.gpu}`);
     assert.deepEqual(await devicesLost(page), ["destroyed", "destroyed"], `${label}: the reset device and the superseded attach's device are destroyed`);
-    const overlapped = comparePixels(`${label} overlap`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"));
+    const overlapped = comparePixels(`${label} overlap`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"), "swiftshader");
     await page.close();
 
     // 3. A second file while the first one's attach waits for its device: one canvas, the second map's.
@@ -420,13 +463,54 @@ async function attachChecks() {
     assert.equal(reopened.count, 1, `${label}: ${reopened.count} canvases after a second file`);
     assert.ok(reopened.attached, `${label}: the canvas left is not the attached one`);
     assert.deepEqual(await devicesLost(page), ["destroyed", null], `${label}: the first file's device is destroyed, the second's kept`);
-    const reopenedPixels = comparePixels(`${label} reopen`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"));
+    const reopenedPixels = comparePixels(`${label} reopen`, "plan_2d_plain", await shotPixels(page, "plan_2d_plain"), "swiftshader");
+    await page.close();
+
+    // 4. A second package after a first: the label elements the harness pools must show the second one's
+    // text. The second opening of the file gets every name replaced by "B<label id>".
+    page = await harnessPage(browser, "&backend=webgl2", errors);
+    await openPackage(page, `${label} first package`);
+    await page.evaluate(async () => {
+      const { KnzMap } = await import("./pkg/knz_ffi.js");
+      const call = KnzMap.prototype.call;
+      KnzMap.prototype.call = function (method, payload) {
+        const result = call.call(this, method, payload);
+        if (method !== "map.labels_catalog") return result;
+        const catalog = JSON.parse(result);
+        catalog.labels.forEach((entry, id) => (entry.name = `B${id}`));
+        return JSON.stringify(catalog);
+      };
+    });
+    await page.setInputFiles("#file", []);
+    await openPackage(page, `${label} second package`);
+    const relabelled = await page.evaluate(() => [...document.querySelectorAll(".label:not([hidden])")].map((el) => [el.dataset.id, el.textContent]));
+    assert.ok(relabelled.length > 0, `${label}: no labels after a second package`);
+    const stale = relabelled.filter(([id, text]) => text !== `B${id}`);
+    assert.deepEqual(stale, [], `${label}: labels of the second package show the first one's text`);
+
+    // 5. Only the pixel ratio changes (no element resizes): the canvas and the viewport follow it. Chromium's
+    // emulation changes the ratio but fires no media query change event, so the test fires it on the
+    // resolution query the harness listens to, then checks that the harness listens again at the new ratio.
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: WIDTH, height: HEIGHT, deviceScaleFactor: 2, mobile: false });
+    const ratio = await page.evaluate(async () => {
+      const queries = () => __knz.mediaQueries.filter((q) => q.media.includes("resolution"));
+      const before = queries().length;
+      queries().at(-1)?.dispatchEvent(new Event("change"));
+      await new Promise(requestAnimationFrame);
+      return { before, queries: queries().map((q) => q.media), width: window.knzHarness.canvas.width, dpr: devicePixelRatio };
+    });
+    assert.equal(ratio.dpr, 2, `${label}: the emulated pixel ratio`);
+    assert.equal(ratio.width, 2 * WIDTH, `${label}: canvas ${ratio.width} px wide at pixel ratio 2, ${2 * WIDTH} expected`);
+    assert.ok(ratio.before > 0 && /\b2dppx\b/.test(ratio.queries.at(-1)), `${label}: no resolution query at the new ratio: ${ratio.queries}`);
     await page.close();
 
     assert.deepEqual(errors, [], `${label}: page errors`);
     console.log(
-      `${label}: ok. a WebGPU validation error falls back to WebGL2 (${fallback.tried[0].error.slice(0, 60)}…); ` +
-        `overlapping attaches: the older resolves cancelled, the newer draws; a second file during an attach leaves one canvas\n  ` +
+      `${label}: ok. a WebGPU validation error falls back to WebGL2 (${fallback.tried[0].error.slice(0, 60)}…), ` +
+        `and one superseded before its errors arrive still drops its device; overlapping attaches: the older resolves cancelled, ` +
+        `the newer draws; a second file during an attach leaves one canvas; a second package shows its own labels; ` +
+        `a pixel ratio change resizes the canvas\n  ` +
         [`fallback ${fell}`, `overlap ${overlapped}`, `reopen ${reopenedPixels}`].join("\n  "),
     );
   } finally {
@@ -453,17 +537,17 @@ async function hardwareAdapter() {
 
 const loud = (lines) => console.log(["", "!".repeat(78), ...lines.map((l) => `!!  ${l}`), "!".repeat(78), ""].join("\n"));
 const runs = [
-  { name: "chromium-webgpu", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_SWIFTSHADER }, backend: "webgpu" }) },
-  { name: "chromium-webgl2", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_SWIFTSHADER }, backend: "webgl2" }) },
+  { name: "chromium-webgpu", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_SWIFTSHADER }, backend: "webgpu", rasteriser: "swiftshader" }) },
+  { name: "chromium-webgl2", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_SWIFTSHADER }, backend: "webgl2", rasteriser: "swiftshader" }) },
   { name: "chromium-attach", go: attachChecks },
 ];
 if (flag("skip-firefox")) loud(["FIREFOX SKIPPED (--skip-firefox): Firefox WebGL2 was NOT tested."]);
-else runs.push({ name: "firefox-webgl2", go: () => run({ browserType: firefox, launch: {}, backend: "webgl2" }) });
+else runs.push({ name: "firefox-webgl2", go: () => run({ browserType: firefox, launch: {}, backend: "webgl2", rasteriser: "gpu" }) });
 const hardware = await hardwareAdapter();
 if (hardware.error && !flag("require-hardware")) {
   loud([`HARDWARE WEBGPU SKIPPED: ${hardware.error}.`, "Only SwiftShader WebGPU was tested; pass --require-hardware to make this a failure."]);
 } else {
-  runs.push({ name: "hardware-webgpu", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_HARDWARE }, backend: "webgpu", hardware: true }) });
+  runs.push({ name: "hardware-webgpu", go: () => run({ browserType: chromium, launch: { args: CHROMIUM_HARDWARE }, backend: "webgpu", hardware: true, rasteriser: "gpu" }) });
 }
 const only = option("only");
 if (only) runs.splice(0, runs.length, ...runs.filter((r) => r.name === only));

@@ -252,7 +252,9 @@ wasm-pack build crates/knz-ffi --release --target web -- --no-default-features -
   pipelines and the upload in error scopes and awaits them before it
   resolves: a validation or out-of-memory error rejects it with
   `gpu_validation`, the device is dropped, and `attachBest` falls back to
-  WebGL2. Errors after that go to the device's uncaptured-error handler,
+  WebGL2. An attach superseded while it waits still drops a device that
+  failed it, so the next attach opens a new one rather than reusing broken
+  pipelines. Errors after that go to the device's uncaptured-error handler,
   which the map keeps for `takeGpuError()`; each device has its own, so a
   dropped device's late errors never show under the next one.
 - **The newest attach wins.** A later `attach`, `detach`, `resetGpu` or
@@ -260,18 +262,24 @@ wasm-pack build crates/knz-ffi --release --target web -- --no-default-features -
   destroys the device it opened and resolves to `{"cancelled":true}`, and
   `attachBest` removes its canvas.
 - **sRGB as natively, except where the browser gets it wrong.** A WebGPU
-  canvas offers `bgra8unorm` or `rgba8unorm`; the renderer draws through an
-  sRGB view of it, as on every other backend, so blending and the
-  multisample resolve work on linear values. Before the first attach of a
-  new WebGPU device, the map draws 0.5 to a 1 × 1 canvas the way the
-  renderer draws (4× multisampled, resolved through the sRGB view) and
-  reads it back through a 2D canvas. A hardware adapter gives 188, encoded.
-  On a fallback adapter (SwiftShader) the resolve stores 128, the linear
-  value. There the renderer draws to the linear format and encodes in the
-  shaders instead, so translucent draws and edges blend on encoded values.
-  The opaque view is unchanged. WebGL2 needs nothing.
-- **Losing the GPU.** A lost WebGPU device shows as `surface_status` 2
-  (`KNZ_SURFACE_LOST`) on the next frame; a lost WebGL context is the
+  canvas offers `bgra8unorm` and `rgba8unorm`, the browser's preferred one
+  first; the map takes that one (any other costs the browser a copy per
+  frame) and draws through an sRGB view of it, as on every other backend,
+  so blending and the multisample resolve work on linear values. Before the
+  first attach of a new WebGPU device, the map draws 0.5 to a 1 × 1 canvas
+  of the same format the way the renderer draws (4× multisampled, resolved
+  through the sRGB view), in an error scope of its own, and reads it back
+  through a 2D canvas. A hardware adapter gives 188, encoded. On a fallback
+  adapter (SwiftShader) the resolve stores 128, the linear value. Only 180
+  to 196 counts as honoured; anything else, a probe that cannot run (no
+  `document`, as in a worker) or a browser that rejects the view format
+  means the renderer draws to the linear format and encodes in the shaders
+  instead, so translucent draws and edges blend on encoded values. The
+  opaque view is unchanged. WebGL2 needs nothing.
+- **Losing the GPU.** A lost WebGPU device calls the listener given to
+  `onGpuLost(fn)` (not for a device the map dropped itself), so a page whose
+  frame loop is idle draws a frame at once, and shows as `surface_status` 2
+  (`KNZ_SURFACE_LOST`) on that frame; a lost WebGL context is the
   canvas's `webglcontextlost` event, answered with `resetGpu()`. Either way
   the page attaches a fresh canvas: a new device, the pipelines built and the
   station uploaded again. The scene, camera and labels are kept. A WebGPU
@@ -297,21 +305,26 @@ Checks:
   (`plan_2d_plain.png`) and the 3D view with the storeys above as a ghost and
   the route x-ray (`ghost_1f_route_plain.png`; `_encoded.png` for a canvas
   whose sRGB view is not honoured; a hardware adapter must match the
-  linear one). Pass: at most 1 in 1 000 interior pixels
-  (where the reference's 3 × 3 neighbourhood is flat) more than 3 levels
-  off, and 90 % of edge pixels within 24. Then it loses the device
+  linear one). Pass: no interior pixel (where the reference's 3 × 3
+  neighbourhood is flat) more than 3 levels off on a real GPU (hardware
+  WebGPU, Firefox WebGL2), at most 1 in 1 000 on SwiftShader, and 90 % of
+  edge pixels within 24. Then, with the frame loop idle, it loses the device
   (`GPUDevice.destroy()`) or the context (`WEBGL_lose_context`) and compares
-  again after the page has recovered. In Chromium it also checks that a
-  WebGPU validation error during attach falls back to WebGL2, that of two
+  again after the page has recovered on its own. In Chromium it also checks
+  that a WebGPU validation error during attach falls back to WebGL2, that an
+  attach superseded before its validation errors arrive still drops the
+  device (the next attach fails rather than drawing nothing), that of two
   overlapping attaches the newer one draws and the older one's device is
-  destroyed, and that a second file opened during an attach leaves one
-  canvas. Playwright is not a repo dependency:
+  destroyed, that a second file opened during an attach leaves one canvas,
+  that a second package's labels never show the first one's text, and that a
+  change of pixel ratio alone resizes the canvas. `--dump DIR` writes what
+  each canvas showed. Playwright is not a repo dependency:
   `(cd crates/knz-ffi/web && npm i --no-save playwright && npx playwright install chromium firefox)`,
   or `PLAYWRIGHT_MODULE=/dir/with/node_modules`.
 - `wasm-size-gate.sh`: the `.wasm` as `wasm-pack --release` writes it (after
   `wasm-opt`), brotli quality 11. Core module (`wasm`) at most 350 000 bytes,
   map module (`web-gpu,web-gl`, both backends) at most 1 000 000 bytes;
-  332 403 and 964 135 bytes now. `wasm-opt -Oz` instead of wasm-pack's
+  332 403 and 966 848 bytes now. `wasm-opt -Oz` instead of wasm-pack's
   default `-O` saves 254 bytes on the core and costs 281 on the map, so it is
   not used; wasm32 already builds with `panic = "abort"`.
 
@@ -340,7 +353,9 @@ crates/knz-ffi/web/serve.sh --http   # http://<LAN address>:8080/: WebGL2 only o
 machine's LAN address only, not on every interface (`--host ADDRESS`
 replaces the LAN address), and serves nothing but the harness: the page,
 its two scripts and the module in `pkg/`, with no directory listings and no
-symlinks followed out of `web/`. Browsers offer WebGPU only to a
+symlinks followed out of `web/` (a `pkg/` linked from elsewhere stops it at
+startup). Each connection's TLS handshake runs in its own thread, so an idle
+client blocks nothing else. Browsers offer WebGPU only to a
 secure context, so it serves HTTPS with a self-signed certificate, made once
 with `openssl` and kept in `~/.cache/knz-web-harness/`, not in the repo.
 Accept the warning once per device: on iPhone Safari, *Show Details* then

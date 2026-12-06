@@ -36,17 +36,18 @@
 //! A browser cannot block, so the parts of the native lifecycle that wait
 //! for the GPU are not here: `setSuspended(true)` and `detach` return at
 //! once, and the browser orders the work against the canvas itself. A lost
-//! device (WebGPU) shows as `surface_status` 2 on the next frame; a lost
-//! WebGL context is the page's `webglcontextlost` event, answered with
-//! `resetGpu()`. Either way, attach a fresh canvas: the device is opened
-//! again and the station uploaded again.
+//! device (WebGPU) calls the `onGpuLost` listener and shows as
+//! `surface_status` 2 on the next frame; a lost WebGL context is the page's
+//! `webglcontextlost` event, answered with `resetGpu()`. Either way, attach a
+//! fresh canvas: the device is opened again and the station uploaded again.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
-use wasm_bindgen_futures::js_sys::{Promise, Uint8Array};
+use wasm_bindgen_futures::js_sys::{Function, Promise, Uint8Array};
 
 use knz_render::{Gpu, GpuOptions, RenderError, RendererOptions};
 use knz_scene::Viewport;
@@ -152,6 +153,31 @@ pub struct KnzMap {
 /// What a superseded `attach` resolves to, in place of `describe()`.
 const CANCELLED: &str = r#"{"cancelled":true}"#;
 
+/// A map's `onGpuLost` listener, and the map it listens to.
+type GpuLostListener = (std::rc::Weak<RefCell<Map>>, Function);
+
+thread_local! {
+    /// Each map's `onGpuLost` listener, by the address of its `Map`. A
+    /// device-lost callback must be `Send` and a JS function is not, so the
+    /// callback carries the key and finds the listener here.
+    static GPU_LOST_LISTENERS: RefCell<HashMap<usize, GpuLostListener>> = RefCell::default();
+}
+
+fn listener_key(map: &Rc<RefCell<Map>>) -> usize {
+    Rc::as_ptr(map) as usize
+}
+
+/// Calls the listener of the map under `key` if `device` is the one it draws
+/// with: a device the map already let go of is nobody's concern.
+fn notify_gpu_lost(key: usize, device: &wgpu::Device) {
+    let Some((map, listener)) = GPU_LOST_LISTENERS.with_borrow(|listeners| listeners.get(&key).cloned()) else { return };
+    let current = map.upgrade().is_some_and(|map| map.try_borrow().is_ok_and(|map| map.gpu().is_some_and(|gpu| gpu.device == *device)));
+    if current {
+        // Called with no borrow held: the listener may call back into the map.
+        let _ = listener.call0(&JsValue::NULL);
+    }
+}
+
 impl KnzMap {
     /// Cancels any attach still waiting; returns the ticket of a new one.
     fn supersede(&self) -> u64 {
@@ -164,6 +190,7 @@ impl KnzMap {
 impl Drop for KnzMap {
     fn drop(&mut self) {
         self.supersede();
+        GPU_LOST_LISTENERS.with_borrow_mut(|listeners| listeners.remove(&listener_key(&self.map)));
         // `free()` lets go of the GPU at once rather than when the garbage collector runs.
         if let Ok(mut map) = self.map.try_borrow_mut() {
             map.drop_gpu();
@@ -178,10 +205,12 @@ impl Drop for KnzMap {
 /// clears to 0.5 the same way on a 1 × 1 canvas and reads that canvas back
 /// the way the page will see it, through a 2D canvas: 188 when the view is
 /// honoured, 128 when it is not. Synchronous: a WebGPU canvas can be read
-/// in the task that drew it. Assumes the views work when it cannot tell (no
-/// `document`, as in a worker).
+/// in the task that drew it. Only a value near 188 counts as honoured;
+/// anything else, or a probe that cannot run (no `document`, as in a
+/// worker), means the shaders encode. Run it inside an error scope of its
+/// own: a browser that rejects the canvas's `viewFormats` raises a
+/// validation error here, which must not fail the attach.
 fn canvas_srgb_views(gpu: &Gpu) -> bool {
-    use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
     let probe = || -> Option<bool> {
         let document = web_sys::window()?.document()?;
         let canvas = |side: u32| -> Option<web_sys::HtmlCanvasElement> {
@@ -193,7 +222,8 @@ fn canvas_srgb_views(gpu: &Gpu) -> bool {
         let drawn = canvas(1)?;
         let surface = gpu.instance.create_surface(wgpu::SurfaceTarget::Canvas(drawn.clone())).ok()?;
         let capabilities = surface.get_capabilities(&gpu.adapter);
-        let format = [Bgra8Unorm, Rgba8Unorm].into_iter().find(|format| capabilities.formats.contains(format))?;
+        // The format the presenter will pick, so the probe tests the view the map will draw through.
+        let format = knz_render::canvas_format(&capabilities.formats)?;
         let view_format = format.add_srgb_suffix();
         surface.configure(
             &gpu.device,
@@ -249,9 +279,9 @@ fn canvas_srgb_views(gpu: &Gpu) -> bool {
         let context: web_sys::CanvasRenderingContext2d = read.get_context("2d").ok()??.dyn_into().ok()?;
         context.draw_image_with_html_canvas_element(&drawn, 0.0, 0.0).ok()?;
         let pixel = context.get_image_data(0.0, 0.0, 1.0, 1.0).ok()?.data();
-        Some(pixel[0] >= 160)
+        Some((180..=196).contains(&pixel[0]))
     };
-    probe().unwrap_or(true)
+    probe().unwrap_or(false)
 }
 
 /// Lets go of a device opened for an attach that will not use it.
@@ -304,27 +334,56 @@ async fn attach(map: Rc<RefCell<Map>>, attaches: Rc<Cell<u64>>, ticket: u64, can
         discard(gpu);
         return Ok(CANCELLED.to_owned());
     }
-    let device = gpu.as_ref().map(|gpu| gpu.device.clone()).or(device).filter(|_| backends == wgpu::Backends::BROWSER_WEBGPU);
-    let scopes = device.map(|device| (device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Validation)));
-    if let Some(gpu) = gpu.as_mut().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu && gpu.srgb_views) {
+    if let Some(fresh) = gpu.as_mut().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu && gpu.srgb_views) {
         // Once per device: a reused device keeps what its first attach found.
-        gpu.srgb_views = canvas_srgb_views(gpu);
+        let scope = fresh.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let honoured = canvas_srgb_views(fresh);
+        let rejected = scope.pop().await;
+        fresh.srgb_views = honoured && rejected.is_none();
+        if !current() {
+            discard(gpu);
+            return Ok(CANCELLED.to_owned());
+        }
     }
+    let device = gpu.as_ref().map(|gpu| gpu.device.clone()).or(device).filter(|_| backends == wgpu::Backends::BROWSER_WEBGPU);
+    if let Some(device) = gpu.as_ref().map(|gpu| gpu.device.clone()).filter(|_| backends == wgpu::Backends::BROWSER_WEBGPU) {
+        // In addition to the map's own callback, which runs first and marks the device lost.
+        let key = listener_key(&map);
+        let lost = device.clone();
+        device.set_device_lost_callback(move |_, _| notify_gpu_lost(key, &lost));
+    }
+    let scopes =
+        device.as_ref().map(|device| (device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Validation)));
     let attached = {
         let mut map = map.borrow_mut();
         let viewport = map.scene().viewport();
         map.attach_opened(viewport, gpu, surface).map(|()| map.describe().to_string())
     };
-    if let Some((out_of_memory, validation)) = scopes {
+    if let (Some(device), Some((out_of_memory, validation))) = (device, scopes) {
         // Popped in the reverse order of pushing, before anything else can run.
         let (validation, out_of_memory) = (validation.pop(), out_of_memory.pop());
-        let (validation, out_of_memory) = (validation.await, out_of_memory.await);
+        let error = match (validation.await, out_of_memory.await) {
+            (Some(error), _) | (None, Some(error)) => Some(error),
+            (None, None) => None,
+        };
+        let mut map = map.borrow_mut();
+        let holds_device = map.gpu().is_some_and(|gpu| gpu.device == device);
+        if let Some(error) = error {
+            // Even when superseded: the pipelines this device rejected are still the map's,
+            // and the next attach would reuse them and draw nothing.
+            if holds_device {
+                map.drop_gpu();
+            }
+            if current() {
+                return Err(RenderError::Validation(error.to_string()).into());
+            }
+        }
         if !current() {
             return Ok(CANCELLED.to_owned());
         }
-        if let Some(error) = validation.or(out_of_memory) {
-            map.borrow_mut().drop_gpu();
-            return Err(RenderError::Validation(error.to_string()).into());
+        if !holds_device {
+            // An attach superseded meanwhile found the device it shared with this one broken and dropped it.
+            return Err(RenderError::Validation("the device was dropped after an earlier attach's validation error".to_owned()).into());
         }
     }
     attached
@@ -399,6 +458,19 @@ impl KnzMap {
     pub fn reset_gpu(&self) {
         self.supersede();
         self.map.borrow_mut().drop_gpu();
+    }
+
+    /// Calls `listener` (no arguments) when the WebGPU device this map draws
+    /// with is lost, so a page whose frame loop is idle notices at once
+    /// rather than on its next frame. Replaces any listener set before;
+    /// `null` removes it. A device the map dropped itself does not call it.
+    #[wasm_bindgen(js_name = onGpuLost)]
+    pub fn on_gpu_lost(&self, listener: Option<Function>) {
+        let key = listener_key(&self.map);
+        GPU_LOST_LISTENERS.with_borrow_mut(|listeners| match listener {
+            Some(listener) => listeners.insert(key, (Rc::downgrade(&self.map), listener)),
+            None => listeners.remove(&key),
+        });
     }
 
     /// The last GPU error raised outside the renderer's own checks, once.
