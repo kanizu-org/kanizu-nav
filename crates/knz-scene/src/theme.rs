@@ -15,7 +15,7 @@
 //! |---|---|
 //! | `crates/kanizu/src/map/view3d/gpu.rs` (`render_frame`, `pack_uniforms`) | clear colour, sun, sky, ground, ambient, light and dark |
 //! | `crates/kanizu/src/map/view3d/shader.wgsl` (`shade_color`) | sun and back-light weights |
-//! | `crates/kanizu/src/map/view3d/scene.rs` (`rebuild_highlight`) | selection pine and its soft variant |
+//! | `crates/kanizu/src/map/view3d/scene.rs` (`rebuild_highlight`) | selection pine; its soft variant, which kanizu-nav borrows for the walked route |
 //! | `crates/kanizu/src/map/network.rs` (`ROUTE`) | route pine |
 //! | `crates/kanizu/src/map/view/interactive_3d.rs` (`assembly_ghost_alphas`) | ghost alphas |
 
@@ -95,7 +95,9 @@ impl Theme {
         selection_strength: 0.42,
         // network.rs: `ROUTE = Rgba(0x144a3fff)`, the deep pine.
         route: Srgb(0x144a3f),
-        // view3d/scene.rs: `pine_soft = srgb_hex_to_linear(0x6E978C)`.
+        // kanizu-nav's own choice: Kanizu has no walked-route colour. It borrows
+        // `pine_soft` (0x6E978C), which view3d/scene.rs uses for the highlight
+        // boxes of items that are not selected.
         route_done: Srgb(0x6e978c),
         route_casing: Srgb(0xffffff),
         route_origin: Srgb(0x17803f),
