@@ -21,6 +21,8 @@ object Str {
     val min = L10n("分", "min")
     val lessThanMin = L10n("1分未満", "< 1 min")
     val floors = L10n("フロア切り替え", "Floor switcher")
+    val floor = L10n("フロア", "Floor") // TalkBack label of a floor button, as on iOS
+    val onRoute = L10n("経路が通るフロア", "on the route") // TalkBack: a floor the route touches, as on iOS
     val noResults = L10n("見つかりませんでした", "Nothing found")
     val noResultsHint = L10n(
         "ひらがな・英語でも検索できます。「といれ」「locker」「かいさつ」など。",
@@ -86,6 +88,10 @@ object Str {
     )
     val cancel = L10n("キャンセル", "Cancel")
     val coreInfo = L10n("コアライブラリ", "Core library") // android
+    val sheetHandle = L10n("シートのつまみ", "Sheet grabber") // android: TalkBack label of the sheet's drag indicator
+    val sheetNextHeight = L10n("高さを切り替え", "change the sheet's height") // android: TalkBack, what a tap on the grabber does
+    val sheetExpand = L10n("シートを広げる", "Expand sheet") // android: TalkBack action
+    val sheetCollapse = L10n("シートを縮める", "Collapse sheet") // android: TalkBack action
 }
 
 /** Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them. */

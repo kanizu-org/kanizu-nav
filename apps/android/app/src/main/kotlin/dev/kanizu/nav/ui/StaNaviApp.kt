@@ -1,6 +1,7 @@
 package dev.kanizu.nav.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,37 +11,42 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.kanizu.nav.StationViewModel
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
+import dev.kanizu.nav.map.MapHost
 import dev.kanizu.nav.map.MapOverlay
 import dev.kanizu.nav.map.MapSurfaceView
 import dev.kanizu.nav.state.Phase
-import dev.kanizu.nav.state.RouteGeometry
 import dev.kanizu.nav.state.UiState
-import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.launch
+import kotlin.math.max
+import kotlin.math.min
 
+/**
+ * The one screen: the map, the floating chrome over it, and a persistent
+ * bottom sheet whose content follows the controller's phase. The menu is a
+ * second sheet over it.
+ */
 @Composable
 fun StaNaviApp(vm: StationViewModel) {
     val controller by vm.controller.collectAsState()
@@ -55,15 +61,15 @@ fun StaNaviApp(vm: StationViewModel) {
     val phase = state.phase
     val nav = phase as? Phase.Navigating
 
-    val drawer = rememberDrawerState(DrawerValue.Closed)
-    val scope = rememberCoroutineScope()
+    var menuOpen by rememberSaveable { mutableStateOf(false) }
+    val sheet = rememberSheetState()
     val density = LocalDensity.current
-    var topPx by remember { mutableIntStateOf(0) }
-    var bottomPx by remember { mutableIntStateOf(0) }
+    val insets = remember { MapInsets(vm.mapHost) }
+    insets.density = density.density
 
-    // Framing fits what the chrome leaves of the map.
-    LaunchedEffect(topPx, bottomPx) {
-        with(density) { vm.mapHost.setPadding(topPx.toDp().value, 0f, bottomPx.toDp().value, 0f) }
+    // Framing fits what the chrome, the sheet and the floor rail leave of the map.
+    LaunchedEffect(sheet) {
+        snapshotFlow { sheet.height }.collect { insets.sheetHeight = it }
     }
 
     // The demo walk's clock: frame time, so it stops when the app is not on screen.
@@ -84,9 +90,11 @@ fun StaNaviApp(vm: StationViewModel) {
         }
     }
 
-    BackHandler(enabled = drawer.isOpen || phase != Phase.Browse || state.teleportArmed) {
-        if (drawer.isOpen) scope.launch { drawer.close() } else controller?.back()
-    }
+    // The menu sheet takes its own back press (and the predictive back gesture) while it is open.
+    val stepsBack = phase != Phase.Browse || state.teleportArmed
+    BackHandler(enabled = stepsBack) { controller?.back() }
+    // At the station view, back first brings a pulled-up sheet down again.
+    BackHandler(enabled = !stepsBack && sheet.expanded) { sheet.collapse() }
 
     val floorName = { levelId: String? -> info?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—" }
     val routeFloors = remember(phase, info) {
@@ -98,32 +106,8 @@ fun StaNaviApp(vm: StationViewModel) {
         plan?.guidance?.points?.mapNotNull { info?.levels?.getOrNull(it.level)?.floor }?.toSet().orEmpty()
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawer,
-        gesturesEnabled = drawer.isOpen,
-        drawerContent = {
-            MenuDrawer(
-                state = state,
-                packages = packages,
-                current = current,
-                abiVersion = vm.abiVersion,
-                onPackage = {
-                    vm.open(it)
-                    scope.launch { drawer.close() }
-                },
-                onLang = vm::setLang,
-                onAutoWalk = { controller?.setAutoWalk(it) },
-                onSpeed = { controller?.setSpeed(it) },
-                onPlaying = { controller?.setPlaying(it) },
-                onTeleport = {
-                    controller?.armTeleport()
-                    scope.launch { drawer.close() }
-                },
-                onResetHome = { controller?.resetHome() },
-            )
-        },
-    ) {
-        Box(Modifier.fillMaxSize().background(SnColor.paper)) {
+    CompositionLocalProvider(LocalIndication provides SnIndication) {
+        Box(Modifier.fillMaxSize().background(SnColor.paper).onSizeChanged { insets.size = it }) {
             AndroidView(
                 factory = { context ->
                     // Read the controller at event time: a package switch replaces it.
@@ -139,90 +123,136 @@ fun StaNaviApp(vm: StationViewModel) {
             MapOverlay(frame, catalog, lang, Modifier.fillMaxSize())
 
             Column(
-                Modifier.align(Alignment.TopCenter).fillMaxWidth().onSizeChanged { topPx = it.height }.statusBarsPadding().padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
+                Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().padding(horizontal = SnSpace.s3).padding(top = SnSpace.s2),
                 verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
             ) {
-                val openMenu = { scope.launch { drawer.open() }; Unit }
-                if (nav != null) {
-                    val guidance = nav.plan.guidance
-                    val stepIndex = guidance?.let { RouteGeometry.stepAt(it, nav.walk.progressM) } ?: 0
-                    val step = guidance?.steps?.getOrNull(stepIndex)
-                    // The menu stays where the top bar had it: the demo walk's pause and resume live in the drawer.
-                    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
-                        MenuButton(lang, onMenu = openMenu)
-                        NavBanner(step, (step?.cumulativeM ?: 0.0) - nav.walk.progressM, nav.arrived, nav.destination, lang, Modifier.weight(1f))
+                Column(
+                    Modifier.onGloballyPositioned { insets.chromeBottom = it.positionInRoot().y + it.size.height },
+                    verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                ) {
+                    TopChrome(state, onMenu = { menuOpen = true }, onSearch = { controller?.openSearch() })
+                    if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
+                    val failure = error
+                    if (failure != null) {
+                        ErrorBanner("${Str.loadFailed.get(lang)}: $failure")
+                    } else if (info == null) {
+                        LoadingPill(Str.loading.get(lang))
                     }
-                } else {
-                    TopBar(lang, info?.name?.get(lang).orEmpty(), onMenu = openMenu, onSearch = { controller?.openSearch() })
                 }
-                if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
-                error?.let {
-                    Text(
-                        "${Str.loadFailed.get(lang)}: $it",
-                        style = SnText.caption,
-                        color = SnColor.dangerInk,
-                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(SnRadius.md)).background(SnColor.dangerSoft).padding(SnSpace.s3),
+                Row(verticalAlignment = Alignment.Top) {
+                    Box(Modifier.weight(1f).padding(end = SnSpace.s2)) {
+                        state.toast?.let { ToastPill(it, lang, onDone = { id -> controller?.consumeToast(id) }) }
+                    }
+                    if (info != null && phase !is Phase.Search) {
+                        val in3d = frame?.viewMode == MapFrame.VIEW_OBLIQUE_3D
+                        MapControls(
+                            floors = info.floors,
+                            activeFloor = frame?.activeFloor ?: 0,
+                            routeFloors = routeFloors,
+                            is3D = in3d,
+                            showRecenter = nav != null && !nav.following && !nav.arrived,
+                            lang = lang,
+                            onFloor = { controller?.setFloor(it) },
+                            onMode = { controller?.setMapMode(!in3d) },
+                            onRecenter = { controller?.setFollowing(true) },
+                            // Framing keeps routes clear of the floor rail.
+                            modifier = Modifier.onGloballyPositioned { insets.controlsLeft = it.positionInRoot().x },
+                        )
+                        DisposableEffect(insets) { onDispose { insets.controlsLeft = null } }
+                    }
+                }
+            }
+
+            StationSheet(SheetKind.of(phase), sheet, lang) {
+                when (phase) {
+                    Phase.Browse -> BrowseContent(info, state.here?.floorShortName, lang)
+                    is Phase.Search -> SearchContent(
+                        phase,
+                        lang,
+                        floorName,
+                        onQuery = { controller?.setQuery(it) },
+                        onPick = { controller?.selectPoi(it.poiId) },
+                        onCancel = { controller?.back() },
+                    )
+                    is Phase.Detail -> DetailContent(
+                        phase.poi,
+                        floorName(phase.poi.levelId),
+                        lang,
+                        onClose = { controller?.back() },
+                        onDirections = { controller?.directions(phase.poi) },
+                        onStartHere = { controller?.startFromHere(phase.poi) },
+                    )
+                    is Phase.Preview -> PreviewContent(
+                        phase,
+                        floorName,
+                        lang,
+                        onClose = { controller?.back() },
+                        onProfile = { controller?.setProfile(it) },
+                        onStart = { controller?.startNav() },
+                    )
+                    is Phase.Navigating -> NavHud(
+                        phase,
+                        System.currentTimeMillis(),
+                        lang,
+                        onOverview = { following -> controller?.setFollowing(following) },
+                        onEnd = { controller?.endNav() },
                     )
                 }
             }
 
-            if (info != null && phase !is Phase.Search) {
-                Column(
-                    Modifier.align(Alignment.TopEnd).padding(top = with(density) { topPx.toDp() }, end = SnSpace.s3),
-                    verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
-                    horizontalAlignment = Alignment.End,
-                ) {
-                    FloorRail(info.floors, frame?.activeFloor ?: 0, routeFloors, lang, onFloor = { controller?.setFloor(it) })
-                    val in3d = frame?.viewMode == MapFrame.VIEW_OBLIQUE_3D
-                    MapControl(if (in3d) "2D" else "3D", (if (in3d) Str.view2d else Str.view3d).get(lang), onClick = { controller?.setMapMode(!in3d) })
-                    if (nav != null && !nav.following && !nav.arrived) {
-                        MapControl("◎", Str.recenter.get(lang), onClick = { controller?.setFollowing(true) })
-                    }
-                }
-            }
-
-            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                ToastPill(state.toast, lang, onDone = { controller?.consumeToast(it) }, modifier = Modifier.padding(bottom = SnSpace.s2))
-                Box(Modifier.fillMaxWidth().onSizeChanged { bottomPx = it.height }) {
-                    when (phase) {
-                        Phase.Browse, is Phase.Search -> BrowseSheet(info, state.here?.floorShortName, lang)
-                        is Phase.Detail -> DetailSheet(
-                            phase.poi,
-                            floorName(phase.poi.levelId),
-                            lang,
-                            onClose = { controller?.back() },
-                            onDirections = { controller?.directions(phase.poi) },
-                            onStartHere = { controller?.startFromHere(phase.poi) },
-                        )
-                        is Phase.Preview -> PreviewSheet(
-                            phase,
-                            floorName,
-                            lang,
-                            onClose = { controller?.back() },
-                            onProfile = { controller?.setProfile(it) },
-                            onStart = { controller?.startNav() },
-                        )
-                        is Phase.Navigating -> NavHud(
-                            phase,
-                            System.currentTimeMillis(),
-                            lang,
-                            onOverview = { following -> controller?.setFollowing(following) },
-                            onEnd = { controller?.endNav() },
-                        )
-                    }
-                }
-            }
-
-            if (phase is Phase.Search) {
-                SearchPanel(
-                    phase,
-                    lang,
-                    floorName,
-                    onQuery = { controller?.setQuery(it) },
-                    onPick = { controller?.selectPoi(it.poiId) },
-                    onClose = { controller?.back() },
+            if (menuOpen) {
+                MenuSheet(
+                    state = state,
+                    packages = packages,
+                    current = current,
+                    abiVersion = vm.abiVersion,
+                    onClose = { menuOpen = false },
+                    onPackage = vm::open,
+                    onLang = vm::setLang,
+                    onAutoWalk = { controller?.setAutoWalk(it) },
+                    onSpeed = { controller?.setSpeed(it) },
+                    onPlaying = { controller?.setPlaying(it) },
+                    onTeleport = { controller?.armTeleport() },
+                    onResetHome = { controller?.resetHome() },
                 )
             }
         }
+    }
+}
+
+/**
+ * Where the floating chrome ends, how tall the sheet is and where the floor rail starts, in pixels of the
+ * window; the map frames into what is between. The same limits as the iOS shell's `MapHost.currentViewport`.
+ */
+private class MapInsets(private val host: MapHost) {
+    var density = 1f
+        set(value) { field = value; apply() }
+    var size = IntSize.Zero
+        set(value) { field = value; apply() }
+    var chromeBottom = 0f
+        set(value) { field = value; apply() }
+    var sheetHeight = 0f
+        set(value) { field = value; apply() }
+    /** Null while no controls are on show. */
+    var controlsLeft: Float? = null
+        set(value) { field = value; apply() }
+
+    private fun apply() {
+        val width = size.width.toFloat()
+        val height = size.height.toFloat()
+        if (width < 1 || height < 1) return
+        // The sheet's real height, but at most MAX_BOTTOM of the view, and never so much with the chrome that no map is left to frame into.
+        val bottom = min(max(0f, sheetHeight), height * MAX_BOTTOM)
+        val top = max(0f, minOf(chromeBottom, height / 2, height * (1 - MIN_FRAMED_HEIGHT) - bottom))
+        val right = controlsLeft?.let { min(max(0f, width - it), width * (1 - MIN_FRAMED_WIDTH)) } ?: 0f
+        host.setPadding(top / density, right / density, bottom / density, 0f)
+    }
+
+    private companion object {
+        /** The most of the view's height the sheet may pad off; a taller sheet hides the rest of the map anyway. */
+        const val MAX_BOTTOM = 0.7f
+        /** The least of the view, as fractions of width and height, left to frame into after padding. */
+        const val MIN_FRAMED_WIDTH = 0.5f
+        const val MIN_FRAMED_HEIGHT = 0.25f
     }
 }

@@ -67,6 +67,24 @@ class StationControllerTest {
     }
 
     @Test
+    fun a_viewport_change_during_a_preview_frames_the_route_again() {
+        // Outside a preview a new size leaves the view alone.
+        val idle = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(idle, map.calls.size)
+        controller.directions(cafe)
+        val before = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(listOf("map.frame_route"), map.calls.drop(before).map { it.first })
+        // A refused request has no route to frame.
+        session.stepFreeRefused = true
+        controller.setProfile(RouteProfile.StepFree)
+        val refused = map.calls.size
+        controller.onViewportChanged()
+        assertEquals(refused, map.calls.size)
+    }
+
+    @Test
     fun navigation_walks_follows_heading_up_and_ends_cleanly() {
         controller.directions(cafe)
         controller.startNav()
