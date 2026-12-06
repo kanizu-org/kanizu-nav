@@ -259,7 +259,8 @@ impl Job<'_> {
 
     /// Roughly what decoding the job holds at its peak, in GLB bytes.
     fn weight(&self, pkg: &LoadedPackage) -> usize {
-        let glb = |path: &str| pkg.glb(path).map_or(0, |glb| glb.bytes.len());
+        // The entry's size, from the index: nothing is read (or, out of a source, copied).
+        let glb = |path: &str| pkg.archive().get(path).map_or(0, |entry| entry.compressed_size as usize);
         match *self {
             Self::Floor(path) | Self::Context(path) => glb(path),
             // Synthesis builds about as much as a large floor decodes to.

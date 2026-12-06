@@ -5,8 +5,10 @@
 //! ```text
 //! cargo run --release -p knz-render --example knz_load_probe -- [--memory] [--no-gpu] [label=]<package.knznav>
 //!
-//!   --memory   the browser's way: the archive read into memory (counted as
-//!              the browser build counts it), decoded on one thread
+//!   --memory   the browser's way: the archive held outside the measured heap
+//!              (as a page holds it in a JavaScript array) and read through an
+//!              `ArchiveSource`, each entry copied in as it is read; decoded on
+//!              one thread
 //!   --no-gpu   stop after the scene decode
 //! ```
 //!
@@ -24,7 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use knz_core::package::Verify;
+use knz_core::package::{ArchiveSource, Verify};
 use knz_core::{LoadedPackage, OpenOptions};
 use knz_render::{Gpu, GpuOptions, Renderer, RendererOptions};
 use knz_scene::{SceneAssets, SceneOptions};
@@ -132,6 +134,19 @@ fn rss() -> String {
     }
 }
 
+/// The archive where a browser keeps it: outside the wasm heap, copied in a range at a time.
+struct Outside(Arc<[u8]>);
+
+impl ArchiveSource for Outside {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        Ok(self.0[offset as usize..offset as usize + len].to_vec())
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let (mut memory, mut gpu_pass, mut target) = (false, true, None);
     for arg in std::env::args().skip(1) {
@@ -148,15 +163,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let path = Path::new(&path);
     let file_mib = std::fs::metadata(path)?.len() as f64 / MIB;
-    println!("{label}: {file_mib:.1} MiB archive, {}", if memory { "in memory, serial" } else { "memory-mapped, parallel" });
+    println!("{label}: {file_mib:.1} MiB archive, {}", if memory { "held outside the heap, read through a source, serial" } else { "memory-mapped, parallel" });
 
     // Warm the page cache, then time both verification modes.
     drop(LoadedPackage::open_mmap(path, &OpenOptions { verify: Verify::None, ..OpenOptions::default() })?);
+    // Read before anything is measured: in the browser these bytes are JavaScript's.
+    let outside: Option<Arc<[u8]>> = if memory { Some(std::fs::read(path)?.into()) } else { None };
     let open = |verify: Verify| -> Result<(LoadedPackage, f64), Box<dyn Error>> {
         let options = OpenOptions { verify, ..OpenOptions::default() };
-        let (package, ms) = if memory {
-            let bytes = std::fs::read(path)?;
-            timed(|| LoadedPackage::from_vec(bytes, &options))
+        let (package, ms) = if let Some(bytes) = &outside {
+            timed(|| LoadedPackage::from_source(Outside(bytes.clone()), &options))
         } else {
             timed(|| LoadedPackage::open_mmap(path, &options))
         };

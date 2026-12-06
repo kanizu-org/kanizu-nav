@@ -451,7 +451,7 @@ setInterval(() => {
     `adapter     ${harness.gpu ?? "—"}`,
     `frame cpu   p50 ${ms(percentile(cpu, 50))}  p95 ${ms(percentile(cpu, 95))}`,
     `frame gap   p50 ${ms(percentile(intervals, 50))}  p95 ${ms(percentile(intervals, 95))}`,
-    `wasm memory ${harness.memory ? mib(harness.memory.buffer.byteLength) : "—"}`,
+    `wasm memory ${harness.memory ? mib(harness.memory.buffer.byteLength) : "—"}${t.fileBytes !== undefined ? `  (the ${mib(t.fileBytes)} archive is held in JavaScript)` : ""}`,
     `canvas      ${harness.canvas ? `${harness.canvas.width}×${harness.canvas.height} @${devicePixelRatio}x` : "—"}`,
   ];
   if (t.recoveries) lines.push(`recovered   ${t.recoveries}× (last ${ms(t.lastRecoveryMs)})`);

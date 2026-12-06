@@ -4,7 +4,8 @@
 # one-tap detour, the step-free refusal, zero-copy mesh ranges and a staged
 # package swap. Then builds the map module (feature `wasm-map`, both browser
 # backends) and drives a map with no surface over the synthetic interchange:
-# the chunked package builder, frame and label records in wasm memory, pick,
+# the chunked package builder (the archive kept in JavaScript, out of wasm
+# memory), frame and label records in wasm memory, pick,
 # view calls, gestures and a session's route. A panic inside the core would
 # surface as a WebAssembly RuntimeError; any of those fails the run. Drawing
 # is `browser-smoke.sh`'s.
@@ -110,7 +111,6 @@ for (const path of meshes) {
   const [byteOffset, byteLen, aligned64] = pkg.glbRange(path);
   assert.equal(aligned64, 1);
   assert.equal(byteOffset % 64, 0);
-  assert.equal(byteLen, pkg.glbLen(path));
   const view = new Uint8Array(archive.buffer, archive.byteOffset + byteOffset, byteLen);
   assert.equal(Buffer.from(view.subarray(0, 4)).toString("latin1"), "glTF");
   assert.equal(Buffer.compare(view, pkg.glbCopy(path)), 0, `${path}: the range and the core's bytes agree`);
@@ -121,6 +121,13 @@ for (const floor of info.floors) {
   }
 }
 assert.deepEqual([...pkg.floorGlbRange("level-1f")], [...pkg.floorGlbRange("level-1f-annex")], "one mesh per storey");
+// The package keeps the array it was given and reads a mesh from it when asked: the archive is not copied into wasm memory.
+const live = Buffer.from(archive);
+const reading = new KnzPackage(live, "index");
+const [meshAt] = reading.glbRange(meshes[0]);
+live[meshAt + 40] ^= 0xff;
+assert.equal(reading.glbCopy(meshes[0])[40], live[meshAt + 40], "the mesh is read from the page's array");
+reading.free();
 assert.equal(codeOf(() => pkg.floorGlbRange("level-9f")), "unknown_level");
 assert.equal(codeOf(() => pkg.glbRange("3d/floors/9f.glb")), "missing_entry");
 
@@ -195,7 +202,7 @@ const codeOf = (run) => {
   const memory = knzMemory();
   assert.ok(memory instanceof WebAssembly.Memory);
 
-  // The builder: chunks straight into wasm memory, adopted by the package on finish.
+  // The builder: chunks into one JavaScript array, read by the package on demand.
   const builder = new KnzPackageBuilder(archive.length);
   for (let at = 0; at < archive.length; at += 4093) builder.append(archive.subarray(at, at + 4093));
   assert.equal(builder.filled(), archive.length);
@@ -289,13 +296,19 @@ const codeOf = (run) => {
   // Attaching needs a browser: a backend this build lacks is a typed refusal.
   await assert.rejects(map.attach(undefined, "vulkan"), /^Error: unsupported_platform/);
 
+  // The builder's array is JavaScript memory: reserving 64 MiB leaves the wasm memory as it was.
+  const wasmBytes = memory.buffer.byteLength;
+  const large = new KnzPackageBuilder(64 << 20);
+  large.append(new Uint8Array(1 << 20));
+  assert.equal(memory.buffer.byteLength, wasmBytes, "the archive is not held in wasm memory");
+  large.free();
+
   // A grown memory detaches old views; the reader makes new ones.
   const before = memory.buffer;
-  const ballast = new KnzPackageBuilder(64 << 20);
+  memory.grow(1024);
   assert.notEqual(memory.buffer, before, "64 MiB more grew the memory");
   map.renderFrame(0);
   assert.ok(reader.frameOut().visibleLabels > 0);
-  ballast.free();
 
   // With a session: its route and fence reach the map without a lock.
   const session = new KnzSession(pkg);

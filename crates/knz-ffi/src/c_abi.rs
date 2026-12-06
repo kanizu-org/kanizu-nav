@@ -304,7 +304,11 @@ pub unsafe extern "C" fn knz_package_glb(package: *const KnzPackage, path: *cons
         }
         // SAFETY: forwarded from this function's contract.
         let glb = package.0.glb(unsafe { str_arg(path, "path") }?)?;
-        let slice = KnzSlice { ptr: glb.bytes.as_ptr(), len: glb.bytes.len(), file_offset: glb.file_offset, aligned: u8::from(glb.aligned) };
+        // A package opened here is mapped or owned, never read through a source: its GLBs are views that live as long as it.
+        let std::borrow::Cow::Borrowed(bytes) = glb.bytes else {
+            return Err(ApiError::new("internal", "the GLB is a copy, not a view of the archive"));
+        };
+        let slice = KnzSlice { ptr: bytes.as_ptr(), len: bytes.len(), file_offset: glb.file_offset, aligned: u8::from(glb.aligned) };
         // SAFETY: non-null, and writable per this function's contract.
         unsafe { out_slice.write(slice) };
         Ok(())

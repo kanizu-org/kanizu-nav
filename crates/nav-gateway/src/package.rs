@@ -96,7 +96,7 @@ impl StationPackage {
         PackageRef {
             sha256: self.sha256.clone(),
             content_hash: manifest.content_hash.clone(),
-            size_bytes: self.pkg.bytes().len() as u64,
+            size_bytes: self.pkg.size(),
             schema_version: format!("{}.{}", manifest.schema_version.major, manifest.schema_version.minor),
             generated_at: manifest.generated_at.clone(),
             ingested_at_ms,

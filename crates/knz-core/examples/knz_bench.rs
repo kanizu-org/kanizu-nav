@@ -181,7 +181,7 @@ fn verify_meshes(pkg: &LoadedPackage, source: &Source, report: &mut Report) {
     paths.extend(manifest.entries.context_glb.as_deref());
 
     let file = source.path.as_ref().and_then(|path| std::fs::read(path).ok());
-    let backing = pkg.bytes().as_ptr_range();
+    let backing = pkg.bytes().expect("a package opened from a file or bytes is in memory").as_ptr_range();
     let (mut total, mut aligned, mut checked) = (0u64, 0usize, 0usize);
     for (index, path) in paths.iter().enumerate() {
         let glb = match pkg.glb(path) {
@@ -197,7 +197,7 @@ fn verify_meshes(pkg: &LoadedPackage, source: &Source, report: &mut Report) {
         let header_ok = &glb.bytes[..4] == b"glTF" && glb.declared_len as usize <= glb.bytes.len();
         let file_matches = file
             .as_ref()
-            .is_none_or(|file| file.get(glb.file_offset as usize..glb.file_offset as usize + glb.bytes.len()).is_some_and(|expected| expected == glb.bytes));
+            .is_none_or(|file| file.get(glb.file_offset as usize..glb.file_offset as usize + glb.bytes.len()).is_some_and(|expected| expected == &*glb.bytes));
         if !(inside && offset_matches && header_ok && file_matches) {
             report
                 .failures

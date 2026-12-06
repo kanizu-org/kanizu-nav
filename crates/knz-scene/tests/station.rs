@@ -1090,6 +1090,33 @@ fn decoded_geometry_is_byte_for_byte_what_it_was() {
     }
 }
 
+/// An archive held outside the decoder's memory, as the browser holds it:
+/// every read is a copy.
+struct Elsewhere(Vec<u8>);
+
+impl knz_core::package::ArchiveSource for Elsewhere {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        Ok(self.0[offset as usize..offset as usize + len].to_vec())
+    }
+}
+
+#[test]
+fn a_package_read_through_a_source_decodes_to_the_same_geometry() {
+    for station in [StationOptions::v1_2(), StationOptions::legacy()] {
+        let bytes = synthetic_station(&station).build();
+        let resident = knz_core::LoadedPackage::from_slice(&bytes, &knz_core::OpenOptions::default()).unwrap();
+        let source = knz_core::LoadedPackage::from_source(Elsewhere(bytes), &knz_core::OpenOptions::default()).unwrap();
+        let serial = SceneOptions { parallel: false, ..SceneOptions::default() };
+        let (a, b) = (SceneAssets::from_package(&resident, &serial).unwrap(), SceneAssets::from_package(&source, &serial).unwrap());
+        assert_eq!(geometry_hashes(&a), geometry_hashes(&b), "{station:?}");
+        assert_eq!((a.labels.len(), &a.poi_units, &a.warnings), (b.labels.len(), &b.poi_units, &b.warnings));
+    }
+}
+
 #[test]
 fn assets_without_geometry_get_it_back_byte_for_byte_from_the_package() {
     let variants = [

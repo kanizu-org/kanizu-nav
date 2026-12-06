@@ -179,6 +179,12 @@ impl Package {
         Ok(Self::adopt(LoadedPackage::from_vec(bytes, &options(verify))?))
     }
 
+    /// Opens an archive that stays where `source` keeps it: entries are
+    /// copied in as they are read ([`LoadedPackage::from_source`]).
+    pub fn from_source(source: impl knz_core::package::ArchiveSource + 'static, verify: Verify) -> Result<Self, ApiError> {
+        Ok(Self::adopt(LoadedPackage::from_source(source, &options(verify))?))
+    }
+
     /// The package's pick index, label sources and the layout of its meshes,
     /// decoded on first use from the archive memory already mapped and
     /// shared from then on. The vertices and indices are not kept: a map
