@@ -38,7 +38,7 @@ import java.util.Locale
 class StationViewModel(app: Application) : AndroidViewModel(app) {
     val mapHost = MapHost()
 
-    private class Loaded(val entry: PackageEntry, val pkg: KnzPackage, val session: KnzSession, val map: KnzMap, val catalog: List<LabelInfo>, val controller: StationController) : AutoCloseable {
+    private class Loaded(val entry: PackageEntry, val file: File, val pkg: KnzPackage, val session: KnzSession, val map: KnzMap, val catalog: List<LabelInfo>, val controller: StationController) : AutoCloseable {
         /** Frees a set the host never took. Once installed, the host owns [map] and the rest is freed in [install]'s order. */
         override fun close() {
             map.close()
@@ -71,7 +71,11 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private var lang = if (Locale.getDefault().language == "ja") Lang.Ja else Lang.En
 
     init {
-        mapHost.onError = { _error.value = it.message }
+        mapHost.onError = {
+            _error.value = it.message
+            // The map could not draw the package: verify every byte of it on its next open.
+            loaded?.let { current -> verified.forget(current.file) }
+        }
         mapHost.onViewportChanged = { _controller.value?.onViewportChanged() }
         viewModelScope.launch {
             val entries = withContext(Dispatchers.IO) { Packages.list(getApplication()) }
@@ -115,9 +119,14 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         _controller.value = next.controller
     }
 
+    // Every byte the first time a file is opened, the index on later opens of the same file;
+    // the file is remembered only once its map was built too.
     private fun build(entry: PackageEntry): Loaded {
-        // Every byte the first time a file is opened, the index on later opens of the same file.
-        val pkg = verified.open(entry.file) { KnzPackage.open(entry.file, it) }
+        val file = Packages.openable(getApplication(), entry)
+        return verified.open(file, { KnzPackage.open(file, it) }) { pkg -> load(entry, file, pkg) }
+    }
+
+    private fun load(entry: PackageEntry, file: File, pkg: KnzPackage): Loaded {
         var session: KnzSession? = null
         var map: KnzMap? = null
         try {
@@ -131,7 +140,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 it.map = map
                 it.load(info, pois, lang)
             }
-            return Loaded(entry, pkg, session, map, catalog, controller)
+            return Loaded(entry, file, pkg, session, map, catalog, controller)
         } catch (e: Throwable) {
             map?.close()
             session?.close()
@@ -161,6 +170,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 object Packages {
     private const val FIXTURES = "fixtures"
 
+    private const val OPENED = "opened"
+
     /** The bundled synthetic fixtures first, then whatever was pushed to the app's external files folder. */
     fun list(context: Context): List<PackageEntry> {
         val bundled = installBundled(context).map { PackageEntry(it, bundled = true) }
@@ -169,7 +180,44 @@ object Packages {
             ?.sortedBy { it.name }
             ?.map { PackageEntry(it, bundled = false) }
             .orEmpty()
+        pruneCopies(context.filesDir, keep = pushed.map { it.file.name }.toSet())
         return bundled + pushed
+    }
+
+    /** The file to open for [entry]: a bundled fixture where it is, a pushed package from its [openableCopy]. */
+    fun openable(context: Context, entry: PackageEntry): File = if (entry.bundled) entry.file else openableCopy(entry.file, context.filesDir)
+
+    /**
+     * A private copy of a pushed package, under [root] (the app's own files),
+     * to open instead of the original. The external files folder can be
+     * written by adb and file managers at any time, and an open package must
+     * not change: it is memory-mapped, and read again whenever the map builds
+     * a renderer, so a rewrite in place could fault (SIGBUS). Named after the
+     * original's size and modification time: an unchanged file reuses its
+     * copy, a changed one gets a new copy and the older copies of it go (one
+     * still open stays readable through its mapping until closed). Costs one
+     * copy of each pushed package in the app's storage, and the copy's time
+     * on its first open.
+     */
+    fun openableCopy(source: File, root: File): File {
+        val dir = File(File(root, OPENED), source.name).apply { mkdirs() }
+        val target = File(dir, "${source.length()}-${source.lastModified()}.knznav")
+        if (!target.exists()) {
+            val tmp = File.createTempFile(source.name, ".tmp", dir)
+            try {
+                source.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } finally {
+                tmp.delete()
+            }
+        }
+        dir.listFiles { f -> f.extension == "knznav" && f.name != target.name }?.forEach { it.delete() }
+        return target
+    }
+
+    /** Removes the private copies of packages no longer pushed ([keep]: the names still there). */
+    fun pruneCopies(root: File, keep: Set<String>) {
+        File(root, OPENED).listFiles { f -> f.isDirectory && f.name !in keep }?.forEach { it.deleteRecursively() }
     }
 
     /**

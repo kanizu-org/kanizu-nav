@@ -77,4 +77,40 @@ final class VerifiedPackagesTests: XCTestCase {
         _ = try openedWith(b)
         XCTAssertEqual(Set(marks.keys), [b.path])
     }
+
+    func testAFileChangedDuringTheFullVerifyIsNotRemembered() throws {
+        let url = try package("a.knznav")
+        try VerifiedPackages.open(url, defaults: defaults) { _ in try Data(count: 65).write(to: url) }
+        XCTAssertNil(marks[url.path])
+        XCTAssertEqual(try openedWith(url), .full)
+        // Only the modification time: still not the bytes that were verified.
+        try VerifiedPackages.open(url, defaults: defaults) { _ in
+            let modified = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+            try FileManager.default.setAttributes([.modificationDate: modified.addingTimeInterval(-10)], ofItemAtPath: url.path)
+        }
+        XCTAssertEqual(try openedWith(url), .full)
+    }
+
+    func testAMapBuildThatFailsAfterAnIndexOpenForgetsTheFile() throws {
+        let url = try package("a.knznav")
+        _ = try openedWith(url)
+        XCTAssertThrowsError(try VerifiedPackages.open(url, defaults: defaults, { $0 }, then: { verify -> Void in throw Refused(verify: verify) })) {
+            XCTAssertEqual($0 as? Refused, Refused(verify: .index))
+        }
+        XCTAssertEqual(try openedWith(url), .full, "verified in full again")
+    }
+
+    func testAMapBuildThatFailsAfterAFullVerifyIsNotRemembered() throws {
+        let url = try package("a.knznav")
+        XCTAssertThrowsError(try VerifiedPackages.open(url, defaults: defaults, { $0 }, then: { verify -> Void in throw Refused(verify: verify) }))
+        XCTAssertNil(marks[url.path])
+    }
+
+    func testALaterFailureForgetsTheFile() throws {
+        let url = try package("a.knznav")
+        _ = try openedWith(url)
+        // An attach, or the meshes of a renderer, failed.
+        VerifiedPackages.forget(url, defaults: defaults)
+        XCTAssertEqual(try openedWith(url), .full)
+    }
 }

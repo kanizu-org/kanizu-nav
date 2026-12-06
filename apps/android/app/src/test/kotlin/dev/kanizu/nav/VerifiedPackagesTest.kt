@@ -73,4 +73,39 @@ class VerifiedPackagesTest {
         openedWith(b)
         assertEquals(setOf(b.absolutePath), marks.paths())
     }
+
+    @Test
+    fun aFileChangedDuringTheFullVerifyIsNotRemembered() {
+        val file = pkg("a.knznav")
+        verified.open(file) { file.writeBytes(ByteArray(65)) }
+        assertFalse(marks.map.containsKey(file.absolutePath))
+        assertEquals(Verify.Full, openedWith(file))
+        // Only the modification time: still not the bytes that were verified.
+        verified.open(file) { assertTrue(file.setLastModified(file.lastModified() - 10_000)) }
+        assertEquals(Verify.Full, openedWith(file))
+    }
+
+    @Test
+    fun aMapBuildThatFailsAfterAnIndexOpenForgetsTheFile() {
+        val file = pkg("a.knznav")
+        openedWith(file)
+        val failed = runCatching { verified.open(file, { it }) { check(it == Verify.Index); error("mesh does not decode") } }
+        assertEquals("mesh does not decode", failed.exceptionOrNull()?.message)
+        assertEquals("verified in full again", Verify.Full, openedWith(file))
+    }
+
+    @Test
+    fun aMapBuildThatFailsAfterAFullVerifyIsNotRemembered() {
+        val file = pkg("a.knznav")
+        assertTrue(runCatching { verified.open(file, { it }) { error("mesh does not decode") } }.isFailure)
+        assertFalse(marks.map.containsKey(file.absolutePath))
+    }
+
+    @Test
+    fun aLaterFailureForgetsTheFile() {
+        val file = pkg("a.knznav")
+        openedWith(file)
+        verified.forget(file) // an attach, or the meshes of a renderer, failed
+        assertEquals(Verify.Full, openedWith(file))
+    }
 }
