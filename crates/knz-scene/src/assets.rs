@@ -167,7 +167,8 @@ fn link_units<'a>(unit_ids: impl Iterator<Item = Option<&'a str>> + Clone, floor
 /// about two and a half times its GLB, so this holds the meshes in flight to
 /// some 30 MiB however many cores there are; a GLB over the budget runs alone.
 pub const DECODE_BUDGET_BYTES: usize = 12 << 20;
-/// Threads of the parallel path.
+/// Threads of the parallel path (native only: wasm32 decodes on its one thread).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_DECODE_WORKERS: usize = 8;
 
 /// Runs `job(i)` for every job and hands each result to `take` on the
