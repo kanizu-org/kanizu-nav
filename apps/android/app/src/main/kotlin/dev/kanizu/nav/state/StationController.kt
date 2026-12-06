@@ -22,27 +22,89 @@ import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import kotlin.math.hypot
 
 enum class RouteProfile(val wire: String, val label: L10n) {
+    Fastest("fastest", Str.fastest),
     Shortest("shortest", Str.shortest),
     StepFree("step_free", Str.stepFree),
+}
+
+/** A coordinate chosen directly on the map, in package-frame metres on a level. */
+data class PickedPoint(
+    val x: Double,
+    val y: Double,
+    val levelId: String,
+    val floorShortName: String? = null,
+)
+
+/** One end of a route: the traveller's current location, a station POI, or a map-picked point. */
+sealed interface RouteEndpoint {
+    data object CurrentLocation : RouteEndpoint
+    data class Place(val poi: Poi) : RouteEndpoint
+    data class Picked(val point: PickedPoint) : RouteEndpoint
+
+    fun label(lang: Lang, floorName: (String?) -> String = { "—" }): String = when (this) {
+        CurrentLocation -> Str.here.get(lang)
+        is Place -> poi.name.get(lang)
+        is Picked -> {
+            val floor = point.floorShortName?.takeIf { it.isNotBlank() }
+                ?: floorName(point.levelId).takeIf { it.isNotBlank() && it != "—" }
+            if (floor != null) "${Str.pickedPoint.get(lang)} · $floor" else Str.pickedPoint.get(lang)
+        }
+    }
+
+    fun l10n(floorName: (String?) -> String = { "—" }): L10n = when (this) {
+        CurrentLocation -> Str.here
+        is Place -> poi.name
+        is Picked -> L10n(label(Lang.Ja, floorName), label(Lang.En, floorName))
+    }
+
+    fun isSamePlaceAs(other: RouteEndpoint): Boolean = when {
+        this is CurrentLocation && other is CurrentLocation -> true
+        this is Place && other is Place -> poi.poiId == other.poi.poiId
+        this is Picked && other is Picked ->
+            point.levelId == other.point.levelId && hypot(point.x - other.point.x, point.y - other.point.y) < 0.5
+        else -> false
+    }
+}
+
+enum class RouteEndpointSlot { Origin, Destination }
+
+sealed interface SearchPurpose {
+    data object Browse : SearchPurpose
+    data class PickEndpoint(val slot: RouteEndpointSlot, val returnTo: Phase.Preview) : SearchPurpose
 }
 
 /** Where the traveller is in the app's flow; each phase owns the bottom sheet. */
 sealed interface Phase {
     data object Browse : Phase
 
-    data class Search(val query: String, val results: List<Poi>) : Phase
+    data class Search(
+        val query: String,
+        val results: List<Poi>,
+        val purpose: SearchPurpose = SearchPurpose.Browse,
+    ) : Phase
 
     data class Detail(val poi: Poi) : Phase
 
-    /** Both profiles planned as previews; [profile]'s is the session's active route, drawn on the map. */
-    data class Preview(val destination: Poi, val profile: RouteProfile, val options: Map<RouteProfile, RoutePlan>) : Phase {
-        val selected: RoutePlan? get() = options[profile]
+    /** All profiles planned as previews; [profile]'s is the session's active route, drawn on the map. */
+    data class Preview(
+        val origin: RouteEndpoint,
+        val destination: RouteEndpoint,
+        val profile: RouteProfile,
+        val preferIndoor: Boolean = false,
+        val options: Map<RouteProfile, RoutePlan> = emptyMap(),
+    ) : Phase {
+        val sameEndpoints: Boolean get() = origin.isSamePlaceAs(destination)
+        val selected: RoutePlan? get() = if (sameEndpoints) null else options[profile]
     }
 
+    /** Choosing an origin or destination by positioning the map under a fixed centre pin. */
+    data class PickOnMap(val slot: RouteEndpointSlot, val returnTo: Preview) : Phase
+
     data class Navigating(
-        val destination: Poi,
+        val destination: RouteEndpoint,
         val profile: RouteProfile,
         val plan: RoutePlan,
         val walk: DemoWalk,
@@ -63,12 +125,15 @@ data class UiState(
     val here: Estimate? = null,
     /** The POI the demo traveller starts from until moved. */
     val homePoiId: String? = null,
+    val preferIndoor: Boolean = false,
     val autoWalk: Boolean = true,
     val walkSpeed: Float = 1f,
     /** The next map tap moves the traveller instead of selecting. */
     val teleportArmed: Boolean = false,
     val toast: Toast? = null,
-)
+) {
+    val canUseCurrentLocation: Boolean get() = here != null || homePoiId != null
+}
 
 data class Toast(val id: Int, val text: L10n)
 
@@ -107,7 +172,15 @@ class StationController(
     fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
         val visible = pois.filter { !it.hidden }
         val home = visible.firstOrNull { it.category == "exit" } ?: visible.firstOrNull()
-        _state.value = UiState(lang = lang, station = info, pois = visible, homePoiId = home?.poiId, autoWalk = state.value.autoWalk, walkSpeed = state.value.walkSpeed)
+        _state.value = UiState(
+            lang = lang,
+            station = info,
+            pois = visible,
+            homePoiId = home?.poiId,
+            preferIndoor = state.value.preferIndoor,
+            autoWalk = state.value.autoWalk,
+            walkSpeed = state.value.walkSpeed,
+        )
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
     }
 
@@ -122,11 +195,28 @@ class StationController(
             showStationPlan()
         }
         if (state.value.phase is Phase.Detail) clearSelection()
-        setQuery("")
+        val s = state.value
+        _state.update { it.copy(phase = Phase.Search("", s.pois.sortedBy { p -> p.name.get(s.lang) }, SearchPurpose.Browse)) }
+    }
+
+    /** Opens search to replace the origin or destination of the active route preview without dropping it. */
+    fun editEndpoint(slot: RouteEndpointSlot) {
+        val preview = state.value.phase as? Phase.Preview ?: return
+        val s = state.value
+        _state.update {
+            it.copy(
+                phase = Phase.Search(
+                    query = "",
+                    results = s.pois.sortedBy { p -> p.name.get(s.lang) },
+                    purpose = SearchPurpose.PickEndpoint(slot, preview),
+                ),
+            )
+        }
     }
 
     fun setQuery(query: String) {
         val s = state.value
+        val current = s.phase as? Phase.Search ?: return
         val results = if (query.isBlank()) {
             s.pois.sortedBy { it.name.get(s.lang) }
         } else {
@@ -137,11 +227,17 @@ class StationController(
             }
             runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }.getOrDefault(emptyList())
         }
-        _state.update { it.copy(phase = Phase.Search(query, results)) }
+        _state.update { it.copy(phase = Phase.Search(query, results, current.purpose)) }
     }
 
     fun selectPoi(poiId: String) {
-        val poi = state.value.pois.firstOrNull { it.poiId == poiId } ?: return
+        val s = state.value
+        val poi = s.pois.firstOrNull { it.poiId == poiId } ?: return
+        val pickPurpose = (s.phase as? Phase.Search)?.purpose as? SearchPurpose.PickEndpoint
+        if (pickPurpose != null) {
+            applyEndpoint(pickPurpose.returnTo, pickPurpose.slot, RouteEndpoint.Place(poi))
+            return
+        }
         mapCall("map.focus_poi", buildJsonObject {
             put("poi_id", poiId)
             put("select", true)
@@ -149,10 +245,70 @@ class StationController(
         _state.update { it.copy(phase = Phase.Detail(poi)) }
     }
 
+    /** Fills the endpoint being edited with the traveller's current location (swapping cleanly if already on the other end). */
+    fun selectCurrentLocationForEndpoint() {
+        val s = state.value
+        val purpose = (s.phase as? Phase.Search)?.purpose as? SearchPurpose.PickEndpoint ?: return
+        if (!s.canUseCurrentLocation) return
+        val preview = purpose.returnTo
+        val next = when {
+            purpose.slot == RouteEndpointSlot.Origin &&
+                preview.destination is RouteEndpoint.CurrentLocation &&
+                preview.origin !is RouteEndpoint.CurrentLocation ->
+                preview.copy(origin = RouteEndpoint.CurrentLocation, destination = preview.origin)
+            purpose.slot == RouteEndpointSlot.Destination &&
+                preview.origin is RouteEndpoint.CurrentLocation &&
+                preview.destination !is RouteEndpoint.CurrentLocation ->
+                preview.copy(origin = preview.destination, destination = RouteEndpoint.CurrentLocation)
+            purpose.slot == RouteEndpointSlot.Origin ->
+                preview.copy(origin = RouteEndpoint.CurrentLocation)
+            else ->
+                preview.copy(destination = RouteEndpoint.CurrentLocation)
+        }
+        replanPreview(next)
+    }
+
+    /** Enters map-pick mode for the endpoint currently being chosen. */
+    fun beginMapPick() {
+        val purpose = (state.value.phase as? Phase.Search)?.purpose as? SearchPurpose.PickEndpoint ?: return
+        _state.update { it.copy(phase = Phase.PickOnMap(purpose.slot, purpose.returnTo)) }
+    }
+
+    /** Resolves the fixed centre-pin coordinate in points via `map.pick` and applies it to the edited endpoint. */
+    fun confirmMapPick(xPt: Float, yPt: Float) {
+        val s = state.value
+        val pickPhase = s.phase as? Phase.PickOnMap ?: return
+        val pick = mapCall("map.pick", buildJsonObject {
+            put("x_pt", xPt)
+            put("y_pt", yPt)
+            put("select", false)
+        })?.let { runCatching { decode<PickResult>(it) }.getOrNull() }
+        val hit = pick?.hit
+        if (hit == null) {
+            toast(Str.pickOffMapToast)
+            return
+        }
+        val endpoint: RouteEndpoint? = hit.poiId?.let { id -> s.pois.firstOrNull { it.poiId == id } }?.let { RouteEndpoint.Place(it) }
+            ?: run {
+                if (hit.enu.size < 2) return@run null
+                val levelId = hit.levelId ?: s.station?.floors?.getOrNull(hit.floor)?.canonicalLevelId ?: return@run null
+                val floorShort = s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName?.takeIf { it.isNotBlank() }
+                    ?: s.station?.floors?.getOrNull(hit.floor)?.shortName?.takeIf { it.isNotBlank() }
+                RouteEndpoint.Picked(PickedPoint(hit.enu[0], hit.enu[1], levelId, floorShort))
+            }
+        if (endpoint == null) {
+            toast(Str.pickOffMapToast)
+            return
+        }
+        applyEndpoint(pickPhase.returnTo, pickPhase.slot, endpoint)
+    }
+
     /** A tap on the map, in points. */
     fun onMapTap(xPt: Float, yPt: Float) {
         val s = state.value
-        if (s.phase is Phase.Navigating || s.phase is Phase.Preview) return
+        if (s.phase is Phase.Navigating || s.phase is Phase.Preview || s.phase is Phase.PickOnMap ||
+            (s.phase as? Phase.Search)?.purpose is SearchPurpose.PickEndpoint
+        ) return
         val pick = mapCall("map.pick", buildJsonObject {
             put("x_pt", xPt)
             put("y_pt", yPt)
@@ -185,7 +341,11 @@ class StationController(
         val s = state.value
         when (val phase = s.phase) {
             Phase.Browse -> if (s.teleportArmed) _state.update { it.copy(teleportArmed = false) } else return false
-            is Phase.Search -> _state.update { it.copy(phase = Phase.Browse) }
+            is Phase.Search -> when (val purpose = phase.purpose) {
+                SearchPurpose.Browse -> _state.update { it.copy(phase = Phase.Browse) }
+                is SearchPurpose.PickEndpoint -> _state.update { it.copy(phase = purpose.returnTo) }
+            }
+            is Phase.PickOnMap -> _state.update { it.copy(phase = phase.returnTo) }
             is Phase.Detail -> {
                 // The place is closed: its label and its room are no longer picked out.
                 clearSelection()
@@ -194,11 +354,16 @@ class StationController(
             is Phase.Preview -> {
                 clearRoute()
                 showStationPlan()
-                mapCall("map.focus_poi", buildJsonObject {
-                    put("poi_id", phase.destination.poiId)
-                    put("select", true)
-                })
-                _state.update { it.copy(phase = Phase.Detail(phase.destination)) }
+                val dest = phase.destination as? RouteEndpoint.Place
+                if (dest != null) {
+                    mapCall("map.focus_poi", buildJsonObject {
+                        put("poi_id", dest.poi.poiId)
+                        put("select", true)
+                    })
+                    _state.update { it.copy(phase = Phase.Detail(dest.poi)) }
+                } else {
+                    _state.update { it.copy(phase = Phase.Browse) }
+                }
             }
             is Phase.Navigating -> endNav()
         }
@@ -207,28 +372,73 @@ class StationController(
 
     // ── Route preview ────────────────────────────────────────────────────
 
-    fun directions(destination: Poi, profile: RouteProfile = RouteProfile.Shortest) {
-        // Both options as previews (no guidance) for the profile switcher, then the chosen one as the active route.
-        val options = RouteProfile.entries.associateWith { plan(destination, it, guidance = false) }.filterValues { it != null }.mapValues { it.value!! }
-        _state.update { it.copy(phase = Phase.Preview(destination, profile, options)) }
-        showProfile(profile)
+    fun directions(destination: Poi, profile: RouteProfile = RouteProfile.Fastest) {
+        replanPreview(
+            Phase.Preview(
+                origin = RouteEndpoint.CurrentLocation,
+                destination = RouteEndpoint.Place(destination),
+                profile = profile,
+                preferIndoor = state.value.preferIndoor,
+            ),
+        )
     }
 
     fun setProfile(profile: RouteProfile) {
         val phase = state.value.phase as? Phase.Preview ?: return
-        _state.update { it.copy(phase = phase.copy(profile = profile)) }
-        showProfile(profile)
+        val updated = phase.copy(profile = profile)
+        _state.update { it.copy(phase = updated) }
+        if (!updated.sameEndpoints) showProfile(profile)
+    }
+
+    fun setPreferIndoor(preferIndoor: Boolean) {
+        _state.update { it.copy(preferIndoor = preferIndoor) }
+        val phase = state.value.phase as? Phase.Preview ?: return
+        replanPreview(phase.copy(preferIndoor = preferIndoor))
+    }
+
+    fun swapEndpoints() {
+        val phase = state.value.phase as? Phase.Preview ?: return
+        replanPreview(phase.copy(origin = phase.destination, destination = phase.origin))
+    }
+
+    private fun applyEndpoint(preview: Phase.Preview, slot: RouteEndpointSlot, endpoint: RouteEndpoint) {
+        val next = when (slot) {
+            RouteEndpointSlot.Origin -> preview.copy(origin = endpoint)
+            RouteEndpointSlot.Destination -> preview.copy(destination = endpoint)
+        }
+        replanPreview(next)
+    }
+
+    private fun replanPreview(preview: Phase.Preview) {
+        if (preview.sameEndpoints) {
+            clearRoute()
+            _state.update { it.copy(phase = preview.copy(options = emptyMap())) }
+            return
+        }
+        // All profiles as previews (no guidance) for the profile switcher, then the chosen one as the active route.
+        val options = RouteProfile.entries
+            .associateWith { plan(preview.origin, preview.destination, it, preview.preferIndoor, guidance = false) }
+            .filterValues { it != null }
+            .mapValues { it.value!! }
+        _state.update { it.copy(phase = preview.copy(options = options)) }
+        showProfile(preview.profile)
     }
 
     private fun showProfile(profile: RouteProfile) {
         val phase = state.value.phase as? Phase.Preview ?: return
+        if (phase.sameEndpoints) return
         // A refused step-free request ends the active route: the map shows no ribbon, never a stepped one.
-        val active = plan(phase.destination, profile, guidance = true)
-        if (active != null) {
+        val active = plan(phase.origin, phase.destination, profile, phase.preferIndoor, guidance = true)
+        if (active != null && (!active.isRoute || active.guidance != null)) {
             _state.update { s -> s.copy(phase = phase.copy(options = phase.options + (profile to active))) }
+        } else {
+            clearRoute()
+            if (profile in phase.options) {
+                _state.update { s -> s.copy(phase = phase.copy(options = phase.options - profile)) }
+            }
         }
         previewMoved = false
-        if (active?.isRoute == true) {
+        if (active?.isRoute == true && active.guidance != null) {
             mapCall("map.set_mode", buildJsonObject { put("mode", "oblique_3d") })
             mapCall("map.frame_route", null)
         }
@@ -244,27 +454,59 @@ class StationController(
         if ((state.value.phase as? Phase.Preview)?.selected?.isRoute == true) mapCall("map.frame_route", null)
     }
 
-    private fun plan(destination: Poi, profile: RouteProfile, guidance: Boolean): RoutePlan? {
+    private fun plan(
+        origin: RouteEndpoint,
+        destination: RouteEndpoint,
+        profile: RouteProfile,
+        preferIndoor: Boolean,
+        guidance: Boolean,
+    ): RoutePlan? {
         val s = state.value
+        val floorName = { levelId: String? -> s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—" }
         val payload = buildJsonObject {
-            putJsonObject("from") { origin(s) }
-            putJsonObject("to") { put("poi_id", destination.poiId) }
+            putJsonObject("from") { endpoint(origin, s) }
+            putJsonObject("to") { endpoint(destination, s) }
             put("profile", profile.wire)
+            put("prefer_indoor", preferIndoor)
             put("now_unix_ms", now())
             put("guidance", guidance)
+            if (guidance) {
+                val originLabel = origin.l10n(floorName)
+                val destLabel = destination.l10n(floorName)
+                putJsonObject("labels") {
+                    putJsonObject("origin") {
+                        put("ja", originLabel.ja)
+                        put("en", originLabel.en)
+                    }
+                    putJsonObject("destination") {
+                        put("ja", destLabel.ja)
+                        put("en", destLabel.en)
+                    }
+                }
+            }
         }
         return runCatching { decode<RoutePlan>(mirrored("route.plan", payload)) }.getOrNull()
     }
 
-    private fun JsonObjectBuilder.origin(s: UiState) {
-        val here = s.here
-        val xyz = here?.xyz
-        if (here != null && xyz != null && xyz.size >= 2 && here.levelId != null) {
-            put("x", xyz[0])
-            put("y", xyz[1])
-            put("level_id", here.levelId)
-        } else {
-            put("poi_id", s.homePoiId ?: "")
+    private fun JsonObjectBuilder.endpoint(endpoint: RouteEndpoint, s: UiState) {
+        when (endpoint) {
+            RouteEndpoint.CurrentLocation -> {
+                val here = s.here
+                val xyz = here?.xyz
+                if (here != null && xyz != null && xyz.size >= 2 && here.levelId != null) {
+                    put("x", xyz[0])
+                    put("y", xyz[1])
+                    put("level_id", here.levelId)
+                } else {
+                    put("poi_id", s.homePoiId ?: "")
+                }
+            }
+            is RouteEndpoint.Place -> put("poi_id", endpoint.poi.poiId)
+            is RouteEndpoint.Picked -> {
+                put("x", endpoint.point.x)
+                put("y", endpoint.point.y)
+                put("level_id", endpoint.point.levelId)
+            }
         }
     }
 
@@ -273,6 +515,7 @@ class StationController(
     fun startNav() {
         val s = state.value
         val phase = s.phase as? Phase.Preview ?: return
+        if (phase.sameEndpoints) return
         val plan = phase.selected?.takeIf { it.isRoute && it.guidance != null } ?: return
         val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = s.autoWalk, speed = s.walkSpeed)
         followedLevel = null

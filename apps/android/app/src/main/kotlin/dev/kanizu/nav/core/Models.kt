@@ -95,10 +95,21 @@ data class RoutePlan(
 }
 
 @Serializable
+data class RouteSummary(
+    @SerialName("distance_m") val distanceM: Double = 0.0,
+    @SerialName("duration_s") val durationS: Double = 0.0,
+    @SerialName("level_ids") val levelIds: List<String> = emptyList(),
+    val gates: Int = 0,
+    @SerialName("outdoor_m") val outdoorM: Double = 0.0,
+    @SerialName("step_free") val stepFree: Boolean = false,
+)
+
+@Serializable
 data class Guidance(
     @SerialName("cumulative_m") val cumulativeM: List<Double> = emptyList(),
     val points: List<GuidePoint> = emptyList(),
     val steps: List<GuideStep> = emptyList(),
+    val summary: RouteSummary? = null,
 ) {
     val totalM: Double get() = cumulativeM.lastOrNull() ?: 0.0
 }

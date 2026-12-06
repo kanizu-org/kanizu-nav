@@ -1,6 +1,7 @@
 package dev.kanizu.nav.state
 
 import dev.kanizu.nav.core.JsonCaller
+import dev.kanizu.nav.core.KnzException
 import dev.kanizu.nav.core.KnzJson
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -17,7 +18,8 @@ const val GUIDANCE_JSON = """
   {"instruction":{"ja":"現在地から出発","en":"Start from your location"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
   {"instruction":{"ja":"30m進む","en":"Walk 30 m"},"maneuver":"continue","distance_m":30.0,"cumulative_m":30.0,"level_id":"level-1f"},
   {"instruction":{"ja":"右に曲がり40m進む","en":"Turn right, walk 40 m"},"maneuver":"turn","distance_m":40.0,"cumulative_m":70.0,"level_id":"level-1f"},
-  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":70.0,"level_id":"level-1f"}]}
+  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":70.0,"level_id":"level-1f"}],
+ "summary":{"distance_m":70.0,"duration_s":60.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":false}}
 """
 
 const val PACKAGE_INFO_JSON = """
@@ -51,7 +53,11 @@ fun estimateJson(x: Double, y: Double, seq: Long, level: String = "level-1f", fl
  * Answers session methods like the core does for the route above; records every call.
  * With [turnToB1f], the leg after the corner is on B1F: a trip that changes storey.
  */
-class FakeSession(var stepFreeRefused: Boolean = false, var turnToB1f: Boolean = false) : JsonCaller {
+class FakeSession(
+    var stepFreeRefused: Boolean = false,
+    var turnToB1f: Boolean = false,
+    var routePlanErrorCode: String? = null,
+) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
     private var seq = 0L
 
@@ -61,11 +67,19 @@ class FakeSession(var stepFreeRefused: Boolean = false, var turnToB1f: Boolean =
         return when (method) {
             "position.pin" -> """{"estimate":${estimateJson(0.0, 0.0, ++seq)}}"""
             "route.plan" -> {
+                routePlanErrorCode?.let { code ->
+                    throw KnzException(
+                        KnzException.ERROR,
+                        """{"code":"$code","message":"simulated $code"}""".toByteArray(),
+                    )
+                }
                 val profile = body!!["profile"]!!.jsonPrimitive.content
                 val guided = body["guidance"]?.jsonPrimitive?.content != "false"
-                // The traveller starts at the exit, so a route there has no length.
+                val fromObj = body["from"]!!.jsonObject
+                val fromAtOrigin = fromObj["poi_id"]?.jsonPrimitive?.content == "poi-exit" ||
+                    (fromObj["x"]?.jsonPrimitive?.content == "0.0" && fromObj["y"]?.jsonPrimitive?.content == "0.0")
                 val toExit = body["to"]!!.jsonObject["poi_id"]?.jsonPrimitive?.content == "poi-exit"
-                val (distance, guidance) = if (toExit) 0.0 to ZERO_LENGTH_GUIDANCE_JSON else 70.0 to GUIDANCE_JSON
+                val (distance, guidance) = if (fromAtOrigin && toExit) 0.0 to ZERO_LENGTH_GUIDANCE_JSON else 70.0 to GUIDANCE_JSON
                 when {
                     profile == "step_free" && stepFreeRefused -> """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"""
                     else -> """{"outcome":"route","distance_m":$distance,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"}${if (guided) ",\"guidance\":$guidance" else ""}}"""

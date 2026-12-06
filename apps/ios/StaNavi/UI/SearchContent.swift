@@ -4,15 +4,37 @@ import SwiftUI
 struct SearchContent: View {
     let query: String
     let results: [Poi]
+    let purpose: SearchPurpose
     let lang: Lang
     let floorName: (String?) -> String
+    let canUseCurrentLocation: Bool
+    let hereFloor: String?
     let onQuery: (String) -> Void
     let onPick: (Poi) -> Void
+    let onCurrentLocation: () -> Void
+    let onPickOnMap: () -> Void
     let onCancel: () -> Void
     @FocusState private var focused: Bool
 
+    private var endpointSlot: RouteEndpointSlot? {
+        if case .pickEndpoint(let slot, _) = purpose { return slot }
+        return nil
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
+        let showShortcuts = endpointSlot != nil && query.isBlank
+        VStack(alignment: .leading, spacing: 0) {
+            if let slot = endpointSlot {
+                let title = (slot == .origin ? Str.chooseStart : Str.chooseDestination).get(lang)
+                Text(title)
+                    .font(SnText.headline)
+                    .foregroundStyle(SnColor.ink)
+                    .padding(.horizontal, SnSpace.s4)
+                    .padding(.top, SnSpace.s4)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("search.purposeTitle")
+            }
+
             HStack(spacing: SnSpace.s2) {
                 HStack(spacing: SnSpace.s2) {
                     Image(systemName: "magnifyingglass").foregroundStyle(SnColor.ink3).accessibilityHidden(true)
@@ -33,7 +55,42 @@ struct SearchContent: View {
             }
             .padding(SnSpace.s3)
 
-            if results.isEmpty {
+            if showShortcuts {
+                VStack(alignment: .leading, spacing: 0) {
+                    if canUseCurrentLocation {
+                        ShortcutRow(
+                            systemName: "location.fill",
+                            iconBackground: SnColor.routeSoft,
+                            iconForeground: SnColor.route,
+                            title: Str.here.get(lang),
+                            subtitle: hereFloor,
+                            identifier: "search.shortcut.currentLocation",
+                            action: {
+                                focused = false
+                                onCurrentLocation()
+                            }
+                        )
+                        Divider()
+                            .padding(.leading, 34 + SnSpace.s3)
+                    }
+                    ShortcutRow(
+                        systemName: "mappin.and.ellipse",
+                        iconBackground: SnColor.brandSoft,
+                        iconForeground: SnColor.brand,
+                        title: Str.pickOnMap.get(lang),
+                        subtitle: nil,
+                        identifier: "search.shortcut.pickOnMap",
+                        action: {
+                            focused = false
+                            onPickOnMap()
+                        }
+                    )
+                }
+                .padding(.horizontal, SnSpace.s4)
+                Divider()
+            }
+
+            if results.isEmpty && !showShortcuts {
                 VStack(alignment: .leading, spacing: SnSpace.s1) {
                     Text(Str.noResults.get(lang)).font(SnText.headline).foregroundStyle(SnColor.ink)
                     Text(Str.noResultsHint.get(lang)).font(SnText.callout).foregroundStyle(SnColor.ink3)
@@ -43,25 +100,27 @@ struct SearchContent: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("search.empty")
             }
-            List(results) { poi in
-                Button { onPick(poi) } label: {
-                    HStack(spacing: SnSpace.s3) {
-                        Tag(text: floorName(poi.levelId), background: SnColor.ink, foreground: SnColor.onAccent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(poi.name.get(lang)).font(SnText.body.weight(.medium)).foregroundStyle(SnColor.ink).lineLimit(1)
-                            Text(([categoryLabel(poi.category).get(lang)] + [poi.name.other(lang)].compactMap { $0 }).joined(separator: " · "))
-                                .font(SnText.caption)
-                                .foregroundStyle(SnColor.ink3)
-                                .lineLimit(1)
+            List {
+                ForEach(results) { poi in
+                    Button { onPick(poi) } label: {
+                        HStack(spacing: SnSpace.s3) {
+                            Tag(text: floorName(poi.levelId), background: SnColor.ink, foreground: SnColor.onAccent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(poi.name.get(lang)).font(SnText.body.weight(.medium)).foregroundStyle(SnColor.ink).lineLimit(1)
+                                Text(([categoryLabel(poi.category).get(lang)] + [poi.name.other(lang)].compactMap { $0 }).joined(separator: " · "))
+                                    .font(SnText.caption)
+                                    .foregroundStyle(SnColor.ink3)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        Spacer(minLength: 0)
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityIdentifier("search.result.\(poi.poiId)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityIdentifier("search.result.\(poi.poiId)")
             }
             .listStyle(.plain)
             .scrollDismissesKeyboard(.interactively)
@@ -71,5 +130,52 @@ struct SearchContent: View {
             try? await Task.sleep(for: .milliseconds(350))
             focused = true
         }
+    }
+}
+
+private struct ShortcutRow: View {
+    let systemName: String
+    let iconBackground: Color
+    let iconForeground: Color
+    let title: String
+    let subtitle: String?
+    let identifier: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: SnSpace.s3) {
+                Image(systemName: systemName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(iconForeground)
+                    .frame(width: 34, height: 34)
+                    .background(iconBackground, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(SnText.body.weight(.medium))
+                        .foregroundStyle(SnColor.ink)
+                        .lineLimit(1)
+                    if let subtitle, !subtitle.isBlank {
+                        Text(subtitle)
+                            .font(SnText.caption)
+                            .foregroundStyle(SnColor.ink3)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SnColor.ink3)
+                    .accessibilityHidden(true)
+            }
+            .padding(.vertical, SnSpace.s2)
+            .frame(minHeight: SnSpace.hit)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier(identifier)
     }
 }

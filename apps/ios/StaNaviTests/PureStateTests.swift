@@ -71,6 +71,32 @@ final class FormatTests: XCTestCase {
         utc.timeZone = TimeZone(identifier: "UTC")!
         XCTAssertEqual(Format.arrival(nowMs: 0, remainingS: 3_725, .en, calendar: utc), "arrive 1:02")
     }
+
+    func testRouteSummaryFormatsFloorsTimeDistanceAndOptionalGates() throws {
+        let floors = ["level-1f": "1F", "level-1f-east": "1F", "level-b2f": "B2F"]
+        let floorName = { (id: String?) -> String in id.flatMap { floors[$0] } ?? "—" }
+
+        let noGates = try KnzJSON.decode(
+            RoutePlan.self,
+            #"{"outcome":"route","distance_m":180,"duration_s":180,"profile":"fastest","guidance":{"summary":{"distance_m":180,"duration_s":180,"level_ids":["level-1f","level-1f-east","level-b2f"],"gates":0,"outdoor_m":0,"step_free":false}}}"#
+        )
+        XCTAssertEqual(Format.routeSummary(noGates, floorName: floorName, .ja), "1F → B2F · 3分 · 180 m")
+        XCTAssertEqual(Format.routeSummary(noGates, floorName: floorName, .en), "1F → B2F · 3 min · 180 m")
+
+        let oneGate = try KnzJSON.decode(
+            RoutePlan.self,
+            #"{"outcome":"route","distance_m":180,"duration_s":180,"profile":"fastest","guidance":{"summary":{"distance_m":180,"duration_s":180,"level_ids":["level-1f","level-b2f"],"gates":1,"outdoor_m":0,"step_free":false}}}"#
+        )
+        XCTAssertEqual(Format.routeSummary(oneGate, floorName: floorName, .ja), "1F → B2F · 3分 · 180 m · 改札通過")
+        XCTAssertEqual(Format.routeSummary(oneGate, floorName: floorName, .en), "1F → B2F · 3 min · 180 m · 1 ticket gate")
+
+        let multiGates = try KnzJSON.decode(
+            RoutePlan.self,
+            #"{"outcome":"route","distance_m":240,"duration_s":240,"profile":"fastest","guidance":{"summary":{"distance_m":240,"duration_s":240,"level_ids":["level-1f","level-b2f"],"gates":2,"outdoor_m":0,"step_free":false}}}"#
+        )
+        XCTAssertEqual(Format.routeSummary(multiGates, floorName: floorName, .ja), "1F → B2F · 4分 · 240 m · 改札 2か所")
+        XCTAssertEqual(Format.routeSummary(multiGates, floorName: floorName, .en), "1F → B2F · 4 min · 240 m · 2 ticket gates")
+    }
 }
 
 final class CoreModelsTests: XCTestCase {

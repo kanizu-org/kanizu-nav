@@ -34,6 +34,7 @@ final class StationControllerTests: XCTestCase {
     }
 
     private var cafe: Poi { controller.state.pois.first { $0.poiId == "poi-cafe" }! }
+    private var exitPoi: Poi { controller.state.pois.first { $0.poiId == "poi-exit" }! }
     private var navigation: Navigation? { controller.state.phase.navigation }
     private var preview: RoutePreview? { controller.state.phase.preview }
 
@@ -46,18 +47,19 @@ final class StationControllerTests: XCTestCase {
         XCTAssertNotNil(s.here)
     }
 
-    func testDirectionsPreviewBothProfilesThenDrawTheChosenOne() throws {
+    func testDirectionsPreviewAllProfilesThenDrawTheChosenOne() throws {
         controller.directions(to: cafe)
         let plans = session.calls.filter { $0.method == "route.plan" }.compactMap { $0.payload }
-        // Two previews without guidance, then the chosen profile as the active route.
-        XCTAssertEqual(plans.compactMap { $0.bool("guidance") }, [false, false, true])
-        XCTAssertEqual(plans.last?.string("profile"), "shortest")
+        // All profiles without guidance, then the chosen profile as the active route.
+        XCTAssertEqual(plans.compactMap { $0.bool("guidance") }, [false, false, false, true])
+        XCTAssertEqual(plans.last?.string("profile"), "fastest")
+        XCTAssertEqual(plans.last?.bool("prefer_indoor"), false)
         // From where the traveller stands, not from a POI.
         XCTAssertEqual(plans.last?.object("from")?.string("level_id"), "level-1f")
         let phase = try XCTUnwrap(preview)
         XCTAssertEqual(phase.selected?.isRoute, true)
         XCTAssertNotNil(phase.selected?.guidance)
-        XCTAssertEqual(Set(phase.options.keys), [.shortest, .stepFree])
+        XCTAssertEqual(Set(phase.options.keys), [.fastest, .shortest, .stepFree])
         XCTAssertEqual(map.count("map.frame_route"), 1)
     }
 
@@ -312,14 +314,15 @@ final class StationControllerTests: XCTestCase {
 
     func testSearchQueriesTheCoreInTheReadingLanguage() {
         controller.setLang(.en)
+        controller.openSearch()
         controller.setQuery("caf")
         XCTAssertEqual(session.last("search.query")?.string("locale"), "en")
-        guard case .search(_, let results) = controller.state.phase else { return XCTFail("not searching") }
+        guard case .search(_, let results, _) = controller.state.phase else { return XCTFail("not searching") }
         XCTAssertEqual(results.map(\.poiId), ["poi-cafe"])
         let queries = session.count("search.query")
         controller.setQuery("")
         XCTAssertEqual(session.count("search.query"), queries, "an empty query lists every place without asking the core")
-        guard case .search(_, let all) = controller.state.phase else { return XCTFail("not searching") }
+        guard case .search(_, let all, _) = controller.state.phase else { return XCTFail("not searching") }
         XCTAssertEqual(all.map(\.poiId), ["poi-cafe", "poi-exit"])
     }
 
@@ -345,6 +348,7 @@ final class StationControllerTests: XCTestCase {
         assertRedraws("moving the start point") { controller.resetHome() }
         // A search touches neither the route nor the map: nothing to redraw.
         renders = 0
+        controller.openSearch()
         controller.setQuery("caf")
         XCTAssertEqual(renders, 0)
     }
@@ -420,5 +424,276 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(navigation?.walk.speed, DemoWalk.maxSpeed)
         controller.setSpeed(0)
         XCTAssertEqual(navigation?.walk.speed, DemoWalk.minSpeed)
+    }
+
+    func testSwapEndpointsReversesCurrentLocationAndPoiAsWellAsPoiToPoi() throws {
+        controller.directions(to: cafe)
+        controller.swapEndpoints()
+        let swapped = try XCTUnwrap(preview)
+        XCTAssertEqual(swapped.origin, .place(cafe))
+        XCTAssertEqual(swapped.destination, .currentLocation)
+        let lastPlan = try XCTUnwrap(session.last("route.plan"))
+        XCTAssertEqual(lastPlan.object("from")?.string("poi_id"), "poi-cafe")
+        XCTAssertEqual(lastPlan.object("to")?.string("level_id"), "level-1f")
+
+        // Backing out when destination is currentLocation returns cleanly to browse.
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .browse)
+
+        // POI ↔ POI swap.
+        controller.directions(to: cafe)
+        controller.editEndpoint(.origin)
+        controller.selectPoi("poi-exit")
+        let poiToPoi = try XCTUnwrap(preview)
+        XCTAssertEqual(poiToPoi.origin, .place(exitPoi))
+        XCTAssertEqual(poiToPoi.destination, .place(cafe))
+
+        controller.swapEndpoints()
+        let reversed = try XCTUnwrap(preview)
+        XCTAssertEqual(reversed.origin, .place(cafe))
+        XCTAssertEqual(reversed.destination, .place(exitPoi))
+        let reversedPlan = try XCTUnwrap(session.last("route.plan"))
+        XCTAssertEqual(reversedPlan.object("from")?.string("poi_id"), "poi-cafe")
+        XCTAssertEqual(reversedPlan.object("to")?.string("poi_id"), "poi-exit")
+    }
+
+    func testEditingFromAndToViaSearchAndCancellingPreservesPreview() throws {
+        controller.directions(to: cafe)
+        let initial = try XCTUnwrap(preview)
+
+        let clearsBefore = session.count("route.clear")
+        controller.editEndpoint(.origin)
+        guard case .search(_, _, .pickEndpoint(let slot, _)) = controller.state.phase else {
+            return XCTFail("expected endpoint search")
+        }
+        XCTAssertEqual(slot, .origin)
+        controller.setQuery("caf")
+        guard case .search(_, _, .pickEndpoint) = controller.state.phase else {
+            return XCTFail("setQuery must preserve endpoint search purpose")
+        }
+        // Stray map taps during endpoint search are ignored and do not drop out of endpoint picking.
+        let picksBeforeTap = map.count("map.pick")
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"#
+        controller.onMapTap(x: 100, y: 200)
+        XCTAssertEqual(map.count("map.pick"), picksBeforeTap)
+        guard case .search(_, _, .pickEndpoint) = controller.state.phase else {
+            return XCTFail("map tap must be ignored during endpoint search")
+        }
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(preview, initial)
+        XCTAssertEqual(session.count("route.clear"), clearsBefore)
+
+        // Pick From via search.
+        controller.editEndpoint(.origin)
+        controller.selectPoi("poi-exit")
+        let afterFrom = try XCTUnwrap(preview)
+        XCTAssertEqual(afterFrom.origin, .place(exitPoi))
+        XCTAssertEqual(afterFrom.destination, .place(cafe))
+
+        // Pick To via Current location shortcut (not on the other end).
+        controller.editEndpoint(.destination)
+        controller.selectCurrentLocationForEndpoint()
+        let afterToCurrent = try XCTUnwrap(preview)
+        XCTAssertEqual(afterToCurrent.origin, .place(exitPoi))
+        XCTAssertEqual(afterToCurrent.destination, .currentLocation)
+
+        // Selecting Current location when already on the other end swaps cleanly.
+        controller.editEndpoint(.origin)
+        controller.selectCurrentLocationForEndpoint()
+        let swappedCurrent = try XCTUnwrap(preview)
+        XCTAssertEqual(swappedCurrent.origin, .currentLocation)
+        XCTAssertEqual(swappedCurrent.destination, .place(exitPoi))
+    }
+
+    func testPickOnMapSetsFromAndToAndOffMapShowsToastWithoutClosing() throws {
+        controller.directions(to: cafe)
+        let beforePick = try XCTUnwrap(preview)
+
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        XCTAssertNotNil(controller.state.phase.mapPick)
+
+        let picksBeforeTap = map.count("map.pick")
+        controller.onMapTap(x: 50, y: 60)
+        XCTAssertEqual(map.count("map.pick"), picksBeforeTap)
+
+        map.pickJSON = #"{"hit":null}"#
+        controller.confirmMapPick(x: 180, y: 300)
+        XCTAssertNotNil(controller.state.phase.mapPick)
+        XCTAssertNotNil(controller.state.toast)
+
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(preview, beforePick)
+
+        // Confirming an on-map coordinate sets From and replans.
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        map.pickJSON = #"{"hit":{"floor":0,"level_id":"level-b1f","unit_id":null,"poi_id":null,"enu":[14.5,8.25,-6.0]}}"#
+        controller.confirmMapPick(x: 180, y: 300)
+        let afterFrom = try XCTUnwrap(preview)
+        XCTAssertEqual(afterFrom.origin, .picked(PickedPoint(x: 14.5, y: 8.25, levelId: "level-b1f", floorShortName: "B1F")))
+        let fromObj = try XCTUnwrap(session.last("route.plan")?.object("from"))
+        XCTAssertEqual(try XCTUnwrap(fromObj.double("x")), 14.5, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(fromObj.double("y")), 8.25, accuracy: 1e-9)
+        XCTAssertEqual(fromObj.string("level_id"), "level-b1f")
+
+        // Confirming a map pick for To with a POI hit resolves to that POI.
+        controller.editEndpoint(.destination)
+        controller.beginMapPick()
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-exit","enu":[0.0,0.0,0.0]}}"#
+        controller.confirmMapPick(x: 180, y: 300)
+        let afterTo = try XCTUnwrap(preview)
+        XCTAssertEqual(afterTo.destination, .place(exitPoi))
+    }
+
+    func testSetQueryOutsideSearchDoesNotClobberPickOnMap() throws {
+        controller.directions(to: cafe)
+        let beforePick = try XCTUnwrap(preview)
+
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        let pickPhase = controller.state.phase
+        XCTAssertEqual(pickPhase, .pickOnMap(slot: .origin, returnTo: beforePick))
+
+        let queriesBefore = session.count("search.query")
+        controller.setQuery("")
+        XCTAssertEqual(controller.state.phase, pickPhase, "late TextField flush must not overwrite PickOnMap")
+        controller.setQuery("cafe")
+        XCTAssertEqual(controller.state.phase, pickPhase, "late search query must not overwrite PickOnMap")
+        XCTAssertEqual(session.count("search.query"), queriesBefore, "ignored setQuery must not query the core")
+    }
+
+    func testSameOriginAndDestinationShowsCalmEmptyStateWithoutRouting() throws {
+        controller.directions(to: cafe)
+        let plansBefore = session.count("route.plan")
+        let clearsBefore = session.count("route.clear")
+
+        controller.editEndpoint(.origin)
+        controller.selectPoi("poi-cafe")
+        let samePoi = try XCTUnwrap(preview)
+        XCTAssertTrue(samePoi.sameEndpoints)
+        XCTAssertNil(samePoi.selected)
+        XCTAssertEqual(session.count("route.plan"), plansBefore)
+        XCTAssertEqual(session.count("route.clear"), clearsBefore + 1)
+        controller.startNav()
+        XCTAssertNotNil(preview, "cannot start nav when origin equals destination")
+
+        controller.swapEndpoints()
+        XCTAssertEqual(session.count("route.plan"), plansBefore)
+        XCTAssertEqual(preview?.sameEndpoints, true)
+
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[10.0,20.0,0.0]}}"#
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        controller.confirmMapPick(x: 100, y: 100)
+        let plansAfterOne = session.count("route.plan")
+        XCTAssertEqual(preview?.sameEndpoints, false)
+
+        controller.editEndpoint(.destination)
+        controller.beginMapPick()
+        controller.confirmMapPick(x: 100, y: 100)
+        XCTAssertEqual(preview?.sameEndpoints, true)
+        XCTAssertEqual(session.count("route.plan"), plansAfterOne)
+    }
+
+    func testStepFreeRefusalSurvivesSwapAndPreferIndoorToggle() throws {
+        session.stepFreeRefused = true
+        controller.directions(to: cafe)
+        controller.setProfile(.stepFree)
+        let framedBefore = map.count("map.frame_route")
+        XCTAssertEqual(preview?.selected?.outcome, "step_free_blocked_by_outage")
+
+        controller.swapEndpoints()
+        let afterSwap = try XCTUnwrap(preview)
+        XCTAssertEqual(afterSwap.profile, .stepFree)
+        XCTAssertEqual(afterSwap.selected?.outcome, "step_free_blocked_by_outage")
+        XCTAssertEqual(map.count("map.frame_route"), framedBefore, "no stepped route framed after swap")
+        controller.startNav()
+        XCTAssertNotNil(preview)
+
+        controller.setPreferIndoor(true)
+        let afterIndoor = try XCTUnwrap(preview)
+        XCTAssertEqual(afterIndoor.profile, .stepFree)
+        XCTAssertTrue(afterIndoor.preferIndoor)
+        XCTAssertEqual(afterIndoor.selected?.outcome, "step_free_blocked_by_outage")
+        XCTAssertEqual(map.count("map.frame_route"), framedBefore, "no stepped route framed after preferIndoor toggle")
+    }
+
+    func testPreferIndoorToggleAndFastestProfileArePassedInRoutePlan() throws {
+        controller.directions(to: cafe, profile: .shortest)
+        XCTAssertEqual(session.last("route.plan")?.string("profile"), "shortest")
+        XCTAssertEqual(session.last("route.plan")?.bool("prefer_indoor"), false)
+
+        controller.setProfile(.fastest)
+        XCTAssertEqual(session.last("route.plan")?.string("profile"), "fastest")
+
+        controller.setPreferIndoor(true)
+        XCTAssertEqual(preview?.preferIndoor, true)
+        let latestPlans = session.calls.filter { $0.method == "route.plan" }.suffix(4).compactMap { $0.payload }
+        XCTAssertEqual(latestPlans.count, 4)
+        XCTAssertTrue(latestPlans.allSatisfy { $0.bool("prefer_indoor") == true })
+        XCTAssertEqual(latestPlans.last?.string("profile"), "fastest")
+    }
+
+    func testFailedRoutePlanClearsStaleMapRouteAndExposesNoRouteState() throws {
+        controller.directions(to: cafe)
+        XCTAssertNotNil(preview?.selected?.guidance)
+        let clearsBefore = session.count("route.clear")
+        let framesBefore = map.count("map.frame_route")
+
+        // Editing origin to a picked point where route.plan throws no_node_nearby clears the previous route ribbon.
+        session.routePlanErrorCode = "no_node_nearby"
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[99.0,99.0,0.0]}}"#
+        controller.confirmMapPick(x: 180, y: 300)
+
+        let failed = try XCTUnwrap(preview)
+        XCTAssertEqual(failed.origin, .picked(PickedPoint(x: 99.0, y: 99.0, levelId: "level-1f", floorShortName: "1F")))
+        XCTAssertEqual(failed.destination, .place(cafe))
+        XCTAssertFalse(failed.sameEndpoints)
+        XCTAssertNil(failed.selected)
+        XCTAssertTrue(failed.options.isEmpty)
+        XCTAssertEqual(session.count("route.clear"), clearsBefore + 1, "stale route ribbon is cleared on failure")
+        XCTAssertEqual(map.count("map.frame_route"), framesBefore, "no route is framed on failure")
+        controller.startNav()
+        XCTAssertNotNil(preview, "cannot start nav when no route was found")
+
+        // Switching to a profile whose guided route.plan fails also clears stale cached option and map route.
+        session.routePlanErrorCode = nil
+        controller.directions(to: cafe)
+        let clearsAfterValid = session.count("route.clear")
+        session.routePlanErrorCode = "no_node_nearby"
+        controller.setProfile(.shortest)
+        let switchedFailed = try XCTUnwrap(preview)
+        XCTAssertNil(switchedFailed.selected)
+        XCTAssertEqual(session.count("route.clear"), clearsAfterValid + 1)
+    }
+
+    func testStartingNavigationFromNonCurrentPoiOriginWorksCleanly() throws {
+        controller.directions(to: cafe)
+        controller.editEndpoint(.origin)
+        controller.selectPoi("poi-exit")
+
+        let activePreview = try XCTUnwrap(preview)
+        XCTAssertEqual(activePreview.origin, .place(exitPoi))
+        XCTAssertEqual(activePreview.destination, .place(cafe))
+        let planCall = try XCTUnwrap(session.last("route.plan"))
+        XCTAssertEqual(planCall.object("from")?.string("poi_id"), "poi-exit")
+        XCTAssertEqual(planCall.object("to")?.string("poi_id"), "poi-cafe")
+        XCTAssertEqual(planCall.object("labels")?.object("origin")?.string("en"), "South Exit")
+        XCTAssertEqual(planCall.object("labels")?.object("destination")?.string("en"), "Cafe")
+
+        controller.startNav()
+        let nav = try XCTUnwrap(navigation)
+        XCTAssertEqual(nav.destination, .place(cafe))
+        XCTAssertTrue(nav.plan.isRoute)
+        XCTAssertEqual(nav.walk.totalM, 70, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(session.last("position.scrub")?.double("progress_m")), 0, accuracy: 1e-9)
+
+        controller.tick(1.0)
+        XCTAssertGreaterThan(try XCTUnwrap(navigation).walk.progressM, 0)
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
     }
 }
