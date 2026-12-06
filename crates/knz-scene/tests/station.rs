@@ -1032,3 +1032,60 @@ fn jitter_at_the_edge_of_a_crossing_band_never_flashes_a_tag() {
     }
     assert!(edges > 0, "the turn crosses no band");
 }
+
+/// FNV-1a over everything a backend uploads or draws with for one chunk.
+fn hash_chunk(hash: &mut u64, chunk: &knz_scene::mesh::MeshChunk) {
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            *hash = (*hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    eat(knz_scene::mesh::Vertex::as_bytes(&chunk.vertices));
+    eat(knz_scene::mesh::index_bytes(&chunk.indices));
+    for g in &chunk.groups {
+        let band = g.band.map_or([0u32; 2], |b| [b.lo_y.to_bits(), b.hi_y.to_bits()]);
+        for word in [g.layer as u32, band[0], band[1], g.start, g.count] {
+            eat(&word.to_le_bytes());
+        }
+    }
+    chunk.model.0.iter().chain(&chunk.bounds.min.to_array()).chain(&chunk.bounds.max.to_array()).for_each(|f| eat(&f.to_bits().to_le_bytes()));
+}
+
+/// One hash per storey (its floor GLB, then its context tracks) and one for the circulation.
+fn geometry_hashes(assets: &SceneAssets) -> Vec<String> {
+    let hash_of = |meshes: &mut dyn Iterator<Item = u32>| {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        meshes.for_each(|m| hash_chunk(&mut hash, &assets.meshes[m as usize]));
+        format!("{hash:016x}")
+    };
+    let mut out: Vec<String> = assets.floors.iter().map(|f| hash_of(&mut f.meshes.clone().chain(f.context.iter().copied()))).collect();
+    out.push(hash_of(&mut assets.circulation.clone()));
+    out
+}
+
+#[test]
+fn decoded_geometry_is_byte_for_byte_what_it_was() {
+    // Taken before the decoder learnt to write meshopt output straight into the
+    // chunks: any change here changes what every backend draws.
+    let cases: [(&str, StationOptions, [&str; 5]); 4] = [
+        ("v1.2 meshopt", StationOptions::v1_2(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "3cee688cc9c65b7f"]),
+        (
+            "v1.2 plain",
+            StationOptions { meshopt: false, ..StationOptions::v1_2() },
+            ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "3cee688cc9c65b7f"],
+        ),
+        ("legacy", StationOptions::legacy(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "7cd124a42404b293"]),
+        (
+            "float",
+            StationOptions { encoding: GlbEncoding::Float, ..StationOptions::legacy() },
+            ["7d1896d0c29fe39a", "d81de3a108350ba7", "33d8720121f7c5ae", "037dd589a7c77826", "0fdc8bb22806bedd"],
+        ),
+    ];
+    let mut report = String::new();
+    for (name, options, _) in &cases {
+        report.push_str(&format!("{name}: {:?}\n", geometry_hashes(&assets(options))));
+    }
+    for (name, options, expected) in &cases {
+        assert_eq!(geometry_hashes(&assets(options)), expected, "{name}\n{report}");
+    }
+}
