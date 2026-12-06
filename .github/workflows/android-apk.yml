@@ -1,0 +1,146 @@
+# An installable Android APK (debug-signed, arm64-v8a) with the real native
+# libraries and the synthetic fixtures, for side-loading onto a phone from any
+# PC: `adb install -r KanizuNav-arm64.apk`, or copy it over and tap it.
+#
+# ci.yml compiles Kotlin with `-x knzNative`; this job runs the whole Gradle
+# build, including apps/android/scripts/build-native.sh (cargo-ndk for
+# libknz_ffi.so, the NDK's clang for libknz_jni.so, and the fixtures).
+#
+# Pull requests run it only when this file or the Android build wiring changes.
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/android-apk.yml"
+      - "apps/android/app/build.gradle.kts"
+      - "apps/android/scripts/**"
+  workflow_dispatch:
+
+concurrency:
+  group: android-apk-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: Installable APK (arm64-v8a, debug-signed)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      # Pinned by apps/android/app/build.gradle.kts (ndkVersion) and build-native.sh.
+      KNZ_NDK_VERSION: "29.0.14206865"
+      KNZ_ABIS: arm64-v8a
+      CARGO_NDK_VERSION: "4.1.2"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-android-apk
+          cache-on-failure: true
+
+      - name: Install cargo-ndk
+        run: |
+          if ! cargo ndk --version 2>/dev/null | grep -q "$CARGO_NDK_VERSION"; then
+            cargo install cargo-ndk --version "$CARGO_NDK_VERSION" --locked --force
+          fi
+          cargo ndk --version
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Android NDK
+        run: |
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          [ -d "$sdk" ] || { echo "no Android SDK on the runner" >&2; exit 1; }
+          ndk="$sdk/ndk/$KNZ_NDK_VERSION"
+          echo "Preinstalled NDKs:"; ls -1 "$sdk/ndk" 2>/dev/null || true
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}  ANDROID_NDK_LATEST_HOME=${ANDROID_NDK_LATEST_HOME:-}"
+          if [ ! -d "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            sdkmanager=$(ls "$sdk"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+            [ -x "$sdkmanager" ] || { echo "no sdkmanager under $sdk/cmdline-tools" >&2; exit 1; }
+            yes | "$sdkmanager" --licenses > /dev/null || true
+            "$sdkmanager" --install "ndk;$KNZ_NDK_VERSION" > /dev/null
+          fi
+          clang="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          [ -x "$clang" ] || { echo "NDK $KNZ_NDK_VERSION has no clang at $clang" >&2; exit 1; }
+          "$clang" --version | head -1
+          # build-native.sh and cargo-ndk both read ANDROID_NDK_HOME.
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+
+      - name: Build the debug APK (with knzNative)
+        working-directory: apps/android
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Verify and rename the APK
+        run: |
+          set -euo pipefail
+          src=apps/android/app/build/outputs/apk/debug/app-debug.apk
+          [ -s "$src" ] || { echo "no APK at $src" >&2; exit 1; }
+          mkdir -p dist
+          apk=dist/KanizuNav-arm64.apk
+          cp "$src" "$apk"
+          unzip -l "$apk" > "$RUNNER_TEMP/listing.txt"
+          grep -E 'lib/|assets/fixtures/' "$RUNNER_TEMP/listing.txt" || true
+          # Uncompressed size of one entry, or 0 when it is missing.
+          entry_size() { awk -v p="$1" '$4 == p { print $1; found=1 } END { if (!found) print 0 }' "$RUNNER_TEMP/listing.txt"; }
+          fail=0
+          for entry in \
+            lib/arm64-v8a/libknz_ffi.so \
+            lib/arm64-v8a/libknz_jni.so \
+            assets/fixtures/sample-interchange.knznav \
+            assets/fixtures/sample-interchange-v1_1.knznav; do
+            size=$(entry_size "$entry")
+            if [ "$size" -gt 0 ]; then
+              echo "ok   $entry ($size bytes)"
+            else
+              echo "::error::missing or empty in the APK: $entry"
+              fail=1
+            fi
+          done
+          [ "$fail" -eq 0 ]
+          kib() { echo "$(( ($1 + 512) / 1024 )) KiB"; }
+          apk_bytes=$(stat -c%s "$apk")
+          ffi=$(entry_size lib/arm64-v8a/libknz_ffi.so)
+          jni=$(entry_size lib/arm64-v8a/libknz_jni.so)
+          fx1=$(entry_size assets/fixtures/sample-interchange.knznav)
+          fx2=$(entry_size assets/fixtures/sample-interchange-v1_1.knznav)
+          {
+            echo "## Android APK"
+            echo
+            echo "| What | Size |"
+            echo "|---|---|"
+            echo "| \`KanizuNav-arm64.apk\` (debug-signed, arm64-v8a) | $(kib "$apk_bytes") ($apk_bytes bytes) |"
+            echo "| \`lib/arm64-v8a/libknz_ffi.so\` (release, \`render\`) | $(kib "$ffi") ($ffi bytes) |"
+            echo "| \`lib/arm64-v8a/libknz_jni.so\` | $(kib "$jni") ($jni bytes) |"
+            echo "| \`assets/fixtures/sample-interchange.knznav\` (v1.2) | $(kib "$fx1") |"
+            echo "| \`assets/fixtures/sample-interchange-v1_1.knznav\` (v1.1) | $(kib "$fx2") |"
+            echo
+            echo "Install: \`adb install -r KanizuNav-arm64.apk\`, or copy it to the phone and open it (allow installs from unknown sources)."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: KanizuNav-android-apk
+          path: dist/KanizuNav-arm64.apk
+          if-no-files-found: error
+          retention-days: 30
