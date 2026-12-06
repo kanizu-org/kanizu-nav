@@ -59,6 +59,8 @@ object Str {
     )
     val noRouteHelp = L10n("駅係員がお手伝いします", "Station staff can help")
     val noRouteGeneric = L10n("この条件で通れる経路が見つかりません。", "No route satisfies this profile.")
+    val noRouteFoundTitle = L10n("経路が見つかりません", "No route found")
+    val noRouteFoundBody = L10n("別の地点または施設を選んでやり直してください。", "Choose another point or place and try again.")
     val remaining = L10n("残り", "Left")
     val end = L10n("終了", "End")
     val done = L10n("完了", "Done")

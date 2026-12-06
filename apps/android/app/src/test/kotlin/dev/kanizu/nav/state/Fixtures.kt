@@ -1,6 +1,7 @@
 package dev.kanizu.nav.state
 
 import dev.kanizu.nav.core.JsonCaller
+import dev.kanizu.nav.core.KnzException
 import dev.kanizu.nav.core.KnzJson
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -52,7 +53,11 @@ fun estimateJson(x: Double, y: Double, seq: Long, level: String = "level-1f", fl
  * Answers session methods like the core does for the route above; records every call.
  * With [turnToB1f], the leg after the corner is on B1F: a trip that changes storey.
  */
-class FakeSession(var stepFreeRefused: Boolean = false, var turnToB1f: Boolean = false) : JsonCaller {
+class FakeSession(
+    var stepFreeRefused: Boolean = false,
+    var turnToB1f: Boolean = false,
+    var routePlanErrorCode: String? = null,
+) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
     private var seq = 0L
 
@@ -62,6 +67,12 @@ class FakeSession(var stepFreeRefused: Boolean = false, var turnToB1f: Boolean =
         return when (method) {
             "position.pin" -> """{"estimate":${estimateJson(0.0, 0.0, ++seq)}}"""
             "route.plan" -> {
+                routePlanErrorCode?.let { code ->
+                    throw KnzException(
+                        KnzException.ERROR,
+                        """{"code":"$code","message":"simulated $code"}""".toByteArray(),
+                    )
+                }
                 val profile = body!!["profile"]!!.jsonPrimitive.content
                 val guided = body["guidance"]?.jsonPrimitive?.content != "false"
                 val fromObj = body["from"]!!.jsonObject

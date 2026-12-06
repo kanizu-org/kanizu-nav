@@ -442,6 +442,12 @@ class StationControllerTest {
         // Typing a query preserves the endpoint-picking purpose.
         controller.setQuery("caf")
         assertTrue((controller.state.value.phase as Phase.Search).purpose is SearchPurpose.PickEndpoint)
+        // Stray map taps during endpoint search are ignored and do not drop out of endpoint picking.
+        val picksBeforeTap = map.count("map.pick")
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"""
+        controller.onMapTap(100f, 200f)
+        assertEquals(picksBeforeTap, map.count("map.pick"))
+        assertTrue((controller.state.value.phase as Phase.Search).purpose is SearchPurpose.PickEndpoint)
         assertTrue(controller.back())
         assertEquals(initial, controller.state.value.phase)
         assertEquals(clearsBefore, session.count("route.clear"))
@@ -590,5 +596,70 @@ class StationControllerTest {
         val latestPlans = session.calls.filter { it.first == "route.plan" }.takeLast(4).map { it.second!! }
         assertTrue(latestPlans.all { it["prefer_indoor"]!!.jsonPrimitive.boolean })
         assertEquals("fastest", latestPlans.last()["profile"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun failed_route_plan_clears_stale_map_route_and_exposes_no_route_state() {
+        controller.directions(cafe)
+        assertNotNull((controller.state.value.phase as Phase.Preview).selected?.guidance)
+        val clearsBefore = session.count("route.clear")
+        val framesBefore = map.count("map.frame_route")
+
+        // Editing origin to a picked point where route.plan throws no_node_nearby clears the previous route ribbon.
+        session.routePlanErrorCode = "no_node_nearby"
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.beginMapPick()
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[99.0,99.0,0.0]}}"""
+        controller.confirmMapPick(180f, 300f)
+
+        val failed = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Picked(PickedPoint(99.0, 99.0, "level-1f", "1F")), failed.origin)
+        assertEquals(RouteEndpoint.Place(cafe), failed.destination)
+        assertFalse(failed.sameEndpoints)
+        assertNull(failed.selected)
+        assertTrue(failed.options.isEmpty())
+        assertEquals("stale route ribbon is cleared on failure", clearsBefore + 1, session.count("route.clear"))
+        assertEquals("no route is framed on failure", framesBefore, map.count("map.frame_route"))
+        controller.startNav()
+        assertTrue("cannot start nav when no route was found", controller.state.value.phase is Phase.Preview)
+
+        // Switching to a profile whose guided route.plan fails also clears stale cached option and map route.
+        session.routePlanErrorCode = null
+        controller.directions(cafe)
+        val clearsAfterValid = session.count("route.clear")
+        session.routePlanErrorCode = "no_node_nearby"
+        controller.setProfile(RouteProfile.Shortest)
+        val switchedFailed = controller.state.value.phase as Phase.Preview
+        assertNull(switchedFailed.selected)
+        assertEquals(clearsAfterValid + 1, session.count("route.clear"))
+    }
+
+    @Test
+    fun starting_navigation_from_non_current_poi_origin_works_cleanly() {
+        controller.directions(cafe)
+        controller.editEndpoint(RouteEndpointSlot.Origin)
+        controller.selectPoi("poi-exit")
+
+        val preview = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(exitPoi), preview.origin)
+        assertEquals(RouteEndpoint.Place(cafe), preview.destination)
+        val planCall = session.calls.last { it.first == "route.plan" }.second!!
+        assertEquals("poi-exit", (planCall["from"] as kotlinx.serialization.json.JsonObject)["poi_id"]!!.jsonPrimitive.content)
+        assertEquals("poi-cafe", (planCall["to"] as kotlinx.serialization.json.JsonObject)["poi_id"]!!.jsonPrimitive.content)
+        val labels = planCall["labels"] as kotlinx.serialization.json.JsonObject
+        assertEquals("South Exit", (labels["origin"] as kotlinx.serialization.json.JsonObject)["en"]!!.jsonPrimitive.content)
+        assertEquals("Cafe", (labels["destination"] as kotlinx.serialization.json.JsonObject)["en"]!!.jsonPrimitive.content)
+
+        controller.startNav()
+        val nav = controller.state.value.phase as Phase.Navigating
+        assertEquals(RouteEndpoint.Place(cafe), nav.destination)
+        assertTrue(nav.plan.isRoute)
+        assertEquals(70.0, nav.walk.totalM, 1e-9)
+        assertEquals(0.0, session.calls.last { it.first == "position.scrub" }.second!!["progress_m"]!!.jsonPrimitive.double, 1e-9)
+
+        controller.tick(1.0)
+        assertTrue((controller.state.value.phase as Phase.Navigating).walk.progressM > 0.0)
+        controller.endNav()
+        assertEquals(Phase.Browse, controller.state.value.phase)
     }
 }

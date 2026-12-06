@@ -42,8 +42,15 @@ struct StationScreen: View {
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
                     .overlay {
-                        MapPickCrosshair(slot: pickOnMap.slot)
-                            .position(x: pickCenterX, y: pickCenterY)
+                        GeometryReader { geo in
+                            let frame = geo.frame(in: .global)
+                            MapPickCrosshair(slot: pickOnMap.slot)
+                                .position(
+                                    x: pickCenterX - frame.minX,
+                                    y: pickCenterY - frame.minY
+                                )
+                        }
+                        .allowsHitTesting(false)
                     }
             }
 
@@ -117,6 +124,7 @@ struct StationScreen: View {
             GeometryReader { geo in
                 let frame = geo.frame(in: .global)
                 SnColor.paper
+                    .ignoresSafeArea()
                     .onAppear { safeFrame = frame }
                     .onChange(of: frame) { _, next in safeFrame = next }
             }

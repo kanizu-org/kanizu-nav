@@ -344,7 +344,7 @@ final class StationController {
     func onMapTap(x: Double, y: Double) {
         let s = state
         switch s.phase {
-        case .navigating, .preview, .pickOnMap: return
+        case .navigating, .preview, .pickOnMap, .search(_, _, .pickEndpoint): return
         default: break
         }
         guard let raw = mapCall("map.pick", ["x_pt": x, "y_pt": y, "select": !s.teleportArmed]),
@@ -473,12 +473,17 @@ final class StationController {
         guard var preview = state.phase.preview, !preview.sameEndpoints else { return }
         // A refused step-free request ends the active route: the map shows no ribbon, never a stepped one.
         let active = plan(from: preview.origin, to: preview.destination, profile: profile, preferIndoor: preview.preferIndoor, guidance: true)
-        if let active {
+        if let active, !active.isRoute || active.guidance != nil {
             preview.options[profile] = active
             state.phase = .preview(preview)
+        } else {
+            clearRoute()
+            if preview.options.removeValue(forKey: profile) != nil {
+                state.phase = .preview(preview)
+            }
         }
         previewMoved = false
-        if active?.isRoute == true {
+        if active?.isRoute == true, active?.guidance != nil {
             mapCall("map.set_mode", ["mode": "oblique_3d"])
             mapCall("map.frame_route", nil)
         }

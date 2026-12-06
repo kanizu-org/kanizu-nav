@@ -54,6 +54,7 @@ private func parse(_ payload: String) -> [String: Any]? {
 final class FakeSession: JSONCaller {
     var stepFreeRefused = false
     var turnToB1f = false
+    var routePlanErrorCode: String? = nil
     private(set) var calls: [Call] = []
     private var seq = 0
 
@@ -65,6 +66,9 @@ final class FakeSession: JSONCaller {
             seq += 1
             return #"{"estimate":\#(estimateJSON(0, 0, seq: seq))}"#
         case "route.plan":
+            if let code = routePlanErrorCode {
+                throw KnzError(code: code, message: "simulated \(code)")
+            }
             let profile = body?["profile"] as? String ?? ""
             let guided = body?["guidance"] as? Bool ?? true
             let fromObj = body?["from"] as? [String: Any]

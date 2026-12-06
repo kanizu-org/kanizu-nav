@@ -469,6 +469,14 @@ final class StationControllerTests: XCTestCase {
         guard case .search(_, _, .pickEndpoint) = controller.state.phase else {
             return XCTFail("setQuery must preserve endpoint search purpose")
         }
+        // Stray map taps during endpoint search are ignored and do not drop out of endpoint picking.
+        let picksBeforeTap = map.count("map.pick")
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[40.0,30.0,0.0]}}"#
+        controller.onMapTap(x: 100, y: 200)
+        XCTAssertEqual(map.count("map.pick"), picksBeforeTap)
+        guard case .search(_, _, .pickEndpoint) = controller.state.phase else {
+            return XCTFail("map tap must be ignored during endpoint search")
+        }
         XCTAssertTrue(controller.back())
         XCTAssertEqual(preview, initial)
         XCTAssertEqual(session.count("route.clear"), clearsBefore)
@@ -606,5 +614,67 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(latestPlans.count, 4)
         XCTAssertTrue(latestPlans.allSatisfy { $0.bool("prefer_indoor") == true })
         XCTAssertEqual(latestPlans.last?.string("profile"), "fastest")
+    }
+
+    func testFailedRoutePlanClearsStaleMapRouteAndExposesNoRouteState() throws {
+        controller.directions(to: cafe)
+        XCTAssertNotNil(preview?.selected?.guidance)
+        let clearsBefore = session.count("route.clear")
+        let framesBefore = map.count("map.frame_route")
+
+        // Editing origin to a picked point where route.plan throws no_node_nearby clears the previous route ribbon.
+        session.routePlanErrorCode = "no_node_nearby"
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":null,"enu":[99.0,99.0,0.0]}}"#
+        controller.confirmMapPick(x: 180, y: 300)
+
+        let failed = try XCTUnwrap(preview)
+        XCTAssertEqual(failed.origin, .picked(PickedPoint(x: 99.0, y: 99.0, levelId: "level-1f", floorShortName: "1F")))
+        XCTAssertEqual(failed.destination, .place(cafe))
+        XCTAssertFalse(failed.sameEndpoints)
+        XCTAssertNil(failed.selected)
+        XCTAssertTrue(failed.options.isEmpty)
+        XCTAssertEqual(session.count("route.clear"), clearsBefore + 1, "stale route ribbon is cleared on failure")
+        XCTAssertEqual(map.count("map.frame_route"), framesBefore, "no route is framed on failure")
+        controller.startNav()
+        XCTAssertNotNil(preview, "cannot start nav when no route was found")
+
+        // Switching to a profile whose guided route.plan fails also clears stale cached option and map route.
+        session.routePlanErrorCode = nil
+        controller.directions(to: cafe)
+        let clearsAfterValid = session.count("route.clear")
+        session.routePlanErrorCode = "no_node_nearby"
+        controller.setProfile(.shortest)
+        let switchedFailed = try XCTUnwrap(preview)
+        XCTAssertNil(switchedFailed.selected)
+        XCTAssertEqual(session.count("route.clear"), clearsAfterValid + 1)
+    }
+
+    func testStartingNavigationFromNonCurrentPoiOriginWorksCleanly() throws {
+        controller.directions(to: cafe)
+        controller.editEndpoint(.origin)
+        controller.selectPoi("poi-exit")
+
+        let activePreview = try XCTUnwrap(preview)
+        XCTAssertEqual(activePreview.origin, .place(exitPoi))
+        XCTAssertEqual(activePreview.destination, .place(cafe))
+        let planCall = try XCTUnwrap(session.last("route.plan"))
+        XCTAssertEqual(planCall.object("from")?.string("poi_id"), "poi-exit")
+        XCTAssertEqual(planCall.object("to")?.string("poi_id"), "poi-cafe")
+        XCTAssertEqual(planCall.object("labels")?.object("origin")?.string("en"), "South Exit")
+        XCTAssertEqual(planCall.object("labels")?.object("destination")?.string("en"), "Cafe")
+
+        controller.startNav()
+        let nav = try XCTUnwrap(navigation)
+        XCTAssertEqual(nav.destination, .place(cafe))
+        XCTAssertTrue(nav.plan.isRoute)
+        XCTAssertEqual(nav.walk.totalM, 70, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(session.last("position.scrub")?.double("progress_m")), 0, accuracy: 1e-9)
+
+        controller.tick(1.0)
+        XCTAssertGreaterThan(try XCTUnwrap(navigation).walk.progressM, 0)
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
     }
 }

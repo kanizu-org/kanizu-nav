@@ -197,7 +197,7 @@ fun PreviewContent(
         val selected = phase.selected
         when {
             phase.sameEndpoints -> SameEndpointsNotice(lang)
-            selected == null -> Unit
+            selected == null -> NoRouteFoundNotice(lang)
             !selected.isRoute -> RefusalNotice(selected, phase.profile, lang)
             else -> {
                 Text(
@@ -257,6 +257,23 @@ private fun SameEndpointsNotice(lang: Lang) {
     ) {
         Text(Str.sameEndpointsTitle.get(lang), style = SnText.headline, color = SnColor.ink)
         Text(Str.sameEndpointsBody.get(lang), style = SnText.callout, color = SnColor.ink2)
+    }
+}
+
+@Composable
+private fun NoRouteFoundNotice(lang: Lang) {
+    Column(
+        Modifier
+            .padding(horizontal = SnSpace.s4)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(SnRadius.md))
+            .background(SnColor.fill)
+            .padding(SnSpace.s3)
+            .semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s1),
+    ) {
+        Text(Str.noRouteFoundTitle.get(lang), style = SnText.headline, color = SnColor.ink)
+        Text(Str.noRouteFoundBody.get(lang), style = SnText.callout, color = SnColor.ink2)
     }
 }
 

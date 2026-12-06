@@ -306,7 +306,9 @@ class StationController(
     /** A tap on the map, in points. */
     fun onMapTap(xPt: Float, yPt: Float) {
         val s = state.value
-        if (s.phase is Phase.Navigating || s.phase is Phase.Preview || s.phase is Phase.PickOnMap) return
+        if (s.phase is Phase.Navigating || s.phase is Phase.Preview || s.phase is Phase.PickOnMap ||
+            (s.phase as? Phase.Search)?.purpose is SearchPurpose.PickEndpoint
+        ) return
         val pick = mapCall("map.pick", buildJsonObject {
             put("x_pt", xPt)
             put("y_pt", yPt)
@@ -427,11 +429,16 @@ class StationController(
         if (phase.sameEndpoints) return
         // A refused step-free request ends the active route: the map shows no ribbon, never a stepped one.
         val active = plan(phase.origin, phase.destination, profile, phase.preferIndoor, guidance = true)
-        if (active != null) {
+        if (active != null && (!active.isRoute || active.guidance != null)) {
             _state.update { s -> s.copy(phase = phase.copy(options = phase.options + (profile to active))) }
+        } else {
+            clearRoute()
+            if (profile in phase.options) {
+                _state.update { s -> s.copy(phase = phase.copy(options = phase.options - profile)) }
+            }
         }
         previewMoved = false
-        if (active?.isRoute == true) {
+        if (active?.isRoute == true && active.guidance != null) {
             mapCall("map.set_mode", buildJsonObject { put("mode", "oblique_3d") })
             mapCall("map.frame_route", null)
         }

@@ -49,6 +49,8 @@ enum Str {
     )
     static let noRouteHelp = L10n("駅係員がお手伝いします", "Station staff can help")
     static let noRouteGeneric = L10n("この条件で通れる経路が見つかりません。", "No route satisfies this profile.")
+    static let noRouteFoundTitle = L10n("経路が見つかりません", "No route found")
+    static let noRouteFoundBody = L10n("別の地点または施設を選んでやり直してください。", "Choose another point or place and try again.")
     static let remaining = L10n("残り", "Left")
     static let end = L10n("終了", "End")
     static let done = L10n("完了", "Done")

@@ -321,6 +321,8 @@ private struct PreviewContent: View {
                         .accessibilityIdentifier("preview.start")
                     StepList(plan: selected, floorName: floorName, lang: lang)
                 }
+            } else {
+                NoRouteFoundNotice(lang: lang)
             }
         }
         .padding(.bottom, SnSpace.s4)
@@ -386,6 +388,23 @@ private struct SameEndpointsNotice: View {
         .padding(.horizontal, SnSpace.s4)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("preview.sameEndpoints")
+    }
+}
+
+private struct NoRouteFoundNotice: View {
+    let lang: Lang
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s1) {
+            Text(Str.noRouteFoundTitle.get(lang)).font(SnText.headline).foregroundStyle(SnColor.ink)
+            Text(Str.noRouteFoundBody.get(lang)).font(SnText.callout).foregroundStyle(SnColor.ink2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(SnSpace.s3)
+        .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .padding(.horizontal, SnSpace.s4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("preview.noRoute")
     }
 }
 
