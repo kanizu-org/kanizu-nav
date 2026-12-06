@@ -63,7 +63,6 @@ struct Report {
     pick_hits: usize,
     cut_floor_hits: usize,
     draw_calls: u32,
-    shadow_draw_calls: u32,
     triangles: u64,
     scene_triangles: usize,
     instances: u32,
@@ -203,7 +202,6 @@ fn bench(label: &str, path: &Path, config: &Config, gpu: &Gpu, gles: Option<&Gpu
             frame_ms.push(ms(start.elapsed()));
             if stats.draw_calls >= report.draw_calls {
                 report.draw_calls = stats.draw_calls;
-                report.shadow_draw_calls = stats.shadow_draw_calls;
                 report.triangles = stats.triangles;
                 report.instances = stats.instances;
             }
@@ -361,7 +359,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("gles         {}", gles.describe());
     }
     println!(
-        "target       {}x{} Rgba8UnormSrgb, {}x MSAA, sun shadow map on, {} frames, {} pick rays",
+        "target       {}x{} Rgba8UnormSrgb, {}x MSAA, shadowless, {} frames, {} pick rays",
         config.width,
         config.height,
         RendererOptions::default().sample_count,
@@ -422,8 +420,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     println!();
-    println!("| package | floors | draw calls | shadow draw calls | triangles / frame | scene triangles | prop instances | GPU vertex+index MiB | route m | frame coverage | GLES p50 ms |");
-    println!("|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("| package | floors | draw calls | triangles / frame | scene triangles | prop instances | GPU vertex+index MiB | route m | frame coverage | GLES p50 ms |");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
     for r in &reports {
         let gles = match &r.gles {
             None => "not run".to_owned(),
@@ -431,11 +429,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some(Err(error)) => format!("FAIL: {error}"),
         };
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {:.1} | {:.0} | {:.0}% | {} |",
+            "| {} | {} | {} | {} | {} | {} | {:.1} | {:.0} | {:.0}% | {} |",
             r.label,
             r.floors,
             r.draw_calls,
-            r.shadow_draw_calls,
             r.triangles,
             r.scene_triangles,
             r.instances,

@@ -1,5 +1,5 @@
 //! Renders the synthetic four-storey interchange from `knz_scene::testkit`
-//! in three views (plus a ghosted variant of the cutaway) and writes them as PNGs.
+//! in five views (plus a ghosted variant of the cutaway) and writes them as PNGs.
 //!
 //! ```text
 //! cargo run --release -p knz-render --example knz_render_synthetic -- <out-dir> [--legacy] [--size WxH]
@@ -64,6 +64,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     hero.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
     hero.frame_station();
     shoot("hero_3d.png", &mut hero)?;
+
+    // What a shell shows on entering 3D: the preset angle, framed on the station.
+    let mut preset = Scene::new(assets.clone(), width, height);
+    preset.set_mode(ViewMode::Oblique3d);
+    preset.set_active_floor(top);
+    preset.frame_station();
+    shoot("default_3d.png", &mut preset)?;
+
+    // The same angle with the storeys spread as far as Kanizu spreads them by default.
+    preset.set_explode(1.6);
+    preset.frame_station();
+    shoot("exploded_3d.png", &mut preset)?;
 
     // Ground floor active: the storeys above are cut away, and the route down
     // to the basement platform shows through the slab as an x-ray.

@@ -255,8 +255,8 @@ fn cutaway_removes_upper_floors_and_rising_connectors_but_keeps_shafts_below() {
         assert_eq!(frame.floors.iter().map(|f| f.state).collect::<Vec<_>>(), [FloorState::Opaque, FloorState::Opaque, FloorState::Hidden, FloorState::Hidden]);
         assert!(frame.ghost.is_empty());
 
-        // Nothing of 2F or 3F (floor meshes or their tracks) is drawn or casts a shadow.
-        for item in frame.opaque.iter().chain(&frame.glass).chain(&frame.shadow_casters) {
+        // Nothing of 2F or 3F (floor meshes or their tracks) is drawn.
+        for item in frame.opaque.iter().chain(&frame.glass) {
             if let Some(floor) = floor_of_mesh(&assets, item.mesh) {
                 assert!(floor <= F1, "floor {floor} is above the cut");
             }
@@ -305,14 +305,14 @@ fn ghost_mode_keeps_upper_floors_as_one_translucent_layer() {
     scene.settle();
     let frame = scene.snapshot();
     let assets = scene.assets().clone();
-    let alpha = assets.palette.ghost_alpha;
+    let alpha = scene.theme().ghost_alpha;
     assert_eq!(frame.floors.iter().map(|f| f.state).collect::<Vec<_>>(), [FloorState::Opaque, FloorState::Opaque, FloorState::Ghost, FloorState::Ghost]);
     assert!(frame.floors[F2].opacity == alpha && frame.floors[F3].opacity == alpha);
     let ghost_floors: Vec<usize> = frame.ghost.iter().filter_map(|i| floor_of_mesh(&assets, i.mesh)).collect();
     assert!(ghost_floors.contains(&F2) && ghost_floors.contains(&F3) && ghost_floors.iter().all(|f| *f >= F2));
     assert!(frame.ghost.iter().all(|i| i.opacity == alpha));
-    // Ghosts neither occlude as opaque geometry, nor cast shadows, nor stack glass.
-    for item in frame.opaque.iter().chain(&frame.shadow_casters).chain(&frame.glass) {
+    // Ghosts neither occlude as opaque geometry nor stack glass.
+    for item in frame.opaque.iter().chain(&frame.glass) {
         assert!(floor_of_mesh(&assets, item.mesh).is_none_or(|f| f <= F1));
     }
     // Ghosted floors are not interactive.
@@ -407,9 +407,9 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     // Both ends are in view: a green origin pin on 1F, a red destination pin on the 3F platform.
     let pins = |frame: &knz_scene::scene::RouteFrame| frame.mesh.pins.iter().map(|p| (p.kind, p.position.y.floor())).collect::<Vec<_>>();
     assert_eq!(pins(&whole), [(PinKind::Origin, 0.0), (PinKind::Destination, 11.0)]);
-    let palette = scene.assets().palette;
-    assert_eq!((whole.origin_color, whole.destination_color), (palette.route_origin.linear(), palette.route_destination.linear()));
-    let [origin, destination] = [palette.route_origin.rgb8(), palette.route_destination.rgb8()];
+    let theme = *scene.theme();
+    assert_eq!((whole.origin_color, whole.destination_color), (theme.route_origin.linear(), theme.route_destination.linear()));
+    let [origin, destination] = [theme.route_origin.rgb8(), theme.route_destination.rgb8()];
     assert!(origin[1] > origin[0] + 60 && origin[1] > origin[2] + 40, "the origin reads green: {origin:?}");
     assert!(destination[0] > destination[1] + 100 && destination[0] > destination[2] + 100, "the destination reads red: {destination:?}");
     assert_eq!(scene.snapshot().route.unwrap().generation, whole.generation, "an unchanged view reuses the ribbon");
@@ -430,7 +430,7 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     let spread = scene.snapshot().route.unwrap();
     assert!(spread.mesh.bounds().max.y > 22.0);
     assert_eq!(pins(&spread), [(PinKind::Origin, 0.0), (PinKind::Destination, 22.0)]);
-    assert_eq!((spread.color, spread.xray_alpha), (scene.assets().palette.route.linear(), scene.assets().palette.route_xray_alpha));
+    assert_eq!((spread.color, spread.xray_alpha), (scene.theme().route.linear(), scene.theme().route_xray_alpha));
 
     // Along-route metres are real metres whatever the spread.
     let far = spread.mesh.vertices.iter().map(|v| v.along_m).fold(0.0f32, f32::max);
@@ -631,7 +631,7 @@ fn frame_snapshots_are_plain_shareable_data() {
     assert!(a.draw_item_count() > 4 && a.draw_item_count() < 64, "{} draws", a.draw_item_count());
     assert!(a.triangle_count() > 5_000);
     assert_eq!(a.clear_color, {
-        let c = scene.assets().palette.backdrop.linear();
+        let c = scene.theme().backdrop;
         [c[0], c[1], c[2], 1.0]
     });
 }

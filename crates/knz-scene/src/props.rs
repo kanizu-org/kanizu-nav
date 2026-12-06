@@ -305,8 +305,8 @@ fn build(id: CatalogId, p: &Palette) -> TriSoup {
         }
         CatalogId::ColumnSquare => block(&mut s, 0.0, 0.0, 0.0, [0.7, 3.2, 0.7], c(p.wall), c(p.wall_cap), MaterialClass::Paper),
         CatalogId::Bench => {
-            block(&mut s, 0.0, 0.0, 0.4, [0.46, 0.06, 1.8], c(p.sleeper), c(p.unit_food), Matte);
-            block(&mut s, -0.2, 0.0, 0.46, [0.05, 0.4, 1.8], c(p.sleeper), c(p.unit_food), Matte);
+            block(&mut s, 0.0, 0.0, 0.4, [0.46, 0.06, 1.8], c(p.sleeper), c(p.bench_seat), Matte);
+            block(&mut s, -0.2, 0.0, 0.46, [0.05, 0.4, 1.8], c(p.sleeper), c(p.bench_seat), Matte);
             for z in [-0.7, 0.7] {
                 block(&mut s, 0.0, z, 0.0, [0.4, 0.4, 0.06], c(p.handrail), c(p.handrail), Metal);
             }

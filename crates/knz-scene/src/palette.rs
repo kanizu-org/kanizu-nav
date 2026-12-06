@@ -1,9 +1,8 @@
-//! `Palette::StaNavi` — the sunlit architectural-maquette colours.
+//! `Palette::StaNavi` — the colours synthesised geometry is built in.
 //!
-//! One table shared by geometry synthesis (`knz-scene` writes these as vertex
-//! colours) and by every GPU backend (`knz-render`, or Metal / Filament under
-//! Plan B), so the three stay visually identical. Values match the web
-//! workbench's `scene/palette.ts`.
+//! Kanizu's massing palette, written as vertex colours by everything
+//! `knz-scene` builds itself. The renderer's own colours (backdrop, light,
+//! selection, route) are a [`Theme`](crate::theme::Theme).
 
 /// An sRGB colour as `0xRRGGBB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,91 +50,95 @@ pub fn linear_to_srgb(c: f32) -> u8 {
     (s * 255.0 + 0.5) as u8
 }
 
-/// Daylight rig: a warm sun that leads and a cool sky that only fills.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LightRig {
-    /// Unit vector from the scene towards the sun (world space).
-    pub sun_direction: [f32; 3],
-    /// Linear RGB radiance of the key light.
-    pub sun_color: [f32; 3],
-    /// Hemisphere ambient: colour arriving from straight up.
-    pub sky_color: [f32; 3],
-    /// Hemisphere ambient: colour bounced from below.
-    pub ground_color: [f32; 3],
-    /// Opacity of the contact shadow the model drops on the studio floor.
-    pub ground_shadow: f32,
-    /// How dark a wall foot gets from soft elevation AO (`0` = off).
-    pub elevation_ao: f32,
-}
-
+/// The colours geometry is built in: what `knz-scene` synthesises
+/// (circulation from `circulation_spec.json`, the prop catalog, the testkit
+/// station) writes these as vertex colours. A package's own floor meshes
+/// carry theirs baked in; what the renderer colours by itself is a
+/// [`Theme`](crate::theme::Theme).
+///
+/// Values are Kanizu's massing palette, `Palette::StaNavi` and its `trim()`
+/// in `crates/kanizu-3d/src/massing/palette.rs` (`dev`), so a synthesised
+/// stair or prop sits beside an exported floor without a seam. Fields with
+/// no Kanizu counterpart say so.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
-    pub backdrop: Srgb,
+    /// Underside and cut edges of a floor slab (`Area::Restricted`, Kanizu's neutral).
     pub slab_side: Srgb,
     pub platform_side: Srgb,
     pub coping: Srgb,
     pub wall: Srgb,
+    /// `wall_top`.
     pub wall_cap: Srgb,
     pub wall_line: Srgb,
+    /// Balustrade and fence metal (`fence_post`).
     pub rail: Srgb,
+    /// `stair_tread`.
     pub stair: Srgb,
     pub stair_side: Srgb,
+    /// `esc_step`.
     pub escalator_tread: Srgb,
+    /// `esc_body`.
     pub escalator_side: Srgb,
     pub handrail: Srgb,
+    /// `elevator_wall`.
     pub shaft: Srgb,
+    /// `elevator_door`.
     pub shaft_door: Srgb,
+    /// `elevator_reveal`.
     pub shaft_reveal: Srgb,
+    /// `shaft_cap`.
     pub shaft_cap_base: Srgb,
+    /// Sta.Navi only: the teal lid that marks a lift from above.
     pub shaft_cap: Srgb,
+    /// Sta.Navi only: the lid of a lift out of service.
     pub shaft_cap_blocked: Srgb,
     pub gate_body: Srgb,
+    /// `reader`.
     pub gate_reader: Srgb,
+    /// `jr_green`.
     pub gate_green: Srgb,
+    /// The yellow tactile strip along a platform edge.
     pub tactile: Srgb,
     pub ballast: Srgb,
     pub sleeper: Srgb,
+    /// Running rail on a track bed (`rail_head`).
+    pub rail_head: Srgb,
+    /// Dark steel: train underframes.
     pub steel_rail: Srgb,
-    pub selected: Srgb,
+    /// `esc_rubber` family: a moving walkway's belt.
     pub walkway_belt: Srgb,
+    /// `Area::Free`: outside the gates.
     pub zone_free: Srgb,
+    /// `Area::Paid`: inside the gates.
     pub zone_paid: Srgb,
+    /// `platform_floor`: the rose-beige platform.
     pub zone_platform: Srgb,
+    /// `Area::Circulation`.
     pub zone_outdoor: Srgb,
-    pub unit_food: Srgb,
-    pub unit_shop: Srgb,
-    pub unit_restroom: Srgb,
+    /// `Area::Facilities`: shops, restrooms, ticket offices, clinics.
+    pub zone_facilities: Srgb,
+    /// `Area::Restricted`: information desks, waiting rooms, back of house.
+    pub zone_restricted: Srgb,
+    /// `locker_body`.
     pub unit_locker: Srgb,
-    pub unit_info: Srgb,
-    pub unit_service: Srgb,
+    /// Sta.Navi only: a bench's seat.
+    pub bench_seat: Srgb,
     pub glass: Srgb,
+    /// Sta.Navi only: rolling stock.
     pub train_body: Srgb,
     pub train_stripe: Srgb,
-    pub route: Srgb,
-    pub route_done: Srgb,
-    pub route_casing: Srgb,
-    /// The puck where the route starts.
-    pub route_origin: Srgb,
-    /// The puck where the route ends.
-    pub route_destination: Srgb,
-    /// Opacity of the occluded (x-ray) route pass.
-    pub route_xray_alpha: f32,
-    /// Opacity of a ghosted upper floor.
-    pub ghost_alpha: f32,
-    pub light: LightRig,
 }
 
 impl Palette {
-    /// The locked Sta.Navi look (ADR-03).
+    /// Kanizu's calibrated daylight massing palette.
     pub const STA_NAVI: Self = Self {
-        backdrop: Srgb(0xf4f4f0),
         slab_side: Srgb(0xdfdeda),
         platform_side: Srgb(0xb8bcbf),
         coping: Srgb(0xe4e4e0),
         wall: Srgb(0xfbf7ef),
         wall_cap: Srgb(0xece8df),
         wall_line: Srgb(0x868b8f),
-        rail: Srgb(0xc6ced4),
+        rail: Srgb(0xc2c9ce),
         stair: Srgb(0xf2f0ea),
         stair_side: Srgb(0xdcd8d0),
         escalator_tread: Srgb(0x5c646e),
@@ -147,45 +150,26 @@ impl Palette {
         shaft_cap_base: Srgb(0xe6e8ea),
         shaft_cap: Srgb(0x0f6d72),
         shaft_cap_blocked: Srgb(0xc8321f),
-        gate_body: Srgb(0xdce1e5),
-        gate_reader: Srgb(0x2e8fd6),
+        gate_body: Srgb(0xe4e2dc),
+        gate_reader: Srgb(0x1fb6da),
         gate_green: Srgb(0x1b9e4b),
         tactile: Srgb(0xf5c518),
-        ballast: Srgb(0x4f4e4b),
-        sleeper: Srgb(0x8a847a),
+        ballast: Srgb(0x5e5d5a),
+        sleeper: Srgb(0x8c867c),
+        rail_head: Srgb(0xd6dbe0),
         steel_rail: Srgb(0x2f3236),
-        selected: Srgb(0x0f6d72),
         walkway_belt: Srgb(0x3c4046),
         zone_free: Srgb(0xeeeae0),
         zone_paid: Srgb(0xcfe2f2),
         zone_platform: Srgb(0xf2dcd8),
         zone_outdoor: Srgb(0xe8e5dd),
-        unit_food: Srgb(0xeaddd3),
-        unit_shop: Srgb(0xe9dde3),
-        unit_restroom: Srgb(0xd3dfe0),
-        unit_locker: Srgb(0xd1d7db),
-        unit_info: Srgb(0xd9e2db),
-        unit_service: Srgb(0xdedddb),
-        glass: Srgb(0xb9dcea),
+        zone_facilities: Srgb(0xcde5e6),
+        zone_restricted: Srgb(0xdfdeda),
+        unit_locker: Srgb(0xccd7e0),
+        bench_seat: Srgb(0xeaddd3),
+        glass: Srgb(0xc8e4f0),
         train_body: Srgb(0xe9ecee),
         train_stripe: Srgb(0x1b9e4b),
-        route: Srgb(0x1d5fe0),
-        route_done: Srgb(0x9db6e8),
-        route_casing: Srgb(0xffffff),
-        route_origin: Srgb(0x17803f),
-        route_destination: Srgb(0xd63826),
-        route_xray_alpha: 0.32,
-        ghost_alpha: 0.2,
-        light: LightRig {
-            // The web rig's sun offset (-170, 260, 150), normalised: from the south-west, high.
-            sun_direction: [-0.492_7, 0.753_6, 0.434_8],
-            // Sun and sky add up to ~1.0 on level ground, so a lit slab keeps its authored value.
-            sun_color: [0.93, 0.86, 0.74],
-            sky_color: [0.33, 0.37, 0.43],
-            ground_color: [0.30, 0.28, 0.25],
-            ground_shadow: 0.24,
-            elevation_ao: 0.16,
-        },
     };
 }
 
@@ -202,7 +186,6 @@ mod tests {
     #[test]
     fn locked_reference_colours() {
         let p = Palette::STA_NAVI;
-        assert_eq!(p.backdrop.rgb8(), [0xf4, 0xf4, 0xf0]);
         assert_eq!(p.wall.rgb8(), [0xfb, 0xf7, 0xef]);
         // The exporter's linear vertex colour for a warm-ivory wall.
         assert_eq!(p.wall.vertex(), [246, 237, 220, 255]);
@@ -216,9 +199,16 @@ mod tests {
         }
     }
 
+    /// Kanizu's `stanavi_walls_separate_from_every_floor_fill`: a wall reads apart from any floor.
     #[test]
-    fn sun_direction_is_unit_and_above_the_horizon() {
-        let [x, y, z] = Palette::STA_NAVI.light.sun_direction;
-        assert!(((x * x + y * y + z * z).sqrt() - 1.0).abs() < 1e-3 && y > 0.5);
+    fn walls_separate_from_every_floor_fill() {
+        let p = Palette::STA_NAVI;
+        let luminance = |c: Srgb| {
+            let [r, g, b] = c.linear();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for floor in [p.zone_free, p.zone_paid, p.zone_platform, p.zone_outdoor, p.zone_facilities, p.zone_restricted] {
+            assert!(luminance(p.wall) - luminance(floor) >= 0.08, "{floor:?}");
+        }
     }
 }

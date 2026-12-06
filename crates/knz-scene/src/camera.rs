@@ -6,10 +6,13 @@
 //! route and floor focus therefore stay live through the transition, exactly
 //! like the web workbench's dolly-zoom rig.
 //!
-//! Every rig parameter is driven by a critically damped spring, so gestures
-//! and programmatic moves share one motion model and never overshoot.
+//! Programmatic moves ease out over [`FLY_DURATION_S`] with Kanizu's
+//! ease-out-quart curve, restarting from wherever the view is whenever the
+//! goal changes; direct manipulation moves the view at once. The lens, the
+//! preset angles and the tilt limits are Kanizu's
+//! (`crates/kanizu/src/map/view3d/camera.rs` on `dev`).
 
-use crate::math::{spring_step, vec3, wrap_angle, Aabb, Mat4, Ray, Vec3};
+use crate::math::{vec3, wrap_angle, Aabb, Mat4, Ray, Vec3};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ViewMode {
@@ -19,20 +22,24 @@ pub enum ViewMode {
     Oblique3d,
 }
 
-/// Tilt from vertical in the 3D preset, radians.
-pub const TILT_3D: f32 = 0.94;
-/// Bearing of the 3D preset: a three-quarter view.
-pub const AZIMUTH_3D: f32 = -0.52;
-pub const MAX_TILT: f32 = 1.25;
-pub const MIN_TILT_3D: f32 = 0.12;
+/// Tilt from vertical in the 3D preset, radians (Kanizu's `ISO_POLAR`).
+pub const TILT_3D: f32 = 0.98;
+/// Bearing of the 3D preset: a three-quarter view. Kanizu's
+/// `ISO_AZIMUTH_WIDE` is `0.42` clockwise; this rig turns counter-clockwise.
+pub const AZIMUTH_3D: f32 = -0.42;
+/// Kanizu's `MAX_POLAR`.
+pub const MAX_TILT: f32 = 1.45;
+/// Kanizu's `MIN_POLAR`: 3D may look all but straight down.
+pub const MIN_TILT_3D: f32 = 0.02;
 pub const MIN_SPAN_M: f32 = 14.0;
-/// Vertical field of view of the perspective lens.
-pub const FOV_Y_RAD: f32 = 34.0 * std::f32::consts::PI / 180.0;
+/// Vertical field of view of the perspective lens: Kanizu's architectural
+/// telephoto (`FOV_Y_DEG = 24`).
+pub const FOV_Y_RAD: f32 = 24.0 * std::f32::consts::PI / 180.0;
+/// How long a programmatic move takes (Kanizu's `POINTER_FLY_DURATION`).
+pub const FLY_DURATION_S: f32 = 0.65;
 /// A pick ray falling less steeply than this (sine of its angle to the
 /// focus plane, ~1°) has no usable intersection with it.
 const GRAZING_SLOPE: f32 = 0.02;
-/// Spring stiffness (rad/s): ~0.45 s to settle.
-const OMEGA: f32 = 9.0;
 /// The smallest and the largest pinch factor one [`Camera::gesture`] step
 /// may carry. The whole zoom range of a station is a few hundred to one, so
 /// a factor outside this is not a pinch, and near the ends of `f32` it has
@@ -60,14 +67,41 @@ pub struct Rig {
 }
 
 impl Rig {
-    const ZERO: Self = Self { x: 0.0, n: 0.0, y_m: 0.0, span: 0.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
-
     fn fields(&mut self) -> [&mut f32; 7] {
         [&mut self.x, &mut self.n, &mut self.y_m, &mut self.span, &mut self.azimuth, &mut self.tilt, &mut self.lens]
     }
 
     fn values(&self) -> [f32; 7] {
         [self.x, self.n, self.y_m, self.span, self.azimuth, self.tilt, self.lens]
+    }
+}
+
+/// Indices into [`Rig::fields`].
+const X: usize = 0;
+const N: usize = 1;
+const SPAN: usize = 3;
+const AZIMUTH: usize = 4;
+const TILT: usize = 5;
+
+/// Kanizu's camera easing (`CameraTween::sample`): ease-out quart.
+pub fn ease_out_quart(u: f32) -> f32 {
+    1.0 - (1.0 - u.clamp(0.0, 1.0)).powi(4)
+}
+
+/// The move under way: from where the view was when the goal last changed
+/// to that goal, with the bearing unwrapped the short way round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tween {
+    from: Rig,
+    to: Rig,
+    /// The goal this move was started for; a different goal starts a new one.
+    aim: Rig,
+    elapsed: f32,
+}
+
+impl Tween {
+    fn at_rest(rig: Rig) -> Self {
+        Self { from: rig, to: rig, aim: rig, elapsed: FLY_DURATION_S }
     }
 }
 
@@ -207,8 +241,8 @@ pub struct FrameOptions {
 #[derive(Debug, Clone)]
 pub struct Camera {
     cur: Rig,
-    vel: Rig,
     goal: Rig,
+    tween: Tween,
     mode: ViewMode,
     /// Logical points.
     viewport: [f32; 2],
@@ -228,8 +262,8 @@ impl Camera {
         let rig = Rig { x: 0.0, n: 0.0, y_m: 0.0, span: 120.0, azimuth: 0.0, tilt: 0.0, lens: 0.0 };
         Self {
             cur: rig,
-            vel: Rig::ZERO,
             goal: rig,
+            tween: Tween::at_rest(rig),
             mode: ViewMode::Plan2d,
             viewport: [width.max(1) as f32, height.max(1) as f32],
             padding: [0.0; 4],
@@ -437,12 +471,21 @@ impl Camera {
         }
         self.cur.azimuth = wrap_angle(self.cur.azimuth + d_azimuth);
         self.goal.azimuth = self.cur.azimuth;
-        self.vel.azimuth = 0.0;
+        self.hold(AZIMUTH);
         if self.mode == ViewMode::Oblique3d {
             self.cur.tilt = (self.cur.tilt + d_tilt).clamp(MIN_TILT_3D, MAX_TILT);
             self.goal.tilt = self.cur.tilt;
-            self.vel.tilt = 0.0;
+            self.hold(TILT);
         }
+    }
+
+    /// Takes one rig value out of the move under way: it stays where direct
+    /// manipulation put it, and the rest of the move carries on undisturbed.
+    fn hold(&mut self, field: usize) {
+        let (cur, goal) = (self.cur.values()[field], self.goal.values()[field]);
+        *self.tween.from.fields()[field] = cur;
+        *self.tween.to.fields()[field] = cur;
+        *self.tween.aim.fields()[field] = goal;
     }
 
     /// Runs one step of direct manipulation and keeps what it did only if
@@ -450,11 +493,11 @@ impl Camera {
     /// overflow on the way (a drag of `3e38` points, times metres per point):
     /// such a step is undone whole, and the view stays where it was.
     fn checked(&mut self, step: impl FnOnce(&mut Self)) {
-        let before = (self.cur, self.vel, self.goal);
+        let before = (self.cur, self.goal, self.tween);
         step(self);
         let finite = |rig: &Rig| rig.values().iter().all(|v| v.is_finite());
-        if !(finite(&self.cur) && finite(&self.vel) && finite(&self.goal)) {
-            (self.cur, self.vel, self.goal) = before;
+        if !(finite(&self.cur) && finite(&self.goal) && finite(&self.tween.from) && finite(&self.tween.to)) {
+            (self.cur, self.goal, self.tween) = before;
         }
     }
 
@@ -505,8 +548,8 @@ impl Camera {
         self.clamp_target();
         self.cur.x = self.goal.x;
         self.cur.n = self.goal.n;
-        self.vel.x = 0.0;
-        self.vel.n = 0.0;
+        self.hold(X);
+        self.hold(N);
     }
 
     /// Where the pick ray through point `(px, py)` meets the focus plane, as
@@ -543,7 +586,7 @@ impl Camera {
         let pinned = self.focus_plane_point(px, py);
         self.cur.span = after;
         self.goal.span = after;
-        self.vel.span = 0.0;
+        self.hold(SPAN);
         match pinned.zip(self.focus_plane_point(px, py)) {
             // Sliding the rig by the drift puts the same point back under the cursor, exactly.
             Some((was, now)) => {
@@ -552,8 +595,8 @@ impl Camera {
                 self.clamp_target();
                 self.cur.x = self.goal.x;
                 self.cur.n = self.goal.n;
-                self.vel.x = 0.0;
-                self.vel.n = 0.0;
+                self.hold(X);
+                self.hold(N);
             }
             // No point to hold on to: scale about the cursor as a plan would.
             None => {
@@ -577,28 +620,37 @@ impl Camera {
     /// Jumps to the goal (reduced motion, first frame).
     pub fn snap(&mut self) {
         self.cur = self.goal;
-        self.vel = Rig::ZERO;
+        self.tween = Tween::at_rest(self.goal);
     }
 
     pub fn is_settled(&self) -> bool {
-        let (cur, goal, vel) = (self.cur.values(), self.goal.values(), self.vel.values());
-        (0..cur.len()).all(|i| (cur[i] - goal[i]).abs() < 1e-3 && vel[i].abs() < 1e-3)
+        let (cur, goal) = (self.cur.values(), self.goal.values());
+        (0..cur.len()).all(|i| {
+            let d = cur[i] - goal[i];
+            (if i == AZIMUTH { wrap_angle(d) } else { d }).abs() < 1e-3
+        })
     }
 
-    /// Advances the springs. Returns true while the view is still moving.
+    /// Advances the move under way. Returns true while the view is still moving.
     pub fn tick(&mut self, dt: f32) -> bool {
         if self.is_settled() {
-            self.cur = self.goal;
-            self.vel = Rig::ZERO;
+            self.snap();
             return false;
         }
-        let dt = dt.clamp(0.0, 0.1);
-        // Rotate the short way round.
-        self.goal.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
-        let goal = self.goal;
-        let mut goal_fields = goal;
-        for ((c, v), g) in self.cur.fields().into_iter().zip(self.vel.fields()).zip(goal_fields.fields()) {
-            spring_step(c, v, *g, OMEGA, dt);
+        if self.goal != self.tween.aim {
+            // A new goal: ease from wherever the view is now, the short way round.
+            let mut to = self.goal;
+            to.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
+            self.tween = Tween { from: self.cur, to, aim: self.goal, elapsed: 0.0 };
+        }
+        self.tween.elapsed += dt.clamp(0.0, 0.1);
+        let e = ease_out_quart(self.tween.elapsed / FLY_DURATION_S);
+        let (from, to) = (self.tween.from.values(), self.tween.to.values());
+        for (i, value) in self.cur.fields().into_iter().enumerate() {
+            *value = from[i] + (to[i] - from[i]) * e;
+        }
+        if self.tween.elapsed >= FLY_DURATION_S {
+            self.cur.azimuth = wrap_angle(self.cur.azimuth);
         }
         true
     }

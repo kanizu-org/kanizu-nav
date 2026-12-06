@@ -15,7 +15,8 @@
 //! storey above it is reported as [`occluded`](LabelAnchor::occluded) instead
 //! of floating over a slab that hides its subject. Cut-away and ghosted
 //! storeys never occlude: cutting the building open is how those labels come
-//! back. Floor tags are exempt; they are the handles of the stack itself.
+//! back. Floor tags are exempt; they are the handles of the stack itself,
+//! so where two would overlap the upper one is lifted clear instead of hidden.
 
 use knz_core::package::poi::PoiIdx;
 use knz_core::search::category::PoiCategory;
@@ -275,6 +276,8 @@ impl Grid {
 pub struct LabelScratch {
     /// `(source, x, y, depth)` of every label that takes part in the collision pass.
     candidates: Vec<(usize, f32, f32, f32)>,
+    /// Indices into `candidates` of the floor tags, lowest storey first.
+    tags: Vec<usize>,
     grid: Grid,
 }
 
@@ -339,6 +342,25 @@ fn place(
     Some(placed)
 }
 
+/// Floor tags are the handles of the stack, so none may hide another: where
+/// two would overlap, the upper storey's tag moves up the screen until it
+/// clears the one below. At a whole-station zoom storeys stand closer on
+/// screen than a tag is tall, and a hidden tag would be a storey out of reach.
+fn stack_floor_tags(sources: &[LabelSource], candidates: &mut [(usize, f32, f32, f32)], tags: &mut Vec<usize>, [w, h]: [f32; 2]) {
+    tags.clear();
+    tags.extend((0..candidates.len()).filter(|&j| matches!(sources[candidates[j].0].kind, LabelKind::Floor(_))));
+    tags.sort_by_key(|&j| sources[candidates[j].0].floor);
+    for (n, &j) in tags.iter().enumerate() {
+        for &k in &tags[..n] {
+            let below = candidates[k];
+            let above = &mut candidates[j];
+            if (above.1 - below.1).abs() < w && above.2 > below.2 - h {
+                above.2 = below.2 - h;
+            }
+        }
+    }
+}
+
 /// Landmarks claim their space first; ties go to the authored priority, then to stable order.
 fn claim_order(sources: &[LabelSource], a: usize, b: usize) -> std::cmp::Ordering {
     sources[a].tier.cmp(&sources[b].tier).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
@@ -372,24 +394,26 @@ pub(crate) fn project_labels_where(
 ) -> Vec<LabelAnchor> {
     let max_tier = max_tier(camera, options);
     let mut anchors: Vec<LabelAnchor> = Vec::with_capacity(sources.len());
-    let mut candidates: Vec<usize> = Vec::new();
+    let mut candidates = Vec::new();
     for (i, source) in sources.iter().enumerate() {
         let mut anchor = LabelAnchor { kind: source.kind, x: 0.0, y: 0.0, depth: 1.0, tier: source.tier, visible: false, occluded: false };
         if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted) {
             (anchor.x, anchor.y, anchor.depth, anchor.occluded) = (placed.x, placed.y, placed.depth, placed.occluded);
             if placed.candidate {
-                candidates.push(i);
+                candidates.push((i, placed.x, placed.y, placed.depth));
             }
         }
         anchors.push(anchor);
     }
-    candidates.sort_by(|&a, &b| claim_order(sources, a, b));
+    stack_floor_tags(sources, &mut candidates, &mut Vec::new(), options.box_pt);
+    candidates.sort_by(|a, b| claim_order(sources, a.0, b.0));
     let mut grid = Grid::default();
     grid.reset(camera.viewport, options.box_pt);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
-    for i in candidates {
+    for (i, x, y, _) in candidates {
         let a = &mut anchors[i];
-        a.visible = grid.try_insert([a.x - hw, a.y - hh, a.x + hw, a.y + hh]);
+        a.y = y;
+        a.visible = grid.try_insert([x - hw, y - hh, x + hw, y + hh]);
     }
     anchors
 }
@@ -412,13 +436,14 @@ pub(crate) fn project_visible_labels_where(
 ) {
     out.clear();
     let max_tier = max_tier(camera, options);
-    let LabelScratch { candidates, grid } = scratch;
+    let LabelScratch { candidates, tags, grid } = scratch;
     candidates.clear();
     for (i, source) in sources.iter().enumerate() {
         if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted).filter(|p| p.candidate) {
             candidates.push((i, placed.x, placed.y, placed.depth));
         }
     }
+    stack_floor_tags(sources, candidates, tags, options.box_pt);
     candidates.sort_unstable_by(|a, b| claim_order(sources, a.0, b.0));
     grid.reset(camera.viewport, options.box_pt);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
@@ -508,6 +533,31 @@ mod tests {
         let anchors = project_labels(&sources, &cam, |f| (f == 0).then_some(0.0), &[], &LabelOptions::default());
         assert!(anchors[0].visible && (anchors[0].x - 600.0).abs() < 0.1 && (anchors[0].y - 350.0).abs() < 0.1, "{:?}", anchors[0]);
         assert!(!anchors[1].visible, "a label on a cut-away floor must not show");
+    }
+
+    #[test]
+    fn floor_tags_stack_up_instead_of_hiding_each_other() {
+        let cam = camera(80.0);
+        let tag = |floor: usize, x: f32| LabelSource { kind: LabelKind::Floor(floor), ..source(0, x, 0.0, floor, 0, 1.0e6) };
+        // Three storeys on one spot, listed out of order, and one far to the side.
+        let sources = [tag(2, 0.0), tag(0, 0.0), tag(1, 1.0), tag(3, 40.0)];
+        let options = LabelOptions::default();
+        let anchors = project_labels(&sources, &cam, |_| Some(0.0), &[], &options);
+        assert!(anchors.iter().all(|a| a.visible), "{anchors:?}");
+        let h = options.box_pt[1];
+        // The lowest storey keeps its point; each one above clears the one below it.
+        assert!((anchors[1].y - 400.0).abs() < 0.1, "{:?}", anchors[1]);
+        assert!((anchors[2].y - (400.0 - h)).abs() < 0.1, "{:?}", anchors[2]);
+        assert!((anchors[0].y - (400.0 - 2.0 * h)).abs() < 0.1, "{:?}", anchors[0]);
+        // Nothing overlaps it, so the far tag stays where it was.
+        assert!((anchors[3].y - 400.0).abs() < 0.1, "{:?}", anchors[3]);
+        let (mut scratch, mut visible) = (LabelScratch::default(), Vec::new());
+        project_visible_labels_where(&sources, &cam, |_| Some(0.0), &[], &options, |_| true, &mut scratch, &mut visible);
+        for v in &visible {
+            let a = &anchors[v.source as usize];
+            assert_eq!((v.x, v.y), (a.x, a.y));
+        }
+        assert_eq!(visible.len(), 4);
     }
 
     #[test]

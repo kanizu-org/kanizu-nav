@@ -637,9 +637,9 @@ fn floor_b1(p: &Palette, options: &StationOptions) -> Vec<u8> {
     plan.zone([-42.0, -10.0, 60.0, 36.0], p.zone_free, Some("unit-b1f-concourse"));
     plan.zone([-75.0, -24.0, 75.0, -10.0], p.zone_platform, Some("unit-b1f-platform"));
     plan.zone([-75.0, -23.5, 75.0, -23.0], p.tactile, None);
-    plan.room([0.0, 25.0, 19.0, 35.8], p.unit_shop, "unit-b1f-bakery", Side::South);
-    plan.room([21.0, 25.0, 40.0, 35.8], p.unit_food, "unit-b1f-noodles", Side::South);
-    plan.room([-22.0, 26.0, -4.0, 35.8], p.unit_restroom, "unit-b1f-restroom", Side::South);
+    plan.room([0.0, 25.0, 19.0, 35.8], p.zone_facilities, "unit-b1f-bakery", Side::South);
+    plan.room([21.0, 25.0, 40.0, 35.8], p.zone_facilities, "unit-b1f-noodles", Side::South);
+    plan.room([-22.0, 26.0, -4.0, 35.8], p.zone_facilities, "unit-b1f-restroom", Side::South);
     plan.wall([-42.0, -10.0], [-42.0, 36.0], WALL_H);
     plan.wall([60.0, -10.0], [60.0, 36.0], WALL_H);
     plan.wall([-42.0, 36.0], [-22.0, 36.0], WALL_H);
@@ -657,14 +657,13 @@ fn floor_1f(p: &Palette, options: &StationOptions) -> Vec<u8> {
     for hole in [HOLE_STAIRS_C, HOLE_ESC_D, SHAFT_A, SHAFT_B] {
         plan.hole(hole);
     }
-    let tints = [p.unit_shop, p.unit_food, p.unit_service];
     for i in 0..6 {
         let e0 = -78.0 + 20.0 * i as f32;
-        plan.room([e0, 30.0, e0 + 19.0, 39.8], tints[i % 3], &format!("unit-1f-shop-{}", i + 1), Side::South);
+        plan.room([e0, 30.0, e0 + 19.0, 39.8], p.zone_facilities, &format!("unit-1f-shop-{}", i + 1), Side::South);
     }
-    plan.room([-30.0, -39.8, -10.0, -30.0], p.unit_info, UNIT_TICKET_OFFICE, Side::North);
-    plan.room([-8.0, -39.8, 8.0, -30.0], p.unit_restroom, "unit-1f-restroom", Side::North);
-    plan.room([10.0, -39.8, 24.0, -30.0], p.unit_locker, "unit-1f-lockers", Side::North);
+    plan.room([-30.0, -39.8, -10.0, -30.0], p.zone_facilities, UNIT_TICKET_OFFICE, Side::North);
+    plan.room([-8.0, -39.8, 8.0, -30.0], p.zone_facilities, "unit-1f-restroom", Side::North);
+    plan.room([10.0, -39.8, 24.0, -30.0], p.zone_facilities, "unit-1f-lockers", Side::North);
     // Perimeter: glazed west front, entrances on the south side.
     plan.glass([-80.0, -40.0], [-80.0, 30.0], 2.6);
     plan.wall([-80.0, -40.0], [-56.0, -40.0], WALL_H);
@@ -689,11 +688,11 @@ fn floor_2f(p: &Palette, options: &StationOptions) -> Vec<u8> {
     for hole in [HOLE_STAIRS_A, HOLE_ESC_AB, SHAFT_A, SHAFT_B] {
         plan.hole(hole);
     }
-    plan.room([-28.0, 34.5, -9.0, 39.8], p.unit_shop, "unit-2f-books", Side::South);
-    plan.room([-7.0, 34.5, 10.0, 39.8], p.unit_food, "unit-2f-cafe", Side::South);
-    plan.room([30.0, 34.5, 46.0, 39.8], p.unit_service, "unit-2f-clinic", Side::South);
-    plan.room([56.0, -28.0, 69.8, -14.0], p.unit_food, "unit-2f-curry", Side::West);
-    plan.room([56.0, -12.0, 69.8, 2.0], p.unit_food, "unit-2f-sushi", Side::West);
+    plan.room([-28.0, 34.5, -9.0, 39.8], p.zone_facilities, "unit-2f-books", Side::South);
+    plan.room([-7.0, 34.5, 10.0, 39.8], p.zone_facilities, "unit-2f-cafe", Side::South);
+    plan.room([30.0, 34.5, 46.0, 39.8], p.zone_facilities, "unit-2f-clinic", Side::South);
+    plan.room([56.0, -28.0, 69.8, -14.0], p.zone_facilities, "unit-2f-curry", Side::West);
+    plan.room([56.0, -12.0, 69.8, 2.0], p.zone_facilities, "unit-2f-sushi", Side::West);
     plan.wall([70.0, -30.0], [70.0, 40.0], WALL_H);
     plan.wall([46.0, 40.0], [70.0, 40.0], WALL_H);
     plan.wall([-60.0, 40.0], [-28.0, 40.0], WALL_H);
@@ -713,7 +712,7 @@ fn floor_3f(p: &Palette, options: &StationOptions) -> Vec<u8> {
     for hole in [HOLE_STAIRS_B, HOLE_ESC_C, SHAFT_A] {
         plan.hole(hole);
     }
-    plan.room([-12.0, 30.0, 2.0, 34.4], p.unit_info, "unit-3f-waiting-room", Side::East);
+    plan.room([-12.0, 30.0, 2.0, 34.4], p.zone_restricted, "unit-3f-waiting-room", Side::East);
     plan.finish(2)
 }
 
@@ -733,7 +732,7 @@ fn track(soup: &mut TriSoup, p: &Palette, east: [f32; 2], north: f32, z: f32, de
         e += 1.3;
     }
     for offset in [-0.72, 0.72] {
-        block(soup, [east[0], north + offset - 0.04, east[1], north + offset + 0.04], bed_top + 0.1, 0.16, p.steel_rail, MaterialClass::Metal);
+        block(soup, [east[0], north + offset - 0.04, east[1], north + offset + 0.04], bed_top + 0.1, 0.16, p.rail_head, MaterialClass::Metal);
     }
 }
 

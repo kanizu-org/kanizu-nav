@@ -490,15 +490,6 @@ impl Frustum {
     }
 }
 
-/// One step of a critically damped spring towards `goal`; exact for any `dt`.
-pub fn spring_step(value: &mut f32, velocity: &mut f32, goal: f32, omega: f32, dt: f32) {
-    let x = *value - goal;
-    let c = *velocity + omega * x;
-    let e = (-omega * dt).exp();
-    *value = goal + (x + c * dt) * e;
-    *velocity = (*velocity - omega * c * dt) * e;
-}
-
 /// `a` wrapped into `[-π, π]` in constant time. A non-finite angle has no
 /// direction and wraps to 0.
 pub fn wrap_angle(a: f32) -> f32 {
@@ -621,17 +612,6 @@ mod tests {
             let far = p.transform_point_divide(vec3(0.0, 0.0, -300.0)).z;
             assert!((0.0..=1.0).contains(&near) && near < far && far <= 1.0, "t={t}: {near} {far}");
         }
-    }
-
-    #[test]
-    fn spring_settles_without_overshoot() {
-        let (mut x, mut v) = (0.0f32, 0.0f32);
-        let mut peak = 0.0f32;
-        for _ in 0..240 {
-            spring_step(&mut x, &mut v, 1.0, 9.0, 1.0 / 60.0);
-            peak = peak.max(x);
-        }
-        assert!((x - 1.0).abs() < 1e-3 && peak <= 1.0 + 1e-4);
     }
 
     #[test]
