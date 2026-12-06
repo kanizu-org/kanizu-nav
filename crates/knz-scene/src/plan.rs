@@ -571,6 +571,10 @@ impl Builder {
                             _ => points,
                         };
                         if open.is_empty() {
+                            // Without its outline a polygon has nothing to hold its holes.
+                            if part == shape.polygon(polygon).start {
+                                break;
+                            }
                             continue;
                         }
                         let start = self.ring.len();
@@ -771,6 +775,16 @@ impl<'p> Scan<'p> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_polygon_with_an_empty_outline_draws_nothing_not_its_hole() {
+        let mut shape = Shape::default();
+        parse_geometry(br#"{"type":"Polygon","coordinates":[[],[[1,1],[2,1],[2,2],[1,2],[1,1]]]}"#, &mut shape).expect("parses");
+        let mut builder = Builder::default();
+        builder.add(&shape, Paint { order: ORDER_UNIT, fill: Some(Ink::Level), line: Ink::AreaLine }, NO_UNIT, &|p| p);
+        assert!(builder.lines.iter().all(Vec::is_empty));
+        assert!(builder.fills.iter().all(|(v, i)| v.is_empty() && i.is_empty()));
+    }
 
     #[test]
     fn categories_map_to_kanizu_areas() {

@@ -495,3 +495,45 @@ fn the_gles_backend_renders_the_same_frame() {
     assert!(far_off < (W * H / 100) as usize, "{far_off} plan pixels disagree between backends");
     assert!(ink(&on_gles, 0x657678) > 500, "outlines on GLES");
 }
+
+/// Outline segments of the frame's plan with one end in front of the near
+/// plane and the other behind it.
+fn segments_through_the_near_plane(bench: &Bench, frame: &FrameSnapshot) -> usize {
+    let Some(plan) = &frame.plan else { return 0 };
+    let plans = &bench.assets.plans;
+    let behind = |xz: [f32; 2], y: f32| frame.camera.view_proj.project(knz_scene::math::vec3(xz[0], y, xz[1]))[2] < 0.0;
+    let floors = plan.floors.iter().map(|d| (&plans.floors[d.floor], d.y)).chain([(&plans.shell, plan.shell_y)]);
+    floors.flat_map(|(floor, y)| floor.segments.iter().map(move |s| (s, y))).filter(|(s, y)| behind(s.a, *y) != behind(s.b, *y)).count()
+}
+
+#[test]
+fn outlines_through_the_near_plane_hold_while_the_lens_flattens() {
+    // One frame into the switch from a close oblique view to the plan: the
+    // plan already draws while the lens is still nearly perspective, so
+    // outlines run behind the eye and are clipped before the divide.
+    let Some(mut primary) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut gles = Bench::new(&StationOptions::v1_2(), &GpuOptions::gles());
+    for tilt in [TILT_3D, 1.15, 1.35] {
+        let mut scene = primary.scene(ViewMode::Oblique3d, 0.0);
+        scene.camera_mut().fly_to(None, None, None, Some(14.0), Some(4.0), Some(tilt));
+        scene.settle();
+        scene.set_mode(ViewMode::Plan2d);
+        scene.tick(1.0 / 60.0);
+        let lens = scene.camera().rig().lens;
+        assert!(lens > 0.5 && lens < 1.0, "lens {lens} mid-switch");
+        let frame = scene.snapshot();
+        assert!(frame.plan.is_some(), "the plan draws as soon as the switch starts");
+        assert!(segments_through_the_near_plane(&primary, &frame) > 0, "tilt {tilt}: no outline reaches behind the eye");
+        let render = |bench: &mut Bench| {
+            bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, &frame, &bench.target)).expect("no validation error").expect("readback").0
+        };
+        let rgba = render(&mut primary);
+        // Thin lines: a flipped or twisted quad would smear ink across the frame.
+        let outline = ink(&rgba, 0x657678);
+        assert!(outline > 0 && outline < (W * H / 100) as usize, "tilt {tilt}: {outline} outline pixels");
+        if let Some(gles) = &mut gles {
+            let far_off = differing(&render(gles), &rgba, 40);
+            assert!(far_off < (W * H / 100) as usize, "tilt {tilt}: {far_off} pixels disagree between backends");
+        }
+    }
+}

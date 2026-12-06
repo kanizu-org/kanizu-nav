@@ -81,8 +81,23 @@ fn vs_plan_fill(in: FillIn) -> Varyings {
 @vertex
 fn vs_plan_segment(@builtin(vertex_index) corner: u32, in: SegmentIn) -> Varyings {
     var out: Varyings;
-    let a = on_slab(in.ends.xy);
-    let b = on_slab(in.ends.zw);
+    var a = on_slab(in.ends.xy);
+    var b = on_slab(in.ends.zw);
+    // Clip to the near plane before the divide: while the lens eases from
+    // perspective to flat, a long segment can run behind the eye, and an end
+    // with w <= 0 would flip or twist the quad. Under every blend of the
+    // camera's lenses z >= 0 keeps w >= the near distance (at least 0.5).
+    let behind = a.z < 0.0 && b.z < 0.0;
+    if (!behind && a.z < 0.0) {
+        a = mix(a, b, a.z / (a.z - b.z));
+    } else if (!behind && b.z < 0.0) {
+        b = mix(b, a, b.z / (b.z - a.z));
+    }
+    if (behind || a.w <= 0.0 || b.w <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
     // Corners 0 1 2 / 3 4 5 of the quad a- b- b+ / a- b+ a+.
     let at_b = corner == 1u || corner == 2u || corner == 4u;
     let side = select(-0.5, 0.5, corner == 2u || corner == 4u || corner == 5u);

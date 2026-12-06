@@ -10,6 +10,8 @@
 //! pinched or degenerate rings) it terminates and never panics; a ring with
 //! no area yields no triangles.
 
+use std::cmp::Ordering;
+
 const NIL: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +44,10 @@ const HASH_THRESHOLD: usize = 80;
 /// triangle, onto `out`.
 pub fn triangulate(points: &[[f64; 2]], rings: &[usize], out: &mut Vec<u32>) {
     let Some(&first) = rings.first() else { return };
+    // NaN would fail every comparison the clipper leans on to terminate.
+    if !points.iter().flatten().all(|v| v.is_finite()) {
+        return;
+    }
     let ring_end = |k: usize| rings.get(k + 1).copied().unwrap_or(points.len());
     let mut e = Earcut { nodes: Vec::with_capacity(points.len() * 3 / 2), triangles: out, min: [0.0; 2], inv_size: 0.0 };
     let Some(mut outer) = e.linked_list(points, first, ring_end(0), true) else { return };
@@ -267,7 +273,8 @@ impl Earcut<'_> {
 
     fn is_ear(&self, ear: u32) -> bool {
         let (a, b, c) = (self.prev(ear), ear, self.next(ear));
-        if self.area3(a, b, c) >= 0.0 {
+        // Not a left turn, NaN included.
+        if self.area3(a, b, c).partial_cmp(&0.0) != Some(Ordering::Less) {
             return false;
         }
         let bounds = self.triangle_box(a, b, c);
@@ -283,7 +290,8 @@ impl Earcut<'_> {
 
     fn is_ear_hashed(&self, ear: u32) -> bool {
         let (a, b, c) = (self.prev(ear), ear, self.next(ear));
-        if self.area3(a, b, c) >= 0.0 {
+        // Not a left turn, NaN included.
+        if self.area3(a, b, c).partial_cmp(&0.0) != Some(Ordering::Less) {
             return false;
         }
         let bounds = self.triangle_box(a, b, c);
@@ -645,6 +653,16 @@ mod tests {
             let (points, triangles) = run(&[ring]);
             assert_eq!(triangles.len(), 6);
             assert!((covered(&points, &triangles) - 4.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_ring_with_a_non_finite_point_yields_nothing() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut ring = square(0.0, 0.0, 2.0);
+            ring[2][1] = bad;
+            let (_, triangles) = run(&[ring]);
+            assert!(triangles.is_empty(), "{bad}");
         }
     }
 

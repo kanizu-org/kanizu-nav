@@ -88,4 +88,7 @@ fn uniform_blocks_match_the_sizes_the_renderer_writes() {
     assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 256);
     assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 256);
     assert_eq!(size_of(knz_render::MESH_WGSL, "Draw"), 144);
+    assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 256);
+    assert_eq!(size_of(knz_render::PLAN_WGSL, "Draw"), 144);
+    assert_eq!(size_of(knz_render::PLAN_WGSL, "Inks"), 512);
 }
