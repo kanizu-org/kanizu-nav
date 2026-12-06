@@ -37,8 +37,8 @@ let zeroLengthGuidanceJSON = """
   {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"}]}
 """
 
-func estimateJSON(_ x: Double, _ y: Double, seq: Int) -> String {
-    #"{"xyz":[\#(x),\#(y),0.0],"level_id":"level-1f","floor_short_name":"1F","seq":\#(seq),"accuracy_m":1.5,"tier":"manual"}"#
+func estimateJSON(_ x: Double, _ y: Double, seq: Int, level: String = "level-1f", floor: String = "1F") -> String {
+    #"{"xyz":[\#(x),\#(y),0.0],"level_id":"\#(level)","floor_short_name":"\#(floor)","seq":\#(seq),"accuracy_m":1.5,"tier":"manual"}"#
 }
 
 typealias Call = (method: String, payload: [String: Any]?)
@@ -49,8 +49,10 @@ private func parse(_ payload: String) -> [String: Any]? {
 }
 
 /// Answers session methods like the core does for the route above; records every call.
+/// With `turnToB1f`, the leg after the corner is on B1F: a trip that changes storey.
 final class FakeSession: JSONCaller {
     var stepFreeRefused = false
+    var turnToB1f = false
     private(set) var calls: [Call] = []
     private var seq = 0
 
@@ -77,7 +79,10 @@ final class FakeSession: JSONCaller {
             let p = (body?["progress_m"] as? NSNumber)?.doubleValue ?? 0
             let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
             seq += 1
-            return #"{"estimate":\#(estimateJSON(x, y, seq: seq)),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}}"#
+            let estimate = turnToB1f && p > 30
+                ? estimateJSON(x, y, seq: seq, level: "level-b1f", floor: "B1F")
+                : estimateJSON(x, y, seq: seq)
+            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}}"#
         case "search.query":
             return #"{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","score":80.0}]}"#
         case "route.clear":

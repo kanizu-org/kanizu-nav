@@ -17,10 +17,12 @@ struct MapOverlay: View {
         let scale = labelScale
         Canvas { context, size in
             guard let frame else { return }
+            // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
+            let dot: CGPoint? = frame.position.flatMap { p in p.onScreen && p.floorShown ? CGPoint(x: p.x, y: p.y) : nil }
             for label in frame.labels.reversed() {
                 guard label.labelId >= 0, label.labelId < catalog.count,
                       let name = catalog[label.labelId].name?.get(lang), !name.isBlank else { continue }
-                draw(label, name, scale: scale, in: &context)
+                draw(label, name, scale: scale, clearOf: dot, in: &context)
             }
             if let position = frame.position {
                 drawPosition(position, in: &context, size: size)
@@ -55,25 +57,37 @@ struct MapOverlay: View {
         return Font.system(size: size * scale, weight: weight)
     }
 
-    private func draw(_ label: MapFrame.LabelAnchor, _ name: String, scale: CGFloat, in context: inout GraphicsContext) {
+    /// Draws one label, unless it would sit under the position `dot`.
+    private func draw(_ label: MapFrame.LabelAnchor, _ name: String, scale: CGFloat, clearOf dot: CGPoint?, in context: inout GraphicsContext) {
         let at = CGPoint(x: label.x, y: label.y)
         let font = self.font(label, scale: scale)
+        let ink = label.floorTag ? SnColor.onAccent : label.selected ? SnColor.brandInk : label.tier == 0 ? SnColor.ink : SnColor.ink2
+        let text = context.resolve(Text(name).font(font).foregroundStyle(ink))
+        let size = text.measure(in: CGSize(width: 400, height: 100))
+        // The drawn box: the floor tag's plate, or the text with its halo.
+        let pad = label.floorTag ? CGSize(width: 8, height: 3) : CGSize(width: 1.5, height: 1.5)
+        // The library places labels without knowing where the dot is: a name under the puck yields to it.
+        // The selected name stays: it is the one the user picked, often the destination they are arriving at.
+        if let dot, !label.selected,
+           boxNearPoint(center: at, halfWidth: size.width / 2 + pad.width, halfHeight: size.height / 2 + pad.height, point: dot, radius: MapOverlay.dotClearance) {
+            return
+        }
         if label.floorTag {
-            let text = context.resolve(Text(name).font(font).foregroundStyle(SnColor.onAccent))
-            let size = text.measure(in: CGSize(width: 400, height: 100))
             let tag = CGRect(x: at.x - size.width / 2 - 8, y: at.y - size.height / 2 - 3, width: size.width + 16, height: size.height + 6)
             context.fill(Path(roundedRect: tag, cornerRadius: 6), with: .color(SnColor.ink))
             context.draw(text, at: at)
             return
         }
-        let ink = label.selected ? SnColor.brandInk : label.tier == 0 ? SnColor.ink : SnColor.ink2
         // A paper halo keeps the name legible over any slab colour: the name in paper, nudged 1.5 pt round all eight ways.
         let halo = context.resolve(Text(name).font(font).foregroundStyle(SnColor.paper))
         for (dx, dy) in MapOverlay.halo {
             context.draw(halo, at: CGPoint(x: at.x + dx * 1.5, y: at.y + dy * 1.5))
         }
-        context.draw(context.resolve(Text(name).font(font).foregroundStyle(ink)), at: at)
+        context.draw(text, at: at)
     }
+
+    /// The puck's outer edge (its 11.5 pt shadow) plus a little air, in points.
+    static let dotClearance: CGFloat = 15
 
     private static let halo: [(CGFloat, CGFloat)] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
 
@@ -102,4 +116,12 @@ struct MapOverlay: View {
     private func circle(_ centre: CGPoint, _ radius: CGFloat) -> Path {
         Path(ellipseIn: CGRect(x: centre.x - radius, y: centre.y - radius, width: radius * 2, height: radius * 2))
     }
+}
+
+/// True when the box centred on `center` with half-extents `halfWidth` × `halfHeight`
+/// comes within `radius` of `point`. Any one unit, as long as it is the same throughout.
+func boxNearPoint(center: CGPoint, halfWidth: CGFloat, halfHeight: CGFloat, point: CGPoint, radius: CGFloat) -> Bool {
+    let dx = max(abs(point.x - center.x) - halfWidth, 0)
+    let dy = max(abs(point.y - center.y) - halfHeight, 0)
+    return dx * dx + dy * dy < radius * radius
 }

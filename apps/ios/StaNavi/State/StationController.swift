@@ -128,9 +128,12 @@ final class StationController {
 
     // MARK: Browse, search, detail
 
-    /// Leaving a route preview for search drops the previewed route, as the web app does.
+    /// Leaving a route preview for search drops the previewed route, as the web app does, and the preview's 3D overview with it.
     func openSearch() {
-        if state.phase.preview != nil { clearRoute() }
+        if state.phase.preview != nil {
+            clearRoute()
+            showStationPlan()
+        }
         setQuery("")
     }
 
@@ -193,6 +196,7 @@ final class StationController {
             state.phase = .browse
         case .preview(let preview):
             clearRoute()
+            showStationPlan()
             mapCall("map.focus_poi", ["poi_id": preview.destination.poiId, "select": true])
             state.phase = .detail(preview.destination)
         case .navigating:
@@ -288,7 +292,11 @@ final class StationController {
         }
         navigation.following = navigation.following || replay
         state.phase = .navigating(navigation)
-        if replay { scrub(to: 0) }
+        if replay {
+            // The map may have been left on another storey since arrival: follow from scratch.
+            followedLevel = nil
+            scrub(to: 0)
+        }
     }
 
     func setSpeed(_ speed: Double) {
@@ -326,11 +334,19 @@ final class StationController {
     func endNav() {
         guard state.phase.navigation != nil else { return }
         clearRoute()
+        showStationPlan()
+        state.phase = .browse
+    }
+
+    /// The plain station view a route leaves behind: the traveller's storey, in plan, north up, framed whole.
+    /// The storey is the traveller's, not whichever one the map was left on: once the user takes the map
+    /// (a gesture, the floor rail, the overview) nothing follows the traveller across floors any more.
+    private func showStationPlan() {
+        if let level = state.here?.levelId { mapCall("map.set_floor", ["level_id": level]) }
         mapCall("map.set_mode", ["mode": "plan_2d"])
-        // set_mode is a no-op when the user already switched to 2D mid-trip, so undo heading-up explicitly.
+        // set_mode is a no-op when the map is already in 2D, so undo heading-up and any tilt explicitly.
         mapCall("map.fly_to", ["azimuth_rad": 0.0, "tilt_rad": 0.0])
         mapCall("map.frame_station", [:])
-        state.phase = .browse
     }
 
     private func scrub(to progressM: Double) {

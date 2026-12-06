@@ -7,6 +7,8 @@ final class StationControllerTests: XCTestCase {
     private var clock: Int64 = 1_000
     /// The map host: counts the frames the controller asks for.
     private var renders = 0
+    /// How many session and map calls had been made at each frame asked for.
+    private var renderedAt: [(session: Int, map: Int)] = []
     private var controller: StationController!
 
     override func setUpWithError() throws {
@@ -14,7 +16,15 @@ final class StationControllerTests: XCTestCase {
         map = FakeMap()
         clock = 1_000
         renders = 0
-        controller = StationController(session: session, requestRender: { [unowned self] in self.renders += 1 }, now: { [unowned self] in self.clock })
+        renderedAt = []
+        controller = StationController(
+            session: session,
+            requestRender: { [unowned self] in
+                self.renders += 1
+                self.renderedAt.append((session: self.session.calls.count, map: self.map.calls.count))
+            },
+            now: { [unowned self] in self.clock }
+        )
         controller.map = map
         controller.load(
             info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
@@ -93,8 +103,8 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(controller.state.phase, .browse)
         XCTAssertEqual(session.count("route.clear"), 1)
         XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
-        // End undoes heading-up even when the map was already in 2D: north, flat, then re-frame.
-        XCTAssertEqual(map.calls.dropFirst(beforeEnd).map { $0.method }, ["map.set_mode", "map.fly_to", "map.frame_station"])
+        // End undoes heading-up even when the map was already in 2D: the traveller's storey, north, flat, then re-frame.
+        XCTAssertEqual(map.calls.dropFirst(beforeEnd).map { $0.method }, ["map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"])
         XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0, accuracy: 1e-9)
         XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("tilt_rad")), 0, accuracy: 1e-9)
         // The traveller stays where the walk ended.
@@ -133,6 +143,51 @@ final class StationControllerTests: XCTestCase {
         XCTAssertTrue(replay.walk.playing)
         XCTAssertTrue(replay.following)
         XCTAssertEqual(try XCTUnwrap(session.last("position.scrub")?.double("progress_m")), 0)
+    }
+
+    func testReplayingAfterArrivalFollowsTheTravellerAgainEvenIfTheMapWasLeftOnAnotherStorey() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.setPlaying(true)
+        for _ in 0..<10_000 where navigation?.arrived == false { controller.tick(1.0) }
+        XCTAssertEqual(navigation?.arrived, true)
+        let before = map.calls.count
+        controller.setPlaying(true)
+        XCTAssertTrue(map.calls.dropFirst(before).contains { $0.method == "map.set_floor" })
+    }
+
+    func testATripThatChangesStoreyEndsOnTheTravellersStoreyEvenWhenTheMapStoppedFollowing() throws {
+        session.turnToB1f = true
+        controller.directions(to: cafe)
+        controller.startNav()
+        // The whole route for the rest of the trip: nothing follows the traveller down to B1F.
+        controller.setFollowing(false)
+        for _ in 0..<400 { controller.tick(0.25) }
+        XCTAssertEqual(navigation?.arrived, true)
+        XCTAssertEqual(map.last("map.set_floor")?.string("level_id"), "level-1f")
+
+        let beforeEnd = map.calls.count
+        controller.endNav()
+        let here = try XCTUnwrap(controller.state.here)
+        XCTAssertEqual(here.floorShortName, "B1F")
+        // The map is framed on the storey the "you are here" pill names, before the framing reads it.
+        let ending = Array(map.calls.dropFirst(beforeEnd))
+        XCTAssertEqual(ending.last { $0.method == "map.set_floor" }?.payload?.string("level_id"), here.levelId)
+        let floorAt = try XCTUnwrap(ending.firstIndex { $0.method == "map.set_floor" })
+        let frameAt = try XCTUnwrap(ending.firstIndex { $0.method == "map.frame_station" })
+        XCTAssertLessThan(floorAt, frameAt)
+    }
+
+    func testBackingOutOfAPreviewPutsTheMapBackInPlanBeforeFocusingTheDestination() {
+        controller.directions(to: cafe)
+        let before = map.calls.count
+        controller.back()
+        XCTAssertEqual(controller.state.phase, .detail(cafe))
+        XCTAssertEqual(
+            map.calls.dropFirst(before).map { $0.method },
+            ["map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station", "map.focus_poi"]
+        )
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
     }
 
     func testBackingOutOfAPreviewClearsTheRouteAndReturnsToThePlace() {
@@ -221,14 +276,38 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(renders, 0)
     }
 
-    func testARouteChangeInTheSessionAloneStillRedraws() {
+    func testARouteChangeInTheSessionAloneStillRedraws() throws {
         controller.directions(to: cafe)
-        // route.clear goes to the session, which the map mirrors: the frame must be asked for all the same.
-        renders = 0
+        // route.clear goes to the session, which the map mirrors: a frame is asked for before any map call.
         let mapCalls = map.calls.count
+        renderedAt = []
         controller.openSearch()
-        XCTAssertEqual(map.calls.count, mapCalls)
-        XCTAssertGreaterThan(renders, 0)
+        let cleared = try XCTUnwrap(session.calls.lastIndex { $0.method == "route.clear" }) + 1
+        XCTAssertTrue(renderedAt.contains { $0.session == cleared && $0.map == mapCalls })
+    }
+
+    func testOpeningSearchFromAPreviewPutsTheMapBackInPlan() throws {
+        controller.directions(to: cafe)
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "oblique_3d")
+        let beforeSearch = map.calls.count
+        controller.openSearch()
+        // The same plain station view a trip ends on: the traveller's storey, flat, north up, framed whole.
+        XCTAssertEqual(map.calls.dropFirst(beforeSearch).map { $0.method }, ["map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"])
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("tilt_rad")), 0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0, accuracy: 1e-9)
+        // Cancelling the search changes the view no further.
+        let afterSearch = map.calls.count
+        controller.back()
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertEqual(map.calls.count, afterSearch)
+    }
+
+    func testOpeningSearchOutsideAPreviewLeavesTheMapAlone() {
+        // A 3D view the user chose in the station view survives a search.
+        let before = map.calls.count
+        controller.openSearch()
+        XCTAssertEqual(map.calls.count, before)
     }
 
     func testOpeningSearchFromAPreviewDropsThePreviewedRoute() {
