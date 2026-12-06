@@ -172,6 +172,12 @@ assert.equal(codeOf(() => new KnzPackage(archive.subarray(0, archive.length - 7)
 const tampered = Buffer.from(archive);
 tampered[pkg.glbRange(meshes[0])[0] + 30] ^= 0xff;
 assert.equal(codeOf(() => new KnzPackage(tampered, "full")), "checksum_mismatch", "a flipped mesh byte fails full verification");
+// An array's length is read as a JavaScript number: past 512 MiB it is refused before anything is read,
+// and one past 4 GiB does not wrap to a small length. (Stand-ins: no engine here holds 4 GiB.)
+for (const length of [2 ** 32 + 10, 600 * 2 ** 20]) {
+  const array = Object.create(Uint8Array.prototype, { length: { value: length }, subarray: { value: () => { throw new Error(`read ${length}`); } } });
+  assert.equal(codeOf(() => new KnzPackage(array, "full")), "invalid_argument", `new KnzPackage of ${length} bytes`);
+}
 
 console.log(`wasm smoke: ok (${meshes.length} mesh ranges, ${info.counts.nodes} nodes)`);
 JS
@@ -214,6 +220,12 @@ const codeOf = (run) => {
   assert.equal(codeOf(() => short.append(archive.subarray(0, 9))), "invalid_argument", "no more than was reserved");
   short.append(archive.subarray(0, 4));
   assert.equal(codeOf(() => short.finish("full")), "invalid_argument", "nothing opens before every byte is in");
+  // A chunk's length past 4 GiB does not wrap to a small one that fits.
+  const wide = new KnzPackageBuilder(16);
+  const chunk = Object.create(Uint8Array.prototype, { length: { value: 2 ** 32 + 4 } });
+  assert.equal(codeOf(() => wide.append(chunk)), "invalid_argument", "a chunk of 4 GiB + 4 bytes");
+  assert.equal(wide.filled(), 0);
+  wide.free();
   short.free();
   // The length is a JavaScript number: nothing but a whole number of bytes up to 512 MiB.
   for (const len of [2 ** 32 + 10, 0xffff_0000, (512 << 20) + 1, NaN, Infinity, -1, -0.5, 10.5, undefined]) {

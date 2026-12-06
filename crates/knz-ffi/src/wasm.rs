@@ -51,8 +51,9 @@ extern "C" {
     #[wasm_bindgen(catch, constructor, js_class = "Uint8Array")]
     fn zeroed(len: u32) -> Result<JsBytes, JsValue>;
 
+    /// A JavaScript number: as a `u32` an array past 4 GiB would wrap. See [`checked_len`].
     #[wasm_bindgen(method, getter)]
-    fn length(this: &JsBytes) -> u32;
+    fn length(this: &JsBytes) -> f64;
 
     /// The bytes from `begin` to `end`, copied into wasm memory by the glue
     /// (from a view: nothing is copied on the JavaScript side).
@@ -64,7 +65,22 @@ extern "C" {
     fn set(this: &JsBytes, source: &JsBytes, offset: u32);
 }
 
-/// A `.knznav` archive in a JavaScript `Uint8Array`, outside the wasm memory.
+/// The largest package the bindings take, as `KNZ_MAX_PACKAGE_BYTES` in the C ABI.
+pub(crate) const MAX_PACKAGE_BYTES: usize = 512 << 20;
+
+/// The length of `bytes`, refused with `invalid_argument` past
+/// [`MAX_PACKAGE_BYTES`] before anything of it is read.
+pub(crate) fn checked_len(bytes: &JsBytes, what: &str) -> Result<usize, ApiError> {
+    let len = bytes.length();
+    if !(len >= 0.0 && len <= MAX_PACKAGE_BYTES as f64) {
+        return Err(ApiError::new("invalid_argument", format!("{what} is {len} bytes long; the limit is {MAX_PACKAGE_BYTES}")));
+    }
+    // Exact: a whole number no larger than 2^29.
+    Ok(len as usize)
+}
+
+/// A `.knznav` archive in a JavaScript `Uint8Array`, outside the wasm memory,
+/// of at most [`MAX_PACKAGE_BYTES`].
 struct JsArchive(JsBytes);
 
 // SAFETY: wasm32 without the `atomics` target feature runs on one thread,
@@ -77,7 +93,8 @@ unsafe impl Sync for JsArchive {}
 
 impl ArchiveSource for JsArchive {
     fn size(&self) -> u64 {
-        u64::from(self.0.length())
+        // Checked against the limit when the archive was adopted.
+        self.0.length() as u64
     }
 
     fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
@@ -90,6 +107,7 @@ impl ArchiveSource for JsArchive {
 /// Opens the archive in `bytes`, keeping it there.
 fn open_js(bytes: JsBytes, verify: &str) -> Result<KnzPackage, JsError> {
     let verify = parse_verify(verify).map_err(js_error)?;
+    checked_len(&bytes, "the package").map_err(js_error)?;
     Ok(KnzPackage { inner: Package::from_source(JsArchive(bytes), verify).map_err(js_error)? })
 }
 

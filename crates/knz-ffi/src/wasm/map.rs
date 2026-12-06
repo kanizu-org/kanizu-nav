@@ -52,7 +52,7 @@ use wasm_bindgen_futures::js_sys::{Function, Promise};
 use knz_render::{Gpu, GpuOptions, RenderError, RendererOptions};
 use knz_scene::Viewport;
 
-use super::{js_error, open_js, JsBytes, KnzPackage, KnzSession};
+use super::{checked_len, js_error, open_js, JsBytes, KnzPackage, KnzSession, MAX_PACKAGE_BYTES};
 use crate::api::ApiError;
 use crate::map::records::{KnzFrameOut, KnzLabelAnchor};
 use crate::map::Map;
@@ -61,9 +61,6 @@ use crate::map::Map;
 const DEFAULT_LABEL_CAPACITY: usize = 256;
 /// The most a label buffer may hold: as in the C ABI, 1 MiB of records.
 const MAX_LABEL_CAPACITY: usize = (1 << 20) / std::mem::size_of::<KnzLabelAnchor>();
-/// The largest archive a builder takes, as `KNZ_MAX_PACKAGE_BYTES` in the C ABI.
-const MAX_PACKAGE_BYTES: usize = 512 << 20;
-
 /// The `WebAssembly.Memory` the frame records live in, on every wasm-bindgen
 /// target (the Node.js glue does not export it otherwise).
 #[wasm_bindgen(js_name = knzMemory)]
@@ -107,8 +104,8 @@ impl KnzPackageBuilder {
 
     /// Copies `chunk` in after what came before.
     pub fn append(&mut self, chunk: &JsBytes) -> Result<(), JsError> {
-        let (len, filled, reserved) = (chunk.length() as usize, self.filled, self.len);
         let bytes = self.buffer()?;
+        let (len, filled, reserved) = (checked_len(chunk, "the chunk").map_err(js_error)?, self.filled, self.len);
         let end = filled
             .checked_add(len)
             .filter(|end| *end <= reserved)
