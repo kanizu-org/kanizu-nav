@@ -82,7 +82,7 @@ final class FakeSession: JSONCaller {
         navSeq += 1
         let p = progressM ?? navProgressM
         let step = stepIndex ?? navStepIndex
-        let phase = phaseKind ?? (navPaused ? "paused" : (p >= 69.5 ? "arrived" : "guiding"))
+        let phase = phaseKind ?? (navPaused ? "paused" : (p >= 69.95 ? "arrived" : "guiding"))
         let remainingM = max(0.0, 70.0 - p)
         let remainingS = remainingM / 1.3
         let progress = min(max(p / 70.0, 0.0), 1.0)
