@@ -93,13 +93,17 @@ impl NavCamera {
     }
 
     /// Remembers what the shell's last follow move asked for (`map.fly_to`
-    /// with `follow`), so the director can hand it back after holding it.
+    /// with `follow`), so the director can hand it back after holding it. A
+    /// move to a position without a bearing is north-up or fixed-bearing: the
+    /// heading it followed before is forgotten.
     pub fn note_follow(&mut self, x: Option<f32>, n: Option<f32>, azimuth: Option<f32>) {
         if let (Some(x), Some(n)) = (x.filter(|v| v.is_finite()), n.filter(|v| v.is_finite())) {
             self.target = Some([x, n]);
         }
-        if let Some(azimuth) = azimuth.filter(|v| v.is_finite()) {
-            self.target_azimuth = Some(azimuth);
+        match azimuth.filter(|v| v.is_finite()) {
+            Some(azimuth) => self.target_azimuth = Some(azimuth),
+            None if x.is_some() || n.is_some() => self.target_azimuth = None,
+            None => {}
         }
     }
 
@@ -121,19 +125,24 @@ impl NavCamera {
     /// Shapes the followed view for one frame of `dt` seconds, before the
     /// camera ticks. `active_floor` is the storey on show. Outside a trip, or
     /// once a gesture has taken the view over, the director lets go: no lead,
-    /// nothing held.
-    pub fn drive(&mut self, cue: &NavCue, active_floor: usize, camera: &mut Camera, dt: f32) {
+    /// nothing held. Under `reduced_motion` a storey change is not paced: every
+    /// axis goes at once. Returns whether a storey change is still being
+    /// paced, so the frame keeps animating even when the camera itself has
+    /// nothing left to move (a lift ride shares its position across floors).
+    pub fn drive(&mut self, cue: &NavCue, active_floor: usize, camera: &mut Camera, dt: f32, reduced_motion: bool) -> bool {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         if !cue.active || !camera.is_following() {
             camera.set_follow_lead(0.0);
             self.sequence = Sequence::Free;
             self.floor = Some(active_floor);
-            return;
+            return false;
         }
         let heading_up = camera.is_following_bearing();
         camera.set_follow_lead(if heading_up { LEAD_FRACTION } else { 0.0 });
 
-        if self.floor.is_some_and(|floor| floor != active_floor) {
+        if reduced_motion {
+            self.sequence = Sequence::Free;
+        } else if self.floor.is_some_and(|floor| floor != active_floor) {
             // Hold where the view is now, not where it was headed: the storey is the only thing that moves.
             let rig = camera.rig();
             self.sequence = Sequence::FloorChange { elapsed: 0.0, held: [rig.x, rig.n, rig.azimuth] };
@@ -161,8 +170,9 @@ impl NavCamera {
             }
         }
 
+        let pacing = !matches!(self.sequence, Sequence::Free);
         if !heading_up {
-            return;
+            return pacing;
         }
         let bearing = hold_bearing.or_else(|| {
             let exit = cue.exit_axis_deg.filter(|deg| cue.orient && deg.is_finite());
@@ -171,6 +181,7 @@ impl NavCamera {
         if let Some(azimuth) = bearing {
             camera.follow(None, None, Some(azimuth));
         }
+        pacing
     }
 }
 
@@ -299,7 +310,7 @@ mod tests {
 
     fn run(director: &mut NavCamera, cue: &NavCue, floor: usize, camera: &mut Camera, seconds: f32) {
         for _ in 0..(seconds * 60.0) as usize {
-            director.drive(cue, floor, camera, 1.0 / 60.0);
+            director.drive(cue, floor, camera, 1.0 / 60.0, false);
             camera.tick(1.0 / 60.0);
         }
     }
@@ -399,7 +410,7 @@ mod tests {
         let mut t = 0.0;
         for frame in 0..(6.0 * 60.0) as usize {
             let axis = director.axis();
-            director.drive(&cue, 1, &mut camera, 1.0 / 60.0);
+            director.drive(&cue, 1, &mut camera, 1.0 / 60.0, false);
             camera.tick(1.0 / 60.0);
             t = (frame + 1) as f32 / 60.0;
             let rig = camera.rig();
@@ -427,6 +438,75 @@ mod tests {
             floor_end >= FLOOR_HOLD_S - 0.02 && pan_end >= floor_end + PAN_HOLD_S - 0.02 && pan_end <= floor_end + PAN_MAX_S + 0.05,
             "{floor_end} {pan_end}"
         );
+    }
+
+    #[test]
+    fn a_framing_never_inherits_the_follow_lead() {
+        let points = [crate::math::vec3(-30.0, 0.0, -12.0), crate::math::vec3(25.0, 5.0, 18.0)];
+        for mode in [ViewMode::Plan2d, ViewMode::Oblique3d] {
+            let mut led = phone(mode, true);
+            led.set_follow_lead(LEAD_FRACTION);
+            let mut plain = phone(mode, true);
+            led.frame_points(&points, 1.0, crate::camera::FrameOptions::default());
+            plain.frame_points(&points, 1.0, crate::camera::FrameOptions::default());
+            assert_eq!(led.follow_lead(), 0.0, "{mode:?}");
+            assert_eq!(led.goal(), plain.goal(), "{mode:?}: the lead shifted the framing");
+        }
+    }
+
+    #[test]
+    fn reduced_motion_changes_storey_in_one_go() {
+        let mut camera = phone(ViewMode::Oblique3d, true);
+        let mut director = NavCamera::new();
+        director.note_follow(Some(0.0), Some(0.0), Some(0.0));
+        assert!(!director.drive(&TRIP, 0, &mut camera, 1.0 / 60.0, true));
+        camera.set_focus_elevation(5.0);
+        camera.follow(Some(6.0), Some(0.0), Some(exit_axis_azimuth(90.0)));
+        director.note_follow(Some(6.0), Some(0.0), Some(exit_axis_azimuth(90.0)));
+        assert!(!director.drive(&TRIP, 1, &mut camera, 1.0 / 60.0, true), "a storey change is not paced under reduced motion");
+        assert_eq!(director.axis(), Axis::All);
+        camera.snap();
+        let rig = camera.rig();
+        assert!((rig.y_m - 5.0).abs() < 1e-3 && (rig.x - 6.0).abs() < 1e-3, "every axis at once: {rig:?}");
+        assert!(wrap_angle(rig.azimuth - exit_axis_azimuth(90.0)).abs() < 1e-3, "bearing {}", rig.azimuth);
+    }
+
+    #[test]
+    fn a_lift_ride_keeps_the_frame_animating_until_the_storey_change_is_over() {
+        let mut camera = phone(ViewMode::Oblique3d, true);
+        let mut director = NavCamera::new();
+        director.note_follow(Some(0.0), Some(0.0), Some(0.0));
+        run(&mut director, &TRIP, 0, &mut camera, 0.5);
+        // Straight up a lift: the same (x, n) on the floor above, so the focus has nowhere to pan.
+        camera.set_focus_elevation(5.0);
+        let mut paced = 0;
+        let mut t = 0.0;
+        loop {
+            let pacing = director.drive(&TRIP, 1, &mut camera, 1.0 / 60.0, false);
+            camera.tick(1.0 / 60.0);
+            t += 1.0 / 60.0;
+            if !pacing {
+                break;
+            }
+            assert_ne!(director.axis(), Axis::All, "{t:.3} s: paced while free");
+            paced += 1;
+            assert!(t < FLOOR_HOLD_S + PAN_MAX_S + 0.1, "the storey change never ends");
+        }
+        assert_eq!(director.axis(), Axis::All);
+        assert!(t >= FLOOR_HOLD_S + PAN_HOLD_S - 0.02, "the frame stopped animating at {t} s, before the pan hold was over");
+        assert!(paced > 0);
+        // The camera itself had nothing left to move well before the director let go.
+        assert!(!director.drive(&TRIP, 1, &mut camera, 1.0 / 60.0, false));
+    }
+
+    #[test]
+    fn a_north_up_follow_forgets_the_heading() {
+        let mut director = NavCamera::new();
+        director.note_follow(Some(0.0), Some(0.0), Some(1.0));
+        director.note_follow(None, None, None);
+        assert_eq!(director.target_azimuth, Some(1.0), "a call without a position keeps the heading");
+        director.note_follow(Some(1.0), Some(0.0), None);
+        assert_eq!(director.target_azimuth, None);
     }
 
     #[test]

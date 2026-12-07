@@ -519,6 +519,12 @@ impl Camera {
         self.chase[AZIMUTH]
     }
 
+    /// Stops chasing a heading: the bearing eases to its last goal and stays
+    /// there (north-up or fixed-bearing follow).
+    pub fn release_bearing(&mut self) {
+        self.release(AZIMUTH);
+    }
+
     /// Size in logical points.
     pub fn viewport(&self) -> [f32; 2] {
         self.viewport
@@ -718,6 +724,8 @@ impl Camera {
         if points.is_empty() {
             return;
         }
+        // A framed view is not a followed one: no look-ahead lead shifts the framing off the free area's centre.
+        self.lead = 0.0;
         self.centre_on_free_area();
         let (az, tilt) = (self.goal.azimuth, self.goal.tilt);
         let (sin_a, cos_a) = az.sin_cos();

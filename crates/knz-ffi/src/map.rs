@@ -1547,6 +1547,8 @@ impl Map {
             _ => false,
         };
         if !same_route {
+            // A reroute pins its own landmarks: the next nav view picks them afresh.
+            self.pins_key = None;
             self.scene.set_route(route.as_deref().map(|route| RoutePath::from_route(route, &self.package)));
             self.route = route;
             self.update_worker_priority();
@@ -1610,14 +1612,15 @@ impl Map {
         let worker_running = self.drain_worker();
         let cue = nav::cue(self.nav.as_ref());
         let active_floor = self.scene.active_floor();
-        self.director.drive(&cue, active_floor, self.scene.camera_mut(), dt_s);
+        let reduced = self.scene.reduced_motion();
+        let pacing_floor = self.director.drive(&cue, active_floor, self.scene.camera_mut(), dt_s, reduced);
         let gliding = if self.scene.reduced_motion() {
             self.glide.snap();
             false
         } else {
             self.glide.tick(dt_s)
         };
-        let animating = self.scene.tick(dt_s) | gliding;
+        let animating = self.scene.tick(dt_s) | gliding | pacing_floor;
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
         let position = self.position();
 
@@ -1784,6 +1787,7 @@ impl Map {
         };
         let shown = self.scene.show_route_leg(leg);
         if shown {
+            self.director.forget_follow();
             let active = self.scene.active_floor();
             self.ensure_floor_plan_ready(active);
             self.on_active_floor_changed(active);
@@ -2041,6 +2045,7 @@ impl Map {
                 self.view_json()
             }
             "map.frame_station" => {
+                self.director.forget_follow();
                 self.scene.frame_station();
                 self.auto_frame = AutoFrame::Station;
                 self.view_json()
@@ -2051,6 +2056,7 @@ impl Map {
                 self.scene.frame_route();
                 let framed = self.scene.route().is_some();
                 if framed {
+                    self.director.forget_follow();
                     // The host frames a preview again itself; until then a new padding leaves the picture alone.
                     self.auto_frame = AutoFrame::Off;
                     self.scene.camera_mut().release_centre();
@@ -2072,6 +2078,7 @@ impl Map {
                 };
                 let focused = self.scene.focus_poi(poi);
                 if focused {
+                    self.director.forget_follow();
                     self.auto_frame = AutoFrame::Poi(poi);
                     let active = self.scene.active_floor();
                     self.ensure_floor_plan_ready(active);
@@ -2091,18 +2098,27 @@ impl Map {
                 }
                 self.auto_frame = AutoFrame::Off;
                 let camera = self.scene.camera_mut();
+                let positioned = call.east.is_some() || call.north.is_some();
                 if call.follow {
                     self.director.note_follow(call.east, call.north, call.azimuth_rad);
+                    if positioned && call.azimuth_rad.is_none() {
+                        // North-up or fixed-bearing follow: the heading is no longer chased, so no lead either.
+                        camera.release_bearing();
+                    }
                     camera.follow(call.east, call.north, call.azimuth_rad);
                     camera.fly_to(None, None, None, call.span_m, None, call.tilt_rad);
                 } else {
                     camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
+                    if positioned {
+                        // A jump to a place shows it at the free area's centre, not in a followed view's lower third.
+                        camera.set_follow_lead(0.0);
+                    }
                     camera.release_centre();
                     self.director.forget_follow();
                 }
                 // Huge finite coordinates would otherwise poison the camera. A bearing-only
                 // call keeps a framing that deliberately aims past the margin.
-                if call.east.is_some() || call.north.is_some() {
+                if positioned {
                     camera.clamp_target();
                 }
                 self.view_json()

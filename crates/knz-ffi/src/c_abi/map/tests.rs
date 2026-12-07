@@ -1968,6 +1968,91 @@ fn an_active_trip_leads_the_traveller_into_the_lower_third_and_keeps_the_users_t
     }
 }
 
+/// The principal-point shift that shows the focus at the centre of the free area above the collapsed sheet.
+const FREE_CENTRE_SHIFT_PT: f32 = (844.0 - COLLAPSED_SHEET_PT) * 0.5 - 422.0;
+
+#[test]
+fn a_tap_on_the_led_traveller_picks_where_the_traveller_stands() {
+    for mode in ["plan_2d", "oblique_3d"] {
+        let (host, start) = trip_under_way(mode);
+        let (frame, _) = host.frame(1.0 / 60.0);
+        {
+            let map = unsafe { &*host.map }.lock();
+            assert_eq!(map.scene().camera().follow_lead(), knz_scene::nav_camera::LEAD_FRACTION, "{mode}: the view is led");
+        }
+        let p = frame.position;
+        let picked = host.ok("map.pick", json!({ "x_pt": p.x_pt, "y_pt": p.y_pt, "select": false }));
+        let hit = &picked["hit"];
+        assert_eq!(hit["level_id"], "level-1f", "{mode}: {picked}");
+        let enu = &hit["enu"];
+        let (east, north) = (enu[0].as_f64().unwrap() as f32, enu[1].as_f64().unwrap() as f32);
+        assert!((east - start.0).hypot(north - start.1) < 1.0, "{mode}: picked ({east}, {north}) for the traveller at {start:?}");
+    }
+}
+
+#[test]
+fn framing_out_of_a_heading_up_follow_centres_in_the_free_area_without_the_lead() {
+    for mode in ["plan_2d", "oblique_3d"] {
+        for (call, payload) in [("map.frame_route", Value::Null), ("map.focus_poi", json!({ "poi_id": "poi-cafe" }))] {
+            let (host, _) = trip_under_way(mode);
+            let goal = || unsafe { &*host.map }.lock().scene().camera().goal();
+            {
+                let map = unsafe { &*host.map }.lock();
+                assert_eq!(map.scene().camera().follow_lead(), knz_scene::nav_camera::LEAD_FRACTION, "{mode} {call}");
+            }
+            host.ok(call, payload);
+            let framed = goal();
+            {
+                let map = unsafe { &*host.map }.lock();
+                assert_eq!(map.scene().camera().follow_lead(), 0.0, "{mode} {call}: the lead outlived the framing");
+            }
+            assert!((framed.shift_y - FREE_CENTRE_SHIFT_PT).abs() < 0.5, "{mode} {call}: framed with shift_y {}", framed.shift_y);
+            for _ in 0..180 {
+                host.frame(1.0 / 60.0);
+            }
+            let settled = goal();
+            for (what, a, b) in
+                [("x", framed.x, settled.x), ("n", framed.n, settled.n), ("span", framed.span, settled.span), ("shift_y", framed.shift_y, settled.shift_y)]
+            {
+                assert!((a - b).abs() < 1e-3, "{mode} {call}: the framing drifted in {what} from {a} to {b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_north_up_follow_after_heading_up_lets_the_bearing_and_the_lead_go() {
+    for mode in ["plan_2d", "oblique_3d"] {
+        let (host, start) = trip_under_way(mode);
+        {
+            let map = unsafe { &*host.map }.lock();
+            assert!(map.scene().camera().is_following_bearing(), "{mode}");
+        }
+        host.ok("map.fly_to", json!({ "east": start.0, "north": start.1, "follow": true }));
+        for _ in 0..120 {
+            host.frame(1.0 / 60.0);
+        }
+        let (frame, _) = host.frame(1.0 / 60.0);
+        let map = unsafe { &*host.map }.lock();
+        let camera = map.scene().camera();
+        assert!(!camera.is_following_bearing(), "{mode}: the heading is still chased");
+        assert!(camera.is_following(), "{mode}: the traveller is still followed");
+        assert_eq!(camera.follow_lead(), 0.0, "{mode}");
+        assert!((camera.rig().shift_y - FREE_CENTRE_SHIFT_PT).abs() < 0.5, "{mode}: shift_y {}", camera.rig().shift_y);
+        let centre = (844.0 - COLLAPSED_SHEET_PT) * 0.5;
+        assert!((frame.position.y_pt - centre).abs() < 2.0, "{mode}: the dot at {}, not {centre}", frame.position.y_pt);
+    }
+}
+
+#[test]
+fn a_step_jump_shows_its_place_at_the_free_areas_centre() {
+    let (host, start) = trip_under_way("oblique_3d");
+    host.ok("map.fly_to", json!({ "east": start.0 + 5.0, "north": start.1 }));
+    let map = unsafe { &*host.map }.lock();
+    assert_eq!(map.scene().camera().follow_lead(), 0.0);
+    assert!((map.scene().camera().goal().shift_y - FREE_CENTRE_SHIFT_PT).abs() < 0.5, "shift_y {}", map.scene().camera().goal().shift_y);
+}
+
 #[test]
 fn ending_the_trip_hands_the_view_back_centred_with_the_hosts_disc() {
     let (host, start) = trip_under_way("oblique_3d");
