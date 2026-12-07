@@ -70,6 +70,29 @@ final class MainFlowUITests: XCTestCase {
         waitFor(identifier, file: file, line: line).tap()
     }
 
+    @discardableResult
+    private func scrollTo(_ identifier: String, maxSwipes: Int = 5, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+        let target = element(identifier)
+        if target.waitForExistence(timeout: 1) && target.isHittable {
+            return target
+        }
+        for _ in 0..<maxSwipes {
+            let container: XCUIElement
+            if app.collectionViews.firstMatch.exists {
+                container = app.collectionViews.firstMatch
+            } else if app.scrollViews.firstMatch.exists {
+                container = app.scrollViews.firstMatch
+            } else {
+                container = app!
+            }
+            container.swipeUp()
+            if target.exists && target.isHittable {
+                return target
+            }
+        }
+        return waitFor(identifier, file: file, line: line)
+    }
+
     func testMainFlow() throws {
         // 1. The station loads: the map, the search field and the floor rail.
         waitFor("topbar.search", timeout: 60)
@@ -150,7 +173,7 @@ final class MainFlowUITests: XCTestCase {
 
         // 8. The menu: pause the walk.
         tap("topbar.menu")
-        let pause = waitFor("menu.playpause")
+        let pause = scrollTo("menu.playpause")
         shot("11-menu")
         pause.tap()
         tap("menu.done")
