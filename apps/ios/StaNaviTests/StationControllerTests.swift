@@ -1289,4 +1289,69 @@ final class StationControllerTests: XCTestCase {
         wired.endNav()
         XCTAssertGreaterThan(cancels, cancelsBeforeEnd)
     }
+
+    func testApplyQuickPickAndMapTeleportPauseDemoWalkAndRebaseProgress() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertEqual(navigation?.walk.playing, true)
+
+        controller.tick(1.0)
+        XCTAssertGreaterThan(try XCTUnwrap(navigation?.walk.progressM), 0.0)
+
+        let scrubsBeforeQuickPick = session.count("position.scrub")
+        let pick = QuickPick(kind: "gate", nodeId: 10, levelId: "level-1f", poiId: "poi-cafe", labelJa: "カフェ", labelEn: "Cafe")
+        controller.applyQuickPick(pick)
+
+        let afterPick = try XCTUnwrap(navigation)
+        XCTAssertFalse(afterPick.walk.playing, "applyQuickPick must pause Demo Walk so 60 Hz ticks do not overwrite the Tier 0 fix")
+        XCTAssertEqual(afterPick.walk.progressM, session.quickPickProgressM, accuracy: 1e-9)
+
+        // Subsequent 60 Hz ticks must not call position.scrub and clobber the manual fix.
+        controller.tick(1.0 / 60.0)
+        controller.tick(1.0 / 60.0)
+        XCTAssertEqual(session.count("position.scrub"), scrubsBeforeQuickPick)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), session.quickPickProgressM, accuracy: 1e-9)
+
+        // Resuming and launching map teleport from Fix Sheet must also pause Demo Walk immediately.
+        controller.setPlaying(true)
+        XCTAssertEqual(navigation?.walk.playing, true)
+        controller.startMapTeleportFromFixSheet()
+        XCTAssertEqual(navigation?.walk.playing, false)
+        XCTAssertTrue(controller.state.teleportArmed)
+
+        // Tapping the map while teleportArmed rebases progressM and keeps Demo Walk paused.
+        let scrubsBeforePin = session.count("position.scrub")
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[12.0,30.0,0.0]}}"#
+        controller.onMapTap(x: 100, y: 200)
+        XCTAssertFalse(controller.state.teleportArmed)
+        XCTAssertEqual(navigation?.walk.playing, false)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), session.pinProgressM, accuracy: 1e-9)
+        controller.tick(1.0 / 60.0)
+        XCTAssertEqual(session.count("position.scrub"), scrubsBeforePin)
+    }
+
+    func testFollowHeadingUsesLiveProgressNotFrozenWalkProgressM() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.setPlaying(false)
+        XCTAssertEqual(navigation?.walk.progressM, 0, accuracy: 1e-9)
+
+        let liveHeading = 123.0
+        session.estimateHeadingDeg = liveHeading
+        controller.setLiveSensorsEnabled(true)
+        let sensorPayload: [String: Any] = [
+            "steps": [
+                ["timestamp_ms": Int64(2000), "step_length_m": 0.7, "heading_deg": 90.0, "heading_accuracy_deg": 15.0, "heading_true": false, "pose_changed": false] as [String: Any],
+            ],
+        ]
+        controller.onLiveSensorBatch(sensorPayload)
+        controller.tick(0.016)
+
+        let flyTo = map.last("map.fly_to")
+        XCTAssertNotNil(flyTo)
+        let azimuthRad = flyTo?.double("azimuth_rad")
+        XCTAssertNotNil(azimuthRad, "follow must emit azimuth when live sensors provide heading")
+        let resolvedHeadingDeg = -(azimuthRad ?? 0) * 180 / .pi
+        XCTAssertEqual(resolvedHeadingDeg, liveHeading, accuracy: 0.5)
+    }
 }

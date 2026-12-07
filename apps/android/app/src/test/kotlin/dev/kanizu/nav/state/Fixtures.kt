@@ -65,6 +65,8 @@ class FakeSession(
     var guidanceOverrideJson: String? = null,
     var detourGuidanceJson: String? = null,
     var estimateHeadingDeg: Double? = null,
+    var quickPickProgressM: Double = 35.0,
+    var pinProgressM: Double = 42.0,
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
 ) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
@@ -73,6 +75,7 @@ class FakeSession(
     private var navStep = 1
     private var navProgressM = 0.0
     private var navPaused = false
+    private var navActive = false
     private var navLocale = "ja"
 
     private fun navJson(
@@ -95,7 +98,27 @@ class FakeSession(
         val body = payload.takeIf { it.isNotBlank() }?.let { KnzJson.parseToJsonElement(it).jsonObject }
         calls += method to body
         return when (method) {
-            "position.pin" -> """{"estimate":${estimateJson(0.0, 0.0, ++seq)}}"""
+            "position.pin" -> {
+                val s = ++seq
+                if (navActive) {
+                    val p = pinProgressM
+                    navProgressM = p
+                    val (x, y) = if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
+                    val rem = (70.0 - p).coerceAtLeast(0.0)
+                    """{"estimate":${estimateJson(x, y, s)},"route_progress":{"progress_m":$p,"remaining_m":$rem,"remaining_s":${rem / 1.2},"step_index":2,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
+                } else {
+                    """{"estimate":${estimateJson(0.0, 0.0, s)}}"""
+                }
+            }
+            "position.quick_pick" -> {
+                val s = ++seq
+                val p = quickPickProgressM
+                navProgressM = p
+                val (x, y) = if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
+                val rem = (70.0 - p).coerceAtLeast(0.0)
+                val navPart = if (navActive) ""","nav":${navJson()}""" else ""
+                """{"estimate":${estimateJson(x, y, s)},"route_progress":{"progress_m":$p,"remaining_m":$rem,"remaining_s":${rem / 1.2},"step_index":2,"state":"on_route","matched_xyz":[$x,$y,0.0]}$navPart}"""
+            }
             "route.plan" -> {
                 routePlanErrorCode?.let { code ->
                     throw KnzException(
@@ -124,6 +147,7 @@ class FakeSession(
                 """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
             }
             "nav.start" -> {
+                navActive = true
                 navPaused = false
                 navProgressM = 0.0
                 navStep = 1
@@ -139,7 +163,11 @@ class FakeSession(
                 navPaused = false
                 """{"nav":${navJson()}}"""
             }
-            "nav.end" -> """{"nav":${navJson(phaseJson = """{"kind":"ended"}""")}}"""
+            "nav.end" -> {
+                navActive = false
+                navPaused = false
+                """{"nav":${navJson(phaseJson = """{"kind":"ended"}""")}}"""
+            }
             "nav.step_through.next" -> {
                 navStep = (navStep + 1).coerceAtMost(3)
                 navProgressM = if (navStep == 2) 30.0 else 70.0
@@ -183,6 +211,13 @@ class FakeSession(
                 }
             }
             "asset.block" -> """{"asset_id":"${body?.get("asset_id")?.jsonPrimitive?.content.orEmpty()}","blocked":true,"fence":{"package_generation":1,"overlay_revision":1}}"""
+            "position.sensors" -> {
+                val s = ++seq
+                val p = navProgressM
+                val (x, y) = if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
+                val estimate = estimateJson(x, y, s, headingDeg = estimateHeadingDeg)
+                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
+            }
             "search.categories" -> categoriesJson
             "search.query" -> searchHitsJson ?: """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"""
             "route.clear" -> """{"fence":{"package_generation":1,"overlay_revision":0}}"""

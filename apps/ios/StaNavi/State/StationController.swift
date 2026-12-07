@@ -237,6 +237,14 @@ struct UiState: Equatable {
     var hapticsEnabled = true
     /// Optional light tick on Prepare cues persisted in `UserDefaults`.
     var prepareHaptics = false
+    /// Live hardware sensor collection toggle persisted in `UserDefaults` (default `false` so Demo Walk stays deterministic).
+    var liveSensorsEnabled = false
+    /// Opt-in debug `.knztrip` recording toggle persisted in `UserDefaults`.
+    var tripRecordingEnabled = false
+    /// True while the Fix Location modal sheet is open.
+    var fixSheetOpen = false
+    /// Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet.
+    var quickPicks: [QuickPick] = []
 
     var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
 }
@@ -250,7 +258,7 @@ struct UiState: Equatable {
 /// and every session call the map mirrors (the route, the traveller) ends in
 /// `requestRender`: see `mapCall` and `mirrored`.
 @Observable
-final class StationController {
+final class StationController: SensorCollectorDelegate {
     private(set) var state = UiState()
 
     /// The map of this session, once it exists; calls on it are best-effort (a missing map draws nothing).
@@ -271,6 +279,9 @@ final class StationController {
     private let onCancelSpeech: () -> Void
     private let onHaptic: (String) -> Void
     private let isHeadphonesConnected: () -> Bool
+    private let sessionQueue: SessionQueue?
+    private let sensorCollector: (any SensorCollecting)?
+    private let tripRecorder: (any TripRecording)?
     private let cueDispatcher = CueDispatcher()
     @ObservationIgnored private var clock: Int64 = 0
     @ObservationIgnored private var toastId = 0
@@ -303,6 +314,8 @@ final class StationController {
     private static let keyVoicePref = "knz.voicePref"
     private static let keyHapticsEnabled = "knz.hapticsEnabled"
     private static let keyPrepareHaptics = "knz.prepareHaptics"
+    private static let keyLiveSensorsEnabled = "knz.liveSensorsEnabled"
+    private static let keyTripRecordingEnabled = "knz.tripRecordingEnabled"
 
     init(
         session: JSONCaller,
@@ -312,7 +325,10 @@ final class StationController {
         onSpeak: @escaping (String, String) -> Void = { _, _ in },
         onCancelSpeech: @escaping () -> Void = {},
         onHaptic: @escaping (String) -> Void = { _ in },
-        isHeadphonesConnected: @escaping () -> Bool = { false }
+        isHeadphonesConnected: @escaping () -> Bool = { false },
+        sessionQueue: SessionQueue? = nil,
+        sensorCollector: (any SensorCollecting)? = nil,
+        tripRecorder: (any TripRecording)? = nil
     ) {
         self.session = session
         self.requestRender = requestRender
@@ -322,6 +338,9 @@ final class StationController {
         self.onCancelSpeech = onCancelSpeech
         self.onHaptic = onHaptic
         self.isHeadphonesConnected = isHeadphonesConnected
+        self.sessionQueue = sessionQueue
+        self.sensorCollector = sensorCollector
+        self.tripRecorder = tripRecorder
 
         if let raw = defaults.string(forKey: Self.keyVoicePref),
            let saved = VoicePreference(rawValue: raw) {
@@ -333,6 +352,13 @@ final class StationController {
         if defaults.object(forKey: Self.keyPrepareHaptics) != nil {
             state.prepareHaptics = defaults.bool(forKey: Self.keyPrepareHaptics)
         }
+        if defaults.object(forKey: Self.keyLiveSensorsEnabled) != nil {
+            state.liveSensorsEnabled = defaults.bool(forKey: Self.keyLiveSensorsEnabled)
+        }
+        if defaults.object(forKey: Self.keyTripRecordingEnabled) != nil {
+            state.tripRecordingEnabled = defaults.bool(forKey: Self.keyTripRecordingEnabled)
+        }
+        self.sensorCollector?.delegate = self
     }
 
     var isHeadphonesConnectedNow: Bool { isHeadphonesConnected() }
@@ -346,6 +372,7 @@ final class StationController {
     // MARK: Loading
 
     func load(info: PackageInfo, pois: [Poi], lang: Lang) {
+        stopLiveSensorsAndRecording()
         resetGuidance()
         let visible = pois.filter { !$0.hidden }
         let home = visible.first { $0.category == "exit" } ?? visible.first
@@ -366,6 +393,8 @@ final class StationController {
         next.voicePref = state.voicePref
         next.hapticsEnabled = state.hapticsEnabled
         next.prepareHaptics = state.prepareHaptics
+        next.liveSensorsEnabled = state.liveSensorsEnabled
+        next.tripRecordingEnabled = state.tripRecordingEnabled
         state = next
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if next.cutawayMode != .singleFloor { mapCall("map.set_cutaway_mode", ["mode": next.cutawayMode.rawValue]) }
@@ -417,6 +446,93 @@ final class StationController {
     func setPrepareHaptics(_ enabled: Bool) {
         state.prepareHaptics = enabled
         defaults.set(enabled, forKey: Self.keyPrepareHaptics)
+    }
+
+    func setLiveSensorsEnabled(_ enabled: Bool) {
+        state.liveSensorsEnabled = enabled
+        defaults.set(enabled, forKey: Self.keyLiveSensorsEnabled)
+        if enabled, var nav = state.phase.navigation, (liveWalk ?? nav.walk).playing {
+            var pausedWalk = liveWalk ?? nav.walk
+            pausedWalk.playing = false
+            liveWalk = pausedWalk
+            nav.walk = pausedWalk
+            state.phase = .navigating(nav)
+        }
+        syncSensorsForNavigation()
+    }
+
+    func setTripRecordingEnabled(_ enabled: Bool) {
+        state.tripRecordingEnabled = enabled
+        defaults.set(enabled, forKey: Self.keyTripRecordingEnabled)
+        syncSensorsForNavigation()
+    }
+
+    func shutdownSensors() {
+        stopLiveSensorsAndRecording()
+        if sensorCollector?.delegate === self {
+            sensorCollector?.delegate = nil
+        }
+    }
+
+    private func syncSensorsForNavigation() {
+        let s = state
+        let demoWalkPlaying = (liveWalk ?? s.phase.navigation?.walk)?.playing == true
+        let shouldRun = s.phase.navigation != nil && s.liveSensorsEnabled && !demoWalkPlaying
+        if shouldRun {
+            if sensorCollector?.isActive != true {
+                sensorCollector?.start()
+            }
+            if s.tripRecordingEnabled && tripRecorder?.isRecording != true {
+                let stationId = s.station?.stationId ?? "unknown"
+                let gen = Int(s.station?.generation ?? 0)
+                tripRecorder?.start(stationId: stationId, packageGeneration: gen)
+            } else if !s.tripRecordingEnabled && tripRecorder?.isRecording == true {
+                _ = tripRecorder?.stop()
+            }
+        } else {
+            stopLiveSensorsAndRecording()
+        }
+    }
+
+    private func stopLiveSensorsAndRecording() {
+        if sensorCollector?.isActive == true {
+            sensorCollector?.stop()
+        }
+        if tripRecorder?.isRecording == true {
+            _ = tripRecorder?.stop()
+        }
+    }
+
+    func sensorCollector(_ collector: any SensorCollecting, didFlush payload: [String: Any]) {
+        guard state.phase.navigation != nil, state.liveSensorsEnabled else { return }
+        if state.tripRecordingEnabled {
+            tripRecorder?.recordSensors(payload)
+        }
+        let encoded = KnzJSON.encode(payload)
+        if let sessionQueue {
+            sessionQueue.callAsync("position.sensors", encoded) { [weak self] outcome in
+                guard let self, self.state.phase.navigation != nil, self.state.liveSensorsEnabled else { return }
+                if case .success(let raw) = outcome,
+                   let result = try? KnzJSON.decode(PositionResult.self, raw) {
+                    self.requestRender()
+                    self.applyPositionResult(result, forcePublish: true)
+                }
+            }
+        } else if let raw = try? mirrored("position.sensors", payload),
+                  let result = try? KnzJSON.decode(PositionResult.self, raw) {
+            applyPositionResult(result, forcePublish: true)
+        }
+    }
+
+    func onLiveSensorBatch(_ payload: [String: Any]) {
+        guard state.phase.navigation != nil, state.liveSensorsEnabled else { return }
+        if state.tripRecordingEnabled {
+            tripRecorder?.recordSensors(payload)
+        }
+        guard let raw = try? mirrored("position.sensors", payload),
+              let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
+        requestRender()
+        applyPositionResult(result, forcePublish: true)
     }
 
     // MARK: Browse, search, detail
@@ -648,7 +764,8 @@ final class StationController {
     func onMapTap(x: Double, y: Double) {
         let s = state
         switch s.phase {
-        case .navigating, .preview, .pickOnMap, .search(_, _, .pickEndpoint): return
+        case .preview, .pickOnMap, .search(_, _, .pickEndpoint): return
+        case .navigating where !s.teleportArmed: return
         default: break
         }
         guard let raw = mapCall("map.pick", ["x_pt": x, "y_pt": y, "select": !s.teleportArmed]),
@@ -1010,7 +1127,8 @@ final class StationController {
               let plan = preview.selected, plan.isRoute,
               let guidance = plan.guidance else { return }
         resetGuidance()
-        let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: s.autoWalk, speed: s.walkSpeed)
+        let demoPlaying = s.autoWalk && !s.liveSensorsEnabled
+        let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: demoPlaying, speed: s.walkSpeed)
         followedLevel = nil
         hudPublishAccumS = 0
         navTickAccumS = 0
@@ -1043,7 +1161,7 @@ final class StationController {
         setMode(threeD: true)
         syncMarkers()
         scrub(to: 0, forcePublish: true)
-        if !walk.playing && liveNav?.phase.isArrived != true {
+        if !walk.playing && !s.liveSensorsEnabled && liveNav?.phase.isArrived != true {
             if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
                 liveNav = paused
                 if var nav = state.phase.navigation {
@@ -1053,6 +1171,7 @@ final class StationController {
                 dispatchCues(from: paused)
             }
         }
+        syncSensorsForNavigation()
     }
 
     /// Advances the demo walk by `dt` seconds of wall time.
@@ -1145,6 +1264,7 @@ final class StationController {
             state = s
             dispatchCues(from: updatedNav)
         }
+        syncSensorsForNavigation()
     }
 
     func navPause() { setPlaying(false) }
@@ -1201,11 +1321,100 @@ final class StationController {
     }
 
     func confirmFloor(_ levelId: String) {
-        guard state.phase.navigation != nil,
-              let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) else { return }
+        guard state.phase.navigation != nil else { return }
+        let ts = timestamp()
+        if state.tripRecordingEnabled {
+            tripRecorder?.recordConfirmFloor(levelId: levelId, timestamp: ts)
+        }
+        guard let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": ts]) else { return }
         applyNavReplanResponse(res)
         mapCall("map.set_floor", ["level_id": levelId])
         followedLevel = levelId
+    }
+
+    /// 1-tap `"Arrived on {floor}"` confirmation during vertical transitions or `suggested_level_id`:
+    /// locks the floor via `position.confirm_floor`, records the confirmation, and advances nav state.
+    func confirmArrivedFloor(_ levelId: String) {
+        guard state.phase.navigation != nil else { return }
+        let ts = timestamp()
+        if state.tripRecordingEnabled {
+            tripRecorder?.recordConfirmFloor(levelId: levelId, timestamp: ts)
+        }
+        if let raw = try? mirrored("position.confirm_floor", ["level_id": levelId, "timestamp_ms": ts]),
+           let posResult = try? KnzJSON.decode(PositionResult.self, raw) {
+            applyPositionResult(posResult, forcePublish: true)
+        }
+        if let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) {
+            applyNavReplanResponse(res)
+        }
+        mapCall("map.set_floor", ["level_id": levelId])
+        followedLevel = levelId
+        follow()
+    }
+
+    // MARK: Fix Sheet (Tier 0 Quick Picks & Fare Zone Confirmation)
+
+    func openFixSheet() {
+        let picks = (try? KnzJSON.decode(QuickPicksResult.self, session.call("position.quick_picks", "")))?.picks ?? []
+        state.quickPicks = picks
+        state.fixSheetOpen = true
+    }
+
+    func closeFixSheet() {
+        state.fixSheetOpen = false
+    }
+
+    func applyQuickPick(_ pick: QuickPick) {
+        let ts = timestamp()
+        var payload: [String: Any] = ["timestamp_ms": ts]
+        if let poiId = pick.poiId, !poiId.isBlank {
+            payload["poi_id"] = poiId
+        } else {
+            payload["node_id"] = pick.nodeId
+        }
+        guard let raw = try? mirrored("position.quick_pick", payload),
+              let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
+        if state.tripRecordingEnabled {
+            tripRecorder?.recordPin(levelId: result.estimate?.levelId ?? pick.levelId, timestamp: ts)
+        }
+        pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
+        state.fixSheetOpen = false
+        followedLevel = nil
+        applyPositionResult(result, forcePublish: true)
+        syncSensorsForNavigation()
+        toast(Str.teleportedToast)
+    }
+
+    func confirmZone(paid: Bool) {
+        let ts = timestamp()
+        guard let raw = try? mirrored("position.confirm_zone", ["paid": paid, "timestamp_ms": ts]),
+              let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
+        state.fixSheetOpen = false
+        followedLevel = nil
+        applyPositionResult(result, forcePublish: true)
+    }
+
+    func startMapTeleportFromFixSheet() {
+        pauseLiveWalkForManualFix()
+        var s = state
+        s.fixSheetOpen = false
+        s.teleportArmed = true
+        if var navigation = s.phase.navigation, let w = liveWalk {
+            navigation.walk = w
+            s.phase = .navigating(navigation)
+        }
+        state = s
+        syncSensorsForNavigation()
+    }
+
+    private func pauseLiveWalkForManualFix(rebasedProgressM: Double? = nil) {
+        guard let navigation = state.phase.navigation else { return }
+        var pausedWalk = liveWalk ?? navigation.walk
+        pausedWalk.playing = false
+        if let rebasedProgressM {
+            pausedWalk.progressM = min(max(rebasedProgressM, 0), pausedWalk.totalM)
+        }
+        liveWalk = pausedWalk
     }
 
     func acceptReroute() {
@@ -1307,6 +1516,7 @@ final class StationController {
               let plan = try? KnzJSON.decode(RoutePlan.self, raw) else { return }
 
         if plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" {
+            stopLiveSensorsAndRecording()
             resetGuidance()
             if plan.outcome == "step_free_blocked_by_outage" {
                 pulseStepFreeBlocked()
@@ -1424,6 +1634,7 @@ final class StationController {
     /// Ends the trip and goes back to the 2D station view, north up.
     func endNav() {
         guard state.phase.navigation != nil else { return }
+        stopLiveSensorsAndRecording()
         resetGuidance()
         let finalHere = liveHere ?? state.here
         if liveNav != nil {
@@ -1438,6 +1649,8 @@ final class StationController {
         clearRoute()
         var s = state
         if let finalHere { s.here = finalHere }
+        s.fixSheetOpen = false
+        s.teleportArmed = false
         s.phase = .browse
         state = s
         liveHere = nil
@@ -1462,8 +1675,14 @@ final class StationController {
     private func scrub(to progressM: Double, forcePublish: Bool) {
         let payload: [String: Any] = ["progress_m": progressM, "timestamp_ms": timestamp()]
         guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload)) else { return }
+        applyPositionResult(result, forcePublish: forcePublish)
+    }
 
+    private func applyPositionResult(_ result: PositionResult, forcePublish: Bool) {
         let prevHere = liveHere ?? state.here
+        if let incoming = result.estimate, let prevHere, incoming.seq < prevHere.seq {
+            return
+        }
         let prevProgress = liveProgress
         let prevNav = liveNav
 
@@ -1550,7 +1769,14 @@ final class StationController {
         } else {
             return
         }
-        let heading = followHeadingDeg(guidance, at: walkProgressM) ?? here?.headingDeg
+        let effectiveProgressM = progress?.progressM ?? walkProgressM
+        let liveSensorsDriving = s.liveSensorsEnabled && !((liveWalk ?? navigation.walk).playing)
+        let heading: Double?
+        if liveSensorsDriving {
+            heading = here?.headingDeg ?? followHeadingDeg(guidance, at: effectiveProgressM)
+        } else {
+            heading = followHeadingDeg(guidance, at: effectiveProgressM) ?? here?.headingDeg
+        }
         if let level = here?.levelId, level != followedLevel {
             mapCall("map.set_floor", ["level_id": level])
             followedLevel = level
@@ -1683,9 +1909,22 @@ final class StationController {
     /// Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does.
     @discardableResult
     private func pin(at location: [String: Any]) -> Bool {
-        let payload: [String: Any] = ["at": location, "timestamp_ms": timestamp()]
+        let ts = timestamp()
+        let payload: [String: Any] = ["at": location, "timestamp_ms": ts]
         guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.pin", payload)) else { return false }
-        if let estimate = result.estimate { state.here = estimate }
+        if let estimate = result.estimate {
+            if state.tripRecordingEnabled, let levelId = estimate.levelId {
+                tripRecorder?.recordPin(levelId: levelId, timestamp: ts)
+            }
+            if state.phase.navigation != nil {
+                pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
+                followedLevel = nil
+                applyPositionResult(result, forcePublish: true)
+                syncSensorsForNavigation()
+            } else {
+                state.here = estimate
+            }
+        }
         return result.estimate != nil
     }
 

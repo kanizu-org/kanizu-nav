@@ -680,6 +680,8 @@ fun NavHud(
     onVoicePref: (VoicePreference) -> Unit = {},
     onHapticsEnabled: (Boolean) -> Unit = {},
     onPrepareHaptics: (Boolean) -> Unit = {},
+    suggestedLevelId: String? = null,
+    onConfirmArrivedFloor: (String) -> Unit = {},
 ) {
     val navState = phase.nav
     val hud = navState?.hud
@@ -696,6 +698,15 @@ fun NavHud(
     val strip = hud?.strip.orEmpty()
     val hasConnectorAhead = navState?.transition?.assetId != null ||
         phase.plan.guidance?.steps?.drop(navState?.stepIndex ?: 0)?.any { !it.assetId.isNullOrBlank() } == true
+    val arrivedFloorTarget: Pair<String, String>? = if (arrived) {
+        null
+    } else if (!suggestedLevelId.isNullOrBlank()) {
+        suggestedLevelId to floorNames(suggestedLevelId)
+    } else {
+        navState?.transition?.to?.takeIf { it.levelId.isNotBlank() }?.let { to ->
+            to.levelId to to.shortName.ifBlank { floorNames(to.levelId) }
+        }
+    }
 
     Column(
         Modifier
@@ -773,6 +784,16 @@ fun NavHud(
             }
         }
 
+        if (arrivedFloorTarget != null) {
+            val (targetLevelId, targetShortName) = arrivedFloorTarget
+            SnButton(
+                Str.arrivedOnFloor(targetShortName).get(lang),
+                ButtonKind.Tinted,
+                Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4).testTag("nav.hud.arrivedOnFloor"),
+                small = true,
+            ) { onConfirmArrivedFloor(targetLevelId) }
+        }
+
         navState?.prompt?.let { prompt ->
             NavPromptCard(
                 prompt = prompt,
@@ -804,6 +825,7 @@ fun NavHud(
                 onStepPrev = onStepPrev,
                 onStepNext = onStepNext,
                 onBlockConnector = onBlockConnector,
+                onFixPosition = onFixPosition,
                 onVoicePref = onVoicePref,
                 onHapticsEnabled = onHapticsEnabled,
                 onPrepareHaptics = onPrepareHaptics,
@@ -1016,6 +1038,7 @@ private fun NavOptionsPanel(
     onStepPrev: () -> Unit,
     onStepNext: () -> Unit,
     onBlockConnector: () -> Unit,
+    onFixPosition: () -> Unit,
     onVoicePref: (VoicePreference) -> Unit,
     onHapticsEnabled: (Boolean) -> Unit,
     onPrepareHaptics: (Boolean) -> Unit,
@@ -1125,8 +1148,134 @@ private fun NavOptionsPanel(
             )
             SnButton(Str.nextStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronRight, onClick = onStepNext)
         }
+        SnButton(Str.fixMyLocation.get(lang), ButtonKind.Soft, Modifier.fillMaxWidth().testTag("nav.options.fixLocation"), small = true, onClick = onFixPosition)
         if (hasConnectorAhead) {
             SnButton(Str.blockCurrentConnector.get(lang), ButtonKind.Soft, Modifier.fillMaxWidth(), small = true, onClick = onBlockConnector)
+        }
+    }
+}
+
+/**
+ * Tier 0 Fix Sheet: effort-ordered quick picks (`position.quick_picks`), fare-zone confirmation
+ * (`position.confirm_zone`), and fallback map-tap teleport (`position.pin`).
+ */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+fun FixLocationSheet(
+    quickPicks: List<dev.kanizu.nav.core.QuickPick>,
+    hasZones: Boolean,
+    zoneAmbiguous: Boolean,
+    floorNames: (String?) -> String,
+    lang: Lang,
+    onPick: (dev.kanizu.nav.core.QuickPick) -> Unit,
+    onConfirmZone: (Boolean) -> Unit,
+    onTapOnMap: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val sheetState = androidx.compose.material3.rememberModalBottomSheetState()
+    androidx.compose.material3.ModalBottomSheet(
+        onDismissRequest = onClose,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = SnRadius.sheet, topEnd = SnRadius.sheet),
+        containerColor = SnColor.paper,
+        contentColor = SnColor.ink,
+        tonalElevation = 0.dp,
+        scrimColor = SnColor.dim,
+        dragHandle = { GrabberBar(Modifier.padding(top = SnSheet.grabberTop, bottom = SnSheet.grabberTop)) },
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = SnSpace.s4)
+                .padding(bottom = SnSpace.s6),
+            verticalArrangement = Arrangement.spacedBy(SnSpace.s3),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    Str.fixSheetTitle.get(lang),
+                    style = SnText.headline,
+                    color = SnColor.ink,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                )
+                Text(
+                    Str.close.get(lang),
+                    style = SnText.headline,
+                    color = SnColor.brand,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(SnRadius.sm))
+                        .clickable(role = Role.Button, onClick = onClose)
+                        .minimumInteractiveComponentSize()
+                        .padding(horizontal = SnSpace.s2, vertical = 8.dp),
+                )
+            }
+            Text(Str.fixSheetHint.get(lang), style = SnText.callout, color = SnColor.ink2)
+
+            if (hasZones || zoneAmbiguous) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                    SnButton(
+                        Str.paidZone.get(lang),
+                        if (zoneAmbiguous) ButtonKind.Primary else ButtonKind.Soft,
+                        Modifier.weight(1f).testTag("fix.zone.paid"),
+                        small = true,
+                    ) { onConfirmZone(true) }
+                    SnButton(
+                        Str.freeZone.get(lang),
+                        if (zoneAmbiguous) ButtonKind.Tinted else ButtonKind.Soft,
+                        Modifier.weight(1f).testTag("fix.zone.free"),
+                        small = true,
+                    ) { onConfirmZone(false) }
+                }
+            }
+
+            if (quickPicks.isNotEmpty()) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(SnRadius.md))
+                        .background(SnColor.surface),
+                ) {
+                    quickPicks.forEachIndexed { idx, pick ->
+                        if (idx > 0) {
+                            HorizontalDivider(Modifier.padding(start = SnSpace.s4), thickness = 0.5.dp, color = SnColor.hairline)
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) { onPick(pick) }
+                                .defaultMinSize(minHeight = SnSpace.hit)
+                                .padding(horizontal = SnSpace.s3, vertical = SnSpace.s2)
+                                .testTag("fix.pick.${pick.id}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    pick.label(lang),
+                                    style = SnText.row,
+                                    color = SnColor.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    dev.kanizu.nav.i18n.categoryLabel(pick.kind).get(lang),
+                                    style = SnText.caption,
+                                    color = SnColor.ink3,
+                                    maxLines = 1,
+                                )
+                            }
+                            Tag(floorNames(pick.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
+                        }
+                    }
+                }
+            }
+
+            SnButton(
+                Str.pickOnMap.get(lang),
+                ButtonKind.Tinted,
+                Modifier.fillMaxWidth().testTag("fix.tapOnMap"),
+                onClick = onTapOnMap,
+            )
         }
     }
 }

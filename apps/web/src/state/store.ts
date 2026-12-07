@@ -6,7 +6,7 @@ import type { CategoryId, Lang, Locale, LockerSize, NodeCoord, PoiId, RouteProfi
 import type { DemoBundleEntry } from '../knznav/open.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import { emptyStation } from '../wasm/stationAdapter.ts';
-import type { RustNavResponse, ViewMode } from '../wasm/types.ts';
+import type { QuickPickItem, RustNavResponse, ViewMode } from '../wasm/types.ts';
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
@@ -167,6 +167,11 @@ export interface AppState {
   endpointsOpen: boolean;
   /** Active nav: mid-trip options card open inside the nav sheet. */
   navOptionsOpen: boolean;
+  /** Active nav: Fix Location modal open with effort-ordered quick picks & zone confirmation. */
+  fixModalOpen: boolean;
+  quickPicks: QuickPickItem[];
+  suggestedLevelId: string | null;
+  zoneAmbiguous: boolean;
   voicePref: VoicePreference;
 
   setLocale(l: Locale): void;
@@ -183,6 +188,10 @@ export interface AppState {
   setSidebarCollapsed(c: boolean): void;
   setEndpointsOpen(o: boolean): void;
   setNavOptionsOpen(o: boolean): void;
+  openFixModal(): void;
+  closeFixModal(): void;
+  applyFixQuickPick(item: QuickPickItem): void;
+  confirmFixZone(paid: boolean): void;
   setVoicePref(v: VoicePreference): void;
   setPositionAvailable(v: boolean): void;
 
@@ -281,6 +290,7 @@ function applyNavReplan(
   if (adapted) {
     const total = adapted.cumulative[adapted.cumulative.length - 1] ?? 0;
     const rebasedProgress = Math.min(total, Math.max(0, res.nav?.progress_m ?? 0));
+    navState.route = adapted;
     navState.total = total;
     navState.progress = rebasedProgress;
     navState.easeTarget = null;
@@ -362,6 +372,10 @@ export const useApp = create<AppState>((set, get) => ({
   sidebarCollapsed: false,
   endpointsOpen: false,
   navOptionsOpen: false,
+  fixModalOpen: false,
+  quickPicks: [],
+  suggestedLevelId: null,
+  zoneAmbiguous: false,
   voicePref: persisted<VoicePreference>('voicePref', 'off'),
 
   setLocale(locale) {
@@ -398,6 +412,57 @@ export const useApp = create<AppState>((set, get) => ({
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),
   setNavOptionsOpen: (navOptionsOpen) => set({ navOptionsOpen }),
+  openFixModal: () => {
+    const picks = knzRuntime.hasSession() ? knzRuntime.getQuickPicks() : [];
+    set({ quickPicks: picks, fixModalOpen: true });
+  },
+  closeFixModal: () => set({ fixModalOpen: false }),
+  applyFixQuickPick: (item) => {
+    if (!knzRuntime.hasSession()) return;
+    const res = knzRuntime.applyQuickPick(item, nextNavNowMs());
+    if (!res) return;
+    const s = get();
+    const est = res.estimate;
+    const levelId = est?.level_id ?? item.level_id;
+    const canon = levelId ? (s.station.levelAlias[levelId] ?? levelId) : s.activeLevel;
+    if (res.nav) {
+      setRustNavState(res.nav);
+    }
+    set({
+      fixModalOpen: false,
+      playing: false,
+      hereNodeId: est?.node_id ?? item.node_id,
+      activeLevel: canon,
+      suggestedLevelId: est?.suggested_level_id ?? null,
+      zoneAmbiguous: Boolean(est?.zone_ambiguous),
+      ...(res.nav ? { stepIndex: res.nav.step_index } : {}),
+    });
+    navState.easeTarget = null;
+    if (res.route_progress) {
+      navState.progress = res.route_progress.progress_m;
+      const activeRoute = s.activeNavRoute?.route ?? navState.route;
+      if (activeRoute) {
+        pointAt(activeRoute, navState.progress, navState);
+        navState.placed = true;
+      }
+      emitNavProgress();
+    }
+  },
+  confirmFixZone: (paid) => {
+    if (!knzRuntime.hasSession()) return;
+    const res = knzRuntime.confirmZonePosition(paid, nextNavNowMs());
+    if (!res) return;
+    const est = res.estimate;
+    if (res.nav) {
+      setRustNavState(res.nav);
+    }
+    set({
+      fixModalOpen: false,
+      suggestedLevelId: est?.suggested_level_id ?? null,
+      zoneAmbiguous: Boolean(est?.zone_ambiguous),
+      ...(res.nav ? { stepIndex: res.nav.step_index } : {}),
+    });
+  },
   setVoicePref: (v) => {
     persist('voicePref', v);
     set({ voicePref: v });
@@ -433,6 +498,9 @@ export const useApp = create<AppState>((set, get) => ({
       navOverview: false,
       preNavEndpoints: null,
       activeNavRoute: null,
+      fixModalOpen: false,
+      suggestedLevelId: null,
+      zoneAmbiguous: false,
       hereNodeId: s.baseHereNodeId,
     });
   },
@@ -787,6 +855,9 @@ export const useApp = create<AppState>((set, get) => ({
       playing: false,
       navOverview: false,
       navOptionsOpen: false,
+      fixModalOpen: false,
+      suggestedLevelId: null,
+      zoneAmbiguous: false,
       mapPick: null,
       stepIndex: 0,
       hereNodeId: s.baseHereNodeId,
@@ -847,6 +918,13 @@ export const useApp = create<AppState>((set, get) => ({
   },
   confirmNavFloor(levelId) {
     if (!knzRuntime.hasSession()) return;
+    const posRes = knzRuntime.confirmFloorPosition(levelId, nextNavNowMs());
+    if (posRes?.estimate) {
+      set({
+        suggestedLevelId: posRes.estimate.suggested_level_id ?? null,
+        zoneAmbiguous: Boolean(posRes.estimate.zone_ambiguous),
+      });
+    }
     const res = knzRuntime.navConfirmFloor(levelId, nextNavNowMs());
     if (!res) return;
     const s = get();
@@ -1046,6 +1124,10 @@ export const useApp = create<AppState>((set, get) => ({
       rerouteNote: null,
       playing: false,
       navOverview: false,
+      fixModalOpen: false,
+      quickPicks: [],
+      suggestedLevelId: null,
+      zoneAmbiguous: false,
       loadingPackage: false,
       menuOpen: false,
       opsOpen: false,

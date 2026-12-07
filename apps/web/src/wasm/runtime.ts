@@ -1286,6 +1286,32 @@ class KnzWebRuntime {
     return this.sessionCall<RustNavResponse>('nav.confirm_arrival', { now_ms: Math.round(nowMs) });
   }
 
+  public getQuickPicks(): QuickPickItem[] {
+    const res = this.sessionCall<{ picks?: QuickPickItem[] }>('position.quick_picks', {});
+    return res?.picks ?? [];
+  }
+
+  public applyQuickPick(item: QuickPickItem, nowMs = Date.now()): RustPositionResponse | null {
+    const payload: Record<string, unknown> = { timestamp_ms: Math.round(nowMs) };
+    if (item.poi_id) payload.poi_id = item.poi_id;
+    else payload.node_id = item.node_id;
+    return this.sessionCall<RustPositionResponse>('position.quick_pick', payload);
+  }
+
+  public confirmFloorPosition(levelId: string, nowMs = Date.now()): RustPositionResponse | null {
+    return this.sessionCall<RustPositionResponse>('position.confirm_floor', {
+      level_id: levelId,
+      timestamp_ms: Math.round(nowMs),
+    });
+  }
+
+  public confirmZonePosition(paid: boolean, nowMs = Date.now()): RustPositionResponse | null {
+    return this.sessionCall<RustPositionResponse>('position.confirm_zone', {
+      paid,
+      timestamp_ms: Math.round(nowMs),
+    });
+  }
+
   public navAcceptReroute(nowMs = Date.now()): RustNavResponse | null {
     return this.sessionCall<RustNavResponse>('nav.reroute.accept', { now_ms: Math.round(nowMs) });
   }

@@ -64,6 +64,8 @@ targets:
         # Packages copied into Documents (Finder, the Files app) show up under Station data.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSMotionUsageDescription: Motion sensors are used for step counting and floor detection
+        NSLocationWhenInUseUsageDescription: Outdoor GPS is used only near building entrances
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:

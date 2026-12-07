@@ -493,8 +493,12 @@ struct Estimate: Decodable, Equatable {
     var accuracyM: Double
     var headingDeg: Double?
     var tier: String
+    var suggestedLevelId: String?
+    var zoneAmbiguous: Bool
 
-    enum CodingKeys: String, CodingKey { case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier }
+    enum CodingKeys: String, CodingKey {
+        case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier, suggestedLevelId, zoneAmbiguous
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -505,6 +509,67 @@ struct Estimate: Decodable, Equatable {
         accuracyM = try c.value(.accuracyM, or: 0)
         headingDeg = try c.decodeIfPresent(Double.self, forKey: .headingDeg)
         tier = try c.value(.tier, or: "")
+        suggestedLevelId = try c.decodeIfPresent(String.self, forKey: .suggestedLevelId)
+        zoneAmbiguous = try c.value(.zoneAmbiguous, or: false)
+    }
+}
+
+struct QuickPick: Decodable, Equatable, Identifiable {
+    var kind: String
+    var nodeId: Int64
+    var levelId: String
+    var poiId: String?
+    var labelJa: String
+    var labelEn: String
+
+    var id: String { poiId ?? "node-\(nodeId)" }
+
+    func label(_ lang: Lang) -> String {
+        if lang == .ja {
+            return labelJa.isBlank ? labelEn : labelJa
+        }
+        return labelEn.isBlank ? labelJa : labelEn
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, nodeId, levelId, poiId, labelJa, labelEn
+    }
+
+    init(
+        kind: String = "gate",
+        nodeId: Int64 = 0,
+        levelId: String = "",
+        poiId: String? = nil,
+        labelJa: String = "",
+        labelEn: String = ""
+    ) {
+        self.kind = kind
+        self.nodeId = nodeId
+        self.levelId = levelId
+        self.poiId = poiId
+        self.labelJa = labelJa
+        self.labelEn = labelEn
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.value(.kind, or: "gate")
+        nodeId = try c.value(.nodeId, or: 0)
+        levelId = try c.value(.levelId, or: "")
+        poiId = try c.decodeIfPresent(String.self, forKey: .poiId)
+        labelJa = try c.value(.labelJa, or: "")
+        labelEn = try c.value(.labelEn, or: "")
+    }
+}
+
+struct QuickPicksResult: Decodable {
+    var picks: [QuickPick]
+
+    enum CodingKeys: String, CodingKey { case picks }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        picks = try c.value(.picks, or: [])
     }
 }
 

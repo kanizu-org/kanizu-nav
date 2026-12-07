@@ -80,6 +80,7 @@ for (const lang of LANGS) {
     formatStr('rerouteFromFloorLabel', lang, { floor: '2F' }),
     formatStr('elevatorWaitPrompt', lang, { seconds: 45 }),
     formatStr('wrongStopBadge', lang, { observed: '2F', target: 'B1F' }),
+    formatStr('arrivedOnFloor', lang, { floor: '2F' }),
     formatStr('rerouteNoticeVia', lang, { blocked: 'EV-A', via: 'EV-B' }),
     formatStr('rerouteNoticeAlt', lang, { blocked: 'EV-A' }),
     formatStr('reroutingAroundToast', lang, { id: 'EV-A' }),
