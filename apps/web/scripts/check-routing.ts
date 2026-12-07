@@ -127,13 +127,14 @@ const rawPois = JSON.parse(pkg.poisJson()) as PkgPoi[];
 const quickPicks = callSession<{ picks?: QuickPickItem[] }>('position.quick_picks').picks ?? [];
 const categoriesRes = callSession<RustCategoriesResponse>('search.categories');
 const levelIdsByIndex = info.levels.map((l) => l.level_id);
-const station = hydrateStationLockers(
-  buildStationFromPackage(info, rawPois, quickPicks, {
-    source: 'synthetic',
-    sizeBytes: archive.byteLength,
-    categories: categoriesRes,
-  }),
-);
+const baseStation = buildStationFromPackage(info, rawPois, quickPicks, {
+  source: 'synthetic',
+  sizeBytes: archive.byteLength,
+  categories: categoriesRes,
+});
+// `import.meta.env` is undefined under `node --experimental-strip-types`, so pass `isDev` explicitly.
+const releaseStation = hydrateStationLockers(baseStation, undefined, undefined, false);
+const station = hydrateStationLockers(baseStation, undefined, undefined, true);
 const poiById = new Map(station.pois.map((p) => [p.id, p]));
 
 await check('2. station adapter hydrates floors, POIs, elevators, lockers, and Store Pages', () => {
@@ -150,6 +151,11 @@ await check('2. station adapter hydrates floors, POIs, elevators, lockers, and S
   assert.equal(lockerBankStatus(lockerPoi.locker), 'available');
   assert.ok(extractLockerPaymentMethods(lockerPoi.locker).length > 0);
   assert.deepEqual(synthesizeLockerInfo('poi-lockers'), lockerPoi.locker);
+  assert.equal(releaseStation, baseStation, 'release builds must not hydrate demo locker availability');
+  assert.ok(
+    releaseStation.pois.filter((p) => p.category === 'locker').every((p) => !p.locker),
+    'release locker POIs must carry no demo LockerInfo',
+  );
 
   // Store pages match synthetic food/shop POIs
   const cafePoi = station.pois.find((p) => p.id === 'poi-cafe');

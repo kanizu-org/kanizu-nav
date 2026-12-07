@@ -269,11 +269,17 @@ struct MapControls: View {
     var counts: [Int: Int] = [:]
     var cutawayMode: CutawayMode = .singleFloor
     var explode: Double = FloorRailModel.defaultExplode
+    /// Floor index where the user is currently located, or nil when no position exists.
+    var hereFloor: Int? = nil
+    /// Camera azimuth in radians; drives Compass button visibility (> 0.05 rad) and needle rotation.
+    var cameraAzimuthRad: Double = 0
     let onFloor: (Int) -> Void
     let onMode: () -> Void
     var onCutawayMode: (CutawayMode) -> Void = { _ in }
     var onExplode: (Double) -> Void = { _ in }
     let onRecenter: () -> Void
+    var onLocate: () -> Void = {}
+    var onResetNorth: () -> Void = {}
     /// Each control's frame in window coordinates as it moves, by name, and nil once it is gone.
     let onObstacle: (String, CGRect?) -> Void
 
@@ -281,7 +287,22 @@ struct MapControls: View {
         let shown = railFloors.map { only in rail.filter { only.contains($0.index) } } ?? rail
         let stacked = is3D && cutawayMode == .stack ? FloorRailModel.stackedFloors(rail, activeIndex: activeFloor) : []
         VStack(alignment: .trailing, spacing: SnSpace.s2) {
-            FloorRail(floors: floors, rail: shown, activeFloor: activeFloor, routeFloors: routeFloors, counts: counts, stacked: stacked, navigating: navigating, lang: lang, onFloor: onFloor)
+            if StationController.isCompassVisible(azimuthRad: cameraAzimuthRad, is3D: is3D) {
+                Button(action: onResetNorth) {
+                    Image(systemName: "location.north.fill")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SnColor.dest)
+                        .rotationEffect(.radians(cameraAzimuthRad))
+                        .frame(width: SnSpace.hit + 4, height: SnSpace.hit + 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                .accessibilityLabel(Str.northUp.get(lang))
+                .accessibilityIdentifier("map.compass")
+                .reportRect { onObstacle("compass", $0) }
+            }
+            FloorRail(floors: floors, rail: shown, activeFloor: activeFloor, routeFloors: routeFloors, hereFloor: hereFloor, counts: counts, stacked: stacked, navigating: navigating, lang: lang, onFloor: onFloor)
                 .reportRect { onObstacle("rail", $0) }
             Button(action: onMode) {
                 Text(is3D ? "2D" : "3D")
@@ -308,6 +329,16 @@ struct MapControls: View {
                     .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
                     .accessibilityIdentifier("map.recenter")
                     .reportRect { onObstacle("recenter", $0) }
+            } else {
+                IconButton(
+                    systemName: "location.fill",
+                    label: Str.locate.get(lang),
+                    tint: hereFloor != nil ? SnColor.route : SnColor.ink2,
+                    action: onLocate
+                )
+                .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                .accessibilityIdentifier("map.locate")
+                .reportRect { onObstacle("locate", $0) }
             }
         }
     }
@@ -430,6 +461,7 @@ struct FloorRail: View {
     let rail: [RailFloor]
     let activeFloor: Int
     let routeFloors: Set<Int>
+    var hereFloor: Int? = nil
     var counts: [Int: Int] = [:]
     var stacked: Set<Int> = []
     var navigating = false
@@ -506,6 +538,9 @@ struct FloorRail: View {
             }
             .frame(width: 48, height: SnSpace.hit)
             .background(SnColor.ink, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+            .overlay(alignment: .leading) {
+                if activeFloor == hereFloor { HereDot(onInk: true) }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -547,6 +582,7 @@ struct FloorRail: View {
                                     name: floors[index].shortName,
                                     active: index == activeFloor,
                                     onRoute: routeFloors.contains(index),
+                                    isHere: index == hereFloor,
                                     count: counts[index] ?? 0,
                                     stacked: stacked.contains(index),
                                     lang: lang,
@@ -673,6 +709,7 @@ struct FloorRail: View {
                         name: floors[index].shortName,
                         active: index == activeFloor,
                         onRoute: routeFloors.contains(index),
+                        isHere: index == hereFloor,
                         count: counts[index] ?? 0,
                         stacked: false,
                         lang: lang,
@@ -697,7 +734,7 @@ struct FloorRail: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Str.floors.get(lang))
         .sheet(isPresented: $gridOpen) {
-            AllFloorsSheet(floors: floors, rail: rail, activeFloor: activeFloor, routeFloors: routeFloors, counts: counts, stacked: stacked, lang: lang) { index in
+            AllFloorsSheet(floors: floors, rail: rail, activeFloor: activeFloor, routeFloors: routeFloors, hereFloor: hereFloor, counts: counts, stacked: stacked, lang: lang) { index in
                 pick(index)
             }
             .presentationDetents([.medium, .large])
@@ -776,10 +813,24 @@ private struct CountBadge: View {
     }
 }
 
+/// Crisp subtle blue location dot marking the user's current floor on the floor rail.
+private struct HereDot: View {
+    let onInk: Bool
+
+    var body: some View {
+        Circle()
+            .fill(SnColor.route)
+            .frame(width: 6, height: 6)
+            .overlay(Circle().stroke(onInk ? SnColor.ink : SnColor.surface, lineWidth: 1.5))
+            .padding(.leading, 4)
+    }
+}
+
 private struct FloorButton: View {
     let name: String
     let active: Bool
     let onRoute: Bool
+    var isHere = false
     var count = 0
     var stacked = false
     let lang: Lang
@@ -799,6 +850,9 @@ private struct FloorButton: View {
                     if stacked {
                         Rectangle().fill(SnColor.ink2.opacity(0.55)).frame(width: 2.5).padding(.leading, 1)
                     }
+                    if isHere {
+                        HereDot(onInk: active)
+                    }
                 }
                 .overlay(alignment: .trailing) {
                     if onRoute { RouteBar(onInk: active) }
@@ -810,7 +864,7 @@ private struct FloorButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(Str.floor.get(lang)) \(name)")
-        .accessibilityValue([onRoute ? Str.onRoute.get(lang) : nil, stacked ? Str.stackedFloors.get(lang) : nil, count > 0 ? "\(count)" : nil].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue([isHere ? Str.youAreHere.get(lang) : nil, onRoute ? Str.onRoute.get(lang) : nil, stacked ? Str.stackedFloors.get(lang) : nil, count > 0 ? "\(count)" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier("floor.\(name)")
     }
@@ -822,6 +876,7 @@ private struct AllFloorsSheet: View {
     let rail: [RailFloor]
     let activeFloor: Int
     let routeFloors: Set<Int>
+    let hereFloor: Int?
     let counts: [Int: Int]
     let stacked: Set<Int>
     let lang: Lang
@@ -867,6 +922,7 @@ private struct AllFloorsSheet: View {
         let name = floors[index].shortName
         let count = counts[index] ?? 0
         let onRoute = routeFloors.contains(index)
+        let isHere = index == hereFloor
         return Button { onPick(index) } label: {
             Text(name)
                 .font(SnText.sign)
@@ -875,6 +931,9 @@ private struct AllFloorsSheet: View {
                 .minimumScaleFactor(0.6)
                 .frame(maxWidth: .infinity, minHeight: SnSpace.hit)
                 .background(active ? SnColor.ink : SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+                .overlay(alignment: .leading) {
+                    if isHere { HereDot(onInk: active) }
+                }
                 .overlay(alignment: .trailing) {
                     if onRoute { RouteBar(onInk: active) }
                 }
@@ -885,7 +944,7 @@ private struct AllFloorsSheet: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(Str.floor.get(lang)) \(name)")
-        .accessibilityValue([onRoute ? Str.onRoute.get(lang) : nil, stacked.contains(index) ? Str.stackedFloors.get(lang) : nil, count > 0 ? "\(count)" : nil].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue([isHere ? Str.youAreHere.get(lang) : nil, onRoute ? Str.onRoute.get(lang) : nil, stacked.contains(index) ? Str.stackedFloors.get(lang) : nil, count > 0 ? "\(count)" : nil].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier("floor.grid.\(name)")
     }

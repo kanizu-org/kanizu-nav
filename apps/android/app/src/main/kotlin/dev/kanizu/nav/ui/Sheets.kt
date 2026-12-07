@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.kanizu.nav.BuildConfig
 import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
@@ -64,12 +65,16 @@ import dev.kanizu.nav.core.StripSegment
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
+import dev.kanizu.nav.state.DemoAvailability
 import dev.kanizu.nav.state.Format
+import dev.kanizu.nav.state.LockerBaysBlock
+import dev.kanizu.nav.state.LockerBaysContent
 import dev.kanizu.nav.state.MAX_SPOT_NAME_LEN
 import dev.kanizu.nav.state.MySpot
 import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.state.PaidFilter
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.PositionStatus
 import dev.kanizu.nav.state.ResolvedMySpot
 import dev.kanizu.nav.state.ResultFilter
 import dev.kanizu.nav.state.RouteEndpointSlot
@@ -122,6 +127,12 @@ fun BrowseContent(
     allCategories: List<CategoryChip>,
     lang: Lang,
     onCategory: (CategoryChip) -> Unit,
+    positionStatus: PositionStatus = PositionStatus.Locked,
+    zoneAmbiguous: Boolean = false,
+    suggestedLevelId: String? = null,
+    floorName: (String?) -> String = { "—" },
+    onZonePrompt: () -> Unit = {},
+    onConfirmArrivedFloor: (String) -> Unit = {},
     mySpots: List<ResolvedMySpot> = emptyList(),
     onOpenMySpots: () -> Unit = {},
     onOpenSavedSpot: (String) -> Unit = {},
@@ -174,6 +185,32 @@ fun BrowseContent(
             Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
                 station?.let { Tag("${it.floors.size} ${Str.floorCountUnit.get(lang)}") }
                 here?.let { Tag("${Str.youAreHere.get(lang)} · $it", bg = SnColor.routeSoft, fg = SnColor.route) }
+                if (positionStatus == PositionStatus.Ambiguous) {
+                    Tag(
+                        (if (zoneAmbiguous) Str.positionAmbiguous else Str.positionApproximate).get(lang),
+                        bg = SnColor.warnSoft,
+                        fg = SnColor.warn,
+                        modifier = Modifier.testTag("browse.positionAmbiguous"),
+                    )
+                }
+            }
+            if (zoneAmbiguous) {
+                SnButton(
+                    Str.zoneAmbiguousPrompt.get(lang),
+                    ButtonKind.Tinted,
+                    Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4).testTag("browse.zoneAmbiguous"),
+                    small = true,
+                    onClick = onZonePrompt,
+                )
+            }
+            suggestedLevelId?.takeIf { it.isNotBlank() }?.let { lvl ->
+                SnButton(
+                    Str.arrivedOnFloor(floorName(lvl)).get(lang),
+                    ButtonKind.Tinted,
+                    Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4).testTag("browse.arrivedFloor"),
+                    small = true,
+                    onClick = { onConfirmArrivedFloor(lvl) },
+                )
             }
             Text(Str.prototypeNote.get(lang), style = SnText.caption, color = SnColor.ink3, modifier = Modifier.padding(horizontal = SnSpace.s4))
         }
@@ -302,9 +339,10 @@ fun ResultsContent(
     onPick: (Poi) -> Unit,
     onRoute: (Poi) -> Unit,
     onClose: () -> Unit,
+    hasPosition: Boolean = true,
 ) {
     val filter = phase.filter
-    val hero = Poi.heroOf(phase.results)
+    val hero = if (hasPosition) Poi.heroOf(phase.results) else null
     SheetContent(SnSpace.s3) {
         Row(
             Modifier.padding(horizontal = SnSpace.s4),
@@ -419,12 +457,14 @@ fun ResultsContent(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            poi.walkMinutes?.let { minutes ->
-                                Text(
-                                    Str.walkMinutes(minutes).get(lang),
-                                    style = SnText.caption.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (poi.isViaGate) SnColor.ink3 else SnColor.ink,
-                                )
+                            if (hasPosition) {
+                                poi.walkMinutes?.let { minutes ->
+                                    Text(
+                                        Str.walkMinutes(minutes).get(lang),
+                                        style = SnText.caption.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (poi.isViaGate) SnColor.ink3 else SnColor.ink,
+                                    )
+                                }
                             }
                             Tag(floorName(poi.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
                         }
@@ -555,6 +595,7 @@ fun DetailContent(
                 onClick = onToggleSave,
             )
         }
+        LockerBaysContent.block(poi)?.let { LockerBaysSection(it, lang) }
         if (savedSpot != null) {
             Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
                 SnButton(
@@ -576,6 +617,51 @@ fun DetailContent(
                 renaming = false
             },
         )
+    }
+}
+
+/** Bays by size from the package. In debug builds each row also carries simulated availability, badged as demo data. */
+@Composable
+private fun LockerBaysSection(block: LockerBaysBlock, lang: Lang) {
+    Column(
+        Modifier.padding(horizontal = SnSpace.s4).fillMaxWidth().testTag("detail.lockerBays"),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(LockerBaysContent.title.get(lang), style = SnText.headline, color = SnColor.ink, modifier = Modifier.weight(1f).semantics { heading() })
+            Text(LockerBaysContent.totalBays(block.total, lang), style = SnText.caption, color = SnColor.ink3, maxLines = 1)
+        }
+        Column(Modifier.clip(RoundedCornerShape(SnRadius.md)).background(SnColor.surfaceSunken)) {
+            block.rows.forEachIndexed { i, row ->
+                if (i > 0) HorizontalDivider(color = SnColor.hairline)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = SnSpace.s3, vertical = SnSpace.s2).testTag("detail.lockerBays.${row.size.code}"),
+                    horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Tag(row.size.code, bg = SnColor.ink, fg = SnColor.onAccent)
+                    Text(row.size.label.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (BuildConfig.DEBUG) {
+                        row.demoAvailability?.let { DemoAvailabilityTag(it, lang) }
+                    }
+                    Text(LockerBaysContent.bays(row.bays, lang), style = SnText.sign, color = SnColor.ink)
+                }
+            }
+        }
+    }
+}
+
+/** Simulated availability: never without its "Demo data" badge. */
+@Composable
+private fun DemoAvailabilityTag(availability: DemoAvailability, lang: Lang) {
+    val (bg, fg) = when (availability) {
+        DemoAvailability.Available -> SnColor.stepfreeSoft to SnColor.stepfreeInk
+        DemoAvailability.Few -> SnColor.warnSoft to SnColor.warn
+        DemoAvailability.Full -> SnColor.dangerSoft to SnColor.dangerInk
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(SnSpace.s1), verticalAlignment = Alignment.CenterVertically) {
+        Tag(LockerBaysContent.demoData.get(lang), bg = SnColor.warnSoft, fg = SnColor.warn, modifier = Modifier.testTag("detail.lockerBays.demoData"))
+        Tag(availability.label.get(lang), bg = bg, fg = fg)
     }
 }
 
@@ -828,6 +914,7 @@ fun PreviewContent(
     onProfile: (RouteProfile) -> Unit,
     onPreferIndoor: (Boolean) -> Unit,
     onStart: () -> Unit,
+    onPickWhereIAm: () -> Unit = {},
 ) {
     SheetContent(SnSpace.s3) {
         Row(
@@ -903,6 +990,11 @@ fun PreviewContent(
         }
         val selected = phase.selected
         when {
+            phase.needsOrigin -> OriginNeededNotice(
+                lang = lang,
+                onPickWhereIAm = onPickWhereIAm,
+                onChooseStart = { onEditEndpoint(RouteEndpointSlot.Origin) },
+            )
             phase.sameEndpoints -> SameEndpointsNotice(lang)
             selected == null -> NoRouteFoundNotice(lang)
             !selected.isRoute -> RefusalNotice(selected, phase.profile, lang)
@@ -947,6 +1039,26 @@ private fun EndpointRow(dotColor: Color, prefix: String, value: String, primary:
             )
         }
         SnIcon(SnIcons.chevronRight, SnColor.ink3, size = 16.sp)
+    }
+}
+
+@Composable
+private fun OriginNeededNotice(lang: Lang, onPickWhereIAm: () -> Unit, onChooseStart: () -> Unit) {
+    Column(
+        Modifier
+            .padding(horizontal = SnSpace.s4)
+            .fillMaxWidth()
+            .testTag("preview.originNeeded")
+            .clip(RoundedCornerShape(SnRadius.md))
+            .background(SnColor.warnSoft)
+            .padding(SnSpace.s3),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Text(Str.originPrompt.get(lang), style = SnText.callout.copy(fontWeight = FontWeight.SemiBold), color = SnColor.warn)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+            SnButton(Str.pickWhereIAm.get(lang), ButtonKind.Primary, Modifier.weight(1f), small = true, onClick = onPickWhereIAm)
+            SnButton(Str.chooseStart.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, onClick = onChooseStart)
+        }
     }
 }
 
@@ -1068,6 +1180,9 @@ fun NavHud(
     onPrepareHaptics: (Boolean) -> Unit = {},
     suggestedLevelId: String? = null,
     onConfirmArrivedFloor: (String) -> Unit = {},
+    positionStatus: PositionStatus = PositionStatus.Locked,
+    zoneAmbiguous: Boolean = false,
+    onZonePrompt: () -> Unit = {},
 ) {
     val navState = phase.nav
     val hud = navState?.hud
@@ -1123,6 +1238,23 @@ fun NavHud(
                     modifier = Modifier.alignByBaseline(),
                 )
             }
+            if (!arrived && positionStatus == PositionStatus.Ambiguous) {
+                Tag(
+                    (if (zoneAmbiguous) Str.positionAmbiguous else Str.positionApproximate).get(lang),
+                    bg = SnColor.warnSoft,
+                    fg = SnColor.warn,
+                    modifier = Modifier.testTag("nav.hud.positionAmbiguous"),
+                )
+            }
+        }
+        if (!arrived && zoneAmbiguous) {
+            SnButton(
+                Str.zoneAmbiguousPrompt.get(lang),
+                ButtonKind.Tinted,
+                Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4).testTag("nav.hud.zoneAmbiguous"),
+                small = true,
+                onClick = onZonePrompt,
+            )
         }
 
         NavTripStrip(
@@ -1560,6 +1692,8 @@ fun FixLocationSheet(
     onConfirmZone: (Boolean) -> Unit,
     onTapOnMap: () -> Unit,
     onClose: () -> Unit,
+    /** Offered only while there is a fix to clear; opens a confirmation first. */
+    onClearPosition: (() -> Unit)? = null,
 ) {
     val sheetState = androidx.compose.material3.rememberModalBottomSheetState()
     androidx.compose.material3.ModalBottomSheet(
@@ -1665,6 +1799,15 @@ fun FixLocationSheet(
                 Modifier.fillMaxWidth().testTag("fix.tapOnMap"),
                 onClick = onTapOnMap,
             )
+
+            if (onClearPosition != null) {
+                SnButton(
+                    Str.clearPosition.get(lang),
+                    ButtonKind.Soft,
+                    Modifier.fillMaxWidth().testTag("fix.clearPosition"),
+                    onClick = onClearPosition,
+                )
+            }
         }
     }
 }

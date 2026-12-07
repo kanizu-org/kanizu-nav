@@ -349,3 +349,8 @@ export class FrameReader {
     }
   }
 }
+
+/** Smoothly resets the camera bearing to north-up (0 in 2D, AZIMUTH_3D in 3D). */
+export function resetNorth(map) {
+  return JSON.parse(map.call("map.reset_north", ""));
+}

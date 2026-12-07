@@ -82,6 +82,8 @@ final class MapHost {
     var onViewportChanged: () -> Void = {}
     /// Whether any finger is currently touching the map surface (including stationary holds).
     var onPointerDownChanged: (Bool) -> Void = { _ in }
+    /// Incremental azimuth delta (radians) from two-finger twist gestures.
+    var onAzimuthDelta: (CGFloat) -> Void = { _ in }
     /// The demo walk's clock: while set, called on every display-link frame before it is drawn, with
     /// the walk time to move on by (see `WalkPacer`), and the display link keeps running.
     var frameClock: ((Double) -> Void)? {
@@ -173,6 +175,7 @@ final class MapHost {
 
     func gesture(cx: CGFloat, cy: CGFloat, panDx: CGFloat, panDy: CGFloat, zoom: CGFloat, dAzimuth: CGFloat, dTilt: CGFloat) {
         map?.gesture(cx: Float(cx), cy: Float(cy), panDx: Float(panDx), panDy: Float(panDy), zoom: Float(zoom), dAzimuth: Float(dAzimuth), dTilt: Float(dTilt))
+        if dAzimuth.isFinite && dAzimuth != 0 { onAzimuthDelta(dAzimuth) }
         requestRender()
     }
 
@@ -217,7 +220,7 @@ final class MapHost {
         let origin = view.convert(view.bounds, to: nil).origin
         let scale = max(view.traitCollection.displayScale, 1)
         let pixel = { (value: CGFloat) in (value * scale).rounded() / scale }
-        let rects = obstacles.keys.sorted().compactMap { obstacles[$0] }.filter { !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite }.map { frame in
+        let rects = obstacles.keys.sorted().compactMap { obstacles[$0] }.filter { !$0.isEmpty && $0.minX.isFinite && $0.minY.isFinite }.prefix(8).map { frame in
             let (x0, y0) = (pixel(frame.minX - origin.x), pixel(frame.minY - origin.y))
             let (x1, y1) = (pixel(frame.maxX - origin.x), pixel(frame.maxY - origin.y))
             return "{\"x\":\(Double(x0)),\"y\":\(Double(y0)),\"w\":\(Double(x1 - x0)),\"h\":\(Double(y1 - y0))}"

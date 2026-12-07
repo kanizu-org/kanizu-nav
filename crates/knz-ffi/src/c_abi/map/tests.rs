@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 
 use super::super::tests::{empty, take};
 use super::super::{
-    knz_package_free, knz_package_generation, knz_package_open_bytes, knz_session_call, knz_session_free, knz_session_new, knz_session_stage_package,
-    KNZ_ERROR, KNZ_OK, KNZ_VERIFY_FULL,
+    knz_package_describe, knz_package_free, knz_package_generation, knz_package_open_bytes, knz_session_call, knz_session_free, knz_session_new,
+    knz_session_stage_package, KNZ_ERROR, KNZ_OK, KNZ_VERIFY_FULL,
 };
 use super::*;
 
@@ -178,6 +178,20 @@ impl Drop for Host {
 
 fn by_id(labels: &[KnzLabelAnchor]) -> HashMap<u32, (f32, f32)> {
     labels.iter().map(|l| (l.label_id, (l.x_pt, l.y_pt))).collect()
+}
+
+/// Locker bays reach hosts through the POI JSON, under the unchanged ABI.
+#[test]
+fn describe_pois_carries_locker_bays_by_size() {
+    let package = open_package();
+    let (what, mut out) = (CString::new("pois").unwrap(), empty());
+    assert_eq!(unsafe { knz_package_describe(package, what.as_ptr(), &mut out) }, KNZ_OK);
+    let pois = take(out);
+    let pois = pois.as_array().unwrap();
+    let lockers = pois.iter().find(|p| p["poi_id"] == "poi-lockers").expect("locker POI");
+    assert_eq!(lockers["locker_bays"], json!({ "small": 1, "medium": 1, "large": 1 }));
+    assert!(pois.iter().filter(|p| p["poi_id"] != "poi-lockers").all(|p| p["locker_bays"].is_null()));
+    unsafe { knz_package_free(package) };
 }
 
 #[test]

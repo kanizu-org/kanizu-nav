@@ -382,6 +382,8 @@ fn poi_json(pkg: &LoadedPackage, poi: &Poi) -> Value {
         "category_name": poi.kind,
         "asset_id": poi.asset_id,
         "is_machine": poi.name_machine,
+        // Coin-locker bays by size from `3d/instances.json`; `null` when none stand in the unit.
+        "locker_bays": poi.locker_bays,
     })
 }
 

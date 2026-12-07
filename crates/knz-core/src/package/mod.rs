@@ -32,7 +32,7 @@ use crate::routing::spatial::{LevelScope, SpatialIndex};
 use crate::search::SearchIndex;
 use levels::{LevelIdx, Levels};
 use manifest::{Manifest, MANIFEST_ENTRY};
-use poi::PoiTable;
+use poi::{LockerBays, PoiTable};
 pub use zip::ArchiveSource;
 use zip::{ArchiveIndex, Data, Method, ZipLimits};
 
@@ -403,10 +403,20 @@ impl LoadedPackage {
             let bytes = verifier.read_json(&manifest.entries.network_graph, checksums)?;
             Graph::build(&manifest.entries.network_graph, &bytes, &projector, &mut levels, options.time_model, &mut warnings)?
         };
-        let pois = {
+        let mut pois = {
             let bytes = verifier.read_json(&manifest.entries.poi_index, checksums)?;
             PoiTable::build(&manifest.entries.poi_index, &bytes, &graph, &levels, &projector, &mut warnings)?
         };
+        // Locker bays are POI detail, not routing: an absent or unreadable
+        // placement file costs the counts, never the package. Its checksum is
+        // the scene's to enforce, as before, or `Verify::Full`'s below.
+        if let Some(path) = manifest.entries.prop_instances.as_deref().filter(|p| archive.get(p).is_some()) {
+            let counted = archive.read(data, path, options.max_json_bytes).map_err(|e| e.to_string()).and_then(|bytes| LockerBays::by_unit(&bytes));
+            match counted {
+                Ok(by_unit) => pois.attach_locker_bays(&by_unit),
+                Err(error) => warnings.push(format!("{path}: no locker bay counts ({error})")),
+            }
+        }
 
         // Mesh references must resolve to zero-copy GLBs; a missing mesh
         // degrades rendering but not routing, so it is a warning.

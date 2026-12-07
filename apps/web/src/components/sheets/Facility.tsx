@@ -1,4 +1,5 @@
 import { lockerMark, type LockerMark } from '../../domain/format.ts';
+import { DEMO_DATA_LABEL } from '../../domain/lockerBays.ts';
 import type { LockerRow, LockerSize, RestroomAmenities } from '../../domain/types.ts';
 import { Picto, type PictoName } from '../../icons/index.tsx';
 import { useT } from '../../i18n/index.ts';
@@ -65,11 +66,18 @@ export function MarkGlyph({ mark, size = 14 }: { mark: Exclude<LockerMark, 'unkn
   );
 }
 
-/** Space by size on one line: SS ○ · S ○ · M 不明 · L × · XL ○. */
+/** Marks simulated data. Every row that shows locker availability carries one. */
+export function DemoBadge() {
+  const { lang } = useT();
+  return <span className="sn-demo-badge">{DEMO_DATA_LABEL[lang]}</span>;
+}
+
+/** Simulated space by size on one line, dev builds only: Demo data · SS ○ · S ○ · M 不明 · L × · XL ○. */
 export function LockerStrip({ rows, held, className }: { rows: LockerRow[]; held?: LockerSize; className?: string }) {
   const { t } = useT();
   return (
     <span className={cn('sn-lstrip', className)}>
+      <DemoBadge />
       {rows.map((r) => {
         const mark = lockerMark(r, held === r.size ? 1 : 0);
         return (

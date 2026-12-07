@@ -8,6 +8,7 @@ import {
   type Floor,
   type L10n,
   type LevelId,
+  type LockerBays,
   type NodeCoord,
   type Poi,
   type RestroomAmenities,
@@ -154,6 +155,14 @@ export function kanaFallbackCategory(query: string): string | null {
 
 /* ─────────────────────────── station hydration ─────────────────────────── */
 
+/** Non-negative whole bay counts, or nothing when no bay stands. */
+export function lockerBaysOf(raw: PkgPoi['locker_bays']): LockerBays | undefined {
+  if (!raw) return undefined;
+  const count = (n: unknown) => (typeof n === 'number' && Number.isInteger(n) && n > 0 ? n : 0);
+  const bays = { small: count(raw.small), medium: count(raw.medium), large: count(raw.large) };
+  return bays.small + bays.medium + bays.large > 0 ? bays : undefined;
+}
+
 export function emptyStation(): Station {
   return {
     meta: {
@@ -275,6 +284,7 @@ export function buildStationFromPackage(
       nodeId: p.node_id,
       zone: p.fare_zone_id ? 'paid' : 'unpaid',
       restroom: mapped.restroom,
+      lockerBays: lockerBaysOf(p.locker_bays),
       connectorId,
       serves,
       accessible: p.accessible || mapped.accessibleHint || undefined,

@@ -85,6 +85,9 @@ class MapHost : SurfaceHolder.Callback {
     /** Called on the UI thread when the map's size or the room the chrome and the sheet leave changed after the first attach. */
     var onViewportChanged: () -> Unit = {}
 
+    /** Called on the UI thread when a two-finger twist changes camera azimuth by `dAzimuthRad`. */
+    var onAzimuthDelta: (Float) -> Unit = {}
+
     init {
         handler.post { choreographer = Choreographer.getInstance() }
     }
@@ -176,6 +179,7 @@ class MapHost : SurfaceHolder.Callback {
 
     fun gesture(cxPt: Float, cyPt: Float, panDxPt: Float, panDyPt: Float, zoom: Float, dAzimuthRad: Float, dTiltRad: Float) {
         map?.gesture(cxPt, cyPt, panDxPt, panDyPt, zoom, dAzimuthRad, dTiltRad)
+        if (dAzimuthRad.isFinite() && dAzimuthRad != 0f) onAzimuthDelta(dAzimuthRad)
         requestRender()
     }
 

@@ -23,7 +23,11 @@ struct StationScreen: View {
         let navigation = state.phase.navigation
         let pickOnMap = state.phase.mapPick
         let onboardingActive = store.onboarding.isActive
-        let shouldShowSheet = pickOnMap == nil && !onboardingActive
+        // A failed switch over a working station is reported once in an alert; with no station the banner stays.
+        let loadFailure = state.station == nil ? nil : store.error
+        // The sheet is already down while loading; it stays down while the failure is read, so the alert
+        // can sit in this ZStack instead of fighting a presented sheet.
+        let shouldShowSheet = pickOnMap == nil && !onboardingActive && !store.loading && loadFailure == nil
         let freeTop = min(max(chromeBottom, safeFrame.minY), safeFrame.maxY)
         let freeBottom = max(safeFrame.maxY, freeTop)
         let pickCenterX = safeFrame.midX
@@ -37,7 +41,7 @@ struct StationScreen: View {
             )
             .ignoresSafeArea()
 
-            MapOverlay(frames: store.mapHost.frames, catalog: store.catalog, lang: lang)
+            MapOverlay(frames: store.mapHost.frames, catalog: store.catalog, lang: lang, relocatedSeq: state.relocatedSeq)
                 .ignoresSafeArea()
 
             MarkerLayer(
@@ -85,7 +89,7 @@ struct StationScreen: View {
                             PromptBar(text: Str.pickTeleportPrompt.get(lang), cancel: Str.cancel.get(lang), onCancel: { controller?.armTeleport(false) })
                         }
                     }
-                    if let error = store.error {
+                    if let error = store.error, state.station == nil {
                         ErrorBanner(text: "\(Str.loadFailed.get(lang)): \(error)")
                     } else if store.loading && state.station == nil {
                         ProgressView(Str.loading.get(lang))
@@ -99,9 +103,6 @@ struct StationScreen: View {
                 }
 
                 HStack(alignment: .top) {
-                    if let toast = state.toast {
-                        ToastPill(toast: toast, lang: lang) { controller?.consumeToast(toast.id) }
-                    }
                     Spacer(minLength: 0)
                     if let info = state.station, !isSearching(state.phase) {
                         MapControls(
@@ -117,6 +118,8 @@ struct StationScreen: View {
                             counts: floorCounts(state),
                             cutawayMode: state.cutawayMode,
                             explode: state.explode,
+                            hereFloor: hereFloor(state),
+                            cameraAzimuthRad: state.cameraAzimuthRad,
                             onFloor: { floor in
                                 floorTaps += 1
                                 controller?.setFloor(floor)
@@ -125,6 +128,8 @@ struct StationScreen: View {
                             onCutawayMode: { controller?.setCutawayMode($0) },
                             onExplode: { controller?.setExplode($0) },
                             onRecenter: { controller?.setFollowing(true) },
+                            onLocate: { controller?.locate() },
+                            onResetNorth: { controller?.resetNorth(is3D: store.mapHost.frames.is3D) },
                             // Labels stay out from under the controls, and framing keeps clear of them.
                             onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) }
                         )
@@ -138,29 +143,55 @@ struct StationScreen: View {
                         .accessibilityIdentifier("map.diagnostics")
                 }
                 Spacer(minLength: 0)
-                if pickOnMap == nil {
-                    HStack {
-                        CutawayPipOverlay(
-                            transition: navigation?.nav?.transition,
-                            pipReady: store.mapHost.frames.pipReady,
-                            lang: lang,
-                            onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) },
-                            onSetPip: { frame, radius, expanded, trIndex in
-                                store.mapHost.setPip(
-                                    windowRect: frame,
-                                    cornerRadiusPt: radius,
-                                    expanded: expanded,
-                                    transitionIndex: trIndex
-                                )
-                            }
-                        )
-                        Spacer(minLength: 0)
+                // Toast and PiP share one bottom-aligned layer: each keeps its own clearance, so a toast
+                // never shifts the PiP (or the GPU rect it reports).
+                ZStack(alignment: .bottom) {
+                    if pickOnMap == nil {
+                        HStack {
+                            CutawayPipOverlay(
+                                transition: navigation?.nav?.transition,
+                                pipReady: store.mapHost.frames.pipReady,
+                                lang: lang,
+                                onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) },
+                                onSetPip: { frame, radius, expanded, trIndex in
+                                    store.mapHost.setPip(
+                                        windowRect: frame,
+                                        cornerRadiusPt: radius,
+                                        expanded: expanded,
+                                        transitionIndex: trIndex
+                                    )
+                                }
+                            )
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.bottom, max(store.mapHost.frames.bottomInsetPt, 0) + SnSpace.s2)
                     }
-                    .padding(.bottom, max(store.mapHost.frames.bottomInsetPt, 0) + SnSpace.s2)
+                    if let toast = state.toast {
+                        HStack {
+                            Spacer(minLength: 0)
+                            ToastPill(toast: toast, lang: lang) { controller?.consumeToast(toast.id) }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.bottom, pickOnMap == nil ? 176 : SnSpace.s6)
+                    }
                 }
             }
             .padding(.horizontal, SnSpace.s3)
             .padding(.top, SnSpace.s2)
+
+            if store.loading {
+                LoadingOverlay(text: Str.loadingStation.get(lang))
+            }
+
+            if let loadFailure, !store.loading {
+                SnAlertDialog(
+                    title: Str.loadFailed.get(lang),
+                    bodyText: loadFailure,
+                    lang: lang,
+                    onDismiss: { store.dismissError() },
+                    identifier: "dialog.loadFailed"
+                )
+            }
 
             if !store.onboarding.termsAccepted {
                 TermsConsentView(
@@ -257,6 +288,12 @@ struct StationScreen: View {
             if let floor = floorOf[poi.levelId] { counts[floor, default: 0] += 1 }
         }
         return counts
+    }
+
+    /// The floor index where the traveller is currently located, or nil without a position fix.
+    private func hereFloor(_ state: UiState) -> Int? {
+        guard let levelId = state.here?.levelId, let levels = state.station?.levels else { return nil }
+        return levels.first(where: { $0.levelId == levelId })?.floor
     }
 
     /// The storeys the route on show passes through: the floor rail marks them.

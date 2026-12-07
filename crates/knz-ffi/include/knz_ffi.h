@@ -626,6 +626,8 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.gesture_end"        —                                     → view   finalises a tilt gesture: snaps pitch < 8 deg
  *                            cleanly back to exact 0.0 2D ortho ("plan_2d") while preserving the current bearing.
  *                            Added without an ABI bump.
+ *   "map.reset_north"        —                                     → {}   smoothly resets camera azimuth to north-up
+ *                            (0.0 in 2D, AZIMUTH_3D in 3D). Added without an ABI bump.
  * view is {active_floor, level_id, mode, cutaway, cutaway_mode, explode, explode_requested, explode_max,
  * reduced_motion, azimuth_rad, tilt_rad, span_m}; cutaway is "single_floor" | "cutaway" | "ghost" | "route_stack";
  * cutaway_mode is "single_floor" | "stack" | "stack_ghost" | "route_stack";

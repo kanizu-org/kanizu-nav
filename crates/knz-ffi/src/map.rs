@@ -2193,6 +2193,7 @@ impl Map {
     /// | `map.set_cutaway_mode` | `{mode: "single_floor" \| "stack" \| "stack_ghost" \| "route_stack" \| "cutaway"}` (`"cutaway"` is `"stack"`) | view state: 3D shows the active storey alone (the default), "All floors" stacked below it, or only the active route's storeys (`"route_stack"`, falling back to `"single_floor"` without a route) |
     /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` (or any `map.set_cutaway_mode` name) | view state |
     /// | `map.gesture_end` | — | view state: finalises a tilt gesture, snapping pitch `< 8°` cleanly back to exact `0.0` 2D ortho (`"plan_2d"`) while keeping bearing |
+    /// | `map.reset_north` | — | `{}`; smoothly resets camera azimuth to north-up (`0.0` in 2D / `AZIMUTH_3D` in 3D) |
     /// | `map.set_explode` | `{factor}` (clamped to 1–4; the view eases to it within `explode_max`) | view state |
     /// | `map.set_reduced_motion` | `{reduced}` | view state |
     /// | `map.set_theme` | `{scheme: "light" \| "dark"}` | view state |
@@ -2242,6 +2243,10 @@ impl Map {
             "map.gesture_end" => {
                 self.scene.end_tilt_gesture();
                 self.view_json()
+            }
+            "map.reset_north" => {
+                self.scene.camera_mut().reset_north();
+                json!({})
             }
             "map.set_explode" => {
                 let call: ExplodeCall = parse(payload)?;
