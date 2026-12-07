@@ -47,6 +47,29 @@ struct ContentRecord: Decodable, Hashable {
 
     /// The badges the app knows, in display order.
     var contentBadges: [ContentBadge] { ContentBadge.allCases.filter { badges.contains($0.rawValue) } }
+
+    /// What a `tel:` link dials (digits and `+`), or nil when `phone` has no digit.
+    var dialablePhone: String? { ContentRecord.dialable(phone) }
+
+    /// `url` when it parses as `https:` with a host, else nil (`"https://"` is not a link).
+    var safeURL: URL? { ContentRecord.safeHTTPSURL(url) }
+
+    static func dialable(_ phone: String?) -> String? {
+        guard let phone = phone else { return nil }
+        let dial = String(phone.filter { $0.isASCII && ($0.isNumber || $0 == "+") })
+        return dial.contains(where: { $0.isNumber }) ? dial : nil
+    }
+
+    static func safeHTTPSURL(_ raw: String?) -> URL? {
+        // iOS 17 percent-encodes what it cannot parse, so whitespace inside is refused up front.
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.contains(where: { $0.isWhitespace }),
+              let components = URLComponents(string: raw),
+              components.scheme?.lowercased() == "https",
+              let host = components.host, !host.isEmpty,
+              let url = components.url else { return nil }
+        return url
+    }
 }
 
 struct ContentSummary: Decodable, Equatable {
@@ -107,11 +130,11 @@ enum PlaceContentStrings {
     static let call = L10n("電話", "Call", zhHant: "電話", zhHans: "电话", ko: "전화")
     static let website = L10n("ウェブサイト", "Website", zhHant: "網站", zhHans: "网站", ko: "웹사이트")
 
-    /// "N places with rich content".
+    /// "1 place with rich content" / "N places with rich content".
     static func loaded(_ count: Int) -> L10n {
         L10n(
             "\(count)件の店舗情報を読み込みました",
-            "\(count) places with rich content",
+            count == 1 ? "1 place with rich content" : "\(count) places with rich content",
             zhHant: "\(count) 個地點已載入店鋪資訊",
             zhHans: "\(count) 个地点已加载店铺信息",
             ko: "\(count)곳의 매장 정보를 불러왔습니다"
@@ -143,6 +166,9 @@ struct PlaceContent: Equatable {
     /// The cache key of the hero photo of `poiId`.
     func heroKey(_ poiId: String) -> String { "\(token.uuidString)/\(poiId)" }
 
+    /// Search rows asked of the core while a badge filter is on, so badge matches past the usual 200 are not cut.
+    static let badgeSearchLimit = 10_000
+
     static func of(_ summary: ContentSummary) -> PlaceContent {
         var records: [String: ContentRecord] = [:]
         for record in summary.records where records[record.poiId] == nil { records[record.poiId] = record }
@@ -169,7 +195,7 @@ struct StoreSections: Equatable {
             description: !(record.description ?? "").isBlank,
             hours: !(record.hours ?? "").isBlank,
             badges: !record.contentBadges.isEmpty,
-            contact: !(record.phone ?? "").isBlank || (record.url ?? "").hasPrefix("https://")
+            contact: record.dialablePhone != nil || record.safeURL != nil
         )
     }
 

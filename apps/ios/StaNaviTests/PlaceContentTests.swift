@@ -83,6 +83,29 @@ final class PlaceContentTests: XCTestCase {
         }
     }
 
+    func testMalformedContactNeverRenders() {
+        let badURLs: [String?] = ["https://", "https:// spaced", "http://example.com", "javascript:alert(1)", "example.com", "", nil]
+        for bad in badURLs {
+            let record = ContentRecord(poiId: "p", url: bad)
+            XCTAssertNil(record.safeURL, String(describing: bad))
+            XCTAssertFalse(StoreSections.of(record).contact, String(describing: bad))
+        }
+        XCTAssertEqual(ContentRecord(poiId: "p", url: " https://example.com/menu ").safeURL?.host, "example.com")
+        let badPhones: [String?] = ["", "  ", "---", "+", "(tel)", nil]
+        for bad in badPhones {
+            let record = ContentRecord(poiId: "p", phone: bad)
+            XCTAssertNil(record.dialablePhone, String(describing: bad))
+            XCTAssertFalse(StoreSections.of(record).contact, String(describing: bad))
+        }
+        XCTAssertEqual(ContentRecord(poiId: "p", phone: "+81 (3) 1234-5678").dialablePhone, "+81312345678")
+    }
+
+    func testLoadedCountIsSingularForOne() {
+        XCTAssertEqual(PlaceContentStrings.loaded(1).get(.en), "1 place with rich content")
+        XCTAssertEqual(PlaceContentStrings.loaded(3).get(.en), "3 places with rich content")
+        XCTAssertEqual(PlaceContentStrings.loaded(1).get(.ja), "1件の店舗情報を読み込みました")
+    }
+
     func testResultCardsGetAContentLineOnlyFromData() {
         XCTAssertNil(StoreSections.line(nil, .en))
         XCTAssertNil(StoreSections.line(ContentRecord(poiId: "p"), .en))
@@ -168,6 +191,9 @@ final class PlaceContentTests: XCTestCase {
         controller.setResultFilter(filter)
         XCTAssertEqual(results().results.map(\.poiId), ["poi-cafe"])
         XCTAssertTrue(results().filter.isActive)
+        // The filter runs on the hits, so the core is asked for every match, not the first 200.
+        let search = session.calls.last { $0.method == "search.query" }
+        XCTAssertEqual(search?.payload?["limit"] as? Int, PlaceContent.badgeSearchLimit)
 
         filter.badge = .taxFree
         controller.setResultFilter(filter)

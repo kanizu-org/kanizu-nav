@@ -44,6 +44,29 @@ class PlaceContentTest {
     }
 
     @Test
+    fun malformed_contact_never_renders() {
+        for (bad in listOf("https://", "https://[invalid]", "https:// spaced", "http://example.com", "javascript:alert(1)", "example.com", "", null)) {
+            val record = ContentRecord(poiId = "p", url = bad)
+            assertNull(bad, record.safeUrl)
+            assertFalse(bad, StoreSections.of(record).contact)
+        }
+        assertEquals("https://example.com/menu", ContentRecord(poiId = "p", url = " https://example.com/menu ").safeUrl)
+        for (bad in listOf("", "  ", "---", "+", "(tel)", null)) {
+            val record = ContentRecord(poiId = "p", phone = bad)
+            assertNull(bad, record.dialablePhone)
+            assertFalse(bad, StoreSections.of(record).contact)
+        }
+        assertEquals("+81312345678", ContentRecord(poiId = "p", phone = "+81 (3) 1234-5678").dialablePhone)
+    }
+
+    @Test
+    fun loaded_count_is_singular_for_one() {
+        assertEquals("1 place with rich content", PlaceContentStrings.loaded(1).get(Lang.En))
+        assertEquals("3 places with rich content", PlaceContentStrings.loaded(3).get(Lang.En))
+        assertEquals("1件の店舗情報を読み込みました", PlaceContentStrings.loaded(1).get(Lang.Ja))
+    }
+
+    @Test
     fun summary_decodes_from_the_core_shape_and_joins_by_poi_id() {
         val json = """{"loaded":true,"matched":2,"unmatched":1,"rejected_images":3,"records":[
             {"poi_id":"a","summary":"x","badges":["wifi"],"future":1},{"poi_id":"b","badges":["tax_free","wifi"]}]}"""
@@ -92,7 +115,7 @@ class PlaceContentTest {
         assertEquals("en", session.last("content.load_sidecar")!!["lang"].toString().trim('"'))
         assertArrayEquals(byteArrayOf(1, 2, 3), controller.contentImage("poi-cafe"))
         assertNull(controller.contentImage("poi-exit"))
-        assertEquals(L10n(ja = "1件の店舗情報を読み込みました", en = "1 places with rich content", zhHant = "1 個地點已載入店鋪資訊", zhHans = "1 个地点已加载店铺信息", ko = "1곳의 매장 정보를 불러왔습니다"), controller.state.value.toast?.text)
+        assertEquals(L10n(ja = "1件の店舗情報を読み込みました", en = "1 place with rich content", zhHant = "1 個地點已載入店鋪資訊", zhHans = "1 个地点已加载店铺信息", ko = "1곳의 매장 정보를 불러왔습니다"), controller.state.value.toast?.text)
 
         // A broken sidecar fails cleanly: the loaded one stays.
         assertFalse(controller.loadSidecar(BROKEN_SIDECAR))
@@ -121,6 +144,9 @@ class PlaceContentTest {
         controller.setResultFilter(results().filter.copy(badge = ContentBadge.Wifi))
         assertEquals(listOf("poi-cafe"), results().results.map { it.poiId })
         assertTrue(results().filter.isActive)
+        // The filter runs on the hits, so the core is asked for every match, not the first 200.
+        val limit = session.calls.last { it.first == "search.query" }.second?.get("limit")?.toString()
+        assertEquals(PlaceContent.BADGE_SEARCH_LIMIT.toString(), limit)
 
         controller.setResultFilter(results().filter.copy(badge = ContentBadge.TaxFree))
         assertTrue(results().results.isEmpty())

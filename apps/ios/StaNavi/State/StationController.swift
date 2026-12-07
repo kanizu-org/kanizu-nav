@@ -778,7 +778,8 @@ final class StationController: SensorCollectorDelegate {
     }
 
     private func queryResults(categoryId: String?, query: String?, filter: ResultFilter, activeLevelId: String?) -> (hits: [Poi], recovery: SearchRecovery?) {
-        var payload: [String: Any] = ["lang": state.lang.bcp47, "limit": 200]
+        // The badge filter runs on the hits, so it must see every match, not the first 200.
+        var payload: [String: Any] = ["lang": state.lang.bcp47, "limit": filter.badge == nil ? 200 : PlaceContent.badgeSearchLimit]
         if let rank = walkingRank(state) { payload["rank_by_walking"] = rank }
         if let categoryId { payload["category"] = categoryId }
         if let query, !query.isBlank { payload["text"] = query }

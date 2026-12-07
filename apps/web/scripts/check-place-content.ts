@@ -3,7 +3,7 @@
  *
  *  1. strict `poi_id` join: a POI that only shares a name gets no store page
  *  2. core records → `StoreProfile`, and every rich section strictly conditional on data
- *  3. badge chips and the badge result filter
+ *  3. badge chips and the badge result filter; malformed phone / URL never render or throw; load copy and size cap
  *  4. the 6 MiB hero-photo LRU: 800×450 fit, eviction order, revocation, clear mid-decode
  */
 import assert from 'node:assert/strict';
@@ -19,13 +19,16 @@ import {
   badgeIndex,
   BADGE_LABEL,
   CONTENT_BADGES,
+  dialablePhone,
   isSidecarFile,
+  loadedText,
+  MAX_SIDECAR_BYTES,
   presentBadges,
   recordToStoreProfile,
   storeSections,
   type ContentRecord,
 } from '../src/data/placeContent.ts';
-import { matchStoreProfile, type StoreProfile } from '../src/data/storePages.ts';
+import { matchStoreProfile, safeHttpsUrl, type StoreProfile } from '../src/data/storePages.ts';
 import type { Poi } from '../src/domain/types.ts';
 
 function poi(id: string, name = { ja: 'カフェ', en: 'Cafe' }): Poi {
@@ -87,6 +90,32 @@ await check('3. badge chips and filter index', () => {
   const pois = ['a', 'b', 'c', 'd'].map((id) => poi(id));
   assert.deepEqual(pois.filter((p) => index.get(p.id)?.includes('wifi')).map((p) => p.id), ['a']);
   assert.equal(index.has('c'), false);
+});
+
+await check('3b. malformed contact never throws or renders', () => {
+  for (const bad of ['https://', 'https://[invalid]', 'https:// spaced', 'http://example.com', 'javascript:alert(1)', 'example.com', '', undefined]) {
+    assert.equal(safeHttpsUrl(bad), undefined, String(bad));
+    const profile = recordToStoreProfile({ poi_id: 'p', url: bad, badges: [] });
+    assert.equal(profile.url, undefined, String(bad));
+    assert.equal(storeSections(profile).contact, false, String(bad));
+  }
+  assert.equal(safeHttpsUrl(' https://Example.com/menu ')?.host, 'example.com');
+  assert.equal(recordToStoreProfile({ poi_id: 'p', url: 'https://example.com/a b', badges: [] }).url, 'https://example.com/a%20b');
+  for (const bad of ['', '  ', '---', '+', '(tel)', undefined]) {
+    assert.equal(dialablePhone(bad), undefined, String(bad));
+    assert.equal(storeSections(recordToStoreProfile({ poi_id: 'p', phone: bad, badges: [] })).contact, false, String(bad));
+  }
+  assert.equal(dialablePhone('+81 (3) 1234-5678'), '+81312345678');
+  // Sections read the raw profile too (legacy synthetic stores), so they validate as well.
+  assert.equal(storeSections({ poi_id: 'p', url: 'https://', phone: '-' }).contact, false);
+});
+
+await check('3c. load feedback and size cap', () => {
+  assert.equal(loadedText(1, 'en'), '1 place with rich content');
+  assert.equal(loadedText(0, 'en'), '0 places with rich content');
+  assert.equal(loadedText(12, 'en'), '12 places with rich content');
+  assert.equal(loadedText(1, 'ja'), '1件の店舗情報を読み込みました');
+  assert.equal(MAX_SIDECAR_BYTES, 128 << 20, 'matches knz_core::content::MAX_SIDECAR_BYTES');
 });
 
 await check('4. hero photo LRU stays within 6 MiB', async () => {

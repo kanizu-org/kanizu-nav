@@ -4,6 +4,7 @@ import dev.kanizu.nav.core.L10n
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
+import java.net.URI
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -29,6 +30,20 @@ data class ContentRecord(
 ) {
     /** The badges the app knows, in display order. */
     val contentBadges: List<ContentBadge> get() = ContentBadge.entries.filter { it.wire in badges }
+
+    /** What a `tel:` link dials (digits and `+`), or null when [phone] has no digit. */
+    val dialablePhone: String? get() = dialable(phone)
+
+    /** [url] when it parses as `https:` with a host, else null (`"https://"` is not a link). */
+    val safeUrl: String? get() = safeHttpsUrl(url)
+
+    companion object {
+        fun dialable(phone: String?): String? = phone?.filter { it.isDigit() || it == '+' }?.takeIf { dial -> dial.any { it.isDigit() } }
+
+        fun safeHttpsUrl(url: String?): String? = url?.trim()?.let { raw ->
+            runCatching { URI(raw) }.getOrNull()?.takeIf { it.scheme.equals("https", ignoreCase = true) && !it.host.isNullOrEmpty() }?.let { raw }
+        }
+    }
 }
 
 @Serializable
@@ -63,10 +78,10 @@ object PlaceContentStrings {
     val call = L10n(ja = "電話", en = "Call", zhHant = "電話", zhHans = "电话", ko = "전화")
     val website = L10n(ja = "ウェブサイト", en = "Website", zhHant = "網站", zhHans = "网站", ko = "웹사이트")
 
-    /** "N places with rich content". */
+    /** "1 place with rich content" / "N places with rich content". */
     fun loaded(count: Int) = L10n(
         ja = "${count}件の店舗情報を読み込みました",
-        en = "$count places with rich content",
+        en = if (count == 1) "1 place with rich content" else "$count places with rich content",
         zhHant = "$count 個地點已載入店鋪資訊",
         zhHans = "$count 个地点已加载店铺信息",
         ko = "${count}곳의 매장 정보를 불러왔습니다",
@@ -101,6 +116,9 @@ data class PlaceContent(
         fun nextToken(): Long = tokens.incrementAndGet()
 
         fun of(summary: ContentSummary): PlaceContent = PlaceContent(summary.records.associateBy { it.poiId })
+
+        /** Search rows asked of the core while a badge filter is on, so badge matches past the usual 200 are not cut. */
+        const val BADGE_SEARCH_LIMIT = 10_000
     }
 }
 
@@ -125,7 +143,7 @@ data class StoreSections(
                 description = !record.description.isNullOrBlank(),
                 hours = !record.hours.isNullOrBlank(),
                 badges = record.contentBadges.isNotEmpty(),
-                contact = !record.phone.isNullOrBlank() || !record.url.isNullOrBlank(),
+                contact = record.dialablePhone != null || record.safeUrl != null,
             )
         }
     }

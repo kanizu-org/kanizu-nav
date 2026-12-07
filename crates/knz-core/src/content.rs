@@ -54,6 +54,11 @@ pub fn badge_id(raw: &str) -> Option<&'static str> {
     BADGES.into_iter().find(|id| same(id))
 }
 
+/// `badge`'s bit in a record's badge set; 0 for an unknown badge.
+fn badge_bit(badge: &str) -> u16 {
+    badge_id(badge).and_then(|id| BADGES.iter().position(|b| *b == id)).map_or(0, |i| 1 << i)
+}
+
 /// The archive a [`Sidecar`] reads its images from.
 pub enum SidecarArchive {
     Bytes(Vec<u8>),
@@ -160,6 +165,10 @@ impl Sidecar {
     /// Reads `stores.json` and joins it to `pois` by exact `poi_id`.
     pub fn open(archive: SidecarArchive, pois: &PoiTable) -> Result<Self, PackageError> {
         let data = archive.data();
+        let size = data.size();
+        if size > MAX_SIDECAR_BYTES {
+            return Err(PackageError::EntryTooLarge { name: "sidecar".into(), size, limit: MAX_SIDECAR_BYTES });
+        }
         let index =
             ArchiveIndex::parse(data, ZipLimits { max_entries: 4_096, max_inflated_entry: MAX_IMAGE_BYTES, max_inflated_total: 256 << 20, max_name_len: 512 })?;
         let mut json: Value = serde_json::from_slice(&index.read(data, STORES, MAX_STORES_JSON)?)
@@ -184,9 +193,7 @@ impl Sidecar {
             *slot = records.len() as u32;
             let mut badges = 0u16;
             for badge in raw.get("badges").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(i) = badge.as_str().and_then(badge_id).and_then(|id| BADGES.iter().position(|b| *b == id)) {
-                    badges |= 1 << i;
-                }
+                badges |= badge.as_str().map_or(0, badge_bit);
             }
             let hero = raw.get("hero_image").and_then(non_empty).map(|path| {
                 // The index refused unsafe member names (`..`, absolute,
@@ -204,9 +211,6 @@ impl Sidecar {
     pub fn open_path(path: &str, pois: &PoiTable) -> Result<Self, PackageError> {
         let file = std::fs::File::open(path)?;
         let len = file.metadata()?.len();
-        if len > MAX_SIDECAR_BYTES {
-            return Err(PackageError::EntryTooLarge { name: path.to_owned(), size: len, limit: MAX_SIDECAR_BYTES });
-        }
         Self::open(SidecarArchive::Source(Box::new(FileSource { file: std::sync::Mutex::new(file), len })), pois)
     }
 
@@ -242,7 +246,7 @@ impl Sidecar {
 /// record (or, with `badge`, those carrying it), text resolved for `lang`
 /// and fields without data left out. All empty without a sidecar.
 pub fn summary(sidecar: Option<&Sidecar>, badge: Option<&str>, lang: &str) -> Value {
-    let bit = badge.map(|b| badge_id(b).and_then(|id| BADGES.iter().position(|x| *x == id)).map_or(0, |i| 1u16 << i));
+    let bit = badge.map(badge_bit);
     let records = sidecar.map_or(&[][..], |s| &s.records);
     let mut out = Map::new();
     out.insert("loaded".into(), sidecar.is_some().into());
@@ -379,5 +383,20 @@ mod tests {
         assert_eq!(open(zip.finish(), &pkg).err().unwrap().code(), "schema_violation");
         // The package is untouched.
         assert!(pkg.pois().index_of("poi-cafe").is_some());
+    }
+
+    #[test]
+    fn oversized_sidecars_are_refused_unread() {
+        struct Huge;
+        impl ArchiveSource for Huge {
+            fn size(&self) -> u64 {
+                MAX_SIDECAR_BYTES + 1
+            }
+            fn read(&self, _: u64, _: usize) -> std::io::Result<Vec<u8>> {
+                panic!("an oversized sidecar is never read")
+            }
+        }
+        let err = Sidecar::open(SidecarArchive::Source(Box::new(Huge)), package().pois()).err().unwrap();
+        assert_eq!(err.code(), "entry_too_large");
     }
 }

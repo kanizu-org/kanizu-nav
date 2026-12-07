@@ -7,7 +7,7 @@
  * Fields without data are absent, and nothing here invents a placeholder.
  */
 import type { Lang } from '../domain/types.ts';
-import { resolveHeroImageUrl, type StoreProfile } from './storePages.ts';
+import { resolveHeroImageUrl, safeHttpsUrl, type StoreProfile } from './storePages.ts';
 
 /** Service badges the core recognises, in display order (`knz_core::content::BADGES`). */
 export const CONTENT_BADGES = ['wifi', 'ic_card', 'cashless', 'tax_free', 'takeout', 'seating', 'power', 'wheelchair', 'stroller'] as const;
@@ -49,18 +49,36 @@ export const BADGE_LABEL: Record<ContentBadge, Labels> = {
 
 /** Copy for the sidecar import, self-contained so the shared string table stays untouched. */
 export const PLACE_CONTENT_COPY = {
+  section: { ja: '店舗情報', en: 'Place content', 'zh-Hant': '店鋪資訊', 'zh-Hans': '店铺信息', ko: '매장 정보' },
   load: { ja: '店舗情報 (.zip) を読み込む', en: 'Load place content (.zip)', 'zh-Hant': '載入店鋪資訊 (.zip)', 'zh-Hans': '加载店铺信息 (.zip)', ko: '매장 정보(.zip) 불러오기' },
   loaded: { ja: '件の店舗情報を読み込みました', en: ' places with rich content', 'zh-Hant': ' 個地點已載入店鋪資訊', 'zh-Hans': ' 个地点已加载店铺信息', ko: '곳의 매장 정보를 불러왔습니다' },
+  loadedOne: { ja: '件の店舗情報を読み込みました', en: ' place with rich content', 'zh-Hant': ' 個地點已載入店鋪資訊', 'zh-Hans': ' 个地点已加载店铺信息', ko: '곳의 매장 정보를 불러왔습니다' },
   failed: { ja: '店舗情報を読み込めませんでした', en: 'Could not load place content', 'zh-Hant': '無法載入店鋪資訊', 'zh-Hans': '无法加载店铺信息', ko: '매장 정보를 불러올 수 없습니다' },
   clear: { ja: '店舗情報を外す', en: 'Remove place content', 'zh-Hant': '移除店鋪資訊', 'zh-Hans': '移除店铺信息', ko: '매장 정보 제거' },
   call: { ja: '電話', en: 'Call', 'zh-Hant': '電話', 'zh-Hans': '电话', ko: '전화' },
   website: { ja: 'ウェブサイト', en: 'Website', 'zh-Hant': '網站', 'zh-Hans': '网站', ko: '웹사이트' },
 } satisfies Record<string, Labels>;
 
+/** `"1 place with rich content"` / `"N places with rich content"` in `lang`. */
+export const loadedText = (matched: number, lang: Lang): string =>
+  `${matched}${(matched === 1 ? PLACE_CONTENT_COPY.loadedOne : PLACE_CONTENT_COPY.loaded)[lang]}`;
+
+/** The largest sidecar accepted, as `knz_core::content::MAX_SIDECAR_BYTES`; checked before the file is read. */
+export const MAX_SIDECAR_BYTES = 128 * 1024 * 1024;
+
+/** Search rows asked of the core while a badge filter is on, so badge matches past the usual 200 are not cut. */
+export const BADGE_SEARCH_LIMIT = 10_000;
+
 export const isContentBadge = (id: string): id is ContentBadge => (CONTENT_BADGES as readonly string[]).includes(id);
 
 /** A sidecar `.zip`: anything zipped that is not a `.knznav`. */
 export const isSidecarFile = (f: { name: string }) => /\.zip$/i.test(f.name) && !/\.knznav$/i.test(f.name);
+
+/** `phone` reduced to what a `tel:` link dials (digits and `+`), or `undefined` when nothing is left. */
+export function dialablePhone(phone?: string | null): string | undefined {
+  const dial = phone?.replace(/[^\d+]/g, '') ?? '';
+  return /\d/.test(dial) ? dial : undefined;
+}
 
 /** The detail sheet / card model for one core record. Names stay the package's own. */
 export function recordToStoreProfile(record: ContentRecord): StoreProfile {
@@ -70,8 +88,8 @@ export function recordToStoreProfile(record: ContentRecord): StoreProfile {
     hours: record.hours,
     summary: record.summary,
     description: record.description,
-    phone: record.phone,
-    url: record.url,
+    phone: dialablePhone(record.phone) ? record.phone : undefined,
+    url: safeHttpsUrl(record.url)?.href,
     badges: record.badges.filter(isContentBadge),
   };
 }
@@ -107,6 +125,6 @@ export function storeSections(store: StoreProfile | undefined): StoreSections {
     description: Boolean(store?.description || store?.description_ja || store?.description_en),
     hours: Boolean(store?.hours),
     badges: Boolean(store?.badges?.length || store?.tags?.length),
-    contact: Boolean(store?.phone || store?.url),
+    contact: Boolean(dialablePhone(store?.phone) || safeHttpsUrl(store?.url)),
   };
 }

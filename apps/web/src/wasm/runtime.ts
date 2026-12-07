@@ -1163,6 +1163,8 @@ class KnzWebRuntime {
       accessibleOnly?: boolean;
       fromNodeId?: number;
       profile?: RouteProfile;
+      /** Rows to ask for; defaults to 200. */
+      limit?: number;
     },
     poiById: ReadonlyMap<string, import('../domain/types.ts').Poi>,
   ): AdaptedSearchHit[] {
@@ -1170,7 +1172,7 @@ class KnzWebRuntime {
     if (!this.session) return [];
     const payload: Record<string, unknown> = {
       lang: opts.lang,
-      limit: 200,
+      limit: opts.limit ?? 200,
     };
     if (opts.category) payload.category = opts.category;
     const trimmed = opts.text?.trim() ?? '';

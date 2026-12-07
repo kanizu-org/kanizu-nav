@@ -747,7 +747,8 @@ class StationController(
         val s = state.value
         val payload = buildJsonObject {
             put("lang", s.lang.bcp47)
-            put("limit", 200)
+            // The badge filter runs on the hits, so it must see every match, not the first 200.
+            put("limit", if (filter.badge != null) PlaceContent.BADGE_SEARCH_LIMIT else 200)
             walkingRank(s)
             categoryId?.let { put("category", it) }
             query?.takeIf { it.isNotBlank() }?.let { put("text", it) }

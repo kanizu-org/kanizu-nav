@@ -10,7 +10,7 @@ import {
   type LegalDocumentKind,
 } from '../../data/aboutContent.ts';
 import { AUTONYM, LANGS, countLabel, pickL10n, useT } from '../../i18n/index.ts';
-import { PLACE_CONTENT_COPY } from '../../data/placeContent.ts';
+import { loadedText, PLACE_CONTENT_COPY } from '../../data/placeContent.ts';
 import { downloadCurrentPackage, listDemoBundles, openDemoBundle, openPackage, openPlaceContent, openSyntheticStation } from '../../knznav/open.ts';
 import { useSavedSpots } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
@@ -41,6 +41,7 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
   const fileRef = useRef<HTMLInputElement>(null);
   const sidecarRef = useRef<HTMLInputElement>(null);
   const placeContentLoaded = useApp((s) => s.placeContentLoaded);
+  const placeContentCount = useApp((s) => s.storeProfiles.length);
   const [activeLegalDoc, setActiveLegalDoc] = useState<LegalDocumentKind | null>(null);
   const [licencesOpen, setLicencesOpen] = useState(false);
   const [q8Open, setQ8Open] = useState(false);
@@ -125,6 +126,36 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
               </span>
               <ChevronRight size={17} strokeWidth={2.2} color="var(--sn-color-ink-3)" className="flex-none" aria-hidden />
             </button>
+          </section>
+
+          <section data-section="place-content">
+            <h3 className="sn-sec__title">{PLACE_CONTENT_COPY.section[lang]}</h3>
+            <input
+              ref={sidecarRef}
+              type="file"
+              accept=".zip,application/zip"
+              className="sn-sr"
+              tabIndex={-1}
+              aria-hidden="true"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                e.target.value = '';
+                if (f) void openPlaceContent(f);
+              }}
+            />
+            <div className="grid gap-2">
+              <Button variant="soft" block disabled={loading} onClick={() => sidecarRef.current?.click()}>
+                <ImagePlus size={18} strokeWidth={2.3} aria-hidden />
+                {PLACE_CONTENT_COPY.load[lang]}
+              </Button>
+              {placeContentLoaded && (
+                <Button variant="soft" block onClick={() => useApp.getState().clearPlaceContent()}>
+                  <X size={18} strokeWidth={2.3} aria-hidden />
+                  {PLACE_CONTENT_COPY.clear[lang]}
+                </Button>
+              )}
+            </div>
+            {placeContentLoaded && <p className="sn-sub m-0 mt-2">{loadedText(placeContentCount, lang)}</p>}
           </section>
 
           <section data-section="about">
@@ -240,29 +271,6 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
                       <FileUp size={18} strokeWidth={2.3} aria-hidden />
                       {loading ? t('loading') : t('loadPackage')}
                     </Button>
-                    <input
-                      ref={sidecarRef}
-                      type="file"
-                      accept=".zip,application/zip"
-                      className="sn-sr"
-                      tabIndex={-1}
-                      aria-hidden="true"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        e.target.value = '';
-                        if (f) void openPlaceContent(f);
-                      }}
-                    />
-                    <Button variant="soft" block disabled={loading} onClick={() => sidecarRef.current?.click()}>
-                      <ImagePlus size={18} strokeWidth={2.3} aria-hidden />
-                      {PLACE_CONTENT_COPY.load[lang]}
-                    </Button>
-                    {placeContentLoaded && (
-                      <Button variant="soft" block onClick={() => useApp.getState().clearPlaceContent()}>
-                        <X size={18} strokeWidth={2.3} aria-hidden />
-                        {PLACE_CONTENT_COPY.clear[lang]}
-                      </Button>
-                    )}
                     {synthetic ? (
                       <Button
                         variant="soft"

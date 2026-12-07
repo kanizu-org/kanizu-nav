@@ -90,10 +90,10 @@ internal fun PlaceContentSections(record: ContentRecord, hero: ImageBitmap?, tit
         }
         if (sections.contact) {
             Row(Modifier.testTag("content.contact"), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
-                record.phone?.takeIf { it.isNotBlank() }?.let { phone ->
-                    SnButton("${PlaceContentStrings.call.get(lang)} $phone", ButtonKind.Soft, small = true, onClick = { runCatching { uri.openUri("tel:${phone.filter { it.isDigit() || it == '+' }}") } })
+                record.dialablePhone?.let { dial ->
+                    SnButton("${PlaceContentStrings.call.get(lang)} ${record.phone}", ButtonKind.Soft, small = true, onClick = { runCatching { uri.openUri("tel:$dial") } })
                 }
-                record.url?.takeIf { it.startsWith("https://") }?.let { url ->
+                record.safeUrl?.let { url ->
                     SnButton(PlaceContentStrings.website.get(lang), ButtonKind.Soft, small = true, onClick = { runCatching { uri.openUri(url) } })
                 }
             }

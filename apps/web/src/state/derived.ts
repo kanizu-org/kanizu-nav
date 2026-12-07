@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { isDevBuild } from '../data/aboutContent.ts';
-import { badgeIndex, type ContentBadge } from '../data/placeContent.ts';
+import { BADGE_SEARCH_LIMIT, badgeIndex, type ContentBadge } from '../data/placeContent.ts';
 import { lockerFree, openState } from '../domain/format.ts';
 import type { GuidedRoute, RouteMetrics } from '../domain/guidance.ts';
 import { WALK_SPEED_MPS, type L10n, type Lang, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
@@ -454,6 +454,8 @@ export function useCategoryResults(): Poi[] {
           accessibleOnly: effectiveFilters.accessible,
           fromNodeId: hasPosition ? hereNodeId : undefined,
           profile,
+          // The badge filter runs on the hits, so it must see every match, not the first 200.
+          limit: effectiveFilters.badge ? BADGE_SEARCH_LIMIT : undefined,
         },
         poiById,
       );

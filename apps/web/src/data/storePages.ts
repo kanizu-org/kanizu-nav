@@ -41,6 +41,17 @@ export interface StoreSidecarFile {
 const DEMO_STORES_PREFIX = '/__demo-stores/';
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:svg\+xml|png|jpeg|jpg|webp|avif|gif)(?:;charset=[^;,]+)?(?:;base64)?,/i;
 
+/** `raw` parsed as an `https:` URL with a host, else `undefined`; never throws (`"https://"` is not a link). */
+export function safeHttpsUrl(raw?: string | null): URL | undefined {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === 'https:' && url.hostname ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Resolve a `hero_image` value to a safe browser URL or data URI.
  * Relative paths (e.g. `"images/cafe.jpg"`) resolve under `/__demo-stores/`.

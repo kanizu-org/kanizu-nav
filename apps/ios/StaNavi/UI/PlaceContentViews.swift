@@ -107,10 +107,10 @@ struct PlaceContentSections: View {
                 }
                 if sections.contact {
                     HStack(spacing: SnSpace.s2) {
-                        if let phone = record.phone, !phone.isBlank, let tel = URL(string: "tel:" + phone.filter({ $0.isNumber || $0 == "+" })) {
+                        if let phone = record.phone, let dial = record.dialablePhone, let tel = URL(string: "tel:" + dial) {
                             SnButton(PlaceContentStrings.call.get(lang) + " " + phone, .soft, small: true, expand: false) { openURL(tel) }
                         }
-                        if let url = record.url, url.hasPrefix("https://"), let site = URL(string: url) {
+                        if let site = record.safeURL {
                             SnButton(PlaceContentStrings.website.get(lang), .soft, small: true, expand: false) { openURL(site) }
                         }
                     }
