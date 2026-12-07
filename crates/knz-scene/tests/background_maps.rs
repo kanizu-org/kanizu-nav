@@ -1,0 +1,377 @@
+//! Kanizu background maps: the 3D streetscape (`3d/context_ground.glb`) and
+//! the 2D background plan (`context/plan.geojson`), against the synthetic
+//! station's clean-room fixtures.
+
+use std::sync::Arc;
+
+use knz_core::testkit::Fixture;
+use knz_core::LoadedPackage;
+use knz_scene::math::{Aabb, Frustum};
+use knz_scene::plan::{build_storey_plan, ink_table, FloorPlan, Ink, OutdoorSurfaceKind, CONTEXT_RECEDED_CLARITY, NO_UNIT};
+use knz_scene::scene::{GROUND_RECEDE_DARK, GROUND_RECEDE_LIGHT};
+use knz_scene::testkit::{synthetic_station, StationOptions, GROUND_TILES};
+use knz_scene::{CutawayMode, FrameSnapshot, PlanPalette, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
+
+const B1: usize = 0;
+const F1: usize = 1;
+const F2: usize = 2;
+
+fn with_ground() -> StationOptions {
+    StationOptions { ground: true, ..StationOptions::v1_2() }
+}
+
+fn open(fixture: Fixture) -> Arc<LoadedPackage> {
+    Arc::new(LoadedPackage::from_vec(fixture.build(), &knz_core::OpenOptions::default()).expect("station opens"))
+}
+
+fn station(options: &StationOptions) -> Arc<LoadedPackage> {
+    open(synthetic_station(options))
+}
+
+fn assets(pkg: &LoadedPackage) -> Arc<SceneAssets> {
+    Arc::new(SceneAssets::from_package(pkg, &SceneOptions::default()).expect("scene assets"))
+}
+
+/// The shell (with any background underlay) as Stage 0 builds it with 1F active.
+fn shell(pkg: &LoadedPackage) -> FloorPlan {
+    let floors = SceneAssets::from_package(pkg, &SceneOptions { plans: false, ..SceneOptions::default() }).expect("assets").floors;
+    build_storey_plan(pkg, &floors[F1], true).expect("plan").1.expect("shell")
+}
+
+fn ink_of(plan: &FloorPlan, vertex: u32) -> Ink {
+    Ink::ALL[usize::from(plan.vertices[vertex as usize].ink)]
+}
+
+/// Plan area of the underlay triangles painted with `ink`, square metres.
+fn area(plan: &FloorPlan, ink: Ink) -> f32 {
+    plan.indices[..plan.underlay_indices as usize]
+        .chunks_exact(3)
+        .filter(|t| ink_of(plan, t[0]) == ink)
+        .map(|t| {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| plan.vertices[i as usize].position);
+            ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0
+        })
+        .sum()
+}
+
+fn scene(assets: &Arc<SceneAssets>, mode: ViewMode, floor: usize, cutaway: CutawayMode) -> Scene {
+    let mut scene = Scene::new(assets.clone(), 1280, 800);
+    scene.set_cutaway_mode(cutaway);
+    scene.set_mode(mode);
+    scene.set_active_floor(floor);
+    scene.frame_station();
+    scene.settle();
+    scene
+}
+
+fn ground_items(assets: &SceneAssets, frame: &FrameSnapshot) -> Vec<knz_scene::DrawItem> {
+    frame.opaque.iter().chain(&frame.ghost).chain(&frame.glass).filter(|d| assets.ground_meshes.contains(&d.mesh)).copied().collect()
+}
+
+// ── 2D: `context/plan.geojson` ────────────────────────────────────────────
+
+#[test]
+fn every_surface_kind_is_painted_under_the_shell_and_nothing_else_is() {
+    let pkg = station(&with_ground());
+    let shell = shell(&pkg);
+    assert!(shell.has_underlay());
+    let under = shell.underlay_indices as usize;
+    let underlay_inks: std::collections::BTreeSet<usize> = shell.indices[..under].iter().map(|&i| ink_of(&shell, i) as usize).collect();
+    let expected: std::collections::BTreeSet<usize> = OutdoorSurfaceKind::ALL.iter().map(|k| k.fill() as usize).collect();
+    assert_eq!(underlay_inks, expected, "one fill per surface kind, the `kind` alias included");
+    // The shell's own fills follow, untouched by the background.
+    assert!(shell.indices[under..].iter().all(|&i| !ink_of(&shell, i).is_context()));
+    assert!(shell.vertices.iter().filter(|v| Ink::ALL[usize::from(v.ink)].is_context()).all(|v| v.unit == NO_UNIT), "the background is never pickable");
+    // Hairlines edge only decks, hatches and neighbouring buildings, and lead the segments.
+    let lines = &shell.segments[..shell.underlay_segments as usize];
+    let line_inks: std::collections::BTreeSet<u16> = lines.iter().map(|s| s.ink).collect();
+    assert_eq!(line_inks, [Ink::ContextDeckLine, Ink::ContextHatchLine, Ink::ContextBuildingLine].map(|i| i as u16).into_iter().collect());
+    assert!(shell.segments[shell.underlay_segments as usize..].iter().all(|s| !Ink::ALL[usize::from(s.ink)].is_context()));
+    assert!(shell.detail_segment_start >= shell.underlay_segments);
+}
+
+#[test]
+fn surfaces_paint_by_rank_with_decks_over_the_street() {
+    let shell = shell(&station(&with_ground()));
+    let rank = |ink: Ink| OutdoorSurfaceKind::ALL.iter().find(|k| k.fill() == ink).map(|k| k.rank()).expect("a surface ink");
+    let order: Vec<(bool, usize)> = shell.indices[..shell.underlay_indices as usize]
+        .chunks_exact(3)
+        .map(|t| {
+            let ink = ink_of(&shell, t[0]);
+            (ink == Ink::ContextPedestrianDeck, rank(ink))
+        })
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] <= w[1]), "street level by rank, then the deck one storey up");
+    assert_eq!(order.last().map(|o| o.0), Some(true));
+}
+
+#[test]
+fn holes_stay_open_and_multipolygons_fill_every_part() {
+    let shell = shell(&station(&with_ground()));
+    // The plaza: 26 m by 88 m with an 8 m by 10 m hole.
+    let plaza = area(&shell, Ink::ContextPlaza);
+    assert!((plaza - (26.0 * 88.0 - 80.0)).abs() < 25.0, "plaza {plaza}");
+    // The green: 70 m square and 40 m by 50 m.
+    let green = area(&shell, Ink::ContextGreen);
+    assert!((green - (4900.0 + 2000.0)).abs() < 70.0, "green {green}");
+}
+
+#[test]
+fn the_background_never_widens_the_station_footprint() {
+    let plain = shell(&station(&StationOptions::v1_2()));
+    let grounded = shell(&station(&with_ground()));
+    assert!(!plain.has_underlay());
+    assert_eq!(grounded.bounds, plain.bounds);
+    assert_eq!(grounded.slab_hull, plain.slab_hull);
+    assert_eq!(grounded.slab_mask(), plain.slab_mask());
+    assert_eq!(grounded.units, plain.units);
+    // Stage 0 seeds framing from the shell: the same station bounds either way.
+    let stage0 = |pkg: &LoadedPackage| SceneAssets::stage0_from_package(pkg, None, &SceneOptions::default()).expect("stage 0").0.bounds;
+    assert_eq!(stage0(&station(&with_ground())), stage0(&station(&StationOptions::v1_2())));
+}
+
+#[test]
+fn the_plan_is_found_at_its_conventional_path_when_entries_omit_it() {
+    let mut fixture = synthetic_station(&with_ground());
+    fixture.manifest["entries"].as_object_mut().expect("entries").remove("context_plan_geojson");
+    let pkg = open(fixture);
+    assert_eq!(pkg.context_plan_path(), Some("context/plan.geojson"));
+    assert_eq!(shell(&pkg).underlay_indices, shell(&station(&with_ground())).underlay_indices);
+}
+
+#[test]
+fn a_missing_or_unreadable_plan_costs_the_background_only() {
+    // Named but not packed.
+    let mut fixture = synthetic_station(&with_ground());
+    fixture.manifest["entries"]["context_plan_geojson"] = "context/elsewhere.geojson".into();
+    let pkg = open(fixture);
+    assert_eq!(pkg.context_plan_path(), None);
+    let plain = shell(&station(&StationOptions::v1_2()));
+    assert_eq!(shell(&pkg).geometry_hash(), plain.geometry_hash());
+    // Packed but malformed.
+    let mut fixture = synthetic_station(&with_ground());
+    fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("packed").1 = br#"{"type":"FeatureCollection","features":[{"#.to_vec();
+    assert_eq!(shell(&open(fixture)).geometry_hash(), plain.geometry_hash());
+}
+
+#[test]
+fn the_background_recedes_off_street_level_and_keeps_full_clarity_on_it() {
+    let assets = assets(&station(&with_ground()));
+    for theme in [Theme::STA_NAVI, Theme::STA_NAVI_DARK] {
+        let mut scene = scene(&assets, ViewMode::Plan2d, F1, CutawayMode::SingleFloor);
+        scene.set_theme(theme);
+        let street = scene.snapshot().plan.expect("plan");
+        assert!(street.draw_shell);
+        assert_eq!(street.context_clarity, 1.0);
+        assert_eq!(street.inks, ink_table(&theme.plan));
+        for floor in [B1, F2] {
+            scene.set_active_floor(floor);
+            scene.settle();
+            let off = scene.snapshot().plan.expect("plan");
+            assert_eq!(off.context_clarity, CONTEXT_RECEDED_CLARITY);
+            for ink in Ink::ALL {
+                let (full, receded) = (street.inks[ink as usize], off.inks[ink as usize]);
+                if ink.is_context() {
+                    for c in 0..3 {
+                        let want = theme.backdrop[c] + (full[c] - theme.backdrop[c]) * CONTEXT_RECEDED_CLARITY;
+                        assert!((receded[c] - want).abs() < 1e-6, "{ink:?} blends towards the backdrop");
+                    }
+                } else {
+                    assert_eq!(receded, full, "{ink:?} is an indoor ink");
+                }
+            }
+        }
+    }
+    assert_ne!(PlanPalette::LIGHT.context, PlanPalette::DARK.context);
+}
+
+#[test]
+fn the_dark_background_uses_the_shared_kanizu_tokens() {
+    let dark = ink_table(&PlanPalette::DARK);
+    let srgb = |rgb: u32| knz_scene::palette::Srgb(rgb).linear();
+    for (ink, rgb) in [
+        (Ink::ContextOpenParcel, 0x1e2430),
+        (Ink::ContextCarriageway, 0x222936),
+        (Ink::ContextIntersection, 0x1d232f),
+        (Ink::ContextSharedRoad, 0x27303f),
+        (Ink::ContextIsland, 0x2c3647),
+        (Ink::ContextSidewalk, 0x313c4f),
+        (Ink::ContextPlaza, 0x364257),
+        (Ink::ContextPedestrianDeck, 0x3a475e),
+        (Ink::ContextDeckLine, 0x5a6b88),
+        (Ink::ContextCrosswalk, 0x62708a),
+        (Ink::ContextGreen, 0x1b4a45),
+        (Ink::ContextWater, 0x163352),
+        (Ink::ContextSubwayHatch, 0x264552),
+        (Ink::ContextHatchLine, 0x4fb3bd),
+        (Ink::ContextNeighborBuilding, 0x2d384c),
+        (Ink::ContextBuildingLine, 0x4e5e7a),
+    ] {
+        assert_eq!(dark[ink as usize][..3], srgb(rgb), "{ink:?}");
+    }
+}
+
+// ── 3D: `3d/context_ground.glb` ───────────────────────────────────────────
+
+#[test]
+fn ground_chunks_load_apart_from_every_storey() {
+    let pkg = station(&with_ground());
+    let grounded = assets(&pkg);
+    let plain = assets(&station(&StationOptions::v1_2()));
+    assert!(grounded.ground_meshes.len() >= GROUND_TILES.len());
+    assert!(plain.ground_meshes.is_empty());
+    for floor in &grounded.floors {
+        assert!(!floor.meshes.clone().any(|m| grounded.ground_meshes.contains(&m)));
+        assert!(!floor.context.iter().any(|m| grounded.ground_meshes.contains(m)));
+    }
+    assert!(!grounded.context_meshes.clone().any(|m| grounded.ground_meshes.contains(&m)));
+    // `slab_mask_excluded`: storeys' slabs, slab bounds and hulls are the plain station's.
+    assert_eq!(grounded.bounds, plain.bounds, "framing fits the station, not the streets");
+    for (g, p) in grounded.floors.iter().zip(&plain.floors) {
+        assert_eq!((g.slab_bounds, g.bounds, g.slab_hull), (p.slab_bounds, p.bounds, p.slab_hull), "{}", g.short_name);
+        assert_eq!(g.slab, p.slab, "{}", g.short_name);
+    }
+    let mut ground = Aabb::EMPTY;
+    grounded.ground_meshes.clone().for_each(|m| ground.union(&grounded.meshes[m as usize].bounds));
+    assert!(ground.max.x - ground.min.x > 390.0 && ground.min.x < grounded.bounds.min.x - 100.0);
+    assert_eq!(pkg.manifest().context_ground.as_ref().map(|g| g.chunks.len()), Some(GROUND_TILES.len()));
+}
+
+#[test]
+fn staged_loading_places_the_ground_without_moving_the_bounds() {
+    let staged = |options: &StationOptions| {
+        let pkg = station(options);
+        let (mut staged, _, _) = SceneAssets::stage0_from_package(&pkg, None, &SceneOptions::default()).expect("stage 0");
+        let floors = staged.floors.clone();
+        let decoded = SceneAssets::decode_context_3d(&pkg, &floors, &staged.palette).expect("decode").expect("context");
+        let (ground, chunks) = (decoded.ground.len(), decoded.chunk_slices().iter().map(|s| s.len()).sum::<usize>());
+        let range = staged.apply_context_3d(decoded);
+        assert_eq!(range.len(), chunks);
+        assert_eq!(staged.ground_meshes.len(), ground);
+        assert_eq!(staged.ground_meshes.end, range.end);
+        staged
+    };
+    let (grounded, plain) = (staged(&with_ground()), staged(&StationOptions::v1_2()));
+    assert!(grounded.ground_meshes.len() >= GROUND_TILES.len() && plain.ground_meshes.is_empty());
+    assert_eq!(grounded.bounds, plain.bounds);
+    assert_eq!(grounded.context_meshes, plain.context_meshes);
+    // Without either context file, nothing is decoded.
+    let bare = station(&StationOptions { context: false, ..StationOptions::v1_2() });
+    let floors = SceneAssets::stage0_from_package(&bare, None, &SceneOptions::default()).expect("stage 0").0.floors;
+    assert!(SceneAssets::decode_context_3d(&bare, &floors, &Default::default()).expect("decode").is_none());
+    // The streetscape alone still loads.
+    let ground_only = station(&StationOptions { context: false, ..with_ground() });
+    let floors = SceneAssets::stage0_from_package(&ground_only, None, &SceneOptions::default()).expect("stage 0").0.floors;
+    let decoded = SceneAssets::decode_context_3d(&ground_only, &floors, &Default::default()).expect("decode").expect("ground");
+    assert!(decoded.parts.is_empty() && decoded.ground.len() >= GROUND_TILES.len());
+}
+
+#[test]
+fn the_ground_is_culled_chunk_by_chunk() {
+    let assets = assets(&station(&with_ground()));
+    let mut scene = scene(&assets, ViewMode::Oblique3d, F1, CutawayMode::SingleFloor);
+    let mut culled_any = false;
+    for _ in 0..4 {
+        let frame = scene.snapshot();
+        let frustum = Frustum::from_view_proj(&frame.camera.view_proj);
+        let drawn: Vec<u32> = ground_items(&assets, &frame).iter().map(|d| d.mesh).collect();
+        for mesh in assets.ground_meshes.clone() {
+            let visible = frustum.intersects(&assets.meshes[mesh as usize].bounds);
+            assert_eq!(drawn.contains(&mesh), visible, "chunk {mesh}");
+            culled_any |= !visible;
+        }
+        // Zoom into the south-east corner of the view.
+        scene.gesture(1200.0, 760.0, 0.0, 0.0, 2.5, 0.0, 0.0);
+        scene.settle();
+    }
+    assert!(culled_any, "zoomed in, some chunk falls outside the view");
+}
+
+#[test]
+fn the_ground_draws_muted_at_street_level_as_receded_context() {
+    let assets = assets(&station(&with_ground()));
+    for (theme, recede) in [(Theme::STA_NAVI, GROUND_RECEDE_LIGHT), (Theme::STA_NAVI_DARK, GROUND_RECEDE_DARK)] {
+        let mut scene = scene(&assets, ViewMode::Oblique3d, F1, CutawayMode::SingleFloor);
+        scene.set_theme(theme);
+        let frame = scene.snapshot();
+        let items = ground_items(&assets, &frame);
+        assert!(!items.is_empty());
+        for item in &items {
+            assert!(item.rail && item.opacity == 1.0 && item.highlight_feature == knz_scene::scene::NO_HIGHLIGHT);
+            assert_eq!(item.recede, recede);
+            assert_eq!(item.slab_y, knz_scene::scene::NO_SLAB);
+        }
+        assert!(frame.opaque.iter().any(|d| assets.ground_meshes.contains(&d.mesh)), "opaque, never a ghost layer");
+        // The PiP cutaway never carries it.
+        assert!(!frame.pip.opaque.iter().chain(&frame.pip.opaque_cutback).chain(&frame.pip.glass).any(|d| assets.ground_meshes.contains(&d.mesh)));
+    }
+}
+
+#[test]
+fn the_ground_follows_the_street_level_storey_when_exploded() {
+    // A datum 3 m under the street, so exploding moves street level.
+    let mut fixture = synthetic_station(&with_ground());
+    fixture.manifest["anchor"]["elev_m"] = (-3.0).into();
+    let assets = assets(&open(fixture));
+    let mut scene = scene(&assets, ViewMode::Oblique3d, F2, CutawayMode::Stack);
+    scene.set_explode(2.0);
+    scene.settle();
+    let frame = scene.snapshot();
+    let offset = frame.floors[F1].y_offset;
+    assert!(offset.abs() > 0.5, "exploded, street level moves: {offset}");
+    let items = ground_items(&assets, &frame);
+    assert!(!items.is_empty());
+    for item in items {
+        let lift = item.model.0[13] - assets.meshes[item.mesh as usize].model.0[13];
+        assert!((lift - offset).abs() < 1e-3, "anchored to the street storey's slab: {lift} vs {offset}");
+        assert!(item.recede >= frame.floors[F1].recede.max(GROUND_RECEDE_LIGHT) - 1e-6);
+    }
+}
+
+#[test]
+fn a_basement_on_its_own_is_never_covered_by_the_street() {
+    let assets = assets(&station(&with_ground()));
+    let drawn = |floor, cutaway| !ground_items(&assets, &scene(&assets, ViewMode::Oblique3d, floor, cutaway).snapshot()).is_empty();
+    assert!(!drawn(B1, CutawayMode::SingleFloor), "B1F alone");
+    assert!(!drawn(B1, CutawayMode::Stack), "B1F with the storeys above cut away");
+    assert!(drawn(F1, CutawayMode::SingleFloor));
+    assert!(drawn(F2, CutawayMode::SingleFloor));
+    assert!(drawn(F1, CutawayMode::Stack));
+}
+
+#[test]
+fn plan_view_draws_the_background_plan_not_the_streetscape() {
+    let assets = assets(&station(&with_ground()));
+    let frame = scene(&assets, ViewMode::Plan2d, F1, CutawayMode::SingleFloor).snapshot();
+    assert!(ground_items(&assets, &frame).is_empty());
+    assert!(frame.plan.as_ref().is_some_and(|p| p.draw_shell));
+    assert!(assets.plans.shell.has_underlay());
+}
+
+#[test]
+fn picking_never_lands_on_the_ground() {
+    let grounded = assets(&station(&with_ground()));
+    let plain = assets(&station(&StationOptions::v1_2()));
+    for mode in [ViewMode::Oblique3d, ViewMode::Plan2d] {
+        let (a, b) = (scene(&grounded, mode, F1, CutawayMode::SingleFloor), scene(&plain, mode, F1, CutawayMode::SingleFloor));
+        for y in (0..800).step_by(40) {
+            for x in (0..1280).step_by(40) {
+                let (x, y) = (x as f32, y as f32);
+                assert_eq!(a.pick(x, y), b.pick(x, y), "{mode:?} at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_package_without_background_maps_draws_as_before() {
+    let assets = assets(&station(&StationOptions::v1_2()));
+    assert!(assets.ground_meshes.is_empty() && !assets.plans.shell.has_underlay());
+    for mode in [ViewMode::Oblique3d, ViewMode::Plan2d] {
+        let frame = scene(&assets, mode, F1, CutawayMode::SingleFloor).snapshot();
+        assert!(ground_items(&assets, &frame).is_empty());
+        if let Some(plan) = frame.plan {
+            assert_eq!(plan.inks, ink_table(&PlanPalette::LIGHT));
+        }
+    }
+}

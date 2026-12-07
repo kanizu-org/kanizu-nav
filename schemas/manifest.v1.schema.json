@@ -126,9 +126,41 @@
           "type": "string",
           "description": "Optional archive-relative path to surrounding background context/tracks GLB (e.g. '3d/context.glb', STORE, 64-byte aligned)."
         },
+        "context_ground_glb": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional archive-relative path to the background streetscape GLB of a Kanizu --ground export (e.g. '3d/context_ground.glb', STORE, 64-byte aligned): one glTF node per spatial chunk in the package frame, baked vertex colours. Never part of a storey's slab, bounds or pick index."
+        },
+        "context_plan_geojson": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional archive-relative path to the 2D background plan (e.g. 'context/plan.geojson', DEFLATE): an RFC 7946 FeatureCollection of Polygon / MultiPolygon outdoor surfaces with properties.surface_kind (alias kind), optional ordinal and elevation_m. Readers also find 'context/plan.geojson' when this entry is absent."
+        },
         "network_graph": { "type": "string" },
         "poi_index": { "type": "string" },
         "icon_atlas": { "type": "string" }
+      }
+    },
+    "context_ground": {
+      "type": "object",
+      "description": "Optional chunking of entries.context_ground_glb (Kanizu --ground export). The ground never joins a storey slab mask or slab bounds.",
+      "required": ["glb"],
+      "properties": {
+        "glb": { "type": "string", "minLength": 1 },
+        "slab_mask_excluded": { "type": "boolean", "default": true },
+        "chunk_size_m": { "type": "number", "minimum": 0 },
+        "chunks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["node", "min", "max"],
+            "properties": {
+              "node": { "type": "string" },
+              "min": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "max": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+            }
+          }
+        }
       }
     },
     "asset_catalog_version": {

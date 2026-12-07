@@ -302,6 +302,8 @@ impl Package {
             "asset_catalog_version": manifest.asset_catalog_version,
             "mesh_encoding": manifest.mesh_encoding,
             "context_glb": manifest.entries.context_glb.as_deref().map(|path| self.mesh(path)),
+            "context_ground_glb": manifest.entries.context_ground_glb.as_deref().map(|path| self.mesh(path)),
+            "context_plan_geojson": pkg.context_plan_path(),
             "buildings": manifest.buildings,
             "portals": manifest.portals.iter().zip(pkg.portal_nodes()).map(|(portal, node)| json!({
                 "id": portal.id,

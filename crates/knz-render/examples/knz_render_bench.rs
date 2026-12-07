@@ -8,6 +8,7 @@
 //!   --size WxH      offscreen target                           (default 1280x800)
 //!   --no-gles       skip the OpenGL ES backend pass
 //!   --synthetic     also bench the synthetic four-storey station (label `synthetic`)
+//!   --synthetic-ground  the same station with its background maps (label `synthetic-ground`)
 //!   --report-allocs count heap allocations per steady-state frame
 //!   --max-frame-allocs N
 //!                   fail when a steady-state frame makes more than N heap
@@ -405,8 +406,11 @@ struct Config {
 /// Where a package comes from.
 enum Source {
     File(PathBuf),
-    /// The testkit's synthetic four-storey station, built in memory.
-    Synthetic,
+    /// The testkit's synthetic four-storey station, built in memory; with
+    /// `ground`, also its background maps (streetscape and background plan).
+    Synthetic {
+        ground: bool,
+    },
 }
 
 #[derive(Default)]
@@ -600,8 +604,8 @@ fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<
             report.open_ms = open_ms;
             Arc::new(package?)
         }
-        Source::Synthetic => {
-            let (package, open_ms) = timed(|| testkit::open_station(&StationOptions::v1_2()));
+        Source::Synthetic { ground } => {
+            let (package, open_ms) = timed(|| testkit::open_station(&StationOptions { ground: *ground, ..StationOptions::v1_2() }));
             report.open_ms = open_ms;
             package
         }
@@ -869,7 +873,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 (config.width, config.height) = (w.parse()?, h.parse()?);
             }
             "--no-gles" => config.gles = false,
-            "--synthetic" => packages.push(("synthetic".to_owned(), Source::Synthetic)),
+            "--synthetic" => packages.push(("synthetic".to_owned(), Source::Synthetic { ground: false })),
+            "--synthetic-ground" => packages.push(("synthetic-ground".to_owned(), Source::Synthetic { ground: true })),
             "--report-allocs" => config.report_allocs = true,
             "--max-frame-allocs" => {
                 config.max_frame_allocs = Some(args.next().ok_or("--max-frame-allocs needs a number")?.parse()?);
@@ -888,7 +893,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     if packages.is_empty() {
-        return Err("usage: knz_render_bench [--frames N] [--rays N] [--size WxH] [--no-gles] [--synthetic] [--report-allocs] [--max-frame-allocs N] [label=]<package.knznav>...".into());
+        return Err("usage: knz_render_bench [--frames N] [--rays N] [--size WxH] [--no-gles] [--synthetic] [--synthetic-ground] [--report-allocs] [--max-frame-allocs N] [label=]<package.knznav>...".into());
     }
 
     let (gpu, device_ms) = timed(|| Gpu::headless(&GpuOptions::default()));

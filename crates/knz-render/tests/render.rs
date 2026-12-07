@@ -759,3 +759,80 @@ fn fs_lit_clip_cuts_upward_connector_at_head_height_and_caps_route_with_arrowhea
     let discarded = differing(&clipped_px, &unclipped_px, 6);
     assert!(discarded > 40, "expected fs_lit_clip to discard upper connector pixels above +1.8 m, diff={discarded}");
 }
+
+fn grounded() -> StationOptions {
+    StationOptions { ground: true, ..StationOptions::v1_2() }
+}
+
+/// Pixels inside `[x0, x1) × [y0, y1)` that differ by more than `threshold`.
+fn differing_in(a: &[u8], b: &[u8], [x0, y0, x1, y1]: [u32; 4], threshold: u8) -> usize {
+    (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| !near(pixel(a, x, y), pixel(b, x, y), threshold)).count()
+}
+
+#[test]
+fn the_background_plan_paints_under_the_station_and_recedes_off_street_level() {
+    let Some(mut bench) = Bench::new(&grounded(), &GpuOptions::default()) else { return };
+    let Some(mut plain) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let area = (W * H) as usize;
+    let (rgba, stats, frame) = bench.shoot(&mut bench.scene(ViewMode::Plan2d, 0.0));
+    let (base, base_stats, _) = plain.shoot(&mut plain.scene(ViewMode::Plan2d, 0.0));
+    assert!(frame.opaque.is_empty(), "plan view draws the background plan, not the streetscape");
+    // The underlay's fills and outlines are two more draws.
+    assert_eq!(stats.draw_calls, base_stats.draw_calls + 2);
+    // Around the station the open parcel replaces the backdrop...
+    let parcel = 0xf3f1ec;
+    assert!(ink(&rgba, parcel) * 50 > area, "open parcel covers {} pixels", ink(&rgba, parcel));
+    assert_eq!(ink(&base, parcel), 0);
+    // ...and under it nothing changes: the shell and the storey paint over the streets.
+    let centre = [W / 2 - 80, H / 2 - 40, W / 2 + 80, H / 2 + 40];
+    assert_eq!(differing_in(&rgba, &base, centre, 0), 0);
+
+    // Below street level the background keeps 45% of its colour, blended into
+    // the backdrop. The alabaster parcel sits a hair off the backdrop, so the
+    // sidewalk carries the check.
+    let sidewalk = 0xedeae4;
+    assert!(ink(&rgba, sidewalk) * 50 > area, "sidewalk covers {} pixels", ink(&rgba, sidewalk));
+    let (receded, _, _) = bench.shoot(&mut bench.scene(ViewMode::Plan2d, -6.0));
+    let backdrop = Theme::STA_NAVI.backdrop;
+    let faded = knz_scene::palette::Srgb(sidewalk).linear();
+    let faded: [u8; 3] =
+        std::array::from_fn(|i| knz_scene::palette::linear_to_srgb(backdrop[i] + (faded[i] - backdrop[i]) * knz_scene::plan::CONTEXT_RECEDED_CLARITY));
+    // Exact matches: the receded deck lands a step from the full sidewalk.
+    let exact = |rgba: &[u8], rgb: u32| count(rgba, |p| p == srgb(rgb));
+    assert!(exact(&receded, sidewalk) * 1000 < area, "only antialiased edges match the full sidewalk");
+    assert!(count(&receded, |p| near(p, faded, 1)) * 50 > area, "receded sidewalk {faded:?}");
+    assert!(exact(&receded, parcel) * 1000 < area, "the parcel recedes too");
+
+    // Dark: the twilight indigo-slate parcel, shared with Kanizu.
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    scene.set_theme(Theme::STA_NAVI_DARK);
+    let (dark, _, _) = bench.shoot(&mut scene);
+    let mut scene = plain.scene(ViewMode::Plan2d, 0.0);
+    scene.set_theme(Theme::STA_NAVI_DARK);
+    let (dark_base, _, _) = plain.shoot(&mut scene);
+    assert!(ink(&dark, 0x1e2430) * 50 > area);
+    assert_eq!(ink(&dark_base, 0x1e2430), 0);
+}
+
+#[test]
+fn the_streetscape_renders_in_3d_and_never_over_a_lone_basement() {
+    let Some(mut bench) = Bench::new(&grounded(), &GpuOptions::default()) else { return };
+    let Some(mut plain) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let area = (W * H) as usize;
+    let (rgba, stats, frame) = bench.shoot(&mut bench.scene(ViewMode::Oblique3d, 0.0));
+    let (base, base_stats, _) = plain.shoot(&mut plain.scene(ViewMode::Oblique3d, 0.0));
+    let ground = bench.assets.ground_meshes.clone();
+    let drawn = frame.opaque.iter().filter(|d| ground.contains(&d.mesh)).count();
+    assert!(drawn > 0 && stats.draw_calls as usize >= base_stats.draw_calls as usize + drawn);
+    assert!(differing(&rgba, &base, 8) * 10 > area, "the streets show around the station");
+    // Dark: drawn, and no daylight glare left on the streets.
+    let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
+    scene.set_theme(Theme::STA_NAVI_DARK);
+    let (dark, _, _) = bench.shoot(&mut scene);
+    assert!(count(&dark, |p| p.iter().all(|&c| c > 200)) * 200 < area, "a dark frame without bright streets");
+    // B1F with the storeys above cut away: exactly the frame without background maps.
+    let (lone, _, frame) = bench.shoot(&mut bench.scene(ViewMode::Oblique3d, -6.0));
+    let (lone_base, _, _) = plain.shoot(&mut plain.scene(ViewMode::Oblique3d, -6.0));
+    assert!(!frame.opaque.iter().any(|d| ground.contains(&d.mesh)));
+    assert_eq!(differing(&lone, &lone_base, 0), 0);
+}

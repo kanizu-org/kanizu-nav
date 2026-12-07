@@ -35,6 +35,10 @@ pub struct FeatureRef<'a> {
     pub category: Option<Cow<'a, str>>,
     /// `properties.ordinal`, which footprints and levels carry.
     pub ordinal: Option<f64>,
+    /// `properties.surface_kind` (or its alias `kind`) of a background-plan surface.
+    pub kind: Option<Cow<'a, str>>,
+    /// `properties.elevation_m` of a background-plan surface.
+    pub elevation_m: Option<f64>,
     /// The `geometry` object's bytes, unparsed; `None` for `null` or none.
     pub geometry: Option<&'a [u8]>,
 }
@@ -588,6 +592,16 @@ fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
             }
             b"ordinal" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
                 out.ordinal = Some(c.number()?);
+                Ok(())
+            }
+            b"surface_kind" | b"kind" => {
+                if let Some(kind) = c.optional_string()? {
+                    out.kind = Some(kind);
+                }
+                Ok(())
+            }
+            b"elevation_m" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
+                out.elevation_m = Some(c.number()?);
                 Ok(())
             }
             _ => c.skip(),

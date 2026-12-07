@@ -20,6 +20,14 @@
 //! routing-graph nodes lie mostly in a paid fare zone is drawn paid
 //! ([`UnitZones`]).
 //!
+//! Under the shell lies the outdoor background plan of a Kanizu `--ground`
+//! export (`context/plan.geojson`): one fill per [`OutdoorSurfaceKind`] by
+//! paint rank, decks over the street, hairlines only on decks, hatches and
+//! neighbouring buildings. It shares the shell's buffers as an underlay
+//! ([`FloorPlan::with_underlay`]) that is drawn whole before any other plan,
+//! never joins bounds, slab masks or picking, and fades into the backdrop
+//! off street level ([`CONTEXT_RECEDED_CLARITY`]).
+//!
 //! The GeoJSON is scanned, not parsed into a document ([`json`]): a scan
 //! keeps the features of the levels it is asked for and skips the rest.
 //! Polygons are triangulated by ear clipping ([`triangulate`]); outlines
@@ -133,13 +141,33 @@ pub enum Ink {
     AreaLine,
     DetailLine,
     OpeningLine,
+    ContextOpenParcel,
+    ContextGreen,
+    ContextWater,
+    ContextCarriageway,
+    ContextIntersection,
+    ContextSharedRoad,
+    ContextIsland,
+    ContextSidewalk,
+    ContextPlaza,
+    ContextPedestrianDeck,
+    ContextCrosswalk,
+    ContextSubwayHatch,
+    ContextNeighborBuilding,
+    ContextDeckLine,
+    ContextHatchLine,
+    ContextBuildingLine,
 }
 
 /// Entries of [`ink_table`]: every [`Ink`], then unused room.
-pub const INK_SLOTS: usize = 32;
+pub const INK_SLOTS: usize = 40;
+
+/// How much of its colour the background plan keeps away from street level:
+/// the rest blends into the backdrop, so a road never reads as a corridor.
+pub const CONTEXT_RECEDED_CLARITY: f32 = 0.45;
 
 impl Ink {
-    pub const ALL: [Ink; 18] = [
+    pub const ALL: [Ink; 34] = [
         Ink::Free,
         Ink::Paid,
         Ink::ExpressPaid,
@@ -158,7 +186,28 @@ impl Ink {
         Ink::AreaLine,
         Ink::DetailLine,
         Ink::OpeningLine,
+        Ink::ContextOpenParcel,
+        Ink::ContextGreen,
+        Ink::ContextWater,
+        Ink::ContextCarriageway,
+        Ink::ContextIntersection,
+        Ink::ContextSharedRoad,
+        Ink::ContextIsland,
+        Ink::ContextSidewalk,
+        Ink::ContextPlaza,
+        Ink::ContextPedestrianDeck,
+        Ink::ContextCrosswalk,
+        Ink::ContextSubwayHatch,
+        Ink::ContextNeighborBuilding,
+        Ink::ContextDeckLine,
+        Ink::ContextHatchLine,
+        Ink::ContextBuildingLine,
     ];
+
+    /// An ink of the outdoor background plan.
+    pub fn is_context(self) -> bool {
+        self as usize >= Ink::ContextOpenParcel as usize
+    }
 
     pub fn of_area(area: Area) -> Ink {
         match area {
@@ -193,6 +242,120 @@ impl Ink {
             Ink::AreaLine => p.area_line,
             Ink::DetailLine => p.detail_line,
             Ink::OpeningLine => p.opening_line,
+            Ink::ContextOpenParcel => p.context.open_parcel,
+            Ink::ContextGreen => p.context.green,
+            Ink::ContextWater => p.context.water,
+            Ink::ContextCarriageway => p.context.carriageway,
+            Ink::ContextIntersection => p.context.intersection,
+            Ink::ContextSharedRoad => p.context.shared_road,
+            Ink::ContextIsland => p.context.island,
+            Ink::ContextSidewalk => p.context.sidewalk,
+            Ink::ContextPlaza => p.context.plaza,
+            Ink::ContextPedestrianDeck => p.context.pedestrian_deck,
+            Ink::ContextCrosswalk => p.context.crosswalk,
+            Ink::ContextSubwayHatch => p.context.subway_hatch,
+            Ink::ContextNeighborBuilding => p.context.neighbor_building,
+            Ink::ContextDeckLine => p.context.deck_line,
+            Ink::ContextHatchLine => p.context.hatch_line,
+            Ink::ContextBuildingLine => p.context.building_line,
+        }
+    }
+}
+
+/// What one surface of the background plan is: Kanizu's `OutdoorSurfaceKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutdoorSurfaceKind {
+    OpenParcel,
+    Green,
+    Water,
+    Carriageway,
+    Intersection,
+    SharedRoad,
+    Island,
+    Sidewalk,
+    Plaza,
+    Crosswalk,
+    PedestrianDeck,
+    SubwayHatch,
+    NeighborBuilding,
+}
+
+impl OutdoorSurfaceKind {
+    pub const ALL: [OutdoorSurfaceKind; 13] = [
+        Self::OpenParcel,
+        Self::Green,
+        Self::Water,
+        Self::Carriageway,
+        Self::Intersection,
+        Self::SharedRoad,
+        Self::Island,
+        Self::Sidewalk,
+        Self::Plaza,
+        Self::Crosswalk,
+        Self::PedestrianDeck,
+        Self::SubwayHatch,
+        Self::NeighborBuilding,
+    ];
+
+    /// The kind a `surface_kind` string names; `None` for one this reader predates.
+    pub fn parse(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "open_parcel" => Self::OpenParcel,
+            "green" => Self::Green,
+            "water" => Self::Water,
+            "carriageway" => Self::Carriageway,
+            "intersection" => Self::Intersection,
+            "shared_road" => Self::SharedRoad,
+            "island" => Self::Island,
+            "sidewalk" => Self::Sidewalk,
+            "plaza" => Self::Plaza,
+            "crosswalk" => Self::Crosswalk,
+            "pedestrian_deck" => Self::PedestrianDeck,
+            "subway_hatch" => Self::SubwayHatch,
+            "neighbor_building" => Self::NeighborBuilding,
+            _ => return None,
+        })
+    }
+
+    /// Paint rank, bottom-up: parcels, green, water, roads, walking
+    /// surfaces, markings and hatches, then neighbouring buildings.
+    pub fn rank(self) -> usize {
+        match self {
+            Self::OpenParcel => 0,
+            Self::Green => 1,
+            Self::Water => 2,
+            Self::Carriageway | Self::Intersection | Self::SharedRoad => 3,
+            Self::Island | Self::Sidewalk | Self::Plaza | Self::PedestrianDeck => 4,
+            Self::Crosswalk | Self::SubwayHatch => 5,
+            Self::NeighborBuilding => 6,
+        }
+    }
+
+    pub fn fill(self) -> Ink {
+        match self {
+            Self::OpenParcel => Ink::ContextOpenParcel,
+            Self::Green => Ink::ContextGreen,
+            Self::Water => Ink::ContextWater,
+            Self::Carriageway => Ink::ContextCarriageway,
+            Self::Intersection => Ink::ContextIntersection,
+            Self::SharedRoad => Ink::ContextSharedRoad,
+            Self::Island => Ink::ContextIsland,
+            Self::Sidewalk => Ink::ContextSidewalk,
+            Self::Plaza => Ink::ContextPlaza,
+            Self::Crosswalk => Ink::ContextCrosswalk,
+            Self::PedestrianDeck => Ink::ContextPedestrianDeck,
+            Self::SubwayHatch => Ink::ContextSubwayHatch,
+            Self::NeighborBuilding => Ink::ContextNeighborBuilding,
+        }
+    }
+
+    /// The hairline the surface is edged with, if any.
+    pub fn line(self) -> Option<Ink> {
+        match self {
+            Self::PedestrianDeck => Some(Ink::ContextDeckLine),
+            Self::SubwayHatch => Some(Ink::ContextHatchLine),
+            Self::NeighborBuilding => Some(Ink::ContextBuildingLine),
+            _ => None,
         }
     }
 }
@@ -271,6 +434,11 @@ pub struct FloorPlan {
     pub bounds: Aabb,
     /// Compact 8-point convex/oriented hull of this storey's plan footprint.
     pub slab_hull: SlabHull,
+    /// Leading fill indices that are the outdoor background plan (the
+    /// shell's underlay): drawn, fills then outlines, before any other plan.
+    pub underlay_indices: u32,
+    /// Leading outline segments that are the background plan's.
+    pub underlay_segments: u32,
     /// `(vertices, indices, segments)` counts preserved when CPU vectors have
     /// been dropped via [`release_geometry`](Self::release_geometry).
     released: Option<(u32, u32, u32)>,
@@ -332,8 +500,26 @@ impl FloorPlan {
             units: self.units.clone(),
             bounds: self.bounds,
             slab_hull,
+            underlay_indices: self.underlay_indices,
+            underlay_segments: self.underlay_segments,
             released: Some(counts),
         }
+    }
+
+    /// True when the plan carries a background underlay.
+    pub fn has_underlay(&self) -> bool {
+        self.underlay_indices > 0 || self.underlay_segments > 0
+    }
+
+    /// Puts `underlay` (the outdoor background plan) under this plan in one
+    /// set of buffers. Bounds, hull and units stay this plan's own, so
+    /// framing, slab masks and picking never see the surrounding streets.
+    pub fn with_underlay(self, underlay: FloorPlan) -> FloorPlan {
+        if underlay.indices.is_empty() && underlay.segments.is_empty() {
+            return self;
+        }
+        let (underlay_indices, underlay_segments) = (underlay.indices.len() as u32, underlay.segments.len() as u32);
+        FloorPlan { underlay_indices, underlay_segments, ..stack(underlay, self) }
     }
 
     /// Rasterises this plan's unit fill triangles (excluding the building
@@ -416,9 +602,23 @@ impl FloorPlan {
     }
 }
 
+/// `over` painted after `under` in one set of buffers, keeping `over`'s
+/// bounds, hull and units; `over`'s detail tail stays the tail.
+fn stack(under: FloorPlan, over: FloorPlan) -> FloorPlan {
+    let base = under.vertices.len() as u32;
+    let under_segments = under.segments.len() as u32;
+    let mut vertices = under.vertices;
+    vertices.extend(over.vertices);
+    let mut indices = under.indices;
+    indices.extend(over.indices.iter().map(|&i| base + i));
+    let mut segments = under.segments;
+    segments.extend(over.segments);
+    FloorPlan { vertices, indices, segments, detail_segment_start: over.detail_segment_start + under_segments, ..over }
+}
+
 /// What one frame draws of the plans: the storeys drawn flat, in plan view
 /// (or pending storeys falling back to their 2D plan in early 3D).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlanFrame {
     /// World `y` the [shell](PlanSet::shell) is drawn at: the active storey's.
     pub shell_y: f32,
@@ -435,6 +635,16 @@ pub struct PlanFrame {
     /// Opacity of the 2D plan (`1.0` in pure 2D; `0 < alpha < 1` during
     /// mid-tilt cross-fade rendered via `plan_prepass` + `Equal` `plan_color`).
     pub alpha: f32,
+    /// How much of its colour the outdoor background plan keeps: `1` with
+    /// the street-level storey active, [`CONTEXT_RECEDED_CLARITY`] above or
+    /// below it. Already folded into the context entries of [`inks`](Self::inks).
+    pub context_clarity: f32,
+}
+
+impl Default for PlanFrame {
+    fn default() -> Self {
+        Self { shell_y: 0.0, draw_shell: false, floors: Vec::new(), inks: [[0.0; 4]; INK_SLOTS], outline_pt: 0.0, alpha: 0.0, context_clarity: 1.0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -481,10 +691,26 @@ impl PlanFrame {
         }
         self.shell_y = y_of(active);
         self.draw_shell = draw_shell;
+        self.context_clarity = if assets.floors.get(active).is_some_and(|f| f.ordinal == 0) { 1.0 } else { CONTEXT_RECEDED_CLARITY };
         self.inks = ink_table(&theme.plan);
+        recede_context_inks(&mut self.inks, theme.backdrop, self.context_clarity);
         self.outline_pt = theme.plan_outline_pt;
         self.alpha = alpha.clamp(0.0, 1.0);
         true
+    }
+}
+
+/// Blends the background plan's inks towards the backdrop, keeping `clarity`
+/// of each: an opaque fill that reads as a faded one, with no blending.
+fn recede_context_inks(inks: &mut [[f32; 4]; INK_SLOTS], backdrop: [f32; 3], clarity: f32) {
+    if clarity >= 1.0 {
+        return;
+    }
+    for ink in Ink::ALL.into_iter().filter(|ink| ink.is_context()) {
+        let c = &mut inks[ink as usize];
+        for i in 0..3 {
+            c[i] = backdrop[i] + (c[i] - backdrop[i]) * clarity;
+        }
     }
 }
 
@@ -561,7 +787,8 @@ impl PlanSet {
         let floors: Vec<FloorPlan> = builders.into_iter().map(Builder::finish).collect();
         // A storey with neither a level polygon nor a unit is not drawn from IMDF.
         let floors = floors.into_iter().map(|p| if p.indices.is_empty() { FloorPlan::default() } else { p }).collect();
-        Ok(Self { floors, shell: shell.finish() })
+        let underlay = scan.context_underlay();
+        Ok(Self { floors, shell: shell.finish().with_underlay(underlay) })
     }
 }
 
@@ -601,10 +828,11 @@ pub fn build_storey_plan(pkg: &LoadedPackage, floor: &FloorAsset, include_shell:
         let mut discard = Builder::default();
         scan.shell_footprints_only(|ordinal| if ordinal == Some(f64::from(target_ordinal)) { &floor_slice[..] } else { &[] }, &mut builders, &mut discard)?;
     }
+    let underlay = if include_shell { scan.context_underlay() } else { FloorPlan::default() };
     let [builder] = builders;
     let plan = builder.finish();
     let plan = if plan.indices.is_empty() { FloorPlan::default() } else { plan };
-    Ok((plan, include_shell.then(|| shell.finish())))
+    Ok((plan, include_shell.then(|| shell.finish().with_underlay(underlay))))
 }
 
 /// Builds the 2D plans of every storey in `floors` except `skip_floor` in a
@@ -750,7 +978,7 @@ struct Builder {
 struct Paint {
     order: usize,
     fill: Option<Ink>,
-    line: Ink,
+    line: Option<Ink>,
 }
 
 impl Builder {
@@ -762,8 +990,9 @@ impl Builder {
             ShapeKind::Lines => {
                 for k in 0..shape.parts.len() {
                     let points: Vec<[f64; 2]> = shape.part(k).iter().map(|&p| project(p)).collect();
+                    let Some(line) = paint.line else { continue };
                     for pair in points.windows(2) {
-                        segment(&mut self.lines[order], pair[0], pair[1], paint.line, order);
+                        segment(&mut self.lines[order], pair[0], pair[1], line, order);
                     }
                 }
             }
@@ -789,8 +1018,10 @@ impl Builder {
                         self.starts.push(start);
                         self.ring.extend(open.iter().map(|&p| project(p)));
                         let ring = &self.ring[start..];
-                        for (k, &a) in ring.iter().enumerate() {
-                            segment(&mut self.lines[order], a, ring[(k + 1) % ring.len()], paint.line, order);
+                        if let Some(line) = paint.line {
+                            for (k, &a) in ring.iter().enumerate() {
+                                segment(&mut self.lines[order], a, ring[(k + 1) % ring.len()], line, order);
+                            }
                         }
                     }
                     let Some(ink) = paint.fill else { continue };
@@ -948,7 +1179,7 @@ impl<'p> Scan<'p> {
 
     /// Every per-level layer, into the builders `slot` names.
     fn levels(&mut self, slot: &mut LevelSlot<'_>, builders: &mut [Builder]) -> Result<(), SceneError> {
-        let fixed = |order, fill, line| move |_: &FeatureRef<'_>, _: &UnitZones| Paint { order, fill, line };
+        let fixed = |order, fill, line| move |_: &FeatureRef<'_>, _: &UnitZones| Paint { order, fill, line: Some(line) };
         // A level is its own feature: its id is the level id.
         self.level_file("level", LevelKey::Id, fixed(ORDER_LEVEL, Some(Ink::Level), Ink::ShellLine), slot, builders)?;
         for name in ["section", "facility"] {
@@ -957,7 +1188,7 @@ impl<'p> Scan<'p> {
         let unit = |f: &FeatureRef<'_>, zones: &UnitZones| Paint {
             order: ORDER_UNIT,
             fill: Some(Ink::of_area(zones.area(f.id.as_deref(), f.category.as_deref().unwrap_or("")))),
-            line: Ink::AreaLine,
+            line: Some(Ink::AreaLine),
         };
         self.level_file("unit", LevelKey::LevelId, unit, slot, builders)?;
         for name in ["fixture", "kiosk"] {
@@ -972,9 +1203,9 @@ impl<'p> Scan<'p> {
     fn shell<'o>(&mut self, shell: &mut Builder, storeys: impl Fn(Option<f64>) -> &'o [usize], floors: &mut [Builder]) -> Result<(), SceneError> {
         let z = self.pkg.manifest().anchor.elev_m;
         for (name, paint) in [
-            ("venue", Paint { order: ORDER_VENUE, fill: Some(Ink::Venue), line: Ink::VenueLine }),
-            ("building", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine }),
-            ("footprint", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine }),
+            ("venue", Paint { order: ORDER_VENUE, fill: Some(Ink::Venue), line: Some(Ink::VenueLine) }),
+            ("building", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Some(Ink::ShellLine) }),
+            ("footprint", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Some(Ink::ShellLine) }),
         ] {
             let project = Self::projection(self.projector, z);
             let mut shape = std::mem::take(&mut self.shape);
@@ -996,6 +1227,35 @@ impl<'p> Scan<'p> {
         Ok(())
     }
 
+    /// The outdoor background plan (`context/plan.geojson`): every polygon
+    /// surface by paint rank, street level first and decks (`ordinal >= 1`)
+    /// over it. A kind this reader predates, a line or a point is skipped,
+    /// and a file that cannot be read costs the background, never the plan.
+    fn context_underlay(&mut self) -> FloorPlan {
+        let Some(path) = self.pkg.context_plan_path() else { return FloorPlan::default() };
+        let project = Self::projection(self.projector, self.pkg.manifest().anchor.elev_m);
+        let (mut street, mut decks) = (Builder::default(), Builder::default());
+        let mut shape = std::mem::take(&mut self.shape);
+        let mut scanner = FeatureStreamScanner::new();
+        let read = self.pkg.stream_text_entry(path, |chunk| {
+            scanner.feed(chunk, |feature| -> Result<(), SceneError> {
+                let (Some(kind), Some(geometry)) = (feature.kind.as_deref().and_then(OutdoorSurfaceKind::parse), feature.geometry) else { return Ok(()) };
+                parse_geometry(geometry, &mut shape)?;
+                if shape.kind != ShapeKind::Polygons {
+                    return Ok(());
+                }
+                let builder = if feature.ordinal.is_some_and(|o| o >= 1.0) { &mut decks } else { &mut street };
+                builder.add(&shape, Paint { order: kind.rank(), fill: Some(kind.fill()), line: kind.line() }, NO_UNIT, &project);
+                Ok(())
+            })
+        });
+        self.shape = shape;
+        if read.is_err() || scanner.finish().is_err() {
+            return FloorPlan::default();
+        }
+        stack(street.finish(), decks.finish())
+    }
+
     /// Scans only `footprint.geojson` to attach ordinal-specific footprints to
     /// `floors` without re-scanning `venue` / `building` (Stage 1).
     fn shell_footprints_only<'o>(
@@ -1005,7 +1265,7 @@ impl<'p> Scan<'p> {
         _discard: &mut Builder,
     ) -> Result<(), SceneError> {
         let z = self.pkg.manifest().anchor.elev_m;
-        let paint = Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine };
+        let paint = Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Some(Ink::ShellLine) };
         let project = Self::projection(self.projector, z);
         let mut shape = std::mem::take(&mut self.shape);
         let result = self.stream_file("footprint", |feature| -> Result<(), SceneError> {
@@ -1035,7 +1295,7 @@ mod tests {
         let mut shape = Shape::default();
         parse_geometry(br#"{"type":"Polygon","coordinates":[[],[[1,1],[2,1],[2,2],[1,2],[1,1]]]}"#, &mut shape).expect("parses");
         let mut builder = Builder::default();
-        builder.add(&shape, Paint { order: ORDER_UNIT, fill: Some(Ink::Level), line: Ink::AreaLine }, NO_UNIT, &|p| p);
+        builder.add(&shape, Paint { order: ORDER_UNIT, fill: Some(Ink::Level), line: Some(Ink::AreaLine) }, NO_UNIT, &|p| p);
         assert!(builder.lines.iter().all(Vec::is_empty));
         assert!(builder.fills.iter().all(|(v, i)| v.is_empty() && i.is_empty()));
     }
