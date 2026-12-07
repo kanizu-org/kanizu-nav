@@ -143,15 +143,20 @@ class StationControllerTest {
         controller.endNav()
         assertEquals(Phase.Browse, controller.state.value.phase)
         assertEquals(1, session.count("route.clear"))
-        assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
-        // End drops the destination's selection and undoes heading-up even when the map was already in 2D: the
-        // traveller's storey, north, flat, then re-frame.
+        // Arrival exit preserves view mode and heading instead of forcing a 2D north-up whole-station snap:
+        // clears selection, ensures destination storey, and smoothly eases over 800 ms to browse span.
+        val endCalls = map.calls.drop(beforeEnd).filter { it.first.startsWith("map.") }
         assertEquals(
-            listOf("map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
-            map.calls.drop(beforeEnd).map { it.first }.filter { it.startsWith("map.") },
+            listOf("map.clear_selection", "map.set_floor", "map.fly_to"),
+            endCalls.map { it.first },
         )
-        assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
-        assertEquals(0.0, map.last("map.fly_to")!!["tilt_rad"]!!.jsonPrimitive.double, 1e-9)
+        assertTrue("arrival exit must not force map.set_mode", endCalls.none { it.first == "map.set_mode" })
+        assertTrue("arrival exit must not frame whole station", endCalls.none { it.first == "map.frame_station" })
+        val exitFly = map.last("map.fly_to")!!
+        assertEquals(StationController.ARRIVAL_EXIT_SPAN_M, exitFly["span_m"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(StationController.ARRIVAL_EXIT_DURATION_MS, exitFly["duration_ms"]!!.jsonPrimitive.double, 1e-9)
+        assertNull("arrival exit preserves azimuth", exitFly["azimuth_rad"])
+        assertNull("arrival exit preserves tilt", exitFly["tilt_rad"])
         // The traveller stays where the walk ended.
         assertEquals(40.0, controller.state.value.here!!.xyz[0], 1e-9)
     }
@@ -377,10 +382,12 @@ class StationControllerTest {
         controller.endNav()
         val here = controller.state.value.here!!
         assertEquals("B1F", here.floorShortName)
-        // The map is framed on the storey the "you are here" pill names, before the framing reads it.
+        // The map lands on the destination storey before easing out to browse, without forcing whole-station overview.
         val ending = map.calls.drop(beforeEnd)
         assertEquals(here.levelId, ending.last { it.first == "map.set_floor" }.second!!["level_id"]!!.jsonPrimitive.content)
-        assertTrue(ending.indexOfFirst { it.first == "map.set_floor" } < ending.indexOfFirst { it.first == "map.frame_station" })
+        assertTrue(ending.indexOfFirst { it.first == "map.set_floor" } < ending.indexOfFirst { it.first == "map.fly_to" })
+        assertTrue(ending.none { it.first == "map.frame_station" })
+        assertTrue(ending.none { it.first == "map.set_mode" })
     }
 
     @Test
@@ -993,5 +1000,64 @@ class StationControllerTest {
         assertEquals("level-1f", session.calls.last { it.first == "search.query" }.second!!["level_id"]!!.jsonPrimitive.content)
         assertEquals(listOf("poi-cafe"), (controller.state.value.phase as Phase.Results).results.map { it.poiId })
         assertEquals(listOf("poi-cafe"), sentResultSet())
+    }
+
+    @Test
+    fun arrival_exit_preserves_floor_mode_and_heading_while_mid_trip_cancel_resets_to_plan() {
+        // 1. Mid-trip cancel (BEFORE arriving) still calls showStationPlan() (2D north-up overview).
+        controller.directions(cafe)
+        controller.startNav()
+        controller.tick(0.2)
+        assertFalse((controller.state.value.phase as Phase.Navigating).arrived)
+        val beforeCancel = map.calls.size
+        controller.endNav()
+        val cancelCalls = map.calls.drop(beforeCancel).filter { it.first.startsWith("map.") }
+        assertEquals(
+            listOf("map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"),
+            cancelCalls.map { it.first },
+        )
+        assertEquals("plan_2d", map.last("map.set_mode")!!["mode"]!!.jsonPrimitive.content)
+
+        // 2. Arrived exit preserves 3D mode, destination floor, and heading with 800 ms smooth ease.
+        controller.directions(cafe)
+        controller.startNav()
+        controller.setMapMode(threeD = true)
+        controller.confirmArrival()
+        assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
+        val beforeDone = map.calls.size
+        controller.endNav()
+        assertEquals(Phase.Browse, controller.state.value.phase)
+        val doneCalls = map.calls.drop(beforeDone).filter { it.first.startsWith("map.") }
+        assertEquals(listOf("map.clear_selection", "map.set_floor", "map.fly_to"), doneCalls.map { it.first })
+        assertTrue("arrival exit must not call map.set_mode", doneCalls.none { it.first == "map.set_mode" })
+        assertTrue("arrival exit must not call map.frame_station", doneCalls.none { it.first == "map.frame_station" })
+        val exitFly = doneCalls.last { it.first == "map.fly_to" }.second!!
+        assertEquals(StationController.ARRIVAL_EXIT_SPAN_M, exitFly["span_m"]!!.jsonPrimitive.double, 1e-9)
+        assertEquals(StationController.ARRIVAL_EXIT_DURATION_MS, exitFly["duration_ms"]!!.jsonPrimitive.double, 1e-9)
+        assertNull(exitFly["azimuth_rad"])
+        assertNull(exitFly["tilt_rad"])
+        assertNull(exitFly["follow"])
+    }
+
+    @Test
+    fun arrival_open_details_and_my_spot_quick_save_work_on_arrived_destination() {
+        controller.directions(cafe)
+        controller.startNav()
+        controller.confirmArrival()
+        assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
+
+        // Toggle save directly while on the arrival card.
+        val savedRes = controller.toggleSavePoi(cafe)
+        assertTrue(savedRes is SaveSpotResult.Saved)
+        assertTrue(controller.state.value.mySpots.any { it.poi?.poiId == cafe.poiId })
+
+        // Jump straight to Place Detail without resetting to 2D whole-station overview.
+        val beforeDetails = map.calls.size
+        controller.openArrivedDetails()
+        assertEquals(Phase.Detail(cafe), controller.state.value.phase)
+        val detailCalls = map.calls.drop(beforeDetails).filter { it.first.startsWith("map.") }
+        assertTrue(detailCalls.none { it.first == "map.frame_station" })
+        assertTrue(detailCalls.none { it.first == "map.set_mode" })
+        assertEquals(cafe.poiId, detailCalls.last { it.first == "map.focus_poi" }.second!!["poi_id"]!!.jsonPrimitive.content)
     }
 }

@@ -100,6 +100,7 @@ object Str {
     val recenter = L10n(ja = "現在地に戻る", en = "Re-centre", zhHant = "回到目前位置", zhHans = "回到当前位置", ko = "현재 위치로")
     val arrived = L10n(ja = "到着しました", en = "You have arrived", zhHant = "已抵達目的地", zhHans = "已到达目的地", ko = "도착했습니다")
     val arrivedShort = L10n(ja = "到着", en = "Arrived", zhHant = "已抵達", zhHans = "已到达", ko = "도착")
+    val viewDetails = L10n(ja = "詳細を見る", en = "View details", zhHant = "查看詳情", zhHans = "查看详情", ko = "상세 보기")
     val options = L10n(ja = "オプション", en = "Options", zhHant = "選項", zhHans = "选项", ko = "옵션")
     val navNow = L10n(ja = "すぐ", en = "Now", zhHant = "立即", zhHans = "立即", ko = "지금")
     val acceptReroute = L10n(ja = "新しい経路へ", en = "Use new route", zhHant = "採用新路線", zhHans = "使用新路线", ko = "새 경로 사용")
@@ -346,6 +347,7 @@ object Str {
         "recenter" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "arrived" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "arrivedShort" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "viewDetails" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "options" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "navNow" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "acceptReroute" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),

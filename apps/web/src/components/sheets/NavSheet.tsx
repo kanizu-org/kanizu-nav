@@ -1,6 +1,8 @@
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Crosshair,
   Flag,
   Map as MapIcon,
@@ -8,16 +10,20 @@ import {
   Pause,
   Play,
   SlidersHorizontal,
+  Star,
   TriangleAlert,
 } from 'lucide-react';
-import { useSyncExternalStore } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
+import { BADGE_LABEL, storeSections } from '../../data/placeContent.ts';
+import { matchStoreProfile } from '../../data/storePages.ts';
 import { formatMetres } from '../../domain/format.ts';
 import type { GuidedRoute, RouteStep } from '../../domain/guidance.ts';
 import type { RouteProfile } from '../../domain/types.ts';
-import { formatStr, useT } from '../../i18n/index.ts';
+import { formatStr, pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { PROFILE_SHORT } from '../../i18n/strings.ts';
-import { ROUTE_COLOR, useActiveRoute } from '../../state/derived.ts';
+import { floorShort, mapPinName, ROUTE_COLOR, useActiveRoute, useSavedSpots } from '../../state/derived.ts';
+import { MY_SPOTS_LIMIT_MESSAGE } from '../../state/mySpots.ts';
 import { derivePositionStatus } from '../../state/positionState.ts';
 import {
   cancelPendingOffRoute,
@@ -30,9 +36,10 @@ import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
 import type { RustConnectorKind, RustNavPrompt, RustStripSegment } from '../../wasm/types.ts';
 import { Button } from '../ui/Button.tsx';
-import { Pill } from '../ui/Pill.tsx';
+import { FloorTag, Pill } from '../ui/Pill.tsx';
 import { RerouteNotice } from './RerouteNotice.tsx';
 import { StepList } from './StepList.tsx';
+import { useStoreHeroSrc } from './useStoreHero.ts';
 
 function useRustNav() {
   return useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
@@ -234,6 +241,191 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
   }
 }
 
+export function ArrivalCard({
+  onDone,
+  onViewDetails,
+}: {
+  onDone: () => void;
+  onViewDetails?: () => void;
+}) {
+  const { t, lang } = useT();
+  const station = useApp((s) => s.station);
+  const routeTo = useApp((s) => s.routeTo);
+  const toMapPin = useApp((s) => s.toMapPin);
+  const storeProfiles = useApp((s) => s.storeProfiles);
+  const savedSpots = useSavedSpots();
+  const { toggleSavePoi, toggleSavePoint } = useApp.getState();
+  const rustNav = useRustNav();
+
+  const destPoi = useMemo(
+    () => (routeTo && routeTo !== 'here' && routeTo !== 'map' ? station.pois.find((p) => p.id === routeTo) : undefined),
+    [routeTo, station.pois],
+  );
+  const destPin = routeTo === 'map' ? toMapPin : null;
+  const store = useMemo(() => (destPoi ? matchStoreProfile(destPoi, storeProfiles) : undefined), [destPoi, storeProfiles]);
+  const heroSrc = useStoreHeroSrc(store);
+
+  const savedSpot = useMemo(() => {
+    if (destPoi) return savedSpots.find((r) => r.poi?.id === destPoi.id)?.spot;
+    if (destPin) {
+      return savedSpots.find(
+        (r) =>
+          (destPin.savedSpotId && r.spot.id === destPin.savedSpotId) ||
+          (r.spot.poiId === null &&
+            r.resolvedLevelId === destPin.levelId &&
+            Math.hypot(r.eastM - destPin.x, r.northM - destPin.y) < 0.5),
+      )?.spot;
+    }
+    return undefined;
+  }, [destPoi, destPin, savedSpots]);
+  const isSaved = Boolean(savedSpot);
+
+  const title = savedSpot?.name
+    ?? (destPoi
+      ? pickL10n(destPoi.name, lang)
+      : destPin
+        ? pickL10n(mapPinName(station, destPin.levelId, destPin.name), lang)
+        : t('arrivedShort'));
+  const signage = destPoi ? secondaryJa(destPoi.name, lang) : undefined;
+  const signageJa = signage && signage !== title ? signage : undefined;
+
+  const floorLabel =
+    rustNav?.arrival?.level.short_name ||
+    (destPoi ? floorShort(station, destPoi.levelId) : destPin ? floorShort(station, destPin.levelId) : '');
+
+  const sections = store ? storeSections(store) : null;
+  const showHero = Boolean(store && sections?.hero && heroSrc);
+  const showHours = Boolean(store && sections?.hours && store.hours);
+  const topBadges = store && sections?.badges ? (store.badges ?? []).slice(0, 3) : [];
+  const showSidecarMeta = showHours || topBadges.length > 0;
+
+  const canSave = Boolean(destPoi || destPin);
+  const onToggleSave = () => {
+    if (destPoi) {
+      const res = toggleSavePoi(destPoi.id);
+      if (res.status === 'limit_reached') {
+        toast(pickL10n(MY_SPOTS_LIMIT_MESSAGE, lang));
+        return;
+      }
+      toast(res.status === 'removed' ? t('removedToast') : t('savedToast'));
+    } else if (destPin) {
+      const res = toggleSavePoint({ ...destPin, name: title });
+      if (res.status === 'limit_reached') {
+        toast(pickL10n(MY_SPOTS_LIMIT_MESSAGE, lang));
+        return;
+      }
+      toast(res.status === 'removed' ? t('removedToast') : t('savedToast'));
+    }
+  };
+
+  return (
+    <div className="px-4 pb-3 grid gap-2.5" data-testid="nav-arrival-card" data-sheet-ignore>
+      <div className="flex items-center gap-2 flex-wrap">
+        <span
+          className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold"
+          style={{
+            background: 'color-mix(in srgb, var(--sn-color-ok) 14%, transparent)',
+            color: 'var(--sn-color-ok)',
+          }}
+          data-testid="nav-arrival-badge"
+        >
+          <Check size={14} strokeWidth={2.8} aria-hidden />
+          {t('arrived')}
+        </span>
+        {floorLabel && <FloorTag>{floorLabel}</FloorTag>}
+      </div>
+
+      <div className="flex items-center gap-3">
+        {showHero && heroSrc && (
+          <img
+            src={heroSrc}
+            alt={title}
+            className="w-14 h-14 rounded-lg object-cover shrink-0"
+            data-testid="nav-arrival-hero"
+          />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="sn-h2 sn-clamp-2" data-testid="nav-arrival-title">
+            {title}
+          </div>
+          {signageJa && (
+            <p lang="ja" className="sn-signage-ja m-0 mt-0.5" data-testid="nav-arrival-secondary-ja">
+              {signageJa}
+            </p>
+          )}
+        </div>
+        {canSave && (
+          <button
+            type="button"
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold shrink-0 cursor-pointer border-0"
+            style={{
+              background: isSaved
+                ? 'color-mix(in srgb, var(--sn-color-star) 18%, transparent)'
+                : 'var(--sn-color-fill)',
+              color: isSaved ? 'var(--sn-color-warn)' : 'var(--sn-color-ink)',
+            }}
+            aria-pressed={isSaved}
+            data-testid="nav-arrival-save"
+            onClick={onToggleSave}
+          >
+            <Star
+              size={14}
+              strokeWidth={2.2}
+              fill={isSaved ? 'var(--sn-color-star)' : 'none'}
+              color={isSaved ? 'var(--sn-color-star)' : 'currentColor'}
+              aria-hidden
+            />
+            <span>{isSaved ? t('saved') : t('save')}</span>
+          </button>
+        )}
+      </div>
+
+      {showSidecarMeta && (
+        <div className="grid gap-1.5" data-testid="nav-arrival-sidecar">
+          {showHours && store?.hours && (
+            <div className="flex items-center gap-1.5 text-xs sn-sub sn-sign" data-testid="nav-arrival-hours">
+              <Clock size={12} strokeWidth={2.3} aria-hidden />
+              <span>{store.hours}</span>
+            </div>
+          )}
+          {topBadges.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap" data-testid="nav-arrival-badges">
+              {topBadges.map((b) => (
+                <Pill key={b} tone="route">
+                  {BADGE_LABEL[b][lang]}
+                </Pill>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="flex items-center gap-2 pt-0.5">
+        {destPoi && onViewDetails && (
+          <Button
+            size="sm"
+            variant="soft"
+            className="flex-1"
+            data-testid="nav-arrival-details"
+            onClick={onViewDetails}
+          >
+            {t('viewDetails')}
+          </Button>
+        )}
+        <Button
+          size="sm"
+          variant="primary"
+          className="flex-1"
+          data-testid="nav-arrival-done"
+          onClick={onDone}
+        >
+          {t('done')}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Compact 132 pt collapsed active nav HUD driven by Rust `NavState.hud`:
  * Row 1: Remaining time + distance + arrival clock
@@ -270,7 +462,7 @@ export function NavHeader() {
     openFixModal,
     openZoneDialog,
     endNav,
-    clearRoute,
+    finishArrivalNav,
   } = useApp.getState();
   const positionStatus = derivePositionStatus(positionAvailable, {
     zoneAmbiguous,
@@ -334,18 +526,23 @@ export function NavHeader() {
     }
   };
 
+  if (arrived) {
+    return (
+      <ArrivalCard
+        onDone={() => finishArrivalNav()}
+        onViewDetails={() => finishArrivalNav({ openDetails: true })}
+      />
+    );
+  }
+
   return (
     <div className="px-4 pb-2.5">
       <div className="flex items-baseline gap-2.5 flex-wrap">
-        <span className="sn-bigtime sn-sign" style={{ color: arrived ? 'var(--sn-color-ok)' : undefined }}>
-          {remainingLabel}
+        <span className="sn-bigtime sn-sign">{remainingLabel}</span>
+        <span className="sn-sub sn-sign">
+          {formatMetres(remainingM)} · {formatStr('formatArrival', lang, { hhmm: etaText })}
         </span>
-        {!arrived && (
-          <span className="sn-sub sn-sign">
-            {formatMetres(remainingM)} · {formatStr('formatArrival', lang, { hhmm: etaText })}
-          </span>
-        )}
-        {!arrived && positionStatus === 'ambiguous' && (
+        {positionStatus === 'ambiguous' && (
           <Pill tone="warn" data-testid="nav-position-ambiguous">
             {zoneAmbiguous ? t('positionAmbiguous') : t('positionApproximate')}
           </Pill>
@@ -354,7 +551,7 @@ export function NavHeader() {
 
       <TripStrip segments={strip} stripAt={stripAt} toneCss={toneCss} onPeekFloor={onPeekFloor} />
 
-      {!arrived && zoneAmbiguous && (
+      {zoneAmbiguous && (
         <div className="mt-2" data-sheet-ignore>
           <Button size="sm" variant="tinted" block data-testid="nav-zone-ambiguous-chip" onClick={openZoneDialog}>
             {t('zoneAmbiguousPrompt')}
@@ -377,7 +574,7 @@ export function NavHeader() {
 
       {rustNav?.prompt && <NavPromptCard prompt={rustNav.prompt} />}
 
-      {navOptionsOpen && !arrived && (
+      {navOptionsOpen && (
         <div className="sn-nav-options mt-2" data-sheet-ignore>
           <div className="sn-nav-options__profiles">
             {(['fastest', 'stepfree', 'indoor'] as const).map((p) => (
@@ -430,45 +627,37 @@ export function NavHeader() {
       )}
 
       <div className="sn-nav-controls-3 mt-2.5" data-sheet-ignore>
-        {arrived ? (
-          <Button variant="primary" className="flex-1" onClick={clearRoute}>
-            {t('done')}
-          </Button>
-        ) : (
-          <>
-            <Button
-              size="sm"
-              variant={followingHeadingUp ? 'soft' : 'tinted'}
-              className="flex-1 whitespace-nowrap"
-              onClick={() => setNavOverview(followingHeadingUp)}
-            >
-              {followingHeadingUp ? (
-                <>
-                  <MapIcon size={15} strokeWidth={2.2} aria-hidden />
-                  <span>{t('overview')}</span>
-                </>
-              ) : (
-                <>
-                  <Navigation size={15} strokeWidth={2.2} aria-hidden />
-                  <span>{t('headingUp')}</span>
-                </>
-              )}
-            </Button>
-            <Button
-              size="sm"
-              variant={navOptionsOpen ? 'tinted' : 'soft'}
-              className="flex-1 whitespace-nowrap"
-              aria-expanded={navOptionsOpen}
-              onClick={() => setNavOptionsOpen(!navOptionsOpen)}
-            >
-              <SlidersHorizontal size={15} strokeWidth={2.2} aria-hidden />
-              <span>{t('navOptions')}</span>
-            </Button>
-            <Button size="sm" variant="danger" className="min-w-[74px] whitespace-nowrap" onClick={endNav}>
-              <span>{t('end')}</span>
-            </Button>
-          </>
-        )}
+        <Button
+          size="sm"
+          variant={followingHeadingUp ? 'soft' : 'tinted'}
+          className="flex-1 whitespace-nowrap"
+          onClick={() => setNavOverview(followingHeadingUp)}
+        >
+          {followingHeadingUp ? (
+            <>
+              <MapIcon size={15} strokeWidth={2.2} aria-hidden />
+              <span>{t('overview')}</span>
+            </>
+          ) : (
+            <>
+              <Navigation size={15} strokeWidth={2.2} aria-hidden />
+              <span>{t('headingUp')}</span>
+            </>
+          )}
+        </Button>
+        <Button
+          size="sm"
+          variant={navOptionsOpen ? 'tinted' : 'soft'}
+          className="flex-1 whitespace-nowrap"
+          aria-expanded={navOptionsOpen}
+          onClick={() => setNavOptionsOpen(!navOptionsOpen)}
+        >
+          <SlidersHorizontal size={15} strokeWidth={2.2} aria-hidden />
+          <span>{t('navOptions')}</span>
+        </Button>
+        <Button size="sm" variant="danger" className="min-w-[74px] whitespace-nowrap" onClick={endNav}>
+          <span>{t('end')}</span>
+        </Button>
       </div>
     </div>
   );

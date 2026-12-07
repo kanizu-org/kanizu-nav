@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -60,6 +62,7 @@ import dev.kanizu.nav.BuildConfig
 import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.NavArrival
 import dev.kanizu.nav.core.NavPrompt
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
@@ -79,11 +82,14 @@ import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.state.PaidFilter
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.PlaceContent
+import dev.kanizu.nav.state.PlaceContentStrings
 import dev.kanizu.nav.state.PositionStatus
 import dev.kanizu.nav.state.ResolvedMySpot
 import dev.kanizu.nav.state.ResultFilter
+import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.RouteProfile
+import dev.kanizu.nav.state.StoreSections
 import dev.kanizu.nav.state.sanitizeSpotName
 
 /** What a phase puts in the station sheet: it scrolls when the sheet is shorter than it. */
@@ -1232,6 +1238,11 @@ fun NavHud(
     positionStatus: PositionStatus = PositionStatus.Locked,
     zoneAmbiguous: Boolean = false,
     onZonePrompt: () -> Unit = {},
+    savedSpot: MySpot? = null,
+    destinationContent: ContentRecord? = null,
+    destinationHero: ImageBitmap? = null,
+    onToggleSaveDestination: (() -> Unit)? = null,
+    onViewDetails: (() -> Unit)? = null,
 ) {
     val navState = phase.nav
     val hud = navState?.hud
@@ -1266,18 +1277,32 @@ fun NavHud(
             .testTag("nav.hud"),
         verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
     ) {
-        Row(
-            Modifier.padding(horizontal = SnSpace.s4),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                if (arrived) Str.arrivedShort.get(lang) else Format.remaining(remainingS, lang),
-                style = SnText.display,
-                color = if (arrived) SnColor.ok else SnColor.ink,
-                maxLines = 1,
-                modifier = Modifier.alignByBaseline().testTag("nav.hud.remaining"),
+        if (arrived) {
+            ArrivalCard(
+                destination = phase.destination,
+                arrival = navState?.arrival,
+                floorNames = floorNames,
+                lang = lang,
+                savedSpot = savedSpot,
+                content = destinationContent,
+                hero = destinationHero,
+                onToggleSave = onToggleSaveDestination,
+                onViewDetails = onViewDetails,
+                onDone = onEnd,
+                modifier = Modifier.padding(horizontal = SnSpace.s4),
             )
-            if (!arrived) {
+        } else {
+            Row(
+                Modifier.padding(horizontal = SnSpace.s4),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    Format.remaining(remainingS, lang),
+                    style = SnText.display,
+                    color = SnColor.ink,
+                    maxLines = 1,
+                    modifier = Modifier.alignByBaseline().testTag("nav.hud.remaining"),
+                )
                 Text(
                     "${Format.metres(remainingM)} · ${Format.arrival(nowMs, remainingS, lang)}",
                     style = SnText.sign.copy(fontWeight = FontWeight.Medium),
@@ -1286,45 +1311,41 @@ fun NavHud(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.alignByBaseline(),
                 )
+                if (positionStatus == PositionStatus.Ambiguous) {
+                    Tag(
+                        (if (zoneAmbiguous) Str.positionAmbiguous else Str.positionApproximate).get(lang),
+                        bg = SnColor.warnSoft,
+                        fg = SnColor.warn,
+                        modifier = Modifier.testTag("nav.hud.positionAmbiguous"),
+                    )
+                }
             }
-            if (!arrived && positionStatus == PositionStatus.Ambiguous) {
-                Tag(
-                    (if (zoneAmbiguous) Str.positionAmbiguous else Str.positionApproximate).get(lang),
-                    bg = SnColor.warnSoft,
-                    fg = SnColor.warn,
-                    modifier = Modifier.testTag("nav.hud.positionAmbiguous"),
+            if (zoneAmbiguous) {
+                SnButton(
+                    Str.zoneAmbiguousPrompt.get(lang),
+                    ButtonKind.Tinted,
+                    Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4).testTag("nav.hud.zoneAmbiguous"),
+                    small = true,
+                    onClick = onZonePrompt,
                 )
             }
-        }
-        if (!arrived && zoneAmbiguous) {
-            SnButton(
-                Str.zoneAmbiguousPrompt.get(lang),
-                ButtonKind.Tinted,
-                Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4).testTag("nav.hud.zoneAmbiguous"),
-                small = true,
-                onClick = onZonePrompt,
+
+            NavTripStrip(
+                segments = strip,
+                fraction = fraction,
+                arrived = false,
+                lang = lang,
+                onPeekFloor = onPeekFloor,
+                modifier = Modifier.padding(horizontal = SnSpace.s4),
             )
-        }
 
-        NavTripStrip(
-            segments = strip,
-            fraction = fraction,
-            arrived = arrived,
-            lang = lang,
-            onPeekFloor = onPeekFloor,
-            modifier = Modifier.padding(horizontal = SnSpace.s4),
-        )
-
-        Row(
-            Modifier
-                .padding(horizontal = SnSpace.s4)
-                .fillMaxWidth()
-                .height(IntrinsicSize.Min),
-            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
-        ) {
-            if (arrived) {
-                SnButton(Str.done.get(lang), ButtonKind.Primary, Modifier.weight(1f).testTag("nav.hud.done"), small = true, onClick = onEnd)
-            } else {
+            Row(
+                Modifier
+                    .padding(horizontal = SnSpace.s4)
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min),
+                horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
                 val following = phase.following
                 SnButton(
                     (if (following) Str.overview else Str.headingUp).get(lang),
@@ -1406,6 +1427,191 @@ fun NavHud(
         if (phase.plan.guidance != null) {
             HorizontalDivider(Modifier.padding(top = SnSpace.s1), thickness = 0.5.dp, color = SnColor.hairline)
             StepList(phase.plan, floorNames, lang)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ArrivalCard(
+    destination: RouteEndpoint,
+    arrival: NavArrival?,
+    floorNames: (String?) -> String,
+    lang: Lang,
+    savedSpot: MySpot? = null,
+    content: ContentRecord? = null,
+    hero: ImageBitmap? = null,
+    onToggleSave: (() -> Unit)? = null,
+    onViewDetails: (() -> Unit)? = null,
+    onDone: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val poi = (destination as? RouteEndpoint.Place)?.poi
+    val title = savedSpot?.name ?: destination.label(lang, floorNames)
+    val secondaryJa = poi?.name?.secondaryJa(lang)?.takeIf { it != title }
+    val floorTag = arrival?.level?.shortName?.takeIf { it.isNotBlank() }
+        ?: when (destination) {
+            is RouteEndpoint.Place -> floorNames(destination.poi.levelId).takeIf { it.isNotBlank() && it != "—" }
+            is RouteEndpoint.Picked -> destination.point.floorShortName?.takeIf { it.isNotBlank() }
+                ?: floorNames(destination.point.levelId).takeIf { it.isNotBlank() && it != "—" }
+            RouteEndpoint.CurrentLocation -> null
+        }
+    val sections = StoreSections.of(content)
+    val showSidecar = content != null && (
+        (sections.hero && hero != null) ||
+            (sections.hours && !content.hours.isNullOrBlank()) ||
+            sections.badges
+        )
+    val isSaved = savedSpot != null
+
+    Column(
+        modifier
+            .fillMaxWidth()
+            .testTag("nav.arrival.card"),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s3),
+    ) {
+        // Arrival badge + floor tag
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Row(
+                Modifier
+                    .clip(CircleShape)
+                    .background(SnColor.ok.copy(alpha = 0.12f))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                SnIcon(SnIcons.check, SnColor.ok, size = 15.sp)
+                Text(
+                    Str.arrived.get(lang),
+                    style = SnText.callout.copy(fontWeight = FontWeight.Bold),
+                    color = SnColor.ok,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("nav.hud.remaining"),
+                )
+            }
+            floorTag?.let { Tag(it, bg = SnColor.ink, fg = SnColor.onAccent, modifier = Modifier.testTag("nav.arrival.floor")) }
+        }
+
+        // Destination title (+ Japanese signage second line when non-Japanese) + optional sidecar thumbnail
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+        ) {
+            if (sections.hero && hero != null) {
+                Image(
+                    bitmap = hero,
+                    contentDescription = title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(SnRadius.sm))
+                        .testTag("nav.arrival.hero"),
+                )
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    title,
+                    style = SnText.title,
+                    color = SnColor.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("nav.arrival.title"),
+                )
+                secondaryJa?.let { ja ->
+                    Text(
+                        ja,
+                        style = SnText.caption,
+                        color = SnColor.ink2,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("nav.arrival.secondaryJa"),
+                    )
+                }
+            }
+            if (onToggleSave != null) {
+                Row(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(if (isSaved) SnColor.starSoft else SnColor.fill)
+                        .clickable(role = Role.Button, onClick = onToggleSave)
+                        .defaultMinSize(minHeight = 36.dp)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("nav.arrival.save"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    SnIcon(
+                        if (isSaved) SnIcons.starFilled else SnIcons.star,
+                        if (isSaved) SnColor.star else SnColor.ink2,
+                        size = 16.sp,
+                    )
+                    Text(
+                        (if (isSaved) MySpotStrings.saved else MySpotStrings.save).get(lang),
+                        style = SnText.footnote.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (isSaved) SnColor.warn else SnColor.ink,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        // Conditional sidecar metadata (hours + top service badges; zero empty placeholders without sidecar)
+        if (showSidecar) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .testTag("nav.arrival.sidecar"),
+                verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
+                if (sections.hours && !content.hours.isNullOrBlank()) {
+                    Row(Modifier.testTag("nav.arrival.hours"), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                        Text(
+                            PlaceContentStrings.hours.get(lang),
+                            style = SnText.footnote.copy(fontWeight = FontWeight.SemiBold),
+                            color = SnColor.ink2,
+                        )
+                        Text(content.hours, style = SnText.footnote, color = SnColor.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (sections.badges) {
+                    FlowRow(
+                        Modifier.testTag("nav.arrival.badges"),
+                        horizontalArrangement = Arrangement.spacedBy(SnSpace.s1),
+                        verticalArrangement = Arrangement.spacedBy(SnSpace.s1),
+                    ) {
+                        for (badge in content.contentBadges.take(3)) {
+                            Tag(badge.label.get(lang), bg = SnColor.brandSoft, fg = SnColor.brandInk)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Primary Done button + optional View details for POIs
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            if (poi != null && onViewDetails != null) {
+                SnButton(
+                    Str.viewDetails.get(lang),
+                    ButtonKind.Soft,
+                    Modifier.weight(1f).testTag("nav.arrival.details"),
+                    small = true,
+                    onClick = onViewDetails,
+                )
+            }
+            SnButton(
+                Str.done.get(lang),
+                ButtonKind.Primary,
+                Modifier.weight(1f).testTag("nav.hud.done"),
+                small = true,
+                onClick = onDone,
+            )
         }
     }
 }
