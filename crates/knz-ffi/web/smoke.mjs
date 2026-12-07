@@ -114,6 +114,7 @@ async function shotPixels(page, shot) {
       const h = window.knzHarness;
       const call = (method, payload) => JSON.parse(h.map.call(method, payload ? JSON.stringify(payload) : ""));
       const settle = () => {
+        for (let i = 0; i < 64 && h.map.stepLoad(16.0) < 3; i++) {}
         for (let i = 0; i < 4; i++) h.map.renderFrame(5);
       };
       call("map.set_reduced_motion", { reduced: true });

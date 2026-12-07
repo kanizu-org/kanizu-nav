@@ -194,9 +194,21 @@ fn struct_layouts_are_the_ones_the_header_declares() {
     assert_eq!(size_of::<KnzPositionAnchor>(), 40);
     assert_eq!((offset_of!(KnzPositionAnchor, flags), offset_of!(KnzPositionAnchor, x_pt), offset_of!(KnzPositionAnchor, seq)), (4, 8, 32));
 
-    assert_eq!(size_of::<KnzFrameOut>(), 72);
+    assert_eq!(size_of::<KnzFrameOut>(), 88);
     assert_eq!((offset_of!(KnzFrameOut, pacing), offset_of!(KnzFrameOut, surface_status), offset_of!(KnzFrameOut, visible_labels)), (4, 7, 8));
     assert_eq!((offset_of!(KnzFrameOut, labels_total), offset_of!(KnzFrameOut, package_generation), offset_of!(KnzFrameOut, position)), (12, 16, 32));
+    assert_eq!(
+        (
+            offset_of!(KnzFrameOut, load_stage),
+            offset_of!(KnzFrameOut, active_floor_3d),
+            offset_of!(KnzFrameOut, ready_floors_count),
+            offset_of!(KnzFrameOut, total_floors_count),
+            offset_of!(KnzFrameOut, floors_3d_mask),
+            offset_of!(KnzFrameOut, floors_plan_mask),
+            offset_of!(KnzFrameOut, load_i),
+        ),
+        (72, 73, 74, 75, 76, 80, 84)
+    );
     // Every struct leads with its size.
     assert_eq!((offset_of!(KnzFrameOut, struct_size), offset_of!(KnzPositionAnchor, struct_size)), (0, 0));
 }
@@ -747,7 +759,8 @@ fn a_map_needs_no_session_and_maps_of_one_package_share_one_decode() {
         take(out);
     }
     let assets = |map: *mut KnzMap| unsafe { &*map }.lock().scene().assets().clone();
-    assert!(std::sync::Arc::ptr_eq(&assets(first), &assets(second)), "the second map reuses the first one's meshes");
+    assert!(assets(first).meshes.is_empty() && assets(second).meshes.is_empty(), "both maps open in Stage 0 with zero GLBs decoded");
+    assert_eq!(assets(first).floors.len(), assets(second).floors.len());
 
     let mut out = empty();
     assert_eq!(unsafe { knz_map_set_viewport(first, &viewport(390, 844, 1.0), &mut out) }, KNZ_OK);
@@ -1675,10 +1688,11 @@ fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
 }
 
 #[test]
-fn abi_3_carries_markers_in_the_same_twenty_byte_record() {
-    assert_eq!(crate::ABI_VERSION, 3);
-    assert_eq!(super::super::knz_abi_version(), 3);
+fn abi_4_preserves_markers_and_adds_progressive_load_fields() {
+    assert_eq!(crate::ABI_VERSION, 4);
+    assert_eq!(super::super::knz_abi_version(), 4);
     assert_eq!(size_of::<KnzLabelAnchor>(), 20);
+    assert_eq!(size_of::<KnzFrameOut>(), 88);
     let header = include_str!("../../../include/knz_ffi.h");
     assert!(header.contains("#define KNZ_LABEL_MARKER 0x04") && KNZ_LABEL_MARKER == 0x04);
     for (name, value) in [
@@ -1687,6 +1701,14 @@ fn abi_3_carries_markers_in_the_same_twenty_byte_record() {
         ("KNZ_MARKER_TRANSITION_BACK", KNZ_MARKER_TRANSITION_BACK),
         ("KNZ_MARKER_RESULT_PIN", KNZ_MARKER_RESULT_PIN),
         ("KNZ_MARKER_SAVED_SPOT", KNZ_MARKER_SAVED_SPOT),
+    ] {
+        assert!(header.contains(&format!("#define {name} {value} ")), "{name} is {value} in knz_ffi.h");
+    }
+    for (name, value) in [
+        ("KNZ_LOAD_STAGE_0_2D_ACTIVE", KNZ_LOAD_STAGE_0_2D_ACTIVE),
+        ("KNZ_LOAD_STAGE_1_2D_PLANS", KNZ_LOAD_STAGE_1_2D_PLANS),
+        ("KNZ_LOAD_STAGE_2_3D_MESHES", KNZ_LOAD_STAGE_2_3D_MESHES),
+        ("KNZ_LOAD_STAGE_3_COMPLETE", KNZ_LOAD_STAGE_3_COMPLETE),
     ] {
         assert!(header.contains(&format!("#define {name} {value} ")), "{name} is {value} in knz_ffi.h");
     }

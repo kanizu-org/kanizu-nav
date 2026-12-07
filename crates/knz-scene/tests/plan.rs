@@ -269,3 +269,60 @@ fn malformed_imdf_falls_back_to_slabs_with_a_warning() {
     assert!(assets.plans.is_empty());
     assert!(assets.warnings.iter().any(|w| w.contains("no 2D plan")), "{:?}", assets.warnings);
 }
+
+#[test]
+fn stage0_opens_zero_glb_picks_units_and_preserves_feature_ids_on_stage2() {
+    use knz_scene::glb::FeatureTable;
+
+    let pkg = open_station(&StationOptions::v1_2());
+    let (assets0, mut plan_store, active) = SceneAssets::stage0_from_package(&pkg, None, &SceneOptions::default()).expect("stage0");
+    assert_eq!(active, F1);
+    assert!(assets0.meshes.is_empty(), "Stage 0 reads zero GLBs");
+    assert!(assets0.circulation_spec.is_some(), "Stage 0 parses circulation_spec.json");
+    // CPU geometry lives in per-map PlanStore, NOT retained in SceneAssets.
+    assert!(!assets0.plans.floors[F1].has_geometry());
+    assert!(!assets0.plans.floors[F1].is_empty());
+    let active_plan = plan_store.take_floor(F1).expect("active plan in store");
+    assert!(active_plan.has_geometry());
+    assert!(active_plan.detail_segment_start > 0 && (active_plan.detail_segment_start as usize) < active_plan.segments.len());
+    assert!(plan_store.take_shell().is_some());
+
+    // release_geometry drops CPU vecs while keeping metadata counts intact.
+    let tris_before = active_plan.triangle_count();
+    let bytes_before = active_plan.gpu_bytes();
+    let mut released = active_plan.clone();
+    released.release_geometry();
+    assert!(!released.has_geometry());
+    assert!(released.vertices.is_empty() && released.indices.is_empty() && released.segments.is_empty());
+    assert_eq!(released.triangle_count(), tris_before);
+    assert_eq!(released.gpu_bytes(), bytes_before);
+
+    // Stage 0 2D picking resolves units & POIs without any 3D GLBs loaded.
+    let mut scene = Scene::new(Arc::new(assets0), 1280, 800);
+    scene.settle();
+    let prefix_before: FeatureTable = scene.assets().floors[F1].features.clone();
+    assert!(!prefix_before.is_empty());
+    let ticket_feat_before = prefix_before.find(UNIT_TICKET_OFFICE).expect("ticket office seeded in Stage 0");
+    assert!(scene.select_unit(Some(UNIT_TICKET_OFFICE)));
+    assert_eq!(scene.selection(), Some((F1, ticket_feat_before)));
+
+    // Project a point inside UNIT_TICKET_OFFICE and verify PlanPick2d hits it.
+    let ticket_poi = pkg.pois().all().iter().find(|p| p.unit_id.as_deref() == Some(UNIT_TICKET_OFFICE)).expect("ticket office POI");
+    let cam = scene.camera().snapshot(1.0);
+    let projected = cam.project(knz_scene::math::Vec3::from_enu(ticket_poi.xyz));
+    let hit = scene.pick_among(projected.x, projected.y, &knz_scene::PickOptions::default(), &[]).expect("PlanPick2d hits ticket office");
+    assert_eq!(hit.floor, F1);
+    assert_eq!(hit.unit_id.as_deref(), Some(UNIT_TICKET_OFFICE));
+    assert_eq!(hit.feature, Some(ticket_feat_before));
+
+    // Stage 2 3D floor decode preserves every prefix feature index 0..prefix_before.len()!
+    let group = scene.assets().floors[F1].group;
+    let palette = scene.assets().palette;
+    let decoded = SceneAssets::decode_floor_3d(&pkg, F1, group, &prefix_before, &palette, true).expect("decode").expect("floor 3d");
+    for (idx, id) in prefix_before.ids.iter().enumerate() {
+        assert_eq!(decoded.features.id(idx as u32), Some(&**id), "prefix index {idx} drifted after Stage 2");
+    }
+    scene.assets_mut().apply_floor_3d(decoded, &pkg);
+    scene.mark_floor_3d_ready(F1);
+    assert_eq!(scene.assets().floors[F1].features.find(UNIT_TICKET_OFFICE), Some(ticket_feat_before));
+}

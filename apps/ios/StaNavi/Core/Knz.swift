@@ -44,7 +44,7 @@ struct KnzError: Error, LocalizedError, Equatable {
     var errorDescription: String? { "\(code): \(message)" }
 }
 
-/// Swift handles over `knz_ffi.h` (ABI 3, feature `render`).
+/// Swift handles over `knz_ffi.h` (ABI 4, feature `render`).
 ///
 /// Every handle is closed exactly once: by `close()` when its owner decides
 /// (the order matters for a map, see `MapHost`), or by `deinit` as a backstop.
@@ -310,7 +310,14 @@ private extension MapFrame {
             packageGeneration: out.package_generation,
             position: position,
             labels: records.labels,
-            markers: records.markers
+            markers: records.markers,
+            loadStage: out.load_stage,
+            activeFloor3D: out.active_floor_3d != 0,
+            readyFloorsCount: Int(out.ready_floors_count),
+            totalFloorsCount: Int(out.total_floors_count),
+            floors3dMask: out.floors_3d_mask,
+            floorsPlanMask: out.floors_plan_mask,
+            loadI: out.load_i
         )
     }
 }

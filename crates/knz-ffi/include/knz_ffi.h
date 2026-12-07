@@ -45,8 +45,12 @@ extern "C" {
 /* 2: `struct_size` on growable structs, out-parameters zeroed on entry,
  *    (NULL, n > 0) payloads refused, knz_map_* (feature `render`).
  * 3: a frame's KnzLabelAnchor records may be host markers (KNZ_LABEL_MARKER,
- *    "map.set_markers"); they lead the buffer. Record layouts are unchanged. */
-#define KNZ_ABI_VERSION 3u
+ *    "map.set_markers"); they lead the buffer. Record layouts are unchanged.
+ * 4: 2D-first progressive open: KnzFrameOut grows from 72 to 88 bytes with
+ *    progressive load state (load_stage, active_floor_3d, ready_floors_count,
+ *    total_floors_count, floors_3d_mask, floors_plan_mask, load_i).
+ *    KnzLabelAnchor stays 20 bytes. */
+#define KNZ_ABI_VERSION 4u
 
 typedef int32_t KnzStatus;
 #define KNZ_OK 0
@@ -278,6 +282,12 @@ typedef struct KnzMap KnzMap;
 #define KNZ_VIEW_PLAN_2D 0
 #define KNZ_VIEW_OBLIQUE_3D 1
 
+/* KnzFrameOut.load_stage: progressive 2D-first load phase (ABI 4). */
+#define KNZ_LOAD_STAGE_0_2D_ACTIVE 0 /* Stage 0: active storey 2D plan ready, 0 GLBs read */
+#define KNZ_LOAD_STAGE_1_2D_PLANS 1  /* Stage 1: remaining 2D floor plans scanning/uploading */
+#define KNZ_LOAD_STAGE_2_3D_MESHES 2 /* Stage 2: priority-queued 3D floor GLBs decoding */
+#define KNZ_LOAD_STAGE_3_COMPLETE 3  /* Stage 3: all 2D plans and 3D floors resident */
+
 /* KnzLabelAnchor.flags */
 #define KNZ_LABEL_SELECTED 0x01  /* the POI last selected by "map.pick" / "map.focus_poi", until "map.clear_selection" */
 #define KNZ_LABEL_FLOOR_TAG 0x02 /* a storey's name tag, not a POI */
@@ -340,7 +350,7 @@ typedef struct KnzPositionAnchor {
   uint64_t seq; /* of the estimate: unchanged means only the camera moved */
 } KnzPositionAnchor;
 
-/* What a frame did and found: 72 bytes. */
+/* What a frame did and found: 88 bytes (ABI 4). */
 typedef struct KnzFrameOut {
   uint32_t struct_size; /* in: sizeof(KnzFrameOut); out: bytes written */
   uint8_t pacing;       /* KNZ_PACING_* */
@@ -352,14 +362,23 @@ typedef struct KnzFrameOut {
   uint64_t package_generation; /* the session's fence. A generation other than */
   uint64_t overlay_revision;   /* the map's package: build a map of the new one. */
   KnzPositionAnchor position;
+  /* ABI 4: progressive 2D-first load state. */
+  uint8_t load_stage;         /* KNZ_LOAD_STAGE_* */
+  uint8_t active_floor_3d;    /* 1 when active_floor's 3D mesh is resident, else 0 */
+  uint8_t ready_floors_count; /* storeys with 3D meshes resident on GPU */
+  uint8_t total_floors_count; /* total storeys in the station */
+  uint32_t floors_3d_mask;    /* bit i set when floor i (i < 32) has 3D geometry resident */
+  uint32_t floors_plan_mask;  /* bit i set when floor i (i < 32) has its 2D plan resident */
+  float load_i;               /* 0.0..=1.0 progressive 3D load ease for active_floor */
 } KnzFrameOut;
 
 /* Creates a map of `package`. `session` may be NULL: the map then shows no
- * route and no position. The package's meshes are decoded here unless an
- * earlier map of the same package (any handle to it) already did; nothing
+ * route and no position. Opens in Stage 0 (active storey 2D plan + shell,
+ * zero GLB bytes read); remaining 2D plans (Stage 1) and priority-queued 3D
+ * floor GLBs (Stage 2) decode and upload after a surface is attached. Nothing
  * touches a GPU before a surface is attached. `out` receives
- * {"package_generation", "label_count", "view"}. The map keeps the package
- * alive; the handles passed in may be freed independently. */
+ * {"package_generation", "label_count", "view", "load"}. The map keeps the
+ * package alive; the handles passed in may be freed independently. */
 KnzStatus knz_map_new(const KnzPackage *package, const KnzSession *session, KnzMap **out_map, KnzBuffer *out);
 
 /* Detaches a surface still attached (as knz_map_detach_surface), then
@@ -447,8 +466,10 @@ void knz_map_gesture(KnzMap *map, float cx_pt, float cy_pt, float pan_dx_pt, flo
  * same. `out_err` is written only on failure. No JSON, and no allocation in
  * steady state.
  *
- * Until the meshes of the last attach are uploaded, frames show the backdrop
- * and no labels. If decoding or uploading them failed, the next call fails
+ * Stage 0 uploads the active storey's 2D plan immediately on attach so frame 1
+ * renders interactively with labels, picking and route ribbon while Stage 1
+ * (remaining 2D plans) and Stage 2 (priority-queued 3D floor GLBs) run in the
+ * background. If background decoding or uploading fails, the next call fails
  * once with "map_build_failed" and the map draws nothing until a surface is
  * attached again. */
 KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, size_t labels_max, KnzFrameOut *out_frame, KnzBuffer *out_err);
