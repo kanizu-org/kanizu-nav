@@ -14,12 +14,15 @@
 use std::sync::Arc;
 
 use knz_core::package::LoadedPackage;
+use knz_core::routing::graph::UNPAID_ZONE;
 use knz_core::routing::overlay::GraphOverlayMask;
+use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
 use knz_position::baro::pressure_at_height;
 use knz_position::radio::{to_lon_lat, BeaconSpec, BleReading, BleScan, GnssFix, GnssProvider, RadioSource};
-use knz_position::sim::{self, corridor_a, LEVEL_1F};
+use knz_position::sim::{self, corridor_a, corridor_b, LEVEL_1F};
 use knz_position::types::RadioVerdict;
 use knz_position::{BaroSample, EngineConfig, PdrStep, PositionEngine, PositionEstimate, RadioObservation};
+use serde_json::json;
 
 const F1: usize = 2;
 
@@ -432,26 +435,85 @@ fn n4_offgraph_radio_does_not_wipe_beam_r2() {
     assert_eq!(engine.stats().radio_relocalized, 0);
 }
 
+/// Gate-zone variant where corridor_b flat edges carry asset_ids, so they can
+/// be blocked via the overlay.
+fn gate_zone_with_blockable_paid() -> Fixture {
+    let mut g = GraphAuthor::new();
+    let unpaid = json!({ "width_m": 3.0, "indoor": true });
+    let gate = json!({ "width_m": 1.2, "indoor": true, "fare_gate": true });
+    for i in 0..=4u32 {
+        g.node(u64::from(corridor_a(2, i)), f64::from(i) * 10.0, 0.0, LEVEL_1F, "walk");
+        g.node(u64::from(corridor_b(2, i)), f64::from(i) * 10.0, 4.0, LEVEL_1F, "walk");
+    }
+    for i in 0..4u32 {
+        g.edge(u64::from(corridor_a(2, i)), u64::from(corridor_a(2, i + 1)), unpaid.clone());
+        g.edge(
+            u64::from(corridor_b(2, i)),
+            u64::from(corridor_b(2, i + 1)),
+            json!({ "width_m": 3.0, "indoor": true, "fare_zone_id": "paid", "asset_id": format!("paid-seg-{i}") }),
+        );
+    }
+    g.edge(u64::from(corridor_a(2, 2)), u64::from(corridor_b(2, 2)), gate);
+    Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-gate-blockable",
+            "name": { "ja": "模擬改札封鎖", "en": "Gate Zone Blockable" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": [json!({
+                "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F",
+                "name": { "ja": "1F", "en": "1F" }, "z_m": LEVEL_1F.1, "glb_path": "3d/floors/0.glb"
+            })],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic gate-zone-blockable fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/floors/0.glb".to_owned(), fake_glb(256, 0))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    }
+}
+
 /// B1 lock-in (R2): seeds on edges that are all blocked / fare-gate / non-flat
 /// must not wipe hyps when `add_projected` returns false.
 #[test]
 fn n4_all_blocked_edges_does_not_wipe_beam() {
-    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 1));
-    let est_before = engine.estimate().unwrap();
-    assert!(est_before.xyz[0] > 0.0);
-    // A sequence of fixes on the paid side across a gate with enough to trigger
-    // relocalisation attempt. The gate guard should prevent actual relocalisation,
-    // but even if seeds exist the beam must not be wiped to empty.
-    for k in 1..=10i64 {
-        let out = engine.on_radio(&mask, &obs(&pkg, k * 1_000, [20.0, 4.0], 2.5, RadioSource::BleBeacon));
-        if let Some(est) = &out {
-            assert!(
-                !est.relocated || est.radio.unwrap().verdict != RadioVerdict::Relocalized || engine.estimate().is_some(),
-                "fix {k}: beam wiped empty after relocalisation attempt"
-            );
-        }
+    let pkg = sim::load(&gate_zone_with_blockable_paid());
+    let mut mask = GraphOverlayMask::new(pkg.graph());
+    for i in 0..4u32 {
+        let key = format!("paid-seg-{i}");
+        assert!(mask.block_asset(pkg.graph(), &key).is_some(), "asset {key} must exist");
+        assert!(mask.is_blocked(pkg.graph().resolve_asset(&key).unwrap()), "asset {key} must be blocked");
     }
-    assert!(engine.estimate().is_some(), "beam must survive all gate-side fixes");
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 0)), 0);
+
+    for k in 1..=4i64 {
+        engine.on_step(&mask, PdrStep::simple(k * 500, 0.7, 90.0, 15.0));
+    }
+    assert!(engine.estimate().unwrap().walked_since_fix_m > 0.0, "must have walked");
+    let hyps_before = engine.hmm().hypotheses().len();
+    assert!(hyps_before > 0);
+
+    // Send 8+ BLE fixes over 6+ seconds at [20.0, 4.0] (corridor_b, sigma=1.5
+    // tight enough that all seeds land on corridor_b nodes only) to trigger
+    // the barrier relocalization path. With all corridor_b flat edges blocked,
+    // add_projected must return false and the verdict must fall back to Outlier,
+    // preserving the beam.
+    for k in 1..=10i64 {
+        let t = 3_000 + k * 800;
+        engine.on_radio(&mask, &obs(&pkg, t, [20.0, 4.0], 1.5, RadioSource::BleBeacon));
+    }
+    let est = engine.estimate().expect("beam must survive blocked-seed relocalisation");
+    assert!(!est.relocated, "blocked seeds must not relocalize");
+    assert_eq!(engine.stats().radio_relocalized, 0, "no relocalisation when all paid edges are blocked");
+    assert!(est.walked_since_fix_m > 0.0, "walked_since_fix_m must be preserved when relocalisation fails");
+    assert!(!engine.hmm().hypotheses().is_empty(), "beam must not be empty");
 }
 
 /// N3 lock-in: stale/rejected BLE scans do NOT increment `atrium_rescues`.
@@ -466,19 +528,21 @@ fn n4_stale_ble_does_not_increment_atrium_rescues() {
     let p_1f = pressure_at_height(1_008.0, pkg.graph().node_xyz(start)[2]);
     engine.scan_anchor(&mask, &format!("node:{}", corridor_a(F1, 2)), 0, Some(p_1f)).unwrap();
 
-    // Send a few valid scans to warm up.
-    let mut t = 0i64;
+    let mut t = 3_000i64;
     for _ in 0..5 {
         t += 600;
         engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
         engine.on_step(&mask, PdrStep::simple(t, 0.7, 90.0, 15.0));
     }
     let rescues_before = engine.stats().atrium_rescues;
+    let drops_before = engine.stats().dropped_out_of_order;
 
-    // Now send a stale scan (timestamp_ms = 0, before the engine's clock).
-    let stale_scan = BleScan { timestamp_ms: 0, readings: vec![BleReading { id: "beacon_1f_0".to_string(), rssi_dbm: -60.0 }] };
-    engine.on_ble_scan(&mask, &stale_scan);
+    let stale_scan = atrium_scan(&beacons, &pkg, 0, [20.0, 0.0]);
+    assert!(!stale_scan.readings.is_empty(), "atrium_scan must produce readings");
+    let cached = engine.on_ble_scan(&mask, &stale_scan);
+    assert!(cached.is_some(), "stale scan must still return a cached estimate");
     assert_eq!(engine.stats().atrium_rescues, rescues_before, "stale scan must not increment atrium_rescues");
+    assert_eq!(engine.stats().dropped_out_of_order, drops_before + 1, "stale scan must be counted as dropped out of order");
 }
 
 /// N3 (R2): a confirm_zone test where an unpaid-side radio fix after
@@ -486,25 +550,51 @@ fn n4_stale_ble_does_not_increment_atrium_rescues() {
 #[test]
 fn n4_confirm_zone_paid_survivor_far_below_unpaid() {
     let (pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 2));
+    let graph = pkg.graph();
     let mut t = 0;
-    // Walk north through the gate chute to straddle.
-    for _ in 0..3 {
-        t += 600;
+    // Walk north through the gate chute to straddle: the beam now has
+    // hypotheses on both unpaid corridor_a and paid corridor_b.
+    for _ in 0..6 {
+        t += 400;
         engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 15.0));
     }
-    // Radio fix right on the gate line.
-    engine.on_radio(&mask, &obs(&pkg, t + 100, [20.0, 2.0], 1.5, RadioSource::WifiRtt)).unwrap();
+    // Radio fix on the gate line to anchor both sides.
+    engine.on_radio(&mask, &obs(&pkg, t + 100, [20.0, 2.0], 1.5, RadioSource::WifiRtt));
+    t += 200;
 
-    // Now several fixes deep in unpaid territory to push unpaid mode weight.
-    for k in 1..=5i64 {
-        engine.on_radio(&mask, &obs(&pkg, t + 100 + k * 500, [10.0, 0.0], 1.5, RadioSource::WifiRtt));
+    // Push weight deeply toward unpaid with several tight fixes.
+    for _ in 0..6 {
+        t += 500;
+        engine.on_radio(&mask, &obs(&pkg, t, [20.0, -1.0], 1.5, RadioSource::WifiRtt));
     }
-    t += 3_000;
 
-    // Confirm paid despite the paid survivor being far below unpaid.
+    // Returns the effective zone of a hypothesis, accounting for fare-gate edges
+    // where zone depends on which end the hyp is nearest to.
+    let hyp_zone = |h: &knz_position::hmm::Hyp| -> u16 {
+        let e = graph.edge(h.edge);
+        if e.fare_gate {
+            let near = if h.t < 0.5 { e.from } else { e.to };
+            graph.node_zone(near)
+        } else {
+            e.zone
+        }
+    };
+
+    // Before confirm_zone: verify a paid hypothesis still exists with logw < -10.0
+    // (proving the penalize_zone path, not the snap fallback).
+    let hyps = engine.hmm().hypotheses();
+    let paid_min_logw = hyps.iter().filter(|h| hyp_zone(h) != UNPAID_ZONE).map(|h| h.logw).fold(f32::INFINITY, f32::min);
+    assert!(
+        paid_min_logw < -10.0,
+        "before confirm_zone: must have a paid hypothesis with logw < -10 (got {paid_min_logw}; proves penalize_zone path, not snap fallback)"
+    );
+
     let confirmed = engine.confirm_zone(&mask, true, None, t + 100).unwrap();
-    assert!(!confirmed.zone_ambiguous, "confirm_zone(paid) must clear zone_ambiguous even with large gap");
-    assert!(confirmed.xyz[1] > 1.0, "confirmed zone should shift toward paid side: {:?}", confirmed.xyz);
+    assert!(!confirmed.zone_ambiguous, "confirm_zone(paid) must clear zone_ambiguous");
+    assert!(!confirmed.relocated, "confirm_zone must not relocate when paid survivors exist");
+
+    let best = engine.hmm().hypotheses().first().expect("beam must not be empty after confirm_zone");
+    assert_ne!(hyp_zone(best), UNPAID_ZONE, "paid zone must be selected after confirm_zone(paid=true)");
 }
 
 /// B4 lock-in: a 25 m-accuracy GNSS fix at x=20 m (20 m > GNSS_OUTDOOR_REACH_M=15 m)

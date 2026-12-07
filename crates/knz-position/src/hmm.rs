@@ -772,13 +772,7 @@ impl Hmm {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let run = dx.hypot(dy);
         let cos = if run > 1e-3 { (dx * self.step_dir[0] + dy * self.step_dir[1]) / run } else { 1.0 };
-        let chute = if cos <= 0.0 {
-            0.0
-        } else if cos < std::f32::consts::FRAC_1_SQRT_2 {
-            self.step_heading_weight * FARE_GATE_CHUTE_PENALTY * (1.0 - cos / std::f32::consts::FRAC_1_SQRT_2)
-        } else {
-            0.0
-        };
+        let chute = if cos < std::f32::consts::FRAC_1_SQRT_2 { self.step_heading_weight * FARE_GATE_CHUTE_PENALTY } else { 0.0 };
         FARE_GATE_CROSS_PENALTY + chute
     }
 
@@ -1447,4 +1441,47 @@ fn at_end(t: f32) -> bool {
 fn log_add(a: f32, b: f32) -> f32 {
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
     hi + (lo - hi).exp().ln_1p()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim;
+    use crate::topology::{EdgeGate, Topology};
+    use knz_core::routing::overlay::GraphOverlayMask;
+
+    #[test]
+    fn gate_penalty_perpendicular_and_reverse_apply_full_chute() {
+        let pkg = sim::load(&sim::synthetic_gate_zone());
+        let graph = pkg.graph();
+        let topo = Topology::build(graph, pkg.levels());
+        let mask = GraphOverlayMask::new(graph);
+        let mut gate = EdgeGate::default();
+        gate.sync(graph, &mask);
+        let ctx = Ctx { graph, topo: &topo, gate: &gate };
+
+        let fare_gate_edge = (0..graph.edge_count() as EdgeIdx).find(|&e| graph.edge(e).fare_gate).expect("fixture must contain a fare gate");
+        let e = graph.edge(fare_gate_edge);
+
+        let mut hmm = Hmm::new(HmmConfig::default(), graph.node_count());
+        hmm.step_heading_weight = 1.0;
+
+        // 90° (perpendicular): cos == 0.0 → full chute
+        let (a, b) = (graph.node_xyz(e.from), graph.node_xyz(e.to));
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let perp = (-dy).atan2(dx);
+        hmm.step_dir = [perp.sin(), perp.cos()];
+        let penalty_90 = hmm.gate_penalty(ctx, fare_gate_edge, e.from, e.to);
+        assert!(penalty_90 >= FARE_GATE_CROSS_PENALTY + FARE_GATE_CHUTE_PENALTY * 0.99, "90° (cos≈0) must apply full chute: got {penalty_90}");
+
+        // 180° (reverse): cos == -1.0 → full chute
+        hmm.step_dir = [-dx / dx.hypot(dy), -dy / dx.hypot(dy)];
+        let penalty_180 = hmm.gate_penalty(ctx, fare_gate_edge, e.from, e.to);
+        assert!(penalty_180 >= FARE_GATE_CROSS_PENALTY + FARE_GATE_CHUTE_PENALTY * 0.99, "180° (cos≈-1) must apply full chute: got {penalty_180}");
+
+        // 0° (aligned): cos == 1.0 → no chute
+        hmm.step_dir = [dx / dx.hypot(dy), dy / dx.hypot(dy)];
+        let penalty_0 = hmm.gate_penalty(ctx, fare_gate_edge, e.from, e.to);
+        assert!((penalty_0 - FARE_GATE_CROSS_PENALTY).abs() < 0.01, "0° (cos≈1) must have no chute: got {penalty_0}");
+    }
 }

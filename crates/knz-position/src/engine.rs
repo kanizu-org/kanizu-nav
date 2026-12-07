@@ -1993,8 +1993,9 @@ impl PositionEngine {
             RadioVerdict::Relocalized => {
                 let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
                 let seeds = seed_level.map(|sl| self.seeds_around(xy, sl, sigma)).unwrap_or_default();
-                let projectable = seed_level.is_some() && !seeds.is_empty();
-                if !projectable {
+                let projected =
+                    seed_level.is_some() && !seeds.is_empty() && self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true);
+                if !projected {
                     verdict = RadioVerdict::Outlier;
                     self.stats.radio_rejected += 1;
                 } else {
@@ -2005,9 +2006,8 @@ impl PositionEngine {
                     self.reported_mode = None;
                     self.challenger_ticks = 0;
                     self.corridor_run = CorridorRun::default();
-                    if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true)
-                        && (self.baro_ref.is_none() || self.baro_ref_provisional)
-                    {
+                    self.hmm_version = self.hmm_version.wrapping_add(1);
+                    if self.baro_ref.is_none() || self.baro_ref_provisional {
                         if let Some(new_group) = obs_group {
                             if self.locked != Some(new_group) {
                                 self.commit_floor(new_group, obs.timestamp_ms);
