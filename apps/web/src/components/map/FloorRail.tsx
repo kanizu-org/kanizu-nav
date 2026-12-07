@@ -98,7 +98,10 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
     }
     const firstCell = list.querySelector<HTMLElement>('.sn-rail__cell');
     const rowHeight = firstCell?.offsetHeight || (embedded ? 36 : 44);
-    const next = scrollCues(floors, list.scrollTop, list.clientHeight, rowHeight, routeLevels, counts);
+    const style = getComputedStyle(list);
+    const padBlock = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const viewportHeight = Math.max(0, list.clientHeight - padBlock);
+    const next = scrollCues(floors, list.scrollTop, viewportHeight, rowHeight, routeLevels, counts);
     setCues((prev) =>
       prev.canScrollUp === next.canScrollUp &&
       prev.canScrollDown === next.canScrollDown &&
@@ -111,33 +114,39 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
     );
   }, [scrollable, embedded, floors, routeLevels, counts]);
 
+  const updateScrollCuesRef = useRef(updateScrollCues);
+  updateScrollCuesRef.current = updateScrollCues;
+
   // Auto-scroll active floor into the centre of the rail viewport when activeLevel/station/nav state changes.
   useEffect(() => {
     if (collapsedChip || !scrollable) return;
     const list = listRef.current;
     if (!list) return;
-    const scrollToActive = (animate: boolean) => {
-      const firstCell = list.querySelector<HTMLElement>('.sn-rail__cell');
-      const rowHeight = firstCell?.offsetHeight || (embedded ? 36 : 44);
-      const target = centeredScrollTop(activeIndex, floors.length, rowHeight, list.clientHeight);
-      if (!animate || reducedMotion) {
-        list.scrollTop = target;
-      } else {
-        list.scrollTo({ top: target, behavior: 'smooth' });
-      }
-      updateScrollCues();
-    };
-    scrollToActive(hasScrolledRef.current);
+    const firstCell = list.querySelector<HTMLElement>('.sn-rail__cell');
+    const rowHeight = firstCell?.offsetHeight || (embedded ? 36 : 44);
+    const style = getComputedStyle(list);
+    const padBlock = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+    const viewportHeight = Math.max(0, list.clientHeight - padBlock);
+    const target = centeredScrollTop(activeIndex, floors.length, rowHeight, viewportHeight);
+    if (!hasScrolledRef.current || reducedMotion) {
+      list.scrollTop = target;
+    } else {
+      list.scrollTo({ top: target, behavior: 'smooth' });
+    }
     hasScrolledRef.current = true;
+    updateScrollCuesRef.current();
+  }, [activeIndex, floors, collapsedChip, scrollable, embedded, reducedMotion]);
+
+  // Keep off-screen cues fresh when route, category counts, or viewport size change without snapping scroll.
+  useEffect(() => {
+    updateScrollCues();
+    if (collapsedChip || !scrollable) return;
+    const list = listRef.current;
+    if (!list) return;
     const sizes = new ResizeObserver(() => updateScrollCues());
     sizes.observe(list);
     return () => sizes.disconnect();
-  }, [activeIndex, floors, collapsedChip, scrollable, embedded, reducedMotion, updateScrollCues]);
-
-  // Keep off-screen cues fresh when route or category counts change without scrolling.
-  useEffect(() => {
-    updateScrollCues();
-  }, [updateScrollCues]);
+  }, [collapsedChip, scrollable, updateScrollCues]);
 
   if (collapsedChip && activeFloor) {
     const onRoute = routeLevels.has(activeFloor.levelId);

@@ -941,7 +941,7 @@ button {
   overflow: visible;
   max-height: none;
   align-items: center;
-  padding: 4px 0;
+  padding: 0 0 4px;
 }
 .sn-rail__viewport {
   position: relative;
@@ -954,8 +954,8 @@ button {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 0 4px;
-  max-height: 242px;
+  padding: 4px;
+  max-height: 250px;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: none;
@@ -1257,7 +1257,7 @@ button {
 }
 .sn-cluster > * + .sn-rail--embedded { margin-top: 5px; }
 .sn-rail--embedded .sn-rail__cell { width: 44px; height: 36px; border-radius: 12px; }
-.sn-rail--embedded .sn-rail__list { max-height: 198px; }
+.sn-rail--embedded .sn-rail__list { max-height: 206px; }
 .sn-rail--embedded .sn-rail__all { width: 44px; height: 28px; }
 /* the count rides the cell's corner, clear of the floor name */
 .sn-rail--embedded .sn-rail__count { top: -4px; right: -4px; min-width: 15px; height: 15px; padding: 0 3px; }
@@ -1279,7 +1279,7 @@ button {
   .sn-rail--embedded .sn-rail__cell,
   .sn-viewctl[data-vertical='true'] .sn-viewtoggle button,
   .sn-viewctl[data-vertical='true'] .sn-viewtoggle__thumb { height: 44px; }
-  .sn-rail--embedded .sn-rail__list { max-height: 242px; }
+  .sn-rail--embedded .sn-rail__list { max-height: 250px; }
 }
 .sn-viewctl[data-vertical='true'] .sn-viewctl__spread {
   flex-direction: column;

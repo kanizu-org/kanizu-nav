@@ -5,12 +5,14 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.kanizu.nav.core.FloorGroup
 import dev.kanizu.nav.core.Lang
@@ -146,5 +148,39 @@ class FloorRailComposeTest {
         compose.onNodeWithTag("rail-floor-4F").performClick()
         compose.onNodeWithTag("layers-spread").assertDoesNotExist()
         assertEquals(CutawayMode.Stack, mode)
+    }
+
+    @Test
+    fun real_touch_with_sub_slop_move_selects_rail_cell() {
+        var active by mutableIntStateOf(names.indexOf("5F"))
+        compose.setContent {
+            FloorRail(floors, rail, active, emptySet(), emptyMap(), emptySet(), Lang.En, onFloor = { active = it })
+        }
+        compose.onNodeWithTag("rail-floor-4F").assertIsDisplayed().performTouchInput {
+            down(center)
+            moveBy(Offset(0f, 1f))
+            up()
+        }
+        assertEquals(names.indexOf("4F"), active)
+    }
+
+    @Test
+    fun real_touch_with_sub_slop_move_expands_nav_floor_chip() {
+        var active by mutableIntStateOf(names.indexOf("5F"))
+        compose.setContent {
+            FloorRail(floors, rail, active, emptySet(), emptyMap(), emptySet(), Lang.En, onFloor = { active = it }, navigating = true)
+        }
+        compose.onNodeWithTag("nav.floorChip").assertIsDisplayed().performTouchInput {
+            down(center)
+            moveBy(Offset(0f, 1f))
+            up()
+        }
+        compose.onNodeWithTag("floor-rail").assertIsDisplayed()
+        compose.onNodeWithTag("rail-floor-4F").assertIsDisplayed().performTouchInput {
+            down(center)
+            moveBy(Offset(0f, 1f))
+            up()
+        }
+        assertEquals(names.indexOf("4F"), active)
     }
 }

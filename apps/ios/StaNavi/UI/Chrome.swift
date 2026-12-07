@@ -455,7 +455,24 @@ struct FloorRail: View {
         .onChange(of: navigating) {
             expanded = false
             gridOpen = false
+            scrollOffset = expectedScrollOffset()
+            lastScrollRow = nil
         }
+    }
+
+    private func expectedScrollOffset() -> CGFloat {
+        guard FloorRailModel.isScrollable(rail.count) else { return 0 }
+        let rowHeight = Double(SnSpace.hit)
+        let contentViewportHeight = rowHeight * FloorRailModel.railVisibleRows
+        let activePosition = rail.firstIndex(where: { $0.index == activeFloor }) ?? 0
+        return CGFloat(
+            FloorRailModel.centeredScrollOffset(
+                activePosition: activePosition,
+                count: rail.count,
+                rowHeight: rowHeight,
+                viewportHeight: contentViewportHeight
+            )
+        )
     }
 
     /// Picking a floor (a pill or the grid) collapses the active-navigation rail back to its chip.
@@ -471,7 +488,11 @@ struct FloorRail: View {
 
     private var chip: some View {
         let current = floors[activeFloor]
-        return Button { expanded = true } label: {
+        return Button {
+            scrollOffset = expectedScrollOffset()
+            lastScrollRow = nil
+            expanded = true
+        } label: {
             VStack(spacing: 1) {
                 Text(current.shortName)
                     .font(SnText.sign)
@@ -502,6 +523,7 @@ struct FloorRail: View {
     @ViewBuilder private var fullRail: some View {
         let scrollable = FloorRailModel.isScrollable(rail.count)
         let rowHeight = SnSpace.hit
+        let verticalPadding: CGFloat = 4
         let viewportHeight = rowHeight * CGFloat(FloorRailModel.railVisibleRows)
         let cues: RailScrollCues = scrollable
             ? FloorRailModel.scrollCues(
@@ -537,18 +559,19 @@ struct FloorRail: View {
                             }
                         }
                         .padding(.horizontal, 4)
+                        .padding(.vertical, verticalPadding)
                         .background(
                             GeometryReader { geo in
                                 Color.clear.preference(
                                     key: FloorRailScrollOffsetKey.self,
-                                    value: -geo.frame(in: CoordinateSpace.named("floor-rail-scroll")).minY
+                                    value: -geo.frame(in: .named("floor-rail-scroll")).minY
                                 )
                             }
                         )
                     }
-                    .coordinateSpace(name: "floor-rail-scroll")
+                    .coordinateSpace(.named("floor-rail-scroll"))
                     .scrollBounceBehavior(.basedOnSize)
-                    .frame(width: 56, height: viewportHeight)
+                    .frame(width: 56, height: viewportHeight + verticalPadding * 2)
                     .accessibilityIdentifier("floor.scroll")
                     .onPreferenceChange(FloorRailScrollOffsetKey.self) { next in
                         let clamped = max(0, next)
@@ -565,7 +588,7 @@ struct FloorRail: View {
                         }
                         lastScrollRow = row
                     }
-                    .mask(
+                    .mask {
                         VStack(spacing: 0) {
                             LinearGradient(
                                 colors: [cues.canScrollUp ? .clear : .black, .black],
@@ -581,7 +604,7 @@ struct FloorRail: View {
                             )
                             .frame(height: 18)
                         }
-                    )
+                    }
                     .overlay(alignment: .top) {
                         if cues.routeAbove || cues.countAbove > 0 {
                             OffscreenEdgeCue(
@@ -603,6 +626,8 @@ struct FloorRail: View {
                         }
                     }
                     .onAppear {
+                        scrollOffset = expectedScrollOffset()
+                        lastScrollRow = nil
                         suppressHapticsUntil = Date().addingTimeInterval(0.2)
                         if rail.contains(where: { $0.index == activeFloor }) {
                             proxy.scrollTo(activeFloor, anchor: .center)
@@ -621,6 +646,8 @@ struct FloorRail: View {
                     }
                     .onChange(of: rail.count) { _, _ in
                         guard rail.contains(where: { $0.index == activeFloor }) else { return }
+                        scrollOffset = expectedScrollOffset()
+                        lastScrollRow = nil
                         suppressHapticsUntil = Date().addingTimeInterval(0.2)
                         proxy.scrollTo(activeFloor, anchor: .center)
                     }
@@ -657,7 +684,8 @@ struct FloorRail: View {
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.top, scrollable ? 0 : 4)
+        .padding(.bottom, 4)
         .padding(.horizontal, scrollable ? 0 : 4)
         .background {
             // Swallow stray touches on rail padding/divider so gestures never pan the map underneath.
