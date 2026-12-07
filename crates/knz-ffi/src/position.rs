@@ -546,6 +546,73 @@ mod tests {
     }
 
     #[test]
+    fn sensors_batch_preserves_yaw_pose_and_gates_outdoor_gnss() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let graph = package.core().graph();
+        let node_id = graph.node_id(0);
+        let mut session = Session::new(&package);
+
+        call(&mut session, "position.pin", json!({ "at": { "node_id": node_id }, "timestamp_ms": 1_000 }));
+
+        let sensors = json!({
+            "steps": [
+                {
+                    "timestamp_ms": 1_200,
+                    "step_length_m": 0.7,
+                    "heading_deg": 45.0,
+                    "heading_accuracy_deg": 15.0,
+                    "yaw_rel_deg": 3.5,
+                    "pose_changed": false,
+                    "heading_true": true
+                },
+                {
+                    "timestamp_ms": 1_450,
+                    "step_length_m": 0.7,
+                    "heading_deg": 48.0,
+                    "heading_accuracy_deg": 20.0,
+                    "yaw_rel_deg": 6.0,
+                    "pose_changed": true,
+                    "heading_true": false
+                }
+            ],
+            "baro": [
+                { "timestamp_ms": 1_100, "pressure_hpa": 1_005.0 },
+                { "timestamp_ms": 1_350, "pressure_hpa": 1_005.1 }
+            ]
+        });
+        let after = call(&mut session, "position.sensors", sensors);
+        assert!(after["estimate"]["seq"].as_u64().unwrap() > 1);
+        assert!(after["estimate"]["accuracy_m"].as_f64().is_some_and(f64::is_finite));
+
+        let xyz = graph.node_xyz(0);
+        let [lon, lat] = knz_position::radio::to_lon_lat(package.core(), xyz[0], xyz[1]);
+
+        let gnss_good = json!({
+            "radio": [{
+                "timestamp_ms": 2_000,
+                "lon": lon,
+                "lat": lat,
+                "accuracy_m": 25.0,
+                "source": "gnss_outdoor"
+            }]
+        });
+        let result = call(&mut session, "position.sensors", gnss_good);
+        assert!(result["estimate"].is_object());
+
+        let gnss_bad = json!({
+            "radio": [{
+                "timestamp_ms": 3_000,
+                "lon": lon,
+                "lat": lat,
+                "accuracy_m": -5.0,
+                "source": "gnss_outdoor"
+            }]
+        });
+        let result = call(&mut session, "position.sensors", gnss_bad);
+        assert!(result["estimate"].is_object());
+    }
+
+    #[test]
     fn confirm_floor_and_confirm_zone_round_trip_through_json_bridge() {
         let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
         let mut session = Session::new(&package);

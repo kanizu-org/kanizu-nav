@@ -3597,6 +3597,112 @@
       "zh-Hans": "预备触觉反馈",
       "ko": "사전 알림 햅틱",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "arrivedOnFloor": {
+      "targets": ["web", "android", "ios"],
+      "params": [{ "name": "floor", "type": "string" }],
+      "symbols": { "android": "arrivedOnFloor", "ios": "arrivedOnFloor" },
+      "ja": "{floor}に到着",
+      "en": "Arrived on {floor}",
+      "zh-Hant": "已抵達{floor}",
+      "zh-Hans": "已到达{floor}",
+      "ko": "{floor}에 도착",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "fixMyLocation": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "fixMyLocation", "ios": "fixMyLocation" },
+      "ja": "現在地を修正する",
+      "en": "Fix my location",
+      "zh-Hant": "修正我的位置",
+      "zh-Hans": "修正我的位置",
+      "ko": "내 위치 수정",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "fixSheetTitle": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "fixSheetTitle", "ios": "fixSheetTitle" },
+      "ja": "現在地を修正",
+      "en": "Fix location",
+      "zh-Hant": "修正位置",
+      "zh-Hans": "修正位置",
+      "ko": "위치 수정",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "fixSheetHint": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "fixSheetHint", "ios": "fixSheetHint" },
+      "ja": "近くの出口・改札・目印をタップしてください",
+      "en": "Tap a nearby exit, gate, or landmark",
+      "zh-Hant": "請點選附近的出口、閘門或地標",
+      "zh-Hans": "请点选附近的出口、闸机或地标",
+      "ko": "근처 출구, 개찰구 또는 랜드마크를 탭하세요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "paidZone": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "paidZone", "ios": "paidZone" },
+      "ja": "改札内",
+      "en": "Inside gates",
+      "zh-Hant": "付費區",
+      "zh-Hans": "付费区",
+      "ko": "개찰구 안",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "freeZone": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "freeZone", "ios": "freeZone" },
+      "ja": "改札外",
+      "en": "Outside gates",
+      "zh-Hant": "非付費區",
+      "zh-Hans": "非付费区",
+      "ko": "개찰구 밖",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "liveSensors": {
+      "targets": ["android", "ios"],
+      "ja": "ライブセンサー",
+      "en": "Live sensors",
+      "zh-Hant": "即時感測器",
+      "zh-Hans": "实时传感器",
+      "ko": "실시간 센서",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "tripRecording": {
+      "targets": ["android", "ios"],
+      "ja": "歩行記録",
+      "en": "Trip recording",
+      "zh-Hant": "行程記錄",
+      "zh-Hans": "行程记录",
+      "ko": "여행 기록",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "tripRecordingHint": {
+      "targets": ["android", "ios"],
+      "ja": "デバッグ用の歩行データを記録します（個人情報は含まれません）",
+      "en": "Record walk data for debugging (no personal data included)",
+      "zh-Hant": "記錄步行資料供除錯使用（不包含個人資料）",
+      "zh-Hans": "记录步行数据供调试使用（不包含个人数据）",
+      "ko": "디버깅용 보행 데이터를 기록합니다 (개인 정보 미포함)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "motionPermission": {
+      "targets": ["ios"],
+      "ja": "モーションセンサーを使用して歩数とフロア検出を行います",
+      "en": "Motion sensors are used for step counting and floor detection",
+      "zh-Hant": "使用動作感測器進行步數計算和樓層偵測",
+      "zh-Hans": "使用运动传感器进行步数计算和楼层检测",
+      "ko": "동작 센서를 사용하여 걸음 수 계산 및 층 감지를 수행합니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "locationPermission": {
+      "targets": ["android", "ios"],
+      "ja": "屋外GPSは建物の出入口付近でのみ使用します",
+      "en": "Outdoor GPS is used only near building entrances",
+      "zh-Hant": "室外GPS僅在建築物入口附近使用",
+      "zh-Hans": "室外GPS仅在建筑物入口附近使用",
+      "ko": "실외 GPS는 건물 출입구 근처에서만 사용됩니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     }
   },
   "categories": {

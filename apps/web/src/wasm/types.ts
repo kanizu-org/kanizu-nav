@@ -324,6 +324,9 @@ export interface RustPositionEstimate {
   accuracy_m: number;
   heading_deg: number | null;
   fence: RustFence;
+  suggested_level_id?: string;
+  zone_ambiguous?: boolean;
+  floor_short_name?: string;
 }
 
 export interface RustRouteProgress {

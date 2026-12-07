@@ -156,6 +156,15 @@ object Str {
     val headphonesAlerts = L10n(ja = "ヘッドホン接続中：通知のみ", en = "Headphones: alerts only", zhHant = "耳機已連接：僅提醒", zhHans = "耳机已连接：仅提醒", ko = "헤드폰 연결됨: 알림만")
     val haptics = L10n(ja = "振動", en = "Haptics", zhHant = "觸覺回饋", zhHans = "触觉反馈", ko = "햅틱")
     val prepareHaptics = L10n(ja = "事前通知バイブ", en = "Prepare haptics", zhHant = "預備觸覺回饋", zhHans = "预备触觉反馈", ko = "사전 알림 햅틱")
+    val fixMyLocation = L10n(ja = "現在地を修正する", en = "Fix my location", zhHant = "修正我的位置", zhHans = "修正我的位置", ko = "내 위치 수정")
+    val fixSheetTitle = L10n(ja = "現在地を修正", en = "Fix location", zhHant = "修正位置", zhHans = "修正位置", ko = "위치 수정")
+    val fixSheetHint = L10n(ja = "近くの出口・改札・目印をタップしてください", en = "Tap a nearby exit, gate, or landmark", zhHant = "請點選附近的出口、閘門或地標", zhHans = "请点选附近的出口、闸机或地标", ko = "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
+    val paidZone = L10n(ja = "改札内", en = "Inside gates", zhHant = "付費區", zhHans = "付费区", ko = "개찰구 안")
+    val freeZone = L10n(ja = "改札外", en = "Outside gates", zhHant = "非付費區", zhHans = "非付费区", ko = "개찰구 밖")
+    val liveSensors = L10n(ja = "ライブセンサー", en = "Live sensors", zhHant = "即時感測器", zhHans = "实时传感器", ko = "실시간 센서")
+    val tripRecording = L10n(ja = "歩行記録", en = "Trip recording", zhHant = "行程記錄", zhHans = "行程记录", ko = "여행 기록")
+    val tripRecordingHint = L10n(ja = "デバッグ用の歩行データを記録します（個人情報は含まれません）", en = "Record walk data for debugging (no personal data included)", zhHant = "記錄步行資料供除錯使用（不包含個人資料）", zhHans = "记录步行数据供调试使用（不包含个人数据）", ko = "디버깅용 보행 데이터를 기록합니다 (개인 정보 미포함)")
+    val locationPermission = L10n(ja = "屋外GPSは建物の出入口付近でのみ使用します", en = "Outdoor GPS is used only near building entrances", zhHant = "室外GPS僅在建築物入口附近使用", zhHans = "室外GPS仅在建筑物入口附近使用", ko = "실외 GPS는 건물 출입구 근처에서만 사용됩니다")
 
     fun showInsideGates(count: Int): L10n = L10n(ja = "改札内の${count}件を表示", en = "Show ${count} inside the gates", zhHant = "顯示閘門內的 ${count} 個地點", zhHans = "显示闸机内的 ${count} 个地点", ko = "개찰구 안 ${count}곳 표시")
     fun showOutsideGates(count: Int): L10n = L10n(ja = "改札外の${count}件を表示", en = "Show ${count} outside the gates", zhHant = "顯示閘門外的 ${count} 個地點", zhHans = "显示闸机外的 ${count} 个地点", ko = "개찰구 밖 ${count}곳 표시")
@@ -175,6 +184,7 @@ object Str {
     fun rerouteFromFloorLabel(floor: String): L10n = L10n(ja = "${floor}から再検索", en = "Reroute from ${floor}", zhHant = "從 ${floor} 重新規劃", zhHans = "从 ${floor} 重新规划", ko = "${floor}에서 경로 재탐색")
     fun elevatorWaitPrompt(seconds: Int): L10n = L10n(ja = "エレベーター待ち ${seconds}秒", en = "Waiting for elevator (${seconds}s)", zhHant = "等候電梯已 ${seconds} 秒", zhHans = "等候电梯已 ${seconds} 秒", ko = "엘리베이터 대기 ${seconds}초")
     fun wrongStopBadge(observed: String, target: String): L10n = L10n(ja = "${observed}（途中階）· ${target}まで乗ったまま", en = "This is ${observed} · stay on for ${target}", zhHant = "目前為 ${observed}（中途樓層）· 請續搭至 ${target}", zhHans = "当前为 ${observed}（中途楼层）· 请继续乘坐至 ${target}", ko = "${observed}(중간층) · ${target}까지 계속 탑승")
+    fun arrivedOnFloor(floor: String): L10n = L10n(ja = "${floor}に到着", en = "Arrived on ${floor}", zhHant = "已抵達${floor}", zhHans = "已到达${floor}", ko = "${floor}에 도착")
 
     fun resultCount(count: Int, lang: Lang): String =
         (if (count == 1) resultCountOne(count) else resultCountOther(count)).get(lang)
@@ -346,6 +356,16 @@ object Str {
         "headphonesAlerts" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "haptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "prepareHaptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "arrivedOnFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fixMyLocation" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fixSheetTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fixSheetHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "paidZone" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "freeZone" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "liveSensors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "tripRecording" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "tripRecordingHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "locationPermission" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.restroom" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.locker" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.elevator" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
