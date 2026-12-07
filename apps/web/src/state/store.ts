@@ -509,6 +509,7 @@ export const useApp = create<AppState>((set, get) => ({
         : s.station;
     cancelPendingOffRoute();
     const wasNav = s.mode === 'nav';
+    if (wasNav) resetCueDispatcher();
     set({
       station: nextStation,
       hereNodeId: nodeId,
@@ -536,6 +537,7 @@ export const useApp = create<AppState>((set, get) => ({
     const defaultNode = s.station.nodeCoords[s.station.hereNodeId];
     cancelPendingOffRoute();
     const wasNav = s.mode === 'nav';
+    if (wasNav) resetCueDispatcher();
     set({
       hereNodeId: s.station.hereNodeId,
       baseHereNodeId: s.station.hereNodeId,
@@ -1012,6 +1014,7 @@ export const useApp = create<AppState>((set, get) => ({
   usePackage(station, bundleSlug = null) {
     cancelPendingOffRoute();
     const s = get();
+    if (s.mode === 'nav') resetCueDispatcher();
     const hydratedStation = hydrateStationLockers(station);
     const fallbackProfiles = hydratedStation.meta.source === 'synthetic' ? SYNTHETIC_STORE_PROFILES : [];
     const nextSceneVersion = s.sceneVersion + 1;

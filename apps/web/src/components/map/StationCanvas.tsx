@@ -3,6 +3,7 @@ import { toast } from 'sonner';
 import { useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
+import { resolveVoiceMode } from '../../state/cueDispatcher.ts';
 import { floorOf, useActiveRoute, useCategoryResults } from '../../state/derived.ts';
 import {
   demoWalkSpeedMps,
@@ -13,6 +14,7 @@ import {
   navState,
   nextNavNowMs,
   pointAt,
+  resetCueDispatcher,
   setRustNavState,
 } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
@@ -504,9 +506,11 @@ export function StationCanvas() {
 
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
     const initState = useApp.getState();
+    resetCueDispatcher();
     const started = knzRuntime.navStart({
       mode: 'live',
       locale: initState.lang,
+      voice: resolveVoiceMode(initState.voicePref),
       profile: initState.profile,
       demoSpeed: initState.demoSpeed,
       nowMs: nextNavNowMs(),
