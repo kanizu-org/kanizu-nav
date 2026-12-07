@@ -20,6 +20,13 @@ struct Globals {
     pin_destination: vec4<f32>,
     // rgb = route outer rim colour, w = slab thickness in metres.
     route_rim: vec4<f32>,
+    // x = walked metres of the next maneuver (< 0 for none), y = arrowhead
+    // length in metres, zw unused.
+    nav_cue: vec4<f32>,
+    // xyz = accuracy halo centre on the walking surface, w = 1-sigma radius in metres.
+    halo: vec4<f32>,
+    // rgb = accuracy halo tint, w = its opacity.
+    halo_tint: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -102,7 +109,18 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     let spacing = max(globals.route_casing.w, 0.5);
     let phase = fract((in.along - globals.params.y * globals.params.x) / spacing + edge * 0.16);
     let aa_along = clamp(fwidth(in.along) / spacing * 1.5, 0.0001, 0.25);
-    let chevron = smoothstep(0.0, aa_along, phase) * (1.0 - smoothstep(0.17, 0.17 + aa_along, phase));
+    // The next maneuver: a white arrowhead on the leg leaving it, as wide as
+    // the core at its base and pointing on along the route, so the ribbon
+    // bends on screen the way the banner's arrow does. Walked stretches and
+    // flights never carry it; the flowing chevrons stand aside where it is.
+    let arrow_len = max(globals.nav_cue.y, 0.01);
+    let t = (in.along - globals.nav_cue.x) / arrow_len;
+    let at = clamp(fwidth(in.along) / arrow_len * 1.5, 0.0001, 0.25);
+    let arrow_on = select(0.0, 1.0, globals.nav_cue.x >= 0.0 && !is_flight(in.across)) * ahead;
+    let along_arrow = arrow_on * smoothstep(-at, 0.0, t) * (1.0 - smoothstep(1.0, 1.0 + at, t));
+    let arrow_half = 0.66 * clamp(1.0 - t, 0.0, 1.0);
+    let arrow = along_arrow * (1.0 - smoothstep(arrow_half - aa, arrow_half + aa, edge));
+    let chevron = smoothstep(0.0, aa_along, phase) * (1.0 - smoothstep(0.17, 0.17 + aa_along, phase)) * (1.0 - along_arrow);
     let in_core = 1.0 - smoothstep(0.58 - aa, 0.58 + aa, edge);
     core_col = mix(core_col, vec3<f32>(1.0, 1.0, 1.0), chevron * in_core * ahead * 0.62);
 
@@ -113,6 +131,8 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     var color = mix(hairline, globals.route_casing.rgb, in_casing);
     color = mix(color, rim_col, in_rim);
     color = mix(color, core_col, in_core);
+
+    color = mix(color, vec3<f32>(1.0, 1.0, 1.0), arrow);
 
     let radius = edge - 2.0;
     let disc = 1.0 - smoothstep(0.78 - aa, 0.78 + aa, radius);
@@ -152,4 +172,41 @@ fn fs_route_offfloor(in: RouteVaryings) -> @location(0) vec4<f32> {
     let ahead = step(globals.route_done.w, in.along);
     let color = mix(globals.route_done.rgb, globals.route_color.rgb, ahead);
     return vec4<f32>(display(color), OFF_FLOOR_ALPHA * body);
+}
+
+// The traveller's accuracy halo: a soft route-tinted disc on the walking
+// surface around the raw estimate, its edge at one sigma. Six vertices from
+// `vertex_index`, no buffer; its opacity fades as confidence rises.
+struct HaloVaryings {
+    @builtin(position) clip: vec4<f32>,
+    // Position in sigmas from the centre.
+    @location(0) local: vec2<f32>,
+};
+
+// The quad reaches a little past one sigma, for the edge's anti-aliasing.
+const HALO_REACH: f32 = 1.15;
+
+@vertex
+fn vs_halo(@builtin(vertex_index) index: u32) -> HaloVaryings {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let local = corners[index] * HALO_REACH;
+    let world = globals.halo.xyz + vec3<f32>(local.x, 0.0, local.y) * globals.halo.w;
+    var out: HaloVaryings;
+    out.clip = globals.view_proj * vec4<f32>(world, 1.0);
+    out.local = local;
+    return out;
+}
+
+@fragment
+fn fs_halo(in: HaloVaryings) -> @location(0) vec4<f32> {
+    let d = length(in.local);
+    let aa = clamp(fwidth(d) * 1.25, 0.0001, 0.25);
+    // Fuller towards the rim than at the dot, with a crisper ring at one sigma.
+    let fill = (1.0 - smoothstep(1.0 - aa, 1.0 + aa, d)) * mix(0.55, 1.0, clamp(d, 0.0, 1.0));
+    let ring = 1.0 - smoothstep(0.0, 2.0 * aa + 0.02, abs(d - 1.0 + aa));
+    let alpha = globals.halo_tint.w * clamp(max(fill, ring * 1.6), 0.0, 1.0);
+    return vec4<f32>(display(globals.halo_tint.rgb), alpha);
 }

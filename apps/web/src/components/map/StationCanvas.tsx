@@ -149,7 +149,7 @@ export function StationCanvas() {
   const reducedRef = useRef(reduced);
   reducedRef.current = reduced;
   const results = useCategoryResults();
-  const prevNavCam = useRef({ follow: false, navOverview: false, viewMode: '2d' as '2d' | '3d' });
+  const prevNavCam = useRef({ follow: false, navOverview: false, viewMode: '2d' as '2d' | '3d', headingUp: false });
 
   // Attach host container, gestures, resize / DPR observer, and visibility lifecycle.
   useLayoutEffect(() => {
@@ -533,10 +533,10 @@ export function StationCanvas() {
     }
     if (initState.follow && !initState.navOverview) {
       const useHeadingAz = initState.viewMode === '3d' && initState.headingUp && navState.hasHeading && !reducedRef.current;
-      const lookAhead = useHeadingAz ? 6 : 0;
+      // Heading-up, the core's nav camera director leads the view (`Rig.shift_y`): follow the traveller itself.
       knzRuntime.flyTo({
-        east: navState.x + Math.cos(navState.heading) * lookAhead,
-        north: navState.y + Math.sin(navState.heading) * lookAhead,
+        east: navState.x,
+        north: navState.y,
         span_m: initState.viewMode === '3d' ? 62 : 50,
         ...(useHeadingAz ? { azimuth_rad: headingToCameraAzimuth(navState.heading) } : {}),
         follow: true,
@@ -651,10 +651,10 @@ export function StationCanvas() {
 
       if (s.playing && s.follow && !s.navOverview) {
         if (s.viewMode === '3d' && s.headingUp && navState.hasHeading && !isReduced) {
-          const lookAhead = 6;
+          // The core's nav camera director leads the view (`Rig.shift_y`): follow the traveller itself.
           knzRuntime.flyTo({
-            east: navState.x + Math.cos(navState.heading) * lookAhead,
-            north: navState.y + Math.sin(navState.heading) * lookAhead,
+            east: navState.x,
+            north: navState.y,
             azimuth_rad: headingToCameraAzimuth(navState.heading),
             follow: true,
           });
@@ -670,10 +670,11 @@ export function StationCanvas() {
   // Guidance re-centre / Overview exit / Heading-up toggle.
   useEffect(() => {
     const prev = prevNavCam.current;
-    prevNavCam.current = { follow, navOverview, viewMode };
+    prevNavCam.current = { follow, navOverview, viewMode, headingUp };
     if (!knzRuntime.hasSession() || mode !== 'nav' || !active || !follow || navOverview) return;
     if (!navState.active || !navState.placed || navState.easeTarget != null) return;
-    if (prev.follow && !prev.navOverview && !headingUp && prev.viewMode === viewMode) return;
+    // Turning heading-up off sends a north-up follow, which lets the core release the bearing and the lead.
+    if (prev.follow && !prev.navOverview && !headingUp && !prev.headingUp && prev.viewMode === viewMode) return;
     const s = useApp.getState();
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
     const progressLevel = levelAtProgress(active.route, navState.progress, s.viewMode, zOf);
@@ -681,10 +682,10 @@ export function StationCanvas() {
       s.setActiveLevel(progressLevel);
     }
     const useHeadingAz = s.viewMode === '3d' && headingUp && navState.hasHeading && !reduced;
-    const lookAhead = useHeadingAz ? 6 : 0;
+    // Heading-up, the core's nav camera director leads the view (`Rig.shift_y`): follow the traveller itself.
     knzRuntime.flyTo({
-      east: navState.x + Math.cos(navState.heading) * lookAhead,
-      north: navState.y + Math.sin(navState.heading) * lookAhead,
+      east: navState.x,
+      north: navState.y,
       span_m: s.viewMode === '3d' ? 62 : 50,
       ...(useHeadingAz ? { azimuth_rad: headingToCameraAzimuth(navState.heading) } : {}),
       follow: true,

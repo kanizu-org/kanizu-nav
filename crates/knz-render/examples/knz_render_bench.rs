@@ -558,7 +558,9 @@ fn plan_frames(
 /// The storey spacing held through the steady-state 3D runs.
 const STEADY_EXPLODE: f32 = 1.35;
 
-/// One frame of the continuous motion: orbit, tilt and route progress.
+/// One frame of the continuous motion: orbit, tilt and route progress, with
+/// an active trip's maneuver arrowhead 12 m ahead and the traveller's accuracy
+/// halo breathing between confident and uncertain (`PR-G4`).
 ///
 /// The explode factor is held (at [`STEADY_EXPLODE`], set once before the
 /// run): spreading the storeys is a discrete transition, not steady-state
@@ -571,6 +573,15 @@ fn animate(scene: &mut Scene, frame: usize, frames: usize) {
     scene.camera_mut().orbit(std::f32::consts::TAU / frames.max(1) as f32, 0.006 * phase.cos());
     if let Some(length) = scene.route().map(|r| r.length_m) {
         scene.set_route_progress(length * t);
+        scene.set_route_cue(Some(length * t + 12.0));
+        let at = scene.route().and_then(|r| r.points.iter().find(|p| p.dist_m >= length * t)).map(|p| p.enu);
+        let halo = at.and_then(|enu| {
+            let floor = scene.assets().floor_at(enu[2])?;
+            let accuracy_m = 3.0 + 2.5 * phase.sin();
+            let level = Some(scene.assets().floors[floor].level);
+            Some(knz_scene::PositionHalo { enu, level, radius_m: accuracy_m, alpha: knz_scene::nav_camera::halo_alpha(accuracy_m, 1) })
+        });
+        scene.set_position_halo(halo);
     }
     scene.tick(1.0 / 60.0);
 }

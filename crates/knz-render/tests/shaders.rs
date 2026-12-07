@@ -37,8 +37,8 @@ fn every_entry_point_translates_to_glsl_es_300() {
             translated += 1;
         }
     }
-    // vs_mesh, vs_prop, fs_lit, fs_depth_only; route ×4; the plan's two vertex stages and one fragment.
-    assert_eq!(translated, 11);
+    // vs_mesh, vs_prop, fs_lit, fs_depth_only; route ×4; the accuracy halo's two; the plan's two vertex stages and one fragment.
+    assert_eq!(translated, 13);
 }
 
 #[test]
@@ -85,10 +85,10 @@ fn uniform_blocks_match_the_sizes_the_renderer_writes() {
         let (handle, _) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some(block)).unwrap_or_else(|| panic!("no struct {block}"));
         layouter[handle].size
     };
-    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 272);
-    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 272);
+    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 320);
+    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 320);
     assert_eq!(size_of(knz_render::MESH_WGSL, "Draw"), 144);
-    assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 272);
+    assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 320);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Draw"), 144);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Inks"), 512);
 }

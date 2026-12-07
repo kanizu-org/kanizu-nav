@@ -602,3 +602,61 @@ fn dense_plan_overview_lod_skips_detail_segments_when_zoomed_out() {
 
     assert_eq!(close_stats.triangles - far_stats.triangles, 2000, "overview LOD drops fine detail segments: close={close_stats:?}, far={far_stats:?}");
 }
+
+#[test]
+fn the_next_maneuver_carries_a_white_arrowhead_ahead_and_none_behind() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    let route = testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_3F);
+    // A maneuver a few metres along the ribbon on the ground floor.
+    let cue_m = route.points.iter().map(|p| p.dist_m).find(|&d| d > 6.0).expect("a ground-floor stretch");
+    scene.set_route(Some(route));
+    scene.frame_route();
+    let (bare, bare_stats, _) = bench.shoot(&mut scene);
+    scene.set_route_cue(Some(cue_m));
+    let (cued, cued_stats, frame) = bench.shoot(&mut scene);
+    assert_eq!(frame.route.as_ref().unwrap().cue_along_m, cue_m);
+    assert_eq!(cued_stats.draw_calls, bare_stats.draw_calls, "the arrowhead is drawn in the ribbon's own pass");
+    // Blue ribbon turned white: the arrowhead.
+    let whitened = bare.chunks_exact(4).zip(cued.chunks_exact(4)).filter(|(a, b)| is_route_blue([a[0], a[1], a[2]]) && b[0] > 200 && b[1] > 200).count();
+    assert!(whitened > 12, "{whitened} pixels of arrowhead");
+    // Once walked past, the maneuver carries no arrowhead.
+    scene.set_route_progress(cue_m + 30.0);
+    scene.set_route_cue(None);
+    let (walked_bare, _, _) = bench.shoot(&mut scene);
+    scene.set_route_cue(Some(cue_m));
+    let (walked_cued, _, _) = bench.shoot(&mut scene);
+    assert_eq!(differing(&walked_bare, &walked_cued, 2), 0, "an arrowhead on a walked stretch");
+}
+
+#[test]
+fn an_accuracy_halo_tints_the_floor_in_one_draw_and_fades_out() {
+    use knz_scene::nav_camera::{halo_alpha, HALO_MAX_ALPHA};
+    use knz_scene::PositionHalo;
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    let floor = scene.active_floor();
+    let level = bench.assets.floors[floor].level;
+    let b = bench.assets.bounds;
+    let (east, north) = ((b.min.x + b.max.x) * 0.5, -(b.min.z + b.max.z) * 0.5);
+    let (bare, bare_stats, _) = bench.shoot(&mut scene);
+    let halo = PositionHalo { enu: [east, north, 0.0], level: Some(level), radius_m: 8.0, alpha: halo_alpha(8.0, 1) };
+    assert_eq!(halo.alpha, HALO_MAX_ALPHA);
+    scene.set_position_halo(Some(halo));
+    let (haloed, halo_stats, frame) = bench.shoot(&mut scene);
+    assert_eq!(halo_stats.draw_calls, bare_stats.draw_calls + 1, "one draw, no buffers");
+    assert!(frame.halo.is_some());
+    // Bluer: red falls further than blue, towards `#1A73E8`.
+    let blueness = |p: &[u8]| i16::from(p[2]) - i16::from(p[0]);
+    let tinted = bare.chunks_exact(4).zip(haloed.chunks_exact(4)).filter(|(a, b)| blueness(b) > blueness(a) + 6).count();
+    assert!(tinted > 500, "{tinted} pixels tinted towards the route blue");
+    // Its centre is projected where the raw estimate is.
+    let centre = frame.camera.project(frame.halo.unwrap().center);
+    let (before, after) = (pixel(&bare, centre.x as u32, centre.y as u32), pixel(&haloed, centre.x as u32, centre.y as u32));
+    assert!(blueness(&after) > blueness(&before) + 6, "the centre {before:?} → {after:?}");
+    // A confident fix fades it away entirely: no draw at all.
+    scene.set_position_halo(Some(PositionHalo { radius_m: 1.0, alpha: halo_alpha(1.0, 3), ..halo }));
+    let (confident, confident_stats, frame) = bench.shoot(&mut scene);
+    assert!(frame.halo.is_none() && confident_stats.draw_calls == bare_stats.draw_calls);
+    assert_eq!(differing(&bare, &confident, 1), 0);
+}

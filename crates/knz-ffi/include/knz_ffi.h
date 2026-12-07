@@ -355,7 +355,8 @@ typedef struct KnzPositionAnchor {
   uint8_t reserved;
   float x_pt;
   float y_pt;
-  float accuracy_radius_pt; /* radius of the accuracy disc on screen */
+  float accuracy_radius_pt; /* radius of the accuracy disc on screen; 0 during a trip, when the
+                               map draws the halo itself around the raw estimate (PR-G4) */
   float heading_screen_rad; /* radians clockwise from straight up */
   float accuracy_m;         /* 1-sigma horizontal uncertainty */
   uint32_t reserved2;
@@ -533,6 +534,13 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            hands over to the glide as it lands. Optional, default false. A core
  *                            older than this field rejects it with invalid_request (unknown field):
  *                            send it only to a core built with it; the ABI version does not change.
+ *                            While a session trip is under way ("nav.start"), the core's camera director
+ *                            shapes a followed view (PR-G4): heading-up, the traveller shows 19% of the
+ *                            free height below its centre (the lower third, the way ahead open); right
+ *                            after a lift, escalator or stair it turns the route's exit axis up; when the
+ *                            storey changes the floor settles first, then the focus pans, then the
+ *                            bearing turns. It never changes the mode, tilt or span. Send the
+ *                            traveller's own position: no look-ahead offset of your own.
  *   "map.set_obstacles"      {rects: [{x, y, w, h}]}               → view   the controls floating over the map (a
  *                            floor rail, a 2D/3D or re-centre button), in the viewport's points like the
  *                            padding, at most 8; each call replaces the last set and [] clears it. No label

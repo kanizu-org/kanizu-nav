@@ -147,10 +147,10 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
     });
     if (s.follow) {
       const useHeadingAz = s.viewMode === '3d' && s.headingUp && navState.hasHeading && !reduced;
-      const lookAhead = useHeadingAz ? 6 : 0;
+      // Heading-up, the core's nav camera director leads the view (`Rig.shift_y`): follow the traveller itself.
       knzRuntime.flyTo({
-        east: navState.x + Math.cos(navState.heading) * lookAhead,
-        north: navState.y + Math.sin(navState.heading) * lookAhead,
+        east: navState.x,
+        north: navState.y,
         ...(useHeadingAz ? { azimuth_rad: headingToCameraAzimuth(navState.heading) } : {}),
         follow: true,
       });
