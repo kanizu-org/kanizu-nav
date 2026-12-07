@@ -31,7 +31,10 @@ assert.equal(shouldShowWalkingTimes('locked'), true);
 
 assert.deepEqual(sortsFor('restroom', false), ['name']);
 assert.equal(effectiveSort('near', 'restroom', false), 'name');
-assert.deepEqual(sortsFor('locker', false), ['vacancy', 'name']);
+// Vacancy is simulated (PR-F13): only a dev build offers it. Node has no `import.meta.env`, so pass `isDev`.
+assert.deepEqual(sortsFor('locker', false, true), ['vacancy', 'name']);
+assert.deepEqual(sortsFor('locker', false, false), ['name']);
+assert.deepEqual(sortsFor('locker', true, false), ['near', 'name']);
 assert.equal(effectiveSort('near', 'locker', false), 'name');
 assert.equal(effectiveSort('near', 'restroom', true), 'near');
 
