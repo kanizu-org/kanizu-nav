@@ -353,6 +353,7 @@ fn poi_json(pkg: &LoadedPackage, poi: &Poi) -> Value {
 }
 
 /// Staffed desks by step-free walk from the origin; reachable first.
+#[inline(never)]
 fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk]) -> Value {
     // Nearest first; unreachable desks walk forever and sort last. Walking
     // seconds are never negative, so their bit patterns order like the values.
@@ -376,6 +377,7 @@ fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk]) -> Value {
         .collect()
 }
 
+#[inline(never)]
 fn recovery_json(pkg: &LoadedPackage, recovery: &EmptyRecovery) -> Value {
     let mut out = json!({ "suggested_chips": recovery.suggested_chips.iter().map(|c| c.id()).collect::<Vec<_>>() });
     if let Some((paid, count, nearest)) = recovery.other_zone {
@@ -555,6 +557,16 @@ impl<'de> Deserialize<'de> for PaidIn {
         }
         deserializer.deserialize_any(Visitor)
     }
+}
+
+/// What [`Session::search_frame`] resolves for every search call.
+struct SearchFrame {
+    pkg: Arc<LoadedPackage>,
+    level: Option<LevelIdx>,
+    walks: Option<Vec<PoiWalk>>,
+    profile: Option<Profile>,
+    /// Asked for, or implied by a step-free walking rank (ADR-05).
+    step_free_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -880,10 +892,10 @@ impl Session {
         Ok(self.finish(outcome, call))
     }
 
+    #[inline(never)]
     fn search(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let call: SearchCall = parse(payload)?;
-        let pkg = self.pkg();
-        let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
+        let SearchFrame { pkg, level, walks, profile, step_free_only } = self.search_frame(&call)?;
         let (chip, category) = match call.category.as_deref() {
             None => (None, None),
             Some(name) => match QuickChip::parse(name) {
@@ -899,18 +911,13 @@ impl Session {
             None => None,
             Some(near) => Some(Near { xyz: near.at.point(&pkg)?.0, radius_m: near.radius_m }),
         };
-        let walks = match &call.rank_by_walking {
-            None => None,
-            Some(rank) => Some(self.walks_from(&pkg, &rank.from, rank.profile, rank.prefer_indoor, rank.min_width_m)?),
-        };
-        let profile = call.rank_by_walking.as_ref().map(|r| r.profile);
         let query = SearchQuery {
             locale: call.locale.unwrap_or(Locale::Ja),
             level,
             level_scope: if call.exact_level { LevelScope::Exact } else { LevelScope::Floor },
             category,
             chip,
-            step_free_only: call.step_free_only,
+            step_free_only,
             accessible_only: call.accessible_only,
             zone,
             paid: call.paid.0,
@@ -920,7 +927,10 @@ impl Session {
             limit: call.limit.unwrap_or(50),
             ..SearchQuery::new(&call.text)
         };
-        let found = self.nav.search(&query);
+        let mut found = self.nav.search(&query);
+        if walks.is_some() {
+            self.out_of_service_last(&pkg, &mut found);
+        }
         let hits: Vec<Value> = found.iter().map(|hit| self.hit_json(&pkg, hit, profile)).collect();
         let mut out = json!({ "fence": self.fence_json(), "hits": hits });
         if found.is_empty() {
@@ -932,7 +942,37 @@ impl Session {
         Ok(out)
     }
 
+    /// What every search call starts from: the package, the floor, and the
+    /// walks `rank_by_walking` asks for.
+    #[inline(never)]
+    fn search_frame(&mut self, call: &SearchCall) -> Result<SearchFrame, ApiError> {
+        let pkg = self.pkg();
+        let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
+        let walks = match &call.rank_by_walking {
+            None => None,
+            Some(rank) => Some(self.walks_from(&pkg, &rank.from, rank.profile, rank.prefer_indoor, rank.min_width_m)?),
+        };
+        let profile = call.rank_by_walking.as_ref().map(|r| r.profile);
+        // ADR-05: ranking by step-free walks never shows a stepped place.
+        let step_free_only = call.step_free_only || profile == Some(Profile::StepFree);
+        Ok(SearchFrame { pkg, level, walks, profile, step_free_only })
+    }
+
+    /// Moves hits whose own lift, escalator or gate is out of service to
+    /// the end, keeping order otherwise. Returns how many stay in front.
+    #[inline(never)]
+    fn out_of_service_last(&self, pkg: &LoadedPackage, hits: &mut Vec<SearchHit>) -> usize {
+        let mask = self.nav.mask();
+        let (down, up): (Vec<SearchHit>, Vec<SearchHit>) =
+            hits.drain(..).partition(|h| h.walk.is_some() && knz_core::routing::walk::out_of_service(pkg, mask, pkg.pois().get(h.poi)));
+        let in_service = up.len();
+        hits.extend(up);
+        hits.extend(down);
+        in_service
+    }
+
     /// Walk to every POI from `from`, through the session's cache.
+    #[inline(never)]
     fn walks_from(
         &mut self,
         pkg: &LoadedPackage,
@@ -949,6 +989,7 @@ impl Session {
     }
 
     /// A search hit: the POI plus its score, highlight and walk.
+    #[inline(never)]
     fn hit_json(&self, pkg: &LoadedPackage, hit: &SearchHit, profile: Option<Profile>) -> Value {
         let poi = pkg.pois().get(hit.poi);
         let mut out = poi_json(pkg, poi);
@@ -978,19 +1019,14 @@ impl Session {
     }
 
     /// `search.complete`: category completions above direct place matches.
+    #[inline(never)]
     fn complete(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let call: SearchCall = parse(payload)?;
-        let pkg = self.pkg();
-        let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
-        let walks = match &call.rank_by_walking {
-            None => None,
-            Some(rank) => Some(self.walks_from(&pkg, &rank.from, rank.profile, rank.prefer_indoor, rank.min_width_m)?),
-        };
-        let profile = call.rank_by_walking.as_ref().map(|r| r.profile);
+        let SearchFrame { pkg, level, walks, profile, step_free_only } = self.search_frame(&call)?;
         let base = SearchQuery {
             locale: call.locale.unwrap_or(Locale::Ja),
             level,
-            step_free_only: call.step_free_only,
+            step_free_only,
             accessible_only: call.accessible_only,
             paid: call.paid.0,
             walks: walks.as_deref(),
@@ -1025,16 +1061,12 @@ impl Session {
 
     /// `search.nearest`: per category, POIs by real walking time and fare
     /// zone, a same-zone hero, and ADR-05-safe recovery.
+    #[inline(never)]
     fn nearest(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let call: SearchCall = parse(payload)?;
-        let pkg = self.pkg();
-        let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
+        let SearchFrame { pkg, level, walks, profile, step_free_only } = self.search_frame(&call)?;
         let rank = call.rank_by_walking.as_ref();
-        let profile = rank.map_or(Profile::Fastest, |r| r.profile);
-        let walks = match rank {
-            None => None,
-            Some(r) => Some(self.walks_from(&pkg, &r.from, r.profile, r.prefer_indoor, r.min_width_m)?),
-        };
+        let profile = profile.unwrap_or(Profile::Fastest);
         // Step-free walks with every outage lifted: told apart "blocked by an
         // outage" from "never step-free". Computed once, only when needed.
         let mut unblocked: Option<Vec<PoiWalk>> = None;
@@ -1051,27 +1083,24 @@ impl Session {
                 level_scope: if call.exact_level { LevelScope::Exact } else { LevelScope::Floor },
                 chip,
                 category,
-                step_free_only: call.step_free_only,
+                step_free_only,
                 accessible_only: call.accessible_only,
                 paid: call.paid.0,
                 walks: walks.as_deref(),
                 limit: usize::MAX,
                 ..SearchQuery::new("")
             };
-            let hits = index.search(pkg.pois(), pkg.levels(), &query);
-            // A lift that is out of service is never "nearest".
-            let (down, mut hits): (Vec<SearchHit>, Vec<SearchHit>) =
-                hits.into_iter().partition(|h| h.walk.is_some() && knz_core::routing::walk::out_of_service(&pkg, self.nav.mask(), pkg.pois().get(h.poi)));
-            hits.extend(down);
+            let mut hits = index.search(pkg.pois(), pkg.levels(), &query);
+            // A lift that is out of service is never "nearest", nor reachable.
+            let in_service = self.out_of_service_last(&pkg, &mut hits);
             let same_zone = hits.iter().filter(|h| h.walk.is_some_and(|w| w.tier == WalkTier::SameZone)).count();
             let via_gate = hits.iter().filter(|h| h.walk.is_some_and(|w| matches!(w.tier, WalkTier::OneGate | WalkTier::IslandHop))).count();
-            let reachable = hits.iter().filter(|h| h.walk.is_some_and(|w| w.reachable())).count();
-            let hero = hits
+            let reachable = hits[..in_service].iter().filter(|h| h.walk.is_some_and(|w| w.reachable())).count();
+            let hero = hits[..in_service]
                 .iter()
                 .find(|h| {
                     let poi = pkg.pois().get(h.poi);
                     h.walk.is_some_and(|w| w.reachable() && (w.tier == WalkTier::SameZone || poi.category.is_gate_boundary()))
-                        && !knz_core::routing::walk::out_of_service(&pkg, self.nav.mask(), poi)
                 })
                 .map(|h| self.hit_json(&pkg, h, Some(profile)));
 
