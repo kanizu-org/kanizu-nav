@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { isDevBuild } from '../data/aboutContent.ts';
 import { lockerFree, openState } from '../domain/format.ts';
 import type { GuidedRoute, RouteMetrics } from '../domain/guidance.ts';
 import { WALK_SPEED_MPS, type L10n, type Lang, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
@@ -383,9 +384,12 @@ export function sortPois(
   return list;
 }
 
-/** "Nearest first" needs a position; without one the list falls back to name order. */
-export function sortsFor(category: CategoryKey | null, hasPosition: boolean): SortKey[] {
-  const sorts: SortKey[] = category === 'locker' ? ['near', 'vacancy', 'name'] : ['near', 'name'];
+/**
+ * "Nearest first" needs a position; without one the list falls back to name order.
+ * Vacancy is simulated, so only a dev build sorts by it.
+ */
+export function sortsFor(category: CategoryKey | null, hasPosition: boolean, isDev: boolean = isDevBuild()): SortKey[] {
+  const sorts: SortKey[] = category === 'locker' && isDev ? ['near', 'vacancy', 'name'] : ['near', 'name'];
   return hasPosition ? sorts : sorts.filter((s) => s !== 'near');
 }
 

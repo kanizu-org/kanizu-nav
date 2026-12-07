@@ -63,6 +63,8 @@ export interface PkgPoi {
   category_name?: L10n | null;
   asset_id?: string | null;
   is_machine?: boolean;
+  /** Coin-locker bays by size from `3d/instances.json`; null when none stand in the POI's unit. */
+  locker_bays?: { small: number; medium: number; large: number } | null;
   /** Names resolved by Rust for the call's `lang` (search calls that pass one, `poi.get`). */
   display?: RustPoiDisplay;
 }

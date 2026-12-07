@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.kanizu.nav.BuildConfig
 import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
@@ -64,7 +65,10 @@ import dev.kanizu.nav.core.StripSegment
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
+import dev.kanizu.nav.state.DemoAvailability
 import dev.kanizu.nav.state.Format
+import dev.kanizu.nav.state.LockerBaysBlock
+import dev.kanizu.nav.state.LockerBaysContent
 import dev.kanizu.nav.state.MAX_SPOT_NAME_LEN
 import dev.kanizu.nav.state.MySpot
 import dev.kanizu.nav.state.MySpotStrings
@@ -591,6 +595,7 @@ fun DetailContent(
                 onClick = onToggleSave,
             )
         }
+        LockerBaysContent.block(poi)?.let { LockerBaysSection(it, lang) }
         if (savedSpot != null) {
             Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
                 SnButton(
@@ -612,6 +617,51 @@ fun DetailContent(
                 renaming = false
             },
         )
+    }
+}
+
+/** Bays by size from the package. In debug builds each row also carries simulated availability, badged as demo data. */
+@Composable
+private fun LockerBaysSection(block: LockerBaysBlock, lang: Lang) {
+    Column(
+        Modifier.padding(horizontal = SnSpace.s4).fillMaxWidth().testTag("detail.lockerBays"),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(LockerBaysContent.title.get(lang), style = SnText.headline, color = SnColor.ink, modifier = Modifier.weight(1f).semantics { heading() })
+            Text(LockerBaysContent.totalBays(block.total, lang), style = SnText.caption, color = SnColor.ink3, maxLines = 1)
+        }
+        Column(Modifier.clip(RoundedCornerShape(SnRadius.md)).background(SnColor.surfaceSunken)) {
+            block.rows.forEachIndexed { i, row ->
+                if (i > 0) HorizontalDivider(color = SnColor.hairline)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = SnSpace.s3, vertical = SnSpace.s2).testTag("detail.lockerBays.${row.size.code}"),
+                    horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Tag(row.size.code, bg = SnColor.ink, fg = SnColor.onAccent)
+                    Text(row.size.label.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (BuildConfig.DEBUG) {
+                        row.demoAvailability?.let { DemoAvailabilityTag(it, lang) }
+                    }
+                    Text(LockerBaysContent.bays(row.bays, lang), style = SnText.sign, color = SnColor.ink)
+                }
+            }
+        }
+    }
+}
+
+/** Simulated availability: never without its "Demo data" badge. */
+@Composable
+private fun DemoAvailabilityTag(availability: DemoAvailability, lang: Lang) {
+    val (bg, fg) = when (availability) {
+        DemoAvailability.Available -> SnColor.stepfreeSoft to SnColor.stepfreeInk
+        DemoAvailability.Few -> SnColor.warnSoft to SnColor.warn
+        DemoAvailability.Full -> SnColor.dangerSoft to SnColor.dangerInk
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(SnSpace.s1), verticalAlignment = Alignment.CenterVertically) {
+        Tag(LockerBaysContent.demoData.get(lang), bg = SnColor.warnSoft, fg = SnColor.warn, modifier = Modifier.testTag("detail.lockerBays.demoData"))
+        Tag(availability.label.get(lang), bg = bg, fg = fg)
     }
 }
 

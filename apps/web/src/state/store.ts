@@ -1475,7 +1475,10 @@ export const useApp = create<AppState>((set, get) => ({
     cancelPendingOffRoute();
     const s = get();
     if (s.mode === 'nav') resetCueDispatcher();
-    const hydratedStation = hydrateStationLockers(station);
+    // Simulated locker availability is a dev-build demo. The check is a build-time
+    // constant, so a release bundle carries no generator at all.
+    const devBuild = import.meta.env ? import.meta.env.DEV === true : false;
+    const hydratedStation = devBuild ? hydrateStationLockers(station, undefined, undefined, true) : station;
     const fallbackProfiles = hydratedStation.meta.source === 'synthetic' ? SYNTHETIC_STORE_PROFILES : [];
     const nextSceneVersion = s.sceneVersion + 1;
     set({
@@ -1520,12 +1523,14 @@ export const useApp = create<AppState>((set, get) => ({
         if (get().sceneVersion !== nextSceneVersion) return;
         if (profiles.length > 0) get().setStoreProfiles(profiles);
       });
-      void defaultLockerTelemetryProvider.fetchStationLockers(hydratedStation.meta.id).then((overrides) => {
-        if (get().sceneVersion !== nextSceneVersion || overrides.size === 0) return;
-        set((st) =>
-          st.sceneVersion === nextSceneVersion ? { station: hydrateStationLockers(st.station, overrides) } : st,
-        );
-      });
+      if (devBuild) {
+        void defaultLockerTelemetryProvider.fetchStationLockers(hydratedStation.meta.id).then((overrides) => {
+          if (get().sceneVersion !== nextSceneVersion || overrides.size === 0) return;
+          set((st) =>
+            st.sceneVersion === nextSceneVersion ? { station: hydrateStationLockers(st.station, overrides) } : st,
+          );
+        });
+      }
     }
   },
 }));

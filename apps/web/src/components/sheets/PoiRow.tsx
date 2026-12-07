@@ -1,5 +1,6 @@
 import { CornerUpRight } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
+import { isDevBuild } from '../../data/aboutContent.ts';
 import { matchStoreProfile, resolveHeroImageUrl } from '../../data/storePages.ts';
 import { formatMetres, formatWalk, lockerFree, openState, yen } from '../../domain/format.ts';
 import type { Poi } from '../../domain/types.ts';
@@ -45,7 +46,7 @@ export function PoiStatus({ poi }: { poi: Poi }) {
         {t('staffedCounter')} · <span className="sn-sign">{yen(poi.counter.priceYen)}</span>
       </span>
     );
-  if (poi.locker) return lockerFree(poi.locker) == null ? <span>{t('vacancy')} {t('unknown')}</span> : null;
+  if (isDevBuild() && poi.locker) return lockerFree(poi.locker) == null ? <span>{t('vacancy')} {t('unknown')}</span> : null;
   if (poi.crowd != null) return <CrowdIndicator level={poi.crowd} label={t(CROWD_LABEL[poi.crowd])} />;
   if (poi.icOnly) return <span>{t('icOnly')}</span>;
   if (poi.category === 'restroom' || poi.category === 'gate' || poi.category === 'exit' || poi.category === 'platform') return null;
@@ -110,7 +111,7 @@ export function PoiRow({
           {storeBadge ? <span className="sn-row__store-badge">{storeBadge}</span> : <PoiStatus poi={poi} />}
         </span>
         {poi.restroom && <AmenityStrip amenities={poi.restroom} />}
-        {poi.locker && <LockerStrip rows={poi.locker.rows} />}
+        {isDevBuild() && poi.locker && <LockerStrip rows={poi.locker.rows} />}
       </span>
       {/* a walking time is only ever shown from a known position */}
       {!inlineTime && hasPosition && (

@@ -2139,6 +2139,23 @@ button {
   font-size: 0.6875rem;
 }
 
+/* Simulated locker availability (dev builds only) is never shown without it. */
+.sn-demo-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  flex: none;
+  height: 18px;
+  margin-inline-end: 6px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--sn-color-warn-soft);
+  color: var(--sn-color-warn);
+  font: var(--sn-text-micro);
+  font-size: 0.6875rem;
+  white-space: nowrap;
+}
+
 /* MenuDrawer dev-only demo bundles switcher */
 .sn-demo-bundles {
   display: grid;

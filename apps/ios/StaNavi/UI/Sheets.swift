@@ -969,6 +969,9 @@ private struct DetailContent: View {
                 .accessibilityIdentifier("detail.saveSpot")
             }
             .padding(.horizontal, SnSpace.s4)
+            if let block = LockerBaysContent.block(for: poi) {
+                LockerBaysSection(block: block, lang: lang)
+            }
             if let savedSpot {
                 SnButton(MySpotStrings.rename.get(lang), .soft, small: true, expand: false) {
                     renameDraft = sanitizeSpotName(savedSpot.name)
@@ -994,6 +997,82 @@ private struct DetailContent: View {
         }
     }
 }
+
+/// Bays by size from the package. In debug builds each row also carries simulated availability, badged as demo data.
+private struct LockerBaysSection: View {
+    let block: LockerBaysBlock
+    let lang: Lang
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            HStack {
+                Text(LockerBaysContent.title.get(lang))
+                    .font(SnText.headline)
+                    .foregroundStyle(SnColor.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: SnSpace.s2)
+                Text(LockerBaysContent.totalBays(block.total, lang: lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink3)
+                    .lineLimit(1)
+            }
+            VStack(spacing: 0) {
+                ForEach(Array(block.rows.enumerated()), id: \.element.size) { index, row in
+                    if index > 0 {
+                        Divider().overlay(SnColor.hairline)
+                    }
+                    HStack(spacing: SnSpace.s2) {
+                        Tag(text: row.size.code, background: SnColor.ink, foreground: SnColor.onAccent)
+                        Text(row.size.label.get(lang))
+                            .font(SnText.callout)
+                            .foregroundStyle(SnColor.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: SnSpace.s2)
+                        #if DEBUG
+                        if let availability = row.demoAvailability {
+                            DemoAvailabilityTag(availability: availability, lang: lang)
+                        }
+                        #endif
+                        Text(LockerBaysContent.bays(row.bays, lang: lang))
+                            .font(SnText.sign)
+                            .foregroundStyle(SnColor.ink)
+                    }
+                    .padding(.horizontal, SnSpace.s3)
+                    .padding(.vertical, SnSpace.s2)
+                    // `.contain`, not `.combine`: keeps the inner `detail.lockerBays.demoData` badge queryable.
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("detail.lockerBays.\(row.size.code)")
+                }
+            }
+            .background(SnColor.surfaceSunken, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        }
+        .padding(.horizontal, SnSpace.s4)
+    }
+}
+
+#if DEBUG
+/// Simulated availability: never without its "Demo data" badge.
+private struct DemoAvailabilityTag: View {
+    let availability: DemoAvailability
+    let lang: Lang
+
+    var body: some View {
+        HStack(spacing: SnSpace.s1) {
+            Tag(text: LockerBaysContent.demoData.get(lang), background: SnColor.warnSoft, foreground: SnColor.warn)
+                .accessibilityIdentifier("detail.lockerBays.demoData")
+            Tag(text: availability.label.get(lang), background: colors.0, foreground: colors.1)
+        }
+    }
+
+    private var colors: (Color, Color) {
+        switch availability {
+        case .available: return (SnColor.stepfreeSoft, SnColor.stepfreeInk)
+        case .few: return (SnColor.warnSoft, SnColor.warn)
+        case .full: return (SnColor.dangerSoft, SnColor.dangerInk)
+        }
+    }
+}
+#endif
 
 /// 指定した場所: a spot tapped on the floor, with the two ways a route can use it and Save to My Spots.
 private struct DesignatedContent: View {

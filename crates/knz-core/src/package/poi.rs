@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::l10n::CompactL10n;
 use super::levels::{LevelIdx, Levels};
@@ -74,6 +75,48 @@ pub struct Poi {
     pub name_generic: bool,
     /// Some of the name is machine-translated (`_machine`).
     pub name_machine: bool,
+    /// Coin-locker bays placed in this locker POI's unit, counted from `3d/instances.json`.
+    pub locker_bays: Option<LockerBays>,
+}
+
+/// Coin-locker bays by size: how many `coin_locker_bay_{s,m,l}` props stand
+/// in a unit. Bays, not compartments; the package states neither
+/// compartments per bay, prices nor availability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct LockerBays {
+    pub small: u32,
+    pub medium: u32,
+    pub large: u32,
+}
+
+impl LockerBays {
+    pub fn total(&self) -> u32 {
+        self.small + self.medium + self.large
+    }
+
+    /// Bay counts per `unit_id` from `3d/instances.json`. Read as a plain
+    /// JSON tree: only `catalog_id` and `unit_id` matter here, and the scene
+    /// validates the rest. Units without a bay are left out.
+    pub fn by_unit(bytes: &[u8]) -> Result<HashMap<String, LockerBays>, String> {
+        let root: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let instances = root.get("instances").and_then(Value::as_array).ok_or("instances: expected an array")?;
+        let mut units: HashMap<String, LockerBays> = HashMap::new();
+        for instance in instances {
+            let Some(unit) = instance.get("unit_id").and_then(Value::as_str).filter(|u| !u.is_empty()) else { continue };
+            let size = instance.get("catalog_id").and_then(Value::as_str);
+            if !matches!(size, Some("coin_locker_bay_s" | "coin_locker_bay_m" | "coin_locker_bay_l")) {
+                continue;
+            }
+            let bays = units.entry(unit.to_owned()).or_default();
+            let count = match size {
+                Some("coin_locker_bay_s") => &mut bays.small,
+                Some("coin_locker_bay_m") => &mut bays.medium,
+                _ => &mut bays.large,
+            };
+            *count = count.saturating_add(1);
+        }
+        Ok(units)
+    }
 }
 
 impl Poi {
@@ -243,6 +286,7 @@ impl PoiTable {
                 entrances,
                 name_generic,
                 name_machine,
+                locker_bays: None,
             });
             let poi = table.pois.last_mut().expect("just pushed");
             poi.chip_mask = QuickChip::mask_of(poi);
@@ -284,5 +328,12 @@ impl PoiTable {
     /// True when the package defines paid fare zones beyond the unpaid concourse.
     pub fn has_zones(&self) -> bool {
         self.has_zones
+    }
+
+    /// Gives every locker POI the bays counted in its unit.
+    pub(crate) fn attach_locker_bays(&mut self, by_unit: &HashMap<String, LockerBays>) {
+        for poi in self.pois.iter_mut().filter(|p| p.category == PoiCategory::Locker) {
+            poi.locker_bays = poi.unit_id.as_ref().and_then(|unit| by_unit.get(unit)).copied();
+        }
     }
 }
