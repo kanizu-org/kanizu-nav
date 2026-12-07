@@ -400,9 +400,10 @@ private struct LayersControl: View {
                 .padding(.vertical, SnSpace.s1)
                 .padding(.horizontal, SnSpace.s2)
                 .frame(maxWidth: .infinity)
-                .background(selected ? RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous).fill(SnColor.surface) : nil)
+                .background(selected ? SnColor.surface : Color.clear, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(id)
     }
 

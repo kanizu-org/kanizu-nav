@@ -125,6 +125,7 @@ class FloorRailComposeTest {
         compose.onNodeWithTag("layers-mode-single").performClick()
         assertEquals(CutawayMode.SingleFloor, mode)
         compose.onNodeWithTag("layers-spread").assertDoesNotExist()
+        compose.onNodeWithTag("layers-popup").assertDoesNotExist()
     }
 
     @Test

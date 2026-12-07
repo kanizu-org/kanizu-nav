@@ -411,9 +411,12 @@ private fun LayersControl(
                 )
             }
             if (open) {
+                val popupOffsetY = with(androidx.compose.ui.platform.LocalDensity.current) {
+                    (SnSpace.hit + SnSpace.s1 + SnSpace.s2).roundToPx()
+                }
                 androidx.compose.ui.window.Popup(
                     alignment = Alignment.TopEnd,
-                    offset = androidx.compose.ui.unit.IntOffset(0, (SnSpace.hit + SnSpace.s1 + SnSpace.s2).value.toInt()),
+                    offset = androidx.compose.ui.unit.IntOffset(0, popupOffsetY),
                     onDismissRequest = { open = false },
                     properties = androidx.compose.ui.window.PopupProperties(focusable = true),
                 ) {
