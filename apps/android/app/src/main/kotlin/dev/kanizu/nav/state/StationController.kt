@@ -22,6 +22,8 @@ import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.RouteProgress
 import dev.kanizu.nav.core.SearchRecovery
 import dev.kanizu.nav.core.SearchResult
+import dev.kanizu.nav.guidance.CueDispatcher
+import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -219,11 +221,27 @@ data class UiState(
     val cutawayMode: CutawayMode = CutawayMode.SingleFloor,
     /** The spread "All floors" was asked for; the map draws it within [FloorRailModel.explodeMax]. */
     val explode: Float = FloorRailModel.DEFAULT_EXPLODE,
+    /** Voice guidance preference persisted across sessions. */
+    val voicePref: VoicePreference = VoicePreference.AUTO,
+    /** Master haptic feedback toggle persisted across sessions. */
+    val hapticsEnabled: Boolean = true,
+    /** Optional light tick on Prepare cues persisted across sessions. */
+    val prepareHaptics: Boolean = false,
 ) {
     val canUseCurrentLocation: Boolean get() = here != null || homePoiId != null
 }
 
 data class Toast(val id: Int, val text: L10n)
+
+/** Persistence hook for Arena 0 guidance preferences (backed by SharedPreferences in [StationViewModel]). */
+interface GuidancePrefsStore {
+    fun getVoicePref(): VoicePreference = VoicePreference.AUTO
+    fun setVoicePref(pref: VoicePreference) {}
+    fun getHapticsEnabled(): Boolean = true
+    fun setHapticsEnabled(enabled: Boolean) {}
+    fun getPrepareHaptics(): Boolean = false
+    fun setPrepareHaptics(enabled: Boolean) {}
+}
 
 /**
  * The app's state machine over one session and one map. Everything it does
@@ -238,13 +256,26 @@ data class Toast(val id: Int, val text: L10n)
 class StationController(
     private val session: JsonCaller,
     private val requestRender: () -> Unit = {},
+    private val prefs: GuidancePrefsStore = object : GuidancePrefsStore {},
+    private val onSpeak: (text: String, lang: String) -> Unit = { _, _ -> },
+    private val onCancelSpeech: () -> Unit = {},
+    private val onHaptic: (kind: String) -> Unit = {},
+    private val isHeadphonesConnected: () -> Boolean = { false },
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    private val _state = MutableStateFlow(UiState())
+    private val _state = MutableStateFlow(
+        UiState(
+            voicePref = prefs.getVoicePref(),
+            hapticsEnabled = prefs.getHapticsEnabled(),
+            prepareHaptics = prefs.getPrepareHaptics(),
+        ),
+    )
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     /** The map of this session, once it exists; calls on it are best-effort (a missing map draws nothing). */
     var map: JsonCaller? = null
+
+    private val cueDispatcher = CueDispatcher()
 
     private var clock = 0L
     private var toastId = 0
@@ -277,6 +308,7 @@ class StationController(
     // ── Loading ──────────────────────────────────────────────────────────
 
     fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
+        resetGuidance()
         val visible = pois.filter { !it.hidden }
         val home = visible.firstOrNull { it.category == "exit" } ?: visible.firstOrNull()
         val summary = runCatching { decode<CategoriesResult>(session.call("search.categories", "")) }.getOrNull()
@@ -293,6 +325,9 @@ class StationController(
             walkSpeed = state.value.walkSpeed,
             cutawayMode = state.value.cutawayMode,
             explode = state.value.explode,
+            voicePref = state.value.voicePref,
+            hapticsEnabled = state.value.hapticsEnabled,
+            prepareHaptics = state.value.prepareHaptics,
         )
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if (state.value.cutawayMode != CutawayMode.SingleFloor) mapCall("map.set_cutaway_mode", buildJsonObject { put("mode", state.value.cutawayMode.wire) })
@@ -317,7 +352,39 @@ class StationController(
                 val cur = s.phase as? Phase.Navigating ?: return@update s
                 s.copy(phase = cur.copy(nav = nextNav))
             }
+            dispatchCues(nextNav)
         }
+    }
+
+    fun setVoicePref(pref: VoicePreference) {
+        prefs.setVoicePref(pref)
+        _state.update { it.copy(voicePref = pref) }
+        if (pref == VoicePreference.OFF) {
+            onCancelSpeech()
+        }
+        if (state.value.phase !is Phase.Navigating) return
+        val res = navCall("nav.set_options", buildJsonObject {
+            put("voice", effectiveVoiceMode())
+            put("now_ms", timestamp())
+        })
+        res?.nav?.let { nextNav ->
+            liveNav = nextNav
+            _state.update { s ->
+                val cur = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = cur.copy(nav = nextNav))
+            }
+            dispatchCues(nextNav)
+        }
+    }
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        prefs.setHapticsEnabled(enabled)
+        _state.update { it.copy(hapticsEnabled = enabled) }
+    }
+
+    fun setPrepareHaptics(enabled: Boolean) {
+        prefs.setPrepareHaptics(enabled)
+        _state.update { it.copy(prepareHaptics = enabled) }
     }
 
     // ── Browse, search, detail ───────────────────────────────────────────
@@ -747,6 +814,9 @@ class StationController(
         if (phase.sameEndpoints) return
         // A refused step-free request ends the active route: the map shows no ribbon, never a stepped one.
         val active = plan(phase.origin, phase.destination, profile, phase.preferIndoor, guidance = true)
+        if (active?.outcome == "step_free_blocked_by_outage") {
+            pulseStepFreeBlocked()
+        }
         if (active != null && (!active.isRoute || active.guidance != null)) {
             _state.update { s -> s.copy(phase = phase.copy(options = phase.options + (profile to active))) }
         } else {
@@ -926,6 +996,7 @@ class StationController(
         val phase = s.phase as? Phase.Preview ?: return
         if (phase.sameEndpoints) return
         val plan = phase.selected?.takeIf { it.isRoute && it.guidance != null } ?: return
+        resetGuidance()
         val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = s.autoWalk, speed = s.walkSpeed)
         followedLevel = null
         hudPublishAccumS = 0.0
@@ -937,6 +1008,7 @@ class StationController(
         val started = navCall("nav.start", buildJsonObject {
             put("mode", "live")
             put("locale", s.lang.code)
+            put("voice", effectiveVoiceMode())
             put("profile", phase.profile.wire)
             put("prefer_indoor", phase.preferIndoor)
             put("demo_speed", s.walkSpeed.toDouble())
@@ -956,6 +1028,7 @@ class StationController(
                 ),
             )
         }
+        dispatchCues(liveNav)
         setMode(threeD = true)
         syncMarkers()
         scrub(0.0, forcePublish = true)
@@ -966,6 +1039,7 @@ class StationController(
                     val cur = st.phase as? Phase.Navigating ?: return@update st
                     st.copy(phase = cur.copy(nav = paused))
                 }
+                dispatchCues(paused)
             }
         }
     }
@@ -987,12 +1061,16 @@ class StationController(
                 navTickAccumS = 0.0
                 val ticked = navCall("nav.tick", buildJsonObject { put("now_ms", timestamp()) })
                 val nextNav = ticked?.nav
-                if (nextNav != null && navChangedSignificantly(liveNav, nextNav)) {
+                if (nextNav != null) {
+                    val significant = navChangedSignificantly(liveNav, nextNav)
                     liveNav = nextNav
-                    _state.update { s ->
-                        val cur = s.phase as? Phase.Navigating ?: return@update s
-                        s.copy(phase = cur.copy(nav = nextNav))
+                    if (significant) {
+                        _state.update { s ->
+                            val cur = s.phase as? Phase.Navigating ?: return@update s
+                            s.copy(phase = cur.copy(nav = nextNav))
+                        }
                     }
+                    dispatchCues(nextNav)
                 }
             }
             return
@@ -1015,10 +1093,12 @@ class StationController(
         liveWalk = walk
         hudPublishAccumS = 0.0
         if (replay) {
+            resetGuidance()
             val s = state.value
             val started = navCall("nav.start", buildJsonObject {
                 put("mode", "live")
                 put("locale", s.lang.code)
+                put("voice", effectiveVoiceMode())
                 put("profile", phase.profile.wire)
                 put("prefer_indoor", phase.preferIndoor)
                 put("demo_speed", s.walkSpeed.toDouble())
@@ -1029,10 +1109,12 @@ class StationController(
                 val cur = st.phase as? Phase.Navigating ?: return@update st
                 st.copy(phase = cur.copy(walk = walk, nav = liveNav, following = cur.following || replay))
             }
+            dispatchCues(started?.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = null
             scrub(0.0, forcePublish = true)
         } else {
+            if (!playing) onCancelSpeech()
             val res = if (playing) {
                 if (liveNav?.phase?.isPaused == true) navCall("nav.resume", buildJsonObject { put("now_ms", timestamp()) }) else null
             } else {
@@ -1048,6 +1130,7 @@ class StationController(
                     phase = cur.copy(walk = walk, progress = liveProgress ?: cur.progress, nav = liveNav ?: cur.nav),
                 )
             }
+            dispatchCues(res?.nav)
         }
     }
 
@@ -1070,6 +1153,7 @@ class StationController(
             val cur = s.phase as? Phase.Navigating ?: return@update s
             s.copy(phase = cur.copy(walk = nextWalk, nav = liveNav ?: cur.nav))
         }
+        dispatchCues(res?.nav)
     }
 
     fun setAutoWalk(auto: Boolean) = _state.update { it.copy(autoWalk = auto) }
@@ -1099,6 +1183,7 @@ class StationController(
         val steppedWalk = curWalk.copy(progressM = nextNav.progressM.coerceIn(0.0, curWalk.totalM), playing = false)
         liveWalk = steppedWalk
         hudPublishAccumS = 0.0
+        dispatchCues(nextNav)
         scrub(steppedWalk.progressM, forcePublish = true)
     }
 
@@ -1128,6 +1213,7 @@ class StationController(
                 val cur = s.phase as? Phase.Navigating ?: return@update s
                 s.copy(phase = cur.copy(nav = nextNav))
             }
+            dispatchCues(nextNav)
         }
     }
 
@@ -1143,6 +1229,7 @@ class StationController(
             val cur = s.phase as? Phase.Navigating ?: return@update s
             s.copy(phase = cur.copy(walk = doneWalk ?: cur.walk, nav = nextNav))
         }
+        dispatchCues(nextNav)
     }
 
     /**
@@ -1159,12 +1246,17 @@ class StationController(
         }) ?: return
         val outcome = res.outcome
         if (outcome != null && outcome != "route") {
+            val hadStepFreeHaptic = res.nav?.cues?.any { it.haptic == "step_free_blocked" } == true
             res.nav?.let { nextNav ->
                 liveNav = nextNav
                 _state.update { s ->
                     val cur = s.phase as? Phase.Navigating ?: return@update s
                     s.copy(phase = cur.copy(nav = nextNav))
                 }
+                dispatchCues(nextNav)
+            }
+            if (outcome == "step_free_blocked_by_outage" && !hadStepFreeHaptic) {
+                pulseStepFreeBlocked()
             }
             toast(if (outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
             return
@@ -1221,6 +1313,10 @@ class StationController(
 
         when {
             plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" -> {
+                resetGuidance()
+                if (plan.outcome == "step_free_blocked_by_outage") {
+                    pulseStepFreeBlocked()
+                }
                 // Rust's `finish()` already ended the active trip and cleared `guided`/`route`/`trip`.
                 // Exit navigation cleanly so no dead `nav.*` calls remain, and surface the honest refusal in Preview.
                 val finalHere = liveHere ?: state.value.here
@@ -1312,6 +1408,7 @@ class StationController(
                 ),
             )
         }
+        dispatchCues(nextNav)
     }
 
     /** 全体 / 進行方向: the whole route, or back to following the traveller heading-up. */
@@ -1343,6 +1440,7 @@ class StationController(
 
     fun endNav() {
         if (state.value.phase !is Phase.Navigating) return
+        resetGuidance()
         val finalHere = liveHere ?: state.value.here
         if (liveNav != null) {
             navCall("nav.end", buildJsonObject { put("now_ms", timestamp()) })
@@ -1420,7 +1518,42 @@ class StationController(
                 )
             }
         }
+        dispatchCues(result.nav)
         follow()
+    }
+
+    private fun effectiveVoiceMode(): String =
+        CueDispatcher.resolveVoiceMode(state.value.voicePref, isHeadphonesConnected())
+
+    private fun resetGuidance() {
+        cueDispatcher.reset()
+        onCancelSpeech()
+    }
+
+    private fun pulseStepFreeBlocked() {
+        if (state.value.hapticsEnabled) {
+            onHaptic("step_free_blocked")
+        }
+    }
+
+    private fun dispatchCues(nav: NavState?) {
+        if (nav == null || nav.cues.isEmpty()) return
+        val s = state.value
+        val actions = cueDispatcher.dispatch(
+            cues = nav.cues,
+            progressM = nav.progressM,
+            voicePref = s.voicePref,
+            isHeadphones = isHeadphonesConnected(),
+            prepareTick = s.prepareHaptics,
+        )
+        for (action in actions) {
+            if (action.haptic != null && s.hapticsEnabled) {
+                onHaptic(action.haptic)
+            }
+            if (action.speak) {
+                onSpeak(action.text, action.lang)
+            }
+        }
     }
 
     /** Heading-up camera: centre on the traveller with the way ahead pointing up, on the traveller's storey. */

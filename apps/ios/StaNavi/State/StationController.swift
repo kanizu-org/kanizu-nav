@@ -231,6 +231,12 @@ struct UiState: Equatable {
     var cutawayMode: CutawayMode = .singleFloor
     /// The spread "All floors" was asked for; the map draws it within `FloorRailModel.explodeMax`.
     var explode = FloorRailModel.defaultExplode
+    /// Voice guidance preference persisted in `UserDefaults`.
+    var voicePref: VoicePreference = .auto
+    /// Master haptic feedback toggle persisted in `UserDefaults`.
+    var hapticsEnabled = true
+    /// Optional light tick on Prepare cues persisted in `UserDefaults`.
+    var prepareHaptics = false
 
     var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
 }
@@ -260,6 +266,12 @@ final class StationController {
     private let session: JSONCaller
     private let requestRender: () -> Void
     private let now: () -> Int64
+    private let defaults: UserDefaults
+    private let onSpeak: (String, String) -> Void
+    private let onCancelSpeech: () -> Void
+    private let onHaptic: (String) -> Void
+    private let isHeadphonesConnected: () -> Bool
+    private let cueDispatcher = CueDispatcher()
     @ObservationIgnored private var clock: Int64 = 0
     @ObservationIgnored private var toastId = 0
     @ObservationIgnored private var followedLevel: String?
@@ -288,11 +300,42 @@ final class StationController {
     static let markerNext = 2
     static let markerBack = 3
 
-    init(session: JSONCaller, requestRender: @escaping () -> Void = {}, now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
+    private static let keyVoicePref = "knz.voicePref"
+    private static let keyHapticsEnabled = "knz.hapticsEnabled"
+    private static let keyPrepareHaptics = "knz.prepareHaptics"
+
+    init(
+        session: JSONCaller,
+        requestRender: @escaping () -> Void = {},
+        now: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        defaults: UserDefaults = .standard,
+        onSpeak: @escaping (String, String) -> Void = { _, _ in },
+        onCancelSpeech: @escaping () -> Void = {},
+        onHaptic: @escaping (String) -> Void = { _ in },
+        isHeadphonesConnected: @escaping () -> Bool = { false }
+    ) {
         self.session = session
         self.requestRender = requestRender
         self.now = now
+        self.defaults = defaults
+        self.onSpeak = onSpeak
+        self.onCancelSpeech = onCancelSpeech
+        self.onHaptic = onHaptic
+        self.isHeadphonesConnected = isHeadphonesConnected
+
+        if let raw = defaults.string(forKey: Self.keyVoicePref),
+           let saved = VoicePreference(rawValue: raw) {
+            state.voicePref = saved
+        }
+        if defaults.object(forKey: Self.keyHapticsEnabled) != nil {
+            state.hapticsEnabled = defaults.bool(forKey: Self.keyHapticsEnabled)
+        }
+        if defaults.object(forKey: Self.keyPrepareHaptics) != nil {
+            state.prepareHaptics = defaults.bool(forKey: Self.keyPrepareHaptics)
+        }
     }
+
+    var isHeadphonesConnectedNow: Bool { isHeadphonesConnected() }
 
     /// Timestamps for positioning inputs: the wall clock, but never going backwards.
     private func timestamp() -> Int64 {
@@ -303,6 +346,7 @@ final class StationController {
     // MARK: Loading
 
     func load(info: PackageInfo, pois: [Poi], lang: Lang) {
+        resetGuidance()
         let visible = pois.filter { !$0.hidden }
         let home = visible.first { $0.category == "exit" } ?? visible.first
         let summary = try? KnzJSON.decode(CategoriesResult.self, session.call("search.categories", ""))
@@ -319,6 +363,9 @@ final class StationController {
         next.walkSpeed = state.walkSpeed
         next.cutawayMode = state.cutawayMode
         next.explode = state.explode
+        next.voicePref = state.voicePref
+        next.hapticsEnabled = state.hapticsEnabled
+        next.prepareHaptics = state.prepareHaptics
         state = next
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if next.cutawayMode != .singleFloor { mapCall("map.set_cutaway_mode", ["mode": next.cutawayMode.rawValue]) }
@@ -340,7 +387,36 @@ final class StationController {
                 nav.nav = nextNav
                 state.phase = .navigating(nav)
             }
+            dispatchCues(from: nextNav)
         }
+    }
+
+    func setVoicePref(_ pref: VoicePreference) {
+        state.voicePref = pref
+        defaults.set(pref.rawValue, forKey: Self.keyVoicePref)
+        if pref == .off {
+            onCancelSpeech()
+        }
+        guard state.phase.navigation != nil else { return }
+        if let res = navCall("nav.set_options", ["voice": effectiveVoiceMode(), "now_ms": timestamp()]),
+           let nextNav = res.nav {
+            liveNav = nextNav
+            if var nav = state.phase.navigation {
+                nav.nav = nextNav
+                state.phase = .navigating(nav)
+            }
+            dispatchCues(from: nextNav)
+        }
+    }
+
+    func setHapticsEnabled(_ enabled: Bool) {
+        state.hapticsEnabled = enabled
+        defaults.set(enabled, forKey: Self.keyHapticsEnabled)
+    }
+
+    func setPrepareHaptics(_ enabled: Bool) {
+        state.prepareHaptics = enabled
+        defaults.set(enabled, forKey: Self.keyPrepareHaptics)
     }
 
     // MARK: Browse, search, detail
@@ -766,6 +842,9 @@ final class StationController {
         guard var preview = state.phase.preview, !preview.sameEndpoints else { return }
         // A refused step-free request ends the active route: the map shows no ribbon, never a stepped one.
         let active = plan(from: preview.origin, to: preview.destination, profile: profile, preferIndoor: preview.preferIndoor, guidance: true)
+        if active?.outcome == "step_free_blocked_by_outage" {
+            pulseStepFreeBlocked()
+        }
         if let active, !active.isRoute || active.guidance != nil {
             preview.options[profile] = active
             state.phase = .preview(preview)
@@ -930,6 +1009,7 @@ final class StationController {
               !preview.sameEndpoints,
               let plan = preview.selected, plan.isRoute,
               let guidance = plan.guidance else { return }
+        resetGuidance()
         let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: s.autoWalk, speed: s.walkSpeed)
         followedLevel = nil
         hudPublishAccumS = 0
@@ -941,6 +1021,7 @@ final class StationController {
         let started = navCall("nav.start", [
             "mode": "live",
             "locale": s.lang.code,
+            "voice": effectiveVoiceMode(),
             "profile": preview.profile.rawValue,
             "prefer_indoor": preview.preferIndoor,
             "demo_speed": s.walkSpeed,
@@ -958,6 +1039,7 @@ final class StationController {
                 preferIndoor: preview.preferIndoor
             )
         )
+        dispatchCues(from: liveNav)
         setMode(threeD: true)
         syncMarkers()
         scrub(to: 0, forcePublish: true)
@@ -968,6 +1050,7 @@ final class StationController {
                     nav.nav = paused
                     state.phase = .navigating(nav)
                 }
+                dispatchCues(from: paused)
             }
         }
     }
@@ -984,13 +1067,14 @@ final class StationController {
             navTickAccumS += max(0, dt)
             if navTickAccumS >= StationController.navTickIntervalS {
                 navTickAccumS = 0
-                if let nextNav = navCall("nav.tick", ["now_ms": timestamp()])?.nav,
-                   navChangedSignificantly(liveNav, nextNav) {
+                if let nextNav = navCall("nav.tick", ["now_ms": timestamp()])?.nav {
+                    let significant = navChangedSignificantly(liveNav, nextNav)
                     liveNav = nextNav
-                    if var nav = state.phase.navigation {
+                    if significant, var nav = state.phase.navigation {
                         nav.nav = nextNav
                         state.phase = .navigating(nav)
                     }
+                    dispatchCues(from: nextNav)
                 }
             }
             return
@@ -1019,9 +1103,11 @@ final class StationController {
         liveWalk = nextWalk
         hudPublishAccumS = 0
         if replay {
+            resetGuidance()
             let started = navCall("nav.start", [
                 "mode": "live",
                 "locale": state.lang.code,
+                "voice": effectiveVoiceMode(),
                 "profile": navigation.profile.rawValue,
                 "prefer_indoor": navigation.preferIndoor,
                 "demo_speed": state.walkSpeed,
@@ -1032,17 +1118,22 @@ final class StationController {
             navigation.nav = liveNav
             navigation.following = navigation.following || replay
             state.phase = .navigating(navigation)
+            dispatchCues(from: started?.nav)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = nil
             scrub(to: 0, forcePublish: true)
         } else {
+            if !playing { onCancelSpeech() }
+            var updatedNav: NavState?
             if playing {
                 if liveNav?.phase.isPaused == true, let resumed = navCall("nav.resume", ["now_ms": timestamp()])?.nav {
                     liveNav = resumed
+                    updatedNav = resumed
                 }
             } else if liveNav != nil && liveNav?.phase.isPaused != true && liveNav?.phase.isArrived != true {
                 if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
                     liveNav = paused
+                    updatedNav = paused
                 }
             }
             var s = state
@@ -1052,6 +1143,7 @@ final class StationController {
             if let n = liveNav { navigation.nav = n }
             s.phase = .navigating(navigation)
             state = s
+            dispatchCues(from: updatedNav)
         }
     }
 
@@ -1065,12 +1157,14 @@ final class StationController {
         guard var navigation = state.phase.navigation else { return }
         let nextWalk = (liveWalk ?? navigation.walk).withSpeed(clamped)
         liveWalk = nextWalk
-        if let updated = navCall("nav.set_options", ["demo_speed": clamped, "now_ms": timestamp()])?.nav {
+        let updated = navCall("nav.set_options", ["demo_speed": clamped, "now_ms": timestamp()])?.nav
+        if let updated {
             liveNav = updated
         }
         navigation.walk = nextWalk
         if let n = liveNav { navigation.nav = n }
         state.phase = .navigating(navigation)
+        dispatchCues(from: updated)
     }
 
     func setAutoWalk(_ auto: Bool) {
@@ -1102,6 +1196,7 @@ final class StationController {
         steppedWalk.playing = false
         liveWalk = steppedWalk
         hudPublishAccumS = 0
+        dispatchCues(from: nextNav)
         scrub(to: steppedWalk.progressM, forcePublish: true)
     }
 
@@ -1128,6 +1223,7 @@ final class StationController {
             nav.nav = nextNav
             state.phase = .navigating(nav)
         }
+        dispatchCues(from: nextNav)
     }
 
     func confirmArrival() {
@@ -1142,6 +1238,7 @@ final class StationController {
         navigation.walk = doneWalk
         navigation.nav = nextNav
         state.phase = .navigating(navigation)
+        dispatchCues(from: nextNav)
     }
 
     /// Switches route profile or `preferIndoor` mid-trip via `nav.set_options`.
@@ -1154,12 +1251,17 @@ final class StationController {
         if let preferIndoor { payload["prefer_indoor"] = preferIndoor }
         guard let res = navCall("nav.set_options", payload) else { return }
         if let outcome = res.outcome, outcome != "route" {
+            let hadStepFreeHaptic = res.nav?.cues.contains(where: { $0.haptic == "step_free_blocked" }) == true
             if let nextNav = res.nav {
                 liveNav = nextNav
                 if var cur = state.phase.navigation {
                     cur.nav = nextNav
                     state.phase = .navigating(cur)
                 }
+                dispatchCues(from: nextNav)
+            }
+            if outcome == "step_free_blocked_by_outage" && !hadStepFreeHaptic {
+                pulseStepFreeBlocked()
             }
             toast(outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
             return
@@ -1205,6 +1307,10 @@ final class StationController {
               let plan = try? KnzJSON.decode(RoutePlan.self, raw) else { return }
 
         if plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" {
+            resetGuidance()
+            if plan.outcome == "step_free_blocked_by_outage" {
+                pulseStepFreeBlocked()
+            }
             // Rust's `finish()` already ended the active trip and cleared `guided`/`route`/`trip`.
             // Exit navigation cleanly so no dead `nav.*` calls remain, and surface the honest refusal in Preview.
             let finalHere = liveHere ?? state.here
@@ -1291,6 +1397,7 @@ final class StationController {
         if let n = res.nav { cur.nav = n }
         s.phase = .navigating(cur)
         state = s
+        dispatchCues(from: res.nav)
     }
 
     /// 全体 / 進行方向: the whole route, or back to following the traveller heading-up.
@@ -1317,6 +1424,7 @@ final class StationController {
     /// Ends the trip and goes back to the 2D station view, north up.
     func endNav() {
         guard state.phase.navigation != nil else { return }
+        resetGuidance()
         let finalHere = liveHere ?? state.here
         if liveNav != nil {
             _ = navCall("nav.end", ["now_ms": timestamp()])
@@ -1388,7 +1496,43 @@ final class StationController {
             }
             state = s
         }
+        dispatchCues(from: result.nav)
         follow()
+    }
+
+    private func effectiveVoiceMode() -> String {
+        CueDispatcher.resolveVoiceMode(pref: state.voicePref, isHeadphones: isHeadphonesConnected())
+    }
+
+    private func resetGuidance() {
+        cueDispatcher.reset()
+        onCancelSpeech()
+    }
+
+    private func pulseStepFreeBlocked() {
+        if state.hapticsEnabled {
+            onHaptic("step_free_blocked")
+        }
+    }
+
+    private func dispatchCues(from nav: NavState?) {
+        guard let nav, !nav.cues.isEmpty else { return }
+        let s = state
+        let actions = cueDispatcher.dispatch(
+            cues: nav.cues,
+            progressM: nav.progressM,
+            voicePref: s.voicePref,
+            isHeadphones: isHeadphonesConnected(),
+            prepareTick: s.prepareHaptics
+        )
+        for action in actions {
+            if let haptic = action.haptic, s.hapticsEnabled {
+                onHaptic(haptic)
+            }
+            if action.speak {
+                onSpeak(action.text, action.lang)
+            }
+        }
     }
 
     /// Heading-up camera: centre on the traveller with the way ahead pointing up, on the traveller's storey.

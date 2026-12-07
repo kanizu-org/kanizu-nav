@@ -1208,4 +1208,85 @@ final class StationControllerTests: XCTestCase {
         controller.setPlaying(true)
         XCTAssertEqual(session.last("nav.start")?.string("locale"), "ko")
     }
+
+    func testWiredCueDispatchPrepareVsRouteUpdatedCancelAndOutageHaptic() throws {
+        let suiteName = "StationControllerTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let wiredSession = FakeSession()
+        var spoken: [(String, String)] = []
+        var haptics: [String] = []
+        var cancels = 0
+
+        let wired = StationController(
+            session: wiredSession,
+            requestRender: {},
+            now: { [unowned self] in self.clock },
+            defaults: defaults,
+            onSpeak: { text, lang in spoken.append((text, lang)) },
+            onCancelSpeech: { cancels += 1 },
+            onHaptic: { kind in haptics.append(kind) },
+            isHeadphonesConnected: { true }
+        )
+        wired.map = FakeMap()
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        wired.load(info: info, pois: pois, lang: .en)
+        XCTAssertEqual(cancels, 1, "load resets guidance and cancels speech")
+
+        // Preferences persist to UserDefaults and reload cleanly.
+        wired.setVoicePref(.full)
+        wired.setPrepareHaptics(true)
+        wired.setHapticsEnabled(true)
+        XCTAssertEqual(defaults.string(forKey: "knz.voicePref"), "full")
+        XCTAssertTrue(defaults.bool(forKey: "knz.prepareHaptics"))
+        XCTAssertTrue(defaults.bool(forKey: "knz.hapticsEnabled"))
+
+        let reloaded = StationController(session: FakeSession(), defaults: defaults)
+        XCTAssertEqual(reloaded.state.voicePref, .full)
+        XCTAssertTrue(reloaded.state.prepareHaptics)
+        XCTAssertTrue(reloaded.state.hapticsEnabled)
+
+        // Dispatch Prepare (haptic=nil in Rust -> tick when prepareHaptics=true) + RouteUpdated (always tick).
+        wiredSession.navStateOverrideJSON = """
+        {"seq":1,"fence":{"package_generation":1,"overlay_revision":0},"mode":"live",
+         "phase":{"kind":"guiding","maneuver":1,"stage":"prepare"},"confidence":"high",
+         "banner":{"glyph":"turn_right","countdown_m":20,"approximate":false,"primary":{"text":"Turn right","lang":"en"},"tone":"route","anchors":[]},
+         "hud":{"remaining_m":50.0,"remaining_s":40.0,"progress":0.2,"floor_changes_left":0,"strip":[],"strip_at":0.2},
+         "cues":[
+           {"cue_seq":10,"kind":"prepare","spoken":{"text":"Prepare turn","lang":"en"},"voice_level":"full","timestamp_ms":1000},
+           {"cue_seq":11,"kind":"route_updated","haptic":"tick","spoken":{"text":"Route updated","lang":"en"},"voice_level":"alerts","timestamp_ms":1001}
+         ],
+         "step_index":1,"step_count":4,"progress_m":10.0,"locale":"en","voice":"full"}
+        """
+        let wiredCafe = try XCTUnwrap(wired.state.pois.first { $0.poiId == "poi-cafe" })
+        wired.directions(to: wiredCafe)
+        wired.startNav()
+
+        XCTAssertEqual(spoken.map(\.0), ["Prepare turn", "Route updated"])
+        XCTAssertEqual(spoken.map(\.1), ["en", "en"])
+        XCTAssertEqual(haptics, ["tick", "tick"])
+
+        // Pause cancels speech.
+        let cancelsBeforePause = cancels
+        wired.setPlaying(false)
+        XCTAssertGreaterThan(cancels, cancelsBeforePause)
+
+        // Switching voicePref to .off cancels speech.
+        let cancelsBeforeOff = cancels
+        wired.setVoicePref(.off)
+        XCTAssertGreaterThan(cancels, cancelsBeforeOff)
+
+        // StepFree outage refusal fires distinct step_free_blocked haptic.
+        wiredSession.stepFreeRefused = true
+        haptics.removeAll()
+        wired.setNavOptions(profile: .stepFree)
+        XCTAssertTrue(haptics.contains("step_free_blocked"))
+
+        // Ending navigation resets dispatcher and cancels speech.
+        let cancelsBeforeEnd = cancels
+        wired.endNav()
+        XCTAssertGreaterThan(cancels, cancelsBeforeEnd)
+    }
 }

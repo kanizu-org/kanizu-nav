@@ -27,11 +27,15 @@ class MapSurfaceView(
     private val host: MapHost,
     private val onTap: (xPt: Float, yPt: Float) -> Unit,
     private val onUserGesture: () -> Unit,
+    private val onPointerDownChanged: (Boolean) -> Unit = {},
 ) : SurfaceView(context) {
     private val density = resources.displayMetrics.density
     private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
 
     private enum class TwoFinger { Undecided, Transform, Tilt }
+
+    var isPointerDown = false
+        private set
 
     private var downX = 0f
     private var downY = 0f
@@ -57,10 +61,22 @@ class MapSurfaceView(
         contentDescription = "駅構内マップ / Station map"
     }
 
+    override fun onDetachedFromWindow() {
+        if (isPointerDown) {
+            isPointerDown = false
+            onPointerDownChanged(false)
+        }
+        super.onDetachedFromWindow()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (!isPointerDown) {
+                    isPointerDown = true
+                    onPointerDownChanged(true)
+                }
                 downX = e.x
                 downY = e.y
                 downTime = e.eventTime
@@ -76,8 +92,12 @@ class MapSurfaceView(
                 beginTwoFinger(e, lifting)
             }
             MotionEvent.ACTION_MOVE -> if (e.pointerCount == 1) drag(e) else twoFinger(e)
-            MotionEvent.ACTION_UP -> {
-                if (!moved && !multi && e.eventTime - downTime < TAP_TIMEOUT_MS) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (isPointerDown) {
+                    isPointerDown = false
+                    onPointerDownChanged(false)
+                }
+                if (e.actionMasked == MotionEvent.ACTION_UP && !moved && !multi && e.eventTime - downTime < TAP_TIMEOUT_MS) {
                     onTap(e.x / density, e.y / density)
                 }
             }

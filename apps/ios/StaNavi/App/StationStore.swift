@@ -25,6 +25,8 @@ final class StationStore {
     @ObservationIgnored private var themeScheme = "light"
     @ObservationIgnored private var loaded: Loaded?
     private let loads = LatestLoad<Loaded>()
+    private let guidanceHaptics = GuidanceHaptics()
+    private let guidanceSpeaker = GuidanceSpeaker()
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
 
     /// One package's native set, before and after it is installed.
@@ -65,6 +67,7 @@ final class StationStore {
             if let loaded = self?.loaded, loaded.map === failed { VerifiedPackages.forget(loaded.url) }
         }
         mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
+        mapHost.onPointerDownChanged = { [weak self] down in self?.guidanceHaptics.fingerDown = down }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let entries = await Self.listPackages(removingStaleTemporaries: true)
@@ -126,13 +129,29 @@ final class StationStore {
     }
 
     private func install(_ next: Loaded) {
+        guidanceSpeaker.cancel()
         let old = loaded
         loaded = next
         // The old map is detached and freed by the host before anything else of the old set goes.
         mapHost.setMap(next.map)
         old?.session.close()
         old?.package.close()
-        let controller = StationController(session: next.session, requestRender: { [weak host = self.mapHost] in host?.requestRender() })
+        let controller = StationController(
+            session: next.session,
+            requestRender: { [weak host = self.mapHost] in host?.requestRender() },
+            onSpeak: { [weak speaker = self.guidanceSpeaker] text, lang in
+                MainActor.assumeIsolated { speaker?.speak(text, lang: lang) }
+            },
+            onCancelSpeech: { [weak speaker = self.guidanceSpeaker] in
+                MainActor.assumeIsolated { speaker?.cancel() }
+            },
+            onHaptic: { [weak haptics = self.guidanceHaptics] kind in
+                MainActor.assumeIsolated { haptics?.pulse(kind) }
+            },
+            isHeadphonesConnected: {
+                GuidanceSpeaker.isHeadphonesConnected()
+            }
+        )
         controller.map = next.map
         controller.load(info: next.info, pois: next.pois, lang: lang)
         catalog = next.catalog

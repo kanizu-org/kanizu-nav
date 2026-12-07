@@ -65,6 +65,8 @@ final class MapHost {
     var onError: (Error, Knz.Map) -> Void = { _, _ in }
     /// The map's size, the room the chrome and the sheet leave, or the controls over it changed after the first attach.
     var onViewportChanged: () -> Void = {}
+    /// Whether any finger is currently touching the map surface (including stationary holds).
+    var onPointerDownChanged: (Bool) -> Void = { _ in }
     /// The demo walk's clock: while set, called on every display-link frame before it is drawn, with
     /// the walk time to move on by (see `WalkPacer`), and the display link keeps running.
     var frameClock: ((Double) -> Void)? {
@@ -151,6 +153,10 @@ final class MapHost {
     func gesture(cx: CGFloat, cy: CGFloat, panDx: CGFloat, panDy: CGFloat, zoom: CGFloat, dAzimuth: CGFloat, dTilt: CGFloat) {
         map?.gesture(cx: Float(cx), cy: Float(cy), panDx: Float(panDx), panDy: Float(panDy), zoom: Float(zoom), dAzimuth: Float(dAzimuth), dTilt: Float(dTilt))
         requestRender()
+    }
+
+    func setPointerDown(_ down: Bool) {
+        onPointerDownChanged(down)
     }
 
     /// Where the floating chrome ends and the sheet begins, in window coordinates; framing fits what is

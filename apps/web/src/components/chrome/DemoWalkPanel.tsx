@@ -7,6 +7,7 @@ import { formatStr, useT } from '../../i18n/index.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
 import { floorOf, ROUTE_COLOR, useActiveRoute, useRouteSet } from '../../state/derived.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
+import { resolveVoiceMode } from '../../state/cueDispatcher.ts';
 import {
   cancelPendingOffRoute,
   DEMO_SPEED_MULTIPLIERS,
@@ -22,6 +23,7 @@ import {
   nextNavNowMs,
   pointAt,
   remainingAtProgress,
+  resetCueDispatcher,
   scheduleOffRoute,
   setRustNavState,
   stepIndexAtProgress,
@@ -49,9 +51,11 @@ export function replayDemoWalk(route: GuidedRoute) {
   navState.progress = 0;
   pointAt(route, 0, navState);
   navState.placed = true;
+  resetCueDispatcher();
   const started = knzRuntime.navStart({
     mode: 'live',
     locale: s.lang,
+    voice: resolveVoiceMode(s.voicePref),
     profile: s.profile,
     demoSpeed: s.demoSpeed,
     nowMs: nextNavNowMs(),

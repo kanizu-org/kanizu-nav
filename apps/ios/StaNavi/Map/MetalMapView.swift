@@ -20,7 +20,10 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
 
     private enum TwoFinger { case undecided, transform, tilt }
 
-    private var touches = 0
+    private(set) var touches = 0
+    private var rawTouches = Set<UITouch>()
+    private var lastReportedPointerDown = false
+    var isPointerDown: Bool { !rawTouches.isEmpty || touches > 0 }
     private var last = CGPoint.zero
     private var mode = TwoFinger.undecided
     private var start = Pair.zero
@@ -59,9 +62,11 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         pan.maximumNumberOfTouches = 2
+        pan.cancelsTouchesInView = false
         pan.delegate = self
         addGestureRecognizer(pan)
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
         addGestureRecognizer(tap)
 
         isAccessibilityElement = true
@@ -76,8 +81,37 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
         super.didMoveToWindow()
         if let window {
             contentScaleFactor = window.traitCollection.displayScale
+        } else {
+            rawTouches.removeAll()
+            touches = 0
+            updatePointerDown()
         }
         host.viewDidMoveToWindow(self)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        rawTouches.formUnion(touches)
+        updatePointerDown()
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        rawTouches.subtract(touches)
+        updatePointerDown()
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        rawTouches.subtract(touches)
+        updatePointerDown()
+        super.touchesCancelled(touches, with: event)
+    }
+
+    private func updatePointerDown() {
+        let down = isPointerDown
+        guard down != lastReportedPointerDown else { return }
+        lastReportedPointerDown = down
+        host.setPointerDown(down)
     }
 
     override func layoutSubviews() {
@@ -108,6 +142,7 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
         default:
             touches = 0
         }
+        updatePointerDown()
     }
 
     private func begin(_ recognizer: UIPanGestureRecognizer, _ count: Int) {

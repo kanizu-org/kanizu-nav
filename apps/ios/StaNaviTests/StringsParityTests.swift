@@ -69,6 +69,7 @@ final class StringsParityTests: XCTestCase {
 
     func testParameterizedHelpersRenderCleanlyInAllFiveLanguages() {
         let helpers: [L10n] = [
+            Str.resultCountOne(1),
             Str.explodeLimited(6, "1.5"),
             Str.floorsGap("2F", "B1F"),
             Str.walkMinutes(4),

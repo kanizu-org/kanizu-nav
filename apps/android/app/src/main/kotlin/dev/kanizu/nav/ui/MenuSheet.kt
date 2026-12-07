@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.state.DemoWalk
 import dev.kanizu.nav.state.Phase
@@ -79,6 +80,10 @@ fun MenuSheet(
     onPlaying: (Boolean) -> Unit,
     onTeleport: () -> Unit,
     onResetHome: () -> Unit,
+    isHeadphones: Boolean = false,
+    onVoicePref: (VoicePreference) -> Unit = {},
+    onHapticsEnabled: (Boolean) -> Unit = {},
+    onPrepareHaptics: (Boolean) -> Unit = {},
 ) {
     val lang = state.lang
     val sheet = rememberModalBottomSheetState()
@@ -137,6 +142,31 @@ fun MenuSheet(
                 }
                 row { ButtonRow(Str.moveStartPoint.get(lang), enabled = !startLocked) { onTeleport(); close() } }
                 row { ButtonRow(Str.resetStartPoint.get(lang), enabled = !startLocked, onClick = onResetHome) }
+            }
+
+            MenuSection(
+                Str.voiceGuidance.get(lang),
+                footer = if (state.voicePref == VoicePreference.AUTO) {
+                    { Text((if (isHeadphones) Str.headphonesAlerts else Str.speakerMuted).get(lang)) }
+                } else {
+                    null
+                },
+            ) {
+                val voiceOptions = listOf(
+                    VoicePreference.AUTO to Str.voiceAuto,
+                    VoicePreference.OFF to Str.voiceOff,
+                    VoicePreference.ALERTS to Str.voiceAlerts,
+                    VoicePreference.FULL to Str.voiceFull,
+                )
+                for ((pref, label) in voiceOptions) {
+                    row {
+                        VoiceOptionRow(label.get(lang), state.voicePref == pref, pref) { onVoicePref(pref) }
+                    }
+                }
+                row { SwitchRow(Str.haptics.get(lang), state.hapticsEnabled, onHapticsEnabled) }
+                if (state.hapticsEnabled) {
+                    row { SwitchRow(Str.prepareHaptics.get(lang), state.prepareHaptics, onPrepareHaptics) }
+                }
             }
 
             MenuSection(
@@ -266,6 +296,24 @@ internal fun LangRow(option: Lang, active: Boolean, onClick: () -> Unit) {
         horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
     ) {
         Text(option.autonym, style = SnText.row.inLang(option), color = if (active) SnColor.brandInk else SnColor.ink, modifier = Modifier.weight(1f))
+        if (active) SnIcon(SnIcons.check, SnColor.brand)
+    }
+}
+
+/** One voice guidance mode choice. */
+@Composable
+private fun VoiceOptionRow(label: String, active: Boolean, pref: VoicePreference, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .selectable(selected = active, role = Role.RadioButton, onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2)
+            .testTag("menu.voice.${pref.name.lowercase()}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Text(label, style = SnText.row, color = if (active) SnColor.brandInk else SnColor.ink, modifier = Modifier.weight(1f))
         if (active) SnIcon(SnIcons.check, SnColor.brand)
     }
 }
