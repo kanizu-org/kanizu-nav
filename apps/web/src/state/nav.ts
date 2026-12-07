@@ -55,7 +55,7 @@ export function setRustNavState(next: RustNavState | null): void {
 
   if (next && next.cues.length > 0 && voicePrefGetter) {
     const pref = voicePrefGetter();
-    const actions = cueDispatcher.dispatch(next.cues, next.progress_m, next.voice, pref);
+    const actions = cueDispatcher.dispatch(next.cues, next.progress_m, pref);
     for (const action of actions) {
       if (action.speak) speakCue(action.text, action.lang);
     }

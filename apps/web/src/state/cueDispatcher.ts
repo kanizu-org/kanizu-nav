@@ -1,11 +1,13 @@
 import type { RustNavCue, RustVoiceMode } from '../wasm/types.ts';
 
 export type VoicePreference = 'off' | 'alerts' | 'full';
+export type HapticKind = NonNullable<RustNavCue['haptic']>;
 
 export interface CueAction {
   speak: boolean;
   text: string;
   lang: string;
+  haptic: HapticKind | null;
 }
 
 export class CueDispatcher {
@@ -18,10 +20,10 @@ export class CueDispatcher {
   dispatch(
     cues: readonly RustNavCue[],
     progressM: number,
-    voiceMode: RustVoiceMode,
     voicePref: VoicePreference,
+    prepareTick = false,
   ): CueAction[] {
-    const effectiveMode = resolveVoiceMode(voiceMode, voicePref);
+    const effectiveMode = resolveVoiceMode(voicePref);
     const actions: CueAction[] = [];
 
     for (const cue of cues) {
@@ -30,23 +32,39 @@ export class CueDispatcher {
 
       if (cue.expires_at_m != null && progressM > cue.expires_at_m) continue;
 
-      if (effectiveMode === 'mute') continue;
-      if (effectiveMode === 'alerts' && cue.voice_level === 'full') continue;
-
-      if (cue.spoken) {
-        actions.push({ speak: true, text: cue.spoken.text, lang: cue.spoken.lang });
+      let shouldSpeak = false;
+      if (effectiveMode === 'full') {
+        shouldSpeak = true;
+      } else if (effectiveMode === 'alerts') {
+        shouldSpeak = cue.voice_level === 'alerts';
       }
+
+      const hasContent = shouldSpeak && cue.spoken != null;
+      const haptic = resolveEffectiveHaptic(cue, prepareTick);
+
+      actions.push({
+        speak: hasContent,
+        text: cue.spoken?.text ?? '',
+        lang: cue.spoken?.lang ?? 'ja',
+        haptic,
+      });
     }
 
     return actions;
   }
 }
 
-function resolveVoiceMode(rustMode: RustVoiceMode, pref: VoicePreference): RustVoiceMode {
+export function resolveVoiceMode(pref: VoicePreference): RustVoiceMode {
   if (pref === 'off') return 'mute';
   if (pref === 'alerts') return 'alerts';
-  if (pref === 'full') return 'full';
-  return rustMode;
+  return 'full';
+}
+
+export function resolveEffectiveHaptic(cue: Pick<RustNavCue, 'kind' | 'haptic'>, prepareTick: boolean): HapticKind | null {
+  if (cue.kind === 'prepare') {
+    return prepareTick ? (cue.haptic ?? 'tick') : null;
+  }
+  return cue.haptic ?? null;
 }
 
 const BCP47_MAP: Record<string, string> = {

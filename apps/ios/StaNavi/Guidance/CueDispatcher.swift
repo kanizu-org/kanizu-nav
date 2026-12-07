@@ -7,8 +7,17 @@ struct CueAction: Equatable {
     let haptic: String?
 }
 
-enum VoicePreference: String, CaseIterable {
-    case off, alerts, full, auto
+enum VoicePreference: String, CaseIterable, Hashable {
+    case auto, off, alerts, full
+
+    var label: L10n {
+        switch self {
+        case .auto: return Str.voiceAuto
+        case .off: return Str.voiceOff
+        case .alerts: return Str.voiceAlerts
+        case .full: return Str.voiceFull
+        }
+    }
 }
 
 final class CueDispatcher {
@@ -21,11 +30,11 @@ final class CueDispatcher {
     func dispatch(
         cues: [NavCue],
         progressM: Double,
-        voiceMode: String,
         voicePref: VoicePreference,
-        isHeadphones: Bool
+        isHeadphones: Bool,
+        prepareTick: Bool = false
     ) -> [CueAction] {
-        let effectiveMode = Self.resolveVoiceMode(voiceMode, pref: voicePref, isHeadphones: isHeadphones)
+        let effectiveMode = Self.resolveVoiceMode(pref: voicePref, isHeadphones: isHeadphones)
         var actions: [CueAction] = []
 
         for cue in cues {
@@ -45,20 +54,27 @@ final class CueDispatcher {
                 speak: hasContent,
                 text: cue.spoken?.text ?? "",
                 lang: cue.spoken?.lang ?? "ja",
-                haptic: cue.haptic
+                haptic: Self.resolveEffectiveHaptic(cue, prepareTick: prepareTick)
             ))
         }
 
         return actions
     }
 
-    static func resolveVoiceMode(_ rustMode: String, pref: VoicePreference, isHeadphones: Bool) -> String {
+    static func resolveVoiceMode(pref: VoicePreference, isHeadphones: Bool) -> String {
         switch pref {
         case .off: return "mute"
         case .alerts: return "alerts"
         case .full: return "full"
         case .auto: return isHeadphones ? "alerts" : "mute"
         }
+    }
+
+    static func resolveEffectiveHaptic(_ cue: NavCue, prepareTick: Bool) -> String? {
+        if cue.kind == "prepare" {
+            return prepareTick ? (cue.haptic ?? "tick") : nil
+        }
+        return cue.haptic
     }
 
     static let bcp47Map: [String: String] = [

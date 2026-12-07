@@ -1,9 +1,12 @@
 import AVFoundation
 import UIKit
 
+@MainActor
 final class GuidanceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
     private let synthesizer = AVSpeechSynthesizer()
     private var audioSessionConfigured = false
+    private var activeUtterance: AVSpeechUtterance?
+    private var activeUtteranceId: ObjectIdentifier?
 
     override init() {
         super.init()
@@ -16,22 +19,33 @@ final class GuidanceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
 
     func speak(_ text: String, lang: String) {
         if isVoiceOverRunning { return }
-        cancel()
+        guard let voice = Self.resolveVoice(for: lang) else { return }
+
         configureAudioSession()
         let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: CueDispatcher.voiceLocale(lang))
+        utterance.voice = voice
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+
+        let nextId = ObjectIdentifier(utterance)
+        activeUtterance = utterance
+        activeUtteranceId = nextId
+
+        if synthesizer.isSpeaking {
+            synthesizer.stopSpeaking(at: .immediate)
+        }
         synthesizer.speak(utterance)
     }
 
     func cancel() {
+        activeUtterance = nil
+        activeUtteranceId = nil
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
         deactivateAudioSession()
     }
 
-    static func isHeadphonesConnected() -> Bool {
+    nonisolated static func isHeadphonesConnected() -> Bool {
         let route = AVAudioSession.sharedInstance().currentRoute
         return route.outputs.contains { output in
             output.portType == .headphones ||
@@ -40,6 +54,70 @@ final class GuidanceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
             output.portType == .bluetoothHFP ||
             output.portType == .usbAudio
         }
+    }
+
+    /// Ordered BCP-47 exact-lookup candidates for cross-language TTS fallback.
+    nonisolated static func voiceFallbackCandidates(for lang: String) -> [String] {
+        let primary = CueDispatcher.voiceLocale(lang)
+        switch lang {
+        case "zh-Hant":
+            return [primary, "zh-HK", "zh-Hant"]
+        case "zh-Hans":
+            return [primary, "zh-SG", "zh-Hans"]
+        case "en":
+            return [primary, "en-GB"]
+        case "ja":
+            return [primary]
+        case "ko":
+            return [primary]
+        default:
+            return primary == lang ? [primary] : [primary, lang]
+        }
+    }
+
+    /// Ordered lowercase language prefixes matched against installed `AVSpeechSynthesisVoice`s.
+    nonisolated static func voiceFallbackPrefixes(for lang: String) -> [String] {
+        switch lang {
+        case "zh-Hant":
+            return ["zh-hant", "zh-tw", "zh-hk", "zh"]
+        case "zh-Hans":
+            return ["zh-hans", "zh-cn", "zh-sg", "zh"]
+        case "ja":
+            return ["ja"]
+        case "ko":
+            return ["ko"]
+        case "en":
+            return ["en"]
+        default:
+            let base = lang.lowercased().split(separator: "-").first.map(String.init) ?? lang.lowercased()
+            return base.isEmpty ? [] : [base]
+        }
+    }
+
+    nonisolated static func resolveVoice(for lang: Lang) -> AVSpeechSynthesisVoice? {
+        resolveVoice(for: lang.bcp47)
+    }
+
+    nonisolated static func resolveVoice(
+        for lang: String,
+        availableVoices: [AVSpeechSynthesisVoice] = AVSpeechSynthesisVoice.speechVoices(),
+        exactLookup: (String) -> AVSpeechSynthesisVoice? = { AVSpeechSynthesisVoice(language: $0) }
+    ) -> AVSpeechSynthesisVoice? {
+        for tag in voiceFallbackCandidates(for: lang) {
+            if let voice = exactLookup(tag) {
+                return voice
+            }
+        }
+        let prefixes = voiceFallbackPrefixes(for: lang)
+        for prefix in prefixes {
+            if let matched = availableVoices.first(where: { voice in
+                let normalized = voice.language.lowercased()
+                return normalized == prefix || normalized.hasPrefix(prefix + "-")
+            }) {
+                return matched
+            }
+        }
+        return nil
     }
 
     private func configureAudioSession() {
@@ -67,13 +145,28 @@ final class GuidanceSpeaker: NSObject, AVSpeechSynthesizerDelegate {
         audioSessionConfigured = false
     }
 
-    // MARK: - AVSpeechSynthesizerDelegate
-
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        deactivateAudioSession()
+    private func handleUtteranceEnded(_ finishedId: ObjectIdentifier) {
+        guard activeUtteranceId == finishedId else { return }
+        activeUtterance = nil
+        activeUtteranceId = nil
+        if !synthesizer.isSpeaking {
+            deactivateAudioSession()
+        }
     }
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        deactivateAudioSession()
+    // MARK: - AVSpeechSynthesizerDelegate
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        let finishedId = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            self?.handleUtteranceEnded(finishedId)
+        }
+    }
+
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        let cancelledId = ObjectIdentifier(utterance)
+        Task { @MainActor [weak self] in
+            self?.handleUtteranceEnded(cancelledId)
+        }
     }
 }

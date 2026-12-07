@@ -15,7 +15,11 @@ import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
+import dev.kanizu.nav.guidance.GuidanceHaptics
+import dev.kanizu.nav.guidance.GuidanceSpeaker
+import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.map.MapHost
+import dev.kanizu.nav.state.GuidancePrefsStore
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.ui.PackageEntry
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +54,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private var loaded: Loaded? = null
     private val verified = VerifiedPackages.of(app)
     private val loads = LatestLoad<Loaded>(viewModelScope, Dispatchers.Default)
+    private val guidancePrefs = SharedPrefsGuidanceStore(app)
+    private val guidanceHaptics = GuidanceHaptics(app)
+    private val guidanceSpeaker = GuidanceSpeaker(app)
 
     private val _controller = MutableStateFlow<StationController?>(null)
     val controller: StateFlow<StationController?> = _controller
@@ -102,6 +109,13 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         mapHost.requestRender()
     }
 
+    fun setMapPointerDown(down: Boolean) {
+        guidanceHaptics.fingerDown = down
+    }
+
+    fun isHeadphonesConnected(): Boolean =
+        GuidanceSpeaker.isHeadphonesConnected(getApplication())
+
     fun open(entry: PackageEntry) {
         loads.start(
             build = { build(entry) },
@@ -114,6 +128,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun install(next: Loaded) {
+        guidanceSpeaker.cancel()
         val old = loaded
         loaded = next
         // The old map is detached and freed by the host before anything of the old set goes.
@@ -147,7 +162,15 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")
             val scheme = themeScheme
             if (scheme != "light") map.call("map.set_theme", """{"scheme":"$scheme"}""")
-            val controller = StationController(session, requestRender = mapHost::requestRender).also {
+            val controller = StationController(
+                session = session,
+                requestRender = mapHost::requestRender,
+                prefs = guidancePrefs,
+                onSpeak = guidanceSpeaker::speak,
+                onCancelSpeech = guidanceSpeaker::cancel,
+                onHaptic = guidanceHaptics::pulse,
+                isHeadphonesConnected = ::isHeadphonesConnected,
+            ).also {
                 it.map = map
                 it.load(info, pois, lang)
             }
@@ -161,12 +184,44 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        guidanceSpeaker.shutdown()
         mapHost.release()
         loaded?.let {
             it.session.close()
             it.pkg.close()
         }
         loaded = null
+    }
+
+    private class SharedPrefsGuidanceStore(context: Context) : GuidancePrefsStore {
+        private val prefs = context.getSharedPreferences("kanizu_guidance_prefs", Context.MODE_PRIVATE)
+
+        override fun getVoicePref(): VoicePreference {
+            val raw = prefs.getString(KEY_VOICE_PREF, null) ?: return VoicePreference.AUTO
+            return runCatching { VoicePreference.valueOf(raw) }.getOrDefault(VoicePreference.AUTO)
+        }
+
+        override fun setVoicePref(pref: VoicePreference) {
+            prefs.edit().putString(KEY_VOICE_PREF, pref.name).apply()
+        }
+
+        override fun getHapticsEnabled(): Boolean = prefs.getBoolean(KEY_HAPTICS_ENABLED, true)
+
+        override fun setHapticsEnabled(enabled: Boolean) {
+            prefs.edit().putBoolean(KEY_HAPTICS_ENABLED, enabled).apply()
+        }
+
+        override fun getPrepareHaptics(): Boolean = prefs.getBoolean(KEY_PREPARE_HAPTICS, false)
+
+        override fun setPrepareHaptics(enabled: Boolean) {
+            prefs.edit().putBoolean(KEY_PREPARE_HAPTICS, enabled).apply()
+        }
+
+        private companion object {
+            const val KEY_VOICE_PREF = "voice_pref"
+            const val KEY_HAPTICS_ENABLED = "haptics_enabled"
+            const val KEY_PREPARE_HAPTICS = "prepare_haptics"
+        }
     }
 
     private fun reducedMotion(context: Context): Boolean =

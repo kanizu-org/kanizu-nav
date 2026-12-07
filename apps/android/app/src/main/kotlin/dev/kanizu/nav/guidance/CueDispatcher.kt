@@ -19,11 +19,11 @@ class CueDispatcher {
     fun dispatch(
         cues: List<NavCue>,
         progressM: Double,
-        voiceMode: String,
         voicePref: VoicePreference,
         isHeadphones: Boolean,
+        prepareTick: Boolean = false,
     ): List<CueAction> {
-        val effectiveMode = resolveVoiceMode(voiceMode, voicePref, isHeadphones)
+        val effectiveMode = resolveVoiceMode(voicePref, isHeadphones)
         val actions = mutableListOf<CueAction>()
         for (cue in cues) {
             if (!seen.add(cue.cueSeq)) continue
@@ -41,7 +41,7 @@ class CueDispatcher {
                 speak = hasContent,
                 text = cue.spoken?.text ?: "",
                 lang = cue.spoken?.lang ?: "ja",
-                haptic = cue.haptic,
+                haptic = resolveEffectiveHaptic(cue, prepareTick),
             ))
         }
         return actions
@@ -49,7 +49,6 @@ class CueDispatcher {
 
     companion object {
         fun resolveVoiceMode(
-            rustMode: String,
             pref: VoicePreference,
             isHeadphones: Boolean,
         ): String = when (pref) {
@@ -58,6 +57,13 @@ class CueDispatcher {
             VoicePreference.FULL -> "full"
             VoicePreference.AUTO -> if (isHeadphones) "alerts" else "mute"
         }
+
+        fun resolveEffectiveHaptic(cue: NavCue, prepareTick: Boolean): String? =
+            if (cue.kind == "prepare") {
+                if (prepareTick) cue.haptic ?: "tick" else null
+            } else {
+                cue.haptic
+            }
 
         val BCP47_MAP = mapOf(
             "ja" to "ja-JP",

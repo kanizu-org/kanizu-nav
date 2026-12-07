@@ -1,4 +1,4 @@
-import { CueDispatcher, voiceLocale } from '../src/state/cueDispatcher.ts';
+import { CueDispatcher, resolveEffectiveHaptic, resolveVoiceMode, voiceLocale } from '../src/state/cueDispatcher.ts';
 import type { RustNavCue } from '../src/wasm/types.ts';
 import { strict as assert } from 'node:assert';
 
@@ -6,6 +6,7 @@ function makeCue(seq: number, overrides: Partial<RustNavCue> = {}): RustNavCue {
   return {
     cue_seq: seq,
     kind: 'act',
+    haptic: 'double',
     voice_level: 'alerts',
     timestamp_ms: Date.now(),
     spoken: { text: `Cue ${seq}`, lang: 'ja' },
@@ -17,9 +18,10 @@ function makeCue(seq: number, overrides: Partial<RustNavCue> = {}): RustNavCue {
 {
   const d = new CueDispatcher();
   const cue = makeCue(1);
-  const r1 = d.dispatch([cue], 0, 'full', 'full');
+  const r1 = d.dispatch([cue], 0, 'full');
   assert.equal(r1.length, 1, 'first dispatch should produce 1 action');
-  const r2 = d.dispatch([cue], 0, 'full', 'full');
+  assert.equal(r1[0].speak, true);
+  const r2 = d.dispatch([cue], 0, 'full');
   assert.equal(r2.length, 0, 'duplicate cue_seq should be suppressed');
 }
 
@@ -27,51 +29,55 @@ function makeCue(seq: number, overrides: Partial<RustNavCue> = {}): RustNavCue {
 {
   const d = new CueDispatcher();
   const cue = makeCue(10, { expires_at_m: 50.0 });
-  const r = d.dispatch([cue], 60.0, 'full', 'full');
+  const r = d.dispatch([cue], 60.0, 'full');
   assert.equal(r.length, 0, 'expired cue should be dropped');
 }
 
 {
   const d = new CueDispatcher();
   const cue = makeCue(11, { expires_at_m: 100.0 });
-  const r = d.dispatch([cue], 50.0, 'full', 'full');
+  const r = d.dispatch([cue], 50.0, 'full');
   assert.equal(r.length, 1, 'non-expired cue should be delivered');
+  assert.equal(r[0].speak, true);
 }
 
 // --- Voice mode filtering ---
 {
   const d = new CueDispatcher();
-  const r = d.dispatch([makeCue(20)], 0, 'mute', 'off');
-  assert.equal(r.length, 0, 'muted voice should produce no speech');
+  const r = d.dispatch([makeCue(20)], 0, 'off');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, false, 'muted voice should produce no speech');
+  assert.equal(r[0].haptic, 'double', 'haptic still fires when muted');
 }
 
 {
   const d = new CueDispatcher();
   const fullCue = makeCue(30, { voice_level: 'full' });
-  const r = d.dispatch([fullCue], 0, 'alerts', 'alerts');
-  assert.equal(r.length, 0, 'full-level cue should be suppressed in alerts mode');
+  const r = d.dispatch([fullCue], 0, 'alerts');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, false, 'full-level cue should be suppressed in alerts mode');
 }
 
 {
   const d = new CueDispatcher();
   const alertCue = makeCue(31, { voice_level: 'alerts' });
-  const r = d.dispatch([alertCue], 0, 'alerts', 'alerts');
-  assert.equal(r.length, 1, 'alert-level cue should pass in alerts mode');
+  const r = d.dispatch([alertCue], 0, 'alerts');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, true, 'alert-level cue should pass in alerts mode');
 }
 
-// --- Preference overrides Rust mode ---
-{
-  const d = new CueDispatcher();
-  const r = d.dispatch([makeCue(40)], 0, 'full', 'off');
-  assert.equal(r.length, 0, 'pref=off should mute even if Rust says full');
-}
+// --- resolveVoiceMode ---
+assert.equal(resolveVoiceMode('off'), 'mute');
+assert.equal(resolveVoiceMode('alerts'), 'alerts');
+assert.equal(resolveVoiceMode('full'), 'full');
 
-// --- No spoken field produces no action ---
+// --- No spoken field produces no speech ---
 {
   const d = new CueDispatcher();
   const cue = makeCue(50, { spoken: undefined });
-  const r = d.dispatch([cue], 0, 'full', 'full');
-  assert.equal(r.length, 0, 'cue without spoken text should produce no action');
+  const r = d.dispatch([cue], 0, 'full');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, false, 'cue without spoken text should not speak');
 }
 
 // --- BCP-47 locale mapping ---
@@ -86,26 +92,57 @@ assert.equal(voiceLocale('fr'), 'fr');
 {
   const d = new CueDispatcher();
   const cue = makeCue(60);
-  d.dispatch([cue], 0, 'full', 'full');
+  d.dispatch([cue], 0, 'full');
   d.reset();
-  const r = d.dispatch([cue], 0, 'full', 'full');
+  const r = d.dispatch([cue], 0, 'full');
   assert.equal(r.length, 1, 'after reset, same cue_seq should fire again');
+  assert.equal(r[0].speak, true);
 }
 
 // --- StepFreeBlocked cue passes in alerts mode ---
 {
   const d = new CueDispatcher();
   const cue = makeCue(70, { kind: 'step_free_blocked', haptic: 'step_free_blocked', voice_level: 'alerts' });
-  const r = d.dispatch([cue], 0, 'alerts', 'alerts');
-  assert.equal(r.length, 1, 'StepFreeBlocked alert cue should pass in alerts mode');
+  const r = d.dispatch([cue], 0, 'alerts');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, true, 'StepFreeBlocked alert cue should pass in alerts mode');
+  assert.equal(r[0].haptic, 'step_free_blocked');
 }
 
-// --- Finger-on-screen: haptics are web no-op but CueDispatcher speech still fires (suppression is UI-side) ---
+// --- Prepare haptic is off by default and ticks when prepareTick is true ---
 {
   const d = new CueDispatcher();
-  const cue = makeCue(80);
-  const r = d.dispatch([cue], 0, 'full', 'full');
-  assert.equal(r.length, 1, 'CueDispatcher does not suppress based on pointer state (that is UI-layer)');
+  const rustPrepare = makeCue(80, { kind: 'prepare', haptic: undefined, voice_level: 'full' });
+  const offRes = d.dispatch([rustPrepare], 0, 'full', false);
+  assert.equal(offRes.length, 1);
+  assert.equal(offRes[0].haptic, null, 'Prepare cue should not emit tick when prepareTick=false');
+
+  const d2 = new CueDispatcher();
+  const onRes = d2.dispatch([rustPrepare], 0, 'full', true);
+  assert.equal(onRes.length, 1);
+  assert.equal(onRes[0].haptic, 'tick', 'Prepare cue should emit tick when prepareTick=true');
+
+  // Even if a fixture carries haptic: 'tick' on Prepare, prepareTick=false suppresses it.
+  assert.equal(resolveEffectiveHaptic({ kind: 'prepare', haptic: 'tick' }, false), null);
+}
+
+// --- RouteUpdated tick haptic MUST NEVER be suppressed when prepareTick=false ---
+{
+  const d = new CueDispatcher();
+  const routeUpdated = makeCue(81, { kind: 'route_updated', haptic: 'tick', voice_level: 'alerts' });
+  const r = d.dispatch([routeUpdated], 0, 'alerts', false);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].haptic, 'tick', 'RouteUpdated tick must still fire when prepareTick=false');
+  assert.equal(r[0].speak, true);
+}
+
+// --- Imminent tick haptic keeps its tick when prepareTick=false ---
+{
+  const d = new CueDispatcher();
+  const imminent = makeCue(82, { kind: 'imminent', haptic: 'tick', voice_level: 'full' });
+  const r = d.dispatch([imminent], 0, 'full', false);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].haptic, 'tick', 'Imminent tick must stay intact');
 }
 
 // --- Multiple cues in one batch, only new seqs delivered ---
@@ -114,8 +151,8 @@ assert.equal(voiceLocale('fr'), 'fr');
   const c1 = makeCue(90);
   const c2 = makeCue(91);
   const c3 = makeCue(92);
-  d.dispatch([c1], 0, 'full', 'full');
-  const r = d.dispatch([c1, c2, c3], 0, 'full', 'full');
+  d.dispatch([c1], 0, 'full');
+  const r = d.dispatch([c1, c2, c3], 0, 'full');
   assert.equal(r.length, 2, 'only new cue_seqs should produce actions');
 }
 

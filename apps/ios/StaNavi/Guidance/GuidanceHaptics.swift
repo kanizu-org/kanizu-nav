@@ -1,12 +1,12 @@
 import UIKit
 
+@MainActor
 final class GuidanceHaptics {
     private let impactLight = UIImpactFeedbackGenerator(style: .light)
     private let impactMedium = UIImpactFeedbackGenerator(style: .medium)
     private let notificationGenerator = UINotificationFeedbackGenerator()
 
     var enabled = true
-    var prepareTick = false
     var fingerDown = false
 
     init() {
@@ -19,12 +19,14 @@ final class GuidanceHaptics {
         guard enabled, !fingerDown, let hapticKind else { return }
         switch hapticKind {
         case "tick":
-            guard prepareTick else { return }
             impactLight.impactOccurred()
         case "double":
             impactMedium.impactOccurred()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                self?.impactMedium.impactOccurred()
+                MainActor.assumeIsolated {
+                    guard let self, self.enabled, !self.fingerDown else { return }
+                    self.impactMedium.impactOccurred()
+                }
             }
         case "warning":
             notificationGenerator.notificationOccurred(.warning)

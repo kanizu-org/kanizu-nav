@@ -9,7 +9,7 @@ import { emptyStation } from '../wasm/stationAdapter.ts';
 import type { RustNavResponse, ViewMode } from '../wasm/types.ts';
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
-import type { VoicePreference } from './cueDispatcher.ts';
+import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
 import { cancelPendingOffRoute, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
@@ -398,12 +398,25 @@ export const useApp = create<AppState>((set, get) => ({
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),
   setNavOptionsOpen: (navOptionsOpen) => set({ navOptionsOpen }),
-  setVoicePref: (v) => { persist('voicePref', v); set({ voicePref: v }); },
+  setVoicePref: (v) => {
+    persist('voicePref', v);
+    set({ voicePref: v });
+    if (v === 'off') cancelSpeech();
+    if (get().mode === 'nav' && knzRuntime.hasSession()) {
+      const res = knzRuntime.navSetOptions({ voice: resolveVoiceMode(v), nowMs: nextNavNowMs() });
+      if (res?.nav) setRustNavState(res.nav);
+    }
+  },
   setPositionAvailable: (positionAvailable) => set({ positionAvailable, rerouteNote: null }),
 
   goHome: () => {
     cancelPendingOffRoute();
     const s = get();
+    if (s.mode === 'nav') {
+      resetCueDispatcher();
+    } else {
+      cancelSpeech();
+    }
     set({
       ...exitRouteView(s),
       mode: 'home',
@@ -425,7 +438,14 @@ export const useApp = create<AppState>((set, get) => ({
   },
   openSearch: (pick = null) => {
     const s = get();
-    if (pick === null) cancelPendingOffRoute();
+    if (pick === null) {
+      cancelPendingOffRoute();
+      if (s.mode === 'nav') {
+        resetCueDispatcher();
+      } else {
+        cancelSpeech();
+      }
+    }
     set({
       ...(pick === null ? { ...exitRouteView(s), playing: false, navOverview: false, preNavEndpoints: null, activeNavRoute: null } : {}),
       mode: 'search',
@@ -774,6 +794,7 @@ export const useApp = create<AppState>((set, get) => ({
   setStep: (stepIndex) => set({ stepIndex, follow: true, navOverview: false }),
   setPlaying: (playing) => {
     const s = get();
+    if (!playing) cancelSpeech();
     set({ playing, follow: playing && !s.navOverview ? true : s.follow });
     if (s.mode === 'nav' && knzRuntime.hasSession()) {
       const cur = getRustNavState();

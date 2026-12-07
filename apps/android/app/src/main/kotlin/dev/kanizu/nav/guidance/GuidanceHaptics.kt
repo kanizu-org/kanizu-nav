@@ -15,20 +15,20 @@ class GuidanceHaptics(context: Context) {
     }
 
     var enabled = true
-    var prepareTick = false
     var fingerDown = false
 
     fun pulse(hapticKind: String?) {
         if (!enabled || fingerDown || hapticKind == null) return
+        if (!vibrator.hasVibrator()) return
         val effect = when (hapticKind) {
-            "tick" -> if (prepareTick) createTick() else return
+            "tick" -> createTick()
             "double" -> createDouble()
             "warning" -> createWarning()
             "success" -> createSuccess()
             "step_free_blocked" -> createStepFreeBlocked()
             else -> return
         }
-        vibrator.vibrate(effect)
+        runCatching { vibrator.vibrate(effect) }
     }
 
     companion object {
