@@ -10,6 +10,7 @@ pub mod tracker;
 
 use serde::Serialize;
 
+use crate::package::l10n::CompactL10n;
 use crate::package::levels::LevelIdx;
 use crate::package::manifest::L10n;
 use crate::package::LoadedPackage;
@@ -104,7 +105,7 @@ pub struct Step {
     /// (`edges[].name`), or the destination of an arrival, for landmark phrasing. The step's `instruction`
     /// already carries it for the step list.
     #[serde(skip)]
-    pub name: Option<L10n>,
+    pub name: Option<CompactL10n>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -534,8 +535,8 @@ impl Builder<'_> {
         let Some(group) = group else { return destination.clone() };
         let edge = self.graph.edge(self.hops[group.hops.start].edge);
         match group.kind {
-            GroupKind::Gate => edge.name.clone().unwrap_or_else(|| L10n::new("改札", "the ticket gate")),
-            GroupKind::Connector(kind) => edge.name.clone().unwrap_or_else(|| connector_noun(kind)),
+            GroupKind::Gate => edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| L10n::new("改札", "the ticket gate")),
+            GroupKind::Connector(kind) => edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| connector_noun(kind)),
             GroupKind::Walk | GroupKind::LevelWalk => destination.clone(),
         }
     }
@@ -690,7 +691,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                     (Some(before), None) => Some(if before == UNPAID_ZONE { GateDirection::Enter } else { GateDirection::Exit }),
                     (None, None) => None,
                 };
-                let name = first_edge.name.clone().unwrap_or_else(|| L10n::new("改札", "the ticket gate"));
+                let name = first_edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| L10n::new("改札", "the ticket gate"));
                 let detail = match (first_edge.ic_only, gate_direction) {
                     (true, _) => Some(L10n::new("ICカード専用改札です", "IC cards only")),
                     (false, Some(GateDirection::Enter)) => Some(L10n::new("改札内へ入場", "Enter the paid area")),
@@ -722,7 +723,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                 let floor_change = b.floor_change(from_level, to_level, graph.node_xyz(first_hop.from)[2], graph.node_xyz(last_hop.to)[2]);
                 let (maneuver, instruction, detail) = match (group.kind, &floor_change) {
                     (GroupKind::Connector(kind), Some(change)) => {
-                        let noun = first_edge.name.clone().unwrap_or_else(|| connector_noun(kind));
+                        let noun = first_edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| connector_noun(kind));
                         let (ja_verb, en_way) = match change.direction {
                             VerticalDirection::Up => ("上がる", "up"),
                             VerticalDirection::Down => ("下りる", "down"),
@@ -745,7 +746,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                     }
                     (GroupKind::Connector(kind), None) => {
                         // A moving walkway or a level ramp: ridden or crossed without leaving the floor.
-                        let noun = first_edge.name.clone().unwrap_or_else(|| connector_noun(kind));
+                        let noun = first_edge.name.as_ref().map(CompactL10n::to_l10n).unwrap_or_else(|| connector_noun(kind));
                         let instruction = if kind == ConnectorKind::MovingWalkway {
                             L10n::new(format!("{}に乗る", noun.ja), format!("Ride {}", noun.en))
                         } else {
@@ -922,7 +923,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         ic_only: false,
         gate_direction: None,
         turn_deg: None,
-        name: Some(labels.destination.clone()),
+        name: Some(CompactL10n::from(&labels.destination)),
     });
 
     let mut level_ids: Vec<String> = vec![b.level_id(origin_level)];

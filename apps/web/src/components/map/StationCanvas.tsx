@@ -506,7 +506,7 @@ export function StationCanvas() {
     const initState = useApp.getState();
     const started = knzRuntime.navStart({
       mode: 'live',
-      locale: initState.locale,
+      locale: initState.lang,
       profile: initState.profile,
       demoSpeed: initState.demoSpeed,
       nowMs: nextNavNowMs(),

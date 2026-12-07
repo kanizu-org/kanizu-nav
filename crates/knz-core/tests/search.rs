@@ -12,7 +12,7 @@ use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::{Profile, RouteRequest};
 use knz_core::search::category::{stanavi_icon_of_poi, stanavi_icon_of_raw, summarize_categories, PoiCategory, QuickChip};
 use knz_core::search::{Near, PaidFilter, SearchHit, SearchQuery};
-use knz_core::testkit::{demo_station, DemoOptions, GraphAuthor, LEVEL_1F};
+use knz_core::testkit::{demo_station, DemoOptions, GraphAuthor, LEVEL_1F, LEVEL_B1};
 use serde_json::json;
 
 fn run(pkg: &LoadedPackage, query: &SearchQuery) -> Vec<SearchHit> {
@@ -386,4 +386,120 @@ fn quick_chips_and_paid_filter_match_package_zones_and_counts() {
     assert_eq!(stanavi_icon_of_raw("stairs_down"), Some("stair"));
     let cafe_poi = pkg.pois().get(pkg.pois().index_of("poi-cafe").unwrap());
     assert_eq!(stanavi_icon_of_poi(cafe_poi), "shop");
+}
+
+#[test]
+fn five_language_han_fold_dual_romaji_hangul_osa_facets_designators_and_natural_sort() {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let author = GraphAuthor::new();
+    let pois = fixture.pois["pois"].as_array_mut().unwrap();
+
+    // 1. Digit boundary & platform designators: "3・4番線" vs "34番線", plus "2番線" vs "10番線".
+    pois.push(author.poi("poi-plat-34-pair", json!({ "ja": "3・4番線", "en": "Platforms 3 & 4" }), "platform", LEVEL_1F, (10.0, 2.0), 100));
+    pois.push(author.poi("poi-plat-34-single", json!({ "ja": "34番線", "en": "Platform 34" }), "platform", LEVEL_1F, (11.0, 2.0), 100));
+    pois.push(author.poi("poi-plat-2", json!({ "ja": "2番線", "en": "Platform 2", "ja-Hira": "2ばんせん" }), "platform", LEVEL_1F, (12.0, 2.0), 100));
+    pois.push(author.poi("poi-plat-10", json!({ "ja": "10番線", "en": "Platform 10", "ja-Hira": "10ばんせん" }), "platform", LEVEL_1F, (13.0, 2.0), 100));
+
+    // 2. Exit designator + soft floor facet non-hiding: "Exit B1" lives on 1F!
+    let mut exit_b1 = author.poi("poi-exit-b1", json!({ "ja": "B1出口", "en": "Exit B1" }), "exit", LEVEL_1F, (14.0, 2.0), 100);
+    exit_b1["signage_code"] = json!("B1");
+    pois.push(exit_b1);
+    let mut exit_a1 = author.poi("poi-exit-a1", json!({ "ja": "A1出口", "en": "Exit A1" }), "exit", LEVEL_1F, (15.0, 2.0), 100);
+    exit_a1["signage_code"] = json!("A1");
+    pois.push(exit_a1);
+
+    // 3. Restroom on B1F for soft floor facet `"toilet b1"`.
+    pois.push(author.poi("poi-restroom-b1", json!({ "ja": "地下トイレ", "en": "Basement Restroom" }), "restroom", LEVEL_B1, (10.0, 3.0), 301));
+
+    // 4. Dual romaji gemination guard (`きって` vs `きて`) and English `"access"` non-mangling.
+    pois.push(author.poi("poi-kitte", json!({ "ja": "きって売場", "en": "Stamp Counter" }), "shop", LEVEL_1F, (16.0, 2.0), 100));
+    pois.push(author.poi("poi-kite", json!({ "ja": "きてカフェ", "en": "Kite Cafe" }), "food", LEVEL_1F, (17.0, 2.0), 100));
+    pois.push(author.poi("poi-access", json!({ "ja": "アクセス案内", "en": "Access Desk" }), "information", LEVEL_1F, (18.0, 2.0), 100));
+
+    // 5. Korean POI with compound vowel/coda & 5-language station facility.
+    pois.push(author.poi(
+        "poi-pharmacy",
+        json!({ "ja": "東口薬局", "en": "East Pharmacy", "zh-Hant": "東口藥局", "zh-Hans": "东口药局", "ko": "동쪽 약국" }),
+        "shop",
+        LEVEL_1F,
+        (19.0, 2.0),
+        100,
+    ));
+    pois.push(author.poi("poi-gallery", json!({ "ja": "ギャラリー", "en": "Station Gallery", "ko": "관람실" }), "room", LEVEL_1F, (20.0, 2.0), 100));
+
+    // 6. `ja-Hira` natural Gojūon sort: 桜 (U+685C) < 青 (U+9752) by codepoint,
+    //    but あおい < さくら by `ja-Hira` reading!
+    pois.push(author.poi("poi-sort-sakura", json!({ "ja": "桜書店", "en": "Sakura Books", "ja-Hira": "さくらしょてん" }), "shop", LEVEL_1F, (21.0, 2.0), 100));
+    pois.push(author.poi("poi-sort-aoi", json!({ "ja": "青い書店", "en": "Aoi Books", "ja-Hira": "あおいしょてん" }), "shop", LEVEL_1F, (22.0, 2.0), 100));
+
+    let pkg = open(&fixture);
+
+    // Traditional ↔ Simplified ↔ Shinjitai cross-script Han folding
+    for q in ["東口薬局", "東口藥局", "东口药局", "东口書店", "東口書店", "东口书店"] {
+        assert!(!find(&pkg, q).is_empty(), "han_fold query {q:?} must match");
+    }
+    assert_eq!(top(&pkg, "东口药局"), "poi-pharmacy");
+    assert_eq!(top(&pkg, "東口藥局"), "poi-pharmacy");
+    assert_eq!(top(&pkg, "东口书店"), "poi-books");
+    // 5-language category synonyms
+    assert!(set(&pkg, "廁所").contains("poi-restroom-m"));
+    assert!(set(&pkg, "洗手间").contains("poi-restroom-m"));
+    assert!(set(&pkg, "電梯").contains("poi-elevator-a"));
+    assert!(set(&pkg, "电梯").contains("poi-elevator-a"));
+    assert!(set(&pkg, "儲物櫃").contains("poi-locker"));
+    assert!(set(&pkg, "储物柜").contains("poi-locker"));
+    assert!(set(&pkg, "화장실").contains("poi-restroom-m"));
+    assert!(set(&pkg, "엘리베이터").contains("poi-elevator-a"));
+    assert!(set(&pkg, "물품보관함").contains("poi-locker"));
+
+    // Dual romaji streams + OSA-1 typo recovery
+    assert_eq!(top(&pkg, "koinroka"), "poi-locker", "degeminated skeleton matches コインロッカー");
+    assert_eq!(top(&pkg, "koinkoka"), "poi-locker", "skeleton + OSA-1 matches コインロッカー");
+    assert_eq!(top(&pkg, "kitte"), "poi-kitte", "primary romaji ranks きって above きて");
+    assert_eq!(top(&pkg, "access"), "poi-access");
+    assert!(!find(&pkg, "aces").contains(&"poi-access".to_owned()), "ASCII 'access' must not mangle into 'aces'");
+    assert!(set(&pkg, "toielt").contains("poi-restroom-m"), "OSA-1 transposition");
+    assert!(set(&pkg, "toilat").contains("poi-restroom-m"), "OSA-1 substitution");
+    assert!(set(&pkg, "toillet").contains("poi-restroom-m"), "OSA-1 insertion");
+    assert!(set(&pkg, "とれい").contains("poi-restroom-m"), "OSA-1 Japanese kana transposition");
+
+    // Digit-boundary & designators
+    let plat3 = set(&pkg, "#plat:3");
+    assert!(plat3.contains("poi-plat-34-pair"), "#plat:3 must find 3・4番線");
+    assert!(!plat3.contains("poi-plat-34-single"), "#plat:3 must NOT match 34番線");
+    let plat4 = set(&pkg, "#plat:4");
+    assert!(plat4.contains("poi-plat-34-pair"), "#plat:4 must find 3・4番線");
+    let plat34 = set(&pkg, "#plat:34");
+    assert!(plat34.contains("poi-plat-34-single"));
+    assert!(!plat34.contains("poi-plat-34-pair"), "3・4番線 must NOT index #plat:34!");
+    assert!(!set(&pkg, "34番線").contains("poi-plat-34-pair"), "34番線 must NOT match 3・4番線");
+    assert!(set(&pkg, "3番線").contains("poi-plat-34-pair"), "3番線 matches 3・4番線 via #plat:3");
+    assert_eq!(top(&pkg, "#exit:a1"), "poi-exit-a1");
+    assert_eq!(top(&pkg, "#exit:b1"), "poi-exit-b1");
+
+    // Korean Hangul Jamo + Choseong
+    assert!(set(&pkg, "ㅎㅈㅅ").contains("poi-restroom-m"), "Choseong ㅎㅈㅅ -> 화장실");
+    assert!(set(&pkg, "ㅇㄹㅂㅇㅌ").contains("poi-elevator-a"), "Choseong ㅇㄹㅂㅇㅌ -> 엘리베이터");
+    assert!(set(&pkg, "화장ㅅ").contains("poi-restroom-m"), "partial IME Jamo prefix matches 화장실");
+    assert!(set(&pkg, "엘리ㅂ").contains("poi-elevator-a"), "partial IME Jamo prefix matches 엘리베이터");
+    assert_eq!(top(&pkg, "ㄱㄹㅅ"), "poi-gallery", "Choseong matches Korean POI name 관람실");
+    assert_eq!(top(&pkg, "관람ㅅ"), "poi-gallery", "Jamo matches Korean POI with compound vowel ㅘ");
+
+    // Multi-token soft floor facets: "toilet b1" boosts B1F without hiding "Exit B1" on 1F!
+    let toilet_b1 = find(&pkg, "toilet b1");
+    assert_eq!(toilet_b1[0], "poi-restroom-b1", "B1F restroom must rank #1 for 'toilet b1'");
+    assert!(toilet_b1.len() >= 4, "other floors stay visible below boosted B1F restroom");
+    let exit_b1_hits = find(&pkg, "exit b1");
+    assert_eq!(exit_b1_hits[0], "poi-exit-b1", "'exit b1' must still find Exit B1 on 1F!");
+
+    // `ja-Hira` natural-numeric no-position sort
+    let plats = ids(&pkg, &run(&pkg, &SearchQuery { category: Some(PoiCategory::Platform), lang: Lang::Ja, ..SearchQuery::new("") }));
+    let pos2 = plats.iter().position(|id| id == "poi-plat-2").unwrap();
+    let pos10 = plats.iter().position(|id| id == "poi-plat-10").unwrap();
+    assert!(pos2 < pos10, "2番線 must sort before 10番線 when no position is known: {plats:?}");
+
+    let shops = ids(&pkg, &run(&pkg, &SearchQuery { category: Some(PoiCategory::Shop), lang: Lang::Ja, ..SearchQuery::new("") }));
+    let pos_aoi = shops.iter().position(|id| id == "poi-sort-aoi").unwrap();
+    let pos_sakura = shops.iter().position(|id| id == "poi-sort-sakura").unwrap();
+    assert!(pos_aoi < pos_sakura, "ja-Hira あおいしょてん must sort before さくらしょてん: {shops:?}");
 }

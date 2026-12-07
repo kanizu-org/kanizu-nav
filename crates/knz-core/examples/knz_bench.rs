@@ -91,7 +91,21 @@ const GENERIC_QUERIES: &[&str] = &[
     "sh",
     "ka",
     "zzzzqq",
+    // 5-language Han-fold, Hangul Jamo & Choseong, and soft floor facets
+    "廁所",
+    "洗手间",
+    "電梯",
+    "储物柜",
+    "화장실",
+    "ㅎㅈㅅ",
+    "ㅇㄹㅂㅇㅌ",
+    "화장ㅅ",
+    "toilet b1",
+    "#plat:1",
 ];
+
+/// Typo-tolerant OSA-1 queries (gated for latency alongside generic search).
+const TYPO_QUERIES: &[&str] = &["toielt", "toilat", "toillet", "elevtor", "restrom", "koinkoka", "koinroka", "esukareta", "とれい", "화장살"];
 
 struct Source {
     label: String,
@@ -148,6 +162,7 @@ struct Report {
     guide_us: Stats,
     search_names: Stats,
     search_generic: Stats,
+    search_typo: Stats,
     search_recall: String,
     nearest_cold: Stats,
     nearest_warm: Stats,
@@ -343,12 +358,15 @@ fn bench_search(pkg: &Arc<LoadedPackage>, report: &mut Report) {
         for query in GENERIC_QUERIES {
             report.search_generic.push(run(query, Lang::Ja).0);
         }
+        for query in TYPO_QUERIES {
+            report.search_typo.push(run(query, Lang::Ja).0);
+        }
     }
     report.search_recall = format!("{answered}/{asked} name queries return the POI in the top 20");
     if answered * 100 < asked * 99 {
         report.failures.push(format!("search recall too low: {answered}/{asked}"));
     }
-    for (name, stats) in [("name", &report.search_names), ("generic", &report.search_generic)] {
+    for (name, stats) in [("name", &report.search_names), ("generic", &report.search_generic), ("typo", &report.search_typo)] {
         if stats.percentile(1.0) > SEARCH_GATE_US {
             report.failures.push(format!("{name} search max {:.0} µs exceeds the {SEARCH_GATE_US:.0} µs gate", stats.percentile(1.0)));
         }
@@ -621,6 +639,7 @@ fn main() {
             report.search_names.samples.len()
         );
         println!("- search generic vocabulary: p50/p95/max {} µs over {} queries", report.search_generic.summary(), report.search_generic.samples.len());
+        println!("- search typo (OSA-1): p50/p95/max {} µs over {} queries", report.search_typo.summary(), report.search_typo.samples.len());
         println!("- search recall: {}", report.search_recall);
         println!(
             "- nearest (flood + walking-ranked chip): cold p50/p95/max {} µs, warm {} µs; {}",

@@ -17,8 +17,9 @@
 //! sees when the package has one, the POI's position otherwise.
 
 use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition};
+use knz_core::package::l10n::{is_kanji_signage_ja, CompactL10n, Lang};
 use knz_core::package::levels::LevelIdx;
-use knz_core::package::manifest::L10n;
+use knz_core::package::manifest::Locale;
 use knz_core::package::poi::{Poi, PoiIdx};
 use knz_core::package::LoadedPackage;
 use knz_core::routing::graph::ConnectorKind;
@@ -59,11 +60,61 @@ pub enum Relation {
 pub struct Landmark {
     pub poi: PoiIdx,
     pub id: String,
-    pub name: L10n,
+    pub name: CompactL10n,
+    pub category_name: Option<CompactL10n>,
     pub code: Option<String>,
     pub relation: Relation,
     /// On the traveller's left as they approach.
     pub left: bool,
+}
+
+impl Landmark {
+    /// Display name for `locale`, resolving cross-language `category_name` from
+    /// [`CompactL10n`] when the POI's own name has no entry for `locale` and
+    /// either matches the category label or lacks any readable fallback.
+    pub fn display_name(&self, locale: Locale) -> &str {
+        let lang = locale.as_lang();
+        if let Some(authored) = self.name.authored(lang) {
+            return authored;
+        }
+        if let Some(cat) = &self.category_name {
+            if let Some(cat_text) = cat.authored(lang) {
+                let is_zh_kanji = matches!(lang, Lang::ZhHant | Lang::ZhHans) && self.name.ja_is_signage() && is_kanji_signage_ja(self.name.ja());
+                if self.name.ja() == cat.ja() || self.name.is_generic() || (self.name.authored(Lang::En).is_none() && !is_zh_kanji) {
+                    return cat_text;
+                }
+            }
+        }
+        self.name.get(lang)
+    }
+
+    /// Spoken name for TTS: uses `ja-Hira` reading on Japanese when authored,
+    /// falling back to [`Self::display_name`].
+    pub fn spoken_name(&self, locale: Locale) -> &str {
+        if locale == Locale::Ja {
+            if let Some(reading) = self.name.reading() {
+                return reading;
+            }
+            if let Some(cat) = &self.category_name {
+                if self.name.ja() == cat.ja() {
+                    if let Some(reading) = cat.reading() {
+                        return reading;
+                    }
+                }
+            }
+        }
+        self.display_name(locale)
+    }
+
+    /// Physical Japanese signage second line: only on non-Japanese locales,
+    /// only when `ja` is a real sign and differs from the displayed name.
+    pub fn anchor_ja(&self, locale: Locale) -> Option<&str> {
+        if locale == Locale::Ja || !self.name.ja_is_signage() || self.name.ja().is_empty() {
+            return None;
+        }
+        let shown = self.display_name(locale);
+        (shown != self.name.ja()).then(|| self.name.ja())
+    }
 }
 
 /// Which escalator of a side-by-side bank the route takes, counted left to
@@ -161,10 +212,10 @@ fn landmark(pkg: &LoadedPackage, poi: PoiIdx, relation: Relation, left: bool) ->
     let p = pkg.pois().get(poi);
     // A generic name only gets here with a sign code; the code is what the traveller reads.
     let name = match (&p.signage_code, p.name_generic) {
-        (Some(code), true) => L10n::same(code.clone()),
-        _ => p.name.to_l10n(),
+        (Some(code), true) => CompactL10n::same(code),
+        _ => p.name.clone(),
     };
-    Landmark { poi, id: p.id.clone(), name, code: p.signage_code.clone(), relation, left }
+    Landmark { poi, id: p.id.clone(), name, category_name: p.kind.clone(), code: p.signage_code.clone(), relation, left }
 }
 
 /// One landmark (or none) per step of `route`.
