@@ -18,6 +18,9 @@ import {
 import { useApp } from '../../state/store.ts';
 import { knzRuntime, type ObstacleRect } from '../../wasm/runtime.ts';
 import type { RustPickHit } from '../../wasm/types.ts';
+import { shouldForwardMapWheel } from './wheelTarget.ts';
+
+export { shouldForwardMapWheel };
 
 const SLOP = 8;
 const TILT_PER_PT = 0.006;
@@ -277,17 +280,19 @@ export function StationCanvas() {
     const onContextMenu = (e: MouseEvent) => e.preventDefault();
 
     const onWheel = (e: WheelEvent) => {
+      if (!shouldForwardMapWheel(e.target, host)) return;
       e.preventDefault();
       const p = local(e);
       knzRuntime.gesture(p.x, p.y, 0, 0, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.002)), 0, 0);
     };
 
+    const wheelTarget = host.parentElement ?? host;
     host.addEventListener('pointerdown', onPointerDown);
     host.addEventListener('pointermove', onPointerMove);
     host.addEventListener('pointerup', onPointerLift);
     host.addEventListener('pointercancel', onPointerLift);
     host.addEventListener('contextmenu', onContextMenu);
-    host.addEventListener('wheel', onWheel, { passive: false });
+    wheelTarget.addEventListener('wheel', onWheel, { passive: false });
 
     // Viewport resize + DPR watch + obstacle sync
     const syncLayout = () => {
@@ -322,7 +327,7 @@ export function StationCanvas() {
       host.removeEventListener('pointerup', onPointerLift);
       host.removeEventListener('pointercancel', onPointerLift);
       host.removeEventListener('contextmenu', onContextMenu);
-      host.removeEventListener('wheel', onWheel);
+      wheelTarget.removeEventListener('wheel', onWheel);
       ro.disconnect();
       dprAbort.abort();
       document.removeEventListener('visibilitychange', onVisibility);
