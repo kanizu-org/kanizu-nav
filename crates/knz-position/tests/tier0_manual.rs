@@ -7,11 +7,13 @@ use knz_core::guidance::Labels;
 use knz_core::routing::overlay::GraphOverlayMask;
 use knz_core::routing::{Profile, RouteOutcome, RouteRequest};
 use knz_core::session::NavSession;
+use knz_core::testkit::{fake_glb, rfc3339, Fixture, GraphAuthor, ANCHOR, NOW_MS};
 use knz_core::LoadedPackage;
 use knz_position::anchors::AnchorMatch;
 use knz_position::baro::pressure_at_height;
 use knz_position::sim::{self, corridor_a, corridor_b, landing, STAIRS_B1_1F};
 use knz_position::{AnchorRegistry, AnchorSpec, BaroSample, EngineConfig, PositionEngine, ScrubTarget, Tier};
+use serde_json::json;
 
 fn setup() -> (Arc<LoadedPackage>, GraphOverlayMask, PositionEngine) {
     let pkg = sim::load(&sim::synthetic_station());
@@ -174,4 +176,82 @@ fn route_progress_scrubbing() {
     }
     assert_eq!(previous_level.as_deref(), Some(sim::LEVEL_2F.0));
     assert_eq!(engine.scrub_route(&mask, &guided, ScrubTarget::Step(999), 5_000).unwrap_err().code(), "step_out_of_range");
+}
+
+#[test]
+fn scrub_progress_moves_monotonically_without_stalling_or_jumping_across_short_edges() {
+    // Multi-hop corridor with short edges (3 m, 6 m, 8 m, plus a 4 m north turn).
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, ("level-1f", 0.0), "walk");
+    g.node(2, 3.0, 0.0, ("level-1f", 0.0), "walk");
+    g.node(3, 9.0, 0.0, ("level-1f", 0.0), "walk");
+    g.node(4, 17.0, 0.0, ("level-1f", 0.0), "walk");
+    g.node(5, 17.0, 4.0, ("level-1f", 0.0), "walk");
+    g.edge(1, 2, json!({ "width_m": 3.0, "indoor": true }));
+    g.edge(2, 3, json!({ "width_m": 3.0, "indoor": true }));
+    g.edge(3, 4, json!({ "width_m": 3.0, "indoor": true }));
+    g.edge(4, 5, json!({ "width_m": 3.0, "indoor": true }));
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": "sim-short-scrub",
+            "name": { "ja": "模擬短辺", "en": "Simulated Short Edges" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "frame": "station-local-tp",
+            "floors": [{ "level_id": "level-1f", "ordinal": 0, "short_name": "1F", "name": { "ja": "1F", "en": "1F" }, "z_m": 0.0, "glb_path": "3d/0.glb" }],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": ["Synthetic short-edge scrub fixture"],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!({ "schema_version": "1.1", "pois": [] }),
+        blobs: vec![("3d/0.glb".into(), fake_glb(64, 0))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = sim::load(&fixture);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let mut session = NavSession::new(pkg.clone());
+    let from = sim::node(&pkg, 1);
+    let to = sim::node(&pkg, 5);
+    let RouteOutcome::Route(route) = session.route(&RouteRequest::new(from, to, Profile::Shortest), 0).unwrap() else {
+        panic!("expected route");
+    };
+    let guided = session.guide(&route, &Labels::default());
+    let total = *guided.cumulative_m.last().unwrap();
+    assert!((total - 21.0).abs() < 1e-3, "expected 3+6+8+4 = 21 m, got {total}");
+
+    let exact_xyz_at = |m: f64| -> [f32; 3] {
+        let clamped = m.clamp(0.0, total);
+        for i in 1..guided.points.len() {
+            if clamped <= guided.cumulative_m[i] || i + 1 == guided.points.len() {
+                let span = guided.cumulative_m[i] - guided.cumulative_m[i - 1];
+                let u = if span > 0.0 { ((clamped - guided.cumulative_m[i - 1]) / span).clamp(0.0, 1.0) as f32 } else { 1.0 };
+                let a = guided.points[i - 1].xyz;
+                let b = guided.points[i].xyz;
+                return [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+            }
+        }
+        guided.points.last().unwrap().xyz
+    };
+
+    let steps = (total / 0.25).round() as usize;
+    let mut prev_xyz: Option<[f32; 3]> = None;
+    for k in 0..=steps {
+        let m = (k as f64 * 0.25).min(total);
+        let est = engine.scrub_route(&mask, &guided, ScrubTarget::ProgressM(m), 1_000 + k as i64 * 100).unwrap();
+        let exact = exact_xyz_at(m);
+        let err = ((est.xyz[0] - exact[0]).powi(2) + (est.xyz[1] - exact[1]).powi(2) + (est.xyz[2] - exact[2]).powi(2)).sqrt();
+        assert!(err < 0.05, "m={m:.2}: est={:?} exact={exact:?} err={err:.4} m", est.xyz);
+        assert_eq!(est.hypotheses, 1, "m={m:.2}: scrub must use exact point-mass hypothesis");
+        assert!(est.accuracy_m <= 0.6, "m={m:.2}: accuracy_m={}", est.accuracy_m);
+        if let Some(prev) = prev_xyz {
+            let delta = (est.xyz[0] - prev[0]).hypot(est.xyz[1] - prev[1]);
+            assert!((0.15..=0.35).contains(&delta), "m={m:.2}: step delta={delta:.4} m (expected ~0.25 m, no stall or jump)");
+        }
+        prev_xyz = Some(est.xyz);
+    }
 }

@@ -12,7 +12,7 @@ pub mod phrases;
 pub mod trip;
 pub mod types;
 
-pub use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView};
+pub use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalDirection, VerticalMode};
 pub use landmarks::{EscalatorBank, Landmark, LandmarkIndex, Relation};
 pub use trip::Trip;
 pub use types::{

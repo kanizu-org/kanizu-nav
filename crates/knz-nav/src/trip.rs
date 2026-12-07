@@ -6,7 +6,7 @@
 
 use knz_core::guidance::tracker::{remaining_duration_s, Progress, RouteTracker, TrackerConfig};
 use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
-use knz_core::nav::{EstimateTier, MotionState, PositionEstimateView};
+use knz_core::nav::{EstimateTier, MotionState, PositionEstimateView, VerticalMode};
 use knz_core::package::levels::{LevelIdx, Levels};
 use knz_core::package::manifest::{EscalatorStandSide, Locale};
 use knz_core::package::LoadedPackage;
@@ -107,6 +107,7 @@ impl DemoTimeline {
                 baro_transition_confirmed: false,
                 radio_accepted: true,
                 flags: 0,
+                ..PositionEstimateView::default()
             };
         }
         let clamped_s = elapsed_s.clamp(0.0, self.total_s);
@@ -148,6 +149,7 @@ impl DemoTimeline {
             baro_transition_confirmed: false,
             radio_accepted: true,
             flags: 0,
+            ..PositionEstimateView::default()
         }
     }
 }
@@ -1387,6 +1389,15 @@ impl Trip {
     }
 
     fn detect_wrong_stop(&self, levels: &Levels, tr: &RouteTransition, est: &PositionEstimateView, now_ms: i64) -> Option<LevelIdx> {
+        // Direct signal from the vertical classifier while stopped inside an elevator cab.
+        if est.vertical_mode == VerticalMode::Stopped {
+            if let Some(obs) = est.stop_level.or(est.level) {
+                let is_intermediate_stop = tr.stop_levels.iter().any(|&stop| levels.same_floor(stop, obs));
+                if is_intermediate_stop && !levels.same_floor(obs, tr.from_level) && !levels.same_floor(obs, tr.to_level) {
+                    return Some(levels.canonical(obs));
+                }
+            }
+        }
         let plateaued = est
             .baro_altitude_m
             .is_some_and(|alt| self.baro_plateau_alt.is_some_and(|(ref_alt, since)| (alt - ref_alt).abs() <= 0.4 && now_ms.saturating_sub(since) >= 1_500));
@@ -1421,7 +1432,7 @@ impl Trip {
 
     fn compute_ride_fraction(&self, tr: &RouteTransition, est: &PositionEstimateView, progress_m: f64, from_z: f32, to_z: f32, now_ms: i64) -> f32 {
         let dz = to_z - from_z;
-        if let Some(alt) = est.baro_altitude_m {
+        if let Some(alt) = est.vertical_z_m.or(est.baro_altitude_m) {
             if dz.abs() > 0.5 {
                 return ((alt - from_z) / dz).clamp(0.0, 1.0);
             }
@@ -1450,6 +1461,7 @@ impl Trip {
 
     fn enter_alight(&mut self, ti: usize, now_ms: i64) {
         self.nav_view.ride_fraction = 1.0;
+        self.pdr_since_anchor_m = 0.0;
         let last_step = self.route.transitions[ti].step_indices.last().copied().map(|s| s as u32);
         for &si in &self.route.transitions[ti].step_indices {
             if let Some(slot) = self.done_steps.get_mut(si) {

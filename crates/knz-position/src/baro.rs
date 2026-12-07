@@ -55,6 +55,16 @@ pub struct BaroConfig {
     pub window_ms: i64,
     /// Deviation from the median that opens a quarantine (~1.9 m).
     pub spike_gate_hpa: f32,
+    /// Tighter deviation gate for fast fronts (`|dP/dt| > fast_front_rate_hpa_s`),
+    /// catching sub-gate `0.15–0.22 hPa` piston noses before they leak into the median.
+    pub fast_spike_gate_hpa: f32,
+    /// Pressure rate (`hPa/s`) above which [`fast_spike_gate_hpa`](Self::fast_spike_gate_hpa) applies.
+    pub fast_front_rate_hpa_s: f32,
+    /// Minimum settled pressure step (`hPa`, ~2.1 m) required to emit `transition_confirmed`;
+    /// smaller persistent plateaus (e.g. `< 0.25 hPa` HVAC drafts) re-admit without transitioning.
+    pub min_transition_hpa: f32,
+    /// Window for the fast barometer channel (`fast_hpa`), including quarantined samples.
+    pub fast_window_ms: i64,
     /// Fraction of the gate the pressure must come back within to close a
     /// quarantine as a transient.
     pub return_fraction: f32,
@@ -81,6 +91,10 @@ impl Default for BaroConfig {
         Self {
             window_ms: 6_000,
             spike_gate_hpa: 0.22,
+            fast_spike_gate_hpa: 0.14,
+            fast_front_rate_hpa_s: 0.12,
+            min_transition_hpa: 0.25,
+            fast_window_ms: 1_500,
             return_fraction: 0.6,
             max_spike_ms: 4_500,
             plateau_ms: 1_500,
@@ -140,11 +154,38 @@ impl Sample {
     }
 }
 
+/// Read-only summary of an active barometer quarantine, used by the engine for
+/// topology-corroborated fast elevator confirmation (`quarantine_peek`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuarantinePeek {
+    /// Time-weighted mean pressure of the trailing flat plateau.
+    pub plateau_hpa: f32,
+    /// Difference `plateau_hpa - pre_excursion_median`.
+    pub delta_hpa: f32,
+    /// Milliseconds elapsed since quarantine opened.
+    pub age_ms: i64,
+    /// Duration of the trailing flat plateau within `plateau_spread_hpa`.
+    pub plateau_ms: i64,
+    /// True when the excursion stayed on one side of the pre-excursion median.
+    pub monotonic: bool,
+    /// True when a violent rate jump (`> max_vertical_rate_hpa_s`) was observed
+    /// and has not returned to the calm level.
+    pub violent: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Quarantine {
     start_ms: i64,
+    /// Last calm window sample before quarantine opened, so wave fronts split
+    /// across the quarantine boundary still expose their full `dP/dt`.
+    base_t: i64,
+    base_hpa: f32,
     /// Pressure the traveller's own gentle motion last reached.
     calm_hpa: f32,
+    /// Sign of the initial excursion from the pre-excursion median (`+1.0` or `-1.0`).
+    initial_sign: f32,
+    /// True if the quarantined signal crossed to the opposite side of the median.
+    sign_reversed: bool,
     /// A violent jump has left the calm level and not come back.
     away: bool,
     last_jump_ms: i64,
@@ -160,6 +201,9 @@ pub struct BarometerFilter {
     quarantine: Option<Quarantine>,
     median: Option<f32>,
     last_ms: Option<i64>,
+    /// 3-sample ring for noise-immune fast-front derivative estimation.
+    last3: [f32; 3],
+    last3_len: u8,
     spikes_rejected: u32,
     scratch: Vec<(f32, f32)>,
 }
@@ -204,6 +248,65 @@ impl BarometerFilter {
         weighted_median(&mut self.scratch)
     }
 
+    /// Fast barometer channel: 1.5 s time-weighted median over all plausible
+    /// samples (quarantined ones included), reusing the filter's scratch buffer.
+    pub fn fast_hpa(&mut self, now_ms: i64) -> Option<f32> {
+        self.recent_hpa(now_ms, self.config.fast_window_ms)
+    }
+
+    /// Inspects an active quarantine without mutating filter state.
+    #[inline(never)]
+    pub fn quarantine_peek(&self, now_ms: i64) -> Option<QuarantinePeek> {
+        let (q, median) = (self.quarantine.as_ref()?, self.median?);
+        let last = q.samples.back()?;
+        let mut lo = last.hpa;
+        let mut hi = last.hpa;
+        let mut earliest_t = last.t;
+        let mut w_sum = 0.0f32;
+        let mut wp_sum = 0.0f32;
+        for s in q.samples.iter().rev() {
+            let next_lo = lo.min(s.hpa);
+            let next_hi = hi.max(s.hpa);
+            if next_hi - next_lo > self.config.plateau_spread_hpa {
+                break;
+            }
+            lo = next_lo;
+            hi = next_hi;
+            earliest_t = s.t;
+            w_sum += s.weight;
+            wp_sum += s.weight * s.hpa;
+        }
+        let plateau_hpa = if w_sum > 0.0 { wp_sum / w_sum } else { last.hpa };
+        let delta_hpa = plateau_hpa - median;
+        Some(QuarantinePeek {
+            plateau_hpa,
+            delta_hpa,
+            age_ms: now_ms.saturating_sub(q.start_ms),
+            plateau_ms: now_ms.saturating_sub(earliest_t),
+            monotonic: !q.sign_reversed && delta_hpa * q.initial_sign > 0.0,
+            violent: q.away,
+        })
+    }
+
+    /// Commits the current quarantine's trailing plateau as a confirmed level
+    /// change (called only after topology corroborates a non-violent ride).
+    #[inline(never)]
+    pub fn accept_quarantine_plateau(&mut self, now_ms: i64) -> Option<f32> {
+        let q = self.quarantine.take()?;
+        let cutoff = now_ms.saturating_sub(self.config.plateau_ms);
+        self.window.clear();
+        for s in q.samples {
+            if s.t >= cutoff {
+                self.window.push_back(s);
+            }
+        }
+        if self.window.is_empty() {
+            return None;
+        }
+        self.recompute();
+        self.median
+    }
+
     /// Forgets the window and starts again from `hpa` (after a Tier 0 fix
     /// told us where the traveller is, an old excursion is irrelevant).
     /// An implausible `hpa` leaves the filter untouched and returns false.
@@ -216,9 +319,12 @@ impl BarometerFilter {
         self.window.push_back(Sample::new(timestamp_ms, hpa, None));
         self.median = Some(hpa);
         self.last_ms = Some(timestamp_ms);
+        self.last3 = [hpa; 3];
+        self.last3_len = 1;
         true
     }
 
+    #[inline(never)]
     pub fn push(&mut self, timestamp_ms: i64, hpa: f32) -> BaroOutput {
         let mut out = BaroOutput {
             timestamp_ms,
@@ -246,6 +352,11 @@ impl BarometerFilter {
         }
         let sample = Sample::new(timestamp_ms, hpa, self.last_ms);
         self.last_ms = Some(timestamp_ms);
+        self.last3[0] = self.last3[1];
+        self.last3[1] = self.last3[2];
+        self.last3[2] = hpa;
+        self.last3_len = self.last3_len.saturating_add(1).min(3);
+        let smooth_hpa = if self.last3_len >= 3 { median3(self.last3[0], self.last3[1], self.last3[2]) } else { hpa };
 
         let Some(median) = self.median else {
             self.restart_at(timestamp_ms, hpa);
@@ -255,24 +366,43 @@ impl BarometerFilter {
         let deviation = hpa - median;
         let cfg = self.config;
         // Moving faster than a person can change height, since the previous
-        // sample or over the last second (a wave edge spans both scales)?
+        // sample, over the last second, or from the pre-quarantine baseline?
         let jump = self.quarantine.as_ref().is_some_and(|q| {
-            let second = q.samples.iter().find(|s| s.t >= timestamp_ms.saturating_sub(1_000)).copied();
-            [second, q.samples.back().copied()].into_iter().flatten().any(|s| rate_exceeds(s.t, s.hpa, timestamp_ms, hpa, cfg.max_vertical_rate_hpa_s))
+            queue_rate_exceeds(&q.samples, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s, false)
+                || (timestamp_ms.saturating_sub(q.base_t) <= 1_500
+                    && rate_exceeds_span(q.base_t, q.base_hpa, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s))
         });
 
+        let open_gate = if self.quarantine.is_none() && queue_rate_exceeds(&self.window, timestamp_ms, smooth_hpa, 0.5, cfg.fast_front_rate_hpa_s, true) {
+            cfg.fast_spike_gate_hpa.min(cfg.spike_gate_hpa)
+        } else {
+            cfg.spike_gate_hpa
+        };
+
         match &mut self.quarantine {
-            None if deviation.abs() <= cfg.spike_gate_hpa => self.admit(sample),
+            None if deviation.abs() <= open_gate => self.admit(sample),
             None => {
-                let last = self.window.back().copied();
-                let violent = last.is_some_and(|s| rate_exceeds(s.t, s.hpa, timestamp_ms, hpa, cfg.max_vertical_rate_hpa_s));
+                let violent = queue_rate_exceeds(&self.window, timestamp_ms, hpa, 0.5, cfg.max_vertical_rate_hpa_s, false);
                 // Opened by a jump, the newest admitted samples may already
                 // sit on its edge: the median is the calm level.
                 let calm_hpa = if violent { median } else { hpa };
                 let mut samples = VecDeque::new();
                 samples.push_back(sample);
                 let last_jump_ms = if violent { timestamp_ms } else { i64::MIN / 2 };
-                self.quarantine = Some(Quarantine { start_ms: timestamp_ms, calm_hpa, away: violent, last_jump_ms, returning_since: None, samples });
+                let initial_sign = if deviation >= 0.0 { 1.0 } else { -1.0 };
+                let (base_t, base_hpa) = self.window.back().map_or((timestamp_ms, median), |s| (s.t, s.hpa));
+                self.quarantine = Some(Quarantine {
+                    start_ms: timestamp_ms,
+                    base_t,
+                    base_hpa,
+                    calm_hpa,
+                    initial_sign,
+                    sign_reversed: false,
+                    away: violent,
+                    last_jump_ms,
+                    returning_since: None,
+                    samples,
+                });
             }
             Some(_) if !jump && deviation.abs() <= cfg.spike_gate_hpa * cfg.return_fraction => {
                 // Back where it was, and settled there (a wave's edge
@@ -284,6 +414,9 @@ impl BarometerFilter {
                 self.admit(sample);
             }
             Some(q) => {
+                if deviation * q.initial_sign < -0.05 {
+                    q.sign_reversed = true;
+                }
                 let near_calm = (hpa - q.calm_hpa).abs() <= cfg.spike_gate_hpa;
                 if jump {
                     if !q.away && !near_calm {
@@ -313,27 +446,37 @@ impl BarometerFilter {
                 while q.samples.len() > 2 && q.samples[1].t <= timestamp_ms.saturating_sub(keep) {
                     q.samples.pop_front();
                 }
-                let flat_for = |span: i64| {
-                    let covers = q.samples.front().is_some_and(|s| s.t <= timestamp_ms.saturating_sub(span));
-                    let (lo, hi) = q
-                        .samples
-                        .iter()
-                        .filter(|s| s.t >= timestamp_ms.saturating_sub(span))
-                        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(s.hpa), hi.max(s.hpa)));
-                    covers && hi - lo <= cfg.plateau_spread_hpa
-                };
                 let age = timestamp_ms.saturating_sub(q.start_ms);
                 let settled = !q.away || timestamp_ms.saturating_sub(q.last_jump_ms) >= cfg.max_spike_ms;
                 if age >= cfg.max_spike_ms {
-                    let plateau = (settled && flat_for(cfg.plateau_ms)) || flat_for(cfg.long_plateau_ms);
+                    let plateau = (settled && queue_flat_for(&q.samples, timestamp_ms, cfg.plateau_ms, cfg.plateau_spread_hpa))
+                        || queue_flat_for(&q.samples, timestamp_ms, cfg.long_plateau_ms, cfg.plateau_spread_hpa);
                     if plateau {
-                        // A genuine level change: restart the window on the plateau.
-                        let plateau: Vec<Sample> = q.samples.iter().copied().filter(|s| s.t >= timestamp_ms.saturating_sub(cfg.plateau_ms)).collect();
-                        self.quarantine = None;
-                        self.window.clear();
-                        self.window.extend(plateau);
+                        let cutoff = timestamp_ms.saturating_sub(cfg.plateau_ms);
+                        self.scratch.clear();
+                        for s in &q.samples {
+                            if s.t >= cutoff {
+                                self.scratch.push((s.hpa, s.weight));
+                            }
+                        }
+                        let plateau_hpa = weighted_median(&mut self.scratch).unwrap_or(hpa);
+                        let q = self.quarantine.take().unwrap();
+                        let genuine = (plateau_hpa - median).abs() >= cfg.min_transition_hpa;
+                        if genuine {
+                            self.window.clear();
+                            out.transition_confirmed = true;
+                        }
+                        for s in q.samples {
+                            if s.t >= cutoff {
+                                self.window.push_back(s);
+                            }
+                        }
+                        if !genuine {
+                            while self.window.front().is_some_and(|s| s.t < timestamp_ms.saturating_sub(cfg.window_ms)) {
+                                self.window.pop_front();
+                            }
+                        }
                         self.recompute();
-                        out.transition_confirmed = true;
                     }
                 }
             }
@@ -360,17 +503,76 @@ impl BarometerFilter {
     }
 }
 
-fn rate_exceeds(t0: i64, p0: f32, t1: i64, p1: f32, max_rate: f32) -> bool {
+#[inline(never)]
+fn queue_flat_for(samples: &VecDeque<Sample>, now_ms: i64, span: i64, spread: f32) -> bool {
+    let cutoff = now_ms.saturating_sub(span);
+    if !samples.front().is_some_and(|s| s.t <= cutoff) {
+        return false;
+    }
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for s in samples {
+        if s.t >= cutoff {
+            lo = lo.min(s.hpa);
+            hi = hi.max(s.hpa);
+        }
+    }
+    hi - lo <= spread
+}
+
+#[inline(never)]
+fn queue_rate_exceeds(queue: &VecDeque<Sample>, t1: i64, p1: f32, min_dt_s: f32, max_rate: f32, slow_back_only: bool) -> bool {
+    let cutoff = t1.saturating_sub(1_000);
+    for s in queue {
+        if s.t >= cutoff {
+            if rate_exceeds_span(s.t, s.hpa, t1, p1, min_dt_s, max_rate) {
+                return true;
+            }
+            break;
+        }
+    }
+    if let Some(last) = queue.back() {
+        if (!slow_back_only || t1.saturating_sub(last.t) >= 350) && rate_exceeds_span(last.t, last.hpa, t1, p1, min_dt_s, max_rate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rate_exceeds_span(t0: i64, p0: f32, t1: i64, p1: f32, min_dt_s: f32, max_rate: f32) -> bool {
     // Rates over very short spans are dominated by sensor noise.
-    let dt = (t1.saturating_sub(t0) as f32 / 1_000.0).max(0.5);
+    let dt = (t1.saturating_sub(t0) as f32 / 1_000.0).max(min_dt_s);
     (p1 - p0).abs() / dt > max_rate
+}
+
+#[inline]
+fn median3(a: f32, b: f32, c: f32) -> f32 {
+    a.max(b).min(a.min(b).max(c))
 }
 
 /// Median of `(value, weight)` pairs: the value at which half the total
 /// weight lies on either side. When the halves split exactly between two
 /// values, their mean — with equal weights, the ordinary median.
+///
+/// Uses a compact Shell sort (Ciura gaps) for small barometer windows (`N <= ~60`)
+/// instead of `slice::sort_unstable_by` to avoid pulling an 8 KB quicksort into Wasm.
+#[inline(never)]
 fn weighted_median(samples: &mut [(f32, f32)]) -> Option<f32> {
-    samples.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    const GAPS: [usize; 5] = [57, 23, 10, 4, 1];
+    let n = samples.len();
+    for gap in GAPS {
+        if gap >= n {
+            continue;
+        }
+        for i in gap..n {
+            let v = samples[i];
+            let mut j = i;
+            while j >= gap && v.0.total_cmp(&samples[j - gap].0).is_lt() {
+                samples[j] = samples[j - gap];
+                j -= gap;
+            }
+            samples[j] = v;
+        }
+    }
     let half = 0.5 * samples.iter().map(|&(_, w)| f64::from(w)).sum::<f64>();
     let mut below = 0.0;
     for (i, &(value, weight)) in samples.iter().enumerate() {
@@ -454,7 +656,7 @@ mod tests {
         // samples against the window's 8 calm ones; by time it is 2.5 s of the
         // 6 s window, so the median stays on the baseline.
         let base = 1_010.0;
-        let samples = irregular(0, 40_000, 19_500..22_500, |t| if (20_000..22_500).contains(&t) { base + 0.2 } else { base });
+        let samples = irregular(0, 40_000, 19_500..22_500, |t| if (20_000..22_500).contains(&t) { base + 0.12 } else { base });
         let mut f = BarometerFilter::new(BaroConfig::default());
         let outs: Vec<BaroOutput> = samples.iter().map(|&(t, p)| f.push(t, p)).collect();
         assert!(outs.iter().all(|o| !o.quarantined));
@@ -545,5 +747,43 @@ mod tests {
         let outs = run(&mut f, 10_000, 40_000, |t| 1_010.0 + (target - 1_010.0) * ((t - 10_000) as f32 / 20_000.0).min(1.0));
         assert!(outs.iter().all(|o| !o.quarantined));
         assert!((outs.last().unwrap().filtered_hpa - target).abs() < 0.02);
+    }
+
+    #[test]
+    fn fast_front_trap_catches_sub_gate_piston_wave_and_hvac_guard_blocks_sub_025_transition() {
+        // 0.18 hPa fast piston wave (< 0.22 normal gate, > 0.14 fast-front trap) quarantines & rejects.
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        run(&mut f, 0, 10_000, |_| 1_010.0);
+        let outs = run(&mut f, 10_000, 18_000, |t| if (11_000..13_000).contains(&t) { 1_010.18 } else { 1_010.0 });
+        assert!(outs.iter().any(|o| o.quarantined), "0.18 hPa fast front must enter quarantine");
+        assert!(outs.iter().any(|o| o.piston_spike_rejected), "returning sub-gate wave must be rejected");
+        assert!(outs.iter().all(|o| !o.transition_confirmed));
+        assert!(outs.iter().all(|o| (o.filtered_hpa - 1_010.0).abs() < 0.02));
+
+        // Persistent 0.20 hPa HVAC step (< 0.25 hPa min_transition_hpa) must never fire transition_confirmed.
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        run(&mut f, 0, 10_000, |_| 1_010.0);
+        let outs = run(&mut f, 10_000, 25_000, |t| if t >= 11_000 { 1_010.20 } else { 1_010.0 });
+        assert!(outs.iter().all(|o| !o.transition_confirmed), "< 0.25 hPa HVAC plateau must not confirm a transition");
+        assert!(!f.quarantined(), "HVAC plateau should eventually close quarantine smoothly");
+    }
+
+    #[test]
+    fn quarantine_peek_and_fast_hpa_track_calm_elevator_and_reject_violent_spike() {
+        let mut f = BarometerFilter::new(BaroConfig::default());
+        run(&mut f, 0, 10_000, |_| 1_010.0);
+        let target = pressure_at_height(1_010.0, 5.5);
+        // Smooth 2.0 m/s elevator climb (~2.75 s), then hold 1.5 s.
+        for t in (10_000..14_500).step_by(100) {
+            let p = if t < 12_750 { 1_010.0 + (target - 1_010.0) * (t - 10_000) as f32 / 2_750.0 } else { target };
+            f.push(t, p);
+        }
+        let fast = f.fast_hpa(14_400).expect("fast channel available");
+        assert!((fast - target).abs() < 0.05, "fast channel should already track arrival: {fast} vs {target}");
+        let peek = f.quarantine_peek(14_400).expect("elevator still in quarantine before max_spike_ms");
+        assert!(!peek.violent && peek.monotonic && peek.plateau_ms >= 1_000 && peek.delta_hpa.abs() >= 0.25, "{peek:?}");
+        let accepted = f.accept_quarantine_plateau(14_400).expect("accept plateau");
+        assert!((accepted - target).abs() < 0.05);
+        assert!(!f.quarantined());
     }
 }

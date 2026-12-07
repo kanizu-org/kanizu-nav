@@ -10,15 +10,26 @@
 
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::LoadedPackage;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RadioSource {
     BleBeacon,
     WifiRtt,
     AppleIndoor,
     GnssOutdoor,
+}
+
+impl Serialize for RadioSource {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            Self::BleBeacon => "ble_beacon",
+            Self::WifiRtt => "wifi_rtt",
+            Self::AppleIndoor => "apple_indoor",
+            Self::GnssOutdoor => "gnss_outdoor",
+        })
+    }
 }
 
 impl RadioSource {
@@ -295,12 +306,31 @@ pub struct BleBeaconProvider {
     beacons: Vec<(Placed, f32, f32)>,
 }
 
+/// Compact deterministic Shell sort (Ciura gaps) for small/moderate slices,
+/// avoiding three 4 KB `slice::sort` monomorphizations in Wasm.
+fn shell_sort_by<T>(s: &mut [T], mut lt: impl FnMut(&T, &T) -> bool) {
+    const GAPS: [usize; 8] = [701, 301, 132, 57, 23, 10, 4, 1];
+    let n = s.len();
+    for gap in GAPS {
+        if gap >= n {
+            continue;
+        }
+        for i in gap..n {
+            let mut j = i;
+            while j >= gap && lt(&s[j], &s[j - gap]) {
+                s.swap(j, j - gap);
+                j -= gap;
+            }
+        }
+    }
+}
+
 impl BleBeaconProvider {
     /// Beacons on levels the package does not have are dropped.
     pub fn new(pkg: &LoadedPackage, specs: &[BeaconSpec]) -> Self {
         let mut beacons: Vec<(Placed, f32, f32)> =
             specs.iter().filter_map(|s| Some((place(pkg, &s.id, s.lon, s.lat, &s.level_id)?, s.tx_power_dbm, s.path_loss_exponent))).collect();
-        beacons.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        shell_sort_by(&mut beacons, |a, b| a.0.id < b.0.id);
         Self { beacons }
     }
 
@@ -331,7 +361,7 @@ impl PositioningProvider for BleBeaconProvider {
                 Some((placed, ble_range_m(r.rssi_dbm, *tx, *n)))
             })
             .collect();
-        heard.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)));
+        shell_sort_by(&mut heard, |a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)).is_lt());
         heard.truncate(6);
         let level = vote_level(&heard.iter().map(|(b, r)| (b.level, 1.0 / (r * r))).collect::<Vec<_>>())?;
         // RSSI ranging is coarse: half the range, 1-sigma.
@@ -392,7 +422,7 @@ pub struct WifiRttProvider {
 impl WifiRttProvider {
     pub fn new(pkg: &LoadedPackage, aps: &[RttAccessPoint]) -> Self {
         let mut aps: Vec<Placed> = aps.iter().filter_map(|a| place(pkg, &a.id, a.lon, a.lat, &a.level_id)).collect();
-        aps.sort_by(|a, b| a.id.cmp(&b.id));
+        shell_sort_by(&mut aps, |a, b| a.id < b.id);
         Self { aps }
     }
 }

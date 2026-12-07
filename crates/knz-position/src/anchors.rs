@@ -33,7 +33,7 @@ use knz_core::package::levels::LevelIdx;
 use knz_core::package::LoadedPackage;
 use knz_core::routing::graph::NodeIdx;
 use knz_core::routing::spatial::LevelScope;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::radio::to_xy;
 use crate::types::PositionError;
@@ -72,7 +72,15 @@ pub struct AnchorRegistry {
 
 impl AnchorRegistry {
     pub fn new(mut anchors: Vec<AnchorSpec>) -> Self {
-        anchors.sort_by(|a, b| a.anchor_id.cmp(&b.anchor_id));
+        for &gap in &[701usize, 301, 132, 57, 23, 10, 4, 1] {
+            for i in gap..anchors.len() {
+                let mut j = i;
+                while j >= gap && anchors[j].anchor_id < anchors[j - gap].anchor_id {
+                    anchors.swap(j, j - gap);
+                    j -= gap;
+                }
+            }
+        }
         Self { anchors }
     }
 
@@ -99,8 +107,7 @@ impl AnchorRegistry {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorMatch {
     Registry,
     Node,
@@ -108,6 +115,18 @@ pub enum AnchorMatch {
     Poi,
     /// Only a storey: the floor is locked, the position is kept.
     FloorCode,
+}
+
+impl Serialize for AnchorMatch {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            Self::Registry => "registry",
+            Self::Node => "node",
+            Self::Unit => "unit",
+            Self::Poi => "poi",
+            Self::FloorCode => "floor_code",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
