@@ -1323,6 +1323,13 @@ button {
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
+.sn-markers__canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
 
 /* floating floor labels in the exploded 3D view */
 .sn-slab {
@@ -1346,6 +1353,8 @@ button {
 }
 .sn-slab[data-hidden='true'] { opacity: 0; pointer-events: none; }
 .sn-slab[data-active='true'] { box-shadow: 0 0 0 1.5px var(--sn-color-brand), 0 2px 6px rgb(21 24 28 / 0.12); }
+.sn-slab[data-routefloor='true'] { box-shadow: 0 0 0 2px var(--sn-color-route), 0 2px 6px rgb(21 24 28 / 0.16); }
+.sn-slab[data-active='true'][data-routefloor='true'] { box-shadow: 0 0 0 2px var(--sn-color-route), 0 0 0 4px var(--sn-color-surface), 0 2px 6px rgb(21 24 28 / 0.16); }
 .sn-slab__badge {
   display: inline-grid;
   place-items: center;
@@ -1460,10 +1469,18 @@ button {
   text-shadow: 0 0 2px #fff, 0 0 2px #fff, 0 0 3px #fff, 0 0 4px #fff, 0 1px 2px #fff;
 }
 .sn-marker[data-side='left'] .sn-marker__label { left: auto; right: 19px; }
+.sn-marker[data-side='top'] .sn-marker__label { left: 0; top: auto; bottom: 17px; transform: translateX(-50%); }
+.sn-marker[data-side='bottom'] .sn-marker__label { left: 0; top: 17px; transform: translateX(-50%); }
+.sn-marker[data-tier='name'] .sn-marker__label { left: 6px; opacity: 1; }
+.sn-marker[data-tier='name'][data-side='left'] .sn-marker__label { left: auto; right: 6px; }
+.sn-marker[data-tier='name'][data-side='top'] .sn-marker__label { left: 0; bottom: 8px; }
+.sn-marker[data-tier='name'][data-side='bottom'] .sn-marker__label { left: 0; top: 8px; }
+.sn-marker[data-leaving='true'] { opacity: 0.45; pointer-events: none; }
 .sn-marker[data-tier='dot'] .sn-marker__dot { opacity: 1; transform: none; }
 .sn-marker[data-tier='icon'] .sn-marker__icon,
 .sn-marker[data-tier='label'] .sn-marker__icon { opacity: 1; transform: none; }
 .sn-marker[data-tier='label'] .sn-marker__label { opacity: 1; }
+.sn-marker[data-cached='true'][data-tier] .sn-marker__label { opacity: 0; }
 
 /* always-on platform-edge mark: where a wheelchair user can board unaided */
 .sn-edgemark {

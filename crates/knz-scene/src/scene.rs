@@ -435,9 +435,13 @@ pub struct Scene {
     selected: Option<(usize, u32)>,
     route: Option<RoutePath>,
     route_progress_m: f32,
+    /// True during active turn-by-turn Trip mode (enables 60 m ahead route-ribbon keep-clear).
+    trip_active: bool,
     ribbon: Option<(RibbonKey, Arc<RibbonMesh>)>,
     ribbon_generation: u64,
     time_s: f64,
+    /// Monotonic label clock in seconds (advances on every `tick`, even under reduced motion).
+    label_clock_s: f64,
     reduced_motion: bool,
     markers: Vec<Marker>,
     result_set: ResultSet,
@@ -503,9 +507,11 @@ impl Scene {
             selected: None,
             route: None,
             route_progress_m: -1.0,
+            trip_active: false,
             ribbon: None,
             ribbon_generation: 0,
             time_s: 0.0,
+            label_clock_s: 0.0,
             reduced_motion: false,
             markers: Vec::new(),
             result_set: ResultSet::default(),
@@ -683,6 +689,13 @@ impl Scene {
         route_touches_floor_in(&self.assets, self.route.as_ref(), floor)
     }
 
+    /// True when the label source at `source_idx` is a floor tag on a storey
+    /// the active route passes through.
+    pub fn is_route_floor(&self, source_idx: usize) -> bool {
+        use crate::labels::LabelKind;
+        self.route.is_some() && self.assets.labels.get(source_idx).is_some_and(|s| matches!(s.kind, LabelKind::Floor(f) if self.route_touches_floor(f)))
+    }
+
     fn has_route_floors(&self) -> bool {
         (0..self.assets.floors.len()).any(|i| self.route_touches_floor(i))
     }
@@ -811,6 +824,7 @@ impl Scene {
     pub fn set_route(&mut self, route: Option<RoutePath>) {
         if route.is_none() {
             self.riding_elevator = false;
+            self.trip_active = false;
         }
         self.route = route;
         self.ribbon = None;
@@ -818,6 +832,12 @@ impl Scene {
         if self.cutaway == CutawayMode::RouteStack {
             self.apply_visibility_goals();
         }
+    }
+
+    /// Marks whether an active turn-by-turn trip is under way (enables 60 m ahead route-ribbon
+    /// label keep-clear while preserving `MAX_PINNED = 8` navigation landmarks).
+    pub fn set_trip_active(&mut self, active: bool) {
+        self.trip_active = active;
     }
 
     /// Marks whether active navigation is currently inside an elevator ride,
@@ -1076,6 +1096,7 @@ impl Scene {
     /// reduced motion nothing eases and the chevron clock stands still.
     pub fn tick(&mut self, dt: f32) -> bool {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        self.label_clock_s += f64::from(dt);
         if self.reduced_motion {
             self.settle();
             return false;
@@ -1613,6 +1634,7 @@ impl Scene {
         let reach = options.hit_radius_pt * options.hit_radius_pt;
         let (_, source) = drawn
             .iter()
+            .filter(|label| !label.leaving)
             .filter_map(|label| {
                 let source = *self.assets.labels.get(label.source as usize)?;
                 let d2 = (label.x - px).powi(2) + (label.y - py).powi(2);
@@ -1767,6 +1789,7 @@ impl Scene {
         let floor_tags = self.camera.mode() == ViewMode::Oblique3d;
         project_labels_where(
             &self.assets.labels,
+            &self.assets.label_em_widths,
             &camera,
             |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
             |floor| floors.get(floor).map(|f| f.slab_hull),
@@ -1793,13 +1816,21 @@ impl Scene {
         let spreading = self.explode.cur != self.explode.goal;
         project_visible_labels_with_hulls(
             &self.assets.labels,
+            &self.assets.label_em_widths,
             &self.markers,
             &self.result_set,
             &camera,
             |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
             |floor| floors.get(floor).map(|f| f.slab_hull),
             self.active,
-            &self.slabs(),
+            floors.len(),
+            |floor| self.is_floor_shown(floor).then(|| floors[floor].y * k),
+            |floor| floors.get(floor).map(|f| &f.slab),
+            self.trip_active.then_some(self.route.as_ref()).flatten(),
+            self.route_progress_m,
+            k,
+            |y| self.assets.floor_at(y).is_some_and(|f| self.is_floor_shown(f)),
+            (!self.reduced_motion).then_some(self.label_clock_s),
             options,
             |source| floor_tags || !matches!(source.kind, LabelKind::Floor(_)),
             spreading,

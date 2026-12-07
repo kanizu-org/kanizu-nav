@@ -312,6 +312,25 @@ typedef struct KnzMap KnzMap;
 #define KNZ_LABEL_MARKER 0x04    /* a host marker ("map.set_markers"), not a catalog label: label_id is the
                                     marker's id, tier its class (KNZ_MARKER_*) */
 
+/* 4-level degradation cascade (flags bits 3-4): Full > Name > Icon > Dot */
+#define KNZ_LABEL_DEGRADE_MASK  0x18
+#define KNZ_LABEL_DEGRADE_SHIFT 3
+#define KNZ_LABEL_DEGRADE_FULL  (0u << 3) /* icon + name + sub/code */
+#define KNZ_LABEL_DEGRADE_NAME  (1u << 3) /* compact name only */
+#define KNZ_LABEL_DEGRADE_ICON  (2u << 3) /* icon pill only */
+#define KNZ_LABEL_DEGRADE_DOT   (3u << 3) /* non-blue category dot */
+
+#define KNZ_LABEL_LEAVING     0x20 /* smooth fade-out when leaving the viewport or zoom band */
+#define KNZ_LABEL_ROUTE_FLOOR 0x40 /* floor-tag ring on 3D floor tags touched by the active route */
+
+/* 4 sticky placement sides (tier bits 6-7) */
+#define KNZ_LABEL_SIDE_MASK   0xC0
+#define KNZ_LABEL_SIDE_SHIFT  6
+#define KNZ_LABEL_SIDE_RIGHT  (0u << 6)
+#define KNZ_LABEL_SIDE_LEFT   (1u << 6)
+#define KNZ_LABEL_SIDE_TOP    (2u << 6)
+#define KNZ_LABEL_SIDE_BOTTOM (3u << 6)
+
 /* KnzLabelAnchor.tier of a KNZ_LABEL_MARKER record: the marker's class. Values never change; new
  * classes take new ones, so a host draws a class it does not know as a plain pin or not at all. */
 #define KNZ_MARKER_DESIGNATED_POINT 0 /* "designated_point": a spot picked on the floor */

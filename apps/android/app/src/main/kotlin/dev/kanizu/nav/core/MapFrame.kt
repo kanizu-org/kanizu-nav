@@ -40,6 +40,11 @@ data class MapFrame(
     data class LabelAnchor(val labelId: Int, val tier: Int, val flags: Int, val xPt: Float, val yPt: Float, val alpha: Float = 1f) {
         val selected: Boolean get() = flags and LABEL_SELECTED != 0
         val floorTag: Boolean get() = flags and LABEL_FLOOR_TAG != 0
+        val degradeLevel: Int get() = (flags and LABEL_DEGRADE_MASK) shr LABEL_DEGRADE_SHIFT
+        val leaving: Boolean get() = flags and LABEL_LEAVING != 0
+        val routeFloor: Boolean get() = flags and LABEL_ROUTE_FLOOR != 0
+        val stickyTier: Int get() = tier and 0x3F
+        val stickySide: Int get() = (tier and LABEL_SIDE_MASK) shr LABEL_SIDE_SHIFT
     }
 
     /** `KnzPositionAnchor`, present only when the session has an estimate. */
@@ -82,6 +87,35 @@ data class MapFrame(
         const val LABEL_FLOOR_TAG = 0x02
         const val LABEL_MARKER = 0x04
 
+        /**
+         * 4-level degradation (flags bits 3-4).
+         * Note: `DEGRADE_*` are post-shift values (`(flags and LABEL_DEGRADE_MASK) shr LABEL_DEGRADE_SHIFT`),
+         * unlike the pre-shifted C macros `KNZ_LABEL_DEGRADE_*` in `knz_ffi.h`.
+         */
+        const val LABEL_DEGRADE_MASK = 0x18
+        const val LABEL_DEGRADE_SHIFT = 3
+        const val DEGRADE_FULL = 0
+        const val DEGRADE_NAME = 1
+        const val DEGRADE_ICON = 2
+        const val DEGRADE_DOT = 3
+
+        const val LABEL_LEAVING = 0x20
+        const val LABEL_ROUTE_FLOOR = 0x40
+
+        /**
+         * 4 sticky sides (tier bits 6-7).
+         * Note: `SIDE_*` are post-shift values (`(tier and LABEL_SIDE_MASK) shr LABEL_SIDE_SHIFT`),
+         * unlike the pre-shifted C macros `KNZ_LABEL_SIDE_*` in `knz_ffi.h`.
+         * Always mask raw `tier` with `0x3F` (`stickyTier`) before comparing tier or marker class.
+         */
+        const val LABEL_TIER_MASK = 0x3F
+        const val LABEL_SIDE_MASK = 0xC0
+        const val LABEL_SIDE_SHIFT = 6
+        const val SIDE_RIGHT = 0
+        const val SIDE_LEFT = 1
+        const val SIDE_TOP = 2
+        const val SIDE_BOTTOM = 3
+
         /** `KNZ_MARKER_*`: a marker record's class, carried where a label's tier goes. */
         const val MARKER_DESIGNATED_POINT = 0
         const val MARKER_TRANSITION_NEXT = 1
@@ -118,7 +152,7 @@ data class MapFrame(
                 if (flags and LABEL_MARKER != 0) {
                     markers += MarkerAnchor(
                         id = b.getInt(at + 4),
-                        markerClass = u8(at + 2),
+                        markerClass = u8(at + 2) and LABEL_TIER_MASK,
                         xPt = b.getFloat(at + 8),
                         yPt = b.getFloat(at + 12),
                         selected = flags and LABEL_SELECTED != 0,

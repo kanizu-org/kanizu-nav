@@ -522,7 +522,7 @@ fn a_tap_resolves_to_a_poi_id_and_can_select_it() {
     assert_eq!(catalog[gate_id as usize]["level_id"], "level-1f");
 
     let gate = labels.iter().find(|l| l.label_id == gate_id).expect("the gate's label is on show");
-    assert_eq!(gate.flags, 0);
+    assert_eq!(gate.flags & 0x07, 0);
     let hit = host.ok("map.pick", json!({ "x_pt": gate.x_pt + 6.0, "y_pt": gate.y_pt + 6.0 }));
     assert_eq!(hit["hit"]["poi_id"], "poi-gate");
     assert_eq!(hit["hit"]["level_id"], "level-1f");
@@ -1702,8 +1702,11 @@ fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
     let half = knz_scene::labels::CONTROL_CLEARANCE_WIDTH_PT * 0.5;
     let clear = |l: &KnzLabelAnchor| [l.x_pt - half, l.y_pt - 13.0, l.x_pt + half, l.y_pt + 13.0];
     assert!(labels.iter().all(|l| !under_a_control(clear(l), &controls)), "{labels:?}");
-    // The ticket office gives way to the restrooms beside it: their collision boxes overlap.
-    assert!(!shown.iter().any(|n| n == "Ticket Office"), "{shown:?}");
+    // The ticket office beside the restrooms degrades to an icon/dot pill (never overlapping as a full/name label).
+    assert!(
+        labels.iter().filter(|l| name(l.label_id) == "Ticket Office").all(|l| ((l.flags & KNZ_LABEL_DEGRADE_MASK) >> KNZ_LABEL_DEGRADE_SHIFT) >= 2),
+        "{labels:?}"
+    );
 }
 
 #[test]
@@ -1742,9 +1745,21 @@ fn abi_4_preserves_markers_and_adds_progressive_load_fields() {
         selected: false,
         floor_tag: false,
         marker: true,
+        degrade: 0,
+        side: 0,
+        leaving: false,
+        route_floor: false,
     };
     let record = KnzLabelAnchor::new(&marker);
-    assert_eq!((record.struct_size, record.flags, record.tier, record.label_id), (20, KNZ_LABEL_MARKER, KNZ_MARKER_TRANSITION_NEXT, 4242));
+    assert_eq!((record.struct_size, record.flags & 0x07, record.tier & 0x3F, record.label_id), (20, KNZ_LABEL_MARKER, KNZ_MARKER_TRANSITION_NEXT, 4242));
+    // 4-level degradation, leaving, route_floor round-trip through flags.
+    let degraded = crate::map::FrameLabel { degrade: 3, leaving: true, route_floor: true, side: 2, ..marker };
+    let rec = KnzLabelAnchor::new(&degraded);
+    assert_eq!(rec.flags & KNZ_LABEL_DEGRADE_MASK, KNZ_LABEL_DEGRADE_DOT);
+    assert_ne!(rec.flags & KNZ_LABEL_LEAVING, 0);
+    assert_ne!(rec.flags & KNZ_LABEL_ROUTE_FLOOR, 0);
+    assert_eq!((rec.tier >> KNZ_LABEL_SIDE_SHIFT) & 0x03, 2);
+    assert_eq!(std::mem::size_of::<KnzLabelAnchor>(), 20);
 }
 
 /// The level and `(east, north)` of the first POI label on show, as a tap on it reports them.

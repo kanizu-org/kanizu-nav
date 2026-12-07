@@ -47,6 +47,7 @@ pub mod circulation;
 pub mod connector_views;
 pub mod error;
 pub mod glb;
+pub mod label_text;
 pub mod labels;
 pub mod math;
 pub mod mesh;

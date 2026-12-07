@@ -17,6 +17,7 @@ use crate::circulation::{synthesize, CirculationSpec};
 use crate::connector_views::ConnectorViews;
 use crate::error::SceneError;
 use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, MeshPart};
+use crate::label_text::{capped_em_width, FULL_LABEL_MAX_CELLS};
 use crate::labels::{tier_of, LabelKind, LabelSource, SlabHull, SlabMask};
 use crate::math::{vec3, Aabb, Vec3};
 use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
@@ -168,6 +169,9 @@ pub struct SceneAssets {
     pub props: PropInstances,
     pub pick: PickIndex,
     pub labels: Vec<LabelSource>,
+    /// Measured em-width cells of each label's name (parallel to [`Self::labels`]),
+    /// computed via [`crate::label_text`] for CJK/Latin collision-box sizing.
+    pub label_em_widths: Vec<f32>,
     /// Stable id of every POI of the package, indexed by [`PoiIdx`]: what a
     /// tap on a [`LabelKind::Poi`] label resolves to.
     pub poi_ids: Vec<String>,
@@ -714,21 +718,20 @@ impl SceneAssets {
         }
 
         // Label sources: POIs on storeys that have a mesh, and one tag per storey.
-        let mut labels: Vec<LabelSource> = all_pois
-            .iter()
-            .enumerate()
-            .filter(|(_, poi)| !poi.hidden)
-            .filter_map(|(i, poi)| {
-                let floor = floor_of_level(poi.level)?;
-                Some(LabelSource {
-                    kind: LabelKind::Poi(i as u32),
-                    position: Vec3::from_enu(poi.xyz),
-                    floor,
-                    tier: tier_of(poi.category),
-                    priority: poi.priority,
-                })
-            })
-            .collect();
+        let mut labels: Vec<LabelSource> = Vec::new();
+        let mut label_em_widths: Vec<f32> = Vec::new();
+        for (i, poi) in all_pois.iter().enumerate().filter(|(_, poi)| !poi.hidden) {
+            let Some(floor) = floor_of_level(poi.level) else { continue };
+            labels.push(LabelSource {
+                kind: LabelKind::Poi(i as u32),
+                position: Vec3::from_enu(poi.xyz),
+                floor,
+                tier: tier_of(poi.category),
+                priority: poi.priority,
+            });
+            let cells = capped_em_width(poi.name.ja(), FULL_LABEL_MAX_CELLS).max(capped_em_width(poi.name.en(), FULL_LABEL_MAX_CELLS));
+            label_em_widths.push(cells);
+        }
         for (i, floor) in floors.iter().enumerate() {
             if !floor.bounds.is_empty() {
                 labels.push(LabelSource {
@@ -738,6 +741,7 @@ impl SceneAssets {
                     tier: 0,
                     priority: 1.0e6,
                 });
+                label_em_widths.push(capped_em_width(&floor.short_name, FULL_LABEL_MAX_CELLS));
             }
         }
 
@@ -766,6 +770,7 @@ impl SceneAssets {
             props: PropInstances::default(),
             pick,
             labels,
+            label_em_widths,
             poi_ids,
             unit_pois,
             poi_units,
@@ -1211,23 +1216,20 @@ impl SceneAssets {
 
         // Label sources: POIs on storeys that have a mesh, and one tag per storey.
         let floor_of_level = |level: LevelIdx| floors.iter().position(|f| f.group == levels.get(level).group);
-        let mut labels: Vec<LabelSource> = pkg
-            .pois()
-            .all()
-            .iter()
-            .enumerate()
-            .filter(|(_, poi)| !poi.hidden)
-            .filter_map(|(i, poi)| {
-                let floor = floor_of_level(poi.level)?;
-                Some(LabelSource {
-                    kind: LabelKind::Poi(i as u32),
-                    position: Vec3::from_enu(poi.xyz),
-                    floor,
-                    tier: tier_of(poi.category),
-                    priority: poi.priority,
-                })
-            })
-            .collect();
+        let mut labels: Vec<LabelSource> = Vec::new();
+        let mut label_em_widths: Vec<f32> = Vec::new();
+        for (i, poi) in pkg.pois().all().iter().enumerate().filter(|(_, poi)| !poi.hidden) {
+            let Some(floor) = floor_of_level(poi.level) else { continue };
+            labels.push(LabelSource {
+                kind: LabelKind::Poi(i as u32),
+                position: Vec3::from_enu(poi.xyz),
+                floor,
+                tier: tier_of(poi.category),
+                priority: poi.priority,
+            });
+            let cells = capped_em_width(poi.name.ja(), FULL_LABEL_MAX_CELLS).max(capped_em_width(poi.name.en(), FULL_LABEL_MAX_CELLS));
+            label_em_widths.push(cells);
+        }
         for (i, floor) in floors.iter().enumerate() {
             if !floor.bounds.is_empty() {
                 // South-west corner of the slab: clear of the massing in the three-quarter view.
@@ -1238,6 +1240,7 @@ impl SceneAssets {
                     tier: 0,
                     priority: 1.0e6,
                 });
+                label_em_widths.push(capped_em_width(&floor.short_name, FULL_LABEL_MAX_CELLS));
             }
         }
 
@@ -1268,6 +1271,7 @@ impl SceneAssets {
             props,
             pick: if options.pick_index { PickIndex::from_parts(pick_parts) } else { PickIndex::default() },
             labels,
+            label_em_widths,
             poi_ids,
             unit_pois,
             poi_units,

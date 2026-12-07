@@ -29,7 +29,8 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use knz_core::search::category::PoiCategory;
-use knz_scene::labels::{tier_of, LabelKind, LabelOptions, LabelScratch, LabelSource, VisibleLabel};
+use knz_scene::label_text::{capped_em_width, FULL_LABEL_MAX_CELLS};
+use knz_scene::labels::{box_for_degrade, side_rect, tier_of, DegradeLevel, LabelKind, LabelOptions, LabelScratch, LabelSource, VisibleLabel};
 use knz_scene::math::vec3;
 use knz_scene::testkit::{open_station, StationOptions};
 use knz_scene::{Scene, SceneAssets, SceneOptions, ViewMode};
@@ -135,9 +136,19 @@ fn dense_scene() -> (Scene, Vec<Poi>, usize) {
     pois[0].source.position = vec3((b.min.x + b.max.x) * 0.5, assets.floors[CONCOURSE].y, (b.min.z + b.max.z) * 0.5);
     pois[0].source.tier = 0;
     pois[0].source.priority = PINNED_PRIORITY;
-    assets.labels.retain(|l| matches!(l.kind, LabelKind::Floor(_)));
-    let first = assets.labels.len();
-    assets.labels.extend(pois.iter().map(|p| p.source));
+    let mut keep_em = Vec::new();
+    let mut keep_labels = Vec::new();
+    for (idx, l) in assets.labels.iter().enumerate() {
+        if matches!(l.kind, LabelKind::Floor(_)) {
+            keep_labels.push(*l);
+            keep_em.push(assets.label_em_widths.get(idx).copied().unwrap_or(0.0));
+        }
+    }
+    let first = keep_labels.len();
+    keep_labels.extend(pois.iter().map(|p| p.source));
+    keep_em.extend(pois.iter().map(|p| capped_em_width(&p.name, FULL_LABEL_MAX_CELLS)));
+    assets.labels = keep_labels;
+    assets.label_em_widths = keep_em;
     let mut scene = Scene::new(Arc::new(assets), W, H);
     assert!(scene.set_active_floor(CONCOURSE));
     (scene, pois, first)
@@ -175,6 +186,10 @@ impl Trajectory {
             // A close view, every tier on show: the densest case.
             scene.camera_mut().zoom_by(0.35);
             scene.settle();
+        } else {
+            // Widest overview (> 0.60 m/pt) so a 2x/s pinch sweeps every zoom and tier band.
+            scene.camera_mut().zoom_by(4.0);
+            scene.settle();
         }
     }
 
@@ -188,7 +203,7 @@ impl Trajectory {
                 camera.pan_points(step * heading.cos(), step * heading.sin());
             }
             Self::Pinch => {
-                // 2x per second, in for five seconds and out for five: the clamps at either end hold the span.
+                // 2x per second, in for five seconds and out for five: crosses every zoom/tier band (0.60, 0.24, 0.10 m/pt).
                 let factor = if t < 5.0 { 2f32.powf(DT) } else { 0.5f32.powf(DT) };
                 camera.gesture(W as f32 * 0.5, H as f32 * 0.5, 0.0, 0.0, factor, 0.0, 0.0);
             }
@@ -228,10 +243,17 @@ struct Stability {
     worst: String,
 }
 
-/// Boxes overlap when they share more than a rounding of area.
-fn overlaps(a: &VisibleLabel, b: &VisibleLabel, [w, h]: [f32; 2]) -> bool {
+/// Claimed boxes overlap when they share more than a rounding of area.
+fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     const TOUCH: f32 = 1e-2;
-    (a.x - b.x).abs() < w - TOUCH && (a.y - b.y).abs() < h - TOUCH
+    a[0] < b[2] - TOUCH && a[2] > b[0] + TOUCH && a[1] < b[3] - TOUCH && a[3] > b[1] + TOUCH
+}
+
+fn label_rect(l: &VisibleLabel, assets: &SceneAssets, options: &LabelOptions) -> [f32; 4] {
+    let is_floor = matches!(assets.labels[l.source as usize].kind, LabelKind::Floor(_));
+    let em = assets.label_em_widths.get(l.source as usize).copied().unwrap_or(0.0);
+    let b = box_for_degrade(em, l.degrade, options.box_pt, is_floor);
+    side_rect(l.x, l.y, b, l.side, is_floor)
 }
 
 fn replay(trajectory: Trajectory) -> Stability {
@@ -241,10 +263,10 @@ fn replay(trajectory: Trajectory) -> Stability {
     trajectory.setup(&mut scene);
     let sources = scene.assets().labels.len();
     let (mut scratch, mut out) = (LabelScratch::default(), Vec::new());
-    let [bw, bh] = options.box_pt;
-    // Non-overlapping boxes centred on screen fit in the screen grown by half a box on every side.
-    let capacity = ((W as f32 + bw) * (H as f32 + bh) / (bw * bh)).floor() as usize;
-    let mut shown = vec![false; sources];
+    // Non-overlapping smallest boxes (`Dot` 12×12) centred on screen bound active label count.
+    let [min_w, min_h] = box_for_degrade(0.0, DegradeLevel::Dot, options.box_pt, false);
+    let capacity = ((W as f32 + min_w) * (H as f32 + min_h) / (min_w * min_h)).floor() as usize;
+    let mut state = vec![None::<DegradeLevel>; sources];
     let mut flips = vec![0usize; sources];
     let mut last_flip = vec![None::<usize>; sources];
     let mut ever = vec![false; sources];
@@ -264,13 +286,21 @@ fn replay(trajectory: Trajectory) -> Stability {
         stats.mpp = [stats.mpp[0].min(mpp), stats.mpp[1].max(mpp)];
         scene.visible_labels(&options, &mut scratch, &mut out);
 
-        // Invariants.
-        assert!(out.len() <= capacity, "{}: frame {frame}: {} labels cannot fit without overlap", trajectory.name(), out.len());
-        for (i, a) in out.iter().enumerate() {
+        // Invariants on active (non-leaving) labels.
+        let active: Vec<&VisibleLabel> = out.iter().filter(|l| !l.leaving).collect();
+        assert!(active.len() <= capacity, "{}: frame {frame}: {} active labels cannot fit without overlap", trajectory.name(), active.len());
+        let rects: Vec<[f32; 4]> = active.iter().map(|l| label_rect(l, scene.assets(), &options)).collect();
+        for (i, a) in active.iter().enumerate() {
             assert!(a.x.is_finite() && a.y.is_finite() && a.depth.is_finite(), "{}: frame {frame}: label {} is not finite: {a:?}", trajectory.name(), a.source);
             assert!((a.source as usize) < sources);
-            for b in &out[i + 1..] {
-                assert!(!overlaps(a, b, options.box_pt), "{}: frame {frame}: claimed boxes overlap: {a:?} and {b:?}", trajectory.name());
+            for (j, b) in active.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !overlaps(rects[i], rects[j]),
+                    "{}: frame {frame}: claimed boxes overlap: {a:?} {:?} and {b:?} {:?}",
+                    trajectory.name(),
+                    rects[i],
+                    rects[j]
+                );
             }
         }
         let anchors = scene.labels(&options);
@@ -286,7 +316,7 @@ fn replay(trajectory: Trajectory) -> Stability {
         if on_show {
             stats.pinned_frames += 1;
             assert!(
-                out.iter().any(|l| l.source == pinned),
+                active.iter().any(|l| l.source == pinned),
                 "{}: frame {frame}: the pinned label is on show at ({:.1}, {:.1}) but not drawn",
                 trajectory.name(),
                 p.x,
@@ -294,12 +324,14 @@ fn replay(trajectory: Trajectory) -> Stability {
             );
         }
 
-        // Stability.
-        let mut now = vec![false; sources];
-        out.iter().for_each(|l| now[l.source as usize] = true);
+        // Stability: track both visibility AND `VisibleLabel::degrade` state flips.
+        let mut now = vec![None::<DegradeLevel>; sources];
+        for l in &active {
+            now[l.source as usize] = Some(l.degrade);
+        }
         for i in 0..sources {
-            ever[i] |= now[i];
-            if frame > 0 && now[i] != shown[i] {
+            ever[i] |= now[i].is_some();
+            if frame > 0 && now[i] != state[i] {
                 flips[i] += 1;
                 if last_flip[i].is_some_and(|at| frame - at <= BOUNCE_FRAMES) {
                     stats.bounces += 1;
@@ -308,10 +340,10 @@ fn replay(trajectory: Trajectory) -> Stability {
                 last_flip[i] = Some(frame);
             }
         }
-        shown = now;
-        stats.min_drawn = stats.min_drawn.min(out.len());
-        stats.max_drawn = stats.max_drawn.max(out.len());
-        drawn_total += out.len();
+        state = now;
+        stats.min_drawn = stats.min_drawn.min(active.len());
+        stats.max_drawn = stats.max_drawn.max(active.len());
+        drawn_total += active.len();
     }
 
     let drawn: Vec<usize> = (0..sources).filter(|&i| ever[i]).collect();
@@ -324,23 +356,24 @@ fn replay(trajectory: Trajectory) -> Stability {
     stats
 }
 
-/// Regression ceilings: the baseline when this harness landed, with headroom.
-/// `PR-F17` replaces them with 1 change per label per 10 s and 0 bounces.
+/// Arena 1 stability ceilings: <= 1.0 mean changes/label/10 s, 0 `< 500 ms` A→B→A bounces,
+/// and tight per-label worst-case caps (down from the pre-F17 baseline of 24..48 flips and 400..1300 bounces).
 struct Ceiling {
     max_flips: usize,
+    mean_flips: f64,
     bounces: usize,
 }
 
 fn ceiling(trajectory: Trajectory) -> Ceiling {
     match trajectory {
-        // Measured: 32 and 354.
-        Trajectory::Pan => Ceiling { max_flips: 48, bounces: 530 },
-        // Measured: 16 and 357.
-        Trajectory::Pinch => Ceiling { max_flips: 24, bounces: 540 },
-        // Measured: 31 and 864.
-        Trajectory::Heading => Ceiling { max_flips: 48, bounces: 1_300 },
-        // Measured: 28 and 265.
-        Trajectory::Tilt => Ceiling { max_flips: 42, bounces: 400 },
+        // Measured: max 1, mean 0.81, 0 bounces (pre-F17 baseline: 48 / 530).
+        Trajectory::Pan => Ceiling { max_flips: 1, mean_flips: 1.0, bounces: 0 },
+        // Measured: max 1, mean 0.95, 0 bounces (pre-F17 baseline: 24 / 540).
+        Trajectory::Pinch => Ceiling { max_flips: 1, mean_flips: 1.0, bounces: 0 },
+        // Measured: max 1, mean 0.85, 0 bounces (pre-F17 baseline: 48 / 1300).
+        Trajectory::Heading => Ceiling { max_flips: 1, mean_flips: 1.0, bounces: 0 },
+        // Measured: max 2 (1.7 s stationary pause at max tilt), mean 1.00, 0 bounces (pre-F17 baseline: 42 / 400).
+        Trajectory::Tilt => Ceiling { max_flips: 2, mean_flips: 1.0, bounces: 0 },
     }
 }
 
@@ -386,12 +419,14 @@ fn labels_hold_their_invariants_and_report_stability_under_scripted_motion() {
         }
         assert!(s.pinned_frames > 0, "{}: the pinned label was never on show, so its invariant was not exercised", trajectory.name());
         let c = ceiling(trajectory);
-        if s.max_flips > c.max_flips || s.bounces > c.bounces {
+        if s.max_flips > c.max_flips || s.mean_flips > c.mean_flips || s.bounces > c.bounces {
             breaches.push(format!(
-                "{}: {} changes for one label (ceiling {}), {} bounces (ceiling {})",
+                "{}: max {} changes (ceiling {}), mean {:.2} (ceiling {:.2}), {} bounces (ceiling {})",
                 trajectory.name(),
                 s.max_flips,
                 c.max_flips,
+                s.mean_flips,
+                c.mean_flips,
                 s.bounces,
                 c.bounces
             ));

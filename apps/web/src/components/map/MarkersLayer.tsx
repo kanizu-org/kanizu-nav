@@ -10,13 +10,23 @@ import { STR } from '../../i18n/strings.ts';
 import { floorShort, mapPinName, useCategoryResults, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import {
+  DEGRADE,
   knzRuntime,
+  LABEL_DEGRADE_MASK,
+  LABEL_DEGRADE_SHIFT,
   LABEL_FLOOR_TAG,
+  LABEL_LEAVING,
   LABEL_MARKER,
+  LABEL_ROUTE_FLOOR,
   LABEL_SELECTED,
+  LABEL_SIDE_MASK,
+  LABEL_SIDE_SHIFT,
+  LABEL_TIER_MASK,
   MARKER,
+  SIDE,
   type FrameSnapshot,
 } from '../../wasm/runtime.ts';
+import { dotColor, LabelBitmapCache, renderHaloLabelBitmap } from './labelCache.ts';
 import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT } from '../../wasm/types.ts';
 
 /** Short architectural floor title for the floating 3D slab labels. */
@@ -91,6 +101,10 @@ export function MarkersLayer() {
   const slabEls = useRef(new Map<string, HTMLButtonElement>());
   const slabWidthsRef = useRef(new Map<string, number>());
   const hostWidthRef = useRef(typeof window !== 'undefined' ? window.innerWidth : 390);
+  const hostHeightRef = useRef(typeof window !== 'undefined' ? window.innerHeight : 844);
+  const labelCanvasRef = useRef<HTMLCanvasElement>(null);
+  const labelCacheRef = useRef<LabelBitmapCache | null>(null);
+  const pendingBitmapsRef = useRef(new Set<string>());
   const pinRef = useRef<HTMLDivElement>(null);
   const pinLabelRef = useRef<HTMLSpanElement>(null);
   const puckRef = useRef<HTMLDivElement>(null);
@@ -107,6 +121,8 @@ export function MarkersLayer() {
     pinPos,
     categoryIds,
     hasPosition,
+    locale,
+    lang,
   });
   stateRef.current = {
     station,
@@ -118,7 +134,20 @@ export function MarkersLayer() {
     pinPos,
     categoryIds,
     hasPosition,
+    locale,
+    lang,
   };
+
+  useEffect(() => {
+    const cache = new LabelBitmapCache();
+    labelCacheRef.current = cache;
+    const pending = pendingBitmapsRef.current;
+    return () => {
+      pending.clear();
+      cache.clear();
+      labelCacheRef.current = null;
+    };
+  }, []);
 
   const applyFrame = useCallback((snap: FrameSnapshot) => {
     lastSnapRef.current = snap;
@@ -126,7 +155,35 @@ export function MarkersLayer() {
     if (!host) return;
     const s = stateRef.current;
     const w = hostWidthRef.current || 390;
+    const h = hostHeightRef.current || 844;
     const narrow = w < 768;
+    const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(window.devicePixelRatio || 1, 3)) : 1;
+    const dark =
+      typeof document !== 'undefined' &&
+      (document.documentElement.dataset.theme === 'dark' ||
+        (document.documentElement.dataset.theme !== 'light' &&
+          typeof window !== 'undefined' &&
+          Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches)));
+
+    const cache = labelCacheRef.current;
+    if (cache) {
+      cache.invalidateIfNeeded(snap.frameOut.packageGeneration, dark ? 'dark' : 'light', s.locale, Math.round(dpr * 100));
+    }
+    const labelCanvas = labelCanvasRef.current;
+    let labelCtx: CanvasRenderingContext2D | null = null;
+    if (labelCanvas) {
+      const targetW = Math.max(1, Math.round(w * dpr));
+      const targetH = Math.max(1, Math.round(h * dpr));
+      if (labelCanvas.width !== targetW || labelCanvas.height !== targetH) {
+        labelCanvas.width = targetW;
+        labelCanvas.height = targetH;
+      }
+      labelCtx = labelCanvas.getContext('2d');
+      if (labelCtx) {
+        labelCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        labelCtx.clearRect(0, 0, w, h);
+      }
+    }
 
     const nextVisibleIds: string[] = [];
     const shownMarkers = new Set<string>();
@@ -137,8 +194,9 @@ export function MarkersLayer() {
 
     for (let i = 0; i < snap.labelCount; i++) {
       const rec = snap.labels[i];
+      const stickyTier = rec.tier & LABEL_TIER_MASK;
       if ((rec.flags & LABEL_MARKER) !== 0) {
-        if (rec.tier === MARKER.DESIGNATED_POINT) {
+        if (stickyTier === MARKER.DESIGNATED_POINT) {
           if (s.pinPos && s.pinPos.id === 'map-dest' && rec.labelId === 2) {
             const pinEl = pinRef.current;
             if (pinEl) {
@@ -154,7 +212,7 @@ export function MarkersLayer() {
           }
           continue;
         }
-        if (rec.tier !== MARKER.RESULT_PIN) continue;
+        if (stickyTier !== MARKER.RESULT_PIN) continue;
         // ResultPin carries the POI's catalog index in `labelId`.
         const entry = snap.catalog[rec.labelId];
         if (!entry || entry.kind !== 'poi' || !entry.poi_id) continue;
@@ -182,6 +240,8 @@ export function MarkersLayer() {
           const side = rec.x > w - 130 ? 'left' : 'right';
           if (el.dataset.tier !== tier) el.dataset.tier = tier;
           if (el.dataset.side !== side) el.dataset.side = side;
+          if (el.dataset.cached) delete el.dataset.cached;
+          if (el.dataset.leaving) delete el.dataset.leaving;
           shownMarkers.add(poiId);
         }
         continue;
@@ -198,6 +258,11 @@ export function MarkersLayer() {
         const slabW = slabWidthsRef.current.get(levelId) ?? 64;
         el.style.transform = `translate3d(${(rec.x - slabW * 0.5).toFixed(1)}px, ${(rec.y - 13).toFixed(1)}px, 0)`;
         if (el.dataset.hidden !== 'false') el.dataset.hidden = 'false';
+        if (rec.flags & LABEL_ROUTE_FLOOR) {
+          if (el.dataset.routefloor !== 'true') el.dataset.routefloor = 'true';
+        } else if (el.dataset.routefloor) {
+          delete el.dataset.routefloor;
+        }
         shownSlabs.add(levelId);
         continue;
       }
@@ -223,16 +288,105 @@ export function MarkersLayer() {
 
       if (s.routing) continue;
       if (s.categoryIds && !s.categoryIds.has(poiId)) continue;
-      if (!s.poiById.has(poiId)) continue;
+      const poi = s.poiById.get(poiId);
+      if (!poi) continue;
 
       nextVisibleIds.push(poiId);
       const el = markerEls.current.get(poiId);
       if (el) {
         el.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
-        const tier = rec.tier <= 1 || (rec.flags & LABEL_SELECTED) || !narrow ? 'label' : 'icon';
-        const side = rec.x > w - 130 ? 'left' : 'right';
+        const selected = (rec.flags & LABEL_SELECTED) !== 0;
+        const leaving = (rec.flags & LABEL_LEAVING) !== 0;
+        const degrade = (rec.flags & LABEL_DEGRADE_MASK) >> LABEL_DEGRADE_SHIFT;
+        const tier = selected
+          ? 'label'
+          : degrade >= DEGRADE.DOT
+            ? 'dot'
+            : degrade === DEGRADE.ICON
+              ? 'icon'
+              : degrade === DEGRADE.NAME
+                ? 'name'
+                : stickyTier <= 1 || !narrow
+                  ? 'label'
+                  : 'icon';
+
+        const stickySide = (rec.tier & LABEL_SIDE_MASK) >> LABEL_SIDE_SHIFT;
+        const side =
+          stickySide === SIDE.LEFT
+            ? 'left'
+            : stickySide === SIDE.TOP
+              ? 'top'
+              : stickySide === SIDE.BOTTOM
+                ? 'bottom'
+                : rec.x > w - 130
+                  ? 'left'
+                  : 'right';
+
         if (el.dataset.tier !== tier) el.dataset.tier = tier;
         if (el.dataset.side !== side) el.dataset.side = side;
+        if (leaving) {
+          if (el.dataset.leaving !== 'true') el.dataset.leaving = 'true';
+        } else if (el.dataset.leaving) {
+          delete el.dataset.leaving;
+        }
+
+        if (tier === 'dot') {
+          const color = dotColor(entry.category ?? undefined);
+          if (el.style.getPropertyValue('--sn-dot') !== color) el.style.setProperty('--sn-dot', color);
+        }
+
+        // Blit haloed text from the <= 4 MiB LabelBitmapCache onto the non-interactive canvas overlay.
+        let drewCached = false;
+        if ((tier === 'label' || tier === 'name') && cache && labelCtx) {
+          const labelText = capLabel(markerLabel(poi, s.lang));
+          const cacheKey = `${rec.labelId}:${degrade}:${selected ? 1 : 0}:${stickyTier}`;
+          const cached = cache.getEntry(cacheKey);
+          if (cached) {
+            const dx =
+              side === 'left'
+                ? -(tier === 'label' ? 19 : 6) - cached.widthPt
+                : side === 'top' || side === 'bottom'
+                  ? -cached.widthPt * 0.5
+                  : tier === 'label'
+                    ? 15
+                    : 2;
+            const dy =
+              side === 'top'
+                ? -(tier === 'label' ? 17 : 10) - cached.heightPt
+                : side === 'bottom'
+                  ? tier === 'label'
+                    ? 15
+                    : 8
+                  : -cached.heightPt * 0.5;
+            labelCtx.save();
+            labelCtx.globalAlpha = leaving ? 0.45 : 1;
+            labelCtx.drawImage(cached.bitmap, rec.x + dx, rec.y + dy, cached.widthPt, cached.heightPt);
+            labelCtx.restore();
+            drewCached = true;
+          } else if (labelText && !pendingBitmapsRef.current.has(cacheKey)) {
+            pendingBitmapsRef.current.add(cacheKey);
+            const gen = snap.frameOut.packageGeneration;
+            const themeKey = dark ? 'dark' : 'light';
+            const loc = s.locale;
+            const dprKey = Math.round(dpr * 100);
+            void renderHaloLabelBitmap({ text: labelText, dpr, selected, tier: stickyTier, dark }).then((rendered) => {
+              pendingBitmapsRef.current.delete(cacheKey);
+              if (!rendered) return;
+              const activeCache = labelCacheRef.current;
+              if (!activeCache || !activeCache.matchesContext(gen, themeKey, loc, dprKey)) {
+                rendered.bitmap.close();
+                return;
+              }
+              activeCache.set(cacheKey, rendered.bitmap, rendered.bytes, rendered.widthPt, rendered.heightPt);
+              knzRuntime.wake();
+            });
+          }
+        }
+        if (drewCached) {
+          if (el.dataset.cached !== 'true') el.dataset.cached = 'true';
+        } else if (el.dataset.cached) {
+          delete el.dataset.cached;
+        }
         shownMarkers.add(poiId);
       }
     }
@@ -293,6 +447,7 @@ export function MarkersLayer() {
     const elToLevel = new Map<Element, string>();
     const measureInitial = () => {
       if (host.clientWidth > 0) hostWidthRef.current = host.clientWidth;
+      if (host.clientHeight > 0) hostHeightRef.current = host.clientHeight;
       for (const [levelId, el] of slabEls.current) {
         elToLevel.set(el, levelId);
         if (el.offsetWidth > 0) slabWidthsRef.current.set(levelId, el.offsetWidth);
@@ -304,10 +459,12 @@ export function MarkersLayer() {
       let changed = false;
       for (const entry of entries) {
         const boxW = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
+        const boxH = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
         if (boxW <= 0) continue;
         if (entry.target === host) {
-          if (hostWidthRef.current !== boxW) {
+          if (hostWidthRef.current !== boxW || (boxH > 0 && hostHeightRef.current !== boxH)) {
             hostWidthRef.current = boxW;
+            if (boxH > 0) hostHeightRef.current = boxH;
             changed = true;
           }
         } else {
@@ -353,6 +510,7 @@ export function MarkersLayer() {
 
   return (
     <div ref={hostRef} className="sn-markers">
+      <canvas ref={labelCanvasRef} className="sn-markers__canvas" aria-hidden="true" />
       {floorsDesc.map((f) => {
         const isActive = f.levelId === activeLevel;
         const subtitle = slabSubtitle(f, lang);
