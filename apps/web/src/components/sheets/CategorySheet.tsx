@@ -1,18 +1,30 @@
-import { ArrowUpDown, Check, CornerUpRight, Ellipsis, Pencil, Trash2, X } from 'lucide-react';
-import { useState } from 'react';
+import { ArrowUpDown, Check, CornerUpRight, Ellipsis, Flag, MapPin, Pencil, Star, Trash2, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import type { CategoryId } from '../../domain/types.ts';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { effectiveSort, sortsFor, useCategoryResults, useCostOf, useHasPosition, useWalkOf } from '../../state/derived.ts';
+import { effectiveSort, sortsFor, useCategoryResults, useCostOf, useHasPosition, useSavedSpots, useWalkOf } from '../../state/derived.ts';
+import { MAX_SPOT_NAME_LEN, sanitizeSpotName, type ResolvedMySpot } from '../../state/mySpots.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
+import { FloorTag } from '../ui/Pill.tsx';
 import { RowMenu } from '../ui/RowMenu.tsx';
 import { HeroCard, PoiRow } from './PoiRow.tsx';
+
+function useFilteredSavedSpots(): ResolvedMySpot[] {
+  const savedSpots = useSavedSpots();
+  const filters = useApp((s) => s.filters);
+  const activeLevel = useApp((s) => s.activeLevel);
+  return useMemo(() => {
+    if (!filters.thisFloor) return savedSpots;
+    return savedSpots.filter((r) => r.resolvedLevelId === activeLevel);
+  }, [savedSpots, filters.thisFloor, activeLevel]);
+}
 
 export function CategoryHeader() {
   const { t, lang } = useT();
@@ -24,7 +36,9 @@ export function CategoryHeader() {
   const hasPosition = useHasPosition();
   const { setFilter, setSort, goHome } = useApp.getState();
   const results = useCategoryResults();
+  const filteredSaved = useFilteredSavedSpots();
   if (!category && !resultQuery) return null;
+  const itemCount = category === 'saved' ? filteredSaved.length : results.length;
 
   const chipMeta =
     category && category !== 'saved'
@@ -59,7 +73,7 @@ export function CategoryHeader() {
         {chipMeta && <StaNaviIcon iconId={chipMeta.iconId} size={24} />}
         <h1 className="sn-h1 flex-1 sn-clamp-1">{heading}</h1>
         <span className="sn-sub sn-sign" aria-live="polite">
-          {countLabel(results.length, lang)}
+          {countLabel(itemCount, lang)}
         </span>
         <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={goHome}>
           <X size={18} strokeWidth={2.4} aria-hidden />
@@ -105,71 +119,84 @@ export function CategoryHeader() {
 export function CategoryBody() {
   const { t, lang } = useT();
   const category = useApp((s) => s.category);
-  const savedNames = useApp((s) => s.savedNames);
   const filters = useApp((s) => s.filters);
   const profile = useApp((s) => s.profile);
   const hereNodeId = useApp((s) => s.hereNodeId);
-  const { selectPoi, planRoute, resetFilters, renameSaved, toggleSaved, restoreSaved, setDetent, setFilter } = useApp.getState();
+  const {
+    selectPoi,
+    openSavedSpot,
+    routeToSavedSpot,
+    startFromSavedSpot,
+    planRoute,
+    resetFilters,
+    renameMySpot,
+    removeMySpot,
+    restoreMySpot,
+    setDetent,
+    setFilter,
+  } = useApp.getState();
   const results = useCategoryResults();
+  const savedSpots = useFilteredSavedSpots();
+  const savedAliasByPoi = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const r of savedSpots) {
+      if (r.poi) map[r.poi.id] = r.spot.name;
+    }
+    return map;
+  }, [savedSpots]);
   const costOf = useCostOf();
   const walkOf = useWalkOf();
   const hasPosition = useHasPosition();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
 
-  if (!results.length) {
-    // ADR-05: recovery relaxes the fare zone or the floor, never the accessible / step-free filters.
-    const recovery = category !== 'saved' ? knzRuntime.lastRecovery : null;
-    return (
-      <div className="px-6 pt-8 text-center">
-        <p className="sn-row__title mb-3">{category === 'saved' ? t('mySpotsEmpty') : t('noMatchFilters')}</p>
-        {recovery && (recovery.other_zone || recovery.other_floors) && (
-          <div className="sn-recovery" data-sheet-ignore>
-            {recovery.other_zone && (
-              <Chip onClick={() => setFilter('zone', recovery.other_zone!.paid === 'paid' ? 'paid' : 'unpaid')}>
-                {`${t('noneHere')} · ${t(recovery.other_zone.paid === 'paid' ? 'showInsideGates' : 'showOutsideGates')} (${recovery.other_zone.count})`}
-              </Chip>
-            )}
-            {recovery.other_floors && filters.thisFloor && (
-              <Chip onClick={() => setFilter('thisFloor', false)}>{`${t('showOtherFloors')} (${recovery.other_floors.count})`}</Chip>
-            )}
-          </div>
-        )}
-        {category !== 'saved' && (
-          <Button variant="soft" size="sm" onClick={resetFilters}>
-            {t('resetFilters')}
-          </Button>
-        )}
-      </div>
-    );
-  }
-
   if (category === 'saved') {
+    if (!savedSpots.length) {
+      return (
+        <div className="px-6 pt-8 text-center">
+          <p className="sn-row__title mb-3">{filters.thisFloor ? t('noMatchFilters') : t('mySpotsEmpty')}</p>
+          {filters.thisFloor && (
+            <Button variant="soft" size="sm" onClick={resetFilters}>
+              {t('resetFilters')}
+            </Button>
+          )}
+        </div>
+      );
+    }
     return (
       <div role="list">
-        {results.map((p) => {
-          const editing = editingId === p.id;
-          const cost = costOf(p);
-          const routeDisabled = hasPosition && !Number.isFinite(cost);
+        {savedSpots.map((r) => {
+          const spot = r.spot;
+          const poi = r.poi;
+          const editing = editingId === spot.id;
+          const cost = poi ? costOf(poi) : NaN;
+          const routeDisabled = Boolean(poi && hasPosition && !Number.isFinite(cost));
           const commit = () => {
-            renameSaved(p.id, draft);
+            const clean = sanitizeSpotName(draft);
+            if (clean) {
+              renameMySpot(spot.id, clean);
+              toast(t('renamedToast'));
+            }
             setEditingId(null);
-            toast(t('renamedToast'));
           };
-          // A slip is one tap to take back: the spot returns to its place in the list (its name is kept).
           const remove = () => {
-            const index = useApp.getState().saved.indexOf(p.id);
-            toggleSaved(p.id);
-            toast(t('removedToast'), { duration: 5000, action: { label: t('undo'), onClick: () => restoreSaved(p.id, index) } });
+            const removed = removeMySpot(spot.id);
+            if (removed) {
+              toast(t('removedToast'), {
+                duration: 5000,
+                action: { label: t('undo'), onClick: () => restoreMySpot(removed.spot, removed.index) },
+              });
+            }
           };
           return (
-            <div key={p.id} className="sn-saved-row">
+            <div key={spot.id} className="sn-saved-row">
               {editing ? (
                 <div className="px-4 py-2.5 flex items-center gap-2" data-sheet-ignore>
                   <input
                     className="sn-rename-input flex-1"
                     type="text"
                     value={draft}
+                    maxLength={MAX_SPOT_NAME_LEN}
                     autoFocus
                     placeholder={t('renamePlaceholder')}
                     aria-label={t('rename')}
@@ -177,7 +204,7 @@ export function CategoryBody() {
                     autoCapitalize="off"
                     autoCorrect="off"
                     onFocus={() => setDetent('full')}
-                    onChange={(e) => setDraft(e.target.value)}
+                    onChange={(e) => setDraft(Array.from(e.target.value).slice(0, MAX_SPOT_NAME_LEN).join(''))}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') commit();
                       if (e.key === 'Escape') setEditingId(null);
@@ -193,29 +220,57 @@ export function CategoryBody() {
               ) : (
                 <div className="sn-saved-row__inner">
                   <div className="flex-1 min-w-0">
-                    <PoiRow poi={p} alias={savedNames[p.id]} cost={cost} inlineTime onSelect={(x) => selectPoi(x.id)} />
+                    {poi ? (
+                      <PoiRow poi={poi} alias={spot.name} cost={cost} inlineTime onSelect={() => openSavedSpot(spot.id)} />
+                    ) : (
+                      <button type="button" className="sn-row" onClick={() => openSavedSpot(spot.id)}>
+                        <span
+                          className="flex items-center justify-center rounded-lg flex-none"
+                          style={{ width: 34, height: 34, background: 'color-mix(in srgb, var(--sn-color-star) 18%, transparent)' }}
+                          aria-hidden="true"
+                        >
+                          {r.isStalePoiFallback ? (
+                            <Star size={17} strokeWidth={2.2} fill="var(--sn-color-star)" color="var(--sn-color-star)" />
+                          ) : (
+                            <MapPin size={17} strokeWidth={2.2} color="var(--sn-color-star)" />
+                          )}
+                        </span>
+                        <span className="sn-row__main">
+                          <span className="block sn-row__title truncate">{spot.name}</span>
+                          <span className="flex items-center gap-1.5 sn-sub">
+                            {r.floorShortName && <FloorTag>{r.floorShortName}</FloorTag>}
+                            <span>{t('mapPoint')}</span>
+                          </span>
+                        </span>
+                      </button>
+                    )}
                   </div>
                   <div className="sn-saved-row__actions">
                     <button
                       type="button"
                       className="sn-saved-route"
                       disabled={routeDisabled}
-                      aria-label={`${t('routeAction')}: ${savedNames[p.id] ?? pickL10n(p.name, lang)}`}
-                      onClick={() => planRoute(p.id)}
+                      aria-label={`${t('routeAction')}: ${spot.name}`}
+                      onClick={() => routeToSavedSpot(spot.id)}
                     >
                       <CornerUpRight size={15} strokeWidth={2.6} aria-hidden />
                       <span>{t('routeAction')}</span>
                     </button>
                     <RowMenu
-                      label={`${t('moreActions')}: ${savedNames[p.id] ?? pickL10n(p.name, lang)}`}
+                      label={`${t('moreActions')}: ${spot.name}`}
                       items={[
+                        {
+                          label: t('startHere'),
+                          icon: <Flag size={17} strokeWidth={2.2} aria-hidden />,
+                          onSelect: () => startFromSavedSpot(spot.id),
+                        },
                         {
                           label: t('rename'),
                           icon: <Pencil size={17} strokeWidth={2.2} aria-hidden />,
-                          takesFocus: true, // the rename field focuses itself
+                          takesFocus: true,
                           onSelect: () => {
-                            setEditingId(p.id);
-                            setDraft(savedNames[p.id] ?? pickL10n(p.name, lang));
+                            setEditingId(spot.id);
+                            setDraft(spot.name);
                           },
                         },
                         { label: t('remove'), icon: <Trash2 size={17} strokeWidth={2.2} aria-hidden />, tone: 'danger', onSelect: remove },
@@ -229,6 +284,31 @@ export function CategoryBody() {
             </div>
           );
         })}
+      </div>
+    );
+  }
+
+  if (!results.length) {
+    // ADR-05: recovery relaxes the fare zone or the floor, never the accessible / step-free filters.
+    const recovery = knzRuntime.lastRecovery;
+    return (
+      <div className="px-6 pt-8 text-center">
+        <p className="sn-row__title mb-3">{t('noMatchFilters')}</p>
+        {recovery && (recovery.other_zone || recovery.other_floors) && (
+          <div className="sn-recovery" data-sheet-ignore>
+            {recovery.other_zone && (
+              <Chip onClick={() => setFilter('zone', recovery.other_zone!.paid === 'paid' ? 'paid' : 'unpaid')}>
+                {`${t('noneHere')} · ${t(recovery.other_zone.paid === 'paid' ? 'showInsideGates' : 'showOutsideGates')} (${recovery.other_zone.count})`}
+              </Chip>
+            )}
+            {recovery.other_floors && filters.thisFloor && (
+              <Chip onClick={() => setFilter('thisFloor', false)}>{`${t('showOtherFloors')} (${recovery.other_floors.count})`}</Chip>
+            )}
+          </div>
+        )}
+        <Button variant="soft" size="sm" onClick={resetFilters}>
+          {t('resetFilters')}
+        </Button>
       </div>
     );
   }
@@ -261,7 +341,7 @@ export function CategoryBody() {
       {results
         .filter((p) => p !== hero)
         .map((p) => (
-          <PoiRow key={p.id} poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} onRoute={route} />
+          <PoiRow key={p.id} poi={p} alias={savedAliasByPoi[p.id]} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} onRoute={route} />
         ))}
     </div>
   );

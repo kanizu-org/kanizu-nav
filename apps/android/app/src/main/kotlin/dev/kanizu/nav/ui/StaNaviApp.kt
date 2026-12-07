@@ -293,6 +293,9 @@ fun StaNaviApp(vm: StationViewModel) {
                             floorName = floorName,
                             onZonePrompt = { controller?.openZoneDialog() },
                             onConfirmArrivedFloor = { controller?.confirmArrivedFloor(it) },
+                            mySpots = state.mySpots,
+                            onOpenMySpots = { controller?.openMySpots() },
+                            onOpenSavedSpot = { controller?.openSavedSpot(it) },
                         )
                         is Phase.Search -> SearchContent(
                             phase = phase,
@@ -306,6 +309,8 @@ fun StaNaviApp(vm: StationViewModel) {
                             onCurrentLocation = { controller?.selectCurrentLocationForEndpoint() },
                             onPickOnMap = { controller?.beginMapPick() },
                             onCancel = { controller?.back() },
+                            mySpots = state.mySpots,
+                            onPickSavedSpot = { controller?.openSavedSpot(it) },
                         )
                         is Phase.Results -> ResultsContent(
                             phase = phase,
@@ -318,21 +323,46 @@ fun StaNaviApp(vm: StationViewModel) {
                             onClose = { controller?.back() },
                             hasPosition = state.canUseCurrentLocation,
                         )
-                        is Phase.Detail -> DetailContent(
-                            phase.poi,
-                            floorName(phase.poi.levelId),
-                            lang,
-                            onClose = { controller?.back() },
-                            onDirections = { controller?.directions(phase.poi) },
-                            onStartHere = { controller?.startFromHere(phase.poi) },
-                        )
-                        is Phase.Designated -> DesignatedContent(
-                            floorName = phase.point.floorShortName ?: floorName(phase.point.levelId).takeIf { it != "—" },
+                        Phase.MySpots -> MySpotsContent(
+                            spots = state.mySpots,
                             lang = lang,
+                            onOpen = { controller?.openSavedSpot(it) },
+                            onRouteTo = { controller?.routeToSavedSpot(it) },
+                            onStartFrom = { controller?.startFromSavedSpot(it) },
+                            onRename = { id, name -> controller?.renameMySpot(id, name) },
+                            onRemove = { controller?.removeMySpot(it) },
                             onClose = { controller?.back() },
-                            onDirections = { controller?.directionsToPoint() },
-                            onStartHere = { controller?.startFromPoint() },
                         )
+                        is Phase.Detail -> {
+                            val saved = state.mySpots.firstOrNull { it.poi?.poiId == phase.poi.poiId }?.spot
+                            DetailContent(
+                                phase.poi,
+                                floorName(phase.poi.levelId),
+                                lang,
+                                onClose = { controller?.back() },
+                                onDirections = { controller?.directions(phase.poi) },
+                                onStartHere = { controller?.startFromHere(phase.poi) },
+                                savedSpot = saved,
+                                onToggleSave = { controller?.toggleSavePoi(phase.poi) },
+                                onRenameSpot = { id, name -> controller?.renameMySpot(id, name) },
+                            )
+                        }
+                        is Phase.Designated -> {
+                            val saved = state.mySpots.firstOrNull {
+                                (phase.point.savedSpotId != null && it.spot.id == phase.point.savedSpotId) ||
+                                    (it.spot.poiId == null && it.resolvedLevelId == phase.point.levelId && kotlin.math.hypot(it.eastM - phase.point.x, it.northM - phase.point.y) < 0.5)
+                            }?.spot
+                            DesignatedContent(
+                                floorName = phase.point.floorShortName ?: floorName(phase.point.levelId).takeIf { it != "—" },
+                                lang = lang,
+                                onClose = { controller?.back() },
+                                onDirections = { controller?.directionsToPoint() },
+                                onStartHere = { controller?.startFromPoint() },
+                                savedSpot = saved,
+                                onToggleSave = { controller?.toggleSavePoint(phase.point) },
+                                onRenameSpot = { id, name -> controller?.renameMySpot(id, name) },
+                            )
+                        }
                         is Phase.Preview -> PreviewContent(
                             phase = phase,
                             floorNames = floorName,
@@ -428,6 +458,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     },
                     onTripRecordingEnabled = { controller?.setTripRecordingEnabled(it) },
                     onOpenTutorial = { vm.onboarding.openTutorial() },
+                    onOpenMySpots = { controller?.openMySpots() },
                 )
             }
 

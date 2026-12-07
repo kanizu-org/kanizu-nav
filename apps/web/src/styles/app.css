@@ -1567,6 +1567,43 @@ button {
 .sn-pin__label[data-side='above'] { left: 0; top: -78px; transform: translateX(-50%); }
 .sn-pin__floor { opacity: 0.78; }
 
+/* saved spot star pin (`KNZ_MARKER_SAVED_SPOT`) */
+.sn-star-pin {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  width: 44px;
+  height: 44px;
+  margin-left: -22px;
+  margin-top: -36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  pointer-events: auto;
+  will-change: transform;
+  transition: opacity var(--sn-dur-fast) ease;
+}
+.sn-star-pin[data-hidden='true'] {
+  opacity: 0;
+  pointer-events: none;
+}
+.sn-star-pin__badge {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--sn-color-star);
+  color: #fff;
+  box-shadow: 0 0 0 2px var(--sn-color-surface), 0 2px 6px rgb(21 24 28 / 0.28);
+}
+
 .sn-puck { position: absolute; left: 0; top: 0; z-index: 2; pointer-events: none; will-change: transform; }
 .sn-puck__halo {
   position: absolute;

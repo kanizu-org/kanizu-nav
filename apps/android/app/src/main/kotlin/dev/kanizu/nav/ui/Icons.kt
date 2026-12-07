@@ -263,6 +263,50 @@ object SnIcons {
         }.build()
     }
 
+    /** `star`: unsaved place. */
+    val star: ImageVector by lazy {
+        stroked("star", MEDIUM) {
+            moveTo(12f, 3.2f)
+            lineTo(14.7f, 8.7f); lineTo(20.8f, 9.6f)
+            lineTo(16.4f, 13.8f); lineTo(17.4f, 19.8f)
+            lineTo(12f, 17f); lineTo(6.6f, 19.8f)
+            lineTo(7.6f, 13.8f); lineTo(3.2f, 9.6f)
+            lineTo(9.3f, 8.7f); close()
+        }
+    }
+
+    /** `star.fill`: saved place (My Spots). */
+    val starFilled: ImageVector by lazy {
+        ImageVector.Builder("starFilled", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black), stroke = SolidColor(Color.Black), strokeLineWidth = 1.4f, strokeLineJoin = StrokeJoin.Round, pathFillType = PathFillType.NonZero) {
+                moveTo(12f, 3.2f)
+                lineTo(14.7f, 8.7f); lineTo(20.8f, 9.6f)
+                lineTo(16.4f, 13.8f); lineTo(17.4f, 19.8f)
+                lineTo(12f, 17f); lineTo(6.6f, 19.8f)
+                lineTo(7.6f, 13.8f); lineTo(3.2f, 9.6f)
+                lineTo(9.3f, 8.7f); close()
+            }
+        }.build()
+    }
+
+    /** `pencil`: rename a saved spot. */
+    val pencil: ImageVector by lazy {
+        stroked("pencil", MEDIUM) {
+            moveTo(16.5f, 4.5f); lineTo(19.5f, 7.5f); lineTo(8.5f, 18.5f); lineTo(4.5f, 19.5f); lineTo(5.5f, 15.5f); close()
+        }
+    }
+
+    /** `trash`: remove a saved spot. */
+    val trash: ImageVector by lazy {
+        stroked("trash", MEDIUM) {
+            moveTo(4.5f, 6.5f); horizontalLineTo(19.5f)
+            moveTo(9.5f, 6.5f); verticalLineTo(4.5f); horizontalLineTo(14.5f); verticalLineTo(6.5f)
+            moveTo(6.5f, 6.5f); lineTo(7.5f, 19.5f); horizontalLineTo(16.5f); lineTo(17.5f, 6.5f)
+            moveTo(10f, 10.5f); verticalLineTo(16f)
+            moveTo(14f, 10.5f); verticalLineTo(16f)
+        }
+    }
+
     fun navGlyph(glyph: String): ImageVector = when (glyph) {
         "turn_left" -> turnLeft
         "turn_right" -> turnRight

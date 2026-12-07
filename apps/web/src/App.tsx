@@ -71,7 +71,7 @@ export function App() {
   const detent = useApp((s) => s.detent);
   const mapPick = useApp((s) => s.mapPick);
   const setDetent = useApp((s) => s.setDetent);
-  const contentKey = useApp((s) => `${s.mode}:${s.selectedPoiId ?? ''}:${s.category ?? ''}:${s.routeTo ?? ''}:${s.profile}`);
+  const contentKey = useApp((s) => `${s.mode}:${s.selectedPoiId ?? ''}:${s.selectedMapPoint?.savedSpotId ?? s.selectedMapPoint?.x ?? ''}:${s.category ?? ''}:${s.routeTo ?? ''}:${s.profile}`);
   const active = useActiveRoute();
   const wide = useWide();
   const collapsed = useApp((s) => s.sidebarCollapsed);

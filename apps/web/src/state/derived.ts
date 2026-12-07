@@ -7,6 +7,7 @@ import { formatStr, STR } from '../i18n/strings.ts';
 import { knzRuntime, type WalkInfo } from '../wasm/runtime.ts';
 import type { LocationInput, RustRouteSuccess } from '../wasm/types.ts';
 import { useApp, type CategoryKey, type Filters, type MapPin, type RouteEndpoint, type SortKey } from './store.ts';
+import { resolveSpotsForStation, type ResolvedMySpot } from './mySpots.ts';
 
 /* ───────────────────────────── walk costs ───────────────────────────── */
 
@@ -79,7 +80,17 @@ export function useCostOf(): (poi: Poi) => number {
 
 export const HERE_NAME: L10n = STR.here;
 
-export function mapPinName(station: Station, levelId: string): L10n {
+export function useSavedSpots(): ResolvedMySpot[] {
+  const station = useApp((s) => s.station);
+  const mySpots = useApp((s) => s.mySpots);
+  return useMemo(() => resolveSpotsForStation(mySpots, station), [mySpots, station]);
+}
+
+export function mapPinName(station: Station, levelId: string, customName?: string): L10n {
+  const clean = customName?.trim();
+  if (clean) {
+    return { ja: clean, en: clean, 'zh-Hant': clean, 'zh-Hans': clean, ko: clean };
+  }
   const floor = floorShort(station, levelId);
   return {
     ja: formatStr('mapPinOnFloor', 'ja', { floor }),
@@ -246,7 +257,7 @@ export function useRouteSet(): RouteSet | null {
           pin.nodeId != null
             ? { node_id: pin.nodeId }
             : { x: pin.x, y: pin.y, level_id: pin.levelId };
-        return { loc, poi: null, name: mapPinName(station, pin.levelId) };
+        return { loc, poi: null, name: mapPinName(station, pin.levelId, pin.name) };
       }
       const poi = station.pois.find((p) => p.id === ep) ?? null;
       return poi ? { loc: { poi_id: poi.id } as LocationInput, poi, name: poi.name } : null;
@@ -397,7 +408,8 @@ export function useCategoryResults(): Poi[] {
   const resultQuery = useApp((s) => (active ? s.resultQuery : null));
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
-  const saved = useApp((s) => s.saved);
+  const savedSpots = useSavedSpots();
+  const saved = useMemo(() => savedSpots.map((r) => r.poi?.id).filter((id): id is string => Boolean(id)), [savedSpots]);
   const activeLevel = useApp((s) => s.activeLevel);
   const lang = useApp((s) => s.lang);
   const hereNodeId = useApp((s) => s.hereNodeId);

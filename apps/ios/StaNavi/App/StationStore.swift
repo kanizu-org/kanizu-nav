@@ -30,6 +30,7 @@ final class StationStore {
     private let guidanceSpeaker = GuidanceSpeaker()
     private let sensorCollector = LiveSensorCollector()
     private let tripRecorder = TripRecorder()
+    private let mySpotsStore: MySpotStore
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
 
     /// One package's native set, before and after it is installed.
@@ -65,8 +66,12 @@ final class StationStore {
         }
     }
 
-    init(onboardingPrefs: OnboardingPrefsStore = UserDefaultsOnboardingStore()) {
+    init(
+        onboardingPrefs: OnboardingPrefsStore = UserDefaultsOnboardingStore(),
+        mySpotsStore: MySpotStore = MySpotStore(persistence: FileMySpotPersistence())
+    ) {
         self.onboarding = OnboardingCoordinator(prefs: onboardingPrefs)
+        self.mySpotsStore = mySpotsStore
         mapHost.onError = { [weak self] error, failed in
             self?.error = error.localizedDescription
             // The map could not draw the package: verify every byte of it on its next open, if that map is still the one on show.
@@ -167,7 +172,8 @@ final class StationStore {
             },
             sessionQueue: sessionQueue,
             sensorCollector: sensorCollector,
-            tripRecorder: tripRecorder
+            tripRecorder: tripRecorder,
+            mySpotsStore: mySpotsStore
         )
         controller.map = next.map
         controller.load(info: next.info, pois: next.pois, lang: lang)

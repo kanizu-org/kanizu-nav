@@ -1,3 +1,4 @@
+import { Star } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { toast } from 'sonner';
 import { lockerFree } from '../../domain/format.ts';
@@ -7,7 +8,8 @@ import { PoiTile, poiTileStyle } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { pickL10n, useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
-import { floorShort, mapPinName, useCategoryResults, useHasPosition } from '../../state/derived.ts';
+import { floorShort, mapPinName, useCategoryResults, useHasPosition, useSavedSpots } from '../../state/derived.ts';
+import { MARKER_SAVED_SPOT_BASE } from '../../state/mySpots.ts';
 import { useApp } from '../../state/store.ts';
 import {
   DEGRADE,
@@ -56,14 +58,16 @@ export function MarkersLayer() {
   const viewMode = useApp((s) => s.viewMode);
   const activeLevel = useApp((s) => s.activeLevel);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
+  const selectedMapPoint = useApp((s) => s.selectedMapPoint);
   const routeTo = useApp((s) => s.routeTo);
   const mapPick = useApp((s) => s.mapPick);
   const toMapPin = useApp((s) => s.toMapPin);
   const blocked = useApp((s) => s.blocked);
   const relocatedSeq = useApp((s) => s.relocatedSeq);
   const hasPosition = useHasPosition();
-  const { selectPoi, setActiveLevel, setFollow } = useApp.getState();
+  const { selectPoi, openSavedSpot, setActiveLevel, setFollow } = useApp.getState();
   const results = useCategoryResults();
+  const savedSpots = useSavedSpots();
 
   const routing = (mode === 'route' || mode === 'nav') && !mapPick;
 
@@ -81,10 +85,17 @@ export function MarkersLayer() {
   const pinPos = useMemo(() => {
     if (pinPoi) return { id: pinPoi.id, levelId: pinPoi.levelId, label: markerLabel(pinPoi, lang) };
     if (routing && routeTo === 'map' && toMapPin) {
-      return { id: 'map-dest', levelId: toMapPin.levelId, label: pickL10n(mapPinName(station, toMapPin.levelId), lang) };
+      return { id: 'map-dest', levelId: toMapPin.levelId, label: pickL10n(mapPinName(station, toMapPin.levelId, toMapPin.name), lang) };
+    }
+    if (mode === 'detail' && selectedMapPoint) {
+      return {
+        id: 'map-selected',
+        levelId: selectedMapPoint.levelId,
+        label: pickL10n(mapPinName(station, selectedMapPoint.levelId, selectedMapPoint.name), lang),
+      };
     }
     return null;
-  }, [pinPoi, routing, routeTo, toMapPin, station, lang]);
+  }, [pinPoi, routing, routeTo, toMapPin, mode, selectedMapPoint, station, lang]);
 
   const returnMode = useApp((s) => s.returnMode);
   const categoryIds = useMemo(
@@ -99,6 +110,7 @@ export function MarkersLayer() {
   const lastSnapRef = useRef<FrameSnapshot | null>(null);
 
   const markerEls = useRef(new Map<string, HTMLButtonElement>());
+  const starEls = useRef(new Map<string, HTMLButtonElement>());
   const slabEls = useRef(new Map<string, HTMLButtonElement>());
   const slabWidthsRef = useRef(new Map<string, number>());
   const hostWidthRef = useRef(typeof window !== 'undefined' ? window.innerWidth : 390);
@@ -124,6 +136,7 @@ export function MarkersLayer() {
   const stateRef = useRef({
     station,
     poiById,
+    savedSpots,
     mode,
     viewMode,
     activeLevel,
@@ -137,6 +150,7 @@ export function MarkersLayer() {
   stateRef.current = {
     station,
     poiById,
+    savedSpots,
     mode,
     viewMode,
     activeLevel,
@@ -197,6 +211,7 @@ export function MarkersLayer() {
 
     const nextVisibleIds: string[] = [];
     const shownMarkers = new Set<string>();
+    const shownStars = new Set<string>();
     const shownSlabs = new Set<string>();
     let pinPlaced = false;
 
@@ -207,7 +222,9 @@ export function MarkersLayer() {
       const stickyTier = rec.tier & LABEL_TIER_MASK;
       if ((rec.flags & LABEL_MARKER) !== 0) {
         if (stickyTier === MARKER.DESIGNATED_POINT) {
-          if (s.pinPos && s.pinPos.id === 'map-dest' && rec.labelId === 2) {
+          const isDestPin = s.pinPos && s.pinPos.id === 'map-dest' && rec.labelId === 2;
+          const isSelectedPin = s.pinPos && s.pinPos.id === 'map-selected' && rec.labelId === 3;
+          if (isDestPin || isSelectedPin) {
             const pinEl = pinRef.current;
             if (pinEl) {
               pinEl.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
@@ -218,6 +235,19 @@ export function MarkersLayer() {
                 if (lbl.dataset.side !== side) lbl.dataset.side = side;
               }
               pinPlaced = true;
+            }
+          }
+          continue;
+        }
+        if (stickyTier === MARKER.SAVED_SPOT) {
+          const idx = rec.labelId - MARKER_SAVED_SPOT_BASE;
+          const resolved = idx >= 0 && idx < s.savedSpots.length ? s.savedSpots[idx] : undefined;
+          if (resolved) {
+            const el = starEls.current.get(resolved.spot.id);
+            if (el) {
+              el.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
+              if (el.dataset.hidden !== 'false') el.dataset.hidden = 'false';
+              shownStars.add(resolved.spot.id);
             }
           }
           continue;
@@ -412,6 +442,11 @@ export function MarkersLayer() {
         el.dataset.tier = 'hidden';
       }
     }
+    for (const [id, el] of starEls.current) {
+      if (!shownStars.has(id) && el.dataset.hidden !== 'true') {
+        el.dataset.hidden = 'true';
+      }
+    }
     for (const [lvl, el] of slabEls.current) {
       if (!shownSlabs.has(lvl) && el.dataset.hidden !== 'true') {
         el.dataset.hidden = 'true';
@@ -513,7 +548,7 @@ export function MarkersLayer() {
   useEffect(() => {
     if (lastSnapRef.current) applyFrame(lastSnapRef.current);
     knzRuntime.wake();
-  }, [mode, viewMode, activeLevel, selectedPoiId, routeTo, mapPick, categoryIds, hasPosition, locale, applyFrame]);
+  }, [mode, viewMode, activeLevel, selectedPoiId, selectedMapPoint, savedSpots, routeTo, mapPick, categoryIds, hasPosition, locale, applyFrame]);
 
   const blockedSet = useMemo(() => new Set(blocked), [blocked]);
 
@@ -598,6 +633,31 @@ export function MarkersLayer() {
           </button>
         );
       })}
+
+      {savedSpots.map((r) => (
+        <button
+          key={`star-${r.spot.id}`}
+          ref={(el) => {
+            if (el) starEls.current.set(r.spot.id, el);
+            else starEls.current.delete(r.spot.id);
+          }}
+          type="button"
+          className="sn-star-pin"
+          data-hidden="true"
+          aria-label={r.spot.name}
+          onClick={() => {
+            const pickTarget = useApp.getState().mapPick;
+            const applied = openSavedSpot(r.spot.id);
+            if (pickTarget && applied) {
+              toast(STR[pickTarget === 'teleport' ? 'teleportedToast' : pickTarget === 'from' ? 'originSetToast' : 'destSetToast'][lang]);
+            }
+          }}
+        >
+          <span className="sn-star-pin__badge" aria-hidden="true">
+            <Star size={14} strokeWidth={2.2} fill="currentColor" />
+          </span>
+        </button>
+      ))}
 
       <div
         ref={puckRef}

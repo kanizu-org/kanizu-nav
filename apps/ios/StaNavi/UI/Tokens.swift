@@ -31,6 +31,8 @@ enum SnColor {
     static let danger = Color(hex: 0xC8321F)
     static let dangerSoft = Color(hex: 0xFCE9E6)
     static let dangerInk = Color(hex: 0x7C1D12)
+    static let star = Color(hex: 0xE2A400)
+    static let starSoft = Color(hex: 0xFFF5D6)
 }
 
 /// `--sn-text-*` as Dynamic Type text styles, so every size follows the

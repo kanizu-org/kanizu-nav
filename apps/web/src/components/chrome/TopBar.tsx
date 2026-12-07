@@ -188,7 +188,7 @@ function useEndpointNames() {
       return hasPosition ? { full: label, short: label } : null;
     }
     if (ep === 'map') {
-      const name = pin ? pickL10n(mapPinName(station, pin.levelId), lang) : null;
+      const name = pin ? pickL10n(mapPinName(station, pin.levelId, pin.name), lang) : null;
       return name ? { full: name, short: name } : null;
     }
     const poi = station.pois.find((p) => p.id === ep);
