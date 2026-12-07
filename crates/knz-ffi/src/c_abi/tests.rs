@@ -344,11 +344,12 @@ fn a_step_free_walking_rank_implies_step_free_results() {
         call["rank_by_walking"] = rank;
         call
     };
-    assert_eq!(poi_ids(&h.ok("search.query", with(rank("fastest")))), [stairs.clone()]);
+    assert_eq!(poi_ids(&h.ok("search.query", with(rank("fastest")))), std::slice::from_ref(&stairs));
     let dead_end = h.ok("search.query", with(rank("step_free")));
     assert!(poi_ids(&dead_end).is_empty());
     assert_eq!(dead_end["recovery"]["other_floors"]["count"], 3, "{dead_end}");
-    let nearest = h.ok("search.nearest", json!({ "categories": ["restroom"], "level_id": "level-b1f", "exact_level": true, "rank_by_walking": rank("step_free") }));
+    let nearest =
+        h.ok("search.nearest", json!({ "categories": ["restroom"], "level_id": "level-b1f", "exact_level": true, "rank_by_walking": rank("step_free") }));
     assert_eq!(nearest["groups"][0]["count"], 0);
     assert_eq!(nearest["groups"][0]["recovery"]["other_floors"]["count"], 3);
 
