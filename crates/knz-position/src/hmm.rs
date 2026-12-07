@@ -551,13 +551,11 @@ impl Hmm {
     /// Adds states at the projection of `xy` onto the walkable edges around
     /// `nodes` (a fix rarely falls on a node), weighted
     /// `base - d² / 2σ²` by their distance from `xy`. `replace` drops the
-    /// current beam first.
+    /// current beam first — but only if at least one state is projectable;
+    /// otherwise the beam is left intact and `false` is returned.
     pub fn add_projected(&mut self, ctx: Ctx, nodes: &[NodeIdx], xy: [f32; 2], sigma_m: f32, base: f32, replace: bool) -> bool {
-        if replace {
-            self.hyps.clear();
-        }
         let inv = 0.5 / (sigma_m * sigma_m);
-        let before = self.hyps.len();
+        let mut new = Vec::new();
         for &node in nodes {
             for &(edge, _) in ctx.topo.incident(node) {
                 if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) || ctx.graph.edge(edge).fare_gate {
@@ -565,12 +563,18 @@ impl Hmm {
                 }
                 let e = ctx.graph.edge(edge);
                 let (t, best_d2) = project_polyline(ctx.graph.node_xyz(e.from), ctx.graph.edge_via_xyz(edge), ctx.graph.node_xyz(e.to), xy);
-                self.hyps.push(Hyp { edge, t, logw: base - best_d2 * inv, in_cab: false });
+                new.push(Hyp { edge, t, logw: base - best_d2 * inv, in_cab: false });
             }
         }
-        let added = self.hyps.len() > before;
+        if new.is_empty() {
+            return false;
+        }
+        if replace {
+            self.hyps.clear();
+        }
+        self.hyps.extend(new);
         self.normalize(ctx);
-        added
+        true
     }
 
     pub fn max_logw(&self) -> f32 {
@@ -768,7 +772,14 @@ impl Hmm {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let run = dx.hypot(dy);
         let cos = if run > 1e-3 { (dx * self.step_dir[0] + dy * self.step_dir[1]) / run } else { 1.0 };
-        FARE_GATE_CROSS_PENALTY + if cos < std::f32::consts::FRAC_1_SQRT_2 { FARE_GATE_CHUTE_PENALTY } else { 0.0 }
+        let chute = if cos <= 0.0 {
+            0.0
+        } else if cos < std::f32::consts::FRAC_1_SQRT_2 {
+            self.step_heading_weight * FARE_GATE_CHUTE_PENALTY * (1.0 - cos / std::f32::consts::FRAC_1_SQRT_2)
+        } else {
+            0.0
+        };
+        FARE_GATE_CROSS_PENALTY + chute
     }
 
     /// Barometric height update. `branch` lets states change storey via a
@@ -1012,7 +1023,7 @@ impl Hmm {
             let e = ctx.graph.edge(h.edge);
             let len = ctx.topo.hlen[h.edge as usize];
             let gate_half = e.fare_gate;
-            if ctx.may_move(h.edge, h.t, false) && !(gate_half && h.t > 0.5) {
+            if ctx.may_move(h.edge, h.t, false) && !(gate_half && h.t >= 0.5) {
                 sources.push((e.from, h.t * len, i as u32));
             }
             if ctx.may_move(h.edge, h.t, true) && !(gate_half && h.t < 0.5) {

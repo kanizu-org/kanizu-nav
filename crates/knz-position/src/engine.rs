@@ -520,8 +520,9 @@ impl PositionEngine {
                 rescued = true;
             }
         }
+        let prev_seq = self.seq;
         let result = self.on_radio(mask, &observation);
-        if rescued && result.is_some() {
+        if rescued && result.is_some() && self.seq != prev_seq {
             self.stats.atrium_rescues += 1;
         }
         result
@@ -1908,7 +1909,7 @@ impl PositionEngine {
             return self.reject_radio(mask, obs, d2, RadioVerdict::Outlier);
         }
         let src_idx = obs.source.index();
-        let verdict = if floor_contradicted {
+        let mut verdict = if floor_contradicted {
             RadioVerdict::WrongFloor
         } else if d2.is_nan() || d2 > self.config.radio_gate_d2 {
             let agree = 2.0 * sigma_gate + 3.0;
@@ -1990,24 +1991,21 @@ impl PositionEngine {
                 }
             }
             RadioVerdict::Relocalized => {
-                self.stats.radio_relocalized += 1;
-                self.streaks = [None; 4];
-                // The beam is re-placed: a mismatch measured against the old
-                // one says nothing about the new.
-                self.divergence = None;
-                self.force_relocated = true;
-                self.reported_mode = None;
-                self.challenger_ticks = 0;
-                self.corridor_run = CorridorRun::default();
                 let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
-                if let Some(seed_level) = seed_level {
-                    let seeds = self.seeds_around(xy, seed_level, sigma);
-                    if seeds.is_empty() {
-                        // Off-graph: do not wipe the beam.
-                        self.stats.radio_relocalized -= 1;
-                        self.stats.radio_rejected += 1;
-                        self.force_relocated = false;
-                    } else if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true)
+                let seeds = seed_level.map(|sl| self.seeds_around(xy, sl, sigma)).unwrap_or_default();
+                let projectable = seed_level.is_some() && !seeds.is_empty();
+                if !projectable {
+                    verdict = RadioVerdict::Outlier;
+                    self.stats.radio_rejected += 1;
+                } else {
+                    self.stats.radio_relocalized += 1;
+                    self.streaks = [None; 4];
+                    self.divergence = None;
+                    self.force_relocated = true;
+                    self.reported_mode = None;
+                    self.challenger_ticks = 0;
+                    self.corridor_run = CorridorRun::default();
+                    if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true)
                         && (self.baro_ref.is_none() || self.baro_ref_provisional)
                     {
                         if let Some(new_group) = obs_group {
@@ -2015,7 +2013,7 @@ impl PositionEngine {
                                 self.commit_floor(new_group, obs.timestamp_ms);
                                 let z = self
                                     .summary(Some(new_group))
-                                    .map_or_else(|| self.pkg.levels().get(seed_level).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
+                                    .map_or_else(|| self.pkg.levels().get(seed_level.unwrap()).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
                                 self.calibrate_baro(obs.timestamp_ms, z, None, false);
                             }
                             if self.baro_ref_provisional {
@@ -2146,16 +2144,17 @@ impl PositionEngine {
     fn fix_reachable(&mut self, xy: [f32; 2], level: Option<LevelIdx>, sigma: f32, here: &Summary) -> bool {
         let Some(level) = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level)) else { return true };
         let radius = (2.5 * sigma).max(10.0);
-        let primary = self.pkg.snap_xy(xy[0], xy[1], level, LevelScope::Floor, radius);
-        if primary.is_none() {
-            return false;
+        let Some(snap) = self.pkg.snap_xy(xy[0], xy[1], level, LevelScope::Floor, radius) else { return false };
+        let n = snap.node;
+        if self.topo.node_group[n as usize] != here.group {
+            return true;
         }
-        let mut seeds = vec![primary.unwrap().node];
-        seeds.dedup();
-        let guarded = self.stats.seeds_guarded;
-        self.guard_seeds(&mut seeds, here);
-        self.stats.seeds_guarded = guarded;
-        !seeds.is_empty()
+        let graph = self.pkg.graph();
+        let p = graph.node_xyz(n);
+        let straight = (p[0] - here.xyz[0]).hypot(p[1] - here.xyz[1]);
+        let reach_radius = (SEED_DETOUR_FACTOR * straight + SEED_DETOUR_SLACK_M + here.spread_m).min(SEED_REACH_MAX_M);
+        self.hmm.reach(ctx(&self.pkg, &self.topo, &self.gate), reach_radius);
+        self.hmm.reach_dist(n).is_some_and(|walk| walk <= SEED_DETOUR_FACTOR * straight + SEED_DETOUR_SLACK_M + here.spread_m)
     }
 
     /// An outlier the engine refuses before the HMM sees it.
