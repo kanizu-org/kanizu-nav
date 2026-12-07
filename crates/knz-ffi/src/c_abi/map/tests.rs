@@ -2103,3 +2103,50 @@ fn the_maneuver_arrowhead_rides_ahead_and_the_trips_landmarks_are_pinned() {
     let pinned = map.nav_pinned();
     assert!(!pinned.is_empty() && pinned.len() <= knz_scene::labels::MAX_PINNED, "{:?}", pinned.as_slice());
 }
+
+#[test]
+fn pr_f16_route_stack_gesture_end_and_mid_tilt_pick_preserve_abi_4() {
+    assert_eq!(super::super::knz_abi_version(), 4);
+    assert_eq!(size_of::<KnzLabelAnchor>(), 20);
+    let host = Host::open();
+    // Additive RouteStack mode via map.set_cutaway_mode (falls back to SingleFloor explode_max=1 without route).
+    let rs = host.ok("map.set_cutaway_mode", json!({ "mode": "route_stack" }));
+    assert_eq!(rs["cutaway_mode"], "route_stack");
+    assert_eq!(rs["cutaway"], "route_stack");
+    assert_eq!(rs["explode_max"], 1.0);
+
+    // Tilt gesture < 8° followed by map.gesture_end snaps cleanly back to exact 2D ortho keeping bearing.
+    host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+    host.ok("map.fly_to", json!({ "azimuth_rad": 0.65, "tilt_rad": 0.4 }));
+    host.settle();
+    let tilt_below = 5.0_f32.to_radians() - 0.4;
+    unsafe { knz_map_gesture(host.map, 195.0, 422.0, 0.0, 0.0, 1.0, 0.0, tilt_below) };
+    let snapped = host.ok("map.gesture_end", Value::Null);
+    assert_eq!(snapped["mode"], "plan_2d");
+    assert_eq!(snapped["tilt_rad"].as_f64().unwrap(), 0.0);
+    assert!((snapped["azimuth_rad"].as_f64().unwrap() - 0.65).abs() < 1e-3);
+
+    // Mid-tilt pick parity across tau = 0.0, 0.5, 1.0.
+    host.settle();
+    for &tau in &[0.0f32, 0.5, 1.0] {
+        if tau == 0.0 {
+            host.ok("map.set_mode", json!({ "mode": "plan_2d" }));
+            host.ok("map.fly_to", json!({ "east": 0.0, "north": 0.0, "span_m": 80.0 }));
+            host.settle();
+        } else {
+            host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
+            host.ok("map.fly_to", json!({ "east": 0.0, "north": 0.0, "span_m": 80.0, "tilt_rad": tau * knz_scene::camera::TILT_3D }));
+            host.settle();
+        }
+        let target = {
+            let map = unsafe { &*host.map }.lock();
+            map.scene().camera().snapshot(map.scene().explode()).project(knz_scene::math::vec3(0.0, 0.0, 0.0))
+        };
+        let pick = host.ok("map.pick", json!({ "x_pt": target.x, "y_pt": target.y, "select": false }));
+        let hit = pick["hit"].as_object().unwrap_or_else(|| panic!("tau={tau}: pick missed at {target:?}"));
+        let enu = hit["enu"].as_array().unwrap();
+        let dx = enu[0].as_f64().unwrap() as f32;
+        let dy = enu[1].as_f64().unwrap() as f32;
+        assert!(dx.hypot(dy) < 0.25, "tau={tau}: pick enu ({dx}, {dy}) drifted from (0, 0)");
+    }
+}

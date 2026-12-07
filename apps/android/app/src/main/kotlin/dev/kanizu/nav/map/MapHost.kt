@@ -156,6 +156,12 @@ class MapHost : SurfaceHolder.Callback {
         requestRender()
     }
 
+    /** Finalises a tilt gesture, snapping pitch < 8° cleanly back to exact 2D ortho. */
+    fun endTiltGesture() {
+        runCatching { map?.call("map.gesture_end", "") }
+        requestRender()
+    }
+
     /** Wakes the frame loop after anything that may change the picture. Any thread. */
     fun requestRender() {
         handler.post { schedule() }

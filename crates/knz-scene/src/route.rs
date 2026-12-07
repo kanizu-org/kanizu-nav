@@ -169,6 +169,10 @@ impl RoutePath {
     }
 }
 
+/// Head-height cutaway clip above `active_y * explode` for upward-leaving
+/// connectors (`stairs`/`escalators`) and the route ribbon climbing them (Arena 6).
+pub const UPWARD_CLIP_HEIGHT_M: f32 = 1.8;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RibbonParams {
     pub mode: ViewMode,
@@ -188,16 +192,37 @@ pub struct RibbonParams {
     /// A 3D view of the active storey alone: the stretches on other storeys
     /// are built after [`RibbonMesh::on_floor_end`].
     pub single_floor: bool,
+    /// Height in exploded world metres above `active_y * explode` at which
+    /// upward-leaving stair/escalator hops are cleanly clipped (`0.0` = disabled;
+    /// [`UPWARD_CLIP_HEIGHT_M`] in 3D cutaway / single-floor views).
+    pub upward_clip_m: f32,
 }
 
 impl RibbonParams {
     pub fn new(mode: ViewMode, explode: f32, active_y: f32, max_visible_y: f32) -> Self {
-        Self { mode, explode, active_y, max_visible_y, width_m: 1.1, lift_m: 0.35, pin_radius_m: 1.6, pin_height_m: 0.3, single_floor: false }
+        Self {
+            mode,
+            explode,
+            active_y,
+            max_visible_y,
+            width_m: 1.1,
+            lift_m: 0.35,
+            pin_radius_m: 1.6,
+            pin_height_m: 0.3,
+            single_floor: false,
+            upward_clip_m: 0.0,
+        }
     }
 
     /// The same view showing only the active storey (in 3D) when `single` is set.
     pub fn single_floor(self, single: bool) -> Self {
         Self { single_floor: single, ..self }
+    }
+
+    /// Slices upward-leaving non-steep hops at `active_y * explode + height_m`
+    /// so stairs/escalators leaving the active floor carry a clipped ribbon tip.
+    pub fn upward_clip(self, height_m: f32) -> Self {
+        Self { upward_clip_m: if height_m.is_finite() { height_m.max(0.0) } else { 0.0 }, ..self }
     }
 
     fn single_floor_3d(&self) -> bool {
@@ -323,6 +348,10 @@ pub struct RibbonMesh {
     pub chevron_spacing_m: f32,
     /// Speed the chevrons travel towards the destination.
     pub chevron_speed_mps: f32,
+    /// Walked distance (`along_m`) where an upward-leaving stair/escalator hop
+    /// is sliced at `+1.8 m` head height, so the shader places a directional
+    /// arrowhead right at the cut tip.
+    pub upward_cut_along_m: Option<f32>,
 }
 
 impl RibbonMesh {
@@ -386,27 +415,82 @@ pub fn visible_pins(path: &RoutePath, params: &RibbonParams) -> Vec<RoutePin> {
 
 /// The stretches of `path` that the current view shows.
 pub fn visible_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint>> {
-    runs_where(path, params, true)
+    runs_where(path, params, true).0
 }
 
 /// In a single-floor 3D view, the stretches on other storeys; none otherwise.
 pub fn off_floor_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint>> {
     if params.single_floor_3d() {
-        runs_where(path, params, false)
+        runs_where(path, params, false).0
     } else {
         Vec::new()
     }
 }
 
-/// The runs of segments whose being in view is `shown`.
-fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool) -> Vec<Vec<RunPoint>> {
+/// The runs of segments whose being in view is `shown`, plus the walked
+/// distance `along_m` of the first upward-leaving connector cutaway slice.
+fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool) -> (Vec<Vec<RunPoint>>, Option<f32>) {
     let lift = |p: &RoutePoint| lifted(p, params);
     let cut = params.max_visible_y + LEVEL_EPS;
+    let clip_active = params.mode == ViewMode::Oblique3d && params.upward_clip_m > 0.0;
+    let clip_y = params.active_y * params.explode + params.upward_clip_m;
     let mut runs: Vec<Vec<RunPoint>> = Vec::new();
+    let mut cut_along: Option<f32> = None;
     let mut open = false;
+    let push_seg = |runs: &mut Vec<Vec<RunPoint>>, open: &mut bool, start: RunPoint, end: RunPoint| {
+        if !*open {
+            runs.push(vec![start]);
+            *open = true;
+        }
+        runs.last_mut().expect("open run").push(end);
+    };
     for pair in path.points.windows(2) {
         let (prev, p) = (&pair[0], &pair[1]);
         let [la, lb] = p.hop_floor_y;
+        let (a, b) = (lift(prev), lift(p));
+        let leaves_active_upward = clip_active && (la.min(lb) - params.active_y).abs() <= LEVEL_EPS && la.max(lb) > cut && !is_steep(a.position, b.position);
+        if leaves_active_upward {
+            let a_below = a.position.y <= clip_y;
+            let b_below = b.position.y <= clip_y;
+            if a_below && b_below {
+                if shown {
+                    push_seg(&mut runs, &mut open, a, b);
+                } else {
+                    open = false;
+                }
+            } else if !a_below && !b_below {
+                if !shown {
+                    push_seg(&mut runs, &mut open, a, b);
+                } else {
+                    open = false;
+                }
+            } else {
+                let denom = b.position.y - a.position.y;
+                let t = if denom.abs() > 1e-6 { ((clip_y - a.position.y) / denom).clamp(0.0, 1.0) } else { 0.0 };
+                let mid = RunPoint { position: a.position.lerp(b.position, t), along_m: a.along_m + (b.along_m - a.along_m) * t };
+                if a_below {
+                    // Climbing up out of the active floor into the cutaway plane.
+                    if shown {
+                        push_seg(&mut runs, &mut open, a, mid);
+                        cut_along.get_or_insert(mid.along_m);
+                        open = false;
+                    } else {
+                        open = false;
+                        push_seg(&mut runs, &mut open, mid, b);
+                    }
+                } else {
+                    // Descending from a hidden upper floor onto the active floor.
+                    if shown {
+                        open = false;
+                        push_seg(&mut runs, &mut open, mid, b);
+                    } else {
+                        push_seg(&mut runs, &mut open, a, mid);
+                        open = false;
+                    }
+                }
+            }
+            continue;
+        }
         let on = match params.mode {
             // Single floor: what is walked on the active storey, and the level run-up to a connector leaving it.
             ViewMode::Oblique3d if params.single_floor => {
@@ -427,16 +511,12 @@ fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool) -> Vec<Vec<R
             ViewMode::Plan2d => (la - params.active_y).abs() <= LEVEL_EPS || (lb - params.active_y).abs() <= LEVEL_EPS,
         };
         if on == shown {
-            if !open {
-                runs.push(vec![lift(prev)]);
-                open = true;
-            }
-            runs.last_mut().expect("open run").push(lift(p));
+            push_seg(&mut runs, &mut open, a, b);
         } else {
             open = false;
         }
     }
-    runs
+    (runs, cut_along)
 }
 
 const FILLET_M: f32 = 0.9;
@@ -584,7 +664,7 @@ const PIN_FOOT_M: f32 = 0.03;
 
 /// Builds the ribbon for the current view state.
 pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
-    let runs = visible_runs(path, params);
+    let (runs, upward_cut_along_m) = runs_where(path, params, true);
     let mut builder = Builder { vertices: Vec::new(), indices: Vec::new() };
     for run in &runs {
         builder.run(run);
@@ -612,6 +692,7 @@ pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
         width_m: params.width_m,
         chevron_spacing_m: 3.2,
         chevron_speed_mps: 2.6,
+        upward_cut_along_m,
     }
 }
 

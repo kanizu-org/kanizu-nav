@@ -7,10 +7,10 @@ use std::time::Instant;
 use knz_scene::assets::CirculationSource;
 use knz_scene::camera::TILT_3D;
 use knz_scene::labels::{LabelAnchor, LabelKind, LabelOptions, LabelScratch};
-use knz_scene::math::Vec3;
+use knz_scene::math::{vec3, Vec3};
 use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
-use knz_scene::route::PinKind;
+use knz_scene::route::{PinKind, RoutePath};
 use knz_scene::scene::{explode_max, recession, FloorState, NO_HIGHLIGHT, NO_SLAB, RECEDE_MAX, STACK_WINDOW};
 use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_TICKET_OFFICE};
 use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, Theme, UserPosition, ViewMode, Viewport};
@@ -287,8 +287,31 @@ fn cutaway_removes_upper_floors_and_rising_connectors_but_keeps_shafts_below() {
         }
         let shaft: Vec<f32> = circulation.iter().filter(|(_, f)| *f == feature("ev-a")).map(|(p, _)| p.y).collect();
         let (lo, hi) = shaft.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &y| (lo.min(y), hi.max(y)));
-        // B1F and 1F storeys of the four-stop shaft: cut exactly at the 2F slab.
-        assert!((lo + 6.0).abs() < 0.05 && hi > 5.9 && hi < 6.2, "ev-a spans {lo} .. {hi}");
+        if options.v1_2 {
+            // Parametric v1.2 elevators render true-scale 2.55 m cabs (plus 6 cm teal cap) on
+            // B1F and 1F, joined by a translucent glass hoistway spanning B1F..1F.
+            assert!((lo + 6.0).abs() < 0.05 && hi > 2.5 && hi < 2.7, "ev-a cabs span {lo} .. {hi}");
+            let glass_ev: Vec<f32> = frame
+                .glass
+                .iter()
+                .filter(|i| assets.circulation.contains(&i.mesh))
+                .flat_map(|i| drawn(&assets, i))
+                .filter(|(_, f)| *f == feature("ev-a"))
+                .map(|(p, _)| p.y)
+                .collect();
+            let (glo, ghi) = glass_ev.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &y| (lo.min(y), hi.max(y)));
+            assert!((glo + 6.0).abs() < 0.05 && ghi.abs() < 0.05, "ev-a glass hoistway spans {glo} .. {ghi}");
+        } else {
+            // Legacy baked four-stop monolith: cut exactly at the 2F slab.
+            assert!((lo + 6.0).abs() < 0.05 && hi > 5.9 && hi < 6.2, "ev-a spans {lo} .. {hi}");
+        }
+        // Upward-leaving connectors from 1F route to `opaque_clipped` (`fs_lit_clip` at +1.8 m).
+        let clipped_circ: Vec<(Vec3, u16)> =
+            frame.opaque_clipped.iter().filter(|i| assets.circulation.contains(&i.mesh)).flat_map(|i| drawn(&assets, i)).collect();
+        for id in ["stairs-a", "esc-a", "esc-b"] {
+            assert!(clipped_circ.iter().any(|(_, f)| *f == feature(id)), "{id} must route to opaque_clipped at +1.8 m");
+        }
+        assert!((frame.clip_y - 1.8).abs() < 1e-4, "clip_y = {}", frame.clip_y);
 
         // Props follow their floor.
         for draw in &frame.props {
@@ -462,12 +485,14 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     assert!(destination[0] > destination[1] + 100 && destination[0] > destination[2] + 100, "the destination reads red: {destination:?}");
     assert_eq!(scene.snapshot().route.unwrap().generation, whole.generation, "an unchanged view reuses the ribbon");
 
-    // Cut at 1F: the part that climbs to 2F and beyond is gone, not left floating.
+    // Cut at 1F: the upward-leaving hop is cleanly sliced at head height (+1.8 m)
+    // with a cutaway arrowhead tip, instead of floating up to 2F or vanishing abruptly.
     scene.set_active_floor(F1);
     scene.settle();
     let cut = scene.snapshot().route.unwrap();
     assert!(cut.generation > whole.generation);
-    assert!(cut.mesh.bounds().max.y < 1.0, "{:?}", cut.mesh.bounds());
+    assert!(cut.mesh.bounds().max.y > 1.5 && cut.mesh.bounds().max.y <= 2.1, "{:?}", cut.mesh.bounds());
+    assert!(cut.upward_cut_along_m >= 0.0, "expected cutaway arrowhead at +1.8 m tip");
     assert_eq!(pins(&cut), [(PinKind::Origin, 0.0)], "the destination's storey is cut away, and its pin with it");
     assert!(cut.mesh.triangle_count() > 8 && cut.mesh.triangle_count() < whole.mesh.triangle_count());
 
@@ -1110,11 +1135,11 @@ fn decoded_geometry_is_byte_for_byte_what_it_was() {
     // Taken before the decoder learnt to write meshopt output straight into the
     // chunks: any change here changes what every backend draws.
     let cases: [(&str, StationOptions, [&str; 5]); 4] = [
-        ("v1.2 meshopt", StationOptions::v1_2(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "facff8dec6eed8bf"]),
+        ("v1.2 meshopt", StationOptions::v1_2(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "6b97063b589b62b2"]),
         (
             "v1.2 plain",
             StationOptions { meshopt: false, ..StationOptions::v1_2() },
-            ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "facff8dec6eed8bf"],
+            ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "6b97063b589b62b2"],
         ),
         ("legacy", StationOptions::legacy(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "7cd124a42404b293"]),
         (
@@ -1343,4 +1368,241 @@ fn the_route_cue_reaches_the_ribbon_frame() {
         scene.set_route_cue(bad);
         assert_eq!(scene.snapshot().route.unwrap().cue_along_m, -1.0, "{bad:?}");
     }
+}
+
+#[test]
+fn reciprocal_distance_lens_avoids_frame_one_perspective_jump_at_100m() {
+    let mut scene = Scene::new(assets(&StationOptions::v1_2()), 1280, 800);
+    scene.set_mode(ViewMode::Plan2d);
+    scene.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(100.0), Some(0.0), Some(0.0));
+    scene.settle();
+    // Measure foreshortening ratio between a point 25 m closer and 25 m further along north.
+    let foreshortening = |snap: &knz_scene::camera::CameraSnapshot| {
+        let a = snap.project(vec3(-20.0, 0.0, 25.0));
+        let b = snap.project(vec3(20.0, 0.0, 25.0));
+        let c = snap.project(vec3(-20.0, 0.0, -25.0));
+        let d = snap.project(vec3(20.0, 0.0, -25.0));
+        let near_w = (b.x - a.x).abs();
+        let far_w = (d.x - c.x).abs();
+        near_w / far_w.max(1e-4) - 1.0
+    };
+    let mut full_3d = scene.clone();
+    full_3d.set_mode(ViewMode::Oblique3d);
+    full_3d.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(100.0), Some(0.0), Some(TILT_3D));
+    full_3d.settle();
+    let full_f = foreshortening(&full_3d.snapshot().camera);
+    assert!(full_f > 0.15, "3D at 100 m has visible foreshortening: {full_f}");
+
+    // Early into the 2D -> 3D switch (1/60 s), reciprocal-distance remap must stay small,
+    // never jumping to ~96% perspective on frame 1.
+    scene.set_mode(ViewMode::Oblique3d);
+    scene.tick(1.0 / 60.0);
+    let early_f = foreshortening(&scene.snapshot().camera);
+    assert!(early_f / full_f < 0.25, "frame 1 jumped to {:.1}% of full perspective", 100.0 * early_f / full_f);
+}
+
+#[test]
+fn tilt_gesture_below_eight_degrees_snaps_to_exact_2d_ortho_and_keeps_bearing() {
+    let mut scene = scene_3d(&StationOptions::v1_2(), F1);
+    let bearing = 0.72f32;
+    scene.camera_mut().fly_to(None, None, None, None, Some(bearing), Some(0.5));
+    scene.settle();
+    // Tilt down to 5° (< 8°): releasing snaps cleanly back to exact 0.0 2D ortho.
+    let target_below = 5.0_f32.to_radians();
+    let cur = scene.camera().rig().tilt;
+    scene.gesture(640.0, 400.0, 0.0, 0.0, 1.0, 0.0, target_below - cur);
+    assert_eq!(scene.mode(), ViewMode::Oblique3d);
+    assert!(scene.end_tilt_gesture(), "pitch < 8° must trigger 2D ortho snap");
+    assert_eq!(scene.mode(), ViewMode::Plan2d);
+    scene.settle();
+    let snap = scene.snapshot();
+    assert_eq!(snap.camera.rig.tilt, 0.0);
+    assert_eq!(snap.camera.rig.lens, 0.0);
+    assert_eq!(snap.camera.proj.0[11], 0.0, "exact orthographic matrix");
+    assert!((snap.camera.rig.azimuth - bearing).abs() < 1e-3, "bearing preserved across 8° snap");
+
+    // Idle-release fallback in tick(dt) also snaps < 8° automatically when shell does not call end_tilt_gesture.
+    scene.gesture(640.0, 400.0, 0.0, 0.0, 1.0, 0.0, 4.0_f32.to_radians());
+    assert_eq!(scene.mode(), ViewMode::Oblique3d);
+    for _ in 0..30 {
+        scene.tick(1.0 / 60.0);
+    }
+    assert_eq!(scene.mode(), ViewMode::Plan2d, "idle tick auto-snaps < 8° to 2D ortho");
+
+    // Pitch >= 8° stays in 3D on release.
+    scene.gesture(640.0, 400.0, 0.0, 0.0, 1.0, 0.0, 12.0_f32.to_radians());
+    assert!(!scene.end_tilt_gesture(), "pitch >= 8° must stay in 3D");
+    assert_eq!(scene.mode(), ViewMode::Oblique3d);
+}
+
+#[test]
+fn mid_tilt_pick_parity_holds_across_tau_and_with_rig_shift_y_lead() {
+    let mut scene = scene_3d(&StationOptions::v1_2(), F1);
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    let target_world = Vec3::from_enu([0.0, 0.0, 0.0]);
+    for &tau in &[0.0f32, 0.5, 1.0] {
+        let tilt = tau * TILT_3D;
+        let lens = knz_scene::blend::lens(tau);
+        if tau == 0.0 {
+            scene.set_mode(ViewMode::Plan2d);
+            scene.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(80.0), Some(0.35), Some(0.0));
+            scene.settle();
+        } else {
+            scene.set_mode(ViewMode::Oblique3d);
+            scene.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(80.0), Some(0.35), Some(TILT_3D));
+            scene.settle();
+            if tau < 1.0 {
+                // Drive exact mid-tilt pose via gesture so tilt and lens sit at tau = 0.5.
+                let dt = tilt - scene.camera().rig().tilt;
+                scene.gesture(640.0, 400.0, 0.0, 0.0, 1.0, 0.0, dt);
+                assert!((scene.camera().rig().lens - lens).abs() < 1e-4);
+            }
+        }
+        // Check parity both centred and with PR-G4's Rig.shift_y look-ahead lead active.
+        for &lead in &[0.0f32, 0.19] {
+            scene.camera_mut().set_follow_lead(lead);
+            scene.settle();
+            let snap = scene.snapshot();
+            let p = snap.camera.project(target_world);
+            let hit = scene.pick(p.x, p.y).unwrap_or_else(|| panic!("tau={tau} lead={lead}: pick missed projected point {p:?}"));
+            assert_eq!(hit.floor, F1, "tau={tau} lead={lead}");
+            assert!((hit.world - target_world).length() < 0.15, "tau={tau} lead={lead}: hit {:?} vs {:?}", hit.world, target_world);
+        }
+    }
+}
+
+#[test]
+fn route_stack_shows_only_route_floors_bridges_glass_hoistway_and_falls_back_to_single_floor() {
+    let options = StationOptions::v1_2();
+    let pkg = open_station(&options);
+    let mut scene = scene_3d(&options, F1);
+    scene.set_cutaway_mode(CutawayMode::RouteStack);
+    scene.settle();
+
+    // Without a route, RouteStack falls back cleanly to SingleFloor.
+    assert_eq!(scene.explode_limit(), 1.0);
+    assert!(scene.is_floor_shown(F1));
+    assert!(!scene.is_floor_shown(B1) && !scene.is_floor_shown(F2) && !scene.is_floor_shown(F3));
+
+    // With a step-free elevator route (1F -> 3F skipping 2F), RouteStack shows ONLY 1F and 3F
+    // and bridges the translucent glass hoistway cleanly across the skipped 2F gap.
+    let graph = pkg.graph();
+    let from = graph.node_index(nodes::ENTRANCE as u32).expect("entrance");
+    let to = graph.node_index(nodes::PLATFORM_3F as u32).expect("platform 3f");
+    let mut session = knz_core::NavSession::new(pkg.clone());
+    let outcome = session.route(&knz_core::RouteRequest::new(from, to, knz_core::Profile::StepFree), 0).expect("route request");
+    let route = outcome.route().expect("step-free route");
+    let path = RoutePath::from_route(route, &pkg);
+    let leg_floors: Vec<usize> = path.legs.iter().filter_map(|l| scene.assets().floor_of_level(l.level)).collect();
+    assert!(leg_floors.contains(&F1) && leg_floors.contains(&F3), "route legs: {leg_floors:?}");
+
+    scene.set_route(Some(path));
+    scene.set_explode(2.0);
+    scene.settle();
+    assert!(scene.explode_limit() > 1.0, "multi-floor RouteStack allows floor spread");
+    assert!(scene.is_floor_shown(F1) && scene.is_floor_shown(F3));
+    assert!(!scene.is_floor_shown(B1), "untouched B1F must be hidden in RouteStack");
+    if !leg_floors.contains(&F2) {
+        assert!(!scene.is_floor_shown(F2), "skipped 2F must be hidden in RouteStack");
+    }
+    let frame = scene.snapshot();
+    let assets = scene.assets().clone();
+    // Translucent glass hoistway spans across the shown storeys (1F..3F), while true-scale cabs stay 2.55 m tall (unstretched).
+    let glass_circ: Vec<f32> = frame.glass.iter().filter(|i| assets.circulation.contains(&i.mesh)).flat_map(|i| drawn(&assets, i)).map(|(p, _)| p.y).collect();
+    assert!(!glass_circ.is_empty(), "glass hoistway must bridge shown route storeys");
+    let k = frame.explode;
+    let ev_a = assets.circulation_features.find("ev-a").unwrap() as u16;
+    let f3_cab_ys: Vec<f32> = frame
+        .opaque
+        .iter()
+        .filter(|i| assets.circulation.contains(&i.mesh))
+        .flat_map(|i| drawn(&assets, i))
+        .filter(|(p, f)| *f == ev_a && p.y > 11.0 * k - 0.5)
+        .map(|(p, _)| p.y)
+        .collect();
+    let (cab_lo, cab_hi) = f3_cab_ys.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &y| (lo.min(y), hi.max(y)));
+    let cab_h = cab_hi - cab_lo;
+    assert!(cab_h > 2.4 && cab_h < 2.8, "3F elevator cab must stay true-scale ~2.55 m at k={k}, got {cab_h:.2} m");
+
+    // Clearing the route restores SingleFloor fallback.
+    scene.set_route(None);
+    scene.settle();
+    assert_eq!(scene.explode_limit(), 1.0);
+    assert!(scene.is_floor_shown(F1) && !scene.is_floor_shown(F3));
+}
+
+#[test]
+fn zoom_sliding_3d_floor_tags_stay_visible_on_zoom_and_cap_at_six() {
+    let mut scene = scene_3d(&StationOptions::v1_2(), F3);
+    // Zoom tightly into the centre of 1F so the original SW corner of every slab is well off-screen.
+    scene.camera_mut().fly_to(Some(0.0), Some(0.0), Some(0.0), Some(24.0), Some(0.0), Some(TILT_3D));
+    scene.settle();
+    let options = LabelOptions::default();
+    let anchors = scene.labels(&options);
+    let floor_tags: Vec<_> = scene.assets().labels.iter().zip(&anchors).filter(|(s, _)| matches!(s.kind, LabelKind::Floor(_))).collect();
+    // At least one zoomed-in floor's tag must stay visible via 8-pt SlabHull zoom-sliding even though its SW corner is off-screen.
+    let snap = scene.camera().snapshot(scene.explode());
+    let [fx0, fy0, fx1, fy1] = snap.free_area();
+    let slid = floor_tags.iter().any(|(s, a)| {
+        let orig = snap.project(s.position + vec3(0.0, options.lift_m, 0.0));
+        let orig_off = orig.x < fx0 || orig.x > fx1 || orig.y < fy0 || orig.y > fy1;
+        orig_off && a.visible && a.x >= fx0 && a.x <= fx1 && a.y >= fy0 && a.y <= fy1
+    });
+    assert!(slid, "zoom-sliding SlabHull must keep visible floor tags inside free_area when SW corner is off-screen");
+
+    // Verify MAX_3D_FLOOR_TAGS = 6 cap on a 9-storey synthetic asset.
+    let bounds = knz_scene::math::Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 45.0, 30.0) };
+    let mut floors = Vec::new();
+    let mut labels = Vec::new();
+    for i in 0..9usize {
+        let y = i as f32 * 5.0;
+        let fb = knz_scene::math::Aabb { min: vec3(-40.0, y, -30.0), max: vec3(40.0, y + 3.0, 30.0) };
+        floors.push(knz_scene::assets::FloorAsset {
+            group: 0,
+            level: i as u16,
+            levels: vec![i as u16],
+            short_name: format!("{}F", i + 1),
+            ordinal: i as i32,
+            y,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: knz_scene::glb::FeatureTable::default(),
+            bounds: fb,
+            slab_bounds: fb,
+            slab: knz_scene::labels::SlabMask::default(),
+            slab_hull: knz_scene::labels::SlabHull::from_aabb(&fb),
+        });
+        labels.push(knz_scene::labels::LabelSource {
+            kind: LabelKind::Floor(i),
+            position: vec3(-40.0 + i as f32 * 8.0, y, 30.0),
+            floor: i,
+            tier: 0,
+            priority: 1.0e6,
+        });
+    }
+    let tall = Arc::new(knz_scene::SceneAssets { floors, labels, bounds, ..knz_scene::SceneAssets::default() });
+    let mut tall_scene = Scene::new(tall, 1280, 800);
+    tall_scene.set_cutaway_mode(CutawayMode::Stack);
+    tall_scene.set_mode(ViewMode::Oblique3d);
+    tall_scene.set_active_floor(8);
+    tall_scene.frame_station();
+    tall_scene.settle();
+    let mut scratch = LabelScratch::default();
+    let mut out = Vec::new();
+    tall_scene.visible_labels(&options, &mut scratch, &mut out);
+    let shown_tags = out.iter().filter(|l| matches!(tall_scene.assets().labels[l.source as usize].kind, LabelKind::Floor(_))).count();
+    assert!(shown_tags <= knz_scene::labels::MAX_3D_FLOOR_TAGS, "emitted {shown_tags} > MAX_3D_FLOOR_TAGS");
+}
+
+#[test]
+fn escalator_comb_plates_are_brushed_metal_at_landings() {
+    let assets = assets(&StationOptions::v1_2());
+    let esc_a = assets.circulation_features.find("esc-a").expect("esc-a") as u16;
+    let metal_verts = assets
+        .circulation
+        .clone()
+        .flat_map(|m| assets.meshes[m as usize].vertices.iter())
+        .filter(|v| v.feature[0] == esc_a && v.feature[1] == knz_scene::mesh::MaterialClass::Metal as u16)
+        .count();
+    assert!(metal_verts >= 16, "expected brushed-metal comb plates & side rails on esc-a, got {metal_verts} vertices");
 }

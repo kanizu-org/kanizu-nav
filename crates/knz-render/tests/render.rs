@@ -19,6 +19,9 @@ const H: u32 = 400;
 const BACKDROP: [u8; 3] = [0xf1, 0xf0, 0xec];
 
 fn acquire(options: &GpuOptions) -> Option<Gpu> {
+    // Mesa RADV / EGL driver initialization races when 16+ test threads create adapters at once.
+    static INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match Gpu::headless(options) {
         Ok(gpu) => Some(gpu),
         Err(error) => {
@@ -239,7 +242,7 @@ fn props_take_one_draw_call_per_catalog_id_and_storey_recession() {
         }
         assert!(draws >= 2, "{draws} prop batches");
         // Massing and exactly one draw per batch.
-        let massing = (frame.opaque.len() + frame.glass.len() + 2 * frame.ghost.len()) as u32;
+        let massing = (frame.opaque.len() + frame.opaque_clipped.len() + frame.glass.len() + 2 * frame.ghost.len()) as u32;
         assert_eq!(with_props.draw_calls, massing + draws as u32);
     }
 }
@@ -316,6 +319,7 @@ fn uploaded_props_draw_on_their_own() {
     let mut props_only = scene.snapshot();
     assert!(props_only.props.len() >= 4, "{} prop batches in view", props_only.props.len());
     props_only.opaque.clear();
+    props_only.opaque_clipped.clear();
     props_only.ghost.clear();
     props_only.glass.clear();
     props_only.route = None;
@@ -440,7 +444,10 @@ fn route_pins_mark_only_the_ends_on_a_floor_in_view() {
 fn ghost_mode_blends_one_translucent_layer() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
     let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
-    let (cut, cut_stats, _) = bench.shoot(&mut scene);
+    let mut cut_frame = scene.snapshot();
+    cut_frame.opaque_clipped.clear();
+    let (cut, cut_stats) =
+        bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, &cut_frame, &bench.target)).expect("no validation error").expect("readback");
     scene.set_cutaway_mode(CutawayMode::StackGhost);
     let (ghosted, ghost_stats, frame) = bench.shoot(&mut scene);
     assert!(!frame.ghost.is_empty());
@@ -548,9 +555,9 @@ fn segments_through_the_near_plane(bench: &Bench, frame: &FrameSnapshot) -> usiz
 
 #[test]
 fn outlines_through_the_near_plane_hold_while_the_lens_flattens() {
-    // One frame into the switch from a close oblique view to the plan: the
-    // plan already draws while the lens is still nearly perspective, so
-    // outlines run behind the eye and are clipped before the divide.
+    // Mid-switch from a close oblique view to the plan: once tilt enters the
+    // cross-fade band, the plan draws while the lens is still perspective, so
+    // outlines run behind the eye and must be clipped before the divide.
     let Some(mut primary) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
     let mut gles = Bench::new(&StationOptions::v1_2(), &GpuOptions::gles());
     for tilt in [TILT_3D, 1.15, 1.35] {
@@ -558,21 +565,31 @@ fn outlines_through_the_near_plane_hold_while_the_lens_flattens() {
         scene.camera_mut().fly_to(None, None, None, Some(14.0), Some(4.0), Some(tilt));
         scene.settle();
         scene.set_mode(ViewMode::Plan2d);
-        scene.tick(1.0 / 60.0);
+        // Step until the tilt cross-fade brings the 2D plan in while the lens is still perspective.
+        let mut frame = scene.snapshot();
+        for _ in 0..60 {
+            scene.tick(1.0 / 60.0);
+            frame = scene.snapshot();
+            if frame.plan.as_ref().is_some_and(|p| p.alpha >= 0.25) {
+                break;
+            }
+        }
         let lens = scene.camera().rig().lens;
-        assert!(lens > 0.5 && lens < 1.0, "lens {lens} mid-switch");
-        let frame = scene.snapshot();
-        assert!(frame.plan.is_some(), "the plan draws as soon as the switch starts");
+        assert!(lens > 0.25 && lens < 1.0, "tilt {tilt}: lens {lens} mid-switch");
+        assert!(frame.plan.is_some(), "the plan draws during the switch");
         assert!(segments_through_the_near_plane(&primary, &frame) > 0, "tilt {tilt}: no outline reaches behind the eye");
-        let render = |bench: &mut Bench| {
-            bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, &frame, &bench.target)).expect("no validation error").expect("readback").0
+        let render = |bench: &mut Bench, f: &FrameSnapshot| {
+            bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, f, &bench.target)).expect("no validation error").expect("readback").0
         };
-        let rgba = render(&mut primary);
-        // Thin lines: a flipped or twisted quad would smear ink across the frame.
-        let outline = ink(&rgba, 0x657678);
-        assert!(outline > 0 && outline < (W * H / 100) as usize, "tilt {tilt}: {outline} outline pixels");
+        let rgba = render(&mut primary, &frame);
+        let no_plan = FrameSnapshot { plan: None, ..frame.clone() };
+        let base = render(&mut primary, &no_plan);
+        // The blended plan visibly contributes without smearing twisted quads across the backdrop.
+        assert!(differing(&rgba, &base, 2) > 50, "tilt {tilt}: plan did not visibly blend");
+        let backdrop_smear = differing(&rgba, &base, 40);
+        assert!(backdrop_smear < (W * H / 4) as usize, "tilt {tilt}: {backdrop_smear} pixels strongly shifted");
         if let Some(gles) = &mut gles {
-            let far_off = differing(&render(gles), &rgba, 40);
+            let far_off = differing(&render(gles, &frame), &rgba, 40);
             assert!(far_off < (W * H / 100) as usize, "tilt {tilt}: {far_off} pixels disagree between backends");
         }
     }
@@ -659,4 +676,86 @@ fn an_accuracy_halo_tints_the_floor_in_one_draw_and_fades_out() {
     let (confident, confident_stats, frame) = bench.shoot(&mut scene);
     assert!(frame.halo.is_none() && confident_stats.draw_calls == bare_stats.draw_calls);
     assert_eq!(differing(&bare, &confident, 1), 0);
+}
+
+#[test]
+fn plan_prepass_prevents_double_darkening_on_overlapping_imdf_layers_mid_tilt() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    // Drive exact mid-tilt (tau = 0.5) where 3D massing is 100% opaque and plan cross-fades via plan_prepass + Equal.
+    let target_tilt = 0.5 * TILT_3D;
+    let dt = target_tilt - scene.camera().rig().tilt;
+    scene.gesture(W as f32 * 0.5, H as f32 * 0.5, 0.0, 0.0, 1.0, 0.0, dt);
+    let mid = scene.snapshot();
+    let plan = mid.plan.as_ref().expect("plan draws during mid-tilt cross-fade");
+    assert!(plan.alpha > 0.1 && plan.alpha < 0.9, "mid-tilt plan alpha {}", plan.alpha);
+
+    let render = |bench: &mut Bench, frame: &FrameSnapshot| {
+        bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, frame, &bench.target)).expect("no validation error").expect("readback")
+    };
+    let (blended, blended_stats) = render(&mut bench, &mid);
+    let (base, _) = render(&mut bench, &FrameSnapshot { plan: None, ..mid.clone() });
+    let mut opaque_plan = mid.clone();
+    opaque_plan.plan.as_mut().unwrap().alpha = 1.0;
+    opaque_plan.opaque.clear();
+    opaque_plan.opaque_clipped.clear();
+    opaque_plan.props.clear();
+    opaque_plan.glass.clear();
+    let (pure_plan, _) = render(&mut bench, &opaque_plan);
+
+    // Every pixel where both the 3D slab and 2D plan overlap must match single-pass alpha blending
+    // (never double-blended across Venue + Building + Level + Unit + Fixture layers).
+    assert!(blended_stats.draw_calls > mid.opaque.len() as u32, "plan_prepass + plan_color ran");
+    let a = plan.alpha;
+    let mut compared = 0usize;
+    let mut double_blended = 0usize;
+    for ((b, p), m) in base.chunks_exact(4).zip(pure_plan.chunks_exact(4)).zip(blended.chunks_exact(4)) {
+        let (b, p, m) = ([b[0], b[1], b[2]], [p[0], p[1], p[2]], [m[0], m[1], m[2]]);
+        // Skip backdrop and pixels where 3D walls stand in front of the plan (unchanged from base).
+        if near(p, BACKDROP, 2) || near(b, p, 12) || near(m, b, 2) {
+            continue;
+        }
+        compared += 1;
+        // In linear-light sRGB, single-blend lies strictly between base and pure_plan at factor ~a;
+        // double-darkening would overshoot past (1 - (1-a)^2).
+        let single_ok = (0..3).all(|c| {
+            let lo = b[c].min(p[c]);
+            let hi = b[c].max(p[c]);
+            let expect = f32::from(b[c]) * (1.0 - a) + f32::from(p[c]) * a;
+            let got = f32::from(m[c]);
+            got >= f32::from(lo) - 6.0 && got <= f32::from(hi) + 6.0 && (got - expect).abs() < 26.0
+        });
+        if !single_ok {
+            double_blended += 1;
+        }
+    }
+    assert!(compared > 500, "compared only {compared} overlapping slab/plan pixels");
+    assert!(double_blended * 20 < compared, "{double_blended} of {compared} pixels deviated from single-pass blend");
+}
+
+#[test]
+fn fs_lit_clip_cuts_upward_connector_at_head_height_and_caps_route_with_arrowhead() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    let route = knz_scene::testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_3F);
+    scene.set_route(Some(route));
+    scene.frame_station();
+    scene.settle();
+    let clipped_frame = scene.snapshot();
+    assert!(!clipped_frame.opaque_clipped.is_empty(), "upward connectors from 1F must use opaque_clipped");
+    assert!((clipped_frame.clip_y - 1.8).abs() < 1e-4, "clip_y = {}", clipped_frame.clip_y);
+    assert!(clipped_frame.route.as_ref().unwrap().upward_cut_along_m >= 0.0, "upward route cut carries arrowhead");
+
+    // Comparing against an unclipped clip_y = 100.0 proves fs_lit_clip actively discards pixels above +1.8 m.
+    let mut unclipped_frame = clipped_frame.clone();
+    unclipped_frame.clip_y = 100.0;
+    let render = |bench: &mut Bench, frame: &FrameSnapshot| {
+        bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, frame, &bench.target)).expect("no validation error").expect("readback").0
+    };
+    let clipped_px = render(&mut bench, &clipped_frame);
+    let unclipped_px = render(&mut bench, &unclipped_frame);
+    let discarded = differing(&clipped_px, &unclipped_px, 6);
+    assert!(discarded > 40, "expected fs_lit_clip to discard upper connector pixels above +1.8 m, diff={discarded}");
 }

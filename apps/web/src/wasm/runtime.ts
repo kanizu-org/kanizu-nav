@@ -916,6 +916,11 @@ class KnzWebRuntime {
     this.wake();
   }
 
+  /** Finalises a tilt gesture, snapping pitch < 8° cleanly back to exact 2D ortho. */
+  public gestureEnd(): RustMapView | null {
+    return this.mapCall<RustMapView>('map.gesture_end');
+  }
+
   public pick(xPt: number, yPt: number, select = true): RustPickHit | null {
     const res = this.mapCall<{ hit: RustPickHit | null }>('map.pick', { x_pt: xPt, y_pt: yPt, select });
     return res?.hit ?? null;

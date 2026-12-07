@@ -203,7 +203,12 @@ impl Attachments {
 struct Pipelines {
     plan_fill: wgpu::RenderPipeline,
     plan_segment: wgpu::RenderPipeline,
+    plan_fill_prepass: wgpu::RenderPipeline,
+    plan_segment_prepass: wgpu::RenderPipeline,
+    plan_fill_blend: wgpu::RenderPipeline,
+    plan_segment_blend: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
+    opaque_clipped: wgpu::RenderPipeline,
     props: wgpu::RenderPipeline,
     ghost_prepass: wgpu::RenderPipeline,
     ghost_color: wgpu::RenderPipeline,
@@ -750,20 +755,35 @@ impl Renderer {
         let over = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
             pipeline(device, &PipelineSpec { label, layout: &overlay_layout, module: &overlay, vertex, fragment, buffers, depth, samples, format })
         };
-        let flat = |label, vertex, buffers: &[wgpu::VertexBufferLayout<'_>]| {
-            // Every layer of a plan lies in one plane: painter's order, not depth, stacks them.
-            let fragment = ("fs_plan", None, all);
-            pipeline(
-                device,
-                &PipelineSpec { label, layout: &plan_layout, module: &plan, vertex, fragment, buffers, depth: (Always, true, 0, 0.0), samples, format },
-            )
+        let flat = |label, vertex, fragment: (&str, Option<wgpu::BlendState>, wgpu::ColorWrites), buffers: &[wgpu::VertexBufferLayout<'_>], depth: Depth| {
+            pipeline(device, &PipelineSpec { label, layout: &plan_layout, module: &plan, vertex, fragment, buffers, depth, samples, format })
         };
         let pipelines = Pipelines {
             // 0. The 2D plan, in place of the massing of its storeys: fills, then outlines.
-            plan_fill: flat("knz plan fill", "vs_plan_fill", &[PLAN_FILL_LAYOUT]),
-            plan_segment: flat("knz plan segment", "vs_plan_segment", &[PLAN_SEGMENT_LAYOUT]),
-            // 1. Opaque massing.
+            plan_fill: flat("knz plan fill", "vs_plan_fill", ("fs_plan", None, all), &[PLAN_FILL_LAYOUT], (Always, true, 0, 0.0)),
+            plan_segment: flat("knz plan segment", "vs_plan_segment", ("fs_plan", None, all), &[PLAN_SEGMENT_LAYOUT], (Always, true, 0, 0.0)),
+            // 0b. Mid-tilt cross-fade: depth prepass (`Less`, `order * 2 mm` lift) then single-blend
+            //     `Equal` colour pass so overlapping IMDF layers blend at most once per pixel.
+            plan_fill_prepass: flat(
+                "knz plan fill prepass",
+                "vs_plan_fill",
+                ("fs_plan_depth_only", None, wgpu::ColorWrites::empty()),
+                &[PLAN_FILL_LAYOUT],
+                (Less, true, 0, 0.0),
+            ),
+            plan_segment_prepass: flat(
+                "knz plan segment prepass",
+                "vs_plan_segment",
+                ("fs_plan_depth_only", None, wgpu::ColorWrites::empty()),
+                &[PLAN_SEGMENT_LAYOUT],
+                (Less, true, 0, 0.0),
+            ),
+            plan_fill_blend: flat("knz plan fill blend", "vs_plan_fill", ("fs_plan", alpha, all), &[PLAN_FILL_LAYOUT], (Equal, false, 0, 0.0)),
+            plan_segment_blend: flat("knz plan segment blend", "vs_plan_segment", ("fs_plan", alpha, all), &[PLAN_SEGMENT_LAYOUT], (Equal, false, 0, 0.0)),
+            // 1. Opaque massing (`fs_lit` stays 100% free of `discard` for TBDR Early-Z HSR).
             opaque: lit("knz opaque", "vs_mesh", ("fs_lit", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
+            // 1b. Upward-leaving cutaway connectors clipped at head height (`+1.8 m`) via `fs_lit_clip`.
+            opaque_clipped: lit("knz opaque clipped", "vs_mesh", ("fs_lit_clip", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
             // 4. Instanced props: one draw per catalog id.
             props: lit("knz props", "vs_prop", ("fs_lit", None, all), &prop_buffers, (Less, true, 0, 0.0)),
             // 2. Ghost: depth prepass, then equal-depth blend, so a ghosted
@@ -1093,6 +1113,12 @@ impl Renderer {
             let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
             [r.cue_along_m, width_m * ARROWHEAD_WIDTHS]
         });
+        let cut_cue = frame.route.as_ref().filter(|r| r.upward_cut_along_m >= 0.0).map_or([-1.0, 0.0], |r| {
+            let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
+            let len = width_m * ARROWHEAD_WIDTHS;
+            [(r.upward_cut_along_m - len).max(0.0), len]
+        });
+        let clip_y = if frame.clip_y.is_finite() { frame.clip_y } else { 1.0e6 };
         let halo = frame.halo.filter(|h| h.alpha > 0.0 && h.radius_m > 0.0);
         self.halo = halo.is_some();
         let (halo_at, halo_tint) = halo.map_or(([0.0; 4], [0.0; 4]), |h| ([h.center.x, h.center.y, h.center.z, h.radius_m], v3(h.color, h.alpha.min(1.0))));
@@ -1112,11 +1138,11 @@ impl Renderer {
             route,
             done,
             casing,
-            [chevron_speed, frame.time_s, frame.plan_ink, 0.0],
+            [chevron_speed, frame.time_s, frame.plan_ink, clip_y],
             pins[0],
             pins[1],
             rim,
-            [cue[0], cue[1], 0.0, 0.0],
+            [cue[0], cue[1], cut_cue[0], cut_cue[1]],
             halo_at,
             halo_tint,
         ] {
@@ -1177,10 +1203,10 @@ impl Renderer {
         self.write_globals(gpu, frame);
         self.sync_route(gpu, frame);
 
-        // Per-draw uniforms: [opaque][ghost][glass][one per prop draw][plan shell][one per plan].
+        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][one per prop draw][plan shell][one per plan].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
-        let lists: [&[DrawItem]; 3] = [&frame.opaque, &frame.ghost, &frame.glass];
+        let lists: [&[DrawItem]; 4] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass];
         // The plans this frame draws that are on the GPU, shell first.
         self.plan_draws.clear();
         if let Some(plan) = &frame.plan {
@@ -1216,8 +1242,10 @@ impl Renderer {
         // An outline's width in clip space: two units span the viewport.
         let [w, h] = frame.camera.viewport.map(|v| v.max(1.0));
         let outline = frame.plan.as_ref().map_or(0.0, |p| p.outline_pt);
+        let plan_alpha = frame.plan.as_ref().map_or(1.0, |p| p.alpha.clamp(0.0, 1.0));
+        let plan_blended = !self.plan_draws.is_empty() && plan_alpha < 0.995;
         for &entry in &self.plan_draws {
-            write(&mut self.scratch, &Mat4::explode_y(1.0, entry.y), &Mat4::IDENTITY, [1.0, 2.0 * outline / w, entry.highlight, 2.0 * outline / h]);
+            write(&mut self.scratch, &Mat4::explode_y(1.0, entry.y), &Mat4::IDENTITY, [plan_alpha, 2.0 * outline / w, entry.highlight, 2.0 * outline / h]);
         }
         if slot_count as u64 > self.draw_capacity {
             self.draw_capacity = (slot_count as u64).next_power_of_two();
@@ -1228,8 +1256,12 @@ impl Renderer {
         let mut stats = FrameStats::default();
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz frame") });
         let offset = |slot: usize| [(slot as u64 * DRAW_SLOT) as u32];
-        let (opaque, ghost, glass) = (lists[0].len(), lists[1].len(), lists[2].len());
-        let (opaque_base, ghost_base, glass_base, prop_base) = (0, opaque, opaque + ghost, opaque + ghost + glass);
+        let (opaque, opaque_clipped, ghost, glass) = (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len());
+        let opaque_base = 0;
+        let opaque_clipped_base = opaque;
+        let ghost_base = opaque_clipped_base + opaque_clipped;
+        let glass_base = ghost_base + ghost;
+        let prop_base = glass_base + glass;
         let plan_base = prop_base + prop_draws;
         if let Some(plan) = &frame.plan {
             if self.last_inks.as_ref() != Some(&plan.inks) {
@@ -1322,24 +1354,25 @@ impl Renderer {
                 stats.triangles += triangles;
             };
 
-            if !self.plan_draws.is_empty() {
-                let plan_of = |slot: PlanDrawSlot| match slot.floor {
-                    None => self.plan_shell.as_ref(),
-                    Some(floor) => self.plans.get(floor).and_then(Option::as_ref),
-                };
-                // Kanizu's paint order: every fill, then every outline, the shell first each time.
+            let plan_of = |slot: PlanDrawSlot| match slot.floor {
+                None => self.plan_shell.as_ref(),
+                Some(floor) => self.plans.get(floor).and_then(Option::as_ref),
+            };
+            let overview_lod = frame.camera.metres_per_point() > PLAN_DETAIL_LOD_MPP;
+            let draw_plan_pass = |pass: &mut wgpu::RenderPass<'_>, fill_pipe: &wgpu::RenderPipeline, seg_pipe: &wgpu::RenderPipeline| -> (u32, u64) {
+                let (mut draws, mut triangles) = (0u32, 0u64);
                 pass.set_bind_group(2, &self.inks_bind, &[]);
-                pass.set_pipeline(&self.pipelines.plan_fill);
+                pass.set_pipeline(fill_pipe);
                 for (k, &entry) in self.plan_draws.iter().enumerate() {
                     let Some(plan) = plan_of(entry).filter(|p| p.index_count > 0) else { continue };
                     pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
                     pass.set_vertex_buffer(0, plan.vertices.slice(..));
                     pass.set_index_buffer(plan.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    draw_indexed(&mut pass, 0..plan.index_count, 1);
-                    count((1, u64::from(plan.index_count / 3)));
+                    draw_indexed(pass, 0..plan.index_count, 1);
+                    draws += 1;
+                    triangles += u64::from(plan.index_count / 3);
                 }
-                pass.set_pipeline(&self.pipelines.plan_segment);
-                let overview_lod = frame.camera.metres_per_point() > PLAN_DETAIL_LOD_MPP;
+                pass.set_pipeline(seg_pipe);
                 for (k, &entry) in self.plan_draws.iter().enumerate() {
                     let Some(plan) = plan_of(entry) else { continue };
                     let seg_count =
@@ -1350,17 +1383,36 @@ impl Renderer {
                     pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
                     pass.set_vertex_buffer(0, plan.segments.slice(..));
                     pass.draw(0..6, 0..seg_count);
-                    count((1, 2 * u64::from(seg_count)));
+                    draws += 1;
+                    triangles += 2 * u64::from(seg_count);
                 }
+                (draws, triangles)
+            };
+
+            if !self.plan_draws.is_empty() && !plan_blended {
+                // Opaque 2D plan (pure 2D or progressive Stage 2 fallback): painter's order.
+                count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill, &self.pipelines.plan_segment));
             }
 
-            pass.set_pipeline(&self.pipelines.opaque);
-            count(draw_items(&mut pass, lists[0], opaque_base));
+            if opaque > 0 {
+                pass.set_pipeline(&self.pipelines.opaque);
+                count(draw_items(&mut pass, lists[0], opaque_base));
+            }
+            if opaque_clipped > 0 {
+                pass.set_pipeline(&self.pipelines.opaque_clipped);
+                count(draw_items(&mut pass, lists[1], opaque_clipped_base));
+            }
             if prop_draws > 0 {
                 pass.set_pipeline(&self.pipelines.props);
                 let (draws, triangles, instances) = draw_props(&mut pass);
                 count((draws, triangles));
                 stats.instances = instances;
+            }
+            if plan_blended {
+                // Mid-tilt plan cross-fade: depth prepass (`Less`, `order * 2 mm` lift) then
+                // `Equal` alpha blend over the opaque 3D slabs, reusing the transient depth buffer.
+                count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_prepass, &self.pipelines.plan_segment_prepass));
+                count(draw_plan_pass(&mut pass, &self.pipelines.plan_fill_blend, &self.pipelines.plan_segment_blend));
             }
 
             if self.halo {
@@ -1388,13 +1440,13 @@ impl Renderer {
             }
             if ghost > 0 {
                 pass.set_pipeline(&self.pipelines.ghost_prepass);
-                count(draw_items(&mut pass, lists[1], ghost_base));
+                count(draw_items(&mut pass, lists[2], ghost_base));
                 pass.set_pipeline(&self.pipelines.ghost_color);
-                count(draw_items(&mut pass, lists[1], ghost_base));
+                count(draw_items(&mut pass, lists[2], ghost_base));
             }
             if glass > 0 {
                 pass.set_pipeline(&self.pipelines.glass);
-                count(draw_items(&mut pass, lists[2], glass_base));
+                count(draw_items(&mut pass, lists[3], glass_base));
             }
         }
         gpu.queue.submit([encoder.finish()]);

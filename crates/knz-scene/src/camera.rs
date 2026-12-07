@@ -108,8 +108,14 @@ const N: usize = 1;
 const SPAN: usize = 3;
 const AZIMUTH: usize = 4;
 const TILT: usize = 5;
+const LENS: usize = 6;
 const SHIFT_X: usize = 7;
 const SHIFT_Y: usize = 8;
+
+/// Idle time after the last tilt-gesture step before automatically triggering
+/// the `< 8°` snap to exact `0.0` 2D ortho if the host did not call
+/// [`Camera::end_tilt_gesture`] explicitly.
+const TILT_SNAP_IDLE_S: f32 = 0.12;
 
 /// Kanizu's camera easing (`CameraTween::sample`): ease-out quart.
 pub fn ease_out_quart(u: f32) -> f32 {
@@ -428,6 +434,9 @@ pub struct Camera {
     /// the sightline ahead (up the screen) open. Set by the nav camera
     /// director ([`crate::nav_camera`]); `0` elsewhere.
     lead: f32,
+    /// Elapsed idle seconds since the last tilt-gesture step while pitch is
+    /// below [`crate::blend::SNAP_TO_2D_RAD`], for automatic `8°` ortho snap.
+    tilt_gesture_idle_s: Option<f32>,
 }
 
 impl Camera {
@@ -452,6 +461,7 @@ impl Camera {
             scene_center: Vec3::ZERO,
             scene_half: vec3(140.0, 20.0, 140.0),
             lead: 0.0,
+            tilt_gesture_idle_s: None,
         }
     }
 
@@ -592,6 +602,7 @@ impl Camera {
 
     /// Switches between the plan and the oblique preset; the motion is animated.
     pub fn set_mode(&mut self, mode: ViewMode) {
+        self.tilt_gesture_idle_s = None;
         if self.mode == mode {
             return;
         }
@@ -660,6 +671,7 @@ impl Camera {
             self.goal.azimuth = v;
         }
         if let Some(v) = tilt {
+            self.tilt_gesture_idle_s = None;
             self.goal.tilt = v.clamp(0.0, MAX_TILT);
         }
     }
@@ -809,7 +821,10 @@ impl Camera {
         (self.viewport[0] * 0.06).min(56.0)
     }
 
-    /// Direct manipulation: rotate by `d_azimuth`, tilt by `d_tilt` (3D only).
+    /// Direct manipulation: rotate by `d_azimuth`, tilt by `d_tilt`.
+    /// Tilting up from 2D smoothly enters 3D tilt; tilting down toward `0°`
+    /// keeps the lens coupled to tilt via [`crate::blend::lens`] and arms the
+    /// `< 8°` release snap to exact `0.0` 2D ortho.
     pub fn orbit(&mut self, d_azimuth: f32, d_tilt: f32) {
         if !d_azimuth.is_finite() || !d_tilt.is_finite() {
             return;
@@ -821,11 +836,35 @@ impl Camera {
             self.goal.azimuth = self.cur.azimuth;
             self.hold(AZIMUTH);
         }
-        if self.mode == ViewMode::Oblique3d && d_tilt != 0.0 {
-            self.cur.tilt = (self.cur.tilt + d_tilt).clamp(MIN_TILT_3D, MAX_TILT);
-            self.goal.tilt = self.cur.tilt;
+        if d_tilt != 0.0 && (self.mode == ViewMode::Oblique3d || d_tilt > 0.0) {
+            let next_tilt = (self.cur.tilt + d_tilt).clamp(0.0, MAX_TILT);
+            if next_tilt > 0.0 {
+                self.mode = ViewMode::Oblique3d;
+            }
+            self.cur.tilt = next_tilt;
+            self.goal.tilt = next_tilt;
             self.hold(TILT);
+            let next_lens = crate::blend::lens(crate::blend::tau_from_tilt(next_tilt));
+            self.cur.lens = next_lens;
+            self.goal.lens = next_lens;
+            self.hold(LENS);
+            self.tilt_gesture_idle_s = if crate::blend::should_snap_to_2d(next_tilt) { Some(0.0) } else { None };
         }
+    }
+
+    /// Finalises a tilt gesture. If pitch is below `8°`
+    /// ([`crate::blend::SNAP_TO_2D_RAD`]), smoothly eases back to exact `0.0`
+    /// 2D ortho (`ViewMode::Plan2d`) while keeping the current bearing.
+    /// Returns `true` when the snap to 2D ortho was triggered.
+    pub fn end_tilt_gesture(&mut self) -> bool {
+        self.tilt_gesture_idle_s = None;
+        if crate::blend::should_snap_to_2d(self.cur.tilt) && (self.mode == ViewMode::Oblique3d || self.cur.tilt > 0.0 || self.cur.lens > 0.0) {
+            self.mode = ViewMode::Plan2d;
+            self.goal.tilt = 0.0;
+            self.goal.lens = 0.0;
+            return true;
+        }
+        false
     }
 
     /// Takes one rig value out of the move under way: it stays where direct
@@ -847,11 +886,11 @@ impl Camera {
     /// overflow on the way (a drag of `3e38` points, times metres per point):
     /// such a step is undone whole, and the view stays where it was.
     fn checked(&mut self, step: impl FnOnce(&mut Self)) {
-        let before = (self.cur, self.goal, self.tween, self.spring, self.vel);
+        let before = (self.cur, self.goal, self.tween, self.spring, self.vel, self.mode, self.tilt_gesture_idle_s);
         step(self);
         let finite = |rig: &Rig| rig.values().iter().all(|v| v.is_finite());
         if ![self.cur, self.goal, self.tween.from, self.tween.to, self.spring, self.vel].iter().all(finite) {
-            (self.cur, self.goal, self.tween, self.spring, self.vel) = before;
+            (self.cur, self.goal, self.tween, self.spring, self.vel, self.mode, self.tilt_gesture_idle_s) = before;
         }
     }
 
@@ -986,6 +1025,7 @@ impl Camera {
         self.spring = self.goal;
         self.vel = Rig::ZERO;
         self.catch_up = false;
+        self.tilt_gesture_idle_s = None;
         self.tween = Tween::at_rest(self.goal);
     }
 
@@ -1041,6 +1081,9 @@ impl Camera {
     }
 
     pub fn is_settled(&self) -> bool {
+        if self.tilt_gesture_idle_s.is_some() {
+            return false;
+        }
         let (cur, goal) = (self.cur.values(), self.goal.values());
         (0..cur.len()).all(|i| {
             let d = cur[i] - goal[i];
@@ -1052,11 +1095,23 @@ impl Camera {
     /// the view is still moving; the step that ends a move lands exactly on
     /// its goal, and the next one returns false.
     pub fn tick(&mut self, dt: f32) -> bool {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        if let Some(idle) = self.tilt_gesture_idle_s.as_mut() {
+            if crate::blend::should_snap_to_2d(self.cur.tilt) {
+                *idle += dt;
+                if *idle >= TILT_SNAP_IDLE_S {
+                    self.end_tilt_gesture();
+                } else {
+                    return true;
+                }
+            } else {
+                self.tilt_gesture_idle_s = None;
+            }
+        }
         if self.is_settled() && self.vel.values().iter().all(|v| v.abs() < SETTLED) {
             self.snap();
             return false;
         }
-        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         if !self.catch_up && self.subject_is_far() {
             self.start_catch_up();
         }
@@ -1134,7 +1189,8 @@ impl Camera {
         let far = (to_scene + radius).max(near + 60.0);
         let ortho = Mat4::orthographic_rh(c.span * 0.5 * aspect, c.span * 0.5, near, far);
         let persp = Mat4::perspective_rh(FOV_Y_RAD, aspect, near, far);
-        let mut proj = ortho.lerp(persp, c.lens.clamp(0.0, 1.0));
+        let blend_t = crate::blend::lens_matrix_blend(c.lens.clamp(0.0, 1.0), distance);
+        let mut proj = ortho.lerp(persp, blend_t);
         if c.shift_x != 0.0 || c.shift_y != 0.0 {
             // Off-centre, as MapLibre's camera padding: the picture slides on the screen, the focus with it, and
             // every projection, pick ray and frustum taken from these matrices slides alike.

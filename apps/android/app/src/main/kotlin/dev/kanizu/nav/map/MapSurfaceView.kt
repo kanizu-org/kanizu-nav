@@ -70,16 +70,26 @@ class MapSurfaceView(
                 multi = false
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                val wasTilt = mode == TwoFinger.Tilt
                 multi = true
                 moved = true
                 val lifting = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+                if (wasTilt && lifting >= 0 && e.pointerCount - 1 < 2) {
+                    host.endTiltGesture()
+                }
                 beginTwoFinger(e, lifting)
             }
             MotionEvent.ACTION_MOVE -> if (e.pointerCount == 1) drag(e) else twoFinger(e)
             MotionEvent.ACTION_UP -> {
+                if (mode == TwoFinger.Tilt) host.endTiltGesture()
+                mode = TwoFinger.Undecided
                 if (!moved && !multi && e.eventTime - downTime < TAP_TIMEOUT_MS) {
                     onTap(e.x / density, e.y / density)
                 }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (mode == TwoFinger.Tilt) host.endTiltGesture()
+                mode = TwoFinger.Undecided
             }
         }
         return true

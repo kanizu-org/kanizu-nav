@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assets;
+pub mod blend;
 pub mod camera;
 pub mod circulation;
 pub mod error;

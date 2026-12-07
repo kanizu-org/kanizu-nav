@@ -176,6 +176,7 @@ export function StationCanvas() {
       sideBySide: boolean;
     } | null = null;
     let tap: { x: number; y: number; t: number } | null = null;
+    let tilted = false;
 
     const local = (e: PointerEvent | WheelEvent) => {
       const r = host.getBoundingClientRect();
@@ -227,6 +228,7 @@ export function StationCanvas() {
         if (dx === 0 && dy === 0) return;
         notifyUserMove();
         if (prev.button === 2 || shift) {
+          if (dy !== 0) tilted = true;
           knzRuntime.gesture(p.x, p.y, 0, 0, 1, dx * 0.008, -dy * TILT_PER_PT);
         } else {
           knzRuntime.gesture(p.x, p.y, dx, dy, 1, 0, 0);
@@ -257,6 +259,7 @@ export function StationCanvas() {
           );
         } else if (two.mode === 'tilt') {
           notifyUserMove();
+          if (s.cy !== two.cy) tilted = true;
           knzRuntime.gesture(s.cx, s.cy, 0, 0, 1, 0, -(s.cy - two.cy) * TILT_PER_PT);
         }
         Object.assign(two, s);
@@ -265,8 +268,18 @@ export function StationCanvas() {
 
     const onPointerLift = (e: PointerEvent) => {
       if (!pointers.has(e.pointerId)) return;
+      const wasTwoTilt = two?.mode === 'tilt';
       pointers.delete(e.pointerId);
       if (pointers.size < 2) two = null;
+      if (tilted && (pointers.size === 0 || (wasTwoTilt && pointers.size < 2))) {
+        tilted = false;
+        const view = knzRuntime.gestureEnd();
+        if (view) {
+          const nextMode = view.mode === 'oblique_3d' ? '3d' : '2d';
+          const s = useApp.getState();
+          if (s.viewMode !== nextMode) s.setViewMode(nextMode);
+        }
+      }
       if (tap && e.type === 'pointerup' && performance.now() - tap.t < 350 && knzRuntime.hasSession()) {
         const s = useApp.getState();
         if (s.mode !== 'nav' || s.mapPick) {

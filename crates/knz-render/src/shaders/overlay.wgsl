@@ -21,7 +21,7 @@ struct Globals {
     // rgb = route outer rim colour, w = slab thickness in metres.
     route_rim: vec4<f32>,
     // x = walked metres of the next maneuver (< 0 for none), y = arrowhead
-    // length in metres, zw unused.
+    // length in metres, z = upward-cutaway tip start (< 0 for none), w = cutaway arrowhead length.
     nav_cue: vec4<f32>,
     // xyz = accuracy halo centre on the walking surface, w = 1-sigma radius in metres.
     halo: vec4<f32>,
@@ -120,7 +120,19 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     let along_arrow = arrow_on * smoothstep(-at, 0.0, t) * (1.0 - smoothstep(1.0, 1.0 + at, t));
     let arrow_half = 0.66 * clamp(1.0 - t, 0.0, 1.0);
     let arrow = along_arrow * (1.0 - smoothstep(arrow_half - aa, arrow_half + aa, edge));
-    let chevron = smoothstep(0.0, aa_along, phase) * (1.0 - smoothstep(0.17, 0.17 + aa_along, phase)) * (1.0 - along_arrow);
+
+    // Upward-leaving connector cutaway (+1.8 m): white arrowhead terminating cleanly at the clip tip.
+    let cut_len = max(globals.nav_cue.w, 0.01);
+    let tc = (in.along - globals.nav_cue.z) / cut_len;
+    let atc = clamp(fwidth(in.along) / cut_len * 1.5, 0.0001, 0.25);
+    let cut_on = select(0.0, 1.0, globals.nav_cue.z >= 0.0 && !is_flight(in.across)) * ahead;
+    let along_cut = cut_on * smoothstep(-atc, 0.0, tc) * (1.0 - smoothstep(1.0, 1.0 + atc, tc));
+    let cut_half = 0.66 * clamp(1.0 - tc, 0.0, 1.0);
+    let cut_arrow = along_cut * (1.0 - smoothstep(cut_half - aa, cut_half + aa, edge));
+
+    let any_along = max(along_arrow, along_cut);
+    let any_arrow = max(arrow, cut_arrow);
+    let chevron = smoothstep(0.0, aa_along, phase) * (1.0 - smoothstep(0.17, 0.17 + aa_along, phase)) * (1.0 - any_along);
     let in_core = 1.0 - smoothstep(0.58 - aa, 0.58 + aa, edge);
     core_col = mix(core_col, vec3<f32>(1.0, 1.0, 1.0), chevron * in_core * ahead * 0.62);
 
@@ -132,7 +144,7 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     color = mix(color, rim_col, in_rim);
     color = mix(color, core_col, in_core);
 
-    color = mix(color, vec3<f32>(1.0, 1.0, 1.0), arrow);
+    color = mix(color, vec3<f32>(1.0, 1.0, 1.0), any_arrow);
 
     let radius = edge - 2.0;
     let disc = 1.0 - smoothstep(0.78 - aa, 0.78 + aa, radius);
