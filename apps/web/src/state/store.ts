@@ -11,6 +11,7 @@ import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
 import { cancelPendingOffRoute, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
+import { OnboardingController } from './onboarding.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
@@ -48,6 +49,8 @@ const urlParams = typeof location !== 'undefined' ? new URLSearchParams(location
 const urlLang = urlParams?.get('lang') ?? null;
 const urlStyle = urlParams?.get('style') ?? null;
 const initialLang: Lang = urlLang ? parseLang(urlLang) : parseLang(persisted<string>('lang', persisted<string>('locale', 'ja')));
+const onboardingController = new OnboardingController();
+const initialOnboarding = onboardingController.getSnapshot();
 
 const initialStylePreset = (): StylePreset => {
   if (urlStyle === 'reference' || urlStyle === 'evolved') return urlStyle;
@@ -173,6 +176,9 @@ export interface AppState {
   suggestedLevelId: string | null;
   zoneAmbiguous: boolean;
   voicePref: VoicePreference;
+  termsAccepted: boolean;
+  tutorialSeen: boolean;
+  tutorialOpen: boolean;
 
   setLocale(l: Locale): void;
   setLang(l: Lang): void;
@@ -193,6 +199,9 @@ export interface AppState {
   applyFixQuickPick(item: QuickPickItem): void;
   confirmFixZone(paid: boolean): void;
   setVoicePref(v: VoicePreference): void;
+  acceptTerms(): void;
+  completeTutorial(): void;
+  openTutorial(): void;
   setPositionAvailable(v: boolean): void;
 
   goHome(): void;
@@ -377,6 +386,9 @@ export const useApp = create<AppState>((set, get) => ({
   suggestedLevelId: null,
   zoneAmbiguous: false,
   voicePref: persisted<VoicePreference>('voicePref', 'off'),
+  termsAccepted: initialOnboarding.termsAccepted,
+  tutorialSeen: initialOnboarding.tutorialSeen,
+  tutorialOpen: initialOnboarding.tutorialOpen,
 
   setLocale(locale) {
     get().setLang(locale);
@@ -408,6 +420,9 @@ export const useApp = create<AppState>((set, get) => ({
   setBearing: (bearing) => set({ bearing }),
   setDetent: (detent) => set({ detent }),
   setMenuOpen: (menuOpen) => set({ menuOpen, opsOpen: false }),
+  acceptTerms: () => set(onboardingController.acceptTerms()),
+  completeTutorial: () => set(onboardingController.completeTutorial()),
+  openTutorial: () => set({ ...onboardingController.openTutorial(), menuOpen: false }),
   setOpsOpen: (opsOpen) => set({ opsOpen }),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),

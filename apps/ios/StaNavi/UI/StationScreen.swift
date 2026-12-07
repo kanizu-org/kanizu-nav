@@ -8,7 +8,7 @@ struct StationScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Not one of the browse detents, so the sheet opens at the browse default (StationSheet falls back to it).
     @State private var detent: PresentationDetent = .large
-    @State private var sheetPresented = true
+    @State private var sheetPresented = false
     @State private var menuOpen = false
     @State private var floorTaps = 0
     @State private var chromeBottom: CGFloat = 0
@@ -22,6 +22,8 @@ struct StationScreen: View {
         let lang = state.lang
         let navigation = state.phase.navigation
         let pickOnMap = state.phase.mapPick
+        let onboardingActive = store.onboarding.isActive
+        let shouldShowSheet = pickOnMap == nil && !onboardingActive
         let freeTop = min(max(chromeBottom, safeFrame.minY), safeFrame.maxY)
         let freeBottom = max(safeFrame.maxY, freeTop)
         let pickCenterX = safeFrame.midX
@@ -139,6 +141,18 @@ struct StationScreen: View {
             }
             .padding(.horizontal, SnSpace.s3)
             .padding(.top, SnSpace.s2)
+
+            if !store.onboarding.termsAccepted {
+                TermsConsentView(
+                    lang: lang,
+                    onAgree: { store.onboarding.acceptTerms() }
+                )
+            } else if store.onboarding.tutorialOpen {
+                OnboardingTutorialView(
+                    lang: lang,
+                    onComplete: { store.onboarding.completeTutorial() }
+                )
+            }
         }
         .background(
             GeometryReader { geo in
@@ -152,10 +166,7 @@ struct StationScreen: View {
         .sheet(isPresented: $sheetPresented) {
             StationSheet(store: store, menuOpen: $menuOpen, detent: $detent)
         }
-        .onChange(of: pickOnMap == nil, initial: true) { _, show in
-            if show && !sheetPresented {
-                detent = .medium
-            }
+        .onChange(of: shouldShowSheet, initial: true) { _, show in
             sheetPresented = show
         }
         .onChange(of: pickOnMap != nil) { _, picking in

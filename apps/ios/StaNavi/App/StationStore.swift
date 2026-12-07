@@ -11,6 +11,7 @@ import os
 @Observable
 final class StationStore {
     let mapHost = MapHost()
+    let onboarding: OnboardingCoordinator
 
     private(set) var controller: StationController?
     private(set) var catalog: [LabelInfo] = []
@@ -64,7 +65,8 @@ final class StationStore {
         }
     }
 
-    init() {
+    init(onboardingPrefs: OnboardingPrefsStore = UserDefaultsOnboardingStore()) {
+        self.onboarding = OnboardingCoordinator(prefs: onboardingPrefs)
         mapHost.onError = { [weak self] error, failed in
             self?.error = error.localizedDescription
             // The map could not draw the package: verify every byte of it on its next open, if that map is still the one on show.

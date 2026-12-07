@@ -5,7 +5,7 @@ import { pickL10n } from './lang.ts';
 import { formatStr, STR, type StrKey } from './strings.ts';
 
 export { AUTONYM, LANGS, parseLang, pickL10n, secondaryJa, uiLocale } from './lang.ts';
-export { formatStr, UNREVIEWED_STRING_KEYS } from './strings.ts';
+export { formatStr, hasMachineTranslations, MACHINE_TRANSLATED_LANGS, UNREVIEWED_STRING_KEYS } from './strings.ts';
 
 /** "4件" / "4 results" / "1 result" / "4 筆結果" / "4 条结果" / "4건". */
 export function countLabel(n: number, lang: Lang): string {

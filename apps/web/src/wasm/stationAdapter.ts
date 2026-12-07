@@ -322,6 +322,8 @@ export function buildStationFromPackage(
       },
       source: opts.source,
       credits: ['Kanizu Navigation Core (Rust/Wasm)'],
+      schemaVersion: info.schema_version,
+      generation: info.generation,
       generatedAt: info.generated_at,
       sizeBytes: opts.sizeBytes,
     },

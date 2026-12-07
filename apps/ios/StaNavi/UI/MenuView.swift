@@ -1,17 +1,21 @@
 import SwiftUI
 
-/// The menu (`MenuDrawer.tsx` + `DemoWalkPanel.tsx`): language, the demo
-/// walk simulator, and station data. On iOS it is a sheet over the station
-/// sheet rather than a side drawer. Demo controls live here, never in the HUD.
+/// The menu (`MenuDrawer.tsx` + `DemoWalkPanel.tsx`): language, voice & haptics
+/// guidance, About & Legal information, and (in debug builds only) Developer tools.
+/// On iOS it is a sheet over the station sheet rather than a side drawer.
 struct MenuView: View {
     let store: StationStore
     let onClose: () -> Void
+    var onRequestTutorial: () -> Void = {}
+    var isDebugBuild: Bool = AboutContent.isCurrentBuildDebug
 
     var body: some View {
         let controller = store.controller
         let state = controller?.state ?? UiState()
         let lang = state.lang
-        let navigation = state.phase.navigation
+        let menuConfig = AboutContent.menuSections(isDebugBuild: isDebugBuild, lang: lang)
+        let licences = AboutContent.loadLicences()
+
         NavigationStack {
             Form {
                 Section(Str.language.get(lang)) {
@@ -33,49 +37,6 @@ struct MenuView: View {
                         .accessibilityAddTraits(option == lang ? [.isSelected] : [])
                         .accessibilityIdentifier("menu.language.\(option.bcp47)")
                     }
-                }
-
-                Section {
-                    Toggle(Str.autoDemoWalk.get(lang), isOn: Binding(get: { state.autoWalk }, set: { controller?.setAutoWalk($0) }))
-                        .tint(SnColor.brand)
-                        .accessibilityIdentifier("menu.autowalk")
-                    VStack(alignment: .leading) {
-                        Text("\(Str.walkSpeed.get(lang))  ×\(String(format: "%.1f", state.walkSpeed))")
-                            .font(SnText.callout)
-                        Slider(
-                            value: Binding(get: { state.walkSpeed }, set: { controller?.setSpeed($0) }),
-                            in: DemoWalk.minSpeed...DemoWalk.maxSpeed,
-                            step: 0.5
-                        ) {
-                            Text(Str.walkSpeed.get(lang))
-                        }
-                        .tint(SnColor.brand)
-                        .accessibilityValue("×\(String(format: "%.1f", state.walkSpeed))")
-                        .accessibilityIdentifier("menu.speed")
-                    }
-                    if let navigation {
-                        let label = navigation.arrived ? Str.replay : navigation.walk.playing ? Str.pause : Str.resume
-                        Button(label.get(lang)) { controller?.setPlaying(!navigation.walk.playing) }
-                            .accessibilityIdentifier("menu.playpause")
-                    } else {
-                        Text(Str.demoWalkStartHint.get(lang)).font(SnText.caption).foregroundStyle(SnColor.ink3)
-                    }
-                    // A previewed route was planned from where the traveller stood, and a map tap means nothing
-                    // in a preview: the start point only moves from the plain station view.
-                    let startLocked = navigation != nil || state.phase.preview != nil || state.phase.mapPick != nil
-                    Button(Str.moveStartPoint.get(lang)) {
-                        controller?.armTeleport()
-                        onClose()
-                    }
-                    .disabled(startLocked)
-                    .accessibilityIdentifier("menu.teleport")
-                    Button(Str.resetStartPoint.get(lang)) { controller?.resetHome() }
-                        .disabled(startLocked)
-                        .accessibilityIdentifier("menu.resetHome")
-                } header: {
-                    Text(Str.demoWalkSimulator.get(lang))
-                } footer: {
-                    Text(Str.demoWalkHint.get(lang))
                 }
 
                 Section {
@@ -113,47 +74,88 @@ struct MenuView: View {
                 }
 
                 Section {
-                    Toggle(Str.liveSensors.get(lang), isOn: Binding(get: { state.liveSensorsEnabled }, set: { controller?.setLiveSensorsEnabled($0) }))
-                        .tint(SnColor.brand)
-                        .accessibilityIdentifier("menu.liveSensors")
-                    Toggle(Str.tripRecording.get(lang), isOn: Binding(get: { state.tripRecordingEnabled }, set: { controller?.setTripRecordingEnabled($0) }))
-                        .tint(SnColor.brand)
-                        .accessibilityIdentifier("menu.tripRecording")
+                    Button {
+                        onRequestTutorial()
+                    } label: {
+                        HStack {
+                            Text(Str.howToUse.get(lang))
+                                .foregroundStyle(SnColor.ink)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SnColor.ink3)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityIdentifier("menu.about.howToUse")
+
+                    NavigationLink {
+                        LegalDocumentView(document: AboutContent.legalDocument(.terms, lang: lang), lang: lang)
+                    } label: {
+                        Text(Str.termsOfUse.get(lang))
+                    }
+                    .accessibilityIdentifier("menu.about.terms")
+
+                    NavigationLink {
+                        LegalDocumentView(document: AboutContent.legalDocument(.privacy, lang: lang), lang: lang)
+                    } label: {
+                        Text(Str.privacyPolicy.get(lang))
+                    }
+                    .accessibilityIdentifier("menu.about.privacy")
+
+                    NavigationLink {
+                        LegalDocumentView(document: AboutContent.legalDocument(.contact, lang: lang), lang: lang)
+                    } label: {
+                        Text(Str.contactFeedback.get(lang))
+                    }
+                    .accessibilityIdentifier("menu.about.contact")
+
+                    NavigationLink {
+                        LicencesView(entries: licences, lang: lang)
+                    } label: {
+                        Text(Str.openSourceLicences.get(lang))
+                    }
+                    .accessibilityIdentifier("menu.about.licences")
+
+                    HStack {
+                        Text(Str.appVersion.get(lang))
+                            .foregroundStyle(SnColor.ink)
+                        Spacer()
+                        Text(AboutContent.appVersionText())
+                            .font(SnText.callout)
+                            .foregroundStyle(SnColor.ink3)
+                    }
+                    .accessibilityIdentifier("menu.about.appVersion")
+
+                    HStack {
+                        Text(Str.contentVersion.get(lang))
+                            .foregroundStyle(SnColor.ink)
+                        Spacer()
+                        Text(AboutContent.contentVersionText(station: state.station, lang: lang))
+                            .font(SnText.callout)
+                            .foregroundStyle(SnColor.ink3)
+                            .lineLimit(1)
+                    }
+                    .accessibilityIdentifier("menu.about.contentVersion")
                 } header: {
-                    Text(Str.liveSensors.get(lang))
+                    Text(Str.aboutSection.get(lang))
                 } footer: {
-                    Text(Str.tripRecordingHint.get(lang))
+                    if menuConfig.showMachineTranslationDisclosure {
+                        VStack(alignment: .leading, spacing: SnSpace.s1) {
+                            Text(Str.machineTranslationTitle.get(lang))
+                                .font(SnText.caption)
+                                .foregroundStyle(SnColor.ink2)
+                            Text(Str.machineTranslationNotice.get(lang))
+                        }
+                        .accessibilityIdentifier("menu.about.machineTranslation")
+                    }
                 }
 
-                Section {
-                    ForEach(store.packages) { entry in
-                        Button {
-                            store.open(entry)
-                            onClose()
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.title).foregroundStyle(entry == store.current ? SnColor.brandInk : SnColor.ink).lineLimit(1)
-                                    Text((entry.bundled ? Str.bundled : Str.onDevice).get(lang)).font(SnText.caption).foregroundStyle(SnColor.ink3)
-                                }
-                                Spacer()
-                                if entry == store.current {
-                                    Image(systemName: "checkmark").foregroundStyle(SnColor.brand).accessibilityHidden(true)
-                                }
-                            }
-                        }
-                        .accessibilityAddTraits(entry == store.current ? .isSelected : [])
-                        .accessibilityIdentifier("menu.package.\(entry.title)")
-                    }
-                } header: {
-                    Text(Str.dataPackage.get(lang))
-                } footer: {
-                    VStack(alignment: .leading, spacing: SnSpace.s1) {
-                        if store.current?.bundled == true { Text(Str.synthetic.get(lang)) }
-                        Text(Str.documentsHint.get(lang))
-                        Text("\(Str.coreInfo.get(lang)): knz-ffi ABI \(store.abiVersion)")
-                    }
+                #if DEBUG
+                if menuConfig.showDeveloper {
+                    developerSection(state: state, controller: controller, navigation: state.phase.navigation, lang: lang)
                 }
+                #endif
             }
             .navigationTitle(Str.appName.get(lang))
             .navigationBarTitleDisplayMode(.inline)
@@ -165,4 +167,119 @@ struct MenuView: View {
             }
         }
     }
+
+    #if DEBUG
+    @ViewBuilder
+    private func developerSection(
+        state: UiState,
+        controller: StationController?,
+        navigation: Navigation?,
+        lang: Lang
+    ) -> some View {
+        let startLocked = navigation != nil || state.phase.preview != nil || state.phase.mapPick != nil
+        let unreviewedKeys = AboutContent.unreviewedKeys(for: lang, isDebugBuild: isDebugBuild)
+
+        Section {
+            Group {
+                Text(Str.demoWalkSimulator.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink3)
+                Toggle(Str.autoDemoWalk.get(lang), isOn: Binding(get: { state.autoWalk }, set: { controller?.setAutoWalk($0) }))
+                    .tint(SnColor.brand)
+                    .accessibilityIdentifier("menu.autowalk")
+                VStack(alignment: .leading) {
+                    Text("\(Str.walkSpeed.get(lang))  ×\(String(format: "%.1f", state.walkSpeed))")
+                        .font(SnText.callout)
+                    Slider(
+                        value: Binding(get: { state.walkSpeed }, set: { controller?.setSpeed($0) }),
+                        in: DemoWalk.minSpeed...DemoWalk.maxSpeed,
+                        step: 0.5
+                    ) {
+                        Text(Str.walkSpeed.get(lang))
+                    }
+                    .tint(SnColor.brand)
+                    .accessibilityValue("×\(String(format: "%.1f", state.walkSpeed))")
+                    .accessibilityIdentifier("menu.speed")
+                }
+                if let navigation {
+                    let label = navigation.arrived ? Str.replay : navigation.walk.playing ? Str.pause : Str.resume
+                    Button(label.get(lang)) { controller?.setPlaying(!navigation.walk.playing) }
+                        .accessibilityIdentifier("menu.playpause")
+                } else {
+                    Text(Str.demoWalkStartHint.get(lang)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                }
+                Button(Str.moveStartPoint.get(lang)) {
+                    controller?.armTeleport()
+                    onClose()
+                }
+                .disabled(startLocked)
+                .accessibilityIdentifier("menu.teleport")
+                Button(Str.resetStartPoint.get(lang)) { controller?.resetHome() }
+                    .disabled(startLocked)
+                    .accessibilityIdentifier("menu.resetHome")
+            }
+
+            Group {
+                Text(Str.liveSensors.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink3)
+                Toggle(Str.liveSensors.get(lang), isOn: Binding(get: { state.liveSensorsEnabled }, set: { controller?.setLiveSensorsEnabled($0) }))
+                    .tint(SnColor.brand)
+                    .accessibilityIdentifier("menu.liveSensors")
+                Toggle(Str.tripRecording.get(lang), isOn: Binding(get: { state.tripRecordingEnabled }, set: { controller?.setTripRecordingEnabled($0) }))
+                    .tint(SnColor.brand)
+                    .accessibilityIdentifier("menu.tripRecording")
+            }
+
+            Group {
+                Text(Str.dataPackage.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink3)
+                ForEach(store.packages) { entry in
+                    Button {
+                        store.open(entry)
+                        onClose()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.title).foregroundStyle(entry == store.current ? SnColor.brandInk : SnColor.ink).lineLimit(1)
+                                Text((entry.bundled ? Str.bundled : Str.onDevice).get(lang)).font(SnText.caption).foregroundStyle(SnColor.ink3)
+                            }
+                            Spacer()
+                            if entry == store.current {
+                                Image(systemName: "checkmark").foregroundStyle(SnColor.brand).accessibilityHidden(true)
+                            }
+                        }
+                    }
+                    .accessibilityAddTraits(entry == store.current ? .isSelected : [])
+                    .accessibilityIdentifier("menu.package.\(entry.title)")
+                }
+            }
+
+            NavigationLink {
+                Q8InspectorView(lang: lang, keys: unreviewedKeys)
+            } label: {
+                HStack {
+                    Text(Str.q8UnreviewedInspector.get(lang))
+                    Spacer()
+                    Text("\(unreviewedKeys.count)")
+                        .font(SnText.callout)
+                        .foregroundStyle(SnColor.ink3)
+                }
+            }
+            .accessibilityIdentifier("menu.developer.q8Inspector")
+        } header: {
+            Text(Str.developerSection.get(lang))
+        } footer: {
+            VStack(alignment: .leading, spacing: SnSpace.s1) {
+                Text(Str.developerDebugOnlyHint.get(lang))
+                Text(Str.demoWalkHint.get(lang))
+                Text(Str.tripRecordingHint.get(lang))
+                if store.current?.bundled == true { Text(Str.synthetic.get(lang)) }
+                Text(Str.documentsHint.get(lang))
+                Text("\(Str.coreInfo.get(lang)): knz-ffi ABI \(store.abiVersion)")
+            }
+        }
+    }
+    #endif
 }

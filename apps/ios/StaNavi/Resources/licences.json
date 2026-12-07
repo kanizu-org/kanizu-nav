@@ -1,0 +1,95 @@
+{
+  "schema": "kanizu-nav-licences-v1",
+  "entries": [
+    {
+      "name": "wgpu",
+      "license": "MIT OR Apache-2.0",
+      "category": "Core & Rendering",
+      "notice": "Cross-platform GPU abstraction (Vulkan / Metal / WebGPU)."
+    },
+    {
+      "name": "serde & serde_json",
+      "license": "MIT OR Apache-2.0",
+      "category": "Core & Rendering",
+      "notice": "Serialization framework for Rust package and FFI JSON payloads."
+    },
+    {
+      "name": "gltf",
+      "license": "MIT OR Apache-2.0",
+      "category": "Core & Rendering",
+      "notice": "glTF 2.0 scene loader for indoor floor geometry."
+    },
+    {
+      "name": "meshopt",
+      "license": "MIT",
+      "category": "Core & Rendering",
+      "notice": "Mesh compression and vertex buffer decoder."
+    },
+    {
+      "name": "zip",
+      "license": "MIT",
+      "category": "Core & Rendering",
+      "notice": "Archive reader for .knznav station packages."
+    },
+    {
+      "name": "AndroidX & Jetpack Compose",
+      "license": "Apache-2.0",
+      "category": "Android",
+      "notice": "Declarative UI toolkit and lifecycle components for Android."
+    },
+    {
+      "name": "Kotlin Coroutines & kotlinx.serialization",
+      "license": "Apache-2.0",
+      "category": "Android",
+      "notice": "Structured concurrency and JSON decoding on Android."
+    },
+    {
+      "name": "React & React DOM",
+      "license": "MIT",
+      "category": "Web",
+      "notice": "Component runtime for the web shell."
+    },
+    {
+      "name": "Base UI",
+      "license": "MIT",
+      "category": "Web",
+      "notice": "Accessible modal drawer and interactive primitives."
+    },
+    {
+      "name": "Zustand",
+      "license": "MIT",
+      "category": "Web",
+      "notice": "Lightweight client state container."
+    },
+    {
+      "name": "Motion",
+      "license": "MIT",
+      "category": "Web",
+      "notice": "Spring physics and reduced-motion animations for the web shell."
+    },
+    {
+      "name": "Lucide Icons",
+      "license": "ISC",
+      "category": "Web",
+      "notice": "Vector icon set used in web controls and navigation surfaces."
+    },
+    {
+      "name": "Sonner",
+      "license": "MIT",
+      "category": "Web",
+      "notice": "Toast notification stack for the web shell."
+    },
+    {
+      "name": "Tailwind CSS",
+      "license": "MIT",
+      "category": "Web",
+      "notice": "Utility stylesheet compiler."
+    },
+    {
+      "name": "Fontsource (Barlow, M PLUS 2, Noto Sans JP, Roboto)",
+      "license": "OFL-1.1 / Apache-2.0",
+      "category": "Typography",
+      "notice": "Self-hosted web font families bundled for offline display."
+    }
+  ]
+}

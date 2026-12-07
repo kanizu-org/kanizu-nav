@@ -16,7 +16,13 @@ final class MainFlowUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments += ["-KNZDiagnostics", "YES", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments += [
+            "-KNZDiagnostics", "YES",
+            "-kanizu_terms_accepted_v1", "YES",
+            "-kanizu_tutorial_seen_v1", "YES",
+            "-AppleLanguages", "(en)",
+            "-AppleLocale", "en_US",
+        ]
         app.launch()
     }
 
@@ -71,7 +77,7 @@ final class MainFlowUITests: XCTestCase {
     }
 
     @discardableResult
-    private func scrollTo(_ identifier: String, maxSwipes: Int = 5, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
+    private func scrollTo(_ identifier: String, maxSwipes: Int = 8, file: StaticString = #filePath, line: UInt = #line) -> XCUIElement {
         let target = element(identifier)
         if target.waitForExistence(timeout: 1) && target.isHittable {
             return target

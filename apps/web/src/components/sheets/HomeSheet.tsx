@@ -119,6 +119,9 @@ export function HomeBody() {
 
   return (
     <>
+      {/* Reserved empty banner slot for future station announcements (zero height / zero visual clutter). */}
+      <div className="sn-home-banner-slot" data-slot="home-banner" aria-hidden="true" />
+
       {platforms.length > 0 && (
         <div className="sn-chips sn-linecards mt-1" role="group" aria-label={t('platforms')} data-sheet-ignore>
           {platforms.map((p) => {
