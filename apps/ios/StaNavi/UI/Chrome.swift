@@ -312,8 +312,9 @@ struct MapControls: View {
     }
 }
 
-/// Single floor / All floors in one tap (`map.set_cutaway_mode`). The spread only means something
-/// for the stack, so its slider shows there, with the clamp a tall stack puts on it.
+/// Single floor / All floors with a collapsible popover. The resting control is a compact pill;
+/// tapping it opens a popover with a segmented mode switch and (when stacking) a spread slider.
+/// The popover auto-dismisses on floor change or tap outside.
 private struct LayersControl: View {
     let rail: [RailFloor]
     let activeFloor: Int
@@ -323,17 +324,19 @@ private struct LayersControl: View {
     let onMode: (CutawayMode) -> Void
     let onExplode: (Double) -> Void
 
+    @State private var open = false
+
     var body: some View {
         let stack = mode == .stack
         let storeys = FloorRailModel.stackStoreys(rail, activeIndex: activeFloor)
         let limit = FloorRailModel.explodeMax(storeys)
         let drawn = FloorRailModel.effectiveExplode(explode, mode: mode, storeys: storeys)
         VStack(alignment: .trailing, spacing: SnSpace.s2) {
-            Button { onMode(stack ? .singleFloor : .stack) } label: {
+            Button { open.toggle() } label: {
                 HStack(spacing: SnSpace.s1) {
                     Image(systemName: "square.3.layers.3d")
                         .font(.system(size: 15, weight: .semibold))
-                    Text(stack ? Str.allFloors.get(lang) : Str.singleFloor.get(lang))
+                    Text(stack ? "\(String(format: "%.1f", drawn))×" : Str.singleFloor.get(lang))
                         .font(SnText.micro)
                         .lineLimit(1)
                 }
@@ -347,31 +350,61 @@ private struct LayersControl: View {
             .accessibilityLabel(Str.floorLayers.get(lang))
             .accessibilityValue(stack ? "\(Str.allFloors.get(lang)), \(String(format: "%.1f", drawn))×" : Str.singleFloor.get(lang))
             .accessibilityIdentifier("map.layers")
-            if stack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(Str.explode.get(lang))  \(String(format: "%.1f", drawn))×")
-                        .font(SnText.caption)
-                        .foregroundStyle(SnColor.ink2)
-                    Slider(
-                        value: Binding(get: { min(max(explode, 1), FloorRailModel.explodeMaxShort) }, set: onExplode),
-                        in: 1...FloorRailModel.explodeMaxShort
-                    )
-                    .tint(SnColor.brand)
-                    .accessibilityLabel(Str.explode.get(lang))
-                    .accessibilityIdentifier("map.layers.spread")
-                    if explode > limit + 0.01 {
-                        Text(Str.explodeLimited(storeys, Self.trimmed(limit)).get(lang))
-                            .font(SnText.caption)
-                            .foregroundStyle(SnColor.ink2)
-                            .accessibilityIdentifier("map.layers.hint")
+            .popover(isPresented: $open, attachmentAnchor: .rect(.bounds), arrowEdge: .trailing) {
+                VStack(alignment: .leading, spacing: SnSpace.s2) {
+                    HStack(spacing: 0) {
+                        layerModeButton(.singleFloor, label: Str.singleFloor.get(lang), selected: !stack, id: "map.layers.single") {
+                            onMode(.singleFloor)
+                            open = false
+                        }
+                        layerModeButton(.stack, label: Str.allFloors.get(lang), selected: stack, id: "map.layers.stack") {
+                            onMode(.stack)
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous).fill(.quaternary))
+                    if stack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(Str.explode.get(lang))  \(String(format: "%.1f", drawn))×")
+                                .font(SnText.caption)
+                                .foregroundStyle(SnColor.ink2)
+                            Slider(
+                                value: Binding(get: { min(max(explode, 1), FloorRailModel.explodeMaxShort) }, set: onExplode),
+                                in: 1...FloorRailModel.explodeMaxShort
+                            )
+                            .tint(SnColor.brand)
+                            .accessibilityLabel(Str.explode.get(lang))
+                            .accessibilityIdentifier("map.layers.spread")
+                            if explode > limit + 0.01 {
+                                Text(Str.explodeLimited(storeys, Self.trimmed(limit)).get(lang))
+                                    .font(SnText.caption)
+                                    .foregroundStyle(SnColor.ink2)
+                                    .accessibilityIdentifier("map.layers.hint")
+                            }
+                        }
                     }
                 }
-                .padding(.horizontal, SnSpace.s3)
-                .padding(.vertical, SnSpace.s1)
-                .frame(width: 176)
-                .material(RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                .padding(SnSpace.s3)
+                .frame(width: 210)
+                .presentationCompactAdaptation(.popover)
             }
         }
+        .onChange(of: activeFloor) { _, _ in open = false }
+    }
+
+    private func layerModeButton(_ m: CutawayMode, label: String, selected: Bool, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(SnText.caption)
+                .foregroundStyle(selected ? SnColor.ink : SnColor.ink2)
+                .lineLimit(1)
+                .padding(.vertical, SnSpace.s1)
+                .padding(.horizontal, SnSpace.s2)
+                .frame(maxWidth: .infinity)
+                .background(selected ? SnColor.surface : Color.clear, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(id)
     }
 
     /// `1.15`, `1.6`, `2`: the clamp as the hint says it.

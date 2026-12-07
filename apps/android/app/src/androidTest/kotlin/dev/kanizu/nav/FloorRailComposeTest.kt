@@ -83,8 +83,8 @@ class FloorRailComposeTest {
     }
 
     @Test
-    fun one_tap_toggles_all_floors_and_only_the_stack_shows_the_spread() {
-        var mode by mutableStateOf(CutawayMode.SingleFloor)
+    fun layers_popover_starts_collapsed_and_toggles() {
+        var mode by mutableStateOf(CutawayMode.Stack)
         var explode by mutableFloatStateOf(FloorRailModel.DEFAULT_EXPLODE)
         compose.setContent {
             MapControls(
@@ -93,14 +93,58 @@ class FloorRailComposeTest {
                 cutawayMode = mode, explode = explode, onCutawayMode = { mode = it }, onExplode = { explode = it },
             )
         }
+        // Starts collapsed even when mode is Stack.
         compose.onNodeWithTag("layers-spread").assertDoesNotExist()
+
+        // Tap toggle opens the popover with both mode buttons.
         compose.onNodeWithTag("layers-toggle").performClick()
-        assertEquals(CutawayMode.Stack, mode)
+        compose.onNodeWithTag("layers-mode-single").assertIsDisplayed()
+        compose.onNodeWithTag("layers-mode-stack").assertIsDisplayed()
+        // Already in Stack mode: spread slider and hint are shown.
         compose.onNodeWithTag("layers-spread").assertIsDisplayed()
-        // Five storeys stacked under 5F: the spread is held to 1.15×, and says so once the request is wider.
         compose.onNodeWithTag("layers-hint").assertIsDisplayed()
+
+        // Tap toggle again: popover collapses, mode stays Stack.
         compose.onNodeWithTag("layers-toggle").performClick()
+        compose.onNodeWithTag("layers-spread").assertDoesNotExist()
+        assertEquals(CutawayMode.Stack, mode)
+    }
+
+    @Test
+    fun layers_popover_switches_to_single_floor_and_collapses() {
+        var mode by mutableStateOf(CutawayMode.Stack)
+        var explode by mutableFloatStateOf(FloorRailModel.DEFAULT_EXPLODE)
+        compose.setContent {
+            MapControls(
+                floors = floors, rail = rail, activeFloor = names.indexOf("5F"), routeFloors = emptySet(), railFloors = null,
+                is3D = true, showRecenter = false, lang = Lang.En, onFloor = {}, onMode = {}, onRecenter = {}, onObstacle = { _, _ -> },
+                cutawayMode = mode, explode = explode, onCutawayMode = { mode = it }, onExplode = { explode = it },
+            )
+        }
+        compose.onNodeWithTag("layers-toggle").performClick()
+        compose.onNodeWithTag("layers-mode-single").performClick()
         assertEquals(CutawayMode.SingleFloor, mode)
         compose.onNodeWithTag("layers-spread").assertDoesNotExist()
+        compose.onNodeWithTag("layers-popup").assertDoesNotExist()
+    }
+
+    @Test
+    fun layers_popover_collapses_on_active_floor_change() {
+        var active by mutableIntStateOf(names.indexOf("5F"))
+        var mode by mutableStateOf(CutawayMode.Stack)
+        var explode by mutableFloatStateOf(FloorRailModel.DEFAULT_EXPLODE)
+        compose.setContent {
+            MapControls(
+                floors = floors, rail = rail, activeFloor = active, routeFloors = emptySet(), railFloors = null,
+                is3D = true, showRecenter = false, lang = Lang.En, onFloor = { active = it }, onMode = {}, onRecenter = {}, onObstacle = { _, _ -> },
+                cutawayMode = mode, explode = explode, onCutawayMode = { mode = it }, onExplode = { explode = it },
+            )
+        }
+        compose.onNodeWithTag("layers-toggle").performClick()
+        compose.onNodeWithTag("layers-spread").assertIsDisplayed()
+        // Pick a different floor from the rail.
+        compose.onNodeWithTag("rail-floor-4F").performClick()
+        compose.onNodeWithTag("layers-spread").assertDoesNotExist()
+        assertEquals(CutawayMode.Stack, mode)
     }
 }
