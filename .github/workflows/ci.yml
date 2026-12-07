@@ -1,20 +1,17 @@
 # Linux CI on ubuntu-latest: Rust workspace checks and FFI/WASM gates, Android
 # Kotlin compilation and JVM unit tests, and Web/Ops Console checks.
 #
-# Runs on pushes to main and non-draft pull requests, cancelling superseded PR
-# runs. Three jobs run in parallel.
+# GitHub Actions minutes are reserved strictly for macOS/iOS builds, so Linux
+# CI runs only on demand (workflow_dispatch) while PRs and pushes are verified
+# locally. Three jobs run in parallel.
 name: CI
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -22,7 +19,6 @@ permissions:
 jobs:
   rust:
     name: Rust (fmt, clippy, test, FFI & WASM gates)
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -96,7 +92,6 @@ jobs:
 
   android:
     name: Android (Kotlin compile & JVM unit tests)
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -115,7 +110,6 @@ jobs:
 
   web:
     name: Web & Ops Console
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
