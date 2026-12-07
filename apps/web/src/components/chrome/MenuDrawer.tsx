@@ -11,6 +11,7 @@ import {
 } from '../../data/aboutContent.ts';
 import { AUTONYM, LANGS, countLabel, pickL10n, useT } from '../../i18n/index.ts';
 import { downloadCurrentPackage, listDemoBundles, openDemoBundle, openPackage, openSyntheticStation } from '../../knznav/open.ts';
+import { useSavedSpots } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
@@ -31,7 +32,7 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
   const open = useApp((s) => s.menuOpen);
   const stylePreset = useApp((s) => s.stylePreset);
   const station = useApp((s) => s.station);
-  const saved = useApp((s) => s.saved);
+  const savedSpots = useSavedSpots();
   const loading = useApp((s) => s.loadingPackage);
   const demoBundles = useApp((s) => s.demoBundles);
   const activeBundleSlug = useApp((s) => s.activeBundleSlug);
@@ -47,10 +48,7 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
     [menuConfig.showDeveloper, lang, isDev],
   );
   const synthetic = station.meta.source === 'synthetic';
-  const savedCount = useMemo(() => {
-    const ids = new Set(station.pois.map((p) => p.id));
-    return saved.filter((id) => ids.has(id)).length;
-  }, [station, saved]);
+  const savedCount = savedSpots.length;
 
   useEffect(() => {
     if (!open || !menuConfig.showDeveloper) return;

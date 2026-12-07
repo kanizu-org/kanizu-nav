@@ -1,14 +1,15 @@
-import { ChevronRight, History, MapPin, SearchX } from 'lucide-react';
+import { ChevronRight, History, MapPin, SearchX, Star } from 'lucide-react';
 import { useMemo } from 'react';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PictoTile, WayMark } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { useCostOf, useHasPosition } from '../../state/derived.ts';
+import { useCostOf, useHasPosition, useSavedSpots } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
 import { Button } from '../ui/Button.tsx';
+import { FloorTag } from '../ui/Pill.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
 export function SearchHeader() {
@@ -43,10 +44,16 @@ export function SearchBody() {
   const station = useApp((s) => s.station);
   const query = useApp((s) => s.query);
   const pick = useApp((s) => s.pick);
-  const saved = useApp((s) => s.saved);
-  const savedNames = useApp((s) => s.savedNames);
+  const savedSpots = useSavedSpots();
+  const savedNames = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const r of savedSpots) {
+      if (r.poi) map[r.poi.id] = r.spot.name;
+    }
+    return map;
+  }, [savedSpots]);
   const recent = useApp((s) => s.recent);
-  const { selectPoi, openCategory, setQuery, startMapPick } = useApp.getState();
+  const { selectPoi, openSavedSpot, openCategory, setQuery, startMapPick } = useApp.getState();
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
   const hits = useSearchHits();
@@ -61,7 +68,6 @@ export function SearchBody() {
         .filter((p): p is Poi => !!p),
     [station, costOf],
   );
-  const savedPois = saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
   const recentPois = recent.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
   const onSelect = (p: Poi) => selectPoi(p.id);
 
@@ -86,12 +92,31 @@ export function SearchBody() {
     );
   }
 
-  const mySpots = savedPois.length > 0 && (
+  const mySpots = savedSpots.length > 0 && (
     <section className="mt-5">
       <h2 className="sn-sec__title px-4">{t('mySpots')}</h2>
-      {savedPois.map((p) => (
-        <PoiRow key={p.id} poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={onSelect} />
-      ))}
+      {savedSpots.map((r) =>
+        r.poi ? (
+          <PoiRow key={r.spot.id} poi={r.poi} alias={r.spot.name} cost={costOf(r.poi)} onSelect={() => openSavedSpot(r.spot.id)} />
+        ) : (
+          <button key={r.spot.id} type="button" className="sn-row" onClick={() => openSavedSpot(r.spot.id)}>
+            <span
+              className="flex items-center justify-center rounded-lg flex-none"
+              style={{ width: 34, height: 34, background: 'color-mix(in srgb, var(--sn-color-star) 18%, transparent)' }}
+              aria-hidden="true"
+            >
+              <Star size={17} strokeWidth={2.2} fill="var(--sn-color-star)" color="var(--sn-color-star)" />
+            </span>
+            <span className="sn-row__main">
+              <span className="block sn-row__title truncate">{r.spot.name}</span>
+              <span className="flex items-center gap-1.5 sn-sub">
+                {r.floorShortName && <FloorTag>{r.floorShortName}</FloorTag>}
+                <span>{t('mapPoint')}</span>
+              </span>
+            </span>
+          </button>
+        ),
+      )}
     </section>
   );
 

@@ -12,6 +12,15 @@ import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
 import { cancelPendingOffRoute, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
 import { OnboardingController } from './onboarding.ts';
+import {
+  MySpotStore,
+  resolveMySpot,
+  sanitizeSpotName,
+  type MySpot,
+  type SaveSpotResult,
+} from './mySpots.ts';
+import { pickL10n } from '../i18n/lang.ts';
+import { formatStr } from '../i18n/strings.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
@@ -51,6 +60,7 @@ const urlStyle = urlParams?.get('style') ?? null;
 const initialLang: Lang = urlLang ? parseLang(urlLang) : parseLang(persisted<string>('lang', persisted<string>('locale', 'ja')));
 const onboardingController = new OnboardingController();
 const initialOnboarding = onboardingController.getSnapshot();
+const mySpotStore = new MySpotStore();
 
 const initialStylePreset = (): StylePreset => {
   if (urlStyle === 'reference' || urlStyle === 'evolved') return urlStyle;
@@ -64,6 +74,10 @@ export interface MapPin {
   x: number;
   y: number;
   z: number;
+  /** Optional saved spot name or custom label carried into route endpoints and detail sheets. */
+  name?: string;
+  /** Optional saved spot id when this map point corresponds to a saved My Spot. */
+  savedSpotId?: string;
 }
 
 export type RouteEndpoint = 'here' | 'map' | PoiId;
@@ -118,6 +132,8 @@ export interface AppState {
   filters: Filters;
   sort: SortKey;
   selectedPoiId: PoiId | null;
+  /** Non-null when viewing a dropped map point or coordinate-fallback saved spot in detail mode. */
+  selectedMapPoint: MapPin | null;
   /** Non-null while search is choosing a route endpoint. */
   pick: 'from' | 'to' | null;
   /** Non-null while the user is tapping the map to pick a route endpoint or teleport starting point. */
@@ -158,8 +174,8 @@ export interface AppState {
   blocked: string[];
   /** Set when an outage changed the route under the user. */
   rerouteNote: RerouteNote | null;
-  saved: PoiId[];
-  savedNames: Record<PoiId, string>;
+  /** Device-local saved places (`kanizu_my_spots_v1`) across all stations. */
+  mySpots: MySpot[];
   recent: PoiId[];
   reservations: Record<PoiId, LockerSize>;
   menuOpen: boolean;
@@ -218,6 +234,11 @@ export interface AppState {
   resetFilters(): void;
   setSort(s: SortKey): void;
   selectPoi(id: PoiId, opts?: { keepLevel?: boolean }): void;
+  selectMapPoint(pin: MapPin): void;
+  openSavedSpot(spotId: string): void;
+  routeToSavedSpot(spotId: string, profile?: RouteProfile): void;
+  startFromSavedSpot(spotId: string): void;
+  pickSavedSpotEndpoint(spotId: string): void;
   back(): void;
 
   planRoute(to: RouteEndpoint, from?: RouteEndpoint): void;
@@ -245,10 +266,11 @@ export interface AppState {
 
   toggleBlocked(id: string, prevElevators?: string[]): void;
   resetDemo(): void;
-  toggleSaved(id: PoiId): boolean;
-  /** Undo a removal: the spot goes back to the position it held in the list. */
-  restoreSaved(id: PoiId, index: number): void;
-  renameSaved(id: PoiId, name: string): void;
+  toggleSavePoi(id: PoiId): SaveSpotResult;
+  toggleSavePoint(pin: MapPin): SaveSpotResult;
+  renameMySpot(spotId: string, name: string): MySpot | null;
+  removeMySpot(spotId: string): { spot: MySpot; index: number } | null;
+  restoreMySpot(spot: MySpot, index: number): boolean;
   setReservation(poiId: PoiId, size: LockerSize | null): void;
 
   setLoadingPackage(v: boolean): void;
@@ -347,6 +369,7 @@ export const useApp = create<AppState>((set, get) => ({
   filters: NO_FILTERS,
   sort: 'near',
   selectedPoiId: null,
+  selectedMapPoint: null,
   pick: null,
   mapPick: null,
   fromMapPin: null,
@@ -372,8 +395,7 @@ export const useApp = create<AppState>((set, get) => ({
 
   blocked: [],
   rerouteNote: null,
-  saved: persisted<PoiId[]>('saved', []),
-  savedNames: persisted<Record<PoiId, string>>('savedNames', {}),
+  mySpots: mySpotStore.all(),
   recent: persisted<PoiId[]>('recent', []),
   reservations: {},
   menuOpen: false,
@@ -506,6 +528,7 @@ export const useApp = create<AppState>((set, get) => ({
       resultQuery: null,
       category: null,
       selectedPoiId: null,
+      selectedMapPoint: null,
       pick: null,
       mapPick: null,
       filters: NO_FILTERS,
@@ -655,6 +678,7 @@ export const useApp = create<AppState>((set, get) => ({
       detent: 'half',
       query: trimmed,
       selectedPoiId: null,
+      selectedMapPoint: null,
       pick: null,
       mapPick: null,
       filters: NO_FILTERS,
@@ -677,6 +701,7 @@ export const useApp = create<AppState>((set, get) => ({
       detent: 'half',
       query: '',
       selectedPoiId: null,
+      selectedMapPoint: null,
       mapPick: null,
       filters: NO_FILTERS,
       sort: 'near',
@@ -725,6 +750,7 @@ export const useApp = create<AppState>((set, get) => ({
     set({
       ...exitRouteView(s),
       selectedPoiId: id,
+      selectedMapPoint: null,
       recent: s.mode === 'search' ? recent : s.recent,
       mode: 'detail',
       returnMode: s.mode === 'category' ? 'category' : s.mode === 'detail' ? s.returnMode : 'home',
@@ -737,18 +763,178 @@ export const useApp = create<AppState>((set, get) => ({
     });
   },
 
+  selectMapPoint(pin) {
+    const s = get();
+    const canonLevel = s.station.levelAlias[pin.levelId] ?? pin.levelId;
+    const existing =
+      (pin.savedSpotId ? mySpotStore.findById(pin.savedSpotId) : undefined) ??
+      mySpotStore.findByPoint(s.station.meta.id, canonLevel, pin.x, pin.y);
+    const enriched: MapPin = {
+      ...pin,
+      levelId: canonLevel,
+      savedSpotId: existing?.id ?? pin.savedSpotId,
+      name: existing?.name ?? pin.name,
+    };
+    cancelPendingOffRoute();
+    set({
+      ...exitRouteView(s),
+      selectedPoiId: null,
+      selectedMapPoint: enriched,
+      mode: 'detail',
+      returnMode: s.mode === 'category' ? 'category' : s.mode === 'detail' ? s.returnMode : 'home',
+      detent: 'half',
+      activeLevel: canonLevel || s.activeLevel,
+      playing: false,
+      navOverview: false,
+      preNavEndpoints: null,
+      opsOpen: false,
+    });
+  },
+
+  openSavedSpot(spotId) {
+    const s = get();
+    const spot = mySpotStore.findById(spotId);
+    if (!spot) return;
+    const resolved = resolveMySpot(spot, s.station);
+    if (s.mapPick || s.pick) {
+      s.pickSavedSpotEndpoint(spotId);
+      return;
+    }
+    if (resolved.poi) {
+      s.selectPoi(resolved.poi.id);
+      return;
+    }
+    s.selectMapPoint({
+      levelId: resolved.resolvedLevelId,
+      x: resolved.eastM,
+      y: resolved.northM,
+      z: resolved.upM,
+      name: resolved.spot.name,
+      savedSpotId: resolved.spot.id,
+    });
+  },
+
+  routeToSavedSpot(spotId, profile) {
+    const s = get();
+    const spot = mySpotStore.findById(spotId);
+    if (!spot) return;
+    const resolved = resolveMySpot(spot, s.station);
+    if (profile) s.setProfile(profile);
+    if (resolved.poi) {
+      s.planRoute(resolved.poi.id);
+      return;
+    }
+    set({
+      toMapPin: {
+        levelId: resolved.resolvedLevelId,
+        x: resolved.eastM,
+        y: resolved.northM,
+        z: resolved.upM,
+        name: resolved.spot.name,
+        savedSpotId: resolved.spot.id,
+      },
+    });
+    s.planRoute('map');
+  },
+
+  startFromSavedSpot(spotId) {
+    const s = get();
+    const spot = mySpotStore.findById(spotId);
+    if (!spot) return;
+    const resolved = resolveMySpot(spot, s.station);
+    if (resolved.poi) {
+      set({ routeFrom: resolved.poi.id, fromMapPin: null, routeTo: null, toMapPin: null });
+    } else {
+      set({
+        routeFrom: 'map',
+        fromMapPin: {
+          levelId: resolved.resolvedLevelId,
+          x: resolved.eastM,
+          y: resolved.northM,
+          z: resolved.upM,
+          name: resolved.spot.name,
+          savedSpotId: resolved.spot.id,
+        },
+        routeTo: null,
+        toMapPin: null,
+      });
+    }
+    s.openSearch('to');
+  },
+
+  pickSavedSpotEndpoint(spotId) {
+    const s = get();
+    const spot = mySpotStore.findById(spotId);
+    if (!spot) return;
+    const resolved = resolveMySpot(spot, s.station);
+    if (s.mapPick === 'teleport') {
+      if (resolved.poi) {
+        s.teleportHere(resolved.poi.nodeId, {
+          id: resolved.poi.nodeId,
+          x: resolved.poi.x,
+          y: resolved.poi.y,
+          z: resolved.poi.z,
+          levelId: resolved.poi.levelId,
+        });
+      } else if (knzRuntime.hasSession()) {
+        const pinned = knzRuntime.pinPosition({ x: resolved.eastM, y: resolved.northM, level_id: resolved.resolvedLevelId });
+        const est = pinned?.estimate;
+        if (est?.node_id != null) {
+          s.teleportHere(est.node_id, {
+            id: est.node_id,
+            x: est.xyz[0],
+            y: est.xyz[1],
+            z: est.xyz[2],
+            levelId: s.station.levelAlias[est.level_id] ?? est.level_id,
+          });
+        }
+      }
+      return;
+    }
+    if (resolved.poi) {
+      s.selectPoi(resolved.poi.id);
+      return;
+    }
+    const target = s.mapPick ?? s.pick;
+    if (!target) return;
+    const pin: MapPin = {
+      levelId: resolved.resolvedLevelId,
+      x: resolved.eastM,
+      y: resolved.northM,
+      z: resolved.upM,
+      name: resolved.spot.name,
+      savedSpotId: resolved.spot.id,
+    };
+    const next =
+      target === 'from'
+        ? { routeFrom: 'map' as const, fromMapPin: pin }
+        : { routeTo: 'map' as const, toMapPin: pin };
+    set({
+      ...enterRouteView(s),
+      ...next,
+      pick: null,
+      mapPick: null,
+      mode: 'route',
+      detent: 'half',
+      query: '',
+      rerouteNote: null,
+      allowStairsPreview: false,
+      endpointsOpen: false,
+    });
+  },
+
   back() {
     const s = get();
     if (s.mapPick) return s.cancelMapPick();
     if (s.mode === 'nav') return s.endNav();
     if (s.mode === 'search' && s.pick) return set({ mode: 'route', pick: null, detent: 'half', query: '' });
     if (s.mode === 'route') {
-      return s.selectedPoiId
+      return s.selectedPoiId || s.selectedMapPoint
         ? set({ ...exitRouteView(s), mode: 'detail', detent: 'half', rerouteNote: null })
         : s.goHome();
     }
     if (s.mode === 'detail' && s.returnMode === 'category' && (s.category || s.resultQuery)) {
-      return set({ mode: 'category', detent: 'half', selectedPoiId: null });
+      return set({ mode: 'category', detent: 'half', selectedPoiId: null, selectedMapPoint: null });
     }
     s.goHome();
   },
@@ -786,8 +972,8 @@ export const useApp = create<AppState>((set, get) => ({
       preNavEndpoints: null,
       activeNavRoute: null,
       mapPick: null,
-      mode: s.selectedPoiId ? 'detail' : 'home',
-      detent: s.selectedPoiId ? 'half' : 'peek',
+      mode: s.selectedPoiId || s.selectedMapPoint ? 'detail' : 'home',
+      detent: s.selectedPoiId || s.selectedMapPoint ? 'half' : 'peek',
       stepIndex: 0,
       playing: false,
       navOverview: false,
@@ -1060,31 +1246,88 @@ export const useApp = create<AppState>((set, get) => ({
       positionAvailable: true,
     });
   },
-  toggleSaved(id) {
+  toggleSavePoi(id) {
     const s = get();
-    const on = !s.saved.includes(id);
-    const saved = on ? [id, ...s.saved] : s.saved.filter((x) => x !== id);
-    persist('saved', saved);
-    set({ saved });
-    return on;
-  },
-  restoreSaved(id, index) {
-    const s = get();
-    if (s.saved.includes(id)) return;
-    const saved = [...s.saved];
-    saved.splice(Math.max(0, Math.min(index, saved.length)), 0, id);
-    persist('saved', saved);
-    set({ saved });
-  },
-  renameSaved(id, name) {
-    const trimmed = name.trim();
-    set((s) => {
-      const next = { ...s.savedNames };
-      if (trimmed) next[id] = trimmed;
-      else delete next[id];
-      persist('savedNames', next);
-      return { savedNames: next };
+    const poi = s.station.pois.find((p) => p.id === id);
+    if (!poi) {
+      const existing = mySpotStore.findByPoi(s.station.meta.id, id);
+      if (existing) {
+        mySpotStore.remove(existing.id);
+        set({ mySpots: mySpotStore.all() });
+        return { status: 'removed', spot: existing };
+      }
+      return { status: 'limit_reached', limit: 10 };
+    }
+    const res = mySpotStore.togglePoi({
+      stationId: s.station.meta.id,
+      poiId: poi.id,
+      levelId: s.station.levelAlias[poi.levelId] ?? poi.levelId,
+      eastM: poi.x,
+      northM: poi.y,
+      upM: poi.z,
+      name: pickL10n(poi.name, s.lang),
     });
+    set({ mySpots: mySpotStore.all() });
+    return res;
+  },
+  toggleSavePoint(pin) {
+    const s = get();
+    const canonLevel = s.station.levelAlias[pin.levelId] ?? pin.levelId;
+    const floor = s.station.floors.find((f) => f.levelId === canonLevel)?.shortName ?? canonLevel;
+    const defaultName = pin.name?.trim() || formatStr('mapPinOnFloor', s.lang, { floor });
+    const res = mySpotStore.togglePoint({
+      stationId: s.station.meta.id,
+      levelId: canonLevel,
+      eastM: pin.x,
+      northM: pin.y,
+      upM: pin.z,
+      name: defaultName,
+      savedSpotId: pin.savedSpotId,
+    });
+    const nextSelected =
+      s.selectedMapPoint &&
+      (s.selectedMapPoint.savedSpotId === pin.savedSpotId ||
+        (s.selectedMapPoint.levelId === canonLevel &&
+          Math.hypot(s.selectedMapPoint.x - pin.x, s.selectedMapPoint.y - pin.y) < 0.5))
+        ? res.status === 'saved' || res.status === 'updated'
+          ? { ...s.selectedMapPoint, savedSpotId: res.spot.id, name: res.spot.name }
+          : res.status === 'removed'
+            ? { ...s.selectedMapPoint, savedSpotId: undefined, name: undefined }
+            : s.selectedMapPoint
+        : s.selectedMapPoint;
+    set({ mySpots: mySpotStore.all(), selectedMapPoint: nextSelected });
+    return res;
+  },
+  renameMySpot(spotId, name) {
+    const clean = sanitizeSpotName(name);
+    if (!clean) return null;
+    const updated = mySpotStore.rename(spotId, clean);
+    if (!updated) return null;
+    set((s) => ({
+      mySpots: mySpotStore.all(),
+      selectedMapPoint:
+        s.selectedMapPoint?.savedSpotId === spotId
+          ? { ...s.selectedMapPoint, name: updated.name }
+          : s.selectedMapPoint,
+    }));
+    return updated;
+  },
+  removeMySpot(spotId) {
+    const removed = mySpotStore.remove(spotId);
+    if (!removed) return null;
+    set((s) => ({
+      mySpots: mySpotStore.all(),
+      selectedMapPoint:
+        s.selectedMapPoint?.savedSpotId === spotId
+          ? { ...s.selectedMapPoint, savedSpotId: undefined, name: undefined }
+          : s.selectedMapPoint,
+    }));
+    return removed;
+  },
+  restoreMySpot(spot, index) {
+    const ok = mySpotStore.restore(spot, index);
+    if (ok) set({ mySpots: mySpotStore.all() });
+    return ok;
   },
   setReservation(poiId, size) {
     set((s) => {
@@ -1123,6 +1366,7 @@ export const useApp = create<AppState>((set, get) => ({
       mode: 'home',
       detent: 'peek',
       selectedPoiId: null,
+      selectedMapPoint: null,
       pick: null,
       mapPick: null,
       routeTo: null,

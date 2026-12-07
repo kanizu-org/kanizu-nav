@@ -34,6 +34,9 @@ struct MarkerLayer: View {
                     case .transitionNext, .transitionBack:
                         FloorBubble(marker: marker, lang: lang) { onTap(marker.id) }
                             .position(x: anchor.x, y: anchor.y - FloorBubble.height / 2)
+                    case .savedSpot:
+                        SavedSpotPin(marker: marker, lang: lang) { onTap(marker.id) }
+                            .position(x: anchor.x, y: anchor.y - SavedSpotPin.height / 2)
                     }
                 }
             }
@@ -153,5 +156,38 @@ private struct Tail: Shape {
         path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
         path.closeSubpath()
         return path
+    }
+}
+
+/// A golden star pin standing on its anchor (`KNZ_MARKER_SAVED_SPOT`, `[y-32, y]` box).
+private struct SavedSpotPin: View {
+    static let height: CGFloat = SnSpace.hit
+    let marker: MapMarker
+    let lang: Lang
+    let action: () -> Void
+
+    var body: some View {
+        let label = marker.label.flatMap { $0.isBlank ? nil : $0 } ?? MySpotStrings.mySpots.get(lang)
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(SnColor.star)
+                    .frame(width: 28, height: 28)
+                    .shadow(color: SnColor.ink.opacity(0.24), radius: 3, y: 1.5)
+                Image(systemName: "star.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(SnColor.onAccent)
+                    .accessibilityHidden(true)
+                Circle()
+                    .stroke(SnColor.surface, lineWidth: 2)
+                    .frame(width: 28, height: 28)
+            }
+            .frame(minWidth: SnSpace.hit)
+            .frame(height: Self.height, alignment: .bottom)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("marker.savedSpot.\(marker.spotId ?? String(marker.id))")
     }
 }

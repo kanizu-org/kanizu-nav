@@ -185,7 +185,7 @@ fun Tag(text: String, bg: Color = SnColor.fill, fg: Color = SnColor.ink2, modifi
 
 /** An icon button: the icon on screen, [label] for TalkBack. [modifier] gives it its shape and fill, drawn [SnSpace.hit] across inside a 48 dp touch target. */
 @Composable
-fun SnIconButton(icon: ImageVector, label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun SnIconButton(icon: ImageVector, label: String, modifier: Modifier = Modifier, onClick: () -> Unit, tint: Color = SnColor.ink) {
     Box(
         Modifier
             .clickable(role = Role.Button, onClick = onClick)
@@ -195,7 +195,7 @@ fun SnIconButton(icon: ImageVector, label: String, modifier: Modifier = Modifier
             .defaultMinSize(SnSpace.hit, SnSpace.hit),
         contentAlignment = Alignment.Center,
     ) {
-        SnIcon(icon, SnColor.ink)
+        SnIcon(icon, tint)
     }
 }
 

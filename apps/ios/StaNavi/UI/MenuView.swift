@@ -39,6 +39,32 @@ struct MenuView: View {
                     }
                 }
 
+                Section(MySpotStrings.mySpots.get(lang)) {
+                    Button {
+                        controller?.openMySpots()
+                        onClose()
+                    } label: {
+                        HStack {
+                            Image(systemName: state.mySpots.isEmpty ? "star" : "star.fill")
+                                .foregroundStyle(state.mySpots.isEmpty ? SnColor.ink3 : SnColor.star)
+                                .accessibilityHidden(true)
+                            Text(MySpotStrings.mySpots.get(lang))
+                                .foregroundStyle(SnColor.ink)
+                            Spacer()
+                            if !state.mySpots.isEmpty {
+                                Text("\(state.mySpots.count)")
+                                    .font(SnText.callout)
+                                    .foregroundStyle(SnColor.ink3)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(SnColor.ink3)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .accessibilityIdentifier("menu.mySpots")
+                }
+
                 Section {
                     ForEach(VoicePreference.allCases, id: \.self) { option in
                         Button {

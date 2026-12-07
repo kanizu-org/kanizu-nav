@@ -25,10 +25,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,11 +65,16 @@ import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
 import dev.kanizu.nav.state.Format
+import dev.kanizu.nav.state.MAX_SPOT_NAME_LEN
+import dev.kanizu.nav.state.MySpot
+import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.state.PaidFilter
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.ResolvedMySpot
 import dev.kanizu.nav.state.ResultFilter
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.RouteProfile
+import dev.kanizu.nav.state.sanitizeSpotName
 
 /** What a phase puts in the station sheet: it scrolls when the sheet is shorter than it. */
 @Composable
@@ -110,28 +122,50 @@ fun BrowseContent(
     allCategories: List<CategoryChip>,
     lang: Lang,
     onCategory: (CategoryChip) -> Unit,
+    mySpots: List<ResolvedMySpot> = emptyList(),
+    onOpenMySpots: () -> Unit = {},
+    onOpenSavedSpot: (String) -> Unit = {},
 ) {
     SheetContent(SnSpace.s3) {
         HomeBannerSlot(Modifier.fillMaxWidth().testTag("home.banner.slot"))
-        if (categories.isNotEmpty()) {
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = SnSpace.s4),
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
             Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = SnSpace.s4),
-                horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                Modifier
+                    .clip(CircleShape)
+                    .background(if (mySpots.isNotEmpty()) SnColor.starSoft else SnColor.fill)
+                    .clickable(role = Role.Button, onClick = onOpenMySpots)
+                    .defaultMinSize(minHeight = 38.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("browse.chip.mySpots"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                for (chip in categories) {
-                    Row(
-                        Modifier
-                            .clip(CircleShape)
-                            .background(SnColor.fill)
-                            .clickable(role = Role.Button) { onCategory(chip) }
-                            .defaultMinSize(minHeight = 38.dp)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        StaNaviIcon(iconId = chip.iconId, size = 22.dp)
-                        Text(chip.label.get(lang), style = SnText.callout, color = SnColor.ink, maxLines = 1)
-                    }
+                SnIcon(
+                    if (mySpots.isNotEmpty()) SnIcons.starFilled else SnIcons.star,
+                    if (mySpots.isNotEmpty()) SnColor.star else SnColor.ink,
+                    size = 18.sp,
+                )
+                Text(MySpotStrings.mySpots.get(lang), style = SnText.callout, color = SnColor.ink, maxLines = 1)
+                if (mySpots.isNotEmpty()) {
+                    Text("${mySpots.size}", style = SnText.sign, color = SnColor.warn, maxLines = 1)
+                }
+            }
+            for (chip in categories) {
+                Row(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(SnColor.fill)
+                        .clickable(role = Role.Button) { onCategory(chip) }
+                        .defaultMinSize(minHeight = 38.dp)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StaNaviIcon(iconId = chip.iconId, size = 22.dp)
+                    Text(chip.label.get(lang), style = SnText.callout, color = SnColor.ink, maxLines = 1)
                 }
             }
         }
@@ -142,6 +176,74 @@ fun BrowseContent(
                 here?.let { Tag("${Str.youAreHere.get(lang)} · $it", bg = SnColor.routeSoft, fg = SnColor.route) }
             }
             Text(Str.prototypeNote.get(lang), style = SnText.caption, color = SnColor.ink3, modifier = Modifier.padding(horizontal = SnSpace.s4))
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    MySpotStrings.mySpots.get(lang),
+                    style = SnText.micro,
+                    color = SnColor.ink3,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                )
+                if (mySpots.isNotEmpty()) {
+                    Text(
+                        "${mySpots.size}",
+                        style = SnText.caption.copy(fontWeight = FontWeight.SemiBold),
+                        color = SnColor.brand,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(SnRadius.xs))
+                            .clickable(role = Role.Button, onClick = onOpenMySpots)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (mySpots.isEmpty()) {
+                Text(
+                    MySpotStrings.mySpotsEmpty.get(lang),
+                    style = SnText.caption,
+                    color = SnColor.ink3,
+                    modifier = Modifier.padding(horizontal = SnSpace.s4),
+                )
+            } else {
+                Column(
+                    Modifier
+                        .padding(horizontal = SnSpace.s4)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(SnRadius.md))
+                        .background(SnColor.fill),
+                ) {
+                    val preview = mySpots.take(3)
+                    preview.forEachIndexed { index, resolved ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) { onOpenSavedSpot(resolved.spot.id) }
+                                .defaultMinSize(minHeight = SnSpace.hit)
+                                .padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+                        ) {
+                            SnIcon(SnIcons.starFilled, SnColor.star, size = 20.sp)
+                            Text(
+                                resolved.spot.name,
+                                style = SnText.body.copy(fontWeight = FontWeight.Medium),
+                                color = SnColor.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            resolved.floorShortName?.let { Tag(it, bg = SnColor.ink, fg = SnColor.onAccent) }
+                            SnIcon(SnIcons.chevronRight, SnColor.ink4, size = 16.sp)
+                        }
+                        if (index + 1 < preview.size) {
+                            HorizontalDivider(Modifier.padding(start = 20.dp + SnSpace.s3 * 2), thickness = 0.5.dp, color = SnColor.hairline)
+                        }
+                    }
+                }
+            }
         }
         if (allCategories.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
@@ -403,9 +505,32 @@ private fun FilterChipPill(title: String, active: Boolean, onClick: () -> Unit) 
 }
 
 @Composable
-fun DetailContent(poi: Poi, floorName: String, lang: Lang, onClose: () -> Unit, onDirections: () -> Unit, onStartHere: () -> Unit) {
+fun DetailContent(
+    poi: Poi,
+    floorName: String,
+    lang: Lang,
+    onClose: () -> Unit,
+    onDirections: () -> Unit,
+    onStartHere: () -> Unit,
+    savedSpot: MySpot? = null,
+    onToggleSave: () -> Unit = {},
+    onRenameSpot: (String, String) -> Unit = { _, _ -> },
+) {
+    var renaming by remember(poi.poiId, savedSpot?.id) { mutableStateOf(false) }
+    val isSaved = savedSpot != null
+    val displayTitle = savedSpot?.name?.let { L10n(ja = it, en = it, zhHant = it, zhHans = it, ko = it) } ?: poi.name
     SheetContent(SnSpace.s3) {
-        BilingualTitle(poi.name, lang, Str.close.get(lang), onClose)
+        BilingualTitle(displayTitle, lang, Str.close.get(lang), onClose)
+        if (savedSpot != null && savedSpot.name != poi.name.get(lang)) {
+            Text(
+                poi.name.get(lang),
+                style = SnText.caption,
+                color = SnColor.ink3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = SnSpace.s4),
+            )
+        }
         Row(
             Modifier.padding(horizontal = SnSpace.s4),
             horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
@@ -419,15 +544,58 @@ fun DetailContent(poi: Poi, floorName: String, lang: Lang, onClose: () -> Unit, 
         Row(Modifier.padding(horizontal = SnSpace.s4).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
             SnButton(Str.goHere.get(lang), ButtonKind.Primary, Modifier.weight(1f).fillMaxHeight(), onClick = onDirections)
             SnButton(Str.startHere.get(lang), ButtonKind.Soft, Modifier.weight(1f).fillMaxHeight(), onClick = onStartHere)
+            SnIconButton(
+                icon = if (isSaved) SnIcons.starFilled else SnIcons.star,
+                label = (if (isSaved) MySpotStrings.saved else MySpotStrings.save).get(lang),
+                tint = if (isSaved) SnColor.star else SnColor.ink2,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(SnRadius.md))
+                    .background(if (isSaved) SnColor.starSoft else SnColor.fill)
+                    .testTag("detail.saveSpot"),
+                onClick = onToggleSave,
+            )
         }
+        if (savedSpot != null) {
+            Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                SnButton(
+                    MySpotStrings.rename.get(lang),
+                    ButtonKind.Soft,
+                    small = true,
+                    onClick = { renaming = true },
+                )
+            }
+        }
+    }
+    if (renaming && savedSpot != null) {
+        RenameSpotDialog(
+            initialName = savedSpot.name,
+            lang = lang,
+            onDismiss = { renaming = false },
+            onConfirm = { next ->
+                onRenameSpot(savedSpot.id, next)
+                renaming = false
+            },
+        )
     }
 }
 
-/** 指定した場所: a spot tapped on the floor, with the two ways a route can use it. */
+/** 指定した場所: a spot tapped on the floor, with the two ways a route can use it and Save to My Spots. */
 @Composable
-fun DesignatedContent(floorName: String?, lang: Lang, onClose: () -> Unit, onDirections: () -> Unit, onStartHere: () -> Unit) {
+fun DesignatedContent(
+    floorName: String?,
+    lang: Lang,
+    onClose: () -> Unit,
+    onDirections: () -> Unit,
+    onStartHere: () -> Unit,
+    savedSpot: MySpot? = null,
+    onToggleSave: () -> Unit = {},
+    onRenameSpot: (String, String) -> Unit = { _, _ -> },
+) {
+    var renaming by remember(savedSpot?.id) { mutableStateOf(false) }
+    val isSaved = savedSpot != null
+    val title = savedSpot?.name?.let { L10n(ja = it, en = it, zhHant = it, zhHans = it, ko = it) } ?: Str.selectedPoint
     SheetContent(SnSpace.s3) {
-        BilingualTitle(Str.selectedPoint, lang, Str.close.get(lang), onClose)
+        BilingualTitle(title, lang, Str.close.get(lang), onClose)
         Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2), verticalAlignment = Alignment.CenterVertically) {
             floorName?.let { Tag(it, bg = SnColor.ink, fg = SnColor.onAccent) }
             Text(Str.selectedPointHint.get(lang), style = SnText.caption, color = SnColor.ink3, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -435,8 +603,216 @@ fun DesignatedContent(floorName: String?, lang: Lang, onClose: () -> Unit, onDir
         Row(Modifier.padding(horizontal = SnSpace.s4).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
             SnButton(Str.directionsHere.get(lang), ButtonKind.Primary, Modifier.weight(1f).fillMaxHeight(), onClick = onDirections)
             SnButton(Str.startHere.get(lang), ButtonKind.Soft, Modifier.weight(1f).fillMaxHeight(), onClick = onStartHere)
+            SnIconButton(
+                icon = if (isSaved) SnIcons.starFilled else SnIcons.star,
+                label = (if (isSaved) MySpotStrings.saved else MySpotStrings.save).get(lang),
+                tint = if (isSaved) SnColor.star else SnColor.ink2,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(SnRadius.md))
+                    .background(if (isSaved) SnColor.starSoft else SnColor.fill)
+                    .testTag("designated.saveSpot"),
+                onClick = onToggleSave,
+            )
+        }
+        if (savedSpot != null) {
+            Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                SnButton(
+                    MySpotStrings.rename.get(lang),
+                    ButtonKind.Soft,
+                    small = true,
+                    onClick = { renaming = true },
+                )
+            }
         }
     }
+    if (renaming && savedSpot != null) {
+        RenameSpotDialog(
+            initialName = savedSpot.name,
+            lang = lang,
+            onDismiss = { renaming = false },
+            onConfirm = { next ->
+                onRenameSpot(savedSpot.id, next)
+                renaming = false
+            },
+        )
+    }
+}
+
+/** Device-local My Spots list for the active station: open, route to/from, rename (<= 40 chars), or remove. */
+@Composable
+fun MySpotsContent(
+    spots: List<ResolvedMySpot>,
+    lang: Lang,
+    onOpen: (String) -> Unit,
+    onRouteTo: (String) -> Unit,
+    onStartFrom: (String) -> Unit,
+    onRename: (String, String) -> Unit,
+    onRemove: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    var editingSpot by remember { mutableStateOf<MySpot?>(null) }
+    SheetContent(SnSpace.s3) {
+        Row(
+            Modifier.padding(horizontal = SnSpace.s4),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            SnIcon(SnIcons.starFilled, SnColor.star, size = 24.sp)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    MySpotStrings.mySpots.get(lang),
+                    style = SnText.title,
+                    color = SnColor.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(Str.resultCount(spots.size, lang), style = SnText.caption, color = SnColor.ink3)
+            }
+            CloseButton(Str.close.get(lang), onClose)
+        }
+
+        if (spots.isEmpty()) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = SnSpace.s4, vertical = SnSpace.s4),
+                verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
+                Text(MySpotStrings.mySpotsEmpty.get(lang), style = SnText.body, color = SnColor.ink3)
+            }
+        } else {
+            Column(Modifier.fillMaxWidth()) {
+                spots.forEachIndexed { index, resolved ->
+                    val spot = resolved.spot
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2),
+                        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable(role = Role.Button) { onOpen(spot.id) }
+                                .minimumInteractiveComponentSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(SnColor.starSoft),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                SnIcon(SnIcons.starFilled, SnColor.star, size = 18.sp)
+                            }
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    spot.name,
+                                    style = SnText.body.copy(fontWeight = FontWeight.Medium),
+                                    color = SnColor.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val subtitle = resolved.poi?.name?.get(lang)?.takeIf { it != spot.name }
+                                    ?: if (resolved.poi == null) MySpotStrings.mapPoint.get(lang) else null
+                                subtitle?.let {
+                                    Text(it, style = SnText.caption, color = SnColor.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            resolved.floorShortName?.let { Tag(it, bg = SnColor.ink, fg = SnColor.onAccent) }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SnButton(Str.route.get(lang), ButtonKind.Primary, small = true, onClick = { onRouteTo(spot.id) })
+                            SnButton(Str.startHere.get(lang), ButtonKind.Soft, small = true, onClick = { onStartFrom(spot.id) })
+                            Spacer(Modifier.weight(1f))
+                            SnIconButton(
+                                icon = SnIcons.pencil,
+                                label = MySpotStrings.rename.get(lang),
+                                tint = SnColor.ink2,
+                                modifier = Modifier.clip(CircleShape).background(SnColor.fill),
+                                onClick = { editingSpot = spot },
+                            )
+                            SnIconButton(
+                                icon = SnIcons.trash,
+                                label = MySpotStrings.remove.get(lang),
+                                tint = SnColor.danger,
+                                modifier = Modifier.clip(CircleShape).background(SnColor.dangerSoft),
+                                onClick = { onRemove(spot.id) },
+                            )
+                        }
+                    }
+                    if (index + 1 < spots.size) {
+                        HorizontalDivider(Modifier.padding(start = SnSpace.s4), thickness = 0.5.dp, color = SnColor.hairline)
+                    }
+                }
+            }
+        }
+    }
+    editingSpot?.let { target ->
+        RenameSpotDialog(
+            initialName = target.name,
+            lang = lang,
+            onDismiss = { editingSpot = null },
+            onConfirm = { next ->
+                onRename(target.id, next)
+                editingSpot = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun RenameSpotDialog(
+    initialName: String,
+    lang: Lang,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var draft by remember(initialName) { mutableStateOf(sanitizeSpotName(initialName)) }
+    val cpCount = draft.codePointCount(0, draft.length)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(MySpotStrings.rename.get(lang), style = SnText.headline, color = SnColor.ink) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { raw ->
+                        var count = 0
+                        var offset = 0
+                        while (offset < raw.length && count < MAX_SPOT_NAME_LEN) {
+                            val cp = raw.codePointAt(offset)
+                            offset += Character.charCount(cp)
+                            count++
+                        }
+                        draft = raw.substring(0, offset)
+                    },
+                    singleLine = true,
+                    placeholder = { Text(MySpotStrings.renamePlaceholder.get(lang), style = SnText.body, color = SnColor.ink3) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text("$cpCount / $MAX_SPOT_NAME_LEN", style = SnText.caption, color = SnColor.ink3)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = draft.trim().isNotEmpty(),
+                onClick = { onConfirm(draft) },
+            ) {
+                Text(Str.done.get(lang), color = SnColor.brand)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(Str.cancel.get(lang), color = SnColor.ink2)
+            }
+        },
+    )
 }
 
 private val profileSummaryAutoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = SnText.sign.fontSize, stepSize = 0.5.sp)

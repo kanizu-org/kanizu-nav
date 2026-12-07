@@ -50,7 +50,9 @@ import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
+import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.ResolvedMySpot
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.SearchPurpose
 
@@ -68,6 +70,8 @@ fun SearchContent(
     onCurrentLocation: () -> Unit,
     onPickOnMap: () -> Unit,
     onCancel: () -> Unit,
+    mySpots: List<ResolvedMySpot> = emptyList(),
+    onPickSavedSpot: (String) -> Unit = {},
 ) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -123,7 +127,8 @@ fun SearchContent(
             SnButton(Str.cancel.get(lang), ButtonKind.Soft, small = true, onClick = onCancel)
         }
         val showShortcuts = pickPurpose != null && phase.query.isBlank()
-        if (phase.results.isEmpty() && !showShortcuts) {
+        val showMySpots = phase.query.isBlank() && mySpots.isNotEmpty()
+        if (phase.results.isEmpty() && !showShortcuts && !showMySpots) {
             Column(Modifier.fillMaxWidth().padding(SnSpace.s6).semantics(mergeDescendants = true) {}, verticalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
                 Text(Str.noResults.get(lang), style = SnText.headline, color = SnColor.ink)
                 Text(Str.noResultsHint.get(lang), style = SnText.callout, color = SnColor.ink3)
@@ -160,6 +165,30 @@ fun SearchContent(
                         },
                     )
                     HorizontalDivider(thickness = 0.5.dp, color = SnColor.hairline)
+                }
+            }
+            if (showMySpots) {
+                item(key = "__header_my_spots") {
+                    Text(
+                        MySpotStrings.mySpots.get(lang),
+                        style = SnText.micro,
+                        color = SnColor.ink3,
+                        modifier = Modifier.padding(start = SnSpace.s4, end = SnSpace.s4, top = SnSpace.s3, bottom = SnSpace.s1).semantics { heading() },
+                    )
+                }
+                items(mySpots, key = { "__myspot_${it.spot.id}" }) { resolved ->
+                    ShortcutRow(
+                        icon = SnIcons.starFilled,
+                        iconBg = SnColor.starSoft,
+                        iconTint = SnColor.star,
+                        title = resolved.spot.name,
+                        subtitle = resolved.floorShortName ?: MySpotStrings.mapPoint.get(lang),
+                        onClick = {
+                            keyboard?.hide()
+                            onPickSavedSpot(resolved.spot.id)
+                        },
+                    )
+                    HorizontalDivider(Modifier.padding(start = SnSpace.s4 + SnSpace.s2), thickness = 0.5.dp, color = SnColor.hairline)
                 }
             }
             items(phase.results, key = { it.poiId }) { poi ->

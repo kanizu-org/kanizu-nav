@@ -59,6 +59,7 @@ import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.state.AboutContent
 import dev.kanizu.nav.state.DemoWalk
 import dev.kanizu.nav.state.LegalDocumentKind
+import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.UiState
 import kotlinx.coroutines.launch
@@ -96,6 +97,7 @@ fun MenuSheet(
     onLiveSensorsEnabled: (Boolean) -> Unit = {},
     onTripRecordingEnabled: (Boolean) -> Unit = {},
     onOpenTutorial: () -> Unit = {},
+    onOpenMySpots: () -> Unit = {},
     appVersion: String = BuildConfig.VERSION_NAME,
     isDebugBuild: Boolean = BuildConfig.DEBUG,
 ) {
@@ -140,6 +142,20 @@ fun MenuSheet(
             MenuSection(Str.language.get(lang), choice = true) {
                 for (option in Lang.entries) {
                     row { LangRow(option, option == lang) { onLang(option) } }
+                }
+            }
+
+            MenuSection(MySpotStrings.mySpots.get(lang)) {
+                row {
+                    val summary = if (state.mySpots.isNotEmpty()) {
+                        "${MySpotStrings.mySpots.get(lang)} (${state.mySpots.size})"
+                    } else {
+                        MySpotStrings.mySpots.get(lang)
+                    }
+                    DisclosureRow(summary, tag = "menu.mySpots") {
+                        onOpenMySpots()
+                        close()
+                    }
                 }
             }
 
