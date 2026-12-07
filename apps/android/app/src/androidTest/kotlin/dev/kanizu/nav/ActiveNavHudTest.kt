@@ -106,7 +106,7 @@ class ActiveNavHudTest {
             NavBanner(nav = navPhase(nav), lang = Lang.En)
         }
 
-        rule.onNodeWithTag("nav.banner.transition").assertIsDisplayed()
+        rule.onNodeWithTag("nav.banner.transition", useUnmergedTree = true).assertIsDisplayed()
         rule.onNodeWithText("This is 1F · stay on for B1").assertIsDisplayed()
         rule.onNodeWithText("Rear doors open").assertIsDisplayed()
         rule.onNodeWithText("B1").assertIsDisplayed()

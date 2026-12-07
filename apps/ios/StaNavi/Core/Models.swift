@@ -786,6 +786,28 @@ struct NavPrompt: Decodable, Equatable {
         case kind, deltaS, deltaM, newDurationS, newDistanceM, fareGateChange, observed, expected, waitedS
     }
 
+    init(
+        kind: String,
+        deltaS: Double = 0,
+        deltaM: Double = 0,
+        newDurationS: Double = 0,
+        newDistanceM: Double = 0,
+        fareGateChange: Bool = false,
+        observed: LevelRef? = nil,
+        expected: LevelRef? = nil,
+        waitedS: Int = 0
+    ) {
+        self.kind = kind
+        self.deltaS = deltaS
+        self.deltaM = deltaM
+        self.newDurationS = newDurationS
+        self.newDistanceM = newDistanceM
+        self.fareGateChange = fareGateChange
+        self.observed = observed
+        self.expected = expected
+        self.waitedS = waitedS
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         kind = try c.value(.kind, or: "")
@@ -895,6 +917,12 @@ struct NavResponse: Decodable {
     var guidance: Guidance?
 
     enum CodingKeys: String, CodingKey { case nav, outcome, guidance }
+
+    init(nav: NavState? = nil, outcome: String? = nil, guidance: Guidance? = nil) {
+        self.nav = nav
+        self.outcome = outcome
+        self.guidance = guidance
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)

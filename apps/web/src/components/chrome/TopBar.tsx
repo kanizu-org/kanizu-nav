@@ -378,8 +378,40 @@ export function NavBanner() {
       locale !== 'ja' &&
       banner.anchor_ja !== banner.primary.text;
 
+    const promptAnnouncement = (() => {
+      switch (rustNav.prompt?.kind) {
+        case 'reroute_offer':
+          return t('navAcceptReroute');
+        case 'wrong_floor':
+          return t('navWrongFloor');
+        case 'elevator_wait_alternative':
+          return t('navTakeStairsAlt');
+        case 'step_free_blocked':
+          return t('navStepFreeBlocked');
+        case 'fix_position':
+          return t('navFixPosition');
+        case 'confirm_arrival':
+          return t('navConfirmArrival');
+        default:
+          return null;
+      }
+    })();
+    const wrongStopAnnouncement =
+      transition?.stage === 'wrong_stop' && transition.observed_stop
+        ? locale === 'ja'
+          ? `ここは${transition.observed_stop.short_name}、${transition.to.short_name}まで乗ったまま`
+          : `This is ${transition.observed_stop.short_name}, stay on for ${transition.to.short_name}`
+        : null;
+    // Dedicated polite live region: omits `countdown_m` so screen readers never chatter on distance ticks.
+    const liveAnnouncement = [banner.primary.text, wrongStopAnnouncement, promptAnnouncement]
+      .filter(Boolean)
+      .join(' · ');
+
     return (
-      <div className="sn-banner" data-tone={tone} role="status" aria-live="polite">
+      <div className="sn-banner" data-tone={tone}>
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </div>
         <div className="sn-banner__glyph" aria-hidden="true">
           <NavGlyphIcon glyph={banner.glyph} size={34} />
           {banner.chained && (
@@ -417,11 +449,15 @@ export function NavBanner() {
   const step = steps[Math.min(stepIndex, steps.length - 1)];
   const next = steps[stepIndex + 1];
   const tone = step.kind === 'arrive' ? 'success' : active.tone;
+  const fallbackTitle = t(step.title);
   return (
-    <div className="sn-banner" data-tone={tone} role="status" aria-live="polite">
+    <div className="sn-banner" data-tone={tone}>
+      <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {fallbackTitle}
+      </div>
       <StepIcon step={step} size={34} />
       <div key={stepIndex} className="sn-swap min-w-0 flex-1">
-        <div className="sn-banner__title sn-clamp-2">{t(step.title)}</div>
+        <div className="sn-banner__title sn-clamp-2">{fallbackTitle}</div>
         <div className="sn-banner__detail">
           {step.icOnly && <Pill tone="ic">{t('icOnly')}</Pill>}
           {step.kind === 'arrive' ? t('arrived') : step.detail ? t(step.detail) : next ? `${t('then')}: ${t(next.title)}` : ''}

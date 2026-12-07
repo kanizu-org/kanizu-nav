@@ -1151,32 +1151,74 @@ final class StationController {
         applyNavReplanResponse(res, newProfile: profile ?? navigation.profile, newPreferIndoor: preferIndoor ?? navigation.preferIndoor)
     }
 
-    /// Blocks the active transition or upcoming connector asset and reroutes mid-trip.
+    /// Blocks the active transition or upcoming connector asset and reroutes mid-trip via `route.reroute_avoiding`.
     func blockCurrentConnector() {
-        guard let navigation = state.phase.navigation else { return }
+        let s = state
+        guard let navigation = s.phase.navigation else { return }
         let nav = liveNav ?? navigation.nav
         let steps = navigation.plan.guidance?.steps ?? []
         let startIdx = min(max(nav?.stepIndex ?? 0, 0), steps.count)
         let assetId = nav?.transition?.assetId ?? steps.dropFirst(startIdx).first { ($0.assetId?.isBlank == false) }?.assetId
         guard let assetId else { return }
-        _ = try? mirrored("asset.block", ["asset_id": assetId])
-        if let res = navCall("nav.set_options", [
+
+        let here = liveHere ?? s.here
+        let from: [String: Any]
+        if let here, here.xyz.count >= 2, let level = here.levelId {
+            from = ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
+        } else {
+            from = endpointPayload(.currentLocation, s)
+        }
+        let floorName = { (levelId: String?) -> String in
+            s.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+        }
+        let originLabel = RouteEndpoint.currentLocation.l10n(floorName: floorName)
+        let destLabel = navigation.destination.l10n(floorName: floorName)
+        let request: [String: Any] = [
+            "from": from,
+            "to": endpointPayload(navigation.destination, s),
             "profile": navigation.profile.rawValue,
             "prefer_indoor": navigation.preferIndoor,
-            "now_ms": timestamp(),
-        ]) {
-            if res.outcome == "step_free_blocked_by_outage" {
-                if let nextNav = res.nav {
-                    liveNav = nextNav
-                    if var cur = state.phase.navigation {
-                        cur.nav = nextNav
-                        state.phase = .navigating(cur)
-                    }
-                }
-                toast(Str.stepFreeBlockedNav)
-            } else {
-                applyNavReplanResponse(res)
+            "now_unix_ms": now(),
+            "guidance": true,
+            "labels": [
+                "origin": ["ja": originLabel.ja, "en": originLabel.en],
+                "destination": ["ja": destLabel.ja, "en": destLabel.en],
+            ],
+        ]
+        guard let raw = try? mirrored("route.reroute_avoiding", ["asset_id": assetId, "request": request]),
+              let plan = try? KnzJSON.decode(RoutePlan.self, raw) else { return }
+
+        if plan.outcome == "step_free_blocked_by_outage" {
+            var pausedWalk = liveWalk ?? navigation.walk
+            pausedWalk.playing = false
+            liveWalk = pausedWalk
+            if var curNav = liveNav ?? navigation.nav {
+                curNav.prompt = NavPrompt(kind: "step_free_blocked")
+                liveNav = curNav
             }
+            if var cur = state.phase.navigation {
+                cur.walk = pausedWalk
+                if let n = liveNav { cur.nav = n }
+                state.phase = .navigating(cur)
+            }
+            toast(Str.stepFreeBlockedNav)
+        } else if plan.outcome == "no_route" {
+            var pausedWalk = liveWalk ?? navigation.walk
+            pausedWalk.playing = false
+            liveWalk = pausedWalk
+            if var cur = state.phase.navigation {
+                cur.walk = pausedWalk
+                state.phase = .navigating(cur)
+            }
+            toast(Str.noRouteGeneric)
+        } else if plan.isRoute, let guidance = plan.guidance {
+            let refreshedNav = navCall("nav.state", [:])?.nav
+            applyNavReplanResponse(
+                NavResponse(nav: refreshedNav, outcome: plan.outcome, guidance: guidance),
+                newPlan: plan
+            )
+            followedLevel = nil
+            follow()
         }
     }
 
@@ -1193,7 +1235,8 @@ final class StationController {
     private func applyNavReplanResponse(
         _ res: NavResponse,
         newProfile: RouteProfile? = nil,
-        newPreferIndoor: Bool? = nil
+        newPreferIndoor: Bool? = nil,
+        newPlan: RoutePlan? = nil
     ) {
         if let nextNav = res.nav { liveNav = nextNav }
         var s = state
@@ -1203,6 +1246,7 @@ final class StationController {
             cur.preferIndoor = newPreferIndoor
             s.preferIndoor = newPreferIndoor
         }
+        if let newPlan { cur.plan = newPlan }
         if let newGuidance = res.guidance {
             cur.plan.guidance = newGuidance
             let priorWalk = liveWalk ?? cur.walk
@@ -1335,7 +1379,7 @@ final class StationController {
         } else {
             return
         }
-        let heading = here?.headingDeg ?? followHeadingDeg(guidance, at: walkProgressM)
+        let heading = followHeadingDeg(guidance, at: walkProgressM) ?? here?.headingDeg
         if let level = here?.levelId, level != followedLevel {
             mapCall("map.set_floor", ["level_id": level])
             followedLevel = level

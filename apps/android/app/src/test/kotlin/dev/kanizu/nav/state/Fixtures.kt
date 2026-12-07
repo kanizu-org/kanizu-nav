@@ -46,8 +46,10 @@ const val ZERO_LENGTH_GUIDANCE_JSON = """
   {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"}]}
 """
 
-fun estimateJson(x: Double, y: Double, seq: Long, level: String = "level-1f", floor: String = "1F") =
-    """{"xyz":[$x,$y,0.0],"level_id":"$level","floor_short_name":"$floor","seq":$seq,"accuracy_m":1.5,"tier":"manual"}"""
+fun estimateJson(x: Double, y: Double, seq: Long, level: String = "level-1f", floor: String = "1F", headingDeg: Double? = null): String {
+    val headingPart = headingDeg?.let { ""","heading_deg":$it""" } ?: ""
+    return """{"xyz":[$x,$y,0.0],"level_id":"$level","floor_short_name":"$floor","seq":$seq,"accuracy_m":1.5$headingPart,"tier":"manual"}"""
+}
 
 /**
  * Answers session methods like the core does for the route above; records every call.
@@ -59,6 +61,9 @@ class FakeSession(
     var routePlanErrorCode: String? = null,
     var searchHitsJson: String? = null,
     var navStateOverrideJson: String? = null,
+    var guidanceOverrideJson: String? = null,
+    var detourGuidanceJson: String? = null,
+    var estimateHeadingDeg: Double? = null,
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
 ) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
@@ -103,7 +108,7 @@ class FakeSession(
                 val fromAtOrigin = fromObj["poi_id"]?.jsonPrimitive?.content == "poi-exit" ||
                     (fromObj["x"]?.jsonPrimitive?.content == "0.0" && fromObj["y"]?.jsonPrimitive?.content == "0.0")
                 val toExit = body["to"]!!.jsonObject["poi_id"]?.jsonPrimitive?.content == "poi-exit"
-                val (distance, guidance) = if (fromAtOrigin && toExit) 0.0 to ZERO_LENGTH_GUIDANCE_JSON else 70.0 to GUIDANCE_JSON
+                val (distance, guidance) = if (fromAtOrigin && toExit) 0.0 to ZERO_LENGTH_GUIDANCE_JSON else 70.0 to (guidanceOverrideJson ?: GUIDANCE_JSON)
                 when {
                     profile == "step_free" && stepFreeRefused -> """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"""
                     else -> """{"outcome":"route","distance_m":$distance,"duration_s":60.0,"profile":"$profile","step_free":${profile == "step_free"}${if (guided) ",\"guidance\":$guidance" else ""}}"""
@@ -114,7 +119,7 @@ class FakeSession(
                 navProgressM = p
                 navStep = if (p < 30.0) 1 else if (p < 70.0) 2 else 3
                 val (x, y) = if (p <= 30) 0.0 to p else (p - 30) to 30.0
-                val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F") else estimateJson(x, y, ++seq)
+                val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F", estimateHeadingDeg) else estimateJson(x, y, ++seq, headingDeg = estimateHeadingDeg)
                 """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
             }
             "nav.start" -> {
@@ -160,6 +165,18 @@ class FakeSession(
                     """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
                 }
             }
+            "route.reroute_avoiding" -> {
+                val req = body?.get("request")?.jsonObject
+                val profile = req?.get("profile")?.jsonPrimitive?.content ?: "fastest"
+                if (profile == "step_free" && stepFreeRefused) {
+                    """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":2}}"""
+                } else {
+                    navProgressM = 0.0
+                    navStep = 1
+                    val detour = detourGuidanceJson ?: GUIDANCE_JSON
+                    """{"outcome":"route","distance_m":90.0,"duration_s":75.0,"profile":"$profile","step_free":${profile == "step_free"},"guidance":$detour}"""
+                }
+            }
             "asset.block" -> """{"asset_id":"${body?.get("asset_id")?.jsonPrimitive?.content.orEmpty()}","blocked":true,"fence":{"package_generation":1,"overlay_revision":1}}"""
             "search.categories" -> categoriesJson
             "search.query" -> searchHitsJson ?: """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"""
@@ -169,6 +186,8 @@ class FakeSession(
     }
 
     fun count(method: String) = calls.count { it.first == method }
+
+    fun last(method: String) = calls.lastOrNull { it.first == method }?.second
 }
 
 /** What `map.route_floors` reports for a trip that walks 1F, then takes the stairs down to B1F. */

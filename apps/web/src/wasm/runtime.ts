@@ -49,6 +49,7 @@ export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') 
 import { WALK_SPEED_MPS, type L10n, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
 import {
+  adaptRustGuidance,
   adaptRustRoute,
   adaptSearchHits,
   buildStationFromPackage,
@@ -63,6 +64,7 @@ import {
   type QuickPickItem,
   type RustCategoriesResponse,
   type RustEmptyRecovery,
+  type RustGuidedRoute,
   type RustNearestResponse,
   type RustZoneRelation,
   type RustLabelCatalogEntry,
@@ -1099,6 +1101,10 @@ class KnzWebRuntime {
 
   /* ─────────────────────────── active nav (`nav.*`) ─────────────────────────── */
 
+  public adaptGuidance(g: RustGuidedRoute | undefined): GuidedRoute | null {
+    return adaptRustGuidance(g, this.levelIdsByIndex, this.levelAlias);
+  }
+
   public navStart(opts: {
     mode?: RustNavMode;
     locale?: 'ja' | 'en';
@@ -1109,7 +1115,7 @@ class KnzWebRuntime {
     nowMs?: number;
   }): RustNavResponse | null {
     const rustProfile = opts.profile ? (opts.profile === 'stepfree' ? 'step_free' : 'fastest') : undefined;
-    const preferIndoor = opts.preferIndoor ?? (opts.profile === 'indoor' ? true : undefined);
+    const preferIndoor = opts.preferIndoor ?? (opts.profile !== undefined ? opts.profile === 'indoor' : undefined);
     return this.sessionCall<RustNavResponse>('nav.start', {
       ...(opts.mode ? { mode: opts.mode } : {}),
       ...(opts.locale ? { locale: opts.locale } : {}),
@@ -1182,7 +1188,7 @@ class KnzWebRuntime {
     nowMs?: number;
   }): RustNavResponse | null {
     const rustProfile = opts.profile ? (opts.profile === 'stepfree' ? 'step_free' : 'fastest') : undefined;
-    const preferIndoor = opts.preferIndoor ?? (opts.profile === 'indoor' ? true : undefined);
+    const preferIndoor = opts.preferIndoor ?? (opts.profile !== undefined ? opts.profile === 'indoor' : undefined);
     return this.sessionCall<RustNavResponse>('nav.set_options', {
       ...(opts.mode ? { mode: opts.mode } : {}),
       ...(opts.locale ? { locale: opts.locale } : {}),

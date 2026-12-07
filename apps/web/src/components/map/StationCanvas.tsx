@@ -137,7 +137,13 @@ export function StationCanvas() {
   const routeTo = useApp((s) => s.routeTo);
   const fromMapPin = useApp((s) => s.fromMapPin);
   const toMapPin = useApp((s) => s.toMapPin);
+  const navSessionId = useApp((s) => s.navSessionId);
   const active = useActiveRoute();
+  const hasActiveRoute = active != null;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const reducedRef = useRef(reduced);
+  reducedRef.current = reduced;
   const results = useCategoryResults();
   const prevNavCam = useRef({ follow: false, navOverview: false, viewMode: '2d' as '2d' | '3d' });
 
@@ -460,8 +466,11 @@ export function StationCanvas() {
   // Guidance runtime: drives active navigation via Rust `nav.start` + smooth 60 Hz `position.scrub`
   // + 4 Hz `nav.tick` heartbeat, keeping Rust `NavState` as the single source of truth for banner,
   // HUD, phases, transitions, prompts, and step tracking.
+  // Mid-trip `nav.*` replans (`nav.set_options`, `nav.reroute.accept`, `nav.confirm_floor`) swap
+  // `activeRef.current` and rebase `navState.progress` in-place without restarting `nav.start`.
   useEffect(() => {
-    if (mode !== 'nav' || !active || !knzRuntime.hasSession()) {
+    const initActive = activeRef.current;
+    if (mode !== 'nav' || !hasActiveRoute || !initActive || !knzRuntime.hasSession()) {
       navState.active = false;
       navState.easeTarget = null;
       navState.nudgeX = 0;
@@ -471,9 +480,9 @@ export function StationCanvas() {
       return;
     }
 
-    const { route } = active;
-    const total = route.cumulative[route.cumulative.length - 1] ?? 0;
-    navState.total = total;
+    const initRoute = initActive.route;
+    const initTotal = initRoute.cumulative[initRoute.cumulative.length - 1] ?? 0;
+    navState.total = initTotal;
     Object.assign(navState, {
       active: true,
       progress: 0,
@@ -483,7 +492,7 @@ export function StationCanvas() {
       nudgeX: 0,
       nudgeY: 0,
     });
-    pointAt(route, 0, navState);
+    pointAt(initRoute, 0, navState);
     navState.placed = true;
 
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
@@ -511,12 +520,12 @@ export function StationCanvas() {
     const estLevel0 = scrubbed0?.estimate?.level_id;
     const startLevel =
       (estLevel0 ? station.levelAlias[estLevel0] ?? estLevel0 : null) ??
-      levelAtProgress(route, 0, initState.viewMode, zOf);
+      levelAtProgress(initRoute, 0, initState.viewMode, zOf);
     if (startLevel && startLevel !== initState.activeLevel) {
       initState.setActiveLevel(startLevel);
     }
     if (initState.follow && !initState.navOverview) {
-      const useHeadingAz = initState.viewMode === '3d' && initState.headingUp && navState.hasHeading && !reduced;
+      const useHeadingAz = initState.viewMode === '3d' && initState.headingUp && navState.hasHeading && !reducedRef.current;
       const lookAhead = useHeadingAz ? 6 : 0;
       knzRuntime.flyTo({
         east: navState.x + Math.cos(navState.heading) * lookAhead,
@@ -552,6 +561,11 @@ export function StationCanvas() {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       if (!knzRuntime.hasSession()) return;
+      const curRoute = activeRef.current?.route;
+      if (!curRoute) return;
+      const total = curRoute.cumulative[curRoute.cumulative.length - 1] ?? 0;
+      navState.total = total;
+      const isReduced = reducedRef.current;
       const s = useApp.getState();
       const before = navState.progress;
       let forceEmit = false;
@@ -565,9 +579,9 @@ export function StationCanvas() {
           forceEmit = true;
         }
       } else if (navState.easeTarget != null) {
-        const target = navState.easeTarget;
+        const target = Math.min(total, Math.max(0, navState.easeTarget));
         const d = target - navState.progress;
-        if (Math.abs(d) < 0.05 || reduced) {
+        if (Math.abs(d) < 0.05 || isReduced) {
           navState.progress = target;
           navState.easeTarget = null;
           forceEmit = true;
@@ -589,7 +603,7 @@ export function StationCanvas() {
         return;
       }
 
-      pointAt(route, navState.progress, navState);
+      pointAt(curRoute, navState.progress, navState);
       navState.placed = true;
 
       // Smooth 60 Hz position update into Rust KnzSession (no 50 ms throttle!) — updates both
@@ -617,9 +631,9 @@ export function StationCanvas() {
         const estLevel = scrubbed?.estimate?.level_id;
         const nextLevel =
           s.viewMode === '3d'
-            ? levelAtProgress(route, navState.progress, '3d', zOf)
+            ? levelAtProgress(curRoute, navState.progress, '3d', zOf)
             : (estLevel ? station.levelAlias[estLevel] ?? estLevel : null) ??
-              levelAtProgress(route, navState.progress, '2d', zOf);
+              levelAtProgress(curRoute, navState.progress, '2d', zOf);
         if (nextLevel && nextLevel !== s.activeLevel) s.setActiveLevel(nextLevel);
       }
 
@@ -629,7 +643,7 @@ export function StationCanvas() {
       }
 
       if (s.playing && s.follow && !s.navOverview) {
-        if (s.viewMode === '3d' && s.headingUp && navState.hasHeading && !reduced) {
+        if (s.viewMode === '3d' && s.headingUp && navState.hasHeading && !isReduced) {
           const lookAhead = 6;
           knzRuntime.flyTo({
             east: navState.x + Math.cos(navState.heading) * lookAhead,
@@ -644,7 +658,7 @@ export function StationCanvas() {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [mode, active, reduced, station]);
+  }, [mode, hasActiveRoute, navSessionId, station]);
 
   // Guidance re-centre / Overview exit / Heading-up toggle.
   useEffect(() => {

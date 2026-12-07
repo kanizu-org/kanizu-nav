@@ -496,13 +496,28 @@ await check('10. active navigation Rust nav.* lifecycle (start, scrub, pause/res
   });
   assert.ok(prevStep.nav.step_index <= nextStep.nav.step_index);
 
-  // Mid-trip profile switch via nav.set_options
-  const switched = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string }>(
+  // Mid-trip profile switch via nav.set_options (including indoor -> fastest explicit prefer_indoor: false)
+  const switched = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
     'nav.set_options',
-    { profile: 'step_free', locale: 'ja', now_ms: 4_500 },
+    { profile: 'step_free', prefer_indoor: false, locale: 'ja', now_ms: 4_500 },
   );
   assert.equal(switched.outcome, 'route');
   assert.equal(switched.nav.locale, 'ja');
+  assert.ok(switched.guidance, 'nav.set_options must return current-position guidance');
+
+  const toIndoor = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'fastest', prefer_indoor: true, now_ms: 4_700 },
+  );
+  assert.equal(toIndoor.outcome, 'route');
+  assert.ok(toIndoor.guidance, 'switching to indoor must return guidance');
+
+  const backToFastest = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'fastest', prefer_indoor: false, now_ms: 4_850 },
+  );
+  assert.equal(backToFastest.outcome, 'route');
+  assert.ok(backToFastest.guidance, 'switching indoor -> fastest with prefer_indoor: false must replan');
 
   // End + undo_end
   const ended = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.end', { now_ms: 5_000 });

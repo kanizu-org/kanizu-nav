@@ -237,16 +237,18 @@ private struct TransitionCueRow: View {
 
 private func navGlyphSystemName(_ glyph: String) -> String {
     switch glyph {
-    case "turn_left", "bear_left": return "arrow.turn.up.left"
-    case "turn_right", "bear_right": return "arrow.turn.up.right"
+    case "turn_left": return "arrow.turn.up.left"
+    case "turn_right": return "arrow.turn.up.right"
+    case "slight_left": return "arrow.up.left"
+    case "slight_right": return "arrow.up.right"
     case "u_turn": return "arrow.uturn.down"
-    case "stairs_up", "escalator_up", "ramp_up", "elevator_up": return "arrow.up.right"
-    case "stairs_down", "escalator_down", "ramp_down", "elevator_down": return "arrow.down.right"
-    case "elevator": return "arrow.up.arrow.down"
+    case "elevator_up", "escalator_up", "stairs_up", "ramp_up": return "arrow.up"
+    case "elevator_down", "escalator_down", "stairs_down", "ramp_down": return "arrow.down"
+    case "moving_walkway": return "arrow.forward"
     case "gate": return "rectangle.portrait.and.arrow.right"
     case "arrive": return "mappin.and.ellipse"
-    case "off_route", "wrong_floor": return "exclamationmark.triangle.fill"
-    case "paused": return "pause.fill"
+    case "warning": return "exclamationmark.triangle.fill"
+    case "start", "continue": return "arrow.up"
     default: return "arrow.up"
     }
 }

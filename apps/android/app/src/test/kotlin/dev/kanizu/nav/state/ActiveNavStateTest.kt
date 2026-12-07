@@ -8,6 +8,7 @@ import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.ui.SnSheet
 import androidx.compose.ui.unit.dp
+import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -306,5 +307,71 @@ class ActiveNavStateTest {
         assertEquals("position.scrub runs smoothly on every 60 Hz frame", 60, session.count("position.scrub") - scrubsBefore)
         assertEquals("map.fly_to follows smoothly on every 60 Hz frame", 60, map.count("map.fly_to") - flightsBefore)
         assertTrue("UI state publishes at ~5 Hz (got $stateChanges, expected 4..8)", stateChanges in 4..8)
+    }
+
+    @Test
+    fun block_current_connector_calls_route_reroute_avoiding_for_detour_and_step_free_refusal() {
+        val session = FakeSession(
+            guidanceOverrideJson = """
+                {"cumulative_m":[0.0,30.0,70.0],
+                 "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[0.0,30.0,0.0]},{"level":1,"xyz":[40.0,30.0,0.0]}],
+                 "steps":[
+                  {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+                  {"instruction":{"ja":"エレベーターA","en":"Take Elevator A"},"maneuver":"take_elevator","distance_m":30.0,"cumulative_m":30.0,"level_id":"level-1f","asset_id":"elev-a"},
+                  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":40.0,"cumulative_m":70.0,"level_id":"level-1f"}],
+                 "summary":{"distance_m":70.0,"duration_s":60.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":true}}
+            """.trimIndent(),
+            detourGuidanceJson = """
+                {"cumulative_m":[0.0,40.0,90.0],
+                 "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[0.0,40.0,0.0]},{"level":1,"xyz":[50.0,40.0,0.0]}],
+                 "steps":[
+                  {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+                  {"instruction":{"ja":"エレベーターB","en":"Take Elevator B"},"maneuver":"take_elevator","distance_m":40.0,"cumulative_m":40.0,"level_id":"level-1f","asset_id":"elev-b"},
+                  {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":50.0,"cumulative_m":90.0,"level_id":"level-1f"}],
+                 "summary":{"distance_m":90.0,"duration_s":75.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":true}}
+            """.trimIndent(),
+        )
+        val (controller, _, _) = newController(session)
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+        controller.directions(cafe)
+        controller.setProfile(RouteProfile.StepFree)
+        controller.startNav()
+
+        val setOptionsBefore = session.count("nav.set_options")
+        controller.blockCurrentConnector()
+
+        assertEquals(1, session.count("route.reroute_avoiding"))
+        assertEquals("blockCurrentConnector must call route.reroute_avoiding, not nav.set_options", setOptionsBefore, session.count("nav.set_options"))
+        assertEquals("elev-a", session.last("route.reroute_avoiding")!!["asset_id"]!!.jsonPrimitive.content)
+        assertTrue(session.count("nav.state") >= 1)
+        val detoured = controller.state.value.phase as Phase.Navigating
+        assertEquals(90.0, detoured.plan.guidance!!.totalM, 1e-9)
+        assertEquals(90.0, detoured.walk.totalM, 1e-9)
+        assertEquals(0.0, detoured.walk.progressM, 1e-9)
+
+        // When no step-free detour remains, ADR-05 refusal pauses walk, sets step_free_blocked prompt, and keeps StepFree profile intact.
+        session.stepFreeRefused = true
+        controller.blockCurrentConnector()
+
+        assertEquals(2, session.count("route.reroute_avoiding"))
+        assertEquals("elev-b", session.last("route.reroute_avoiding")!!["asset_id"]!!.jsonPrimitive.content)
+        assertEquals(setOptionsBefore, session.count("nav.set_options"))
+        val refused = controller.state.value.phase as Phase.Navigating
+        assertEquals(RouteProfile.StepFree, refused.profile)
+        assertFalse(refused.walk.playing)
+        assertEquals("step_free_blocked", refused.nav?.prompt?.kind)
+        assertNotNull(controller.state.value.toast)
+    }
+
+    @Test
+    fun demo_walk_follow_prefers_route_tangent_over_estimate_heading() {
+        val session = FakeSession(estimateHeadingDeg = 225.0)
+        val (controller, _, map) = newController(session)
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+        controller.directions(cafe)
+        controller.startNav()
+
+        // Route starts due north (0 deg) -> camera azimuth must stay 0.0, not -225 deg from estimate.heading_deg.
+        assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
     }
 }

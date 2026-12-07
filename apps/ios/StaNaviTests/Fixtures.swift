@@ -38,8 +38,9 @@ let zeroLengthGuidanceJSON = """
   {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"}]}
 """
 
-func estimateJSON(_ x: Double, _ y: Double, seq: Int, level: String = "level-1f", floor: String = "1F") -> String {
-    #"{"xyz":[\#(x),\#(y),0.0],"level_id":"\#(level)","floor_short_name":"\#(floor)","seq":\#(seq),"accuracy_m":1.5,"tier":"manual"}"#
+func estimateJSON(_ x: Double, _ y: Double, seq: Int, level: String = "level-1f", floor: String = "1F", headingDeg: Double? = nil) -> String {
+    let headingPart = headingDeg.map { #","heading_deg":\#($0)"# } ?? ""
+    return #"{"xyz":[\#(x),\#(y),0.0],"level_id":"\#(level)","floor_short_name":"\#(floor)","seq":\#(seq),"accuracy_m":1.5\#(headingPart),"tier":"manual"}"#
 }
 
 typealias Call = (method: String, payload: [String: Any]?)
@@ -56,6 +57,9 @@ final class FakeSession: JSONCaller {
     var turnToB1f = false
     var routePlanErrorCode: String? = nil
     var navStateOverrideJSON: String? = nil
+    var guidanceOverrideJSON: String? = nil
+    var detourGuidanceJSON: String? = nil
+    var estimateHeadingDeg: Double? = nil
     var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
     var searchHitsJSON: String? = nil
     private(set) var calls: [Call] = []
@@ -84,7 +88,7 @@ final class FakeSession: JSONCaller {
         // Quantize countdown_m in 5 m steps like Rust knz-nav so routine frames don't churn the banner.
         let countdownM = Int((remainingM / 5.0).rounded()) * 5
         let tone = phase == "arrived" ? "success" : (phase == "paused" || phase == "off_route" || phase == "wrong_floor" ? "attention" : "route")
-        let glyph = phase == "arrived" ? "arrive" : (phase == "paused" ? "paused" : "continue")
+        let glyph = phase == "arrived" ? "arrive" : (phase == "off_route" || phase == "wrong_floor" ? "warning" : "continue")
         let primaryText = navLocale == "en" ? "Continue toward Cafe" : "カフェ方面へ直進"
         let promptPart = promptJSON.map { #","prompt":\#($0)"# } ?? ""
         return #"{"seq":\#(navSeq),"fence":{"package_generation":1,"overlay_revision":0},"mode":"live","phase":{"kind":"\#(phase)"},"confidence":"high","banner":{"glyph":"\#(glyph)","countdown_m":\#(countdownM),"approximate":false,"primary":{"text":"\#(primaryText)","lang":"\#(navLocale)"},"tone":"\#(tone)","anchors":["カフェ"],"anchor_ja":"カフェ"},"hud":{"remaining_m":\#(remainingM),"remaining_s":\#(remainingS),"progress":\#(progress),"floor_changes_left":0,"strip":[{"level_id":"level-1f","short_name":"1F","share":1.0}],"strip_at":\#(progress)}\#(promptPart),"cues":[],"step_index":\#(step),"step_count":4,"progress_m":\#(p),"locale":"\#(navLocale)","voice":"mute"}"#
@@ -107,7 +111,7 @@ final class FakeSession: JSONCaller {
             let fromAtOrigin = fromObj?.string("poi_id") == "poi-exit" ||
                 (fromObj?.double("x") == 0.0 && fromObj?.double("y") == 0.0)
             let toExit = (body?["to"] as? [String: Any])?["poi_id"] as? String == "poi-exit"
-            let (distance, guidance) = (fromAtOrigin && toExit) ? (0.0, zeroLengthGuidanceJSON) : (70.0, guidanceJSON)
+            let (distance, guidance) = (fromAtOrigin && toExit) ? (0.0, zeroLengthGuidanceJSON) : (70.0, guidanceOverrideJSON ?? guidanceJSON)
             if profile == "step_free" && stepFreeRefused {
                 return #"{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":1}}"#
             }
@@ -120,8 +124,8 @@ final class FakeSession: JSONCaller {
             let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
             seq += 1
             let estimate = turnToB1f && p > 30
-                ? estimateJSON(x, y, seq: seq, level: "level-b1f", floor: "B1F")
-                : estimateJSON(x, y, seq: seq)
+                ? estimateJSON(x, y, seq: seq, level: "level-b1f", floor: "B1F", headingDeg: estimateHeadingDeg)
+                : estimateJSON(x, y, seq: seq, headingDeg: estimateHeadingDeg)
             let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
             return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)}"#
         case "nav.start":
@@ -167,6 +171,18 @@ final class FakeSession: JSONCaller {
                 return #"{"outcome":"step_free_blocked_by_outage","nav":\#(navStateJSON(promptJSON: #"{"kind":"step_free_blocked"}"#))}"#
             }
             return #"{"outcome":"route","nav":\#(navStateJSON()),"guidance":\#(guidanceJSON)}"#
+        case "route.reroute_avoiding":
+            let req = body?["request"] as? [String: Any]
+            let profile = req?["profile"] as? String ?? "fastest"
+            if profile == "step_free" && stepFreeRefused {
+                navActive = false
+                return #"{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":2}}"#
+            }
+            navProgressM = 0
+            navStepIndex = 1
+            let detour = detourGuidanceJSON ?? guidanceJSON
+            let stepFree = profile == "step_free"
+            return #"{"outcome":"route","distance_m":90.0,"duration_s":75.0,"profile":"\#(profile)","step_free":\#(stepFree),"guidance":\#(detour)}"#
         case "asset.block":
             return #"{"fence":{"package_generation":1,"overlay_revision":1}}"#
         case "search.categories":

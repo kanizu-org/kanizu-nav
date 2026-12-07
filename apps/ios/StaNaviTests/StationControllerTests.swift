@@ -1076,4 +1076,59 @@ final class StationControllerTests: XCTestCase {
         let lastProgress = try XCTUnwrap(session.last("position.scrub")?.double("progress_m"))
         XCTAssertEqual(lastProgress, DemoWalk.walkMps, accuracy: 0.05)
     }
+
+    func testBlockCurrentConnectorCallsRerouteAvoidingForDetourAndStepFreeRefusal() throws {
+        session.guidanceOverrideJSON = """
+        {"cumulative_m":[0.0,30.0,70.0],
+         "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[0.0,30.0,0.0]},{"level":1,"xyz":[40.0,30.0,0.0]}],
+         "steps":[
+          {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+          {"instruction":{"ja":"エレベーターA","en":"Take Elevator A"},"maneuver":"take_elevator","distance_m":30.0,"cumulative_m":30.0,"level_id":"level-1f","asset_id":"elev-a"},
+          {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":40.0,"cumulative_m":70.0,"level_id":"level-1f"}],
+         "summary":{"distance_m":70.0,"duration_s":60.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":true}}
+        """
+        session.detourGuidanceJSON = """
+        {"cumulative_m":[0.0,40.0,90.0],
+         "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[0.0,40.0,0.0]},{"level":1,"xyz":[50.0,40.0,0.0]}],
+         "steps":[
+          {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+          {"instruction":{"ja":"エレベーターB","en":"Take Elevator B"},"maneuver":"take_elevator","distance_m":40.0,"cumulative_m":40.0,"level_id":"level-1f","asset_id":"elev-b"},
+          {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":50.0,"cumulative_m":90.0,"level_id":"level-1f"}],
+         "summary":{"distance_m":90.0,"duration_s":75.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":true}}
+        """
+        controller.directions(to: cafe)
+        controller.setProfile(.stepFree)
+        controller.startNav()
+
+        let setOptionsBefore = session.count("nav.set_options")
+        controller.blockCurrentConnector()
+
+        XCTAssertEqual(session.count("route.reroute_avoiding"), 1)
+        XCTAssertEqual(session.count("nav.set_options"), setOptionsBefore, "blockCurrentConnector must call route.reroute_avoiding, not nav.set_options")
+        XCTAssertEqual(session.last("route.reroute_avoiding")?.string("asset_id"), "elev-a")
+        XCTAssertGreaterThanOrEqual(session.count("nav.state"), 1)
+        XCTAssertEqual(try XCTUnwrap(navigation?.plan.guidance?.totalM), 90.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.totalM), 90.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), 0.0, accuracy: 1e-9)
+
+        // When no step-free detour remains, ADR-05 refusal pauses walk, shows step_free_blocked prompt, and keeps profile intact.
+        session.stepFreeRefused = true
+        controller.blockCurrentConnector()
+
+        XCTAssertEqual(session.count("route.reroute_avoiding"), 2)
+        XCTAssertEqual(session.last("route.reroute_avoiding")?.string("asset_id"), "elev-b")
+        XCTAssertEqual(session.count("nav.set_options"), setOptionsBefore)
+        XCTAssertEqual(navigation?.profile, .stepFree)
+        XCTAssertEqual(navigation?.walk.playing, false)
+        XCTAssertEqual(navigation?.nav?.prompt?.kind, "step_free_blocked")
+        XCTAssertNotNil(controller.state.toast)
+    }
+
+    func testDemoWalkFollowPrefersRouteTangentOverEstimateHeading() throws {
+        session.estimateHeadingDeg = 225.0
+        controller.directions(to: cafe)
+        controller.startNav()
+        // Route begins heading due north (0 deg) -> camera azimuth must be 0, not -225 deg from estimate.heading_deg.
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0.0, accuracy: 1e-9)
+    }
 }

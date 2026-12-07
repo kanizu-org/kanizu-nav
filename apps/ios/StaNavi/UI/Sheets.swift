@@ -54,7 +54,7 @@ struct StationSheet: View {
             .onChange(of: kind) { _, next in
                 if let next { detent = defaultDetent(for: next) }
             }
-            .onChange(of: state.phase.navigation?.prompt?.kind) { prev, next in
+            .onChange(of: state.phase.navigation?.nav?.prompt?.kind) { prev, next in
                 if prev == nil && next != nil && detent == .height(navHeight) {
                     detent = .medium
                 }

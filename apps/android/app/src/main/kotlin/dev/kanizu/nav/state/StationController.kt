@@ -9,6 +9,7 @@ import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.NavPrompt
 import dev.kanizu.nav.core.NavResponse
 import dev.kanizu.nav.core.NavState
 import dev.kanizu.nav.core.PackageInfo
@@ -1155,31 +1156,82 @@ class StationController(
         applyNavReplanResponse(res, newProfile = profile ?: phase.profile, newPreferIndoor = preferIndoor ?: phase.preferIndoor)
     }
 
-    /** Blocks the active transition or upcoming connector asset and reroutes mid-trip. */
+    /** Blocks the active transition or upcoming connector asset and reroutes mid-trip via `route.reroute_avoiding`. */
     fun blockCurrentConnector() {
-        val phase = state.value.phase as? Phase.Navigating ?: return
+        val s = state.value
+        val phase = s.phase as? Phase.Navigating ?: return
         val nav = liveNav ?: phase.nav
         val assetId = nav?.transition?.assetId
             ?: phase.plan.guidance?.steps?.drop(nav?.stepIndex ?: 0)?.firstOrNull { !it.assetId.isNullOrBlank() }?.assetId
             ?: return
-        runCatching { mirrored("asset.block", buildJsonObject { put("asset_id", assetId) }) }
-        val res = navCall("nav.set_options", buildJsonObject {
-            put("profile", phase.profile.wire)
-            put("prefer_indoor", phase.preferIndoor)
-            put("now_ms", timestamp())
-        })
-        if (res != null) {
-            if (res.outcome == "step_free_blocked_by_outage") {
-                res.nav?.let { nextNav ->
-                    liveNav = nextNav
-                    _state.update { s ->
-                        val cur = s.phase as? Phase.Navigating ?: return@update s
-                        s.copy(phase = cur.copy(nav = nextNav))
+
+        val here = liveHere ?: s.here
+        val floorName = { levelId: String? ->
+            s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—"
+        }
+        val originLabel = RouteEndpoint.CurrentLocation.l10n(floorName)
+        val destLabel = phase.destination.l10n(floorName)
+        val payload = buildJsonObject {
+            put("asset_id", assetId)
+            putJsonObject("request") {
+                putJsonObject("from") {
+                    val xyz = here?.xyz
+                    if (here != null && xyz != null && xyz.size >= 2 && here.levelId != null) {
+                        put("x", xyz[0])
+                        put("y", xyz[1])
+                        put("level_id", here.levelId)
+                    } else {
+                        endpoint(RouteEndpoint.CurrentLocation, s)
                     }
                 }
+                putJsonObject("to") { endpoint(phase.destination, s) }
+                put("profile", phase.profile.wire)
+                put("prefer_indoor", phase.preferIndoor)
+                put("now_unix_ms", now())
+                put("guidance", true)
+                putJsonObject("labels") {
+                    putJsonObject("origin") {
+                        put("ja", originLabel.ja)
+                        put("en", originLabel.en)
+                    }
+                    putJsonObject("destination") {
+                        put("ja", destLabel.ja)
+                        put("en", destLabel.en)
+                    }
+                }
+            }
+        }
+        val plan = runCatching { decode<RoutePlan>(mirrored("route.reroute_avoiding", payload)) }.getOrNull() ?: return
+
+        when {
+            plan.outcome == "step_free_blocked_by_outage" -> {
+                val pausedWalk = (liveWalk ?: phase.walk).copy(playing = false)
+                liveWalk = pausedWalk
+                val blockedNav = (liveNav ?: phase.nav)?.copy(prompt = NavPrompt(kind = "step_free_blocked"))
+                if (blockedNav != null) liveNav = blockedNav
+                _state.update { curState ->
+                    val cur = curState.phase as? Phase.Navigating ?: return@update curState
+                    curState.copy(phase = cur.copy(walk = pausedWalk, nav = blockedNav ?: cur.nav))
+                }
                 toast(Str.stepFreeBlockedNav)
-            } else {
-                applyNavReplanResponse(res)
+            }
+            plan.outcome == "no_route" -> {
+                val pausedWalk = (liveWalk ?: phase.walk).copy(playing = false)
+                liveWalk = pausedWalk
+                _state.update { curState ->
+                    val cur = curState.phase as? Phase.Navigating ?: return@update curState
+                    curState.copy(phase = cur.copy(walk = pausedWalk))
+                }
+                toast(Str.noRouteGeneric)
+            }
+            plan.isRoute && plan.guidance != null -> {
+                val refreshedNav = navCall("nav.state", buildJsonObject { })?.nav
+                applyNavReplanResponse(
+                    NavResponse(nav = refreshedNav, outcome = plan.outcome, guidance = plan.guidance),
+                    newPlan = plan,
+                )
+                followedLevel = null
+                follow()
             }
         }
     }
@@ -1198,23 +1250,28 @@ class StationController(
         res: NavResponse,
         newProfile: RouteProfile? = null,
         newPreferIndoor: Boolean? = null,
+        newPlan: RoutePlan? = null,
     ) {
+        val currentPhase = state.value.phase as? Phase.Navigating ?: return
         val nextNav = res.nav
         if (nextNav != null) liveNav = nextNav
         val newGuidance = res.guidance
+        val priorWalk = liveWalk ?: currentPhase.walk
+        val updatedWalk = if (newGuidance != null) {
+            DemoWalk(
+                progressM = (nextNav?.progressM ?: 0.0).coerceIn(0.0, newGuidance.totalM),
+                totalM = newGuidance.totalM,
+                playing = priorWalk.playing,
+                speed = priorWalk.speed,
+            )
+        } else {
+            priorWalk
+        }
+        if (newGuidance != null) liveWalk = updatedWalk
         _state.update { s ->
             val cur = s.phase as? Phase.Navigating ?: return@update s
-            val updatedPlan = if (newGuidance != null) cur.plan.copy(guidance = newGuidance) else cur.plan
-            val updatedWalk = if (newGuidance != null) {
-                DemoWalk(
-                    progressM = (nextNav?.progressM ?: 0.0).coerceIn(0.0, newGuidance.totalM),
-                    totalM = newGuidance.totalM,
-                    playing = (liveWalk ?: cur.walk).playing,
-                    speed = (liveWalk ?: cur.walk).speed,
-                ).also { liveWalk = it }
-            } else {
-                liveWalk ?: cur.walk
-            }
+            val basePlan = newPlan ?: cur.plan
+            val updatedPlan = if (newGuidance != null) basePlan.copy(guidance = newGuidance) else basePlan
             s.copy(
                 preferIndoor = newPreferIndoor ?: s.preferIndoor,
                 phase = cur.copy(
@@ -1347,7 +1404,7 @@ class StationController(
         val progress = liveProgress ?: phase.progress
         val walkProgressM = (liveWalk ?: phase.walk).progressM
         val at = progress?.matchedXyz?.takeIf { it.size >= 2 } ?: here?.xyz?.takeIf { it.size >= 2 } ?: return
-        val heading = here?.headingDeg ?: followHeadingDeg(guidance, walkProgressM)
+        val heading = followHeadingDeg(guidance, walkProgressM) ?: here?.headingDeg
         here?.levelId?.takeIf { it != followedLevel }?.let { level ->
             mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
             followedLevel = level
