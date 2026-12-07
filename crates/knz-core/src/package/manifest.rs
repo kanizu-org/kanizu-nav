@@ -546,6 +546,10 @@ pub struct Manifest {
     pub conventions: Conventions,
     /// Schema 1.4 named buildings; empty before 1.4.
     pub buildings: Vec<Building>,
+    /// Schema 1.4 magnetic declination at the anchor, degrees east of true
+    /// north. `None` when absent, non-finite or beyond `±90°`; `-0.0` reads as `0.0`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magnetic_declination_deg: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -572,6 +576,8 @@ struct RawManifest {
     conventions: Conventions,
     #[serde(default)]
     buildings: Vec<RawBuilding>,
+    #[serde(default)]
+    magnetic_declination_deg: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -820,6 +826,7 @@ impl Manifest {
             credits: raw.credits,
             conventions: raw.conventions,
             buildings,
+            magnetic_declination_deg: raw.magnetic_declination_deg.filter(|d| d.is_finite() && d.abs() <= 90.0).map(|d| d as f32 + 0.0),
         })
     }
 }
@@ -952,5 +959,31 @@ mod tests {
             "a missing translation falls back to the sign, which no machine wrote"
         );
         assert_eq!(parse(r#""東口""#).get(Lang::Ko), "東口");
+    }
+}
+
+#[cfg(test)]
+mod declination_tests {
+    use super::*;
+
+    fn manifest(extra: &str) -> Result<Manifest, PackageError> {
+        let json = format!(
+            r#"{{"schema_version":"1.0","station_id":"s","anchor":{{"lon":0.0,"lat":0.0,"elev_m":0.0}},
+               "floors":[{{"level_id":"l","ordinal":0,"short_name":"1F","z_m":0.0,"glb_path":"f.glb"}}],
+               "entries":{{"network_graph":"g.json","poi_index":"p.json"}}{extra}}}"#
+        );
+        Manifest::parse(json.as_bytes())
+    }
+
+    #[test]
+    fn magnetic_declination_is_optional_guarded_and_sign_normalised() {
+        assert_eq!(manifest("").unwrap().magnetic_declination_deg, None);
+        assert_eq!(manifest(r#","magnetic_declination_deg":null"#).unwrap().magnetic_declination_deg, None);
+        assert_eq!(manifest(r#","magnetic_declination_deg":-7.5"#).unwrap().magnetic_declination_deg, Some(-7.5));
+        assert_eq!(manifest(r#","magnetic_declination_deg":90.0"#).unwrap().magnetic_declination_deg, Some(90.0));
+        assert_eq!(manifest(r#","magnetic_declination_deg":90.5"#).unwrap().magnetic_declination_deg, None);
+        assert_eq!(manifest(r#","magnetic_declination_deg":-1e9"#).unwrap().magnetic_declination_deg, None);
+        let zero = manifest(r#","magnetic_declination_deg":-0.0"#).unwrap().magnetic_declination_deg.unwrap();
+        assert!(zero == 0.0 && zero.is_sign_positive());
     }
 }

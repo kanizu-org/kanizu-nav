@@ -1,0 +1,329 @@
+//! Adversarial simulation gates for Arena 3 PR-P3:
+//! - `g_gatewall_*`: radio noise across a wall or a fare-gate line never
+//!   teleports the beam (topological seed doors); genuine cross-barrier
+//!   relocalisation needs 8 fixes over 6 s or a second agreeing source;
+//!   `zone_ambiguous` fires while the posterior straddles a gate line
+//! - `g_atrium`: BLE bleeding through an atrium from the storey above is
+//!   rescued by the locked storey's own beacons (`decode_for_floor`) with no
+//!   floor flip
+//! - `g_gnss`: the 30 m outdoor GNSS gate, the `<= 15 m` outdoor-plaza cold
+//!   start, and GNSS outliers interleaved with a Wi-Fi RTT streak
+//! - `g_calib`: calibrated drift growth, the 40 m straight-corridor
+//!   `High → Fair` cap, and the `.knznav` 1.4 `magnetic_declination_deg` seed
+
+use std::sync::Arc;
+
+use knz_core::package::LoadedPackage;
+use knz_core::routing::overlay::GraphOverlayMask;
+use knz_position::baro::pressure_at_height;
+use knz_position::radio::{to_lon_lat, BeaconSpec, BleReading, BleScan, GnssFix, GnssProvider, RadioSource};
+use knz_position::sim::{self, corridor_a, LEVEL_1F};
+use knz_position::types::RadioVerdict;
+use knz_position::{BaroSample, EngineConfig, PdrStep, PositionEngine, PositionEstimate, RadioObservation};
+
+const F1: usize = 2;
+
+fn obs(pkg: &LoadedPackage, t: i64, xy: [f32; 2], accuracy_m: f32, source: RadioSource) -> RadioObservation {
+    let [lon, lat] = to_lon_lat(pkg, xy[0], xy[1]);
+    let level_id = (source != RadioSource::GnssOutdoor).then(|| LEVEL_1F.0.to_owned());
+    RadioObservation { timestamp_ms: t, lon, lat, level_id, heading_deg: None, accuracy_m, source }
+}
+
+fn engine_at(fixture: &knz_core::testkit::Fixture, node_id: u32) -> (Arc<LoadedPackage>, GraphOverlayMask, PositionEngine) {
+    let pkg = sim::load(fixture);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.pin_node(&mask, sim::node(&pkg, node_id), 0);
+    (pkg, mask, engine)
+}
+
+/// `G-GATEWALL` (wall): a traveller in corridor A (`y = 0`) keeps hearing a
+/// beacon fix 6 m away through the wall in corridor B (`y = 6`), whose only
+/// walkable links are 30 m away. The fix is accepted (it is within the
+/// gate) but never seeds corridor B: no teleport through the wall.
+#[test]
+fn g_gatewall_radio_across_a_wall_never_teleports() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 3));
+    for k in 1..=30i64 {
+        let out = engine.on_radio(&mask, &obs(&pkg, k * 1_000, [30.0, 6.0], 2.0, RadioSource::BleBeacon)).unwrap();
+        assert!(out.xyz[1].abs() < 1.5, "fix {k}: teleported through the wall to {:?}", out.xyz);
+        assert!(!out.relocated, "fix {k}: a fix inside the gate never relocalises");
+    }
+    assert!(engine.stats().seeds_guarded > 0, "the wall must have guarded seeds: {:?}", engine.stats());
+    assert_eq!(engine.stats().radio_relocalized, 0);
+}
+
+/// `G-GATEWALL` (wall, genuine): the traveller really is in corridor B. A
+/// fix across the wall relocalises only after 8 consistent fixes spanning
+/// 6 s, never after the 4 that suffice for a walkable jump.
+#[test]
+fn g_gatewall_cross_wall_relocalisation_needs_8_fixes_over_6_s() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 1));
+    let target = [30.0, 6.0];
+    for k in 1..=7i64 {
+        let out = engine.on_radio(&mask, &obs(&pkg, k * 1_000, target, 2.0, RadioSource::BleBeacon)).unwrap();
+        assert_eq!(out.radio.unwrap().verdict, RadioVerdict::Outlier, "fix {k} across the wall must wait");
+        assert!(out.xyz[1].abs() < 1.5, "fix {k}: {:?}", out.xyz);
+    }
+    let out = engine.on_radio(&mask, &obs(&pkg, 8_000, target, 2.0, RadioSource::BleBeacon)).unwrap();
+    assert_eq!(out.radio.unwrap().verdict, RadioVerdict::Relocalized, "8 fixes over 7 s relocalise");
+    assert!(out.relocated, "a relocalisation fades instead of gliding");
+    assert!((out.xyz[1] - 6.0).abs() < 1.5 && (out.xyz[0] - 30.0).abs() < 4.0, "{:?}", out.xyz);
+
+    // A walkable jump along the same corridor still takes the usual 4 fixes.
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 1));
+    let verdicts: Vec<RadioVerdict> =
+        (1..=4i64).map(|k| engine.on_radio(&mask, &obs(&pkg, k * 1_000, [60.0, 0.0], 2.0, RadioSource::BleBeacon)).unwrap().radio.unwrap().verdict).collect();
+    assert_eq!(verdicts, [RadioVerdict::Outlier, RadioVerdict::Outlier, RadioVerdict::Outlier, RadioVerdict::Relocalized]);
+}
+
+/// `G-GATEWALL` (wall, two sources): a Wi-Fi RTT streak at the same spot
+/// corroborates a BLE streak across the wall, so 4 BLE fixes suffice.
+#[test]
+fn g_gatewall_second_source_corroborates_a_cross_wall_relocalisation() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 1));
+    let mut relocated_at = None;
+    for k in 1..=4i64 {
+        let rtt = engine.on_radio(&mask, &obs(&pkg, k * 1_000, [30.5, 6.0], 1.5, RadioSource::WifiRtt)).unwrap();
+        let ble = engine.on_radio(&mask, &obs(&pkg, k * 1_000 + 500, [30.0, 6.0], 2.0, RadioSource::BleBeacon)).unwrap();
+        if relocated_at.is_none() && (rtt.relocated || ble.relocated) {
+            relocated_at = Some(k);
+        }
+    }
+    // The fourth fix of either streak, corroborated by the other, relocalises
+    // in 3.5 s, well before a lone source's 8 fixes over 6 s.
+    assert_eq!(relocated_at, Some(4), "{:?}", engine.stats());
+    assert_eq!(engine.stats().radio_relocalized, 1);
+    let est = engine.estimate().unwrap();
+    assert!((est.xyz[1] - 6.0).abs() < 1.5, "{:?}", est.xyz);
+}
+
+/// `G-GATEWALL` (gate line): on the unpaid side, beacon fixes from the paid
+/// concourse 4 m away never seed it: the only walk there is through the
+/// gate, which no seed may cross. The estimate stays unpaid and certain.
+#[test]
+fn g_gatewall_radio_across_a_gate_line_never_teleports() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 1));
+    for k in 1..=20i64 {
+        let out = engine.on_radio(&mask, &obs(&pkg, k * 1_000, [10.0, 4.0], 2.0, RadioSource::BleBeacon)).unwrap();
+        assert!(out.xyz[1].abs() < 1.0, "fix {k}: crossed the gate line to {:?}", out.xyz);
+        assert!(!out.zone_ambiguous, "fix {k}: nothing straddles the gate line");
+    }
+    assert!(engine.stats().seeds_guarded > 0);
+}
+
+/// `G-GATEWALL` (`zone_ambiguous`): walking north through the gate chute the
+/// posterior straddles the gate line for a few steps (`zone_ambiguous`), then
+/// settles in the paid area; walking along the unpaid concourse never fires.
+#[test]
+fn g_gatewall_zone_ambiguous_fires_at_the_gate_line_only() {
+    let (_pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 0));
+    let mut t = 0;
+    for _ in 0..25 {
+        t += 600;
+        let out = engine.on_step(&mask, PdrStep::simple(t, 0.7, 90.0, 15.0)).unwrap();
+        assert!(!out.zone_ambiguous, "walking the unpaid concourse at {:?}", out.xyz);
+    }
+
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 2));
+    let mut fired = false;
+    let mut t = 0;
+    let mut last = None;
+    for _ in 0..8 {
+        t += 600;
+        let out = engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 30.0)).unwrap();
+        fired |= out.zone_ambiguous;
+        last = Some(out);
+    }
+    assert!(fired, "crossing the gate line must raise zone_ambiguous");
+    let last = last.unwrap();
+    assert!(!last.zone_ambiguous && last.xyz[1] > 2.0, "past the gate the paid side wins: {last:?}");
+    let json = serde_json::to_value(&last).unwrap();
+    assert_eq!(json["zone_ambiguous"], false, "zone_ambiguous is part of the estimate JSON");
+
+    // Fires again at a radio fix right on the gate line, and a 1-tap answer clears it.
+    let (_, mask2, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 2));
+    engine.on_step(&mask2, PdrStep::simple(600, 0.7, 0.0, 30.0));
+    engine.on_step(&mask2, PdrStep::simple(1_200, 0.7, 0.0, 30.0));
+    let straddle = engine.on_radio(&mask2, &obs(&pkg, 1_500, [20.0, 2.0], 1.5, RadioSource::WifiRtt)).unwrap();
+    assert!(straddle.zone_ambiguous, "a fix on the gate line straddles it: {straddle:?}");
+    let answered = engine.confirm_zone(&mask2, true, None, 2_000).unwrap();
+    assert!(!answered.zone_ambiguous && answered.xyz[1] > 2.0, "confirm_zone answers the question: {answered:?}");
+}
+
+fn rssi_at(range_m: f32) -> f32 {
+    -59.0 - 10.0 * 2.2 * range_m.log10()
+}
+
+/// A scan heard at `truth` on 1F: the 1F beacons at their true ranges, and
+/// the three 2F beacons nearest `truth` bleeding through the atrium as if 2 m away.
+fn atrium_scan(beacons: &[BeaconSpec], pkg: &LoadedPackage, t: i64, truth: [f32; 2]) -> BleScan {
+    let mut readings = Vec::new();
+    for b in beacons {
+        let p = knz_position::radio::to_xy(pkg, b.lon, b.lat);
+        let r = (p[0] - truth[0]).hypot(p[1] - truth[1]).max(1.0);
+        if b.level_id == LEVEL_1F.0 && r < 35.0 {
+            readings.push(BleReading { id: b.id.clone(), rssi_dbm: rssi_at(r) });
+        } else if b.level_id == sim::LEVEL_2F.0 && r < 12.0 && p[1] < 10.0 {
+            readings.push(BleReading { id: b.id.clone(), rssi_dbm: rssi_at(2.0) });
+        }
+    }
+    BleScan { timestamp_ms: t, readings }
+}
+
+/// `G-ATRIUM`: standing then walking along 1F under a 2F atrium whose
+/// beacons out-shout the 1F ones. The storey vote says 2F every scan; the
+/// barometer-settled lock says 1F, so each scan is re-decoded on 1F's own
+/// beacons. No floor flip, no `WrongFloor` waste, horizontal position tracked.
+#[test]
+fn g_atrium_ble_bleed_is_rescued_on_the_locked_floor() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let beacons = sim::beacon_grid(&pkg);
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    assert!(engine.set_ble_beacons(&beacons) > 0);
+    let start = sim::node(&pkg, corridor_a(F1, 2));
+    let p_1f = pressure_at_height(1_008.0, pkg.graph().node_xyz(start)[2]);
+    let f1 = sim::group_of(&pkg, start);
+    engine.scan_anchor(&mask, &format!("node:{}", corridor_a(F1, 2)), 0, Some(p_1f)).unwrap();
+
+    let (mut t, mut x) = (0i64, 20.0f32);
+    for _ in 0..50 {
+        for _ in 0..6 {
+            t += 100;
+            engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+        }
+        x += 0.7;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 90.0, 15.0));
+        let out = engine.on_ble_scan(&mask, &atrium_scan(&beacons, &pkg, t, [x, 0.0])).unwrap();
+        assert_eq!(out.level_id, LEVEL_1F.0, "t={t}: the atrium flipped the floor");
+        assert!(out.floor_locked);
+        assert_ne!(out.radio.unwrap().verdict, RadioVerdict::WrongFloor, "t={t}: rescued scans are not wasted");
+    }
+    let est = engine.estimate().unwrap();
+    assert_eq!(engine.locked_floor(), Some(f1));
+    assert!((est.xyz[0] - x).abs() < 4.0 && est.xyz[1].abs() < 2.0, "tracked {:?} vs truth x={x}", est.xyz);
+    assert!(engine.stats().atrium_rescues >= 40, "{:?}", engine.stats());
+    assert_eq!(engine.stats().floor_switches, 0);
+}
+
+fn gnss(pkg: &LoadedPackage, t: i64, xy: [f32; 2], accuracy_m: f32) -> GnssFix {
+    let [lon, lat] = to_lon_lat(pkg, xy[0], xy[1]);
+    GnssFix { timestamp_ms: t, lon, lat, horizontal_accuracy_m: accuracy_m, course_deg: None }
+}
+
+/// `G-GNSS`: the outdoor-plaza cold start, the 30 m gate, the exterior-road
+/// guard indoors, and GNSS interleaved with a Wi-Fi RTT relocalisation streak.
+#[test]
+fn g_gnss_outdoor_gate_plaza_cold_start_and_interleaved_streaks() {
+    let pkg = sim::load(&sim::synthetic_outdoor_plaza());
+    let mask = GraphOverlayMask::new(pkg.graph());
+
+    // A 20 m fix cannot cold-start; a 10 m fix on the plaza can, at 1.0× sigma.
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    assert!(engine.on_provider(&mask, &GnssProvider, &gnss(&pkg, 0, [62.0, 1.0], 20.0)).is_none());
+    let cold = engine.on_provider(&mask, &GnssProvider, &gnss(&pkg, 1_000, [62.0, 1.0], 10.0)).expect("plaza cold start");
+    assert!(cold.xyz[0] > 40.0 && (cold.xyz[0] - 62.0).abs() < 6.0, "{:?}", cold.xyz);
+    assert_eq!(cold.level_id, LEVEL_1F.0);
+
+    // Outdoors, a 35 m fix is gated out; a 12 m fix is accepted.
+    let bad = engine.on_provider(&mask, &GnssProvider, &gnss(&pkg, 2_000, [62.0, 1.0], 35.0)).unwrap();
+    assert_eq!(bad.radio.unwrap().verdict, RadioVerdict::Outlier);
+    let good = engine.on_provider(&mask, &GnssProvider, &gnss(&pkg, 3_000, [64.0, 0.0], 12.0)).unwrap();
+    assert_eq!(good.radio.unwrap().verdict, RadioVerdict::Accepted);
+
+    // Deep indoors (30 m from the plaza), a confident road fix is refused and
+    // never pulls the traveller outside.
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 1)), 0);
+    for k in 1..=10i64 {
+        let out = engine.on_provider(&mask, &GnssProvider, &gnss(&pkg, k * 1_000, [10.0, 50.0], 5.0)).unwrap();
+        assert_eq!(out.radio.unwrap().verdict, RadioVerdict::Outlier, "fix {k}");
+        assert!(out.xyz[1].abs() < 1.0 && out.xyz[0] < 40.0, "fix {k}: dragged outdoors to {:?}", out.xyz);
+    }
+    assert_eq!(engine.stats().radio_relocalized, 0);
+
+    // Interleaved: GNSS road outliers every 500 ms never break a Wi-Fi RTT
+    // streak toward a walkable spot 25 m along the concourse.
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 0)), 0);
+    let mut verdicts = Vec::new();
+    for k in 1..=4i64 {
+        engine.on_provider(&mask, &GnssProvider, &gnss(&pkg, k * 1_000 - 500, [10.0, 50.0], 8.0)).unwrap();
+        verdicts.push(engine.on_radio(&mask, &obs(&pkg, k * 1_000, [25.0, 0.0], 1.5, RadioSource::WifiRtt)).unwrap().radio.unwrap().verdict);
+    }
+    assert_eq!(verdicts.last(), Some(&RadioVerdict::Relocalized), "{verdicts:?}");
+    let est = engine.estimate().unwrap();
+    assert!((est.xyz[0] - 25.0).abs() < 3.0 && est.xyz[1].abs() < 1.0, "{:?}", est.xyz);
+}
+
+fn walk_east(engine: &mut PositionEngine, mask: &GraphOverlayMask, t: &mut i64, steps: usize) -> PositionEstimate {
+    let mut last = None;
+    for _ in 0..steps {
+        *t += 550;
+        last = engine.on_step(mask, PdrStep::simple(*t, 0.7, 90.0, 10.0));
+    }
+    last.unwrap()
+}
+
+/// `G-CALIB`: along a straight unimodal corridor the estimate may be High
+/// (`accuracy_m <= 5`) for the first 40 m of PDR, is capped to Fair after
+/// it, and PDR alone never drives it to Poor (`> 12 m`). Two stride
+/// calibrations from radio fixes slow the drift growth.
+#[test]
+fn g_calib_straight_corridor_40_m_cap_and_calibrated_drift() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 0));
+    let mut t = 0;
+    let early = walk_east(&mut engine, &mask, &mut t, 50); // 35 m
+    assert!(early.walked_since_fix_m < 40.0 && early.accuracy_m <= 5.0, "High-capable before 40 m: {early:?}");
+    let capped = walk_east(&mut engine, &mask, &mut t, 10); // 42 m
+    assert!(capped.walked_since_fix_m >= 40.0 && capped.accuracy_m > 5.0, "Fair after 40 m: {}", capped.accuracy_m);
+    let long = walk_east(&mut engine, &mask, &mut t, 100); // 112 m
+    assert!(long.accuracy_m > 5.0 && long.accuracy_m <= 11.5, "straight corridor stays Fair: {}", long.accuracy_m);
+
+    // Calibrated drift: two accepted fixes calibrate the stride.
+    let (_, mask, mut calibrated) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 0));
+    let mut t = 0;
+    for (steps, x) in [(5usize, 3.5f32), (5, 7.0)] {
+        walk_east(&mut calibrated, &mask, &mut t, steps);
+        let out = calibrated.on_radio(&mask, &obs(&pkg, t + 10, [x, 0.0], 1.5, RadioSource::WifiRtt)).unwrap();
+        assert_eq!(out.radio.unwrap().verdict, RadioVerdict::Accepted);
+    }
+    let (_, mask, mut raw) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 1));
+    let mut t_raw = 0;
+    let a_cal = walk_east(&mut calibrated, &mask, &mut t, 40);
+    let mut a_raw = walk_east(&mut raw, &mask, &mut t_raw, 1);
+    while a_raw.walked_since_fix_m < a_cal.walked_since_fix_m {
+        a_raw = walk_east(&mut raw, &mask, &mut t_raw, 1);
+    }
+    assert!(a_cal.accuracy_m < a_raw.accuracy_m, "calibrated {} vs raw {}", a_cal.accuracy_m, a_raw.accuracy_m);
+}
+
+/// `G-CALIB` (declination): a `.knznav` 1.4 package's
+/// `magnetic_declination_deg` converts magnetic headings to true north
+/// offline from the first step; a v1.1 package without it leaves them be.
+#[test]
+fn g_calib_magnetic_declination_seeds_the_heading_offline() {
+    let mut fixture = sim::synthetic_station();
+    fixture.manifest["magnetic_declination_deg"] = serde_json::json!(-7.5);
+    let pkg = sim::load(&fixture);
+    assert_eq!(pkg.manifest().magnetic_declination_deg, Some(-7.5));
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    assert_eq!(engine.config().declination_deg, -7.5);
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 2)), 0);
+    let out = engine.on_step(&mask, PdrStep::simple(500, 0.7, 97.5, 10.0)).unwrap();
+    assert!((out.heading_deg.unwrap() - 90.0).abs() < 1.0, "true heading {:?}", out.heading_deg);
+
+    let pkg = sim::load(&sim::synthetic_station());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 2)), 0);
+    let out = engine.on_step(&mask, PdrStep::simple(500, 0.7, 97.5, 10.0)).unwrap();
+    assert!((out.heading_deg.unwrap() - 97.5).abs() < 1.0, "no declination: {:?}", out.heading_deg);
+
+    // An explicit config value wins over the package.
+    let mut fixture = sim::synthetic_station();
+    fixture.manifest["magnetic_declination_deg"] = serde_json::json!(-7.5);
+    let engine = PositionEngine::new(sim::load(&fixture), EngineConfig { declination_deg: 3.0, ..EngineConfig::default() });
+    assert_eq!(engine.config().declination_deg, 3.0);
+}

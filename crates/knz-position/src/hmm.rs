@@ -48,6 +48,14 @@ const STEP_SCALES: [f32; 3] = [0.7, 1.0, 1.3];
 const CLUSTER_M: f32 = 4.0;
 /// Stack capacity for per-storey accumulators in `summary()` (zero heap alloc).
 const MAX_GROUPS: usize = 32;
+/// Log-penalty for a step that walks through a fare gate other than the
+/// route's expected one: gates are crossed on purpose, not by PDR noise.
+const FARE_GATE_CROSS_PENALTY: f32 = 0.7;
+/// Extra log-penalty for walking through a gate chute more than 45° off its
+/// axis: a chute is a 0.6 m slot passed head-on, never sideways.
+const FARE_GATE_CHUTE_PENALTY: f32 = 3.0;
+/// States this far below the best one (log) do not source a [`Hmm::reach`] flood.
+const REACH_SOURCE_LOG: f32 = 6.0;
 
 fn hyp_order(a: &Hyp, b: &Hyp) -> Ordering {
     b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t)).then_with(|| a.in_cab.cmp(&b.in_cab))
@@ -390,6 +398,11 @@ pub struct Summary {
     pub in_cab: bool,
 }
 
+/// `(edge, t, hidden, gate_penalty)`: a step candidate, the horizontal
+/// progress its walk made on flights beyond what their compressed geometry
+/// shows, and the log-penalty of the fare gates it walked through.
+type Cand = (EdgeIdx, f32, [f32; 2], f32);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Frontier {
     dist: f32,
@@ -415,9 +428,7 @@ pub struct Hmm {
     pub config: HmmConfig,
     hyps: Vec<Hyp>,
     next: Vec<Hyp>,
-    /// `(edge, t, hidden)`: a step candidate and the horizontal progress
-    /// its walk made on flights beyond what their compressed geometry shows.
-    cand: Vec<(EdgeIdx, f32, [f32; 2])>,
+    cand: Vec<Cand>,
     // Multi-source Dijkstra scratch, reused across updates.
     dist: Vec<f32>,
     source: Vec<u32>,
@@ -425,6 +436,11 @@ pub struct Hmm {
     epoch: u32,
     heap: BinaryHeap<Frontier>,
     touched: Vec<NodeIdx>,
+    sources: Vec<(NodeIdx, f32, u32)>,
+    /// `(sin, cos)` of the heading of the step being expanded.
+    step_dir: [f32; 2],
+    /// The fare gate the active route crosses next; walking it costs nothing.
+    expected_gate: Option<EdgeIdx>,
 }
 
 impl Hmm {
@@ -434,6 +450,11 @@ impl Hmm {
 
     pub fn hypotheses(&self) -> &[Hyp] {
         &self.hyps
+    }
+
+    /// Names the fare-gate edge the active route crosses next (or none).
+    pub fn set_expected_gate(&mut self, edge: Option<EdgeIdx>) {
+        self.expected_gate = edge;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -576,6 +597,7 @@ impl Hmm {
         let var_len = (length * cfg.step_length_sigma).powi(2) + 0.05 * 0.05;
         let inv_len = 0.5 / var_len;
         let heading_var = sigma_theta * sigma_theta + 0.08 * 0.08;
+        self.step_dir = [sin_t, cos_t];
 
         let mut next = std::mem::take(&mut self.next);
         let mut cand = std::mem::take(&mut self.cand);
@@ -586,7 +608,7 @@ impl Hmm {
             for scale in STEP_SCALES {
                 self.expand(ctx, *h, length * scale, &mut cand);
             }
-            for &(edge, t, hidden) in &cand {
+            for &(edge, t, hidden, gate_pen) in &cand {
                 let p = ctx.pos(edge, t);
                 // A flight drawn shorter than it walks still advances the
                 // traveller along its own direction.
@@ -611,7 +633,7 @@ impl Hmm {
                 } else {
                     0.0
                 };
-                next.push(Hyp { edge, t, logw: h.logw - e_len * e_len * inv_len - ang_pen, in_cab: false });
+                next.push(Hyp { edge, t, logw: h.logw - e_len * e_len * inv_len - ang_pen - gate_pen, in_cab: false });
             }
             let still_pen = if h.in_cab {
                 if at_end(h.t) || h.t <= 0.25 || h.t >= 0.75 {
@@ -630,12 +652,12 @@ impl Hmm {
         self.normalize(ctx);
     }
 
-    fn expand(&self, ctx: Ctx, h: Hyp, length: f32, out: &mut Vec<(EdgeIdx, f32, [f32; 2])>) {
+    fn expand(&self, ctx: Ctx, h: Hyp, length: f32, out: &mut Vec<Cand>) {
         let e = ctx.graph.edge(h.edge);
         if at_end(h.t) {
             // Standing on a node: every edge the gate lets it enter, whichever
             // one names the node.
-            self.walk_from(ctx, ctx.near_node(h.edge, h.t), None, length, [0.0; 2], 1, out);
+            self.walk_from(ctx, ctx.near_node(h.edge, h.t), None, length, [0.0; 2], 0.0, 1, out);
             return;
         }
         if ctx.topo.motion(h.edge) == Motion::Ride {
@@ -658,18 +680,18 @@ impl Hmm {
                     if room >= length && len > 0.0 {
                         let dt = length / len;
                         let extra = length * (1.0 - run / len);
-                        out.push((h.edge, if forward { h.t + dt } else { h.t - dt }, [sign * ux * extra, sign * uy * extra]));
+                        out.push((h.edge, if forward { h.t + dt } else { h.t - dt }, [sign * ux * extra, sign * uy * extra], 0.0));
                     } else {
                         let node = if forward { e.to } else { e.from };
                         let extra = room * (1.0 - run / len.max(1e-3));
-                        self.walk_from(ctx, node, Some(h.edge), (length - room).max(0.0), [sign * ux * extra, sign * uy * extra], 1, out);
+                        self.walk_from(ctx, node, Some(h.edge), (length - room).max(0.0), [sign * ux * extra, sign * uy * extra], 0.0, 1, out);
                     }
                 }
             } else if h.t <= 0.25 || h.t >= 0.75 {
                 // Steps during an elevator ride mean the ride is over (the
                 // barometer lags the last metre or so): leave from the nearer end.
                 let node = ctx.near_node(h.edge, h.t);
-                self.walk_from(ctx, node, Some(h.edge), length, [0.0; 2], 1, out);
+                self.walk_from(ctx, node, Some(h.edge), length, [0.0; 2], 0.0, 1, out);
             }
             return;
         }
@@ -682,16 +704,16 @@ impl Hmm {
             let unseen = |walked: f32| ctx.unseen(h.edge, forward, walked);
             if room >= length && len > 0.0 {
                 let dt = length / len;
-                out.push((h.edge, if forward { h.t + dt } else { h.t - dt }, unseen(length)));
+                out.push((h.edge, if forward { h.t + dt } else { h.t - dt }, unseen(length), 0.0));
             } else {
                 let node = if forward { e.to } else { e.from };
-                self.walk_from(ctx, node, Some(h.edge), length - room, unseen(room), 1, out);
+                self.walk_from(ctx, node, Some(h.edge), length - room, unseen(room), 0.0, 1, out);
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk_from(&self, ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, budget: f32, hidden: [f32; 2], depth: u8, out: &mut Vec<(EdgeIdx, f32, [f32; 2])>) {
+    fn walk_from(&self, ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, budget: f32, hidden: [f32; 2], pen: f32, depth: u8, out: &mut Vec<Cand>) {
         let cap = self.config.max_candidates_per_state;
         let mut moved = false;
         for &(edge, other) in ctx.topo.incident(node) {
@@ -705,23 +727,39 @@ impl Hmm {
             moved = true;
             let forward = ctx.graph.edge(edge).from == node;
             let len = ctx.topo.wlen[edge as usize];
+            let pen = pen + self.gate_penalty(ctx, edge, node, other);
             let add = |walked: f32| {
                 let u = ctx.unseen(edge, forward, walked);
                 [hidden[0] + u[0], hidden[1] + u[1]]
             };
             if len >= budget || depth >= self.config.max_expand_depth {
                 let f = if len > 0.0 { (budget / len).min(1.0) } else { 1.0 };
-                out.push((edge, if forward { f } else { 1.0 - f }, add(f * len)));
+                out.push((edge, if forward { f } else { 1.0 - f }, add(f * len), pen));
             } else {
-                self.walk_from(ctx, other, Some(edge), budget - len, add(len), depth + 1, out);
+                self.walk_from(ctx, other, Some(edge), budget - len, add(len), pen, depth + 1, out);
             }
         }
         if !moved {
             // Dead end: the walk stops at the node.
             if let Some((edge, t)) = came.map(|c| (c, if ctx.graph.edge(c).from == node { 0.0 } else { 1.0 })) {
-                out.push((edge, t, hidden));
+                out.push((edge, t, hidden, pen));
             }
         }
+    }
+
+    /// Log-penalty for stepping onto `edge` from `node` toward `other`: zero
+    /// unless it is a fare gate, nothing for the route's expected gate, and
+    /// a chute penalty when the step heading is more than 45° off the chute.
+    #[inline]
+    fn gate_penalty(&self, ctx: Ctx, edge: EdgeIdx, node: NodeIdx, other: NodeIdx) -> f32 {
+        if !ctx.graph.edge(edge).fare_gate || self.expected_gate == Some(edge) {
+            return 0.0;
+        }
+        let (a, b) = (ctx.graph.node_xyz(node), ctx.graph.node_xyz(other));
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let run = dx.hypot(dy);
+        let cos = if run > 1e-3 { (dx * self.step_dir[0] + dy * self.step_dir[1]) / run } else { 1.0 };
+        FARE_GATE_CROSS_PENALTY + if cos < std::f32::consts::FRAC_1_SQRT_2 { FARE_GATE_CHUTE_PENALTY } else { 0.0 }
     }
 
     /// Barometric height update. `branch` lets states change storey via a
@@ -832,57 +870,10 @@ impl Hmm {
 
     fn branch(&mut self, ctx: Ctx, z_obs: f32, allow_climb: bool) {
         let cfg = self.config;
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.stamp.iter_mut().for_each(|s| *s = 0);
-            self.epoch = 1;
-        }
-        self.heap.clear();
-        self.touched.clear();
-        let epoch = self.epoch;
 
         // Sources: where every state a storey away from the barometer can
         // stand without crossing a closed or wrong-way edge.
-        let mut sources: Vec<(NodeIdx, f32, u32)> = Vec::new();
-        for (i, h) in self.hyps.iter().enumerate() {
-            if (z_obs - ctx.pos(h.edge, h.t)[2]).abs() <= cfg.branch_gate_m {
-                continue;
-            }
-            if at_end(h.t) {
-                sources.push((ctx.near_node(h.edge, h.t), 0.0, i as u32));
-                continue;
-            }
-            // A car or escalator only lets out at an end.
-            if ctx.topo.motion(h.edge) == Motion::Ride {
-                continue;
-            }
-            let e = ctx.graph.edge(h.edge);
-            let len = ctx.topo.hlen[h.edge as usize];
-            if ctx.may_move(h.edge, h.t, false) {
-                sources.push((e.from, h.t * len, i as u32));
-            }
-            if ctx.may_move(h.edge, h.t, true) {
-                sources.push((e.to, (1.0 - h.t) * len, i as u32));
-            }
-        }
-        for (node, d, source) in sources {
-            self.relax(node, d, source, epoch);
-        }
-        while let Some(Frontier { dist, node }) = self.heap.pop() {
-            if dist > self.dist[node as usize] {
-                continue;
-            }
-            for &(edge, other) in ctx.topo.incident(node) {
-                if ctx.topo.motion(edge) != Motion::Flat || !ctx.gate.can_enter(ctx.graph, edge, node) {
-                    continue;
-                }
-                let d = dist + ctx.topo.hlen[edge as usize];
-                if d <= cfg.branch_radius_m {
-                    let source = self.source[node as usize];
-                    self.relax(other, d, source, epoch);
-                }
-            }
-        }
+        self.flood(ctx, cfg.branch_radius_m, |h| (z_obs - ctx.pos(h.edge, h.t)[2]).abs() > cfg.branch_gate_m);
 
         let inv = 0.5 / (cfg.branch_sigma_m * cfg.branch_sigma_m);
         let mut born = std::mem::take(&mut self.next);
@@ -982,6 +973,93 @@ impl Hmm {
         added
     }
 
+    /// Multi-source Dijkstra over flat, open edges from every state `use_state`
+    /// accepts, out to `radius_m` of walking. Fare gates are never crossed:
+    /// a gate line is a wall to anything but a step. Leaves `dist`, `source`
+    /// and `touched` valid for the current epoch. Zero allocations.
+    fn flood(&mut self, ctx: Ctx, radius_m: f32, use_state: impl Fn(&Hyp) -> bool) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.iter_mut().for_each(|s| *s = 0);
+            self.epoch = 1;
+        }
+        self.heap.clear();
+        self.touched.clear();
+        let epoch = self.epoch;
+        let mut sources = std::mem::take(&mut self.sources);
+        sources.clear();
+        for (i, h) in self.hyps.iter().enumerate() {
+            if !use_state(h) {
+                continue;
+            }
+            if at_end(h.t) {
+                sources.push((ctx.near_node(h.edge, h.t), 0.0, i as u32));
+                continue;
+            }
+            // A car or escalator only lets out at an end.
+            if ctx.topo.motion(h.edge) == Motion::Ride {
+                continue;
+            }
+            let e = ctx.graph.edge(h.edge);
+            let len = ctx.topo.hlen[h.edge as usize];
+            if ctx.may_move(h.edge, h.t, false) {
+                sources.push((e.from, h.t * len, i as u32));
+            }
+            if ctx.may_move(h.edge, h.t, true) {
+                sources.push((e.to, (1.0 - h.t) * len, i as u32));
+            }
+        }
+        for &(node, d, source) in &sources {
+            self.relax(node, d, source, epoch);
+        }
+        self.sources = sources;
+        while let Some(Frontier { dist, node }) = self.heap.pop() {
+            if dist > self.dist[node as usize] {
+                continue;
+            }
+            for &(edge, other) in ctx.topo.incident(node) {
+                if ctx.topo.motion(edge) != Motion::Flat || ctx.graph.edge(edge).fare_gate || !ctx.gate.can_enter(ctx.graph, edge, node) {
+                    continue;
+                }
+                let d = dist + ctx.topo.hlen[edge as usize];
+                if d <= radius_m {
+                    let source = self.source[node as usize];
+                    self.relax(other, d, source, epoch);
+                }
+            }
+        }
+    }
+
+    /// Floods walking distance from the beam's credible states (within
+    /// `REACH_SOURCE_LOG` of the best) out to `radius_m`, never through a
+    /// fare gate; read the result with [`reach_dist`](Self::reach_dist).
+    pub fn reach(&mut self, ctx: Ctx, radius_m: f32) {
+        self.flood(ctx, radius_m, |h| h.logw >= -REACH_SOURCE_LOG);
+    }
+
+    /// Walking distance from the beam to `node` found by the last [`reach`](Self::reach).
+    pub fn reach_dist(&self, node: NodeIdx) -> Option<f32> {
+        let n = node as usize;
+        (self.stamp.get(n) == Some(&self.epoch) && self.dist[n].is_finite()).then(|| self.dist[n])
+    }
+
+    /// Posterior share of the beam inside the paid fare area (any non-unpaid zone).
+    pub fn paid_mass(&self, ctx: Ctx) -> f32 {
+        let (mut paid, mut total) = (0.0f32, 0.0f32);
+        for h in &self.hyps {
+            let w = h.logw.exp();
+            total += w;
+            if hyp_zone(ctx, h) != UNPAID_ZONE {
+                paid += w;
+            }
+        }
+        if total > 0.0 {
+            paid / total
+        } else {
+            0.0
+        }
+    }
+
     fn relax(&mut self, node: NodeIdx, d: f32, source: u32, epoch: u32) {
         let n = node as usize;
         if self.stamp[n] != epoch {
@@ -1038,8 +1116,7 @@ impl Hmm {
     #[inline(never)]
     pub fn penalize_zone(&mut self, ctx: Ctx, paid: bool, exact_zone: Option<ZoneIdx>, penalty: f32) -> usize {
         let matches = |h: &Hyp| {
-            let e = ctx.graph.edge(h.edge);
-            let z = if e.fare_gate { ctx.graph.node_zone(ctx.near_node(h.edge, h.t)) } else { e.zone };
+            let z = hyp_zone(ctx, h);
             match exact_zone {
                 Some(target) => z == target,
                 None if paid => z != UNPAID_ZONE,
@@ -1324,6 +1401,17 @@ fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, 
         if frac >= 1.0 {
             chain(ctx, other, Some(edge), z_obs, logw - 0.5, gate_m, allow_climb, depth + 1, out);
         }
+    }
+}
+
+/// The fare zone a state stands in; on a gate edge, the zone of its nearer end.
+#[inline]
+fn hyp_zone(ctx: Ctx, h: &Hyp) -> ZoneIdx {
+    let e = ctx.graph.edge(h.edge);
+    if e.fare_gate {
+        ctx.graph.node_zone(ctx.near_node(h.edge, h.t))
+    } else {
+        e.zone
     }
 }
 

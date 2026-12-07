@@ -667,15 +667,12 @@ fn g_stopped_exits_cleanly_without_in_cab() {
     let p_b2f = pressure_at_height(1_008.0, z_b2f);
     let p_1f = pressure_at_height(1_008.0, z_1f);
 
-    // Pin 5 m away from EV_MAIN (inside 8 m `near_elevator` radius) on B2F and feed a
-    // clean barometric climb while blocking the elevator edge in the HMM overlay?
-    // Even simpler: walk away on flat corridor once `Stopped` is entered via fast baro.
+    // Anchor beside EV_MAIN on B2F, enter `Stopped` through the fast barometer
+    // alone, then walk away on the flat corridor.
     let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
-    let start = sim::node(&pkg, corridor_a(B2F, 6));
     let mut t = 0i64;
     engine.scan_anchor(&mask, &format!("node:{}", corridor_a(B2F, 6)), t, Some(p_b2f)).unwrap();
     // Smooth climb from B2F to 1F (`11 m` in `6 s`) with zero steps while standing near EV_MAIN.
-    let _ = start;
     for k in 1..=60 {
         t += 100;
         let u = k as f32 / 60.0;
