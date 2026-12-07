@@ -100,6 +100,11 @@ pub struct Step {
     pub gate_direction: Option<GateDirection>,
     /// Signed heading change entering this step; positive is left.
     pub turn_deg: Option<f32>,
+    /// Authored name of the fare gate or connector this step uses
+    /// (`edges[].name`), or the destination of an arrival, for landmark phrasing. The step's `instruction`
+    /// already carries it for the step list.
+    #[serde(skip)]
+    pub name: Option<L10n>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -271,16 +276,30 @@ fn angle_to_door_side(deg: i16) -> DoorSide {
     }
 }
 
+/// The door hint for the direction travelled, with the exit side relative
+/// to the door the traveller boards through (`entry` is then `Front`), which
+/// is how [`elevator_exit_bearing_deg`] reads it.
+///
+/// A one-sided hint walked backwards says which door the traveller leaves
+/// by but not where it is relative to the one they board through, so it
+/// yields no exit side: no hint beats "doors open behind you" at a
+/// single-door cab.
 fn oriented_door_hint(hint: DoorHint, reversed: bool) -> DoorHint {
-    if !reversed {
-        return hint;
+    let (board, leave) = if reversed { (hint.exit, hint.entry) } else { (hint.entry, hint.exit) };
+    match (board, leave) {
+        (Some(board), Some(leave)) => {
+            DoorHint { entry: Some(DoorSide::Front), exit: Some(angle_to_door_side(door_side_angle(leave) - door_side_angle(board))) }
+        }
+        (Some(_), None) => DoorHint { entry: Some(DoorSide::Front), exit: None },
+        // Authored forward without an entry side: the cab's front is the boarding door.
+        (None, leave) if !reversed => DoorHint { entry: None, exit: leave },
+        (None, _) => DoorHint { entry: None, exit: None },
     }
-    let exit = match (hint.entry, hint.exit) {
-        (Some(entry), Some(exit)) => Some(angle_to_door_side(door_side_angle(entry) - door_side_angle(exit))),
-        (Some(entry), None) => Some(entry),
-        (None, exit) => exit,
-    };
-    DoorHint { entry: hint.entry.or(hint.exit).map(|_| DoorSide::Front), exit }
+}
+
+/// Compass bearing (`0 = N, 90 = E`) back to an ENU math angle.
+fn bearing_to_enu_deg(bearing_deg: f32) -> f32 {
+    (90.0 - bearing_deg).rem_euclid(360.0)
 }
 
 fn elevator_exit_bearing_deg(approach_bearing_deg: f32, exit_side: DoorSide) -> f32 {
@@ -590,9 +609,11 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         ic_only: false,
         gate_direction: None,
         turn_deg: None,
+        name: None,
     }];
 
     let mut last_heading: Option<f32> = None;
+    let mut exit_heading: Option<f32> = None;
     let mut connectors: Vec<ConnectorUse> = Vec::new();
     let mut transitions: Vec<RouteTransition> = Vec::new();
     let mut gates = 0u32;
@@ -654,6 +675,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                         ic_only: false,
                         gate_direction: None,
                         turn_deg,
+                        name: None,
                     });
                     last_heading = b.heading(e, false, s, e).or(heading);
                 }
@@ -693,6 +715,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                     ic_only: first_edge.ic_only,
                     gate_direction,
                     turn_deg: None,
+                    name: first_edge.name.clone(),
                 });
             }
             GroupKind::Connector(_) | GroupKind::LevelWalk => {
@@ -754,6 +777,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                     ic_only: false,
                     gate_direction: None,
                     turn_deg: None,
+                    name: first_edge.name.clone(),
                 });
 
                 if let (GroupKind::Connector(kind), Some(change)) = (group.kind, floor_change) {
@@ -785,15 +809,17 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                                 (None, None) => None,
                             }
                         };
-                        let exit_bearing_deg = if kind == ConnectorKind::Elevator {
-                            let approach = b.heading(a, false, 0, a).or(last_heading).map(enu_to_bearing_deg);
-                            match (approach, door_hint.and_then(|h| h.exit)) {
-                                (Some(app), Some(side)) => Some(elevator_exit_bearing_deg(app, side)),
-                                _ => None,
+                        // Authored edge bearing, then the door hint turned by the approach
+                        // heading (elevators), then the connector's own last horizontal run.
+                        let exit_bearing_deg = graph.edge(last_hop.edge).exit_bearing_deg(last_hop.reversed).or_else(|| {
+                            if kind == ConnectorKind::Elevator {
+                                let approach = b.heading(a, false, 0, a).or(last_heading).map(enu_to_bearing_deg)?;
+                                door_hint.and_then(|h| h.exit).map(|side| elevator_exit_bearing_deg(approach, side))
+                            } else {
+                                b.heading(z, false, a, z).map(enu_to_bearing_deg)
                             }
-                        } else {
-                            b.heading(z, false, a, z).map(enu_to_bearing_deg)
-                        };
+                        });
+                        exit_heading = exit_bearing_deg.map(bearing_to_enu_deg);
                         let stop_levels = if kind == ConnectorKind::Elevator {
                             elevator_stops(pkg, primary_asset, from_level, to_level, change.direction)
                         } else {
@@ -870,8 +896,10 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
                 }
             }
         }
-        // Heading on leaving a gate or connector: its last horizontal run, if it has one.
-        last_heading = b.heading(z, false, a, z);
+        // Heading on leaving a gate or connector: the vertical exit axis when
+        // known (an elevator has no horizontal run of its own), else its last
+        // horizontal run.
+        last_heading = exit_heading.take().or_else(|| b.heading(z, false, a, z));
     }
 
     let last_point = b.points.len() - 1;
@@ -894,6 +922,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         ic_only: false,
         gate_direction: None,
         turn_deg: None,
+        name: Some(labels.destination.clone()),
     });
 
     let mut level_ids: Vec<String> = vec![b.level_id(origin_level)];
@@ -962,8 +991,49 @@ mod tests {
         assert_eq!(rev(DoorSide::Rear, DoorSide::Right).exit, Some(DoorSide::Right));
         assert_eq!(rev(DoorSide::Left, DoorSide::Rear).exit, Some(DoorSide::Right));
         assert_eq!(rev(DoorSide::Right, DoorSide::Rear).exit, Some(DoorSide::Left));
-        // Forward direction is unchanged.
-        let fwd = oriented_door_hint(DoorHint { entry: Some(DoorSide::Left), exit: Some(DoorSide::Right) }, false);
-        assert_eq!(fwd, DoorHint { entry: Some(DoorSide::Left), exit: Some(DoorSide::Right) });
+        // Every two-sided hint boards through the `Front` it is measured from.
+        assert_eq!(rev(DoorSide::Left, DoorSide::Right).entry, Some(DoorSide::Front));
+    }
+
+    #[test]
+    fn oriented_door_hint_forward_is_relative_to_the_boarding_door() {
+        let fwd = |entry, exit| oriented_door_hint(DoorHint { entry, exit }, false);
+        let front = Some(DoorSide::Front);
+        // The common authored forms are unchanged.
+        assert_eq!(fwd(front, Some(DoorSide::Rear)), DoorHint { entry: front, exit: Some(DoorSide::Rear) });
+        assert_eq!(fwd(front, front), DoorHint { entry: front, exit: front });
+        assert_eq!(fwd(front, Some(DoorSide::Left)), DoorHint { entry: front, exit: Some(DoorSide::Left) });
+        // A cab boarded on its left side and left on its right is a through cab.
+        assert_eq!(fwd(Some(DoorSide::Left), Some(DoorSide::Right)), DoorHint { entry: front, exit: Some(DoorSide::Rear) });
+        assert_eq!(fwd(Some(DoorSide::Rear), Some(DoorSide::Left)), DoorHint { entry: front, exit: Some(DoorSide::Right) });
+        // Only the boarding side: the exit stays unknown.
+        assert_eq!(fwd(Some(DoorSide::Left), None), DoorHint { entry: front, exit: None });
+        // Only the exit side: read against the cab's front, as authored.
+        assert_eq!(fwd(None, Some(DoorSide::Rear)), DoorHint { entry: None, exit: Some(DoorSide::Rear) });
+        assert_eq!(fwd(None, None), DoorHint { entry: None, exit: None });
+    }
+
+    #[test]
+    fn oriented_door_hint_reversed_single_door_never_guesses_an_exit_side() {
+        let rev = |entry, exit| oriented_door_hint(DoorHint { entry, exit }, true);
+        // Authored exit only: walked backwards the traveller boards through it and
+        // the door they leave by is unknown.
+        assert_eq!(rev(None, Some(DoorSide::Rear)), DoorHint { entry: Some(DoorSide::Front), exit: None });
+        assert_eq!(rev(None, Some(DoorSide::Left)), DoorHint { entry: Some(DoorSide::Front), exit: None });
+        // Authored entry only: they leave by it, relative to an unknown boarding door.
+        for side in [DoorSide::Front, DoorSide::Rear, DoorSide::Left, DoorSide::Right] {
+            assert_eq!(rev(Some(side), None), DoorHint { entry: None, exit: None }, "{side:?}");
+        }
+        assert_eq!(rev(None, None), DoorHint { entry: None, exit: None });
+        // A single-door cab authored in full keeps its one door both ways.
+        assert_eq!(rev(Some(DoorSide::Front), Some(DoorSide::Front)), DoorHint { entry: Some(DoorSide::Front), exit: Some(DoorSide::Front) });
+    }
+
+    #[test]
+    fn bearing_round_trip() {
+        for b in [0.0f32, 45.0, 90.0, 180.0, 270.0, 359.0] {
+            let back = enu_to_bearing_deg(bearing_to_enu_deg(b));
+            assert!((back - b).abs() < 1e-3, "{b} -> {back}");
+        }
     }
 }

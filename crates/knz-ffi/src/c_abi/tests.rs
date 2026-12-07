@@ -648,7 +648,7 @@ fn the_header_declares_what_the_library_exports_and_documents_every_method() {
     let session = dispatched(include_str!("../api.rs"));
     let position = dispatched(include_str!("../position.rs"));
     let map = dispatched(include_str!("../map.rs"));
-    assert_eq!(position.len(), 14, "{position:?}");
+    assert_eq!(position.len(), 16, "{position:?}");
     assert!(position.iter().all(|m| m.starts_with("position.")) && map.iter().all(|m| m.starts_with("map.")));
     assert!(session.contains("route.plan") && map.contains("map.pick"));
     for method in session.iter().chain(&position) {

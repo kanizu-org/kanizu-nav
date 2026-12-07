@@ -5,4 +5,4 @@
 
 pub mod estimate;
 
-pub use estimate::{estimate_flag, EstimateTier, MotionState, PositionEstimateView};
+pub use estimate::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalDirection, VerticalMode};

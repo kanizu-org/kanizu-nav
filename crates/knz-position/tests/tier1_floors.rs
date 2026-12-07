@@ -66,14 +66,40 @@ fn three_stop_elevator_b2f_1f_2f() {
     b.ride_id(landing(F2, EV_MAIN), ConnectorKind::Elevator);
     b.walk_ids(&[corridor_a(F2, 6), corridor_a(F2, 7), corridor_a(F2, 8), corridor_a(F2, 9)]);
     b.wait(10_000);
-    let end = b.now_ms();
     b.trains(2_000, 20_000, 7_000);
-    let _ = end;
     let scenario = b.finish();
-    let m = run(&scenario);
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let mut saw_1f_unlocked = false;
+    let mut saw_1f_stopped = false;
+    let mut saw_2f_locked = false;
+    let m = replay(
+        &mut engine,
+        &mask,
+        &scenario,
+        500,
+        |work| work(),
+        |_, est| {
+            if est.level_id == sim::LEVEL_1F.0 {
+                // Arena 3 Verdict §2 item 4: intermediate elevator stops report 1F
+                // with `floor_locked = false` so Trip fires WrongStop without locking 1F.
+                assert!(!est.floor_locked, "intermediate stop 1F must not lock floor: {est:?}");
+                saw_1f_unlocked = true;
+                if est.vertical.mode == knz_position::VerticalMode::Stopped && est.vertical.in_cab {
+                    saw_1f_stopped = true;
+                }
+            }
+            if est.level_id == sim::LEVEL_2F.0 && est.floor_locked {
+                saw_2f_locked = true;
+            }
+        },
+    );
     assert_eq!(m.false_floor_jumps, 0, "{:?}", m.floor_trace);
     let floors: Vec<u16> = m.floor_trace.iter().map(|&(_, g)| g).collect();
     assert_eq!(floors, vec![group(&pkg, corridor_a(F1, 0)), group(&pkg, corridor_a(F2, 0))], "B2F → 1F → 2F with no bounce");
+    assert!(saw_1f_unlocked, "intermediate stop must report 1F with floor_locked=false");
+    assert!(saw_1f_stopped, "intermediate stop must classify VerticalMode::Stopped with in_cab=true");
+    assert!(saw_2f_locked, "final stop 2F must lock floor");
     assert_eq!(m.missed_transitions, 0);
     assert!(m.transition_latency_ms.iter().all(|&l| l <= 6_000), "{:?}", m.transition_latency_ms);
     assert!(m.floor_accuracy > 0.97, "{}", m.floor_accuracy);
