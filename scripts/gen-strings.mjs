@@ -292,6 +292,20 @@ function collectUnreviewed(data, target) {
   return out;
 }
 
+function collectMachineTranslatedLangs(data) {
+  const langs = new Set();
+  for (const section of ['strings', 'categories', 'profiles', 'profilesShort', 'crowd']) {
+    for (const entry of Object.values(data[section] ?? {})) {
+      if (Array.isArray(entry?._unreviewed)) {
+        for (const lang of entry._unreviewed) {
+          langs.add(lang);
+        }
+      }
+    }
+  }
+  return LANGS.filter((l) => langs.has(l));
+}
+
 function generateWeb(data) {
   const lines = [
     HEADER,
@@ -354,6 +368,16 @@ function generateWeb(data) {
   lines.push('};');
   lines.push('');
 
+  const machineLangs = collectMachineTranslatedLangs(data);
+  lines.push('/** Languages carrying machine-assisted translations under review (for About disclosure). */');
+  lines.push(`export const MACHINE_TRANSLATED_LANGS: readonly Lang[] = [${machineLangs.map(tsStr).join(', ')}];`);
+  lines.push('');
+  lines.push('/** True when `lang` carries machine-assisted UI strings requiring an About disclosure. */');
+  lines.push('export function hasMachineTranslations(lang: Lang): boolean {');
+  lines.push('  return MACHINE_TRANSLATED_LANGS.includes(lang);');
+  lines.push('}');
+  lines.push('');
+
   const unreviewed = collectUnreviewed(data, 'web');
   lines.push('const _UNREVIEWED_STRINGS: Readonly<Record<string, readonly Lang[]>> = {');
   for (const [sym, langs] of unreviewed) {
@@ -411,6 +435,14 @@ function generateAndroid(data) {
   lines.push('');
   lines.push('    fun resultCount(count: Int, lang: Lang): String =');
   lines.push('        (if (count == 1) resultCountOne(count) else resultCountOther(count)).get(lang)');
+  lines.push('');
+
+  const machineLangs = collectMachineTranslatedLangs(data);
+  lines.push('    /** Languages carrying machine-assisted translations under review (for About disclosure). */');
+  lines.push(`    val machineTranslatedLangs: Set<Lang> = setOf(${machineLangs.map((l) => KOTLIN_LANG[l]).join(', ')})`);
+  lines.push('');
+  lines.push('    /** True when [lang] carries machine-assisted UI strings requiring an About disclosure. */');
+  lines.push('    fun hasMachineTranslations(lang: Lang): Boolean = lang in machineTranslatedLangs');
   lines.push('');
 
   const unreviewed = collectUnreviewed(data, 'android');
@@ -491,6 +523,16 @@ function generateIos(data) {
     lines.push(`        (${swiftStr(sym)}, ${sym}),`);
   }
   lines.push('    ]');
+  lines.push('');
+
+  const machineLangs = collectMachineTranslatedLangs(data);
+  lines.push('    /// Languages carrying machine-assisted translations under review (for About disclosure).');
+  lines.push(`    static let machineTranslatedLangs: Set<Lang> = [${machineLangs.map((l) => SWIFT_LANG[l]).join(', ')}]`);
+  lines.push('');
+  lines.push('    /// True when `lang` carries machine-assisted UI strings requiring an About disclosure.');
+  lines.push('    static func hasMachineTranslations(_ lang: Lang) -> Bool {');
+  lines.push('        machineTranslatedLangs.contains(lang)');
+  lines.push('    }');
   lines.push('');
 
   const unreviewed = collectUnreviewed(data, 'ios');

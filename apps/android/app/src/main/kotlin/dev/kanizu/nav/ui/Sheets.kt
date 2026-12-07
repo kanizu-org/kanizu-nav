@@ -93,6 +93,15 @@ internal fun BilingualTitle(name: L10n, lang: Lang, closeLabel: String? = null, 
     }
 }
 
+/**
+ * Reserved empty banner slot at the top of the home browse sheet for future
+ * station announcements (zero height, renders nothing yet so there is no visual clutter).
+ */
+@Composable
+fun HomeBannerSlot(modifier: Modifier = Modifier) {
+    // Intentionally empty until station announcements are enabled.
+}
+
 @Composable
 fun BrowseContent(
     station: PackageInfo?,
@@ -103,6 +112,7 @@ fun BrowseContent(
     onCategory: (CategoryChip) -> Unit,
 ) {
     SheetContent(SnSpace.s3) {
+        HomeBannerSlot(Modifier.fillMaxWidth().testTag("home.banner.slot"))
         if (categories.isNotEmpty()) {
             Row(
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = SnSpace.s4),

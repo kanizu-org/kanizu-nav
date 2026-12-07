@@ -27,6 +27,8 @@ import dev.kanizu.nav.sensors.SessionDispatcher
 import dev.kanizu.nav.sensors.TripRecorder
 import dev.kanizu.nav.sensors.TripRecording
 import dev.kanizu.nav.state.GuidancePrefsStore
+import dev.kanizu.nav.state.OnboardingCoordinator
+import dev.kanizu.nav.state.SharedPrefsOnboardingStore
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.ui.PackageEntry
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +52,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class StationViewModel(app: Application) : AndroidViewModel(app) {
     val mapHost = MapHost()
+    val onboarding = OnboardingCoordinator(SharedPrefsOnboardingStore(app))
 
     private class Loaded(
         val entry: PackageEntry,

@@ -155,6 +155,8 @@ export interface StationMeta {
   name: L10n;
   source: 'synthetic' | 'knznav';
   credits: string[];
+  schemaVersion?: string;
+  generation?: number;
   generatedAt?: string;
   sizeBytes?: number;
 }

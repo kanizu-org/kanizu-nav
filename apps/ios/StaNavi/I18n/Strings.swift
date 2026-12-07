@@ -155,6 +155,41 @@ enum Str {
     static let tripRecordingHint = L10n("デバッグ用の歩行データを記録します（個人情報は含まれません）", "Record walk data for debugging (no personal data included)", zhHant: "記錄步行資料供除錯使用（不包含個人資料）", zhHans: "记录步行数据供调试使用（不包含个人数据）", ko: "디버깅용 보행 데이터를 기록합니다 (개인 정보 미포함)")
     static let motionPermission = L10n("モーションセンサーを使用して歩数とフロア検出を行います", "Motion sensors are used for step counting and floor detection", zhHant: "使用動作感測器進行步數計算和樓層偵測", zhHans: "使用运动传感器进行步数计算和楼层检测", ko: "동작 센서를 사용하여 걸음 수 계산 및 층 감지를 수행합니다")
     static let locationPermission = L10n("屋外GPSは建物の出入口付近でのみ使用します", "Outdoor GPS is used only near building entrances", zhHant: "室外GPS僅在建築物入口附近使用", zhHans: "室外GPS仅在建筑物入口附近使用", ko: "실외 GPS는 건물 출입구 근처에서만 사용됩니다")
+    static let aboutSection = L10n("このアプリについて", "About", zhHant: "關於本應用程式", zhHans: "关于本应用", ko: "앱 정보")
+    static let howToUse = L10n("使い方", "How to Use", zhHant: "使用說明", zhHans: "使用说明", ko: "사용 방법")
+    static let termsOfUse = L10n("利用規約", "Terms of Use", zhHant: "使用條款", zhHans: "使用条款", ko: "이용약관")
+    static let privacyPolicy = L10n("プライバシーポリシー", "Privacy Policy", zhHant: "隱私權政策", zhHans: "隐私政策", ko: "개인정보 처리방침")
+    static let contactFeedback = L10n("お問い合わせ・フィードバック", "Contact & Feedback", zhHant: "聯絡與意見回饋", zhHans: "联系与反馈", ko: "문의 및 피드백")
+    static let openSourceLicences = L10n("オープンソースライセンス", "Open Source Licences", zhHant: "開放原始碼授權", zhHans: "开源许可", ko: "오픈소스 라이선스")
+    static let appVersion = L10n("アプリバージョン", "App version", zhHant: "應用程式版本", zhHans: "应用版本", ko: "앱 버전")
+    static let contentVersion = L10n("コンテンツバージョン", "Content version", zhHant: "內容版本", zhHans: "内容版本", ko: "콘텐츠 버전")
+    static let contentVersionUnloaded = L10n("未読み込み", "Not loaded", zhHant: "尚未載入", zhHans: "未加载", ko: "로드되지 않음")
+    static let machineTranslationTitle = L10n("翻訳について", "Translation notice", zhHant: "翻譯說明", zhHans: "翻译说明", ko: "번역 안내")
+    static let machineTranslationNotice = L10n("この言語の表記には機械支援による翻訳が含まれており、現在確認・見直しを進めています。", "Translations for this language are machine-assisted and currently under review.", zhHant: "此語言的介面與資訊包含機器輔助翻譯，目前正進行人工審核與修訂。", zhHans: "此语言的界面与信息包含机器辅助翻译，目前正在进行人工审核与修订。", ko: "이 언어의 번역은 기계 번역을 활용하여 제공되며 현재 검토 및 개선이 진행 중입니다.")
+    static let legalPlaceholderBadge = L10n("仮原稿（法務確認前）", "Placeholder · Pending legal review", zhHant: "暫定內容 · 尚待法務審核", zhHans: "占位内容 · 待法务审核", ko: "임시 문서 · 법무 검토 예정")
+    static let termsPlaceholderBody = L10n("本画面はオフライン確認用の利用規約プレースホルダーです。正式リリース前に法務確認済みの規約本文へ差し替えられます。\n\n1. 本アプリは駅構内などの屋内移動を支援する案内情報を提供します。実際の標識・係員の指示および周囲の安全を優先してください。\n2. 表示されるフロア情報・設備の稼働状況・所要時間は参考値であり、現場の状況と異なる場合があります。\n3. 規約の最終版・改定手続きおよび準拠法に関する条項は、公開前の法務審査にて確定されます。", "This document is an offline placeholder for the Terms of Use and is pending legal review before public release.\n\n1. This app provides indoor wayfinding guidance for reference only. Always follow physical signage, staff instructions, and prioritize personal safety.\n2. Floor layouts, facility availability, and estimated walking times are indicative and may differ from on-site conditions.\n3. Final legal terms, update procedures, and governing law clauses will replace this placeholder prior to launch.", zhHant: "本文件為離線預覽用之使用條款暫定內容，正式發布前將經法務審核並替換為正式條文。\n\n1. 本應用程式提供室內導引參考資訊，移動時請優先遵循現場標示、工作人員指示並注意周遭安全。\n2. 樓層配置、設施運作狀態與預估步行時間僅供參考，可能與現場實際情況有所差異。\n3. 正式條款、修訂程序與準據法等規定將於上線前完成法務審核後更新。", zhHans: "本文件为离线预览用的使用条款占位内容，正式发布前将经法务审核并替换为正式条文。\n\n1. 本应用提供室内导航参考信息，通行时请优先遵循现场标识、工作人员指示并注意周围安全。\n2. 楼层布局、设施运行状态与预估步行时间仅供参考，可能与现场实际情况存在差异。\n3. 正式条款、修订流程及适用法律等规定将在上线前完成法务审核后更新。", ko: "이 문서는 오프라인 확인용 이용약관 임시 본문이며, 정식 출시 전 법무 검토를 거쳐 확정본으로 교체됩니다.\n\n1. 본 앱은 실내 길안내 참고 정보를 제공합니다. 이동 시에는 항상 현장 표지판과 안내 직원의 지시 및 주변 안전을 우선해 주세요.\n2. 층별 안내, 시설 운행 상태, 예상 소요 시간은 참고용이며 실제 현장 상황과 다를 수 있습니다.\n3. 최종 약관, 개정 절차 및 준거법 조항은 출시 전 법무 검토를 통해 확정됩니다.")
+    static let privacyPlaceholderBody = L10n("本画面はオフライン確認用のプライバシーポリシープレースホルダーです。正式リリース前に法務確認済みの本文へ差し替えられます。\n\n1. 端末内処理：ルート検索・現在地推定・設定の保存は原則として端末内（オフライン）で完結します。\n2. センサー利用：歩数・気圧・位置情報センサーは屋内測位機能の補助にのみ使用され、明示的な操作なしに外部へ送信されません。\n3. データ取り扱いおよびお問い合わせ窓口の詳細は、公開前の法務審査にて確定されます。", "This document is an offline placeholder for the Privacy Policy and is pending legal review before public release.\n\n1. On-device processing: Route planning, indoor positioning, and preferences such as language and consent state are stored locally on your device.\n2. Sensor usage: Motion, barometric, and location sensors are used solely to assist indoor positioning and are not transmitted externally without explicit action.\n3. Final data-handling disclosures and privacy contact details will replace this placeholder prior to launch.", zhHant: "本文件為離線預覽用之隱私權政策暫定內容，正式發布前將經法務審核並替換為正式條文。\n\n1. 裝置端處理：路線規劃、室內定位與語言、同意狀態等偏好設定皆於裝置本機離線處理與保存。\n2. 感測器使用：動作、氣壓與定位感測器僅用於輔助室內定位，未經明確操作不會對外傳送。\n3. 正式資料處理說明與隱私聯絡資訊將於上線前完成法務審核後更新。", zhHans: "本文件为离线预览用的隐私政策占位内容，正式发布前将经法务审核并替换为正式条文。\n\n1. 设备端处理：路线规划、室内定位以及语言和同意状态等偏好设置均在设备本地离线处理和保存。\n2. 传感器使用：运动、气压和定位传感器仅用于辅助室内定位，未经明确操作不会向外传输。\n3. 正式数据处理说明及隐私联系信息将在上线前完成法务审核后更新。", ko: "이 문서는 오프라인 확인용 개인정보 처리방침 임시 본문이며, 정식 출시 전 법무 검토를 거쳐 확정본으로 교체됩니다.\n\n1. 기기 내 처리: 경로 탐색, 실내 위치 추정 및 언어·동의 설정은 기본적으로 기기 내부에서 오프라인으로 처리·저장됩니다.\n2. 센서 사용: 모션, 기압 및 위치 센서는 실내 측위 보조 목적에만 사용되며 명시적 동작 없이 외부로 전송되지 않습니다.\n3. 최종 개인정보 처리 항목 및 문의처 안내는 출시 전 법무 검토를 통해 확정됩니다.")
+    static let contactPlaceholderBody = L10n("お問い合わせ・フィードバック窓口の案内（プレースホルダー）\n\n正式リリース時には、サポートフォームおよび不具合報告窓口がこちらに表示されます。\n\n現在この画面はオフラインで動作しており、入力内容や端末情報の外部送信は行われません。ご意見・改善提案はプロジェクトのテスト担当窓口まで共有してください。", "Support & feedback information (placeholder)\n\nBefore public release, the official support channel and issue-reporting details will be listed here.\n\nThis screen works completely offline and does not transmit any personal or device data. Please share feedback through the project's designated testing channel.", zhHant: "支援與意見回饋說明（暫定內容）\n\n正式發布前，官方支援管道與問題回報方式將顯示於此處。\n\n本畫面完全離線運作，不會傳送任何個人或裝置資料。歡迎透過專案指定的測試管道提供意見與建議。", zhHans: "支持与反馈说明（占位内容）\n\n正式发布前，官方支持渠道与问题反馈方式将显示在此处。\n\n本页面完全离线运行，不会传输任何个人或设备数据。请通过项目指定的测试渠道提交您的意见与建议。", ko: "문의 및 피드백 안내 (임시 문서)\n\n정식 출시 전 공식 지원 채널 및 오류 제보 안내가 이곳에 표시됩니다.\n\n이 화면은 완전히 오프라인으로 동작하며 개인정보나 기기 정보를 외부로 전송하지 않습니다. 의견은 프로젝트의 지정된 테스트 채널로 전달해 주세요.")
+    static let licencesIntro = L10n("本アプリは以下のオープンソースソフトウェアおよびフォントを使用しています。", "This application incorporates the following open-source software and fonts.", zhHant: "本應用程式包含以下開放原始碼軟體與字型。", zhHans: "本应用包含以下开源软件与字体。", ko: "본 앱은 다음 오픈소스 소프트웨어 및 글꼴을 사용합니다.")
+    static let consentTitle = L10n("ご利用にあたって", "Before You Start", zhHant: "開始使用前", zhHans: "开始使用前", ko: "시작하기 전에")
+    static let consentBody = L10n("利用規約とプライバシーポリシーをご確認のうえ、同意してご利用を開始してください。駅構内では実際の標識と周囲の安全を優先してください。", "Please review the Terms of Use and Privacy Policy before continuing. Always follow physical station signage and prioritize safety while walking.", zhHant: "繼續前請先審閱使用條款與隱私權政策。步行時請優先遵循現場標示並注意安全。", zhHans: "继续前请先阅读使用条款与隐私政策。步行时请优先遵循现场标识并注意安全。", ko: "계속하기 전에 이용약관과 개인정보 처리방침을 확인해 주세요. 이동 시에는 항상 현장 표지판과 안전을 우선해 주세요.")
+    static let agreeAndContinue = L10n("同意して続ける", "Agree & Continue", zhHant: "同意並繼續", zhHans: "同意并继续", ko: "동의하고 계속하기")
+    static let tutorialTitle = L10n("ステナビの使い方", "How to Use Sta.Navi", zhHant: "Sta.Navi 使用指南", zhHans: "Sta.Navi 使用指南", ko: "Sta.Navi 사용 안내")
+    static let tutorialSkip = L10n("スキップ", "Skip", zhHant: "略過", zhHans: "跳过", ko: "건너뛰기")
+    static let tutorialGetStarted = L10n("はじめる", "Get Started", zhHant: "開始使用", zhHans: "开始使用", ko: "시작하기")
+    static let tutorialPlaceholderCaption = L10n("イラスト（仮）", "Placeholder illustration", zhHant: "暫定示意圖", zhHans: "占位示意图", ko: "임시 일러스트")
+    static let tutorialCard1Title = L10n("2D・3Dマップとフロア切替", "Indoor 3D/2D Map & Floors", zhHant: "室內 3D/2D 地圖與切換樓層", zhHans: "室内 3D/2D 地图与楼层切换", ko: "실내 3D/2D 지도 및 층 전환")
+    static let tutorialCard1Body = L10n("右側のフロアバーで階を切り替え、2D平面図と3D立体表示をワンタップで切り替えられます。", "Switch floors with the floor rail and toggle between a clear 2D plan and an oblique 3D view with one tap.", zhHant: "使用右側樓層列快速切換樓層，並可一鍵切換 2D 平面圖與 3D 立體檢視。", zhHans: "使用右侧楼层栏快速切换楼层，并可一键切换 2D 平面图与 3D 立体视图。", ko: "오른쪽 층 선택 바로 층을 전환하고 한 번의 탭으로 2D 평면도와 3D 입체 보기를 오갈 수 있습니다.")
+    static let tutorialCard2Title = L10n("段差なし・最短ルート検索", "Step-Free & Fastest Routing", zhHant: "無階梯與最快路線規劃", zhHans: "无台阶与最快路线规划", ko: "계단 없음 및 최단 경로 탐색")
+    static let tutorialCard2Body = L10n("最短・最速ルートに加え、エレベーター優先の段差なしルートを比べて選べます。", "Compare fastest, shortest, and elevator-based step-free routes before you start walking.", zhHant: "出發前可比較最快、最短以及優先使用電梯的無階梯路線。", zhHans: "出发前可比较最快、最短以及优先使用电梯的无台阶路线。", ko: "출발 전에 최단·최속 경로와 엘리베이터 우선 계단 없는 경로를 비교해 선택할 수 있습니다.")
+    static let tutorialCard3Title = L10n("ターンバイターン案内と階層移動", "Turn-by-Turn & Floor Transitions", zhHant: "逐向導引與跨樓層移動", zhHans: "逐向导航与跨楼层通行", ko: "턴바이턴 안내 및 층간 이동")
+    static let tutorialCard3Body = L10n("曲がり角や改札、エレベーター・エスカレーターでの階層移動を分かりやすく案内します。", "Follow clear step-by-step guidance across turns, ticket gates, elevators, and escalators.", zhHant: "清楚引導每個轉彎、驗票閘門，以及電梯與電扶梯的跨樓層移動。", zhHans: "清晰引导每个转弯、检票闸机，以及电梯与扶梯的跨楼层通行。", ko: "회전 지점, 개찰구, 엘리베이터 및 에스컬레이터 층간 이동을 단계별로 명확하게 안내합니다.")
+    static let tutorialCard4Title = L10n("現在地表示と「現在地を修正」", "Live Position & Fix My Position", zhHant: "即時定位與手動修正位置", zhHans: "实时定位与手动修正位置", ko: "실시간 위치 및 내 위치 수정")
+    static let tutorialCard4Body = L10n("屋内測位で現在地を追跡します。ずれを感じたときは「現在地を修正」から近くの目印や地図上のピンで補正できます。", "Track your location indoors and use \"Fix my position\" anytime to snap to a nearby landmark or drop a manual pin on the map.", zhHant: "在室內即時追蹤您的位置；若定位偏移，可隨時透過「修正目前位置」選擇附近地標或在地圖上手動標記。", zhHans: "在室内实时追踪您的位置；若定位偏移，可随时通过“修正当前位置”选择附近地标或在地图上手动标记。", ko: "실내에서 현재 위치를 추적하며, 위치가 어긋날 때는 언제든 '내 위치 수정'에서 가까운 랜드마크나 지도 핀으로 보정할 수 있습니다.")
+    static let developerSection = L10n("開発者", "Developer", zhHant: "開發人員", zhHans: "开发者", ko: "개발자")
+    static let developerDebugOnlyHint = L10n("デバッグビルド専用ツール（リリースビルドでは非表示）", "Debug builds only · hidden in release builds", zhHant: "僅限除錯建置 · 正式版本不顯示", zhHans: "仅限调试构建 · 正式版本不显示", ko: "디버그 빌드 전용 · 릴리스 빌드에서는 숨겨집니다")
+    static let q8UnreviewedInspector = L10n("未確認翻訳キー（Q8）", "Unreviewed translations (Q8)", zhHant: "未審核翻譯鍵值（Q8）", zhHans: "未审核翻译键值（Q8）", ko: "미검토 번역 키 (Q8)")
+    static let q8AllReviewed = L10n("この言語に未確認キーはありません", "No unreviewed keys for this language", zhHant: "此語言沒有未審核的鍵值", zhHans: "此语言没有未审核的键值", ko: "이 언어에는 미검토 키가 없습니다")
 
     static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates", zhHant: "顯示閘門內的 \(count) 個地點", zhHans: "显示闸机内的 \(count) 个地点", ko: "개찰구 안 \(count)곳 표시") }
     static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates", zhHant: "顯示閘門外的 \(count) 個地點", zhHans: "显示闸机外的 \(count) 个地点", ko: "개찰구 밖 \(count)곳 표시") }
@@ -175,6 +210,8 @@ enum Str {
     static func elevatorWaitPrompt(_ seconds: Int) -> L10n { L10n("エレベーター待ち \(seconds)秒", "Waiting for elevator (\(seconds)s)", zhHant: "等候電梯已 \(seconds) 秒", zhHans: "等候电梯已 \(seconds) 秒", ko: "엘리베이터 대기 \(seconds)초") }
     static func wrongStopBadge(_ observed: String, _ target: String) -> L10n { L10n("\(observed)（途中階）· \(target)まで乗ったまま", "This is \(observed) · stay on for \(target)", zhHant: "目前為 \(observed)（中途樓層）· 請續搭至 \(target)", zhHans: "当前为 \(observed)（中途楼层）· 请继续乘坐至 \(target)", ko: "\(observed)(중간층) · \(target)까지 계속 탑승") }
     static func arrivedOnFloor(_ floor: String) -> L10n { L10n("\(floor)に到着", "Arrived on \(floor)", zhHant: "已抵達\(floor)", zhHans: "已到达\(floor)", ko: "\(floor)에 도착") }
+    static func contentVersionFormat(_ schema: String, _ gen: Int) -> L10n { L10n("スキーマ \(schema) · 世代 \(gen)", "Schema \(schema) · Gen \(gen)", zhHant: "結構版本 \(schema) · 世代 \(gen)", zhHans: "结构版本 \(schema) · 世代 \(gen)", ko: "스키마 \(schema) · 세대 \(gen)") }
+    static func q8UnreviewedCount(_ count: Int) -> L10n { L10n("\(count) 件の未確認キー", "\(count) unreviewed keys", zhHant: "\(count) 個未審核鍵值", zhHans: "\(count) 个未审核键值", ko: "미검토 키 \(count)개") }
 
     static func resultCount(_ count: Int, _ lang: Lang) -> String {
         (count == 1 ? resultCountOne(count) : resultCountOther(count)).get(lang)
@@ -333,7 +370,50 @@ enum Str {
         ("tripRecordingHint", tripRecordingHint),
         ("motionPermission", motionPermission),
         ("locationPermission", locationPermission),
+        ("aboutSection", aboutSection),
+        ("howToUse", howToUse),
+        ("termsOfUse", termsOfUse),
+        ("privacyPolicy", privacyPolicy),
+        ("contactFeedback", contactFeedback),
+        ("openSourceLicences", openSourceLicences),
+        ("appVersion", appVersion),
+        ("contentVersion", contentVersion),
+        ("contentVersionUnloaded", contentVersionUnloaded),
+        ("machineTranslationTitle", machineTranslationTitle),
+        ("machineTranslationNotice", machineTranslationNotice),
+        ("legalPlaceholderBadge", legalPlaceholderBadge),
+        ("termsPlaceholderBody", termsPlaceholderBody),
+        ("privacyPlaceholderBody", privacyPlaceholderBody),
+        ("contactPlaceholderBody", contactPlaceholderBody),
+        ("licencesIntro", licencesIntro),
+        ("consentTitle", consentTitle),
+        ("consentBody", consentBody),
+        ("agreeAndContinue", agreeAndContinue),
+        ("tutorialTitle", tutorialTitle),
+        ("tutorialSkip", tutorialSkip),
+        ("tutorialGetStarted", tutorialGetStarted),
+        ("tutorialPlaceholderCaption", tutorialPlaceholderCaption),
+        ("tutorialCard1Title", tutorialCard1Title),
+        ("tutorialCard1Body", tutorialCard1Body),
+        ("tutorialCard2Title", tutorialCard2Title),
+        ("tutorialCard2Body", tutorialCard2Body),
+        ("tutorialCard3Title", tutorialCard3Title),
+        ("tutorialCard3Body", tutorialCard3Body),
+        ("tutorialCard4Title", tutorialCard4Title),
+        ("tutorialCard4Body", tutorialCard4Body),
+        ("developerSection", developerSection),
+        ("developerDebugOnlyHint", developerDebugOnlyHint),
+        ("q8UnreviewedInspector", q8UnreviewedInspector),
+        ("q8AllReviewed", q8AllReviewed),
     ]
+
+    /// Languages carrying machine-assisted translations under review (for About disclosure).
+    static let machineTranslatedLangs: Set<Lang> = [.zhHant, .zhHans, .ko]
+
+    /// True when `lang` carries machine-assisted UI strings requiring an About disclosure.
+    static func hasMachineTranslations(_ lang: Lang) -> Bool {
+        machineTranslatedLangs.contains(lang)
+    }
 
     #if DEBUG
     /// Q8 debug-only inventory of UI string keys carrying machine/initial-draft translations
@@ -509,6 +589,43 @@ enum Str {
         "tripRecordingHint": [.zhHant, .zhHans, .ko],
         "motionPermission": [.zhHant, .zhHans, .ko],
         "locationPermission": [.zhHant, .zhHans, .ko],
+        "aboutSection": [.zhHant, .zhHans, .ko],
+        "howToUse": [.zhHant, .zhHans, .ko],
+        "termsOfUse": [.zhHant, .zhHans, .ko],
+        "privacyPolicy": [.zhHant, .zhHans, .ko],
+        "contactFeedback": [.zhHant, .zhHans, .ko],
+        "openSourceLicences": [.zhHant, .zhHans, .ko],
+        "appVersion": [.zhHant, .zhHans, .ko],
+        "contentVersion": [.zhHant, .zhHans, .ko],
+        "contentVersionFormat": [.zhHant, .zhHans, .ko],
+        "contentVersionUnloaded": [.zhHant, .zhHans, .ko],
+        "machineTranslationTitle": [.zhHant, .zhHans, .ko],
+        "machineTranslationNotice": [.zhHant, .zhHans, .ko],
+        "legalPlaceholderBadge": [.zhHant, .zhHans, .ko],
+        "termsPlaceholderBody": [.zhHant, .zhHans, .ko],
+        "privacyPlaceholderBody": [.zhHant, .zhHans, .ko],
+        "contactPlaceholderBody": [.zhHant, .zhHans, .ko],
+        "licencesIntro": [.zhHant, .zhHans, .ko],
+        "consentTitle": [.zhHant, .zhHans, .ko],
+        "consentBody": [.zhHant, .zhHans, .ko],
+        "agreeAndContinue": [.zhHant, .zhHans, .ko],
+        "tutorialTitle": [.zhHant, .zhHans, .ko],
+        "tutorialSkip": [.zhHant, .zhHans, .ko],
+        "tutorialGetStarted": [.zhHant, .zhHans, .ko],
+        "tutorialPlaceholderCaption": [.zhHant, .zhHans, .ko],
+        "tutorialCard1Title": [.zhHant, .zhHans, .ko],
+        "tutorialCard1Body": [.zhHant, .zhHans, .ko],
+        "tutorialCard2Title": [.zhHant, .zhHans, .ko],
+        "tutorialCard2Body": [.zhHant, .zhHans, .ko],
+        "tutorialCard3Title": [.zhHant, .zhHans, .ko],
+        "tutorialCard3Body": [.zhHant, .zhHans, .ko],
+        "tutorialCard4Title": [.zhHant, .zhHans, .ko],
+        "tutorialCard4Body": [.zhHant, .zhHans, .ko],
+        "developerSection": [.zhHant, .zhHans, .ko],
+        "developerDebugOnlyHint": [.zhHant, .zhHans, .ko],
+        "q8UnreviewedInspector": [.zhHant, .zhHans, .ko],
+        "q8UnreviewedCount": [.zhHant, .zhHans, .ko],
+        "q8AllReviewed": [.zhHant, .zhHans, .ko],
         "category.restroom": [.zhHant, .zhHans, .ko],
         "category.locker": [.zhHant, .zhHans, .ko],
         "category.elevator": [.zhHant, .zhHans, .ko],

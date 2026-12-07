@@ -23,6 +23,7 @@ struct StationSheet: View {
     let store: StationStore
     @Binding var menuOpen: Bool
     @Binding var detent: PresentationDetent
+    @State private var pendingTutorial = false
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
     @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 132
@@ -59,8 +60,20 @@ struct StationSheet: View {
                     detent = .medium
                 }
             }
-            .sheet(isPresented: $menuOpen) {
-                MenuView(store: store, onClose: { menuOpen = false })
+            .sheet(isPresented: $menuOpen, onDismiss: {
+                if pendingTutorial {
+                    pendingTutorial = false
+                    store.onboarding.openTutorial()
+                }
+            }) {
+                MenuView(
+                    store: store,
+                    onClose: { menuOpen = false },
+                    onRequestTutorial: {
+                        pendingTutorial = true
+                        menuOpen = false
+                    }
+                )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
@@ -286,6 +299,14 @@ private struct BilingualTitle: View {
     }
 }
 
+/// Reserved empty banner slot at the top of the home browse sheet for future
+/// station announcements (zero height, renders nothing yet so there is no visual clutter).
+private struct HomeBannerSlot: View {
+    var body: some View {
+        EmptyView()
+    }
+}
+
 private struct BrowseContent: View {
     let station: PackageInfo?
     let here: String?
@@ -296,6 +317,7 @@ private struct BrowseContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
+            HomeBannerSlot()
             if !categories.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: SnSpace.s2) {

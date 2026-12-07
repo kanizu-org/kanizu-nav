@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, 
 import { Toaster } from 'sonner';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
 import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
+import { OnboardingModals } from './components/chrome/OnboardingModals.tsx';
 import { TopBar } from './components/chrome/TopBar.tsx';
 import { Sidebar } from './components/layout/Sidebar.tsx';
 import { FloorRail } from './components/map/FloorRail.tsx';
@@ -259,6 +260,7 @@ export function App() {
           </>
         )}
         <MenuDrawer />
+        <OnboardingModals />
         <DropOverlay />
         <Toaster
           position="top-center"

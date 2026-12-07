@@ -77,6 +77,7 @@ fun StaNaviApp(vm: StationViewModel) {
     val current by vm.current.collectAsState()
     val error by vm.error.collectAsState()
     val frame by vm.mapHost.frames.collectAsState()
+    val onboarding by vm.onboarding.state.collectAsState()
     val state = controller?.state?.collectAsState()?.value ?: UiState()
     val lang = state.lang
     val info = state.station
@@ -408,6 +409,7 @@ fun StaNaviApp(vm: StationViewModel) {
                         controller?.setLiveSensorsEnabled(enabled)
                     },
                     onTripRecordingEnabled = { controller?.setTripRecordingEnabled(it) },
+                    onOpenTutorial = { vm.onboarding.openTutorial() },
                 )
             }
 
@@ -422,6 +424,18 @@ fun StaNaviApp(vm: StationViewModel) {
                     onConfirmZone = { controller?.confirmZone(it) },
                     onTapOnMap = { controller?.startMapTeleportFromFixSheet() },
                     onClose = { controller?.closeFixSheet() },
+                )
+            }
+
+            if (!onboarding.termsAccepted) {
+                TermsConsentModal(
+                    lang = lang,
+                    onAgree = { vm.onboarding.acceptTerms() },
+                )
+            } else if (onboarding.tutorialOpen) {
+                OnboardingTutorialModal(
+                    lang = lang,
+                    onComplete = { vm.onboarding.completeTutorial() },
                 )
             }
         }
