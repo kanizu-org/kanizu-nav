@@ -22,7 +22,7 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { formatMetres } from '../../domain/format.ts';
 import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
-import { pickL10n, useT } from '../../i18n/index.ts';
+import { formatStr, pickL10n, useT } from '../../i18n/index.ts';
 import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../state/derived.ts';
 import { getRustNavState, subscribeRustNavState } from '../../state/nav.ts';
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
@@ -174,7 +174,7 @@ export function MapPickBanner() {
 
 /** Both ends of the journey, by name; `short` gives the signage-length form for the summary line. */
 function useEndpointNames() {
-  const { locale, lang } = useT();
+  const { lang } = useT();
   const station = useApp((s) => s.station);
   const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
@@ -183,9 +183,12 @@ function useEndpointNames() {
   const hasPosition = useHasPosition();
   const resolve = (ep: RouteEndpoint | null, pin: MapPinData | null): { full: string; short: string } | null => {
     if (!ep) return null;
-    if (ep === 'here') return hasPosition ? { full: HERE_NAME[locale], short: HERE_NAME[locale] } : null;
+    if (ep === 'here') {
+      const label = pickL10n(HERE_NAME, lang);
+      return hasPosition ? { full: label, short: label } : null;
+    }
     if (ep === 'map') {
-      const name = pin ? mapPinName(station, pin.levelId)[locale] : null;
+      const name = pin ? pickL10n(mapPinName(station, pin.levelId), lang) : null;
       return name ? { full: name, short: name } : null;
     }
     const poi = station.pois.find((p) => p.id === ep);
@@ -305,7 +308,7 @@ export function NavGlyphIcon({ glyph, size = 32 }: { glyph: RustNavGlyph; size?:
 }
 
 function TransitionCueStrip({ transition }: { transition: RustTransitionState }) {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const doorExit = transition.door?.exit;
   const doorHint =
     doorExit === 'rear'
@@ -320,9 +323,10 @@ function TransitionCueStrip({ transition }: { transition: RustTransitionState })
   const isWrongStop = transition.stage === 'wrong_stop';
   const stageBadge =
     isWrongStop && transition.observed_stop
-      ? locale === 'ja'
-        ? `${transition.observed_stop.short_name}（途中階）· ${transition.to.short_name}まで乗ったまま`
-        : `This is ${transition.observed_stop.short_name} · stay on for ${transition.to.short_name}`
+      ? formatStr('wrongStopBadge', lang, {
+          observed: transition.observed_stop.short_name,
+          target: transition.to.short_name,
+        })
       : `${transition.from.short_name} → ${transition.to.short_name}`;
 
   return (
@@ -358,7 +362,7 @@ function TransitionCueStrip({ transition }: { transition: RustTransitionState })
  * lookahead cue, and transition stage / stop strip / door hint.
  */
 export function NavBanner() {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
   const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
@@ -375,7 +379,7 @@ export function NavBanner() {
         : null;
     const showAnchorJa =
       Boolean(banner.anchor_ja) &&
-      locale !== 'ja' &&
+      lang !== 'ja' &&
       banner.anchor_ja !== banner.primary.text;
 
     const promptAnnouncement = (() => {
@@ -398,9 +402,10 @@ export function NavBanner() {
     })();
     const wrongStopAnnouncement =
       transition?.stage === 'wrong_stop' && transition.observed_stop
-        ? locale === 'ja'
-          ? `ここは${transition.observed_stop.short_name}、${transition.to.short_name}まで乗ったまま`
-          : `This is ${transition.observed_stop.short_name}, stay on for ${transition.to.short_name}`
+        ? formatStr('wrongStopBadge', lang, {
+            observed: transition.observed_stop.short_name,
+            target: transition.to.short_name,
+          })
         : null;
     // Dedicated polite live region: omits `countdown_m` so screen readers never chatter on distance ticks.
     const liveAnnouncement = [banner.primary.text, wrongStopAnnouncement, promptAnnouncement]

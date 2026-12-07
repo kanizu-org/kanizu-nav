@@ -12,9 +12,9 @@ val KnzJson = Json {
 }
 
 /**
- * A localized string from a package or the UI copy. Package text from the Rust core carries all five
- * UI languages already resolved (`zh-Hant`, `zh-Hans`, `ko` next to `ja` / `en`), the `ja-Hira` reading,
- * and `_generic` / `_fallback` when `ja` is not the text on a physical sign. UI copy has `ja` / `en` only.
+ * A localized string from a package or the UI copy. Package text from the Rust core and generated UI
+ * copy carry all five UI languages (`ja`, `en`, `zh-Hant`, `zh-Hans`, `ko`); package text may also
+ * carry the `ja-Hira` reading and `_generic` / `_fallback` when `ja` is not the text on a physical sign.
  */
 @Serializable
 data class L10n(
@@ -27,7 +27,7 @@ data class L10n(
     @SerialName("_generic") val generic: Boolean = false,
     @SerialName("_fallback") val fallback: List<String> = emptyList(),
 ) {
-    /** The text for [lang]: its own, else English (the chrome fallback until the full string table), else Japanese. */
+    /** The text for [lang]: its own, else English, else Japanese. */
     fun get(lang: Lang): String = when (lang) {
         Lang.Ja -> ja.ifBlank { en }
         Lang.En -> en.ifBlank { ja }
@@ -47,7 +47,7 @@ data class L10n(
     fun other(lang: Lang): String? = if (lang == Lang.Ja) get(Lang.En).takeIf { it != get(lang) } else secondaryJa(lang)
 }
 
-/** A UI language by its BCP-47 tag. [ui] is the chrome language until the five-language string table lands. */
+/** A UI language by its BCP-47 tag. [ui] is the 2-language locale for Rust `nav.*` calls until PR-F7 lands. */
 enum class Lang(val code: String, val autonym: String) {
     Ja("ja", "日本語"),
     En("en", "English"),

@@ -1,0 +1,3731 @@
+{
+  "$schema": "kanizu-nav-ui-strings-v1",
+  "languages": ["ja", "en", "zh-Hant", "zh-Hans", "ko"],
+  "strings": {
+    "appName": {
+      "targets": ["web", "android", "ios"],
+      "ja": "ステナビ",
+      "en": "Sta.Navi",
+      "zh-Hant": "Sta.Navi",
+      "zh-Hans": "Sta.Navi",
+      "ko": "Sta.Navi",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "station": {
+      "targets": ["web"],
+      "ja": "駅",
+      "en": "Station",
+      "zh-Hant": "車站",
+      "zh-Hans": "车站",
+      "ko": "역",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "searchPlaceholder": {
+      "targets": ["web", "android", "ios"],
+      "ja": "店・設備・のりばを検索",
+      "en": "Search this station",
+      "zh-Hant": "搜尋商店、設施、月台",
+      "zh-Hans": "搜索商店、设施、站台",
+      "ko": "매장·시설·승강장 검색",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "searchFrom": {
+      "targets": ["web"],
+      "ja": "出発地を検索",
+      "en": "Search a starting point",
+      "zh-Hant": "搜尋出發地",
+      "zh-Hans": "搜索出发地",
+      "ko": "출발지 검색",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "searchTo": {
+      "targets": ["web"],
+      "ja": "目的地を検索",
+      "en": "Search a destination",
+      "zh-Hant": "搜尋目的地",
+      "zh-Hans": "搜索目的地",
+      "ko": "목적지 검색",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "back": {
+      "targets": ["web", "android", "ios"],
+      "ja": "戻る",
+      "en": "Back",
+      "zh-Hant": "返回",
+      "zh-Hans": "返回",
+      "ko": "뒤로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "cancel": {
+      "targets": ["web", "android", "ios"],
+      "ja": "キャンセル",
+      "en": "Cancel",
+      "zh-Hant": "取消",
+      "zh-Hans": "取消",
+      "ko": "취소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "clear": {
+      "targets": ["web"],
+      "ja": "クリア",
+      "en": "Clear",
+      "zh-Hant": "清除",
+      "zh-Hans": "清除",
+      "ko": "지우기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "clearSearch": {
+      "targets": ["web"],
+      "ja": "検索をクリア",
+      "en": "Clear search",
+      "zh-Hant": "清除搜尋",
+      "zh-Hans": "清除搜索",
+      "ko": "검색 지우기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "close": {
+      "targets": ["web", "android", "ios"],
+      "ja": "閉じる",
+      "en": "Close",
+      "zh-Hant": "關閉",
+      "zh-Hans": "关闭",
+      "ko": "닫기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "menu": {
+      "targets": ["web", "android", "ios"],
+      "ja": "メニュー",
+      "en": "Menu",
+      "zh-Hant": "選單",
+      "zh-Hans": "菜单",
+      "ko": "메뉴",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "language": {
+      "targets": ["web", "android", "ios"],
+      "ja": "言語",
+      "en": "Language",
+      "zh-Hant": "語言",
+      "zh-Hans": "语言",
+      "ko": "언어",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "switchLang": {
+      "targets": ["web", "android", "ios"],
+      "ja": "Switch to English",
+      "en": "日本語に切り替え",
+      "zh-Hant": "切換語言",
+      "zh-Hans": "切换语言",
+      "ko": "언어 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stylePreset": {
+      "targets": ["web"],
+      "ja": "アイコン・フォント",
+      "en": "Icons & Fonts",
+      "zh-Hant": "圖示與字型",
+      "zh-Hans": "图标与字体",
+      "ko": "아이콘 및 글꼴",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "styleEvolved": {
+      "targets": ["web"],
+      "ja": "標準",
+      "en": "Evolved",
+      "zh-Hant": "標準",
+      "zh-Hans": "标准",
+      "ko": "표준",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "styleReference": {
+      "targets": ["web"],
+      "ja": "リファレンス",
+      "en": "Reference",
+      "zh-Hant": "參考樣式",
+      "zh-Hans": "参考样式",
+      "ko": "레퍼런스",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "here": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地",
+      "en": "Current location",
+      "zh-Hant": "目前位置",
+      "zh-Hans": "当前位置",
+      "ko": "현재 위치",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "hereShort": {
+      "targets": ["web"],
+      "ja": "現在地",
+      "en": "You",
+      "zh-Hant": "目前位置",
+      "zh-Hans": "当前位置",
+      "ko": "현위치",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "youAreHere": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地",
+      "en": "You are here",
+      "zh-Hant": "您在這裡",
+      "zh-Hans": "您在这里",
+      "ko": "현재 위치",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "paid": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "filterPaid", "ios": "filterPaid" },
+      "ja": "改札内",
+      "en": "Inside gates",
+      "zh-Hant": "閘門內",
+      "zh-Hans": "闸机内",
+      "ko": "개찰구 안",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "unpaid": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "filterFree", "ios": "filterFree" },
+      "ja": "改札外",
+      "en": "Outside gates",
+      "zh-Hant": "閘門外",
+      "zh-Hans": "闸机外",
+      "ko": "개찰구 밖",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "walk": {
+      "targets": ["web"],
+      "ja": "徒歩",
+      "en": "Walk",
+      "zh-Hant": "步行",
+      "zh-Hans": "步行",
+      "ko": "도보",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "min": {
+      "targets": ["web", "android", "ios"],
+      "ja": "分",
+      "en": "min",
+      "zh-Hant": "分鐘",
+      "zh-Hans": "分钟",
+      "ko": "분",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "lessThanMin": {
+      "targets": ["web", "android", "ios"],
+      "ja": "1分未満",
+      "en": "< 1 min",
+      "zh-Hant": "未滿 1 分鐘",
+      "zh-Hans": "不足 1 分钟",
+      "ko": "1분 미만",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "metres": {
+      "targets": ["web"],
+      "ja": "m",
+      "en": "m",
+      "zh-Hant": "m",
+      "zh-Hans": "m",
+      "ko": "m",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floor": {
+      "targets": ["web", "android", "ios"],
+      "ja": "フロア",
+      "en": "Floor",
+      "zh-Hant": "樓層",
+      "zh-Hans": "楼层",
+      "ko": "층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floors": {
+      "targets": ["web", "android", "ios"],
+      "ja": "フロア切り替え",
+      "en": "Floor switcher",
+      "zh-Hant": "切換樓層",
+      "zh-Hans": "切换楼层",
+      "ko": "층 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "onThisFloor": {
+      "targets": ["web"],
+      "ja": "この階",
+      "en": "This floor",
+      "zh-Hant": "此樓層",
+      "zh-Hans": "本楼层",
+      "ko": "현재 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "allFloors": {
+      "targets": ["web", "android", "ios"],
+      "ja": "全フロア",
+      "en": "All floors",
+      "zh-Hant": "所有樓層",
+      "zh-Hans": "全部楼层",
+      "ko": "전체 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "platforms": {
+      "targets": ["web"],
+      "ja": "のりば",
+      "en": "Platforms",
+      "zh-Hant": "月台",
+      "zh-Hans": "站台",
+      "ko": "승강장",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "nearby": {
+      "targets": ["web"],
+      "ja": "いちばん近い",
+      "en": "Nearest to you",
+      "zh-Hant": "距離最近",
+      "zh-Hans": "离您最近",
+      "ko": "가장 가까운 곳",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "nearbyNoGps": {
+      "targets": ["web"],
+      "ja": "よく使う設備",
+      "en": "Common facilities",
+      "zh-Hant": "常用設施",
+      "zh-Hans": "常用设施",
+      "ko": "자주 찾는 시설",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mySpots": {
+      "targets": ["web"],
+      "ja": "マイスポット",
+      "en": "My Spots",
+      "zh-Hant": "我的收藏",
+      "zh-Hans": "我的收藏",
+      "ko": "내 장소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mySpotsEmpty": {
+      "targets": ["web"],
+      "ja": "☆ をタップすると、よく使う場所をここに保存できます。",
+      "en": "Tap ☆ on any place to keep it here.",
+      "zh-Hant": "點按任一地點的 ☆，即可收藏常用地點。",
+      "zh-Hans": "点击任意地点的 ☆，即可将常用地点收藏在这里。",
+      "ko": "장소에서 ☆를 누르면 자주 가는 곳을 여기에 저장할 수 있습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "facilityStatus": {
+      "targets": ["web"],
+      "ja": "設備の運転状況",
+      "en": "Facility status",
+      "zh-Hant": "設施運作狀態",
+      "zh-Hans": "设施运行状态",
+      "ko": "시설 운행 상태",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "allElevatorsOk": {
+      "targets": ["web"],
+      "ja": "エレベーターはすべて運転中",
+      "en": "All elevators in service",
+      "zh-Hant": "所有電梯正常運作中",
+      "zh-Hans": "所有电梯正常运行中",
+      "ko": "모든 엘리베이터 정상 운행 중",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "evStatusOk": {
+      "targets": ["web"],
+      "ja": "EV稼働",
+      "en": "EV OK",
+      "zh-Hant": "電梯正常",
+      "zh-Hans": "电梯正常",
+      "ko": "EV 정상",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "evStatusOut": {
+      "targets": ["web"],
+      "ja": "EV休止",
+      "en": "EV out",
+      "zh-Hant": "電梯停用",
+      "zh-Hans": "电梯停运",
+      "ko": "EV 중단",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "inService": {
+      "targets": ["web"],
+      "ja": "運転中",
+      "en": "In service",
+      "zh-Hant": "正常運作",
+      "zh-Hans": "正常运行",
+      "ko": "운행 중",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "outOfService": {
+      "targets": ["web"],
+      "ja": "運転休止",
+      "en": "Out of service",
+      "zh-Hant": "暫停服務",
+      "zh-Hans": "暂停服务",
+      "ko": "운행 중단",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "serves": {
+      "targets": ["web"],
+      "ja": "停止階",
+      "en": "Serves",
+      "zh-Hant": "停靠樓層",
+      "zh-Hans": "停靠楼层",
+      "ko": "정차 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "track": {
+      "targets": ["web"],
+      "ja": "番線",
+      "en": "Track",
+      "zh-Hant": "月台",
+      "zh-Hans": "站台",
+      "ko": "번선",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "tracks": {
+      "targets": ["web"],
+      "ja": "番線",
+      "en": "Tracks",
+      "zh-Hant": "月台",
+      "zh-Hans": "站台",
+      "ko": "승강장",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "categories": {
+      "targets": ["web"],
+      "ja": "カテゴリ",
+      "en": "Categories",
+      "zh-Hant": "分類",
+      "zh-Hans": "分类",
+      "ko": "카테고리",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "facilities": {
+      "targets": ["web"],
+      "ja": "設備",
+      "en": "Facilities",
+      "zh-Hant": "設施",
+      "zh-Hans": "设施",
+      "ko": "시설",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "eatAndShop": {
+      "targets": ["web"],
+      "ja": "食べる・買う",
+      "en": "Eat & shop",
+      "zh-Hant": "餐飲與購物",
+      "zh-Hans": "餐饮与购物",
+      "ko": "식사·쇼핑",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "getAround": {
+      "targets": ["web"],
+      "ja": "のりば・出口",
+      "en": "Platforms & exits",
+      "zh-Hant": "月台與出口",
+      "zh-Hans": "站台与出口",
+      "ko": "승강장·출구",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noResults": {
+      "targets": ["web", "android", "ios"],
+      "ja": "見つかりませんでした",
+      "en": "Nothing found",
+      "zh-Hant": "找不到相關結果",
+      "zh-Hans": "未找到相关结果",
+      "ko": "검색 결과가 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noResultsHint": {
+      "targets": ["web", "android", "ios"],
+      "ja": "ひらがな・英語でも検索できます。「といれ」「locker」「かいさつ」など。",
+      "en": "Try another word — kana and English both work: \"toilet\", \"locker\", \"といれ\".",
+      "zh-Hant": "試試其他關鍵字，支援中文、英文與日文假名，例如「廁所」、「電梯」、「toilet」。",
+      "zh-Hans": "试试其他关键词，支持中文、英文和日文假名，例如“洗手间”、“电梯”、“toilet”。",
+      "ko": "다른 검색어를 입력해 보세요. 한국어, 영어, 일본어 모두 지원합니다 (예: 화장실, 엘리베이터, toilet).",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noMatchFilters": {
+      "targets": ["web"],
+      "ja": "条件に合う場所がありません",
+      "en": "No places match these filters",
+      "zh-Hant": "沒有符合篩選條件的地點",
+      "zh-Hans": "没有符合筛选条件的地点",
+      "ko": "조건에 맞는 장소가 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noMatchFiltersNative": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "noMatchFilters", "ios": "noMatchFilters" },
+      "ja": "条件に合う施設がありません",
+      "en": "No places match these filters",
+      "zh-Hant": "沒有符合篩選條件的設施",
+      "zh-Hans": "没有符合筛选条件的设施",
+      "ko": "조건에 맞는 시설이 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "resetFilters": {
+      "targets": ["web"],
+      "ja": "絞り込みを解除",
+      "en": "Clear filters",
+      "zh-Hant": "清除篩選",
+      "zh-Hans": "清除筛选",
+      "ko": "필터 해제",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "resetFiltersNative": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "resetFilters", "ios": "resetFilters" },
+      "ja": "条件をリセット",
+      "en": "Reset filters",
+      "zh-Hant": "重設篩選條件",
+      "zh-Hans": "重置筛选条件",
+      "ko": "필터 초기화",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "nearestPick": {
+      "targets": ["web"],
+      "ja": "いちばん近い",
+      "en": "Nearest",
+      "zh-Hant": "最近",
+      "zh-Hans": "最近",
+      "ko": "가장 가까움",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "nearestNow": {
+      "targets": ["web"],
+      "ja": "いま近くにある",
+      "en": "Nearest now",
+      "zh-Hant": "附近最近",
+      "zh-Hans": "附近最近",
+      "ko": "지금 가장 가까운 곳",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sameSideOfGates": {
+      "targets": ["web", "android", "ios"],
+      "ja": "改札を出ずに行けます",
+      "en": "Same side of the gates",
+      "zh-Hant": "免出驗票閘門即可抵達",
+      "zh-Hans": "无需经过检票闸机",
+      "ko": "개찰구를 통과하지 않고 이동 가능",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "throughGate": {
+      "targets": ["web"],
+      "ja": "改札を通過",
+      "en": "Through",
+      "zh-Hant": "需經閘門",
+      "zh-Hans": "需经闸机",
+      "ko": "개찰구 통과",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showInsideGates": {
+      "targets": ["web"],
+      "ja": "改札内を表示",
+      "en": "Show inside the gates",
+      "zh-Hant": "顯示閘門內地點",
+      "zh-Hans": "显示闸机内地点",
+      "ko": "개찰구 안 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showOutsideGates": {
+      "targets": ["web"],
+      "ja": "改札外を表示",
+      "en": "Show outside the gates",
+      "zh-Hant": "顯示閘門外地點",
+      "zh-Hans": "显示闸机外地点",
+      "ko": "개찰구 밖 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showOtherFloors": {
+      "targets": ["web"],
+      "ja": "ほかの階を表示",
+      "en": "Show other floors",
+      "zh-Hant": "顯示其他樓層",
+      "zh-Hans": "显示其他楼层",
+      "ko": "다른 층 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showInsideGatesCount": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "showInsideGates", "ios": "showInsideGates" },
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "改札内の{count}件を表示",
+      "en": "Show {count} inside the gates",
+      "zh-Hant": "顯示閘門內的 {count} 個地點",
+      "zh-Hans": "显示闸机内的 {count} 个地点",
+      "ko": "개찰구 안 {count}곳 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showOutsideGatesCount": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "showOutsideGates", "ios": "showOutsideGates" },
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "改札外の{count}件を表示",
+      "en": "Show {count} outside the gates",
+      "zh-Hant": "顯示閘門外的 {count} 個地點",
+      "zh-Hans": "显示闸机外的 {count} 个地点",
+      "ko": "개찰구 밖 {count}곳 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showOtherFloorsCount": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "showOtherFloors", "ios": "showOtherFloors" },
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "ほかの階の{count}件を表示",
+      "en": "Show {count} on other floors",
+      "zh-Hant": "顯示其他樓層的 {count} 個地點",
+      "zh-Hans": "显示其他楼层的 {count} 个地点",
+      "ko": "다른 층 {count}곳 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noneHere": {
+      "targets": ["web"],
+      "ja": "ここには0件",
+      "en": "0 here",
+      "zh-Hant": "此處 0 筆",
+      "zh-Hans": "此处 0 条",
+      "ko": "이곳에 0건",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stepFreeBlockedTitle": {
+      "targets": ["web"],
+      "ja": "故障中の設備があり、段差なしで行ける場所がありません",
+      "en": "An outage blocks every step-free way there",
+      "zh-Hant": "因設備暫停服務，目前沒有無階梯路線可前往",
+      "zh-Hans": "因设施暂停服务，目前没有无台阶路线可前往",
+      "ko": "시설 운행 중단으로 계단 없이 이동할 수 있는 경로가 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sortNear": {
+      "targets": ["web"],
+      "ja": "近い順",
+      "en": "Nearest",
+      "zh-Hant": "距離最近",
+      "zh-Hans": "距离最近",
+      "ko": "가까운 순",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sortName": {
+      "targets": ["web"],
+      "ja": "名前順",
+      "en": "Name",
+      "zh-Hant": "名稱排序",
+      "zh-Hans": "名称排序",
+      "ko": "이름 순",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sortVacancy": {
+      "targets": ["web"],
+      "ja": "空きが多い順",
+      "en": "Most free",
+      "zh-Hant": "空位最多",
+      "zh-Hans": "空位最多",
+      "ko": "빈칸 많은 순",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sort": {
+      "targets": ["web"],
+      "ja": "並べ替え",
+      "en": "Sort",
+      "zh-Hant": "排序",
+      "zh-Hans": "排序",
+      "ko": "정렬",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filterOpen": {
+      "targets": ["web"],
+      "ja": "営業中",
+      "en": "Open now",
+      "zh-Hant": "營業中",
+      "zh-Hans": "营业中",
+      "ko": "영업 중",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filterVacant": {
+      "targets": ["web"],
+      "ja": "空きあり",
+      "en": "Has space",
+      "zh-Hant": "尚有空位",
+      "zh-Hans": "有空位",
+      "ko": "빈칸 있음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filterAccessible": {
+      "targets": ["web"],
+      "ja": "車いす対応",
+      "en": "Accessible",
+      "zh-Hant": "無障礙",
+      "zh-Hans": "无障碍",
+      "ko": "휠체어 이용 가능",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filterAccessibleNative": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "filterAccessible", "ios": "filterAccessible" },
+      "ja": "多目的",
+      "en": "Accessible",
+      "zh-Hant": "無障礙",
+      "zh-Hans": "无障碍",
+      "ko": "배리어프리",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filterReservable": {
+      "targets": ["web"],
+      "ja": "予約可",
+      "en": "Reservable",
+      "zh-Hant": "可預約",
+      "zh-Hans": "可预约",
+      "ko": "예약 가능",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "suggested": {
+      "targets": ["web"],
+      "ja": "よく探される場所",
+      "en": "Popular right now",
+      "zh-Hant": "熱門搜尋地點",
+      "zh-Hans": "热门搜索地点",
+      "ko": "많이 찾는 장소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "recent": {
+      "targets": ["web"],
+      "ja": "最近の検索",
+      "en": "Recent",
+      "zh-Hant": "最近搜尋",
+      "zh-Hans": "最近搜索",
+      "ko": "최근 검색",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickOnMap": {
+      "targets": ["web"],
+      "ja": "マップから場所を選ぶ",
+      "en": "Pick on map",
+      "zh-Hant": "從地圖上選擇地點",
+      "zh-Hans": "从地图上选择地点",
+      "ko": "지도에서 위치 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickOnMapNative": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "pickOnMap", "ios": "pickOnMap" },
+      "ja": "地図上で選択",
+      "en": "Pick on map",
+      "zh-Hant": "在地圖上選擇",
+      "zh-Hans": "在地图上选择",
+      "ko": "지도에서 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickOriginPrompt": {
+      "targets": ["web"],
+      "ja": "マップ上の施設または通路をタップして出発地を設定",
+      "en": "Tap a facility or spot on the map to set origin",
+      "zh-Hant": "點按地圖上的設施或通道以設定出發地",
+      "zh-Hans": "点击地图上的设施或通道以设置出发地",
+      "ko": "지도에서 시설이나 통로를 눌러 출발지를 설정하세요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickDestPrompt": {
+      "targets": ["web"],
+      "ja": "マップ上の施設または通路をタップして目的地を設定",
+      "en": "Tap a facility or spot on the map to set destination",
+      "zh-Hant": "點按地圖上的設施或通道以設定目的地",
+      "zh-Hans": "点击地图上的设施或通道以设置目的地",
+      "ko": "지도에서 시설이나 통로를 눌러 목적지를 설정하세요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mapPoint": {
+      "targets": ["web"],
+      "ja": "マップで選択した地点",
+      "en": "Pinned map spot",
+      "zh-Hant": "地圖標記地點",
+      "zh-Hans": "地图标记地点",
+      "ko": "지도에서 선택한 지점",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "originSetToast": {
+      "targets": ["web"],
+      "ja": "出発地を設定しました",
+      "en": "Origin updated",
+      "zh-Hant": "已更新出發地",
+      "zh-Hans": "已更新出发地",
+      "ko": "출발지가 설정되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "destSetToast": {
+      "targets": ["web"],
+      "ja": "目的地を設定しました",
+      "en": "Destination updated",
+      "zh-Hant": "已更新目的地",
+      "zh-Hans": "已更新目的地",
+      "ko": "목적지가 설정되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "rename": {
+      "targets": ["web"],
+      "ja": "名前を変更",
+      "en": "Rename",
+      "zh-Hant": "重新命名",
+      "zh-Hans": "重命名",
+      "ko": "이름 변경",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "renamePlaceholder": {
+      "targets": ["web"],
+      "ja": "別名を入力（例：待ち合わせ場所）",
+      "en": "Custom label (e.g. Meeting spot)",
+      "zh-Hant": "輸入自訂名稱（例如：會合地點）",
+      "zh-Hans": "输入自定义名称（例如：会合地点）",
+      "ko": "별칭 입력 (예: 만나는 장소)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "remove": {
+      "targets": ["web"],
+      "ja": "削除",
+      "en": "Remove",
+      "zh-Hant": "移除",
+      "zh-Hans": "删除",
+      "ko": "삭제",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "undo": {
+      "targets": ["web"],
+      "ja": "元に戻す",
+      "en": "Undo",
+      "zh-Hant": "復原",
+      "zh-Hans": "撤销",
+      "ko": "실행 취소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "moreActions": {
+      "targets": ["web"],
+      "ja": "その他の操作",
+      "en": "More actions",
+      "zh-Hant": "更多操作",
+      "zh-Hans": "更多操作",
+      "ko": "더 보기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "renamedToast": {
+      "targets": ["web"],
+      "ja": "マイスポットの名前を更新しました",
+      "en": "Spot label updated",
+      "zh-Hant": "已更新收藏名稱",
+      "zh-Hans": "已更新收藏名称",
+      "ko": "내 장소 이름이 변경되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "done": {
+      "targets": ["web", "android", "ios"],
+      "ja": "完了",
+      "en": "Done",
+      "zh-Hant": "完成",
+      "zh-Hans": "完成",
+      "ko": "완료",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "openExternalMap": {
+      "targets": ["web"],
+      "ja": "外部地図アプリで開く",
+      "en": "Open in external maps",
+      "zh-Hant": "在外部地圖應用程式開啟",
+      "zh-Hans": "在外部地图应用中打开",
+      "ko": "외부 지도 앱으로 열기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "outsideStationNote": {
+      "targets": ["web"],
+      "ja": "駅構外エリア・周辺案内",
+      "en": "Outside station area",
+      "zh-Hant": "車站站外區域與周邊導覽",
+      "zh-Hans": "车站站外区域与周边导览",
+      "ko": "역 외부 구역·주변 안내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "externalMapToast": {
+      "targets": ["web"],
+      "ja": "外部地図アプリへ引き継ぎます（合成座標・デモ）",
+      "en": "Handing off to external maps app (synthetic coords · demo)",
+      "zh-Hant": "即將切換至外部地圖應用程式（模擬座標・示範）",
+      "zh-Hans": "即将切换至外部地图应用（模拟坐标·演示）",
+      "ko": "외부 지도 앱으로 연결합니다 (가상 좌표 · 데모)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "route": {
+      "targets": ["web", "android", "ios"],
+      "ja": "経路",
+      "en": "Route",
+      "zh-Hant": "路線",
+      "zh-Hans": "路线",
+      "ko": "경로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "routeAction": {
+      "targets": ["web"],
+      "ja": "案内",
+      "en": "Route",
+      "zh-Hant": "導覽",
+      "zh-Hans": "导航",
+      "ko": "안내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "go": {
+      "targets": ["android", "ios"],
+      "ja": "案内",
+      "en": "Go",
+      "zh-Hant": "前往",
+      "zh-Hans": "前往",
+      "ko": "안내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "goHere": {
+      "targets": ["web", "android", "ios"],
+      "ja": "ここへ行く",
+      "en": "Directions",
+      "zh-Hant": "路線導引",
+      "zh-Hans": "路线导航",
+      "ko": "길찾기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "routeHere": {
+      "targets": ["web"],
+      "ja": "ここへ行く",
+      "en": "Route here",
+      "zh-Hant": "前往此處",
+      "zh-Hans": "前往此处",
+      "ko": "여기로 안내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stepFreeRoute": {
+      "targets": ["web"],
+      "ja": "段差なしルート",
+      "en": "Step-free",
+      "zh-Hant": "無階梯路線",
+      "zh-Hans": "无台阶路线",
+      "ko": "계단 없는 경로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "startHere": {
+      "targets": ["web", "android", "ios"],
+      "ja": "ここから出発",
+      "en": "Start from here",
+      "zh-Hant": "從這裡出發",
+      "zh-Hans": "从这里出发",
+      "ko": "여기서 출발",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "building": {
+      "targets": ["web"],
+      "ja": "エリア",
+      "en": "Area",
+      "zh-Hant": "區域",
+      "zh-Hans": "区域",
+      "ko": "구역",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "features": {
+      "targets": ["web"],
+      "ja": "特徴・サービス",
+      "en": "Features",
+      "zh-Hant": "特色與服務",
+      "zh-Hans": "特色与服务",
+      "ko": "특징 및 서비스",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "save": {
+      "targets": ["web"],
+      "ja": "保存",
+      "en": "Save",
+      "zh-Hant": "收藏",
+      "zh-Hans": "收藏",
+      "ko": "저장",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "saved": {
+      "targets": ["web"],
+      "ja": "保存済み",
+      "en": "Saved",
+      "zh-Hant": "已收藏",
+      "zh-Hans": "已收藏",
+      "ko": "저장됨",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "savedToast": {
+      "targets": ["web"],
+      "ja": "マイスポットに保存しました",
+      "en": "Saved to My Spots",
+      "zh-Hant": "已加入我的收藏",
+      "zh-Hans": "已加入我的收藏",
+      "ko": "내 장소에 저장되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "removedToast": {
+      "targets": ["web"],
+      "ja": "マイスポットから削除しました",
+      "en": "Removed from My Spots",
+      "zh-Hant": "已從我的收藏移除",
+      "zh-Hans": "已从我的收藏移除",
+      "ko": "내 장소에서 삭제되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "share": {
+      "targets": ["web"],
+      "ja": "共有",
+      "en": "Share",
+      "zh-Hant": "分享",
+      "zh-Hans": "分享",
+      "ko": "공유",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "shareCopied": {
+      "targets": ["web"],
+      "ja": "リンクをコピーしました",
+      "en": "Link copied",
+      "zh-Hant": "已複製連結",
+      "zh-Hans": "已复制链接",
+      "ko": "링크가 복사되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "hours": {
+      "targets": ["web"],
+      "ja": "営業時間",
+      "en": "Hours",
+      "zh-Hant": "營業時間",
+      "zh-Hans": "营业时间",
+      "ko": "영업시간",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "openNow": {
+      "targets": ["web"],
+      "ja": "営業中",
+      "en": "Open",
+      "zh-Hant": "營業中",
+      "zh-Hans": "营业中",
+      "ko": "영업 중",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "closedNow": {
+      "targets": ["web"],
+      "ja": "営業時間外",
+      "en": "Closed",
+      "zh-Hant": "非營業時間",
+      "zh-Hans": "非营业时间",
+      "ko": "영업 종료",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "opensAt": {
+      "targets": ["web"],
+      "ja": "開店",
+      "en": "Opens",
+      "zh-Hant": "開始營業",
+      "zh-Hans": "开始营业",
+      "ko": "오픈",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "until": {
+      "targets": ["web"],
+      "ja": "まで",
+      "en": "until",
+      "zh-Hant": "至",
+      "zh-Hans": "至",
+      "ko": "까지",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "firstToLast": {
+      "targets": ["web"],
+      "ja": "始発〜終電",
+      "en": "First to last train",
+      "zh-Hant": "首班車至末班車",
+      "zh-Hans": "首班车至末班车",
+      "ko": "첫차~막차",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "alwaysOpen": {
+      "targets": ["web"],
+      "ja": "始発〜終電 利用可",
+      "en": "Open first to last train",
+      "zh-Hant": "首班車至末班車開放",
+      "zh-Hans": "首班车至末班车开放",
+      "ko": "첫차~막차 이용 가능",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "about": {
+      "targets": ["web"],
+      "ja": "紹介",
+      "en": "About",
+      "zh-Hant": "簡介",
+      "zh-Hans": "简介",
+      "ko": "소개",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "seats": {
+      "targets": ["web"],
+      "ja": "席",
+      "en": "seats",
+      "zh-Hant": "席",
+      "zh-Hans": "座",
+      "ko": "석",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "crowd": {
+      "targets": ["web"],
+      "ja": "混雑状況",
+      "en": "Crowding",
+      "zh-Hant": "擁擠程度",
+      "zh-Hans": "拥挤程度",
+      "ko": "혼잡도",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "crowdUpdated": {
+      "targets": ["web"],
+      "ja": "約2分前に更新",
+      "en": "Updated ~2 min ago",
+      "zh-Hant": "約 2 分鐘前更新",
+      "zh-Hans": "约 2 分钟前更新",
+      "ko": "약 2분 전 업데이트",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "vacancy": {
+      "targets": ["web"],
+      "ja": "空き状況",
+      "en": "Availability",
+      "zh-Hant": "空位狀態",
+      "zh-Hans": "空位状态",
+      "ko": "이용 가능 현황",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "free": {
+      "targets": ["web"],
+      "ja": "空き",
+      "en": "free",
+      "zh-Hant": "空位",
+      "zh-Hans": "空位",
+      "ko": "빈칸",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "full": {
+      "targets": ["web"],
+      "ja": "満杯",
+      "en": "Full",
+      "zh-Hant": "已滿",
+      "zh-Hans": "已满",
+      "ko": "만실",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "unknown": {
+      "targets": ["web"],
+      "ja": "不明",
+      "en": "Unknown",
+      "zh-Hant": "未知",
+      "zh-Hans": "未知",
+      "ko": "확인 불가",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "lockerSizes": {
+      "targets": ["web"],
+      "ja": "サイズ別の空き",
+      "en": "Space by size",
+      "zh-Hant": "各尺寸空位",
+      "zh-Hans": "各尺寸空位",
+      "ko": "크기별 빈칸",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "lockerStatusAvailable": {
+      "targets": ["web"],
+      "ja": "空きあり",
+      "en": "Available",
+      "zh-Hant": "有空位",
+      "zh-Hans": "有空位",
+      "ko": "빈칸 있음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "lockerStatusFew": {
+      "targets": ["web"],
+      "ja": "残りわずか",
+      "en": "Few left",
+      "zh-Hant": "所剩無幾",
+      "zh-Hans": "剩余不多",
+      "ko": "잔여 소량",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "lockerStatusFull": {
+      "targets": ["web"],
+      "ja": "満車",
+      "en": "Full",
+      "zh-Hant": "已滿",
+      "zh-Hans": "已满",
+      "ko": "가득 참",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "lockerStatusUnknown": {
+      "targets": ["web"],
+      "ja": "空き不明",
+      "en": "Unknown",
+      "zh-Hant": "狀態未知",
+      "zh-Hans": "状态未知",
+      "ko": "빈칸 확인 불가",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "markOk": {
+      "targets": ["web"],
+      "ja": "空きあり",
+      "en": "Space available",
+      "zh-Hant": "尚有空位",
+      "zh-Hans": "有空位",
+      "ko": "빈칸 있음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "markFew": {
+      "targets": ["web"],
+      "ja": "残りわずか",
+      "en": "Few left",
+      "zh-Hant": "所剩無幾",
+      "zh-Hans": "剩余不多",
+      "ko": "잔여 소량",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "markFull": {
+      "targets": ["web"],
+      "ja": "満杯",
+      "en": "Full",
+      "zh-Hant": "已滿",
+      "zh-Hans": "已满",
+      "ko": "가득 참",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "markUnknown": {
+      "targets": ["web"],
+      "ja": "不明",
+      "en": "Unknown",
+      "zh-Hant": "未知",
+      "zh-Hans": "未知",
+      "ko": "확인 불가",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenities": {
+      "targets": ["web"],
+      "ja": "設備",
+      "en": "Facilities",
+      "zh-Hant": "附屬設施",
+      "zh-Hans": "附属设施",
+      "ko": "편의 시설",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenMen": {
+      "targets": ["web"],
+      "ja": "男性",
+      "en": "Men",
+      "zh-Hant": "男廁",
+      "zh-Hans": "男洗手间",
+      "ko": "남성",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenWomen": {
+      "targets": ["web"],
+      "ja": "女性",
+      "en": "Women",
+      "zh-Hant": "女廁",
+      "zh-Hans": "女洗手间",
+      "ko": "여성",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenAccessible": {
+      "targets": ["web"],
+      "ja": "バリアフリー",
+      "en": "Barrier-free",
+      "zh-Hant": "無障礙",
+      "zh-Hans": "无障碍",
+      "ko": "배리어프리",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenDiaper": {
+      "targets": ["web"],
+      "ja": "おむつ替え",
+      "en": "Diaper change",
+      "zh-Hant": "尿布台",
+      "zh-Hans": "母婴护理台",
+      "ko": "기저귀 교환대",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenOstomate": {
+      "targets": ["web"],
+      "ja": "オストメイト",
+      "en": "Ostomate",
+      "zh-Hant": "人工肛門洗滌設備",
+      "zh-Hans": "造口清洗设施",
+      "ko": "장루 세척 시설",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenYes": {
+      "targets": ["web"],
+      "ja": "あり",
+      "en": "available",
+      "zh-Hant": "有",
+      "zh-Hans": "有",
+      "ko": "있음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "amenNo": {
+      "targets": ["web"],
+      "ja": "なし",
+      "en": "not available",
+      "zh-Hant": "無",
+      "zh-Hans": "无",
+      "ko": "없음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "staffedCounter": {
+      "targets": ["web"],
+      "ja": "有人カウンター",
+      "en": "Staffed counter",
+      "zh-Hant": "人工寄物櫃檯",
+      "zh-Hans": "人工寄存柜台",
+      "ko": "유인 보관소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "counterFee": {
+      "targets": ["web"],
+      "ja": "料金",
+      "en": "Fee",
+      "zh-Hant": "費用",
+      "zh-Hans": "费用",
+      "ko": "요금",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reserve": {
+      "targets": ["web"],
+      "ja": "予約",
+      "en": "Reserve",
+      "zh-Hant": "預約",
+      "zh-Hans": "预约",
+      "ko": "예약",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reserved": {
+      "targets": ["web"],
+      "ja": "予約済み",
+      "en": "Reserved",
+      "zh-Hant": "已預約",
+      "zh-Hans": "已预约",
+      "ko": "예약됨",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "cancelReserve": {
+      "targets": ["web"],
+      "ja": "取消",
+      "en": "Cancel",
+      "zh-Hant": "取消",
+      "zh-Hans": "取消",
+      "ko": "취소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reservedToast": {
+      "targets": ["web"],
+      "ja": "を30分間お取り置きしました",
+      "en": " held for 30 minutes",
+      "zh-Hant": " 已為您保留 30 分鐘",
+      "zh-Hans": " 已为您保留 30 分钟",
+      "ko": " 30분간 예약되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reserveCancelled": {
+      "targets": ["web"],
+      "ja": "予約を取り消しました",
+      "en": "Reservation cancelled",
+      "zh-Hant": "已取消預約",
+      "zh-Hans": "已取消预约",
+      "ko": "예약이 취소되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "notReservable": {
+      "targets": ["web"],
+      "ja": "このロッカーは予約できません",
+      "en": "This bank cannot be reserved",
+      "zh-Hant": "此區寄物櫃無法預約",
+      "zh-Hans": "此区寄存柜无法预约",
+      "ko": "이 물품보관함은 예약할 수 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reservableNote": {
+      "targets": ["web"],
+      "ja": "予約すると30分間お取り置きします（デモ）",
+      "en": "Reserving holds a locker for 30 minutes (demo)",
+      "zh-Hant": "預約後將為您保留 30 分鐘（示範）",
+      "zh-Hans": "预约后将为您保留 30 分钟（演示）",
+      "ko": "예약 시 물품보관함을 30분간 보관해 드립니다 (데모)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "payment": {
+      "targets": ["web"],
+      "ja": "支払い",
+      "en": "Payment",
+      "zh-Hant": "付款方式",
+      "zh-Hans": "支付方式",
+      "ko": "결제",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "paymentMethods": {
+      "targets": ["web"],
+      "ja": "対応決済",
+      "en": "Payment methods",
+      "zh-Hant": "支援付款方式",
+      "zh-Hans": "支持支付方式",
+      "ko": "지원 결제 수단",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "size": {
+      "targets": ["web"],
+      "ja": "サイズ",
+      "en": "Size",
+      "zh-Hant": "尺寸",
+      "zh-Hans": "尺寸",
+      "ko": "크기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "icOnly": {
+      "targets": ["web"],
+      "ja": "IC専用",
+      "en": "IC only",
+      "zh-Hant": "僅限交通卡",
+      "zh-Hans": "仅限交通卡",
+      "ko": "교통카드 전용",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "icOnlyNote": {
+      "targets": ["web"],
+      "ja": "ICカード専用の改札です。きっぷ・現金精算は中央改札をご利用ください。",
+      "en": "IC cards only. For paper tickets or fare adjustment, use the Central Gate.",
+      "zh-Hant": "此為交通 IC 卡專用驗票閘門。持紙本車票或需補票請改由中央驗票閘門通行。",
+      "zh-Hans": "此为交通 IC 卡专用检票闸机。持纸质车票或需补票请使用中央检票闸机。",
+      "ko": "교통카드 전용 개찰구입니다. 종이 승차권 및 요금 정산은 중앙 개찰구를 이용해 주세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "wideAisle": {
+      "targets": ["web"],
+      "ja": "幅の広い通路あり（車いす・ベビーカー）",
+      "en": "Wide aisle for wheelchairs and strollers",
+      "zh-Hant": "設有寬通道（輪椅與嬰兒車適用）",
+      "zh-Hans": "设有宽通道（轮椅与婴儿车适用）",
+      "ko": "넓은 통로 있음 (휠체어·유모차 이용 가능)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stepFreeAccess": {
+      "targets": ["web", "android", "ios"],
+      "ja": "段差なしで行けます",
+      "en": "Step-free access",
+      "zh-Hant": "可無階梯抵達",
+      "zh-Hans": "可无台阶到达",
+      "ko": "계단 없이 이동 가능",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "line": {
+      "targets": ["web"],
+      "ja": "路線",
+      "en": "Line",
+      "zh-Hant": "路線",
+      "zh-Hans": "线路",
+      "ko": "노선",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "from": {
+      "targets": ["web", "android", "ios"],
+      "ja": "出発",
+      "en": "From",
+      "zh-Hant": "出發",
+      "zh-Hans": "出发",
+      "ko": "출발",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "to": {
+      "targets": ["web", "android", "ios"],
+      "ja": "到着",
+      "en": "To",
+      "zh-Hant": "抵達",
+      "zh-Hans": "到达",
+      "ko": "도착",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "swap": {
+      "targets": ["web"],
+      "ja": "出発地と目的地を入れ替え",
+      "en": "Swap start and destination",
+      "zh-Hant": "交換出發地與目的地",
+      "zh-Hans": "交换出发地与目的地",
+      "ko": "출발지와 목적지 바꾸기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "swapEndpoints": {
+      "targets": ["android", "ios"],
+      "ja": "出発と到着を入れ替え",
+      "en": "Swap start and destination",
+      "zh-Hant": "交換出發與抵達",
+      "zh-Hans": "交换出发与到达",
+      "ko": "출발지와 도착지 바꾸기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "chooseDestination": {
+      "targets": ["web"],
+      "ja": "目的地を選ぶ",
+      "en": "Choose destination",
+      "zh-Hant": "選擇目的地",
+      "zh-Hans": "选择目的地",
+      "ko": "목적지 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "chooseDestinationNative": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "chooseDestination", "ios": "chooseDestination" },
+      "ja": "目的地を選択",
+      "en": "Choose destination",
+      "zh-Hant": "選擇目的地",
+      "zh-Hans": "选择目的地",
+      "ko": "목적지 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "chooseStart": {
+      "targets": ["android", "ios"],
+      "ja": "出発地を選択",
+      "en": "Choose start",
+      "zh-Hant": "選擇出發地",
+      "zh-Hans": "选择出发地",
+      "ko": "출발지 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "chooseOrigin": {
+      "targets": ["web"],
+      "ja": "出発地を選ぶ",
+      "en": "Choose a starting point",
+      "zh-Hant": "選擇出發地",
+      "zh-Hans": "选择出发地",
+      "ko": "출발지 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "originPrompt": {
+      "targets": ["web"],
+      "ja": "現在地を取得できません。出発地を選んでください。",
+      "en": "Your location is unavailable. Choose where you start.",
+      "zh-Hant": "無法取得目前位置，請選擇出發地。",
+      "zh-Hans": "无法获取当前位置，请选择出发地。",
+      "ko": "현재 위치를 가져올 수 없습니다. 출발지를 선택해 주세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "originHere": {
+      "targets": ["web"],
+      "ja": "現在地",
+      "en": "My location",
+      "zh-Hant": "我的位置",
+      "zh-Hans": "我的位置",
+      "ko": "내 위치",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "originMap": {
+      "targets": ["web"],
+      "ja": "マップ上で指定",
+      "en": "Pick on map",
+      "zh-Hant": "在地圖上指定",
+      "zh-Hans": "在地图上指定",
+      "ko": "지도에서 지정",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "originSaved": {
+      "targets": ["web"],
+      "ja": "マイスポット",
+      "en": "My Spots",
+      "zh-Hant": "我的收藏",
+      "zh-Hans": "我的收藏",
+      "ko": "내 장소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "positionFound": {
+      "targets": ["web"],
+      "ja": "現在地を取得しました（デモ）",
+      "en": "Location found (demo)",
+      "zh-Hant": "已取得目前位置（示範）",
+      "zh-Hans": "已获取当前位置（演示）",
+      "ko": "현재 위치를 찾았습니다 (데모)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noPosition": {
+      "targets": ["web"],
+      "ja": "現在地を取得できません",
+      "en": "Location unavailable",
+      "zh-Hant": "無法取得目前位置",
+      "zh-Hans": "无法获取当前位置",
+      "ko": "현재 위치를 가져올 수 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "legend": {
+      "targets": ["web"],
+      "ja": "記号の見かた",
+      "en": "Symbol guide",
+      "zh-Hant": "圖例說明",
+      "zh-Hans": "图例说明",
+      "ko": "기호 안내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "legendFilled": {
+      "targets": ["web"],
+      "ja": "塗り＝階を移動",
+      "en": "Filled = changes floor",
+      "zh-Hant": "實心＝跨樓層移動",
+      "zh-Hans": "实心＝跨楼层移动",
+      "ko": "채워짐 = 층 이동",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "legendOutlined": {
+      "targets": ["web"],
+      "ja": "枠線＝同じ階",
+      "en": "Outlined = same floor",
+      "zh-Hant": "框線＝同樓層",
+      "zh-Hans": "框线＝同楼层",
+      "ko": "외곽선 = 같은 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "connElevator": {
+      "targets": ["web"],
+      "ja": "エレベーター",
+      "en": "Elevator",
+      "zh-Hant": "電梯",
+      "zh-Hans": "电梯",
+      "ko": "엘리베이터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "connEscalator": {
+      "targets": ["web"],
+      "ja": "エスカレーター",
+      "en": "Escalator",
+      "zh-Hant": "電扶梯",
+      "zh-Hans": "自动扶梯",
+      "ko": "에스컬레이터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "connStairs": {
+      "targets": ["web"],
+      "ja": "階段",
+      "en": "Stairs",
+      "zh-Hant": "樓梯",
+      "zh-Hans": "楼梯",
+      "ko": "계단",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "connRamp": {
+      "targets": ["web"],
+      "ja": "スロープ",
+      "en": "Ramp",
+      "zh-Hant": "斜坡道",
+      "zh-Hans": "坡道",
+      "ko": "경사로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "connWalkway": {
+      "targets": ["web"],
+      "ja": "動く歩道",
+      "en": "Moving walkway",
+      "zh-Hant": "電動步道",
+      "zh-Hans": "自动人行道",
+      "ko": "무빙워크",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "connGate": {
+      "targets": ["web"],
+      "ja": "改札",
+      "en": "Ticket gate",
+      "zh-Hant": "驗票閘門",
+      "zh-Hans": "检票闸机",
+      "ko": "개찰구",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "profile": {
+      "targets": ["web", "android", "ios"],
+      "ja": "経路の種類",
+      "en": "Route type",
+      "zh-Hant": "路線類型",
+      "zh-Hans": "路线类型",
+      "ko": "경로 유형",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "fastest": {
+      "targets": ["android", "ios"],
+      "ja": "最速",
+      "en": "Fastest",
+      "zh-Hant": "最快",
+      "zh-Hans": "最快",
+      "ko": "최단 시간",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "shortest": {
+      "targets": ["android", "ios"],
+      "ja": "最短",
+      "en": "Shortest",
+      "zh-Hant": "最短距離",
+      "zh-Hans": "最短距离",
+      "ko": "최단 거리",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stepFree": {
+      "targets": ["android", "ios"],
+      "ja": "段差なし",
+      "en": "Step-free",
+      "zh-Hant": "無階梯",
+      "zh-Hans": "无台阶",
+      "ko": "계단 없음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "preferIndoor": {
+      "targets": ["android", "ios"],
+      "ja": "屋内を優先",
+      "en": "Prefer indoors",
+      "zh-Hant": "優先走室內",
+      "zh-Hans": "优先走室内",
+      "ko": "실내 경로 우선",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickStartOnMapPrompt": {
+      "targets": ["android", "ios"],
+      "ja": "地図で出発地を選択",
+      "en": "Choose start on map",
+      "zh-Hant": "在地圖上選擇出發地",
+      "zh-Hans": "在地图上选择出发地",
+      "ko": "지도에서 출발지 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickDestinationOnMapPrompt": {
+      "targets": ["android", "ios"],
+      "ja": "地図で目的地を選択",
+      "en": "Choose destination on map",
+      "zh-Hant": "在地圖上選擇目的地",
+      "zh-Hans": "在地图上选择目的地",
+      "ko": "지도에서 목적지 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "confirm": {
+      "targets": ["android", "ios"],
+      "ja": "決定",
+      "en": "Confirm",
+      "zh-Hant": "確定",
+      "zh-Hans": "确定",
+      "ko": "확인",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickedPoint": {
+      "targets": ["android", "ios"],
+      "ja": "地図上の地点",
+      "en": "Picked point",
+      "zh-Hant": "地圖上的地點",
+      "zh-Hans": "地图上的地点",
+      "ko": "지도 위 지점",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "selectedPoint": {
+      "targets": ["android", "ios"],
+      "ja": "指定した場所",
+      "en": "Selected point",
+      "zh-Hant": "指定地點",
+      "zh-Hans": "指定地点",
+      "ko": "선택한 위치",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "selectedPointHint": {
+      "targets": ["android", "ios"],
+      "ja": "地図上でタップした地点です。",
+      "en": "A spot you tapped on the map.",
+      "zh-Hant": "您在地圖上點選的地點。",
+      "zh-Hans": "您在地图上点击的地点。",
+      "ko": "지도에서 탭한 위치입니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "directionsHere": {
+      "targets": ["android", "ios"],
+      "ja": "ここへ案内",
+      "en": "Directions here",
+      "zh-Hant": "導航至此處",
+      "zh-Hans": "导航至此处",
+      "ko": "여기로 길안내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "nextFloor": {
+      "targets": ["android", "ios"],
+      "ja": "次のフロアへ",
+      "en": "Next floor",
+      "zh-Hant": "前往下一樓層",
+      "zh-Hans": "前往下一楼层",
+      "ko": "다음 층으로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "previousFloor": {
+      "targets": ["android", "ios"],
+      "ja": "前のフロアへ",
+      "en": "Previous floor",
+      "zh-Hant": "返回上一樓層",
+      "zh-Hans": "返回上一楼层",
+      "ko": "이전 층으로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickOffMapToast": {
+      "targets": ["android", "ios"],
+      "ja": "駅構内の地点に合わせてください",
+      "en": "Move the pin onto the station",
+      "zh-Hant": "請將標記移至車站內區域",
+      "zh-Hans": "请将标记移至车站内区域",
+      "ko": "핀을 역 구내로 맞춰 주세요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sameEndpointsTitle": {
+      "targets": ["android", "ios"],
+      "ja": "出発地と目的地が同じです",
+      "en": "Start and destination are the same",
+      "zh-Hant": "出發地與目的地相同",
+      "zh-Hans": "出发地与目的地相同",
+      "ko": "출발지와 목적지가 같습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sameEndpointsBody": {
+      "targets": ["android", "ios"],
+      "ja": "出発地または目的地を変更してください。",
+      "en": "Choose a different start or destination to plan a route.",
+      "zh-Hant": "請變更出發地或目的地以規劃路線。",
+      "zh-Hans": "请更改出发地或目的地以规划路线。",
+      "ko": "경로를 탐색하려면 출발지 또는 목적지를 변경해 주세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "start": {
+      "targets": ["web", "android", "ios"],
+      "ja": "案内開始",
+      "en": "Start",
+      "zh-Hant": "開始導引",
+      "zh-Hans": "开始导航",
+      "ko": "안내 시작",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "steps": {
+      "targets": ["web"],
+      "ja": "ステップ",
+      "en": "steps",
+      "zh-Hant": "步驟",
+      "zh-Hans": "步骤",
+      "ko": "단계",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stepList": {
+      "targets": ["web", "android", "ios"],
+      "ja": "経路の詳細",
+      "en": "Step by step",
+      "zh-Hant": "詳細路線",
+      "zh-Hans": "详细路线",
+      "ko": "상세 경로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "viaGate": {
+      "targets": ["web"],
+      "ja": "改札を通ります",
+      "en": "Passes a ticket gate",
+      "zh-Hant": "會經過驗票閘門",
+      "zh-Hans": "会经过检票闸机",
+      "ko": "개찰구를 통과합니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "outdoorPart": {
+      "targets": ["web"],
+      "ja": "屋外区間",
+      "en": "outdoors",
+      "zh-Hant": "戶外路段",
+      "zh-Hans": "户外路段",
+      "ko": "야외 구간",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noStairs": {
+      "targets": ["web", "android", "ios"],
+      "ja": "階段・エスカレーターなし",
+      "en": "No stairs or escalators",
+      "zh-Hant": "不含樓梯與電扶梯",
+      "zh-Hans": "不含楼梯和自动扶梯",
+      "ko": "계단·에스컬레이터 없음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "allIndoor": {
+      "targets": ["web"],
+      "ja": "すべて屋内",
+      "en": "Fully under cover",
+      "zh-Hant": "全程室內",
+      "zh-Hans": "全程室内",
+      "ko": "전 구간 실내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sameAsFastest": {
+      "targets": ["web"],
+      "ja": "最速と同じ経路",
+      "en": "Same as fastest",
+      "zh-Hant": "與最快路線相同",
+      "zh-Hans": "与最快路线相同",
+      "ko": "최단 시간 경로와 동일",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noRouteTitle": {
+      "targets": ["web", "android", "ios"],
+      "ja": "段差のない経路がありません",
+      "en": "No step-free route",
+      "zh-Hant": "找不到無階梯路線",
+      "zh-Hans": "找不到无台阶路线",
+      "ko": "계단 없는 경로가 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noRouteBody": {
+      "targets": ["web", "android", "ios"],
+      "ja": "この経路で使えるエレベーターがすべて運転休止中です。階段を使う経路へ自動で切り替えることはありません。",
+      "en": "Every elevator on this journey is out of service. We will never switch you to stairs automatically.",
+      "zh-Hant": "此路線可用的電梯目前全數暫停服務。系統不會自動改為需要走樓梯的路線。",
+      "zh-Hans": "此路线可用的电梯目前全部暂停服务。系统不会自动切换为需要走楼梯的路线。",
+      "ko": "이 경로에서 이용할 수 있는 엘리베이터가 모두 운행 중단되었습니다. 계단을 이용하는 경로로 자동 전환되지 않습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noRouteHelp": {
+      "targets": ["web", "android", "ios"],
+      "ja": "駅係員がお手伝いします",
+      "en": "Station staff can help",
+      "zh-Hant": "站務人員可提供協助",
+      "zh-Hans": "车站工作人员可提供协助",
+      "ko": "역무원이 도와드릴 수 있습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noRouteGeneric": {
+      "targets": ["web", "android", "ios"],
+      "ja": "この条件で通れる経路が見つかりません。",
+      "en": "No route satisfies this profile.",
+      "zh-Hant": "找不到符合此條件的可行路線。",
+      "zh-Hans": "找不到符合此条件的可行路线。",
+      "ko": "이 조건으로 이동할 수 있는 경로를 찾을 수 없습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noRouteFoundTitle": {
+      "targets": ["android", "ios"],
+      "ja": "経路が見つかりません",
+      "en": "No route found",
+      "zh-Hant": "找不到路線",
+      "zh-Hans": "找不到路线",
+      "ko": "경로를 찾을 수 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noRouteFoundBody": {
+      "targets": ["android", "ios"],
+      "ja": "別の地点または施設を選んでやり直してください。",
+      "en": "Choose another point or place and try again.",
+      "zh-Hant": "請選擇其他地點或設施後再試一次。",
+      "zh-Hans": "请选择其他地点或设施后再试一次。",
+      "ko": "다른 지점이나 시설을 선택해 다시 시도해 주세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "askStaff": {
+      "targets": ["web"],
+      "ja": "駅係員に介助を依頼",
+      "en": "Ask station staff for assistance",
+      "zh-Hant": "請站務人員協助",
+      "zh-Hans": "请车站工作人员协助",
+      "ko": "역무원에게 도움 요청",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "askStaffHint": {
+      "targets": ["web"],
+      "ja": "改札横のインターホン、またはお近くの係員へ。",
+      "en": "Use the intercom beside any gate, or ask the nearest staff member.",
+      "zh-Hant": "請使用驗票閘門旁的對講機，或洽詢附近站務人員。",
+      "zh-Hans": "请使用检票闸机旁的对讲机，或联系附近车站工作人员。",
+      "ko": "개찰구 옆 인터폰을 이용하거나 가까운 역무원에게 문의하세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "staffNotified": {
+      "targets": ["web"],
+      "ja": "係員呼び出しを送信しました（デモ）",
+      "en": "Assistance request sent (demo)",
+      "zh-Hant": "已送出站務協助請求（示範）",
+      "zh-Hans": "已发送协助请求（演示）",
+      "ko": "역무원 호출이 전송되었습니다 (데모)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showStaffedGate": {
+      "targets": ["web"],
+      "ja": "係員のいる改札を表示",
+      "en": "Show the staffed gate",
+      "zh-Hant": "顯示有人服務的驗票閘門",
+      "zh-Hans": "显示有人值守的检票闸机",
+      "ko": "역무원이 있는 개찰구 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showStairsRoute": {
+      "targets": ["web"],
+      "ja": "階段を含む最速経路を見る",
+      "en": "View the fastest route (has stairs)",
+      "zh-Hant": "查看包含樓梯的最快路線",
+      "zh-Hans": "查看包含楼梯的最快路线",
+      "ko": "계단 포함 최단 시간 경로 보기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reroutedVia": {
+      "targets": ["web"],
+      "ja": "経由に変更しました",
+      "en": "Rerouted via",
+      "zh-Hant": "已改道經由",
+      "zh-Hans": "已改道经由",
+      "ko": "경유로 변경됨",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "outage": {
+      "targets": ["web"],
+      "ja": "運転休止中のため",
+      "en": "is out of service —",
+      "zh-Hant": "暫停服務 —",
+      "zh-Hans": "暂停服务 —",
+      "ko": "운행 중단 —",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "detourAdds": {
+      "targets": ["web"],
+      "ja": "所要時間",
+      "en": "Travel time",
+      "zh-Hant": "所需時間",
+      "zh-Hans": "所需时间",
+      "ko": "소요 시간",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "remaining": {
+      "targets": ["web", "android", "ios"],
+      "ja": "残り",
+      "en": "Left",
+      "zh-Hant": "剩餘",
+      "zh-Hans": "剩余",
+      "ko": "남은 시간",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "arriveIn": {
+      "targets": ["web"],
+      "ja": "到着まで",
+      "en": "Arrive in",
+      "zh-Hant": "距離抵達",
+      "zh-Hans": "距离到达",
+      "ko": "도착까지",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "next": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "nextStep", "ios": "nextStep" },
+      "ja": "次へ",
+      "en": "Next",
+      "zh-Hant": "下一步",
+      "zh-Hans": "下一步",
+      "ko": "다음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "prev": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "prevStep", "ios": "prevStep" },
+      "ja": "前へ",
+      "en": "Back",
+      "zh-Hant": "上一步",
+      "zh-Hans": "上一步",
+      "ko": "이전",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "end": {
+      "targets": ["web", "android", "ios"],
+      "ja": "終了",
+      "en": "End",
+      "zh-Hant": "結束",
+      "zh-Hans": "结束",
+      "ko": "종료",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoWalk": {
+      "targets": ["web"],
+      "ja": "デモ歩行",
+      "en": "Demo walk",
+      "zh-Hant": "模擬步行",
+      "zh-Hans": "模拟步行",
+      "ko": "데모 보행",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoControls": {
+      "targets": ["web"],
+      "ja": "デモ設定を開く",
+      "en": "Demo controls",
+      "zh-Hant": "開啟模擬設定",
+      "zh-Hans": "打开模拟设置",
+      "ko": "데모 설정 열기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "moveStartPoint": {
+      "targets": ["web", "android", "ios"],
+      "ja": "地図で現在地を移動",
+      "en": "Move starting point",
+      "zh-Hant": "在地圖上移動目前位置",
+      "zh-Hans": "在地图上移动当前位置",
+      "ko": "지도에서 현재 위치 이동",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "resetStartPoint": {
+      "targets": ["web", "android", "ios"],
+      "ja": "元の位置に戻す",
+      "en": "Reset",
+      "zh-Hant": "重設位置",
+      "zh-Hans": "重置位置",
+      "ko": "초기화",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "teleportHere": {
+      "targets": ["web"],
+      "ja": "現在地をここに移動",
+      "en": "Teleport here",
+      "zh-Hant": "將目前位置移至此處",
+      "zh-Hans": "将当前位置移至此处",
+      "ko": "현재 위치를 여기로 이동",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickTeleportPrompt": {
+      "targets": ["web", "android", "ios"],
+      "ja": "マップ上の施設または通路をタップして現在地を移動",
+      "en": "Tap a facility or spot on the map to move your location",
+      "zh-Hant": "點按地圖上的設施或通道以移動您的位置",
+      "zh-Hans": "点击地图上的设施或通道以移动您的位置",
+      "ko": "지도에서 시설이나 통로를 눌러 현재 위치를 이동하세요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "teleportedToast": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地を移動しました",
+      "en": "Starting point moved",
+      "zh-Hant": "已移動目前位置",
+      "zh-Hans": "已移动当前位置",
+      "ko": "현재 위치가 이동되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "startPointResetToast": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地を元の位置に戻しました",
+      "en": "Starting point reset",
+      "zh-Hant": "已恢復原始位置",
+      "zh-Hans": "已恢复原始位置",
+      "ko": "현재 위치가 초기화되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoWalkSimulator": {
+      "targets": ["web", "android", "ios"],
+      "ja": "デモ歩行シミュレーター",
+      "en": "Demo Walk Simulator",
+      "zh-Hant": "模擬步行測試器",
+      "zh-Hans": "模拟步行测试器",
+      "ko": "데모 보행 시뮬레이터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoWalkHint": {
+      "targets": ["web", "android", "ios"],
+      "ja": "案内中の自動歩行・速度・ルート外れやEV休止を再現します。",
+      "en": "Simulate live walking, speed, off-route rerouting, and elevator outages.",
+      "zh-Hant": "模擬導引中的自動步行、速度、偏離路線重新規劃與電梯暫停服務。",
+      "zh-Hans": "模拟导航中的自动步行、速度、偏离路线重新规划与电梯暂停服务。",
+      "ko": "안내 중 자동 보행, 속도, 경로 이탈 재탐색 및 엘리베이터 운행 중단을 시뮬레이션합니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "autoDemoWalk": {
+      "targets": ["web", "android", "ios"],
+      "ja": "案内開始時に自動歩行",
+      "en": "Auto-walk on start",
+      "zh-Hant": "開始導引時自動步行",
+      "zh-Hans": "开始导航时自动步行",
+      "ko": "안내 시작 시 자동 보행",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "autoDemoWalkHint": {
+      "targets": ["web"],
+      "ja": "案内開始で自動的に歩行を開始",
+      "en": "Start walking automatically on Start",
+      "zh-Hant": "點按開始導引後立即自動步行",
+      "zh-Hans": "点击开始导航后立即自动步行",
+      "ko": "안내 시작을 누르면 자동으로 보행을 시작합니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoWalkStartHint": {
+      "targets": ["web", "android", "ios"],
+      "ja": "案内開始後に再生・シーク・再現ツールが使えます。",
+      "en": "Start navigation to use playback, scrubbing, and simulation tools.",
+      "zh-Hant": "開始導引後即可使用播放、拖曳進度與模擬工具。",
+      "zh-Hans": "开始导航后即可使用播放、拖动进度和模拟工具。",
+      "ko": "안내를 시작하면 재생, 탐색 및 시뮬레이션 도구를 사용할 수 있습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoWalkShortcuts": {
+      "targets": ["web"],
+      "ja": "Space: 一時停止/再開 · [ / ]: 速度変更",
+      "en": "Space: pause/resume · [ / ]: speed",
+      "zh-Hant": "Space：暫停／繼續 · [ / ]：調整速度",
+      "zh-Hans": "Space：暂停/继续 · [ / ]：调整速度",
+      "ko": "Space: 일시정지/재개 · [ / ]: 속도 조절",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pause": {
+      "targets": ["web", "android", "ios"],
+      "ja": "一時停止",
+      "en": "Pause",
+      "zh-Hant": "暫停",
+      "zh-Hans": "暂停",
+      "ko": "일시정지",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "resume": {
+      "targets": ["web", "android", "ios"],
+      "ja": "再開",
+      "en": "Resume",
+      "zh-Hant": "繼續",
+      "zh-Hans": "继续",
+      "ko": "재개",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "replay": {
+      "targets": ["web", "android", "ios"],
+      "ja": "もう一度",
+      "en": "Replay",
+      "zh-Hant": "重播",
+      "zh-Hans": "重播",
+      "ko": "다시 재생",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "walkSpeed": {
+      "targets": ["web", "android", "ios"],
+      "ja": "歩行速度",
+      "en": "Walk speed",
+      "zh-Hant": "步行速度",
+      "zh-Hans": "步行速度",
+      "ko": "보행 속도",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "overview": {
+      "targets": ["web", "android", "ios"],
+      "ja": "全体",
+      "en": "Overview",
+      "zh-Hant": "總覽",
+      "zh-Hans": "总览",
+      "ko": "전체 보기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "headingUp": {
+      "targets": ["web", "android", "ios"],
+      "ja": "進行方向",
+      "en": "Heading-up",
+      "zh-Hant": "前進方向朝上",
+      "zh-Hans": "前进方向朝上",
+      "ko": "진행 방향",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "northUpShort": {
+      "targets": ["web"],
+      "ja": "北を上",
+      "en": "North-up",
+      "zh-Hant": "北方朝上",
+      "zh-Hans": "北方朝上",
+      "ko": "북쪽 고정",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "cameraMode": {
+      "targets": ["web"],
+      "ja": "カメラの向き",
+      "en": "Camera orientation",
+      "zh-Hant": "視角方向",
+      "zh-Hans": "视角方向",
+      "ko": "카메라 방향",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "routeProgress": {
+      "targets": ["web", "android", "ios"],
+      "ja": "経路の進み具合",
+      "en": "Route progress",
+      "zh-Hant": "路線進度",
+      "zh-Hans": "路线进度",
+      "ko": "경로 진행률",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoTools": {
+      "targets": ["web"],
+      "ja": "デモ検証ツール",
+      "en": "Demo test tools",
+      "zh-Hant": "模擬測試工具",
+      "zh-Hans": "模拟测试工具",
+      "ko": "데모 테스트 도구",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "simOutageAhead": {
+      "targets": ["web"],
+      "ja": "前方のEV停止を再現",
+      "en": "Simulate EV outage ahead",
+      "zh-Hant": "模擬前方電梯暫停服務",
+      "zh-Hans": "模拟前方电梯暂停服务",
+      "ko": "전방 엘리베이터 운행 중단 시뮬레이션",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "simOffRoute": {
+      "targets": ["web"],
+      "ja": "ルート外れを再現",
+      "en": "Simulate off-route",
+      "zh-Hant": "模擬偏離路線",
+      "zh-Hans": "模拟偏离路线",
+      "ko": "경로 이탈 시뮬레이션",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noOutageAhead": {
+      "targets": ["web"],
+      "ja": "この先に休止できるエレベーターはありません",
+      "en": "No elevator ahead on this route",
+      "zh-Hant": "前方路線沒有可模擬停用的電梯",
+      "zh-Hans": "前方路线没有可模拟停运的电梯",
+      "ko": "이 경로 전방에 엘리베이터가 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "offRouteDetecting": {
+      "targets": ["web"],
+      "ja": "ルートを外れました — 再計算しています…",
+      "en": "Off route — recalculating…",
+      "zh-Hant": "已偏離路線 — 正在重新計算…",
+      "zh-Hans": "已偏离路线 — 正在重新计算…",
+      "ko": "경로를 이탈했습니다 — 재탐색 중…",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "offRouteRecalculated": {
+      "targets": ["web"],
+      "ja": "現在地からルートを再計算しました",
+      "en": "Route recalculated from new position",
+      "zh-Hant": "已從目前位置重新規劃路線",
+      "zh-Hans": "已从当前位置重新规划路线",
+      "ko": "현재 위치에서 경로를 다시 계산했습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "recenter": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地に戻る",
+      "en": "Re-centre",
+      "zh-Hant": "回到目前位置",
+      "zh-Hans": "回到当前位置",
+      "ko": "현재 위치로",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "elevatorBlocked": {
+      "targets": ["web"],
+      "ja": "エレベーターが使えない？ 迂回する",
+      "en": "Elevator blocked? Reroute",
+      "zh-Hant": "電梯無法使用？改道前往",
+      "zh-Hans": "电梯无法使用？绕行前往",
+      "ko": "엘리베이터 이용 불가? 우회하기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "arrived": {
+      "targets": ["web", "android", "ios"],
+      "ja": "到着しました",
+      "en": "You have arrived",
+      "zh-Hant": "已抵達目的地",
+      "zh-Hans": "已到达目的地",
+      "ko": "도착했습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "arrivedShort": {
+      "targets": ["web", "android", "ios"],
+      "ja": "到着",
+      "en": "Arrived",
+      "zh-Hant": "已抵達",
+      "zh-Hans": "已到达",
+      "ko": "도착",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "step": {
+      "targets": ["web"],
+      "ja": "ステップ",
+      "en": "Step",
+      "zh-Hant": "步驟",
+      "zh-Hans": "步骤",
+      "ko": "단계",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "then": {
+      "targets": ["web"],
+      "ja": "その先",
+      "en": "Then",
+      "zh-Hant": "接著",
+      "zh-Hans": "接着",
+      "ko": "그다음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "enterPaid": {
+      "targets": ["web"],
+      "ja": "入場",
+      "en": "Enter",
+      "zh-Hant": "進站",
+      "zh-Hans": "进站",
+      "ko": "입장",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "exitPaid": {
+      "targets": ["web"],
+      "ja": "出場",
+      "en": "Exit",
+      "zh-Hant": "出站",
+      "zh-Hans": "出站",
+      "ko": "퇴장",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navOptions": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "options", "ios": "options" },
+      "ja": "オプション",
+      "en": "Options",
+      "zh-Hant": "選項",
+      "zh-Hans": "选项",
+      "ko": "옵션",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navNow": {
+      "targets": ["web", "android", "ios"],
+      "ja": "すぐ",
+      "en": "Now",
+      "zh-Hant": "立即",
+      "zh-Hans": "立即",
+      "ko": "지금",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navAcceptReroute": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "acceptReroute", "ios": "acceptReroute" },
+      "ja": "新しい経路へ",
+      "en": "Use new route",
+      "zh-Hant": "採用新路線",
+      "zh-Hans": "使用新路线",
+      "ko": "새 경로 사용",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navKeepRoute": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "keepRoute", "ios": "keepRoute" },
+      "ja": "今の経路を維持",
+      "en": "Keep current",
+      "zh-Hant": "維持目前路線",
+      "zh-Hans": "保持当前路线",
+      "ko": "현재 경로 유지",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navFareGateChange": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "fareGateChange", "ios": "fareGateChange" },
+      "ja": "改札通過が変わります",
+      "en": "Changes fare gates",
+      "zh-Hant": "驗票閘門通行方式有變更",
+      "zh-Hans": "检票闸机通行方式有变更",
+      "ko": "개찰구 통과 여부가 변경됩니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navSwitchFloor": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "switchToFloor", "ios": "switchToFloor" },
+      "ja": "に切替",
+      "en": "Switch to",
+      "zh-Hant": "切換至",
+      "zh-Hans": "切换至",
+      "ko": "전환:",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navRerouteFrom": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "rerouteFromFloor", "ios": "rerouteFromFloor" },
+      "ja": "から再検索",
+      "en": "Reroute from",
+      "zh-Hant": "從此處重新規劃",
+      "zh-Hans": "从此处重新规划",
+      "ko": "경로 재탐색:",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navWrongFloor": {
+      "targets": ["web"],
+      "ja": "階が異なります",
+      "en": "Floor mismatch",
+      "zh-Hant": "所在樓層不符",
+      "zh-Hans": "所在楼层不符",
+      "ko": "층이 일치하지 않습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navTakeStairsAlt": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "takeStairsAlt", "ios": "takeStairsAlt" },
+      "ja": "階段・エスカレーターに変更",
+      "en": "Take stairs / escalator",
+      "zh-Hant": "改走樓梯／電扶梯",
+      "zh-Hans": "改走楼梯/自动扶梯",
+      "ko": "계단·에스컬레이터로 변경",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navFixPosition": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "fixPosition", "ios": "fixPosition" },
+      "ja": "現在地を修正",
+      "en": "Fix position",
+      "zh-Hant": "修正目前位置",
+      "zh-Hans": "修正当前位置",
+      "ko": "현재 위치 수정",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navConfirmArrival": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "confirmArrival", "ios": "confirmArrival" },
+      "ja": "到着を確定",
+      "en": "Confirm arrival",
+      "zh-Hant": "確認已抵達",
+      "zh-Hans": "确认已到达",
+      "ko": "도착 확인",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navStepFreeBlocked": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "stepFreeBlockedNav", "ios": "stepFreeBlockedNav" },
+      "ja": "エレベーター休止のため段差なし経路へ変更できません",
+      "en": "Step-free route unavailable due to outage",
+      "zh-Hant": "因電梯暫停服務，無法切換至無階梯路線",
+      "zh-Hans": "因电梯暂停服务，无法切换至无台阶路线",
+      "ko": "엘리베이터 운행 중단으로 계단 없는 경로로 변경할 수 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navDoorFront": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "doorFront", "ios": "doorFront" },
+      "ja": "前のドアが開きます",
+      "en": "Front doors open",
+      "zh-Hant": "前方車門開啟",
+      "zh-Hans": "前方门开启",
+      "ko": "앞쪽 문이 열립니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navDoorRear": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "doorRear", "ios": "doorRear" },
+      "ja": "後ろのドアが開きます",
+      "en": "Rear doors open",
+      "zh-Hant": "後方車門開啟",
+      "zh-Hans": "后方门开启",
+      "ko": "뒤쪽 문이 열립니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navDoorLeft": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "doorLeft", "ios": "doorLeft" },
+      "ja": "左のドアが開きます",
+      "en": "Left doors open",
+      "zh-Hant": "左側門開啟",
+      "zh-Hans": "左侧门开启",
+      "ko": "왼쪽 문이 열립니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navDoorRight": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "doorRight", "ios": "doorRight" },
+      "ja": "右のドアが開きます",
+      "en": "Right doors open",
+      "zh-Hant": "右側門開啟",
+      "zh-Hans": "右侧门开启",
+      "ko": "오른쪽 문이 열립니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navWrongStop": {
+      "targets": ["web"],
+      "ja": "途中階・降車しない",
+      "en": "Wrong stop · stay on",
+      "zh-Hant": "中途樓層・請勿離開",
+      "zh-Hans": "中途楼层·请勿离开",
+      "ko": "중간층 · 내리지 마세요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navBlockCurrent": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "blockCurrentConnector", "ios": "blockCurrentConnector" },
+      "ja": "この設備を避けて迂回",
+      "en": "Blocked? Reroute",
+      "zh-Hant": "無法通行？改道繞行",
+      "zh-Hans": "无法通行？绕行路线",
+      "ko": "이용 불가? 우회하기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navExpandFloors": {
+      "targets": ["web", "android", "ios"],
+      "symbols": { "android": "expandFloors", "ios": "expandFloors" },
+      "ja": "全フロアを表示",
+      "en": "Show all floors",
+      "zh-Hant": "顯示所有樓層",
+      "zh-Hans": "显示全部楼层",
+      "ko": "모든 층 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "navCollapseFloors": {
+      "targets": ["web"],
+      "ja": "フロア一覧を閉じる",
+      "en": "Collapse floors",
+      "zh-Hant": "收合樓層清單",
+      "zh-Hans": "收起楼层列表",
+      "ko": "층 목록 접기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "view3d": {
+      "targets": ["web", "android", "ios"],
+      "ja": "3D表示に切り替え",
+      "en": "Switch to 3D",
+      "zh-Hant": "切換至 3D 檢視",
+      "zh-Hans": "切换至 3D 视图",
+      "ko": "3D 보기로 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "view2d": {
+      "targets": ["web", "android", "ios"],
+      "ja": "2D表示に切り替え",
+      "en": "Switch to 2D",
+      "zh-Hant": "切換至 2D 檢視",
+      "zh-Hans": "切换至 2D 视图",
+      "ko": "2D 보기로 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "explode": {
+      "targets": ["web", "android", "ios"],
+      "ja": "階層の間隔",
+      "en": "Floor spread",
+      "zh-Hant": "樓層間距",
+      "zh-Hans": "楼层间距",
+      "ko": "층 간격",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "northUp": {
+      "targets": ["web"],
+      "ja": "北を上に戻す",
+      "en": "Reset to north",
+      "zh-Hant": "恢復北方朝上",
+      "zh-Hans": "恢复北方朝上",
+      "ko": "북쪽 위로 초기화",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "locate": {
+      "targets": ["web"],
+      "ja": "現在地を表示",
+      "en": "Show my location",
+      "zh-Hant": "顯示目前位置",
+      "zh-Hans": "显示当前位置",
+      "ko": "현재 위치 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "viewMode": {
+      "targets": ["web"],
+      "ja": "表示の切り替え",
+      "en": "Map view",
+      "zh-Hant": "切換地圖檢視",
+      "zh-Hans": "切换地图视图",
+      "ko": "지도 보기 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "explodeOpen": {
+      "targets": ["web"],
+      "ja": "階層の間隔を調整",
+      "en": "Adjust floor spread",
+      "zh-Hant": "調整樓層間距",
+      "zh-Hans": "调整楼层间距",
+      "ko": "층 간격 조절",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorLayers": {
+      "targets": ["web", "android", "ios"],
+      "ja": "フロア表示",
+      "en": "Floor display",
+      "zh-Hant": "樓層顯示",
+      "zh-Hans": "楼层显示",
+      "ko": "층 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "singleFloor": {
+      "targets": ["web", "android", "ios"],
+      "ja": "1フロア",
+      "en": "Single floor",
+      "zh-Hant": "單一樓層",
+      "zh-Hans": "单层显示",
+      "ko": "단일 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "explodeLimited": {
+      "targets": ["web", "android", "ios"],
+      "params": [
+        { "name": "n", "type": "int" },
+        { "name": "k", "type": "string" }
+      ],
+      "ja": "{n}フロアは{k}倍まで",
+      "en": "Up to {k}× for {n} floors",
+      "zh-Hant": "{n} 個樓層最多展開 {k}×",
+      "zh-Hans": "{n} 个楼层最多展开 {k}×",
+      "ko": "{n}개 층은 최대 {k}×",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorsAbove": {
+      "targets": ["web", "android", "ios"],
+      "ja": "上の階",
+      "en": "Floors above",
+      "zh-Hant": "較高樓層",
+      "zh-Hans": "上方楼层",
+      "ko": "위층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorsBelow": {
+      "targets": ["web", "android", "ios"],
+      "ja": "下の階",
+      "en": "Floors below",
+      "zh-Hant": "較低樓層",
+      "zh-Hans": "下方楼层",
+      "ko": "아래층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorsGap": {
+      "targets": ["web", "android", "ios"],
+      "params": [
+        { "name": "a", "type": "string" },
+        { "name": "b", "type": "string" }
+      ],
+      "ja": "{a}〜{b}の間の階なし",
+      "en": "No floors between {a} and {b}",
+      "zh-Hant": "{a} 與 {b} 之間無其他樓層",
+      "zh-Hans": "{a} 与 {b} 之间无其他楼层",
+      "ko": "{a}과(와) {b} 사이에 층 없음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "allFloorsOpen": {
+      "targets": ["web", "android", "ios"],
+      "ja": "すべての階を表示",
+      "en": "Show all floors",
+      "zh-Hant": "顯示全部樓層",
+      "zh-Hans": "显示所有楼层",
+      "ko": "모든 층 보기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorsGroupAbove": {
+      "targets": ["web", "android", "ios"],
+      "ja": "上層階",
+      "en": "Upper floors",
+      "zh-Hant": "地上樓層",
+      "zh-Hans": "地上楼层",
+      "ko": "지상층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorsGroupGround": {
+      "targets": ["web", "android", "ios"],
+      "ja": "1階",
+      "en": "Ground level",
+      "zh-Hant": "地面層",
+      "zh-Hans": "地面层",
+      "ko": "1층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorsGroupBelow": {
+      "targets": ["web", "android", "ios"],
+      "ja": "地下",
+      "en": "Below ground",
+      "zh-Hant": "地下樓層",
+      "zh-Hans": "地下楼层",
+      "ko": "지하층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "onRoute": {
+      "targets": ["web"],
+      "ja": "経路あり",
+      "en": "On your route",
+      "zh-Hant": "路線行經樓層",
+      "zh-Hans": "路线途经楼层",
+      "ko": "경로 포함",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "onRouteA11y": {
+      "targets": ["android", "ios"],
+      "symbols": { "android": "onRoute", "ios": "onRoute" },
+      "ja": "経路が通るフロア",
+      "en": "on the route",
+      "zh-Hant": "路線行經的樓層",
+      "zh-Hans": "路线途经的楼层",
+      "ko": "경로가 지나는 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stackedFloors": {
+      "targets": ["web", "android", "ios"],
+      "ja": "全フロア表示中",
+      "en": "Shown in All floors",
+      "zh-Hant": "正顯示所有樓層",
+      "zh-Hans": "正显示全部楼层",
+      "ko": "전체 층 표시 중",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "collapsePanel": {
+      "targets": ["web"],
+      "ja": "パネルをたたむ",
+      "en": "Collapse panel",
+      "zh-Hant": "收合面板",
+      "zh-Hans": "收起面板",
+      "ko": "패널 접기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "expandPanel": {
+      "targets": ["web"],
+      "ja": "パネルを開く",
+      "en": "Open panel",
+      "zh-Hant": "展開面板",
+      "zh-Hans": "展开面板",
+      "ko": "패널 열기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "wheelchairDoor": {
+      "targets": ["web"],
+      "ja": "車椅子単独乗降口",
+      "en": "Wheelchair boarding point",
+      "zh-Hant": "輪椅無障礙候車區",
+      "zh-Hans": "轮椅无障碍候车区",
+      "ko": "휠체어 단독 승하차 구역",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "settings": {
+      "targets": ["web"],
+      "ja": "設定",
+      "en": "Settings",
+      "zh-Hant": "設定",
+      "zh-Hans": "设置",
+      "ko": "설정",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "dataPackage": {
+      "targets": ["web", "android", "ios"],
+      "ja": "駅データ",
+      "en": "Station data",
+      "zh-Hant": "車站資料",
+      "zh-Hans": "车站数据",
+      "ko": "역 데이터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "synthetic": {
+      "targets": ["web", "android", "ios"],
+      "ja": "合成データ（実在の駅ではありません）",
+      "en": "Synthetic fixture (not a real station)",
+      "zh-Hant": "模擬資料（非真實車站）",
+      "zh-Hans": "模拟数据（非真实车站）",
+      "ko": "가상 데이터 (실제 역이 아닙니다)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "loadPackage": {
+      "targets": ["web"],
+      "ja": ".knznav を読み込む",
+      "en": "Load a .knznav package",
+      "zh-Hant": "載入 .knznav 套件",
+      "zh-Hans": "加载 .knznav 数据包",
+      "ko": ".knznav 패키지 불러오기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "loadHint": {
+      "targets": ["web"],
+      "ja": "ファイルを選ぶか、画面にドラッグ＆ドロップ。端末の外には送信されません。",
+      "en": "Pick a file or drop it anywhere on the map. Nothing leaves this device.",
+      "zh-Hant": "選擇檔案或拖放至地圖任意處，所有資料皆僅於本機處理。",
+      "zh-Hans": "选择文件或拖放至地图任意位置，所有数据仅在本地处理。",
+      "ko": "파일을 선택하거나 지도에 끌어다 놓으세요. 데이터는 기기 외부로 전송되지 않습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "dropHere": {
+      "targets": ["web"],
+      "ja": ".knznav をここにドロップ",
+      "en": "Drop a .knznav package",
+      "zh-Hant": "將 .knznav 套件拖放至此",
+      "zh-Hans": "将 .knznav 数据包拖放至此",
+      "ko": ".knznav 패키지를 여기에 놓으세요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "loading": {
+      "targets": ["web", "android", "ios"],
+      "ja": "読み込み中…",
+      "en": "Loading…",
+      "zh-Hant": "載入中…",
+      "zh-Hans": "加载中…",
+      "ko": "불러오는 중…",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "loaded": {
+      "targets": ["web"],
+      "ja": "を読み込みました",
+      "en": " loaded",
+      "zh-Hant": " 已載入",
+      "zh-Hans": " 已加载",
+      "ko": " 불러오기 완료",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "loadFailed": {
+      "targets": ["web", "android", "ios"],
+      "ja": "読み込めませんでした",
+      "en": "Could not load package",
+      "zh-Hant": "無法載入套件",
+      "zh-Hans": "无法加载数据包",
+      "ko": "패키지를 불러올 수 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "exportSample": {
+      "targets": ["web"],
+      "ja": "合成駅を .knznav で書き出す",
+      "en": "Export this fixture as .knznav",
+      "zh-Hant": "將模擬車站匯出為 .knznav",
+      "zh-Hans": "将模拟车站导出为 .knznav",
+      "ko": "가상 역을 .knznav로 내보내기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "exportHint": {
+      "targets": ["web"],
+      "ja": "書き出したファイルをそのままドロップして、読み込みを試せます。",
+      "en": "Drop the exported file back in to try the loader.",
+      "zh-Hant": "將匯出的檔案直接拖放回畫面即可測試載入功能。",
+      "zh-Hans": "将导出的文件直接拖放回界面即可测试加载功能。",
+      "ko": "내보낸 파일을 다시 끌어다 놓아 불러오기 기능을 시험해 볼 수 있습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "backToSynthetic": {
+      "targets": ["web"],
+      "ja": "合成駅に戻す",
+      "en": "Back to the synthetic station",
+      "zh-Hant": "返回模擬車站",
+      "zh-Hans": "返回模拟车站",
+      "ko": "가상 역으로 돌아가기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoPackages": {
+      "targets": ["web"],
+      "ja": "デモパッケージ",
+      "en": "Demo packages",
+      "zh-Hant": "示範套件",
+      "zh-Hans": "演示数据包",
+      "ko": "데모 패키지",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "demoPackagesHint": {
+      "targets": ["web"],
+      "ja": "ローカルの .knznav をワンタップで切り替えできます。",
+      "en": "Switch between local .knznav bundles in one click.",
+      "zh-Hant": "一鍵切換本機 .knznav 套件。",
+      "zh-Hans": "一键切换本地 .knznav 数据包。",
+      "ko": "로컬 .knznav 번들을 한 번의 탭으로 전환할 수 있습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "switchStation": {
+      "targets": ["web", "android"],
+      "ja": "駅を切替",
+      "en": "Switch station",
+      "zh-Hant": "切換車站",
+      "zh-Hans": "切换车站",
+      "ko": "역 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "syntheticStationDemo": {
+      "targets": ["web"],
+      "ja": "桜町中央駅 (Demo)",
+      "en": "Sakuramachi Central (Demo)",
+      "zh-Hant": "櫻町中央站（示範）",
+      "zh-Hans": "樱町中央站（演示）",
+      "ko": "사쿠라마치 중앙역 (데모)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "floorCountUnit": {
+      "targets": ["web", "android", "ios"],
+      "ja": "フロア",
+      "en": "floors",
+      "zh-Hant": "層樓",
+      "zh-Hans": "层楼",
+      "ko": "개 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "load": {
+      "targets": ["web"],
+      "ja": "開く",
+      "en": "Load",
+      "zh-Hant": "開啟",
+      "zh-Hans": "打开",
+      "ko": "열기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "opsDemo": {
+      "targets": ["web"],
+      "ja": "運用デモ",
+      "en": "Ops demo",
+      "zh-Hant": "營運模擬",
+      "zh-Hans": "运营演示",
+      "ko": "운영 데모",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "opsHint": {
+      "targets": ["web"],
+      "ja": "エレベーターの運転休止と、測位できない状態を再現します。経路はその場で再計算されます。",
+      "en": "Simulate elevator outages and a lost position fix. Routes recalculate on the spot.",
+      "zh-Hant": "模擬電梯暫停服務與無法定位狀態，路線將即時重新規劃。",
+      "zh-Hans": "模拟电梯暂停服务和无法定位状态，路线将即时重新规划。",
+      "ko": "엘리베이터 운행 중단과 위치 측위 불가 상태를 시뮬레이션합니다. 경로가 즉시 재계산됩니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "resetDemo": {
+      "targets": ["web"],
+      "ja": "デモをリセット",
+      "en": "Reset demo",
+      "zh-Hant": "重設模擬",
+      "zh-Hans": "重置演示",
+      "ko": "데모 초기화",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "gps": {
+      "targets": ["web"],
+      "ja": "現在地の測位",
+      "en": "Location (GPS)",
+      "zh-Hant": "目前位置定位",
+      "zh-Hans": "当前位置定位",
+      "ko": "현재 위치 측위",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "gpsOn": {
+      "targets": ["web"],
+      "ja": "測位中",
+      "en": "Position available",
+      "zh-Hant": "已定位",
+      "zh-Hans": "已定位",
+      "ko": "위치 확인됨",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "gpsOff": {
+      "targets": ["web"],
+      "ja": "測位できない状態を再現中",
+      "en": "Simulating no position fix",
+      "zh-Hant": "模擬無法定位中",
+      "zh-Hans": "模拟无法定位中",
+      "ko": "측위 불가 상태 시뮬레이션 중",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "credits": {
+      "targets": ["web"],
+      "ja": "出典",
+      "en": "Credits",
+      "zh-Hant": "資料來源",
+      "zh-Hans": "数据来源",
+      "ko": "출처",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mapLabel": {
+      "targets": ["web", "ios"],
+      "symbols": { "ios": "stationMap" },
+      "ja": "駅構内マップ",
+      "en": "Station map",
+      "zh-Hant": "車站平面圖",
+      "zh-Hans": "车站平面图",
+      "ko": "역 구내 지도",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sheetLabel": {
+      "targets": ["web"],
+      "ja": "案内パネル",
+      "en": "Information panel",
+      "zh-Hant": "導覽面板",
+      "zh-Hans": "导览面板",
+      "ko": "안내 패널",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sheetHandle": {
+      "targets": ["web"],
+      "ja": "パネルの高さを変える",
+      "en": "Resize panel",
+      "zh-Hant": "調整面板高度",
+      "zh-Hans": "调整面板高度",
+      "ko": "패널 높이 조절",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sheetHandleNative": {
+      "targets": ["android"],
+      "symbols": { "android": "sheetHandle" },
+      "ja": "シートのつまみ",
+      "en": "Sheet grabber",
+      "zh-Hant": "面板拖曳控點",
+      "zh-Hans": "面板拖动手柄",
+      "ko": "시트 핸들",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sheetNextHeight": {
+      "targets": ["android"],
+      "ja": "高さを切り替え",
+      "en": "change the sheet's height",
+      "zh-Hant": "切換面板高度",
+      "zh-Hans": "切换面板高度",
+      "ko": "시트 높이 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sheetExpand": {
+      "targets": ["android"],
+      "ja": "シートを広げる",
+      "en": "Expand sheet",
+      "zh-Hant": "展開面板",
+      "zh-Hans": "展开面板",
+      "ko": "시트 펼치기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sheetCollapse": {
+      "targets": ["android"],
+      "ja": "シートを縮める",
+      "en": "Collapse sheet",
+      "zh-Hant": "收合面板",
+      "zh-Hans": "收起面板",
+      "ko": "시트 접기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "detentPeek": {
+      "targets": ["web"],
+      "ja": "最小",
+      "en": "Collapsed",
+      "zh-Hant": "最小化",
+      "zh-Hans": "收起",
+      "ko": "최소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "detentHalf": {
+      "targets": ["web"],
+      "ja": "半分",
+      "en": "Half",
+      "zh-Hant": "半螢幕",
+      "zh-Hans": "半屏",
+      "ko": "절반",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "detentFull": {
+      "targets": ["web"],
+      "ja": "全画面",
+      "en": "Full screen",
+      "zh-Hant": "全螢幕",
+      "zh-Hans": "全屏",
+      "ko": "전체 화면",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "fullShort": {
+      "targets": ["web"],
+      "ja": "満",
+      "en": "Full",
+      "zh-Hant": "滿",
+      "zh-Hans": "满",
+      "ko": "만",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "elevatorCount": {
+      "targets": ["web"],
+      "ja": "エレベーター",
+      "en": "Elevators",
+      "zh-Hant": "電梯",
+      "zh-Hans": "电梯",
+      "ko": "엘리베이터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filters": {
+      "targets": ["web"],
+      "ja": "絞り込み",
+      "en": "Filters",
+      "zh-Hant": "篩選",
+      "zh-Hans": "筛选",
+      "ko": "필터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "opsDemoShort": {
+      "targets": ["web"],
+      "ja": "休止デモ",
+      "en": "Outage demo",
+      "zh-Hant": "停用模擬",
+      "zh-Hans": "停运演示",
+      "ko": "중단 데모",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noRouteShort": {
+      "targets": ["web"],
+      "ja": "経路なし",
+      "en": "No route",
+      "zh-Hant": "無路線",
+      "zh-Hans": "无路线",
+      "ko": "경로 없음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stairsWarning": {
+      "targets": ["web"],
+      "ja": "この経路には階段またはエスカレーターがあります。",
+      "en": "This route includes stairs or escalators.",
+      "zh-Hant": "此路線包含樓梯或電扶梯。",
+      "zh-Hans": "此路线包含楼梯或自动扶梯。",
+      "ko": "이 경로에는 계단 또는 에스컬레이터가 포함되어 있습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "backToStepFree": {
+      "targets": ["web"],
+      "ja": "段差なしの案内に戻る",
+      "en": "Back to step-free guidance",
+      "zh-Hant": "返回無階梯導引",
+      "zh-Hans": "返回无台阶导航",
+      "ko": "계단 없는 안내로 돌아가기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "prototypeNote": {
+      "targets": ["web", "android", "ios"],
+      "ja": "ステナビ 試作版 · 表示内容はすべてデモです",
+      "en": "Sta.Navi prototype · all content is demo data",
+      "zh-Hant": "Sta.Navi 原型版 · 顯示內容皆為示範資料",
+      "zh-Hans": "Sta.Navi 原型版 · 显示内容均为演示数据",
+      "ko": "Sta.Navi 프로토타입 · 표시된 내용은 모두 데모 데이터입니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "bundled": {
+      "targets": ["android", "ios"],
+      "ja": "同梱（合成）",
+      "en": "Bundled (synthetic)",
+      "zh-Hant": "內建（模擬）",
+      "zh-Hans": "内置（模拟）",
+      "ko": "내장 (가상)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "onDevice": {
+      "targets": ["android", "ios"],
+      "ja": "端末内",
+      "en": "On this device",
+      "zh-Hant": "本機檔案",
+      "zh-Hans": "本地文件",
+      "ko": "기기 저장소",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pushHint": {
+      "targets": ["android"],
+      "ja": "adb push で .knznav をアプリのフォルダに置くと、ここに表示されます。",
+      "en": "adb push a .knznav into the app's files folder and it appears here.",
+      "zh-Hant": "透過 adb push 將 .knznav 放入應用程式資料夾後，即會顯示於此處。",
+      "zh-Hans": "通过 adb push 将 .knznav 放入应用文件夹后，即会显示在此处。",
+      "ko": "adb push로 .knznav 파일을 앱 폴더에 넣으면 여기에 표시됩니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "documentsHint": {
+      "targets": ["ios"],
+      "ja": "Finder または「ファイル」アプリで .knznav をこのアプリの書類フォルダに置くと、ここに表示されます。",
+      "en": "Copy a .knznav into this app's Documents folder (Finder or the Files app) and it appears here.",
+      "zh-Hant": "透過 Finder 或「檔案」App 將 .knznav 複製至此 App 的文件資料夾後，即會顯示於此處。",
+      "zh-Hans": "通过访达或“文件”App 将 .knznav 复制到此 App 的文稿文件夹后，即会显示在此处。",
+      "ko": "Finder 또는 '파일' 앱으로 .knznav를 이 앱의 문서 폴더에 복사하면 여기에 표시됩니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "coreInfo": {
+      "targets": ["android", "ios"],
+      "ja": "コアライブラリ",
+      "en": "Core library",
+      "zh-Hant": "核心函式庫",
+      "zh-Hans": "核心库",
+      "ko": "코어 라이브러리",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "selected": {
+      "targets": ["ios"],
+      "ja": "選択中",
+      "en": "selected",
+      "zh-Hant": "已選取",
+      "zh-Hans": "已选中",
+      "ko": "선택됨",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "categoriesHeader": {
+      "targets": ["android", "ios"],
+      "ja": "施設をさがす",
+      "en": "Browse places",
+      "zh-Hant": "瀏覽設施",
+      "zh-Hans": "浏览设施",
+      "ko": "시설 찾아보기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "searchResults": {
+      "targets": ["android", "ios"],
+      "ja": "検索結果",
+      "en": "Search results",
+      "zh-Hant": "搜尋結果",
+      "zh-Hans": "搜索结果",
+      "ko": "검색 결과",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filterThisFloor": {
+      "targets": ["android", "ios"],
+      "ja": "このフロア",
+      "en": "This floor",
+      "zh-Hant": "此樓層",
+      "zh-Hans": "本楼层",
+      "ko": "현재 층",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "filterAll": {
+      "targets": ["android", "ios"],
+      "ja": "すべて",
+      "en": "All",
+      "zh-Hant": "全部",
+      "zh-Hans": "全部",
+      "ko": "전체",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "walkMinutes": {
+      "targets": ["android", "ios"],
+      "params": [{ "name": "minutes", "type": "int" }],
+      "ja": "徒歩{minutes}分",
+      "en": "{minutes} min",
+      "zh-Hant": "步行 {minutes} 分鐘",
+      "zh-Hans": "步行 {minutes} 分钟",
+      "ko": "도보 {minutes}분",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "countLabelOne": {
+      "targets": ["web"],
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "{count}件",
+      "en": "{count} result",
+      "zh-Hant": "{count} 筆結果",
+      "zh-Hans": "{count} 条结果",
+      "ko": "{count}건",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "countLabelOther": {
+      "targets": ["web"],
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "{count}件",
+      "en": "{count} results",
+      "zh-Hant": "{count} 筆結果",
+      "zh-Hans": "{count} 条结果",
+      "ko": "{count}건",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "resultCountOne": {
+      "targets": ["android", "ios"],
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "{count}件",
+      "en": "{count} place",
+      "zh-Hant": "{count} 個地點",
+      "zh-Hans": "{count} 个地点",
+      "ko": "{count}곳",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "resultCountOther": {
+      "targets": ["android", "ios"],
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "{count}件",
+      "en": "{count} places",
+      "zh-Hant": "{count} 個地點",
+      "zh-Hans": "{count} 个地点",
+      "ko": "{count}곳",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "formatMinutes": {
+      "targets": ["web", "android", "ios"],
+      "params": [{ "name": "m", "type": "int" }],
+      "ja": "{m}分",
+      "en": "{m} min",
+      "zh-Hant": "{m} 分鐘",
+      "zh-Hans": "{m} 分钟",
+      "ko": "{m}분",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "formatRemaining": {
+      "targets": ["web", "android", "ios"],
+      "params": [{ "name": "time", "type": "string" }],
+      "ja": "残り {time}",
+      "en": "{time}",
+      "zh-Hant": "剩餘 {time}",
+      "zh-Hans": "剩余 {time}",
+      "ko": "남은 시간 {time}",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "formatArrival": {
+      "targets": ["web", "android", "ios"],
+      "params": [{ "name": "hhmm", "type": "string" }],
+      "ja": "{hhmm} 着",
+      "en": "arrive {hhmm}",
+      "zh-Hant": "{hhmm} 抵達",
+      "zh-Hans": "{hhmm} 到达",
+      "ko": "{hhmm} 도착",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "formatGateOne": {
+      "targets": ["android", "ios"],
+      "ja": "改札通過",
+      "en": "1 ticket gate",
+      "zh-Hant": "經過 1 個驗票閘門",
+      "zh-Hans": "经过 1 个检票闸机",
+      "ko": "개찰구 1곳 통과",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "formatGateMany": {
+      "targets": ["android", "ios"],
+      "params": [{ "name": "count", "type": "int" }],
+      "ja": "改札 {count}か所",
+      "en": "{count} ticket gates",
+      "zh-Hant": "經過 {count} 個驗票閘門",
+      "zh-Hans": "经过 {count} 个检票闸机",
+      "ko": "개찰구 {count}곳 통과",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "formatNextDayClock": {
+      "targets": ["web"],
+      "params": [{ "name": "hhmm", "type": "string" }],
+      "ja": "翌{hhmm}",
+      "en": "{hhmm} (+1)",
+      "zh-Hant": "隔日 {hhmm}",
+      "zh-Hans": "次日 {hhmm}",
+      "ko": "익일 {hhmm}",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "openUntilLabel": {
+      "targets": ["web"],
+      "params": [{ "name": "hhmm", "type": "string" }],
+      "ja": "営業中 · {hhmm}まで",
+      "en": "Open · until {hhmm}",
+      "zh-Hant": "營業中 · 至 {hhmm}",
+      "zh-Hans": "营业中 · 至 {hhmm}",
+      "ko": "영업 중 · {hhmm}까지",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "closedOpensLabel": {
+      "targets": ["web"],
+      "params": [{ "name": "hhmm", "type": "string" }],
+      "ja": "営業時間外 · {hhmm}開店",
+      "en": "Closed · opens {hhmm}",
+      "zh-Hant": "非營業時間 · {hhmm} 開始營業",
+      "zh-Hans": "非营业时间 · {hhmm} 开始营业",
+      "ko": "영업 종료 · {hhmm} 오픈",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "mapPinOnFloor": {
+      "targets": ["web"],
+      "params": [{ "name": "floor", "type": "string" }],
+      "ja": "マップ選択 ({floor})",
+      "en": "Map pin ({floor})",
+      "zh-Hant": "地圖標記（{floor}）",
+      "zh-Hans": "地图标记（{floor}）",
+      "ko": "지도 선택 지점 ({floor})",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "rerouteOfferDelta": {
+      "targets": ["web", "android", "ios"],
+      "params": [
+        { "name": "sign", "type": "string" },
+        { "name": "mins", "type": "int" }
+      ],
+      "ja": "別ルートがあります ({sign}{mins}分)",
+      "en": "New route available ({sign}{mins} min)",
+      "zh-Hant": "有替代路線（{sign}{mins} 分鐘）",
+      "zh-Hans": "有替代路线（{sign}{mins} 分钟）",
+      "ko": "다른 경로 있음 ({sign}{mins}분)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "rerouteOfferPlain": {
+      "targets": ["android", "ios"],
+      "ja": "新しい経路が利用できます",
+      "en": "New route available",
+      "zh-Hant": "有新的路線可用",
+      "zh-Hans": "有新的路线可用",
+      "ko": "새로운 경로를 이용할 수 있습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "wrongFloorHeadline": {
+      "targets": ["web", "android", "ios"],
+      "params": [
+        { "name": "observed", "type": "string" },
+        { "name": "expected", "type": "string" }
+      ],
+      "ja": "現在 {observed} のようです（経路は {expected}）",
+      "en": "On {observed} · route continues on {expected}",
+      "zh-Hant": "目前似乎位於 {observed}（路線在 {expected}）",
+      "zh-Hans": "当前似乎位于 {observed}（路线在 {expected}）",
+      "ko": "현재 {observed}에 있는 것 같습니다 (경로는 {expected})",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "switchToFloorLabel": {
+      "targets": ["web", "android", "ios"],
+      "params": [{ "name": "floor", "type": "string" }],
+      "ja": "{floor}に切替",
+      "en": "Switch to {floor}",
+      "zh-Hant": "切換至 {floor}",
+      "zh-Hans": "切换至 {floor}",
+      "ko": "{floor}(으)로 전환",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "rerouteFromFloorLabel": {
+      "targets": ["web", "android", "ios"],
+      "params": [{ "name": "floor", "type": "string" }],
+      "ja": "{floor}から再検索",
+      "en": "Reroute from {floor}",
+      "zh-Hant": "從 {floor} 重新規劃",
+      "zh-Hans": "从 {floor} 重新规划",
+      "ko": "{floor}에서 경로 재탐색",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "elevatorWaitPrompt": {
+      "targets": ["web", "android", "ios"],
+      "params": [{ "name": "seconds", "type": "int" }],
+      "ja": "エレベーター待ち {seconds}秒",
+      "en": "Waiting for elevator ({seconds}s)",
+      "zh-Hant": "等候電梯已 {seconds} 秒",
+      "zh-Hans": "等候电梯已 {seconds} 秒",
+      "ko": "엘리베이터 대기 {seconds}초",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "wrongStopBadge": {
+      "targets": ["web", "android", "ios"],
+      "params": [
+        { "name": "observed", "type": "string" },
+        { "name": "target", "type": "string" }
+      ],
+      "ja": "{observed}（途中階）· {target}まで乗ったまま",
+      "en": "This is {observed} · stay on for {target}",
+      "zh-Hant": "目前為 {observed}（中途樓層）· 請續搭至 {target}",
+      "zh-Hans": "当前为 {observed}（中途楼层）· 请继续乘坐至 {target}",
+      "ko": "{observed}(중간층) · {target}까지 계속 탑승",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "rerouteNoticeVia": {
+      "targets": ["web"],
+      "params": [
+        { "name": "blocked", "type": "string" },
+        { "name": "via", "type": "string" }
+      ],
+      "ja": "{blocked} が運転休止中のため、{via} 経由の経路に変更しました。",
+      "en": "{blocked} is out of service — rerouted via {via}.",
+      "zh-Hant": "因 {blocked} 暫停服務，已改道經由 {via}。",
+      "zh-Hans": "因 {blocked} 暂停服务，已改道经由 {via}。",
+      "ko": "{blocked} 운행 중단으로 {via} 경유 경로로 변경되었습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "rerouteNoticeAlt": {
+      "targets": ["web"],
+      "params": [{ "name": "blocked", "type": "string" }],
+      "ja": "{blocked} が運転休止中のため、別の経路に変更しました。",
+      "en": "{blocked} is out of service — rerouted.",
+      "zh-Hant": "因 {blocked} 暫停服務，已改道其他路線。",
+      "zh-Hans": "因 {blocked} 暂停服务，已改道其他路线。",
+      "ko": "{blocked} 운행 중단으로 다른 경로로 변경되었습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reroutingAroundToast": {
+      "targets": ["web"],
+      "params": [{ "name": "id", "type": "string" }],
+      "ja": "{id} を避けて再検索しました",
+      "en": "Rerouting around {id}",
+      "zh-Hant": "已避開 {id} 重新規劃路線",
+      "zh-Hans": "已避开 {id} 重新规划路线",
+      "ko": "{id}을(를) 피해 경로를 재탐색했습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "simOutageToast": {
+      "targets": ["web"],
+      "params": [{ "name": "id", "type": "string" }],
+      "ja": "{id} の休止を再現しました",
+      "en": "Simulated outage on {id}",
+      "zh-Hant": "已模擬 {id} 暫停服務",
+      "zh-Hans": "已模拟 {id} 暂停服务",
+      "ko": "{id} 운행 중단을 시뮬레이션했습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    }
+  },
+  "categories": {
+    "restroom": {
+      "web": true,
+      "aliases": ["restroom", "toilet"],
+      "ja": "トイレ",
+      "en": "Restrooms",
+      "zh-Hant": "廁所",
+      "zh-Hans": "洗手间",
+      "ko": "화장실",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "locker": {
+      "web": true,
+      "aliases": ["locker", "coinlocker"],
+      "ja": "コインロッカー",
+      "en": "Coin lockers",
+      "zh-Hant": "寄物櫃",
+      "zh-Hans": "寄存柜",
+      "ko": "물품보관함",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "elevator": {
+      "web": true,
+      "aliases": ["elevator"],
+      "ja": "エレベーター",
+      "en": "Elevators",
+      "zh-Hant": "電梯",
+      "zh-Hans": "电梯",
+      "ko": "엘리베이터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "escalator": {
+      "web": false,
+      "aliases": ["escalator"],
+      "ja": "エスカレーター",
+      "en": "Escalator",
+      "zh-Hant": "電扶梯",
+      "zh-Hans": "自动扶梯",
+      "ko": "에스컬레이터",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stairs": {
+      "web": false,
+      "aliases": ["stairs"],
+      "ja": "階段",
+      "en": "Stairs",
+      "zh-Hant": "樓梯",
+      "zh-Hans": "楼梯",
+      "ko": "계단",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "gate": {
+      "web": true,
+      "aliases": ["gate", "faregate"],
+      "ja": "改札",
+      "en": "Ticket gates",
+      "zh-Hant": "驗票閘門",
+      "zh-Hans": "检票闸机",
+      "ko": "개찰구",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "food": {
+      "web": true,
+      "aliases": ["food", "restaurant", "cafe"],
+      "ja": "カフェ・食事",
+      "en": "Cafes & food",
+      "zh-Hant": "咖啡・餐飲",
+      "zh-Hans": "咖啡·餐饮",
+      "ko": "카페·식사",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "platform": {
+      "web": true,
+      "aliases": ["platform"],
+      "ja": "のりば",
+      "en": "Platforms",
+      "zh-Hant": "月台",
+      "zh-Hans": "站台",
+      "ko": "승강장",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "exit": {
+      "web": true,
+      "aliases": ["exit", "entrance"],
+      "ja": "出口",
+      "en": "Exits",
+      "zh-Hant": "出口",
+      "zh-Hans": "出口",
+      "ko": "출구",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "shop": {
+      "web": true,
+      "aliases": ["shop", "retail"],
+      "ja": "ショップ",
+      "en": "Shops",
+      "zh-Hant": "商店",
+      "zh-Hans": "商店",
+      "ko": "상점",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "info": {
+      "web": true,
+      "aliases": ["info", "information", "ticketing"],
+      "ja": "案内・きっぷ",
+      "en": "Info & tickets",
+      "zh-Hant": "服務台・票務",
+      "zh-Hans": "咨询·票务",
+      "ko": "안내·승차권",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "firstaid": {
+      "web": false,
+      "aliases": ["firstaid"],
+      "ja": "救護",
+      "en": "First aid",
+      "zh-Hant": "急救站",
+      "zh-Hans": "急救站",
+      "ko": "구호실",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "other": {
+      "web": false,
+      "aliases": [],
+      "ja": "施設",
+      "en": "Place",
+      "zh-Hant": "設施",
+      "zh-Hans": "设施",
+      "ko": "시설",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    }
+  },
+  "profiles": {
+    "fastest": {
+      "ja": "最速",
+      "en": "Fastest",
+      "zh-Hant": "最快",
+      "zh-Hans": "最快",
+      "ko": "최단 시간",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stepfree": {
+      "ja": "段差なし",
+      "en": "Step-free",
+      "zh-Hant": "無階梯",
+      "zh-Hans": "无台阶",
+      "ko": "계단 없음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "indoor": {
+      "ja": "屋内経路優先",
+      "en": "Indoor priority",
+      "zh-Hant": "室內路線優先",
+      "zh-Hans": "室内路线优先",
+      "ko": "실내 경로 우선",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    }
+  },
+  "profilesShort": {
+    "fastest": {
+      "ja": "最速",
+      "en": "Fastest",
+      "zh-Hant": "最快",
+      "zh-Hans": "最快",
+      "ko": "최단 시간",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "stepfree": {
+      "ja": "段差なし",
+      "en": "Step-free",
+      "zh-Hant": "無階梯",
+      "zh-Hans": "无台阶",
+      "ko": "계단 없음",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "indoor": {
+      "ja": "屋内優先",
+      "en": "Indoor",
+      "zh-Hant": "室內優先",
+      "zh-Hans": "室内优先",
+      "ko": "실내 우선",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    }
+  },
+  "crowd": {
+    "0": {
+      "ja": "空いている",
+      "en": "Quiet",
+      "zh-Hant": "空曠",
+      "zh-Hans": "人少",
+      "ko": "여유",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "1": {
+      "ja": "やや混雑",
+      "en": "A little busy",
+      "zh-Hant": "略微擁擠",
+      "zh-Hans": "略微拥挤",
+      "ko": "약간 혼잡",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "2": {
+      "ja": "満室",
+      "en": "Full",
+      "zh-Hant": "客滿",
+      "zh-Hans": "已满",
+      "ko": "만석",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    }
+  }
+}

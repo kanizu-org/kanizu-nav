@@ -71,7 +71,13 @@ sealed interface RouteEndpoint {
     fun l10n(floorName: (String?) -> String = { "—" }): L10n = when (this) {
         CurrentLocation -> Str.here
         is Place -> poi.name
-        is Picked -> L10n(label(Lang.Ja, floorName), label(Lang.En, floorName))
+        is Picked -> L10n(
+            ja = label(Lang.Ja, floorName),
+            en = label(Lang.En, floorName),
+            zhHant = label(Lang.ZhHant, floorName),
+            zhHans = label(Lang.ZhHans, floorName),
+            ko = label(Lang.Ko, floorName),
+        )
     }
 
     fun isSamePlaceAs(other: RouteEndpoint): Boolean = when {

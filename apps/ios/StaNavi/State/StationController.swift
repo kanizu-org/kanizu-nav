@@ -57,7 +57,13 @@ enum RouteEndpoint: Equatable, Hashable {
         case .place(let poi):
             return poi.name
         case .picked:
-            return L10n(label(.ja, floorName: floorName), label(.en, floorName: floorName))
+            return L10n(
+                label(.ja, floorName: floorName),
+                label(.en, floorName: floorName),
+                zhHant: label(.zhHant, floorName: floorName),
+                zhHans: label(.zhHans, floorName: floorName),
+                ko: label(.ko, floorName: floorName)
+            )
         }
     }
 

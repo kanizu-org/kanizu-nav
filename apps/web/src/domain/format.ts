@@ -1,16 +1,17 @@
-import type { Hours, L10n, Locale, LockerInfo, LockerRow, Poi } from './types.ts';
+import { formatStr, STR } from '../i18n/strings.ts';
+import type { Hours, L10n, Lang, LockerInfo, LockerRow, Poi } from './types.ts';
 import { WALK_SPEED_MPS } from './types.ts';
 
 export function walkMinutes(costM: number): number {
   return Math.max(1, Math.round(costM / WALK_SPEED_MPS / 60));
 }
 
-export function formatWalk(costM: number, locale: Locale): string {
+export function formatWalk(costM: number, lang: Lang): string {
   if (!Number.isFinite(costM)) return '—';
   const sec = costM / WALK_SPEED_MPS;
-  if (sec < 40) return locale === 'ja' ? '1分未満' : '< 1 min';
+  if (sec < 40) return STR.lessThanMin[lang];
   const m = Math.round(sec / 60) || 1;
-  return locale === 'ja' ? `${m}分` : `${m} min`;
+  return formatStr('formatMinutes', lang, { m });
 }
 
 export function formatMetres(m: number): string {
@@ -25,10 +26,10 @@ const toMinutes = (hhmm: string) => {
 };
 
 /** "25:00" style closings are shown the way station signage does: 翌1:00 / 1:00 (+1). */
-export function clock(hhmm: string, locale: Locale): string {
+export function clock(hhmm: string, lang: Lang): string {
   const [h, m] = hhmm.split(':').map(Number);
   const mm = String(m).padStart(2, '0');
-  if (h >= 24) return locale === 'ja' ? `翌${h - 24}:${mm}` : `${h - 24}:${mm} (+1)`;
+  if (h >= 24) return formatStr('formatNextDayClock', lang, { hhmm: `${h - 24}:${mm}` });
   return `${h}:${mm}`;
 }
 
@@ -40,18 +41,24 @@ export interface OpenState {
 
 export function openState(hours: Hours | undefined, now = new Date()): OpenState | null {
   if (!hours) return null;
-  if (hours.allDay) return { open: true, allDay: true, label: { ja: '始発〜終電', en: 'First to last train' } };
+  if (hours.allDay) return { open: true, allDay: true, label: STR.firstToLast };
   let t = now.getHours() * 60 + now.getMinutes();
   const open = toMinutes(hours.open);
   const close = toMinutes(hours.close);
   if (close > 24 * 60 && t < close - 24 * 60) t += 24 * 60;
   const isOpen = t >= open && t < close;
+  const key = isOpen ? 'openUntilLabel' : 'closedOpensLabel';
+  const targetTime = isOpen ? hours.close : hours.open;
   return {
     open: isOpen,
     allDay: false,
-    label: isOpen
-      ? { ja: `営業中 · ${clock(hours.close, 'ja')}まで`, en: `Open · until ${clock(hours.close, 'en')}` }
-      : { ja: `営業時間外 · ${clock(hours.open, 'ja')}開店`, en: `Closed · opens ${clock(hours.open, 'en')}` },
+    label: {
+      ja: formatStr(key, 'ja', { hhmm: clock(targetTime, 'ja') }),
+      en: formatStr(key, 'en', { hhmm: clock(targetTime, 'en') }),
+      'zh-Hant': formatStr(key, 'zh-Hant', { hhmm: clock(targetTime, 'zh-Hant') }),
+      'zh-Hans': formatStr(key, 'zh-Hans', { hhmm: clock(targetTime, 'zh-Hans') }),
+      ko: formatStr(key, 'ko', { hhmm: clock(targetTime, 'ko') }),
+    },
   };
 }
 
@@ -79,7 +86,7 @@ export function lockerMark(row: Pick<LockerRow, 'free' | 'total'>, held = 0): Lo
 }
 
 export function zoneLabel(poi: Pick<Poi, 'zone'>): L10n {
-  return poi.zone === 'paid' ? { ja: '改札内', en: 'Inside gates' } : { ja: '改札外', en: 'Outside gates' };
+  return poi.zone === 'paid' ? STR.paid : STR.unpaid;
 }
 
 export function yen(n: number): string {

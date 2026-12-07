@@ -31,12 +31,12 @@ export function parseLang(tag: string | null | undefined): Lang {
   }
 }
 
-/** UI chrome ships in Japanese and English until the full string table lands: Japanese for `ja`, English otherwise. */
+/** Legacy 2-language locale for Rust `nav.*` calls until PR-F7 adds 5-language guidance: Japanese for `ja`, English otherwise. */
 export function uiLocale(lang: Lang): Locale {
   return lang === 'ja' ? 'ja' : 'en';
 }
 
-/** Package text for `lang`. The Rust core already resolved every language into the map; UI copy falls back to English. */
+/** Package or UI text for `lang`, falling back to English (or Japanese) if an optional language slot is absent. */
 export function pickL10n(text: L10n, lang: Lang): string {
   return text[lang] || (lang === 'ja' ? text.ja : text.en) || text.ja;
 }

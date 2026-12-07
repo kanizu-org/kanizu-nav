@@ -51,7 +51,7 @@ function handlePick(hit: RustPickHit | null) {
 
   if (s.mapPick) {
     const target = s.mapPick;
-    const msg = STR[target === 'teleport' ? 'teleportedToast' : target === 'from' ? 'originSetToast' : 'destSetToast'][s.locale];
+    const msg = STR[target === 'teleport' ? 'teleportedToast' : target === 'from' ? 'originSetToast' : 'destSetToast'][s.lang];
     if (hit?.poi_id) {
       const poi = station.pois.find((p) => p.id === hit.poi_id);
       if (poi) {
