@@ -1386,3 +1386,120 @@ fn custom_time_model_changes_fastest_but_not_shortest() {
     let shortest = expect_route(session.route(&request(&pkg, 100, 201, Profile::Shortest), NOW_MS).unwrap());
     assert_eq!(assets_used(&pkg, &shortest), ["stairs-north"]);
 }
+
+/// Regression: a cross-zone `StepFree` route whose intermediate elevator starts
+/// at an unpaid node and whose suffix crosses a paid gate or paid segment to
+/// reach an unpaid destination must detour or report `StepFreeBlockedByOutage`
+/// on `reroute_avoiding_step`, never `NoRoute(ConstraintsUnsatisfiable)`.
+/// Meanwhile a strictly same-zone trip still refuses to leave its zone around
+/// an outage.
+#[test]
+fn reroute_avoiding_step_preserves_cross_zone_suffix_without_breaking_same_zone_strictness() {
+    use knz_core::testkit::{GraphAuthor, LEVEL_1F, LEVEL_2F};
+
+    // --- Topology A: cross-zone route (paid -> gate -> unpaid elev -> paid gate -> unpaid dest)
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 5.0, 0.0, LEVEL_1F, "gate");
+    g.node(3, 8.0, 0.0, LEVEL_1F, "elevator");
+    g.node(4, 8.0, 0.0, LEVEL_2F, "elevator");
+    g.node(5, 11.0, 0.0, LEVEL_2F, "gate");
+    g.node(6, 16.0, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "paid_zone": true, "width_m": 3.0 }));
+    g.edge(2, 3, json!({ "paid_zone": true, "fare_gate": true, "asset_id": "gate-1", "width_m": 1.0 }));
+    g.edge(3, 4, json!({ "connector": "elevator", "asset_id": "ev-main", "step_free": true, "width_m": 1.5 }));
+    g.edge(3, 4, json!({ "connector": "stairs", "asset_id": "stairs-main", "step_free": false, "width_m": 2.0 }));
+    g.edge(4, 5, json!({ "paid_zone": true, "fare_gate": true, "asset_id": "gate-2", "width_m": 1.0 }));
+    g.edge(5, 6, json!({ "width_m": 3.0 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let mut session = fresh_session_for(&pkg);
+    let req = request(&pkg, 1, 6, Profile::StepFree);
+    let route = expect_route(session.route(&req, NOW_MS).unwrap());
+    let guided = session.guide(&route, &Labels::default());
+    let ev_step = guided.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-main")).expect("ev-main step");
+    assert_eq!(pkg.graph().node_zone(guided.steps[ev_step].from_node), pkg.graph().node_zone(node(&pkg, 6)));
+
+    // FFI passes `request.from = step.from_node`; verify detour context comes from `guided`.
+    let ffi_style_req = RouteRequest::new(guided.steps[ev_step].from_node, node(&pkg, 6), Profile::StepFree);
+    let blocked = expect_blocked(session.reroute_avoiding_step(&guided, ev_step, &ffi_style_req, NOW_MS).unwrap());
+    assert_eq!(blocked.blocking_asset_ids, ["ev-main"]);
+    assert!(blocked.non_step_free_alternative_available);
+
+    // --- Topology B: unlabeled elevator landing inside paid zone + second elevator detour
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 4.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 5.0, 0.0, LEVEL_1F, "elevator");
+    g.node(4, 5.0, 0.0, LEVEL_2F, "elevator");
+    g.node(5, 20.0, 0.0, LEVEL_2F, "walk");
+    g.node(6, 25.0, 0.0, LEVEL_2F, "walk");
+    g.node(7, 26.0, 0.0, LEVEL_2F, "walk");
+    g.node(8, 30.0, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "paid_zone": true, "width_m": 3.0 }));
+    g.edge(2, 3, json!({ "width_m": 2.0 })); // unpaid stub to elevator landing
+    g.edge(3, 4, json!({ "connector": "elevator", "asset_id": "ev-1", "step_free": true, "width_m": 1.5 }));
+    g.edge(1, 5, json!({ "paid_zone": true, "connector": "elevator", "asset_id": "ev-2", "step_free": true, "width_m": 1.5, "cost_m": 40.0 }));
+    g.edge(4, 5, json!({ "width_m": 2.0 }));
+    g.edge(5, 6, json!({ "paid_zone": true, "width_m": 3.0 }));
+    g.edge(6, 7, json!({ "width_m": 2.0 }));
+    g.edge(7, 8, json!({ "width_m": 3.0 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let mut session = fresh_session_for(&pkg);
+    let req = request(&pkg, 1, 8, Profile::StepFree);
+    let route = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &route), ["ev-1"]);
+    let guided = session.guide(&route, &Labels::default());
+    let ev1_step = guided.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-1")).expect("ev-1 step");
+    assert_eq!(pkg.graph().node_zone(guided.steps[ev1_step].from_node), 0);
+
+    // Tap 1: detours back through the paid area onto `ev-2` instead of failing with `NoRoute`.
+    let detour = expect_route(session.reroute_avoiding_step(&guided, ev1_step, &req, NOW_MS).unwrap());
+    assert_step_free_route_is_safe(&pkg, &session, &detour);
+    assert_eq!(assets_used(&pkg, &detour), ["ev-2"]);
+
+    // Tap 2: blocking `ev-2` too yields `StepFreeBlockedByOutage` (never `NoRoute`).
+    let guided2 = session.guide(&detour, &Labels::default());
+    let ev2_step = guided2.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-2")).expect("ev-2 step");
+    let blocked = expect_blocked(session.reroute_avoiding_step(&guided2, ev2_step, &req, NOW_MS).unwrap());
+    assert!(!blocked.blocking_asset_ids.is_empty());
+    assert!(blocked.blocking_asset_ids.iter().all(|id| id == "ev-1" || id == "ev-2"), "{:?}", blocked.blocking_asset_ids);
+
+    // --- Strict same-zone invariant: a connected paid island never routes out through gates around an outage
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 5.0, 0.0, LEVEL_1F, "elevator");
+    g.node(3, 5.0, 0.0, LEVEL_2F, "elevator");
+    g.node(4, 10.0, 0.0, LEVEL_2F, "walk");
+    g.node(11, 0.0, 10.0, LEVEL_1F, "walk");
+    g.node(12, 10.0, 10.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "paid_zone": true, "width_m": 3.0 }));
+    g.edge(2, 3, json!({ "paid_zone": true, "connector": "elevator", "asset_id": "ev-paid", "step_free": true, "width_m": 1.5 }));
+    g.edge(3, 4, json!({ "paid_zone": true, "width_m": 3.0 }));
+    g.edge(1, 11, json!({ "fare_gate": true, "asset_id": "gate-a", "width_m": 1.0 }));
+    g.edge(11, 12, json!({ "connector": "elevator", "asset_id": "ev-unpaid", "step_free": true, "width_m": 1.5 }));
+    g.edge(12, 4, json!({ "fare_gate": true, "asset_id": "gate-b", "width_m": 1.0 }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let mut session = fresh_session_for(&pkg);
+    let req = request(&pkg, 1, 4, Profile::StepFree);
+    let route = expect_route(session.route(&req, NOW_MS).unwrap());
+    assert_eq!(assets_used(&pkg, &route), ["ev-paid"]);
+    let guided = session.guide(&route, &Labels::default());
+    let ev_step = guided.steps.iter().position(|s| s.asset_id.as_deref() == Some("ev-paid")).expect("ev-paid step");
+    let blocked = expect_blocked(session.reroute_avoiding_step(&guided, ev_step, &req, NOW_MS).unwrap());
+    assert_eq!(blocked.blocking_asset_ids, ["ev-paid"]);
+}

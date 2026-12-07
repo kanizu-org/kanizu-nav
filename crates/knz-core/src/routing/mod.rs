@@ -284,8 +284,16 @@ fn is_legacy_paid(graph: &Graph, zone: ZoneIdx) -> bool {
     &*graph.zones()[zone as usize] == LEGACY_PAID_ZONE
 }
 
+/// Extra fare-zone permissions carried forward from an active route during a
+/// mid-trip detour ([`crate::session::NavSession::reroute_avoiding_step`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DetourZones {
+    pub zones: Vec<ZoneIdx>,
+    pub allow_gates: bool,
+}
+
 /// Sets the zones `req` may walk in. `strict` keeps a same-zone trip inside its zone.
-fn set_allowed_zones(graph: &Graph, scratch: &mut RouteScratch, req: &RouteRequest, policy: FarePolicy, strict: bool) {
+fn set_allowed_zones(graph: &Graph, scratch: &mut RouteScratch, req: &RouteRequest, policy: FarePolicy, strict: bool, detour: Option<&DetourZones>) {
     let zones = graph.zones().len();
     scratch.zone_allowed.clear();
     scratch.zone_allowed.resize(zones, policy == FarePolicy::Ignore);
@@ -294,6 +302,13 @@ fn set_allowed_zones(graph: &Graph, scratch: &mut RouteScratch, req: &RouteReque
         let unpaid = strict_zone.is_none().then_some(UNPAID_ZONE);
         for zone in [unpaid, Some(graph.node_zone(req.from)), Some(graph.node_zone(req.to))].into_iter().flatten() {
             scratch.zone_allowed[zone as usize] = true;
+        }
+        if let Some(detour) = detour {
+            for &zone in &detour.zones {
+                if let Some(slot) = scratch.zone_allowed.get_mut(zone as usize) {
+                    *slot = true;
+                }
+            }
         }
     }
 }
@@ -331,6 +346,30 @@ pub fn plan(
     req: &RouteRequest,
     now_unix_ms: UnixMillis,
 ) -> Result<RouteOutcome, RouteError> {
+    plan_with_detour(pkg, mask, scratch, req, now_unix_ms, None)
+}
+
+/// [`plan`] with extra fare-zone permissions carried over from the active route
+/// being detoured from.
+pub(crate) fn plan_detour(
+    pkg: &LoadedPackage,
+    mask: &GraphOverlayMask,
+    scratch: &mut RouteScratch,
+    req: &RouteRequest,
+    now_unix_ms: UnixMillis,
+    detour: &DetourZones,
+) -> Result<RouteOutcome, RouteError> {
+    plan_with_detour(pkg, mask, scratch, req, now_unix_ms, Some(detour))
+}
+
+fn plan_with_detour(
+    pkg: &LoadedPackage,
+    mask: &GraphOverlayMask,
+    scratch: &mut RouteScratch,
+    req: &RouteRequest,
+    now_unix_ms: UnixMillis,
+    detour: Option<&DetourZones>,
+) -> Result<RouteOutcome, RouteError> {
     let graph = pkg.graph();
     for node in [req.from, req.to] {
         if node as usize >= graph.node_count() {
@@ -343,21 +382,28 @@ pub fn plan(
 
     // A same-zone trip never leaves through one gate and re-enters through
     // another. Only islands of the legacy "paid" zone, disconnected inside
-    // it, are joined through the concourse.
+    // it, are joined through the concourse — or a mid-trip detour whose
+    // active route was already permitted to cross another zone or fare gate.
     let mut strict = same_zone(graph, req, req.fare_policy).is_some();
     if strict {
-        spec.forbid_gates = true;
-        set_allowed_zones(graph, scratch, req, req.fare_policy, true);
         let zone = graph.node_zone(req.from);
-        if zone != UNPAID_ZONE && is_legacy_paid(graph, zone) {
-            let unblocked = SearchSpec { block_bits: 0, h_scale: 0.0, ..spec };
-            if !search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, Some(req.to)) {
-                strict = false;
-                spec.forbid_gates = false;
+        let detour_opens = detour.is_some_and(|d| d.allow_gates || d.zones.iter().any(|&z| z != zone));
+        if detour_opens {
+            strict = false;
+            spec.forbid_gates = false;
+        } else {
+            spec.forbid_gates = true;
+            set_allowed_zones(graph, scratch, req, req.fare_policy, true, None);
+            if zone != UNPAID_ZONE && is_legacy_paid(graph, zone) {
+                let unblocked = SearchSpec { block_bits: 0, h_scale: 0.0, ..spec };
+                if !search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, Some(req.to)) {
+                    strict = false;
+                    spec.forbid_gates = false;
+                }
             }
         }
     }
-    set_allowed_zones(graph, scratch, req, req.fare_policy, strict);
+    set_allowed_zones(graph, scratch, req, req.fare_policy, strict, detour);
     if search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, Some(req.to)) {
         let (hops, summary, outdoor_m, step_free, width_unverified) = collect_route(graph, mask, scratch, req);
         return Ok(RouteOutcome::Route(Route {
@@ -444,7 +490,7 @@ pub fn plan(
 
     // Outages are not the cause. Find out which constraint is.
     let reachable = |spec: SearchSpec, policy: FarePolicy, scratch: &mut RouteScratch| {
-        set_allowed_zones(graph, scratch, req, policy, strict);
+        set_allowed_zones(graph, scratch, req, policy, strict, detour);
         search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, Some(req.to))
     };
     let with_steps = SearchSpec { require_step_free: false, min_width_m: 0.0, block_bits: 0, ..spec };
@@ -533,7 +579,7 @@ pub fn costs_from(pkg: &LoadedPackage, mask: &GraphOverlayMask, scratch: &mut Ro
     }
     let spec = SearchSpec { h_scale: 0.0, ..spec_for(graph, mask, req) };
     let flood = RouteRequest { to: req.from, ..*req };
-    set_allowed_zones(graph, scratch, &flood, req.fare_policy, false);
+    set_allowed_zones(graph, scratch, &flood, req.fare_policy, false, None);
     search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, None);
     let mut costs = vec![f32::INFINITY; graph.node_count()];
     for node in scratch.settled() {

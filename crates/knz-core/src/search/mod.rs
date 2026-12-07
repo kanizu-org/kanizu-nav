@@ -221,7 +221,7 @@ impl VocabIndex {
 
     /// Scans deduplicated tokens with `|tok_len - q_len| <= 1` using exact
     /// O(L) char-level OSA / Damerau-Levenshtein ED <= 1.
-    fn scan_osa1(&self, query: &str, pois: &PoiTable, best: &mut [f32]) {
+    fn scan_osa1(&self, query: &str, pois: &PoiTable, best: &mut [f32], named: &mut [bool]) {
         let q_ascii = query.is_ascii();
         let q_bytes = query.as_bytes();
         let q_len = if q_ascii { q_bytes.len() } else { query.chars().count() };
@@ -269,6 +269,7 @@ impl VocabIndex {
                 if score > *slot {
                     *slot = score;
                 }
+                named[poi as usize] = true;
             }
             if let Some(cat) = entry.category {
                 if entry.accessible_only {
@@ -1033,7 +1034,7 @@ impl SearchIndex {
                     // "Accessible" describes every kind of POI, so only a
                     // query that starts the word selects on it; a stray
                     // substring would light up the whole station.
-                    (None, true) if quality >= SCORE_PREFIX * WEIGHT_SKELETON => accessible_boost = accessible_boost.max(score),
+                    (None, true) if quality >= SCORE_PREFIX * WEIGHT_ROMAJI => accessible_boost = accessible_boost.max(score),
                     (None, _) => {}
                 }
             }
@@ -1048,12 +1049,12 @@ impl SearchIndex {
             // Char-level OSA-1 typo recovery over the deduplicated vocab dictionary.
             let any_hit = best.iter().any(|&s| s > 0.0);
             if !any_hit && !choseong_only {
-                self.vocab.scan_osa1(&plain, pois, best);
+                self.vocab.scan_osa1(&plain, pois, best, named);
                 if let Some(r) = romaji.as_deref().filter(|r| *r != plain.as_str()) {
-                    self.vocab.scan_osa1(r, pois, best);
+                    self.vocab.scan_osa1(r, pois, best, named);
                 }
                 if let Some(s) = romaji_skel.as_deref().filter(|s| *s != plain.as_str() && Some(*s) != romaji.as_deref()) {
-                    self.vocab.scan_osa1(s, pois, best);
+                    self.vocab.scan_osa1(s, pois, best, named);
                 }
             }
         }

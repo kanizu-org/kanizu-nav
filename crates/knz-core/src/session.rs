@@ -24,12 +24,12 @@
 
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::guidance::{self, GuidedRoute, Labels};
+use crate::guidance::{self, GuidedRoute, Labels, Step};
 use crate::package::LoadedPackage;
-use crate::routing::graph::NodeIdx;
+use crate::routing::graph::{Graph, NodeIdx, ZoneIdx};
 use crate::routing::overlay::{GraphOverlayMask, Overlay, OverlayError, OverlayReport, OverlayStatus};
 use crate::routing::walk::{self, PoiCostCache, PoiWalk, WalkKey, WalkOrigin};
-use crate::routing::{self, Fence, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch};
+use crate::routing::{self, DetourZones, Fence, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch};
 use crate::search::category::{summarize_categories, CategoriesSummary};
 use crate::search::{SearchHit, SearchQuery};
 use crate::time::UnixMillis;
@@ -261,8 +261,56 @@ impl NavSession {
         }
         let step = guided.steps.get(step_index).ok_or(DetourError::StepOutOfRange(step_index))?;
         let asset_id = step.asset_id.as_deref().ok_or(DetourError::NoAssetOnStep)?;
-        self.block_and_reroute(asset_id, step.from_node, &RouteRequest { to: guided.destination, ..*request }, now_unix_ms)
+        let detour = detour_zones(self.pkg.graph(), guided, step);
+        if self.block_asset(asset_id).is_none() {
+            return Err(DetourError::UnknownAsset(asset_id.to_owned()));
+        }
+        let req = RouteRequest { from: step.from_node, to: guided.destination, ..*request };
+        routing::plan_detour(&self.pkg, &self.mask, &mut self.scratch, &req, now_unix_ms, &detour).map_err(DetourError::Route)
     }
+}
+
+/// Fare-zone and gate permissions already exercised by `guided` from `step`
+/// onward (or before any gate was crossed), so mid-trip detours do not turn an
+/// outage into `ConstraintsUnsatisfiable` when `step.from_node` shares a zone
+/// with `guided.destination`.
+fn detour_zones(graph: &Graph, guided: &GuidedRoute, step: &Step) -> DetourZones {
+    let (pt_start, pt_end) = step.point_range;
+    let first_hop = if pt_start < pt_end {
+        guided.points.get(pt_start as usize + 1).map_or(0, |p| p.hop as usize)
+    } else {
+        guided.points.get(pt_start as usize).map_or(0, |p| p.hop as usize)
+    }
+    .min(guided.hop_edges.len());
+    let prefix = &guided.hop_edges[..first_hop];
+    let suffix = &guided.hop_edges[first_hop..];
+
+    let from_zone = graph.node_zone(step.from_node);
+    let mut zones: Vec<ZoneIdx> = Vec::new();
+    let mut push_zone = |z: ZoneIdx| {
+        if z != from_zone && !zones.contains(&z) {
+            zones.push(z);
+        }
+    };
+    let mut allow_gates = false;
+    for &edge_idx in suffix {
+        let edge = graph.edge(edge_idx);
+        push_zone(edge.zone);
+        allow_gates |= edge.fare_gate;
+    }
+    // Before crossing any fare gate the traveller is still on the origin side
+    // of the gates (e.g. an elevator landing whose approach stubs carry no
+    // paid_zone flag); keep the pre-gate zones open so the detour is not
+    // trapped at the broken connector.
+    if !prefix.iter().any(|&e| graph.edge(e).fare_gate) {
+        if let Some(origin) = guided.steps.first() {
+            push_zone(graph.node_zone(origin.from_node));
+        }
+        for &edge_idx in prefix {
+            push_zone(graph.edge(edge_idx).zone);
+        }
+    }
+    DetourZones { zones, allow_gates }
 }
 
 /// Accepts results and callbacks in fence order and drops the rest (ADR-02).
