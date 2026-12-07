@@ -439,6 +439,8 @@ pub struct Hmm {
     sources: Vec<(NodeIdx, f32, u32)>,
     /// `(sin, cos)` of the heading of the step being expanded.
     step_dir: [f32; 2],
+    /// How trustworthy the heading is (0 = unknown, 1 = confident).
+    step_heading_weight: f32,
     /// The fare gate the active route crosses next; walking it costs nothing.
     expected_gate: Option<EdgeIdx>,
 }
@@ -463,6 +465,7 @@ impl Hmm {
 
     pub fn clear(&mut self) {
         self.hyps.clear();
+        self.expected_gate = None;
     }
 
     /// Replaces the beam with states on `nodes`, each `(node, log weight)`.
@@ -496,10 +499,12 @@ impl Hmm {
                 if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) {
                     continue;
                 }
+                let is_gate = ctx.graph.edge(edge).fare_gate;
                 let len = ctx.topo.hlen[edge as usize];
                 let forward = ctx.graph.edge(edge).from == node;
+                let half_len = if is_gate { len * 0.5 } else { len };
                 let mut d = spacing;
-                while d < len && d <= 2.0 * sigma_m {
+                while d < half_len && d <= 2.0 * sigma_m {
                     let f = d / len;
                     self.hyps.push(Hyp { edge, t: if forward { f } else { 1.0 - f }, logw: -d * d * inv, in_cab: false });
                     d += spacing;
@@ -555,7 +560,7 @@ impl Hmm {
         let before = self.hyps.len();
         for &node in nodes {
             for &(edge, _) in ctx.topo.incident(node) {
-                if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) {
+                if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) || ctx.graph.edge(edge).fare_gate {
                     continue;
                 }
                 let e = ctx.graph.edge(edge);
@@ -598,6 +603,7 @@ impl Hmm {
         let inv_len = 0.5 / var_len;
         let heading_var = sigma_theta * sigma_theta + 0.08 * 0.08;
         self.step_dir = [sin_t, cos_t];
+        self.step_heading_weight = heading_weight;
 
         let mut next = std::mem::take(&mut self.next);
         let mut cand = std::mem::take(&mut self.cand);
@@ -754,6 +760,9 @@ impl Hmm {
     fn gate_penalty(&self, ctx: Ctx, edge: EdgeIdx, node: NodeIdx, other: NodeIdx) -> f32 {
         if !ctx.graph.edge(edge).fare_gate || self.expected_gate == Some(edge) {
             return 0.0;
+        }
+        if self.step_heading_weight <= 0.0 {
+            return FARE_GATE_CROSS_PENALTY;
         }
         let (a, b) = (ctx.graph.node_xyz(node), ctx.graph.node_xyz(other));
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
@@ -1002,10 +1011,11 @@ impl Hmm {
             }
             let e = ctx.graph.edge(h.edge);
             let len = ctx.topo.hlen[h.edge as usize];
-            if ctx.may_move(h.edge, h.t, false) {
+            let gate_half = e.fare_gate;
+            if ctx.may_move(h.edge, h.t, false) && !(gate_half && h.t > 0.5) {
                 sources.push((e.from, h.t * len, i as u32));
             }
-            if ctx.may_move(h.edge, h.t, true) {
+            if ctx.may_move(h.edge, h.t, true) && !(gate_half && h.t < 0.5) {
                 sources.push((e.to, (1.0 - h.t) * len, i as u32));
             }
         }
@@ -1127,9 +1137,11 @@ impl Hmm {
         if kept == 0 {
             return 0;
         }
+        let best_matching_logw = self.hyps.iter().filter(|h| matches(h)).map(|h| h.logw).fold(f32::NEG_INFINITY, f32::max);
+        let ceiling = best_matching_logw - penalty;
         for h in &mut self.hyps {
             if !matches(h) {
-                h.logw -= penalty;
+                h.logw = h.logw.min(ceiling);
             }
         }
         self.normalize(ctx);

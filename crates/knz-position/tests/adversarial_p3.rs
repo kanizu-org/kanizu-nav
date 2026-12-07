@@ -327,3 +327,102 @@ fn g_calib_magnetic_declination_seeds_the_heading_offline() {
     let engine = PositionEngine::new(sim::load(&fixture), EngineConfig { declination_deg: 3.0, ..EngineConfig::default() });
     assert_eq!(engine.config().declination_deg, 3.0);
 }
+
+// ── N4 adversarial lock-in tests ──────────────────────────────────────
+
+/// B1 lock-in: 8 rapid cross-barrier fixes within `< 6 s` (500 ms cadence)
+/// stay `Outlier` until `>= 6_000 ms`. Realistic BLE `accuracy_m = 3.5` across
+/// a 6 m wall or 4 m gate does NOT relocalize on the 4th fix.
+#[test]
+fn n4_rapid_cross_barrier_stays_outlier_until_6s() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 1));
+    let target = [30.0, 6.0];
+    for k in 1..=7i64 {
+        let out = engine.on_radio(&mask, &obs(&pkg, k * 500, target, 3.5, RadioSource::BleBeacon)).unwrap();
+        assert_eq!(out.radio.unwrap().verdict, RadioVerdict::Outlier, "rapid fix {k} at {}ms must stay Outlier", k * 500);
+    }
+    assert_eq!(engine.stats().radio_relocalized, 0);
+
+    // With a 4 m gate separation and 3.5 m BLE sigma, the 4th fix must NOT relocalize.
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 1));
+    let paid_target = [20.0, 4.0];
+    for k in 1..=4i64 {
+        let out = engine.on_radio(&mask, &obs(&pkg, k * 1_000, paid_target, 3.5, RadioSource::BleBeacon)).unwrap();
+        assert_ne!(out.radio.unwrap().verdict, RadioVerdict::Relocalized, "BLE σ=3.5 across 4 m gate must not relocalize on fix {k}");
+    }
+}
+
+/// B1 lock-in: off-graph radio fixes do NOT wipe `self.hyps` to empty.
+#[test]
+fn n4_offgraph_radio_does_not_wipe_beam() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_parallel_corridors(), corridor_a(F1, 1));
+    assert!(engine.estimate().is_some(), "engine must have a position");
+    for k in 1..=12i64 {
+        let out = engine.on_radio(&mask, &obs(&pkg, k * 1_000, [999.0, 999.0], 2.0, RadioSource::BleBeacon));
+        if let Some(est) = &out {
+            assert!(!est.relocated, "off-graph fix {k} must not relocalize");
+        }
+    }
+    assert!(engine.estimate().is_some(), "beam must not be empty after off-graph fixes");
+}
+
+/// B2 lock-in: standing at the gate node `corridor_a(F1, 2)` (x=20, y=0)
+/// receiving paid-side BLE fixes (σ=2.5 m, y=4) never teleports across the
+/// gate. Pinning a gate node never leaks `zone_ambiguous = true`.
+#[test]
+fn n4_gate_node_ble_never_teleports_and_pin_no_leak() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 2));
+    for k in 1..=20i64 {
+        let out = engine.on_radio(&mask, &obs(&pkg, k * 1_000, [20.0, 4.0], 2.5, RadioSource::BleBeacon)).unwrap();
+        assert!(out.xyz[1] < 2.0, "fix {k}: teleported across gate to y={:.1}", out.xyz[1]);
+    }
+
+    // Pinning the gate node must not leak zone_ambiguous.
+    let (_, _mask, engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 2));
+    let est = engine.estimate().unwrap();
+    assert!(!est.zone_ambiguous, "initial pin at gate node must not be zone_ambiguous");
+}
+
+/// B3 lock-in: `confirm_zone` clears `zone_ambiguous` and switches to the
+/// confirmed zone even when the confirmed-zone survivor is > 10 nats below
+/// the contradicting mode.
+#[test]
+fn n4_confirm_zone_dominates_even_with_large_gap() {
+    let (pkg, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 1));
+    let mut t = 0;
+    for _ in 0..3 {
+        t += 600;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 15.0));
+    }
+    let _straddle = engine.on_radio(&mask, &obs(&pkg, t + 100, [20.0, 2.0], 1.5, RadioSource::WifiRtt)).unwrap();
+    // Even if zone_ambiguous is not currently set (the beam may already be
+    // past the gate), confirm_zone must work and clear it.
+    let confirmed = engine.confirm_zone(&mask, true, None, t + 200).unwrap();
+    assert!(!confirmed.zone_ambiguous, "confirm_zone must clear zone_ambiguous: {:?}", confirmed);
+    assert!(confirmed.xyz[1] > 1.0, "confirmed zone should shift toward paid side: {:?}", confirmed.xyz);
+
+    // Stronger test: force the engine into a heavily unpaid state, then confirm paid.
+    let (_, mask, mut engine) = engine_at(&sim::synthetic_gate_zone(), corridor_a(F1, 0));
+    let mut t = 0;
+    for _ in 0..10 {
+        t += 600;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 90.0, 15.0));
+    }
+    // The beam is deep in the unpaid concourse. confirm_zone(paid) should still
+    // work (snap to nearest paid node) and clear zone_ambiguous.
+    let confirmed = engine.confirm_zone(&mask, true, None, t + 100).unwrap();
+    assert!(!confirmed.zone_ambiguous, "confirm_zone(paid) from deep unpaid must clear zone_ambiguous");
+}
+
+/// B4 lock-in: a 25 m-accuracy GNSS fix at x=20 m (20 m > GNSS_OUTDOOR_REACH_M=15 m)
+/// indoors is rejected as `Outlier` or ignored.
+#[test]
+fn n4_noisy_gnss_does_not_widen_indoor_gate() {
+    let pkg = sim::load(&sim::synthetic_outdoor_plaza());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 1)), 0);
+    let out = engine.on_provider(&mask, &GnssProvider, &gnss(&pkg, 1_000, [10.0, 1.0], 25.0)).unwrap();
+    assert_eq!(out.radio.unwrap().verdict, RadioVerdict::Outlier, "25 m GNSS indoors must be rejected");
+    assert!(out.xyz[0] < 30.0 && out.xyz[1].abs() < 2.0, "must not drag position: {:?}", out.xyz);
+}

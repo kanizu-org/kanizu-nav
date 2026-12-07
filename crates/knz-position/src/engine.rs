@@ -513,13 +513,18 @@ impl PositionEngine {
         let ble = self.ble.as_ref()?;
         let mut observation = ble.decode(&self.pkg, scan)?;
         let obs_level = observation.level_id.as_deref().and_then(|id| self.pkg.levels().index_of(id));
+        let mut rescued = false;
         if let Some(level) = obs_level.and_then(|l| self.atrium_rescue_level(l, observation.timestamp_ms)) {
-            if let Some(rescued) = ble.decode_for_floor(&self.pkg, scan, level) {
-                observation = rescued;
-                self.stats.atrium_rescues += 1;
+            if let Some(r) = ble.decode_for_floor(&self.pkg, scan, level) {
+                observation = r;
+                rescued = true;
             }
         }
-        self.on_radio(mask, &observation)
+        let result = self.on_radio(mask, &observation);
+        if rescued && result.is_some() {
+            self.stats.atrium_rescues += 1;
+        }
+        result
     }
 
     /// Fare-gate edge the active route crosses next: stepping through it
@@ -1899,7 +1904,7 @@ impl PositionEngine {
         // Outdoor GNSS gate (`G-GNSS`): a fix claiming worse than 30 m says
         // nothing, and indoors one fuses only within a short walk of an
         // outdoor node, so it never drags a traveller onto an exterior road.
-        if gnss && (obs.accuracy_m > GNSS_MAX_ACCURACY_M || (indoor_gnss && !self.outdoor_within_reach(GNSS_OUTDOOR_REACH_M.max(sigma_gate)))) {
+        if gnss && (obs.accuracy_m > GNSS_MAX_ACCURACY_M || (indoor_gnss && !self.outdoor_within_reach(GNSS_OUTDOOR_REACH_M))) {
             return self.reject_radio(mask, obs, d2, RadioVerdict::Outlier);
         }
         let src_idx = obs.source.index();
@@ -1997,7 +2002,12 @@ impl PositionEngine {
                 let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
                 if let Some(seed_level) = seed_level {
                     let seeds = self.seeds_around(xy, seed_level, sigma);
-                    if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true)
+                    if seeds.is_empty() {
+                        // Off-graph: do not wipe the beam.
+                        self.stats.radio_relocalized -= 1;
+                        self.stats.radio_rejected += 1;
+                        self.force_relocated = false;
+                    } else if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true)
                         && (self.baro_ref.is_none() || self.baro_ref_provisional)
                     {
                         if let Some(new_group) = obs_group {
@@ -2135,10 +2145,13 @@ impl PositionEngine {
     /// without a wall-sized detour or a fare gate?
     fn fix_reachable(&mut self, xy: [f32; 2], level: Option<LevelIdx>, sigma: f32, here: &Summary) -> bool {
         let Some(level) = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level)) else { return true };
-        let mut seeds = self.seeds_around(xy, level, sigma);
-        if seeds.is_empty() {
-            return true;
+        let radius = (2.5 * sigma).max(10.0);
+        let primary = self.pkg.snap_xy(xy[0], xy[1], level, LevelScope::Floor, radius);
+        if primary.is_none() {
+            return false;
         }
+        let mut seeds = vec![primary.unwrap().node];
+        seeds.dedup();
         let guarded = self.stats.seeds_guarded;
         self.guard_seeds(&mut seeds, here);
         self.stats.seeds_guarded = guarded;
