@@ -650,7 +650,7 @@ struct RawManifest {
     conventions: Conventions,
     #[serde(default)]
     buildings: Vec<RawBuilding>,
-    #[serde(default)]
+    #[serde(default, alias = "declination_deg")]
     magnetic_declination_deg: Option<f64>,
     #[serde(default)]
     context_ground: Option<ContextGround>,
@@ -1087,13 +1087,17 @@ mod declination_tests {
     #[test]
     fn magnetic_declination_is_optional_guarded_and_sign_normalised() {
         assert_eq!(manifest("").unwrap().magnetic_declination_deg, None);
-        assert_eq!(manifest(r#","magnetic_declination_deg":null"#).unwrap().magnetic_declination_deg, None);
-        assert_eq!(manifest(r#","magnetic_declination_deg":-7.5"#).unwrap().magnetic_declination_deg, Some(-7.5));
-        assert_eq!(manifest(r#","magnetic_declination_deg":90.0"#).unwrap().magnetic_declination_deg, Some(90.0));
-        assert_eq!(manifest(r#","magnetic_declination_deg":90.5"#).unwrap().magnetic_declination_deg, None);
-        assert_eq!(manifest(r#","magnetic_declination_deg":-1e9"#).unwrap().magnetic_declination_deg, None);
-        let zero = manifest(r#","magnetic_declination_deg":-0.0"#).unwrap().magnetic_declination_deg.unwrap();
-        assert!(zero == 0.0 && zero.is_sign_positive());
+        for key in ["magnetic_declination_deg", "declination_deg"] {
+            assert_eq!(manifest(&format!(r#","{key}":null"#)).unwrap().magnetic_declination_deg, None, "{key}");
+            assert_eq!(manifest(&format!(r#","{key}":-7.5"#)).unwrap().magnetic_declination_deg, Some(-7.5), "{key}");
+            assert_eq!(manifest(&format!(r#","{key}":90.0"#)).unwrap().magnetic_declination_deg, Some(90.0), "{key}");
+            assert_eq!(manifest(&format!(r#","{key}":-90.0"#)).unwrap().magnetic_declination_deg, Some(-90.0), "{key}");
+            assert_eq!(manifest(&format!(r#","{key}":90.5"#)).unwrap().magnetic_declination_deg, None, "{key}");
+            assert_eq!(manifest(&format!(r#","{key}":-90.5"#)).unwrap().magnetic_declination_deg, None, "{key}");
+            assert_eq!(manifest(&format!(r#","{key}":-1e9"#)).unwrap().magnetic_declination_deg, None, "{key}");
+            let zero = manifest(&format!(r#","{key}":-0.0"#)).unwrap().magnetic_declination_deg.unwrap();
+            assert!(zero == 0.0 && zero.is_sign_positive(), "{key}");
+        }
     }
 }
 

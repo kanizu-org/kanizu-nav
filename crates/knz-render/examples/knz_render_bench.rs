@@ -583,7 +583,7 @@ fn animate(scene: &mut Scene, frame: usize, frames: usize) {
             let floor = scene.assets().floor_at(enu[2])?;
             let accuracy_m = 3.0 + 2.5 * phase.sin();
             let level = Some(scene.assets().floors[floor].level);
-            Some(knz_scene::PositionHalo { enu, level, radius_m: accuracy_m, alpha: knz_scene::nav_camera::halo_alpha(accuracy_m, 1) })
+            Some(knz_scene::PositionHalo { enu, level, radius_m: accuracy_m, alpha: knz_scene::nav_camera::halo_alpha(accuracy_m, 1), stale: false })
         });
         scene.set_position_halo(halo);
     }

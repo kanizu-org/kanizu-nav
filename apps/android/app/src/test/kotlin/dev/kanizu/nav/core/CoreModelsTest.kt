@@ -3,6 +3,7 @@ package dev.kanizu.nav.core
 import dev.kanizu.nav.state.GUIDANCE_JSON
 import dev.kanizu.nav.state.PACKAGE_INFO_JSON
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -86,8 +87,14 @@ class CoreModelsTest {
         assertEquals(1.5f, p.headingScreenRad)
         assertEquals(42L, p.seq)
         assertTrue(p.floorShown)
+        assertFalse(p.stale)
         assertEquals(listOf(10, 11), frame.labels.map { it.labelId })
         assertTrue(frame.labels[1].selected)
+
+        // Setting KNZ_POSITION_STALE (0x20) marks the anchor stale without changing layout.
+        b.put(36, (MapFrame.POSITION_PRESENT or MapFrame.POSITION_FLOOR_SHOWN or MapFrame.POSITION_STALE).toByte())
+        val staleFrame = MapFrame.read(b)
+        assertTrue(staleFrame.position!!.stale)
     }
 
     @Test

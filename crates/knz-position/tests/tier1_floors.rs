@@ -415,6 +415,7 @@ fn a_radio_relocalisation_clears_the_divergence_cap() {
         lon,
         lat,
         level_id: Some(sim::LEVEL_B1F.0.into()),
+        floor_level: None,
         heading_deg: None,
         accuracy_m: 1.0,
         source: knz_position::RadioSource::WifiRtt,

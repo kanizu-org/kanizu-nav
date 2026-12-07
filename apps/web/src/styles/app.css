@@ -1659,6 +1659,19 @@ button {
   from { transform: scale(1); opacity: 0.9; }
   to { transform: scale(3.2); opacity: 0; }
 }
+.sn-puck[data-stale='true'] .sn-puck__dot {
+  background: var(--sn-color-ink-3);
+}
+.sn-puck[data-stale='true'] .sn-puck__pulse {
+  display: none;
+}
+.sn-puck[data-stale='true'] .sn-puck__cone {
+  opacity: 0;
+}
+.sn-puck[data-stale='true'] .sn-puck__halo {
+  background: rgb(104 112 122 / 0.14);
+  border-color: rgb(104 112 122 / 0.3);
+}
 
 /* floor-change callout on the route: [connector] ↑ 2F */
 .sn-hop {

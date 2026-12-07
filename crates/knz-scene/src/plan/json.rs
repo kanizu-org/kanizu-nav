@@ -33,6 +33,8 @@ pub struct FeatureRef<'a> {
     pub id: Option<Cow<'a, str>>,
     pub level_id: Option<Cow<'a, str>>,
     pub category: Option<Cow<'a, str>>,
+    /// `properties.kanizu_area`, Kanizu's explicit unit area classification when exported.
+    pub kanizu_area: Option<Cow<'a, str>>,
     /// `properties.ordinal`, which footprints and levels carry.
     pub ordinal: Option<f64>,
     /// `properties.surface_kind` of a background-plan surface, else its alias `kind`.
@@ -592,6 +594,10 @@ fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
                 out.category = c.optional_string()?;
                 Ok(())
             }
+            b"kanizu_area" => {
+                out.kanizu_area = c.optional_string()?;
+                Ok(())
+            }
             b"ordinal" if matches!(c.peek(), Some(b'-' | b'0'..=b'9')) => {
                 out.ordinal = Some(c.number()?);
                 Ok(())
@@ -726,14 +732,20 @@ mod tests {
         let json = r#"{"type":"FeatureCollection","name":{"a":[1,{"b":"]"}]},"features":[
             {"type":"Feature","id":"u1","feature_type":"unit",
              "geometry":{"type":"Polygon","coordinates":[[[1,2],[3,4],[5,6.5e-1,7],[1,2]]]},
-             "properties":{"category":"walkway","name":{"en":"A \"quoted\" }"},"level_id":"l-1","display_point":{"type":"Point","coordinates":[0,0]}}},
-            {"properties":{"level_id":"l-2","category":null,"ordinal":-2},"geometry":null,"id":"u2"},
+             "properties":{"category":"walkway","kanizu_area":"paid","name":{"en":"A \"quoted\" }"},"level_id":"l-1","display_point":{"type":"Point","coordinates":[0,0]}}},
+            {"properties":{"level_id":"l-2","category":null,"kanizu_area":null,"ordinal":-2},"geometry":null,"id":"u2"},
             {"id":"u3","properties":null}
         ]}"#;
         let features = scan(json).expect("scans");
         assert_eq!(features.len(), 3);
-        assert_eq!((features[0].id.as_deref(), features[0].level_id.as_deref(), features[0].category.as_deref()), (Some("u1"), Some("l-1"), Some("walkway")));
-        assert_eq!((features[1].level_id.as_deref(), features[1].category.as_deref(), features[1].ordinal), (Some("l-2"), None, Some(-2.0)));
+        assert_eq!(
+            (features[0].id.as_deref(), features[0].level_id.as_deref(), features[0].category.as_deref(), features[0].kanizu_area.as_deref()),
+            (Some("u1"), Some("l-1"), Some("walkway"), Some("paid"))
+        );
+        assert_eq!(
+            (features[1].level_id.as_deref(), features[1].category.as_deref(), features[1].kanizu_area.as_deref(), features[1].ordinal),
+            (Some("l-2"), None, None, Some(-2.0))
+        );
         assert!(features[1].geometry.is_none() && features[2].geometry.is_none());
         let mut shape = Shape::default();
         parse_geometry(features[0].geometry.expect("geometry"), &mut shape).expect("parses");

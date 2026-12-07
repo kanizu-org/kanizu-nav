@@ -64,6 +64,9 @@ pub struct Poi {
     /// Schema 1.4 `frontage`: the shopfront or doorway a traveller sees,
     /// projected to `(east, north)` metres. See [`Poi::anchor_xy`].
     pub frontage_xy: Option<[f32; 2]>,
+    /// Schema 1.4 `label_point`: visual centre of the POI's unit projected to
+    /// `(east, north)` metres for map label placement. See [`Poi::label_xyz`].
+    pub label_point_xy: Option<[f32; 2]>,
     /// Schema 1.4 authored visual salience, `0.0..=1.0`.
     pub salience: Option<f32>,
     /// Schema 1.4 code printed on the overhead sign (`A3`, `East 2`).
@@ -125,6 +128,15 @@ impl Poi {
     pub fn anchor_xy(&self) -> [f32; 2] {
         self.frontage_xy.unwrap_or([self.xyz[0], self.xyz[1]])
     }
+
+    /// Where the POI's map label is placed: its visual-centre `label_point`
+    /// when authored, else its position `(east, north, up)`.
+    pub fn label_xyz(&self) -> [f32; 3] {
+        match self.label_point_xy {
+            Some([x, y]) => [x, y, self.xyz[2]],
+            None => self.xyz,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -171,6 +183,8 @@ struct RawPoi {
     keywords: Vec<String>,
     /// WGS84 `[lon, lat]`.
     frontage: Option<[f64; 2]>,
+    /// WGS84 `[lon, lat]` visual centre of the unit for label placement.
+    label_point: Option<[f64; 2]>,
     salience: Option<f64>,
     signage_code: Option<String>,
     #[serde(default)]
@@ -236,6 +250,10 @@ impl PoiTable {
                 let [x, y, _] = project(projector, ll, z_m);
                 [x, y]
             });
+            let label_point_xy = in_range(p.label_point).map(|ll| {
+                let [x, y, _] = project(projector, ll, z_m);
+                [x, y]
+            });
 
             let category_raw = non_empty(p.category).unwrap_or_else(|| "unspecified".to_owned()).to_lowercase();
             let class = classify(&category_raw);
@@ -281,6 +299,7 @@ impl PoiTable {
                 category_raw,
                 chip_mask: 0,
                 frontage_xy,
+                label_point_xy,
                 salience: p.salience.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0) as f32),
                 signage_code: non_empty(p.signage_code),
                 entrances,
@@ -335,5 +354,47 @@ impl PoiTable {
         for poi in self.pois.iter_mut().filter(|p| p.category == PoiCategory::Locker) {
             poi.locker_bays = poi.unit_id.as_ref().and_then(|unit| by_unit.get(unit)).copied();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo::{Anchor, EnuProjector, Frame};
+    use crate::package::manifest::Manifest;
+
+    #[test]
+    fn label_point_projects_and_falls_back_to_poi_xyz() {
+        let manifest = Manifest::parse(
+            br#"{"schema_version":"1.0","station_id":"s","anchor":{"lon":139.7,"lat":35.6,"elev_m":0.0},
+                "floors":[{"level_id":"1f","ordinal":0,"short_name":"1F","z_m":0.0,"glb_path":"f.glb"}],
+                "entries":{"network_graph":"g.json","poi_index":"p.json"}}"#,
+        )
+        .unwrap();
+        let projector = EnuProjector::new(Anchor { lon: 139.7, lat: 35.6, elev_m: 0.0 }, Frame::StationLocalTp);
+        let graph_json = br#"{"schema_version":"1.0","nodes":[{"id":1,"level_id":"1f","lon":139.7,"lat":35.6,"z_m":0.0}],"edges":[]}"#;
+        let mut warnings = Vec::new();
+        let mut levels = crate::package::levels::Levels::from_floors(&manifest.floors).unwrap();
+        let graph = Graph::build("g.json", graph_json, &projector, &mut levels, crate::routing::graph::TimeModel::default(), &mut warnings).unwrap();
+        let pois_json = br#"{"pois":[
+            {"poi_id":"with-lp","name":"Cafe","category":"foodservice","level_id":"1f","lon":139.7,"lat":35.6,"z_m":0.0,"nearest_node_id":1,"label_point":[139.7001,35.6001]},
+            {"poi_id":"no-lp","name":"Gate","category":"gate","level_id":"1f","lon":139.7,"lat":35.6,"z_m":0.0,"nearest_node_id":1},
+            {"poi_id":"bad-lp","name":"Shop","category":"retail","level_id":"1f","lon":139.7,"lat":35.6,"z_m":0.0,"nearest_node_id":1,"label_point":[999.0,35.6]}
+        ]}"#;
+        let table = PoiTable::build("p.json", pois_json, &graph, &levels, &projector, &mut warnings).unwrap();
+        let with_lp = table.get(table.index_of("with-lp").unwrap());
+        let expected_lp = projector.to_enu(139.7001, 35.6001, 0.0);
+        let lp = with_lp.label_point_xy.expect("label_point parsed");
+        assert!((lp[0] - expected_lp[0] as f32).abs() < 1e-2 && (lp[1] - expected_lp[1] as f32).abs() < 1e-2);
+        assert_eq!(with_lp.label_xyz(), [lp[0], lp[1], with_lp.xyz[2]]);
+        assert!((with_lp.label_xyz()[0] - with_lp.xyz[0]).abs() > 1.0);
+
+        let no_lp = table.get(table.index_of("no-lp").unwrap());
+        assert_eq!(no_lp.label_point_xy, None);
+        assert_eq!(no_lp.label_xyz(), no_lp.xyz);
+
+        let bad_lp = table.get(table.index_of("bad-lp").unwrap());
+        assert_eq!(bad_lp.label_point_xy, None);
+        assert_eq!(bad_lp.label_xyz(), bad_lp.xyz);
     }
 }

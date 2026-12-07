@@ -210,8 +210,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                                → {estimate}  Tier 0, along the active guidance ("no_active_route" without one)
  *   "position.sensors"           {baro?: [{timestamp_ms, pressure_hpa}],
  *                                 steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?,
- *                                           yaw_rel_deg?, pose_changed?, heading_true?}],
- *                                 radio?: [{timestamp_ms, lon, lat, level_id?, heading_deg?, accuracy_m,
+ *                                           yaw_rel_deg?, pose_changed?, heading_true?, mag_field_ut?}],
+ *                                 radio?: [{timestamp_ms, lon, lat, level_id?, floor_level?, heading_deg?, accuracy_m,
  *                                           source: "ble_beacon" | "wifi_rtt" | "apple_indoor" | "gnss_outdoor"}]}
  *                                → {estimate}  after the whole batch, applied in timestamp order
  *   "position.ble.beacons"       [{id, lon, lat, level_id, tx_power_dbm?, path_loss_exponent?}]
@@ -364,6 +364,7 @@ typedef struct KnzMap KnzMap;
 #define KNZ_POSITION_HAS_HEADING 0x04  /* heading_screen_rad is meaningful */
 #define KNZ_POSITION_FLOOR_LOCKED 0x08 /* the engine is committed to the storey */
 #define KNZ_POSITION_ON_SCREEN 0x10    /* inside the viewport */
+#define KNZ_POSITION_STALE 0x20        /* estimate is stale or degraded: draw muted and dim/hide heading cone */
 #define KNZ_FLOOR_NONE 0xff            /* KnzPositionAnchor.floor: the storey has no mesh */
 
 /* The view: 32 bytes. */
@@ -398,8 +399,8 @@ typedef struct KnzPositionAnchor {
   uint8_t reserved;
   float x_pt;
   float y_pt;
-  float accuracy_radius_pt; /* radius of the accuracy disc on screen; 0 during a trip, when the
-                               map draws the halo itself around the raw estimate (PR-G4) */
+  float accuracy_radius_pt; /* radius of the accuracy disc on screen; 0 whenever the map draws the
+                               GPU ground halo itself around the raw estimate (active nav & Explore) */
   float heading_screen_rad; /* radians clockwise from straight up */
   float accuracy_m;         /* 1-sigma horizontal uncertainty */
   uint32_t reserved2;

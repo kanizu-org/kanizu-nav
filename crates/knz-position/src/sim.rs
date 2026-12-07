@@ -682,6 +682,7 @@ impl<'a> ScenarioBuilder<'a> {
             yaw_rel_deg,
             pose_changed: just_switched,
             heading_true: false,
+            mag_field_ut: None,
         }
     }
 
