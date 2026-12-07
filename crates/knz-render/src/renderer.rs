@@ -24,8 +24,10 @@ pub const SHADERS: [(&str, &str); 3] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 272;
+const GLOBALS_BYTES: u64 = 320;
 const DRAW_BYTES: u64 = 144;
+/// Length of the maneuver arrowhead along the ribbon, in ribbon widths.
+const ARROWHEAD_WIDTHS: f32 = 3.2;
 /// One per-draw slot: `DRAW_BYTES` rounded up to the 256-byte offset alignment
 /// every backend (including WebGL2) accepts.
 const DRAW_SLOT: u64 = 256;
@@ -209,6 +211,7 @@ struct Pipelines {
     route_offfloor: wgpu::RenderPipeline,
     route_xray: wgpu::RenderPipeline,
     route_visible: wgpu::RenderPipeline,
+    halo: wgpu::RenderPipeline,
 }
 
 /// `Draw.params.y` of a massing draw: its recession, `+ 2` for railway context.
@@ -460,6 +463,8 @@ pub struct Renderer {
     plans: Vec<Option<PlanBuffers>>,
     plan_shell: Option<PlanBuffers>,
     route: Option<RouteBuffers>,
+    /// The frame being drawn has an accuracy halo.
+    halo: bool,
     upload: UploadStats,
     scratch: Vec<u8>,
     plan_draws: Vec<PlanDrawSlot>,
@@ -772,6 +777,8 @@ impl Renderer {
             route_offfloor: over("knz route off-floor", "vs_route", ("fs_route_offfloor", alpha, all), &[ROUTE_LAYOUT], (Always, false, 0, 0.0)),
             route_xray: over("knz route x-ray", "vs_route", ("fs_route_xray", alpha, all), &[ROUTE_LAYOUT], (Greater, false, 0, 0.0)),
             route_visible: over("knz route", "vs_route", ("fs_route_visible", None, all), &[ROUTE_LAYOUT], (LessEqual, true, -2, -1.0)),
+            // 3b. The traveller's accuracy halo: a soft disc on the floor, under the ribbon, from no vertex buffer.
+            halo: over("knz halo", "vs_halo", ("fs_halo", alpha, all), &[], (LessEqual, false, -2, -1.0)),
         };
 
         let uniform = |label, size| {
@@ -818,6 +825,7 @@ impl Renderer {
             plans: Vec::new(),
             plan_shell: None,
             route: None,
+            halo: false,
             upload: UploadStats::default(),
             scratch: Vec::with_capacity(64 * DRAW_SLOT as usize),
             plan_draws: Vec::with_capacity(8),
@@ -1081,6 +1089,13 @@ impl Renderer {
             // The slab thickness is the massing's, route or not.
             None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, [[0.0; 4], [0.0, 0.0, 0.0, scheme]], [0.0, 0.0, 0.0, SLAB_THICKNESS_M]),
         };
+        let cue = frame.route.as_ref().filter(|r| r.cue_along_m >= 0.0).map_or([-1.0, 0.0], |r| {
+            let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
+            [r.cue_along_m, width_m * ARROWHEAD_WIDTHS]
+        });
+        let halo = frame.halo.filter(|h| h.alpha > 0.0 && h.radius_m > 0.0);
+        self.halo = halo.is_some();
+        let (halo_at, halo_tint) = halo.map_or(([0.0; 4], [0.0; 4]), |h| ([h.center.x, h.center.y, h.center.z, h.radius_m], v3(h.color, h.alpha.min(1.0))));
         let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, h.strength));
         let backdrop = frame.clear_color;
         let shader_encodes = if self.format.is_srgb() { 0.0 } else { 1.0 };
@@ -1101,6 +1116,9 @@ impl Renderer {
             pins[0],
             pins[1],
             rim,
+            [cue[0], cue[1], 0.0, 0.0],
+            halo_at,
+            halo_tint,
         ] {
             floats(&mut self.scratch, &block);
         }
@@ -1345,6 +1363,11 @@ impl Renderer {
                 stats.instances = instances;
             }
 
+            if self.halo {
+                pass.set_pipeline(&self.pipelines.halo);
+                pass.draw(0..6, 0..1);
+                count((1, 2));
+            }
             if let Some(route) = &self.route {
                 let on_floor = route.on_floor_end;
                 pass.set_vertex_buffer(0, route.vertices.slice(..));

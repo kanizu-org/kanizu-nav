@@ -646,10 +646,10 @@ export function StationCanvas() {
 
       if (s.playing && s.follow && !s.navOverview) {
         if (s.viewMode === '3d' && s.headingUp && navState.hasHeading && !isReduced) {
-          const lookAhead = 6;
+          // The core's nav camera director leads the view (`Rig.shift_y`): follow the traveller itself.
           knzRuntime.flyTo({
-            east: navState.x + Math.cos(navState.heading) * lookAhead,
-            north: navState.y + Math.sin(navState.heading) * lookAhead,
+            east: navState.x,
+            north: navState.y,
             azimuth_rad: headingToCameraAzimuth(navState.heading),
             follow: true,
           });
@@ -676,10 +676,10 @@ export function StationCanvas() {
       s.setActiveLevel(progressLevel);
     }
     const useHeadingAz = s.viewMode === '3d' && headingUp && navState.hasHeading && !reduced;
-    const lookAhead = useHeadingAz ? 6 : 0;
+    // Heading-up, the core's nav camera director leads the view (`Rig.shift_y`): follow the traveller itself.
     knzRuntime.flyTo({
-      east: navState.x + Math.cos(navState.heading) * lookAhead,
-      north: navState.y + Math.sin(navState.heading) * lookAhead,
+      east: navState.x,
+      north: navState.y,
       span_m: s.viewMode === '3d' ? 62 : 50,
       ...(useHeadingAz ? { azimuth_rad: headingToCameraAzimuth(navState.heading) } : {}),
       follow: true,

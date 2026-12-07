@@ -110,6 +110,8 @@ const LOAD_EASE_RATE: f32 = 8.0;
 const EXPLODE_RATE: f32 = 12.0;
 const OPAQUE: f32 = 0.995;
 const HIDDEN: f32 = 0.01;
+/// The halo floats this far above the walking surface, under the ribbon.
+const HALO_LIFT_M: f32 = 0.2;
 
 /// One indexed draw: a range of one mesh chunk with its final transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -182,6 +184,35 @@ pub struct RouteFrame {
     pub destination_color: [f32; 3],
     /// Opacity of the occluded (x-ray) pass.
     pub xray_alpha: f32,
+    /// Walked distance of the next maneuver, where the ribbon carries a
+    /// directional arrowhead on the leg leaving it; negative for none.
+    pub cue_along_m: f32,
+}
+
+/// The accuracy halo around the traveller, drawn on the floor by the backend.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HaloFrame {
+    /// Centre on the walking surface, in exploded world space: the raw
+    /// estimate, which may sit off the snapped dot.
+    pub center: Vec3,
+    /// 1-sigma horizontal radius, metres.
+    pub radius_m: f32,
+    /// Opacity, `0..=1`.
+    pub alpha: f32,
+    /// Linear RGB: the theme's route blue.
+    pub color: [f32; 3],
+}
+
+/// What [`Scene::set_position_halo`] draws: an estimate's uncertainty.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositionHalo {
+    /// `(east, north, up)` in real metres: the raw estimate.
+    pub enu: [f32; 3],
+    pub level: Option<LevelIdx>,
+    /// 1-sigma horizontal radius, metres.
+    pub radius_m: f32,
+    /// Opacity to ease to; see [`halo_alpha`](crate::nav_camera::halo_alpha).
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -225,6 +256,8 @@ pub struct FrameSnapshot {
     pub highlight: Option<Highlight>,
     /// In plan view, the storeys drawn flat from IMDF in place of their meshes.
     pub plan: Option<PlanFrame>,
+    /// The traveller's accuracy halo, while a trip draws one.
+    pub halo: Option<HaloFrame>,
 }
 
 impl Default for FrameSnapshot {
@@ -248,6 +281,7 @@ impl Default for FrameSnapshot {
             route: None,
             highlight: None,
             plan: None,
+            halo: None,
         }
     }
 }
@@ -385,6 +419,11 @@ pub struct Scene {
     reduced_motion: bool,
     markers: Vec<Marker>,
     result_set: ResultSet,
+    /// The last halo set, kept while it fades out.
+    halo: Option<PositionHalo>,
+    halo_alpha: Fade,
+    /// See [`RouteFrame::cue_along_m`].
+    route_cue_m: f32,
 }
 
 /// Why [`Scene::set_markers`] turned a set of markers down.
@@ -446,6 +485,9 @@ impl Scene {
             reduced_motion: false,
             markers: Vec::new(),
             result_set: ResultSet::default(),
+            halo: None,
+            halo_alpha: Fade { cur: 0.0, goal: 0.0 },
+            route_cue_m: -1.0,
         };
         scene.apply_visibility_goals();
         scene.camera.set_focus_elevation(scene.active_y());
@@ -684,6 +726,33 @@ impl Scene {
     }
 
     /// Metres walked so far (`< 0` shows the whole ribbon as pending).
+    /// Puts the directional arrowhead on the leg leaving the maneuver
+    /// `metres` along the route; `None` takes it off.
+    pub fn set_route_cue(&mut self, metres: Option<f32>) {
+        self.route_cue_m = metres.filter(|m| m.is_finite() && *m >= 0.0).unwrap_or(-1.0);
+    }
+
+    pub fn route_cue(&self) -> Option<f32> {
+        (self.route_cue_m >= 0.0).then_some(self.route_cue_m)
+    }
+
+    /// Draws the accuracy halo of an estimate, easing its opacity; `None`
+    /// fades the last one out.
+    pub fn set_position_halo(&mut self, halo: Option<PositionHalo>) {
+        match halo.filter(|h| h.enu.iter().all(|v| v.is_finite()) && h.radius_m.is_finite() && h.alpha.is_finite()) {
+            Some(h) => {
+                self.halo_alpha.goal = h.alpha.clamp(0.0, 1.0);
+                self.halo = Some(h);
+            }
+            None => self.halo_alpha.goal = 0.0,
+        }
+    }
+
+    /// The halo's opacity as drawn now.
+    pub fn halo_opacity(&self) -> f32 {
+        self.halo_alpha.cur
+    }
+
     pub fn set_route_progress(&mut self, metres: f32) {
         self.route_progress_m = metres;
     }
@@ -860,6 +929,7 @@ impl Scene {
         self.camera.snap();
         self.explode.cur = self.explode.goal;
         self.fades.iter_mut().chain(&mut self.recedes).for_each(|f| f.cur = f.goal);
+        self.halo_alpha.cur = self.halo_alpha.goal;
         for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
             *load_i = if ready { 1.0 } else { 0.0 };
         }
@@ -891,6 +961,7 @@ impl Scene {
             true
         };
         moving |= approach(&mut self.explode, EXPLODE_RATE, 0.0008);
+        moving |= approach(&mut self.halo_alpha, FADE_RATE, 0.002);
         for fade in self.fades.iter_mut().chain(&mut self.recedes) {
             moving |= approach(fade, FADE_RATE, 0.004);
         }
@@ -1173,6 +1244,21 @@ impl Scene {
             origin_color: theme.route_origin.linear(),
             destination_color: theme.route_destination.linear(),
             xray_alpha: theme.route_xray_alpha,
+            cue_along_m: self.route_cue_m,
+        });
+        out.halo = self.halo.filter(|_| self.halo_alpha.cur > 0.002).and_then(|h| {
+            // On a storey the view shows, or not at all: a halo must not hang over a cut-away floor.
+            let floor = h.level.and_then(|level| self.assets.floor_of_level(level));
+            if !floor.is_some_and(|f| self.is_floor_shown(f)) {
+                return None;
+            }
+            let [east, north, up] = h.enu;
+            Some(HaloFrame {
+                center: vec3(east, up * k + HALO_LIFT_M, -north),
+                radius_m: h.radius_m.max(0.0),
+                alpha: self.halo_alpha.cur,
+                color: theme.route.linear(),
+            })
         });
         out.highlight = self.selected.map(|(floor, feature)| Highlight { floor, feature, color: theme.selection.linear(), strength: theme.selection_strength });
     }

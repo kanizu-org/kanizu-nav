@@ -10,6 +10,7 @@
 //! | [`circulation`] | v1.2 `circulation_spec.json` → stairs, escalators, ramps, multi-stop elevator shafts |
 //! | [`props`] | v1.2 `instances.json` → per-`catalog_id` instance batches (`stanavi-props-v1`) |
 //! | [`assets`] | Package → immutable [`SceneAssets`] (shared-`glb_path` dedup, per-floor context tracks) |
+//! | [`nav_camera`] | Active-navigation camera director (look-ahead lead, exit-axis-up, one axis at a time), display-position glide, accuracy halo fade |
 //! | [`camera`] | Eased orbit / tilt / pan / zoom (Kanizu's lens and timing), 2D ortho ↔ 3D perspective |
 //! | [`scene`] | Floor cutaway / ghost / explode state machine → [`FrameSnapshot`] |
 //! | [`theme`] | What the renderer colours by itself: backdrop, light, selection, route, the 2D plan palette (Kanizu's Sta.Navi) |
@@ -48,6 +49,7 @@ pub mod labels;
 pub mod math;
 pub mod mesh;
 pub mod meshopt;
+pub mod nav_camera;
 pub mod palette;
 pub mod pick;
 pub mod plan;
@@ -66,5 +68,5 @@ pub use error::SceneError;
 pub use palette::{Palette, PlanPalette};
 pub use pick::PlanPick2d;
 pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanSet, PlanStore};
-pub use scene::{CutawayMode, DrawItem, FrameSnapshot, MarkerError, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};
+pub use scene::{CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition};
 pub use theme::{ColorScheme, Theme};

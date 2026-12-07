@@ -1923,3 +1923,98 @@ fn host_result_pin_marker_does_not_collide_with_catalog_pois() {
     let picked_with_rs = host.ok("map.pick", json!({ "x_pt": host_pin_with_rs.x_pt, "y_pt": host_pin_with_rs.y_pt }));
     assert_ne!(picked_with_rs["hit"]["poi_id"].as_str(), Some("poi-cafe"), "host result_pin must not mis-pick even when result_set is active");
 }
+
+/// Points the collapsed nav sheet covers (`PR-G3`).
+const COLLAPSED_SHEET_PT: f32 = 132.0;
+
+/// A trip from the information desk to the annex, started and followed heading-up as the apps do, on a phone
+/// with the collapsed nav sheet. Returns the host and the start.
+fn trip_under_way(mode: &str) -> (Host, (f32, f32)) {
+    let host = Host::open();
+    host.set_viewport(&KnzViewport { pad_bottom_pt: COLLAPSED_SHEET_PT, ..viewport(390, 844, 1.0) });
+    let at = host.session("position.pin", json!({ "at": { "poi_id": "poi-info" }, "timestamp_ms": 1_000 }))["estimate"]["xyz"].clone();
+    let start = (at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+    let from = json!({ "x": start.0, "y": start.1, "level_id": "level-1f" });
+    let planned = host.session("route.plan", json!({ "from": from, "to": { "node_id": nodes::ANNEX }, "profile": "shortest", "now_unix_ms": NOW_MS }));
+    assert_eq!(planned["outcome"], "route", "{planned}");
+    let started = host.session("nav.start", json!({ "mode": "live", "locale": "en", "voice": "alerts", "now_ms": 1_000 }));
+    assert_eq!(started["nav"]["phase"]["kind"], "guiding", "{started}");
+    host.ok("map.set_mode", json!({ "mode": mode }));
+    host.ok("map.fly_to", json!({ "east": start.0, "north": start.1, "span_m": 48.0, "azimuth_rad": 0.0, "follow": true }));
+    for _ in 0..180 {
+        host.frame(1.0 / 60.0);
+    }
+    (host, start)
+}
+
+#[test]
+fn an_active_trip_leads_the_traveller_into_the_lower_third_and_keeps_the_users_tilt() {
+    for (mode, view) in [("plan_2d", KNZ_VIEW_PLAN_2D), ("oblique_3d", KNZ_VIEW_OBLIQUE_3D)] {
+        let (host, _) = trip_under_way(mode);
+        let (frame, _) = host.frame(1.0 / 60.0);
+        assert_eq!(frame.view_mode, view, "{mode}: the director changed the user's mode");
+        let p = frame.position;
+        assert_eq!(p.flags & KNZ_POSITION_PRESENT, KNZ_POSITION_PRESENT);
+        let at = p.y_pt / (844.0 - COLLAPSED_SHEET_PT);
+        assert!(at > 2.0 / 3.0 && at < 0.76, "{mode}: the dot at {at} of the free height ({} pt)", p.y_pt);
+        assert!((p.x_pt - 195.0).abs() < 1.0, "{mode}: the dot at x {}", p.x_pt);
+        // The renderer draws the halo around the raw estimate during the trip; the host's disc yields to it.
+        assert_eq!(p.accuracy_radius_pt, 0.0, "{mode}");
+        let map = unsafe { &*host.map }.lock();
+        let rig = map.scene().camera().rig();
+        let tilt = if mode == "plan_2d" { 0.0 } else { knz_scene::camera::TILT_3D };
+        assert!((rig.tilt - tilt).abs() < 1e-3, "{mode}: tilt {}", rig.tilt);
+        assert!(map.nav_pinned().len() <= knz_scene::labels::MAX_PINNED);
+    }
+}
+
+#[test]
+fn ending_the_trip_hands_the_view_back_centred_with_the_hosts_disc() {
+    let (host, start) = trip_under_way("oblique_3d");
+    host.session("nav.end", json!({ "now_ms": 5_000 }));
+    host.ok("map.fly_to", json!({ "east": start.0, "north": start.1, "follow": true }));
+    for _ in 0..180 {
+        host.frame(1.0 / 60.0);
+    }
+    let (frame, _) = host.frame(1.0 / 60.0);
+    let centre = (844.0 - COLLAPSED_SHEET_PT) * 0.5;
+    assert!((frame.position.y_pt - centre).abs() < 2.0, "the dot at {} after the trip, not {centre}", frame.position.y_pt);
+    let map = unsafe { &*host.map }.lock();
+    assert_eq!(map.scene().camera().follow_lead(), 0.0);
+    assert!(map.nav_pinned().is_empty());
+    assert!(map.scene().route_cue().is_none());
+}
+
+#[test]
+fn a_scrubbed_demo_walk_stays_locked_to_the_dot_frame_by_frame() {
+    let (host, _) = trip_under_way("oblique_3d");
+    for i in 1..=60 {
+        let scrub = host.session("position.scrub", json!({ "progress_m": i as f32 * 0.05, "timestamp_ms": 2_000 + i * 16 }));
+        let xyz = &scrub["estimate"]["xyz"];
+        let enu = [xyz[0].as_f64().unwrap() as f32, xyz[1].as_f64().unwrap() as f32, xyz[2].as_f64().unwrap() as f32];
+        let (frame, _) = host.frame(1.0 / 60.0);
+        let map = unsafe { &*host.map }.lock();
+        let want = map
+            .scene()
+            .project_position(&knz_scene::UserPosition {
+                enu,
+                level: map.scene().assets().floors[map.scene().active_floor()].levels.first().copied(),
+                accuracy_m: 0.0,
+                heading_deg: None,
+            })
+            .unwrap();
+        assert!((frame.position.x_pt - want.x).abs() < 0.01 && (frame.position.y_pt - want.y).abs() < 0.01, "frame {i}: the dot lags the scrub");
+    }
+}
+
+#[test]
+fn the_maneuver_arrowhead_rides_ahead_and_the_trips_landmarks_are_pinned() {
+    let (host, _) = trip_under_way("plan_2d");
+    let walked = host.session("nav.state", json!({}))["nav"]["progress_m"].as_f64().unwrap() as f32;
+    let map = unsafe { &*host.map }.lock();
+    let cue = map.scene().route_cue().expect("walking towards the first turn, the ribbon carries its arrowhead");
+    let length = map.scene().route().unwrap().length_m;
+    assert!(cue > walked && cue < length, "the arrowhead at {cue} m, walked {walked} m of {length} m");
+    let pinned = map.nav_pinned();
+    assert!(!pinned.is_empty() && pinned.len() <= knz_scene::labels::MAX_PINNED, "{:?}", pinned.as_slice());
+}

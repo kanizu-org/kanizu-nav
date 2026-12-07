@@ -52,10 +52,12 @@ use crate::api::{parse, ApiError, Package};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod gate;
+mod nav;
 pub mod records;
 #[cfg(test)]
 mod tests;
-use crate::bridge::{BridgeEstimate, MapBridge};
+use crate::bridge::{BridgeEstimate, MapBridge, NavView};
+use knz_scene::nav_camera::{DisplayGlide, NavCamera};
 
 /// How soon the host should call [`Map::render_frame`] again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,6 +390,14 @@ pub struct Map {
     fence: Fence,
     route: Option<Arc<Route>>,
     estimate: Option<BridgeEstimate>,
+    /// The trip under way, as the session last published it (`PR-G4`).
+    nav: Option<NavView>,
+    /// Shapes the followed view during a trip: look-ahead lead, exit-axis-up, one axis at a time.
+    director: NavCamera,
+    /// The dot as drawn, gliding between position fixes.
+    glide: DisplayGlide,
+    /// What the pinned landmarks were last picked for.
+    pins_key: nav::PinsKey,
     /// The first valid viewport frames the station; later ones leave the view where the traveller put it.
     framed: bool,
     /// What a new size or padding frames again.
@@ -459,6 +469,10 @@ impl Map {
             seen_revision: None,
             route: None,
             estimate: None,
+            nav: None,
+            director: NavCamera::new(),
+            glide: DisplayGlide::new(),
+            pins_key: None,
             framed: false,
             auto_frame: AutoFrame::Off,
             unrendered: true,
@@ -495,6 +509,16 @@ impl Map {
 
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    /// The landmarks the trip in progress pins for the label layout.
+    pub fn nav_pinned(&self) -> knz_scene::labels::PinnedSet {
+        self.label_options.nav_pinned
+    }
+
+    /// The camera director's phase of a storey change.
+    pub fn nav_axis(&self) -> knz_scene::nav_camera::Axis {
+        self.director.axis()
     }
 
     pub fn load_stage(&self) -> LoadStage {
@@ -1505,18 +1529,18 @@ impl Map {
     fn sync_bridge(&mut self) {
         let Some(bridge) = &self.bridge else { return };
         // Copied out under the read lock; the route conversion below runs after it is released.
-        let (fence, route, progress_m, estimate) = {
+        let (fence, route, progress_m, estimate, nav) = {
             let state = bridge.read();
             if self.seen_revision == Some(state.revision) {
                 return;
             }
             self.seen_revision = Some(state.revision);
-            (state.fence, state.route.clone(), state.route_progress_m, state.estimate)
+            (state.fence, state.route.clone(), state.route_progress_m, state.estimate, state.nav)
         };
         self.fence = fence;
         // Node indices and coordinates of another package generation mean nothing in this one.
         let ours = fence.package_generation == self.package.generation();
-        let (route, estimate) = if ours { (route, estimate) } else { (None, None) };
+        let (route, estimate, nav) = if ours { (route, estimate, nav.filter(|n| n.active)) } else { (None, None, None) };
         let same_route = match (&self.route, &route) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -1530,13 +1554,44 @@ impl Map {
         if self.route.is_some() {
             self.scene.set_route_progress(progress_m);
         }
+        self.apply_nav(estimate, nav, progress_m);
         self.estimate = estimate;
+        self.nav = nav;
         self.dirty = true;
+    }
+
+    /// The trip's share of the picture: the gliding dot, the halo of the raw
+    /// estimate, the maneuver arrowhead and the pinned landmarks.
+    fn apply_nav(&mut self, estimate: Option<BridgeEstimate>, nav: Option<NavView>, progress_m: f32) {
+        match &estimate {
+            Some(e) => {
+                let fresh = self.estimate.is_none_or(|last| last.seq != e.seq) || self.nav != nav;
+                if fresh {
+                    let exact = nav::is_exact(e, nav.as_ref()) || self.scene.reduced_motion();
+                    self.glide.set_target(nav::dot_enu(e, nav.as_ref()), exact);
+                }
+            }
+            None => self.glide.clear(),
+        }
+        self.scene.set_position_halo(nav::halo(estimate.as_ref(), nav.as_ref()));
+        let cue = if self.route.is_some() { nav::maneuver_along(nav.as_ref(), progress_m) } else { None };
+        self.scene.set_route_cue(cue);
+        let key = nav::pins_key(nav.as_ref());
+        if key != self.pins_key {
+            self.pins_key = key;
+            self.label_options.nav_pinned = nav::pins(self.scene.assets(), self.scene.route(), nav.as_ref(), progress_m);
+        }
     }
 
     fn position(&self) -> Option<FramePosition> {
         let e = self.estimate?;
-        let anchor = self.scene.project_position(&UserPosition { enu: e.xyz, level: e.level, accuracy_m: e.accuracy_m, heading_deg: e.heading_deg })?;
+        let enu = self.glide.shown().unwrap_or(e.xyz);
+        let mut anchor = self.scene.project_position(&UserPosition { enu, level: e.level, accuracy_m: e.accuracy_m, heading_deg: e.heading_deg })?;
+        if self.nav.is_some() {
+            // The renderer draws the halo during a trip, around the raw estimate: the host's disc centred on the
+            // dot would double it, and its radius is 0 (hosts draw no disc that small).
+            anchor.accuracy_radius_pt = 0.0;
+        }
         Some(FramePosition {
             anchor,
             seq: e.seq,
@@ -1553,7 +1608,16 @@ impl Map {
         self.sync_bridge();
         self.unrendered = false;
         let worker_running = self.drain_worker();
-        let animating = self.scene.tick(dt_s);
+        let cue = nav::cue(self.nav.as_ref());
+        let active_floor = self.scene.active_floor();
+        self.director.drive(&cue, active_floor, self.scene.camera_mut(), dt_s);
+        let gliding = if self.scene.reduced_motion() {
+            self.glide.snap();
+            false
+        } else {
+            self.glide.tick(dt_s)
+        };
+        let animating = self.scene.tick(dt_s) | gliding;
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
         let position = self.position();
 
@@ -1918,7 +1982,7 @@ impl Map {
     /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label; until a gesture, the floor rail or another camera command moves the view, a new padding centres the POI again |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
     /// | `map.clear_selection` | — | view state; no unit highlighted, no label flagged selected |
-    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead, shown at the centre of the free area as the padding changes |
+    /// | `map.fly_to` | `{east?, north?, span_m?, azimuth_rad?, tilt_rad?, follow?}` | view state; eases the camera there (snaps with reduced motion); with `follow: true` the point and bearing glide after a moving subject instead, shown at the centre of the free area as the padding changes; during a trip the nav camera director leads it heading-up, turns the exit axis up while orienting and changes one axis at a time across storeys |
     /// | `map.set_obstacles` | `{rects: [{x, y, w, h}]}` (viewport points, at most 8; `[]` clears) | view state; the controls floating over the map replace the last set: no label is drawn under one (the selected one is), and framing keeps clear of those at an edge of the free area, framing the station or a focused place again |
     /// | `map.labels_catalog` | — | `{package_generation, labels: [{label_id, kind, floor, level_id, name, tier, …}]}` |
     /// | `map.set_markers` | `{markers: [{id, class, level_id \| floor, east_m, north_m, priority?}]}` (at most 64, unique ids; `[]` clears) | `{markers}`: how many are set; more than 64 is refused, changing nothing |
@@ -2028,11 +2092,13 @@ impl Map {
                 self.auto_frame = AutoFrame::Off;
                 let camera = self.scene.camera_mut();
                 if call.follow {
+                    self.director.note_follow(call.east, call.north, call.azimuth_rad);
                     camera.follow(call.east, call.north, call.azimuth_rad);
                     camera.fly_to(None, None, None, call.span_m, None, call.tilt_rad);
                 } else {
                     camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
                     camera.release_centre();
+                    self.director.forget_follow();
                 }
                 // Huge finite coordinates would otherwise poison the camera. A bearing-only
                 // call keeps a framing that deliberately aims past the margin.
