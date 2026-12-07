@@ -97,13 +97,16 @@ function notifyObstaclesChanged() {
  * - Measures its canvas-relative rect and sends `map.set_pip` via `knzRuntime.setPip`.
  * - Draws an opaque fallback card while required 3D floors decode (`!pipReady`).
  * - Shows an elevator cab stop strip + vector door diagram for elevator transitions.
+ * - `paused` (phone sheet lifted off peek) hides the card and turns the GPU pass off until it clears.
  */
 export function CutawayPipOverlay({
   wide,
   sidebarCollapsed,
+  paused = false,
 }: {
   wide: boolean;
   sidebarCollapsed: boolean;
+  paused?: boolean;
 }) {
   const { t } = useT();
   const appMode = useApp((s) => s.mode);
@@ -148,7 +151,7 @@ export function CutawayPipOverlay({
   }, [transitionKey]);
 
   const syncPipRect = useCallback(() => {
-    if (!transition || pipMode === 'minimized') {
+    if (!transition || pipMode === 'minimized' || paused) {
       knzRuntime.setPip({ enabled: false });
       return;
     }
@@ -172,15 +175,15 @@ export function CutawayPipOverlay({
       transition_index: transition.transition_index,
     });
     if (reply) setPipResponse(reply);
-  }, [transition, pipMode]);
+  }, [transition, pipMode, paused]);
 
   useLayoutEffect(() => {
     syncPipRect();
     notifyObstaclesChanged();
-  }, [syncPipRect, wide, sidebarCollapsed, sceneVersion, transitionKey, pipMode]);
+  }, [syncPipRect, wide, sidebarCollapsed, sceneVersion, transitionKey, pipMode, paused]);
 
   useEffect(() => {
-    if (!transition || pipMode === 'minimized') return;
+    if (!transition || pipMode === 'minimized' || paused) return;
     const el = boxRef.current;
     const onResize = () => syncPipRect();
     window.addEventListener('resize', onResize);
@@ -192,7 +195,7 @@ export function CutawayPipOverlay({
       window.removeEventListener('sn:sheet-settle', onResize);
       ro?.disconnect();
     };
-  }, [transition, pipMode, syncPipRect]);
+  }, [transition, pipMode, paused, syncPipRect]);
 
   useEffect(() => {
     return () => {
@@ -201,7 +204,7 @@ export function CutawayPipOverlay({
     };
   }, []);
 
-  if (!transition) return null;
+  if (!transition || paused) return null;
 
   const arrow = transition.direction === 'down' ? '↓' : '↑';
   const routeLabel = `${transition.from.short_name} → ${transition.to.short_name}`;

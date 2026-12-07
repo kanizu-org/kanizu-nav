@@ -489,3 +489,42 @@ fn map_reset_north_restores_azimuth_in_2d_and_3d_on_abi_v5() {
         map.camera_azimuth_rad()
     );
 }
+
+/// `render_frame`'s bookkeeping: a PiP Pass 1 held back by the 30 Hz cap keeps the display
+/// link ticking until it renders, then the map goes idle.
+#[test]
+fn deferred_pip_keeps_pacing_active_until_it_renders() {
+    use super::{frame_pacing, frame_still_owed};
+    use knz_render::FrameStatus;
+
+    let can_draw = true;
+    let step = |dirty: bool, pip_deferred: bool| {
+        let dirty = frame_still_owed(dirty, FrameStatus::Presented, false, pip_deferred);
+        (dirty, frame_pacing(false, false, false, dirty && can_draw))
+    };
+
+    // A key change marked the map dirty; the frame presented but the cap deferred Pass 1.
+    let (dirty, pacing) = step(true, true);
+    assert!(dirty, "a deferred PiP redraw keeps the frame owed");
+    assert_ne!(pacing, Pacing::Idle, "the host must tick again to render the deferred PiP");
+    assert_eq!(pacing, Pacing::Slow);
+
+    // Deferred even though nothing marked the map dirty (an animation just settled).
+    let (dirty, pacing) = step(false, true);
+    assert!(dirty);
+    assert_eq!(pacing, Pacing::Slow);
+
+    // The next tick renders Pass 1: the debt clears and the map idles.
+    let (dirty, pacing) = step(dirty, false);
+    assert!(!dirty, "rendering the deferred PiP clears the debt");
+    assert_eq!(pacing, Pacing::Idle);
+
+    // Unchanged semantics otherwise: a presented frame with the worker running stays owed;
+    // a skipped frame keeps its debt; suspension idles; motion is full rate.
+    assert!(frame_still_owed(true, FrameStatus::Presented, true, false));
+    assert!(frame_still_owed(true, FrameStatus::Skipped, false, false));
+    assert!(!frame_still_owed(false, FrameStatus::Skipped, false, false));
+    assert_eq!(frame_pacing(true, true, true, true), Pacing::Idle);
+    assert_eq!(frame_pacing(false, true, false, false), Pacing::Full);
+    assert_eq!(frame_pacing(false, false, true, false), Pacing::Slow);
+}

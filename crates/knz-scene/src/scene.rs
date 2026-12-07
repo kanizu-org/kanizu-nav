@@ -450,7 +450,8 @@ pub struct Scene {
     ribbon: Option<(RibbonKey, Arc<RibbonMesh>)>,
     ribbon_generation: u64,
     time_s: f64,
-    /// Monotonic label clock in seconds (advances on every `tick`, even under reduced motion).
+    /// Monotonic clock in seconds that advances on every `tick`, even under reduced motion:
+    /// paces label fades and the PiP's 30 Hz redraw cap.
     label_clock_s: f64,
     reduced_motion: bool,
     markers: Vec<Marker>,
@@ -1717,6 +1718,7 @@ impl Scene {
     /// Populates `out` for the live 3D cutaway PiP pass with zero steady-state heap allocations.
     #[inline(never)]
     fn fill_pip_into(&mut self, out: &mut PipFrame) {
+        out.clock_s = self.label_clock_s as f32;
         if !self.pip_config.is_valid_active() {
             out.reset_inactive();
             return;

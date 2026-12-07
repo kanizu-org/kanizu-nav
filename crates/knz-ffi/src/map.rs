@@ -71,6 +71,27 @@ pub enum Pacing {
     Full = 2,
 }
 
+/// Whether a frame is still owed after this one. A presented frame pays the debt unless
+/// the mesh worker is still streaming. A PiP Pass 1 that the 30 Hz cap held back always
+/// owes one: it needs another tick even when nothing else moves or was marked dirty.
+fn frame_still_owed(dirty: bool, status: FrameStatus, worker_running: bool, pip_deferred: bool) -> bool {
+    pip_deferred || (dirty && (status != FrameStatus::Presented || worker_running))
+}
+
+/// How soon the host should call again: `moving` covers camera, storey, glide, and label
+/// animation; `owed` is a frame still owed that the map can draw.
+fn frame_pacing(suspended: bool, moving: bool, route_flows: bool, owed: bool) -> Pacing {
+    if suspended {
+        Pacing::Idle
+    } else if moving {
+        Pacing::Full
+    } else if route_flows || owed {
+        Pacing::Slow
+    } else {
+        Pacing::Idle
+    }
+}
+
 /// The traveller's position for one frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FramePosition {
@@ -1662,6 +1683,7 @@ impl Map {
 
         let mut status = FrameStatus::Skipped;
         let mut pip_cached_hit = false;
+        let mut pip_deferred = false;
         if self.take_gpu_lost() {
             // Nothing of the old device can be used again: attach a surface to open a new one.
             self.drop_gpu();
@@ -1672,22 +1694,14 @@ impl Map {
             let (st, stats) = self.presenter.render_to_surface(gpu, renderer, &self.frame);
             status = st;
             pip_cached_hit = stats.pip_cached_hit;
+            pip_deferred = stats.pip_deferred;
         }
         self.last_pip_cached_hit = pip_cached_hit;
-        if status == FrameStatus::Presented && !worker_running {
-            self.dirty = false;
-        }
+        self.dirty = frame_still_owed(self.dirty, status, worker_running, pip_deferred);
         let viewport = self.scene.viewport();
         let can_draw = self.renderer.is_some() && self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
-        let pacing = if self.suspended {
-            Pacing::Idle
-        } else if animating || labels_settling {
-            Pacing::Full
-        } else if self.scene.route_flows() || ((self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost) {
-            Pacing::Slow
-        } else {
-            Pacing::Idle
-        };
+        let owed = (self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost;
+        let pacing = frame_pacing(self.suspended, animating || labels_settling, self.scene.route_flows(), owed);
         let active_floor = self.scene.active_floor();
         let floors_plan_mask = self.renderer.as_ref().map_or_else(|| self.plan_meta_mask(), Renderer::plans_gpu_mask);
         let (pip_active, pip_ready, pip_elevator, pip_transition_index) = match (self.scene.pip_config().is_valid_active(), self.scene.pip_plan()) {

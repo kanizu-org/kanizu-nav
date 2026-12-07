@@ -260,6 +260,9 @@ pub struct PipFrame {
     pub viewport_pt: [f32; 2],
     /// Cache key for Pass 1 redraw skipping & 30 Hz rate cap.
     pub cache_key: PipCacheKey,
+    /// Seconds since the scene was created, advancing on every `tick` (reduced motion
+    /// included, unlike `FrameSnapshot::time_s`): the clock the 30 Hz rate cap reads.
+    pub clock_s: f32,
     /// Narrow-FOV cutaway camera snapshot for Pass 1.
     pub camera: CameraSnapshot,
     /// Camera-side cutback plane `[nx, 0.0, nz, cut_y_min]` for `fs_lit_pip`.
@@ -290,6 +293,7 @@ impl Default for PipFrame {
             corner_radius_pt: PIP_DEFAULT_CORNER_RADIUS_PT,
             viewport_pt: [1.0, 1.0],
             cache_key: PipCacheKey::default(),
+            clock_s: 0.0,
             camera: CameraSnapshot::default(),
             cut_plane: [0.0, 0.0, 0.0, 1.0e6],
             cut_origin: [0.0; 4],

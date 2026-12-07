@@ -1,6 +1,6 @@
 import { Layers, Navigation, Navigation2 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { useT } from '../../i18n/index.ts';
 import { effectiveExplode, EXPLODE_MAX_SHORT, explodeMax, stackStoreys, type CutawayMode } from '../../state/floorRail.ts';
 import { isCompassVisible } from '../../state/positionState.ts';
@@ -175,8 +175,11 @@ export function MapCluster() {
   );
 }
 
-/** Phone: the controls ride on top of the sheet (their transform is driven by the sheet's spring). */
-export function MapControls({ ref }: { ref: Ref<HTMLDivElement> }) {
+/**
+ * Phone: the controls ride on top of the sheet (their transform is driven by the sheet's spring).
+ * `top` heads the left stack, so whatever it holds (the cutaway PiP) rides with it and never overlaps it.
+ */
+export function MapControls({ ref, top }: { ref: Ref<HTMLDivElement>; top?: ReactNode }) {
   const { t } = useT();
   const mode = useApp((s) => s.mode);
   const follow = useApp((s) => s.follow);
@@ -187,6 +190,7 @@ export function MapControls({ ref }: { ref: Ref<HTMLDivElement> }) {
   return (
     <div ref={ref} className="sn-ride">
       <div className="sn-ride__left" data-sn-obstacle>
+        {top}
         <IconButton label={t('northUp')} variant="float" className="sn-compass" data-hidden={northUp} tabIndex={northUp ? -1 : 0} onClick={resetNorth}>
           {/* the needle counter-rotates so it always points at true north */}
           <Navigation2 size={20} strokeWidth={2.4} fill="var(--sn-color-dest)" color="var(--sn-color-dest)" style={{ transform: `rotate(${bearing}rad)` }} aria-hidden />

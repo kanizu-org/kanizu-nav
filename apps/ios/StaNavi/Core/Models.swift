@@ -1306,24 +1306,29 @@ struct RouteAnchor: Decodable, Equatable {
 struct PipStop: Decodable, Equatable {
     var levelId: String
     var shortName: String
-    var floor: Int
+    /// The storey's IMDF ordinal.
+    var ordinal: Int
     var isStop: Bool
+    /// Compass bearing of the cab door used at this stop, when authored.
+    var doorBearingDeg: Double?
 
-    enum CodingKeys: String, CodingKey { case levelId, shortName, floor, isStop }
+    enum CodingKeys: String, CodingKey { case levelId, shortName, ordinal, isStop, doorBearingDeg }
 
-    init(levelId: String = "", shortName: String = "", floor: Int = 0, isStop: Bool = true) {
+    init(levelId: String = "", shortName: String = "", ordinal: Int = 0, isStop: Bool = true, doorBearingDeg: Double? = nil) {
         self.levelId = levelId
         self.shortName = shortName
-        self.floor = floor
+        self.ordinal = ordinal
         self.isStop = isStop
+        self.doorBearingDeg = doorBearingDeg
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         levelId = try c.value(.levelId, or: "")
         shortName = try c.value(.shortName, or: "")
-        floor = try c.value(.floor, or: 0)
+        ordinal = try c.value(.ordinal, or: 0)
         isStop = try c.value(.isStop, or: true)
+        doorBearingDeg = try c.decodeIfPresent(Double.self, forKey: .doorBearingDeg)
     }
 }
 
@@ -1333,12 +1338,15 @@ struct PipResponse: Decodable, Equatable {
     var ready: Bool
     var kind: String?
     var transitionIndex: Int?
+    /// IMDF level ids the transition leaves and reaches.
+    var fromLevel: String?
+    var toLevel: String?
     var stops: [PipStop]
     var boardDoorDeg: Double?
     var exitDoorDeg: Double?
 
     enum CodingKeys: String, CodingKey {
-        case active, ready, kind, transitionIndex, stops, boardDoorDeg, exitDoorDeg
+        case active, ready, kind, transitionIndex, fromLevel, toLevel, stops, boardDoorDeg, exitDoorDeg
     }
 
     init(
@@ -1346,6 +1354,8 @@ struct PipResponse: Decodable, Equatable {
         ready: Bool = false,
         kind: String? = nil,
         transitionIndex: Int? = nil,
+        fromLevel: String? = nil,
+        toLevel: String? = nil,
         stops: [PipStop] = [],
         boardDoorDeg: Double? = nil,
         exitDoorDeg: Double? = nil
@@ -1354,6 +1364,8 @@ struct PipResponse: Decodable, Equatable {
         self.ready = ready
         self.kind = kind
         self.transitionIndex = transitionIndex
+        self.fromLevel = fromLevel
+        self.toLevel = toLevel
         self.stops = stops
         self.boardDoorDeg = boardDoorDeg
         self.exitDoorDeg = exitDoorDeg
@@ -1365,6 +1377,8 @@ struct PipResponse: Decodable, Equatable {
         ready = try c.value(.ready, or: false)
         kind = try c.decodeIfPresent(String.self, forKey: .kind)
         transitionIndex = try c.decodeIfPresent(Int.self, forKey: .transitionIndex)
+        fromLevel = try c.decodeIfPresent(String.self, forKey: .fromLevel)
+        toLevel = try c.decodeIfPresent(String.self, forKey: .toLevel)
         stops = try c.value(.stops, or: [])
         boardDoorDeg = try c.decodeIfPresent(Double.self, forKey: .boardDoorDeg)
         exitDoorDeg = try c.decodeIfPresent(Double.self, forKey: .exitDoorDeg)

@@ -57,6 +57,8 @@ class MapHost : SurfaceHolder.Callback {
     private var sentObstacles: String? = null
     private var pipPayload = "{\"enabled\":false}"
     private var sentPip: String? = null
+    /** The map's reply to [sentPip], handed back when the same payload comes again. */
+    private var lastPipReply: String? = null
     var density = 1f
 
     // Render thread
@@ -104,6 +106,7 @@ class MapHost : SurfaceHolder.Callback {
         sentObstacles = null
         sendObstacles()
         sentPip = null
+        lastPipReply = null
         sendPip()
         attached = false
         _frames.value = null
@@ -122,19 +125,22 @@ class MapHost : SurfaceHolder.Callback {
         if (sendObstacles() && attached) onViewportChanged()
     }
 
-    /** Configures the live 3D cutaway PiP (`map.set_pip`). Returns the JSON reply when sent. UI thread. */
+    /**
+     * Configures the live 3D cutaway PiP (`map.set_pip`). Returns the map's JSON reply, the cached one when the
+     * payload is unchanged (as iOS and Web do), or null without a map or on failure. UI thread.
+     */
     fun setPip(payload: String): String? {
-        if (payload == pipPayload && payload == sentPip) return null
         pipPayload = payload
         return sendPip()
     }
 
     private fun sendPip(): String? {
         val m = map ?: return null
-        if (pipPayload == sentPip) return null
+        if (pipPayload == sentPip) return lastPipReply
         return runCatching { m.call("map.set_pip", pipPayload) }
             .onSuccess {
                 sentPip = pipPayload
+                lastPipReply = it
                 requestRender()
             }
             .onFailure { Log.w(TAG, "set_pip", it) }

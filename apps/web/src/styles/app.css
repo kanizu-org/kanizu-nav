@@ -3464,9 +3464,10 @@ button.sn-step:active { background: var(--sn-color-fill); }
   left: 16px;
   bottom: 16px;
 }
+/* phone: heads the `.sn-ride__left` stack, so it rides the sheet and stays clear of the controls */
 .sn-pip-anchor--narrow {
-  left: calc(var(--sn-safe-left, 0px) + 12px);
-  bottom: calc(var(--sn-safe-bottom, 0px) + 216px);
+  position: relative;
+  z-index: auto;
 }
 .sn-pip {
   position: relative;

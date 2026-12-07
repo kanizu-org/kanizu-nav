@@ -204,7 +204,7 @@ fn headless_gpu_dual_pass_pip_renders_caches_caps_at_30hz_and_passes_visibility_
     let mut no_slabs = frame.clone();
     no_slabs.pip.opaque_cutback.clear();
     no_slabs.pip.cache_key.floors_3d_mask = 0; // force Pass 1 redraw
-    no_slabs.time_s += 1.0;
+    no_slabs.pip.clock_s += 1.0;
     let (rgba_no_slabs, stats_ref) = gpu.validated(|| render_to_rgba(&gpu, &mut renderer, &no_slabs, &target)).expect("valid").expect("readback");
     assert!(stats_ref.pip_rendered);
     let baseline_blue = count_route_blue(&rgba_no_slabs);
@@ -215,4 +215,90 @@ fn headless_gpu_dual_pass_pip_renders_caches_caps_at_30hz_and_passes_visibility_
         "GPU PiP unobstructed ribbon pixel share {:.1}% ({with_slabs_blue}/{baseline_blue}) below 85% gate",
         visible_ratio * 100.0
     );
+}
+
+/// A 2D scene with an expanded PiP on transition 0, the traveller 2 m into it.
+fn pip_scene(pkg: &Arc<knz_core::LoadedPackage>, assets: &Arc<SceneAssets>, w: u32, h: u32) -> (Scene, f32) {
+    let mut scene = Scene::new(assets.clone(), w, h);
+    scene.set_mode(ViewMode::Plan2d);
+    let (route, guided) = plan_guided(pkg, nodes::ENTRANCE, nodes::PLATFORM_3F, Profile::Shortest);
+    scene.set_route(Some(RoutePath::from_route(&route, pkg)));
+    scene.frame_station();
+    scene.settle();
+    let plan = scene.plan_transition(pkg, &guided, 0).expect("transition 0");
+    let start_m = plan.start_m as f32;
+    scene.set_pip_config(PipConfig { enabled: true, rect_pt: [16.0, 140.0, 276.0, 340.0], corner_radius_pt: 14.0, expanded: true, transition_index: Some(0) });
+    scene.set_pip_plan(Some(plan));
+    scene.set_route_progress(start_m + 2.0);
+    (scene, start_m)
+}
+
+#[test]
+fn pip_clock_advances_under_reduced_motion_while_chevron_clock_stands_still() {
+    let pkg = testkit::open_station(&StationOptions::v1_2());
+    let assets = Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets"));
+    let (mut scene, _) = pip_scene(&pkg, &assets, 480, 360);
+    scene.set_reduced_motion(true);
+    let before = scene.snapshot();
+    scene.tick(PIP_MIN_REDRAW_INTERVAL_S + 0.01);
+    let after = scene.snapshot();
+    assert_eq!(after.time_s, before.time_s, "reduced motion freezes the chevron clock");
+    assert!(
+        after.pip.clock_s - before.pip.clock_s >= PIP_MIN_REDRAW_INTERVAL_S,
+        "the PiP clock must keep running: {} -> {}",
+        before.pip.clock_s,
+        after.pip.clock_s
+    );
+}
+
+#[test]
+fn headless_gpu_pip_redraws_dirty_keys_under_reduced_motion_and_reports_deferrals() {
+    let Ok(gpu) = Gpu::headless(&GpuOptions::default()) else {
+        assert!(std::env::var_os("KNZ_REQUIRE_GPU").is_none(), "KNZ_REQUIRE_GPU set without adapter");
+        return;
+    };
+    let pkg = testkit::open_station(&StationOptions::v1_2());
+    let assets = Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets"));
+    let mut renderer = gpu
+        .validated(|| {
+            let mut r = Renderer::new(&gpu, FORMAT, RendererOptions::default());
+            r.upload(&gpu, &assets);
+            r
+        })
+        .expect("renderer init");
+    let (w, h) = (480u32, 360u32);
+    let target = Offscreen::new(&gpu, w, h, FORMAT, renderer.options().sample_count);
+    let (mut scene, start_m) = pip_scene(&pkg, &assets, w, h);
+    scene.set_reduced_motion(true);
+
+    let mut frame = scene.snapshot();
+    let first = gpu.validated(|| renderer.render(&gpu, &frame, &target.attachments)).expect("valid");
+    assert!(first.pip_rendered && !first.pip_deferred, "frame 1 renders Pass 1");
+
+    // A dirty key inside 1/30 s is held back, and the frame says a redraw is still owed.
+    scene.set_route_progress(start_m + 4.0);
+    scene.tick(0.01);
+    scene.snapshot_into(&mut frame);
+    let held = gpu.validated(|| renderer.render(&gpu, &frame, &target.attachments)).expect("valid");
+    assert!(!held.pip_rendered && held.pip_cached_hit && held.pip_deferred, "dirty key within 1/30 s is deferred: {held:?}");
+
+    // Past 1/30 s the deferred key renders, though reduced motion froze `time_s` at frame 1.
+    scene.tick(PIP_MIN_REDRAW_INTERVAL_S);
+    scene.snapshot_into(&mut frame);
+    assert_eq!(frame.time_s, 0.0, "reduced motion keeps the chevron clock at 0");
+    let caught_up = gpu.validated(|| renderer.render(&gpu, &frame, &target.attachments)).expect("valid");
+    assert!(caught_up.pip_rendered && !caught_up.pip_deferred, "deferred key renders once 1/30 s passed: {caught_up:?}");
+
+    // Static afterwards: cached, nothing owed.
+    scene.tick(PIP_MIN_REDRAW_INTERVAL_S);
+    scene.snapshot_into(&mut frame);
+    let idle = gpu.validated(|| renderer.render(&gpu, &frame, &target.attachments)).expect("valid");
+    assert!(!idle.pip_rendered && idle.pip_cached_hit && !idle.pip_deferred, "static key reuses the cache: {idle:?}");
+
+    // Another floor-range key change (progress) under reduced motion renders again, not stuck on frame 1.
+    scene.set_route_progress(start_m + 8.0);
+    scene.tick(PIP_MIN_REDRAW_INTERVAL_S);
+    scene.snapshot_into(&mut frame);
+    let again = gpu.validated(|| renderer.render(&gpu, &frame, &target.attachments)).expect("valid");
+    assert!(again.pip_rendered, "every later dirty key renders under reduced motion: {again:?}");
 }

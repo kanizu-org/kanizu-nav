@@ -614,11 +614,14 @@ export const PIP_ELEVATOR = 1 << 2;
 export const PIP_CACHED_HIT = 1 << 3;
 export const PIP_NONE = 0xffffffff;
 
+/** One served or pass-through storey in a `map.set_pip` reply (`crates/knz-ffi/src/map.rs`). */
 export interface RustPipStop {
   level_id: string;
   short_name: string;
-  floor: number;
+  /** IMDF ordinal of the storey. */
+  ordinal: number;
   is_stop: boolean;
+  door_bearing_deg: number | null;
 }
 
 export interface RustPipResponse {
@@ -626,6 +629,8 @@ export interface RustPipResponse {
   ready: boolean;
   kind?: string | null;
   transition_index?: number | null;
+  from_level?: string | null;
+  to_level?: string | null;
   stops?: RustPipStop[];
   board_door_deg?: number | null;
   exit_door_deg?: number | null;
