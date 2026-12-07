@@ -14,6 +14,13 @@ declare module '*knz-web.js' {
     readonly FULL: 2;
   };
 
+  export const LOAD_STAGE: {
+    readonly STAGE_0_ACTIVE_2D: 0;
+    readonly STAGE_1_PLANS: 1;
+    readonly STAGE_2_MESHES: 2;
+    readonly COMPLETE: 3;
+  };
+
   export const LABEL_SELECTED: number;
   export const LABEL_FLOOR_TAG: number;
   export const LABEL_MARKER: number;
@@ -85,6 +92,9 @@ declare module '*knz-web.js' {
     framePtr(): number;
     labelsPtr(): number;
     labelCapacity(): number;
+    cameraAzimuthRad(): number;
+    stepLoad(budgetMs: number): number;
+    setMaxResident3dFloors(max: number): void;
     call(method: string, payloadJson: string): string;
   }
 
@@ -213,6 +223,13 @@ declare module '*knz-web.js' {
     packageGeneration: bigint;
     overlayRevision: bigint;
     position: FramePositionOut;
+    loadStage: number;
+    activeFloor3d: boolean;
+    readyFloorsCount: number;
+    totalFloorsCount: number;
+    floors3dMask: number;
+    floorsPlanMask: number;
+    loadI: number;
   }
 
   export class FrameReader {

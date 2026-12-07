@@ -85,7 +85,8 @@ function tick(now) {
     recover("the GPU device was lost");
     return;
   }
-  if (out.pacing === PACING.IDLE) {
+  const stage = out.loadStage < 3 ? harness.map.stepLoad(out.pacing === PACING.FULL ? 2.0 : 4.0) : out.loadStage;
+  if (out.pacing === PACING.IDLE && stage >= 3) {
     running = false;
     return;
   }

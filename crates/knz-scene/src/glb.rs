@@ -325,6 +325,67 @@ impl FeatureTable {
         self.ids.iter().position(|s| &**s == id).map(|i| i as u32)
     }
 
+    /// Seeds a floor's feature table in Stage 0 from its 2D plan's unit ids.
+    pub fn from_units(units: &[Box<str>]) -> Self {
+        let count = units.len().min(MAX_FEATURES);
+        Self { ids: units[..count].to_vec(), kinds: vec![FeatureKind::Unit; count] }
+    }
+
+    /// Merges `incoming` (decoded from a Stage 2 floor GLB) into `prefix`
+    /// (seeded in Stage 0/1 from 2D plan units) while keeping every index in
+    /// `0..prefix.len()` at its exact original id. Remaps vertex `_FEATURE_ID_0`
+    /// values in `chunks` and feature ids in `pick_soups` to the merged indices.
+    pub fn intern_preserving_prefix(prefix: &FeatureTable, incoming: FeatureTable, chunks: &mut [MeshChunk], pick_soups: &mut [PickSoup]) -> FeatureTable {
+        if prefix.is_empty() {
+            return incoming;
+        }
+        let mut merged = prefix.clone();
+        merged.kinds.resize(merged.ids.len(), FeatureKind::Unit);
+        let mut index: HashMap<Box<str>, u16> = HashMap::with_capacity(merged.ids.len() + incoming.ids.len());
+        for (i, id) in merged.ids.iter().enumerate() {
+            if i < MAX_FEATURES {
+                index.entry(id.clone()).or_insert(i as u16);
+            }
+        }
+        let mut remap = Vec::with_capacity(incoming.ids.len());
+        for (old, id) in incoming.ids.into_iter().enumerate() {
+            let kind = incoming.kinds.get(old).copied().unwrap_or_default();
+            let mapped = if let Some(&existing) = index.get(&id) {
+                if merged.kinds[usize::from(existing)] == FeatureKind::Other && kind != FeatureKind::Other {
+                    merged.kinds[usize::from(existing)] = kind;
+                }
+                existing
+            } else if merged.ids.len() < MAX_FEATURES {
+                let next = merged.ids.len() as u16;
+                index.insert(id.clone(), next);
+                merged.ids.push(id);
+                merged.kinds.push(kind);
+                next
+            } else {
+                NO_FEATURE
+            };
+            remap.push(mapped);
+        }
+        for chunk in chunks.iter_mut() {
+            for v in &mut chunk.vertices {
+                let f = v.feature[0];
+                if f != NO_FEATURE {
+                    v.feature[0] = remap.get(usize::from(f)).copied().unwrap_or(NO_FEATURE);
+                }
+            }
+        }
+        for soup in pick_soups.iter_mut() {
+            for f in &mut soup.features {
+                if let Some(&mapped) = remap.get(*f as usize) {
+                    if mapped != NO_FEATURE {
+                        *f = u32::from(mapped);
+                    }
+                }
+            }
+        }
+        merged
+    }
+
     /// The feature `id`, added with `kind` if the table lacks it. `index`
     /// maps every id of the table to its feature and grows with it.
     fn intern(&mut self, index: &mut HashMap<Box<str>, u32>, id: &str, kind: FeatureKind) -> u32 {

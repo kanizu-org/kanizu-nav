@@ -30,6 +30,15 @@ pub const KNZ_SURFACE_LOST: u8 = 2;
 pub const KNZ_VIEW_PLAN_2D: u8 = 0;
 pub const KNZ_VIEW_OBLIQUE_3D: u8 = 1;
 
+/// [`KnzFrameOut::load_stage`]: Stage 0 active storey 2D plan ready, zero GLBs read.
+pub const KNZ_LOAD_STAGE_0_2D_ACTIVE: u8 = 0;
+/// Stage 1: remaining 2D floor plans scanning/uploading.
+pub const KNZ_LOAD_STAGE_1_2D_PLANS: u8 = 1;
+/// Stage 2: priority-queued 3D floor GLBs decoding/uploading.
+pub const KNZ_LOAD_STAGE_2_3D_MESHES: u8 = 2;
+/// Stage 3: all 2D plans and 3D floors resident.
+pub const KNZ_LOAD_STAGE_3_COMPLETE: u8 = 3;
+
 /// [`KnzLabelAnchor::flags`]: the POI last selected by `map.pick` or `map.focus_poi`.
 pub const KNZ_LABEL_SELECTED: u8 = 1 << 0;
 /// A storey's name tag rather than a POI.
@@ -104,6 +113,7 @@ pub struct KnzPositionAnchor {
 }
 
 /// What one frame did and found: `knz_map_render_frame`, `KnzMap.renderFrame`.
+/// Exactly 88 bytes (ABI 4).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnzFrameOut {
@@ -125,12 +135,26 @@ pub struct KnzFrameOut {
     pub package_generation: u64,
     pub overlay_revision: u64,
     pub position: KnzPositionAnchor,
+    /// `KNZ_LOAD_STAGE_*` (ABI 4).
+    pub load_stage: u8,
+    /// `1` when `active_floor`'s 3D mesh is resident on GPU, else `0` (ABI 4).
+    pub active_floor_3d: u8,
+    /// Count of storeys with 3D meshes resident on GPU (ABI 4).
+    pub ready_floors_count: u8,
+    /// Total storeys in the station (ABI 4).
+    pub total_floors_count: u8,
+    /// Bit `i` set when floor `i` (`i < 32`) has 3D geometry resident on GPU (ABI 4).
+    pub floors_3d_mask: u32,
+    /// Bit `i` set when floor `i` (`i < 32`) has its 2D plan resident on GPU (ABI 4).
+    pub floors_plan_mask: u32,
+    /// `0.0..=1.0` progressive 3D load ease for `active_floor` (ABI 4).
+    pub load_i: f32,
 }
 
 const _: () = {
     assert!(size_of::<KnzLabelAnchor>() == 20);
     assert!(size_of::<KnzPositionAnchor>() == 40);
-    assert!(size_of::<KnzFrameOut>() == 72);
+    assert!(size_of::<KnzFrameOut>() == 88);
 };
 
 impl KnzLabelAnchor {
@@ -173,6 +197,13 @@ impl KnzFrameOut {
             reserved2: 0,
             seq: 0,
         },
+        load_stage: 0,
+        active_floor_3d: 0,
+        ready_floors_count: 0,
+        total_floors_count: 0,
+        floors_3d_mask: 0,
+        floors_plan_mask: 0,
+        load_i: 0.0,
     };
 
     pub fn new(frame: &Frame, visible_labels: u32, labels_total: u32) -> Self {
@@ -194,6 +225,13 @@ impl KnzFrameOut {
             labels_total,
             package_generation: frame.fence.package_generation,
             overlay_revision: frame.fence.overlay_revision,
+            load_stage: frame.load_stage as u8,
+            active_floor_3d: u8::from(frame.active_floor_3d),
+            ready_floors_count: narrow(frame.ready_floors_count),
+            total_floors_count: narrow(frame.total_floors_count),
+            floors_3d_mask: frame.floors_3d_mask,
+            floors_plan_mask: frame.floors_plan_mask,
+            load_i: frame.load_i,
             ..Self::ZERO
         };
         out.position.struct_size = size_of::<KnzPositionAnchor>() as u32;

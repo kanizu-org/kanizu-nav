@@ -12,8 +12,9 @@
 //! the host should ask again. With no surface it does all of that except
 //! draw, which is also how it is tested without a GPU.
 
-use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use knz_core::package::poi::PoiIdx;
@@ -21,11 +22,29 @@ use knz_core::routing::{Fence, Route};
 use knz_core::search::category::stanavi_icon_of_poi;
 use knz_core::LoadedPackage;
 use knz_position::Tier;
-use knz_render::{FrameStatus, Gpu, GpuOptions, MeshUpload, RenderError, Renderer, RendererOptions, SurfacePresenter};
+#[cfg(target_arch = "wasm32")]
+use knz_render::InstalledPages;
+#[cfg(not(target_arch = "wasm32"))]
+use knz_render::PlanUpload;
+use knz_render::{FrameStatus, Gpu, GpuOptions, MeshBatchUpload, PropsUpload, RenderError, Renderer, RendererOptions, SurfacePresenter};
+#[cfg(not(target_arch = "wasm32"))]
+use knz_scene::assets::FloorAsset;
 use knz_scene::camera::Obstacles;
+#[cfg(not(target_arch = "wasm32"))]
+use knz_scene::circulation::CirculationSpec;
+#[cfg(not(target_arch = "wasm32"))]
+use knz_scene::glb::FeatureTable;
+#[cfg(not(target_arch = "wasm32"))]
+use knz_scene::labels::SlabMask;
 use knz_scene::labels::{result_pin_under, LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
+use knz_scene::mesh::MeshChunk;
 use knz_scene::route::RoutePath;
-use knz_scene::{ColorScheme, CutawayMode, FrameSnapshot, PickOptions, PositionAnchor, Scene, SceneAssets, Theme, UserPosition, ViewMode, Viewport};
+#[cfg(not(target_arch = "wasm32"))]
+use knz_scene::{build_remaining_plans, Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, FloorPlan, Palette, Props3dDecoded};
+use knz_scene::{
+    build_storey_plan, ColorScheme, CutawayMode, FrameSnapshot, PickOptions, PlanPick2d, PlanStore, PositionAnchor, Scene, SceneAssets, SceneOptions, Theme,
+    UserPosition, ViewMode, Viewport,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -61,6 +80,19 @@ pub struct FramePosition {
     pub accuracy_m: f32,
 }
 
+/// Progressive 2D-first load phase (`KNZ_LOAD_STAGE_*`, ABI 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStage {
+    /// Stage 0: active storey 2D plan ready, zero GLBs read.
+    Stage0Active2d = 0,
+    /// Stage 1: remaining 2D floor plans scanning/uploading.
+    Stage1Plans = 1,
+    /// Stage 2: priority-queued 3D floor GLBs decoding/uploading.
+    Stage2Meshes = 2,
+    /// Stage 3: all 2D plans and 3D floors resident.
+    Complete = 3,
+}
+
 /// What one call to [`Map::render_frame`] did and found.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
@@ -74,6 +106,20 @@ pub struct Frame {
     /// the session moved on to another package: build a new map for it.
     pub fence: Fence,
     pub position: Option<FramePosition>,
+    /// Progressive 2D-first load phase (ABI 4).
+    pub load_stage: LoadStage,
+    /// True when `active_floor`'s 3D mesh is resident on the GPU (ABI 4).
+    pub active_floor_3d: bool,
+    /// Count of storeys with 3D meshes resident on the GPU (ABI 4).
+    pub ready_floors_count: usize,
+    /// Total storeys in the station (ABI 4).
+    pub total_floors_count: usize,
+    /// Bit `i` set when storey `i` (`i < 32`) has 3D geometry resident (ABI 4).
+    pub floors_3d_mask: u32,
+    /// Bit `i` set when storey `i` (`i < 32`) has its 2D plan resident (ABI 4).
+    pub floors_plan_mask: u32,
+    /// `0.0..=1.0` progressive 3D load ease for `active_floor` (ABI 4).
+    pub load_i: f32,
 }
 
 /// One label, or one of the host's markers, to draw this frame.
@@ -260,13 +306,66 @@ fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new("invalid_request", message)
 }
 
-/// A mesh build running on a thread of its own: what it ends with, and
-/// how the map holds it back. A browser builds on its one thread.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct MeshBuild {
-    built: std::sync::mpsc::Receiver<Result<MeshUpload, ApiError>>,
-    #[cfg(not(target_arch = "wasm32"))]
+/// Priority hints shared between the map thread and the native `knz-meshes` worker.
+#[cfg(not(target_arch = "wasm32"))]
+struct PriorityState {
+    active_floor: AtomicUsize,
+    route_floors_mask: AtomicU32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PriorityState {
+    fn new(active_floor: usize, route_floors_mask: u32) -> Self {
+        Self { active_floor: AtomicUsize::new(active_floor), route_floors_mask: AtomicU32::new(route_floors_mask) }
+    }
+}
+
+/// Progressive stage packets delivered by the native `knz-meshes` worker.
+#[cfg(not(target_arch = "wasm32"))]
+enum WorkerMsg {
+    ShellPlanReady { upload: PlanUpload },
+    PlanReady { floor: usize, meta: FloorPlan, pick2d: Option<PlanPick2d>, slab: SlabMask, upload: Option<PlanUpload> },
+    Stage1Done,
+    Floor3dReady { decoded: Floor3dDecoded, upload: MeshBatchUpload },
+    CirculationReady { decoded: Circulation3dDecoded, upload: MeshBatchUpload },
+    PropsReady { decoded: Props3dDecoded, upload: PropsUpload },
+    ContextReady { decoded: Context3dDecoded, upload: MeshBatchUpload },
+    Stage2Done,
+    Failed(ApiError),
+}
+
+/// Progressive Stage 1 → Stage 2 build running on `knz-meshes` (native).
+#[cfg(not(target_arch = "wasm32"))]
+struct ProgressiveBuild {
+    rx: std::sync::mpsc::Receiver<WorkerMsg>,
     gate: Arc<gate::Gate>,
+    priority: Arc<PriorityState>,
+}
+
+/// Cooperative `<= 4 ms/frame` Stage 1 → Stage 2 loader for single-threaded WebAssembly.
+#[cfg(target_arch = "wasm32")]
+struct WasmLoadStepper {
+    stage1_plans: Vec<usize>,
+    stage2_floors: Vec<usize>,
+    circulation_pending: bool,
+    props_pending: bool,
+    context_pending: bool,
+    /// Resident 3D floor pages in LRU order (oldest first) for low-RAM / iOS Safari eviction.
+    resident_floors: Vec<(usize, InstalledPages)>,
+}
+
+/// Priority key for Stage 2 3D floor scheduling: lower pops first.
+fn floor_priority(floor: usize, active: usize, route_mask: u32) -> (u8, usize) {
+    let dist = floor.abs_diff(active);
+    if floor == active {
+        (0, 0)
+    } else if floor < 32 && (route_mask & (1u32 << floor)) != 0 {
+        (1, dist)
+    } else if dist == 1 {
+        (2, 1)
+    } else {
+        (5, dist)
+    }
 }
 
 /// A map of one package. See the module documentation.
@@ -276,7 +375,8 @@ pub struct Map {
     renderer: Option<Renderer>,
     gpu: Option<Gpu>,
     scene: Scene,
-    assets: Arc<SceneAssets>,
+    /// Per-map CPU plan buffer store consumed on GPU upload (never retained in `Arc<SceneAssets>`).
+    plan_store: PlanStore,
     package: Arc<LoadedPackage>,
     bridge: Option<MapBridge>,
     /// The bridge revision already applied to the scene.
@@ -293,22 +393,28 @@ pub struct Map {
     suspended: bool,
     /// Something changed since the last frame that reached the screen.
     dirty: bool,
+    /// Current progressive load phase (`Stage 0 -> Stage 1 -> Stage 2 -> Complete`).
+    load_stage: LoadStage,
+    /// Optional cap on simultaneously resident 3D floors (e.g., `Some(2)` on iOS Safari / low-RAM Web).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    max_resident_3d_floors: Option<usize>,
     selected_poi: Option<PoiIdx>,
     label_options: LabelOptions,
     scratch: LabelScratch,
     visible: Vec<VisibleLabel>,
     /// Reusable frame snapshot buffer so steady-state frames do not allocate.
     frame: FrameSnapshot,
-    /// The last frame showed no markers: the station was not drawn yet.
-    markers_hidden: bool,
     /// Set by the device's lost callback, which only [`attach_opened`](Self::attach_opened) installs.
     gpu_lost: Arc<AtomicBool>,
     /// The last error the device raised outside an error scope, likewise.
     gpu_error: Arc<Mutex<Option<String>>>,
-    /// The meshes of the current renderer while another thread decodes and
-    /// uploads them (native only; see [`build_renderer`](Self::build_renderer)).
-    meshes: Option<MeshBuild>,
-    /// Why the last mesh build failed, until [`take_build_error`](Self::take_build_error) reports it.
+    /// Native background `knz-meshes` progressive Stage 1 → Stage 2 worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<ProgressiveBuild>,
+    /// Web cooperative `<= 4 ms/frame` Stage 1 → Stage 2 stepper.
+    #[cfg(target_arch = "wasm32")]
+    stepper: Option<WasmLoadStepper>,
+    /// Why the last background build failed, until [`take_build_error`](Self::take_build_error) reports it.
     pub(crate) build_error: Option<ApiError>,
     /// How often [`Map::detach_surface`] ran: a test has no GPU to attach a
     /// surface with, and checks the detach an attach owes by counting it.
@@ -324,17 +430,20 @@ pub struct Map {
 
 impl Map {
     /// A map of `package`, mirroring the session behind `bridge` when there
-    /// is one. Decodes the package's scene unless a map of it was made before.
+    /// is one. Opens in Stage 0 (active storey 2D plan + shell, zero GLB bytes
+    /// read); remaining 2D plans (Stage 1) and priority-queued 3D floors
+    /// (Stage 2) decode and upload after a surface is attached.
     pub fn new(package: &Package, bridge: Option<MapBridge>) -> Result<Self, ApiError> {
-        let assets = package.scene_assets()?;
         let core = package.core().clone();
+        let options = SceneOptions { keep_geometry: false, ..SceneOptions::default() };
+        let (assets, plan_store, _active) = SceneAssets::stage0_from_package(&core, None, &options)?;
         Ok(Self {
             presenter: SurfacePresenter::new(),
             renderer: None,
             gpu: None,
             // A placeholder size: nothing is framed or drawn before `set_viewport`.
-            scene: Scene::new(assets.clone(), 390, 844),
-            assets,
+            scene: Scene::new(Arc::new(assets), 390, 844),
+            plan_store,
             fence: Fence { package_generation: core.generation(), overlay_revision: 0 },
             package: core,
             bridge,
@@ -346,15 +455,19 @@ impl Map {
             unrendered: true,
             suspended: false,
             dirty: true,
+            load_stage: LoadStage::Stage0Active2d,
+            max_resident_3d_floors: None,
             selected_poi: None,
             label_options: LabelOptions::default(),
             scratch: LabelScratch::default(),
             visible: Vec::new(),
             frame: FrameSnapshot::default(),
-            markers_hidden: false,
             gpu_lost: Arc::default(),
             gpu_error: Arc::default(),
-            meshes: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: None,
+            #[cfg(target_arch = "wasm32")]
+            stepper: None,
             build_error: None,
             #[cfg(test)]
             detach_calls: 0,
@@ -372,6 +485,94 @@ impl Map {
     pub fn scene(&self) -> &Scene {
         &self.scene
     }
+
+    pub fn load_stage(&self) -> LoadStage {
+        self.load_stage
+    }
+
+    /// Current camera azimuth in radians (zero JSON, zero allocation).
+    pub fn camera_azimuth_rad(&self) -> f32 {
+        self.scene.camera().rig().azimuth
+    }
+
+    /// Sets an optional cap on simultaneously resident 3D floor meshes (e.g.
+    /// `Some(2)` on iOS Safari / low-RAM browsers).
+    pub fn set_max_resident_3d_floors(&mut self, max: Option<usize>) {
+        self.max_resident_3d_floors = max.filter(|&n| n > 0);
+    }
+
+    /// Bitmask of floors touched by the active route (for Stage 1/2 priority).
+    fn route_floors_mask(&self) -> u32 {
+        let Some(route) = self.scene.route() else { return 0 };
+        let assets = self.scene.assets();
+        let mut mask = 0u32;
+        for leg in &route.legs {
+            if let Some(f) = assets.floor_of_level(leg.level) {
+                if f < 32 {
+                    mask |= 1u32 << f;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Bitmask of floors (`i < 32`) with 2D plan metadata available.
+    fn plan_meta_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, plan) in self.scene.assets().plans.floors.iter().take(32).enumerate() {
+            if !plan.is_empty() {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
+    }
+
+    /// Ensures storey `floor`'s 2D plan metadata and `PlanPick2d` exist on CPU
+    /// (on-demand single-storey streaming scan if Stage 1 has not reached it yet),
+    /// uploading it immediately if a renderer is attached.
+    fn ensure_floor_plan_ready(&mut self, floor: usize) {
+        if floor >= self.scene.assets().floors.len() {
+            return;
+        }
+        if self.scene.assets().plans.floor(floor).is_some() {
+            if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+                if !renderer.has_plan(floor) {
+                    if let Some(plan) = self.plan_store.take_floor(floor) {
+                        renderer.install_plan(gpu, floor, plan);
+                    }
+                }
+            }
+            return;
+        }
+        if self.package.manifest().entries.imdf_manifest.is_none() {
+            return;
+        }
+        let floor_asset = self.scene.assets().floors[floor].clone();
+        if let Ok((plan, _)) = build_storey_plan(&self.package, &floor_asset, false) {
+            if !plan.is_empty() {
+                let meta = plan.meta_only();
+                let pick2d = PlanPick2d::build(&plan, floor_asset.y);
+                let slab = plan.slab_mask();
+                self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
+                if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+                    renderer.install_plan(gpu, floor, plan);
+                } else if floor < self.plan_store.floors.len() {
+                    self.plan_store.floors[floor] = Some(plan);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_worker_priority(&self) {
+        if let Some(worker) = &self.worker {
+            worker.priority.active_floor.store(self.scene.active_floor(), Ordering::Relaxed);
+            worker.priority.route_floors_mask.store(self.route_floors_mask(), Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn update_worker_priority(&self) {}
 
     pub fn is_surface_attached(&self) -> bool {
         self.presenter.is_attached()
@@ -524,17 +725,86 @@ impl Map {
         self.build_renderer(format)
     }
 
-    /// Builds the pipelines for `format` and uploads the meshes, unless the
-    /// renderer already has both. The scene keeps no vertices or indices:
-    /// every renderer built — the first, one for another format, one on a
-    /// new device after a loss — decodes them again from the package and
-    /// uploads them a floor at a time.
+    /// Resets per-map 3D mesh tables in `SceneAssets` when replacing a renderer
+    /// (format change or device loss) while preserving Stage 0/1 feature IDs,
+    /// labels, 2D plan metadata, and `PlanPick2d`.
+    fn reset_3d_gpu_state(&mut self) {
+        let floor_count = self.scene.assets().floors.len();
+        let assets = self.scene.assets_mut();
+        assets.meshes.clear();
+        assets.circulation = 0..0;
+        assets.context_meshes = 0..0;
+        assets.prop_catalog = None;
+        assets.props = Default::default();
+        for f in &mut assets.floors {
+            f.meshes = 0..0;
+            f.context.clear();
+        }
+        for f in 0..floor_count {
+            self.scene.mark_floor_3d_evicted(f);
+        }
+    }
+
+    /// Uploads Stage 0 active storey 2D plan + shell synchronously into `renderer`,
+    /// consuming CPU vectors from `self.plan_store` (or rebuilding from the
+    /// package after device loss / format change when `plan_store` was already
+    /// consumed).
+    fn upload_stage0_plans(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Result<(), ApiError> {
+        let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
+        let active = self.scene.active_floor();
+        let mut need_rebuild_active = false;
+        let mut need_rebuild_shell = false;
+
+        if let Some(shell) = self.plan_store.take_shell() {
+            gpu.validated(|| {
+                renderer.install_plan_shell(gpu, shell);
+            })?;
+        } else if has_imdf && !renderer.has_plan_shell() {
+            need_rebuild_shell = true;
+        }
+
+        if active < self.scene.assets().floors.len() {
+            if let Some(plan) = self.plan_store.take_floor(active) {
+                gpu.validated(|| {
+                    renderer.install_plan(gpu, active, plan);
+                })?;
+            } else if has_imdf && !renderer.has_plan(active) {
+                need_rebuild_active = true;
+            }
+        }
+
+        if (need_rebuild_active || need_rebuild_shell) && active < self.scene.assets().floors.len() {
+            let floor_asset = self.scene.assets().floors[active].clone();
+            if let Ok((plan, shell)) = build_storey_plan(&self.package, &floor_asset, need_rebuild_shell) {
+                if need_rebuild_active && !plan.is_empty() {
+                    let meta = plan.meta_only();
+                    let pick2d = PlanPick2d::build(&plan, floor_asset.y);
+                    let slab = plan.slab_mask();
+                    self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, &self.package);
+                    gpu.validated(|| {
+                        renderer.install_plan(gpu, active, plan);
+                    })?;
+                }
+                if need_rebuild_shell {
+                    if let Some(shell) = shell.filter(|s| !s.is_empty()) {
+                        gpu.validated(|| {
+                            renderer.install_plan_shell(gpu, shell);
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the pipelines for `format` and starts the progressive 2D-first
+    /// loader (Stage 0 active 2D plan immediately → Stage 1 remaining 2D plans
+    /// → Stage 2 priority-queued 3D floor GLBs).
     ///
-    /// Natively the decode and the upload run on a thread of their own, so
-    /// an attach on the UI thread costs the pipelines only: until the meshes
-    /// are in, frames show the backdrop and no labels, and a failure is
-    /// reported once by [`take_build_error`](Self::take_build_error). A
-    /// browser has one thread: there the meshes are in when this returns.
+    /// Natively Stage 1 → Stage 2 run strictly serialized on `"knz-meshes"`
+    /// under [`gate::Gate`] so peak heap never overlaps plan scans and GLB
+    /// decodes and zero GPU batches are submitted while suspended. On Wasm,
+    /// [`step_load`](Self::step_load) drives cooperative `<= 4 ms/frame` slices.
     fn build_renderer(&mut self, format: wgpu::TextureFormat) -> Result<(), ApiError> {
         if self.renderer.as_ref().is_some_and(|renderer| renderer.format() == format) {
             return Ok(());
@@ -545,110 +815,385 @@ impl Map {
         }
         // A build still running was for the renderer this one replaces.
         self.cancel_build();
+        self.reset_3d_gpu_state();
         let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
-        let mut renderer = gpu.validated(|| Renderer::new(gpu, format, RendererOptions::default()))?;
-        // Every batch's upload goes through `submit`, which may stop the build.
-        let build = |gpu: &Gpu, assets: &SceneAssets, package: &LoadedPackage, submit: &dyn Fn(&mut dyn FnMut()) -> bool| -> Result<MeshUpload, ApiError> {
-            gpu.validated(|| {
-                MeshUpload::stream(gpu, assets, |sink| {
-                    let mut stopped = false;
-                    assets.decode_geometry(package, true, |first, chunks| {
-                        if submit(&mut || sink(first, &chunks)) {
-                            return ControlFlow::Continue(());
-                        }
-                        stopped = true;
-                        ControlFlow::Break(())
-                    })?;
-                    if stopped {
-                        return Err(ApiError::new("cancelled", "the mesh build was stopped"));
-                    }
-                    Ok(())
-                })
-            })?
-        };
+        let gpu = gpu.clone();
+        let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::default()))?;
+
+        // Stage 0: when not suspended, upload the active storey 2D plan + shell
+        // synchronously so frame 1 draws immediately with zero GLB bytes read.
+        if !self.suspended {
+            self.upload_stage0_plans(&gpu, &mut renderer)?;
+        }
+        self.load_stage = LoadStage::Stage0Active2d;
+
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (done, built) = std::sync::mpsc::channel();
-            // Attached in the background: the worker submits nothing until the app is active again.
+            let active = self.scene.active_floor();
+            let route_mask = self.route_floors_mask();
             let gate = Arc::new(gate::Gate::new(self.suspended));
-            let (worker, assets, package, held) = (gpu.clone(), self.assets.clone(), self.package.clone(), gate.clone());
+            let priority = Arc::new(PriorityState::new(active, route_mask));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
+            let palette = self.scene.assets().palette;
+            let cached_spec = self.scene.assets().circulation_spec.clone();
+            let shell_uploaded = renderer.has_plan_shell();
+            let uploaded_plans_mask = renderer.plans_gpu_mask();
+            let staged_store = std::mem::take(&mut self.plan_store);
+            let (worker_gpu, package, held, prio) = (gpu.clone(), self.package.clone(), gate.clone(), priority.clone());
             let spawned = std::thread::Builder::new().name("knz-meshes".to_owned()).spawn(move || {
                 let _done = held.finish_on_drop();
-                let submit = |upload: &mut dyn FnMut()| held.submit(upload);
-                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&worker, &assets, &package, &submit)))
-                    .unwrap_or_else(|_| Err(ApiError::new("internal_panic", "the mesh build panicked")));
-                // Nobody waits any more when the build was cancelled.
-                let _ = done.send(built);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_native_progressive_worker(
+                        &worker_gpu,
+                        &package,
+                        &held,
+                        &prio,
+                        &tx,
+                        floors,
+                        palette,
+                        cached_spec,
+                        staged_store,
+                        shell_uploaded,
+                        uploaded_plans_mask,
+                    )
+                }));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        let _ = tx.send(WorkerMsg::Failed(error));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(WorkerMsg::Failed(ApiError::new("internal_panic", "the mesh build panicked")));
+                    }
+                }
             });
             if spawned.is_ok() {
-                self.meshes = Some(MeshBuild { built, gate });
+                self.worker = Some(ProgressiveBuild { rx, gate, priority });
                 self.renderer = Some(renderer);
+                self.dirty = true;
                 return Ok(());
             }
-            // No thread to be had: build here instead.
+            // No thread to be had: fall back to synchronous Stage 1 + 2 below.
         }
-        renderer.install(build(gpu, &self.assets, &self.package, &|upload| {
-            upload();
-            true
-        })?);
-        self.renderer = Some(renderer);
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let floor_count = self.scene.assets().floors.len();
+            let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
+            let manifest = self.package.manifest();
+            let stage1_plans: Vec<usize> = if has_imdf { (0..floor_count).filter(|&f| !renderer.has_plan(f)).collect() } else { Vec::new() };
+            let stage2_floors: Vec<usize> = (0..floor_count).collect();
+            let circulation_pending = manifest.entries.circulation_spec.is_some()
+                || manifest.entries.circulation_glb.is_some()
+                || manifest.entries.circulation_fallback_glb.is_some();
+            let props_pending = manifest.entries.prop_instances.is_some();
+            let context_pending = manifest.entries.context_glb.is_some();
+            let stepper = WasmLoadStepper { stage1_plans, stage2_floors, circulation_pending, props_pending, context_pending, resident_floors: Vec::new() };
+            self.load_stage = if !stepper.stage1_plans.is_empty() {
+                LoadStage::Stage1Plans
+            } else if stepper.has_stage2_work(self.scene.active_floor(), self.max_resident_3d_floors) {
+                LoadStage::Stage2Meshes
+            } else {
+                LoadStage::Complete
+            };
+            self.stepper = Some(stepper);
+            self.renderer = Some(renderer);
+            self.dirty = true;
+            Ok(())
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.renderer = Some(renderer);
+            self.run_sync_fallback(&gpu)?;
+            self.dirty = true;
+            Ok(())
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_sync_fallback(&mut self, gpu: &Gpu) -> Result<(), ApiError> {
+        let floors: Vec<FloorAsset> = self.scene.assets().floors.clone();
+        let palette = self.scene.assets().palette;
+        let cached_spec = self.scene.assets().circulation_spec.clone();
+        let shell_uploaded = self.renderer.as_ref().is_some_and(Renderer::has_plan_shell);
+        let uploaded_mask = self.renderer.as_ref().map_or(0, Renderer::plans_gpu_mask);
+        let staged_store = std::mem::take(&mut self.plan_store);
+        let gate = gate::Gate::new(false);
+        let prio = PriorityState::new(self.scene.active_floor(), self.route_floors_mask());
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_native_progressive_worker(gpu, &self.package, &gate, &prio, &tx, floors, palette, cached_spec, staged_store, shell_uploaded, uploaded_mask)?;
+        drop(tx);
+        for msg in rx {
+            self.apply_worker_msg(msg);
+        }
         Ok(())
     }
 
-    /// Takes in the meshes a thread finished building, if it has; `true`
-    /// while it has not.
-    fn meshes_pending(&mut self) -> bool {
-        let Some(build) = &self.meshes else { return false };
-        match build.built.try_recv() {
-            Ok(built) => self.take_meshes(built),
-            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.take_meshes(Err(ApiError::new("internal_panic", "the mesh build stopped"))),
-        }
-        false
-    }
-
-    fn take_meshes(&mut self, built: Result<MeshUpload, ApiError>) {
-        self.meshes = None;
+    /// Applies one progressive packet delivered by `"knz-meshes"` on the calling thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_worker_msg(&mut self, msg: WorkerMsg) {
         self.dirty = true;
-        match (built, &mut self.renderer) {
-            (Ok(meshes), Some(renderer)) => {
-                renderer.install(meshes);
+        match msg {
+            WorkerMsg::ShellPlanReady { upload } => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.install_plan_shell_upload(upload);
+                }
             }
-            (Ok(_), None) => {}
-            (Err(error), _) => {
-                // Nothing to draw with: the next attach builds again.
+            WorkerMsg::PlanReady { floor, meta, pick2d, slab, upload } => {
+                self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
+                self.scene.refresh_camera_bounds();
+                if let (Some(renderer), Some(upload)) = (&mut self.renderer, upload) {
+                    renderer.install_plan_upload(floor, upload);
+                }
+                if self.load_stage == LoadStage::Stage0Active2d {
+                    self.load_stage = LoadStage::Stage1Plans;
+                }
+            }
+            WorkerMsg::Stage1Done => {
+                if self.load_stage != LoadStage::Complete {
+                    self.load_stage = LoadStage::Stage2Meshes;
+                }
+            }
+            WorkerMsg::Floor3dReady { decoded, upload } => {
+                let floor = decoded.floor;
+                let range = self.scene.assets_mut().apply_floor_3d(decoded, &self.package);
+                self.scene.refresh_camera_bounds();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.install_mesh_batch(range.start, upload);
+                }
+                self.scene.mark_floor_3d_ready(floor);
+                self.load_stage = LoadStage::Stage2Meshes;
+            }
+            WorkerMsg::CirculationReady { decoded, upload } => {
+                let range = self.scene.assets_mut().apply_circulation_3d(decoded);
+                self.scene.refresh_camera_bounds();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.install_mesh_batch(range.start, upload);
+                }
+            }
+            WorkerMsg::PropsReady { decoded, upload } => {
+                self.scene.assets_mut().apply_props_3d(decoded);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.install_props(upload);
+                }
+            }
+            WorkerMsg::ContextReady { decoded, upload } => {
+                let range = self.scene.assets_mut().apply_context_3d(decoded);
+                self.scene.refresh_camera_bounds();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.install_mesh_batch(range.start, upload);
+                }
+            }
+            WorkerMsg::Stage2Done => {
+                self.worker = None;
+                self.load_stage = LoadStage::Complete;
+            }
+            WorkerMsg::Failed(error) => {
+                self.worker = None;
                 self.renderer = None;
+                self.reset_3d_gpu_state();
                 self.build_error = Some(ApiError::new("map_build_failed", format!("{}: {}", error.code, error.message)));
             }
         }
     }
 
-    /// Stops a mesh build still running, returning once its thread submits
+    /// Non-blocking drain of completed Stage 1 / Stage 2 worker messages.
+    /// Returns `true` while the background worker is still running.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drain_worker(&mut self) -> bool {
+        loop {
+            let next = match &self.worker {
+                Some(worker) => worker.rx.try_recv(),
+                None => return false,
+            };
+            match next {
+                Ok(msg) => self.apply_worker_msg(msg),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return self.worker.is_some(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.worker.is_some() {
+                        self.apply_worker_msg(WorkerMsg::Failed(ApiError::new("internal_panic", "the mesh build stopped")));
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn drain_worker(&mut self) -> bool {
+        self.load_stage != LoadStage::Complete && self.stepper.is_some()
+    }
+
+    /// Cooperative single-threaded Stage 1 → Stage 2 loader for WebAssembly.
+    /// Runs at most `budget_ms` (clamped to `0.5..=16.0`, doing at least one
+    /// unit of work per call when work remains) and returns the updated
+    /// [`LoadStage`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn step_load(&mut self, budget_ms: f64, now_ms: impl Fn() -> f64) -> LoadStage {
+        if self.suspended || self.gpu.is_none() || self.renderer.is_none() || self.stepper.is_none() {
+            return self.load_stage;
+        }
+        let budget = if budget_ms.is_finite() { budget_ms.clamp(0.5, 16.0) } else { 4.0 };
+        let start = now_ms();
+        let mut did_work = false;
+
+        loop {
+            if did_work && (now_ms() - start) >= budget {
+                break;
+            }
+            let active = self.scene.active_floor();
+            let route_mask = self.route_floors_mask();
+            let cap = self.max_resident_3d_floors;
+
+            // Stage 1: stream one remaining 2D plan per slice.
+            let next_plan = self.stepper.as_mut().and_then(|s| s.pop_next_plan(active, route_mask));
+            if let Some(floor) = next_plan {
+                did_work = true;
+                self.load_stage = LoadStage::Stage1Plans;
+                self.ensure_floor_plan_ready(floor);
+                self.dirty = true;
+                continue;
+            }
+
+            // Stage 2: decode and upload one priority-ordered 3D task per slice.
+            let next_task = self.stepper.as_mut().and_then(|s| s.pop_next_stage2(active, route_mask, cap));
+            let Some(task) = next_task else {
+                self.load_stage = LoadStage::Complete;
+                break;
+            };
+            did_work = true;
+            self.load_stage = LoadStage::Stage2Meshes;
+            if let Err(error) = self.execute_wasm_stage2_task(task, active, cap) {
+                self.stepper = None;
+                self.renderer = None;
+                self.build_error = Some(ApiError::new("map_build_failed", format!("{}: {}", error.code, error.message)));
+                break;
+            }
+            self.dirty = true;
+
+            if let Some(stepper) = &self.stepper {
+                if stepper.stage1_plans.is_empty() && !stepper.has_stage2_work(active, cap) {
+                    self.load_stage = LoadStage::Complete;
+                    break;
+                }
+            }
+        }
+        self.load_stage
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn execute_wasm_stage2_task(&mut self, task: Stage2Task, active: usize, cap: Option<usize>) -> Result<(), ApiError> {
+        let Some(gpu) = self.gpu.clone() else { return Ok(()) };
+        let palette = self.scene.assets().palette;
+        match task {
+            Stage2Task::Floor(floor) => {
+                // Enforce low-RAM / iOS Safari resident 3D floor cap by evicting LRU non-active floor first.
+                if let Some(limit) = cap {
+                    while let Some(evict) = self.stepper.as_mut().and_then(|s| s.evict_lru_if_full(limit, active)) {
+                        let (evicted_floor, pages) = evict;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.evict_pages(pages);
+                        }
+                        self.scene.mark_floor_3d_evicted(evicted_floor);
+                    }
+                }
+                let (group, prefix) = {
+                    let f = &self.scene.assets().floors[floor];
+                    (f.group, f.features.clone())
+                };
+                if let Some(mut decoded) = SceneAssets::decode_floor_3d(&self.package, floor, group, &prefix, &palette, true)? {
+                    let upload = gpu.validated(|| MeshBatchUpload::from_chunks(&gpu, &decoded.chunks))?;
+                    decoded.release_geometry();
+                    let range = self.scene.assets_mut().apply_floor_3d(decoded, &self.package);
+                    self.scene.refresh_camera_bounds();
+                    if let Some(renderer) = &mut self.renderer {
+                        let pages = renderer.install_mesh_batch(range.start, upload);
+                        if let Some(stepper) = &mut self.stepper {
+                            stepper.record_resident(floor, pages);
+                        }
+                    }
+                    self.scene.mark_floor_3d_ready(floor);
+                }
+            }
+            Stage2Task::Circulation => {
+                let floors = self.scene.assets().floors.clone();
+                let spec = self.scene.assets().circulation_spec.clone();
+                if let Some(mut decoded) = SceneAssets::decode_circulation_3d(&self.package, &floors, spec.as_ref(), &palette)? {
+                    let upload = gpu.validated(|| MeshBatchUpload::from_chunks(&gpu, &decoded.chunks))?;
+                    decoded.release_geometry();
+                    let range = self.scene.assets_mut().apply_circulation_3d(decoded);
+                    self.scene.refresh_camera_bounds();
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.install_mesh_batch(range.start, upload);
+                    }
+                }
+            }
+            Stage2Task::Props => {
+                let floors = self.scene.assets().floors.clone();
+                if let Some(decoded) = SceneAssets::decode_props_3d(&self.package, &floors, &palette)? {
+                    let upload = gpu.validated(|| PropsUpload::from_decoded(&gpu, &decoded.catalog, &decoded.instances))?;
+                    self.scene.assets_mut().apply_props_3d(decoded);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.install_props(upload);
+                    }
+                }
+            }
+            Stage2Task::Context => {
+                let floors = self.scene.assets().floors.clone();
+                if let Some(mut decoded) = SceneAssets::decode_context_3d(&self.package, &floors, &palette)? {
+                    let slices: Vec<&[MeshChunk]> = decoded.parts.iter().map(|(_, c, _)| c.as_slice()).collect();
+                    let upload = gpu.validated(|| MeshBatchUpload::from_chunk_slices(&gpu, &slices))?;
+                    decoded.release_geometry();
+                    let range = self.scene.assets_mut().apply_context_3d(decoded);
+                    self.scene.refresh_camera_bounds();
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.install_mesh_batch(range.start, upload);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops a background build still running, returning once its thread submits
     /// nothing more and the GPU has finished what it did: the renderer it
     /// was for goes with it, and the next attach builds again. A build that
-    /// is done is taken in instead.
+    /// is already done is drained instead.
     fn cancel_build(&mut self) {
-        if !self.meshes_pending() {
+        if !self.drain_worker() {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(build) = &self.meshes {
-            build.gate.cancel();
+        if let Some(worker) = &self.worker {
+            worker.gate.cancel();
             if let Some(gpu) = &self.gpu {
                 gpu.wait_idle();
             }
         }
-        self.meshes = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.worker = None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.stepper = None;
+        }
         self.renderer = None;
     }
 
-    /// Blocks until a mesh build running on another thread is done, and
-    /// says how it ended.
+    /// Blocks until the progressive Stage 1 → Stage 2 build running on
+    /// `"knz-meshes"` completes, and says how it ended.
     #[cfg(test)]
     pub(crate) fn finish_build(&mut self) -> Result<(), ApiError> {
-        if let Some(build) = &self.meshes {
-            let built = build.built.recv().unwrap_or_else(|_| Err(ApiError::new("internal_panic", "the mesh build stopped")));
-            self.take_meshes(built);
+        #[cfg(not(target_arch = "wasm32"))]
+        while self.worker.is_some() {
+            let msg = match &self.worker {
+                Some(worker) => worker.rx.recv().unwrap_or_else(|_| WorkerMsg::Failed(ApiError::new("internal_panic", "the mesh build stopped"))),
+                None => break,
+            };
+            self.apply_worker_msg(msg);
         }
         self.take_build_error().map_or(Ok(()), Err)
     }
@@ -716,7 +1261,16 @@ impl Map {
         self.detach_surface();
         self.presenter = SurfacePresenter::new();
         self.renderer = None;
-        self.meshes = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.worker = None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.stepper = None;
+        }
+        self.reset_3d_gpu_state();
+        self.load_stage = LoadStage::Stage0Active2d;
         // wgpu's web device does nothing when dropped: the browser keeps it until told otherwise.
         #[cfg(target_arch = "wasm32")]
         if let Some(gpu) = self.gpu.as_ref().filter(|gpu| gpu.info.backend == wgpu::Backend::BrowserWebGpu) {
@@ -757,8 +1311,8 @@ impl Map {
         self.dirty |= !suspended;
         // The mesh worker first: once it is parked, the wait below covers everything it submitted.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(build) = &self.meshes {
-            build.gate.set_suspended(suspended);
+        if let Some(worker) = &self.worker {
+            worker.gate.set_suspended(suspended);
         }
         if let Some(gpu) = &self.gpu {
             self.presenter.set_suspended(gpu, suspended);
@@ -814,6 +1368,7 @@ impl Map {
         if !same_route {
             self.scene.set_route(route.as_deref().map(|route| RoutePath::from_route(route, &self.package)));
             self.route = route;
+            self.update_worker_priority();
         }
         if self.route.is_some() {
             self.scene.set_route_progress(progress_m);
@@ -840,6 +1395,7 @@ impl Map {
     pub fn render_frame(&mut self, dt_s: f32) -> Frame {
         self.sync_bridge();
         self.unrendered = false;
+        let worker_running = self.drain_worker();
         let animating = self.scene.tick(dt_s);
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
         let position = self.position();
@@ -850,26 +1406,11 @@ impl Map {
             self.drop_gpu();
             status = FrameStatus::SurfaceLost;
         }
-        let pending = self.meshes_pending();
-        if pending {
-            // Labels over a station not drawn yet would float over nothing.
-            self.visible.clear();
-        }
-        self.markers_hidden = pending;
         if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
             self.scene.snapshot_into(&mut self.frame);
-            if pending {
-                // The backdrop only: the renderer has no meshes yet.
-                self.frame.opaque.clear();
-                self.frame.ghost.clear();
-                self.frame.glass.clear();
-                self.frame.props.clear();
-                self.frame.route = None;
-                self.frame.plan = None;
-            }
             status = self.presenter.render_to_surface(gpu, renderer, &self.frame).0;
         }
-        if status == FrameStatus::Presented && !pending {
+        if status == FrameStatus::Presented && !worker_running {
             self.dirty = false;
         }
         let viewport = self.scene.viewport();
@@ -878,18 +1419,35 @@ impl Map {
             Pacing::Idle
         } else if animating {
             Pacing::Full
-        } else if self.scene.route_flows() || (self.dirty && can_draw && status != FrameStatus::SurfaceLost) {
+        } else if self.scene.route_flows() || ((self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost) {
             Pacing::Slow
         } else {
             Pacing::Idle
         };
-        Frame { status, pacing, active_floor: self.scene.active_floor(), view_mode: self.scene.mode(), fence: self.fence, position }
+        let active_floor = self.scene.active_floor();
+        let floors_plan_mask = self.renderer.as_ref().map_or_else(|| self.plan_meta_mask(), Renderer::plans_gpu_mask);
+        Frame {
+            status,
+            pacing,
+            active_floor,
+            view_mode: self.scene.mode(),
+            fence: self.fence,
+            position,
+            load_stage: self.load_stage,
+            active_floor_3d: self.scene.is_floor_3d_ready(active_floor),
+            ready_floors_count: self.scene.ready_3d_floors_count(),
+            total_floors_count: self.scene.assets().floors.len(),
+            floors_3d_mask: self.scene.ready_3d_floors_mask(),
+            floors_plan_mask,
+            load_i: self.scene.active_load_i(),
+        }
     }
 
     /// The markers and labels on show in the last frame, most important
     /// first: the markers lead, highest priority first, then the labels. A
     /// caller with room for only some of them keeps the head of the list.
     pub fn frame_labels(&self) -> impl ExactSizeIterator<Item = FrameLabel> + '_ {
+        let assets = self.scene.assets();
         let markers = self.visible_markers();
         let result_pins_start = self.scratch.result_pins_start();
         let result_set = self.scene.result_set();
@@ -898,12 +1456,12 @@ impl Map {
                 let selected = i >= result_pins_start
                     && m.class == MarkerClass::ResultPin
                     && result_set.contains_label(m.id)
-                    && self.assets.labels.get(m.id as usize).is_some_and(|s| matches!(s.kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi));
+                    && assets.labels.get(m.id as usize).is_some_and(|s| matches!(s.kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi));
                 FrameLabel { label_id: m.id, x_pt: m.x, y_pt: m.y, depth: m.depth, tier: m.class as u8, selected, floor_tag: false, marker: true }
             }
             None => {
                 let label = &self.visible[i - markers.len()];
-                let kind = self.assets.labels[label.source as usize].kind;
+                let kind = assets.labels[label.source as usize].kind;
                 FrameLabel {
                     label_id: label.source,
                     x_pt: label.x,
@@ -918,26 +1476,20 @@ impl Map {
         })
     }
 
-    /// The markers on show in the last frame; none while the station is not drawn yet.
+    /// The markers on show in the last frame.
     fn visible_markers(&self) -> &[knz_scene::labels::VisibleMarker] {
-        if self.markers_hidden {
-            return &[];
-        }
         self.scratch.visible_markers()
     }
 
     /// Only the result-set pins on show in the last frame; excludes host-set markers.
     fn visible_result_pins(&self) -> &[knz_scene::labels::VisibleMarker] {
-        if self.markers_hidden {
-            return &[];
-        }
         self.scratch.visible_result_pins()
     }
 
     /// The storey index of a level id, for a call that names one.
     fn floor_of_level_id(&self, id: &str) -> Result<usize, ApiError> {
         let level = self.package.levels().index_of(id).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} is not in this package")))?;
-        self.assets.floor_of_level(level).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} has no floor mesh")))
+        self.scene.assets().floor_of_level(level).ok_or_else(|| ApiError::new("unknown_level", format!("level {id:?} has no floor mesh")))
     }
 
     fn set_markers(&mut self, call: MarkersCall) -> Result<(), ApiError> {
@@ -971,13 +1523,14 @@ impl Map {
     /// The legs of the active route, as `map.route_floors` reports them.
     fn route_floors(&self) -> Value {
         let Some(route) = self.scene.route() else { return json!({ "floors": [] }) };
+        let assets = self.scene.assets();
         let levels = self.package.levels();
         let anchor = |t: &knz_scene::route::LegTransition| {
             json!({
                 "east_m": t.enu[0],
                 "north_m": t.enu[1],
                 "to_level_id": levels.get(t.other_level).level_id,
-                "to_floor_index": self.assets.floor_of_level(t.other_level),
+                "to_floor_index": assets.floor_of_level(t.other_level),
                 "connector": t.connector,
             })
         };
@@ -986,12 +1539,12 @@ impl Map {
             .iter()
             .enumerate()
             .map(|(leg_index, leg)| {
-                let floor = self.assets.floor_of_level(leg.level);
+                let floor = assets.floor_of_level(leg.level);
                 json!({
                     "leg_index": leg_index,
                     "level_id": levels.get(leg.level).level_id,
                     "floor_index": floor,
-                    "short_name": floor.map(|f| self.assets.floors[f].short_name.as_str()),
+                    "short_name": floor.map(|f| assets.floors[f].short_name.as_str()),
                     "next_anchor": leg.exit.as_ref().map(anchor),
                     "prev_anchor": leg.entry.as_ref().map(anchor),
                 })
@@ -1005,11 +1558,14 @@ impl Map {
         let leg = match (call.leg_index, call.floor) {
             (Some(leg), None) => leg,
             // The first leg on that storey.
-            (None, Some(floor)) => legs.iter().position(|l| self.assets.floor_of_level(l.level) == Some(floor)).unwrap_or(usize::MAX),
+            (None, Some(floor)) => legs.iter().position(|l| self.scene.assets().floor_of_level(l.level) == Some(floor)).unwrap_or(usize::MAX),
             _ => return Err(invalid("give exactly one of leg_index and floor")),
         };
         let shown = self.scene.show_route_leg(leg);
         if shown {
+            let active = self.scene.active_floor();
+            self.ensure_floor_plan_ready(active);
+            self.on_active_floor_changed(active);
             // As for a framed route: the host frames it again itself.
             self.auto_frame = AutoFrame::Off;
             self.scene.camera_mut().release_centre();
@@ -1018,12 +1574,27 @@ impl Map {
     }
 
     fn level_id(&self, floor: usize) -> Option<&str> {
-        self.assets.floors.get(floor).map(|f| self.package.levels().get(f.level).level_id.as_str())
+        self.scene.assets().floors.get(floor).map(|f| self.package.levels().get(f.level).level_id.as_str())
     }
 
-    /// `{package_generation, label_count, view}`: what a host needs to set up its overlay.
+    /// `{package_generation, label_count, view, load}`: what a host needs to set up its overlay.
     pub fn describe(&self) -> Value {
-        json!({ "package_generation": self.package.generation(), "label_count": self.assets.labels.len(), "view": self.view_json() })
+        let assets = self.scene.assets();
+        let floors_plan_mask = self.renderer.as_ref().map_or_else(|| self.plan_meta_mask(), Renderer::plans_gpu_mask);
+        json!({
+            "package_generation": self.package.generation(),
+            "label_count": assets.labels.len(),
+            "view": self.view_json(),
+            "load": {
+                "stage": self.load_stage as u8,
+                "active_floor_3d": self.scene.is_floor_3d_ready(self.scene.active_floor()),
+                "ready_floors": self.scene.ready_3d_floors_count(),
+                "total_floors": assets.floors.len(),
+                "floors_3d_mask": self.scene.ready_3d_floors_mask(),
+                "floors_plan_mask": floors_plan_mask,
+                "load_i": self.scene.active_load_i(),
+            }
+        })
     }
 
     fn view_json(&self) -> Value {
@@ -1051,13 +1622,14 @@ impl Map {
         }
         // Against the visible result pins and labels the last frame drew: what the host shows is what a tap reaches.
         let hit = if call.x_pt.is_finite() && call.y_pt.is_finite() {
+            let assets = self.scene.assets();
             if let Some((source, poi)) =
-                result_pin_under(call.x_pt, call.y_pt, options.hit_radius_pt, self.visible_result_pins(), self.scene.result_set(), &self.assets.labels)
+                result_pin_under(call.x_pt, call.y_pt, options.hit_radius_pt, self.visible_result_pins(), self.scene.result_set(), &assets.labels)
             {
-                let floor = &self.assets.floors[source.floor];
-                let own = self.assets.poi_units.get(poi as usize).copied().flatten();
+                let floor = &assets.floors[source.floor];
+                let own = assets.poi_units.get(poi as usize).copied().flatten();
                 let (feature, unit_id) = match own {
-                    Some((f, feat)) => (Some(feat), self.assets.floors[f].features.id(feat).map(str::to_owned)),
+                    Some((f, feat)) => (Some(feat), assets.floors[f].features.id(feat).map(str::to_owned)),
                     None => (None, None),
                 };
                 let p = source.position;
@@ -1066,7 +1638,7 @@ impl Map {
                     level: floor.level,
                     feature,
                     unit_id,
-                    poi_id: self.assets.poi_ids.get(poi as usize).cloned(),
+                    poi_id: assets.poi_ids.get(poi as usize).cloned(),
                     world: p,
                     enu: [p.x, -p.z, p.y],
                 })
@@ -1095,6 +1667,22 @@ impl Map {
         })) })
     }
 
+    fn on_active_floor_changed(&mut self, floor: usize) {
+        self.update_worker_priority();
+        #[cfg(target_arch = "wasm32")]
+        if let Some(stepper) = &mut self.stepper {
+            stepper.touch_resident(floor);
+            if !self.scene.is_floor_3d_ready(floor) {
+                stepper.ensure_stage2_floor(floor);
+                if self.load_stage == LoadStage::Complete {
+                    self.load_stage = LoadStage::Stage2Meshes;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = floor;
+    }
+
     fn set_floor(&mut self, call: &FloorCall) -> Result<(), ApiError> {
         let floor = match (&call.level_id, call.floor) {
             (Some(id), None) => self.floor_of_level_id(id)?,
@@ -1104,18 +1692,20 @@ impl Map {
         if !self.scene.set_active_floor(floor) {
             return Err(ApiError::new("unknown_level", format!("floor {floor} is not in this package")));
         }
+        self.ensure_floor_plan_ready(floor);
+        self.on_active_floor_changed(floor);
         Ok(())
     }
 
     fn labels_catalog(&self) -> Value {
+        let assets = self.scene.assets();
         let (levels, pois) = (self.package.levels(), self.package.pois());
-        let labels: Vec<Value> = self
-            .assets
+        let labels: Vec<Value> = assets
             .labels
             .iter()
             .enumerate()
             .map(|(label_id, source)| {
-                let floor = self.assets.floors.get(source.floor);
+                let floor = assets.floors.get(source.floor);
                 let mut out = json!({ "label_id": label_id, "floor": source.floor, "tier": source.tier });
                 match source.kind {
                     LabelKind::Poi(index) => {
@@ -1242,15 +1832,22 @@ impl Map {
             }
             "map.focus_poi" => {
                 let call: FocusCall = parse(payload)?;
-                let pois = self.package.pois();
-                let poi = pois.index_of(&call.poi_id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {:?} is not in this package", call.poi_id)))?;
+                let (poi, unit_id) = {
+                    let pois = self.package.pois();
+                    let poi =
+                        pois.index_of(&call.poi_id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {:?} is not in this package", call.poi_id)))?;
+                    (poi, pois.get(poi).unit_id.clone())
+                };
                 let focused = self.scene.focus_poi(poi);
                 if focused {
                     self.auto_frame = AutoFrame::Poi(poi);
+                    let active = self.scene.active_floor();
+                    self.ensure_floor_plan_ready(active);
+                    self.on_active_floor_changed(active);
                 }
                 if call.select {
                     self.selected_poi = Some(poi);
-                    self.scene.select_unit(pois.get(poi).unit_id.as_deref());
+                    self.scene.select_unit(unit_id.as_deref());
                 }
                 json!({ "focused": focused })
             }
@@ -1319,4 +1916,396 @@ impl Drop for Map {
         // The swapchain must not outlive work still queued against it.
         self.detach_surface();
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage2Task {
+    Floor(usize),
+    Circulation,
+    Props,
+    Context,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmLoadStepper {
+    fn is_resident(&self, floor: usize) -> bool {
+        self.resident_floors.iter().any(|(f, _)| *f == floor)
+    }
+
+    fn touch_resident(&mut self, floor: usize) {
+        if let Some(pos) = self.resident_floors.iter().position(|(f, _)| *f == floor) {
+            let entry = self.resident_floors.remove(pos);
+            self.resident_floors.push(entry);
+        }
+    }
+
+    fn ensure_stage2_floor(&mut self, floor: usize) {
+        if !self.is_resident(floor) && !self.stage2_floors.contains(&floor) {
+            self.stage2_floors.push(floor);
+        }
+    }
+
+    fn record_resident(&mut self, floor: usize, pages: InstalledPages) {
+        self.resident_floors.retain(|(f, _)| *f != floor);
+        self.resident_floors.push((floor, pages));
+    }
+
+    fn evict_lru_if_full(&mut self, cap: usize, active: usize) -> Option<(usize, InstalledPages)> {
+        if self.resident_floors.len() < cap {
+            return None;
+        }
+        let pos = self.resident_floors.iter().position(|(f, _)| *f != active).unwrap_or(0);
+        let (floor, pages) = self.resident_floors.remove(pos);
+        Some((floor, pages))
+    }
+
+    fn pop_next_plan(&mut self, active: usize, route_mask: u32) -> Option<usize> {
+        let best = self.stage1_plans.iter().enumerate().min_by_key(|(_, &f)| floor_priority(f, active, route_mask))?.0;
+        Some(self.stage1_plans.swap_remove(best))
+    }
+
+    fn can_decode_floor(&self, floor: usize, active: usize, cap: Option<usize>) -> bool {
+        match cap {
+            None => true,
+            Some(limit) => floor == active || self.resident_floors.len() < limit,
+        }
+    }
+
+    fn has_stage2_work(&self, active: usize, cap: Option<usize>) -> bool {
+        self.circulation_pending || self.props_pending || self.context_pending || self.stage2_floors.iter().any(|&f| self.can_decode_floor(f, active, cap))
+    }
+
+    fn pop_next_stage2(&mut self, active: usize, route_mask: u32, cap: Option<usize>) -> Option<Stage2Task> {
+        let mut best: Option<((u8, usize), Stage2Task)> = None;
+        for &f in &self.stage2_floors {
+            if !self.can_decode_floor(f, active, cap) {
+                continue;
+            }
+            let key = floor_priority(f, active, route_mask);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Floor(f)));
+            }
+        }
+        if self.circulation_pending {
+            let key = (3u8, 0usize);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Circulation));
+            }
+        }
+        if self.props_pending {
+            let key = (4u8, 0usize);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Props));
+            }
+        }
+        if self.context_pending {
+            let key = (6u8, 0usize);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Context));
+            }
+        }
+        let (_, task) = best?;
+        match task {
+            Stage2Task::Floor(f) => {
+                if let Some(pos) = self.stage2_floors.iter().position(|&x| x == f) {
+                    self.stage2_floors.swap_remove(pos);
+                }
+            }
+            Stage2Task::Circulation => self.circulation_pending = false,
+            Stage2Task::Props => self.props_pending = false,
+            Stage2Task::Context => self.context_pending = false,
+        }
+        Some(task)
+    }
+}
+
+/// Native `"knz-meshes"` progressive worker: strictly serializes deferred
+/// Stage 0 → Stage 1 (remaining 2D plans) → Stage 2 (priority-sorted 3D floors,
+/// circulation, props, context) under `gate`, dropping CPU geometry buffers
+/// immediately after every GPU upload so peak heap stays well under 50 MiB.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn run_native_progressive_worker(
+    gpu: &Gpu,
+    package: &LoadedPackage,
+    gate: &gate::Gate,
+    priority: &PriorityState,
+    tx: &std::sync::mpsc::Sender<WorkerMsg>,
+    floors: Vec<FloorAsset>,
+    palette: Palette,
+    cached_spec: Option<CirculationSpec>,
+    mut staged_store: PlanStore,
+    mut shell_uploaded: bool,
+    mut uploaded_plans_mask: u32,
+) -> Result<(), ApiError> {
+    let has_imdf = package.manifest().entries.imdf_manifest.is_some();
+    let mut prefix_features: Vec<FeatureTable> = floors.iter().map(|f| f.features.clone()).collect();
+    let is_plan_uploaded = |mask: u32, f: usize| f < 32 && (mask & (1u32 << f)) != 0;
+
+    // Helper: runs one GPU upload under `gate.submit` with validation; returns
+    // `Ok(None)` when cancelled so the worker stops cleanly without error.
+    let upload_gated = |build: &mut dyn FnMut()| -> Result<bool, ApiError> {
+        let mut val_err: Option<ApiError> = None;
+        let ran = gate.submit(&mut || {
+            if let Err(e) = gpu.validated(|| build()) {
+                val_err = Some(e.into());
+            }
+        });
+        if let Some(err) = val_err {
+            return Err(err);
+        }
+        Ok(ran)
+    };
+
+    // ── Deferred Stage 0 (only when attached while suspended) ──
+    if let Some(shell) = staged_store.take_shell() {
+        if !shell_uploaded && !shell.is_empty() {
+            let mut slot = Some(shell);
+            let mut out = None;
+            if !upload_gated(&mut || {
+                if let Some(s) = slot.take() {
+                    out = PlanUpload::from_plan(gpu, s);
+                }
+            })? {
+                return Ok(());
+            }
+            if let Some(upload) = out {
+                shell_uploaded = true;
+                if tx.send(WorkerMsg::ShellPlanReady { upload }).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let initial_active = priority.active_floor.load(Ordering::Relaxed);
+    if initial_active < floors.len() && !is_plan_uploaded(uploaded_plans_mask, initial_active) {
+        if let Some(plan) = staged_store.take_floor(initial_active) {
+            if !plan.is_empty() {
+                let meta = plan.meta_only();
+                if prefix_features[initial_active].is_empty() && !meta.units.is_empty() {
+                    prefix_features[initial_active] = FeatureTable::from_units(&meta.units);
+                }
+                let pick2d = PlanPick2d::build(&plan, floors[initial_active].y);
+                let slab = plan.slab_mask();
+                let mut slot = Some(plan);
+                let mut out = None;
+                if !upload_gated(&mut || {
+                    if let Some(p) = slot.take() {
+                        out = PlanUpload::from_plan(gpu, p);
+                    }
+                })? {
+                    return Ok(());
+                }
+                if initial_active < 32 {
+                    uploaded_plans_mask |= 1u32 << initial_active;
+                }
+                if tx.send(WorkerMsg::PlanReady { floor: initial_active, meta, pick2d, slab, upload: out }).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // ── Stage 1: Remaining 2D plans (strictly before any Stage 2 GLB decode) ──
+    if has_imdf && !floors.is_empty() {
+        // If shell was still not uploaded (e.g., suspended attach after device loss), build it now.
+        if !shell_uploaded {
+            let active = priority.active_floor.load(Ordering::Relaxed).min(floors.len() - 1);
+            if let Ok((plan, shell)) = build_storey_plan(package, &floors[active], true) {
+                if let Some(shell) = shell.filter(|s| !s.is_empty()) {
+                    let mut slot = Some(shell);
+                    let mut out = None;
+                    if !upload_gated(&mut || {
+                        if let Some(s) = slot.take() {
+                            out = PlanUpload::from_plan(gpu, s);
+                        }
+                    })? {
+                        return Ok(());
+                    }
+                    if let Some(upload) = out {
+                        shell_uploaded = true;
+                        let _ = tx.send(WorkerMsg::ShellPlanReady { upload });
+                    }
+                }
+                if !is_plan_uploaded(uploaded_plans_mask, active) && !plan.is_empty() {
+                    let meta = plan.meta_only();
+                    if prefix_features[active].is_empty() && !meta.units.is_empty() {
+                        prefix_features[active] = FeatureTable::from_units(&meta.units);
+                    }
+                    let pick2d = PlanPick2d::build(&plan, floors[active].y);
+                    let slab = plan.slab_mask();
+                    let mut slot = Some(plan);
+                    let mut out = None;
+                    if !upload_gated(&mut || {
+                        if let Some(p) = slot.take() {
+                            out = PlanUpload::from_plan(gpu, p);
+                        }
+                    })? {
+                        return Ok(());
+                    }
+                    if active < 32 {
+                        uploaded_plans_mask |= 1u32 << active;
+                    }
+                    if tx.send(WorkerMsg::PlanReady { floor: active, meta, pick2d, slab, upload: out }).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let uploaded_count = (0..floors.len()).filter(|&f| is_plan_uploaded(uploaded_plans_mask, f)).count();
+        if uploaded_count < floors.len() {
+            let skip_floor = (0..floors.len()).find(|&f| is_plan_uploaded(uploaded_plans_mask, f));
+            if let Ok(remaining) = build_remaining_plans(package, &floors, skip_floor) {
+                for (f, plan) in remaining {
+                    if is_plan_uploaded(uploaded_plans_mask, f) || plan.is_empty() {
+                        continue;
+                    }
+                    let meta = plan.meta_only();
+                    if prefix_features[f].is_empty() && !meta.units.is_empty() {
+                        prefix_features[f] = FeatureTable::from_units(&meta.units);
+                    }
+                    let pick2d = PlanPick2d::build(&plan, floors[f].y);
+                    let slab = plan.slab_mask();
+                    let mut slot = Some(plan);
+                    let mut out = None;
+                    if !upload_gated(&mut || {
+                        if let Some(p) = slot.take() {
+                            out = PlanUpload::from_plan(gpu, p);
+                        }
+                    })? {
+                        return Ok(());
+                    }
+                    if f < 32 {
+                        uploaded_plans_mask |= 1u32 << f;
+                    }
+                    if tx.send(WorkerMsg::PlanReady { floor: f, meta, pick2d, slab, upload: out }).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    // Drop any leftover staged CPU plan vectors before Stage 2 begins.
+    drop(staged_store);
+    let _ = shell_uploaded;
+    if tx.send(WorkerMsg::Stage1Done).is_err() {
+        return Ok(());
+    }
+
+    // ── Stage 2: Priority-queued 3D floor GLBs + circulation + props + context ──
+    let manifest = package.manifest();
+    let mut pending_floors: Vec<usize> = (0..floors.len()).collect();
+    let mut circulation_pending =
+        manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
+    let mut props_pending = manifest.entries.prop_instances.is_some();
+    let mut context_pending = manifest.entries.context_glb.is_some();
+
+    loop {
+        let active = priority.active_floor.load(Ordering::Relaxed);
+        let route_mask = priority.route_floors_mask.load(Ordering::Relaxed);
+        let mut best: Option<((u8, usize), Stage2Task)> = None;
+        for &f in &pending_floors {
+            let key = floor_priority(f, active, route_mask);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Floor(f)));
+            }
+        }
+        if circulation_pending {
+            let key = (3u8, 0usize);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Circulation));
+            }
+        }
+        if props_pending {
+            let key = (4u8, 0usize);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Props));
+            }
+        }
+        if context_pending {
+            let key = (6u8, 0usize);
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, Stage2Task::Context));
+            }
+        }
+        let Some((_, task)) = best else { break };
+
+        match task {
+            Stage2Task::Floor(f) => {
+                if let Some(pos) = pending_floors.iter().position(|&x| x == f) {
+                    pending_floors.swap_remove(pos);
+                }
+                if let Some(mut decoded) = SceneAssets::decode_floor_3d(package, f, floors[f].group, &prefix_features[f], &palette, true)? {
+                    let mut out = None;
+                    if !upload_gated(&mut || {
+                        out = Some(MeshBatchUpload::from_chunks(gpu, &decoded.chunks));
+                    })? {
+                        return Ok(());
+                    }
+                    decoded.release_geometry();
+                    if let Some(upload) = out {
+                        if tx.send(WorkerMsg::Floor3dReady { decoded, upload }).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Stage2Task::Circulation => {
+                circulation_pending = false;
+                if let Some(mut decoded) = SceneAssets::decode_circulation_3d(package, &floors, cached_spec.as_ref(), &palette)? {
+                    let mut out = None;
+                    if !upload_gated(&mut || {
+                        out = Some(MeshBatchUpload::from_chunks(gpu, &decoded.chunks));
+                    })? {
+                        return Ok(());
+                    }
+                    decoded.release_geometry();
+                    if let Some(upload) = out {
+                        if tx.send(WorkerMsg::CirculationReady { decoded, upload }).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Stage2Task::Props => {
+                props_pending = false;
+                if let Some(decoded) = SceneAssets::decode_props_3d(package, &floors, &palette)? {
+                    let mut out = None;
+                    if !upload_gated(&mut || {
+                        out = Some(PropsUpload::from_decoded(gpu, &decoded.catalog, &decoded.instances));
+                    })? {
+                        return Ok(());
+                    }
+                    if let Some(upload) = out {
+                        if tx.send(WorkerMsg::PropsReady { decoded, upload }).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Stage2Task::Context => {
+                context_pending = false;
+                if let Some(mut decoded) = SceneAssets::decode_context_3d(package, &floors, &palette)? {
+                    let slices: Vec<&[MeshChunk]> = decoded.parts.iter().map(|(_, c, _)| c.as_slice()).collect();
+                    let mut out = None;
+                    if !upload_gated(&mut || {
+                        out = Some(MeshBatchUpload::from_chunk_slices(gpu, &slices));
+                    })? {
+                        return Ok(());
+                    }
+                    decoded.release_geometry();
+                    if let Some(upload) = out {
+                        if tx.send(WorkerMsg::ContextReady { decoded, upload }).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = tx.send(WorkerMsg::Stage2Done);
+    Ok(())
 }

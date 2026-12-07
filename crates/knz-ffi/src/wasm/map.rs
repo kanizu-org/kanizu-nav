@@ -19,14 +19,14 @@
 //! // Each frame: the records are in wasm memory, in their C layout.
 //! const shown = map.renderFrame(dtSeconds);
 //! const memory = knzMemory();
-//! const frame = new DataView(memory.buffer, map.framePtr(), 72);
+//! const frame = new DataView(memory.buffer, map.framePtr(), 88);
 //! const labels = new DataView(memory.buffer, map.labelsPtr(), shown * 20);
 //! // Re-create both views whenever `memory.buffer` is a new object: memory grew.
 //! // Both are invalid after `map.free()`: the memory behind them is reused.
 //! ```
 //!
 //! The frame loop and the JSON calls are those of the C ABI: `renderFrame`
-//! writes a `KnzFrameOut` (72 bytes) and up to `labelCapacity()`
+//! writes a `KnzFrameOut` (88 bytes) and up to `labelCapacity()`
 //! `KnzLabelAnchor` records (20 bytes each, most important first), and
 //! `call` takes the `map.*` methods of [`Map::call`].
 //!
@@ -49,7 +49,7 @@ use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
-use wasm_bindgen_futures::js_sys::{Function, Promise};
+use wasm_bindgen_futures::js_sys::{Date, Function, Promise};
 
 use knz_render::{Gpu, GpuOptions, RenderError};
 use knz_scene::Viewport;
@@ -559,6 +559,35 @@ impl KnzMap {
     #[wasm_bindgen(js_name = labelCapacity)]
     pub fn label_capacity(&self) -> usize {
         self.labels.len()
+    }
+
+    /// Current camera azimuth in radians (zero JSON, zero allocation).
+    #[wasm_bindgen(js_name = cameraAzimuthRad)]
+    pub fn camera_azimuth_rad(&self) -> f32 {
+        self.map.borrow().camera_azimuth_rad()
+    }
+
+    /// Runs one cooperative slice of Stage 1 (remaining 2D plans) → Stage 2
+    /// (priority-queued 3D floors) within `budget_ms` (e.g. `2.0..=4.0` ms),
+    /// returning the updated `KNZ_LOAD_STAGE_*` byte (`0..=3`).
+    #[wasm_bindgen(js_name = stepLoad)]
+    pub fn step_load(&self, budget_ms: f64) -> u8 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.map.borrow_mut().step_load(budget_ms, Date::now) as u8
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (budget_ms, Date::now);
+            self.map.borrow().load_stage() as u8
+        }
+    }
+
+    /// Caps simultaneously resident 3D floor meshes on low-RAM / iOS Safari
+    /// devices (`0` removes the cap; `2` keeps active + 1 adjacent/route floor).
+    #[wasm_bindgen(js_name = setMaxResident3dFloors)]
+    pub fn set_max_resident_3d_floors(&self, max: u32) {
+        self.map.borrow_mut().set_max_resident_3d_floors((max > 0).then_some(max as usize));
     }
 
     /// A `map.*` method with a JSON payload (empty for none); returns JSON.

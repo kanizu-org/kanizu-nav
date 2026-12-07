@@ -58,10 +58,11 @@ pub mod theme;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use assets::{SceneAssets, SceneOptions};
+pub use assets::{Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, Props3dDecoded, SceneAssets, SceneOptions};
 pub use camera::{Camera, CameraSnapshot, ViewMode, Viewport};
 pub use error::SceneError;
 pub use palette::{Palette, PlanPalette};
-pub use plan::{build_level_plan, FloorPlan, PlanSet};
+pub use pick::PlanPick2d;
+pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanSet, PlanStore};
 pub use scene::{CutawayMode, DrawItem, FrameSnapshot, MarkerError, PickOptions, PickResult, PositionAnchor, Scene, UserPosition};
 pub use theme::{ColorScheme, Theme};
