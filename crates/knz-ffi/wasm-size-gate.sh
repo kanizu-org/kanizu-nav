@@ -19,13 +19,17 @@ cd "$(dirname "$0")/../.."
 # rustup's own cargo first: a wrapper that forces a native linker (mold) cannot link wasm32.
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 [ -x "$cargo_bin/cargo" ] && PATH=$cargo_bin:$PATH
+# The browser builds knz-core for size (`s`); native iOS / Android keep the
+# `opt-level = 3` from Cargo.toml.
+# (Cargo reads no environment override for a hyphenated package name.)
+core_opt="profile.release.package.knz-core.opt-level=\"${KNZ_WASM_CORE_OPT_LEVEL:-s}\""
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 failed=0
 gate() { # <module> <features> <limit>
     module=$1 features=$2 limit=$3
-    wasm-pack --quiet build crates/knz-ffi --release --target web --no-pack --out-dir "$work/$module" -- --no-default-features --features "$features" >&2
+    wasm-pack --quiet build crates/knz-ffi --release --target web --no-pack --out-dir "$work/$module" -- --config "$core_opt" --no-default-features --features "$features" >&2
     wasm=$work/$module/knz_ffi_bg.wasm
     raw=$(wc -c <"$wasm" | tr -d ' ')
     br=$(node -e 'const z = require("node:zlib"); const b = require("node:fs").readFileSync(process.argv[1]); process.stdout.write(String(z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } }).length));' "$wasm")
