@@ -164,7 +164,8 @@ export interface RustStaffPoi {
   node_id: number;
   reachable_step_free: boolean;
   eta_s: number | null;
-  straight_line_m: number;
+  /** Route refusals only; `search.nearest` groups leave it out. */
+  straight_line_m?: number;
 }
 
 export interface RustRouteSuccess {
@@ -232,13 +233,6 @@ export interface RustSearchResponse {
   fence: RustFence;
   hits: RustSearchHit[];
   recovery?: RustEmptyRecovery;
-}
-
-export interface RustStaffPoi {
-  poi_id: string;
-  name: L10n;
-  reachable_step_free: boolean;
-  eta_s: number | null;
 }
 
 export interface RustNearestGroup {

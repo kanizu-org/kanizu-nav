@@ -860,6 +860,45 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(controller.state.categories.map(\.id), ["restroom"])
     }
 
+    func testResultSetsRankByWalkingFromTheTravellerAndOfferRecovery() throws {
+        session.searchHitsJSON = #"{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","walk_s":95.0,"walk_m":118.0,"zone_relation":"same_zone"}]}"#
+        controller.openCategory(try XCTUnwrap(controller.state.categories.first))
+        let rank = try XCTUnwrap(session.last("search.query")?.object("rank_by_walking"))
+        let from = try XCTUnwrap(rank.object("from"))
+        XCTAssertTrue(from["level_id"] != nil || from["poi_id"] != nil, "walks start where the route preview starts")
+        XCTAssertEqual(rank.string("profile"), "fastest")
+        let hit = try XCTUnwrap(controller.state.phase.results?.results.first)
+        XCTAssertEqual(controller.state.phase.results?.results.count, 1)
+        XCTAssertEqual(hit.walkMinutes, 2)
+        XCTAssertFalse(hit.isViaGate)
+
+        session.searchHitsJSON = #"{"hits":[],"recovery":{"other_zone":{"paid":"free","count":4},"suggested_chips":[]}}"#
+        controller.setResultFilter(ResultFilter(thisFloor: false, paid: .paid, accessibleOnly: false))
+        XCTAssertEqual(controller.state.phase.results?.recovery?.otherZone, SearchRecovery.OtherZone(paid: "free", count: 4))
+        session.searchHitsJSON = nil
+    }
+
+    func testAnOutOfServiceOrViaGateFirstHitNeverBecomesTheHero() throws {
+        XCTAssertFalse(controller.state.hasZones)
+        let lift = #"{"poi_id":"poi-lift","name":{"ja":"エレベーター","en":"Elevator"},"category":"elevator","level_id":"level-1f","walk_s":10.0,"zone_relation":"same_zone","out_of_service":true}"#
+        let cafe = #"{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","walk_s":95.0,"zone_relation":"same_zone"}"#
+        session.searchHitsJSON = #"{"hits":[\#(lift),\#(cafe)]}"#
+        controller.openCategory(try XCTUnwrap(controller.state.categories.first))
+        let results = try XCTUnwrap(controller.state.phase.results?.results)
+        XCTAssertEqual(results.map(\.outOfService), [true, false])
+        XCTAssertNil(Poi.hero(of: results), "an out-of-service lift is never the hero")
+        XCTAssertEqual(Poi.hero(of: Array(results.dropFirst()))?.poiId, "poi-cafe")
+
+        var unranked = results[1]
+        unranked.walkS = nil
+        XCTAssertNil(Poi.hero(of: [unranked]))
+        var viaGate = results[1]
+        viaGate.zoneRelation = "via_gate"
+        XCTAssertNil(Poi.hero(of: [viaGate]))
+        XCTAssertNil(Poi.hero(of: []))
+        session.searchHitsJSON = nil
+    }
+
     func testOpeningCategoryPinsResultsAndSupportsOneLevelBackStack() throws {
         let chip = try XCTUnwrap(controller.state.categories.first)
         controller.openCategory(chip)

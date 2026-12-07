@@ -80,10 +80,20 @@ data class Poi(
     @SerialName("walk_m") val walkM: Double? = null,
     /** `same_zone`, `via_gate` or `unreachable` relative to the traveller's fare zone. */
     @SerialName("zone_relation") val zoneRelation: String? = null,
+    /** The lift, escalator or gate itself is out of service right now (ranked walking searches only). */
+    @SerialName("out_of_service") val outOfService: Boolean = false,
 ) {
     /** Whole minutes for a row, rounded the way the route preview rounds its ETA. */
     val walkMinutes: Int? get() = walkS?.let { maxOf(1, Math.round(it / 60.0).toInt()) }
     val isViaGate: Boolean get() = zoneRelation == "via_gate"
+
+    companion object {
+        /**
+         * The #1 result earns the full-width card only when it was ranked by walking,
+         * is on the traveller's side of the gates, and is in service.
+         */
+        fun heroOf(results: List<Poi>): Poi? = results.firstOrNull()?.takeIf { it.walkS != null && !it.isViaGate && !it.outOfService }
+    }
 }
 
 @Serializable

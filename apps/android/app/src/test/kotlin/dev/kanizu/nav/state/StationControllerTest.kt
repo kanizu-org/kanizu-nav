@@ -852,6 +852,26 @@ class StationControllerTest {
         session.searchHitsJson = null
     }
 
+    @Test
+    fun an_out_of_service_or_via_gate_first_hit_never_becomes_the_hero() {
+        assertFalse(controller.state.value.hasZones)
+        val lift = """{"poi_id":"poi-lift","name":{"ja":"エレベーター","en":"Elevator"},"category":"elevator","level_id":"level-1f","walk_s":10.0,"zone_relation":"same_zone","out_of_service":true}"""
+        val cafe = """{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","level_id":"level-1f","walk_s":95.0,"zone_relation":"same_zone"}"""
+        session.searchHitsJson = """{"hits":[$lift,$cafe]}"""
+        controller.openCategory(controller.state.value.categories.first())
+        val results = (controller.state.value.phase as Phase.Results).results
+        assertEquals(listOf(true, false), results.map { it.outOfService })
+        assertNull("an out-of-service lift is never the hero", Poi.heroOf(results))
+        assertEquals("poi-cafe", Poi.heroOf(results.drop(1))?.poiId)
+
+        // Not ranked by walking, or only through a gate: no hero either. Packages
+        // without zones still get one; only the gate wording depends on zones.
+        assertNull(Poi.heroOf(listOf(results[1].copy(walkS = null))))
+        assertNull(Poi.heroOf(listOf(results[1].copy(zoneRelation = "via_gate"))))
+        assertNull(Poi.heroOf(emptyList()))
+        session.searchHitsJson = null
+    }
+
     private fun sentResultSet(): List<String> =
         (map.last("map.set_result_set")!!["poi_ids"] as kotlinx.serialization.json.JsonArray).map { it.jsonPrimitive.content }
 

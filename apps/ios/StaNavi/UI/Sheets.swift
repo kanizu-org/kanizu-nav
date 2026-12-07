@@ -324,11 +324,7 @@ private struct ResultsContent: View {
     let onRoute: (Poi) -> Void
     let onClose: () -> Void
 
-    /// The #1 result earns the full-width card only when it is on the traveller's side of the gates.
-    private var hero: Poi? {
-        guard let first = resultSet.results.first, first.walkS != nil, !first.isViaGate else { return nil }
-        return first
-    }
+    private var hero: Poi? { Poi.hero(of: resultSet.results) }
 
     var body: some View {
         let filter = resultSet.filter
@@ -442,11 +438,13 @@ private struct ResultsContent: View {
                 .accessibilityIdentifier("results.empty")
             } else {
                 if let hero {
-                    HeroCard(poi: hero, floor: floorName(hero.levelId), lang: lang, onPick: { onPick(hero) }, onRoute: { onRoute(hero) })
+                    HeroCard(poi: hero, floor: floorName(hero.levelId), hasZones: hasZones, lang: lang, onPick: { onPick(hero) }, onRoute: { onRoute(hero) })
                         .padding(.horizontal, SnSpace.s4)
                 }
+                // The hero is not listed again below its card.
+                let rows = hero == nil ? resultSet.results : Array(resultSet.results.dropFirst())
                 VStack(spacing: 0) {
-                    ForEach(Array(resultSet.results.enumerated()), id: \.element.id) { index, poi in
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, poi in
                         HStack(spacing: 0) {
                         Button { onPick(poi) } label: {
                             HStack(spacing: SnSpace.s3) {
@@ -483,7 +481,7 @@ private struct ResultsContent: View {
                             .padding(.horizontal, SnSpace.s3)
                             .accessibilityIdentifier("results.route.\(poi.poiId)")
                         }
-                        if index + 1 < resultSet.results.count {
+                        if index + 1 < rows.count {
                             Divider().padding(.leading, 28 + SnSpace.s3 + SnSpace.s4)
                         }
                     }
@@ -498,6 +496,7 @@ private struct ResultsContent: View {
 private struct HeroCard: View {
     let poi: Poi
     let floor: String
+    let hasZones: Bool
     let lang: Lang
     let onPick: () -> Void
     let onRoute: () -> Void
@@ -512,7 +511,7 @@ private struct HeroCard: View {
                             .font(SnText.headline)
                             .foregroundStyle(SnColor.ink)
                             .lineLimit(1)
-                        Text([poi.walkMinutes.map { Str.walkMinutes($0).get(lang) }, floor, Str.sameSideOfGates.get(lang)].compactMap { $0 }.joined(separator: " · "))
+                        Text([poi.walkMinutes.map { Str.walkMinutes($0).get(lang) }, floor, hasZones ? Str.sameSideOfGates.get(lang) : nil].compactMap { $0 }.joined(separator: " · "))
                             .font(SnText.caption)
                             .foregroundStyle(SnColor.ink3)
                             .lineLimit(1)

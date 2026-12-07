@@ -152,6 +152,8 @@ struct Poi: Decodable, Hashable, Identifiable {
     var walkM: Double?
     /// `same_zone`, `via_gate` or `unreachable` relative to the traveller's fare zone.
     var zoneRelation: String?
+    /// The lift, escalator or gate itself is out of service right now (ranked walking searches only).
+    var outOfService: Bool = false
 
     var id: String { poiId }
 
@@ -159,9 +161,16 @@ struct Poi: Decodable, Hashable, Identifiable {
     var walkMinutes: Int? { walkS.map { max(1, Int(($0 / 60).rounded())) } }
     var isViaGate: Bool { zoneRelation == "via_gate" }
 
+    /// The #1 result earns the full-width card only when it was ranked by walking,
+    /// is on the traveller's side of the gates, and is in service.
+    static func hero(of results: [Poi]) -> Poi? {
+        guard let first = results.first, first.walkS != nil, !first.isViaGate, !first.outOfService else { return nil }
+        return first
+    }
+
     enum CodingKeys: String, CodingKey {
         case poiId, name, category, stanaviIcon, levelId, nodeId, fareZoneId, xyz, accessible, stepFreeReachable, hidden
-        case walkS, walkM, zoneRelation
+        case walkS, walkM, zoneRelation, outOfService
     }
 
     init(from decoder: Decoder) throws {
@@ -180,6 +189,7 @@ struct Poi: Decodable, Hashable, Identifiable {
         walkS = try c.decodeIfPresent(Double.self, forKey: .walkS)
         walkM = try c.decodeIfPresent(Double.self, forKey: .walkM)
         zoneRelation = try c.decodeIfPresent(String.self, forKey: .zoneRelation)
+        outOfService = try c.value(.outOfService, or: false)
     }
 }
 

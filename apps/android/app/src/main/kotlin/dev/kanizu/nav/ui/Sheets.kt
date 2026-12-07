@@ -184,8 +184,7 @@ fun ResultsContent(
     onClose: () -> Unit,
 ) {
     val filter = phase.filter
-    // The #1 result earns the full-width card only when it is on the traveller's side of the gates.
-    val hero = phase.results.firstOrNull()?.takeIf { it.walkS != null && !it.isViaGate }
+    val hero = Poi.heroOf(phase.results)
     SheetContent(SnSpace.s3) {
         Row(
             Modifier.padding(horizontal = SnSpace.s4),
@@ -266,46 +265,51 @@ fun ResultsContent(
                 }
             }
         } else {
-            hero?.let { HeroCard(it, floorName(it.levelId), lang, onPick = { onPick(it) }, onRoute = { onRoute(it) }) }
+            hero?.let { HeroCard(it, floorName(it.levelId), hasZones, lang, onPick = { onPick(it) }, onRoute = { onRoute(it) }) }
+            // The hero is not listed again below its card.
+            val rows = if (hero == null) phase.results else phase.results.drop(1)
             Column(Modifier.fillMaxWidth()) {
-                phase.results.forEachIndexed { index, poi ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable(role = Role.Button) { onPick(poi) }
-                            .minimumInteractiveComponentSize()
-                            .padding(start = SnSpace.s4, end = SnSpace.s3, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
-                    ) {
-                        StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 28.dp)
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                poi.name.get(lang),
-                                style = SnText.body.copy(fontWeight = FontWeight.Medium),
-                                color = SnColor.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                listOfNotNull(categoryLabel(poi.category).get(lang), poi.name.other(lang)).joinToString(" · "),
-                                style = SnText.caption,
-                                color = SnColor.ink3,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                rows.forEachIndexed { index, poi ->
+                    // The row and its Go pill are sibling buttons, never one nested in the other.
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .clickable(role = Role.Button) { onPick(poi) }
+                                .minimumInteractiveComponentSize()
+                                .padding(start = SnSpace.s4, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+                        ) {
+                            StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 28.dp)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    poi.name.get(lang),
+                                    style = SnText.body.copy(fontWeight = FontWeight.Medium),
+                                    color = SnColor.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    listOfNotNull(categoryLabel(poi.category).get(lang), poi.name.other(lang)).joinToString(" · "),
+                                    style = SnText.caption,
+                                    color = SnColor.ink3,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            poi.walkMinutes?.let { minutes ->
+                                Text(
+                                    Str.walkMinutes(minutes).get(lang),
+                                    style = SnText.caption.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (poi.isViaGate) SnColor.ink3 else SnColor.ink,
+                                )
+                            }
+                            Tag(floorName(poi.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
                         }
-                        poi.walkMinutes?.let { minutes ->
-                            Text(
-                                Str.walkMinutes(minutes).get(lang),
-                                style = SnText.caption.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (poi.isViaGate) SnColor.ink3 else SnColor.ink,
-                            )
-                        }
-                        Tag(floorName(poi.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
-                        GoPill(lang) { onRoute(poi) }
+                        Box(Modifier.padding(horizontal = SnSpace.s3)) { GoPill(lang) { onRoute(poi) } }
                     }
-                    if (index + 1 < phase.results.size) {
+                    if (index + 1 < rows.size) {
                         HorizontalDivider(Modifier.padding(start = 28.dp + SnSpace.s3 + SnSpace.s4), thickness = 0.5.dp, color = SnColor.hairline)
                     }
                 }
@@ -316,7 +320,7 @@ fun ResultsContent(
 
 /** Full-width card for the nearest same-zone result: minutes, floor, and a Route button. */
 @Composable
-private fun HeroCard(poi: Poi, floor: String, lang: Lang, onPick: () -> Unit, onRoute: () -> Unit) {
+private fun HeroCard(poi: Poi, floor: String, hasZones: Boolean, lang: Lang, onPick: () -> Unit, onRoute: () -> Unit) {
     Row(
         Modifier
             .padding(horizontal = SnSpace.s4)
@@ -336,7 +340,7 @@ private fun HeroCard(poi: Poi, floor: String, lang: Lang, onPick: () -> Unit, on
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(poi.name.get(lang), style = SnText.headline, color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    listOfNotNull(poi.walkMinutes?.let { Str.walkMinutes(it).get(lang) }, floor, Str.sameSideOfGates.get(lang)).joinToString(" · "),
+                    listOfNotNull(poi.walkMinutes?.let { Str.walkMinutes(it).get(lang) }, floor, Str.sameSideOfGates.get(lang).takeIf { hasZones }).joinToString(" · "),
                     style = SnText.caption,
                     color = SnColor.ink3,
                     maxLines = 1,
