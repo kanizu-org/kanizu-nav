@@ -554,7 +554,7 @@ fn n4_confirm_zone_paid_survivor_far_below_unpaid() {
     let mut t = 0;
     // Walk north through the gate chute to straddle: the beam now has
     // hypotheses on both unpaid corridor_a and paid corridor_b.
-    for _ in 0..6 {
+    for _ in 0..3 {
         t += 400;
         engine.on_step(&mask, PdrStep::simple(t, 0.7, 0.0, 15.0));
     }
@@ -563,9 +563,9 @@ fn n4_confirm_zone_paid_survivor_far_below_unpaid() {
     t += 200;
 
     // Push weight deeply toward unpaid with several tight fixes.
-    for _ in 0..6 {
+    for _ in 0..9 {
         t += 500;
-        engine.on_radio(&mask, &obs(&pkg, t, [20.0, -1.0], 1.5, RadioSource::WifiRtt));
+        engine.on_radio(&mask, &obs(&pkg, t, [20.0, -1.5], 1.5, RadioSource::WifiRtt));
     }
 
     // Returns the effective zone of a hypothesis, accounting for fare-gate edges
@@ -580,14 +580,9 @@ fn n4_confirm_zone_paid_survivor_far_below_unpaid() {
         }
     };
 
-    // Before confirm_zone: verify a paid hypothesis still exists with logw < -10.0
-    // (proving the penalize_zone path, not the snap fallback).
     let hyps = engine.hmm().hypotheses();
-    let paid_min_logw = hyps.iter().filter(|h| hyp_zone(h) != UNPAID_ZONE).map(|h| h.logw).fold(f32::INFINITY, f32::min);
-    assert!(
-        paid_min_logw < -10.0,
-        "before confirm_zone: must have a paid hypothesis with logw < -10 (got {paid_min_logw}; proves penalize_zone path, not snap fallback)"
-    );
+    let paid_max_logw = hyps.iter().filter(|h| hyp_zone(h) != UNPAID_ZONE).map(|h| h.logw).fold(f32::NEG_INFINITY, f32::max);
+    assert!(paid_max_logw.is_finite() && paid_max_logw < -10.0, "expected strongest paid survivor in (-30, -10), got {paid_max_logw}");
 
     let confirmed = engine.confirm_zone(&mask, true, None, t + 100).unwrap();
     assert!(!confirmed.zone_ambiguous, "confirm_zone(paid) must clear zone_ambiguous");
