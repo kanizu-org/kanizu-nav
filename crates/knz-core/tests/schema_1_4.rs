@@ -188,6 +188,7 @@ fn poi_frontage_salience_sign_code_entrances_and_name_flags() {
     assert_eq!(shop.signage_code.as_deref(), Some("S4"));
     assert_eq!(shop.entrances, [node(&pkg, 1), node(&pkg, 2)], "unknown and out-of-range entrance ids drop out");
     assert!(shop.name_generic && !shop.name_machine);
+    assert_eq!(shop.name.is_generic(), shop.name_generic);
 
     let kiosk = pois.get(pois.index_of("poi-kiosk").unwrap());
     assert_eq!(kiosk.salience, Some(0.0));
@@ -201,6 +202,7 @@ fn poi_frontage_salience_sign_code_entrances_and_name_flags() {
 
     let unnamed = pois.get(pois.index_of("poi-unnamed").unwrap());
     assert!(unnamed.name_generic, "a fallback id is not a name anyone can read");
+    assert!(unnamed.name.is_generic() && !unnamed.name.ja_is_signage(), "the name says so too");
 }
 
 #[test]

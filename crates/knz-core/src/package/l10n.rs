@@ -151,7 +151,7 @@ fn is_kanji(c: char) -> bool {
 
 /// True when `ja` reads as Japanese signage a Chinese reader can match: it
 /// has Kanji, and its Latin letters and digits are only short codes (`A1`,
-/// `JR`) of at most two characters a run. A Latin shop name with one Kanji
+/// `NS`) of at most two characters a run. A Latin shop name with one Kanji
 /// suffix is a name to translate, not a sign.
 pub fn is_kanji_signage_ja(ja: &str) -> bool {
     let mut run = 0usize;
@@ -237,6 +237,11 @@ impl CompactL10n {
 
     pub fn is_generic(&self) -> bool {
         self.flags & GENERIC != 0
+    }
+
+    /// Marks the text as a generic label, not a name on a sign.
+    pub(crate) fn mark_generic(&mut self) {
+        self.flags |= GENERIC;
     }
 
     pub fn is_ja_fallback(&self) -> bool {
@@ -366,7 +371,7 @@ mod tests {
     fn kanji_signage_rule() {
         assert!(is_kanji_signage_ja("中央改札"));
         assert!(is_kanji_signage_ja("A1出口"));
-        assert!(is_kanji_signage_ja("JR東口"));
+        assert!(is_kanji_signage_ja("NS東口"));
         assert!(is_kanji_signage_ja("3・4番線"));
         assert!(!is_kanji_signage_ja("Bloom Cafe"));
         assert!(!is_kanji_signage_ja("Bloom 東"));

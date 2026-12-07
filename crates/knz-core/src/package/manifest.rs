@@ -89,7 +89,7 @@ impl<'de> Deserialize<'de> for RawL10n {
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     match &*key {
                         "_generic" => raw.generic = map.next_value::<Flag>()?.0,
-                        "_fallback" => raw.ja_fallback = map.next_value::<Flag>()?.0,
+                        "_fallback" => raw.ja_fallback = map.next_value::<JaFallback>()?.0,
                         "_machine" => raw.machine = map.next_value::<MachineKeys>()?.0,
                         key => match SLOT_KEYS.iter().position(|k| *k == key) {
                             Some(i) => raw.slots[i] = map.next_value::<SlotText>()?.0,
@@ -111,6 +111,69 @@ struct Flag(bool);
 impl<'de> Deserialize<'de> for Flag {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         de_flag(deserializer).map(Flag)
+    }
+}
+
+/// `_fallback`: `true`, `"ja"`, or a list of keys that holds `"ja"` marks
+/// the `ja` text as not Japanese; a list naming only other keys does not.
+struct JaFallback(bool);
+
+impl<'de> Deserialize<'de> for JaFallback {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NamesJa { list: false }).map(JaFallback)
+    }
+}
+
+/// Whether a `_fallback` value names `ja`; inside a list only the string
+/// `"ja"` does.
+#[derive(Clone, Copy)]
+struct NamesJa {
+    list: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for NamesJa {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NamesJa {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a fallback flag or key list")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
+        Ok(v && !self.list)
+    }
+    fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+        Ok(v == "ja")
+    }
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_none<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut ja = false;
+        while let Some(names) = seq.next_element_seed(NamesJa { list: true })? {
+            ja |= names;
+        }
+        Ok(ja)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(false)
     }
 }
 
@@ -874,6 +937,13 @@ mod tests {
         let fallback = parse(r#"{"ja":"Main Hall","en":"Main Hall","_fallback":["ja"]}"#);
         assert!(fallback.is_ja_fallback());
         assert_eq!(fallback.secondary_ja(Lang::En), None);
+        let other_keys = parse(r#"{"ja":"中央改札","en":"Central Gate","_fallback":["en"]}"#);
+        assert!(!other_keys.is_ja_fallback(), "a fallback list without ja keeps the sign");
+        assert_eq!(other_keys.secondary_ja(Lang::Ko), Some("中央改札"));
+        assert!(super::super::l10n::is_kanji_signage_ja(other_keys.ja()));
+        assert_eq!(other_keys.get(Lang::ZhHant), "中央改札", "a Kanji sign still stands in for zh-Hant");
+        assert!(parse(r#"{"ja":"Main Hall","_fallback":true}"#).is_ja_fallback());
+        assert!(!parse(r#"{"ja":"北口","_fallback":[true]}"#).is_ja_fallback());
         let english_only = parse(r#"{"en":"Gate"}"#);
         assert_eq!((english_only.ja(), english_only.is_ja_fallback()), ("Gate", true));
         let legacy = parse(r#"{"ja":"北口","_machine":true}"#);

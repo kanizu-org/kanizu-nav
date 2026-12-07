@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
 import { formatStoreTag, isStepFreeTag, matchStoreProfile, resolveHeroImageUrl, type StoreProfile } from '../../data/storePages.ts';
 import { clock, formatWalk, lockerFree, lockerMark, openState, yen } from '../../domain/format.ts';
-import type { Poi } from '../../domain/types.ts';
+import type { Lang, Poi } from '../../domain/types.ts';
 import { Picto } from '../../icons/index.tsx';
 import { pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { CROWD_LABEL, type StrKey } from '../../i18n/strings.ts';
@@ -91,6 +91,18 @@ function StoreHero({
   );
 }
 
+/**
+ * A store's title: the profile's Japanese or English name, except that a
+ * Chinese or Korean reader gets the package's own translation when it has one
+ * (a name that is not just the English stand-in).
+ */
+function storeDisplayName(store: StoreProfile, poi: Poi, lang: Lang): string {
+  if (lang === 'ja') return store.display_name_ja;
+  if (lang === 'en') return store.display_name_en;
+  const localized = poi.name[lang];
+  return localized && localized !== poi.name.en ? localized : store.display_name_en;
+}
+
 export function DetailHeader() {
   const { t, locale, lang } = useT();
   const poi = useSelected();
@@ -118,8 +130,9 @@ export function DetailHeader() {
   const free = rawFree == null ? null : Math.max(0, rawFree - (heldRow && heldRow.free != null && heldRow.free > 0 ? 1 : 0));
   const bankStatus = poi.locker ? lockerBankStatus(poi.locker, reservation) : null;
 
-  const displayName = store ? (locale === 'ja' ? store.display_name_ja : store.display_name_en) : pickL10n(poi.name, lang);
+  const displayName = store ? storeDisplayName(store, poi, lang) : pickL10n(poi.name, lang);
   const signage = secondaryJa(poi.name, lang);
+  const signageJa = signage !== displayName ? signage : undefined;
 
   const share = async () => {
     const url = `${location.origin}${location.pathname}?poi=${poi.id}`;
@@ -153,6 +166,11 @@ export function DetailHeader() {
         <div className="px-4 pt-3.5 pb-3.5">
           <div className="min-w-0">
             <h1 className="sn-h1 sn-clamp-2">{alias ?? displayName}</h1>
+            {signageJa && !alias && (
+              <p lang="ja" className="sn-signage-ja m-0 mt-0.5" data-testid="signage-ja">
+                {signageJa}
+              </p>
+            )}
             {alias && alias !== displayName && <p className="sn-sub m-0 mt-0.5">{displayName}</p>}
           </div>
 

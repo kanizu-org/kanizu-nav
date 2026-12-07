@@ -199,6 +199,10 @@ impl PoiTable {
             let fallback_name: String = id.chars().take(8).collect();
             let (generic, name_machine) = p.name.as_ref().map_or((false, false), RawL10n::flags);
             let name_generic = generic || p.name.as_ref().is_none_or(RawL10n::is_blank);
+            let mut name = RawL10n::compact(p.name, &fallback_name);
+            if name_generic {
+                name.mark_generic();
+            }
             let entrances = p.entrances.iter().filter_map(|&n| u32::try_from(n).ok().and_then(|n| graph.node_index(n))).collect();
             let mut keywords = p.search;
             keywords.extend(p.keywords);
@@ -210,7 +214,7 @@ impl PoiTable {
             let edge = p.edge_id.and_then(|e| u32::try_from(e).ok()).and_then(|e| graph.edge_index(e));
             let zone = edge.map(|e| graph.edge(e)).filter(|e| !e.fare_gate).map_or_else(|| graph.node_zone(node), |e| e.zone);
             table.pois.push(Poi {
-                name: RawL10n::compact(p.name, &fallback_name),
+                name,
                 kind: p.kind.or(p.category_name).map(|k| RawL10n::compact(Some(k), &category_raw)),
                 short_name: p.short_name.filter(|s| !s.is_blank()).map(|s| RawL10n::compact(Some(s), "")),
                 readings: p.readings.into_iter().filter(|r| !r.is_empty()).collect(),

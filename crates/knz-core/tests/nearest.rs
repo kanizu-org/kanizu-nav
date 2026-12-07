@@ -376,6 +376,36 @@ fn a_lift_poi_follows_its_own_edge_not_its_neighbour_on_the_landing() {
     assert!(knz_core::routing::walk::out_of_service(&pkg, session.mask(), lift));
 }
 
+/// A lift POI with no edge but its own `asset_id` follows that asset, not
+/// whichever lift shares its landing.
+#[test]
+fn a_lift_poi_without_an_edge_follows_its_own_asset_id() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_2F, "walk");
+    g.node(3, 3.0, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "connector": "elevator", "asset_id": "ev-a", "width_m": 1.5 }));
+    g.edge(1, 3, json!({ "connector": "elevator", "asset_id": "ev-b", "width_m": 1.5 }));
+    g.edge(2, 3, json!({ "width_m": 3.0 }));
+    let mut poi = g.poi("poi-ev-b", json!({ "ja": "エレベーターB", "en": "Elevator B" }), "elevator", LEVEL_1F, (0.0, 0.0), 1);
+    poi["asset_id"] = json!("ev-b");
+    let mut fixture = gated_station(1);
+    fixture.manifest["floors"] = json!([
+        { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "z_m": LEVEL_1F.1, "glb_path": "3d/floors/1f.glb" },
+        { "level_id": LEVEL_2F.0, "ordinal": 1, "short_name": "2F", "z_m": LEVEL_2F.1, "glb_path": "3d/floors/1f.glb" },
+    ]);
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!([poi]);
+    let pkg = open(&fixture);
+    let mut session = NavSession::new(pkg.clone());
+    let lift = pkg.pois().get(0);
+    assert!(lift.edge.is_none() && lift.asset_id.as_deref() == Some("ev-b"));
+    session.block_asset("ev-a").unwrap();
+    assert!(!knz_core::routing::walk::out_of_service(&pkg, session.mask(), lift), "the neighbouring lift is not this one");
+    session.block_asset("ev-b").unwrap();
+    assert!(knz_core::routing::walk::out_of_service(&pkg, session.mask(), lift));
+}
+
 /// One connected legacy `"paid"` zone, P1 – P2 – P3, with gates out of P1
 /// and back into P3. An outage between P2 and P3 does not make P3 an island:
 /// "Nearest X" never sends the traveller out through one gate and back in

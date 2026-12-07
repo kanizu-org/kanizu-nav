@@ -1110,13 +1110,13 @@ impl Session {
                 json!({ "kind": if c.chip.is_some() { "chip" } else { "category" }, "id": id, "label": label, "icon_id": icon, "count": hits.len(), "nearest_walk_s": nearest })
             })
             .collect();
-        let places: Vec<Value> = index
-            .search(pkg.pois(), pkg.levels(), &base)
-            .iter()
-            .filter(|h| h.name_match)
-            .take(call.places.unwrap_or(5))
-            .map(|hit| self.hit_json(&pkg, hit, profile, lang))
-            .collect();
+        let mut places = index.search(pkg.pois(), pkg.levels(), &base);
+        places.retain(|h| h.name_match);
+        if walks.is_some() {
+            // As `search.query`: a broken lift is never the first suggestion.
+            self.out_of_service_last(&pkg, &mut places);
+        }
+        let places: Vec<Value> = places.iter().take(call.places.unwrap_or(5)).map(|hit| self.hit_json(&pkg, hit, profile, lang)).collect();
         Ok(json!({ "fence": self.fence_json(), "completions": completions, "places": places }))
     }
 
