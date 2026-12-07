@@ -1111,16 +1111,61 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(navigation?.walk.totalM), 90.0, accuracy: 1e-9)
         XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), 0.0, accuracy: 1e-9)
 
-        // When no step-free detour remains, ADR-05 refusal pauses walk, shows step_free_blocked prompt, and keeps profile intact.
+        // When no step-free detour remains, Rust finish() ends the active trip.
+        // Controller must exit `.navigating` cleanly to `.preview` carrying the ADR-05 refusal (never dead `nav.*` state or silent stairs).
+        let navCallsBeforeRefusal = session.calls.filter { $0.method.hasPrefix("nav.") }.count
         session.stepFreeRefused = true
         controller.blockCurrentConnector()
 
         XCTAssertEqual(session.count("route.reroute_avoiding"), 2)
         XCTAssertEqual(session.last("route.reroute_avoiding")?.string("asset_id"), "elev-b")
         XCTAssertEqual(session.count("nav.set_options"), setOptionsBefore)
-        XCTAssertEqual(navigation?.profile, .stepFree)
-        XCTAssertEqual(navigation?.walk.playing, false)
-        XCTAssertEqual(navigation?.nav?.prompt?.kind, "step_free_blocked")
+        XCTAssertNil(navigation, "must exit .navigating when route.reroute_avoiding refuses and Rust ends the trip")
+        let refusedPreview = try XCTUnwrap(preview)
+        XCTAssertEqual(refusedPreview.destination, .place(cafe))
+        XCTAssertEqual(refusedPreview.profile, .stepFree)
+        XCTAssertEqual(refusedPreview.selected?.outcome, "step_free_blocked_by_outage")
+        XCTAssertEqual(refusedPreview.selected?.isRoute, false)
+        XCTAssertEqual(session.count("nav.end"), 0)
+        XCTAssertNotNil(controller.state.toast)
+
+        // Subsequent nav interactions must emit zero dead `nav.*` calls.
+        controller.tick(0.5)
+        controller.navPause()
+        controller.navStepNext()
+        XCTAssertEqual(session.calls.filter { $0.method.hasPrefix("nav.") }.count, navCallsBeforeRefusal)
+
+        // Same clean exit to `.preview` when `route.reroute_avoiding` returns `no_route`.
+        session.stepFreeRefused = false
+        controller.directions(to: cafe)
+        controller.startNav()
+        let navCallsBeforeNoRoute = session.calls.filter { $0.method.hasPrefix("nav.") }.count
+        session.noRouteRefused = true
+        controller.blockCurrentConnector()
+
+        XCTAssertNil(navigation)
+        let noRoutePreview = try XCTUnwrap(preview)
+        XCTAssertEqual(noRoutePreview.destination, .place(cafe))
+        XCTAssertEqual(noRoutePreview.profile, .fastest)
+        XCTAssertEqual(noRoutePreview.selected?.outcome, "no_route")
+        XCTAssertEqual(noRoutePreview.selected?.isRoute, false)
+        XCTAssertNotNil(controller.state.toast)
+        controller.tick(0.5)
+        controller.navPause()
+        XCTAssertEqual(session.calls.filter { $0.method.hasPrefix("nav.") }.count, navCallsBeforeNoRoute)
+    }
+
+    func testSetNavOptionsNoRouteKeepsActiveProfileAndGuidanceIntact() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        let originalGuidance = try XCTUnwrap(navigation?.plan.guidance)
+
+        session.noRouteRefused = true
+        controller.setNavOptions(profile: .stepFree)
+
+        let nav = try XCTUnwrap(navigation)
+        XCTAssertEqual(nav.profile, .fastest, "ADR-05: no_route must leave active profile unchanged")
+        XCTAssertEqual(nav.plan.guidance, originalGuidance)
         XCTAssertNotNil(controller.state.toast)
     }
 

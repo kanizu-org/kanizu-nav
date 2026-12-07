@@ -723,6 +723,11 @@ export const useApp = create<AppState>((set, get) => ({
     if (knzRuntime.hasSession() && getRustNavState() != null) {
       knzRuntime.navEnd(nextNavNowMs());
     }
+    if (s.activeNavRoute !== null) {
+      // Mid-trip Rust replans replaced Rust's active route without bumping `routeEpoch`;
+      // clear the stale shortened route and invalidate `routeMemo` so Preview re-plans cleanly.
+      knzRuntime.clearRoute();
+    }
     setRustNavState(null);
     set({
       ...(s.preNavEndpoints ?? {}),
@@ -824,13 +829,14 @@ export const useApp = create<AppState>((set, get) => ({
       return null;
     }
     const res = knzRuntime.navSetOptions({ profile, nowMs: nextNavNowMs() });
-    if (res?.nav) setRustNavState(res.nav);
-    if (res?.outcome === 'step_free_blocked_by_outage' || res?.outcome === 'no_route') {
-      // ADR-05: keep active trip and current profile intact; Rust emits StepFreeBlocked prompt.
+    if (!res) return null;
+    if (res.nav) setRustNavState(res.nav);
+    if (res.outcome && res.outcome !== 'route') {
+      // ADR-05: keep active trip and current profile intact on any refusal (`step_free_blocked_by_outage` or `no_route`).
       return res.outcome;
     }
     applyNavReplan(set, get, res, { profile, clearRerouteNote: true });
-    return res?.outcome ?? 'route';
+    return res.outcome ?? 'route';
   },
 
   rerouteAround(connectorId, fromNodeId, prevElevators) {

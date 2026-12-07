@@ -300,6 +300,8 @@ export function NavHeader() {
     const out = setMidTripProfile(p);
     if (out === 'step_free_blocked_by_outage') {
       toast(t('navStepFreeBlocked'));
+    } else if (out === 'no_route') {
+      toast(t(p === 'stepfree' ? 'noRouteTitle' : 'noRouteGeneric'));
     }
   };
 

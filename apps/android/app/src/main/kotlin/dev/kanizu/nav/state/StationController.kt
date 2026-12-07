@@ -9,7 +9,6 @@ import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
-import dev.kanizu.nav.core.NavPrompt
 import dev.kanizu.nav.core.NavResponse
 import dev.kanizu.nav.core.NavState
 import dev.kanizu.nav.core.PackageInfo
@@ -1133,7 +1132,8 @@ class StationController(
 
     /**
      * Switches route profile or `preferIndoor` mid-trip via `nav.set_options`.
-     * Preserves ADR-05: if step-free is blocked by an outage, the active trip and profile stay intact.
+     * Preserves ADR-05: if step-free is blocked by an outage or no route satisfies the request,
+     * the active trip and profile stay intact.
      */
     fun setNavOptions(profile: RouteProfile? = null, preferIndoor: Boolean? = null) {
         val phase = state.value.phase as? Phase.Navigating ?: return
@@ -1142,7 +1142,8 @@ class StationController(
             preferIndoor?.let { put("prefer_indoor", it) }
             put("now_ms", timestamp())
         }) ?: return
-        if (res.outcome == "step_free_blocked_by_outage") {
+        val outcome = res.outcome
+        if (outcome != null && outcome != "route") {
             res.nav?.let { nextNav ->
                 liveNav = nextNav
                 _state.update { s ->
@@ -1150,7 +1151,7 @@ class StationController(
                     s.copy(phase = cur.copy(nav = nextNav))
                 }
             }
-            toast(Str.stepFreeBlockedNav)
+            toast(if (outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
             return
         }
         applyNavReplanResponse(res, newProfile = profile ?: phase.profile, newPreferIndoor = preferIndoor ?: phase.preferIndoor)
@@ -1204,25 +1205,38 @@ class StationController(
         val plan = runCatching { decode<RoutePlan>(mirrored("route.reroute_avoiding", payload)) }.getOrNull() ?: return
 
         when {
-            plan.outcome == "step_free_blocked_by_outage" -> {
-                val pausedWalk = (liveWalk ?: phase.walk).copy(playing = false)
-                liveWalk = pausedWalk
-                val blockedNav = (liveNav ?: phase.nav)?.copy(prompt = NavPrompt(kind = "step_free_blocked"))
-                if (blockedNav != null) liveNav = blockedNav
-                _state.update { curState ->
-                    val cur = curState.phase as? Phase.Navigating ?: return@update curState
-                    curState.copy(phase = cur.copy(walk = pausedWalk, nav = blockedNav ?: cur.nav))
+            plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" -> {
+                // Rust's `finish()` already ended the active trip and cleared `guided`/`route`/`trip`.
+                // Exit navigation cleanly so no dead `nav.*` calls remain, and surface the honest refusal in Preview.
+                val finalHere = liveHere ?: state.value.here
+                liveWalk = null
+                liveProgress = null
+                liveNav = null
+                liveHere = null
+                followedLevel = null
+                hudPublishAccumS = 0.0
+                navTickAccumS = 0.0
+                returnToResults = null
+                previewMoved = false
+                clearRoute()
+                val nextPhase: Phase = if (phase.destination.isSamePlaceAs(RouteEndpoint.CurrentLocation)) {
+                    Phase.Browse
+                } else {
+                    Phase.Preview(
+                        origin = RouteEndpoint.CurrentLocation,
+                        destination = phase.destination,
+                        profile = phase.profile,
+                        preferIndoor = phase.preferIndoor,
+                        options = mapOf(phase.profile to plan),
+                    )
                 }
-                toast(Str.stepFreeBlockedNav)
-            }
-            plan.outcome == "no_route" -> {
-                val pausedWalk = (liveWalk ?: phase.walk).copy(playing = false)
-                liveWalk = pausedWalk
                 _state.update { curState ->
-                    val cur = curState.phase as? Phase.Navigating ?: return@update curState
-                    curState.copy(phase = cur.copy(walk = pausedWalk))
+                    curState.copy(here = finalHere ?: curState.here, phase = nextPhase)
                 }
-                toast(Str.noRouteGeneric)
+                showStationPlan()
+                syncMarkers()
+                syncResultSet()
+                toast(if (plan.outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
             }
             plan.isRoute && plan.guidance != null -> {
                 val refreshedNav = navCall("nav.state", buildJsonObject { })?.nav

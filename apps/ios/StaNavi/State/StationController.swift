@@ -1130,14 +1130,15 @@ final class StationController {
     }
 
     /// Switches route profile or `preferIndoor` mid-trip via `nav.set_options`.
-    /// Preserves ADR-05: if step-free is blocked by an outage, the active trip and profile stay intact.
+    /// Preserves ADR-05: if step-free is blocked by an outage or no route satisfies the request,
+    /// the active trip and profile stay intact.
     func setNavOptions(profile: RouteProfile? = nil, preferIndoor: Bool? = nil) {
         guard let navigation = state.phase.navigation else { return }
         var payload: [String: Any] = ["now_ms": timestamp()]
         if let profile { payload["profile"] = profile.rawValue }
         if let preferIndoor { payload["prefer_indoor"] = preferIndoor }
         guard let res = navCall("nav.set_options", payload) else { return }
-        if res.outcome == "step_free_blocked_by_outage" {
+        if let outcome = res.outcome, outcome != "route" {
             if let nextNav = res.nav {
                 liveNav = nextNav
                 if var cur = state.phase.navigation {
@@ -1145,7 +1146,7 @@ final class StationController {
                     state.phase = .navigating(cur)
                 }
             }
-            toast(Str.stepFreeBlockedNav)
+            toast(outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
             return
         }
         applyNavReplanResponse(res, newProfile: profile ?? navigation.profile, newPreferIndoor: preferIndoor ?? navigation.preferIndoor)
@@ -1188,29 +1189,40 @@ final class StationController {
         guard let raw = try? mirrored("route.reroute_avoiding", ["asset_id": assetId, "request": request]),
               let plan = try? KnzJSON.decode(RoutePlan.self, raw) else { return }
 
-        if plan.outcome == "step_free_blocked_by_outage" {
-            var pausedWalk = liveWalk ?? navigation.walk
-            pausedWalk.playing = false
-            liveWalk = pausedWalk
-            if var curNav = liveNav ?? navigation.nav {
-                curNav.prompt = NavPrompt(kind: "step_free_blocked")
-                liveNav = curNav
+        if plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" {
+            // Rust's `finish()` already ended the active trip and cleared `guided`/`route`/`trip`.
+            // Exit navigation cleanly so no dead `nav.*` calls remain, and surface the honest refusal in Preview.
+            let finalHere = liveHere ?? state.here
+            liveWalk = nil
+            liveProgress = nil
+            liveNav = nil
+            liveHere = nil
+            followedLevel = nil
+            hudPublishAccumS = 0
+            navTickAccumS = 0
+            returnToResults = nil
+            previewMoved = false
+            clearRoute()
+            var nextState = state
+            if let finalHere { nextState.here = finalHere }
+            if navigation.destination.isSamePlace(as: .currentLocation) {
+                nextState.phase = .browse
+            } else {
+                nextState.phase = .preview(
+                    RoutePreview(
+                        origin: .currentLocation,
+                        destination: navigation.destination,
+                        profile: navigation.profile,
+                        preferIndoor: navigation.preferIndoor,
+                        options: [navigation.profile: plan]
+                    )
+                )
             }
-            if var cur = state.phase.navigation {
-                cur.walk = pausedWalk
-                if let n = liveNav { cur.nav = n }
-                state.phase = .navigating(cur)
-            }
-            toast(Str.stepFreeBlockedNav)
-        } else if plan.outcome == "no_route" {
-            var pausedWalk = liveWalk ?? navigation.walk
-            pausedWalk.playing = false
-            liveWalk = pausedWalk
-            if var cur = state.phase.navigation {
-                cur.walk = pausedWalk
-                state.phase = .navigating(cur)
-            }
-            toast(Str.noRouteGeneric)
+            state = nextState
+            showStationPlan()
+            syncMarkers()
+            syncResultSet()
+            toast(plan.outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
         } else if plan.isRoute, let guidance = plan.guidance {
             let refreshedNav = navCall("nav.state", [:])?.nav
             applyNavReplanResponse(

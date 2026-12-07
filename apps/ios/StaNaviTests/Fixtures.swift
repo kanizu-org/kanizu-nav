@@ -54,6 +54,7 @@ private func parse(_ payload: String) -> [String: Any]? {
 /// With `turnToB1f`, the leg after the corner is on B1F: a trip that changes storey.
 final class FakeSession: JSONCaller {
     var stepFreeRefused = false
+    var noRouteRefused = false
     var turnToB1f = false
     var routePlanErrorCode: String? = nil
     var navStateOverrideJSON: String? = nil
@@ -167,6 +168,9 @@ final class FakeSession: JSONCaller {
             return #"{"nav":\#(navStateJSON(phaseKind: "arrived", progressM: 70.0, stepIndex: 3))}"#
         case "nav.set_options":
             if let locale = body?.string("locale") { navLocale = locale }
+            if noRouteRefused {
+                return #"{"outcome":"no_route","nav":\#(navStateJSON())}"#
+            }
             if body?.string("profile") == "step_free" && stepFreeRefused {
                 return #"{"outcome":"step_free_blocked_by_outage","nav":\#(navStateJSON(promptJSON: #"{"kind":"step_free_blocked"}"#))}"#
             }
@@ -174,6 +178,10 @@ final class FakeSession: JSONCaller {
         case "route.reroute_avoiding":
             let req = body?["request"] as? [String: Any]
             let profile = req?["profile"] as? String ?? "fastest"
+            if noRouteRefused {
+                navActive = false
+                return #"{"outcome":"no_route","fence":{"package_generation":1,"overlay_revision":2}}"#
+            }
             if profile == "step_free" && stepFreeRefused {
                 navActive = false
                 return #"{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":2}}"#

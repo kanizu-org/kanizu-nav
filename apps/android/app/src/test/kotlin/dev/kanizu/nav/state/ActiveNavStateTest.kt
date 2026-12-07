@@ -349,17 +349,64 @@ class ActiveNavStateTest {
         assertEquals(90.0, detoured.walk.totalM, 1e-9)
         assertEquals(0.0, detoured.walk.progressM, 1e-9)
 
-        // When no step-free detour remains, ADR-05 refusal pauses walk, sets step_free_blocked prompt, and keeps StepFree profile intact.
+        // When no step-free detour remains, Rust finish() ends the active trip.
+        // Controller must exit Phase.Navigating cleanly to Phase.Preview carrying the ADR-05 refusal (never dead nav.* state or silent stairs).
+        val navCallsBeforeRefusal = session.calls.count { it.first.startsWith("nav.") }
         session.stepFreeRefused = true
         controller.blockCurrentConnector()
 
         assertEquals(2, session.count("route.reroute_avoiding"))
         assertEquals("elev-b", session.last("route.reroute_avoiding")!!["asset_id"]!!.jsonPrimitive.content)
         assertEquals(setOptionsBefore, session.count("nav.set_options"))
-        val refused = controller.state.value.phase as Phase.Navigating
-        assertEquals(RouteProfile.StepFree, refused.profile)
-        assertFalse(refused.walk.playing)
-        assertEquals("step_free_blocked", refused.nav?.prompt?.kind)
+        assertFalse("must exit Phase.Navigating when route.reroute_avoiding refuses", controller.state.value.phase is Phase.Navigating)
+        val refusedPreview = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(cafe), refusedPreview.destination)
+        assertEquals(RouteProfile.StepFree, refusedPreview.profile)
+        assertEquals("step_free_blocked_by_outage", refusedPreview.selected?.outcome)
+        assertEquals(false, refusedPreview.selected?.isRoute)
+        assertEquals(0, session.count("nav.end"))
+        assertNotNull(controller.state.value.toast)
+
+        // Subsequent nav interactions must emit zero dead `nav.*` calls.
+        controller.tick(0.5)
+        controller.navPause()
+        controller.navStepNext()
+        assertEquals(navCallsBeforeRefusal, session.calls.count { it.first.startsWith("nav.") })
+
+        // Same clean exit to Phase.Preview when `route.reroute_avoiding` returns `no_route`.
+        session.stepFreeRefused = false
+        controller.directions(cafe)
+        controller.startNav()
+        val navCallsBeforeNoRoute = session.calls.count { it.first.startsWith("nav.") }
+        session.noRouteRefused = true
+        controller.blockCurrentConnector()
+
+        assertFalse(controller.state.value.phase is Phase.Navigating)
+        val noRoutePreview = controller.state.value.phase as Phase.Preview
+        assertEquals(RouteEndpoint.Place(cafe), noRoutePreview.destination)
+        assertEquals(RouteProfile.Fastest, noRoutePreview.profile)
+        assertEquals("no_route", noRoutePreview.selected?.outcome)
+        assertEquals(false, noRoutePreview.selected?.isRoute)
+        assertNotNull(controller.state.value.toast)
+        controller.tick(0.5)
+        controller.navPause()
+        assertEquals(navCallsBeforeNoRoute, session.calls.count { it.first.startsWith("nav.") })
+    }
+
+    @Test
+    fun set_nav_options_no_route_keeps_active_profile_and_guidance_intact() {
+        val (controller, session, _) = newController()
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+        controller.directions(cafe)
+        controller.startNav()
+        val originalGuidance = (controller.state.value.phase as Phase.Navigating).plan.guidance
+
+        session.noRouteRefused = true
+        controller.setNavOptions(profile = RouteProfile.StepFree)
+
+        val nav = controller.state.value.phase as Phase.Navigating
+        assertEquals("ADR-05: no_route must leave active profile unchanged", RouteProfile.Fastest, nav.profile)
+        assertEquals(originalGuidance, nav.plan.guidance)
         assertNotNull(controller.state.value.toast)
     }
 

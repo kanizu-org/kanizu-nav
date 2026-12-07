@@ -57,6 +57,7 @@ fun estimateJson(x: Double, y: Double, seq: Long, level: String = "level-1f", fl
  */
 class FakeSession(
     var stepFreeRefused: Boolean = false,
+    var noRouteRefused: Boolean = false,
     var turnToB1f: Boolean = false,
     var routePlanErrorCode: String? = null,
     var searchHitsJson: String? = null,
@@ -159,22 +160,26 @@ class FakeSession(
             "nav.set_options" -> {
                 body?.get("locale")?.jsonPrimitive?.content?.let { navLocale = it }
                 val profile = body?.get("profile")?.jsonPrimitive?.content
-                if (profile == "step_free" && stepFreeRefused) {
-                    """{"outcome":"step_free_blocked_by_outage","nav":${navJson(promptJson = """{"kind":"step_free_blocked"}""")}}"""
-                } else {
-                    """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
+                when {
+                    noRouteRefused -> """{"outcome":"no_route","nav":${navJson()}}"""
+                    profile == "step_free" && stepFreeRefused ->
+                        """{"outcome":"step_free_blocked_by_outage","nav":${navJson(promptJson = """{"kind":"step_free_blocked"}""")}}"""
+                    else -> """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
                 }
             }
             "route.reroute_avoiding" -> {
                 val req = body?.get("request")?.jsonObject
                 val profile = req?.get("profile")?.jsonPrimitive?.content ?: "fastest"
-                if (profile == "step_free" && stepFreeRefused) {
-                    """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":2}}"""
-                } else {
-                    navProgressM = 0.0
-                    navStep = 1
-                    val detour = detourGuidanceJson ?: GUIDANCE_JSON
-                    """{"outcome":"route","distance_m":90.0,"duration_s":75.0,"profile":"$profile","step_free":${profile == "step_free"},"guidance":$detour}"""
+                when {
+                    noRouteRefused -> """{"outcome":"no_route","fence":{"package_generation":1,"overlay_revision":2}}"""
+                    profile == "step_free" && stepFreeRefused ->
+                        """{"outcome":"step_free_blocked_by_outage","fence":{"package_generation":1,"overlay_revision":2}}"""
+                    else -> {
+                        navProgressM = 0.0
+                        navStep = 1
+                        val detour = detourGuidanceJson ?: GUIDANCE_JSON
+                        """{"outcome":"route","distance_m":90.0,"duration_s":75.0,"profile":"$profile","step_free":${profile == "step_free"},"guidance":$detour}"""
+                    }
                 }
             }
             "asset.block" -> """{"asset_id":"${body?.get("asset_id")?.jsonPrimitive?.content.orEmpty()}","blocked":true,"fence":{"package_generation":1,"overlay_revision":1}}"""
