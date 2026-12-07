@@ -1,6 +1,6 @@
 import { Check, ChevronRight, Download, FileUp, Package, Star, Undo2 } from 'lucide-react';
 import { useEffect, useMemo, useRef } from 'react';
-import { countLabel, useT } from '../../i18n/index.ts';
+import { AUTONYM, LANGS, countLabel, pickL10n, useT } from '../../i18n/index.ts';
 import { downloadCurrentPackage, listDemoBundles, openDemoBundle, openPackage, openSyntheticStation } from '../../knznav/open.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
@@ -17,7 +17,7 @@ function formatBytes(bytes: number): string {
 }
 
 export function MenuDrawer() {
-  const { t, locale } = useT();
+  const { t, locale, lang } = useT();
   const open = useApp((s) => s.menuOpen);
   const stylePreset = useApp((s) => s.stylePreset);
   const station = useApp((s) => s.station);
@@ -25,7 +25,7 @@ export function MenuDrawer() {
   const loading = useApp((s) => s.loadingPackage);
   const demoBundles = useApp((s) => s.demoBundles);
   const activeBundleSlug = useApp((s) => s.activeBundleSlug);
-  const { setMenuOpen, setLocale, setStylePreset, openCategory, setDemoBundles } = useApp.getState();
+  const { setMenuOpen, setLang, setStylePreset, openCategory, setDemoBundles } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
   const synthetic = station.meta.source === 'synthetic';
   const savedCount = useMemo(() => {
@@ -49,16 +49,25 @@ export function MenuDrawer() {
       <div className="grid gap-6 px-4 pt-3">
         <section>
           <h3 className="sn-sec__title">{t('language')}</h3>
-          <Segmented
-            label={t('language')}
-            layoutId="lang-pill"
-            value={locale}
-            onChange={setLocale}
-            items={[
-              { value: 'ja', label: '日本語' },
-              { value: 'en', label: 'English' },
-            ]}
-          />
+          {/* Each autonym tagged with its own language, so its Han glyphs use the right regional forms. */}
+          <div role="radiogroup" aria-label={t('language')} className="sn-lang-list">
+            {LANGS.map((l) => (
+              <button
+                key={l}
+                type="button"
+                role="radio"
+                aria-checked={l === lang}
+                className="sn-row sn-lang-list__item"
+                data-active={l === lang || undefined}
+                onClick={() => setLang(l)}
+              >
+                <span lang={l} className="sn-row__title flex-1">
+                  {AUTONYM[l]}
+                </span>
+                {l === lang && <Check size={18} strokeWidth={2.6} aria-hidden />}
+              </button>
+            ))}
+          </div>
         </section>
 
         <section>
@@ -107,7 +116,7 @@ export function MenuDrawer() {
           <h3 className="sn-sec__title">{t('dataPackage')}</h3>
           <div>
             <div className="flex items-center gap-2">
-              <span className="sn-row__title flex-1 sn-clamp-2">{station.meta.name[locale]}</span>
+              <span className="sn-row__title flex-1 sn-clamp-2">{pickL10n(station.meta.name, lang)}</span>
               <Pill tone={synthetic ? 'neutral' : 'ok'}>{synthetic ? 'SYNTHETIC' : '.knznav'}</Pill>
             </div>
             <p className="sn-sub m-0 mt-1">

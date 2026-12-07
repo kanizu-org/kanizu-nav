@@ -379,7 +379,7 @@ class StationController(
     ): Found {
         val s = state.value
         val payload = buildJsonObject {
-            put("locale", s.lang.code)
+            put("lang", s.lang.bcp47)
             put("limit", 200)
             walkingRank(s)
             categoryId?.let { put("category", it) }
@@ -416,7 +416,7 @@ class StationController(
         } else {
             val payload = buildJsonObject {
                 put("text", query)
-                put("locale", s.lang.code)
+                put("lang", s.lang.bcp47)
                 put("limit", 40)
                 walkingRank(s)
             }

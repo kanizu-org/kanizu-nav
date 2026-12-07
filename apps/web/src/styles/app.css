@@ -2707,3 +2707,22 @@ button.sn-step:active { background: var(--sn-color-fill); }
   border-radius: var(--sn-radius-md);
   background: var(--sn-color-warn-soft);
 }
+
+/* ── Five-language picker (PR-F6) ─────────────────────────────────────── */
+.sn-lang-list {
+  display: grid;
+  border-radius: var(--sn-radius-md);
+  overflow: hidden;
+  background: var(--sn-color-surface);
+}
+.sn-lang-list__item { min-height: 48px; }
+.sn-lang-list__item[data-active] { color: var(--sn-color-brand-ink); }
+
+/* The Japanese physical-signage second line under a translated name: always `lang="ja"`
+   so Han glyphs take their Japanese forms, whatever the UI language. */
+.sn-signage-ja {
+  display: block;
+  font-size: 0.8125rem;
+  line-height: 1.3;
+  color: var(--sn-color-ink-2);
+}

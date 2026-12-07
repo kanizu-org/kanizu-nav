@@ -14,8 +14,8 @@ pub mod normalize;
 
 use serde::{Deserialize, Serialize};
 
+use crate::package::l10n::Lang;
 use crate::package::levels::{LevelIdx, Levels};
-use crate::package::manifest::Locale;
 use crate::package::poi::{Poi, PoiIdx, PoiTable};
 use crate::routing::graph::{ZoneIdx, UNPAID_ZONE};
 use crate::routing::spatial::LevelScope;
@@ -168,7 +168,7 @@ pub enum PaidFilter {
 pub struct SearchQuery<'a> {
     pub text: &'a str,
     /// Language of the names shown to the user; selects `match_range_utf16`.
-    pub locale: Locale,
+    pub lang: Lang,
     pub level: Option<LevelIdx>,
     pub level_scope: LevelScope,
     pub category: Option<PoiCategory>,
@@ -197,7 +197,7 @@ impl<'a> SearchQuery<'a> {
     pub fn new(text: &'a str) -> Self {
         Self {
             text,
-            locale: Locale::Ja,
+            lang: Lang::Ja,
             level: None,
             level_scope: LevelScope::Floor,
             category: None,
@@ -306,15 +306,22 @@ impl SearchIndex {
                 }
                 index.plain.push(i, weight, &plain);
             };
-            add(WEIGHT_NAME, &poi.name.ja);
-            if poi.name.en != poi.name.ja {
-                add(WEIGHT_NAME, &poi.name.en);
+            // Every language the package names the POI in, and its reading.
+            for text in poi.name.texts() {
+                add(WEIGHT_NAME, text);
+            }
+            if let Some(short) = &poi.short_name {
+                for text in short.texts().filter(|t| !poi.name.texts().any(|n| n == *t)) {
+                    add(WEIGHT_NAME, text);
+                }
             }
             if let Some(kind) = &poi.kind {
-                add(WEIGHT_CATEGORY, &kind.ja);
-                if kind.en != kind.ja {
-                    add(WEIGHT_CATEGORY, &kind.en);
+                for text in kind.texts() {
+                    add(WEIGHT_CATEGORY, text);
                 }
+            }
+            for reading in &poi.readings {
+                add(WEIGHT_KEYWORD, reading);
             }
             for keyword in &poi.keywords {
                 add(WEIGHT_KEYWORD, keyword);
@@ -436,7 +443,7 @@ impl SearchIndex {
             hits.push(SearchHit {
                 poi: i as PoiIdx,
                 score: best[i] + poi.priority * PRIORITY_BONUS,
-                match_range_utf16: literal_range(poi.name.get(query.locale), query.text),
+                match_range_utf16: literal_range(poi.name.get(query.lang), query.text),
                 distance,
                 walk,
                 name_match: !browsing && !category_only.get(i).copied().unwrap_or(false),

@@ -41,7 +41,7 @@ fn v1_1_package_parses_every_additive_field() {
     assert_eq!((manifest.schema_version.major, manifest.schema_version.minor), (1, 1));
     assert!(manifest.schema_version.is_v1_1_plus());
     assert_eq!(manifest.station_id, "demo-central");
-    assert_eq!((manifest.name.ja.as_str(), manifest.name.en.as_str()), ("デモ中央", "Demo Central"));
+    assert_eq!((manifest.name.ja(), manifest.name.en()), ("デモ中央", "Demo Central"));
     assert_eq!(manifest.frame, Frame::StationLocalTp);
     assert_eq!(manifest.frame_declared.as_deref(), Some("station-local-tp"));
     assert_eq!(manifest.vertical_datum.as_deref(), Some("TP"));

@@ -344,3 +344,68 @@ fn step_free_nearest_reports_outage_blocks_never_stepped_places() {
         other => panic!("expected StepFreeBlockedByOutage, got {other:?}"),
     }
 }
+
+/// Two lifts serving one landing: a POI bound to its own lift's edge is out
+/// of service only when that lift is, never because its neighbour is.
+#[test]
+fn a_lift_poi_follows_its_own_edge_not_its_neighbour_on_the_landing() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_2F, "walk");
+    g.node(3, 3.0, 0.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({ "connector": "elevator", "asset_id": "ev-a", "width_m": 1.5 }));
+    let own = g.edge(1, 3, json!({ "connector": "elevator", "asset_id": "ev-b", "width_m": 1.5 }));
+    g.edge(2, 3, json!({ "width_m": 3.0 }));
+    let mut poi = g.poi("poi-ev-b", json!({ "ja": "エレベーターB", "en": "Elevator B" }), "elevator", LEVEL_1F, (0.0, 0.0), 1);
+    poi["edge_id"] = json!(own);
+    poi["offset_t"] = json!(0.0);
+    let mut fixture = gated_station(1);
+    fixture.manifest["floors"] = json!([
+        { "level_id": LEVEL_1F.0, "ordinal": 0, "short_name": "1F", "z_m": LEVEL_1F.1, "glb_path": "3d/floors/1f.glb" },
+        { "level_id": LEVEL_2F.0, "ordinal": 1, "short_name": "2F", "z_m": LEVEL_2F.1, "glb_path": "3d/floors/1f.glb" },
+    ]);
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!([poi]);
+    let pkg = open(&fixture);
+    let mut session = NavSession::new(pkg.clone());
+    let lift = pkg.pois().get(0);
+    assert!(!knz_core::routing::walk::out_of_service(&pkg, session.mask(), lift));
+    session.block_asset("ev-a").unwrap();
+    assert!(!knz_core::routing::walk::out_of_service(&pkg, session.mask(), lift), "the neighbouring lift is not this one");
+    session.block_asset("ev-b").unwrap();
+    assert!(knz_core::routing::walk::out_of_service(&pkg, session.mask(), lift));
+}
+
+/// One connected legacy `"paid"` zone, P1 – P2 – P3, with gates out of P1
+/// and back into P3. An outage between P2 and P3 does not make P3 an island:
+/// "Nearest X" never sends the traveller out through one gate and back in
+/// through another to get around it, exactly as `route.plan` refuses to.
+#[test]
+fn legacy_island_hops_only_join_genuinely_disconnected_islands() {
+    let mut g = GraphAuthor::new();
+    for (id, x, y) in [(1, 0.0, 0.0), (2, 10.0, 0.0), (3, 20.0, 0.0), (11, 0.0, 10.0), (12, 20.0, 10.0)] {
+        g.node(id, x, y, LEVEL_1F, "walk");
+    }
+    g.edge(1, 2, json!({ "paid_zone": true, "width_m": 3.0 }));
+    g.edge(2, 3, json!({ "paid_zone": true, "width_m": 3.0, "connector": "escalator", "asset_id": "esc-x" }));
+    g.edge(1, 11, json!({ "fare_gate": true, "width_m": 0.9, "asset_id": "gate-1" }));
+    g.edge(3, 12, json!({ "fare_gate": true, "width_m": 0.9, "asset_id": "gate-2" }));
+    g.edge(11, 12, json!({ "width_m": 3.0 }));
+    let poi = g.poi("poi-wc", json!({ "ja": "トイレ", "en": "Restroom" }), "restroom", LEVEL_1F, (20.0, 0.0), 3);
+    let mut fixture = gated_station(1);
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!([poi]);
+    let pkg = open(&fixture);
+    let mut session = NavSession::new(pkg.clone());
+    let origin = node(&pkg, 1);
+    let req = RouteRequest::new(origin, origin, Profile::Fastest);
+    assert_eq!(walks(&mut session, origin, req)[0].tier, WalkTier::SameZone);
+
+    session.block_asset("esc-x").unwrap();
+    let walk = walks(&mut session, origin, req)[0];
+    assert_eq!(walk.tier, WalkTier::Unreachable, "no paid → unpaid → paid detour inside one connected zone: {walk:?}");
+    assert!(
+        !matches!(session.route(&RouteRequest::new(origin, node(&pkg, 3), Profile::Fastest), NOW_MS).unwrap(), RouteOutcome::Route(_)),
+        "route.plan agrees"
+    );
+}

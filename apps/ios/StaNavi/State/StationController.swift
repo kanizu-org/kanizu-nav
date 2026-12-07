@@ -399,7 +399,7 @@ final class StationController {
     }
 
     private func queryResults(categoryId: String?, query: String?, filter: ResultFilter, activeLevelId: String?) -> (hits: [Poi], recovery: SearchRecovery?) {
-        var payload: [String: Any] = ["locale": state.lang.code, "limit": 200]
+        var payload: [String: Any] = ["lang": state.lang.bcp47, "limit": 200]
         if let rank = walkingRank(state) { payload["rank_by_walking"] = rank }
         if let categoryId { payload["category"] = categoryId }
         if let query, !query.isBlank { payload["text"] = query }
@@ -426,7 +426,7 @@ final class StationController {
         if query.isBlank {
             results = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         } else {
-            var payload: [String: Any] = ["text": query, "locale": s.lang.code, "limit": 40]
+            var payload: [String: Any] = ["text": query, "lang": s.lang.bcp47, "limit": 40]
             if let rank = walkingRank(s) { payload["rank_by_walking"] = rank }
             let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
             results = found?.hits.filter { !$0.hidden } ?? []

@@ -119,10 +119,8 @@ enum Str {
     static func showOtherFloors(_ count: Int) -> L10n { L10n("ほかの階の\(count)件を表示", "Show \(count) on other floors") }
 
     static func resultCount(_ count: Int, _ lang: Lang) -> String {
-        switch lang {
-        case .ja: return "\(count)件"
-        case .en: return count == 1 ? "1 place" : "\(count) places"
-        }
+        if lang.ui == .ja { return "\(count)件" }
+        return count == 1 ? "1 place" : "\(count) places"
     }
 }
 

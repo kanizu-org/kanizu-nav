@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import { defaultLockerTelemetryProvider, hydrateStationLockers } from '../data/lockerTelemetry.ts';
 import { fetchStoreSidecar, resolveHeroImageUrl, SYNTHETIC_STORE_PROFILES, type StoreProfile } from '../data/storePages.ts';
-import type { CategoryId, Locale, LockerSize, NodeCoord, PoiId, RouteProfile, Station } from '../domain/types.ts';
+import { parseLang, uiLocale } from '../i18n/lang.ts';
+import type { CategoryId, Lang, Locale, LockerSize, NodeCoord, PoiId, RouteProfile, Station } from '../domain/types.ts';
 import type { DemoBundleEntry } from '../knznav/open.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import { emptyStation } from '../wasm/stationAdapter.ts';
@@ -43,6 +44,7 @@ const persist = (key: string, value: unknown) => {
 const urlParams = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
 const urlLang = urlParams?.get('lang') ?? null;
 const urlStyle = urlParams?.get('style') ?? null;
+const initialLang: Lang = urlLang ? parseLang(urlLang) : parseLang(persisted<string>('lang', persisted<string>('locale', 'ja')));
 
 const initialStylePreset = (): StylePreset => {
   if (urlStyle === 'reference' || urlStyle === 'evolved') return urlStyle;
@@ -73,7 +75,10 @@ export interface RerouteNote {
 }
 
 export interface AppState {
+  /** Chrome language, derived from `lang`. */
   locale: Locale;
+  /** BCP-47 UI language: names, Rust calls and `<html lang>`. */
+  lang: Lang;
   stylePreset: StylePreset;
   station: Station;
   storeProfiles: StoreProfile[];
@@ -152,6 +157,7 @@ export interface AppState {
   endpointsOpen: boolean;
 
   setLocale(l: Locale): void;
+  setLang(l: Lang): void;
   setStylePreset(s: StylePreset): void;
   setViewMode(m: ViewMode): void;
   setExplode(k: number): void;
@@ -227,7 +233,8 @@ function exitRouteView(s: AppState): Pick<AppState, 'viewMode' | 'preRouteViewMo
 const initialStation = emptyStation();
 
 export const useApp = create<AppState>((set, get) => ({
-  locale: urlLang === 'en' || urlLang === 'ja' ? urlLang : persisted<Locale>('locale', 'ja'),
+  locale: uiLocale(initialLang),
+  lang: initialLang,
   stylePreset: initialStylePreset(),
   station: initialStation,
   storeProfiles: [],
@@ -285,9 +292,13 @@ export const useApp = create<AppState>((set, get) => ({
   endpointsOpen: false,
 
   setLocale(locale) {
-    persist('locale', locale);
-    if (typeof document !== 'undefined') document.documentElement.lang = locale;
-    set({ locale });
+    get().setLang(locale);
+  },
+  setLang(lang) {
+    persist('lang', lang);
+    persist('locale', uiLocale(lang));
+    if (typeof document !== 'undefined') document.documentElement.lang = lang;
+    set({ lang, locale: uiLocale(lang) });
   },
   setStylePreset(stylePreset) {
     persist('stylePreset', stylePreset);
@@ -879,6 +890,6 @@ export function cancelPackageLoads(): void {
 
 if (typeof document !== 'undefined') {
   const s = useApp.getState();
-  document.documentElement.lang = s.locale;
+  document.documentElement.lang = s.lang;
   document.documentElement.dataset.style = s.stylePreset;
 }

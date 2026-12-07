@@ -130,10 +130,8 @@ object Str {
     fun showOutsideGates(count: Int) = L10n("改札外の${count}件を表示", "Show $count outside the gates")
     fun showOtherFloors(count: Int) = L10n("ほかの階の${count}件を表示", "Show $count on other floors")
 
-    fun resultCount(count: Int, lang: Lang): String = when (lang) {
-        Lang.Ja -> "${count}件"
-        Lang.En -> if (count == 1) "1 place" else "$count places"
-    }
+    fun resultCount(count: Int, lang: Lang): String =
+        if (lang.ui == Lang.Ja) "${count}件" else if (count == 1) "1 place" else "$count places"
 }
 
 /** Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them. */

@@ -313,7 +313,7 @@ impl Gateway {
         let existing = self.repo.station(station_id).await?;
         let mut station = existing.clone().unwrap_or_else(|| Station {
             id: station_id.to_owned(),
-            name: L10n::new(manifest.name.ja.clone(), manifest.name.en.clone()),
+            name: L10n::new(manifest.name.ja(), manifest.name.en()),
             floor_map: Default::default(),
             fare_zone_map: Default::default(),
             package: None,

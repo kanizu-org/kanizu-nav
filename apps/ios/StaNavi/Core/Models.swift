@@ -29,43 +29,130 @@ extension KeyedDecodingContainer {
     }
 }
 
+/// A UI language by its BCP-47 tag. Package names resolve in all five; the
+/// chrome reads `ui` (Japanese or English) until the full string table lands.
 enum Lang: String, CaseIterable {
     case ja
     case en
+    case zhHant = "zh-Hant"
+    case zhHans = "zh-Hans"
+    case ko
 
     var code: String { rawValue }
-    var other: Lang { self == .ja ? .en : .ja }
+
+    /// The BCP-47 tag Rust and `Locale` take.
+    var bcp47: String { rawValue }
+
+    /// The language named in itself, as the picker shows it.
+    var autonym: String {
+        switch self {
+        case .ja: return "日本語"
+        case .en: return "English"
+        case .zhHant: return "繁體中文"
+        case .zhHans: return "简体中文"
+        case .ko: return "한국어"
+        }
+    }
+
+    /// Chrome language: Japanese for `.ja`, English otherwise.
+    var ui: Lang { self == .ja ? .ja : .en }
+
+    /// The locale Han glyphs are shaped for: Japanese, Traditional, Simplified or Korean forms.
+    var locale: Locale { Locale(identifier: bcp47) }
+
+    /// A BCP-47 tag as the Rust core reads it: zh-TW/zh-HK/zh-MO are Traditional,
+    /// any other zh Simplified, empty is Japanese, anything else English.
+    static func parse(_ tag: String?) -> Lang {
+        let parts = (tag ?? "")
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+            .split(whereSeparator: { $0 == "-" || $0 == "_" })
+            .map(String.init)
+        switch parts.first ?? "" {
+        case "", "ja": return .ja
+        case "ko": return .ko
+        case "zh":
+            let traditional = parts.dropFirst().contains { $0 == "hant" || $0 == "tw" || $0 == "hk" || $0 == "mo" }
+            return traditional ? .zhHant : .zhHans
+        default: return .en
+        }
+    }
 }
 
-/// A bilingual string from a package or the UI copy.
+/// The Japanese physical-signage line is always shaped as Japanese, whatever the UI language.
+let japaneseSignageLocale = Locale(identifier: "ja")
+
+/// A localized string from a package or the UI copy. Package text from the
+/// Rust core carries all five languages already resolved, the `ja-Hira`
+/// reading, and `_generic` / `_fallback` when `ja` is not the text on a sign.
+/// UI copy has `ja` and `en` only.
 struct L10n: Decodable, Hashable {
     var ja: String
     var en: String
+    var zhHant: String?
+    var zhHans: String?
+    var ko: String?
+    var jaHira: String?
+    var generic = false
+    var fallback: [String] = []
 
     init(_ ja: String, _ en: String) {
         self.ja = ja
         self.en = en
     }
 
-    enum CodingKeys: String, CodingKey { case ja, en }
+    // `convertFromSnakeCase` leaves hyphenated keys and leading underscores as they are.
+    enum CodingKeys: String, CodingKey {
+        case ja, en, ko
+        case zhHant = "zh-Hant"
+        case zhHans = "zh-Hans"
+        case jaHira = "ja-Hira"
+        case generic = "_generic"
+        case fallback = "_fallback"
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ja = try c.value(.ja, or: "")
         en = try c.value(.en, or: "")
+        zhHant = try c.decodeIfPresent(String.self, forKey: .zhHant)
+        zhHans = try c.decodeIfPresent(String.self, forKey: .zhHans)
+        ko = try c.decodeIfPresent(String.self, forKey: .ko)
+        jaHira = try c.decodeIfPresent(String.self, forKey: .jaHira)
+        generic = (try? c.decodeIfPresent(Bool.self, forKey: .generic)) ?? false
+        fallback = (try? c.decodeIfPresent([String].self, forKey: .fallback)) ?? []
     }
 
+    private static func filled(_ text: String?) -> String? {
+        guard let text, !text.isBlank else { return nil }
+        return text
+    }
+
+    /// The text for `lang`: its own, else English (the chrome fallback), else Japanese.
     func get(_ lang: Lang) -> String {
         switch lang {
         case .ja: return ja.isBlank ? en : ja
         case .en: return en.isBlank ? ja : en
+        case .zhHant: return Self.filled(zhHant) ?? get(.en)
+        case .zhHans: return Self.filled(zhHans) ?? get(.en)
+        case .ko: return Self.filled(ko) ?? get(.en)
         }
     }
 
-    /// The other language, shown under the first as a subtitle; nil when it says the same thing.
+    /// The Japanese physical-signage second line: `ja` when the UI is not
+    /// Japanese, the shown text differs from it, and it is a real sign (not a
+    /// generic label or another language standing in for it).
+    func secondaryJa(_ lang: Lang) -> String? {
+        guard lang != .ja, !generic, !fallback.contains("ja"), !ja.isBlank, ja != get(lang) else { return nil }
+        return ja
+    }
+
+    /// The line under the first: English under Japanese, the Japanese sign
+    /// under any other language; nil when it says the same thing.
     func other(_ lang: Lang) -> String? {
-        let other = get(lang.other)
-        return other == get(lang) ? nil : other
+        guard lang == .ja else { return secondaryJa(lang) }
+        let english = get(.en)
+        return english == get(.ja) ? nil : english
     }
 }
 

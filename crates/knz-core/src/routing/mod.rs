@@ -22,7 +22,6 @@ use astar::{admits, search, SearchSpec};
 use graph::{arc_flag, AssetIdx, ConnectorKind, EdgeIdx, Graph, NodeIdx, ZoneIdx, LEGACY_PAID_ZONE, UNPAID_ZONE};
 use overlay::{edge_flag, GraphOverlayMask, OverlayStatus};
 
-use crate::package::manifest::L10n;
 use crate::package::LoadedPackage;
 use crate::search::category::PoiCategory;
 use crate::time::UnixMillis;
@@ -150,7 +149,7 @@ pub struct AffectedConnector {
 #[derive(Debug, Clone, Serialize)]
 pub struct StaffAssistancePoi {
     pub poi_id: String,
-    pub name: L10n,
+    pub name: crate::package::l10n::CompactL10n,
     pub category: PoiCategory,
     pub level_id: String,
     pub node_id: u32,

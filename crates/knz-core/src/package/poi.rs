@@ -7,8 +7,9 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use super::l10n::CompactL10n;
 use super::levels::{LevelIdx, Levels};
-use super::manifest::{json_error, L10n, RawL10n};
+use super::manifest::{json_error, RawL10n};
 use crate::error::PackageError;
 use crate::geo::EnuProjector;
 use crate::routing::graph::{EdgeIdx, Graph, NodeIdx, ZoneIdx};
@@ -22,12 +23,18 @@ const DEFAULT_PRIORITY: f32 = 3.0;
 #[derive(Debug, Clone)]
 pub struct Poi {
     pub id: String,
-    pub name: L10n,
+    pub name: CompactL10n,
     /// Category exactly as authored (`restroom.wheelchair`).
     pub category_raw: String,
     pub category: PoiCategory,
-    /// Finer bilingual label, when the package provides one.
-    pub kind: Option<L10n>,
+    /// The category's display name (`kind`, or schema 1.4 `category_name`), when the package provides one.
+    pub kind: Option<CompactL10n>,
+    /// Schema 1.4 `short_name`: the shorter form the name states (`3・4番線`, `A1出口`), for tight labels.
+    pub short_name: Option<CompactL10n>,
+    /// Schema 1.4 kana readings, search-only.
+    pub readings: Vec<String>,
+    /// Schema 1.4 `asset_id` of the equipment the POI stands for (a locker bank, a gate).
+    pub asset_id: Option<String>,
     pub level: LevelIdx,
     /// Graph node the POI is snapped to.
     pub node: NodeIdx,
@@ -125,6 +132,10 @@ struct RawPoi {
     signage_code: Option<String>,
     #[serde(default)]
     entrances: Vec<u64>,
+    short_name: Option<RawL10n>,
+    #[serde(default)]
+    readings: Vec<String>,
+    asset_id: Option<String>,
 }
 
 /// One out-of-line projection, so both POI positions share it.
@@ -199,8 +210,11 @@ impl PoiTable {
             let edge = p.edge_id.and_then(|e| u32::try_from(e).ok()).and_then(|e| graph.edge_index(e));
             let zone = edge.map(|e| graph.edge(e)).filter(|e| !e.fare_gate).map_or_else(|| graph.node_zone(node), |e| e.zone);
             table.pois.push(Poi {
-                name: RawL10n::resolve(p.name, &fallback_name),
-                kind: p.kind.or(p.category_name).map(|k| RawL10n::resolve(Some(k), &category_raw)),
+                name: RawL10n::compact(p.name, &fallback_name),
+                kind: p.kind.or(p.category_name).map(|k| RawL10n::compact(Some(k), &category_raw)),
+                short_name: p.short_name.filter(|s| !s.is_blank()).map(|s| RawL10n::compact(Some(s), "")),
+                readings: p.readings.into_iter().filter(|r| !r.is_empty()).collect(),
+                asset_id: non_empty(p.asset_id),
                 id,
                 category: class.category,
                 level,

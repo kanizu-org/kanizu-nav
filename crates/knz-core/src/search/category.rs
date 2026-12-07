@@ -383,9 +383,9 @@ fn poi_has_any(poi: &Poi, needles: &[&str]) -> bool {
     };
     check(&poi.category_raw)
         || poi.icon_id.as_deref().is_some_and(check)
-        || check(&poi.name.ja)
-        || (poi.name.en != poi.name.ja && check(&poi.name.en))
-        || poi.kind.as_ref().is_some_and(|k| check(&k.ja) || (k.en != k.ja && check(&k.en)))
+        || check(poi.name.ja())
+        || (poi.name.en() != poi.name.ja() && check(poi.name.en()))
+        || poi.kind.as_ref().is_some_and(|k| check(k.ja()) || (k.en() != k.ja() && check(k.en())))
         || poi.keywords.iter().any(|k| check(k))
 }
 
@@ -614,10 +614,13 @@ mod tests {
         let make_poi = |ja: &str, en: &str| {
             let mut poi = Poi {
                 id: "poi-test".to_owned(),
-                name: L10n::new(ja, en),
+                name: crate::package::l10n::CompactL10n::new(ja, en),
                 category: PoiCategory::Shop,
                 category_raw: "shop".to_owned(),
                 kind: None,
+                short_name: None,
+                readings: Vec::new(),
+                asset_id: None,
                 icon_id: None,
                 keywords: Vec::new(),
                 level: 0,
@@ -662,10 +665,13 @@ mod tests {
         let poi = |category: PoiCategory, raw: &str, ja: &str| {
             let mut poi = Poi {
                 id: "p".to_owned(),
-                name: L10n::new(ja, ja),
+                name: crate::package::l10n::CompactL10n::new(ja, ja),
                 category,
                 category_raw: raw.to_owned(),
                 kind: None,
+                short_name: None,
+                readings: Vec::new(),
+                asset_id: None,
                 icon_id: None,
                 keywords: Vec::new(),
                 level: 0,

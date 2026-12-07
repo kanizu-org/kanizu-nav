@@ -313,11 +313,20 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(stamps, Array(Set(stamps)).sorted())
     }
 
+    func testEveryLanguageReachesTheCoreAsItsBCP47Tag() {
+        controller.openSearch()
+        for lang in Lang.allCases {
+            controller.setLang(lang)
+            controller.setQuery("caf\(lang.bcp47)")
+            XCTAssertEqual(session.last("search.query")?.string("lang"), lang.bcp47)
+        }
+    }
+
     func testSearchQueriesTheCoreInTheReadingLanguage() {
         controller.setLang(.en)
         controller.openSearch()
         controller.setQuery("caf")
-        XCTAssertEqual(session.last("search.query")?.string("locale"), "en")
+        XCTAssertEqual(session.last("search.query")?.string("lang"), "en")
         guard case .search(_, let results, _) = controller.state.phase else { return XCTFail("not searching") }
         XCTAssertEqual(results.map(\.poiId), ["poi-cafe"])
         let queries = session.count("search.query")

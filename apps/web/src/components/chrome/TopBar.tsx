@@ -3,7 +3,7 @@ import { useEffect, useRef } from 'react';
 import { formatMetres } from '../../domain/format.ts';
 import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
-import { useT } from '../../i18n/index.ts';
+import { pickL10n, useT } from '../../i18n/index.ts';
 import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../state/derived.ts';
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
 import { IconButton } from '../ui/IconButton.tsx';
@@ -12,9 +12,9 @@ import { DemoWalkPanel } from './DemoWalkPanel.tsx';
 import { OpsPanel, StationSwitcher, useElevatorStatus } from './OpsPanel.tsx';
 
 export function useStationLabel() {
-  const { locale } = useT();
+  const { locale, lang } = useT();
   const station = useApp((s) => s.station);
-  const name = station.meta.name[locale];
+  const name = pickL10n(station.meta.name, lang);
   return locale === 'ja' && station.meta.source === 'synthetic' && !name.endsWith('駅') ? `${name}駅` : name;
 }
 
@@ -153,7 +153,7 @@ export function MapPickBanner() {
 
 /** Both ends of the journey, by name; `short` gives the signage-length form for the summary line. */
 function useEndpointNames() {
-  const { locale } = useT();
+  const { locale, lang } = useT();
   const station = useApp((s) => s.station);
   const routeFrom = useApp((s) => s.routeFrom);
   const routeTo = useApp((s) => s.routeTo);
@@ -168,7 +168,7 @@ function useEndpointNames() {
       return name ? { full: name, short: name } : null;
     }
     const poi = station.pois.find((p) => p.id === ep);
-    return poi ? { full: poi.name[locale], short: markerLabel(poi, locale) } : null;
+    return poi ? { full: pickL10n(poi.name, lang), short: markerLabel(poi, lang) } : null;
   };
   return { from: resolve(routeFrom, fromMapPin), to: resolve(routeTo, toMapPin), routeTo };
 }

@@ -767,8 +767,8 @@ impl PositionEngine {
                     node_id: graph.node_id(p.node),
                     level_id: levels.get(p.level).level_id.clone(),
                     poi_id: Some(p.id.clone()),
-                    label_ja: p.name.ja.clone(),
-                    label_en: p.name.en.clone(),
+                    label_ja: p.name.ja().to_owned(),
+                    label_en: p.name.en().to_owned(),
                 })
             })
             .collect();
@@ -786,8 +786,8 @@ impl PositionEngine {
                     node_id: graph.node_id(node),
                     level_id: level.level_id.clone(),
                     poi_id: None,
-                    label_ja: level.name.ja.clone(),
-                    label_en: level.name.en.clone(),
+                    label_ja: level.name.ja().to_owned(),
+                    label_en: level.name.en().to_owned(),
                 });
             }
         }

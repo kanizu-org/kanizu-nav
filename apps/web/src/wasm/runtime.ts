@@ -938,7 +938,7 @@ class KnzWebRuntime {
 
   public searchPois(
     query: string,
-    locale: 'ja' | 'en',
+    lang: import('../domain/types.ts').Lang,
     poiById: ReadonlyMap<string, import('../domain/types.ts').Poi>,
     fromNodeId?: number,
     profile: RouteProfile = 'fastest',
@@ -949,7 +949,7 @@ class KnzWebRuntime {
     const rank = fromNodeId ? walkRank(fromNodeId, profile) : undefined;
     const res = this.sessionCall<RustSearchResponse>('search.query', {
       text: trimmed,
-      locale,
+      lang,
       rank_by_walking: rank,
       limit: 60,
     });
@@ -961,7 +961,7 @@ class KnzWebRuntime {
       const catRes = this.sessionCall<RustSearchResponse>('search.query', {
         text: '',
         category: fallbackCat,
-        locale,
+        lang,
         rank_by_walking: rank,
         limit: 60,
       });
@@ -976,7 +976,8 @@ class KnzWebRuntime {
     opts: {
       category?: string | null;
       text?: string | null;
-      locale: 'ja' | 'en';
+      /** BCP-47 UI language: Rust resolves names and the highlight range in it. */
+      lang: import('../domain/types.ts').Lang;
       levelId?: string | null;
       paid?: 'paid' | 'free' | null;
       accessibleOnly?: boolean;
@@ -988,7 +989,7 @@ class KnzWebRuntime {
     this.lastRecovery = null;
     if (!this.session) return [];
     const payload: Record<string, unknown> = {
-      locale: opts.locale,
+      lang: opts.lang,
       limit: 200,
     };
     if (opts.category) payload.category = opts.category;
@@ -1058,12 +1059,12 @@ class KnzWebRuntime {
   }
 
   /** `search.nearest`: per category, a same-zone hero and step-free outage fallbacks. */
-  public nearest(categories: string[], locale: 'ja' | 'en', fromNodeId: number | undefined, profile: RouteProfile = 'fastest'): RustNearestResponse | null {
+  public nearest(categories: string[], lang: import('../domain/types.ts').Lang, fromNodeId: number | undefined, profile: RouteProfile = 'fastest'): RustNearestResponse | null {
     if (!this.session || categories.length === 0) return null;
     const rank = fromNodeId ? walkRank(fromNodeId, profile) : null;
     return this.sessionCall<RustNearestResponse>('search.nearest', {
       categories,
-      locale,
+      lang,
       ...(rank ? { rank_by_walking: rank } : {}),
       limit: 1,
     });

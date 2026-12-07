@@ -12,6 +12,7 @@
 //! 130 MiB archive is never copied to the heap; out of a source they are
 //! copied in one entry at a time, as they are read.
 
+pub mod l10n;
 pub mod levels;
 pub mod manifest;
 pub mod poi;

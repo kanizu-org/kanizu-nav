@@ -46,7 +46,8 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
             val info = catalog.getOrNull(label.labelId) ?: continue
             val text = info.name?.get(lang)?.takeIf { it.isNotBlank() } ?: continue
             val (fill, halo) = layouts.getOrPut(label.labelId * 4 + (if (label.selected) 1 else 0) + (if (label.floorTag) 2 else 0)) {
-                val style = styleFor(label, scale / fontScale)
+                // Han glyphs in the reading language's regional forms.
+                val style = styleFor(label, scale / fontScale).copy(localeList = androidx.compose.ui.text.intl.LocaleList(lang.bcp47))
                 if (label.floorTag) {
                     measurer.measure(text, style.copy(color = SnColor.onAccent)) to null
                 } else {

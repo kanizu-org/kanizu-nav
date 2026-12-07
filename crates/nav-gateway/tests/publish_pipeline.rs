@@ -212,7 +212,7 @@ async fn aligned_positions_land_within_a_metre_of_the_package() {
                 .pois()
                 .all()
                 .iter()
-                .filter(|poi| poi.name.ja == entity["name"]["ja"].as_str().unwrap())
+                .filter(|poi| poi.name.ja() == entity["name"]["ja"].as_str().unwrap())
                 .map(|poi| (f64::from(poi.xyz[0]) - east).hypot(f64::from(poi.xyz[1]) - north))
                 .fold(f64::INFINITY, f64::min);
             if nearest.is_finite() {
