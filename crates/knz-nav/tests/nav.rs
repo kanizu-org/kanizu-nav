@@ -78,6 +78,7 @@ fn make_fix(seq: u64, timestamp_ms: i64, xyz: [f32; 3], level: LevelIdx, accurac
         baro_transition_confirmed: false,
         radio_accepted: true,
         flags: 0,
+        ..PositionEstimateView::default()
     }
 }
 

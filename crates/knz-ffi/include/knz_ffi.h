@@ -181,6 +181,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.estimate"          —                                 → {estimate, stats}  the latest, and counters
  *   "position.reset"             —                                 → {}  forgets the position, keeps the registries
  *   "position.set_floor"         {level_id, timestamp_ms, pressure_hpa?} → {estimate}  locks floor at current xy
+ *   "position.confirm_floor"     {level_id, via_edge_id?, timestamp_ms, pressure_hpa?} → {estimate}  1-tap arrival floor confirmation
+ *   "position.confirm_zone"      {zone?: "inside"|"outside", paid?: bool, zone_id?, timestamp_ms} → {estimate}  1-tap fare-zone confirmation
  *
  * Active navigation state machine (`knz-nav::Trip`):
  *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav}

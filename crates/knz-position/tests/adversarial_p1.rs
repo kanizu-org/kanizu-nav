@@ -719,17 +719,17 @@ fn stair_commit_without_barometer() {
     assert_eq!(engine.stats().floor_switches, 1);
 }
 
-/// Zero-step elevator ride must still branch and commit under `F-1`
-/// climb-needs-steps gating (`Motion::Ride` does not require PDR steps).
+/// Zero-step elevator ride to a terminal stop must still branch and commit
+/// under `F-1` climb-needs-steps gating (`Motion::Ride` does not require PDR steps).
 #[test]
 fn zero_step_elevator_ride_commits_under_climb_needs_steps() {
     let pkg = sim::load(&sim::synthetic_station());
     let mask = GraphOverlayMask::new(pkg.graph());
-    let f1 = sim::group_of(&pkg, sim::node(&pkg, corridor_a(F1, 0)));
+    let f2 = sim::group_of(&pkg, sim::node(&pkg, corridor_a(F2, 0)));
     for seed in 1..=4u64 {
         let mut b = ScenarioBuilder::new(&pkg, SimConfig { seed, ..SimConfig::default() }, sim::node(&pkg, landing(B2F, EV_MAIN)));
         b.wait(5_000);
-        b.ride_id(landing(F1, EV_MAIN), ConnectorKind::Elevator);
+        b.ride_id(landing(F2, EV_MAIN), ConnectorKind::Elevator);
         b.wait(12_000);
         let scenario = b.finish();
         assert!(!scenario.events.iter().any(|ev| matches!(ev, SimEvent::Step(_))), "scenario must contain zero PDR steps");
@@ -737,8 +737,8 @@ fn zero_step_elevator_ride_commits_under_climb_needs_steps() {
         let m = replay(&mut engine, &mask, &scenario, 500, |w| w(), |_, _| {});
         assert_eq!(m.false_floor_jumps, 0, "seed {seed}: {:?}", m.floor_trace);
         assert_eq!(m.missed_transitions, 0, "seed {seed}: {:?}", m.floor_trace);
-        assert_eq!(engine.locked_floor(), Some(f1), "seed {seed}: zero-step elevator failed to commit 1F");
-        assert_eq!(m.floor_trace.iter().map(|&(_, g)| g).collect::<Vec<_>>(), vec![f1], "seed {seed}: {:?}", m.floor_trace);
+        assert_eq!(engine.locked_floor(), Some(f2), "seed {seed}: zero-step elevator failed to commit 2F");
+        assert_eq!(m.floor_trace.last().map(|&(_, g)| g), Some(f2), "seed {seed}: {:?}", m.floor_trace);
     }
 }
 

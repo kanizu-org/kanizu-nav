@@ -35,7 +35,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use knz_core::package::levels::GroupIdx;
-use knz_core::routing::graph::{ConnectorKind, EdgeIdx, Graph, NodeIdx};
+use knz_core::routing::graph::{ConnectorKind, EdgeIdx, Graph, NodeIdx, ZoneIdx, UNPAID_ZONE};
 use serde::{Deserialize, Serialize};
 
 use crate::topology::{EdgeGate, Motion, Topology, STAIR_RUN_PER_RISE};
@@ -50,7 +50,7 @@ const CLUSTER_M: f32 = 4.0;
 const MAX_GROUPS: usize = 32;
 
 fn hyp_order(a: &Hyp, b: &Hyp) -> Ordering {
-    b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t))
+    b.logw.total_cmp(&a.logw).then_with(|| a.edge.cmp(&b.edge)).then_with(|| a.t.total_cmp(&b.t)).then_with(|| a.in_cab.cmp(&b.in_cab))
 }
 
 /// Compact deterministic Shell sort (Ciura gaps) for small hypothesis slices
@@ -198,13 +198,18 @@ impl Default for HmmConfig {
     }
 }
 
-/// One weighted state.
+/// One weighted state (`<= 16 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Hyp {
     pub edge: EdgeIdx,
     pub t: f32,
     pub logw: f32,
+    /// True while riding or pausing inside an elevator cab so intermediate
+    /// stops stay on the elevator edge instead of ejecting onto `Motion::Flat`.
+    pub in_cab: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<Hyp>() <= 16);
 
 /// Read-only view of the graph the updates run against.
 #[derive(Clone, Copy)]
@@ -269,6 +274,24 @@ impl Ctx<'_> {
         self.topo.node_group[self.near_node(edge, t) as usize]
     }
 
+    /// True when `(edge, t)` stands at/near an intermediate stop of an elevator
+    /// shaft (i.e. another open `Elevator` edge continues from that landing).
+    #[inline]
+    pub fn is_intermediate_elevator_stop(&self, edge: EdgeIdx, t: f32) -> bool {
+        if self.graph.edge(edge).connector != Some(ConnectorKind::Elevator) {
+            return false;
+        }
+        let e = self.graph.edge(edge);
+        let rise = (self.graph.node_xyz(e.to)[2] - self.graph.node_xyz(e.from)[2]).abs();
+        if !at_end(t) && t.min(1.0 - t) * rise >= RIDE_END_SNAP_M {
+            return false;
+        }
+        let node = self.near_node(edge, t);
+        self.topo.incident(node).iter().any(|&(other, _)| {
+            other != edge && self.graph.edge(other).connector == Some(ConnectorKind::Elevator) && self.gate.can_enter(self.graph, other, node)
+        })
+    }
+
     /// The storey a state is genuinely standing on; `None` while it sits
     /// part-way along a storey-changing edge (`F-1` settled-mass floor lock).
     /// A riding connector within `RIDE_END_SNAP_M` of a landing has arrived.
@@ -286,6 +309,17 @@ impl Ctx<'_> {
             }
         }
         None
+    }
+
+    /// Settled storey for a full [`Hyp`]: an `in_cab` state paused at an
+    /// intermediate elevator stop returns `None` so intermediate stops report
+    /// their storey with `floor_locked = false` without prematurely committing.
+    #[inline]
+    pub fn settled_group_hyp(&self, h: &Hyp) -> Option<GroupIdx> {
+        if h.in_cab && self.is_intermediate_elevator_stop(h.edge, h.t) {
+            return None;
+        }
+        self.settled_group(h.edge, h.t)
     }
 
     /// The state "standing on `node`", in its one canonical form: on the
@@ -349,6 +383,11 @@ pub struct Summary {
     /// Most probable *settled* storey `(group, settled_mass_frac, settled_z)` across
     /// the entire beam (mid-connector states excluded; `F-1` settled-mass floor lock).
     pub best_settled: Option<(GroupIdx, f32, f32)>,
+    /// Most probable *alternate* settled storey `(group, settled_mass_frac)` with
+    /// `group != self.group` (e.g. parallel aligned stairs without a barometer).
+    pub alt_settled: Option<(GroupIdx, f32)>,
+    /// True when the primary mode's leading hypothesis is inside an elevator cab.
+    pub in_cab: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -416,7 +455,7 @@ impl Hmm {
     pub fn add(&mut self, ctx: Ctx, nodes: &[(NodeIdx, f32)]) {
         for &(node, logw) in nodes {
             if let Some((edge, t)) = ctx.at_node(node) {
-                self.hyps.push(Hyp { edge, t, logw });
+                self.hyps.push(Hyp { edge, t, logw, in_cab: false });
             }
         }
         self.normalize(ctx);
@@ -427,7 +466,7 @@ impl Hmm {
     pub fn reset_spread(&mut self, ctx: Ctx, node: NodeIdx, sigma_m: f32) -> bool {
         self.hyps.clear();
         let Some((edge, t)) = ctx.at_node(node) else { return false };
-        self.hyps.push(Hyp { edge, t, logw: 0.0 });
+        self.hyps.push(Hyp { edge, t, logw: 0.0, in_cab: false });
         let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
         let spacing = self.config.merge_m * 1.5;
         for &(edge, _) in ctx.topo.incident(node) {
@@ -439,7 +478,7 @@ impl Hmm {
             let mut d = spacing;
             while d < len && d <= 2.0 * sigma_m {
                 let f = d / len;
-                self.hyps.push(Hyp { edge, t: if forward { f } else { 1.0 - f }, logw: -d * d * inv });
+                self.hyps.push(Hyp { edge, t: if forward { f } else { 1.0 - f }, logw: -d * d * inv, in_cab: false });
                 d += spacing;
             }
         }
@@ -451,7 +490,7 @@ impl Hmm {
     /// `sigma_m`: the point plus states either side of it along the edge.
     pub fn reset_on_edge(&mut self, ctx: Ctx, edge: EdgeIdx, t: f32, sigma_m: f32) {
         self.hyps.clear();
-        self.hyps.push(Hyp { edge, t: t.clamp(0.0, 1.0), logw: 0.0 });
+        self.hyps.push(Hyp { edge, t: t.clamp(0.0, 1.0), logw: 0.0, in_cab: false });
         let len = ctx.topo.hlen[edge as usize].max(1e-3);
         let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
         let spacing = self.config.merge_m * 1.5;
@@ -459,7 +498,7 @@ impl Hmm {
         while d <= 2.0 * sigma_m {
             for side in [t - d / len, t + d / len] {
                 if (0.0..=1.0).contains(&side) {
-                    self.hyps.push(Hyp { edge, t: side, logw: -d * d * inv });
+                    self.hyps.push(Hyp { edge, t: side, logw: -d * d * inv, in_cab: false });
                 }
             }
             d += spacing;
@@ -484,7 +523,7 @@ impl Hmm {
                 }
                 let e = ctx.graph.edge(edge);
                 let (t, best_d2) = project_polyline(ctx.graph.node_xyz(e.from), ctx.graph.edge_via_xyz(edge), ctx.graph.node_xyz(e.to), xy);
-                self.hyps.push(Hyp { edge, t, logw: base - best_d2 * inv });
+                self.hyps.push(Hyp { edge, t, logw: base - best_d2 * inv, in_cab: false });
             }
         }
         let added = self.hyps.len() > before;
@@ -556,9 +595,18 @@ impl Hmm {
                 } else {
                     0.0
                 };
-                next.push(Hyp { edge, t, logw: h.logw - e_len * e_len * inv_len - ang_pen });
+                next.push(Hyp { edge, t, logw: h.logw - e_len * e_len * inv_len - ang_pen, in_cab: false });
             }
-            next.push(Hyp { logw: h.logw - cfg.stand_still_penalty, ..*h });
+            let still_pen = if h.in_cab {
+                if at_end(h.t) || h.t <= 0.25 || h.t >= 0.75 {
+                    1.5
+                } else {
+                    1.2
+                }
+            } else {
+                cfg.stand_still_penalty
+            };
+            next.push(Hyp { logw: h.logw - still_pen, ..*h });
         }
         std::mem::swap(&mut self.hyps, &mut next);
         self.next = next;
@@ -666,12 +714,49 @@ impl Hmm {
         self.altitude_with_climb_budget(ctx, z_obs, sigma_m, branch, f32::INFINITY);
     }
 
-    /// Barometric height update with a `climb_budget_m` cap on `Motion::Climb`
-    /// edges (`F-1`, `F-9`): a standing traveller (`climb_budget_m == 0`) cannot
-    /// advance or branch onto stairs from barometer offsets alone, and shallow
-    /// wheelchair ramps (`rise / hlen < 0.25`) ignore barometer `t`-snapping.
-    pub fn altitude_with_climb_budget(&mut self, ctx: Ctx, z_obs: f32, sigma_m: f32, branch: bool, climb_budget_m: f32) {
+    /// Advances only states already riding/climbing a vertical connector (plus
+    /// `in_cab` shaft continuations) along the fast barometer channel `z_fast`,
+    /// without branching flat states or re-weighting flat corridors.
+    pub fn altitude_fast_on_connectors(&mut self, ctx: Ctx, z_fast: f32, climb_budget_m: f32) {
+        self.advance_connectors(ctx, z_fast, climb_budget_m);
+        self.normalize(ctx);
+    }
+
+    #[inline(never)]
+    fn advance_connectors(&mut self, ctx: Ctx, z_obs: f32, climb_budget_m: f32) {
+        let mut cont = std::mem::take(&mut self.next);
+        cont.clear();
         for h in &mut self.hyps {
+            if h.in_cab && at_end(h.t) {
+                // Continuing in the same elevator cab past an intermediate stop:
+                // slide onto the next shaft segment with zero branch penalty.
+                let node = ctx.near_node(h.edge, h.t);
+                let zn = ctx.graph.node_xyz(node)[2];
+                let want = z_obs - zn;
+                if want.abs() > RIDE_END_SNAP_M {
+                    for &(edge, other) in ctx.topo.incident(node) {
+                        if ctx.graph.edge(edge).connector != Some(ConnectorKind::Elevator) || !ctx.gate.can_enter(ctx.graph, edge, node) {
+                            continue;
+                        }
+                        let zo = ctx.graph.node_xyz(other)[2];
+                        let dz = zo - zn;
+                        if dz * want <= 0.0 {
+                            continue;
+                        }
+                        let rise = dz.abs();
+                        let mut frac = (want / dz).clamp(0.0, 1.0);
+                        if (1.0 - frac) * rise < RIDE_END_SNAP_M {
+                            frac = 1.0;
+                        }
+                        let forward = ctx.graph.edge(edge).from == node;
+                        cont.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw: h.logw, in_cab: true });
+                        if frac >= 1.0 {
+                            chain(ctx, other, Some(edge), z_obs, h.logw - 0.5, self.config.branch_gate_m, false, 1, &mut cont);
+                        }
+                    }
+                }
+                continue;
+            }
             let motion = ctx.topo.motion(h.edge);
             if motion == Motion::Flat || at_end(h.t) {
                 continue;
@@ -707,6 +792,16 @@ impl Hmm {
                 h.t = target;
             }
         }
+        self.hyps.append(&mut cont);
+        self.next = cont;
+    }
+
+    /// Barometric height update with a `climb_budget_m` cap on `Motion::Climb`
+    /// edges (`F-1`, `F-9`): a standing traveller (`climb_budget_m == 0`) cannot
+    /// advance or branch onto stairs from barometer offsets alone, and shallow
+    /// wheelchair ramps (`rise / hlen < 0.25`) ignore barometer `t`-snapping.
+    pub fn altitude_with_climb_budget(&mut self, ctx: Ctx, z_obs: f32, sigma_m: f32, branch: bool, climb_budget_m: f32) {
+        self.advance_connectors(ctx, z_obs, climb_budget_m);
 
         if branch {
             self.branch(ctx, z_obs, climb_budget_m > 0.0);
@@ -858,7 +953,7 @@ impl Hmm {
                 let forward = if up { z_to > z_from } else { z_to < z_from };
                 let far_z = if forward { z_to } else { z_from };
                 if (far_z - z_obs).abs() <= landing_gate_m {
-                    born[keep] = Hyp { t: if forward { 1.0 } else { 0.0 }, ..born[i] };
+                    born[keep] = Hyp { t: if forward { 1.0 } else { 0.0 }, in_cab: false, ..born[i] };
                     keep += 1;
                 }
             }
@@ -902,6 +997,32 @@ impl Hmm {
         self.normalize(ctx)
     }
 
+    /// Applies `-penalty` to every hypothesis whose fare zone fails to match
+    /// `(paid, exact_zone)`, normalises when any state survives in the confirmed
+    /// zone, and returns how many states matched.
+    #[inline(never)]
+    pub fn penalize_zone(&mut self, ctx: Ctx, paid: bool, exact_zone: Option<ZoneIdx>, penalty: f32) -> usize {
+        let mut kept = 0usize;
+        for h in &mut self.hyps {
+            let e = ctx.graph.edge(h.edge);
+            let z = if e.fare_gate { ctx.graph.node_zone(ctx.near_node(h.edge, h.t)) } else { e.zone };
+            let ok = match exact_zone {
+                Some(target) => z == target,
+                None if paid => z != UNPAID_ZONE,
+                None => z == UNPAID_ZONE,
+            };
+            if ok {
+                kept += 1;
+            } else {
+                h.logw -= penalty;
+            }
+        }
+        if kept > 0 {
+            self.normalize(ctx);
+        }
+        kept
+    }
+
     /// Merges coincident states, prunes, keeps the best `beam`, renormalises.
     /// Returns the log weight subtracted to bring the best state to 0.
     pub fn normalize(&mut self, ctx: Ctx) -> f32 {
@@ -912,9 +1033,14 @@ impl Hmm {
         for h in &mut self.hyps {
             h.t = h.t.clamp(0.0, 1.0);
             if at_end(h.t) {
-                if let Some((edge, t)) = ctx.at_node(ctx.near_node(h.edge, h.t)) {
+                if h.in_cab && ctx.graph.edge(h.edge).connector == Some(ConnectorKind::Elevator) {
+                    // Stay inside the elevator cab at the stop landing rather
+                    // than ejecting onto `Motion::Flat` (`F-07a`).
+                    h.t = if h.t < 0.5 { 0.0 } else { 1.0 };
+                } else if let Some((edge, t)) = ctx.at_node(ctx.near_node(h.edge, h.t)) {
                     h.edge = edge;
                     h.t = t;
+                    h.in_cab = false;
                 }
             }
         }
@@ -925,14 +1051,19 @@ impl Hmm {
             (h.t * len / cfg.merge_m).round() as i32
         };
         shell_sort(&mut self.hyps, |a, b| {
-            a.edge.cmp(&b.edge).then_with(|| bucket(a).cmp(&bucket(b))).then_with(|| b.logw.total_cmp(&a.logw)).then_with(|| a.t.total_cmp(&b.t))
+            a.edge
+                .cmp(&b.edge)
+                .then_with(|| bucket(a).cmp(&bucket(b)))
+                .then_with(|| a.in_cab.cmp(&b.in_cab))
+                .then_with(|| b.logw.total_cmp(&a.logw))
+                .then_with(|| a.t.total_cmp(&b.t))
                 == Ordering::Less
         });
         let mut merged: Vec<Hyp> = std::mem::take(&mut self.next);
         merged.clear();
         let mut key = None;
         for h in &self.hyps {
-            let k = (h.edge, bucket(h));
+            let k = (h.edge, bucket(h), h.in_cab);
             match merged.last_mut() {
                 Some(last) if key == Some(k) => last.logw = log_add(last.logw, h.logw),
                 _ => {
@@ -997,7 +1128,7 @@ impl Hmm {
             let w = h.logw.exp();
             total += w;
             add_slot3(&mut raw_masses, &mut n_raw, ctx.group(h.edge, h.t), w, 0.0);
-            if let Some(sg) = ctx.settled_group(h.edge, h.t) {
+            if let Some(sg) = ctx.settled_group_hyp(h) {
                 let z = ctx.graph.node_xyz(ctx.near_node(h.edge, h.t))[2];
                 add_slot3(&mut settled_masses, &mut n_settled, sg, w, w * z);
             } else {
@@ -1021,16 +1152,20 @@ impl Hmm {
         let mut settled_w = 0.0f32;
         let mut settled_z = None;
         let mut best_settled_slot: Option<(GroupIdx, f32, f32)> = None;
+        let mut alt_settled_slot: Option<(GroupIdx, f32)> = None;
         for &(g, w, wz) in &settled_masses[..n_settled] {
             if g == group && w > 0.0 {
                 settled_w = w;
                 settled_z = Some(wz / w);
+            } else if g != group && w > 0.0 && alt_settled_slot.is_none_or(|b| w > b.1 || (w == b.1 && g < b.0)) {
+                alt_settled_slot = Some((g, w));
             }
             if best_settled_slot.is_none_or(|b| w > b.1 || (w == b.1 && g < b.0)) {
                 best_settled_slot = Some((g, w, wz));
             }
         }
         let best_settled = best_settled_slot.filter(|b| b.1 > 0.0).map(|(g, w, wz)| (g, w / total, wz / w));
+        let alt_settled = alt_settled_slot.map(|(g, w)| (g, w / total));
         // `hyps` is sorted best first.
         let mut top_a = None;
         let mut anchor_a = [0.0f32; 3];
@@ -1106,6 +1241,8 @@ impl Hmm {
             mode_a,
             mode_b,
             best_settled,
+            alt_settled,
+            in_cab: top_a.in_cab,
         })
     }
 }
@@ -1146,7 +1283,8 @@ fn chain(ctx: Ctx, node: NodeIdx, came: Option<EdgeIdx>, z_obs: f32, logw: f32, 
         }
         let frac = (want / (zo - zn)).clamp(0.0, 1.0);
         let forward = ctx.graph.edge(edge).from == node;
-        out.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw });
+        let in_cab = ctx.graph.edge(edge).connector == Some(ConnectorKind::Elevator);
+        out.push(Hyp { edge, t: if forward { frac } else { 1.0 - frac }, logw, in_cab });
         if frac >= 1.0 {
             chain(ctx, other, Some(edge), z_obs, logw - 0.5, gate_m, allow_climb, depth + 1, out);
         }

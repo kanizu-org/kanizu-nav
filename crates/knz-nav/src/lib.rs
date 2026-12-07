@@ -10,7 +10,7 @@
 pub mod trip;
 pub mod types;
 
-pub use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView};
+pub use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalDirection, VerticalMode};
 pub use trip::Trip;
 pub use types::{
     camera_intent, nav_stage, nav_view_flag, Arrival, Banner, BannerText, Confidence, Cue, CueKind, Glyph, Haptic, Hud, LevelRef, Lookahead, ManeuverStage,

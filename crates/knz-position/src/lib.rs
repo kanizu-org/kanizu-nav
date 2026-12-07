@@ -29,13 +29,16 @@ pub mod hmm;
 pub mod radio;
 pub mod topology;
 pub mod types;
+pub mod vertical;
 
 #[cfg(feature = "sim")]
 pub mod sim;
 
 pub use anchors::{AnchorRegistry, AnchorSpec, ResolvedAnchor};
-pub use baro::{BaroConfig, BaroOutput, BarometerFilter};
+pub use baro::{BaroConfig, BaroOutput, BarometerFilter, QuarantinePeek};
 pub use engine::{EngineConfig, PositionEngine, ScrubTarget};
+pub use knz_core::nav::{VerticalDirection, VerticalMode};
 pub use knz_core::routing::Fence;
 pub use radio::{PositioningProvider, RadioObservation, RadioSource};
 pub use types::{BaroSample, BaroTelemetry, PdrStep, PositionError, PositionEstimate, RadioTelemetry, Tier};
+pub use vertical::VerticalView;

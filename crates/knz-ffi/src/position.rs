@@ -32,38 +32,65 @@ struct PinCall {
     timestamp_ms: i64,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QuickPickCall {
-    poi_id: Option<String>,
-    node_id: Option<u32>,
-    timestamp_ms: i64,
+/// Parses a JSON object payload and rejects any key not listed in `allowed`.
+#[inline(never)]
+fn parse_obj(payload: &[u8], allowed: &[&str]) -> Result<serde_json::Map<String, Value>, ApiError> {
+    let obj = match parse::<Value>(payload)? {
+        Value::Object(m) => m,
+        _ => return Err(invalid("expected object")),
+    };
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(invalid("unknown field"));
+        }
+    }
+    Ok(obj)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScanCall {
-    /// What the QR code or NFC tag held, verbatim.
-    payload: String,
-    timestamp_ms: i64,
-    /// The phone's pressure at the sign, when the host has one to hand.
-    pressure_hpa: Option<f32>,
+#[inline(never)]
+fn invalid(msg: &str) -> ApiError {
+    ApiError::new("invalid_request", msg)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScrubCall {
-    step_index: Option<usize>,
-    progress_m: Option<f64>,
-    timestamp_ms: i64,
+fn req_i64(obj: &serde_json::Map<String, Value>, k: &str) -> Result<i64, ApiError> {
+    obj.get(k).and_then(Value::as_i64).ok_or_else(|| invalid(k))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetFloorCall {
-    level_id: String,
-    timestamp_ms: i64,
-    pressure_hpa: Option<f32>,
+fn opt_str<'a>(obj: &'a serde_json::Map<String, Value>, k: &str) -> Result<Option<&'a str>, ApiError> {
+    match obj.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(invalid(k)),
+    }
+}
+
+fn opt_u64(obj: &serde_json::Map<String, Value>, k: &str) -> Result<Option<u64>, ApiError> {
+    match obj.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| invalid(k)),
+    }
+}
+
+fn opt_f64(obj: &serde_json::Map<String, Value>, k: &str) -> Result<Option<f64>, ApiError> {
+    match obj.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or_else(|| invalid(k)),
+    }
+}
+
+#[inline(never)]
+fn parse_floor_call(payload: &[u8], allow_via_edge: bool) -> Result<(String, Option<u32>, i64, Option<f32>), ApiError> {
+    let allowed: &[&str] =
+        if allow_via_edge { &["level_id", "via_edge_id", "timestamp_ms", "pressure_hpa"] } else { &["level_id", "timestamp_ms", "pressure_hpa"] };
+    let obj = parse_obj(payload, allowed)?;
+    let level_id = opt_str(&obj, "level_id")?.ok_or_else(|| invalid("level_id"))?.to_owned();
+    let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
+    let via_edge_id = match opt_u64(&obj, "via_edge_id")? {
+        None => None,
+        Some(n) => Some(u32::try_from(n).map_err(|_| invalid("via_edge_id"))?),
+    };
+    let pressure_hpa = opt_f64(&obj, "pressure_hpa")?.map(|v| v as f32);
+    Ok((level_id, via_edge_id, timestamp_ms, pressure_hpa))
 }
 
 /// One batch of sensor input, applied in timestamp order.
@@ -84,6 +111,7 @@ struct SensorsCall {
 /// back the previous estimate, which the tracker has already seen. A Tier 0
 /// fix is the traveller saying where they are, so the tracker restarts from
 /// it instead of refusing a jump backwards.
+#[inline(never)]
 fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Option<PositionEstimate>, prev_seq: Option<u64>) -> Value {
     let mut out = json!({ "estimate": estimate.as_ref().map(to_value) });
     let fresh = estimate.as_ref().filter(|e| prev_seq.is_none_or(|prev| e.seq > prev));
@@ -108,6 +136,9 @@ fn estimate_json(nav: &NavSession, guidance: &mut Option<Guidance>, estimate: Op
 /// | `position.quick_pick` | `{poi_id \| node_id, timestamp_ms}` | `{estimate}` |
 /// | `position.anchors.set` | `[{anchor_id, node_id?, unit_id?, poi_id?, external_codes?, level_id?, lon?, lat?, facing_deg?}]` | `{anchors}` |
 /// | `position.scan_anchor` | `{payload, timestamp_ms, pressure_hpa?}` | `{anchor, estimate}` (position + floor lock + barometer calibration) |
+/// | `position.set_floor` | `{level_id, timestamp_ms, pressure_hpa?}` | `{estimate}` (locks floor at current horizontal position) |
+/// | `position.confirm_floor` | `{level_id, via_edge_id?, timestamp_ms, pressure_hpa?}` | `{estimate}` (1-tap arrival floor confirmation) |
+/// | `position.confirm_zone` | `{zone?: "inside"\|"outside", paid?: bool, zone_id?, timestamp_ms}` | `{estimate}` (1-tap fare-zone confirmation) |
 /// | `position.scrub` | `{step_index \| progress_m, timestamp_ms}` | `{estimate}` along the active guidance |
 /// | `position.sensors` | `{baro?: [{timestamp_ms, pressure_hpa}], steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?, yaw_rel_deg?, pose_changed?, heading_true?}], radio?: [observation]}` | `{estimate}` after the batch |
 /// | `position.ble.beacons` / `position.ble.scan` | `[beacon]` / `{timestamp_ms, readings}` | `{beacons}` / `{estimate}` |
@@ -125,8 +156,14 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
         }
         "position.quick_picks" => json!({ "picks": to_value(&engine.quick_picks()) }),
         "position.quick_pick" => {
-            let call: QuickPickCall = parse(payload)?;
-            estimate_json(nav, &mut guidance, Some(engine.quick_pick(mask, call.poi_id.as_deref(), call.node_id, call.timestamp_ms)?), prev_seq)
+            let obj = parse_obj(payload, &["poi_id", "node_id", "timestamp_ms"])?;
+            let poi_id = opt_str(&obj, "poi_id")?;
+            let node_id = match opt_u64(&obj, "node_id")? {
+                None => None,
+                Some(n) => Some(u32::try_from(n).map_err(|_| invalid("node_id"))?),
+            };
+            let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
+            estimate_json(nav, &mut guidance, Some(engine.quick_pick(mask, poi_id, node_id, timestamp_ms)?), prev_seq)
         }
         "position.anchors.set" => {
             let registry = AnchorRegistry::from_json(payload)?;
@@ -135,26 +172,54 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             json!({ "anchors": anchors })
         }
         "position.scan_anchor" => {
-            let call: ScanCall = parse(payload)?;
-            let (anchor, estimate) = engine.scan_anchor(mask, &call.payload, call.timestamp_ms, call.pressure_hpa)?;
+            let obj = parse_obj(payload, &["payload", "timestamp_ms", "pressure_hpa"])?;
+            let scan_payload = opt_str(&obj, "payload")?.ok_or_else(|| invalid("payload"))?;
+            let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
+            let pressure_hpa = opt_f64(&obj, "pressure_hpa")?.map(|v| v as f32);
+            let (anchor, estimate) = engine.scan_anchor(mask, scan_payload, timestamp_ms, pressure_hpa)?;
             let mut out = estimate_json(nav, &mut guidance, Some(estimate), prev_seq);
             out["anchor"] = to_value(&anchor);
             out
         }
         "position.set_floor" => {
-            let call: SetFloorCall = parse(payload)?;
-            let estimate = engine.set_floor(mask, &call.level_id, call.timestamp_ms, call.pressure_hpa)?;
+            let (level_id, _, timestamp_ms, pressure_hpa) = parse_floor_call(payload, false)?;
+            let estimate = engine.set_floor(mask, &level_id, timestamp_ms, pressure_hpa)?;
+            estimate_json(nav, &mut guidance, Some(estimate), prev_seq)
+        }
+        "position.confirm_floor" => {
+            let (level_id, via_edge_id, timestamp_ms, pressure_hpa) = parse_floor_call(payload, true)?;
+            let estimate = engine.confirm_floor(mask, &level_id, via_edge_id, timestamp_ms, pressure_hpa)?;
+            estimate_json(nav, &mut guidance, Some(estimate), prev_seq)
+        }
+        "position.confirm_zone" => {
+            let obj = parse_obj(payload, &["zone", "paid", "zone_id", "timestamp_ms"])?;
+            let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
+            let zone_id = opt_str(&obj, "zone_id")?;
+            let paid = match (obj.get("zone"), obj.get("paid")) {
+                (Some(Value::String(s)), _) if s == "inside" => true,
+                (Some(Value::String(s)), _) if s == "outside" => false,
+                (Some(Value::Null) | None, Some(Value::Bool(b))) => *b,
+                (Some(Value::Null) | None, Some(Value::Null) | None) if zone_id.is_some() => !zone_id.unwrap().is_empty(),
+                _ => return Err(invalid("zone")),
+            };
+            let estimate = engine.confirm_zone(mask, paid, zone_id, timestamp_ms)?;
             estimate_json(nav, &mut guidance, Some(estimate), prev_seq)
         }
         "position.scrub" => {
-            let call: ScrubCall = parse(payload)?;
+            let obj = parse_obj(payload, &["step_index", "progress_m", "timestamp_ms"])?;
+            let step_index = match opt_u64(&obj, "step_index")? {
+                None => None,
+                Some(n) => Some(usize::try_from(n).map_err(|_| invalid("step_index"))?),
+            };
+            let progress_m = opt_f64(&obj, "progress_m")?;
+            let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
             let route = guidance.as_ref().map(|g| g.route).ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to scrub along"))?;
-            let target = match (call.step_index, call.progress_m) {
+            let target = match (step_index, progress_m) {
                 (Some(step), None) => ScrubTarget::Step(step),
                 (None, Some(m)) => ScrubTarget::ProgressM(m),
-                _ => return Err(ApiError::new("invalid_request", "give exactly one of step_index and progress_m")),
+                _ => return Err(invalid("give exactly one of step_index and progress_m")),
             };
-            estimate_json(nav, &mut guidance, Some(engine.scrub_route(mask, route, target, call.timestamp_ms)?), prev_seq)
+            estimate_json(nav, &mut guidance, Some(engine.scrub_route(mask, route, target, timestamp_ms)?), prev_seq)
         }
         "position.sensors" => {
             let call: SensorsCall = parse(payload)?;
@@ -167,7 +232,15 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             inputs.extend(call.baro.iter().map(|&b| (b.timestamp_ms, Input::Baro(b))));
             inputs.extend(call.steps.iter().map(|&s| (s.timestamp_ms, Input::Step(s))));
             inputs.extend(call.radio.iter().map(|r| (r.timestamp_ms, Input::Radio(r))));
-            inputs.sort_by_key(|&(t, _)| t);
+            // Stable insertion sort: sensor batches are tiny and nearly ordered,
+            // and this avoids pulling a 3 KB `slice::sort` monomorphization into Wasm.
+            for i in 1..inputs.len() {
+                let mut j = i;
+                while j > 0 && inputs[j].0 < inputs[j - 1].0 {
+                    inputs.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
             let mut last: Option<PositionEstimate> = None;
             let mut relocated = false;
             let mut seen_seq = prev_seq.unwrap_or(0);
@@ -453,5 +526,33 @@ mod tests {
         );
         assert_eq!(dropped["estimate"]["seq"].as_u64().unwrap(), reloc_seq);
         assert_eq!(dropped["estimate"]["relocated"], false, "stale relocated must not re-emit: {dropped}");
+    }
+
+    #[test]
+    fn confirm_floor_and_confirm_zone_round_trip_through_json_bridge() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let graph = package.core().graph();
+        let node_id = graph.node_id(0);
+
+        let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": node_id }, "timestamp_ms": 1_000 }));
+        assert_eq!(pinned["estimate"]["vertical"]["mode"], "level");
+        assert_eq!(pinned["estimate"]["vertical"]["in_cab"], false);
+
+        let confirmed = call(&mut session, "position.confirm_floor", json!({ "level_id": "level-2f", "timestamp_ms": 2_000, "pressure_hpa": 1_006.0 }));
+        assert_eq!(confirmed["estimate"]["level_id"], "level-2f");
+        assert_eq!(confirmed["estimate"]["floor_locked"], true);
+
+        let inside = call(&mut session, "position.confirm_zone", json!({ "zone": "inside", "timestamp_ms": 3_000 }));
+        assert!(inside["estimate"].is_object());
+        let outside = call(&mut session, "position.confirm_zone", json!({ "zone": "outside", "timestamp_ms": 4_000 }));
+        assert!(outside["estimate"].is_object());
+        let paid_bool = call(&mut session, "position.confirm_zone", json!({ "paid": false, "timestamp_ms": 5_000 }));
+        assert!(paid_bool["estimate"].is_object());
+
+        let err = session.call("position.confirm_zone", json!({ "zone": "bogus", "timestamp_ms": 6_000 }).to_string().as_bytes()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        let err = session.call("position.confirm_zone", json!({ "paid": true, "extra": 1, "timestamp_ms": 6_000 }).to_string().as_bytes()).unwrap_err();
+        assert_eq!(err.code, "invalid_request");
     }
 }

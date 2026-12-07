@@ -3,6 +3,8 @@
 //! `knz-core` never depends on `knz-position`. Instead, `knz-position` converts
 //! its `PositionEstimate` into this plain value type via `to_nav_view()`.
 
+use serde::{Serialize, Serializer};
+
 use crate::guidance::tracker::Observation;
 use crate::package::levels::LevelIdx;
 
@@ -36,6 +38,66 @@ pub enum MotionState {
     Riding,
 }
 
+/// Active vertical-motion mode classified by the positioning engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerticalMode {
+    #[default]
+    Level,
+    Waiting,
+    Stairs,
+    Escalator,
+    Elevator,
+    Ramp,
+    Stopped,
+    Arrived,
+}
+
+impl VerticalMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Level => "level",
+            Self::Waiting => "waiting",
+            Self::Stairs => "stairs",
+            Self::Escalator => "escalator",
+            Self::Elevator => "elevator",
+            Self::Ramp => "ramp",
+            Self::Stopped => "stopped",
+            Self::Arrived => "arrived",
+        }
+    }
+}
+
+impl Serialize for VerticalMode {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+/// Vertical travel direction for an active vertical transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerticalDirection {
+    #[default]
+    None,
+    Up,
+    Down,
+}
+
+impl VerticalDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+impl Serialize for VerticalDirection {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
 /// Bitflags for [`PositionEstimateView::flags`].
 pub mod estimate_flag {
     pub const TIER0: u32 = 1 << 0;
@@ -47,6 +109,10 @@ pub mod estimate_flag {
     pub const RADIO_ACCEPTED: u32 = 1 << 6;
     pub const HAS_HEADING: u32 = 1 << 7;
     pub const RELOCATED: u32 = 1 << 8;
+    pub const IN_CAB: u32 = 1 << 9;
+    pub const MODE_AMBIGUOUS: u32 = 1 << 10;
+    pub const ZONE_AMBIGUOUS: u32 = 1 << 11;
+    pub const NO_BARO: u32 = 1 << 12;
 }
 
 /// Narrow, `Copy` view of a positioning fix consumed by `knz-nav::Trip`.
@@ -84,6 +150,28 @@ pub struct PositionEstimateView {
     pub baro_transition_confirmed: bool,
     /// True when this fix incorporated an accepted Tier 2 radio observation.
     pub radio_accepted: bool,
+    /// Active vertical-motion classification.
+    pub vertical_mode: VerticalMode,
+    /// Vertical travel direction (`up`, `down`, or `none`).
+    pub vertical_direction: VerticalDirection,
+    /// Monotone progress along an active vertical transition (`0.0..=1.0`).
+    pub vertical_progress: f32,
+    /// Monotone-clamped fast-channel package elevation while riding/climbing.
+    pub vertical_z_m: Option<f32>,
+    /// Elapsed time since the last detected step (`ms`).
+    pub still_ms: u32,
+    /// True while the beam's top hypothesis is inside an elevator cab.
+    pub in_cab: bool,
+    /// Observed stop level while [`vertical_mode`](Self::vertical_mode) is [`VerticalMode::Stopped`].
+    pub stop_level: Option<LevelIdx>,
+    /// Plausible alternate storey suggested for 1-tap confirmation (e.g. barometer-less climb).
+    pub suggested_level: Option<LevelIdx>,
+    /// Storey group index corresponding to [`suggested_level`](Self::suggested_level).
+    pub suggested_group: Option<u16>,
+    /// True when the estimate jumped discontinuously and UIs should fade instead of glide.
+    pub relocated: bool,
+    /// Distance walked via PDR since the last absolute fix or connector exit (`m`).
+    pub walked_since_fix_m: f32,
     /// Source / telemetry flags (see [`estimate_flag`]).
     pub flags: u32,
 }
@@ -109,6 +197,17 @@ impl Default for PositionEstimateView {
             baro_quarantined: false,
             baro_transition_confirmed: false,
             radio_accepted: false,
+            vertical_mode: VerticalMode::Level,
+            vertical_direction: VerticalDirection::None,
+            vertical_progress: 0.0,
+            vertical_z_m: None,
+            still_ms: 0,
+            in_cab: false,
+            stop_level: None,
+            suggested_level: None,
+            suggested_group: None,
+            relocated: false,
+            walked_since_fix_m: 0.0,
             flags: 0,
         }
     }

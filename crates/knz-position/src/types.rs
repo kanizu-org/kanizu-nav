@@ -1,13 +1,14 @@
 //! Sensor inputs and the estimate the engine emits.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use knz_core::guidance::tracker::Observation;
-use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView};
-use knz_core::package::levels::LevelIdx;
+use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalMode};
+use knz_core::package::levels::{GroupIdx, LevelIdx};
 use knz_core::routing::Fence;
 
 use crate::radio::RadioSource;
+use crate::vertical::VerticalView;
 
 /// One raw barometer reading.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -54,7 +55,7 @@ impl PdrStep {
 }
 
 /// Which tier produced the latest correction to the estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
     /// Tier 0: manual pin, quick-pick or route scrubbing.
@@ -65,6 +66,17 @@ pub enum Tier {
     Sensor,
     /// Tier 2: a radio or venue provider.
     Radio,
+}
+
+impl Serialize for Tier {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            Self::Manual => "manual",
+            Self::Anchor => "anchor",
+            Self::Sensor => "sensor",
+            Self::Radio => "radio",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -85,8 +97,7 @@ pub struct BaroTelemetry {
     pub spikes_rejected_total: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RadioVerdict {
     Accepted,
     /// Mahalanobis distance beyond the gate.
@@ -95,6 +106,17 @@ pub enum RadioVerdict {
     WrongFloor,
     /// A run of consistent outliers accepted as a relocalisation.
     Relocalized,
+}
+
+impl Serialize for RadioVerdict {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(match self {
+            Self::Accepted => "accepted",
+            Self::Outlier => "outlier",
+            Self::WrongFloor => "wrong_floor",
+            Self::Relocalized => "relocalized",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -138,6 +160,21 @@ pub struct PositionEstimate {
     /// True when the reported position jumped discontinuously (relocalisation
     /// or decisive mode switch) and callers should fade instead of gliding.
     pub relocated: bool,
+    /// Active vertical-motion classification (elevator/escalator/stairs/ramp/level).
+    pub vertical: VerticalView,
+    /// Plausible alternate storey suggested for 1-tap confirmation (e.g. barometer-less climb).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_level_id: Option<String>,
+    #[serde(skip)]
+    pub suggested_level: Option<LevelIdx>,
+    #[serde(skip)]
+    pub suggested_group: Option<GroupIdx>,
+    #[serde(skip)]
+    pub walked_since_fix_m: f32,
+    #[serde(skip)]
+    pub mode_ambiguous: bool,
+    #[serde(skip)]
+    pub zone_ambiguous: bool,
     pub baro: Option<BaroTelemetry>,
     pub radio: Option<RadioTelemetry>,
 }
@@ -151,6 +188,7 @@ impl PositionEstimate {
 
     /// Converts this estimate into the crate-boundary [`PositionEstimateView`]
     /// consumed by [`knz_core::nav::Trip`] so `knz-core` never depends on `knz-position`.
+    #[inline(never)]
     pub fn to_nav_view(&self) -> PositionEstimateView {
         let tier = match self.tier {
             Tier::Manual => EstimateTier::Manual,
@@ -168,34 +206,39 @@ impl PositionEstimate {
             (Some(_), Tier::Radio) => 0.7,
             (Some(_), Tier::Sensor) => 0.5,
         };
-        let mut flags = 0u32;
-        if tier.is_tier0() {
-            flags |= estimate_flag::TIER0;
-        }
-        if self.floor_locked {
-            flags |= estimate_flag::FLOOR_LOCKED;
-        }
-        if self.baro.is_some() {
-            flags |= estimate_flag::HAS_BARO;
-        }
-        if baro_quarantined {
-            flags |= estimate_flag::BARO_QUARANTINED;
-        }
-        if baro_transition_confirmed {
-            flags |= estimate_flag::BARO_TRANSITION_CONFIRMED;
-        }
-        if self.radio.is_some() {
-            flags |= estimate_flag::HAS_RADIO;
-        }
-        if radio_accepted {
-            flags |= estimate_flag::RADIO_ACCEPTED;
-        }
-        if self.heading_deg.is_some() {
-            flags |= estimate_flag::HAS_HEADING;
-        }
-        if self.relocated {
-            flags |= estimate_flag::RELOCATED;
-        }
+        let flags = (u32::from(tier.is_tier0()) * estimate_flag::TIER0)
+            | (u32::from(self.floor_locked) * estimate_flag::FLOOR_LOCKED)
+            | (u32::from(self.baro.is_some()) * estimate_flag::HAS_BARO)
+            | (u32::from(baro_quarantined) * estimate_flag::BARO_QUARANTINED)
+            | (u32::from(baro_transition_confirmed) * estimate_flag::BARO_TRANSITION_CONFIRMED)
+            | (u32::from(self.radio.is_some()) * estimate_flag::HAS_RADIO)
+            | (u32::from(radio_accepted) * estimate_flag::RADIO_ACCEPTED)
+            | (u32::from(self.heading_deg.is_some()) * estimate_flag::HAS_HEADING)
+            | (u32::from(self.relocated) * estimate_flag::RELOCATED)
+            | (u32::from(self.vertical.in_cab) * estimate_flag::IN_CAB)
+            | (u32::from(self.mode_ambiguous) * estimate_flag::MODE_AMBIGUOUS)
+            | (u32::from(self.zone_ambiguous) * estimate_flag::ZONE_AMBIGUOUS)
+            | (u32::from(self.baro.is_none()) * estimate_flag::NO_BARO);
+        let motion = match self.vertical.mode {
+            VerticalMode::Elevator | VerticalMode::Escalator => MotionState::Riding,
+            VerticalMode::Waiting | VerticalMode::Stopped => MotionState::Stationary,
+            VerticalMode::Stairs | VerticalMode::Ramp => MotionState::Walking,
+            VerticalMode::Level | VerticalMode::Arrived => {
+                if self.vertical.still_ms >= 2_500 {
+                    MotionState::Stationary
+                } else if self.vertical.still_ms < 1_500 && self.tier == Tier::Sensor {
+                    MotionState::Walking
+                } else {
+                    MotionState::Unknown
+                }
+            }
+        };
+        let vertical_z_m = match self.vertical.mode {
+            VerticalMode::Elevator | VerticalMode::Escalator | VerticalMode::Stairs | VerticalMode::Stopped => {
+                Some(self.vertical.z_m).filter(|z| z.is_finite())
+            }
+            _ => None,
+        };
         PositionEstimateView {
             seq: self.seq,
             timestamp_ms: self.timestamp_ms,
@@ -208,13 +251,24 @@ impl PositionEstimate {
             heading_deg: self.heading_deg,
             heading_confidence,
             speed_mps: None,
-            motion: MotionState::Unknown,
+            motion,
             node_id: self.node_id,
             edge_id: self.edge_id,
             baro_altitude_m,
             baro_quarantined,
             baro_transition_confirmed,
             radio_accepted,
+            vertical_mode: self.vertical.mode,
+            vertical_direction: self.vertical.direction,
+            vertical_progress: self.vertical.progress,
+            vertical_z_m,
+            still_ms: self.vertical.still_ms,
+            in_cab: self.vertical.in_cab,
+            stop_level: self.vertical.stop_level,
+            suggested_level: self.suggested_level,
+            suggested_group: self.suggested_group,
+            relocated: self.relocated,
+            walked_since_fix_m: self.walked_since_fix_m,
             flags,
         }
     }
