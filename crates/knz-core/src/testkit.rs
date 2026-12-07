@@ -786,3 +786,120 @@ pub fn random_station(seed: u64, storeys: usize, cols: usize, rows: usize) -> Fi
         write_content_hash: true,
     }
 }
+
+/// Fare-zone layout of [`gated_station`], by column of its grid.
+pub const GATED_COLS: usize = 16;
+pub const GATED_ROWS: usize = 8;
+
+/// The fare zone of a [`gated_station`] grid column below the corridor: `""` (unpaid),
+/// `"zone-a"`, or `"paid"` (the legacy catch-all, as two islands).
+pub fn gated_zone(col: usize) -> &'static str {
+    match col {
+        0..=5 | 10..=11 => "",
+        6..=9 => "zone-a",
+        // Two islands (rows 0-3 and 4-7) with no edge between them.
+        _ => "paid",
+    }
+}
+
+/// Graph node id of a [`gated_station`] grid cell.
+pub fn gated_node(col: usize, row: usize) -> u64 {
+    (row * 100 + col) as u64 + 1
+}
+
+/// A one-storey station built to trap fare-gate bugs.
+///
+/// ```text
+///  row 8   ═══════════ unpaid corridor (long way round) ═══════════
+///  rows    U1 (cols 0-5) │ zone-a (6-9) │ U2 (10-11) │ paid island P1 (12-15, rows 0-3)
+///  0..7                  │              │            │ paid island P2 (12-15, rows 4-7)
+///  row -1        zone-b shortcut 5 → 10 (no gates: an unpaid → paid → unpaid cut-through)
+/// ```
+///
+/// Gates (randomly placed, at least one per boundary) join U1↔zone-a,
+/// zone-a↔U2 and U2↔each legacy island. P1 and P2 share the legacy
+/// `"paid"` zone but have no edge between them. Restrooms, lockers,
+/// platforms and exits are scattered at random, snapped to nodes.
+pub fn gated_station(seed: u64) -> Fixture {
+    let mut rng = Rng::new(seed);
+    let mut g = GraphAuthor::new();
+    let level = LEVEL_1F;
+    let id = gated_node;
+    for row in 0..=GATED_ROWS {
+        for col in 0..GATED_COLS {
+            let (jx, jy) = (rng.unit() * 2.0 - 1.0, rng.unit() * 2.0 - 1.0);
+            g.node(id(col, row), col as f64 * 8.0 + jx, row as f64 * 8.0 + jy, level, "walk");
+        }
+    }
+    for col in 5..=10 {
+        g.node(9_000 + col as u64, col as f64 * 8.0, -6.0, level, "walk");
+    }
+    let zone_of = |col: usize, row: usize| if row == GATED_ROWS { "" } else { gated_zone(col) };
+    let attrs = |zone: &str| match zone {
+        "" => json!({ "width_m": 3.0 }),
+        "paid" => json!({ "paid_zone": true, "width_m": 3.0 }),
+        other => json!({ "fare_zone_id": other, "paid_zone": true, "width_m": 3.0 }),
+    };
+    let island = |col: usize, row: usize| (col >= 12 && row < GATED_ROWS).then_some(row < GATED_ROWS / 2);
+    let mut gates = Vec::new();
+    for row in 0..=GATED_ROWS {
+        for col in 0..GATED_COLS {
+            for (c2, r2) in [(col + 1, row), (col, row + 1)] {
+                if c2 >= GATED_COLS || r2 > GATED_ROWS {
+                    continue;
+                }
+                let (z1, z2) = (zone_of(col, row), zone_of(c2, r2));
+                if z1 == z2 && island(col, row) == island(c2, r2) {
+                    // The corridor joins only unpaid columns.
+                    if row == GATED_ROWS || r2 < GATED_ROWS || z1.is_empty() {
+                        g.edge(id(col, row), id(c2, r2), attrs(z1));
+                    }
+                } else if z1 != z2 && r2 == row {
+                    gates.push((id(col, row), id(c2, r2), row));
+                }
+            }
+        }
+    }
+    // Rows 1 and 6 always have a gate (one per legacy island); the rest of
+    // each boundary is a wall with the odd extra gate.
+    for (i, (a, b, row)) in gates.iter().enumerate() {
+        if *row == 1 || *row == 6 || rng.chance(0.3) {
+            g.edge(*a, *b, json!({ "fare_gate": true, "width_m": 0.9, "asset_id": format!("gate-{a}-{b}"), "name": { "ja": format!("改札{i}"), "en": format!("Gate {i}") } }));
+        }
+    }
+    // The cut-through: much shorter than the corridor, through a paid zone.
+    g.edge(id(5, 0), 9_005, json!({ "width_m": 3.0 }));
+    for col in 5..10 {
+        g.edge(9_000 + col as u64, 9_001 + col as u64, json!({ "fare_zone_id": "zone-b", "paid_zone": true, "width_m": 3.0 }));
+    }
+    g.edge(9_010, id(10, 0), json!({ "width_m": 3.0 }));
+
+    let mut pois = Vec::new();
+    for i in 0..48 {
+        let (col, row) = (rng.below(GATED_COLS as u64) as usize, rng.below(GATED_ROWS as u64) as usize);
+        let category = ["restroom", "coinlocker", "restroom", "platform", "exit", "atm"][i % 6];
+        let at = (col as f64 * 8.0, row as f64 * 8.0);
+        pois.push(g.poi(&format!("poi-{i}"), json!({ "ja": format!("施設{i}"), "en": format!("Facility {i}") }), category, level, at, id(col, row)));
+    }
+    pois.push(g.poi("poi-desk", json!({ "ja": "案内所", "en": "Information" }), "information", level, (0.0, 0.0), id(0, 0)));
+
+    Fixture {
+        manifest: json!({
+            "schema_version": "1.1",
+            "station_id": format!("gated-{seed}"),
+            "name": { "ja": "改札駅", "en": "Gated Station" },
+            "generated_at": rfc3339(NOW_MS),
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": ANCHOR.2 },
+            "floors": [{ "level_id": level.0, "ordinal": 0, "short_name": "1F", "z_m": level.1, "glb_path": "3d/floors/1f.glb" }],
+            "entries": { "network_graph": "network/graph.json", "poi_index": "network/poi_index.json" },
+            "credits": [],
+        }),
+        graph: g.graph("1.1"),
+        pois: json!(pois),
+        blobs: vec![("3d/floors/1f.glb".to_owned(), fake_glb(256, 1))],
+        texts: Vec::new(),
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    }
+}

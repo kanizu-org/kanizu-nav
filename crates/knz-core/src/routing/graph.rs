@@ -240,6 +240,8 @@ pub(crate) mod arc_flag {
     /// traveller is still in the car there, and leaving by elevator again
     /// continues the same ride.
     pub const RIDE: u16 = 1 << 5;
+    /// Crosses a fare gate: leaves one fare zone for another.
+    pub const FARE_GATE: u16 = 1 << 6;
 }
 
 /// Directed half-edge: everything the relaxation step reads, in 28 bytes.
@@ -663,7 +665,9 @@ impl Graph {
         let mut h_scale_len = f64::INFINITY;
         let mut h_scale_time = f64::INFINITY;
         for (i, e) in edges.iter().enumerate() {
-            let base = if e.step_free { arc_flag::STEP_FREE } else { 0 } | if e.outdoor { arc_flag::OUTDOOR } else { 0 };
+            let base = if e.step_free { arc_flag::STEP_FREE } else { 0 }
+                | if e.outdoor { arc_flag::OUTDOOR } else { 0 }
+                | if e.fare_gate { arc_flag::FARE_GATE } else { 0 };
             let half = |node: NodeIdx, flags: u16| HalfEdge {
                 node,
                 edge: i as EdgeIdx,
@@ -781,6 +785,10 @@ impl Graph {
 
     pub fn node_zone(&self, node: NodeIdx) -> ZoneIdx {
         self.node_zone[node as usize]
+    }
+
+    pub(crate) fn node_zones(&self) -> &[ZoneIdx] {
+        &self.node_zone
     }
 
     pub fn node_unit_id(&self, node: NodeIdx) -> Option<&str> {

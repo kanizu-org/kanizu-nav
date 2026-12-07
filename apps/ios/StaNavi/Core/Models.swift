@@ -147,11 +147,21 @@ struct Poi: Decodable, Hashable, Identifiable {
     var accessible: Bool
     var stepFreeReachable: Bool
     var hidden: Bool
+    /// Walking seconds and metres from where the traveller is, when the search ranked by walking (`rank_by_walking`).
+    var walkS: Double?
+    var walkM: Double?
+    /// `same_zone`, `via_gate` or `unreachable` relative to the traveller's fare zone.
+    var zoneRelation: String?
 
     var id: String { poiId }
 
+    /// Whole minutes for a row, rounded the way the route preview rounds its ETA.
+    var walkMinutes: Int? { walkS.map { max(1, Int(($0 / 60).rounded())) } }
+    var isViaGate: Bool { zoneRelation == "via_gate" }
+
     enum CodingKeys: String, CodingKey {
         case poiId, name, category, stanaviIcon, levelId, nodeId, fareZoneId, xyz, accessible, stepFreeReachable, hidden
+        case walkS, walkM, zoneRelation
     }
 
     init(from decoder: Decoder) throws {
@@ -167,6 +177,9 @@ struct Poi: Decodable, Hashable, Identifiable {
         accessible = try c.value(.accessible, or: false)
         stepFreeReachable = try c.value(.stepFreeReachable, or: false)
         hidden = try c.value(.hidden, or: false)
+        walkS = try c.decodeIfPresent(Double.self, forKey: .walkS)
+        walkM = try c.decodeIfPresent(Double.self, forKey: .walkM)
+        zoneRelation = try c.decodeIfPresent(String.self, forKey: .zoneRelation)
     }
 }
 
@@ -214,13 +227,28 @@ struct CategoriesResult: Decodable {
 
 struct SearchResult: Decodable {
     var hits: [Poi]
+    var recovery: SearchRecovery?
 
-    enum CodingKeys: String, CodingKey { case hits }
+    enum CodingKeys: String, CodingKey { case hits, recovery }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         hits = try c.value(.hits, or: [])
+        recovery = try c.decodeIfPresent(SearchRecovery.self, forKey: .recovery)
     }
+}
+
+/// Counterfactuals for an empty result set (ADR-05: never relaxes step-free or accessible filters).
+struct SearchRecovery: Decodable, Equatable {
+    struct OtherZone: Decodable, Equatable {
+        var paid: String
+        var count: Int
+    }
+    struct OtherFloors: Decodable, Equatable {
+        var count: Int
+    }
+    var otherZone: OtherZone?
+    var otherFloors: OtherFloors?
 }
 
 // MARK: - Routing and guidance

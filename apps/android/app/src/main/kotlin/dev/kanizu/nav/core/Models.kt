@@ -75,7 +75,16 @@ data class Poi(
     val accessible: Boolean = false,
     @SerialName("step_free_reachable") val stepFreeReachable: Boolean = false,
     val hidden: Boolean = false,
-)
+    /** Walking seconds and metres from the traveller, when the search ranked by walking (`rank_by_walking`). */
+    @SerialName("walk_s") val walkS: Double? = null,
+    @SerialName("walk_m") val walkM: Double? = null,
+    /** `same_zone`, `via_gate` or `unreachable` relative to the traveller's fare zone. */
+    @SerialName("zone_relation") val zoneRelation: String? = null,
+) {
+    /** Whole minutes for a row, rounded the way the route preview rounds its ETA. */
+    val walkMinutes: Int? get() = walkS?.let { maxOf(1, Math.round(it / 60.0).toInt()) }
+    val isViaGate: Boolean get() = zoneRelation == "via_gate"
+}
 
 @Serializable
 data class CategoryChip(
@@ -94,7 +103,20 @@ data class CategoriesResult(
 )
 
 @Serializable
-data class SearchResult(val hits: List<Poi> = emptyList())
+data class SearchResult(val hits: List<Poi> = emptyList(), val recovery: SearchRecovery? = null)
+
+/** Counterfactuals for an empty result set (ADR-05: never relaxes step-free or accessible filters). */
+@Serializable
+data class SearchRecovery(
+    @SerialName("other_zone") val otherZone: OtherZone? = null,
+    @SerialName("other_floors") val otherFloors: OtherFloors? = null,
+) {
+    @Serializable
+    data class OtherZone(val paid: String = "free", val count: Int = 0)
+
+    @Serializable
+    data class OtherFloors(val count: Int = 0)
+}
 
 // ── Routing and guidance ───────────────────────────────────────────────────
 

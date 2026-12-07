@@ -20,9 +20,11 @@ use knz_core::package::{GlbRange, GlbSlice, LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::NodeIdx;
 use knz_core::routing::overlay::OverlayError;
 use knz_core::routing::spatial::LevelScope;
+use knz_core::routing::walk::{PoiWalk, WalkOrigin, WalkTier};
+use knz_core::routing::MAX_STAFF_POIS;
 use knz_core::routing::{FarePolicy, Fence, Profile, Route, RouteError, RouteOutcome, RouteRequest};
 use knz_core::search::category::{stanavi_icon_of_poi, PoiCategory, QuickChip};
-use knz_core::search::{Near, PaidFilter, SearchQuery};
+use knz_core::search::{EmptyRecovery, Near, PaidFilter, SearchHit, SearchQuery};
 use knz_core::session::{DetourError, NavSession};
 use knz_core::PackageError;
 use knz_nav::{NavError, NavMode, RerouteDecision, RerouteReason, Trip, TripCommand, TripOptions, TripPhase, VoiceMode};
@@ -350,6 +352,41 @@ fn poi_json(pkg: &LoadedPackage, poi: &Poi) -> Value {
     })
 }
 
+/// Staffed desks by step-free walk from the origin; reachable first.
+fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk]) -> Value {
+    // Nearest first; unreachable desks walk forever and sort last. Walking
+    // seconds are never negative, so their bit patterns order like the values.
+    let mut desks: Vec<(u32, u32)> = pkg.pois().staff_desks().iter().map(|&i| (walks[i as usize].walk_s.to_bits(), i)).collect();
+    desks.sort_unstable();
+    desks
+        .iter()
+        .take(MAX_STAFF_POIS)
+        .map(|&(_, i)| {
+            let (poi, walk) = (pkg.pois().get(i), walks[i as usize]);
+            json!({
+                "poi_id": poi.id,
+                "name": poi.name,
+                "category": poi.category,
+                "level_id": pkg.levels().get(poi.level).level_id,
+                "node_id": pkg.graph().node_id(poi.node),
+                "reachable_step_free": walk.reachable(),
+                "eta_s": Some(walk.walk_s).filter(|s| s.is_finite()),
+            })
+        })
+        .collect()
+}
+
+fn recovery_json(pkg: &LoadedPackage, recovery: &EmptyRecovery) -> Value {
+    let mut out = json!({ "suggested_chips": recovery.suggested_chips.iter().map(|c| c.id()).collect::<Vec<_>>() });
+    if let Some((paid, count, nearest)) = recovery.other_zone {
+        out["other_zone"] = json!({ "paid": if paid == PaidFilter::Paid { "paid" } else { "free" }, "count": count, "nearest_walk_s": nearest });
+    }
+    if let Some((count, level, nearest)) = recovery.other_floors {
+        out["other_floors"] = json!({ "count": count, "level_id": pkg.levels().get(level).level_id, "nearest_walk_s": nearest });
+    }
+    out
+}
+
 /// A place, given whichever way the host knows it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,6 +512,10 @@ struct WalkingRank {
     from: Location,
     #[serde(default = "default_rank_profile")]
     profile: Profile,
+    /// Route choice only: displayed seconds and metres are never weighted.
+    #[serde(default)]
+    prefer_indoor: bool,
+    min_width_m: Option<f32>,
 }
 
 fn default_rank_profile() -> Profile {
@@ -540,7 +581,14 @@ struct SearchCall {
     rank_by_walking: Option<WalkingRank>,
     #[serde(default)]
     include_hidden: bool,
+    /// Rows: hits (`search.query`), category completions (`search.complete`, default 3)
+    /// or rows per group (`search.nearest`, default 5).
     limit: Option<usize>,
+    /// `search.complete` only: place rows under the completions (default 5).
+    places: Option<usize>,
+    /// `search.nearest` only: quick-chip or category ids, one result group each.
+    #[serde(default)]
+    categories: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -851,13 +899,11 @@ impl Session {
             None => None,
             Some(near) => Some(Near { xyz: near.at.point(&pkg)?.0, radius_m: near.radius_m }),
         };
-        let costs = match &call.rank_by_walking {
+        let walks = match &call.rank_by_walking {
             None => None,
-            Some(rank) => {
-                let from = rank.from.node(&pkg)?;
-                Some(self.nav.costs_from(&RouteRequest::new(from, from, rank.profile))?)
-            }
+            Some(rank) => Some(self.walks_from(&pkg, &rank.from, rank.profile, rank.prefer_indoor, rank.min_width_m)?),
         };
+        let profile = call.rank_by_walking.as_ref().map(|r| r.profile);
         let query = SearchQuery {
             locale: call.locale.unwrap_or(Locale::Ja),
             level,
@@ -869,25 +915,197 @@ impl Session {
             zone,
             paid: call.paid.0,
             near,
-            node_costs: costs.as_deref(),
+            walks: walks.as_deref(),
             include_hidden: call.include_hidden,
             limit: call.limit.unwrap_or(50),
             ..SearchQuery::new(&call.text)
         };
-        let hits: Vec<Value> = self
-            .nav
-            .search(&query)
+        let found = self.nav.search(&query);
+        let hits: Vec<Value> = found.iter().map(|hit| self.hit_json(&pkg, hit, profile)).collect();
+        let mut out = json!({ "fence": self.fence_json(), "hits": hits });
+        if found.is_empty() {
+            let recovery = pkg.search_index().recover(pkg.pois(), pkg.levels(), &query);
+            if !recovery.is_empty() {
+                out["recovery"] = recovery_json(&pkg, &recovery);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Walk to every POI from `from`, through the session's cache.
+    fn walks_from(
+        &mut self,
+        pkg: &LoadedPackage,
+        from: &Location,
+        profile: Profile,
+        prefer_indoor: bool,
+        min_width_m: Option<f32>,
+    ) -> Result<Vec<PoiWalk>, ApiError> {
+        let node = from.node(pkg)?;
+        let (xyz, level) = from.point(pkg)?;
+        let origin = WalkOrigin { node, xyz, level, zone: pkg.graph().node_zone(node) };
+        let request = RouteRequest { prefer_indoor, min_width_m, ..RouteRequest::new(node, node, profile) };
+        Ok(self.nav.poi_walks(origin, &request)?.to_vec())
+    }
+
+    /// A search hit: the POI plus its score, highlight and walk.
+    fn hit_json(&self, pkg: &LoadedPackage, hit: &SearchHit, profile: Option<Profile>) -> Value {
+        let poi = pkg.pois().get(hit.poi);
+        let mut out = poi_json(pkg, poi);
+        out["score"] = json!(hit.score);
+        out["match_range_utf16"] = json!(hit.match_range_utf16);
+        // Unreachable on foot serialises as null.
+        out["distance"] = json!(hit.distance.filter(|d| d.is_finite()));
+        if let Some(walk) = hit.walk {
+            let finite = |v: f32| Some(v).filter(|v| v.is_finite());
+            if profile == Some(Profile::Shortest) {
+                // Legacy `distance` meant the objective: metres under Shortest.
+                out["distance"] = json!(finite(walk.walk_m));
+            }
+            out["walk_s"] = json!(finite(walk.walk_s));
+            out["walk_m"] = json!(finite(walk.walk_m));
+            out["outdoor_m"] = json!(walk.outdoor_m);
+            out["zone_relation"] = json!(walk.tier.as_str());
+            out["gate_crossings"] = json!(walk.tier.gate_crossings());
+            out["via_gate"] = walk.gate().map_or(Value::Null, |edge| {
+                let graph = pkg.graph();
+                let e = graph.edge(edge);
+                json!({ "asset_id": (e.asset != knz_core::routing::graph::NO_ASSET).then(|| graph.asset(e.asset).key.to_string()), "name": e.name })
+            });
+            out["out_of_service"] = json!(knz_core::routing::walk::out_of_service(pkg, self.nav.mask(), poi));
+        }
+        out
+    }
+
+    /// `search.complete`: category completions above direct place matches.
+    fn complete(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let call: SearchCall = parse(payload)?;
+        let pkg = self.pkg();
+        let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
+        let walks = match &call.rank_by_walking {
+            None => None,
+            Some(rank) => Some(self.walks_from(&pkg, &rank.from, rank.profile, rank.prefer_indoor, rank.min_width_m)?),
+        };
+        let profile = call.rank_by_walking.as_ref().map(|r| r.profile);
+        let base = SearchQuery {
+            locale: call.locale.unwrap_or(Locale::Ja),
+            level,
+            step_free_only: call.step_free_only,
+            accessible_only: call.accessible_only,
+            paid: call.paid.0,
+            walks: walks.as_deref(),
+            limit: 200,
+            ..SearchQuery::new(&call.text)
+        };
+        let index = pkg.search_index();
+        let completions: Vec<Value> = index
+            .complete(pkg.pois(), &call.text, call.limit.unwrap_or(3))
             .iter()
-            .map(|hit| {
-                let mut out = poi_json(&pkg, pkg.pois().get(hit.poi));
-                out["score"] = json!(hit.score);
-                out["match_range_utf16"] = json!(hit.match_range_utf16);
-                // Unreachable on foot serialises as null.
-                out["distance"] = json!(hit.distance.filter(|d| d.is_finite()));
-                out
+            .map(|c| {
+                let filter = SearchQuery { text: "", chip: c.chip, category: c.category, ..base.clone() };
+                let hits = index.search(pkg.pois(), pkg.levels(), &filter);
+                let nearest = hits.iter().filter_map(|h| h.walk.filter(PoiWalk::reachable)).map(|w| w.walk_s).reduce(f32::min);
+                let (id, label, icon) = match (c.chip, c.category) {
+                    (Some(chip), _) => (chip.id(), L10n::new(chip.label().0, chip.label().1), chip.icon_id()),
+                    (None, Some(cat)) => (cat.as_str(), L10n::new(cat.label().0, cat.label().1), knz_core::search::category::stanavi_icon_of_category(cat)),
+                    (None, None) => ("", L10n::new("", ""), "other"),
+                };
+                json!({ "kind": if c.chip.is_some() { "chip" } else { "category" }, "id": id, "label": label, "icon_id": icon, "count": hits.len(), "nearest_walk_s": nearest })
             })
             .collect();
-        Ok(json!({ "fence": self.fence_json(), "hits": hits }))
+        let places: Vec<Value> = index
+            .search(pkg.pois(), pkg.levels(), &base)
+            .iter()
+            .filter(|h| h.name_match)
+            .take(call.places.unwrap_or(5))
+            .map(|hit| self.hit_json(&pkg, hit, profile))
+            .collect();
+        Ok(json!({ "fence": self.fence_json(), "completions": completions, "places": places }))
+    }
+
+    /// `search.nearest`: per category, POIs by real walking time and fare
+    /// zone, a same-zone hero, and ADR-05-safe recovery.
+    fn nearest(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let call: SearchCall = parse(payload)?;
+        let pkg = self.pkg();
+        let level = call.level_id.as_deref().map(|id| level_of(&pkg, Some(id))).transpose()?;
+        let rank = call.rank_by_walking.as_ref();
+        let profile = rank.map_or(Profile::Fastest, |r| r.profile);
+        let walks = match rank {
+            None => None,
+            Some(r) => Some(self.walks_from(&pkg, &r.from, r.profile, r.prefer_indoor, r.min_width_m)?),
+        };
+        // Step-free walks with every outage lifted: told apart "blocked by an
+        // outage" from "never step-free". Computed once, only when needed.
+        let mut unblocked: Option<Vec<PoiWalk>> = None;
+        let index = pkg.search_index();
+        let mut groups = Vec::with_capacity(call.categories.len());
+        for name in &call.categories {
+            let (chip, category) = match QuickChip::parse(name) {
+                Some(chip) => (Some(chip), None),
+                None => (None, Some(PoiCategory::parse(name).ok_or_else(|| ApiError::new("unknown_category", format!("unknown category {name:?}")))?)),
+            };
+            let query = SearchQuery {
+                locale: call.locale.unwrap_or(Locale::Ja),
+                level,
+                level_scope: if call.exact_level { LevelScope::Exact } else { LevelScope::Floor },
+                chip,
+                category,
+                step_free_only: call.step_free_only,
+                accessible_only: call.accessible_only,
+                paid: call.paid.0,
+                walks: walks.as_deref(),
+                limit: usize::MAX,
+                ..SearchQuery::new("")
+            };
+            let hits = index.search(pkg.pois(), pkg.levels(), &query);
+            // A lift that is out of service is never "nearest".
+            let (down, mut hits): (Vec<SearchHit>, Vec<SearchHit>) =
+                hits.into_iter().partition(|h| h.walk.is_some() && knz_core::routing::walk::out_of_service(&pkg, self.nav.mask(), pkg.pois().get(h.poi)));
+            hits.extend(down);
+            let same_zone = hits.iter().filter(|h| h.walk.is_some_and(|w| w.tier == WalkTier::SameZone)).count();
+            let via_gate = hits.iter().filter(|h| h.walk.is_some_and(|w| matches!(w.tier, WalkTier::OneGate | WalkTier::IslandHop))).count();
+            let reachable = hits.iter().filter(|h| h.walk.is_some_and(|w| w.reachable())).count();
+            let hero = hits
+                .iter()
+                .find(|h| {
+                    let poi = pkg.pois().get(h.poi);
+                    h.walk.is_some_and(|w| w.reachable() && (w.tier == WalkTier::SameZone || poi.category.is_gate_boundary()))
+                        && !knz_core::routing::walk::out_of_service(&pkg, self.nav.mask(), poi)
+                })
+                .map(|h| self.hit_json(&pkg, h, Some(profile)));
+
+            let mut group = json!({
+                "id": name,
+                "hero": hero,
+                "count": hits.len(),
+                "same_zone_count": same_zone,
+                "via_gate_count": via_gate,
+                "step_free_blocked_by_outage": false,
+                "staff_assistance_pois": [],
+            });
+            if let (Some(walks), Some(rank), true) = (&walks, rank, profile == Profile::StepFree && !hits.is_empty() && reachable == 0) {
+                if unblocked.is_none() {
+                    let node = rank.from.node(&pkg)?;
+                    let request = RouteRequest { prefer_indoor: rank.prefer_indoor, min_width_m: rank.min_width_m, ..RouteRequest::new(node, node, profile) };
+                    unblocked = Some(self.nav.poi_walks_ignoring_outages(&request)?);
+                }
+                let blocked = unblocked.as_ref().is_some_and(|free| hits.iter().any(|h| free[h.poi as usize].reachable()));
+                if blocked {
+                    group["step_free_blocked_by_outage"] = json!(true);
+                    group["staff_assistance_pois"] = staff_json(&pkg, walks);
+                }
+            }
+            if hits.is_empty() {
+                let recovery = index.recover(pkg.pois(), pkg.levels(), &query);
+                if !recovery.is_empty() {
+                    group["recovery"] = recovery_json(&pkg, &recovery);
+                }
+            }
+            group["hits"] = hits.iter().take(call.limit.unwrap_or(5)).map(|h| self.hit_json(&pkg, h, Some(profile))).collect();
+            groups.push(group);
+        }
+        Ok(json!({ "fence": self.fence_json(), "position_known": walks.is_some(), "groups": groups }))
     }
 
     fn categories(&self) -> Value {
@@ -1196,7 +1414,9 @@ impl Session {
     /// | `route.plan` | route request | `{outcome: "route" \| "step_free_blocked_by_outage" \| "no_route", …}` |
     /// | `route.reroute_avoiding` | `{asset_id \| step_index, request}` | as `route.plan` |
     /// | `route.clear` | — | `{fence}`; ends the active guidance and takes its route off every map |
-    /// | `search.query` | search request | `{fence, hits}` |
+    /// | `search.query` | search request | `{fence, hits, recovery?}` |
+    /// | `search.complete` | `{text, locale?, rank_by_walking?, …}` | `{fence, completions, places}` |
+    /// | `search.nearest` | `{categories, rank_by_walking?, …}` | `{fence, position_known, groups}` |
     /// | `search.categories` | — | `{fence, has_zones, chips, categories}` |
     /// | `track.update` | `{x, y \| lon, lat, level_id?, accuracy_m?}` | progress along the active guidance |
     /// | `track.reset` | — | `{}` |
@@ -1242,6 +1462,8 @@ impl Session {
                 json!({ "fence": self.fence_json() })
             }
             "search.query" => self.search(payload)?,
+            "search.complete" => self.complete(payload)?,
+            "search.nearest" => self.nearest(payload)?,
             "search.categories" => self.categories(),
             "track.update" => self.track(payload)?,
             "track.reset" => {

@@ -180,9 +180,12 @@ fun ResultsContent(
     lang: Lang,
     onFilter: (ResultFilter) -> Unit,
     onPick: (Poi) -> Unit,
+    onRoute: (Poi) -> Unit,
     onClose: () -> Unit,
 ) {
     val filter = phase.filter
+    // The #1 result earns the full-width card only when it is on the traveller's side of the gates.
+    val hero = phase.results.firstOrNull()?.takeIf { it.walkS != null && !it.isViaGate }
     SheetContent(SnSpace.s3) {
         Row(
             Modifier.padding(horizontal = SnSpace.s4),
@@ -244,6 +247,18 @@ fun ResultsContent(
                     style = SnText.headline,
                     color = SnColor.ink,
                 )
+                phase.recovery?.otherZone?.takeIf { it.count > 0 }?.let { other ->
+                    val inside = other.paid == "paid"
+                    SnButton(
+                        (if (inside) Str.showInsideGates(other.count) else Str.showOutsideGates(other.count)).get(lang),
+                        ButtonKind.Soft,
+                        small = true,
+                        onClick = { onFilter(filter.copy(paid = if (inside) PaidFilter.Paid else PaidFilter.Free)) },
+                    )
+                }
+                phase.recovery?.otherFloors?.takeIf { it.count > 0 && filter.thisFloor }?.let { floors ->
+                    SnButton(Str.showOtherFloors(floors.count).get(lang), ButtonKind.Soft, small = true, onClick = { onFilter(filter.copy(thisFloor = false)) })
+                }
                 if (filter.isActive) {
                     SnButton(Str.resetFilters.get(lang), ButtonKind.Soft, small = true, onClick = { onFilter(ResultFilter()) })
                 } else {
@@ -251,6 +266,7 @@ fun ResultsContent(
                 }
             }
         } else {
+            hero?.let { HeroCard(it, floorName(it.levelId), lang, onPick = { onPick(it) }, onRoute = { onRoute(it) }) }
             Column(Modifier.fillMaxWidth()) {
                 phase.results.forEachIndexed { index, poi ->
                     Row(
@@ -258,7 +274,7 @@ fun ResultsContent(
                             .fillMaxWidth()
                             .clickable(role = Role.Button) { onPick(poi) }
                             .minimumInteractiveComponentSize()
-                            .padding(horizontal = SnSpace.s4, vertical = 6.dp),
+                            .padding(start = SnSpace.s4, end = SnSpace.s3, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
                     ) {
@@ -279,7 +295,15 @@ fun ResultsContent(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        poi.walkMinutes?.let { minutes ->
+                            Text(
+                                Str.walkMinutes(minutes).get(lang),
+                                style = SnText.caption.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (poi.isViaGate) SnColor.ink3 else SnColor.ink,
+                            )
+                        }
                         Tag(floorName(poi.levelId), bg = SnColor.ink, fg = SnColor.onAccent)
+                        GoPill(lang) { onRoute(poi) }
                     }
                     if (index + 1 < phase.results.size) {
                         HorizontalDivider(Modifier.padding(start = 28.dp + SnSpace.s3 + SnSpace.s4), thickness = 0.5.dp, color = SnColor.hairline)
@@ -287,6 +311,56 @@ fun ResultsContent(
                 }
             }
         }
+    }
+}
+
+/** Full-width card for the nearest same-zone result: minutes, floor, and a Route button. */
+@Composable
+private fun HeroCard(poi: Poi, floor: String, lang: Lang, onPick: () -> Unit, onRoute: () -> Unit) {
+    Row(
+        Modifier
+            .padding(horizontal = SnSpace.s4)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(SnRadius.md))
+            .background(SnColor.routeSoft)
+            .padding(SnSpace.s3),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+    ) {
+        Row(
+            Modifier.weight(1f).clickable(role = Role.Button, onClick = onPick),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+        ) {
+            StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 34.dp)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(poi.name.get(lang), style = SnText.headline, color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    listOfNotNull(poi.walkMinutes?.let { Str.walkMinutes(it).get(lang) }, floor, Str.sameSideOfGates.get(lang)).joinToString(" · "),
+                    style = SnText.caption,
+                    color = SnColor.ink3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        SnButton(Str.route.get(lang), ButtonKind.Primary, small = true, onClick = onRoute)
+    }
+}
+
+/** Trailing pill on a result row: straight to the route preview, skipping the detail sheet. */
+@Composable
+private fun GoPill(lang: Lang, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .minimumInteractiveComponentSize()
+            .clip(CircleShape)
+            .background(SnColor.route)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(Str.go.get(lang), style = SnText.caption.copy(fontWeight = FontWeight.SemiBold), color = SnColor.onAccent, maxLines = 1)
     }
 }
 

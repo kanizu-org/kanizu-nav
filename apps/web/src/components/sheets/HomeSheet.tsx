@@ -8,6 +8,7 @@ import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
+import { knzRuntime } from '../../wasm/runtime.ts';
 import { Chip } from '../ui/Chip.tsx';
 import { FloorTag } from '../ui/Pill.tsx';
 import { PoiRow } from './PoiRow.tsx';
@@ -24,27 +25,20 @@ export function platformParts(p: Poi, locale: 'ja' | 'en') {
 }
 
 /**
- * Sits right under the search field in `home` mode:
- *   1. the categories, as flat pictogram chips
- *   2. the platforms, by direction, each on its line colour
+ * Sits right under the search field in `home` mode — the ~164 pt peek: My Spots and the
+ * data-driven quick-chips, nothing else, so ~70 % of the map stays visible. Platforms,
+ * "Nearest now" and the full category list live one detent up.
  */
 export function HomeHeader() {
-  const { t, locale } = useT();
+  const { t } = useT();
   const station = useApp((s) => s.station);
   const saved = useApp((s) => s.saved);
-  const selectPoi = useApp((s) => s.selectPoi);
   const openCategory = useApp((s) => s.openCategory);
-  const costOf = useCostOf();
-  const hasPosition = useHasPosition();
   const available = useMemo(() => new Set(station.pois.map((p) => p.category)), [station]);
   const savedCount = useMemo(() => {
     const ids = new Set(station.pois.map((p) => p.id));
     return saved.filter((id) => ids.has(id)).length;
   }, [station, saved]);
-  const platforms = useMemo(() => {
-    const list = station.pois.filter((p) => p.category === 'platform');
-    return list.sort((a, b) => Number(platformParts(a, 'ja').track || 999) - Number(platformParts(b, 'ja').track || 999));
-  }, [station]);
 
   return (
     <div className="pb-1.5">
@@ -78,8 +72,55 @@ export function HomeHeader() {
             ))}
       </div>
 
+    </div>
+  );
+}
+
+const NEAREST: CategoryId[] = ['restroom', 'locker', 'elevator', 'gate', 'food'];
+
+export function HomeBody() {
+  const { t, locale } = useT();
+  const station = useApp((s) => s.station);
+  const saved = useApp((s) => s.saved);
+  const savedNames = useApp((s) => s.savedNames);
+  const blocked = useApp((s) => s.blocked);
+  const selectPoi = useApp((s) => s.selectPoi);
+  const planRoute = useApp((s) => s.planRoute);
+  const openCategory = useApp((s) => s.openCategory);
+  const hereNodeId = useApp((s) => s.hereNodeId);
+  const profile = useApp((s) => s.profile);
+  const sceneVersion = useApp((s) => s.sceneVersion);
+  const costOf = useCostOf();
+  const hasPosition = useHasPosition();
+  const platforms = useMemo(() => {
+    const list = station.pois.filter((p) => p.category === 'platform');
+    return list.sort((a, b) => Number(platformParts(a, 'ja').track || 999) - Number(platformParts(b, 'ja').track || 999));
+  }, [station]);
+
+  // One place per kind from one `search.nearest` call: the same-zone hero while we have a position,
+  // the best-known one when we do not.
+  const picks = useMemo(() => {
+    const kinds = NEAREST.filter((c) => station.pois.some((p) => p.category === c));
+    const res = hasPosition ? knzRuntime.nearest(kinds, locale, hereNodeId, profile) : null;
+    const byId = new Map(station.pois.map((p) => [p.id, p]));
+    return kinds
+      .map((c, i) => {
+        const hero = res?.groups[i]?.hero;
+        if (hero) return byId.get(hero.poi_id);
+        const list = station.pois.filter((p) => p.category === c && Number.isFinite(costOf(p)));
+        return hasPosition ? list.sort((a, b) => costOf(a) - costOf(b))[0] : list.sort((a, b) => b.priority - a.priority)[0];
+      })
+      .filter((p): p is Poi => !!p);
+    // sceneVersion / blocked: outages and package swaps change the answer
+  }, [station, costOf, hasPosition, locale, hereNodeId, profile, sceneVersion, blocked]);
+  const savedPois = saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
+  const elevators = station.elevators;
+  const down = elevators.filter((e) => blocked.includes(e.assetId));
+
+  return (
+    <>
       {platforms.length > 0 && (
-        <div className="sn-chips sn-linecards mt-0.5" role="group" aria-label={t('platforms')} data-sheet-ignore>
+        <div className="sn-chips sn-linecards mt-1" role="group" aria-label={t('platforms')} data-sheet-ignore>
           {platforms.map((p) => {
             const line = station.lines.find((l) => l.id === p.lineId);
             const { direction } = platformParts(p, locale);
@@ -100,42 +141,11 @@ export function HomeHeader() {
           })}
         </div>
       )}
-    </div>
-  );
-}
 
-const NEAREST: CategoryId[] = ['restroom', 'locker', 'elevator', 'gate', 'food'];
-
-export function HomeBody() {
-  const { t, locale } = useT();
-  const station = useApp((s) => s.station);
-  const saved = useApp((s) => s.saved);
-  const savedNames = useApp((s) => s.savedNames);
-  const blocked = useApp((s) => s.blocked);
-  const selectPoi = useApp((s) => s.selectPoi);
-  const openCategory = useApp((s) => s.openCategory);
-  const costOf = useCostOf();
-  const hasPosition = useHasPosition();
-
-  // One place per kind: the nearest while we have a position, the best-known one when we do not.
-  const picks = useMemo(
-    () =>
-      NEAREST.map((c) => {
-        const list = station.pois.filter((p) => p.category === c && Number.isFinite(costOf(p)));
-        return hasPosition ? list.sort((a, b) => costOf(a) - costOf(b))[0] : list.sort((a, b) => b.priority - a.priority)[0];
-      }).filter((p): p is Poi => !!p),
-    [station, costOf, hasPosition],
-  );
-  const savedPois = saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
-  const elevators = station.elevators;
-  const down = elevators.filter((e) => blocked.includes(e.assetId));
-
-  return (
-    <>
       <section className="pt-1">
-        <h2 className="sn-sec__title px-4">{hasPosition ? t('nearby') : t('nearbyNoGps')}</h2>
+        <h2 className="sn-sec__title px-4">{hasPosition ? t('nearestNow') : t('nearbyNoGps')}</h2>
         {picks.map((p) => (
-          <PoiRow key={p.id} poi={p} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} />
+          <PoiRow key={p.id} poi={p} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} onRoute={hasPosition ? (x) => planRoute(x.id) : undefined} />
         ))}
       </section>
 

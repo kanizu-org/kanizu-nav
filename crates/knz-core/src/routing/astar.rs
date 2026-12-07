@@ -18,7 +18,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use super::graph::{arc_flag, Csr, HalfEdge, NodeIdx};
+use super::graph::{arc_flag, Csr, EdgeIdx, HalfEdge, NodeIdx, ZoneIdx, UNPAID_ZONE};
 use super::overlay::{edge_flag, GraphOverlayMask};
 
 /// A search state: `node << 1 | riding`.
@@ -70,11 +70,52 @@ pub struct RouteScratch {
     /// States in the order they were settled.
     settled: Vec<State>,
     pub(crate) zone_allowed: Vec<bool>,
+    /// Un-penalised seconds, metres and outdoor metres along each state's
+    /// best path. The objective `g` may weight outdoor edges ×5 under
+    /// `prefer_indoor` or count metres under `Shortest`; these never do.
+    real_s: Vec<f32>,
+    real_m: Vec<f32>,
+    outdoor_m: Vec<f32>,
+    /// Tiered floods only: gate crossings so far, the zone the traveller is
+    /// in, and the first gate crossed.
+    tier: Vec<u8>,
+    entry_zone: Vec<ZoneIdx>,
+    gate: Vec<EdgeIdx>,
+    /// Tiered floods only: per node, the tier it was first settled in.
+    node_tier: Vec<u8>,
 }
+
+/// Un-penalised travel along a settled state's best path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RealCost {
+    /// Objective value (what the search minimised).
+    pub g: f64,
+    pub seconds: f32,
+    pub metres: f32,
+    pub outdoor_m: f32,
+    /// Fare gates crossed (tiered floods only; `0` otherwise).
+    pub tier: u8,
+    /// First fare gate crossed, or [`NO_GATE`].
+    pub gate: EdgeIdx,
+}
+
+/// No fare gate crossed.
+pub(crate) const NO_GATE: EdgeIdx = u32::MAX;
+const UNSETTLED_TIER: u8 = u8::MAX;
+/// Separates tiers in the heap key: every tier-0 state pops before any tier-1 state.
+const TIER_KEY: f64 = 1e9;
 
 impl RouteScratch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `next`'s real travel = `from`'s plus one arc.
+    #[inline(always)]
+    fn carry_real(&mut self, from: usize, next: usize, arc: &HalfEdge, seconds: f32) {
+        self.real_s[next] = self.real_s[from] + seconds;
+        self.real_m[next] = self.real_m[from] + arc.len_m;
+        self.outdoor_m[next] = self.outdoor_m[from] + if arc.flags & arc_flag::OUTDOOR != 0 { arc.len_m } else { 0.0 };
     }
 
     fn begin(&mut self, node_count: usize) {
@@ -84,6 +125,9 @@ impl RouteScratch {
             self.parent = vec![NO_STATE; states];
             self.parent_arc = vec![0; states];
             self.stamp = vec![0; states];
+            self.real_s = vec![0.0; states];
+            self.real_m = vec![0.0; states];
+            self.outdoor_m = vec![0.0; states];
             self.epoch = 0;
         }
         if self.epoch >= u32::MAX - 3 {
@@ -112,6 +156,22 @@ impl RouteScratch {
     /// Final cost of a settled node in the last search's objective.
     pub(crate) fn cost(&self, node: NodeIdx) -> Option<f64> {
         self.best_state(node).map(|state| self.g[state as usize])
+    }
+
+    /// Un-penalised travel to a settled node: the state the search ranks
+    /// first (fewest gates, then cheapest objective).
+    pub(crate) fn real(&self, node: NodeIdx) -> Option<RealCost> {
+        let closed = self.epoch + 1;
+        let tiered = !self.node_tier.is_empty();
+        [node << 1, node << 1 | RIDING]
+            .into_iter()
+            .filter(|&state| self.stamp[state as usize] == closed)
+            .map(|state| {
+                let i = state as usize;
+                let (tier, gate) = if tiered { (self.tier[i], self.gate[i]) } else { (0, NO_GATE) };
+                RealCost { g: self.g[i], seconds: self.real_s[i], metres: self.real_m[i], outdoor_m: self.outdoor_m[i], tier, gate }
+            })
+            .min_by(|a, b| a.tier.cmp(&b.tier).then(a.g.total_cmp(&b.g)))
     }
 
     /// Settled nodes in settling order. An elevator stop reached both on
@@ -152,11 +212,22 @@ pub(crate) struct SearchSpec {
     pub block_bits: u8,
     /// Heuristic metres → objective units. Zero turns A* into Dijkstra.
     pub h_scale: f64,
+    /// Never cross a fare gate (strict same-zone routing).
+    pub forbid_gates: bool,
 }
 
 /// Whether `arc` may be traversed under `spec` and the mask's current state.
 #[inline(always)]
 pub(crate) fn admits(spec: &SearchSpec, zone_allowed: &[bool], mask_flags: u8, arc: &HalfEdge) -> bool {
+    if spec.forbid_gates && arc.flags & arc_flag::FARE_GATE != 0 {
+        return false;
+    }
+    passable(spec, mask_flags, arc) && zone_allowed[arc.zone as usize]
+}
+
+/// [`admits`] without the zone and gate rules.
+#[inline(always)]
+fn passable(spec: &SearchSpec, mask_flags: u8, arc: &HalfEdge) -> bool {
     if mask_flags & spec.block_bits != 0 {
         return false;
     }
@@ -164,10 +235,129 @@ pub(crate) fn admits(spec: &SearchSpec, zone_allowed: &[bool], mask_flags: u8, a
     if one_way != 0 && (one_way == arc_flag::ONEWAY_CONTRA) != (mask_flags & edge_flag::FLIPPED != 0) {
         return false;
     }
-    if spec.require_step_free && arc.flags & arc_flag::STEP_FREE == 0 {
-        return false;
+    !(spec.require_step_free && arc.flags & arc_flag::STEP_FREE == 0) && arc.width_m >= spec.min_width_m
+}
+
+/// `(objective weight, real seconds)` of crossing `arc`.
+#[inline(always)]
+fn arc_weight(spec: &SearchSpec, mask: &GraphOverlayMask, arc: &HalfEdge, riding: bool) -> (f32, f32) {
+    let seconds = arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize];
+    let mut weight = if spec.time_weighted { seconds } else { arc.len_m };
+    if arc.flags & arc_flag::OUTDOOR != 0 {
+        weight *= spec.outdoor_factor;
     }
-    arc.width_m >= spec.min_width_m && zone_allowed[arc.zone as usize]
+    (weight, seconds)
+}
+
+/// Fare-zone rules of a [`flood_tiers`] search.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TierRules {
+    /// The zone the traveller starts in.
+    pub origin_zone: ZoneIdx,
+    /// The origin zone is the legacy catch-all `"paid"` zone, whose
+    /// disconnected islands may be joined through the unpaid concourse.
+    pub legacy_islands: bool,
+}
+
+/// One-to-all flood that never cuts through a fare zone.
+///
+/// Settles nodes lexicographically by `(gates crossed, cost)`, each node at
+/// most once across tiers, so it costs one Dijkstra (`O(V log V)`):
+///
+/// - **Tier 0** stays in `origin_zone` and crosses no gate.
+/// - **Tier 1** continues from the tier-0 gate frontier through exactly one
+///   fare gate and then stays in the zone behind it.
+/// - **Tier 2** exists only for `legacy_islands`: from the unpaid concourse
+///   reached in tier 1, back through a gate into another island of the
+///   origin zone. `unpaid → paid → unpaid` is never possible.
+///
+/// The gate's own `zone` is ignored; every other arc must lie in the zone
+/// the traveller is in.
+pub(crate) fn flood_tiers(
+    csr: &Csr,
+    node_zone: &[ZoneIdx],
+    mask: &GraphOverlayMask,
+    spec: &SearchSpec,
+    rules: TierRules,
+    scratch: &mut RouteScratch,
+    start: NodeIdx,
+) {
+    let states = node_zone.len() * 2;
+    scratch.begin(node_zone.len());
+    if scratch.tier.len() != states {
+        scratch.tier = vec![0; states];
+        scratch.entry_zone = vec![0; states];
+        scratch.gate = vec![NO_GATE; states];
+    }
+    scratch.node_tier.clear();
+    scratch.node_tier.resize(node_zone.len(), UNSETTLED_TIER);
+    let (open, closed) = (scratch.epoch, scratch.epoch + 1);
+
+    let origin = (start << 1) as usize;
+    scratch.g[origin] = 0.0;
+    scratch.parent[origin] = NO_STATE;
+    scratch.stamp[origin] = open;
+    scratch.real_s[origin] = 0.0;
+    scratch.real_m[origin] = 0.0;
+    scratch.outdoor_m[origin] = 0.0;
+    scratch.tier[origin] = 0;
+    scratch.entry_zone[origin] = rules.origin_zone;
+    scratch.gate[origin] = NO_GATE;
+    scratch.heap.push(Open { key: 0.0, state: origin as State });
+
+    let ride_bit = if spec.time_weighted { arc_flag::RIDE } else { 0 };
+    while let Some(Open { state, .. }) = scratch.heap.pop() {
+        let at = state as usize;
+        if scratch.stamp[at] == closed {
+            continue;
+        }
+        let (node, riding) = (state >> 1, state & RIDING != 0);
+        let tier = scratch.tier[at];
+        let first = &mut scratch.node_tier[node as usize];
+        if *first < tier {
+            // Already reached crossing fewer gates. The state stays open and
+            // never counts as settled.
+            continue;
+        }
+        *first = tier;
+        scratch.stamp[at] = closed;
+        scratch.settled.push(state);
+        let (g_here, zone) = (scratch.g[at], scratch.entry_zone[at]);
+        for arc in csr.out(node) {
+            if !passable(spec, mask.edge_flags[arc.edge as usize], arc) {
+                continue;
+            }
+            let (next_tier, next_zone, gate) = if arc.flags & arc_flag::FARE_GATE != 0 {
+                let beyond = node_zone[arc.node as usize];
+                match tier {
+                    0 => (1, beyond, arc.edge),
+                    1 if rules.legacy_islands && zone == UNPAID_ZONE && beyond == rules.origin_zone => (2, beyond, scratch.gate[at]),
+                    _ => continue,
+                }
+            } else if arc.zone == zone {
+                (tier, zone, scratch.gate[at])
+            } else {
+                continue;
+            };
+            let next = (arc.node << 1 | State::from(arc.flags & ride_bit != 0)) as usize;
+            if scratch.stamp[next] == closed || scratch.node_tier[arc.node as usize] < next_tier {
+                continue;
+            }
+            let (weight, seconds) = arc_weight(spec, mask, arc, riding);
+            let g_next = g_here + f64::from(weight);
+            let better = scratch.stamp[next] != open || (next_tier, g_next) < (scratch.tier[next], scratch.g[next]);
+            if better {
+                scratch.stamp[next] = open;
+                scratch.g[next] = g_next;
+                scratch.parent[next] = state;
+                scratch.tier[next] = next_tier;
+                scratch.entry_zone[next] = next_zone;
+                scratch.gate[next] = gate;
+                scratch.carry_real(at, next, arc, seconds);
+                scratch.heap.push(Open { key: g_next + f64::from(next_tier) * TIER_KEY, state: next as State });
+            }
+        }
+    }
 }
 
 /// Runs the search from `start`. Returns whether `goal` was settled; with no
@@ -202,6 +392,10 @@ pub(crate) fn search(
     scratch.g[origin as usize] = 0.0;
     scratch.parent[origin as usize] = NO_STATE;
     scratch.stamp[origin as usize] = open;
+    scratch.real_s[origin as usize] = 0.0;
+    scratch.real_m[origin as usize] = 0.0;
+    scratch.outdoor_m[origin as usize] = 0.0;
+    scratch.node_tier.clear();
     scratch.heap.push(Open { key: heuristic(start), state: origin });
 
     // Metres do not depend on how an arc was reached: one state per node.
@@ -225,16 +419,14 @@ pub(crate) fn search(
             if scratch.stamp[next] == closed || !admits(spec, &zone_allowed, mask.edge_flags[arc.edge as usize], arc) {
                 continue;
             }
-            let mut weight = if spec.time_weighted { arc.seconds(riding) * mask.edge_multiplier[arc.edge as usize] } else { arc.len_m };
-            if arc.flags & arc_flag::OUTDOOR != 0 {
-                weight *= spec.outdoor_factor;
-            }
+            let (weight, seconds) = arc_weight(spec, mask, arc, riding);
             let g_next = g_here + f64::from(weight);
             if scratch.stamp[next] != open || g_next < scratch.g[next] {
                 scratch.stamp[next] = open;
                 scratch.g[next] = g_next;
                 scratch.parent[next] = state;
                 scratch.parent_arc[next] = first_arc + i as u32;
+                scratch.carry_real(state as usize, next, arc, seconds);
                 scratch.heap.push(Open { key: g_next + heuristic(arc.node), state: next as State });
             }
         }

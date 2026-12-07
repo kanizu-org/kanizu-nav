@@ -257,6 +257,37 @@ fn locations_search_and_tracking() {
     assert_eq!(ids(&h.ok("search.query", json!({ "paid": "paid" }))), ["poi-platform-1", "poi-gate"]);
     assert_eq!(ids(&h.ok("search.query", json!({ "paid": true }))), ["poi-platform-1", "poi-gate"]);
     assert!(!ids(&h.ok("search.query", json!({ "paid": "free" }))).contains(&"poi-platform-1".to_owned()));
+
+    // Walking time: rows carry the route preview's seconds and the zone relation.
+    let from = json!({ "node_id": 100 });
+    let ranked = h.ok("search.query", json!({ "category": "restroom", "rank_by_walking": { "from": from, "profile": "fastest" } }));
+    for hit in ranked["hits"].as_array().unwrap().iter().filter(|hit| hit["zone_relation"] == "same_zone") {
+        let plan = h.ok("route.plan", json!({ "from": from, "to": { "poi_id": hit["poi_id"] }, "profile": "fastest", "now_unix_ms": 0, "guidance": false }));
+        assert!((plan["duration_s"].as_f64().unwrap() - hit["walk_s"].as_f64().unwrap()).abs() <= 1.0, "{hit}");
+        assert_eq!(hit["gate_crossings"], 0);
+    }
+
+    // Completion: categories above places.
+    let complete = h.ok("search.complete", json!({ "text": "トイレ" }));
+    assert_eq!(complete["completions"][0]["id"], "restroom");
+    assert!(!complete["places"].as_array().unwrap().is_empty());
+
+    // Nearest: one group per category, a same-zone hero, and recovery that keeps step-free.
+    let nearest = h.ok("search.nearest", json!({ "categories": ["restroom", "locker"], "rank_by_walking": { "from": from } }));
+    assert_eq!(nearest["position_known"], true);
+    let groups = nearest["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["hero"]["zone_relation"], "same_zone");
+    assert!(groups[0]["hits"].as_array().unwrap().len() as u64 <= groups[0]["count"].as_u64().unwrap());
+    assert_eq!(h.ok("search.nearest", json!({ "categories": ["restroom"] }))["position_known"], false);
+    assert_eq!(h.err("search.nearest", json!({ "categories": ["teleporter"] })), "unknown_category");
+    let dead_end = h.ok("search.query", json!({ "category": "restroom", "accessible_only": true, "paid": "paid" }));
+    if ids(&dead_end).is_empty() {
+        let other = &dead_end["recovery"]["other_zone"];
+        assert_eq!(other["paid"], "free");
+        let outside = h.ok("search.query", json!({ "category": "restroom", "accessible_only": true, "paid": "free" }));
+        assert_eq!(other["count"].as_u64(), Some(ids(&outside).len() as u64), "recovery keeps accessible_only");
+    }
 }
 
 #[test]
