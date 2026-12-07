@@ -143,13 +143,37 @@ struct StationScreen: View {
                         .accessibilityIdentifier("map.diagnostics")
                 }
                 Spacer(minLength: 0)
-                if let toast = state.toast {
-                    HStack {
-                        Spacer(minLength: 0)
-                        ToastPill(toast: toast, lang: lang) { controller?.consumeToast(toast.id) }
-                        Spacer(minLength: 0)
+                // Toast and PiP share one bottom-aligned layer: each keeps its own clearance, so a toast
+                // never shifts the PiP (or the GPU rect it reports).
+                ZStack(alignment: .bottom) {
+                    if pickOnMap == nil {
+                        HStack {
+                            CutawayPipOverlay(
+                                transition: navigation?.nav?.transition,
+                                pipReady: store.mapHost.frames.pipReady,
+                                lang: lang,
+                                onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) },
+                                onSetPip: { frame, radius, expanded, trIndex in
+                                    store.mapHost.setPip(
+                                        windowRect: frame,
+                                        cornerRadiusPt: radius,
+                                        expanded: expanded,
+                                        transitionIndex: trIndex
+                                    )
+                                }
+                            )
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.bottom, max(store.mapHost.frames.bottomInsetPt, 0) + SnSpace.s2)
                     }
-                    .padding(.bottom, pickOnMap == nil ? 176 : SnSpace.s6)
+                    if let toast = state.toast {
+                        HStack {
+                            Spacer(minLength: 0)
+                            ToastPill(toast: toast, lang: lang) { controller?.consumeToast(toast.id) }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.bottom, pickOnMap == nil ? 176 : SnSpace.s6)
+                    }
                 }
             }
             .padding(.horizontal, SnSpace.s3)

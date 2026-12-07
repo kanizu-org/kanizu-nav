@@ -253,7 +253,7 @@ wasm-pack build crates/knz-ffi --release --target web --out-dir web/pkg-webgl2 -
   `AbortSignal` abandons an open: what it made is freed, which cancels its
   attach.
 - **The C ABI's frame loop and JSON.** `renderFrame(dt)` writes a
-  `KnzFrameOut` (72 bytes) and the `KnzLabelAnchor` records (20 bytes each),
+  `KnzFrameOut` (96 bytes) and the `KnzLabelAnchor` records (20 bytes each),
   in their C layout, to buffers in wasm memory at `framePtr()` and
   `labelsPtr()`; JavaScript reads them through `DataView`s over
   `knzMemory().buffer`, made again whenever that buffer is a new object

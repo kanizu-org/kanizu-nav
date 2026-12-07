@@ -54,6 +54,11 @@ declare module '*knz-web.js' {
     readonly SAVED_SPOT: 4;
   };
   export const ABI_VERSION: number;
+  export const PIP_ACTIVE: number;
+  export const PIP_READY: number;
+  export const PIP_ELEVATOR: number;
+  export const PIP_CACHED_HIT: number;
+  export const PIP_NONE: number;
 
   export type WasmBackend = 'webgpu' | 'webgl2';
   export const BACKENDS: readonly WasmBackend[];
@@ -260,6 +265,8 @@ declare module '*knz-web.js' {
     floors3dMask: number;
     floorsPlanMask: number;
     loadI: number;
+    pipFlags: number;
+    pipTransitionIndex: number;
   }
 
   export class FrameReader {

@@ -101,11 +101,12 @@ console.log(`\nRust Wasm Core + Web Verification (${(archive.byteLength / 1024).
 const webgpuGlue = await loadNodeWasm('webgpu');
 const webgl2Glue = await loadNodeWasm('webgl2');
 
-await check('1. split wasm modules compile one backend each & ABI >= v2', () => {
+await check('1. split wasm modules compile one backend each & ABI v5', () => {
   assert.equal(webgpuGlue.knzAbiVersion(), webgl2Glue.knzAbiVersion());
-  assert.ok(
-    webgpuGlue.knzAbiVersion() >= 2,
-    `expected ABI >= 2, got ${webgpuGlue.knzAbiVersion()}`,
+  assert.equal(
+    webgpuGlue.knzAbiVersion(),
+    5,
+    `expected ABI 5, got ${webgpuGlue.knzAbiVersion()}`,
   );
   assert.deepEqual(webgpuGlue.KnzMap.compiledBackends(), ['webgpu']);
   assert.deepEqual(webgl2Glue.KnzMap.compiledBackends(), ['webgl2']);
@@ -714,6 +715,44 @@ await check('15. place-content sidecar joins by exact poi_id through KnzSession'
   assert.equal(callSession<RustRouteOutcome>('route.plan', { from: { node_id: station.hereNodeId }, to: { poi_id: 'poi-cafe' }, profile: 'fastest', now_unix_ms: 0, guidance: false }).outcome, 'route');
   callSession('content.clear_sidecar');
   assert.equal(callSession<ContentSummary>('content.summary', {}).loaded, false);
+});
+
+await check('16. ABI v5 map.set_pip & FrameReader pipFlags/pipTransitionIndex', () => {
+  const stepFree = callSession<{ outcome: string }>('route.plan', {
+    from: { poi_id: 'poi-entrance-sw' },
+    to: { poi_id: 'poi-platform-3' },
+    profile: 'step_free',
+    now_unix_ms: 1800000000000,
+  });
+  assert.equal(stepFree.outcome, 'route');
+  const map = webgpuGlue.KnzMap.withSession(pkg, session);
+  const reader = new FrameReader(webgpuGlue.knzMemory(), map);
+  map.setViewport(780, 1688, 2, 64, 68, 180, 0);
+  const enabled = JSON.parse(
+    map.call('map.set_pip', JSON.stringify({
+      enabled: true,
+      rect_pt: [12, 420, 160, 532],
+      corner_radius_pt: 14,
+      expanded: false,
+      transition_index: 0,
+    })),
+  ) as { active: boolean; kind?: string; stops?: unknown[]; transition_index?: number };
+  assert.equal(enabled.active, true);
+  assert.equal(enabled.kind, 'elevator');
+  assert.equal(enabled.transition_index, 0);
+  assert.ok(Array.isArray(enabled.stops) && enabled.stops.length >= 2);
+  map.renderFrame(1 / 60);
+  const f1 = reader.frameOut();
+  assert.equal((f1.pipFlags & 0x01) !== 0, true, 'KNZ_PIP_ACTIVE should be set');
+  assert.equal((f1.pipFlags & 0x04) !== 0, true, 'KNZ_PIP_ELEVATOR should be set');
+  assert.equal(f1.pipTransitionIndex, 0);
+  const disabled = JSON.parse(map.call('map.set_pip', JSON.stringify({ enabled: false }))) as { active: boolean };
+  assert.equal(disabled.active, false);
+  map.renderFrame(1 / 60);
+  const f2 = reader.frameOut();
+  assert.equal(f2.pipFlags, 0);
+  assert.equal(f2.pipTransitionIndex, 0xffffffff);
+  map.free();
 });
 
 session.free();

@@ -26,6 +26,18 @@ opt-level = 3
 [profile.release.package.knz-nav]
 opt-level = "z"
 
+# FFI glue, scene orchestration, and render-pass dispatch spend < 0.2 ms/frame
+# while dominating linked native & Wasm code size: optimise for size like
+# knz-nav, wgpu, and naga above.
+[profile.release.package.knz-ffi]
+opt-level = "z"
+
+[profile.release.package.knz-render]
+opt-level = "z"
+
+[profile.release.package.knz-scene]
+opt-level = "z"
+
 # Full verification hashes every byte of the archive. Compiling the
 # compression function for speed makes it about three times faster and
 # costs about 4 kB of the size budget.

@@ -40,6 +40,10 @@ struct Globals {
     halo: vec4<f32>,
     // rgb = accuracy halo tint, w = its opacity.
     halo_tint: vec4<f32>,
+    // xyz = camera-side cutback normal [nx, 0, nz], w = cut_y_min (> 1e5 disables) for `fs_lit_pip`.
+    pip_cut_plane: vec4<f32>,
+    // xyz = cutback plane origin in world space, w = section-cut edge highlight width in metres.
+    pip_cut_origin: vec4<f32>,
 };
 
 struct Draw {
@@ -290,6 +294,25 @@ fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
 fn fs_lit_clip(in: Varyings) -> @location(0) vec4<f32> {
     if (in.world_pos.y > globals.params.w) {
         discard;
+    }
+    return shade_fragment(in);
+}
+
+// Dedicated cutaway PiP fragment shader: cuts back camera-side overhanging upper slabs
+// and walls above `globals.pip_cut_plane.w` while keeping `fs_lit` 100% discard-free
+// for TBDR Early-Z HSR on the main pass.
+@fragment
+fn fs_lit_pip(in: Varyings) -> @location(0) vec4<f32> {
+    if (in.world_pos.y >= globals.pip_cut_plane.w) {
+        let d = dot(in.world_pos.xz - globals.pip_cut_origin.xz, globals.pip_cut_plane.xz);
+        if (d > 0.0) {
+            discard;
+        }
+        let base = shade_fragment(in);
+        let edge_w = max(globals.pip_cut_origin.w, 0.001);
+        let edge = 1.0 - smoothstep(0.0, edge_w, -d);
+        let rim = mix(vec3<f32>(0.88, 0.90, 0.93), vec3<f32>(0.36, 0.42, 0.48), globals.pin_destination.w);
+        return vec4<f32>(mix(base.rgb, display(rim), edge * 0.45), base.a);
     }
     return shade_fragment(in);
 }

@@ -1301,3 +1301,86 @@ struct RouteAnchor: Decodable, Equatable {
         connector = try c.decodeIfPresent(String.self, forKey: .connector)
     }
 }
+
+/// One served or pass-through floor in a `map.set_pip` response (PR-F19).
+struct PipStop: Decodable, Equatable {
+    var levelId: String
+    var shortName: String
+    /// The storey's IMDF ordinal.
+    var ordinal: Int
+    var isStop: Bool
+    /// Compass bearing of the cab door used at this stop, when authored.
+    var doorBearingDeg: Double?
+
+    enum CodingKeys: String, CodingKey { case levelId, shortName, ordinal, isStop, doorBearingDeg }
+
+    init(levelId: String = "", shortName: String = "", ordinal: Int = 0, isStop: Bool = true, doorBearingDeg: Double? = nil) {
+        self.levelId = levelId
+        self.shortName = shortName
+        self.ordinal = ordinal
+        self.isStop = isStop
+        self.doorBearingDeg = doorBearingDeg
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        levelId = try c.value(.levelId, or: "")
+        shortName = try c.value(.shortName, or: "")
+        ordinal = try c.value(.ordinal, or: 0)
+        isStop = try c.value(.isStop, or: true)
+        doorBearingDeg = try c.decodeIfPresent(Double.self, forKey: .doorBearingDeg)
+    }
+}
+
+/// Result of `map.set_pip` (PR-F19).
+struct PipResponse: Decodable, Equatable {
+    var active: Bool
+    var ready: Bool
+    var kind: String?
+    var transitionIndex: Int?
+    /// IMDF level ids the transition leaves and reaches.
+    var fromLevel: String?
+    var toLevel: String?
+    var stops: [PipStop]
+    var boardDoorDeg: Double?
+    var exitDoorDeg: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case active, ready, kind, transitionIndex, fromLevel, toLevel, stops, boardDoorDeg, exitDoorDeg
+    }
+
+    init(
+        active: Bool = false,
+        ready: Bool = false,
+        kind: String? = nil,
+        transitionIndex: Int? = nil,
+        fromLevel: String? = nil,
+        toLevel: String? = nil,
+        stops: [PipStop] = [],
+        boardDoorDeg: Double? = nil,
+        exitDoorDeg: Double? = nil
+    ) {
+        self.active = active
+        self.ready = ready
+        self.kind = kind
+        self.transitionIndex = transitionIndex
+        self.fromLevel = fromLevel
+        self.toLevel = toLevel
+        self.stops = stops
+        self.boardDoorDeg = boardDoorDeg
+        self.exitDoorDeg = exitDoorDeg
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.value(.active, or: false)
+        ready = try c.value(.ready, or: false)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        transitionIndex = try c.decodeIfPresent(Int.self, forKey: .transitionIndex)
+        fromLevel = try c.decodeIfPresent(String.self, forKey: .fromLevel)
+        toLevel = try c.decodeIfPresent(String.self, forKey: .toLevel)
+        stops = try c.value(.stops, or: [])
+        boardDoorDeg = try c.decodeIfPresent(Double.self, forKey: .boardDoorDeg)
+        exitDoorDeg = try c.decodeIfPresent(Double.self, forKey: .exitDoorDeg)
+    }
+}

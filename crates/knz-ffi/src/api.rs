@@ -736,7 +736,7 @@ pub(crate) fn progress_json(nav: &NavSession, guided: &GuidedRoute, tracker: &mu
 /// the active guidance and its progress tracker, and the positioning engine.
 pub struct Session {
     nav: NavSession,
-    guided: Option<GuidedRoute>,
+    guided: Option<Arc<GuidedRoute>>,
     /// The route `guided` was built from: what a map draws. Set and cleared with it.
     route: Option<Arc<Route>>,
     /// Constraints and labels of the active guided route, for mid-trip reroutes.
@@ -805,6 +805,7 @@ impl Session {
             revision: 0,
             fence,
             route: self.route.clone(),
+            guided: self.guided.clone(),
             route_progress_m,
             estimate: self.position.as_ref().and_then(PositionEngine::estimate).map(BridgeEstimate::from),
             nav: self.trip.as_ref().map(Trip::nav_view),
@@ -902,7 +903,7 @@ impl Session {
                         self.trip = None;
                     }
                 }
-                self.guided = Some(guided);
+                self.guided = Some(Arc::new(guided));
                 // Kept, not consumed: the map draws the ribbon from the route itself.
                 self.route = Some(Arc::new(route));
                 self.tracker.reset();
@@ -1317,7 +1318,7 @@ impl Session {
                 match decision {
                     RerouteDecision::AppliedSilent => {
                         self.route = Some(Arc::new(candidate_route));
-                        self.guided = Some(candidate_guided);
+                        self.guided = Some(Arc::new(candidate_guided));
                         self.tracker.reset();
                         self.pending_reroute = None;
                     }
@@ -1386,7 +1387,7 @@ impl Session {
                 }
                 let guidance = to_value(&new_guided);
                 self.route = Some(Arc::new(new_route));
-                self.guided = Some(new_guided);
+                self.guided = Some(Arc::new(new_guided));
                 self.tracker.reset();
                 self.pending_reroute = None;
                 let mut out = self.nav_ok();
@@ -1418,7 +1419,8 @@ impl Session {
         match method {
             "nav.start" => {
                 let call: NavOptionsCall = parse_or_default(payload)?;
-                let guided = self.guided.clone().ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to start navigation on"))?;
+                let guided =
+                    self.guided.as_deref().cloned().ok_or_else(|| ApiError::new("no_active_route", "there is no active guidance to start navigation on"))?;
                 let meta = self.route_meta.as_ref();
                 let options = TripOptions {
                     mode: call.mode.unwrap_or_default(),
@@ -1477,7 +1479,7 @@ impl Session {
                     }
                     let guidance = to_value(&new_guided);
                     self.route = Some(new_route);
-                    self.guided = Some(new_guided);
+                    self.guided = Some(Arc::new(new_guided));
                     self.tracker.reset();
                     let mut out = self.nav_ok();
                     out["guidance"] = guidance;
@@ -1665,7 +1667,7 @@ impl Session {
                 let seq = self.position_seq;
                 let engine = self.position.get_or_insert_with(|| PositionEngine::new(self.nav.package().clone(), EngineConfig::default()).with_seq(seq));
                 let prev_seq = engine.estimate().map(|e| e.seq);
-                let guidance = self.guided.as_ref().map(|route| crate::position::Guidance { route, tracker: &mut self.tracker });
+                let guidance = self.guided.as_deref().map(|route| crate::position::Guidance { route, tracker: &mut self.tracker });
                 let mut out = crate::position::call(engine, &self.nav, guidance, method, payload)?;
                 let fresh = engine.estimate().filter(|e| prev_seq.is_none_or(|prev| e.seq > prev)).cloned();
                 if let Some(est) = fresh {
@@ -1713,7 +1715,7 @@ mod nav_tests {
 
     #[test]
     fn nav_methods_round_trip_and_publish_copy_nav_view() {
-        assert_eq!(ABI_VERSION, 4, "PR-F15 bumps ABI to v4");
+        assert_eq!(ABI_VERSION, 5, "PR-F19 bumps ABI to v5");
         let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
         let mut session = Session::new(&package);
         let bridge = session.bridge();

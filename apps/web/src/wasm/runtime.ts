@@ -17,6 +17,11 @@ import {
   MARKER,
   openMapWithFallback,
   PACING,
+  PIP_ACTIVE,
+  PIP_CACHED_HIT,
+  PIP_ELEVATOR,
+  PIP_NONE,
+  PIP_READY,
   SIDE,
   SURFACE,
   type FrameOut,
@@ -42,6 +47,11 @@ export {
   LABEL_SIDE_SHIFT,
   LABEL_TIER_MASK,
   MARKER,
+  PIP_ACTIVE,
+  PIP_CACHED_HIT,
+  PIP_ELEVATOR,
+  PIP_NONE,
+  PIP_READY,
   SIDE,
 };
 
@@ -99,6 +109,8 @@ import {
   type RustNavMode,
   type RustNavResponse,
   type RustPickHit,
+  type RustPipParams,
+  type RustPipResponse,
   type RustPositionResponse,
   type RustRouteOutcome,
   type RustSearchResponse,
@@ -220,6 +232,8 @@ class KnzWebRuntime {
   private padding: Padding = { top: 64, right: 68, bottom: 180, left: 0 };
   private lastViewportKey = '';
   private lastObstaclesKey = '';
+  private lastPipKey = '';
+  private lastPipResponse: RustPipResponse | null = null;
   private lastResultSetKey = '';
   private lastMarkersKey = '';
   private reducedMotion = false;
@@ -278,6 +292,10 @@ class KnzWebRuntime {
 
   public getRouteEpoch(): number {
     return this.routeEpoch;
+  }
+
+  public getCanvasContainer(): HTMLDivElement | null {
+    return this.container;
   }
 
   public setBearingListener(fn: BearingListener | null): void {
@@ -380,6 +398,25 @@ class KnzWebRuntime {
     if (key === this.lastObstaclesKey) return;
     this.lastObstaclesKey = key;
     this.mapCall('map.set_obstacles', { rects: clamped });
+  }
+
+  public setPip(params: RustPipParams): RustPipResponse | null {
+    if (!this.map) return null;
+    const payload: Record<string, unknown> = params.enabled && params.rect_pt
+      ? {
+          enabled: true,
+          rect_pt: params.rect_pt.map((v) => Math.round(v * 10) / 10),
+          corner_radius_pt: Math.round((params.corner_radius_pt ?? 14) * 10) / 10,
+          expanded: Boolean(params.expanded),
+          ...(typeof params.transition_index === 'number' ? { transition_index: params.transition_index } : {}),
+        }
+      : { enabled: false };
+    const key = JSON.stringify(payload);
+    if (key === this.lastPipKey) return this.lastPipResponse;
+    this.lastPipKey = key;
+    this.lastPipResponse = this.mapCall<RustPipResponse>('map.set_pip', payload);
+    this.wake();
+    return this.lastPipResponse;
   }
 
   public setReducedMotion(reduced: boolean): void {
@@ -575,6 +612,8 @@ class KnzWebRuntime {
       this.currentBlob = blob;
       this.lastViewportKey = '';
       this.lastObstaclesKey = '';
+      this.lastPipKey = '';
+      this.lastPipResponse = null;
       this.lastResultSetKey = '';
       this.lastMarkersKey = '';
 
@@ -708,6 +747,9 @@ class KnzWebRuntime {
     this.loadNoProgressTicks = 0;
     this.lastFrameOut = null;
     this.lastLabelCount = 0;
+    this.lastObstaclesKey = '';
+    this.lastPipKey = '';
+    this.lastPipResponse = null;
     this.lastResultSetKey = '';
     this.lastMarkersKey = '';
   }

@@ -3446,3 +3446,182 @@ button.sn-step:active { background: var(--sn-color-fill); }
   background: var(--sn-color-brand);
   transform: scale(1.25);
 }
+
+/* ── Live 3D Cutaway PiP overlay (PR-F19) ─────────────────────────────── */
+.sn-pip-anchor {
+  position: absolute;
+  z-index: var(--sn-z-chrome);
+  pointer-events: none;
+}
+.sn-pip-anchor > * {
+  pointer-events: auto;
+}
+.sn-pip-anchor--wide {
+  left: 408px;
+  bottom: 16px;
+}
+.sn-pip-anchor--wide-collapsed {
+  left: 16px;
+  bottom: 16px;
+}
+/* phone: heads the `.sn-ride__left` stack, so it rides the sheet and stays clear of the controls */
+.sn-pip-anchor--narrow {
+  position: relative;
+  z-index: auto;
+}
+.sn-pip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  border-radius: 14px;
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  box-sizing: border-box;
+}
+.sn-pip--collapsed {
+  width: 148px;
+  height: 112px;
+}
+.sn-pip--expanded {
+  width: 260px;
+  height: 200px;
+}
+.sn-pip--live {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+.sn-pip--fallback {
+  border: 1px solid var(--sn-color-hairline);
+}
+.sn-pip__fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px;
+  color: var(--sn-color-route);
+}
+.sn-pip__fallback-label {
+  font: var(--sn-text-caption);
+  color: var(--sn-color-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.sn-pip__topbar {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 5px 6px;
+}
+.sn-pip__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(21, 24, 28, 0.72);
+  color: #ffffff;
+  font: var(--sn-text-micro);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sn-pip__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border-radius: 999px;
+  background: rgba(21, 24, 28, 0.65);
+  color: #ffffff;
+  cursor: pointer;
+}
+.sn-pip__elevator {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  background: rgba(21, 24, 28, 0.74);
+}
+.sn-pip__stops {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+.sn-pip__stop {
+  padding: 1px 4px;
+  border-radius: 4px;
+  font: var(--sn-text-micro);
+  color: rgba(255, 255, 255, 0.9);
+  white-space: nowrap;
+}
+.sn-pip__stop--board {
+  background: rgba(255, 255, 255, 0.28);
+}
+.sn-pip__stop--exit {
+  background: var(--sn-color-route);
+  color: #ffffff;
+}
+.sn-pip__stop--observed {
+  background: var(--sn-color-warn);
+  color: #ffffff;
+}
+.sn-pip__stop--pass {
+  color: rgba(255, 255, 255, 0.45);
+}
+.sn-pip__door {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.sn-pip__door-svg {
+  display: block;
+  flex: none;
+}
+.sn-pip__door-label {
+  font: var(--sn-text-micro);
+  color: #ffffff;
+  white-space: nowrap;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sn-pip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--sn-color-hairline);
+  color: var(--sn-color-route);
+  cursor: pointer;
+}
+.sn-pip-pill__label {
+  font: var(--sn-text-caption);
+  color: var(--sn-color-ink);
+  white-space: nowrap;
+}
+.sn-pip-pill__arrow {
+  font: var(--sn-text-caption);
+  color: var(--sn-color-route);
+}

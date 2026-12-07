@@ -39,6 +39,17 @@ pub const KNZ_LOAD_STAGE_2_3D_MESHES: u8 = 2;
 /// Stage 3: all 2D plans and 3D floors resident.
 pub const KNZ_LOAD_STAGE_3_COMPLETE: u8 = 3;
 
+/// [`KnzFrameOut::pip_flags`] (ABI 5): PiP enabled with an active vertical transition.
+pub const KNZ_PIP_ACTIVE: u32 = 1 << 0;
+/// All required storeys and circulation meshes are GPU-resident for live 3D PiP.
+pub const KNZ_PIP_READY: u32 = 1 << 1;
+/// Active PiP transition is an elevator.
+pub const KNZ_PIP_ELEVATOR: u32 = 1 << 2;
+/// Offscreen PiP Pass 1 was skipped this frame and the cached resolve texture was reused.
+pub const KNZ_PIP_CACHED_HIT: u32 = 1 << 3;
+/// [`KnzFrameOut::pip_transition_index`] when no transition is active.
+pub const KNZ_PIP_NONE: u32 = u32::MAX;
+
 /// [`KnzLabelAnchor::flags`]: the POI last selected by `map.pick` or `map.focus_poi`.
 pub const KNZ_LABEL_SELECTED: u8 = 1 << 0;
 /// A storey's name tag rather than a POI.
@@ -135,7 +146,7 @@ pub struct KnzPositionAnchor {
 }
 
 /// What one frame did and found: `knz_map_render_frame`, `KnzMap.renderFrame`.
-/// Exactly 88 bytes (ABI 4).
+/// Exactly 96 bytes (ABI 5).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnzFrameOut {
@@ -171,12 +182,16 @@ pub struct KnzFrameOut {
     pub floors_plan_mask: u32,
     /// `0.0..=1.0` progressive 3D load ease for `active_floor` (ABI 4).
     pub load_i: f32,
+    /// `KNZ_PIP_*` live 3D cutaway PiP flags (ABI 5).
+    pub pip_flags: u32,
+    /// Active PiP transition index into `GuidedRoute::transitions`, or [`KNZ_PIP_NONE`] (ABI 5).
+    pub pip_transition_index: u32,
 }
 
 const _: () = {
     assert!(size_of::<KnzLabelAnchor>() == 20);
     assert!(size_of::<KnzPositionAnchor>() == 40);
-    assert!(size_of::<KnzFrameOut>() == 88);
+    assert!(size_of::<KnzFrameOut>() == 96);
 };
 
 impl KnzLabelAnchor {
@@ -225,10 +240,17 @@ impl KnzFrameOut {
         floors_3d_mask: 0,
         floors_plan_mask: 0,
         load_i: 0.0,
+        pip_flags: 0,
+        pip_transition_index: KNZ_PIP_NONE,
     };
 
     pub fn new(frame: &Frame, visible_labels: u32, labels_total: u32) -> Self {
         let narrow = |v: usize| u8::try_from(v).unwrap_or(u8::MAX);
+        let pip_bit = |on: bool, flag: u32| if on { flag } else { 0 };
+        let pip_flags = pip_bit(frame.pip_active, KNZ_PIP_ACTIVE)
+            | pip_bit(frame.pip_ready, KNZ_PIP_READY)
+            | pip_bit(frame.pip_elevator, KNZ_PIP_ELEVATOR)
+            | pip_bit(frame.pip_cached_hit, KNZ_PIP_CACHED_HIT);
         let mut out = Self {
             struct_size: size_of::<Self>() as u32,
             pacing: frame.pacing as u8,
@@ -253,6 +275,8 @@ impl KnzFrameOut {
             floors_3d_mask: frame.floors_3d_mask,
             floors_plan_mask: frame.floors_plan_mask,
             load_i: frame.load_i,
+            pip_flags,
+            pip_transition_index: frame.pip_transition_index,
             ..Self::ZERO
         };
         out.position.struct_size = size_of::<KnzPositionAnchor>() as u32;

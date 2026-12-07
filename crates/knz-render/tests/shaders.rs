@@ -37,9 +37,10 @@ fn every_entry_point_translates_to_glsl_es_300() {
             translated += 1;
         }
     }
-    // vs_mesh, vs_prop, fs_lit, fs_lit_clip, fs_depth_only; route ×4; the accuracy halo's two;
-    // the plan's two vertex stages and two fragment stages (`fs_plan`, `fs_plan_depth_only`).
-    assert_eq!(translated, 15);
+    // vs_mesh, vs_prop, fs_lit, fs_lit_clip, fs_lit_pip, fs_depth_only; route ×4; the accuracy halo's two;
+    // the plan's two vertex stages and two fragment stages (`fs_plan`, `fs_plan_depth_only`);
+    // and the PiP composite quad's vertex + fragment stages (`vs_pip_quad`, `fs_pip_quad`).
+    assert_eq!(translated, 18);
 }
 
 #[test]
@@ -56,8 +57,10 @@ fn fs_lit_stays_free_of_discard_while_fs_lit_clip_discards() {
     };
     let lit = translate("fs_lit");
     let lit_clip = translate("fs_lit_clip");
+    let lit_pip = translate("fs_lit_pip");
     assert!(!lit.contains("discard"), "fs_lit must stay 100% free of discard for TBDR Early-Z HSR:\n{lit}");
     assert!(lit_clip.contains("discard"), "fs_lit_clip must discard fragments above the cutaway clip plane:\n{lit_clip}");
+    assert!(lit_pip.contains("discard"), "fs_lit_pip must discard overhanging upper-slab fragments:\n{lit_pip}");
 }
 
 #[test]
@@ -104,10 +107,11 @@ fn uniform_blocks_match_the_sizes_the_renderer_writes() {
         let (handle, _) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some(block)).unwrap_or_else(|| panic!("no struct {block}"));
         layouter[handle].size
     };
-    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 320);
-    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 320);
+    assert_eq!(size_of(knz_render::MESH_WGSL, "Globals"), 352);
+    assert_eq!(size_of(knz_render::OVERLAY_WGSL, "Globals"), 352);
     assert_eq!(size_of(knz_render::MESH_WGSL, "Draw"), 144);
-    assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 320);
+    assert_eq!(size_of(knz_render::PLAN_WGSL, "Globals"), 352);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Draw"), 144);
     assert_eq!(size_of(knz_render::PLAN_WGSL, "Inks"), 512);
+    assert_eq!(size_of(knz_render::PIP_WGSL, "PipQuad"), 64);
 }

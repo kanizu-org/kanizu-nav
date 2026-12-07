@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use knz_core::guidance::GuidedRoute;
 use knz_core::package::poi::PoiIdx;
 use knz_core::routing::{Fence, Route};
 use knz_core::search::category::stanavi_icon_of_poi;
@@ -42,8 +43,8 @@ use knz_scene::route::RoutePath;
 #[cfg(not(target_arch = "wasm32"))]
 use knz_scene::{build_remaining_plans, Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, FloorPlan, Palette, Props3dDecoded};
 use knz_scene::{
-    build_storey_plan, ColorScheme, CutawayMode, FrameSnapshot, PickOptions, PlanPick2d, PlanStore, PositionAnchor, Scene, SceneAssets, SceneOptions, Theme,
-    UserPosition, ViewMode, Viewport,
+    build_storey_plan, ColorScheme, ConnectorViewKind, CutawayMode, FrameSnapshot, PickOptions, PipConfig, PlanPick2d, PlanStore, PositionAnchor, Scene,
+    SceneAssets, SceneOptions, Theme, UserPosition, ViewMode, Viewport, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -68,6 +69,27 @@ pub enum Pacing {
     Slow = 1,
     /// The camera or a storey is animating: every refresh.
     Full = 2,
+}
+
+/// Whether a frame is still owed after this one. A presented frame pays the debt unless
+/// the mesh worker is still streaming. A PiP Pass 1 that the 30 Hz cap held back always
+/// owes one: it needs another tick even when nothing else moves or was marked dirty.
+fn frame_still_owed(dirty: bool, status: FrameStatus, worker_running: bool, pip_deferred: bool) -> bool {
+    pip_deferred || (dirty && (status != FrameStatus::Presented || worker_running))
+}
+
+/// How soon the host should call again: `moving` covers camera, storey, glide, and label
+/// animation; `owed` is a frame still owed that the map can draw.
+fn frame_pacing(suspended: bool, moving: bool, route_flows: bool, owed: bool) -> Pacing {
+    if suspended {
+        Pacing::Idle
+    } else if moving {
+        Pacing::Full
+    } else if route_flows || owed {
+        Pacing::Slow
+    } else {
+        Pacing::Idle
+    }
 }
 
 /// The traveller's position for one frame.
@@ -122,6 +144,16 @@ pub struct Frame {
     pub floors_plan_mask: u32,
     /// `0.0..=1.0` progressive 3D load ease for `active_floor` (ABI 4).
     pub load_i: f32,
+    /// True when the live 3D cutaway PiP is enabled with an active vertical transition (ABI 5).
+    pub pip_active: bool,
+    /// True when all required storeys and circulation 3D geometry for the PiP are GPU-resident (ABI 5).
+    pub pip_ready: bool,
+    /// True when the active PiP transition is an elevator (ABI 5).
+    pub pip_elevator: bool,
+    /// True when Pass 1 was skipped this frame and the cached PiP resolve texture was reused (ABI 5).
+    pub pip_cached_hit: bool,
+    /// Active PiP transition index into `GuidedRoute::transitions`, or `u32::MAX` when inactive (ABI 5).
+    pub pip_transition_index: u32,
 }
 
 /// One label, or one of the host's markers, to draw this frame.
@@ -397,6 +429,11 @@ pub struct Map {
     seen_revision: Option<u64>,
     fence: Fence,
     route: Option<Arc<Route>>,
+    guided: Option<Arc<GuidedRoute>>,
+    /// Cached `(route ptr, transition_index)` for which `scene.pip_plan()` was built.
+    pip_plan_key: Option<(usize, usize)>,
+    /// Whether the most recent presented frame hit the PiP Pass 1 cache.
+    last_pip_cached_hit: bool,
     estimate: Option<BridgeEstimate>,
     /// The trip under way, as the session last published it (`PR-G4`).
     nav: Option<NavView>,
@@ -476,6 +513,9 @@ impl Map {
             bridge,
             seen_revision: None,
             route: None,
+            guided: None,
+            pip_plan_key: None,
+            last_pip_cached_hit: false,
             estimate: None,
             nav: None,
             director: NavCamera::new(),
@@ -1537,18 +1577,18 @@ impl Map {
     fn sync_bridge(&mut self) {
         let Some(bridge) = &self.bridge else { return };
         // Copied out under the read lock; the route conversion below runs after it is released.
-        let (fence, route, progress_m, estimate, nav) = {
+        let (fence, route, guided, progress_m, estimate, nav) = {
             let state = bridge.read();
             if self.seen_revision == Some(state.revision) {
                 return;
             }
             self.seen_revision = Some(state.revision);
-            (state.fence, state.route.clone(), state.route_progress_m, state.estimate, state.nav)
+            (state.fence, state.route.clone(), state.guided.clone(), state.route_progress_m, state.estimate, state.nav)
         };
         self.fence = fence;
         // Node indices and coordinates of another package generation mean nothing in this one.
         let ours = fence.package_generation == self.package.generation();
-        let (route, estimate, nav) = if ours { (route, estimate, nav.filter(|n| n.active)) } else { (None, None, None) };
+        let (route, guided, estimate, nav) = if ours { (route, guided, estimate, nav.filter(|n| n.active)) } else { (None, None, None, None) };
         let same_route = match (&self.route, &route) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,
@@ -1557,9 +1597,13 @@ impl Map {
         if !same_route {
             // A reroute pins its own landmarks: the next nav view picks them afresh.
             self.pins_key = None;
+            self.pip_plan_key = None;
             self.scene.set_route(route.as_deref().map(|route| RoutePath::from_route(route, &self.package)));
             self.route = route;
+            self.guided = guided;
             self.update_worker_priority();
+        } else {
+            self.guided = guided;
         }
         if self.route.is_some() {
             self.scene.set_route_progress(progress_m);
@@ -1567,6 +1611,7 @@ impl Map {
         self.apply_nav(estimate, nav, progress_m);
         self.estimate = estimate;
         self.nav = nav;
+        self.sync_pip_plan();
         self.dirty = true;
     }
 
@@ -1585,6 +1630,7 @@ impl Map {
         }
         self.scene.set_riding_elevator(nav::is_riding_elevator(nav.as_ref(), self.package.graph()));
         self.scene.set_position_halo(nav::halo(estimate.as_ref(), nav.as_ref()));
+        self.scene.set_pip_traveller_enu(estimate.as_ref().map(|e| nav::dot_enu(e, nav.as_ref())));
         self.scene.set_trip_active(nav.is_some());
         let cue = if self.route.is_some() { nav::maneuver_along(nav.as_ref(), progress_m) } else { None };
         self.scene.set_route_cue(cue);
@@ -1636,6 +1682,8 @@ impl Map {
         let position = self.position();
 
         let mut status = FrameStatus::Skipped;
+        let mut pip_cached_hit = false;
+        let mut pip_deferred = false;
         if self.take_gpu_lost() {
             // Nothing of the old device can be used again: attach a surface to open a new one.
             self.drop_gpu();
@@ -1643,24 +1691,23 @@ impl Map {
         }
         if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
             self.scene.snapshot_into(&mut self.frame);
-            status = self.presenter.render_to_surface(gpu, renderer, &self.frame).0;
+            let (st, stats) = self.presenter.render_to_surface(gpu, renderer, &self.frame);
+            status = st;
+            pip_cached_hit = stats.pip_cached_hit;
+            pip_deferred = stats.pip_deferred;
         }
-        if status == FrameStatus::Presented && !worker_running {
-            self.dirty = false;
-        }
+        self.last_pip_cached_hit = pip_cached_hit;
+        self.dirty = frame_still_owed(self.dirty, status, worker_running, pip_deferred);
         let viewport = self.scene.viewport();
         let can_draw = self.renderer.is_some() && self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
-        let pacing = if self.suspended {
-            Pacing::Idle
-        } else if animating || labels_settling {
-            Pacing::Full
-        } else if self.scene.route_flows() || ((self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost) {
-            Pacing::Slow
-        } else {
-            Pacing::Idle
-        };
+        let owed = (self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost;
+        let pacing = frame_pacing(self.suspended, animating || labels_settling, self.scene.route_flows(), owed);
         let active_floor = self.scene.active_floor();
         let floors_plan_mask = self.renderer.as_ref().map_or_else(|| self.plan_meta_mask(), Renderer::plans_gpu_mask);
+        let (pip_active, pip_ready, pip_elevator, pip_transition_index) = match (self.scene.pip_config().is_valid_active(), self.scene.pip_plan()) {
+            (true, Some(plan)) => (true, self.scene.is_pip_plan_ready(plan), plan.key.kind == ConnectorViewKind::Elevator, plan.key.transition_index as u32),
+            _ => (false, false, false, records::KNZ_PIP_NONE),
+        };
         Frame {
             status,
             pacing,
@@ -1675,6 +1722,11 @@ impl Map {
             floors_3d_mask: self.scene.ready_3d_floors_mask(),
             floors_plan_mask,
             load_i: self.scene.active_load_i(),
+            pip_active,
+            pip_ready,
+            pip_elevator,
+            pip_cached_hit: pip_active && pip_ready && self.last_pip_cached_hit,
+            pip_transition_index,
         }
     }
 
@@ -1826,6 +1878,150 @@ impl Map {
             self.scene.camera_mut().release_centre();
         }
         Ok(json!({ "shown": shown, "leg_index": shown.then_some(leg), "view": self.view_json() }))
+    }
+
+    /// Recomputes `scene.pip_plan()` only when the active guided route or target
+    /// transition index changes (0 work on steady-state frames).
+    #[inline(never)]
+    fn sync_pip_plan(&mut self) {
+        let cfg = self.scene.pip_config();
+        if !cfg.enabled {
+            if self.pip_plan_key.is_some() || self.scene.pip_plan().is_some() {
+                self.pip_plan_key = None;
+                self.scene.set_pip_plan(None);
+            }
+            return;
+        }
+        let Some(guided) = self.guided.as_ref() else {
+            self.pip_plan_key = None;
+            self.scene.set_pip_plan(None);
+            return;
+        };
+        let guided_ptr = Arc::as_ptr(guided) as usize;
+        let resolved_idx = if let Some(explicit) = cfg.transition_index {
+            (explicit < guided.transitions.len()).then_some(explicit)
+        } else if let Some(nav_idx) = self.nav.filter(|n| n.active && n.transition_index != u32::MAX).map(|n| n.transition_index as usize) {
+            (nav_idx < guided.transitions.len()).then_some(nav_idx)
+        } else {
+            // Auto-select approaching/active transition within lookahead.
+            self.scene.active_transition_index(guided, PIP_LOOKAHEAD_M)
+        };
+        let Some(idx) = resolved_idx else {
+            self.pip_plan_key = None;
+            self.scene.set_pip_plan(None);
+            return;
+        };
+        if self.pip_plan_key == Some((guided_ptr, idx)) && self.scene.pip_plan().is_some() {
+            return;
+        }
+        let plan = self.scene.plan_transition(&self.package, guided, idx);
+        self.pip_plan_key = plan.as_ref().map(|_| (guided_ptr, idx));
+        self.scene.set_pip_plan(plan);
+    }
+
+    /// Parses and applies `map.set_pip` (parsed via `serde_json::Value` to avoid
+    /// adding `Deserialize` monomorphization bloat to `knz-ffi`).
+    #[inline(never)]
+    fn set_pip(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let bad = || invalid("invalid map.set_pip params");
+        let root: Value = serde_json::from_slice(payload).map_err(|_| bad())?;
+        let obj = root.as_object().ok_or_else(bad)?;
+        let enabled = obj.get("enabled").and_then(Value::as_bool).ok_or_else(bad)?;
+        let mut rect_pt = [0.0f32; 4];
+        if let Some(v) = obj.get("rect_pt").filter(|v| !v.is_null()) {
+            let arr = v.as_array().filter(|a| a.len() == 4).ok_or_else(bad)?;
+            for (dst, elem) in rect_pt.iter_mut().zip(arr.iter()) {
+                let n = elem.as_f64().ok_or_else(bad)? as f32;
+                if !n.is_finite() {
+                    return Err(bad());
+                }
+                *dst = n;
+            }
+        }
+        let corner_radius_pt = match obj.get("corner_radius_pt").filter(|v| !v.is_null()) {
+            None => PIP_DEFAULT_CORNER_RADIUS_PT,
+            Some(v) => {
+                let r = v.as_f64().ok_or_else(bad)? as f32;
+                if !r.is_finite() || r < 0.0 {
+                    return Err(bad());
+                }
+                r
+            }
+        };
+        let expanded = match obj.get("expanded").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(bad)?,
+        };
+        let transition_index = match obj.get("transition_index").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(usize::try_from(v.as_u64().ok_or_else(bad)?).map_err(|_| bad())?),
+        };
+
+        let config = PipConfig { enabled, rect_pt, corner_radius_pt, expanded, transition_index };
+        self.scene.set_pip_config(config);
+        self.sync_pip_plan();
+
+        let (active, plan_opt) = if config.is_valid_active() { (self.scene.pip_plan().is_some(), self.scene.pip_plan()) } else { (false, None) };
+        let plan = plan_opt.filter(|_| active);
+        let ready = plan.is_some_and(|p| self.scene.is_pip_plan_ready(p));
+        let kind = plan.map(|p| match p.key.kind {
+            ConnectorViewKind::Elevator => "elevator",
+            ConnectorViewKind::Escalator => "escalator",
+            ConnectorViewKind::Stairs => "stairs",
+            ConnectorViewKind::Ramp => "ramp",
+        });
+        let mut stops = Vec::new();
+        if let Some(plan) = plan {
+            let levels = self.package.levels();
+            let (lo_id, lo_short, lo_door, hi_id, hi_short, hi_door) = if plan.anchors.from_y_m <= plan.anchors.to_y_m {
+                (
+                    plan.key.from_level_id.as_str(),
+                    plan.from_short_name.as_str(),
+                    plan.anchors.entry_door_bearing_deg,
+                    plan.key.to_level_id.as_str(),
+                    plan.to_short_name.as_str(),
+                    plan.anchors.door_bearing_deg,
+                )
+            } else {
+                (
+                    plan.key.to_level_id.as_str(),
+                    plan.to_short_name.as_str(),
+                    plan.anchors.door_bearing_deg,
+                    plan.key.from_level_id.as_str(),
+                    plan.from_short_name.as_str(),
+                    plan.anchors.entry_door_bearing_deg,
+                )
+            };
+            let ord_of = |id: &str| levels.index_of(id).map_or(0, |l| levels.get(levels.canonical(l)).ordinal);
+            stops.reserve(plan.pass_through_rings.len() + 2);
+            let mut push_stop = |level_id: &str, short_name: &str, ordinal: i32, is_stop: bool, door_bearing_deg: Option<f32>| {
+                let mut m = serde_json::Map::with_capacity(5);
+                m.insert("level_id".into(), Value::String(level_id.into()));
+                m.insert("short_name".into(), Value::String(short_name.into()));
+                m.insert("ordinal".into(), Value::from(ordinal));
+                m.insert("is_stop".into(), Value::Bool(is_stop));
+                m.insert("door_bearing_deg".into(), door_bearing_deg.map_or(Value::Null, Value::from));
+                stops.push(Value::Object(m));
+            };
+            push_stop(lo_id, lo_short, ord_of(lo_id), true, lo_door);
+            for ring in &plan.pass_through_rings {
+                push_stop(&ring.level_id, &ring.short_name, ring.ordinal, ring.is_stop, ring.door_bearing_deg);
+            }
+            if hi_id != lo_id {
+                push_stop(hi_id, hi_short, ord_of(hi_id), true, hi_door);
+            }
+        }
+        Ok(json!({
+            "active": plan.is_some(),
+            "ready": ready,
+            "kind": kind,
+            "transition_index": plan.map(|p| p.key.transition_index),
+            "from_level": plan.map(|p| p.key.from_level_id.as_str()),
+            "to_level": plan.map(|p| p.key.to_level_id.as_str()),
+            "stops": stops,
+            "board_door_deg": plan.and_then(|p| p.anchors.entry_door_bearing_deg),
+            "exit_door_deg": plan.and_then(|p| p.anchors.door_bearing_deg),
+        }))
     }
 
     fn level_id(&self, floor: usize) -> Option<&str> {
@@ -2192,6 +2388,10 @@ impl Map {
             "map.show_route_floor" => {
                 self.sync_bridge();
                 self.show_route_floor(&parse(payload)?)?
+            }
+            "map.set_pip" => {
+                self.sync_bridge();
+                self.set_pip(payload)?
             }
             other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
         };

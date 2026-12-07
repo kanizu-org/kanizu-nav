@@ -400,6 +400,10 @@ pub fn visible_pins(path: &RoutePath, params: &RibbonParams) -> Vec<RoutePin> {
 /// Like [`visible_pins`], using an explicit predicate for whether the storey at
 /// real elevation `y` is currently shown (e.g. `CutawayMode::RouteStack`).
 pub fn visible_pins_where(path: &RoutePath, params: &RibbonParams, floor_shown: impl Fn(f32) -> bool) -> Vec<RoutePin> {
+    visible_pins_dyn(path, params, &floor_shown)
+}
+
+fn visible_pins_dyn(path: &RoutePath, params: &RibbonParams, floor_shown: &dyn Fn(f32) -> bool) -> Vec<RoutePin> {
     let (Some(first), Some(last)) = (path.points.first(), path.points.last()) else { return Vec::new() };
     if path.points.len() < 2 {
         return Vec::new();
@@ -438,7 +442,7 @@ pub fn off_floor_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoi
 
 /// The runs of segments whose being in view is `shown`, plus the walked
 /// distance `along_m` of the first upward-leaving connector cutaway slice.
-fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool, floor_shown: &impl Fn(f32) -> bool) -> (Vec<Vec<RunPoint>>, Option<f32>) {
+fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool, floor_shown: &dyn Fn(f32) -> bool) -> (Vec<Vec<RunPoint>>, Option<f32>) {
     let lift = |p: &RoutePoint| lifted(p, params);
     let cut = params.max_visible_y + LEVEL_EPS;
     let clip_active = params.mode == ViewMode::Oblique3d && params.upward_clip_m > 0.0;
@@ -725,13 +729,18 @@ pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
 /// `CutawayMode::RouteStack` clip upward non-steep hops whenever their
 /// destination storey is hidden, not only above `max_visible_y`).
 pub fn build_ribbon_where(path: &RoutePath, params: &RibbonParams, floor_shown: impl Fn(f32) -> bool) -> RibbonMesh {
-    let (runs, upward_cut_along_m) = runs_where(path, params, true, &floor_shown);
+    build_ribbon_dyn(path, params, &floor_shown)
+}
+
+#[inline(never)]
+fn build_ribbon_dyn(path: &RoutePath, params: &RibbonParams, floor_shown: &dyn Fn(f32) -> bool) -> RibbonMesh {
+    let (runs, upward_cut_along_m) = runs_where(path, params, true, floor_shown);
     let mut builder = Builder { vertices: Vec::new(), indices: Vec::new() };
     for run in &runs {
         builder.run(run);
     }
     // Pins last: where depth is not written (the x-ray pass) they draw over the ribbon's end.
-    let pins = visible_pins_where(path, params, &floor_shown);
+    let pins = visible_pins_dyn(path, params, floor_shown);
     for pin in &pins {
         let (along, top) = match pin.kind {
             PinKind::Origin => (0.0, pin.position.y),
@@ -741,7 +750,7 @@ pub fn build_ribbon_where(path: &RoutePath, params: &RibbonParams, floor_shown: 
     }
     let on_floor_end = builder.indices.len() as u32;
     if params.single_floor_3d() {
-        for run in &runs_where(path, params, false, &floor_shown).0 {
+        for run in &runs_where(path, params, false, floor_shown).0 {
             builder.run(run);
         }
     }

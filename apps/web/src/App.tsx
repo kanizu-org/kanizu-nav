@@ -1,5 +1,5 @@
 import { MotionConfig } from 'motion/react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { Toaster } from 'sonner';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
 import { LoadingOverlay } from './components/chrome/LoadingOverlay.tsx';
@@ -7,6 +7,7 @@ import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
 import { OnboardingModals } from './components/chrome/OnboardingModals.tsx';
 import { TopBar } from './components/chrome/TopBar.tsx';
 import { Sidebar } from './components/layout/Sidebar.tsx';
+import { CutawayPipOverlay } from './components/map/CutawayPipOverlay.tsx';
 import { FloorRail } from './components/map/FloorRail.tsx';
 import { MapCluster, MapControls } from './components/map/MapControls.tsx';
 import { MarkersLayer } from './components/map/MarkersLayer.tsx';
@@ -53,6 +54,8 @@ const TOP_PAD_ROUTE_FOLDED = 72;
 const RAIL_PAD = 68;
 const CLUSTER_PAD = 84;
 const SIDEBAR_W = 392;
+/** How far (px) the phone sheet may rise above peek before the cutaway PiP pauses. */
+const SHEET_LIFT_SLOP = 8;
 
 const SHEETS: Record<SheetMode, { header: ReactNode; body: ReactNode }> = {
   home: { header: <HomeHeader />, body: <HomeBody /> },
@@ -209,7 +212,20 @@ export function App() {
 
   // Linked motion: the floating controls ride the sheet from the same per-frame value —
   // they never run a transition of their own that could drift out of step.
+  // The phone PiP lives in the ride stack and is only live while the sheet rests at peek:
+  // it pauses (GPU Pass 2 off) as soon as the sheet heads for, or lifts toward, half or full.
+  const [sheetLifted, setSheetLifted] = useState(false);
+  const lift = useRef({ target: false, visible: false });
+  const syncLifted = useCallback(() => {
+    const lifted = lift.current.target || lift.current.visible;
+    setSheetLifted((prev) => (prev === lifted ? prev : lifted));
+  }, []);
   const onMove = useCallback((visible: number, m: SheetMetrics) => {
+    const up = visible > m.peek + SHEET_LIFT_SLOP;
+    if (up !== lift.current.visible) {
+      lift.current.visible = up;
+      syncLifted();
+    }
     const el = rideRef.current;
     if (!el) return;
     const fullOpen = m.half >= m.full - 1;
@@ -219,7 +235,7 @@ export function App() {
     el.style.transform = `translate3d(0, ${-Math.min(visible, m.half + 64).toFixed(1)}px, 0)`;
     el.style.opacity = (1 - over).toFixed(3);
     el.style.visibility = over >= 1 ? 'hidden' : 'visible';
-  }, []);
+  }, [syncLifted]);
 
   // The camera keeps its subject clear of whatever covers the map. On desktop that is the
   // sidebar: collapsing it glides the left padding to zero, so the station re-centres.
@@ -232,9 +248,11 @@ export function App() {
   const onTarget = useCallback(
     (visible: number, m: SheetMetrics) => {
       target.current = { visible, half: m.half };
+      lift.current.target = visible > m.peek + SHEET_LIFT_SLOP;
+      syncLifted();
       applyPadding();
     },
-    [applyPadding],
+    [applyPadding, syncLifted],
   );
   const onSettle = useCallback(() => {
     window.dispatchEvent(new Event('sn:sheet-settle'));
@@ -255,6 +273,7 @@ export function App() {
       <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
         <StationCanvas />
         <MarkersLayer />
+        {wide && <CutawayPipOverlay wide sidebarCollapsed={collapsed} />}
         {wide ? (
           <>
             <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />
@@ -263,7 +282,7 @@ export function App() {
         ) : (
           <>
             <FloorRail />
-            <MapControls ref={rideRef} />
+            <MapControls ref={rideRef} top={<CutawayPipOverlay wide={false} sidebarCollapsed={collapsed} paused={sheetLifted} />} />
             <BottomSheet
               key={sceneVersion > 0 ? 'ready' : 'init'}
               detent={detent}

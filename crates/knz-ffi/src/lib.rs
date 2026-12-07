@@ -54,4 +54,7 @@ pub mod wasm;
 ///   with progressive load state (`load_stage`, `active_floor_3d`,
 ///   `ready_floors_count`, `total_floors_count`, `floors_3d_mask`,
 ///   `floors_plan_mask`, `load_i`). `KnzLabelAnchor` stays 20 bytes.
-pub const ABI_VERSION: u32 = 4;
+/// * 5 — live 3D cutaway PiP: `KnzFrameOut` grows from 88 to 96 bytes with
+///   PiP status (`pip_flags`, `pip_transition_index`) and `map.set_pip`.
+///   `KnzLabelAnchor` stays 20 bytes.
+pub const ABI_VERSION: u32 = 5;

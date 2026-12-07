@@ -256,4 +256,51 @@ final class CoreModelsTests: XCTestCase {
         XCTAssertEqual(StaNaviIcon.assetName(iconId: nil, category: "locker"), "stanavi_locker")
         XCTAssertEqual(StaNaviIcon.assetName(iconId: "unknown_icon", category: nil), "stanavi_other")
     }
+
+    func testAbi5PipFrameFlagsAndPipResponseDecoding() throws {
+        let frame = MapFrame(
+            pacing: .slow,
+            activeFloor: 1,
+            viewMode: MapFrame.viewPlan2D,
+            surfaceStatus: .presented,
+            packageGeneration: 1,
+            position: nil,
+            labels: [],
+            pipFlags: MapFrame.pipFlagActive | MapFrame.pipFlagReady | MapFrame.pipFlagElevator,
+            pipTransitionIndex: 2
+        )
+        XCTAssertTrue(frame.pipActive)
+        XCTAssertTrue(frame.pipReady)
+        XCTAssertTrue(frame.pipElevator)
+        XCTAssertFalse(frame.pipCachedHit)
+        XCTAssertEqual(frame.pipTransitionIndex, 2)
+
+        // Rust's exact `map.set_pip` reply shape (crates/knz-ffi/src/map.rs `set_pip`).
+        let json = #"{"active":true,"ready":true,"kind":"elevator","transition_index":2,"from_level":"L1","to_level":"L3","stops":[{"level_id":"L1","short_name":"1F","ordinal":0,"is_stop":true,"door_bearing_deg":0.0},{"level_id":"L2","short_name":"2F","ordinal":1,"is_stop":false,"door_bearing_deg":null},{"level_id":"L3","short_name":"3F","ordinal":2,"is_stop":true,"door_bearing_deg":180.0}],"board_door_deg":0.0,"exit_door_deg":180.0}"#
+        let response = try KnzJSON.decode(PipResponse.self, json)
+        XCTAssertTrue(response.active)
+        XCTAssertTrue(response.ready)
+        XCTAssertEqual(response.kind, "elevator")
+        XCTAssertEqual(response.transitionIndex, 2)
+        XCTAssertEqual(response.fromLevel, "L1")
+        XCTAssertEqual(response.toLevel, "L3")
+        XCTAssertEqual(response.stops.count, 3)
+        XCTAssertEqual(response.stops.map { $0.ordinal }, [0, 1, 2])
+        XCTAssertEqual(response.stops.map { $0.isStop }, [true, false, true])
+        XCTAssertEqual(response.stops[0].doorBearingDeg, 0.0)
+        XCTAssertNil(response.stops[1].doorBearingDeg)
+        XCTAssertEqual(response.stops[2].doorBearingDeg, 180.0)
+        XCTAssertEqual(
+            CutawayPipHelpers.resolveCabExitSide(
+                doorExit: nil,
+                boardDoorDeg: response.boardDoorDeg,
+                exitDoorDeg: response.exitDoorDeg
+            ),
+            "rear"
+        )
+        XCTAssertEqual(
+            CutawayPipHelpers.resolveCabExitSide(doorExit: "left", boardDoorDeg: 0, exitDoorDeg: 180),
+            "left"
+        )
+    }
 }

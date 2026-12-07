@@ -89,11 +89,25 @@ struct MapFrame: Equatable {
     var floorsPlanMask: UInt32 = 0
     /// `0.0...1.0` progressive 3D ease for `activeFloor` (ABI 4).
     var loadI: Float = 1.0
+    /// `KNZ_PIP_*` live 3D cutaway PiP status flags (ABI 5).
+    var pipFlags: UInt32 = 0
+    /// Active transition index framed in the cutaway PiP, or `MapFrame.pipNone` (ABI 5).
+    var pipTransitionIndex: UInt32 = MapFrame.pipNone
 
     var is3D: Bool { viewMode == MapFrame.viewOblique3D }
+    var pipActive: Bool { pipFlags & MapFrame.pipFlagActive != 0 }
+    var pipReady: Bool { pipFlags & MapFrame.pipFlagReady != 0 }
+    var pipElevator: Bool { pipFlags & MapFrame.pipFlagElevator != 0 }
+    var pipCachedHit: Bool { pipFlags & MapFrame.pipFlagCachedHit != 0 }
 
     static let viewPlan2D: UInt8 = 0
     static let viewOblique3D: UInt8 = 1
+
+    static let pipFlagActive: UInt32 = 0x01
+    static let pipFlagReady: UInt32 = 0x02
+    static let pipFlagElevator: UInt32 = 0x04
+    static let pipFlagCachedHit: UInt32 = 0x08
+    static let pipNone: UInt32 = 0xFFFF_FFFF
 
     static let loadStage0Active2D: UInt8 = 0
     static let loadStage1Plans: UInt8 = 1
