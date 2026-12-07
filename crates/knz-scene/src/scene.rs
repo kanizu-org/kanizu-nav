@@ -947,21 +947,17 @@ impl Scene {
         let fade = |y: f32| self.assets.floor_at(y).map(|i| self.fades[i].cur);
         let active_y = self.active_y();
         let recede = floor.map_or(0.0, |i| self.recedes[i].cur);
+        // Whatever touches a shown storey, at that storey's fade, including the foot of a flight
+        // leaving it: a floor switch fades the outgoing storey's connectors out smoothly and keeps
+        // those of same-ordinal siblings.
+        let touching = || match (fade(band.lo_y), fade(band.hi_y)) {
+            (None, None) => f32::from(u8::from(band.touches(active_y))),
+            (a, b) => a.unwrap_or(0.0).max(b.unwrap_or(0.0)),
+        };
         let opacity = match self.camera.mode() {
-            // Single floor: what touches the active storey, at its opacity.
-            ViewMode::Oblique3d if self.single_floor_3d() => {
-                if band.touches(active_y) {
-                    self.fades[self.active].cur
-                } else {
-                    0.0
-                }
-            }
+            ViewMode::Oblique3d if self.single_floor_3d() => touching(),
             ViewMode::Oblique3d => fade(band.hi_y).unwrap_or(if band.visible_in_cutaway(active_y) { 1.0 } else { 0.0 }),
-            // A plan keeps whatever touches the active floor, including the foot of a flight leaving it.
-            ViewMode::Plan2d => match (fade(band.lo_y), fade(band.hi_y)) {
-                (None, None) => f32::from(u8::from(band.touches(active_y))),
-                (a, b) => a.unwrap_or(0.0).max(b.unwrap_or(0.0)),
-            },
+            ViewMode::Plan2d => touching(),
         };
         (opacity, recede)
     }

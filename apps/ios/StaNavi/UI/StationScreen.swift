@@ -108,6 +108,7 @@ struct StationScreen: View {
                             activeFloor: store.mapHost.frames.activeFloor,
                             routeFloors: routeFloors(state),
                             railFloors: railFloors(state),
+                            navigating: navigation != nil,
                             is3D: store.mapHost.frames.is3D,
                             showRecenter: navigation.map { !$0.following && !$0.arrived } ?? false,
                             lang: lang,

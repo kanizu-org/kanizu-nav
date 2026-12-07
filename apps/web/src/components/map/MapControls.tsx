@@ -111,7 +111,7 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
           data-stack={stack}
         >
           <Layers size={17} strokeWidth={2.2} aria-hidden />
-          <span className="sn-sign">{stack ? `${drawn.toFixed(1)}×` : '1F'}</span>
+          <span className="sn-sign">{stack ? `${drawn.toFixed(1)}×` : t('singleFloor')}</span>
         </button>
       )}
       {is3d && open && (

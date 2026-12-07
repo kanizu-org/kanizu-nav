@@ -28,13 +28,13 @@ function useSearchHits() {
   const station = useApp((s) => s.station);
   const sceneVersion = useApp((s) => s.sceneVersion);
   const query = useApp((s) => s.query);
-  const locale = useApp((s) => s.locale);
+  const lang = useApp((s) => s.lang);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const profile = useApp((s) => s.profile);
   const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
   return useMemo(
-    () => knzRuntime.searchPois(query, locale, poiById, hereNodeId, profile),
-    [sceneVersion, query, locale, poiById, hereNodeId, profile],
+    () => knzRuntime.searchPois(query, lang, poiById, hereNodeId, profile),
+    [sceneVersion, query, lang, poiById, hereNodeId, profile],
   );
 }
 

@@ -126,10 +126,13 @@ struct Navigation: Equatable {
     var plan: RoutePlan
     var walk: DemoWalk
     var progress: RouteProgress?
+    var nav: NavState?
+    var preferIndoor = false
+    var optionsOpen = false
     /// Heading-up camera on the traveller; false while the whole route is shown or the user moved the map.
     var following = true
 
-    var arrived: Bool { walk.arrived }
+    var arrived: Bool { nav?.phase.isArrived == true || walk.arrived }
 }
 
 enum PaidFilter: String, CaseIterable, Hashable {
@@ -243,6 +246,10 @@ final class StationController {
 
     /// Metres across the view's height while following: a few shopfronts either side.
     static let followSpanM = 48.0
+    /// Minimum interval (seconds) between routine HUD/progress `@Observable` publishes during 60 Hz Demo Walk.
+    static let hudPublishIntervalS = 0.2
+    /// Heartbeat interval (seconds) for time-driven `nav.tick` updates while paused or stationary.
+    static let navTickIntervalS = 0.25
 
     private let session: JSONCaller
     private let requestRender: () -> Void
@@ -260,6 +267,15 @@ final class StationController {
     @ObservationIgnored private var sentResultSet: [String] = []
     /// One-level back stack: the result set a `.detail` sheet was opened from.
     @ObservationIgnored private var returnToResults: ResultSetState?
+    /// High-frequency Demo Walk state kept outside `@Observable state` so 60 Hz display-link ticks
+    /// drive `position.scrub` + `map.fly_to` smoothly without invalidating SwiftUI 120x/sec.
+    /// `state` is published atomically at ~5 Hz or immediately on step/banner/floor/phase changes.
+    @ObservationIgnored private var liveWalk: DemoWalk?
+    @ObservationIgnored private var liveHere: Estimate?
+    @ObservationIgnored private var liveProgress: RouteProgress?
+    @ObservationIgnored private var liveNav: NavState?
+    @ObservationIgnored private var hudPublishAccumS: Double = 0
+    @ObservationIgnored private var navTickAccumS: Double = 0
 
     /// The ids of the shell's markers.
     static let markerDesignated = 1
@@ -310,6 +326,15 @@ final class StationController {
 
     func setLang(_ lang: Lang) {
         state.lang = lang
+        guard state.phase.navigation != nil else { return }
+        if let res = navCall("nav.set_options", ["locale": lang.ui.code, "now_ms": timestamp()]),
+           let nextNav = res.nav {
+            liveNav = nextNav
+            if var nav = state.phase.navigation {
+                nav.nav = nextNav
+                state.phase = .navigating(nav)
+            }
+        }
     }
 
     // MARK: Browse, search, detail
@@ -408,7 +433,7 @@ final class StationController {
     }
 
     private func queryResults(categoryId: String?, query: String?, filter: ResultFilter, activeLevelId: String?) -> (hits: [Poi], recovery: SearchRecovery?) {
-        var payload: [String: Any] = ["locale": state.lang.code, "limit": 200]
+        var payload: [String: Any] = ["lang": state.lang.bcp47, "limit": 200]
         if let rank = walkingRank(state) { payload["rank_by_walking"] = rank }
         if let categoryId { payload["category"] = categoryId }
         if let query, !query.isBlank { payload["text"] = query }
@@ -435,7 +460,7 @@ final class StationController {
         if query.isBlank {
             results = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         } else {
-            var payload: [String: Any] = ["text": query, "locale": s.lang.code, "limit": 40]
+            var payload: [String: Any] = ["text": query, "lang": s.lang.bcp47, "limit": 40]
             if let rank = walkingRank(s) { payload["rank_by_walking"] = rank }
             let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
             results = found?.hits.filter { !$0.hidden } ?? []
@@ -901,50 +926,365 @@ final class StationController {
               let guidance = plan.guidance else { return }
         let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: s.autoWalk, speed: s.walkSpeed)
         followedLevel = nil
-        state.phase = .navigating(Navigation(destination: preview.destination, profile: preview.profile, plan: plan, walk: walk))
+        hudPublishAccumS = 0
+        navTickAccumS = 0
+        liveWalk = walk
+        liveHere = s.here
+        liveProgress = nil
+
+        let started = navCall("nav.start", [
+            "mode": "live",
+            "locale": s.lang.ui.code,
+            "profile": preview.profile.rawValue,
+            "prefer_indoor": preview.preferIndoor,
+            "demo_speed": s.walkSpeed,
+            "now_ms": timestamp(),
+        ])
+        liveNav = started?.nav
+
+        state.phase = .navigating(
+            Navigation(
+                destination: preview.destination,
+                profile: preview.profile,
+                plan: plan,
+                walk: walk,
+                nav: liveNav,
+                preferIndoor: preview.preferIndoor
+            )
+        )
         setMode(threeD: true)
         syncMarkers()
-        scrub(to: 0)
+        scrub(to: 0, forcePublish: true)
+        if !walk.playing && liveNav?.phase.isArrived != true {
+            if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
+                liveNav = paused
+                if var nav = state.phase.navigation {
+                    nav.nav = paused
+                    state.phase = .navigating(nav)
+                }
+            }
+        }
     }
 
     /// Advances the demo walk by `dt` seconds of wall time.
+    /// Drives `position.scrub` + `map.fly_to` smoothly at frame rate, while publishing
+    /// `@Observable state` atomically at ~5 Hz (or immediately on step/banner/floor/phase change)
+    /// so SwiftUI never invalidates twice per frame.
     func tick(_ dt: Double) {
-        guard var navigation = state.phase.navigation else { return }
-        let walk = navigation.walk.advance(dt)
-        if walk == navigation.walk { return }
-        navigation.walk = walk
-        state.phase = .navigating(navigation)
-        scrub(to: walk.progressM)
+        guard let navigation = state.phase.navigation else { return }
+        let curWalk = liveWalk ?? navigation.walk
+        let nextWalk = curWalk.advance(dt)
+        if nextWalk == curWalk {
+            navTickAccumS += max(0, dt)
+            if navTickAccumS >= StationController.navTickIntervalS {
+                navTickAccumS = 0
+                if let nextNav = navCall("nav.tick", ["now_ms": timestamp()])?.nav,
+                   navChangedSignificantly(liveNav, nextNav) {
+                    liveNav = nextNav
+                    if var nav = state.phase.navigation {
+                        nav.nav = nextNav
+                        state.phase = .navigating(nav)
+                    }
+                }
+            }
+            return
+        }
+        liveWalk = nextWalk
+        navTickAccumS = 0
+        hudPublishAccumS += max(0, dt)
+        let forcePublish = nextWalk.arrived
+            || nextWalk.playing != curWalk.playing
+            || hudPublishAccumS >= StationController.hudPublishIntervalS
+        scrub(to: nextWalk.progressM, forcePublish: forcePublish)
     }
 
     /// Plays or pauses the walk; playing after arrival walks the route again from the start.
     func setPlaying(_ playing: Bool) {
         guard var navigation = state.phase.navigation else { return }
-        let replay = playing && navigation.walk.arrived
+        let curWalk = liveWalk ?? navigation.walk
+        let replay = playing && (navigation.arrived || curWalk.arrived)
+        var nextWalk = curWalk
         if replay {
-            navigation.walk.progressM = 0
-            navigation.walk.playing = true
+            nextWalk.progressM = 0
+            nextWalk.playing = true
         } else {
-            navigation.walk.playing = playing
+            nextWalk.playing = playing
         }
-        navigation.following = navigation.following || replay
-        state.phase = .navigating(navigation)
+        liveWalk = nextWalk
+        hudPublishAccumS = 0
         if replay {
+            let started = navCall("nav.start", [
+                "mode": "live",
+                "locale": state.lang.ui.code,
+                "profile": navigation.profile.rawValue,
+                "prefer_indoor": navigation.preferIndoor,
+                "demo_speed": state.walkSpeed,
+                "now_ms": timestamp(),
+            ])
+            if let nav = started?.nav { liveNav = nav }
+            navigation.walk = nextWalk
+            navigation.nav = liveNav
+            navigation.following = navigation.following || replay
+            state.phase = .navigating(navigation)
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = nil
-            scrub(to: 0)
+            scrub(to: 0, forcePublish: true)
+        } else {
+            if playing {
+                if liveNav?.phase.isPaused == true, let resumed = navCall("nav.resume", ["now_ms": timestamp()])?.nav {
+                    liveNav = resumed
+                }
+            } else if liveNav != nil && liveNav?.phase.isPaused != true && liveNav?.phase.isArrived != true {
+                if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
+                    liveNav = paused
+                }
+            }
+            var s = state
+            if let h = liveHere { s.here = h }
+            navigation.walk = nextWalk
+            if let p = liveProgress { navigation.progress = p }
+            if let n = liveNav { navigation.nav = n }
+            s.phase = .navigating(navigation)
+            state = s
         }
     }
 
+    func navPause() { setPlaying(false) }
+
+    func navResume() { setPlaying(true) }
+
     func setSpeed(_ speed: Double) {
-        state.walkSpeed = DemoWalk.clampSpeed(speed)
+        let clamped = DemoWalk.clampSpeed(speed)
+        state.walkSpeed = clamped
         guard var navigation = state.phase.navigation else { return }
-        navigation.walk = navigation.walk.withSpeed(speed)
+        let nextWalk = (liveWalk ?? navigation.walk).withSpeed(clamped)
+        liveWalk = nextWalk
+        if let updated = navCall("nav.set_options", ["demo_speed": clamped, "now_ms": timestamp()])?.nav {
+            liveNav = updated
+        }
+        navigation.walk = nextWalk
+        if let n = liveNav { navigation.nav = n }
         state.phase = .navigating(navigation)
     }
 
     func setAutoWalk(_ auto: Bool) {
         state.autoWalk = auto
+    }
+
+    func setNavOptionsOpen(_ open: Bool) {
+        guard var navigation = state.phase.navigation else { return }
+        navigation.optionsOpen = open
+        state.phase = .navigating(navigation)
+    }
+
+    func toggleNavOptions() {
+        guard let navigation = state.phase.navigation else { return }
+        setNavOptionsOpen(!navigation.optionsOpen)
+    }
+
+    func navStepNext() { navStep("nav.step_through.next") }
+
+    func navStepPrev() { navStep("nav.step_through.prev") }
+
+    private func navStep(_ method: String) {
+        guard let navigation = state.phase.navigation,
+              let res = navCall(method, ["now_ms": timestamp()]),
+              let nextNav = res.nav else { return }
+        liveNav = nextNav
+        var steppedWalk = liveWalk ?? navigation.walk
+        steppedWalk.progressM = min(max(nextNav.progressM, 0), steppedWalk.totalM)
+        steppedWalk.playing = false
+        liveWalk = steppedWalk
+        hudPublishAccumS = 0
+        scrub(to: steppedWalk.progressM, forcePublish: true)
+    }
+
+    func confirmFloor(_ levelId: String) {
+        guard state.phase.navigation != nil,
+              let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) else { return }
+        applyNavReplanResponse(res)
+        mapCall("map.set_floor", ["level_id": levelId])
+        followedLevel = levelId
+    }
+
+    func acceptReroute() {
+        guard state.phase.navigation != nil,
+              let res = navCall("nav.reroute.accept", ["now_ms": timestamp()]) else { return }
+        applyNavReplanResponse(res)
+    }
+
+    func dismissReroute() {
+        guard state.phase.navigation != nil,
+              let res = navCall("nav.reroute.decline", ["now_ms": timestamp()]),
+              let nextNav = res.nav else { return }
+        liveNav = nextNav
+        if var nav = state.phase.navigation {
+            nav.nav = nextNav
+            state.phase = .navigating(nav)
+        }
+    }
+
+    func confirmArrival() {
+        guard var navigation = state.phase.navigation,
+              let res = navCall("nav.confirm_arrival", ["now_ms": timestamp()]),
+              let nextNav = res.nav else { return }
+        liveNav = nextNav
+        var doneWalk = liveWalk ?? navigation.walk
+        doneWalk.progressM = doneWalk.totalM
+        doneWalk.playing = false
+        liveWalk = doneWalk
+        navigation.walk = doneWalk
+        navigation.nav = nextNav
+        state.phase = .navigating(navigation)
+    }
+
+    /// Switches route profile or `preferIndoor` mid-trip via `nav.set_options`.
+    /// Preserves ADR-05: if step-free is blocked by an outage or no route satisfies the request,
+    /// the active trip and profile stay intact.
+    func setNavOptions(profile: RouteProfile? = nil, preferIndoor: Bool? = nil) {
+        guard let navigation = state.phase.navigation else { return }
+        var payload: [String: Any] = ["now_ms": timestamp()]
+        if let profile { payload["profile"] = profile.rawValue }
+        if let preferIndoor { payload["prefer_indoor"] = preferIndoor }
+        guard let res = navCall("nav.set_options", payload) else { return }
+        if let outcome = res.outcome, outcome != "route" {
+            if let nextNav = res.nav {
+                liveNav = nextNav
+                if var cur = state.phase.navigation {
+                    cur.nav = nextNav
+                    state.phase = .navigating(cur)
+                }
+            }
+            toast(outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
+            return
+        }
+        applyNavReplanResponse(res, newProfile: profile ?? navigation.profile, newPreferIndoor: preferIndoor ?? navigation.preferIndoor)
+    }
+
+    /// Blocks the active transition or upcoming connector asset and reroutes mid-trip via `route.reroute_avoiding`.
+    func blockCurrentConnector() {
+        let s = state
+        guard let navigation = s.phase.navigation else { return }
+        let nav = liveNav ?? navigation.nav
+        let steps = navigation.plan.guidance?.steps ?? []
+        let startIdx = min(max(nav?.stepIndex ?? 0, 0), steps.count)
+        let assetId = nav?.transition?.assetId ?? steps.dropFirst(startIdx).first { ($0.assetId?.isBlank == false) }?.assetId
+        guard let assetId else { return }
+
+        let here = liveHere ?? s.here
+        let from: [String: Any]
+        if let here, here.xyz.count >= 2, let level = here.levelId {
+            from = ["x": here.xyz[0], "y": here.xyz[1], "level_id": level]
+        } else {
+            from = endpointPayload(.currentLocation, s)
+        }
+        let floorName = { (levelId: String?) -> String in
+            s.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+        }
+        let originLabel = RouteEndpoint.currentLocation.l10n(floorName: floorName)
+        let destLabel = navigation.destination.l10n(floorName: floorName)
+        let request: [String: Any] = [
+            "from": from,
+            "to": endpointPayload(navigation.destination, s),
+            "profile": navigation.profile.rawValue,
+            "prefer_indoor": navigation.preferIndoor,
+            "now_unix_ms": now(),
+            "guidance": true,
+            "labels": [
+                "origin": ["ja": originLabel.ja, "en": originLabel.en],
+                "destination": ["ja": destLabel.ja, "en": destLabel.en],
+            ],
+        ]
+        guard let raw = try? mirrored("route.reroute_avoiding", ["asset_id": assetId, "request": request]),
+              let plan = try? KnzJSON.decode(RoutePlan.self, raw) else { return }
+
+        if plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" {
+            // Rust's `finish()` already ended the active trip and cleared `guided`/`route`/`trip`.
+            // Exit navigation cleanly so no dead `nav.*` calls remain, and surface the honest refusal in Preview.
+            let finalHere = liveHere ?? state.here
+            liveWalk = nil
+            liveProgress = nil
+            liveNav = nil
+            liveHere = nil
+            followedLevel = nil
+            hudPublishAccumS = 0
+            navTickAccumS = 0
+            returnToResults = nil
+            previewMoved = false
+            clearRoute()
+            var nextState = state
+            if let finalHere { nextState.here = finalHere }
+            if navigation.destination.isSamePlace(as: .currentLocation) {
+                nextState.phase = .browse
+            } else {
+                nextState.phase = .preview(
+                    RoutePreview(
+                        origin: .currentLocation,
+                        destination: navigation.destination,
+                        profile: navigation.profile,
+                        preferIndoor: navigation.preferIndoor,
+                        options: [navigation.profile: plan]
+                    )
+                )
+            }
+            state = nextState
+            showStationPlan()
+            syncMarkers()
+            syncResultSet()
+            toast(plan.outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
+        } else if plan.isRoute, let guidance = plan.guidance {
+            let refreshedNav = navCall("nav.state", [:])?.nav
+            applyNavReplanResponse(
+                NavResponse(nav: refreshedNav, outcome: plan.outcome, guidance: guidance),
+                newPlan: plan
+            )
+            followedLevel = nil
+            follow()
+        }
+    }
+
+    /// Peeks a floor leg from the compact trip strip during active navigation.
+    func peekRouteFloor(legIndex: Int, levelId: String) {
+        guard state.phase.navigation != nil else { return }
+        onUserGesture()
+        mapCall("map.show_route_floor", ["leg_index": legIndex])
+        if !levelId.isBlank {
+            mapCall("map.set_floor", ["level_id": levelId])
+        }
+    }
+
+    private func applyNavReplanResponse(
+        _ res: NavResponse,
+        newProfile: RouteProfile? = nil,
+        newPreferIndoor: Bool? = nil,
+        newPlan: RoutePlan? = nil
+    ) {
+        if let nextNav = res.nav { liveNav = nextNav }
+        var s = state
+        guard var cur = s.phase.navigation else { return }
+        if let newProfile { cur.profile = newProfile }
+        if let newPreferIndoor {
+            cur.preferIndoor = newPreferIndoor
+            s.preferIndoor = newPreferIndoor
+        }
+        if let newPlan { cur.plan = newPlan }
+        if let newGuidance = res.guidance {
+            cur.plan.guidance = newGuidance
+            let priorWalk = liveWalk ?? cur.walk
+            let updatedWalk = DemoWalk(
+                progressM: min(max(res.nav?.progressM ?? 0, 0), newGuidance.totalM),
+                totalM: newGuidance.totalM,
+                playing: priorWalk.playing,
+                speed: priorWalk.speed
+            )
+            liveWalk = updatedWalk
+            cur.walk = updatedWalk
+        } else if let w = liveWalk {
+            cur.walk = w
+        }
+        if let n = res.nav { cur.nav = n }
+        s.phase = .navigating(cur)
+        state = s
     }
 
     /// 全体 / 進行方向: the whole route, or back to following the traveller heading-up.
@@ -971,10 +1311,23 @@ final class StationController {
     /// Ends the trip and goes back to the 2D station view, north up.
     func endNav() {
         guard state.phase.navigation != nil else { return }
+        let finalHere = liveHere ?? state.here
+        if liveNav != nil {
+            _ = navCall("nav.end", ["now_ms": timestamp()])
+        }
+        liveWalk = nil
+        liveProgress = nil
+        liveNav = nil
+        hudPublishAccumS = 0
+        navTickAccumS = 0
         returnToResults = nil
         clearRoute()
+        var s = state
+        if let finalHere { s.here = finalHere }
+        s.phase = .browse
+        state = s
+        liveHere = nil
         showStationPlan()
-        state.phase = .browse
         syncMarkers()
         syncResultSet()
     }
@@ -992,16 +1345,43 @@ final class StationController {
         mapCall("map.frame_station", [:])
     }
 
-    private func scrub(to progressM: Double) {
+    private func scrub(to progressM: Double, forcePublish: Bool) {
         let payload: [String: Any] = ["progress_m": progressM, "timestamp_ms": timestamp()]
         guard let result = try? KnzJSON.decode(PositionResult.self, mirrored("position.scrub", payload)) else { return }
-        var s = state
-        if let estimate = result.estimate { s.here = estimate }
-        if var navigation = s.phase.navigation, let progress = result.routeProgress {
-            navigation.progress = progress
-            s.phase = .navigating(navigation)
+
+        let prevHere = liveHere ?? state.here
+        let prevProgress = liveProgress
+        let prevNav = liveNav
+
+        let nextHere = result.estimate ?? prevHere
+        let nextProgress = result.routeProgress ?? prevProgress
+        let nextNav = result.nav ?? prevNav
+
+        liveHere = nextHere
+        liveProgress = nextProgress
+        liveNav = nextNav
+
+        let floorChanged = nextHere?.levelId != prevHere?.levelId
+        let stepChanged = nextProgress?.stepIndex != prevProgress?.stepIndex
+        let navChanged = nextNav.map { navChangedSignificantly(prevNav, $0) } ?? false
+        let arrivedNow = nextNav?.phase.isArrived == true && prevNav?.phase.isArrived != true
+
+        if arrivedNow {
+            liveWalk?.playing = false
         }
-        state = s
+
+        if forcePublish || floorChanged || stepChanged || navChanged || arrivedNow {
+            hudPublishAccumS = 0
+            var s = state
+            if let nextHere { s.here = nextHere }
+            if var navigation = s.phase.navigation {
+                if let w = liveWalk { navigation.walk = w }
+                if let nextProgress { navigation.progress = nextProgress }
+                if let nextNav { navigation.nav = nextNav }
+                s.phase = .navigating(navigation)
+            }
+            state = s
+        }
         follow()
     }
 
@@ -1009,22 +1389,66 @@ final class StationController {
     private func follow() {
         let s = state
         guard let navigation = s.phase.navigation, navigation.following, let guidance = navigation.plan.guidance else { return }
+        let here = liveHere ?? s.here
+        let progress = liveProgress ?? navigation.progress
+        let walkProgressM = (liveWalk ?? navigation.walk).progressM
         let at: [Double]
-        if let matched = navigation.progress?.matchedXyz, matched.count >= 2 {
+        if let matched = progress?.matchedXyz, matched.count >= 2 {
             at = matched
-        } else if let xyz = s.here?.xyz, xyz.count >= 2 {
+        } else if let xyz = here?.xyz, xyz.count >= 2 {
             at = xyz
         } else {
             return
         }
-        let heading = RouteGeometry.headingDeg(guidance, at: navigation.walk.progressM)
-        if let level = s.here?.levelId, level != followedLevel {
+        let heading = followHeadingDeg(guidance, at: walkProgressM) ?? here?.headingDeg
+        if let level = here?.levelId, level != followedLevel {
             mapCall("map.set_floor", ["level_id": level])
             followedLevel = level
         }
         var payload: [String: Any] = ["east": at[0], "north": at[1], "span_m": StationController.followSpanM, "follow": true]
         if let heading { payload["azimuth_rad"] = -heading * .pi / 180 }
         mapCall("map.fly_to", payload)
+    }
+
+    /// Minimal polyline tangent for follow-camera azimuth before PR-G4 moves camera follow into Rust.
+    private func followHeadingDeg(_ guidance: Guidance, at progressM: Double) -> Double? {
+        let points = guidance.points
+        let cumulative = guidance.cumulativeM
+        guard points.count >= 2, cumulative.count == points.count else { return nil }
+        var i = 0
+        while i < cumulative.count - 2 && cumulative[i + 1] <= progressM { i += 1 }
+        while i < points.count - 1 {
+            let e0 = points[i].xyz.count > 0 ? points[i].xyz[0] : 0
+            let n0 = points[i].xyz.count > 1 ? points[i].xyz[1] : 0
+            let e1 = points[i + 1].xyz.count > 0 ? points[i + 1].xyz[0] : 0
+            let n1 = points[i + 1].xyz.count > 1 ? points[i + 1].xyz[1] : 0
+            if hypot(e1 - e0, n1 - n0) >= 0.5 {
+                let deg = atan2(e1 - e0, n1 - n0) * 180 / .pi
+                return deg < 0 ? deg + 360 : deg
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private func navChangedSignificantly(_ prev: NavState?, _ next: NavState) -> Bool {
+        guard let prev else { return true }
+        return prev.stepIndex != next.stepIndex
+            || prev.phase.kind != next.phase.kind
+            || prev.phase.stage != next.phase.stage
+            || prev.banner.primary.text != next.banner.primary.text
+            || prev.banner.countdownM != next.banner.countdownM
+            || prev.banner.tone != next.banner.tone
+            || prev.banner.glyph != next.banner.glyph
+            || prev.banner.anchorJa != next.banner.anchorJa
+            || prev.prompt?.kind != next.prompt?.kind
+            || prev.transition?.stage != next.transition?.stage
+            || prev.transition?.observedStop != next.transition?.observedStop
+    }
+
+    private func navCall(_ method: String, _ payload: [String: Any]?) -> NavResponse? {
+        guard let raw = try? mirrored(method, payload) else { return nil }
+        return try? KnzJSON.decode(NavResponse.self, raw)
     }
 
     // MARK: Map controls
@@ -1051,8 +1475,6 @@ final class StationController {
         syncMarkers()
     }
 
-    /// The 2D / 3D button. A route preview keeps its whole-trip overview in 3D; its plan starts on the
-    /// first leg and pages from storey to storey.
     /// Single floor / All floors in 3D (`map.set_cutaway_mode`); the spread request is kept across both.
     func setCutawayMode(_ mode: CutawayMode) {
         guard mode != state.cutawayMode else { return }
@@ -1067,6 +1489,8 @@ final class StationController {
         mapCall("map.set_explode", ["factor": k])
     }
 
+    /// The 2D / 3D button. A route preview keeps its whole-trip overview in 3D; its plan starts on the
+    /// first leg and pages from storey to storey.
     func setMapMode(threeD: Bool) {
         setMode(threeD: threeD)
         if var preview = state.phase.preview, preview.selected?.isRoute == true, !preview.floors.isEmpty {

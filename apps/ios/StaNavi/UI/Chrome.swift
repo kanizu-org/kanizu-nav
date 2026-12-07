@@ -56,35 +56,199 @@ private struct SearchField: View {
 }
 
 /// The step under way, across the top of the map while navigating.
+/// Renders Rust `NavState.banner` as single source of truth without `.updatesFrequently`
+/// so VoiceOver does not chatter on every distance tick.
 private struct NavBanner: View {
     let navigation: Navigation
     let lang: Lang
 
     var body: some View {
-        let guidance = navigation.plan.guidance
-        let progressM = navigation.walk.progressM
-        let step = guidance.flatMap { g -> GuideStep? in
-            let index = RouteGeometry.step(g, at: progressM)
-            return g.steps.indices.contains(index) ? g.steps[index] : nil
-        }
-        VStack(alignment: .leading, spacing: 2) {
-            if navigation.arrived {
-                Text(Str.arrived.get(lang)).font(SnText.title)
-                Text(navigation.destination.label(lang)).font(SnText.callout).opacity(0.9)
-            } else {
-                Text(Format.metres((step?.cumulativeM ?? 0) - progressM)).font(SnText.display.monospacedDigit())
-                Text(step?.instruction.get(lang) ?? "").font(SnText.headline).lineLimit(2)
+        let nav = navigation.nav
+        let banner = nav?.banner
+        let toneColor: Color = {
+            if let tone = banner?.tone {
+                switch tone {
+                case "attention": return SnColor.warn
+                case "success": return SnColor.ok
+                default: return SnColor.route
+                }
+            }
+            return navigation.arrived ? SnColor.ok : SnColor.route
+        }()
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: SnSpace.s3) {
+                if let banner {
+                    VStack(spacing: 4) {
+                        Image(systemName: navGlyphSystemName(banner.glyph))
+                            .font(.title2.weight(.bold))
+                            .frame(width: 32, height: 32)
+                            .accessibilityHidden(true)
+                        if let chained = banner.chained, !chained.isBlank {
+                            Image(systemName: navGlyphSystemName(chained))
+                                .font(.caption.weight(.bold))
+                                .padding(4)
+                                .background(Color.white.opacity(0.22), in: Circle())
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if let banner {
+                        if let countdownM = banner.countdownM {
+                            let countdownText: String = {
+                                if countdownM <= 0 { return Str.navNow.get(lang) }
+                                let formatted = Format.metres(Double(countdownM))
+                                return banner.approximate ? "~\(formatted)" : formatted
+                            }()
+                            Text(countdownText)
+                                .font(SnText.display.monospacedDigit())
+                                .lineLimit(1)
+                                .accessibilityIdentifier("nav.banner.countdown")
+                        }
+                        let primaryText = banner.primary.text.isBlank
+                            ? (navigation.arrived ? Str.arrived.get(lang) : navigation.destination.label(lang))
+                            : banner.primary.text
+                        Text(primaryText)
+                            .font(SnText.headline)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("nav.banner.primary")
+                        if lang != .ja, let anchorJa = banner.anchorJa, !anchorJa.isBlank {
+                            Text(anchorJa)
+                                .font(SnText.caption)
+                                .opacity(0.92)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: SnRadius.xs, style: .continuous))
+                                .accessibilityIdentifier("nav.banner.anchorJa")
+                        }
+                    } else if navigation.arrived {
+                        Text(Str.arrived.get(lang)).font(SnText.title)
+                        Text(navigation.destination.label(lang)).font(SnText.callout).opacity(0.9)
+                    } else {
+                        Text(navigation.destination.label(lang)).font(SnText.headline).lineLimit(2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, SnSpace.s4)
+            .padding(.vertical, SnSpace.s3)
+
+            if let transition = nav?.transition {
+                TransitionCueRow(transition: transition, lang: lang)
+            }
+
+            if let lookahead = banner?.lookahead, !lookahead.text.text.isBlank {
+                HStack(spacing: SnSpace.s2) {
+                    Image(systemName: navGlyphSystemName(lookahead.glyph))
+                        .font(.caption.weight(.bold))
+                        .accessibilityHidden(true)
+                    Text(lookahead.text.text)
+                        .font(SnText.caption)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, SnSpace.s4)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.16))
+                .accessibilityIdentifier("nav.banner.lookahead")
             }
         }
         .foregroundStyle(SnColor.onAccent)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, SnSpace.s4)
-        .padding(.vertical, SnSpace.s3)
-        .background(navigation.arrived ? SnColor.ok : SnColor.route, in: RoundedRectangle(cornerRadius: SnRadius.lg, style: .continuous))
+        .background(toneColor, in: RoundedRectangle(cornerRadius: SnRadius.lg, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: SnRadius.lg, style: .continuous))
         .shadow(color: SnColor.ink.opacity(0.2), radius: 8, y: 3)
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.updatesFrequently)
         .accessibilityIdentifier("nav.banner")
+    }
+}
+
+private struct TransitionCueRow: View {
+    let transition: TransitionState
+    let lang: Lang
+
+    var body: some View {
+        let wrongStopText: String? = {
+            guard transition.stage == "wrong_stop", let observed = transition.observedStop else { return nil }
+            return lang == .ja
+                ? "ここは \(observed.shortName) · \(transition.to.shortName) まで乗ったまま"
+                : "This is \(observed.shortName) · stay on for \(transition.to.shortName)"
+        }()
+        let doorText: String? = {
+            guard let exit = transition.door?.exit else { return nil }
+            switch exit {
+            case "front": return Str.doorFront.get(lang)
+            case "rear": return Str.doorRear.get(lang)
+            case "left": return Str.doorLeft.get(lang)
+            case "right": return Str.doorRight.get(lang)
+            default: return nil
+            }
+        }()
+        let hasContent = wrongStopText != nil || !transition.stops.isEmpty || doorText != nil
+
+        if hasContent {
+            VStack(alignment: .leading, spacing: 4) {
+                if let wrongStopText {
+                    Text(wrongStopText)
+                        .font(SnText.caption.weight(.bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.26), in: RoundedRectangle(cornerRadius: SnRadius.xs, style: .continuous))
+                        .accessibilityIdentifier("nav.banner.wrongStop")
+                }
+                if !transition.stops.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(Array(transition.stops.enumerated()), id: \.offset) { _, stop in
+                            let isTarget = stop == transition.to.shortName
+                            let isObserved = stop == transition.observedStop?.shortName
+                            Text(stop)
+                                .font(SnText.micro.monospacedDigit())
+                                .foregroundStyle(isTarget ? SnColor.ink : SnColor.onAccent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    isTarget
+                                        ? SnColor.onAccent
+                                        : (isObserved ? Color.black.opacity(0.32) : Color.white.opacity(0.18)),
+                                    in: Capsule()
+                                )
+                        }
+                    }
+                }
+                if let doorText {
+                    Text(doorText)
+                        .font(SnText.caption)
+                        .opacity(0.92)
+                        .accessibilityIdentifier("nav.banner.door")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, SnSpace.s4)
+            .padding(.bottom, SnSpace.s2)
+        }
+    }
+}
+
+private func navGlyphSystemName(_ glyph: String) -> String {
+    switch glyph {
+    case "turn_left": return "arrow.turn.up.left"
+    case "turn_right": return "arrow.turn.up.right"
+    case "slight_left": return "arrow.up.left"
+    case "slight_right": return "arrow.up.right"
+    case "u_turn": return "arrow.uturn.down"
+    case "elevator_up", "escalator_up", "stairs_up", "ramp_up": return "arrow.up"
+    case "elevator_down", "escalator_down", "stairs_down", "ramp_down": return "arrow.down"
+    case "moving_walkway": return "arrow.forward"
+    case "gate": return "rectangle.portrait.and.arrow.right"
+    case "arrive": return "mappin.and.ellipse"
+    case "warning": return "exclamationmark.triangle.fill"
+    case "start", "continue": return "arrow.up"
+    default: return "arrow.up"
     }
 }
 
@@ -97,6 +261,8 @@ struct MapControls: View {
     let routeFloors: Set<Int>
     /// Only these storeys on the rail (a route paged floor by floor), or nil for every storey.
     var railFloors: Set<Int>? = nil
+    /// During active navigation the floor rail collapses to a single current-floor chip until tapped.
+    var navigating: Bool = false
     let is3D: Bool
     let showRecenter: Bool
     let lang: Lang
@@ -116,7 +282,7 @@ struct MapControls: View {
         let shown = railFloors.map { only in rail.filter { only.contains($0.index) } } ?? rail
         let stacked = is3D && cutawayMode == .stack ? FloorRailModel.stackedFloors(rail, activeIndex: activeFloor) : []
         VStack(alignment: .trailing, spacing: SnSpace.s2) {
-            FloorRail(floors: floors, rail: shown, activeFloor: activeFloor, routeFloors: routeFloors, counts: counts, stacked: stacked, lang: lang, onFloor: onFloor)
+            FloorRail(floors: floors, rail: shown, activeFloor: activeFloor, routeFloors: routeFloors, counts: counts, stacked: stacked, navigating: navigating, lang: lang, onFloor: onFloor)
                 .reportRect { onObstacle("rail", $0) }
             Button(action: onMode) {
                 Text(is3D ? "2D" : "3D")
@@ -169,7 +335,7 @@ private struct LayersControl: View {
                 HStack(spacing: SnSpace.s1) {
                     Image(systemName: "square.3.layers.3d")
                         .font(.system(size: 15, weight: .semibold))
-                    Text(stack ? Str.allFloors.get(lang) : "1F")
+                    Text(stack ? Str.allFloors.get(lang) : Str.singleFloor.get(lang))
                         .font(SnText.micro)
                         .lineLimit(1)
                 }
@@ -224,6 +390,8 @@ private struct LayersControl: View {
 /// gets the compact rail: five whole pills around the active floor, steppers that carry what lies
 /// past either end, a `⋯` divider where the window skips storeys, a bracket over the storeys
 /// "All floors" stacks, and a button to every floor in a grouped sheet (`FloorRailModel`).
+/// While `navigating` it collapses to a single current-floor chip (tap to expand), ahead of both
+/// the full and the compact rail; picking a floor collapses it again.
 struct FloorRail: View {
     let floors: [FloorGroup]
     let rail: [RailFloor]
@@ -231,13 +399,62 @@ struct FloorRail: View {
     let routeFloors: Set<Int>
     var counts: [Int: Int] = [:]
     var stacked: Set<Int> = []
+    var navigating = false
     let lang: Lang
     let onFloor: (Int) -> Void
+    @State private var expanded = false
 
     @State private var offset = 0
     @State private var gridOpen = false
 
     var body: some View {
+        Group {
+            if navigating && !expanded && floors.count > 1 && floors.indices.contains(activeFloor) {
+                chip
+            } else {
+                fullRail
+            }
+        }
+        // Entering or leaving active navigation collapses the rail to its chip and closes the grid.
+        .onChange(of: navigating) {
+            expanded = false
+            gridOpen = false
+        }
+    }
+
+    /// Picking a floor (a pill or the grid) collapses the active-navigation rail back to its chip.
+    private func pick(_ index: Int) {
+        expanded = false
+        gridOpen = false
+        onFloor(index)
+    }
+
+    private var chip: some View {
+        let current = floors[activeFloor]
+        return Button { expanded = true } label: {
+            VStack(spacing: 1) {
+                Text(current.shortName)
+                    .font(SnText.sign)
+                    .foregroundStyle(SnColor.onAccent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(SnColor.onAccent.opacity(0.85))
+                    .accessibilityHidden(true)
+            }
+            .frame(width: 48, height: SnSpace.hit)
+            .background(SnColor.ink, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(4)
+        .material(RoundedRectangle(cornerRadius: SnRadius.rail, style: .continuous))
+        .accessibilityLabel("\(Str.floor.get(lang)) \(current.shortName) · \(Str.expandFloors.get(lang))")
+        .accessibilityIdentifier("floor.chip")
+    }
+
+    @ViewBuilder private var fullRail: some View {
         let activePosition = max(0, rail.firstIndex { $0.index == activeFloor } ?? 0)
         let window = FloorRailModel.railWindow(count: rail.count, activePosition: activePosition, offset: offset)
         let range = FloorRailModel.offsetRange(count: rail.count, activePosition: activePosition)
@@ -265,7 +482,7 @@ struct FloorRail: View {
                         count: counts[index] ?? 0,
                         stacked: window.compact && stacked.contains(index),
                         lang: lang,
-                        action: { onFloor(index) }
+                        action: { pick(index) }
                     )
                 }
             }
@@ -294,8 +511,7 @@ struct FloorRail: View {
         .onChange(of: rail.count) { offset = 0 }
         .sheet(isPresented: $gridOpen) {
             AllFloorsSheet(floors: floors, rail: rail, activeFloor: activeFloor, routeFloors: routeFloors, counts: counts, stacked: stacked, lang: lang) { index in
-                onFloor(index)
-                gridOpen = false
+                pick(index)
             }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)

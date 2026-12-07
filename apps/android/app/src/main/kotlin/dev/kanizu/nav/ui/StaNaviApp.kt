@@ -248,6 +248,7 @@ fun StaNaviApp(vm: StationViewModel) {
                             onRecenter = { controller?.setFollowing(true) },
                             // Labels stay out from under the controls, and framing keeps clear of them.
                             onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
+                            navigating = nav != null,
                         )
                     }
                 }
@@ -315,11 +316,29 @@ fun StaNaviApp(vm: StationViewModel) {
                             onStart = { controller?.startNav() },
                         )
                         is Phase.Navigating -> NavHud(
-                            phase,
-                            System.currentTimeMillis(),
-                            lang,
+                            phase = phase,
+                            nowMs = System.currentTimeMillis(),
+                            lang = lang,
                             onOverview = { following -> controller?.setFollowing(following) },
                             onEnd = { controller?.endNav() },
+                            floorNames = floorName,
+                            onToggleOptions = {
+                                val opening = !phase.optionsOpen
+                                controller?.toggleNavOptions()
+                                if (opening && !sheet.expanded) sheet.expand()
+                            },
+                            onSelectProfile = { controller?.setNavOptions(profile = it) },
+                            onPreferIndoor = { controller?.setNavOptions(preferIndoor = it) },
+                            onTogglePlaying = { controller?.setPlaying(!phase.walk.playing) },
+                            onStepPrev = { controller?.navStepPrev() },
+                            onStepNext = { controller?.navStepNext() },
+                            onConfirmFloor = { controller?.confirmFloor(it) },
+                            onAcceptReroute = { controller?.acceptReroute() },
+                            onDismissReroute = { controller?.dismissReroute() },
+                            onConfirmArrival = { controller?.confirmArrival() },
+                            onFixPosition = { controller?.armTeleport(true) },
+                            onBlockConnector = { controller?.blockCurrentConnector() },
+                            onPeekFloor = { idx, levelId -> controller?.peekRouteFloor(idx, levelId) },
                         )
                         is Phase.PickOnMap -> Unit
                     }

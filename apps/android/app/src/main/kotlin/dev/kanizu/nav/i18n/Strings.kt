@@ -71,6 +71,25 @@ object Str {
     val done = L10n("完了", "Done")
     val overview = L10n("全体", "Overview")
     val headingUp = L10n("進行方向", "Heading-up")
+    val options = L10n("オプション", "Options")
+    val navNow = L10n("すぐ", "Now")
+    val prevStep = L10n("前へ", "Back")
+    val nextStep = L10n("次へ", "Next")
+    val acceptReroute = L10n("新しい経路へ", "Use new route")
+    val keepRoute = L10n("今の経路を維持", "Keep current")
+    val fareGateChange = L10n("改札通過が変わります", "Changes fare gates")
+    val switchToFloor = L10n("に切替", "Switch to")
+    val rerouteFromFloor = L10n("から再検索", "Reroute from")
+    val takeStairsAlt = L10n("階段・エスカレーターに変更", "Take stairs / escalator")
+    val fixPosition = L10n("現在地を修正", "Fix position")
+    val confirmArrival = L10n("到着を確定", "Confirm arrival")
+    val stepFreeBlockedNav = L10n("エレベーター休止のため段差なし経路へ変更できません", "Step-free route unavailable due to outage")
+    val blockCurrentConnector = L10n("この設備を避けて迂回", "Blocked? Reroute")
+    val doorFront = L10n("前のドアが開きます", "Front doors open")
+    val doorRear = L10n("後ろのドアが開きます", "Rear doors open")
+    val doorLeft = L10n("左のドアが開きます", "Left doors open")
+    val doorRight = L10n("右のドアが開きます", "Right doors open")
+    val expandFloors = L10n("全フロアを表示", "Show all floors")
     val routeProgress = L10n("経路の進み具合", "Route progress")
     val arrived = L10n("到着しました", "You have arrived")
     val arrivedShort = L10n("到着", "Arrived")
@@ -143,10 +162,8 @@ object Str {
     fun showOutsideGates(count: Int) = L10n("改札外の${count}件を表示", "Show $count outside the gates")
     fun showOtherFloors(count: Int) = L10n("ほかの階の${count}件を表示", "Show $count on other floors")
 
-    fun resultCount(count: Int, lang: Lang): String = when (lang) {
-        Lang.Ja -> "${count}件"
-        Lang.En -> if (count == 1) "1 place" else "$count places"
-    }
+    fun resultCount(count: Int, lang: Lang): String =
+        if (lang.ui == Lang.Ja) "${count}件" else if (count == 1) "1 place" else "$count places"
 }
 
 /** Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them. */

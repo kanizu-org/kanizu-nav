@@ -29,6 +29,7 @@ import {
   resolveHeroImageUrl,
   SYNTHETIC_STORE_PROFILES,
 } from '../src/data/storePages.ts';
+import { parseLang, pickL10n, secondaryJa, uiLocale } from '../src/i18n/lang.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
 import { effectiveExplode, explodeMax, floorGroups, offsetRange, offWindow, railEntries, railWindow, stackedLevels, stackStoreys } from '../src/state/floorRail.ts';
 import {
@@ -57,6 +58,7 @@ import type {
   RustNearestResponse,
   RustRouteOutcome,
   RustSearchResponse,
+  RustStationInfo,
 } from '../src/wasm/types.ts';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -325,6 +327,10 @@ await check('7. nav helpers, comparators, and store endpoint/load guards', () =>
   assert.equal(compareCost(Infinity, Infinity), 0);
   assert.ok(compareCost(10, Infinity) < 0);
   assert.equal(sortPois(station.pois.slice(0, 5), 'near', () => Infinity, 'en').length, 5);
+  // Nearest first never puts a broken lift ahead of a working one, however close.
+  const [broken, working] = station.pois.slice(0, 2);
+  const sorted = sortPois([broken, working], 'near', (p) => (p === broken ? 1 : 100), 'en', () => 0, (p) => p === broken);
+  assert.deepEqual(sorted.map((p) => p.id), [working.id, broken.id]);
 
   useApp.getState().usePackage(station, null);
   useApp.getState().startMapPick('from');
@@ -480,7 +486,106 @@ await check('10. zoom gesture keeps cameraSpanM synchronized so locate preserves
   map.free();
 });
 
-await check('11. floor rail: compact window, steppers, gaps, stack bracket and spread clamp', () => {
+await check('11. active navigation Rust nav.* lifecycle (start, scrub, pause/resume, step, set_options, end)', () => {
+  const planned = callSession<RustRouteOutcome>('route.plan', {
+    from: { node_id: station.hereNodeId },
+    to: { poi_id: platform1.id },
+    profile: 'fastest',
+    now_unix_ms: 1_000,
+    guidance: true,
+  });
+  assert.equal(planned.outcome, 'route');
+
+  const started = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.start', {
+    mode: 'live',
+    locale: 'en',
+    now_ms: 1_000,
+  });
+  assert.ok(started.nav, 'nav.start must return NavState');
+  assert.equal(started.nav.phase.kind, 'guiding');
+  assert.ok(started.nav.banner.primary.text.length > 0, 'banner.primary.text must be populated');
+  assert.ok(started.nav.hud.strip.length >= 1, 'hud.strip must carry floor segments');
+
+  // Scrub feeds Trip and returns fresh NavState alongside estimate
+  const scrubbed = callSession<{ estimate: unknown; nav?: import('../src/wasm/types.ts').RustNavState }>(
+    'position.scrub',
+    { progress_m: 15.0, timestamp_ms: 2_000 },
+  );
+  assert.ok(scrubbed.estimate && scrubbed.nav, 'position.scrub must return estimate + nav');
+  assert.ok(scrubbed.nav.progress_m >= 14.0);
+
+  // Pause -> Resume
+  const paused = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.pause', { now_ms: 2_500 });
+  assert.equal(paused.nav.phase.kind, 'paused');
+  const resumed = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.resume', { now_ms: 3_000 });
+  assert.notEqual(resumed.nav.phase.kind, 'paused');
+
+  // Step-through next & prev
+  const nextStep = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.step_through.next', {
+    now_ms: 3_500,
+  });
+  const prevStep = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.step_through.prev', {
+    now_ms: 4_000,
+  });
+  assert.ok(prevStep.nav.step_index <= nextStep.nav.step_index);
+
+  // Mid-trip profile switch via nav.set_options (including indoor -> fastest explicit prefer_indoor: false)
+  const switched = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'step_free', prefer_indoor: false, locale: 'ja', now_ms: 4_500 },
+  );
+  assert.equal(switched.outcome, 'route');
+  assert.equal(switched.nav.locale, 'ja');
+  assert.ok(switched.guidance, 'nav.set_options must return current-position guidance');
+
+  const toIndoor = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'fastest', prefer_indoor: true, now_ms: 4_700 },
+  );
+  assert.equal(toIndoor.outcome, 'route');
+  assert.ok(toIndoor.guidance, 'switching to indoor must return guidance');
+
+  const backToFastest = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'fastest', prefer_indoor: false, now_ms: 4_850 },
+  );
+  assert.equal(backToFastest.outcome, 'route');
+  assert.ok(backToFastest.guidance, 'switching indoor -> fastest with prefer_indoor: false must replan');
+
+  // End + undo_end
+  const ended = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.end', { now_ms: 5_000 });
+  assert.equal(ended.nav.phase.kind, 'ended');
+  const undone = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.undo_end', { now_ms: 6_000 });
+  assert.notEqual(undone.nav.phase.kind, 'ended');
+});
+
+await check('12. five languages: BCP-47 tags, Rust-resolved names and the Japanese signage second line', () => {
+  for (const [tag, lang] of [['ja-JP', 'ja'], ['en-GB', 'en'], ['zh-TW', 'zh-Hant'], ['zh-HK', 'zh-Hant'], ['zh-CN', 'zh-Hans'], ['zh', 'zh-Hans'], ['ko-KR', 'ko'], ['fr', 'en'], ['', 'ja']] as const) {
+    assert.equal(parseLang(tag), lang, tag);
+  }
+  assert.equal(uiLocale('ko'), 'en');
+  const gate = { ja: '中央改札', en: 'Central Gate', 'zh-Hant': '中央改札', 'zh-Hans': '中央改札', ko: 'Central Gate' };
+  assert.equal(pickL10n(gate, 'zh-Hant'), '中央改札');
+  assert.equal(secondaryJa(gate, 'ko'), '中央改札');
+  assert.equal(secondaryJa(gate, 'zh-Hans'), undefined, 'already the sign');
+  assert.equal(secondaryJa({ ...gate, _generic: true }, 'en'), undefined, 'a label is not a sign');
+  assert.equal(pickL10n({ ja: '戻る', en: 'Back' }, 'ko'), 'Back', 'UI copy falls back to English');
+
+  // The Rust core resolves every name for every language; the adapter keeps them.
+  const poi = station.pois.find((p) => p.name['zh-Hant'] !== undefined);
+  assert.ok(poi, 'POI names carry the five languages from Rust');
+  const hits = callSession<RustSearchResponse>('search.query', { text: poi.name.ja, lang: 'zh-TW', limit: 5 });
+  const hit = hits.hits.find((h) => h.poi_id === poi.id);
+  assert.ok(hit?.display, 'a lang call carries display names');
+  assert.equal(hit.display.lang, 'zh-Hant');
+  assert.equal(hit.display.name, poi.name['zh-Hant']);
+  assert.equal(hit.display.secondary_ja ?? undefined, secondaryJa(poi.name, 'zh-Hant'), 'Rust and the web agree on the second line');
+  const info = callSession<RustStationInfo>('station.info', { lang: 'ko' });
+  assert.equal(info.lang, 'ko');
+  assert.equal(info.levels.length > 0, true);
+});
+
+await check('13. floor rail: compact window, steppers, gaps, stack bracket and spread clamp', () => {
   // Seven storeys or fewer: every floor, no window.
   assert.deepEqual(railWindow(7, 3), { start: 0, end: 7, compact: false });
   // A 12-storey tower (top-down: 30F 29F 28F 7F 6F 5F 4F 3F 2F 1F B1 B2): five pills around the active floor.
@@ -514,7 +619,7 @@ await check('11. floor rail: compact window, steppers, gaps, stack bracket and s
   assert.deepEqual(floorGroups(floors).map((g) => [g.key, g.floors.length]), [['above', 10], ['below', 2]]);
 });
 
-await check('12. map.set_cutaway_mode: single floor by default, stack keeps the requested spread', () => {
+await check('14. map.set_cutaway_mode: single floor by default, stack keeps the requested spread', () => {
   const map = webgpuGlue.KnzMap.withSession(pkg, session);
   map.setViewport(780, 1688, 2, 64, 68, 180, 0);
   const call = (method: string, payload: unknown) => JSON.parse(map.call(method, JSON.stringify(payload)));

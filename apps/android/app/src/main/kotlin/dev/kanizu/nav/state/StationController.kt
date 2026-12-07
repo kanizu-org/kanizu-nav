@@ -3,11 +3,14 @@ package dev.kanizu.nav.state
 import dev.kanizu.nav.core.CategoriesResult
 import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.Estimate
+import dev.kanizu.nav.core.Guidance
 import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.NavResponse
+import dev.kanizu.nav.core.NavState
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.PickResult
 import dev.kanizu.nav.core.Poi
@@ -32,6 +35,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import kotlin.math.atan2
 import kotlin.math.hypot
 
 enum class RouteProfile(val wire: String, val label: L10n) {
@@ -172,10 +176,13 @@ sealed interface Phase {
         val plan: RoutePlan,
         val walk: DemoWalk,
         val progress: RouteProgress? = null,
+        val nav: NavState? = null,
+        val preferIndoor: Boolean = false,
+        val optionsOpen: Boolean = false,
         /** Heading-up camera on the traveller; false while the whole route is shown or the user moved the map. */
         val following: Boolean = true,
     ) : Phase {
-        val arrived: Boolean get() = walk.arrived
+        val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
 }
 
@@ -246,6 +253,17 @@ class StationController(
     private var sentResultSet: List<String> = emptyList()
     /** One-level back stack: the result set a [Phase.Detail] sheet was opened from. */
     private var returnToResults: Phase.Results? = null
+    /**
+     * High-frequency Demo Walk state kept outside [_state] so 60 Hz frame ticks drive
+     * `position.scrub` + `map.fly_to` smoothly without triggering 120 Hz Compose recompositions.
+     * [_state] is published atomically at ~5 Hz or immediately on step/banner/floor/phase changes.
+     */
+    private var liveWalk: DemoWalk? = null
+    private var liveHere: Estimate? = null
+    private var liveProgress: RouteProgress? = null
+    private var liveNav: NavState? = null
+    private var hudPublishAccumS = 0.0
+    private var navTickAccumS = 0.0
 
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
@@ -280,7 +298,21 @@ class StationController(
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
     }
 
-    fun setLang(lang: Lang) = _state.update { it.copy(lang = lang) }
+    fun setLang(lang: Lang) {
+        _state.update { it.copy(lang = lang) }
+        val navPhase = state.value.phase as? Phase.Navigating ?: return
+        val res = navCall("nav.set_options", buildJsonObject {
+            put("locale", lang.ui.code)
+            put("now_ms", timestamp())
+        })
+        res?.nav?.let { nextNav ->
+            liveNav = nextNav
+            _state.update { s ->
+                val cur = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = cur.copy(nav = nextNav))
+            }
+        }
+    }
 
     // ── Browse, search, detail ───────────────────────────────────────────
 
@@ -388,7 +420,7 @@ class StationController(
     ): Found {
         val s = state.value
         val payload = buildJsonObject {
-            put("locale", s.lang.code)
+            put("lang", s.lang.bcp47)
             put("limit", 200)
             walkingRank(s)
             categoryId?.let { put("category", it) }
@@ -425,7 +457,7 @@ class StationController(
         } else {
             val payload = buildJsonObject {
                 put("text", query)
-                put("locale", s.lang.code)
+                put("lang", s.lang.bcp47)
                 put("limit", 40)
                 walkingRank(s)
             }
@@ -890,50 +922,399 @@ class StationController(
         val plan = phase.selected?.takeIf { it.isRoute && it.guidance != null } ?: return
         val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = s.autoWalk, speed = s.walkSpeed)
         followedLevel = null
-        _state.update { it.copy(phase = Phase.Navigating(phase.destination, phase.profile, plan, walk)) }
+        hudPublishAccumS = 0.0
+        navTickAccumS = 0.0
+        liveWalk = walk
+        liveHere = s.here
+        liveProgress = null
+
+        val started = navCall("nav.start", buildJsonObject {
+            put("mode", "live")
+            put("locale", s.lang.ui.code)
+            put("profile", phase.profile.wire)
+            put("prefer_indoor", phase.preferIndoor)
+            put("demo_speed", s.walkSpeed.toDouble())
+            put("now_ms", timestamp())
+        })
+        liveNav = started?.nav
+
+        _state.update {
+            it.copy(
+                phase = Phase.Navigating(
+                    destination = phase.destination,
+                    profile = phase.profile,
+                    plan = plan,
+                    walk = walk,
+                    nav = liveNav,
+                    preferIndoor = phase.preferIndoor,
+                ),
+            )
+        }
         setMode(threeD = true)
         syncMarkers()
-        scrub(0.0)
+        scrub(0.0, forcePublish = true)
+        if (!walk.playing && liveNav?.phase?.isArrived != true) {
+            navCall("nav.pause", buildJsonObject { put("now_ms", timestamp()) })?.nav?.let { paused ->
+                liveNav = paused
+                _state.update { st ->
+                    val cur = st.phase as? Phase.Navigating ?: return@update st
+                    st.copy(phase = cur.copy(nav = paused))
+                }
+            }
+        }
     }
 
-    /** Advances the demo walk by `dtS` seconds of wall time. */
+    /**
+     * Advances the demo walk by `dtS` seconds of wall time.
+     * Drives `position.scrub` + `map.fly_to` smoothly at frame rate, while publishing
+     * UI state updates atomically at ~5 Hz (or immediately on step/banner/floor/phase change)
+     * so Compose never recomposes twice per frame.
+     */
     fun tick(dtS: Double) {
         val phase = state.value.phase as? Phase.Navigating ?: return
-        val walk = phase.walk.advance(dtS)
-        if (walk == phase.walk) return
-        _state.update { it.copy(phase = phase.copy(walk = walk)) }
-        scrub(walk.progressM)
+        val curWalk = liveWalk ?: phase.walk
+        val nextWalk = curWalk.advance(dtS)
+        if (nextWalk == curWalk) {
+            // Time-driven Rust Trip heartbeat (~4 Hz) when paused or stationary.
+            navTickAccumS += dtS.coerceAtLeast(0.0)
+            if (navTickAccumS >= NAV_TICK_INTERVAL_S) {
+                navTickAccumS = 0.0
+                val ticked = navCall("nav.tick", buildJsonObject { put("now_ms", timestamp()) })
+                val nextNav = ticked?.nav
+                if (nextNav != null && navChangedSignificantly(liveNav, nextNav)) {
+                    liveNav = nextNav
+                    _state.update { s ->
+                        val cur = s.phase as? Phase.Navigating ?: return@update s
+                        s.copy(phase = cur.copy(nav = nextNav))
+                    }
+                }
+            }
+            return
+        }
+        liveWalk = nextWalk
+        navTickAccumS = 0.0
+        hudPublishAccumS += dtS.coerceAtLeast(0.0)
+        val forcePublish = nextWalk.arrived ||
+            nextWalk.playing != curWalk.playing ||
+            hudPublishAccumS >= HUD_PUBLISH_INTERVAL_S
+        scrub(nextWalk.progressM, forcePublish = forcePublish)
     }
 
     /** Plays or pauses the walk; playing after arrival walks the route again from the start. */
     fun setPlaying(playing: Boolean) {
         val phase = state.value.phase as? Phase.Navigating ?: return
-        val replay = playing && phase.walk.arrived
-        val walk = if (replay) phase.walk.copy(progressM = 0.0, playing = true) else phase.walk.copy(playing = playing)
-        _state.update { it.copy(phase = phase.copy(walk = walk, following = phase.following || replay)) }
+        val curWalk = liveWalk ?: phase.walk
+        val replay = playing && (phase.arrived || curWalk.arrived)
+        val walk = if (replay) curWalk.copy(progressM = 0.0, playing = true) else curWalk.copy(playing = playing)
+        liveWalk = walk
+        hudPublishAccumS = 0.0
         if (replay) {
+            val s = state.value
+            val started = navCall("nav.start", buildJsonObject {
+                put("mode", "live")
+                put("locale", s.lang.ui.code)
+                put("profile", phase.profile.wire)
+                put("prefer_indoor", phase.preferIndoor)
+                put("demo_speed", s.walkSpeed.toDouble())
+                put("now_ms", timestamp())
+            })
+            if (started?.nav != null) liveNav = started.nav
+            _state.update { st ->
+                val cur = st.phase as? Phase.Navigating ?: return@update st
+                st.copy(phase = cur.copy(walk = walk, nav = liveNav, following = cur.following || replay))
+            }
             // The map may have been left on another storey since arrival: follow from scratch.
             followedLevel = null
-            scrub(0.0)
+            scrub(0.0, forcePublish = true)
+        } else {
+            val res = if (playing) {
+                if (liveNav?.phase?.isPaused == true) navCall("nav.resume", buildJsonObject { put("now_ms", timestamp()) }) else null
+            } else {
+                if (liveNav != null && liveNav?.phase?.isPaused != true && liveNav?.phase?.isArrived != true) {
+                    navCall("nav.pause", buildJsonObject { put("now_ms", timestamp()) })
+                } else null
+            }
+            if (res?.nav != null) liveNav = res.nav
+            _state.update { st ->
+                val cur = st.phase as? Phase.Navigating ?: return@update st
+                st.copy(
+                    here = liveHere ?: st.here,
+                    phase = cur.copy(walk = walk, progress = liveProgress ?: cur.progress, nav = liveNav ?: cur.nav),
+                )
+            }
         }
     }
 
+    fun navPause() = setPlaying(false)
+
+    fun navResume() = setPlaying(true)
+
     fun setSpeed(speed: Float) {
-        _state.update { it.copy(walkSpeed = speed.coerceIn(DemoWalk.MIN_SPEED, DemoWalk.MAX_SPEED)) }
-        updateWalk { it.withSpeed(speed) }
+        val clamped = speed.coerceIn(DemoWalk.MIN_SPEED, DemoWalk.MAX_SPEED)
+        _state.update { it.copy(walkSpeed = clamped) }
+        val phase = state.value.phase as? Phase.Navigating ?: return
+        val nextWalk = (liveWalk ?: phase.walk).withSpeed(clamped)
+        liveWalk = nextWalk
+        val res = navCall("nav.set_options", buildJsonObject {
+            put("demo_speed", clamped.toDouble())
+            put("now_ms", timestamp())
+        })
+        if (res?.nav != null) liveNav = res.nav
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(walk = nextWalk, nav = liveNav ?: cur.nav))
+        }
     }
 
     fun setAutoWalk(auto: Boolean) = _state.update { it.copy(autoWalk = auto) }
 
-    private fun updateWalk(change: (DemoWalk) -> DemoWalk) {
+    fun setNavOptionsOpen(open: Boolean) {
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(optionsOpen = open))
+        }
+    }
+
+    fun toggleNavOptions() {
+        val cur = state.value.phase as? Phase.Navigating ?: return
+        setNavOptionsOpen(!cur.optionsOpen)
+    }
+
+    fun navStepNext() = navStep("nav.step_through.next")
+
+    fun navStepPrev() = navStep("nav.step_through.prev")
+
+    private fun navStep(method: String) {
         val phase = state.value.phase as? Phase.Navigating ?: return
-        _state.update { it.copy(phase = phase.copy(walk = change(phase.walk))) }
+        val res = navCall(method, buildJsonObject { put("now_ms", timestamp()) }) ?: return
+        val nextNav = res.nav ?: return
+        liveNav = nextNav
+        val curWalk = liveWalk ?: phase.walk
+        val steppedWalk = curWalk.copy(progressM = nextNav.progressM.coerceIn(0.0, curWalk.totalM), playing = false)
+        liveWalk = steppedWalk
+        hudPublishAccumS = 0.0
+        scrub(steppedWalk.progressM, forcePublish = true)
+    }
+
+    fun confirmFloor(levelId: String) {
+        if (state.value.phase !is Phase.Navigating) return
+        val res = navCall("nav.confirm_floor", buildJsonObject {
+            put("level_id", levelId)
+            put("now_ms", timestamp())
+        }) ?: return
+        applyNavReplanResponse(res)
+        mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+        followedLevel = levelId
+    }
+
+    fun acceptReroute() {
+        if (state.value.phase !is Phase.Navigating) return
+        val res = navCall("nav.reroute.accept", buildJsonObject { put("now_ms", timestamp()) }) ?: return
+        applyNavReplanResponse(res)
+    }
+
+    fun dismissReroute() {
+        if (state.value.phase !is Phase.Navigating) return
+        val res = navCall("nav.reroute.decline", buildJsonObject { put("now_ms", timestamp()) }) ?: return
+        res.nav?.let { nextNav ->
+            liveNav = nextNav
+            _state.update { s ->
+                val cur = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = cur.copy(nav = nextNav))
+            }
+        }
+    }
+
+    fun confirmArrival() {
+        if (state.value.phase !is Phase.Navigating) return
+        val res = navCall("nav.confirm_arrival", buildJsonObject { put("now_ms", timestamp()) }) ?: return
+        val nextNav = res.nav ?: return
+        liveNav = nextNav
+        val curWalk = liveWalk ?: (state.value.phase as? Phase.Navigating)?.walk
+        val doneWalk = curWalk?.copy(progressM = curWalk.totalM, playing = false)
+        if (doneWalk != null) liveWalk = doneWalk
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(walk = doneWalk ?: cur.walk, nav = nextNav))
+        }
+    }
+
+    /**
+     * Switches route profile or `preferIndoor` mid-trip via `nav.set_options`.
+     * Preserves ADR-05: if step-free is blocked by an outage or no route satisfies the request,
+     * the active trip and profile stay intact.
+     */
+    fun setNavOptions(profile: RouteProfile? = null, preferIndoor: Boolean? = null) {
+        val phase = state.value.phase as? Phase.Navigating ?: return
+        val res = navCall("nav.set_options", buildJsonObject {
+            profile?.let { put("profile", it.wire) }
+            preferIndoor?.let { put("prefer_indoor", it) }
+            put("now_ms", timestamp())
+        }) ?: return
+        val outcome = res.outcome
+        if (outcome != null && outcome != "route") {
+            res.nav?.let { nextNav ->
+                liveNav = nextNav
+                _state.update { s ->
+                    val cur = s.phase as? Phase.Navigating ?: return@update s
+                    s.copy(phase = cur.copy(nav = nextNav))
+                }
+            }
+            toast(if (outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
+            return
+        }
+        applyNavReplanResponse(res, newProfile = profile ?: phase.profile, newPreferIndoor = preferIndoor ?: phase.preferIndoor)
+    }
+
+    /** Blocks the active transition or upcoming connector asset and reroutes mid-trip via `route.reroute_avoiding`. */
+    fun blockCurrentConnector() {
+        val s = state.value
+        val phase = s.phase as? Phase.Navigating ?: return
+        val nav = liveNav ?: phase.nav
+        val assetId = nav?.transition?.assetId
+            ?: phase.plan.guidance?.steps?.drop(nav?.stepIndex ?: 0)?.firstOrNull { !it.assetId.isNullOrBlank() }?.assetId
+            ?: return
+
+        val here = liveHere ?: s.here
+        val floorName = { levelId: String? ->
+            s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName ?: "—"
+        }
+        val originLabel = RouteEndpoint.CurrentLocation.l10n(floorName)
+        val destLabel = phase.destination.l10n(floorName)
+        val payload = buildJsonObject {
+            put("asset_id", assetId)
+            putJsonObject("request") {
+                putJsonObject("from") {
+                    val xyz = here?.xyz
+                    if (here != null && xyz != null && xyz.size >= 2 && here.levelId != null) {
+                        put("x", xyz[0])
+                        put("y", xyz[1])
+                        put("level_id", here.levelId)
+                    } else {
+                        endpoint(RouteEndpoint.CurrentLocation, s)
+                    }
+                }
+                putJsonObject("to") { endpoint(phase.destination, s) }
+                put("profile", phase.profile.wire)
+                put("prefer_indoor", phase.preferIndoor)
+                put("now_unix_ms", now())
+                put("guidance", true)
+                putJsonObject("labels") {
+                    putJsonObject("origin") {
+                        put("ja", originLabel.ja)
+                        put("en", originLabel.en)
+                    }
+                    putJsonObject("destination") {
+                        put("ja", destLabel.ja)
+                        put("en", destLabel.en)
+                    }
+                }
+            }
+        }
+        val plan = runCatching { decode<RoutePlan>(mirrored("route.reroute_avoiding", payload)) }.getOrNull() ?: return
+
+        when {
+            plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" -> {
+                // Rust's `finish()` already ended the active trip and cleared `guided`/`route`/`trip`.
+                // Exit navigation cleanly so no dead `nav.*` calls remain, and surface the honest refusal in Preview.
+                val finalHere = liveHere ?: state.value.here
+                liveWalk = null
+                liveProgress = null
+                liveNav = null
+                liveHere = null
+                followedLevel = null
+                hudPublishAccumS = 0.0
+                navTickAccumS = 0.0
+                returnToResults = null
+                previewMoved = false
+                clearRoute()
+                val nextPhase: Phase = if (phase.destination.isSamePlaceAs(RouteEndpoint.CurrentLocation)) {
+                    Phase.Browse
+                } else {
+                    Phase.Preview(
+                        origin = RouteEndpoint.CurrentLocation,
+                        destination = phase.destination,
+                        profile = phase.profile,
+                        preferIndoor = phase.preferIndoor,
+                        options = mapOf(phase.profile to plan),
+                    )
+                }
+                _state.update { curState ->
+                    curState.copy(here = finalHere ?: curState.here, phase = nextPhase)
+                }
+                showStationPlan()
+                syncMarkers()
+                syncResultSet()
+                toast(if (plan.outcome == "step_free_blocked_by_outage") Str.stepFreeBlockedNav else Str.noRouteGeneric)
+            }
+            plan.isRoute && plan.guidance != null -> {
+                val refreshedNav = navCall("nav.state", buildJsonObject { })?.nav
+                applyNavReplanResponse(
+                    NavResponse(nav = refreshedNav, outcome = plan.outcome, guidance = plan.guidance),
+                    newPlan = plan,
+                )
+                followedLevel = null
+                follow()
+            }
+        }
+    }
+
+    /** Peeks a floor leg from the compact trip strip during active navigation. */
+    fun peekRouteFloor(legIndex: Int, levelId: String) {
+        if (state.value.phase !is Phase.Navigating) return
+        onUserGesture()
+        mapCall("map.show_route_floor", buildJsonObject { put("leg_index", legIndex) })
+        if (levelId.isNotBlank()) {
+            mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+        }
+    }
+
+    private fun applyNavReplanResponse(
+        res: NavResponse,
+        newProfile: RouteProfile? = null,
+        newPreferIndoor: Boolean? = null,
+        newPlan: RoutePlan? = null,
+    ) {
+        val currentPhase = state.value.phase as? Phase.Navigating ?: return
+        val nextNav = res.nav
+        if (nextNav != null) liveNav = nextNav
+        val newGuidance = res.guidance
+        val priorWalk = liveWalk ?: currentPhase.walk
+        val updatedWalk = if (newGuidance != null) {
+            DemoWalk(
+                progressM = (nextNav?.progressM ?: 0.0).coerceIn(0.0, newGuidance.totalM),
+                totalM = newGuidance.totalM,
+                playing = priorWalk.playing,
+                speed = priorWalk.speed,
+            )
+        } else {
+            priorWalk
+        }
+        if (newGuidance != null) liveWalk = updatedWalk
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            val basePlan = newPlan ?: cur.plan
+            val updatedPlan = if (newGuidance != null) basePlan.copy(guidance = newGuidance) else basePlan
+            s.copy(
+                preferIndoor = newPreferIndoor ?: s.preferIndoor,
+                phase = cur.copy(
+                    profile = newProfile ?: cur.profile,
+                    preferIndoor = newPreferIndoor ?: cur.preferIndoor,
+                    plan = updatedPlan,
+                    walk = updatedWalk,
+                    nav = nextNav ?: cur.nav,
+                ),
+            )
+        }
     }
 
     /** 全体 / 進行方向: the whole route, or back to following the traveller heading-up. */
     fun setFollowing(following: Boolean) {
         val phase = state.value.phase as? Phase.Navigating ?: return
-        _state.update { it.copy(phase = phase.copy(following = following)) }
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(following = following))
+        }
         if (following) {
             followedLevel = null
             follow()
@@ -946,15 +1327,30 @@ class StationController(
     fun onUserGesture() {
         if (state.value.phase is Phase.Preview) previewMoved = true
         val phase = state.value.phase as? Phase.Navigating ?: return
-        if (phase.following) _state.update { it.copy(phase = phase.copy(following = false)) }
+        if (phase.following) {
+            _state.update { s ->
+                val cur = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = cur.copy(following = false))
+            }
+        }
     }
 
     fun endNav() {
         if (state.value.phase !is Phase.Navigating) return
+        val finalHere = liveHere ?: state.value.here
+        if (liveNav != null) {
+            navCall("nav.end", buildJsonObject { put("now_ms", timestamp()) })
+        }
+        liveWalk = null
+        liveProgress = null
+        liveNav = null
+        hudPublishAccumS = 0.0
+        navTickAccumS = 0.0
         returnToResults = null
         clearRoute()
+        _state.update { it.copy(here = finalHere ?: it.here, phase = Phase.Browse) }
+        liveHere = null
         showStationPlan()
-        _state.update { it.copy(phase = Phase.Browse) }
         syncMarkers()
         syncResultSet()
     }
@@ -974,16 +1370,49 @@ class StationController(
         mapCall("map.frame_station", buildJsonObject { })
     }
 
-    private fun scrub(progressM: Double) {
+    private fun scrub(progressM: Double, forcePublish: Boolean) {
         val result = runCatching {
             decode<PositionResult>(mirrored("position.scrub", buildJsonObject {
                 put("progress_m", progressM)
                 put("timestamp_ms", timestamp())
             }))
         }.getOrNull() ?: return
-        _state.update { s ->
-            val phase = s.phase as? Phase.Navigating
-            s.copy(here = result.estimate ?: s.here, phase = phase?.copy(progress = result.routeProgress ?: phase.progress) ?: s.phase)
+
+        val prevHere = liveHere ?: state.value.here
+        val prevProgress = liveProgress
+        val prevNav = liveNav
+
+        val nextHere = result.estimate ?: prevHere
+        val nextProgress = result.routeProgress ?: prevProgress
+        val nextNav = result.nav ?: prevNav
+
+        liveHere = nextHere
+        liveProgress = nextProgress
+        liveNav = nextNav
+
+        val floorChanged = nextHere?.levelId != prevHere?.levelId
+        val stepChanged = nextProgress?.stepIndex != prevProgress?.stepIndex
+        val navChanged = nextNav != null && navChangedSignificantly(prevNav, nextNav)
+        val arrivedNow = nextNav?.phase?.isArrived == true && prevNav?.phase?.isArrived != true
+
+        if (arrivedNow) {
+            liveWalk = liveWalk?.copy(playing = false)
+        }
+
+        if (forcePublish || floorChanged || stepChanged || navChanged || arrivedNow) {
+            hudPublishAccumS = 0.0
+            val walkSnapshot = liveWalk
+            _state.update { s ->
+                val phase = s.phase as? Phase.Navigating
+                s.copy(
+                    here = nextHere ?: s.here,
+                    phase = phase?.copy(
+                        walk = walkSnapshot ?: phase.walk,
+                        progress = nextProgress ?: phase.progress,
+                        nav = nextNav ?: phase.nav,
+                    ) ?: s.phase,
+                )
+            }
         }
         follow()
     }
@@ -994,9 +1423,12 @@ class StationController(
         val phase = s.phase as? Phase.Navigating ?: return
         if (!phase.following) return
         val guidance = phase.plan.guidance ?: return
-        val at = phase.progress?.matchedXyz?.takeIf { it.size >= 2 } ?: s.here?.xyz?.takeIf { it.size >= 2 } ?: return
-        val heading = RouteGeometry.headingDegAt(guidance, phase.walk.progressM)
-        s.here?.levelId?.takeIf { it != followedLevel }?.let { level ->
+        val here = liveHere ?: s.here
+        val progress = liveProgress ?: phase.progress
+        val walkProgressM = (liveWalk ?: phase.walk).progressM
+        val at = progress?.matchedXyz?.takeIf { it.size >= 2 } ?: here?.xyz?.takeIf { it.size >= 2 } ?: return
+        val heading = followHeadingDeg(guidance, walkProgressM) ?: here?.headingDeg
+        here?.levelId?.takeIf { it != followedLevel }?.let { level ->
             mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
             followedLevel = level
         }
@@ -1008,6 +1440,48 @@ class StationController(
             put("follow", true)
         })
     }
+
+    /**
+     * Minimal polyline tangent for follow-camera azimuth before PR-G4 moves camera follow into Rust.
+     * Degrees clockwise from north; null if the route has no horizontal span.
+     */
+    private fun followHeadingDeg(guidance: Guidance, progressM: Double): Double? {
+        val points = guidance.points
+        val cumulative = guidance.cumulativeM
+        if (points.size < 2 || cumulative.size != points.size) return null
+        var i = 0
+        while (i < cumulative.size - 2 && cumulative[i + 1] <= progressM) i++
+        while (i < points.size - 1) {
+            val e0 = points[i].xyz.getOrElse(0) { 0.0 }
+            val n0 = points[i].xyz.getOrElse(1) { 0.0 }
+            val e1 = points[i + 1].xyz.getOrElse(0) { 0.0 }
+            val n1 = points[i + 1].xyz.getOrElse(1) { 0.0 }
+            if (hypot(e1 - e0, n1 - n0) >= 0.5) {
+                val deg = Math.toDegrees(atan2(e1 - e0, n1 - n0))
+                return if (deg < 0) deg + 360 else deg
+            }
+            i++
+        }
+        return null
+    }
+
+    private fun navChangedSignificantly(prev: NavState?, next: NavState): Boolean {
+        if (prev == null) return true
+        return prev.stepIndex != next.stepIndex ||
+            prev.phase.kind != next.phase.kind ||
+            prev.phase.stage != next.phase.stage ||
+            prev.banner.primary.text != next.banner.primary.text ||
+            prev.banner.countdownM != next.banner.countdownM ||
+            prev.banner.tone != next.banner.tone ||
+            prev.banner.glyph != next.banner.glyph ||
+            prev.banner.anchorJa != next.banner.anchorJa ||
+            prev.prompt?.kind != next.prompt?.kind ||
+            prev.transition?.stage != next.transition?.stage ||
+            prev.transition?.observedStop != next.transition?.observedStop
+    }
+
+    private fun navCall(method: String, payload: JsonObject?): NavResponse? =
+        runCatching { decode<NavResponse>(mirrored(method, payload)) }.getOrNull()
 
     // ── Map controls ─────────────────────────────────────────────────────
 
@@ -1033,10 +1507,6 @@ class StationController(
         syncMarkers()
     }
 
-    /**
-     * The 2D / 3D button. A route preview keeps its whole-trip overview in 3D; its plan starts on the
-     * first leg and pages from storey to storey.
-     */
     /** Single floor / All floors in 3D (`map.set_cutaway_mode`); the spread request is kept across both. */
     fun setCutawayMode(mode: CutawayMode) {
         if (mode == state.value.cutawayMode) return
@@ -1051,6 +1521,10 @@ class StationController(
         mapCall("map.set_explode", buildJsonObject { put("factor", k) })
     }
 
+    /**
+     * The 2D / 3D button. A route preview keeps its whole-trip overview in 3D; its plan starts on the
+     * first leg and pages from storey to storey.
+     */
     fun setMapMode(threeD: Boolean) {
         setMode(threeD)
         val preview = state.value.phase as? Phase.Preview
@@ -1128,6 +1602,10 @@ class StationController(
     companion object {
         /** Metres across the view's height while following: a few shopfronts either side. */
         const val FOLLOW_SPAN_M = 48.0
+        /** Minimum interval (seconds) between routine HUD/progress StateFlow publishes during 60 Hz Demo Walk. */
+        const val HUD_PUBLISH_INTERVAL_S = 0.2
+        /** Heartbeat interval (seconds) for time-driven `nav.tick` updates while stationary/paused. */
+        const val NAV_TICK_INTERVAL_S = 0.25
 
         /** The ids of the shell's markers. */
         const val MARKER_DESIGNATED = 1

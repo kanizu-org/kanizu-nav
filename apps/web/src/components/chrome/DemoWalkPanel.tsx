@@ -14,15 +14,19 @@ import {
   emitNavProgress,
   findNextElevatorOutageStep,
   findOffRouteCandidate,
+  getRustNavState,
   headingToCameraAzimuth,
   levelAtProgress,
   navState,
   nearestNodeAtProgress,
+  nextNavNowMs,
   pointAt,
   remainingAtProgress,
   scheduleOffRoute,
+  setRustNavState,
   stepIndexAtProgress,
   subscribeNavProgress,
+  subscribeRustNavState,
   type DemoWalkSpeed,
 } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
@@ -45,9 +49,24 @@ export function replayDemoWalk(route: GuidedRoute) {
   navState.progress = 0;
   pointAt(route, 0, navState);
   navState.placed = true;
-  knzRuntime.scrubPosition({ progress_m: 0 });
+  const started = knzRuntime.navStart({
+    mode: 'live',
+    locale: s.locale,
+    profile: s.profile,
+    demoSpeed: s.demoSpeed,
+    nowMs: nextNavNowMs(),
+  });
+  const scrubbed = knzRuntime.scrubPosition({ progress_m: 0 });
+  const latestNav = scrubbed?.nav ?? started?.nav ?? null;
+  if (latestNav) setRustNavState(latestNav);
   const firstLevel = route.steps[0]?.levelId ?? s.station.defaultLevelId;
-  useApp.setState({ stepIndex: 1, activeLevel: firstLevel, follow: true, navOverview: false, playing: true });
+  useApp.setState({
+    stepIndex: latestNav?.step_index ?? 1,
+    activeLevel: firstLevel,
+    follow: true,
+    navOverview: false,
+    playing: true,
+  });
   emitNavProgress();
 }
 
@@ -71,13 +90,16 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
   const active = useActiveRoute();
   const routeSet = useRouteSet();
   const liveProgress = useLiveNavProgress();
+  const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
 
   const inNav = mode === 'nav' && Boolean(active) && Boolean(routeSet);
   const total = active ? Math.max(0.1, active.route.cumulative[active.route.cumulative.length - 1] ?? 1) : 1;
-  const progress = inNav ? Math.min(total, Math.max(0, liveProgress)) : 0;
+  const progress = inNav ? Math.min(total, Math.max(0, rustNav?.progress_m ?? liveProgress)) : 0;
   const { arrived: progressArrived } = active ? remainingAtProgress(active.route, progress) : { arrived: false };
-  const arrived = Boolean(active && (stepIndex >= active.route.steps.length - 1 || progressArrived));
-  const pct = arrived ? 100 : Math.min(100, Math.max(0, (progress / total) * 100));
+  const arrived = Boolean(
+    active && (rustNav ? rustNav.phase.kind === 'arrived' : stepIndex >= active.route.steps.length - 1 || progressArrived),
+  );
+  const pct = arrived ? 100 : rustNav ? Math.min(100, Math.max(0, rustNav.hud.progress * 100)) : Math.min(100, Math.max(0, (progress / total) * 100));
 
   const nextOutageStep = useMemo(
     () => (inNav && active ? findNextElevatorOutageStep(active.route, stepIndex) : null),
@@ -107,13 +129,17 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
     navState.progress = d;
     pointAt(active.route, d, navState);
     navState.placed = true;
-    knzRuntime.scrubPosition({ progress_m: d });
+    const scrubbed = knzRuntime.scrubPosition({ progress_m: d });
+    if (scrubbed?.nav) setRustNavState(scrubbed.nav);
 
     const s = useApp.getState();
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
-    const nextStep = stepIndexAtProgress(active.route, d);
-    const nextLevel = levelAtProgress(active.route, d, s.viewMode, zOf);
-    const doneAtEnd = d >= total - 0.05;
+    const nextStep = scrubbed?.nav?.step_index ?? stepIndexAtProgress(active.route, d);
+    const estLevel = scrubbed?.estimate?.level_id;
+    const nextLevel =
+      (estLevel ? station.levelAlias[estLevel] ?? estLevel : null) ??
+      levelAtProgress(active.route, d, s.viewMode, zOf);
+    const doneAtEnd = scrubbed?.nav?.phase.kind === 'arrived' || d >= total - 0.05;
     useApp.setState({
       stepIndex: nextStep,
       ...(s.navOverview ? {} : { activeLevel: nextLevel || s.activeLevel }),

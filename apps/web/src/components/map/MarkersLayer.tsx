@@ -2,10 +2,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { toast } from 'sonner';
 import { lockerFree } from '../../domain/format.ts';
 import { capLabel, markerLabel } from '../../domain/labels.ts';
-import type { Floor, Locale, Poi } from '../../domain/types.ts';
+import type { Floor, Lang, Poi } from '../../domain/types.ts';
 import { PoiTile, poiTileStyle } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
-import { useT } from '../../i18n/index.ts';
+import { pickL10n, useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 import { floorShort, mapPinName, useCategoryResults, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
@@ -20,10 +20,10 @@ import {
 import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT } from '../../wasm/types.ts';
 
 /** Short architectural floor title for the floating 3D slab labels. */
-function slabSubtitle(f: Floor, locale: Locale): string {
-  const raw = f.name[locale];
+function slabSubtitle(f: Floor, lang: Lang): string {
+  const raw = pickL10n(f.name, lang);
   if (raw === f.shortName) return '';
-  if (locale === 'ja') {
+  if (lang === 'ja') {
     const parts = raw.split(/\s+/);
     return parts.length > 1 ? parts.slice(1).join(' ') : raw;
   }
@@ -40,7 +40,7 @@ function slabSubtitle(f: Floor, locale: Locale): string {
  * every frame writes transforms directly without React re-renders while the visible set is steady.
  */
 export function MarkersLayer() {
-  const { t, locale } = useT();
+  const { t, locale, lang } = useT();
   const station = useApp((s) => s.station);
   const mode = useApp((s) => s.mode);
   const viewMode = useApp((s) => s.viewMode);
@@ -68,7 +68,7 @@ export function MarkersLayer() {
   }, [routing, routeTo, mode, selectedPoiId, poiById]);
 
   const pinPos = useMemo(() => {
-    if (pinPoi) return { id: pinPoi.id, levelId: pinPoi.levelId, label: markerLabel(pinPoi, locale) };
+    if (pinPoi) return { id: pinPoi.id, levelId: pinPoi.levelId, label: markerLabel(pinPoi, lang) };
     if (routing && routeTo === 'map' && toMapPin) {
       return { id: 'map-dest', levelId: toMapPin.levelId, label: mapPinName(station, toMapPin.levelId)[locale] };
     }
@@ -355,7 +355,7 @@ export function MarkersLayer() {
     <div ref={hostRef} className="sn-markers">
       {floorsDesc.map((f) => {
         const isActive = f.levelId === activeLevel;
-        const subtitle = slabSubtitle(f, locale);
+        const subtitle = slabSubtitle(f, lang);
         return (
           <button
             key={`slab-${f.levelId}`}
@@ -398,7 +398,7 @@ export function MarkersLayer() {
             data-side="right"
             data-tone={style.tone}
             style={style.color ? ({ '--sn-tile': style.color } as CSSProperties) : undefined}
-            aria-label={`${p.name[locale]}${out ? ` — ${t('outOfService')}` : ''}`}
+            aria-label={`${pickL10n(p.name, lang)}${out ? ` — ${t('outOfService')}` : ''}`}
             onClick={() => onMarkerClick(p)}
           >
             <span className="sn-marker__dot" aria-hidden="true" />
@@ -414,7 +414,7 @@ export function MarkersLayer() {
                 </span>
               )}
             </span>
-            <span className="sn-marker__label">{capLabel(markerLabel(p, locale))}</span>
+            <span className="sn-marker__label">{capLabel(markerLabel(p, lang))}</span>
           </button>
         );
       })}

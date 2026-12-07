@@ -382,6 +382,58 @@ fn out_of_service_connectors_never_rank_first() {
 }
 
 #[test]
+fn search_query_demotes_out_of_service_lifts_before_the_limit() {
+    let h = Handles::open();
+    h.overlay(&["ev-a"]);
+    let rank = json!({ "from": { "node_id": 110 }, "profile": "fastest" });
+    let one = h.ok("search.query", json!({ "text": "エ", "rank_by_walking": rank, "limit": 1 }));
+    let hits = one["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_ne!(hits[0]["poi_id"], "poi-elevator-a", "a broken lift never takes the only row: {one}");
+    assert_eq!(hits[0]["out_of_service"], false);
+}
+
+#[test]
+fn five_languages_resolve_in_rust_with_the_japanese_sign_second_line() {
+    let h = Handles::open();
+    let display = |id: &str, lang: &str| h.ok("poi.get", json!({ "poi_id": id, "lang": lang }))["display"].clone();
+
+    let gate = display("poi-gate", "en");
+    assert_eq!((gate["name"].as_str(), gate["secondary_ja"].as_str()), (Some("Central Gate"), Some("中央改札")));
+    for lang in ["zh-Hant", "zh-Hans", "zh-TW"] {
+        let gate = display("poi-gate", lang);
+        assert_eq!(gate["name"], "中央改札", "{lang}: Kanji signage reads in Chinese");
+        assert!(gate["secondary_ja"].is_null(), "{lang}: already the sign");
+    }
+    assert_eq!(display("poi-gate", "zh-HK")["lang"], "zh-Hant");
+    let gate = display("poi-gate", "ko");
+    assert_eq!((gate["name"].as_str(), gate["secondary_ja"].as_str()), (Some("Central Gate"), Some("中央改札")));
+    assert!(display("poi-gate", "ja")["secondary_ja"].is_null());
+    assert_eq!(gate["is_machine"], false);
+    assert_eq!(gate["level"]["text"], "2F");
+
+    // Kana is not signage a Chinese reader matches: English, with the sign under it.
+    let lift = display("poi-elevator-a", "zh-Hans");
+    assert_eq!((lift["name"].as_str(), lift["secondary_ja"].as_str()), (Some("Elevator"), Some("エレベーター")));
+    let cafe = display("poi-cafe", "zh-Hant");
+    assert_eq!((cafe["name"].as_str(), cafe["secondary_ja"].as_str()), (Some("Cafe Midori"), Some("カフェ ミドリ")));
+
+    // Every name map carries the five languages already resolved, so existing ja/en callers read what they did.
+    let pois = h.ok("search.query", json!({ "text": "改札", "lang": "ko" }));
+    let hit = &pois["hits"][0];
+    assert_eq!(hit["name"], json!({ "ja": "中央改札", "en": "Central Gate", "zh-Hant": "中央改札", "zh-Hans": "中央改札", "ko": "Central Gate" }));
+    assert_eq!(hit["display"]["secondary_ja"], "中央改札");
+    assert!(h.ok("search.query", json!({ "text": "改札" }))["hits"][0].get("display").is_none(), "no lang, no new fields");
+
+    let info = h.ok("station.info", json!({ "lang": "en" }));
+    assert_eq!(info["lang"], "en");
+    assert_eq!(info["name"]["text"], "Demo Central");
+    assert_eq!(info["name"]["secondary_ja"], "デモ中央");
+    assert_eq!(h.ok("station.info", Value::Null)["name"]["text"], "デモ中央");
+    assert_eq!(h.err("poi.get", json!({ "poi_id": "poi-nope" })), "unknown_poi");
+}
+
+#[test]
 fn errors_are_typed_and_never_unwind() {
     let h = Handles::open();
     assert_eq!(h.err("no.such.method", Value::Null), "unknown_method");

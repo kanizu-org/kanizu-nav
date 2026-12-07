@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{demo, fresh_session, node, open};
-use knz_core::package::manifest::Locale;
+use knz_core::package::l10n::Lang;
 use knz_core::package::LoadedPackage;
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::{Profile, RouteRequest};
@@ -279,11 +279,11 @@ fn match_ranges_index_the_displayed_name_in_utf16() {
     let hit = |query: SearchQuery, id: &str| run(&pkg, &query).into_iter().find(|h| pkg.pois().get(h.poi).id == id).expect("hit");
 
     assert_eq!(hit(SearchQuery::new("トイレ"), "poi-restroom-m").match_range_utf16, Some((2, 5)));
-    assert_eq!(hit(SearchQuery { locale: Locale::En, ..SearchQuery::new("lock") }, "poi-locker").match_range_utf16, Some((5, 9)));
+    assert_eq!(hit(SearchQuery { lang: Lang::En, ..SearchQuery::new("lock") }, "poi-locker").match_range_utf16, Some((5, 9)));
     // Matched through romaji: there is no literal span to highlight.
     assert_eq!(hit(SearchQuery::new("toire"), "poi-restroom-m").match_range_utf16, None);
     // The English name is shown, the query was Japanese.
-    assert_eq!(hit(SearchQuery { locale: Locale::En, ..SearchQuery::new("コインロッカー") }, "poi-locker").match_range_utf16, None);
+    assert_eq!(hit(SearchQuery { lang: Lang::En, ..SearchQuery::new("コインロッカー") }, "poi-locker").match_range_utf16, None);
 }
 
 #[test]

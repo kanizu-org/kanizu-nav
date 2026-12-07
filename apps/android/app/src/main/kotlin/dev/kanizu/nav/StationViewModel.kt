@@ -68,7 +68,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     val abiVersion: Int by lazy { KnzPackage.abiVersion }
 
-    private var lang = if (Locale.getDefault().language == "ja") Lang.Ja else Lang.En
+    private var lang = Lang.of(Locale.getDefault())
     @Volatile private var themeScheme = "light"
 
     init {

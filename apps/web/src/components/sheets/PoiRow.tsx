@@ -5,7 +5,7 @@ import { formatMetres, formatWalk, lockerFree, openState, yen } from '../../doma
 import type { Poi } from '../../domain/types.ts';
 import { PoiTile } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
-import { useT } from '../../i18n/index.ts';
+import { pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { CROWD_LABEL } from '../../i18n/strings.ts';
 import { floorShort, useHasPosition, useWalkOf } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
@@ -81,13 +81,14 @@ export function PoiRow({
   /** Trailing [Go →]: straight to the route preview, while a tap on the row still opens its detail. */
   onRoute?(poi: Poi): void;
 }) {
-  const { t, locale } = useT();
+  const { t, locale, lang } = useT();
   const station = useApp((s) => s.station);
   const storeProfiles = useApp((s) => s.storeProfiles);
   const store = useMemo(() => matchStoreProfile(poi, storeProfiles), [poi, storeProfiles]);
   const hasPosition = useHasPosition();
   const walk = useWalkOf()(poi);
-  const official = poi.name[locale];
+  const official = pickL10n(poi.name, lang);
+  const signage = secondaryJa(poi.name, lang);
   const heroSrc = resolveHeroImageUrl(store?.hero_image);
   const storeBadge = store ? (locale === 'ja' ? (store.category_badge_ja ?? store.category_badge) : store.category_badge) : null;
 
@@ -96,6 +97,11 @@ export function PoiRow({
       {heroSrc ? <StoreThumb key={heroSrc} poi={poi} src={heroSrc} /> : <PoiBadge poi={poi} />}
       <span className="sn-row__main">
         <span className="sn-row__title sn-clamp-2">{alias ? alias : highlight(official, range)}</span>
+        {signage && !alias && (
+          <span lang="ja" className="sn-signage-ja sn-clamp-1">
+            {signage}
+          </span>
+        )}
         {alias && alias !== official && <span className="sn-sub sn-clamp-1 block">{official}</span>}
         <span className="sn-row__meta">
           <FloorTag>{store?.floor_label || floorShort(station, poi.levelId)}</FloorTag>
@@ -137,13 +143,14 @@ export function PoiRow({
 
 /** Full-width #1 same-zone pick above a result list: minutes, floor, gate note, one-tap route. */
 export function HeroCard({ poi, cost, onSelect, onRoute }: { poi: Poi; cost: number; onSelect(poi: Poi): void; onRoute(poi: Poi): void }) {
-  const { t, locale } = useT();
+  const { t, locale, lang } = useT();
+  const signage = secondaryJa(poi.name, lang);
   const station = useApp((s) => s.station);
   const walk = useWalkOf()(poi);
   const zoneNote =
     walk?.zone === 'via_gate'
       ? walk.viaGate
-        ? `${t('throughGate')} ${walk.viaGate[locale]}`
+        ? `${t('throughGate')} ${pickL10n(walk.viaGate, lang)}`
         : t('viaGate')
       : station.hasZones
         ? t('sameSideOfGates')
@@ -154,7 +161,12 @@ export function HeroCard({ poi, cost, onSelect, onRoute }: { poi: Poi; cost: num
         <PoiBadge poi={poi} size={40} />
         <span className="min-w-0 flex-1">
           <span className="sn-hero__eyebrow">{t('nearestPick')}</span>
-          <span className="block sn-row__title sn-clamp-2">{poi.name[locale]}</span>
+          <span className="block sn-row__title sn-clamp-2">{pickL10n(poi.name, lang)}</span>
+          {signage && (
+            <span lang="ja" className="sn-signage-ja sn-clamp-1">
+              {signage}
+            </span>
+          )}
           <span className="sn-row__meta">
             <FloorTag>{floorShort(station, poi.levelId)}</FloorTag>
             {zoneNote && <span>{zoneNote}</span>}
@@ -165,7 +177,7 @@ export function HeroCard({ poi, cost, onSelect, onRoute }: { poi: Poi; cost: num
           {walk && <small>{formatMetres(walk.walkM)}</small>}
         </span>
       </button>
-      <button type="button" className="sn-hero__go" aria-label={`${t('routeAction')}: ${poi.name[locale]}`} onClick={() => onRoute(poi)}>
+      <button type="button" className="sn-hero__go" aria-label={`${t('routeAction')}: ${pickL10n(poi.name, lang)}`} onClick={() => onRoute(poi)}>
         <CornerUpRight size={17} strokeWidth={2.6} aria-hidden />
         <span>{t('routeAction')}</span>
       </button>

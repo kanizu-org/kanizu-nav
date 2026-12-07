@@ -33,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -48,9 +49,11 @@ import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.core.CategoryChip
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.NavPrompt
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.RoutePlan
+import dev.kanizu.nav.core.StripSegment
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
 import dev.kanizu.nav.state.Format
@@ -70,13 +73,17 @@ private fun SheetContent(spacing: Dp, content: @Composable ColumnScope.() -> Uni
     )
 }
 
-/** Name in the reading language, with the other language under it (bilingual type). */
+/** Name in the reading language; under it English (for Japanese) or the Japanese sign (for every other language). */
 @Composable
-private fun BilingualTitle(name: L10n, lang: Lang, closeLabel: String? = null, onClose: (() -> Unit)? = null) {
+internal fun BilingualTitle(name: L10n, lang: Lang, closeLabel: String? = null, onClose: (() -> Unit)? = null) {
     Row(Modifier.padding(horizontal = SnSpace.s4), verticalAlignment = Alignment.Top) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(name.get(lang), style = SnText.title, color = SnColor.ink, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-            name.other(lang)?.let { Text(it, style = SnText.callout, color = SnColor.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            Text(name.get(lang), style = SnText.title.inLang(lang), color = SnColor.ink, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+            if (lang == Lang.Ja) {
+                name.other(lang)?.let { Text(it, style = SnText.callout, color = SnColor.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            } else {
+                name.secondaryJa(lang)?.let { SignageJa(it, SnText.callout, SnColor.ink3) }
+            }
         }
         if (onClose != null && closeLabel != null) {
             Spacer(Modifier.width(SnSpace.s2))
@@ -285,14 +292,15 @@ fun ResultsContent(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     poi.name.get(lang),
-                                    style = SnText.body.copy(fontWeight = FontWeight.Medium),
+                                    style = SnText.body.copy(fontWeight = FontWeight.Medium).inLang(lang),
                                     color = SnColor.ink,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     listOfNotNull(categoryLabel(poi.category).get(lang), poi.name.other(lang)).joinToString(" · "),
-                                    style = SnText.caption,
+                                    // Outside Japanese, the line ends with the Japanese sign: Japanese glyphs.
+                                    style = if (lang == Lang.Ja) SnText.caption else SnText.caption.copy(localeList = JapaneseSignage),
                                     color = SnColor.ink3,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -338,7 +346,7 @@ private fun HeroCard(poi: Poi, floor: String, hasZones: Boolean, lang: Lang, onP
         ) {
             StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 34.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(poi.name.get(lang), style = SnText.headline, color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(poi.name.get(lang), style = SnText.headline.inLang(lang), color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     listOfNotNull(poi.walkMinutes?.let { Str.walkMinutes(it).get(lang) }, floor, Str.sameSideOfGates.get(lang).takeIf { hasZones }).joinToString(" · "),
                     style = SnText.caption,
@@ -636,35 +644,178 @@ private fun StepList(plan: RoutePlan, floorNames: (String?) -> String, lang: Lan
     }
 }
 
-/** The navigation HUD (`NavHeader` in `NavSheet.tsx`): 残り / m / 着, progress, 全体 and 終了. */
+/**
+ * Compact 132 dp collapsed active nav HUD driven by Rust `NavState.hud`:
+ * Row 1: Remaining time + distance + arrival clock
+ * Row 2: Floor-leg trip strip (`hud.strip` / `hud.stripAt`)
+ * Row 3: 3 compact bottom controls (`Overview`, `Options`, `End`) so 360 dp phones never wrap.
+ * Expanding the sheet or tapping Options reveals mid-trip preferences, reroute/step controls, and step list.
+ */
 @Composable
-fun NavHud(phase: Phase.Navigating, nowMs: Long, lang: Lang, onOverview: (Boolean) -> Unit, onEnd: () -> Unit) {
+fun NavHud(
+    phase: Phase.Navigating,
+    nowMs: Long,
+    lang: Lang,
+    onOverview: (Boolean) -> Unit,
+    onEnd: () -> Unit,
+    floorNames: (String?) -> String = { "—" },
+    onToggleOptions: () -> Unit = {},
+    onSelectProfile: (RouteProfile) -> Unit = {},
+    onPreferIndoor: (Boolean) -> Unit = {},
+    onTogglePlaying: () -> Unit = {},
+    onStepPrev: () -> Unit = {},
+    onStepNext: () -> Unit = {},
+    onConfirmFloor: (String) -> Unit = {},
+    onAcceptReroute: () -> Unit = {},
+    onDismissReroute: () -> Unit = {},
+    onConfirmArrival: () -> Unit = {},
+    onFixPosition: () -> Unit = {},
+    onBlockConnector: () -> Unit = {},
+    onPeekFloor: (Int, String) -> Unit = { _, _ -> },
+) {
+    val navState = phase.nav
+    val hud = navState?.hud
     val total = phase.walk.totalM.coerceAtLeast(0.1)
-    val progressM = phase.walk.progressM
-    val remainingM = phase.progress?.remainingM ?: (total - progressM)
-    val remainingS = phase.progress?.remainingS ?: (remainingM / 1.3)
+    val progressM = navState?.progressM ?: phase.walk.progressM
+    val remainingM = hud?.remainingM ?: phase.progress?.remainingM ?: (total - progressM)
+    val remainingS = hud?.remainingS ?: phase.progress?.remainingS ?: (remainingM / 1.3)
     val arrived = phase.arrived
-    val fraction = if (arrived) 1f else (progressM / total).toFloat().coerceIn(0f, 1f)
-    SheetContent(SnSpace.s3) {
-        Row(Modifier.padding(horizontal = SnSpace.s4), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    val fraction = when {
+        arrived -> 1f
+        hud != null -> hud.stripAt.coerceIn(0f, 1f)
+        else -> (progressM / total).toFloat().coerceIn(0f, 1f)
+    }
+    val strip = hud?.strip.orEmpty()
+    val hasConnectorAhead = navState?.transition?.assetId != null ||
+        phase.plan.guidance?.steps?.drop(navState?.stepIndex ?: 0)?.any { !it.assetId.isNullOrBlank() } == true
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(top = SnSpace.s3, bottom = SnSpace.s4)
+            .testTag("nav.hud"),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Row(
+            Modifier.padding(horizontal = SnSpace.s4),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Text(
                 if (arrived) Str.arrivedShort.get(lang) else Format.remaining(remainingS, lang),
                 style = SnText.display,
                 color = if (arrived) SnColor.ok else SnColor.ink,
-                modifier = Modifier.alignByBaseline(),
+                maxLines = 1,
+                modifier = Modifier.alignByBaseline().testTag("nav.hud.remaining"),
             )
             if (!arrived) {
                 Text(
                     "${Format.metres(remainingM)} · ${Format.arrival(nowMs, remainingS, lang)}",
                     style = SnText.sign.copy(fontWeight = FontWeight.Medium),
                     color = SnColor.ink2,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.alignByBaseline(),
                 )
             }
         }
-        Box(
+
+        NavTripStrip(
+            segments = strip,
+            fraction = fraction,
+            arrived = arrived,
+            lang = lang,
+            onPeekFloor = onPeekFloor,
+            modifier = Modifier.padding(horizontal = SnSpace.s4),
+        )
+
+        Row(
             Modifier
                 .padding(horizontal = SnSpace.s4)
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min),
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            if (arrived) {
+                SnButton(Str.done.get(lang), ButtonKind.Primary, Modifier.weight(1f).testTag("nav.hud.done"), small = true, onClick = onEnd)
+            } else {
+                val following = phase.following
+                SnButton(
+                    (if (following) Str.overview else Str.headingUp).get(lang),
+                    if (following) ButtonKind.Soft else ButtonKind.Tinted,
+                    Modifier.weight(1f).fillMaxHeight().testTag("nav.hud.overview"),
+                    small = true,
+                    icon = if (following) SnIcons.map else SnIcons.headingUp,
+                ) { onOverview(!following) }
+                SnButton(
+                    Str.options.get(lang),
+                    if (phase.optionsOpen) ButtonKind.Tinted else ButtonKind.Soft,
+                    Modifier.weight(1f).fillMaxHeight().testTag("nav.hud.options"),
+                    small = true,
+                    icon = SnIcons.sliders,
+                    onClick = onToggleOptions,
+                )
+                SnButton(
+                    Str.end.get(lang),
+                    ButtonKind.Danger,
+                    Modifier.widthIn(min = 76.dp).fillMaxHeight().testTag("nav.hud.end"),
+                    small = true,
+                    onClick = onEnd,
+                )
+            }
+        }
+
+        navState?.prompt?.let { prompt ->
+            NavPromptCard(
+                prompt = prompt,
+                lang = lang,
+                onAcceptReroute = onAcceptReroute,
+                onDismissReroute = onDismissReroute,
+                onConfirmFloor = onConfirmFloor,
+                onTakeStairsAlt = { onSelectProfile(RouteProfile.Fastest) },
+                onFixPosition = onFixPosition,
+                onConfirmArrival = onConfirmArrival,
+                modifier = Modifier.padding(horizontal = SnSpace.s4),
+            )
+        }
+
+        if (phase.optionsOpen && !arrived) {
+            NavOptionsPanel(
+                profile = phase.profile,
+                preferIndoor = phase.preferIndoor,
+                playing = phase.walk.playing,
+                hasConnectorAhead = hasConnectorAhead,
+                lang = lang,
+                onSelectProfile = onSelectProfile,
+                onPreferIndoor = onPreferIndoor,
+                onTogglePlaying = onTogglePlaying,
+                onStepPrev = onStepPrev,
+                onStepNext = onStepNext,
+                onBlockConnector = onBlockConnector,
+                modifier = Modifier.padding(horizontal = SnSpace.s4),
+            )
+        }
+
+        if (phase.plan.guidance != null) {
+            HorizontalDivider(Modifier.padding(top = SnSpace.s1), thickness = 0.5.dp, color = SnColor.hairline)
+            StepList(phase.plan, floorNames, lang)
+        }
+    }
+}
+
+@Composable
+private fun NavTripStrip(
+    segments: List<StripSegment>,
+    fraction: Float,
+    arrived: Boolean,
+    lang: Lang,
+    onPeekFloor: (Int, String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val barColor = if (arrived) SnColor.ok else SnColor.route
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier
                 .fillMaxWidth()
                 .height(SnSpace.s1)
                 .clip(CircleShape)
@@ -674,21 +825,229 @@ fun NavHud(phase: Phase.Navigating, nowMs: Long, lang: Lang, onOverview: (Boolea
                     progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
                 },
         ) {
-            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(CircleShape).background(SnColor.route))
+            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(CircleShape).background(barColor))
         }
-        Row(Modifier.padding(horizontal = SnSpace.s4).height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (arrived) {
-                SnButton(Str.done.get(lang), ButtonKind.Primary, Modifier.weight(1f), onClick = onEnd)
-            } else {
-                val following = phase.following
-                SnButton(
-                    (if (following) Str.overview else Str.headingUp).get(lang),
-                    if (following) ButtonKind.Soft else ButtonKind.Tinted,
-                    Modifier.weight(1f).fillMaxHeight(),
-                    icon = if (following) SnIcons.map else SnIcons.headingUp,
-                ) { onOverview(!following) }
-                SnButton(Str.end.get(lang), ButtonKind.Danger, Modifier.widthIn(min = 96.dp).fillMaxHeight(), onClick = onEnd)
+        if (segments.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().testTag("nav.hud.strip"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                segments.forEachIndexed { idx, seg ->
+                    Row(
+                        Modifier.weight(seg.share.coerceAtLeast(0.15f)),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            seg.shortName,
+                            style = SnText.micro,
+                            color = SnColor.ink2,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(SnColor.fill)
+                                .clickable(role = Role.Button) { onPeekFloor(idx, seg.levelId) }
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                        if (idx + 1 < segments.size) {
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                when (seg.connector) {
+                                    "elevator" -> "⇅"
+                                    "escalator" -> "↗"
+                                    "stairs" -> "▤"
+                                    "ramp" -> "⟋"
+                                    "moving_walkway" -> "→"
+                                    else -> "·"
+                                },
+                                style = SnText.micro,
+                                color = SnColor.ink3,
+                            )
+                        }
+                    }
+                }
+                SnIcon(SnIcons.arrive, SnColor.ink3, size = 13.sp)
             }
+        }
+    }
+}
+
+@Composable
+private fun NavPromptCard(
+    prompt: NavPrompt,
+    lang: Lang,
+    onAcceptReroute: () -> Unit,
+    onDismissReroute: () -> Unit,
+    onConfirmFloor: (String) -> Unit,
+    onTakeStairsAlt: () -> Unit,
+    onFixPosition: () -> Unit,
+    onConfirmArrival: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    when (prompt.kind) {
+        "reroute_offer" -> {
+            val mins = (kotlin.math.abs(prompt.deltaS) / 60.0).let { kotlin.math.round(it).toInt().coerceAtLeast(1) }
+            val sign = if (prompt.deltaS >= 0) "+" else "-"
+            val deltaText = if (lang == Lang.Ja) "$sign${mins}分" else "$sign$mins min"
+            Column(
+                modifier
+                    .fillMaxWidth()
+                    .testTag("nav.prompt.reroute")
+                    .clip(RoundedCornerShape(SnRadius.md))
+                    .background(SnColor.warnSoft)
+                    .padding(SnSpace.s3),
+                verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                ) {
+                    Text(
+                        if (lang == Lang.Ja) "別ルートがあります ($deltaText)" else "New route available ($deltaText)",
+                        style = SnText.callout.copy(fontWeight = FontWeight.Bold),
+                        color = SnColor.warn,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (prompt.fareGateChange) {
+                        Tag(Str.fareGateChange.get(lang), bg = SnColor.warn.copy(alpha = 0.14f), fg = SnColor.warn)
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                    SnButton(Str.acceptReroute.get(lang), ButtonKind.Primary, Modifier.weight(1f).testTag("nav.prompt.accept"), small = true, onClick = onAcceptReroute)
+                    SnButton(Str.keepRoute.get(lang), ButtonKind.Soft, Modifier.weight(1f).testTag("nav.prompt.keep"), small = true, onClick = onDismissReroute)
+                }
+            }
+        }
+        "wrong_floor" -> {
+            val obs = prompt.observed
+            val exp = prompt.expected
+            if (obs != null && exp != null) {
+                Column(
+                    modifier
+                        .fillMaxWidth()
+                        .testTag("nav.prompt.wrongFloor")
+                        .clip(RoundedCornerShape(SnRadius.md))
+                        .background(SnColor.warnSoft)
+                        .padding(SnSpace.s3),
+                    verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                ) {
+                    Text(
+                        if (lang == Lang.Ja) "現在 ${obs.shortName} のようです（経路は ${exp.shortName}）"
+                        else "On ${obs.shortName} · route continues on ${exp.shortName}",
+                        style = SnText.callout.copy(fontWeight = FontWeight.Bold),
+                        color = SnColor.warn,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                        val switchLabel = if (lang == Lang.Ja) "${exp.shortName}${Str.switchToFloor.get(lang)}" else "${Str.switchToFloor.get(lang)} ${exp.shortName}"
+                        val rerouteLabel = if (lang == Lang.Ja) "${obs.shortName}${Str.rerouteFromFloor.get(lang)}" else "${Str.rerouteFromFloor.get(lang)} ${obs.shortName}"
+                        SnButton(switchLabel, ButtonKind.Primary, Modifier.weight(1f), small = true) { onConfirmFloor(exp.levelId) }
+                        SnButton(rerouteLabel, ButtonKind.Soft, Modifier.weight(1f), small = true) { onConfirmFloor(obs.levelId) }
+                    }
+                }
+            }
+        }
+        "elevator_wait_alternative" -> {
+            Column(
+                modifier
+                    .fillMaxWidth()
+                    .testTag("nav.prompt.elevatorWait")
+                    .clip(RoundedCornerShape(SnRadius.md))
+                    .background(SnColor.routeSoft)
+                    .padding(SnSpace.s3),
+                verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
+                Text(
+                    if (lang == Lang.Ja) "エレベーター待ち ${prompt.waitedS}秒" else "Waiting for elevator (${prompt.waitedS}s)",
+                    style = SnText.callout.copy(fontWeight = FontWeight.Bold),
+                    color = SnColor.route,
+                )
+                SnButton(Str.takeStairsAlt.get(lang), ButtonKind.Tinted, Modifier.fillMaxWidth(), small = true, onClick = onTakeStairsAlt)
+            }
+        }
+        "step_free_blocked" -> {
+            Box(
+                modifier
+                    .fillMaxWidth()
+                    .testTag("nav.prompt.stepFreeBlocked")
+                    .clip(RoundedCornerShape(SnRadius.md))
+                    .background(SnColor.dangerSoft)
+                    .padding(SnSpace.s3),
+            ) {
+                Text(Str.stepFreeBlockedNav.get(lang), style = SnText.callout, color = SnColor.dangerInk)
+            }
+        }
+        "fix_position" -> {
+            SnButton(Str.fixPosition.get(lang), ButtonKind.Tinted, modifier.fillMaxWidth().testTag("nav.prompt.fixPosition"), small = true, onClick = onFixPosition)
+        }
+        "confirm_arrival" -> {
+            SnButton(Str.confirmArrival.get(lang), ButtonKind.Primary, modifier.fillMaxWidth().testTag("nav.prompt.confirmArrival"), small = true, onClick = onConfirmArrival)
+        }
+    }
+}
+
+@Composable
+private fun NavOptionsPanel(
+    profile: RouteProfile,
+    preferIndoor: Boolean,
+    playing: Boolean,
+    hasConnectorAhead: Boolean,
+    lang: Lang,
+    onSelectProfile: (RouteProfile) -> Unit,
+    onPreferIndoor: (Boolean) -> Unit,
+    onTogglePlaying: () -> Unit,
+    onStepPrev: () -> Unit,
+    onStepNext: () -> Unit,
+    onBlockConnector: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier
+            .fillMaxWidth()
+            .testTag("nav.options.panel")
+            .clip(RoundedCornerShape(SnRadius.md))
+            .background(SnColor.surfaceSunken)
+            .padding(SnSpace.s2),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
+            for (p in RouteProfile.entries) {
+                SnButton(
+                    p.label.get(lang),
+                    if (p == profile) ButtonKind.Primary else ButtonKind.Soft,
+                    Modifier.weight(1f),
+                    small = true,
+                ) { onSelectProfile(p) }
+            }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(SnRadius.sm))
+                .background(SnColor.fill)
+                .toggleable(preferIndoor, role = Role.Switch, onValueChange = onPreferIndoor)
+                .minimumInteractiveComponentSize()
+                .padding(horizontal = SnSpace.s3, vertical = SnSpace.s1),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Text(Str.preferIndoor.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f))
+            SnSwitch(preferIndoor)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
+            SnButton(Str.prevStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronLeft, onClick = onStepPrev)
+            SnButton(
+                (if (playing) Str.pause else Str.resume).get(lang),
+                if (playing) ButtonKind.Tinted else ButtonKind.Soft,
+                Modifier.weight(1f),
+                small = true,
+                icon = if (playing) SnIcons.pause else SnIcons.play,
+                onClick = onTogglePlaying,
+            )
+            SnButton(Str.nextStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronRight, onClick = onStepNext)
+        }
+        if (hasConnectorAhead) {
+            SnButton(Str.blockCurrentConnector.get(lang), ButtonKind.Soft, Modifier.fillMaxWidth(), small = true, onClick = onBlockConnector)
         }
     }
 }

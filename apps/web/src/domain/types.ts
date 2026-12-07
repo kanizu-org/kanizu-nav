@@ -5,8 +5,24 @@
  * Everything spatial here is in the package's local ENU metric frame (metres).
  */
 
+/** UI chrome language (Japanese or English) until the five-language string table lands. */
 export type Locale = 'ja' | 'en';
-export type L10n = { ja: string; en: string };
+/** BCP-47 UI language: package names resolve in all five. */
+export type Lang = 'ja' | 'en' | 'zh-Hant' | 'zh-Hans' | 'ko';
+/**
+ * A localized string. Package text from the Rust core carries every `Lang` already resolved,
+ * the `ja-Hira` reading, and `_generic` / `_fallback` when `ja` is not the sign's text.
+ */
+export type L10n = {
+  ja: string;
+  en: string;
+  'zh-Hant'?: string;
+  'zh-Hans'?: string;
+  ko?: string;
+  'ja-Hira'?: string;
+  _generic?: boolean;
+  _fallback?: string[];
+};
 
 export type LevelId = string;
 export type PoiId = string;

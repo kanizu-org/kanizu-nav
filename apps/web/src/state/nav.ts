@@ -1,7 +1,7 @@
 import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
 import type { NodeCoord, RouteProfile, Station } from '../domain/types.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
-import type { ViewMode } from '../wasm/types.ts';
+import type { RustNavState, ViewMode } from '../wasm/types.ts';
 
 export type DemoWalkSpeed = 1 | 2 | 4;
 
@@ -18,6 +18,36 @@ export function demoWalkSpeedMps(speed: DemoWalkSpeed): number {
 export const DEMO_SPEED_MPS = WALK_BASE_MPS;
 
 const progressListeners = new Set<() => void>();
+const rustNavListeners = new Set<() => void>();
+let currentRustNav: RustNavState | null = null;
+let monotonicNavClockMs = 0;
+
+/** Monotonic millisecond timestamp for `nav.*` and `position.*` calls. */
+export function nextNavNowMs(): number {
+  const now = Date.now();
+  monotonicNavClockMs = Math.max(now, monotonicNavClockMs + 1);
+  return monotonicNavClockMs;
+}
+
+/** Latest Rust `NavState` snapshot (single source of truth for the active nav HUD). */
+export function getRustNavState(): RustNavState | null {
+  return currentRustNav;
+}
+
+/** Publish a fresh Rust `NavState` snapshot and notify HUD subscribers. */
+export function setRustNavState(next: RustNavState | null): void {
+  if (next === currentRustNav) return;
+  currentRustNav = next;
+  rustNavListeners.forEach((fn) => fn());
+}
+
+/** Subscribe to Rust `NavState` updates. */
+export function subscribeRustNavState(fn: () => void): () => void {
+  rustNavListeners.add(fn);
+  return () => {
+    rustNavListeners.delete(fn);
+  };
+}
 
 /**
  * Presentation state of live guidance: where the dot is along the route *right now*.

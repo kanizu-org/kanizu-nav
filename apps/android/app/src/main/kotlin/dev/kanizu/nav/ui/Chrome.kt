@@ -45,6 +45,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +58,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -64,11 +69,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.core.FloorGroup
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.TransitionState
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RouteEndpointSlot
-import dev.kanizu.nav.state.RouteGeometry
 import dev.kanizu.nav.state.Toast
 import dev.kanizu.nav.state.UiState
 import kotlinx.coroutines.delay
@@ -110,28 +115,199 @@ private fun SearchField(stationName: String, lang: Lang, onClick: () -> Unit, mo
     }
 }
 
-/** The step under way, across the top of the map while navigating. */
+/**
+ * Landmark-first active navigation banner driven by Rust `NavState.banner`:
+ * glyph (+ optional chained turn glyph), crisp numeric countdown, landmark primary line,
+ * Japanese physical-signage second line (`anchor_ja`) under non-Japanese locales,
+ * lookahead cue, and transition stage / stop strip / door hint.
+ */
 @Composable
-private fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Modifier) {
-    val guidance = nav.plan.guidance
-    val progressM = nav.walk.progressM
-    val step = guidance?.let { it.steps.getOrNull(RouteGeometry.stepAt(it, progressM)) }
+fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Modifier) {
+    val state = nav.nav
+    val banner = state?.banner
+    val transition = state?.transition
+    val bgColor = when {
+        banner != null -> when (banner.tone) {
+            "attention" -> SnColor.warn
+            "success" -> SnColor.ok
+            else -> SnColor.route
+        }
+        nav.arrived -> SnColor.ok
+        else -> SnColor.route
+    }
     val shape = RoundedCornerShape(SnRadius.lg)
-    Column(
+    Row(
         modifier
+            .testTag("nav.banner")
             .softShadow(shape, SnShadow.banner)
             .clip(shape)
-            .background(if (nav.arrived) SnColor.ok else SnColor.route)
-            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s3)
+            .background(bgColor)
+            .padding(horizontal = SnSpace.s3, vertical = SnSpace.s3)
             .semantics(mergeDescendants = true) {},
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
+        verticalAlignment = Alignment.Top,
     ) {
-        if (nav.arrived) {
-            Text(Str.arrived.get(lang), style = SnText.title, color = SnColor.onAccent)
-            Text(nav.destination.label(lang), style = SnText.callout, color = SnColor.onAccent.copy(alpha = 0.9f))
+        if (banner != null) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                SnIcon(SnIcons.navGlyph(banner.glyph), SnColor.onAccent, size = 34.sp)
+                banner.chained?.let { chained ->
+                    SnIcon(SnIcons.navGlyph(chained), SnColor.onAccent.copy(alpha = 0.85f), size = 18.sp)
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                banner.countdownM?.let { meters ->
+                    val countdownText = when {
+                        meters == 0 -> Str.navNow.get(lang)
+                        banner.approximate -> "~${Format.metres(meters.toDouble())}"
+                        else -> Format.metres(meters.toDouble())
+                    }
+                    Text(
+                        countdownText,
+                        style = SnText.display.copy(fontFeatureSettings = "tnum"),
+                        color = SnColor.onAccent,
+                        maxLines = 1,
+                        modifier = Modifier.testTag("nav.banner.countdown"),
+                    )
+                }
+                Text(
+                    banner.primary.text,
+                    style = SnText.headline,
+                    color = SnColor.onAccent,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("nav.banner.primary"),
+                )
+                val anchorJa = banner.anchorJa
+                if (lang != Lang.Ja && !anchorJa.isNullOrBlank() && anchorJa != banner.primary.text) {
+                    Text(
+                        anchorJa,
+                        style = SnText.caption,
+                        color = SnColor.onAccent.copy(alpha = 0.88f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("nav.banner.anchorJa"),
+                    )
+                }
+                banner.lookahead?.let { look ->
+                    Row(
+                        modifier = Modifier.padding(top = 2.dp).testTag("nav.banner.lookahead"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        SnIcon(SnIcons.navGlyph(look.glyph), SnColor.onAccent.copy(alpha = 0.9f), size = 14.sp)
+                        Text(
+                            look.text.text,
+                            style = SnText.caption,
+                            color = SnColor.onAccent.copy(alpha = 0.92f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (transition != null) {
+                    TransitionCueRow(transition, lang)
+                }
+            }
         } else {
-            Text(Format.metres((step?.cumulativeM ?: 0.0) - progressM), style = SnText.display.copy(fontFeatureSettings = "tnum"), color = SnColor.onAccent)
-            Text(step?.instruction?.get(lang).orEmpty(), style = SnText.headline, color = SnColor.onAccent, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            // Brief fallback when a fake session doesn't emit NavState.
+            val steps = nav.plan.guidance?.steps.orEmpty()
+            val idx = nav.progress?.stepIndex?.coerceIn(0, (steps.size - 1).coerceAtLeast(0)) ?: 0
+            val step = steps.getOrNull(idx)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (nav.arrived) {
+                    Text(Str.arrived.get(lang), style = SnText.title, color = SnColor.onAccent)
+                    Text(nav.destination.label(lang), style = SnText.callout, color = SnColor.onAccent.copy(alpha = 0.9f))
+                } else {
+                    Text(
+                        Format.metres(nav.progress?.remainingM ?: (nav.walk.totalM - nav.walk.progressM)),
+                        style = SnText.display.copy(fontFeatureSettings = "tnum"),
+                        color = SnColor.onAccent,
+                    )
+                    Text(
+                        step?.instruction?.get(lang).orEmpty(),
+                        style = SnText.headline,
+                        color = SnColor.onAccent,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransitionCueRow(transition: TransitionState, lang: Lang) {
+    val wrongStopText = if (transition.stage == "wrong_stop" && transition.observedStop != null) {
+        if (lang == Lang.Ja) {
+            "${transition.observedStop.shortName}（途中階）· ${transition.to.shortName}まで乗ったまま"
+        } else {
+            "This is ${transition.observedStop.shortName} · stay on for ${transition.to.shortName}"
+        }
+    } else {
+        "${transition.from.shortName} → ${transition.to.shortName}"
+    }
+    val doorHint = when (transition.door?.exit) {
+        "rear" -> Str.doorRear.get(lang)
+        "front" -> Str.doorFront.get(lang)
+        "left" -> Str.doorLeft.get(lang)
+        "right" -> Str.doorRight.get(lang)
+        else -> null
+    }
+    Column(
+        Modifier.padding(top = 4.dp).testTag("nav.banner.transition"),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                wrongStopText,
+                style = SnText.caption,
+                color = SnColor.onAccent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(SnColor.onAccent.copy(alpha = 0.2f))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+            if (doorHint != null) {
+                Text(
+                    doorHint,
+                    style = SnText.caption,
+                    color = SnColor.onAccent.copy(alpha = 0.92f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (transition.stops.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (stop in transition.stops) {
+                    val isTarget = stop == transition.to.shortName
+                    val isObserved = stop == transition.observedStop?.shortName
+                    val bg = when {
+                        isTarget -> SnColor.onAccent
+                        isObserved -> SnColor.danger
+                        else -> SnColor.onAccent.copy(alpha = 0.16f)
+                    }
+                    val fg = if (isTarget) SnColor.ink else SnColor.onAccent
+                    Text(
+                        stop,
+                        style = SnText.micro,
+                        color = fg,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(SnRadius.xs))
+                            .background(bg)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -140,8 +316,8 @@ private fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Mo
 @Composable
 fun MapControls(
     floors: List<FloorGroup>,
-    /** Every storey top-down with its ordinal ([FloorRailModel.railFloors]). */
-    rail: List<RailFloor>,
+    /** Every storey top-down with its ordinal ([FloorRailModel.railFloors]); derived from [floors] by default. */
+    rail: List<RailFloor> = floors.indices.sortedByDescending { floors[it].zM }.mapIndexed { pos, i -> RailFloor(i, floors.size - 1 - pos) },
     activeFloor: Int,
     routeFloors: Set<Int>,
     /** Only these storeys on the rail (a route paged floor by floor), or null for every storey. */
@@ -161,11 +337,13 @@ fun MapControls(
     explode: Float = FloorRailModel.DEFAULT_EXPLODE,
     onCutawayMode: (CutawayMode) -> Unit = {},
     onExplode: (Float) -> Unit = {},
+    /** Actively navigating: the rail collapses to a single current-floor chip until tapped. */
+    navigating: Boolean = false,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(SnSpace.s2), horizontalAlignment = Alignment.End) {
         val shown = if (railFloors == null) rail else rail.filter { it.index in railFloors }
         val stacked = if (is3D && cutawayMode == CutawayMode.Stack) FloorRailModel.stackedFloors(rail, activeFloor) else emptySet()
-        FloorRail(floors, shown, activeFloor, routeFloors, counts, stacked, lang, onFloor, Modifier.obstacle("rail", onObstacle))
+        FloorRail(floors, shown, activeFloor, routeFloors, counts, stacked, lang, onFloor, Modifier.obstacle("rail", onObstacle), navigating)
         val control = RoundedCornerShape(SnRadius.md)
         val modeLabel = (if (is3D) Str.view2d else Str.view3d).get(lang)
         Box(
@@ -219,14 +397,14 @@ private fun LayersControl(
                 .clickable(role = Role.Switch) { onMode(if (stack) CutawayMode.SingleFloor else CutawayMode.Stack) }
                 .semantics {
                     contentDescription = label
-                    stateDescription = if (stack) "${"%.1f".format(drawn)}×" else Str.singleFloor.get(lang)
+                    stateDescription = if (stack) "${"%.1f".format(java.util.Locale.US, drawn)}×" else Str.singleFloor.get(lang)
                 }
                 .padding(horizontal = SnSpace.s2),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(SnSpace.s1),
         ) {
             SnIcon(SnIcons.layers, SnColor.ink, size = 18.sp)
-            Text(if (stack) Str.allFloors.get(lang) else "1F", style = SnText.micro, color = SnColor.ink, maxLines = 1)
+            Text(if (stack) Str.allFloors.get(lang) else Str.singleFloor.get(lang), style = SnText.micro, color = SnColor.ink, maxLines = 1)
         }
         if (stack) {
             Column(
@@ -236,7 +414,7 @@ private fun LayersControl(
                     .material(RoundedCornerShape(SnRadius.md))
                     .padding(horizontal = SnSpace.s3, vertical = SnSpace.s1),
             ) {
-                Text("${Str.explode.get(lang)}  ${"%.1f".format(drawn)}×", style = SnText.caption, color = SnColor.ink2)
+                Text("${Str.explode.get(lang)}  ${"%.1f".format(java.util.Locale.US, drawn)}×", style = SnText.caption, color = SnColor.ink2)
                 Slider(
                     value = explode.coerceIn(1f, FloorRailModel.EXPLODE_MAX_SHORT),
                     onValueChange = onExplode,
@@ -245,7 +423,7 @@ private fun LayersControl(
                     colors = SliderDefaults.colors(thumbColor = SnColor.surface, activeTrackColor = SnColor.brand, inactiveTrackColor = SnColor.fillPress),
                 )
                 if (explode > limit + 0.01f) {
-                    val k = "%.2f".format(limit).trimEnd('0').trimEnd('.')
+                    val k = "%.2f".format(java.util.Locale.US, limit).trimEnd('0').trimEnd('.')
                     Text(
                         Str.explodeLimited(storeys, k).get(lang),
                         style = SnText.caption,
@@ -273,6 +451,8 @@ private val signAutoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSiz
  * gets the compact rail: five whole pills around the active floor, steppers that carry what lies
  * past either end, a `⋯` divider where the window skips storeys, a bracket over the storeys
  * "All floors" stacks, and a button to every floor in a grouped sheet ([FloorRailModel]).
+ * While [navigating] it collapses to a single current-floor chip (tap to expand), ahead of both
+ * the full and the compact rail; picking a floor collapses it again.
  */
 @Composable
 fun FloorRail(
@@ -285,14 +465,53 @@ fun FloorRail(
     lang: Lang,
     onFloor: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    navigating: Boolean = false,
 ) {
     val activePosition = rail.indexOfFirst { it.index == activeFloor }.coerceAtLeast(0)
     var offset by remember { mutableIntStateOf(0) }
-    var gridOpen by remember { mutableStateOf(false) }
+    // Entering or leaving active navigation collapses the rail to its chip and closes the grid.
+    var expanded by remember(navigating) { mutableStateOf(false) }
+    var gridOpen by remember(navigating) { mutableStateOf(false) }
     // A new active floor centres the window on it again.
     LaunchedEffect(activeFloor, rail.size) { offset = 0 }
     val window = FloorRailModel.railWindow(rail.size, activePosition, offset)
     val range = FloorRailModel.offsetRange(rail.size, activePosition)
+
+    if (navigating && !expanded && floors.size > 1) {
+        val idx = activeFloor.coerceIn(0, floors.lastIndex)
+        val name = floors[idx].shortName
+        val onRoute = idx in routeFloors
+        Box(
+            modifier
+                .testTag("nav.floorChip")
+                .material(RoundedCornerShape(SnRadius.rail))
+                .padding(SnSpace.s1),
+        ) {
+            Box(
+                Modifier
+                    .size(width = 48.dp, height = SnSpace.hit)
+                    .clip(RoundedCornerShape(SnRadius.md))
+                    .clickable(role = Role.Button) { expanded = true }
+                    .background(SnColor.ink)
+                    .semantics { contentDescription = "${Str.floor.get(lang)} $name, ${Str.expandFloors.get(lang)}" },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(name, style = SnText.sign, color = SnColor.onAccent, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 8.dp))
+                if (onRoute) {
+                    Box(
+                        Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 3.dp)
+                            .size(width = 3.dp, height = 18.dp)
+                            .clip(CircleShape)
+                            .background(SnColor.surface),
+                    )
+                }
+            }
+        }
+        return
+    }
+
     Column(
         modifier
             .testTag("floor-rail")
@@ -316,7 +535,10 @@ fun FloorRail(
                 ) { Text("⋯", style = SnText.micro, color = SnColor.ink3) }
                 is RailEntry.Floor -> {
                     val index = rail[entry.position].index
-                    RailCell(floors[index].shortName, index == activeFloor, index in routeFloors, counts[index] ?: 0, window.compact && index in stacked, lang) { onFloor(index) }
+                    RailCell(floors[index].shortName, index == activeFloor, index in routeFloors, counts[index] ?: 0, window.compact && index in stacked, lang) {
+                        expanded = false
+                        onFloor(index)
+                    }
                 }
             }
         }
@@ -335,8 +557,9 @@ fun FloorRail(
     }
     if (gridOpen) {
         AllFloorsSheet(floors, rail, activeFloor, routeFloors, counts, stacked, lang, onDismiss = { gridOpen = false }) {
-            onFloor(it)
+            expanded = false
             gridOpen = false
+            onFloor(it)
         }
     }
 }

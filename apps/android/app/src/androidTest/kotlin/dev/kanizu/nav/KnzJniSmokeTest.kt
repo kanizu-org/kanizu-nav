@@ -81,7 +81,7 @@ class KnzJniSmokeTest {
                     val stack = view(map.call("map.set_cutaway_mode", """{"mode":"stack"}"""))
                     assertEquals("stack", stack["cutaway_mode"]!!.jsonPrimitive.content)
                     assertEquals(2.0, stack["explode_requested"]!!.jsonPrimitive.double, 1e-6)
-                    assertEquals("invalid_argument", assertThrows(KnzException::class.java) { map.call("map.set_cutaway_mode", """{"mode":"sideways"}""") }.code)
+                    assertEquals("invalid_request", assertThrows(KnzException::class.java) { map.call("map.set_cutaway_mode", """{"mode":"sideways"}""") }.code)
                 }
                 session.call("route.clear", "")
                 val error = assertThrows(KnzException::class.java) { session.call("position.scrub", """{"progress_m":1,"timestamp_ms":2}""") }

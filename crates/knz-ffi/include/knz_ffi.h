@@ -142,7 +142,7 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "route.reroute_avoiding"   {asset_id | step_index, request}    → as "route.plan"
  *   "route.clear"              —                                   → {fence}  ends the active guidance; its route
  *                                                                    leaves every map of the session
- *   "search.query"             {text?, locale?, level_id?, category?, step_free_only?,
+ *   "search.query"             {text?, lang?, locale?, level_id?, category?, step_free_only?,
  *                               accessible_only?, fare_zone_id?, paid?, near?, rank_by_walking?, limit?}
  *                              → {fence, hits: [...], recovery?}
  *                              With rank_by_walking {from, profile?, prefer_indoor?, min_width_m?} each hit
@@ -152,17 +152,29 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                              `category` accepts a quick-chip id, canonical category or raw alias
  *                              (note: "cafe" maps to the keyword-gated Cafe quick-chip, not the broader "food" category).
  *                              `paid` is "all" | "paid" | "free" (or bool); no-op when has_zones is false.
+ *                              Out-of-service lifts are demoted before `limit` applies.
+ *                              `lang` is a BCP-47 UI language ("ja" | "en" | "zh-Hant" | "zh-Hans" | "ko";
+ *                              zh-TW/zh-HK read as zh-Hant, other zh as zh-Hans, unknown as "en"). With it,
+ *                              every hit (and staff desk) carries display: {lang, name, secondary_ja,
+ *                              is_machine, is_generic, reading, short_name, category_name, level, building}.
+ *                              secondary_ja is the Japanese physical-signage second line: set when the UI
+ *                              is not Japanese and the shown name differs from the sign. Every `name` map
+ *                              lists ja, en, zh-Hant, zh-Hans and ko already resolved, plus ja-Hira.
  *   "search.categories"        —                                   → {fence, has_zones, chips: [...], categories: [...]}
  *                              Ordered station quick-chips and full categories with {id, label: {ja, en}, icon_id, count}.
- *   "search.complete"          {text, locale?, level_id?, paid?, step_free_only?, accessible_only?,
+ *   "search.complete"          {text, lang?, locale?, level_id?, paid?, step_free_only?, accessible_only?,
  *                               rank_by_walking?, limit?, places?}
  *                              → {fence, completions: [{kind, id, label, icon_id, count, nearest_walk_s}], places}
  *                              Category completions above place hits.
- *   "search.nearest"           {categories, rank_by_walking?, locale?, level_id?, exact_level?, paid?,
+ *   "search.nearest"           {categories, rank_by_walking?, lang?, locale?, level_id?, exact_level?, paid?,
  *                               step_free_only?, accessible_only?, limit?}
  *                              → {fence, position_known, groups: [{id, hero, count, same_zone_count,
  *                                 via_gate_count, step_free_blocked_by_outage, staff_assistance_pois, recovery?, hits}]}
  *                              Walking time from rank_by_walking.from, zone-aware; the hero is on the traveller's side of the gates.
+ *   "station.info"             {lang?}                             → {fence, lang, station_id, name, levels, buildings}
+ *                              Names as {text, secondary_ja, is_machine} resolved for lang (default "ja").
+ *   "poi.get"                  {poi_id, lang?}                     → the POI with display (as search.query),
+ *                                                                    keywords and readings
  *   "track.update"             {x, y | lon, lat, level_id?, accuracy_m?} → progress on the active guidance
  *   "track.reset"              —                                   → {}
  *
@@ -202,7 +214,7 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.confirm_zone"      {zone?: "inside"|"outside", paid?: bool, zone_id?, timestamp_ms} → {estimate}  1-tap fare-zone confirmation
  *
  * Active navigation state machine (`knz-nav::Trip`):
- *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav}
+ *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, lang?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav}
  *   "nav.state"                  —                                 → {nav}  compact snapshot (<= 2 KB, no step list)
  *   "nav.tick"                   {now_ms}                          → {nav}  time-driven updates & demo pacing
  *   "nav.pause"                  {now_ms?}                         → {nav}
@@ -215,7 +227,7 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "nav.step_through.prev"      {now_ms?}                         → {nav}
  *   "nav.confirm_floor"          {level_id, now_ms?, pressure_hpa?} → {nav}
  *   "nav.confirm_arrival"        {now_ms?}                         → {nav}
- *   "nav.set_options"            {mode?, locale?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav, outcome?, guidance?, refusal?}
+ *   "nav.set_options"            {mode?, locale?, lang?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav, outcome?, guidance?, refusal?}
  *
  * An estimate is null until a position is fixed, else
  *   {fence, seq, timestamp_ms, tier: "manual" | "anchor" | "sensor" | "radio", xyz: [east, north, up],

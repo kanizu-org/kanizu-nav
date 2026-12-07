@@ -162,7 +162,7 @@ fn landmark(pkg: &LoadedPackage, poi: PoiIdx, relation: Relation, left: bool) ->
     // A generic name only gets here with a sign code; the code is what the traveller reads.
     let name = match (&p.signage_code, p.name_generic) {
         (Some(code), true) => L10n::same(code.clone()),
-        _ => p.name.clone(),
+        _ => p.name.to_l10n(),
     };
     Landmark { poi, id: p.id.clone(), name, code: p.signage_code.clone(), relation, left }
 }

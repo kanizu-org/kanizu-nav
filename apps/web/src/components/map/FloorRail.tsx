@@ -14,7 +14,9 @@ export const RAIL_SPRING = { type: 'spring' as const, stiffness: 520, damping: 3
  * Smart floor switcher: all floors always visible (no dropdown to open), with the two
  * things people ask of it drawn on the rail itself — which floors does my route touch,
  * and where are the results. The floor you are standing on is told to screen readers in
- * the label; on the map it is the blue puck, so the rail does not repeat it.
+ * the label; on the map it is the blue puck, so the rail does not repeat it. During active
+ * navigation the rail collapses to a single active-floor chip (tap to expand) so the map stays
+ * unobstructed; this takes precedence over both the full and the compact rail.
  *
  * On a phone it floats on its own at the right edge; on desktop it is `embedded` in the
  * map control cluster.
@@ -35,6 +37,12 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
   const results = useCategoryResults();
   const active = useActiveRoute();
   const hasPosition = useHasPosition();
+  const [navExpanded, setNavExpanded] = useState(false);
+
+  // Collapse back to the single floor chip whenever entering or leaving active navigation.
+  useEffect(() => {
+    setNavExpanded(false);
+  }, [mode]);
 
   const hereLevel = useMemo(() => station.nodeCoords[hereNodeId]?.levelId, [station, hereNodeId]);
   const routeLevels = useMemo(() => new Set(active?.route.summary.levels ?? []), [active]);
@@ -51,6 +59,8 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
   const [gridOpen, setGridOpen] = useState(false);
   // A new active floor centres the window on it again.
   useEffect(() => setOffset(0), [activeLevel, floors]);
+  // Entering or leaving active navigation closes the all-floors grid too.
+  useEffect(() => setGridOpen(false), [mode]);
   const win = railWindow(floors.length, activeIndex, offset);
   const [minOffset, maxOffset] = offsetRange(floors.length, activeIndex);
   const stacked = useMemo(
@@ -58,9 +68,6 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
     [viewMode, cutawayMode, floors, activeLevel],
   );
 
-  // Every floor is a full 44 px target, so on a short screen the rail scrolls rather than
-  // shrinking its cells. Whichever floor is active is kept in view — also when the rail itself
-  // changes height: the screen turns, or the desktop cluster makes room for the compass.
   const railRef = useRef<HTMLElement>(null);
   useEffect(() => {
     const rail = railRef.current;
@@ -73,14 +80,45 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
       if (top < rail.scrollTop) rail.scrollTop = top;
       else if (bottom > rail.scrollTop + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight;
     };
-    // observing reports the current size once, so this also covers a change of floor
     const sizes = new ResizeObserver(keepActiveInView);
     sizes.observe(rail);
     return () => sizes.disconnect();
-  }, [activeLevel, floors]);
+  }, [activeLevel, floors, navExpanded]);
+
+  const collapsedChip = mode === 'nav' && !navExpanded && floors.length > 1;
+  const activeFloor = floors.find((f) => f.levelId === activeLevel) ?? floors[0];
+
+  if (collapsedChip && activeFloor) {
+    const onRoute = routeLevels.has(activeFloor.levelId);
+    return (
+      <nav
+        ref={railRef}
+        className={embedded ? 'sn-rail sn-rail--embedded sn-rail--chip' : 'sn-rail sn-rail--chip sn-material'}
+        aria-label={t('floors')}
+        data-sn-obstacle={embedded ? undefined : ''}
+      >
+        <button
+          type="button"
+          className="sn-rail__cell sn-sign"
+          data-active="true"
+          aria-expanded={false}
+          aria-label={`${t(activeFloor.name)} — ${t('navExpandFloors')}`}
+          onClick={() => setNavExpanded(true)}
+        >
+          <span className="sn-rail__active-bg" aria-hidden="true" />
+          <span className="sn-rail__label">{activeFloor.shortName}</span>
+          {onRoute && <span className="sn-rail__route" aria-hidden="true" />}
+        </button>
+      </nav>
+    );
+  }
 
   const pick = (levelId: string) => {
-    if (mode === 'nav') setFollow(false);
+    if (mode === 'nav') {
+      setFollow(false);
+      setNavExpanded(false);
+    }
+    setGridOpen(false);
     setActiveLevel(levelId);
   };
   const cell = (f: Floor) => {
@@ -185,10 +223,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
           routeLevels={routeLevels}
           counts={mode === 'category' ? counts : new Map()}
           stacked={stacked}
-          onPick={(levelId) => {
-            pick(levelId);
-            setGridOpen(false);
-          }}
+          onPick={pick}
           onClose={() => setGridOpen(false)}
         />
       )}
