@@ -1,5 +1,9 @@
 /**
- * Clean-room Coin Locker Availability telemetry provider.
+ * Clean-room Coin Locker Availability telemetry provider — dev builds only.
+ *
+ * The package states bays by size (`Poi.lockerBays`), never availability, so every
+ * count here is simulated. A release build hydrates nothing and fetches nothing, and
+ * a dev build shows each simulated row under a "Demo data" badge.
  *
  * Supports:
  *   1. Optional dev-only sidecar JSON at `/__demo-stores/<stationId>.lockers.json`
@@ -10,6 +14,7 @@
  * All payment labels and dimensions are strictly operator-neutral.
  */
 import type { L10n, Locale, LockerInfo, LockerRow, LockerSize, Station } from '../domain/types.ts';
+import { isDevBuild } from './aboutContent.ts';
 
 export type LockerBankStatus = 'available' | 'few' | 'full' | 'unknown';
 
@@ -289,13 +294,15 @@ export const defaultLockerTelemetryProvider: LockerTelemetryProvider = {
 /**
  * Return a station with `.knznav` `locker` POIs hydrated from sidecar overrides and/or
  * the deterministic provider. Never mutates the input station or the synthetic station's
- * hand-authored lockers.
+ * hand-authored lockers. A release build (`isDev` false) returns the station untouched.
  */
 export function hydrateStationLockers(
   station: Station,
   overrides?: ReadonlyMap<string, LockerInfo>,
   provider: LockerTelemetryProvider = defaultLockerTelemetryProvider,
+  isDev: boolean = isDevBuild(),
 ): Station {
+  if (!isDev) return station;
   let changed = false;
   const nextPois = station.pois.map((poi) => {
     if (poi.category !== 'locker' || poi.counter) return poi;

@@ -903,7 +903,7 @@ class KnzWebRuntime {
         this.viewDirty = false;
         this.lastAzimuthRad = this.view.azimuth_rad;
         this.bearingListener?.(this.view.azimuth_rad);
-      } else if (method === 'map.frame_route' || method === 'map.focus_poi') {
+      } else if (method === 'map.frame_route' || method === 'map.focus_poi' || method === 'map.reset_north') {
         this.viewDirty = true;
       }
       this.wake();
@@ -1018,7 +1018,10 @@ class KnzWebRuntime {
   }
 
   public resetNorth(viewMode: ViewMode): void {
-    this.flyTo({ azimuth_rad: viewMode === '3d' ? REST_AZIMUTH_3D : 0 });
+    const res = this.mapCall<Record<string, never>>('map.reset_north');
+    if (res === null) {
+      this.flyTo({ azimuth_rad: viewMode === '3d' ? REST_AZIMUTH_3D : 0 });
+    }
   }
 
   /* ─────────────────────────── session commands ─────────────────────────── */

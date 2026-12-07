@@ -60,6 +60,13 @@ export interface LockerRow {
   dimsCm: string;
 }
 
+/** Coin-locker bays by size, counted from the package's `3d/instances.json`: bays, not compartments, prices or availability. */
+export interface LockerBays {
+  small: number;
+  medium: number;
+  large: number;
+}
+
 export interface LockerInfo {
   rows: LockerRow[];
   reservable: boolean;
@@ -115,6 +122,9 @@ export interface Poi {
   seats?: number;
   tags?: L10n[];
   description?: L10n;
+  /** Package fact: bays by size. */
+  lockerBays?: LockerBays;
+  /** Simulated availability: dev builds only, always under a "Demo data" badge. */
   locker?: LockerInfo;
   restroom?: RestroomAmenities;
   counter?: LuggageCounter;

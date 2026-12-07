@@ -71,6 +71,7 @@ function handlePick(hit: RustPickHit | null) {
         const nodeId = pinned?.estimate?.node_id;
         if (nodeId != null) {
           const est = pinned!.estimate!;
+          s.applyPositionEstimate(est);
           s.teleportHere(nodeId, {
             id: nodeId,
             x: est.xyz[0],
@@ -78,7 +79,7 @@ function handlePick(hit: RustPickHit | null) {
             z: est.xyz[2],
             levelId: station.levelAlias[est.level_id] ?? est.level_id,
           });
-          toast(msg);
+          s.showToast(msg);
           return;
         }
       }
@@ -391,7 +392,8 @@ export function StationCanvas() {
     if (!positionAvailable) {
       knzRuntime.resetPosition();
     } else if (hereNodeId) {
-      knzRuntime.pinPosition({ node_id: hereNodeId });
+      const pinned = knzRuntime.pinPosition({ node_id: hereNodeId });
+      if (pinned?.estimate) useApp.getState().applyPositionEstimate(pinned.estimate);
     }
   }, [positionAvailable, hereNodeId, mode, sceneVersion]);
 
@@ -639,6 +641,17 @@ export function StationCanvas() {
       // the live map dot (MapBridge.estimate) and Rust Trip NavState in a single call.
       const scrubbed = knzRuntime.scrubPosition({ progress_m: navState.progress });
       lastNavTick = now;
+
+      const est = scrubbed?.estimate;
+      if (
+        est &&
+        (est.relocated ||
+          Boolean(est.zone_ambiguous) !== s.zoneAmbiguous ||
+          (est.suggested_level_id ?? null) !== s.suggestedLevelId ||
+          est.floor_locked !== s.floorLocked)
+      ) {
+        s.applyPositionEstimate(est);
+      }
 
       if (scrubbed?.nav) {
         const nextNav = scrubbed.nav;

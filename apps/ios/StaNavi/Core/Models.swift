@@ -250,6 +250,8 @@ struct Poi: Decodable, Hashable, Identifiable {
     var zoneRelation: String?
     /// The lift, escalator or gate itself is out of service right now (ranked walking searches only).
     var outOfService: Bool = false
+    /// Coin-locker bays by size, counted from the package's `3d/instances.json`; nil when none stand here.
+    var lockerBays: LockerBays?
 
     var id: String { poiId }
 
@@ -266,7 +268,7 @@ struct Poi: Decodable, Hashable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case poiId, name, category, stanaviIcon, levelId, nodeId, fareZoneId, xyz, accessible, stepFreeReachable, hidden
-        case walkS, walkM, zoneRelation, outOfService
+        case walkS, walkM, zoneRelation, outOfService, lockerBays
     }
 
     init(from decoder: Decoder) throws {
@@ -286,6 +288,31 @@ struct Poi: Decodable, Hashable, Identifiable {
         walkM = try c.decodeIfPresent(Double.self, forKey: .walkM)
         zoneRelation = try c.decodeIfPresent(String.self, forKey: .zoneRelation)
         outOfService = try c.value(.outOfService, or: false)
+        lockerBays = try c.decodeIfPresent(LockerBays.self, forKey: .lockerBays)
+    }
+}
+
+/// Coin-locker bays by size: how many bays stand, not compartments, prices or availability.
+struct LockerBays: Decodable, Hashable {
+    var small: Int
+    var medium: Int
+    var large: Int
+
+    var total: Int { small + medium + large }
+
+    init(small: Int = 0, medium: Int = 0, large: Int = 0) {
+        self.small = small
+        self.medium = medium
+        self.large = large
+    }
+
+    enum CodingKeys: String, CodingKey { case small, medium, large }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        small = try c.value(.small, or: 0)
+        medium = try c.value(.medium, or: 0)
+        large = try c.value(.large, or: 0)
     }
 }
 
@@ -493,11 +520,42 @@ struct Estimate: Decodable, Equatable {
     var accuracyM: Double
     var headingDeg: Double?
     var tier: String
+    var floorLocked: Bool
+    var floorConfidence: Double
+    var relocated: Bool
     var suggestedLevelId: String?
     var zoneAmbiguous: Bool
 
     enum CodingKeys: String, CodingKey {
-        case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier, suggestedLevelId, zoneAmbiguous
+        case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier, floorLocked, floorConfidence, relocated, suggestedLevelId, zoneAmbiguous
+    }
+
+    init(
+        xyz: [Double] = [],
+        levelId: String? = nil,
+        floorShortName: String? = nil,
+        seq: Int64 = 0,
+        accuracyM: Double = 0,
+        headingDeg: Double? = nil,
+        tier: String = "",
+        floorLocked: Bool = true,
+        floorConfidence: Double = 1.0,
+        relocated: Bool = false,
+        suggestedLevelId: String? = nil,
+        zoneAmbiguous: Bool = false
+    ) {
+        self.xyz = xyz
+        self.levelId = levelId
+        self.floorShortName = floorShortName
+        self.seq = seq
+        self.accuracyM = accuracyM
+        self.headingDeg = headingDeg
+        self.tier = tier
+        self.floorLocked = floorLocked
+        self.floorConfidence = floorConfidence
+        self.relocated = relocated
+        self.suggestedLevelId = suggestedLevelId
+        self.zoneAmbiguous = zoneAmbiguous
     }
 
     init(from decoder: Decoder) throws {
@@ -509,9 +567,16 @@ struct Estimate: Decodable, Equatable {
         accuracyM = try c.value(.accuracyM, or: 0)
         headingDeg = try c.decodeIfPresent(Double.self, forKey: .headingDeg)
         tier = try c.value(.tier, or: "")
+        floorLocked = try c.value(.floorLocked, or: true)
+        floorConfidence = try c.value(.floorConfidence, or: 1.0)
+        relocated = try c.value(.relocated, or: false)
         suggestedLevelId = try c.decodeIfPresent(String.self, forKey: .suggestedLevelId)
         zoneAmbiguous = try c.value(.zoneAmbiguous, or: false)
     }
+}
+
+struct MapViewState: Decodable, Equatable {
+    var azimuthRad: Double?
 }
 
 struct QuickPick: Decodable, Equatable, Identifiable {

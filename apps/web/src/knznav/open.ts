@@ -22,6 +22,8 @@ export interface DemoBundleEntry {
 
 const DEMO_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/;
 
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 async function openBlobWithTicket(
   blob: Blob,
   ticket: PackageLoadTicket,
@@ -71,7 +73,7 @@ export async function openSyntheticStation(opts?: { silent?: boolean }): Promise
   } catch (err) {
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
     console.error('[knz-web] synthetic station open failed:', err);
-    if (!opts?.silent) toast.error(`${t('loadFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+    if (!opts?.silent) useApp.getState().showAlert(t('loadFailed'), errorText(err));
     return false;
   } finally {
     finishPackageLoad(ticket.gen);
@@ -90,7 +92,7 @@ export async function openPackage(file: File): Promise<boolean> {
   } catch (err) {
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
     console.error(err);
-    toast.error(`${t('loadFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+    useApp.getState().showAlert(t('loadFailed'), errorText(err));
     return false;
   } finally {
     finishPackageLoad(ticket.gen);
@@ -199,7 +201,7 @@ export async function openDemoBundle(slugOrFile: string, opts?: { silent?: boole
     });
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
     if (!res.ok) {
-      if (!opts?.silent) toast.error(`${t('loadFailed')}: ${fileName}`);
+      if (!opts?.silent) useApp.getState().showAlert(t('loadFailed'), fileName);
       return false;
     }
     const blob = await res.blob();
@@ -212,7 +214,7 @@ export async function openDemoBundle(slugOrFile: string, opts?: { silent?: boole
     });
   } catch (err) {
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
-    if (!opts?.silent) toast.error(`${t('loadFailed')}: ${err instanceof Error ? err.message : String(err)}`);
+    if (!opts?.silent) useApp.getState().showAlert(t('loadFailed'), errorText(err));
     return false;
   } finally {
     finishPackageLoad(ticket.gen);

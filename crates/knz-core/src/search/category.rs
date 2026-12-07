@@ -698,6 +698,7 @@ mod tests {
                 entrances: Vec::new(),
                 name_generic: false,
                 name_machine: false,
+                locker_bays: None,
             };
             poi.chip_mask = QuickChip::mask_of(&poi);
             poi
@@ -749,6 +750,7 @@ mod tests {
                 entrances: Vec::new(),
                 name_generic: false,
                 name_machine: false,
+                locker_bays: None,
             };
             poi.chip_mask = QuickChip::mask_of(&poi);
             poi

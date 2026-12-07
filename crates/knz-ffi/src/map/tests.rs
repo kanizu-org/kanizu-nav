@@ -441,3 +441,51 @@ fn empty_floor_is_not_rescanned_on_repeated_set_floor() {
     map.call("map.set_floor", format!(r#"{{"floor":{empty_floor}}}"#).as_bytes()).expect("set empty floor third time");
     assert_eq!(map.plan_scans, scans_after_other, "repeated set_floor on empty floor must not re-scan IMDF");
 }
+
+#[test]
+fn map_reset_north_restores_azimuth_in_2d_and_3d_without_abi_bump() {
+    assert_eq!(crate::ABI_VERSION, 4, "map.reset_north must not bump KNZ_ABI_VERSION");
+    let pkg = package(&StationOptions::v1_2());
+    let mut map = Map::new(&pkg, None).expect("map");
+    map.set_viewport(Viewport::new(800, 600)).expect("viewport");
+
+    // 2D plan: rotate away from north, then reset via map.reset_north -> goal azimuth 0.0.
+    map.call("map.set_mode", br#"{"mode":"plan_2d"}"#).expect("2d");
+    map.call("map.fly_to", br#"{"azimuth_rad":1.2}"#).expect("rotate 2d");
+    for _ in 0..120 {
+        map.render_frame(1.0 / 60.0);
+    }
+    assert!(map.camera_azimuth_rad().abs() > 0.5, "expected rotated 2D azimuth, got {}", map.camera_azimuth_rad());
+
+    let out_2d = map.call("map.reset_north", b"").expect("reset_north 2d");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&out_2d).unwrap(), serde_json::json!({}));
+    assert!(map.scene.camera().goal().azimuth.abs() < 1e-6, "2D goal azimuth should be 0.0, got {}", map.scene.camera().goal().azimuth);
+    for _ in 0..120 {
+        map.render_frame(1.0 / 60.0);
+    }
+    assert!(map.camera_azimuth_rad().abs() < 1e-3, "2D azimuth should settle to 0.0, got {}", map.camera_azimuth_rad());
+
+    // 3D oblique: rotate away from AZIMUTH_3D, then reset via map.reset_north -> goal azimuth AZIMUTH_3D.
+    map.call("map.set_mode", br#"{"mode":"oblique_3d"}"#).expect("3d");
+    map.call("map.fly_to", br#"{"azimuth_rad":1.1}"#).expect("rotate 3d");
+    for _ in 0..120 {
+        map.render_frame(1.0 / 60.0);
+    }
+    assert!((map.camera_azimuth_rad() - knz_scene::camera::AZIMUTH_3D).abs() > 0.5, "expected rotated 3D azimuth, got {}", map.camera_azimuth_rad());
+
+    let out_3d = map.call("map.reset_north", b"").expect("reset_north 3d");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&out_3d).unwrap(), serde_json::json!({}));
+    assert!(
+        (map.scene.camera().goal().azimuth - knz_scene::camera::AZIMUTH_3D).abs() < 1e-6,
+        "3D goal azimuth should be AZIMUTH_3D, got {}",
+        map.scene.camera().goal().azimuth
+    );
+    for _ in 0..120 {
+        map.render_frame(1.0 / 60.0);
+    }
+    assert!(
+        (map.camera_azimuth_rad() - knz_scene::camera::AZIMUTH_3D).abs() < 1e-3,
+        "3D azimuth should settle to AZIMUTH_3D, got {}",
+        map.camera_azimuth_rad()
+    );
+}

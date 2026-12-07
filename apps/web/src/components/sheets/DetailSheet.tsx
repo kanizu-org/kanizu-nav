@@ -1,11 +1,13 @@
 import { Check, Clock, CornerUpRight, ExternalLink, Globe, MapPin, Pencil, Phone, Share, Star, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { isDevBuild } from '../../data/aboutContent.ts';
 import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
 import { BADGE_LABEL, PLACE_CONTENT_COPY, storeSections } from '../../data/placeContent.ts';
 import { formatStoreTag, isStepFreeTag, matchStoreProfile, type StoreProfile } from '../../data/storePages.ts';
 import { clock, formatWalk, lockerFree, lockerMark, openState, yen } from '../../domain/format.ts';
-import type { Lang, Poi } from '../../domain/types.ts';
+import { baysLabel, lockerDetail, LOCKER_BAYS_TITLE, LOCKER_SIZE_LABEL, totalBaysLabel, type LockerBaysBlock } from '../../domain/lockerBays.ts';
+import type { Lang, LockerInfo, Poi } from '../../domain/types.ts';
 import { Picto } from '../../icons/index.tsx';
 import { pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { CROWD_LABEL, type StrKey } from '../../i18n/strings.ts';
@@ -16,7 +18,7 @@ import { Button } from '../ui/Button.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
 import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { Switch } from '../ui/Switch.tsx';
-import { AmenityRow, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
+import { AmenityRow, DemoBadge, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
 import { PoiBadge } from './PoiRow.tsx';
 import { useStoreHeroSrc } from './useStoreHero.ts';
 
@@ -278,10 +280,12 @@ export function DetailHeader() {
   if (!poi) return null;
   const cost = costOf(poi);
   const open = openState(poi.hours);
-  const rawFree = lockerFree(poi.locker);
-  const heldRow = reservation && poi.locker ? poi.locker.rows.find((r) => r.size === reservation) : undefined;
+  const { bays, demo } = lockerDetail(poi, isDevBuild());
+  const isLocker = bays != null || demo != null;
+  const rawFree = lockerFree(demo ?? undefined);
+  const heldRow = reservation && demo ? demo.rows.find((r) => r.size === reservation) : undefined;
   const free = rawFree == null ? null : Math.max(0, rawFree - (heldRow && heldRow.free != null && heldRow.free > 0 ? 1 : 0));
-  const bankStatus = poi.locker ? lockerBankStatus(poi.locker, reservation) : null;
+  const bankStatus = demo ? lockerBankStatus(demo, reservation) : null;
 
   const displayName = store ? storeDisplayName(store, poi, lang) : pickL10n(poi.name, lang);
   const signage = secondaryJa(poi.name, lang);
@@ -490,6 +494,7 @@ export function DetailHeader() {
           )}
           {bankStatus && (
             <span className="sn-meta__item sn-locker-status-meta" data-tone={LOCKER_STATUS[bankStatus].tone}>
+              <DemoBadge />
               {t(LOCKER_STATUS[bankStatus].label)}
               {free != null && free > 0 && <span className="sn-sign">{free}</span>}
             </span>
@@ -557,13 +562,13 @@ export function DetailHeader() {
           <Button
             className="flex-1"
             onClick={() => {
-              if (poi.locker) setProfile('fastest');
+              if (isLocker) setProfile('fastest');
               planRoute(poi.id);
             }}
             disabled={hasPosition && !Number.isFinite(cost)}
           >
             <CornerUpRight size={19} strokeWidth={2.6} aria-hidden />
-            {poi.locker ? t('routeHere') : t('goHere')}
+            {isLocker ? t('routeHere') : t('goHere')}
             {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, lang)}</span>}
           </Button>
           <IconButton
@@ -588,7 +593,7 @@ export function DetailHeader() {
             <Share size={19} strokeWidth={2.2} aria-hidden />
           </IconButton>
         </div>
-        {poi.locker && (
+        {isLocker && (
           <button
             type="button"
             className="sn-btn sn-btn--stepfree sn-btn--block"
@@ -607,17 +612,41 @@ export function DetailHeader() {
   );
 }
 
-function LockerTable({ poi }: { poi: Poi }) {
+/** Bays by size: package facts, shown in every build. */
+function LockerBaysSection({ block }: { block: LockerBaysBlock }) {
+  const { lang } = useT();
+  return (
+    <section className="px-4" data-testid="detail-locker-bays">
+      <h2 className="sn-sec__title">
+        {LOCKER_BAYS_TITLE[lang]}
+        <span className="sn-sign">{totalBaysLabel(block.total, lang)}</span>
+      </h2>
+      <div className="sn-locker">
+        {block.rows.map((r) => (
+          <div key={r.size} className="sn-locker__row">
+            <span className="sn-locker__size sn-sign">{r.size}</span>
+            <span className="sn-locker__spec">
+              <span className="sn-row__title">{LOCKER_SIZE_LABEL[r.size][lang]}</span>
+            </span>
+            <span className="sn-locker__state sn-sign">{baysLabel(r.bays, lang)}</span>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/** Simulated sizes, prices and availability: dev builds only, every row badged as demo data. */
+function LockerTable({ poi, locker }: { poi: Poi; locker: LockerInfo }) {
   const { t, locale } = useT();
   const reservation = useApp((s) => s.reservations[poi.id]);
   const setReservation = useApp((s) => s.setReservation);
-  const locker = poi.locker!;
   const paymentBadges = extractLockerPaymentMethods(locker, locale);
   return (
     <section className="px-4">
       <h2 className="sn-sec__title">
         {t('lockerSizes')}
-        <span>{t('crowdUpdated')}</span>
+        <DemoBadge />
       </h2>
       <div className="sn-locker">
         {locker.rows.map((r) => {
@@ -628,6 +657,7 @@ function LockerTable({ poi }: { poi: Poi }) {
             <div key={r.size} className="sn-locker__row">
               <span className="sn-locker__size sn-sign">{r.size}</span>
               <span className="sn-locker__spec">
+                <DemoBadge />
                 <span className="sn-row__title sn-sign">{yen(r.priceYen)}</span>
                 <span className="sn-sub sn-sign">{r.dimsCm} cm</span>
               </span>
@@ -688,6 +718,7 @@ export function DetailBody() {
   const toggleBlocked = useApp((s) => s.toggleBlocked);
   if (!poi) return null;
   const line = poi.lineId ? station.lines.find((l) => l.id === poi.lineId) : undefined;
+  const locker = lockerDetail(poi, isDevBuild());
   const open = openState(poi.hours);
 
   if (store) {
@@ -839,7 +870,8 @@ export function DetailBody() {
         </section>
       )}
 
-      {poi.locker && <LockerTable poi={poi} />}
+      {locker.bays && <LockerBaysSection block={locker.bays} />}
+      {locker.demo && <LockerTable poi={poi} locker={locker.demo} />}
 
       {poi.counter && poi.hours && (
         <section className="px-4">

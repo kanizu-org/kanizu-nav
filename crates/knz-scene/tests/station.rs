@@ -12,7 +12,7 @@ use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
 use knz_scene::route::{PinKind, RoutePath};
 use knz_scene::scene::{explode_max, recession, FloorState, NO_HIGHLIGHT, NO_SLAB, RECEDE_MAX, STACK_WINDOW};
-use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_TICKET_OFFICE};
+use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_LOCKERS, UNIT_TICKET_OFFICE};
 use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, Theme, UserPosition, ViewMode, Viewport};
 
 const B1: usize = 0;
@@ -95,6 +95,32 @@ fn v1_2_station_dedups_shared_meshes_and_attaches_context_per_floor() {
     assert_eq!(assets.find_unit(UNIT_TICKET_OFFICE).map(|(floor, _)| floor), Some(F1));
     let stats = assets.mesh_stats();
     assert!(stats.triangles > 5_000 && stats.vertex_bytes == stats.vertices * 20, "{stats:?}");
+}
+
+/// Locker bays the core reports per POI are exactly the
+/// `coin_locker_bay_{s,m,l}` props the scene draws in that POI's unit.
+#[test]
+fn locker_poi_bay_counts_match_the_drawn_prop_instances() {
+    let pkg = open_station(&StationOptions::v1_2());
+    let assets = SceneAssets::from_package(&pkg, &SceneOptions::default()).unwrap();
+    let in_unit = |catalog: CatalogId, unit: &str| {
+        assets.props.batches.iter().filter(|b| b.catalog == catalog).flat_map(|b| &b.instances).filter(|i| i.unit_id.as_deref() == Some(unit)).count() as u32
+    };
+    let pois = pkg.pois();
+    let locker = pois.get(pois.index_of("poi-lockers").expect("locker POI"));
+    assert_eq!(locker.unit_id.as_deref(), Some(UNIT_LOCKERS));
+    let bays = locker.locker_bays.expect("the locker room has bays");
+    let drawn =
+        (in_unit(CatalogId::CoinLockerBayS, UNIT_LOCKERS), in_unit(CatalogId::CoinLockerBayM, UNIT_LOCKERS), in_unit(CatalogId::CoinLockerBayL, UNIT_LOCKERS));
+    assert_eq!((bays.small, bays.medium, bays.large), drawn);
+    assert_eq!(bays.total(), 3);
+    // The kiosk shares the unit but is not a bay; every other POI has none.
+    assert_eq!(in_unit(CatalogId::CoinLockerKiosk, UNIT_LOCKERS), 1);
+    assert!(pois.all().iter().filter(|p| p.id != "poi-lockers").all(|p| p.locker_bays.is_none()));
+
+    // A legacy package ships no placements, so no counts.
+    let legacy = open_station(&StationOptions::legacy());
+    assert!(legacy.pois().all().iter().all(|p| p.locker_bays.is_none()));
 }
 
 /// v1.2 Layer C: every GLB of the default station ships its vertex and index

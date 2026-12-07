@@ -9,6 +9,7 @@ import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.MapViewState
 import dev.kanizu.nav.core.NavResponse
 import dev.kanizu.nav.core.NavState
 import dev.kanizu.nav.core.PackageInfo
@@ -43,8 +44,36 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.util.Base64
+import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
+
+/**
+ * Three explicit positioning honesty states:
+ * - [None]: no position fix; hide walking times, sort by name, ask for start point.
+ * - [Ambiguous]: approximate / low confidence / unconfirmed floor or `zone_ambiguous`.
+ * - [Locked]: confident, floor-locked position.
+ */
+enum class PositionStatus {
+    None,
+    Ambiguous,
+    Locked,
+    ;
+
+    companion object {
+        const val APPROXIMATE_ACCURACY_M = 8.0
+        const val LOW_FLOOR_CONFIDENCE = 0.65
+
+        fun of(here: Estimate?): PositionStatus {
+            if (here == null) return None
+            if (here.zoneAmbiguous || !here.floorLocked || here.accuracyM > APPROXIMATE_ACCURACY_M || here.floorConfidence < LOW_FLOOR_CONFIDENCE) {
+                return Ambiguous
+            }
+            return Locked
+        }
+    }
+}
 
 enum class RouteProfile(val wire: String, val label: L10n) {
     Fastest("fastest", Str.fastest),
@@ -188,9 +217,11 @@ sealed interface Phase {
         val floors: List<RouteFloor> = emptyList(),
         /** The leg the 2D plan is paged to; null for the whole route. */
         val leg: Int? = null,
+        /** True when the preview needs an explicit starting point because no position fix exists. */
+        val needsOrigin: Boolean = false,
     ) : Phase {
-        val sameEndpoints: Boolean get() = origin.isSamePlaceAs(destination)
-        val selected: RoutePlan? get() = if (sameEndpoints) null else options[profile]
+        val sameEndpoints: Boolean get() = !needsOrigin && origin.isSamePlaceAs(destination)
+        val selected: RoutePlan? get() = if (sameEndpoints || needsOrigin) null else options[profile]
     }
 
     /** Choosing an origin or destination by positioning the map under a fixed centre pin. */
@@ -207,6 +238,8 @@ sealed interface Phase {
         val optionsOpen: Boolean = false,
         /** Heading-up camera on the traveller; false while the whole route is shown or the user moved the map. */
         val following: Boolean = true,
+        /** The followed camera turns with the walking direction; the Compass keeps following but holds north up. */
+        val headingUp: Boolean = true,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -253,12 +286,23 @@ data class UiState(
     val fixSheetOpen: Boolean = false,
     /** Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet. */
     val quickPicks: List<QuickPick> = emptyList(),
+    /** Bumps every time Rust emits `estimate.relocated == true` so the map puck fades in cleanly. */
+    val relocatedSeq: Int = 0,
+    /** Latest camera azimuth in radians (0 = north-up in 2D, -0.42 in 3D). */
+    val cameraAzimuthRad: Double = 0.0,
+    /** Action-choice dialog opened when Locate is tapped with no position fix. */
+    val noPositionDialogOpen: Boolean = false,
+    /** Action-choice dialog for Inside / Outside fare-gate disambiguation. */
+    val zoneDialogOpen: Boolean = false,
+    /** Confirmation dialog before deliberately dropping the position fix ("Clear location"). */
+    val clearPositionConfirmOpen: Boolean = false,
     /** Resolved device-local saved places for the active station (PR-F11). */
     val mySpots: List<ResolvedMySpot> = emptyList(),
     /** Rich place content from the station's sidecar, joined by `poi_id`; empty without one. */
     val placeContent: PlaceContent = PlaceContent(),
 ) {
-    val canUseCurrentLocation: Boolean get() = here != null || homePoiId != null
+    val canUseCurrentLocation: Boolean get() = here != null
+    val positionStatus: PositionStatus get() = PositionStatus.of(here)
 }
 
 data class Toast(val id: Int, val text: L10n)
@@ -713,7 +757,15 @@ class StationController(
         }
         val found = runCatching { decode<SearchResult>(session.call("search.query", payload.toString())) }.getOrNull()
         val badge = filter.badge
-        return Found(found?.hits?.filter { !it.hidden && (badge == null || s.placeContent.has(it.poiId, badge)) }.orEmpty(), found?.recovery)
+        val rawHits = found?.hits?.filter { !it.hidden && (badge == null || s.placeContent.has(it.poiId, badge)) }.orEmpty()
+        val hits = if (s.canUseCurrentLocation) {
+            rawHits
+        } else {
+            rawHits
+                .map { it.copy(walkS = null, walkM = null) }
+                .sortedBy { it.name.get(s.lang) }
+        }
+        return Found(hits, found?.recovery)
     }
 
     /** Opens search to replace the origin or destination of the active route preview without dropping it. */
@@ -744,7 +796,8 @@ class StationController(
                 put("limit", 40)
                 walkingRank(s)
             }
-            runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }.getOrDefault(emptyList())
+            val raw = runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }.getOrDefault(emptyList())
+            if (s.canUseCurrentLocation) raw else raw.map { it.copy(walkS = null, walkM = null) }.sortedBy { it.name.get(s.lang) }
         }
         _state.update { it.copy(phase = Phase.Search(query, results, current.purpose)) }
     }
@@ -1067,9 +1120,18 @@ class StationController(
     private fun replanPreview(preview: Phase.Preview) {
         returnToResults = null
         returnToMySpots = false
+        val s = state.value
+        val needsOrigin = preview.origin is RouteEndpoint.CurrentLocation && !s.canUseCurrentLocation
+        if (needsOrigin) {
+            clearRoute()
+            _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null, needsOrigin = true)) }
+            syncMarkers()
+            syncResultSet()
+            return
+        }
         if (preview.sameEndpoints) {
             clearRoute()
-            _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null)) }
+            _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null, needsOrigin = false)) }
             syncMarkers()
             syncResultSet()
             return
@@ -1079,7 +1141,7 @@ class StationController(
             .associateWith { plan(preview.origin, preview.destination, it, preview.preferIndoor, guidance = false) }
             .filterValues { it != null }
             .mapValues { it.value!! }
-        _state.update { it.copy(phase = preview.copy(options = options)) }
+        _state.update { it.copy(phase = preview.copy(options = options, needsOrigin = false)) }
         showProfile(preview.profile)
         syncResultSet()
     }
@@ -1714,11 +1776,10 @@ class StationController(
     }
 
     /**
-     * 1-tap `"Arrived on {floor}"` confirmation during active vertical transitions or `suggested_level_id`:
-     * locks the floor via `position.confirm_floor`, records the event, and advances nav state.
+     * 1-tap `"Arrived on {floor}"` confirmation during active vertical transitions or browse-mode `suggested_level_id`:
+     * locks the floor via `position.confirm_floor`, records the event, and advances nav state if navigating.
      */
     fun confirmArrivedFloor(levelId: String) {
-        if (state.value.phase !is Phase.Navigating) return
         val ts = timestamp()
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordConfirmFloor(levelId, ts)
@@ -1731,26 +1792,140 @@ class StationController(
         }.getOrNull()?.let { posResult ->
             applyPositionResult(posResult, forcePublish = true)
         }
-        navCall("nav.confirm_floor", buildJsonObject {
-            put("level_id", levelId)
-            put("now_ms", timestamp())
-        })?.let { res ->
-            applyNavReplanResponse(res)
+        if (state.value.phase is Phase.Navigating) {
+            navCall("nav.confirm_floor", buildJsonObject {
+                put("level_id", levelId)
+                put("now_ms", timestamp())
+            })?.let { res ->
+                applyNavReplanResponse(res)
+            }
+            mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+            followedLevel = levelId
+            follow()
+        } else {
+            mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+            toast(Str.positionUpdatedToast)
         }
-        mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
-        followedLevel = levelId
-        follow()
     }
 
-    // ── Fix Sheet (Tier 0 Quick Picks & Fare Zone Confirmation) ──────────
+    // ── Fix Sheet, Dialogs, Locate & Compass ─────────────────────────────
 
     fun openFixSheet() {
         val picks = runCatching { decode<QuickPicksResult>(session.call("position.quick_picks", "")).picks }.getOrDefault(emptyList())
-        _state.update { it.copy(quickPicks = picks, fixSheetOpen = true) }
+        _state.update { it.copy(quickPicks = picks, fixSheetOpen = true, noPositionDialogOpen = false) }
     }
 
     fun closeFixSheet() {
         _state.update { it.copy(fixSheetOpen = false) }
+    }
+
+    fun dismissNoPositionDialog() {
+        _state.update { it.copy(noPositionDialogOpen = false) }
+    }
+
+    fun openZoneDialog() {
+        _state.update { it.copy(zoneDialogOpen = true) }
+    }
+
+    fun dismissZoneDialog() {
+        _state.update { it.copy(zoneDialogOpen = false) }
+    }
+
+    /** "Clear location" in the Fix Location sheet: asks before the fix is dropped. */
+    fun requestClearPosition() {
+        _state.update { it.copy(fixSheetOpen = false, clearPositionConfirmOpen = true) }
+    }
+
+    fun dismissClearPositionConfirm() {
+        _state.update { it.copy(clearPositionConfirmOpen = false) }
+    }
+
+    fun confirmClearPosition() {
+        _state.update { it.copy(clearPositionConfirmOpen = false) }
+        clearPosition()
+    }
+
+    /** Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly. */
+    fun clearPosition() {
+        runCatching { mirrored("position.reset", buildJsonObject {}) }
+        liveHere = null
+        followedLevel = null
+        _state.update { s ->
+            val phase = s.phase
+            val updatedPhase = when (phase) {
+                is Phase.Results -> phase.copy(
+                    results = phase.results.map { it.copy(walkS = null, walkM = null) }.sortedBy { it.name.get(s.lang) },
+                )
+                is Phase.Search -> phase.copy(
+                    results = phase.results.map { it.copy(walkS = null, walkM = null) }.sortedBy { it.name.get(s.lang) },
+                )
+                else -> phase
+            }
+            s.copy(
+                here = null,
+                phase = updatedPhase,
+                zoneDialogOpen = false,
+            )
+        }
+        val preview = state.value.phase as? Phase.Preview
+        if (preview != null && preview.origin is RouteEndpoint.CurrentLocation) {
+            replanPreview(preview)
+        }
+    }
+
+    /**
+     * Locate button (`Str.locate`):
+     * - During navigation: resumes following the traveller.
+     * - With a position fix: switches to the traveller's floor and flies the camera there.
+     * - Without a position fix: opens the No-position action-choice dialog ("Pick where I am").
+     */
+    fun locate() {
+        val s = state.value
+        if (s.phase is Phase.Navigating) {
+            setFollowing(true)
+            return
+        }
+        val here = liveHere ?: s.here
+        if (here == null) {
+            _state.update { it.copy(noPositionDialogOpen = true) }
+            return
+        }
+        here.levelId?.let { level ->
+            mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
+        }
+        if (here.xyz.size >= 2) {
+            mapCall("map.fly_to", buildJsonObject {
+                put("east", here.xyz[0])
+                put("north", here.xyz[1])
+                put("span_m", 60.0)
+            })
+        }
+    }
+
+    /**
+     * Compass button (`Str.northUp`): calls `map.reset_north` and shows subtle feedback.
+     *
+     * [is3D] is the mode the map shows now: a two-finger tilt can enter 3D without the 2D/3D button.
+     * While navigating the camera keeps following the traveller, but north up: [follow] stops sending a
+     * bearing until Locate or Recenter asks for heading-up again.
+     */
+    fun resetNorth(is3D: Boolean = threeD) {
+        threeD = is3D
+        mapCall("map.reset_north", buildJsonObject {})
+        val target = if (is3D) REST_AZIMUTH_3D else 0.0
+        _state.update { s ->
+            val nav = s.phase as? Phase.Navigating
+            s.copy(cameraAzimuthRad = target, phase = nav?.copy(headingUp = false) ?: s.phase)
+        }
+        toast(Str.northUpShort)
+    }
+
+    /** Tracks incremental azimuth deltas from two-finger twist gestures. */
+    fun onGestureAzimuthDelta(dAzimuthRad: Float) {
+        if (!dAzimuthRad.isFinite() || dAzimuthRad == 0f) return
+        _state.update { s ->
+            s.copy(cameraAzimuthRad = wrapAngleRad(s.cameraAzimuthRad + dAzimuthRad.toDouble()))
+        }
     }
 
     fun applyQuickPick(pick: QuickPick) {
@@ -1764,11 +1939,15 @@ class StationController(
             tripRecorder?.recordPin(result.estimate?.levelId ?: pick.levelId, ts)
         }
         pauseLiveWalkForManualFix(result.routeProgress?.progressM)
-        _state.update { it.copy(fixSheetOpen = false) }
+        _state.update { it.copy(fixSheetOpen = false, noPositionDialogOpen = false) }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        val preview = state.value.phase as? Phase.Preview
+        if (preview != null && preview.needsOrigin) {
+            replanPreview(preview)
+        }
         syncSensorsForNavigation()
-        toast(Str.teleportedToast)
+        toast(Str.positionUpdatedToast)
     }
 
     fun confirmZone(paid: Boolean) {
@@ -1779,9 +1958,10 @@ class StationController(
                 put("timestamp_ms", ts)
             }))
         }.getOrNull() ?: return
-        _state.update { it.copy(fixSheetOpen = false) }
+        _state.update { it.copy(fixSheetOpen = false, zoneDialogOpen = false) }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        toast(Str.zoneConfirmedToast)
     }
 
     fun startMapTeleportFromFixSheet() {
@@ -2025,7 +2205,7 @@ class StationController(
         val phase = state.value.phase as? Phase.Navigating ?: return
         _state.update { s ->
             val cur = s.phase as? Phase.Navigating ?: return@update s
-            s.copy(phase = cur.copy(following = following))
+            s.copy(phase = cur.copy(following = following, headingUp = following || cur.headingUp))
         }
         if (following) {
             followedLevel = null
@@ -2116,18 +2296,23 @@ class StationController(
         val stepChanged = nextProgress?.stepIndex != prevProgress?.stepIndex
         val navChanged = nextNav != null && navChangedSignificantly(prevNav, nextNav)
         val arrivedNow = nextNav?.phase?.isArrived == true && prevNav?.phase?.isArrived != true
+        val relocatedNow = incoming?.relocated == true
+        val honestyChanged = nextHere?.zoneAmbiguous != prevHere?.zoneAmbiguous ||
+            nextHere?.suggestedLevelId != prevHere?.suggestedLevelId ||
+            nextHere?.floorLocked != prevHere?.floorLocked
 
         if (arrivedNow) {
             liveWalk = liveWalk?.copy(playing = false)
         }
 
-        if (forcePublish || floorChanged || stepChanged || navChanged || arrivedNow) {
+        if (forcePublish || floorChanged || stepChanged || navChanged || arrivedNow || relocatedNow || honestyChanged) {
             hudPublishAccumS = 0.0
             val walkSnapshot = liveWalk
             _state.update { s ->
                 val phase = s.phase as? Phase.Navigating
                 s.copy(
                     here = nextHere ?: s.here,
+                    relocatedSeq = if (relocatedNow) s.relocatedSeq + 1 else s.relocatedSeq,
                     phase = phase?.copy(
                         walk = walkSnapshot ?: phase.walk,
                         progress = nextProgress ?: phase.progress,
@@ -2199,7 +2384,7 @@ class StationController(
             put("east", at[0])
             put("north", at[1])
             put("span_m", FOLLOW_SPAN_M)
-            heading?.let { put("azimuth_rad", -Math.toRadians(it)) }
+            if (phase.headingUp) heading?.let { put("azimuth_rad", -Math.toRadians(it)) }
             put("follow", true)
         })
     }
@@ -2341,7 +2526,16 @@ class StationController(
             applyPositionResult(result, forcePublish = true)
             syncSensorsForNavigation()
         } else {
-            _state.update { it.copy(here = estimate) }
+            _state.update { s ->
+                s.copy(
+                    here = estimate,
+                    relocatedSeq = if (estimate.relocated) s.relocatedSeq + 1 else s.relocatedSeq,
+                )
+            }
+            val preview = state.value.phase as? Phase.Preview
+            if (preview != null && preview.needsOrigin) {
+                replanPreview(preview)
+            }
         }
         return true
     }
@@ -2369,7 +2563,14 @@ class StationController(
     /** Best-effort: returns null when there is no map or the call failed. */
     private fun mapCall(method: String, payload: JsonObject?): String? {
         val m = map ?: return null
-        return runCatching { m.call(method, payload?.toString() ?: "") }.getOrNull().also { requestRender() }
+        val raw = runCatching { m.call(method, payload?.toString() ?: "") }.getOrNull().also { requestRender() }
+        if (raw != null && raw.contains("\"azimuth_rad\"")) {
+            val az = runCatching { decode<MapViewState>(raw).azimuthRad }.getOrNull()
+            if (az != null && az.isFinite()) {
+                _state.update { it.copy(cameraAzimuthRad = wrapAngleRad(az)) }
+            }
+        }
+        return raw
     }
 
     private inline fun <reified T> decode(json: String): T = KnzJson.decodeFromString(json)
@@ -2381,11 +2582,28 @@ class StationController(
         const val HUD_PUBLISH_INTERVAL_S = 0.2
         /** Heartbeat interval (seconds) for time-driven `nav.tick` updates while stationary/paused. */
         const val NAV_TICK_INTERVAL_S = 0.25
+        /** Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`. */
+        const val REST_AZIMUTH_3D = -0.42
+        /** Minimum bearing offset (rad) before the Compass reset button appears. */
+        const val COMPASS_THRESHOLD_RAD = 0.05
 
         /** The ids of the shell's markers. */
         const val MARKER_DESIGNATED = 1
         const val MARKER_NEXT = 2
         const val MARKER_BACK = 3
         const val MARKER_SAVED_SPOT_BASE = 100
+
+        fun wrapAngleRad(angle: Double): Double {
+            var a = angle
+            while (a > PI) a -= 2.0 * PI
+            while (a < -PI) a += 2.0 * PI
+            return a
+        }
+
+        fun isCompassVisible(azimuthRad: Double, is3D: Boolean): Boolean {
+            if (!azimuthRad.isFinite()) return false
+            val rest = if (is3D) REST_AZIMUTH_3D else 0.0
+            return abs(wrapAngleRad(azimuthRad - rest)) > COMPASS_THRESHOLD_RAD
+        }
     }
 }

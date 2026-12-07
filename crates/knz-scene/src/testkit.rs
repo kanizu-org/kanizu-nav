@@ -404,6 +404,8 @@ pub mod nodes {
 
 /// A unit that exists on 1F, for selection tests.
 pub const UNIT_TICKET_OFFICE: &str = "unit-1f-ticket-office";
+/// The 1F locker room: the coin-locker POI and its bays stand in it.
+pub const UNIT_LOCKERS: &str = "unit-1f-lockers";
 
 #[derive(Debug, Clone, Copy)]
 pub struct StationOptions {
@@ -1067,6 +1069,10 @@ pub fn prop_instances() -> Value {
     train("train_car_commuter", LEVEL_B1, -1, -26.6, -51.5, 6);
     train("train_car_express", LEVEL_3F, 2, 40.6, -30.0, 4);
     train("train_car_commuter", LEVEL_3F, 2, 23.4, -62.0, 3);
+    // The bank and its kiosk belong to the locker room.
+    for instance in instances.iter_mut().filter(|i| i["catalog_id"].as_str().is_some_and(|c| c.starts_with("coin_locker_"))) {
+        instance["unit_id"] = json!(UNIT_LOCKERS);
+    }
     json!({ "schema_version": 1, "asset_catalog_version": CATALOG_VERSION, "coordinate_frame": "gltf_y_up_m", "instances": instances })
 }
 
@@ -1234,6 +1240,7 @@ pub fn synthetic_station(options: &StationOptions) -> Fixture {
     // The ticket office is a tenant: its POI names the room it sits in. The
     // others are point POIs, with no polygon of their own.
     pois[1]["unit_id"] = json!(UNIT_TICKET_OFFICE);
+    pois[3]["unit_id"] = json!(UNIT_LOCKERS);
 
     let floor = |level: (&str, f64), ordinal: i32, short: &str, glb: &str| json!({ "level_id": level.0, "ordinal": ordinal, "short_name": short, "name": { "ja": short, "en": short }, "z_m": level.1, "glb_path": glb });
     let mut floors = vec![

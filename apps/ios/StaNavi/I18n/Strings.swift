@@ -29,6 +29,7 @@ enum Str {
     static let filterAccessible = L10n("多目的", "Accessible", zhHant: "無障礙", zhHans: "无障碍", ko: "배리어프리")
     static let pickOnMap = L10n("地図上で選択", "Pick on map", zhHant: "在地圖上選擇", zhHans: "在地图上选择", ko: "지도에서 선택")
     static let done = L10n("完了", "Done", zhHant: "完成", zhHans: "完成", ko: "완료")
+    static let outsideStationNote = L10n("駅構外エリア・周辺案内", "Outside station area", zhHant: "車站站外區域與周邊導覽", zhHans: "车站站外区域与周边导览", ko: "역 외부 구역·주변 안내")
     static let route = L10n("経路", "Route", zhHant: "路線", zhHans: "路线", ko: "경로")
     static let go = L10n("案内", "Go", zhHant: "前往", zhHans: "前往", ko: "안내")
     static let goHere = L10n("ここへ行く", "Directions", zhHant: "路線導引", zhHans: "路线导航", ko: "길찾기")
@@ -39,6 +40,8 @@ enum Str {
     static let swapEndpoints = L10n("出発と到着を入れ替え", "Swap start and destination", zhHant: "交換出發與抵達", zhHans: "交换出发与到达", ko: "출발지와 도착지 바꾸기")
     static let chooseDestination = L10n("目的地を選択", "Choose destination", zhHant: "選擇目的地", zhHans: "选择目的地", ko: "목적지 선택")
     static let chooseStart = L10n("出発地を選択", "Choose start", zhHant: "選擇出發地", zhHans: "选择出发地", ko: "출발지 선택")
+    static let originPrompt = L10n("現在地を取得できません。出発地を選んでください。", "Your location is unavailable. Choose where you start.", zhHant: "無法取得目前位置，請選擇出發地。", zhHans: "无法获取当前位置，请选择出发地。", ko: "현재 위치를 가져올 수 없습니다. 출발지를 선택해 주세요.")
+    static let noPosition = L10n("現在地を取得できません", "Location unavailable", zhHant: "無法取得目前位置", zhHans: "无法获取当前位置", ko: "현재 위치를 가져올 수 없습니다")
     static let profile = L10n("経路の種類", "Route type", zhHant: "路線類型", zhHans: "路线类型", ko: "경로 유형")
     static let fastest = L10n("最速", "Fastest", zhHant: "最快", zhHans: "最快", ko: "최단 시간")
     static let shortest = L10n("最短", "Shortest", zhHant: "最短距離", zhHans: "最短距离", ko: "최단 거리")
@@ -84,6 +87,7 @@ enum Str {
     static let walkSpeed = L10n("歩行速度", "Walk speed", zhHant: "步行速度", zhHans: "步行速度", ko: "보행 속도")
     static let overview = L10n("全体", "Overview", zhHant: "總覽", zhHans: "总览", ko: "전체 보기")
     static let headingUp = L10n("進行方向", "Heading-up", zhHant: "前進方向朝上", zhHans: "前进方向朝上", ko: "진행 방향")
+    static let northUpShort = L10n("北を上", "North-up", zhHant: "北方朝上", zhHans: "北方朝上", ko: "북쪽 고정")
     static let routeProgress = L10n("経路の進み具合", "Route progress", zhHant: "路線進度", zhHans: "路线进度", ko: "경로 진행률")
     static let recenter = L10n("現在地に戻る", "Re-centre", zhHant: "回到目前位置", zhHans: "回到当前位置", ko: "현재 위치로")
     static let arrived = L10n("到着しました", "You have arrived", zhHant: "已抵達目的地", zhHans: "已到达目的地", ko: "도착했습니다")
@@ -108,6 +112,8 @@ enum Str {
     static let view3d = L10n("3D表示に切り替え", "Switch to 3D", zhHant: "切換至 3D 檢視", zhHans: "切换至 3D 视图", ko: "3D 보기로 전환")
     static let view2d = L10n("2D表示に切り替え", "Switch to 2D", zhHant: "切換至 2D 檢視", zhHans: "切换至 2D 视图", ko: "2D 보기로 전환")
     static let explode = L10n("階層の間隔", "Floor spread", zhHant: "樓層間距", zhHans: "楼层间距", ko: "층 간격")
+    static let northUp = L10n("北を上に戻す", "Reset to north", zhHant: "恢復北方朝上", zhHans: "恢复北方朝上", ko: "북쪽 위로 초기화")
+    static let locate = L10n("現在地を表示", "Show my location", zhHant: "顯示目前位置", zhHans: "显示当前位置", ko: "현재 위치 표시")
     static let floorLayers = L10n("フロア表示", "Floor display", zhHant: "樓層顯示", zhHans: "楼层显示", ko: "층 표시")
     static let singleFloor = L10n("1フロア", "Single floor", zhHant: "單一樓層", zhHans: "单层显示", ko: "단일 층")
     static let floorsAbove = L10n("上の階", "Floors above", zhHant: "較高樓層", zhHans: "上方楼层", ko: "위층")
@@ -190,6 +196,18 @@ enum Str {
     static let developerDebugOnlyHint = L10n("デバッグビルド専用ツール（リリースビルドでは非表示）", "Debug builds only · hidden in release builds", zhHant: "僅限除錯建置 · 正式版本不顯示", zhHans: "仅限调试构建 · 正式版本不显示", ko: "디버그 빌드 전용 · 릴리스 빌드에서는 숨겨집니다")
     static let q8UnreviewedInspector = L10n("未確認翻訳キー（Q8）", "Unreviewed translations (Q8)", zhHant: "未審核翻譯鍵值（Q8）", zhHans: "未审核翻译键值（Q8）", ko: "미검토 번역 키 (Q8)")
     static let q8AllReviewed = L10n("この言語に未確認キーはありません", "No unreviewed keys for this language", zhHant: "此語言沒有未審核的鍵值", zhHans: "此语言没有未审核的键值", ko: "이 언어에는 미검토 키가 없습니다")
+    static let dialogOk = L10n("OK", "OK", zhHant: "確定", zhHans: "确定", ko: "확인")
+    static let noPositionBody = L10n("現在地が設定されていません。近くの改札や目印から位置を設定できます。", "Your current location is not set yet. Pick a nearby gate or landmark to set where you are.", zhHant: "尚未設定目前位置，請從附近的閘門或地標選擇您所在的位置。", zhHans: "尚未设置当前位置，请从附近的闸机或地标选择您所在的位置。", ko: "현재 위치가 아직 설정되지 않았습니다. 가까운 개찰구나 랜드마크에서 위치를 지정할 수 있습니다.")
+    static let pickWhereIAm = L10n("現在地を選ぶ", "Pick where I am", zhHant: "選擇目前位置", zhHans: "选择当前位置", ko: "현재 위치 선택")
+    static let positionUpdatedToast = L10n("現在地を更新しました", "Position updated", zhHant: "已更新目前位置", zhHans: "已更新当前位置", ko: "현재 위치가 업데이트되었습니다")
+    static let zoneConfirmedToast = L10n("改札エリアを確認しました", "Zone confirmed", zhHant: "已確認閘門區域", zhHans: "已确认闸机区域", ko: "개찰구 구역이 확인되었습니다")
+    static let zoneAmbiguousPrompt = L10n("改札内・改札外のどちらにいますか？", "Inside or outside the gates?", zhHant: "您在閘門內還是閘門外？", zhHans: "您在闸机内还是闸机外？", ko: "개찰구 안과 밖 중 어디에 계신가요?")
+    static let zoneAmbiguousBody = L10n("現在地が改札付近のため、エリアを選択すると経路案内が正確になります。", "Your position is near the fare gates. Confirm which side you are on for accurate routing.", zhHant: "目前位置靠近閘門，確認所在區域可提供更準確的路線導引。", zhHans: "当前位置靠近闸机，确认所在区域可提供更准确的路线引导。", ko: "현재 위치가 개찰구 부근입니다. 정확한 길안내를 위해 구역을 선택해 주세요.")
+    static let positionApproximate = L10n("おおよその位置", "Approximate", zhHant: "大約位置", zhHans: "大约位置", ko: "대략적 위치")
+    static let positionAmbiguous = L10n("要確認", "Ambiguous", zhHant: "待確認", zhHans: "待确认", ko: "확인 필요")
+    static let loadingStation = L10n("駅データを読み込み中…", "Loading station…", zhHant: "正在載入車站資料…", zhHans: "正在加载车站数据…", ko: "역 데이터를 불러오는 중…")
+    static let clearPosition = L10n("現在地をクリア（未測位）", "Clear location (no position)", zhHant: "清除目前位置（無定位）", zhHans: "清除当前位置（无定位）", ko: "현재 위치 지우기 (위치 없음)")
+    static let clearPositionConfirm = L10n("現在地をクリアしますか？徒歩時間の表示が非表示になり、出発地の選択が必要になります。", "Clear your current location? Walking times will be hidden and routes will ask for a starting point.", zhHant: "確定要清除目前位置嗎？清除後將隱藏步行時間，規劃路線時需手動選擇出發地。", zhHans: "确定要清除当前位置吗？清除后将隐藏步行时间，规划路线时需手动选择出发地。", ko: "현재 위치를 지우시겠습니까? 도보 시간이 숨겨지며 경로 탐색 시 출발지를 직접 선택해야 합니다.")
 
     static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates", zhHant: "顯示閘門內的 \(count) 個地點", zhHans: "显示闸机内的 \(count) 个地点", ko: "개찰구 안 \(count)곳 표시") }
     static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates", zhHant: "顯示閘門外的 \(count) 個地點", zhHans: "显示闸机外的 \(count) 个地点", ko: "개찰구 밖 \(count)곳 표시") }
@@ -244,6 +262,7 @@ enum Str {
         ("filterAccessible", filterAccessible),
         ("pickOnMap", pickOnMap),
         ("done", done),
+        ("outsideStationNote", outsideStationNote),
         ("route", route),
         ("go", go),
         ("goHere", goHere),
@@ -254,6 +273,8 @@ enum Str {
         ("swapEndpoints", swapEndpoints),
         ("chooseDestination", chooseDestination),
         ("chooseStart", chooseStart),
+        ("originPrompt", originPrompt),
+        ("noPosition", noPosition),
         ("profile", profile),
         ("fastest", fastest),
         ("shortest", shortest),
@@ -299,6 +320,7 @@ enum Str {
         ("walkSpeed", walkSpeed),
         ("overview", overview),
         ("headingUp", headingUp),
+        ("northUpShort", northUpShort),
         ("routeProgress", routeProgress),
         ("recenter", recenter),
         ("arrived", arrived),
@@ -323,6 +345,8 @@ enum Str {
         ("view3d", view3d),
         ("view2d", view2d),
         ("explode", explode),
+        ("northUp", northUp),
+        ("locate", locate),
         ("floorLayers", floorLayers),
         ("singleFloor", singleFloor),
         ("floorsAbove", floorsAbove),
@@ -405,6 +429,18 @@ enum Str {
         ("developerDebugOnlyHint", developerDebugOnlyHint),
         ("q8UnreviewedInspector", q8UnreviewedInspector),
         ("q8AllReviewed", q8AllReviewed),
+        ("dialogOk", dialogOk),
+        ("noPositionBody", noPositionBody),
+        ("pickWhereIAm", pickWhereIAm),
+        ("positionUpdatedToast", positionUpdatedToast),
+        ("zoneConfirmedToast", zoneConfirmedToast),
+        ("zoneAmbiguousPrompt", zoneAmbiguousPrompt),
+        ("zoneAmbiguousBody", zoneAmbiguousBody),
+        ("positionApproximate", positionApproximate),
+        ("positionAmbiguous", positionAmbiguous),
+        ("loadingStation", loadingStation),
+        ("clearPosition", clearPosition),
+        ("clearPositionConfirm", clearPositionConfirm),
     ]
 
     /// Languages carrying machine-assisted translations under review (for About disclosure).
@@ -447,6 +483,7 @@ enum Str {
         "filterAccessible": [.zhHant, .zhHans, .ko],
         "pickOnMap": [.zhHant, .zhHans, .ko],
         "done": [.zhHant, .zhHans, .ko],
+        "outsideStationNote": [.zhHant, .zhHans, .ko],
         "route": [.zhHant, .zhHans, .ko],
         "go": [.zhHant, .zhHans, .ko],
         "goHere": [.zhHant, .zhHans, .ko],
@@ -457,6 +494,8 @@ enum Str {
         "swapEndpoints": [.zhHant, .zhHans, .ko],
         "chooseDestination": [.zhHant, .zhHans, .ko],
         "chooseStart": [.zhHant, .zhHans, .ko],
+        "originPrompt": [.zhHant, .zhHans, .ko],
+        "noPosition": [.zhHant, .zhHans, .ko],
         "profile": [.zhHant, .zhHans, .ko],
         "fastest": [.zhHant, .zhHans, .ko],
         "shortest": [.zhHant, .zhHans, .ko],
@@ -502,6 +541,7 @@ enum Str {
         "walkSpeed": [.zhHant, .zhHans, .ko],
         "overview": [.zhHant, .zhHans, .ko],
         "headingUp": [.zhHant, .zhHans, .ko],
+        "northUpShort": [.zhHant, .zhHans, .ko],
         "routeProgress": [.zhHant, .zhHans, .ko],
         "recenter": [.zhHant, .zhHans, .ko],
         "arrived": [.zhHant, .zhHans, .ko],
@@ -526,6 +566,8 @@ enum Str {
         "view3d": [.zhHant, .zhHans, .ko],
         "view2d": [.zhHant, .zhHans, .ko],
         "explode": [.zhHant, .zhHans, .ko],
+        "northUp": [.zhHant, .zhHans, .ko],
+        "locate": [.zhHant, .zhHans, .ko],
         "floorLayers": [.zhHant, .zhHans, .ko],
         "singleFloor": [.zhHant, .zhHans, .ko],
         "explodeLimited": [.zhHant, .zhHans, .ko],
@@ -626,6 +668,18 @@ enum Str {
         "q8UnreviewedInspector": [.zhHant, .zhHans, .ko],
         "q8UnreviewedCount": [.zhHant, .zhHans, .ko],
         "q8AllReviewed": [.zhHant, .zhHans, .ko],
+        "dialogOk": [.zhHant, .zhHans, .ko],
+        "noPositionBody": [.zhHant, .zhHans, .ko],
+        "pickWhereIAm": [.zhHant, .zhHans, .ko],
+        "positionUpdatedToast": [.zhHant, .zhHans, .ko],
+        "zoneConfirmedToast": [.zhHant, .zhHans, .ko],
+        "zoneAmbiguousPrompt": [.zhHant, .zhHans, .ko],
+        "zoneAmbiguousBody": [.zhHant, .zhHans, .ko],
+        "positionApproximate": [.zhHant, .zhHans, .ko],
+        "positionAmbiguous": [.zhHant, .zhHans, .ko],
+        "loadingStation": [.zhHant, .zhHans, .ko],
+        "clearPosition": [.zhHant, .zhHans, .ko],
+        "clearPositionConfirm": [.zhHant, .zhHans, .ko],
         "category.restroom": [.zhHant, .zhHans, .ko],
         "category.locker": [.zhHant, .zhHans, .ko],
         "category.elevator": [.zhHant, .zhHans, .ko],

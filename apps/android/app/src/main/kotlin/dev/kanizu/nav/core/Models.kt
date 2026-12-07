@@ -139,6 +139,8 @@ data class Poi(
     @SerialName("zone_relation") val zoneRelation: String? = null,
     /** The lift, escalator or gate itself is out of service right now (ranked walking searches only). */
     @SerialName("out_of_service") val outOfService: Boolean = false,
+    /** Coin-locker bays by size, counted from the package's `3d/instances.json`; null when none stand here. */
+    @SerialName("locker_bays") val lockerBays: LockerBays? = null,
 ) {
     /** Whole minutes for a row, rounded the way the route preview rounds its ETA. */
     val walkMinutes: Int? get() = walkS?.let { maxOf(1, Math.round(it / 60.0).toInt()) }
@@ -151,6 +153,12 @@ data class Poi(
          */
         fun heroOf(results: List<Poi>): Poi? = results.firstOrNull()?.takeIf { it.walkS != null && !it.isViaGate && !it.outOfService }
     }
+}
+
+/** Coin-locker bays by size: how many bays stand, not compartments, prices or availability. */
+@Serializable
+data class LockerBays(val small: Int = 0, val medium: Int = 0, val large: Int = 0) {
+    val total: Int get() = small + medium + large
 }
 
 @Serializable
@@ -257,8 +265,16 @@ data class Estimate(
     @SerialName("accuracy_m") val accuracyM: Double = 0.0,
     @SerialName("heading_deg") val headingDeg: Double? = null,
     val tier: String = "",
+    @SerialName("floor_locked") val floorLocked: Boolean = true,
+    @SerialName("floor_confidence") val floorConfidence: Double = 1.0,
+    val relocated: Boolean = false,
     @SerialName("suggested_level_id") val suggestedLevelId: String? = null,
     @SerialName("zone_ambiguous") val zoneAmbiguous: Boolean = false,
+)
+
+@Serializable
+data class MapViewState(
+    @SerialName("azimuth_rad") val azimuthRad: Double? = null,
 )
 
 @Serializable
