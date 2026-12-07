@@ -255,7 +255,7 @@ export function DetailHeader() {
               >
                 <CornerUpRight size={19} strokeWidth={2.6} aria-hidden />
                 {t('routeHere')}
-                {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
+                {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, lang)}</span>}
               </Button>
               <IconButton
                 label={isSaved ? t('saved') : t('save')}
@@ -400,7 +400,7 @@ export function DetailHeader() {
           >
             <CornerUpRight size={19} strokeWidth={2.6} aria-hidden />
             {poi.locker ? t('routeHere') : t('goHere')}
-            {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, locale)}</span>}
+            {hasPosition && Number.isFinite(cost) && <span className="sn-sign sn-btn__aside">{formatWalk(cost, lang)}</span>}
           </Button>
           <IconButton
             label={isSaved ? t('saved') : t('save')}
@@ -590,7 +590,7 @@ export function DetailBody() {
                     ? store.hours
                     : open?.allDay
                       ? t('firstToLast')
-                      : `${clock(poi.hours!.open, locale)} – ${clock(poi.hours!.close, locale)}`}
+                      : `${clock(poi.hours!.open, lang)} – ${clock(poi.hours!.close, lang)}`}
                   {poi.hours?.note && <span className="sn-sub"> · {t(poi.hours.note)}</span>}
                 </dd>
               </>
@@ -649,7 +649,7 @@ export function DetailBody() {
           <dl className="sn-kv m-0">
             <dt>{t('hours')}</dt>
             <dd className="sn-sign">
-              {clock(poi.hours.open, locale)} – {clock(poi.hours.close, locale)}
+              {clock(poi.hours.open, lang)} – {clock(poi.hours.close, lang)}
             </dd>
             <dt>{t('counterFee')}</dt>
             <dd>
@@ -715,7 +715,7 @@ export function DetailBody() {
 
       {poi.tags && poi.tags.length > 0 && (
         <section className="px-4">
-          <p className="sn-sub m-0">{poi.tags.map((tag) => tag[locale]).join(' · ')}</p>
+          <p className="sn-sub m-0">{poi.tags.map((tag) => t(tag)).join(' · ')}</p>
         </section>
       )}
 
@@ -740,7 +740,7 @@ export function DetailBody() {
             <>
               <dt>{t('hours')}</dt>
               <dd className="sn-sign">
-                {open?.allDay ? t('firstToLast') : `${clock(poi.hours.open, locale)} – ${clock(poi.hours.close, locale)}`}
+                {open?.allDay ? t('firstToLast') : `${clock(poi.hours.open, lang)} – ${clock(poi.hours.close, lang)}`}
                 {poi.hours.note && <span className="sn-sub">· {t(poi.hours.note)}</span>}
               </dd>
             </>

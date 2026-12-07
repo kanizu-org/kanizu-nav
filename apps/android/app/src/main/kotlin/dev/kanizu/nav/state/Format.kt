@@ -2,6 +2,7 @@ package dev.kanizu.nav.state
 
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.RoutePlan
+import dev.kanizu.nav.i18n.Str
 import java.util.Calendar
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -12,23 +13,22 @@ object Format {
 
     /** Whole minutes, at least one; under a minute is "< 1 min". */
     fun minutes(s: Double, lang: Lang): String {
-        if (s < 60) return if (lang == Lang.Ja) "1分未満" else "< 1 min"
+        if (s < 60) return Str.lessThanMin.get(lang)
         val m = max(1, (s / 60).roundToInt())
-        return if (lang == Lang.Ja) "${m}分" else "$m min"
+        return Str.formatMinutes(m).get(lang)
     }
 
-    /** The HUD's lead line: "残り 3分" / "3 min". */
+    /** The HUD's lead line: "残り 3分" / "3 min" / "剩餘 3 分鐘" / "剩余 3 分钟" / "남은 시간 3분". */
     fun remaining(s: Double, lang: Lang): String = when {
         s < 60 -> minutes(s, lang)
-        lang == Lang.Ja -> "残り ${minutes(s, lang)}"
-        else -> minutes(s, lang)
+        else -> Str.formatRemaining(minutes(s, lang)).get(lang)
     }
 
-    /** "12:34 着" / "arrive 12:34", `remainingS` from [nowMs]. */
+    /** "12:34 着" / "arrive 12:34" / "12:34 抵達" / "12:34 到达" / "12:34 도착", `remainingS` from [nowMs]. */
     fun arrival(nowMs: Long, remainingS: Double, lang: Lang): String {
         val c = Calendar.getInstance().apply { timeInMillis = nowMs + (remainingS * 1000).toLong() }
         val hhmm = "%d:%02d".format(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
-        return if (lang == Lang.Ja) "$hhmm 着" else "arrive $hhmm"
+        return Str.formatArrival(hhmm).get(lang)
     }
 
     /** Collapsed floor progression such as "1F → B2F", or null when no known floor names exist. */
@@ -45,8 +45,8 @@ object Format {
     /** Gate passage note when a route crosses one or more ticket gates; null when zero. */
     fun gateNote(gates: Int, lang: Lang): String? = when {
         gates <= 0 -> null
-        gates == 1 -> if (lang == Lang.Ja) "改札通過" else "1 ticket gate"
-        else -> if (lang == Lang.Ja) "改札 ${gates}か所" else "$gates ticket gates"
+        gates == 1 -> Str.formatGateOne.get(lang)
+        else -> Str.formatGateMany(gates).get(lang)
     }
 
     /** Preview summary line: floors, walking time, distance, and optional gate note. */

@@ -145,10 +145,10 @@ fn fare_gate_edge_name_reaches_its_step() {
     let guided = guide(&pkg, 1, 4, Profile::Fastest);
     let gate = guided.steps.iter().find(|s| s.maneuver == Maneuver::PassTicketGate).expect("gate step");
     let name = gate.name.as_ref().expect("gate name");
-    assert_eq!((name.ja.as_str(), name.en.as_str()), ("中央改札", "Central Gate"));
+    assert_eq!((name.ja(), name.en()), ("中央改札", "Central Gate"));
     assert!(guided.steps.iter().filter(|s| !matches!(s.maneuver, Maneuver::PassTicketGate | Maneuver::Arrive)).all(|s| s.name.is_none()));
     let arrive = guided.steps.last().filter(|s| s.maneuver == Maneuver::Arrive).expect("arrive step");
-    assert_eq!(arrive.name.as_ref().map(|n| n.en.as_str()), Some("your destination"), "an arrival names its destination");
+    assert_eq!(arrive.name.as_ref().map(knz_core::package::l10n::CompactL10n::en), Some("your destination"), "an arrival names its destination");
 }
 
 #[test]

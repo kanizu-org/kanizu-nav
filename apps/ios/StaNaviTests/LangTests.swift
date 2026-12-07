@@ -52,7 +52,10 @@ final class LangTests: XCTestCase {
         XCTAssertEqual(back.get(.zhHant), "Back")
         XCTAssertEqual(back.get(.ko), "Back")
         XCTAssertEqual(back.get(.ja), "戻る")
-        XCTAssertEqual(Str.resultCount(2, .zhHans), "2 places")
+        XCTAssertEqual(Str.resultCount(2, .en), "2 places")
+        XCTAssertEqual(Str.resultCount(2, .zhHant), "2 個地點")
+        XCTAssertEqual(Str.resultCount(2, .zhHans), "2 个地点")
+        XCTAssertEqual(Str.resultCount(2, .ko), "2곳")
         XCTAssertEqual(Str.resultCount(2, .ja), "2件")
     }
 }

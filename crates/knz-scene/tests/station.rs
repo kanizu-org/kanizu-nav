@@ -1294,3 +1294,53 @@ fn a_stack_shows_at_most_five_storeys_and_tall_stacks_spread_less() {
     }
     assert_eq!(CutawayMode::from_name("exploded"), None);
 }
+
+#[test]
+fn the_accuracy_halo_centres_on_the_raw_estimate_fades_and_stays_on_its_storey() {
+    use knz_scene::nav_camera::{halo_alpha, HALO_MAX_ALPHA};
+    use knz_scene::PositionHalo;
+    let mut scene = scene_3d(&StationOptions::v1_2(), 0);
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    scene.settle();
+    let level = scene.assets().floors[0].level;
+    // The dot is snapped onto the route elsewhere; the halo stays on the raw estimate, 3 m off it.
+    let halo = PositionHalo { enu: [4.0, -3.0, 0.0], level: Some(level), radius_m: 6.0, alpha: halo_alpha(6.0, 1) };
+    scene.set_position_halo(Some(halo));
+    assert!(scene.snapshot().halo.is_none(), "it eases in from nothing");
+    scene.tick(0.05);
+    let rising = scene.snapshot().halo.expect("easing in").alpha;
+    assert!(rising > 0.0 && rising < HALO_MAX_ALPHA);
+    scene.settle();
+    let frame = scene.snapshot().halo.expect("a halo on the active storey");
+    assert_eq!((frame.center.x, frame.center.z, frame.radius_m, frame.alpha), (4.0, 3.0, 6.0, HALO_MAX_ALPHA));
+    assert_eq!(frame.color, scene.theme().route.linear());
+    // On a storey the single-floor view does not show, it is not drawn.
+    let upstairs = scene.assets().floors.iter().position(|f| f.y > 1.0).expect("an upper storey");
+    scene.set_position_halo(Some(PositionHalo { level: Some(scene.assets().floors[upstairs].level), ..halo }));
+    scene.settle();
+    assert!(scene.snapshot().halo.is_none());
+    // A confident fix, then none at all, fades it out.
+    scene.set_position_halo(Some(PositionHalo { radius_m: 1.0, alpha: halo_alpha(1.0, 3), ..halo }));
+    scene.settle();
+    assert!(scene.snapshot().halo.is_none() && scene.halo_opacity() == 0.0);
+    scene.set_position_halo(Some(halo));
+    scene.settle();
+    scene.set_position_halo(None);
+    assert!(scene.tick(0.016), "the fade-out animates");
+    scene.settle();
+    assert!(scene.snapshot().halo.is_none());
+}
+
+#[test]
+fn the_route_cue_reaches_the_ribbon_frame() {
+    let package = open_station(&StationOptions::v1_2());
+    let mut scene = Scene::new(assets(&StationOptions::v1_2()), 390, 844);
+    scene.set_route(Some(plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+    assert_eq!(scene.snapshot().route.unwrap().cue_along_m, -1.0);
+    scene.set_route_cue(Some(12.5));
+    assert_eq!((scene.route_cue(), scene.snapshot().route.unwrap().cue_along_m), (Some(12.5), 12.5));
+    for bad in [Some(f32::NAN), Some(-1.0), None] {
+        scene.set_route_cue(bad);
+        assert_eq!(scene.snapshot().route.unwrap().cue_along_m, -1.0, "{bad:?}");
+    }
+}

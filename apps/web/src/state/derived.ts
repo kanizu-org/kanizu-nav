@@ -3,6 +3,7 @@ import { lockerFree, openState } from '../domain/format.ts';
 import type { GuidedRoute, RouteMetrics } from '../domain/guidance.ts';
 import { WALK_SPEED_MPS, type L10n, type Lang, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
 import { pickL10n } from '../i18n/lang.ts';
+import { formatStr, STR } from '../i18n/strings.ts';
 import { knzRuntime, type WalkInfo } from '../wasm/runtime.ts';
 import type { LocationInput, RustRouteSuccess } from '../wasm/types.ts';
 import { useApp, type CategoryKey, type Filters, type MapPin, type RouteEndpoint, type SortKey } from './store.ts';
@@ -69,11 +70,17 @@ export function useCostOf(): (poi: Poi) => number {
 
 /* ─────────────────────────────── routes ─────────────────────────────── */
 
-export const HERE_NAME: L10n = { ja: '現在地', en: 'Current location' };
+export const HERE_NAME: L10n = STR.here;
 
 export function mapPinName(station: Station, levelId: string): L10n {
-  const f = floorShort(station, levelId);
-  return { ja: `マップ選択 (${f})`, en: `Map pin (${f})` };
+  const floor = floorShort(station, levelId);
+  return {
+    ja: formatStr('mapPinOnFloor', 'ja', { floor }),
+    en: formatStr('mapPinOnFloor', 'en', { floor }),
+    'zh-Hant': formatStr('mapPinOnFloor', 'zh-Hant', { floor }),
+    'zh-Hans': formatStr('mapPinOnFloor', 'zh-Hans', { floor }),
+    ko: formatStr('mapPinOnFloor', 'ko', { floor }),
+  };
 }
 
 export interface RoutePreviewEntry {

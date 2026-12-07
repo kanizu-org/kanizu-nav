@@ -19,10 +19,10 @@ cd "$(dirname "$0")/../.."
 # rustup's own cargo first: a wrapper that forces a native linker (mold) cannot link wasm32.
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 [ -x "$cargo_bin/cargo" ] && PATH=$cargo_bin:$PATH
-# The browser builds knz-core for size (`s`); native iOS / Android keep the
+# The browser builds knz-core for size (`z`); native iOS / Android keep the
 # `opt-level = 3` from Cargo.toml.
 # (Cargo reads no environment override for a hyphenated package name.)
-core_opt="profile.release.package.knz-core.opt-level=\"${KNZ_WASM_CORE_OPT_LEVEL:-s}\""
+core_opt="profile.release.package.knz-core.opt-level=\"${KNZ_WASM_CORE_OPT_LEVEL:-z}\""
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

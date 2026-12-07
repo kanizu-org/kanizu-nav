@@ -27,7 +27,7 @@ export const RAIL_SPRING = { type: 'spring' as const, stiffness: 520, damping: 3
  * every floor in a grouped grid (`state/floorRail.ts`).
  */
 export function FloorRail({ embedded = false }: { embedded?: boolean }) {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const activeLevel = useApp((s) => s.activeLevel);
   const setActiveLevel = useApp((s) => s.setActiveLevel);
@@ -135,7 +135,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
         data-dim={mode === 'category' ? !count : routeLevels.size > 0 && !onRoute}
         data-stacked={win.compact && stacked.has(f.levelId) ? true : undefined}
         aria-pressed={isActive}
-        aria-label={`${t(f.name)}${isHere ? ` — ${t('youAreHere')}` : ''}${count ? ` — ${countLabel(count, locale)}` : ''}`}
+        aria-label={`${t(f.name)}${isHere ? ` — ${t('youAreHere')}` : ''}${count ? ` — ${countLabel(count, lang)}` : ''}`}
         onClick={() => pick(f.levelId)}
       >
         {isActive && <motion.span layoutId="floor-rail-active" className="sn-rail__active-bg" transition={RAIL_SPRING} aria-hidden="true" />}
@@ -168,7 +168,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
   const stepper = (dir: 'up' | 'down', what: OffWindow) => {
     const disabled = dir === 'up' ? offset <= minOffset : offset >= maxOffset;
     const label = `${t(dir === 'up' ? 'floorsAbove' : 'floorsBelow')} (${what.floors})${what.route ? ` — ${t('onRoute')}` : ''}${
-      mode === 'category' && what.count ? ` — ${countLabel(what.count, locale)}` : ''
+      mode === 'category' && what.count ? ` — ${countLabel(what.count, lang)}` : ''
     }`;
     return (
       <button
@@ -255,7 +255,7 @@ function AllFloorsPopover({
   onPick: (levelId: string) => void;
   onClose: () => void;
 }) {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onDown = (e: PointerEvent) => {
@@ -289,7 +289,7 @@ function AllFloorsPopover({
                   className="sn-floorgrid__cell sn-sign"
                   aria-current={f.levelId === activeLevel}
                   data-stacked={stacked.has(f.levelId) || undefined}
-                  aria-label={`${t(f.name)}${onRoute ? ` — ${t('onRoute')}` : ''}${count ? ` — ${countLabel(count, locale)}` : ''}${stacked.has(f.levelId) ? ` — ${t('stackedFloors')}` : ''}`}
+                  aria-label={`${t(f.name)}${onRoute ? ` — ${t('onRoute')}` : ''}${count ? ` — ${countLabel(count, lang)}` : ''}${stacked.has(f.levelId) ? ` — ${t('stackedFloors')}` : ''}`}
                   onClick={() => onPick(f.levelId)}
                 >
                   {f.shortName}

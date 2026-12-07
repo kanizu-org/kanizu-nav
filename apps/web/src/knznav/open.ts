@@ -1,4 +1,5 @@
 import { toast } from 'sonner';
+import { pickL10n } from '../i18n/lang.ts';
 import { STR } from '../i18n/strings.ts';
 import {
   beginPackageLoad,
@@ -26,7 +27,7 @@ async function openBlobWithTicket(
   opts: { source: 'synthetic' | 'knznav'; bundleSlug?: string | null; silent?: boolean },
 ): Promise<boolean> {
   const s = useApp.getState();
-  const t = (k: keyof typeof STR) => STR[k][useApp.getState().locale];
+  const t = (k: keyof typeof STR) => STR[k][useApp.getState().lang];
   const opened = await knzRuntime.openBlob(blob, {
     source: opts.source,
     verify: 'full',
@@ -49,7 +50,7 @@ async function openBlobWithTicket(
   }
   knzRuntime.mountCanvas();
   if (!opts.silent) {
-    toast(`${opened.station.meta.name[useApp.getState().locale]}${t('loaded')}`);
+    toast(`${pickL10n(opened.station.meta.name, useApp.getState().lang)}${t('loaded')}`);
   }
   return true;
 }
@@ -57,7 +58,7 @@ async function openBlobWithTicket(
 /** Open the built-in synthetic `.knznav` station through the shared Rust wasm core. */
 export async function openSyntheticStation(opts?: { silent?: boolean }): Promise<boolean> {
   const ticket = beginPackageLoad();
-  const t = (k: keyof typeof STR) => STR[k][useApp.getState().locale];
+  const t = (k: keyof typeof STR) => STR[k][useApp.getState().lang];
   try {
     const blob = await knzRuntime.fetchSyntheticBlob();
     if (!isCurrentPackageLoad(ticket.gen) || ticket.signal.aborted) return false;
@@ -82,7 +83,7 @@ export async function openSyntheticStation(opts?: { silent?: boolean }): Promise
  */
 export async function openPackage(file: File): Promise<boolean> {
   const ticket = beginPackageLoad();
-  const t = (k: keyof typeof STR) => STR[k][useApp.getState().locale];
+  const t = (k: keyof typeof STR) => STR[k][useApp.getState().lang];
   try {
     return await openBlobWithTicket(file, ticket, { source: 'knznav', bundleSlug: null, silent: false });
   } catch (err) {
@@ -157,7 +158,7 @@ export async function openDemoBundle(slugOrFile: string, opts?: { silent?: boole
 
   const ticket = beginPackageLoad();
   const fileName = `${slug}.knznav`;
-  const t = (k: keyof typeof STR) => STR[k][useApp.getState().locale];
+  const t = (k: keyof typeof STR) => STR[k][useApp.getState().lang];
   try {
     const res = await fetch(`/__demo-bundles/${encodeURIComponent(fileName)}`, {
       cache: 'no-store',

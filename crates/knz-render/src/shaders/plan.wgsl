@@ -21,6 +21,13 @@ struct Globals {
     pin_origin: vec4<f32>,
     pin_destination: vec4<f32>,
     route_rim: vec4<f32>,
+    // x = walked metres of the next maneuver (< 0 for none), y = arrowhead
+    // length in metres, zw unused.
+    nav_cue: vec4<f32>,
+    // xyz = accuracy halo centre on the walking surface, w = 1-sigma radius in metres.
+    halo: vec4<f32>,
+    // rgb = accuracy halo tint, w = its opacity.
+    halo_tint: vec4<f32>,
 };
 
 struct Draw {

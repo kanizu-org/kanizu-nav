@@ -14,7 +14,7 @@ import { toast } from 'sonner';
 import { formatMetres } from '../../domain/format.ts';
 import type { GuidedRoute, RouteStep } from '../../domain/guidance.ts';
 import type { RouteProfile } from '../../domain/types.ts';
-import { useT } from '../../i18n/index.ts';
+import { formatStr, useT } from '../../i18n/index.ts';
 import { PROFILE_SHORT } from '../../i18n/strings.ts';
 import { ROUTE_COLOR, useActiveRoute } from '../../state/derived.ts';
 import {
@@ -122,7 +122,7 @@ function TripStrip({
 }
 
 function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const {
     acceptNavReroute,
     declineNavReroute,
@@ -136,12 +136,11 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
     case 'reroute_offer': {
       const mins = Math.max(1, Math.round(Math.abs(prompt.delta_s) / 60));
       const sign = prompt.delta_s >= 0 ? '+' : '-';
-      const deltaLabel = locale === 'ja' ? `${sign}${mins}分` : `${sign}${mins} min`;
       return (
         <div className="sn-nav-prompt" data-tone="attention" role="alert" data-sheet-ignore>
           <div className="sn-nav-prompt__head">
             <span className="sn-nav-prompt__title">
-              {locale === 'ja' ? `別ルートがあります (${deltaLabel})` : `New route available (${deltaLabel})`}
+              {formatStr('rerouteOfferDelta', lang, { sign, mins })}
             </span>
             {prompt.fare_gate_change && <span className="sn-nav-prompt__badge">{t('navFareGateChange')}</span>}
           </div>
@@ -160,9 +159,10 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
       return (
         <div className="sn-nav-prompt" data-tone="attention" role="alert" data-sheet-ignore>
           <div className="sn-nav-prompt__title">
-            {locale === 'ja'
-              ? `現在 ${prompt.observed.short_name} のようです（経路は ${prompt.expected.short_name}）`
-              : `On ${prompt.observed.short_name} · route continues on ${prompt.expected.short_name}`}
+            {formatStr('wrongFloorHeadline', lang, {
+              observed: prompt.observed.short_name,
+              expected: prompt.expected.short_name,
+            })}
           </div>
           <div className="sn-nav-prompt__actions">
             <Button
@@ -171,9 +171,7 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
               className="flex-1"
               onClick={() => confirmNavFloor(prompt.expected.level_id)}
             >
-              {locale === 'ja'
-                ? `${prompt.expected.short_name}${t('navSwitchFloor')}`
-                : `${t('navSwitchFloor')} ${prompt.expected.short_name}`}
+              {formatStr('switchToFloorLabel', lang, { floor: prompt.expected.short_name })}
             </Button>
             <Button
               size="sm"
@@ -181,9 +179,7 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
               className="flex-1"
               onClick={() => confirmNavFloor(prompt.observed.level_id)}
             >
-              {locale === 'ja'
-                ? `${prompt.observed.short_name}${t('navRerouteFrom')}`
-                : `${t('navRerouteFrom')} ${prompt.observed.short_name}`}
+              {formatStr('rerouteFromFloorLabel', lang, { floor: prompt.observed.short_name })}
             </Button>
           </div>
         </div>
@@ -192,9 +188,7 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
       return (
         <div className="sn-nav-prompt" data-tone="route" role="status" data-sheet-ignore>
           <div className="sn-nav-prompt__title">
-            {locale === 'ja'
-              ? `エレベーター待ち ${prompt.waited_s}秒`
-              : `Waiting for elevator (${prompt.waited_s}s)`}
+            {formatStr('elevatorWaitPrompt', lang, { seconds: prompt.waited_s })}
           </div>
           <div className="sn-nav-prompt__actions">
             <Button
@@ -244,7 +238,7 @@ function NavPromptCard({ prompt }: { prompt: RustNavPrompt }) {
  * Row 3: 3 compact controls (`Overview`, `Options`, `End`) so 360 px phones never wrap.
  */
 export function NavHeader() {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const active = useActiveRoute();
   const station = useApp((s) => s.station);
   const follow = useApp((s) => s.follow);
@@ -282,9 +276,7 @@ export function NavHeader() {
     ? t('arrivedShort')
     : minutes === 0
       ? t('lessThanMin')
-      : locale === 'ja'
-        ? `${t('remaining')} ${minutes}分`
-        : `${minutes} min`;
+      : formatStr('formatRemaining', lang, { time: formatStr('formatMinutes', lang, { m: minutes }) });
 
   const followingHeadingUp = follow && headingUp && !navOverview;
   const toneCss = arrived ? 'var(--sn-color-ok)' : ROUTE_COLOR[active.tone].css;
@@ -313,7 +305,7 @@ export function NavHeader() {
         </span>
         {!arrived && (
           <span className="sn-sub sn-sign">
-            {formatMetres(remainingM)} · {locale === 'ja' ? `${etaText} 着` : etaText}
+            {formatMetres(remainingM)} · {formatStr('formatArrival', lang, { hhmm: etaText })}
           </span>
         )}
       </div>
@@ -400,7 +392,7 @@ export function NavHeader() {
 }
 
 export function NavBody() {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
   const { rerouteAround, setAllowStairsPreview } = useApp.getState();
@@ -412,7 +404,7 @@ export function NavBody() {
       .filter((c) => c.kind === 'elevator' && c.connectorId)
       .map((c) => c.connectorId!);
     rerouteAround(step.connectorId!, step.fromNodeId, prevElevators);
-    toast(locale === 'ja' ? `${step.connectorId} を避けて再検索しました` : `Rerouting around ${step.connectorId}`);
+    toast(formatStr('reroutingAroundToast', lang, { id: step.connectorId! }));
   };
 
   return (

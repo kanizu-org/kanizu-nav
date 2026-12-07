@@ -97,11 +97,86 @@ pub struct LabelOptions {
     /// Box a [`Marker`] reserves, in logical points: it stands on the
     /// marker's anchor, centred across it, as a pin or a bubble is drawn.
     pub marker_box_pt: [f32; 2],
+    /// The landmarks active navigation leans on (see [`PinnedSet`]).
+    pub nav_pinned: PinnedSet,
 }
 
 impl Default for LabelOptions {
     fn default() -> Self {
-        Self { box_pt: [112.0, 26.0], tier1_max_mpp: 0.45, tier2_max_mpp: 0.2, lift_m: 1.2, pinned: None, marker_box_pt: [64.0, 36.0] }
+        Self {
+            box_pt: [112.0, 26.0],
+            tier1_max_mpp: 0.45,
+            tier2_max_mpp: 0.2,
+            lift_m: 1.2,
+            pinned: None,
+            marker_box_pt: [64.0, 36.0],
+            nav_pinned: PinnedSet::EMPTY,
+        }
+    }
+}
+
+/// How many POI labels active navigation may pin.
+pub const MAX_PINNED: usize = 8;
+
+/// The POIs active navigation leans on — the landmark the banner names, the
+/// connector of the next floor change, the destination, the landmarks at the
+/// next decision point — at most [`MAX_PINNED`], most important first.
+///
+/// A pinned POI's label is shown at any zoom (its tier does not hold it back),
+/// claims its room before every other label, and stays while a result set
+/// quiets the rest. It still takes part in the collision pass: pinning orders
+/// the labels, it never adds a slot. `Copy` and fixed-size, so the options a
+/// frame declutters with never allocate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PinnedSet {
+    ids: [PoiIdx; MAX_PINNED],
+    len: u8,
+}
+
+impl PinnedSet {
+    pub const EMPTY: Self = Self { ids: [0; MAX_PINNED], len: 0 };
+
+    /// The first [`MAX_PINNED`] distinct POIs of `pois`, in order.
+    pub fn from_pois(pois: impl IntoIterator<Item = PoiIdx>) -> Self {
+        let mut set = Self::EMPTY;
+        for poi in pois {
+            set.push(poi);
+        }
+        set
+    }
+
+    /// Adds `poi` at the end; false when it is already pinned or the set is full.
+    pub fn push(&mut self, poi: PoiIdx) -> bool {
+        if self.contains(poi) || self.len as usize >= MAX_PINNED {
+            return false;
+        }
+        self.ids[self.len as usize] = poi;
+        self.len += 1;
+        true
+    }
+
+    pub fn as_slice(&self) -> &[PoiIdx] {
+        &self.ids[..self.len as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn contains(&self, poi: PoiIdx) -> bool {
+        self.as_slice().contains(&poi)
+    }
+
+    /// Where `kind` stands in the set, most important first; `None` when it is not pinned.
+    pub fn rank(&self, kind: LabelKind) -> Option<usize> {
+        match kind {
+            LabelKind::Poi(poi) => self.as_slice().iter().position(|&p| p == poi),
+            LabelKind::Floor(_) => None,
+        }
     }
 }
 
@@ -603,7 +678,8 @@ fn place(
     placed.under_chrome = matches!(source.kind, LabelKind::Poi(_))
         && options.pinned != Some(source.kind)
         && ((top > 0.0 && p.y - half < top + slack) || (bottom < h && p.y + half > bottom - slack));
-    if wanted(source) && source.tier <= max_tier && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
+    let tier_ok = source.tier <= max_tier || options.nav_pinned.rank(source.kind).is_some();
+    if wanted(source) && tier_ok && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
         // A floor tag names its storey from the slab's corner and stays up while the
         // storey is on show; a POI label is only worth drawing if its subject can be seen.
         // The viewer's end of the sight line is the anchor's point on the near plane,
@@ -876,8 +952,10 @@ fn drop_floor_tags(sources: &[LabelSource], candidates: &mut Vec<(usize, f32, f3
 }
 
 /// Landmarks claim their space first; ties go to the authored priority, then to stable order.
-fn claim_order(sources: &[LabelSource], a: usize, b: usize) -> std::cmp::Ordering {
-    sources[a].tier.cmp(&sources[b].tier).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
+fn claim_order(sources: &[LabelSource], options: &LabelOptions, a: usize, b: usize) -> std::cmp::Ordering {
+    // Navigation's pinned landmarks claim their room first, in the order they were pinned.
+    let pinned = |i: usize| options.nav_pinned.rank(sources[i].kind).unwrap_or(MAX_PINNED);
+    pinned(a).cmp(&pinned(b)).then(sources[a].tier.cmp(&sources[b].tier)).then(sources[b].priority.total_cmp(&sources[a].priority)).then(a.cmp(&b))
 }
 
 /// Projects and declutters. `floor_state(floor)` returns `Some(y_offset)` —
@@ -930,7 +1008,7 @@ pub(crate) fn project_labels_where(
         anchors[i].y = y;
     }
     drop_floor_tags(sources, &mut candidates, &held, options.box_pt[1], camera);
-    candidates.sort_by(|a, b| claim_order(sources, a.0, b.0));
+    candidates.sort_by(|a, b| claim_order(sources, options, a.0, b.0));
     let mut grid = Grid::default();
     grid.reset(camera.viewport, options.box_pt);
     let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
@@ -999,7 +1077,7 @@ pub(crate) fn project_visible_labels_where(
         if quiet {
             // While a result set is active, non-matching regular POI labels go quiet
             // so result pins stand out cleanly; floor tags and a pinned POI stay.
-            matches!(source.kind, LabelKind::Floor(_)) || options.pinned == Some(source.kind)
+            matches!(source.kind, LabelKind::Floor(_)) || options.pinned == Some(source.kind) || options.nav_pinned.rank(source.kind).is_some()
         } else {
             true
         }
@@ -1029,7 +1107,7 @@ pub(crate) fn project_visible_labels_where(
         held.fill(false);
     }
     drop_floor_tags(sources, candidates, held, options.box_pt[1], camera);
-    candidates.sort_unstable_by(|a, b| claim_order(sources, a.0, b.0));
+    candidates.sort_unstable_by(|a, b| claim_order(sources, options, a.0, b.0));
     grid.reset(camera.viewport, options.box_pt);
     claim_markers(markers, camera, &floor_state, occluders, options, grid, marker_order, visible_markers);
     *result_pins_start = visible_markers.len();
@@ -1445,7 +1523,7 @@ mod tests {
             project_visible_labels_where(&sources, &[], &ResultSet::default(), &cam, |_| Some(0.0), &[], &options, |_| true, true, &mut scratch, &mut visible);
             let mut expected: Vec<usize> = (0..sources.len()).filter(|&i| full[i].visible).collect();
             assert!(expected.len() > 20 && expected.len() < sources.len() / 2, "{} visible", expected.len());
-            expected.sort_by(|&a, &b| claim_order(&sources, a, b));
+            expected.sort_by(|&a, &b| claim_order(&sources, &LabelOptions::default(), a, b));
             assert_eq!(visible.iter().map(|v| v.source as usize).collect::<Vec<_>>(), expected);
             for label in &visible {
                 let anchor = full[label.source as usize];
@@ -1580,6 +1658,45 @@ mod tests {
         // Without chrome, a label half off the edge of the screen is drawn as before.
         let edge = [source(0, 0.0, 39.5, 0, 0, 1.0), source(1, 0.0, -39.5, 0, 0, 1.0)];
         assert!(project_labels(&edge, &camera(80.0), |_| Some(0.0), &[], &options).iter().all(|a| a.visible));
+    }
+
+    #[test]
+    fn the_pinned_set_keeps_eight_distinct_pois_in_order() {
+        let set = PinnedSet::from_pois([5, 3, 5, 9, 1, 2, 4, 6, 7, 8, 10]);
+        assert_eq!(set.as_slice(), [5, 3, 9, 1, 2, 4, 6, 7]);
+        assert_eq!(set.len(), MAX_PINNED);
+        assert_eq!((set.rank(LabelKind::Poi(5)), set.rank(LabelKind::Poi(7)), set.rank(LabelKind::Poi(8))), (Some(0), Some(7), None));
+        assert_eq!(set.rank(LabelKind::Floor(0)), None);
+        let mut set = set;
+        assert!(!set.push(11), "a full set takes no more");
+        assert!(PinnedSet::EMPTY.is_empty());
+    }
+
+    #[test]
+    fn navigation_pins_its_landmarks_above_the_clutter_without_adding_slots() {
+        // 400 m across 800 pt, 0.5 m a point: only tier 0 is on show.
+        let cam = camera(400.0);
+        // A crowded spot: a tier-0 landmark of high priority and two tier-2 shops sharing its box, plus a far tier-2 shop.
+        let sources = [source(0, 0.0, 0.0, 0, 0, 9.0), source(1, 2.0, 0.0, 0, 2, 1.0), source(2, -2.0, 0.0, 0, 2, 1.0), source(3, 120.0, 60.0, 0, 2, 1.0)];
+        let visible = |options: &LabelOptions, results: &ResultSet| -> Vec<u32> {
+            let (mut scratch, mut out) = (LabelScratch::default(), Vec::new());
+            project_visible_labels_where(&sources, &[], results, &cam, |_| Some(0.0), &[], options, |_| true, false, &mut scratch, &mut out);
+            out.iter().map(|l| l.source).collect()
+        };
+        let options = LabelOptions::default();
+        // Zoomed out, the tier-2 shops are held back and the landmark wins its spot.
+        assert_eq!(visible(&options, &ResultSet::default()), [0]);
+        // Pinned by navigation, a shop shows at any zoom and claims its room before the landmark it collides with.
+        let pinned = LabelOptions { nav_pinned: PinnedSet::from_pois([2, 3]), ..options };
+        assert_eq!(visible(&pinned, &ResultSet::default()), [2, 3]);
+        // Pinning orders, it never adds a slot: two pins sharing one box still show one label.
+        let crowded = LabelOptions { nav_pinned: PinnedSet::from_pois([1, 2]), ..options };
+        assert_eq!(visible(&crowded, &ResultSet::default()), [1]);
+        // A result set quiets every other POI label, but not the trip's landmarks.
+        let results = ResultSet::from_pois(&sources, &[0]);
+        assert!(!results.is_empty());
+        let quiet = visible(&LabelOptions { nav_pinned: PinnedSet::from_pois([3]), ..options }, &results);
+        assert_eq!(quiet, [3]);
     }
 
     #[test]

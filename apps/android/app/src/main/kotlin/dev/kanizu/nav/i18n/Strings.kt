@@ -1,189 +1,367 @@
+// GENERATED FROM i18n/strings.json — DO NOT EDIT BY HAND
+// Regenerate with: node scripts/gen-strings.mjs
+
 package dev.kanizu.nav.i18n
 
+import dev.kanizu.nav.BuildConfig
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
 
 /**
- * UI copy, ja and en for every key. Taken verbatim from the web prototype's
- * `apps/web/src/i18n/strings.ts` wherever the key exists there, so the two
- * shells say the same thing; keys marked `// android` are new to this shell.
+ * Five-language UI copy generated from `i18n/strings.json` (shared single source of truth
+ * across Web, Android, and iOS). Every key ships in `ja`, `en`, `zh-Hant`, `zh-Hans`, and `ko`.
  */
 object Str {
-    val appName = L10n("ステナビ", "Sta.Navi")
-    val searchPlaceholder = L10n("店・設備・のりばを検索", "Search this station")
-    val back = L10n("戻る", "Back")
-    val close = L10n("閉じる", "Close")
-    val menu = L10n("メニュー", "Menu")
-    val language = L10n("言語", "Language")
-    val switchLang = L10n("Switch to English", "日本語に切り替え")
-    val here = L10n("現在地", "Current location")
-    val youAreHere = L10n("現在地", "You are here")
-    val min = L10n("分", "min")
-    val lessThanMin = L10n("1分未満", "< 1 min")
-    val floors = L10n("フロア切り替え", "Floor switcher")
-    val floor = L10n("フロア", "Floor") // TalkBack label of a floor button, as on iOS
-    val onRoute = L10n("経路が通るフロア", "on the route") // TalkBack: a floor the route touches, as on iOS
-    val noResults = L10n("見つかりませんでした", "Nothing found")
-    val noResultsHint = L10n(
-        "ひらがな・英語でも検索できます。「といれ」「locker」「かいさつ」など。",
-        "Try another word — kana and English both work: \"toilet\", \"locker\", \"といれ\".",
-    )
-    val goHere = L10n("ここへ行く", "Directions")
-    val startHere = L10n("ここから出発", "Start from here")
-    val stepFreeAccess = L10n("段差なしで行けます", "Step-free access")
-    val from = L10n("出発", "From")
-    val to = L10n("到着", "To")
-    val profile = L10n("経路の種類", "Route type")
-    val fastest = L10n("最速", "Fastest")
-    val shortest = L10n("最短", "Shortest") // android: the core's "shortest" profile
-    val stepFree = L10n("段差なし", "Step-free")
-    val preferIndoor = L10n("屋内を優先", "Prefer indoors")
-    val swapEndpoints = L10n("出発と到着を入れ替え", "Swap start and destination")
-    val chooseStart = L10n("出発地を選択", "Choose start")
-    val chooseDestination = L10n("目的地を選択", "Choose destination")
-    val pickOnMap = L10n("地図上で選択", "Pick on map")
-    val pickStartOnMapPrompt = L10n("地図で出発地を選択", "Choose start on map")
-    val pickDestinationOnMapPrompt = L10n("地図で目的地を選択", "Choose destination on map")
-    val confirm = L10n("決定", "Confirm")
-    val pickedPoint = L10n("地図上の地点", "Picked point")
-    val selectedPoint = L10n("指定した場所", "Selected point") // a spot tapped on the floor, not a place
-    val selectedPointHint = L10n("地図上でタップした地点です。", "A spot you tapped on the map.")
-    val directionsHere = L10n("ここへ案内", "Directions here")
-    val nextFloor = L10n("次のフロアへ", "Next floor") // TalkBack: a floor-change bubble on a route
-    val previousFloor = L10n("前のフロアへ", "Previous floor") // TalkBack: a floor-change bubble on a route
-    val pickOffMapToast = L10n("駅構内の地点に合わせてください", "Move the pin onto the station")
-    val sameEndpointsTitle = L10n("出発地と目的地が同じです", "Start and destination are the same")
-    val sameEndpointsBody = L10n("出発地または目的地を変更してください。", "Choose a different start or destination to plan a route.")
-    val start = L10n("案内開始", "Start")
-    val stepList = L10n("経路の詳細", "Step by step")
-    val noStairs = L10n("階段・エスカレーターなし", "No stairs or escalators")
-    val noRouteTitle = L10n("段差のない経路がありません", "No step-free route")
-    val noRouteBody = L10n(
-        "この経路で使えるエレベーターがすべて運転休止中です。階段を使う経路へ自動で切り替えることはありません。",
-        "Every elevator on this journey is out of service. We will never switch you to stairs automatically.",
-    )
-    val noRouteHelp = L10n("駅係員がお手伝いします", "Station staff can help")
-    val noRouteGeneric = L10n("この条件で通れる経路が見つかりません。", "No route satisfies this profile.")
-    val noRouteFoundTitle = L10n("経路が見つかりません", "No route found")
-    val noRouteFoundBody = L10n("別の地点または施設を選んでやり直してください。", "Choose another point or place and try again.")
-    val remaining = L10n("残り", "Left")
-    val end = L10n("終了", "End")
-    val done = L10n("完了", "Done")
-    val overview = L10n("全体", "Overview")
-    val headingUp = L10n("進行方向", "Heading-up")
-    val options = L10n("オプション", "Options")
-    val navNow = L10n("すぐ", "Now")
-    val prevStep = L10n("前へ", "Back")
-    val nextStep = L10n("次へ", "Next")
-    val acceptReroute = L10n("新しい経路へ", "Use new route")
-    val keepRoute = L10n("今の経路を維持", "Keep current")
-    val fareGateChange = L10n("改札通過が変わります", "Changes fare gates")
-    val switchToFloor = L10n("に切替", "Switch to")
-    val rerouteFromFloor = L10n("から再検索", "Reroute from")
-    val takeStairsAlt = L10n("階段・エスカレーターに変更", "Take stairs / escalator")
-    val fixPosition = L10n("現在地を修正", "Fix position")
-    val confirmArrival = L10n("到着を確定", "Confirm arrival")
-    val stepFreeBlockedNav = L10n("エレベーター休止のため段差なし経路へ変更できません", "Step-free route unavailable due to outage")
-    val blockCurrentConnector = L10n("この設備を避けて迂回", "Blocked? Reroute")
-    val doorFront = L10n("前のドアが開きます", "Front doors open")
-    val doorRear = L10n("後ろのドアが開きます", "Rear doors open")
-    val doorLeft = L10n("左のドアが開きます", "Left doors open")
-    val doorRight = L10n("右のドアが開きます", "Right doors open")
-    val expandFloors = L10n("全フロアを表示", "Show all floors")
-    val routeProgress = L10n("経路の進み具合", "Route progress")
-    val arrived = L10n("到着しました", "You have arrived")
-    val arrivedShort = L10n("到着", "Arrived")
-    val demoWalkSimulator = L10n("デモ歩行シミュレーター", "Demo Walk Simulator")
-    val demoWalkHint = L10n(
-        "案内中の自動歩行・速度・ルート外れやEV休止を再現します。",
-        "Simulate live walking, speed, off-route rerouting, and elevator outages.",
-    )
-    val autoDemoWalk = L10n("案内開始時に自動歩行", "Auto-walk on start")
-    val demoWalkStartHint = L10n("案内開始後に再生・シーク・再現ツールが使えます。", "Start navigation to use playback, scrubbing, and simulation tools.")
-    val pause = L10n("一時停止", "Pause")
-    val resume = L10n("再開", "Resume")
-    val replay = L10n("もう一度", "Replay")
-    val walkSpeed = L10n("歩行速度", "Walk speed")
-    val moveStartPoint = L10n("地図で現在地を移動", "Move starting point")
-    val resetStartPoint = L10n("元の位置に戻す", "Reset")
-    val pickTeleportPrompt = L10n("マップ上の施設または通路をタップして現在地を移動", "Tap a facility or spot on the map to move your location")
-    val teleportedToast = L10n("現在地を移動しました", "Starting point moved")
-    val startPointResetToast = L10n("現在地を元の位置に戻しました", "Starting point reset")
-    val view3d = L10n("3D表示に切り替え", "Switch to 3D")
-    val view2d = L10n("2D表示に切り替え", "Switch to 2D")
-    val recenter = L10n("現在地に戻る", "Re-centre")
-    val floorLayers = L10n("フロア表示", "Floor display")
-    val singleFloor = L10n("1フロア", "Single floor")
-    val allFloors = L10n("全フロア", "All floors")
-    val explode = L10n("階層の間隔", "Floor spread")
-    fun explodeLimited(n: Int, k: String) = L10n("${n}フロアは${k}倍まで", "Up to $k× for $n floors")
-    val floorsAbove = L10n("上の階", "Floors above")
-    val floorsBelow = L10n("下の階", "Floors below")
-    fun floorsGap(a: String, b: String) = L10n("${a}〜${b}の間の階なし", "No floors between $a and $b")
-    val allFloorsOpen = L10n("すべての階を表示", "Show all floors")
-    val floorsGroupAbove = L10n("上層階", "Upper floors")
-    val floorsGroupGround = L10n("1階", "Ground level")
-    val floorsGroupBelow = L10n("地下", "Below ground")
-    val stackedFloors = L10n("全フロア表示中", "Shown in All floors")
-    val dataPackage = L10n("駅データ", "Station data")
-    val synthetic = L10n("合成データ（実在の駅ではありません）", "Synthetic fixture (not a real station)")
-    val loadFailed = L10n("読み込めませんでした", "Could not load package")
-    val switchStation = L10n("駅を切替", "Switch station")
-    val loading = L10n("読み込み中…", "Loading…")
-    val floorCountUnit = L10n("フロア", "floors")
-    val prototypeNote = L10n("ステナビ 試作版 · 表示内容はすべてデモです", "Sta.Navi prototype · all content is demo data")
-    val bundled = L10n("同梱（合成）", "Bundled (synthetic)") // android
-    val onDevice = L10n("端末内", "On this device") // android
-    val pushHint = L10n( // android
-        "adb push で .knznav をアプリのフォルダに置くと、ここに表示されます。",
-        "adb push a .knznav into the app's files folder and it appears here.",
-    )
-    val cancel = L10n("キャンセル", "Cancel")
-    val coreInfo = L10n("コアライブラリ", "Core library") // android
-    val sheetHandle = L10n("シートのつまみ", "Sheet grabber") // android: TalkBack label of the sheet's drag indicator
-    val sheetNextHeight = L10n("高さを切り替え", "change the sheet's height") // android: TalkBack, what a tap on the grabber does
-    val sheetExpand = L10n("シートを広げる", "Expand sheet") // android: TalkBack action
-    val sheetCollapse = L10n("シートを縮める", "Collapse sheet") // android: TalkBack action
-    val categoriesHeader = L10n("施設をさがす", "Browse places")
-    val searchResults = L10n("検索結果", "Search results")
-    val filterThisFloor = L10n("このフロア", "This floor")
-    val filterAccessible = L10n("多目的", "Accessible")
-    val filterAll = L10n("すべて", "All")
-    val filterPaid = L10n("改札内", "Inside gates")
-    val filterFree = L10n("改札外", "Outside gates")
-    val noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters")
-    val resetFilters = L10n("条件をリセット", "Reset filters")
-    val sameSideOfGates = L10n("改札を出ずに行けます", "Same side of the gates")
-    val route = L10n("経路", "Route")
-    val go = L10n("案内", "Go")
+    val appName = L10n(ja = "ステナビ", en = "Sta.Navi", zhHant = "Sta.Navi", zhHans = "Sta.Navi", ko = "Sta.Navi")
+    val searchPlaceholder = L10n(ja = "店・設備・のりばを検索", en = "Search this station", zhHant = "搜尋商店、設施、月台", zhHans = "搜索商店、设施、站台", ko = "매장·시설·승강장 검색")
+    val back = L10n(ja = "戻る", en = "Back", zhHant = "返回", zhHans = "返回", ko = "뒤로")
+    val cancel = L10n(ja = "キャンセル", en = "Cancel", zhHant = "取消", zhHans = "取消", ko = "취소")
+    val close = L10n(ja = "閉じる", en = "Close", zhHant = "關閉", zhHans = "关闭", ko = "닫기")
+    val menu = L10n(ja = "メニュー", en = "Menu", zhHant = "選單", zhHans = "菜单", ko = "메뉴")
+    val language = L10n(ja = "言語", en = "Language", zhHant = "語言", zhHans = "语言", ko = "언어")
+    val switchLang = L10n(ja = "Switch to English", en = "日本語に切り替え", zhHant = "切換語言", zhHans = "切换语言", ko = "언어 전환")
+    val here = L10n(ja = "現在地", en = "Current location", zhHant = "目前位置", zhHans = "当前位置", ko = "현재 위치")
+    val youAreHere = L10n(ja = "現在地", en = "You are here", zhHant = "您在這裡", zhHans = "您在这里", ko = "현재 위치")
+    val filterPaid = L10n(ja = "改札内", en = "Inside gates", zhHant = "閘門內", zhHans = "闸机内", ko = "개찰구 안")
+    val filterFree = L10n(ja = "改札外", en = "Outside gates", zhHant = "閘門外", zhHans = "闸机外", ko = "개찰구 밖")
+    val min = L10n(ja = "分", en = "min", zhHant = "分鐘", zhHans = "分钟", ko = "분")
+    val lessThanMin = L10n(ja = "1分未満", en = "< 1 min", zhHant = "未滿 1 分鐘", zhHans = "不足 1 分钟", ko = "1분 미만")
+    val floor = L10n(ja = "フロア", en = "Floor", zhHant = "樓層", zhHans = "楼层", ko = "층")
+    val floors = L10n(ja = "フロア切り替え", en = "Floor switcher", zhHant = "切換樓層", zhHans = "切换楼层", ko = "층 전환")
+    val allFloors = L10n(ja = "全フロア", en = "All floors", zhHant = "所有樓層", zhHans = "全部楼层", ko = "전체 층")
+    val noResults = L10n(ja = "見つかりませんでした", en = "Nothing found", zhHant = "找不到相關結果", zhHans = "未找到相关结果", ko = "검색 결과가 없습니다")
+    val noResultsHint = L10n(ja = "ひらがな・英語でも検索できます。「といれ」「locker」「かいさつ」など。", en = "Try another word — kana and English both work: \"toilet\", \"locker\", \"といれ\".", zhHant = "試試其他關鍵字，支援中文、英文與日文假名，例如「廁所」、「電梯」、「toilet」。", zhHans = "试试其他关键词，支持中文、英文和日文假名，例如“洗手间”、“电梯”、“toilet”。", ko = "다른 검색어를 입력해 보세요. 한국어, 영어, 일본어 모두 지원합니다 (예: 화장실, 엘리베이터, toilet).")
+    val noMatchFilters = L10n(ja = "条件に合う施設がありません", en = "No places match these filters", zhHant = "沒有符合篩選條件的設施", zhHans = "没有符合筛选条件的设施", ko = "조건에 맞는 시설이 없습니다")
+    val resetFilters = L10n(ja = "条件をリセット", en = "Reset filters", zhHant = "重設篩選條件", zhHans = "重置筛选条件", ko = "필터 초기화")
+    val sameSideOfGates = L10n(ja = "改札を出ずに行けます", en = "Same side of the gates", zhHant = "免出驗票閘門即可抵達", zhHans = "无需经过检票闸机", ko = "개찰구를 통과하지 않고 이동 가능")
+    val filterAccessible = L10n(ja = "多目的", en = "Accessible", zhHant = "無障礙", zhHans = "无障碍", ko = "배리어프리")
+    val pickOnMap = L10n(ja = "地図上で選択", en = "Pick on map", zhHant = "在地圖上選擇", zhHans = "在地图上选择", ko = "지도에서 선택")
+    val done = L10n(ja = "完了", en = "Done", zhHant = "完成", zhHans = "完成", ko = "완료")
+    val route = L10n(ja = "経路", en = "Route", zhHant = "路線", zhHans = "路线", ko = "경로")
+    val go = L10n(ja = "案内", en = "Go", zhHant = "前往", zhHans = "前往", ko = "안내")
+    val goHere = L10n(ja = "ここへ行く", en = "Directions", zhHant = "路線導引", zhHans = "路线导航", ko = "길찾기")
+    val startHere = L10n(ja = "ここから出発", en = "Start from here", zhHant = "從這裡出發", zhHans = "从这里出发", ko = "여기서 출발")
+    val stepFreeAccess = L10n(ja = "段差なしで行けます", en = "Step-free access", zhHant = "可無階梯抵達", zhHans = "可无台阶到达", ko = "계단 없이 이동 가능")
+    val from = L10n(ja = "出発", en = "From", zhHant = "出發", zhHans = "出发", ko = "출발")
+    val to = L10n(ja = "到着", en = "To", zhHant = "抵達", zhHans = "到达", ko = "도착")
+    val swapEndpoints = L10n(ja = "出発と到着を入れ替え", en = "Swap start and destination", zhHant = "交換出發與抵達", zhHans = "交换出发与到达", ko = "출발지와 도착지 바꾸기")
+    val chooseDestination = L10n(ja = "目的地を選択", en = "Choose destination", zhHant = "選擇目的地", zhHans = "选择目的地", ko = "목적지 선택")
+    val chooseStart = L10n(ja = "出発地を選択", en = "Choose start", zhHant = "選擇出發地", zhHans = "选择出发地", ko = "출발지 선택")
+    val profile = L10n(ja = "経路の種類", en = "Route type", zhHant = "路線類型", zhHans = "路线类型", ko = "경로 유형")
+    val fastest = L10n(ja = "最速", en = "Fastest", zhHant = "最快", zhHans = "最快", ko = "최단 시간")
+    val shortest = L10n(ja = "最短", en = "Shortest", zhHant = "最短距離", zhHans = "最短距离", ko = "최단 거리")
+    val stepFree = L10n(ja = "段差なし", en = "Step-free", zhHant = "無階梯", zhHans = "无台阶", ko = "계단 없음")
+    val preferIndoor = L10n(ja = "屋内を優先", en = "Prefer indoors", zhHant = "優先走室內", zhHans = "优先走室内", ko = "실내 경로 우선")
+    val pickStartOnMapPrompt = L10n(ja = "地図で出発地を選択", en = "Choose start on map", zhHant = "在地圖上選擇出發地", zhHans = "在地图上选择出发地", ko = "지도에서 출발지 선택")
+    val pickDestinationOnMapPrompt = L10n(ja = "地図で目的地を選択", en = "Choose destination on map", zhHant = "在地圖上選擇目的地", zhHans = "在地图上选择目的地", ko = "지도에서 목적지 선택")
+    val confirm = L10n(ja = "決定", en = "Confirm", zhHant = "確定", zhHans = "确定", ko = "확인")
+    val pickedPoint = L10n(ja = "地図上の地点", en = "Picked point", zhHant = "地圖上的地點", zhHans = "地图上的地点", ko = "지도 위 지점")
+    val selectedPoint = L10n(ja = "指定した場所", en = "Selected point", zhHant = "指定地點", zhHans = "指定地点", ko = "선택한 위치")
+    val selectedPointHint = L10n(ja = "地図上でタップした地点です。", en = "A spot you tapped on the map.", zhHant = "您在地圖上點選的地點。", zhHans = "您在地图上点击的地点。", ko = "지도에서 탭한 위치입니다.")
+    val directionsHere = L10n(ja = "ここへ案内", en = "Directions here", zhHant = "導航至此處", zhHans = "导航至此处", ko = "여기로 길안내")
+    val nextFloor = L10n(ja = "次のフロアへ", en = "Next floor", zhHant = "前往下一樓層", zhHans = "前往下一楼层", ko = "다음 층으로")
+    val previousFloor = L10n(ja = "前のフロアへ", en = "Previous floor", zhHant = "返回上一樓層", zhHans = "返回上一楼层", ko = "이전 층으로")
+    val pickOffMapToast = L10n(ja = "駅構内の地点に合わせてください", en = "Move the pin onto the station", zhHant = "請將標記移至車站內區域", zhHans = "请将标记移至车站内区域", ko = "핀을 역 구내로 맞춰 주세요")
+    val sameEndpointsTitle = L10n(ja = "出発地と目的地が同じです", en = "Start and destination are the same", zhHant = "出發地與目的地相同", zhHans = "出发地与目的地相同", ko = "출발지와 목적지가 같습니다")
+    val sameEndpointsBody = L10n(ja = "出発地または目的地を変更してください。", en = "Choose a different start or destination to plan a route.", zhHant = "請變更出發地或目的地以規劃路線。", zhHans = "请更改出发地或目的地以规划路线。", ko = "경로를 탐색하려면 출발지 또는 목적지를 변경해 주세요.")
+    val start = L10n(ja = "案内開始", en = "Start", zhHant = "開始導引", zhHans = "开始导航", ko = "안내 시작")
+    val stepList = L10n(ja = "経路の詳細", en = "Step by step", zhHant = "詳細路線", zhHans = "详细路线", ko = "상세 경로")
+    val noStairs = L10n(ja = "階段・エスカレーターなし", en = "No stairs or escalators", zhHant = "不含樓梯與電扶梯", zhHans = "不含楼梯和自动扶梯", ko = "계단·에스컬레이터 없음")
+    val noRouteTitle = L10n(ja = "段差のない経路がありません", en = "No step-free route", zhHant = "找不到無階梯路線", zhHans = "找不到无台阶路线", ko = "계단 없는 경로가 없습니다")
+    val noRouteBody = L10n(ja = "この経路で使えるエレベーターがすべて運転休止中です。階段を使う経路へ自動で切り替えることはありません。", en = "Every elevator on this journey is out of service. We will never switch you to stairs automatically.", zhHant = "此路線可用的電梯目前全數暫停服務。系統不會自動改為需要走樓梯的路線。", zhHans = "此路线可用的电梯目前全部暂停服务。系统不会自动切换为需要走楼梯的路线。", ko = "이 경로에서 이용할 수 있는 엘리베이터가 모두 운행 중단되었습니다. 계단을 이용하는 경로로 자동 전환되지 않습니다.")
+    val noRouteHelp = L10n(ja = "駅係員がお手伝いします", en = "Station staff can help", zhHant = "站務人員可提供協助", zhHans = "车站工作人员可提供协助", ko = "역무원이 도와드릴 수 있습니다")
+    val noRouteGeneric = L10n(ja = "この条件で通れる経路が見つかりません。", en = "No route satisfies this profile.", zhHant = "找不到符合此條件的可行路線。", zhHans = "找不到符合此条件的可行路线。", ko = "이 조건으로 이동할 수 있는 경로를 찾을 수 없습니다.")
+    val noRouteFoundTitle = L10n(ja = "経路が見つかりません", en = "No route found", zhHant = "找不到路線", zhHans = "找不到路线", ko = "경로를 찾을 수 없습니다")
+    val noRouteFoundBody = L10n(ja = "別の地点または施設を選んでやり直してください。", en = "Choose another point or place and try again.", zhHant = "請選擇其他地點或設施後再試一次。", zhHans = "请选择其他地点或设施后再试一次。", ko = "다른 지점이나 시설을 선택해 다시 시도해 주세요.")
+    val remaining = L10n(ja = "残り", en = "Left", zhHant = "剩餘", zhHans = "剩余", ko = "남은 시간")
+    val nextStep = L10n(ja = "次へ", en = "Next", zhHant = "下一步", zhHans = "下一步", ko = "다음")
+    val prevStep = L10n(ja = "前へ", en = "Back", zhHant = "上一步", zhHans = "上一步", ko = "이전")
+    val end = L10n(ja = "終了", en = "End", zhHant = "結束", zhHans = "结束", ko = "종료")
+    val moveStartPoint = L10n(ja = "地図で現在地を移動", en = "Move starting point", zhHant = "在地圖上移動目前位置", zhHans = "在地图上移动当前位置", ko = "지도에서 현재 위치 이동")
+    val resetStartPoint = L10n(ja = "元の位置に戻す", en = "Reset", zhHant = "重設位置", zhHans = "重置位置", ko = "초기화")
+    val pickTeleportPrompt = L10n(ja = "マップ上の施設または通路をタップして現在地を移動", en = "Tap a facility or spot on the map to move your location", zhHant = "點按地圖上的設施或通道以移動您的位置", zhHans = "点击地图上的设施或通道以移动您的位置", ko = "지도에서 시설이나 통로를 눌러 현재 위치를 이동하세요")
+    val teleportedToast = L10n(ja = "現在地を移動しました", en = "Starting point moved", zhHant = "已移動目前位置", zhHans = "已移动当前位置", ko = "현재 위치가 이동되었습니다")
+    val startPointResetToast = L10n(ja = "現在地を元の位置に戻しました", en = "Starting point reset", zhHant = "已恢復原始位置", zhHans = "已恢复原始位置", ko = "현재 위치가 초기화되었습니다")
+    val demoWalkSimulator = L10n(ja = "デモ歩行シミュレーター", en = "Demo Walk Simulator", zhHant = "模擬步行測試器", zhHans = "模拟步行测试器", ko = "데모 보행 시뮬레이터")
+    val demoWalkHint = L10n(ja = "案内中の自動歩行・速度・ルート外れやEV休止を再現します。", en = "Simulate live walking, speed, off-route rerouting, and elevator outages.", zhHant = "模擬導引中的自動步行、速度、偏離路線重新規劃與電梯暫停服務。", zhHans = "模拟导航中的自动步行、速度、偏离路线重新规划与电梯暂停服务。", ko = "안내 중 자동 보행, 속도, 경로 이탈 재탐색 및 엘리베이터 운행 중단을 시뮬레이션합니다.")
+    val autoDemoWalk = L10n(ja = "案内開始時に自動歩行", en = "Auto-walk on start", zhHant = "開始導引時自動步行", zhHans = "开始导航时自动步行", ko = "안내 시작 시 자동 보행")
+    val demoWalkStartHint = L10n(ja = "案内開始後に再生・シーク・再現ツールが使えます。", en = "Start navigation to use playback, scrubbing, and simulation tools.", zhHant = "開始導引後即可使用播放、拖曳進度與模擬工具。", zhHans = "开始导航后即可使用播放、拖动进度和模拟工具。", ko = "안내를 시작하면 재생, 탐색 및 시뮬레이션 도구를 사용할 수 있습니다.")
+    val pause = L10n(ja = "一時停止", en = "Pause", zhHant = "暫停", zhHans = "暂停", ko = "일시정지")
+    val resume = L10n(ja = "再開", en = "Resume", zhHant = "繼續", zhHans = "继续", ko = "재개")
+    val replay = L10n(ja = "もう一度", en = "Replay", zhHant = "重播", zhHans = "重播", ko = "다시 재생")
+    val walkSpeed = L10n(ja = "歩行速度", en = "Walk speed", zhHant = "步行速度", zhHans = "步行速度", ko = "보행 속도")
+    val overview = L10n(ja = "全体", en = "Overview", zhHant = "總覽", zhHans = "总览", ko = "전체 보기")
+    val headingUp = L10n(ja = "進行方向", en = "Heading-up", zhHant = "前進方向朝上", zhHans = "前进方向朝上", ko = "진행 방향")
+    val routeProgress = L10n(ja = "経路の進み具合", en = "Route progress", zhHant = "路線進度", zhHans = "路线进度", ko = "경로 진행률")
+    val recenter = L10n(ja = "現在地に戻る", en = "Re-centre", zhHant = "回到目前位置", zhHans = "回到当前位置", ko = "현재 위치로")
+    val arrived = L10n(ja = "到着しました", en = "You have arrived", zhHant = "已抵達目的地", zhHans = "已到达目的地", ko = "도착했습니다")
+    val arrivedShort = L10n(ja = "到着", en = "Arrived", zhHant = "已抵達", zhHans = "已到达", ko = "도착")
+    val options = L10n(ja = "オプション", en = "Options", zhHant = "選項", zhHans = "选项", ko = "옵션")
+    val navNow = L10n(ja = "すぐ", en = "Now", zhHant = "立即", zhHans = "立即", ko = "지금")
+    val acceptReroute = L10n(ja = "新しい経路へ", en = "Use new route", zhHant = "採用新路線", zhHans = "使用新路线", ko = "새 경로 사용")
+    val keepRoute = L10n(ja = "今の経路を維持", en = "Keep current", zhHant = "維持目前路線", zhHans = "保持当前路线", ko = "현재 경로 유지")
+    val fareGateChange = L10n(ja = "改札通過が変わります", en = "Changes fare gates", zhHant = "驗票閘門通行方式有變更", zhHans = "检票闸机通行方式有变更", ko = "개찰구 통과 여부가 변경됩니다")
+    val switchToFloor = L10n(ja = "に切替", en = "Switch to", zhHant = "切換至", zhHans = "切换至", ko = "전환:")
+    val rerouteFromFloor = L10n(ja = "から再検索", en = "Reroute from", zhHant = "從此處重新規劃", zhHans = "从此处重新规划", ko = "경로 재탐색:")
+    val takeStairsAlt = L10n(ja = "階段・エスカレーターに変更", en = "Take stairs / escalator", zhHant = "改走樓梯／電扶梯", zhHans = "改走楼梯/自动扶梯", ko = "계단·에스컬레이터로 변경")
+    val fixPosition = L10n(ja = "現在地を修正", en = "Fix position", zhHant = "修正目前位置", zhHans = "修正当前位置", ko = "현재 위치 수정")
+    val confirmArrival = L10n(ja = "到着を確定", en = "Confirm arrival", zhHant = "確認已抵達", zhHans = "确认已到达", ko = "도착 확인")
+    val stepFreeBlockedNav = L10n(ja = "エレベーター休止のため段差なし経路へ変更できません", en = "Step-free route unavailable due to outage", zhHant = "因電梯暫停服務，無法切換至無階梯路線", zhHans = "因电梯暂停服务，无法切换至无台阶路线", ko = "엘리베이터 운행 중단으로 계단 없는 경로로 변경할 수 없습니다")
+    val doorFront = L10n(ja = "前のドアが開きます", en = "Front doors open", zhHant = "前方車門開啟", zhHans = "前方门开启", ko = "앞쪽 문이 열립니다")
+    val doorRear = L10n(ja = "後ろのドアが開きます", en = "Rear doors open", zhHant = "後方車門開啟", zhHans = "后方门开启", ko = "뒤쪽 문이 열립니다")
+    val doorLeft = L10n(ja = "左のドアが開きます", en = "Left doors open", zhHant = "左側門開啟", zhHans = "左侧门开启", ko = "왼쪽 문이 열립니다")
+    val doorRight = L10n(ja = "右のドアが開きます", en = "Right doors open", zhHant = "右側門開啟", zhHans = "右侧门开启", ko = "오른쪽 문이 열립니다")
+    val blockCurrentConnector = L10n(ja = "この設備を避けて迂回", en = "Blocked? Reroute", zhHant = "無法通行？改道繞行", zhHans = "无法通行？绕行路线", ko = "이용 불가? 우회하기")
+    val expandFloors = L10n(ja = "全フロアを表示", en = "Show all floors", zhHant = "顯示所有樓層", zhHans = "显示全部楼层", ko = "모든 층 표시")
+    val view3d = L10n(ja = "3D表示に切り替え", en = "Switch to 3D", zhHant = "切換至 3D 檢視", zhHans = "切换至 3D 视图", ko = "3D 보기로 전환")
+    val view2d = L10n(ja = "2D表示に切り替え", en = "Switch to 2D", zhHant = "切換至 2D 檢視", zhHans = "切换至 2D 视图", ko = "2D 보기로 전환")
+    val explode = L10n(ja = "階層の間隔", en = "Floor spread", zhHant = "樓層間距", zhHans = "楼层间距", ko = "층 간격")
+    val floorLayers = L10n(ja = "フロア表示", en = "Floor display", zhHant = "樓層顯示", zhHans = "楼层显示", ko = "층 표시")
+    val singleFloor = L10n(ja = "1フロア", en = "Single floor", zhHant = "單一樓層", zhHans = "单层显示", ko = "단일 층")
+    val floorsAbove = L10n(ja = "上の階", en = "Floors above", zhHant = "較高樓層", zhHans = "上方楼层", ko = "위층")
+    val floorsBelow = L10n(ja = "下の階", en = "Floors below", zhHant = "較低樓層", zhHans = "下方楼层", ko = "아래층")
+    val allFloorsOpen = L10n(ja = "すべての階を表示", en = "Show all floors", zhHant = "顯示全部樓層", zhHans = "显示所有楼层", ko = "모든 층 보기")
+    val floorsGroupAbove = L10n(ja = "上層階", en = "Upper floors", zhHant = "地上樓層", zhHans = "地上楼层", ko = "지상층")
+    val floorsGroupGround = L10n(ja = "1階", en = "Ground level", zhHant = "地面層", zhHans = "地面层", ko = "1층")
+    val floorsGroupBelow = L10n(ja = "地下", en = "Below ground", zhHant = "地下樓層", zhHans = "地下楼层", ko = "지하층")
+    val onRoute = L10n(ja = "経路が通るフロア", en = "on the route", zhHant = "路線行經的樓層", zhHans = "路线途经的楼层", ko = "경로가 지나는 층")
+    val stackedFloors = L10n(ja = "全フロア表示中", en = "Shown in All floors", zhHant = "正顯示所有樓層", zhHans = "正显示全部楼层", ko = "전체 층 표시 중")
+    val dataPackage = L10n(ja = "駅データ", en = "Station data", zhHant = "車站資料", zhHans = "车站数据", ko = "역 데이터")
+    val synthetic = L10n(ja = "合成データ（実在の駅ではありません）", en = "Synthetic fixture (not a real station)", zhHant = "模擬資料（非真實車站）", zhHans = "模拟数据（非真实车站）", ko = "가상 데이터 (실제 역이 아닙니다)")
+    val loading = L10n(ja = "読み込み中…", en = "Loading…", zhHant = "載入中…", zhHans = "加载中…", ko = "불러오는 중…")
+    val loadFailed = L10n(ja = "読み込めませんでした", en = "Could not load package", zhHant = "無法載入套件", zhHans = "无法加载数据包", ko = "패키지를 불러올 수 없습니다")
+    val switchStation = L10n(ja = "駅を切替", en = "Switch station", zhHant = "切換車站", zhHans = "切换车站", ko = "역 전환")
+    val floorCountUnit = L10n(ja = "フロア", en = "floors", zhHant = "層樓", zhHans = "层楼", ko = "개 층")
+    val sheetHandle = L10n(ja = "シートのつまみ", en = "Sheet grabber", zhHant = "面板拖曳控點", zhHans = "面板拖动手柄", ko = "시트 핸들")
+    val sheetNextHeight = L10n(ja = "高さを切り替え", en = "change the sheet's height", zhHant = "切換面板高度", zhHans = "切换面板高度", ko = "시트 높이 전환")
+    val sheetExpand = L10n(ja = "シートを広げる", en = "Expand sheet", zhHant = "展開面板", zhHans = "展开面板", ko = "시트 펼치기")
+    val sheetCollapse = L10n(ja = "シートを縮める", en = "Collapse sheet", zhHant = "收合面板", zhHans = "收起面板", ko = "시트 접기")
+    val prototypeNote = L10n(ja = "ステナビ 試作版 · 表示内容はすべてデモです", en = "Sta.Navi prototype · all content is demo data", zhHant = "Sta.Navi 原型版 · 顯示內容皆為示範資料", zhHans = "Sta.Navi 原型版 · 显示内容均为演示数据", ko = "Sta.Navi 프로토타입 · 표시된 내용은 모두 데모 데이터입니다")
+    val bundled = L10n(ja = "同梱（合成）", en = "Bundled (synthetic)", zhHant = "內建（模擬）", zhHans = "内置（模拟）", ko = "내장 (가상)")
+    val onDevice = L10n(ja = "端末内", en = "On this device", zhHant = "本機檔案", zhHans = "本地文件", ko = "기기 저장소")
+    val pushHint = L10n(ja = "adb push で .knznav をアプリのフォルダに置くと、ここに表示されます。", en = "adb push a .knznav into the app's files folder and it appears here.", zhHant = "透過 adb push 將 .knznav 放入應用程式資料夾後，即會顯示於此處。", zhHans = "通过 adb push 将 .knznav 放入应用文件夹后，即会显示在此处。", ko = "adb push로 .knznav 파일을 앱 폴더에 넣으면 여기에 표시됩니다.")
+    val coreInfo = L10n(ja = "コアライブラリ", en = "Core library", zhHant = "核心函式庫", zhHans = "核心库", ko = "코어 라이브러리")
+    val categoriesHeader = L10n(ja = "施設をさがす", en = "Browse places", zhHant = "瀏覽設施", zhHans = "浏览设施", ko = "시설 찾아보기")
+    val searchResults = L10n(ja = "検索結果", en = "Search results", zhHant = "搜尋結果", zhHans = "搜索结果", ko = "검색 결과")
+    val filterThisFloor = L10n(ja = "このフロア", en = "This floor", zhHant = "此樓層", zhHans = "本楼层", ko = "현재 층")
+    val filterAll = L10n(ja = "すべて", en = "All", zhHant = "全部", zhHans = "全部", ko = "전체")
+    val formatGateOne = L10n(ja = "改札通過", en = "1 ticket gate", zhHant = "經過 1 個驗票閘門", zhHans = "经过 1 个检票闸机", ko = "개찰구 1곳 통과")
+    val rerouteOfferPlain = L10n(ja = "新しい経路が利用できます", en = "New route available", zhHant = "有新的路線可用", zhHans = "有新的路线可用", ko = "새로운 경로를 이용할 수 있습니다")
 
-    fun walkMinutes(minutes: Int) = L10n("徒歩${minutes}分", "$minutes min")
-    fun showInsideGates(count: Int) = L10n("改札内の${count}件を表示", "Show $count inside the gates")
-    fun showOutsideGates(count: Int) = L10n("改札外の${count}件を表示", "Show $count outside the gates")
-    fun showOtherFloors(count: Int) = L10n("ほかの階の${count}件を表示", "Show $count on other floors")
+    fun showInsideGates(count: Int): L10n = L10n(ja = "改札内の${count}件を表示", en = "Show ${count} inside the gates", zhHant = "顯示閘門內的 ${count} 個地點", zhHans = "显示闸机内的 ${count} 个地点", ko = "개찰구 안 ${count}곳 표시")
+    fun showOutsideGates(count: Int): L10n = L10n(ja = "改札外の${count}件を表示", en = "Show ${count} outside the gates", zhHant = "顯示閘門外的 ${count} 個地點", zhHans = "显示闸机外的 ${count} 个地点", ko = "개찰구 밖 ${count}곳 표시")
+    fun showOtherFloors(count: Int): L10n = L10n(ja = "ほかの階の${count}件を表示", en = "Show ${count} on other floors", zhHant = "顯示其他樓層的 ${count} 個地點", zhHans = "显示其他楼层的 ${count} 个地点", ko = "다른 층 ${count}곳 표시")
+    fun explodeLimited(n: Int, k: String): L10n = L10n(ja = "${n}フロアは${k}倍まで", en = "Up to ${k}× for ${n} floors", zhHant = "${n} 個樓層最多展開 ${k}×", zhHans = "${n} 个楼层最多展开 ${k}×", ko = "${n}개 층은 최대 ${k}×")
+    fun floorsGap(a: String, b: String): L10n = L10n(ja = "${a}〜${b}の間の階なし", en = "No floors between ${a} and ${b}", zhHant = "${a} 與 ${b} 之間無其他樓層", zhHans = "${a} 与 ${b} 之间无其他楼层", ko = "${a}과(와) ${b} 사이에 층 없음")
+    fun walkMinutes(minutes: Int): L10n = L10n(ja = "徒歩${minutes}分", en = "${minutes} min", zhHant = "步行 ${minutes} 分鐘", zhHans = "步行 ${minutes} 分钟", ko = "도보 ${minutes}분")
+    fun resultCountOne(count: Int): L10n = L10n(ja = "${count}件", en = "${count} place", zhHant = "${count} 個地點", zhHans = "${count} 个地点", ko = "${count}곳")
+    fun resultCountOther(count: Int): L10n = L10n(ja = "${count}件", en = "${count} places", zhHant = "${count} 個地點", zhHans = "${count} 个地点", ko = "${count}곳")
+    fun formatMinutes(m: Int): L10n = L10n(ja = "${m}分", en = "${m} min", zhHant = "${m} 分鐘", zhHans = "${m} 分钟", ko = "${m}분")
+    fun formatRemaining(time: String): L10n = L10n(ja = "残り ${time}", en = "${time}", zhHant = "剩餘 ${time}", zhHans = "剩余 ${time}", ko = "남은 시간 ${time}")
+    fun formatArrival(hhmm: String): L10n = L10n(ja = "${hhmm} 着", en = "arrive ${hhmm}", zhHant = "${hhmm} 抵達", zhHans = "${hhmm} 到达", ko = "${hhmm} 도착")
+    fun formatGateMany(count: Int): L10n = L10n(ja = "改札 ${count}か所", en = "${count} ticket gates", zhHant = "經過 ${count} 個驗票閘門", zhHans = "经过 ${count} 个检票闸机", ko = "개찰구 ${count}곳 통과")
+    fun rerouteOfferDelta(sign: String, mins: Int): L10n = L10n(ja = "別ルートがあります (${sign}${mins}分)", en = "New route available (${sign}${mins} min)", zhHant = "有替代路線（${sign}${mins} 分鐘）", zhHans = "有替代路线（${sign}${mins} 分钟）", ko = "다른 경로 있음 (${sign}${mins}분)")
+    fun wrongFloorHeadline(observed: String, expected: String): L10n = L10n(ja = "現在 ${observed} のようです（経路は ${expected}）", en = "On ${observed} · route continues on ${expected}", zhHant = "目前似乎位於 ${observed}（路線在 ${expected}）", zhHans = "当前似乎位于 ${observed}（路线在 ${expected}）", ko = "현재 ${observed}에 있는 것 같습니다 (경로는 ${expected})")
+    fun switchToFloorLabel(floor: String): L10n = L10n(ja = "${floor}に切替", en = "Switch to ${floor}", zhHant = "切換至 ${floor}", zhHans = "切换至 ${floor}", ko = "${floor}(으)로 전환")
+    fun rerouteFromFloorLabel(floor: String): L10n = L10n(ja = "${floor}から再検索", en = "Reroute from ${floor}", zhHant = "從 ${floor} 重新規劃", zhHans = "从 ${floor} 重新规划", ko = "${floor}에서 경로 재탐색")
+    fun elevatorWaitPrompt(seconds: Int): L10n = L10n(ja = "エレベーター待ち ${seconds}秒", en = "Waiting for elevator (${seconds}s)", zhHant = "等候電梯已 ${seconds} 秒", zhHans = "等候电梯已 ${seconds} 秒", ko = "엘리베이터 대기 ${seconds}초")
+    fun wrongStopBadge(observed: String, target: String): L10n = L10n(ja = "${observed}（途中階）· ${target}まで乗ったまま", en = "This is ${observed} · stay on for ${target}", zhHant = "目前為 ${observed}（中途樓層）· 請續搭至 ${target}", zhHans = "当前为 ${observed}（中途楼层）· 请继续乘坐至 ${target}", ko = "${observed}(중간층) · ${target}까지 계속 탑승")
 
     fun resultCount(count: Int, lang: Lang): String =
-        if (lang.ui == Lang.Ja) "${count}件" else if (count == 1) "1 place" else "$count places"
+        (if (count == 1) resultCountOne(count) else resultCountOther(count)).get(lang)
+
+    /**
+     * Q8 debug-only inventory of UI string keys carrying machine/initial-draft translations
+     * not yet reviewed by native speakers. Empty in release builds; never render in release UI.
+     */
+    val unreviewedStringKeys: Map<String, List<Lang>> = if (BuildConfig.DEBUG) mapOf(
+        "appName" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "searchPlaceholder" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "back" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "cancel" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "close" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "menu" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "language" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "switchLang" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "here" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "youAreHere" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "filterPaid" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "filterFree" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "min" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "lessThanMin" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "allFloors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noResults" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noResultsHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noMatchFilters" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "resetFilters" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sameSideOfGates" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "showInsideGates" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "showOutsideGates" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "showOtherFloors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "filterAccessible" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pickOnMap" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "done" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "route" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "go" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "goHere" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "startHere" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "stepFreeAccess" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "from" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "to" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "swapEndpoints" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "chooseDestination" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "chooseStart" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "profile" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fastest" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "shortest" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "stepFree" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "preferIndoor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pickStartOnMapPrompt" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pickDestinationOnMapPrompt" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "confirm" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pickedPoint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "selectedPoint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "selectedPointHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "directionsHere" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "nextFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "previousFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pickOffMapToast" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sameEndpointsTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sameEndpointsBody" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "start" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "stepList" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noStairs" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noRouteTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noRouteBody" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noRouteHelp" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noRouteGeneric" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noRouteFoundTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "noRouteFoundBody" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "remaining" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "nextStep" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "prevStep" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "end" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "moveStartPoint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "resetStartPoint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pickTeleportPrompt" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "teleportedToast" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "startPointResetToast" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "demoWalkSimulator" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "demoWalkHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "autoDemoWalk" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "demoWalkStartHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pause" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "resume" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "replay" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "walkSpeed" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "overview" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "headingUp" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "routeProgress" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "recenter" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "arrived" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "arrivedShort" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "options" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "navNow" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "acceptReroute" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "keepRoute" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fareGateChange" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "switchToFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "rerouteFromFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "takeStairsAlt" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "fixPosition" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "confirmArrival" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "stepFreeBlockedNav" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "doorFront" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "doorRear" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "doorLeft" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "doorRight" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "blockCurrentConnector" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "expandFloors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "view3d" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "view2d" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "explode" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorLayers" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "singleFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "explodeLimited" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorsAbove" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorsBelow" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorsGap" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "allFloorsOpen" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorsGroupAbove" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorsGroupGround" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorsGroupBelow" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "onRoute" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "stackedFloors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "dataPackage" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "synthetic" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "loading" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "loadFailed" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "switchStation" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "floorCountUnit" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sheetHandle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sheetNextHeight" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sheetExpand" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sheetCollapse" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "prototypeNote" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "bundled" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "onDevice" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "pushHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "coreInfo" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "categoriesHeader" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "searchResults" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "filterThisFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "filterAll" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "walkMinutes" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "resultCountOne" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "resultCountOther" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "formatMinutes" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "formatRemaining" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "formatArrival" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "formatGateOne" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "formatGateMany" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "rerouteOfferDelta" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "rerouteOfferPlain" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "wrongFloorHeadline" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "switchToFloorLabel" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "rerouteFromFloorLabel" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "elevatorWaitPrompt" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "wrongStopBadge" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.restroom" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.locker" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.elevator" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.escalator" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.stairs" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.gate" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.food" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.platform" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.exit" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.shop" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.info" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.firstaid" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "category.other" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+    ) else emptyMap()
 }
 
-/** Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them. */
+/** Category names for a POI's `category`, generated from `i18n/strings.json`. */
 fun categoryLabel(category: String): L10n = when (category) {
-    "restroom", "toilet" -> L10n("トイレ", "Restrooms")
-    "locker", "coinlocker" -> L10n("コインロッカー", "Coin lockers")
-    "elevator" -> L10n("エレベーター", "Elevators")
-    "escalator" -> L10n("エスカレーター", "Escalator")
-    "stairs" -> L10n("階段", "Stairs")
-    "gate", "faregate" -> L10n("改札", "Ticket gates")
-    "food", "restaurant", "cafe" -> L10n("カフェ・食事", "Cafes & food")
-    "platform" -> L10n("のりば", "Platforms")
-    "exit", "entrance" -> L10n("出口", "Exits")
-    "shop", "retail" -> L10n("ショップ", "Shops")
-    "info", "information", "ticketing" -> L10n("案内・きっぷ", "Info & tickets")
-    "firstaid" -> L10n("救護", "First aid")
-    else -> L10n("施設", "Place")
+    "restroom", "toilet" -> L10n(ja = "トイレ", en = "Restrooms", zhHant = "廁所", zhHans = "洗手间", ko = "화장실")
+    "locker", "coinlocker" -> L10n(ja = "コインロッカー", en = "Coin lockers", zhHant = "寄物櫃", zhHans = "寄存柜", ko = "물품보관함")
+    "elevator" -> L10n(ja = "エレベーター", en = "Elevators", zhHant = "電梯", zhHans = "电梯", ko = "엘리베이터")
+    "escalator" -> L10n(ja = "エスカレーター", en = "Escalator", zhHant = "電扶梯", zhHans = "自动扶梯", ko = "에스컬레이터")
+    "stairs" -> L10n(ja = "階段", en = "Stairs", zhHant = "樓梯", zhHans = "楼梯", ko = "계단")
+    "gate", "faregate" -> L10n(ja = "改札", en = "Ticket gates", zhHant = "驗票閘門", zhHans = "检票闸机", ko = "개찰구")
+    "food", "restaurant", "cafe" -> L10n(ja = "カフェ・食事", en = "Cafes & food", zhHant = "咖啡・餐飲", zhHans = "咖啡·餐饮", ko = "카페·식사")
+    "platform" -> L10n(ja = "のりば", en = "Platforms", zhHant = "月台", zhHans = "站台", ko = "승강장")
+    "exit", "entrance" -> L10n(ja = "出口", en = "Exits", zhHant = "出口", zhHans = "出口", ko = "출구")
+    "shop", "retail" -> L10n(ja = "ショップ", en = "Shops", zhHant = "商店", zhHans = "商店", ko = "상점")
+    "info", "information", "ticketing" -> L10n(ja = "案内・きっぷ", en = "Info & tickets", zhHant = "服務台・票務", zhHans = "咨询·票务", ko = "안내·승차권")
+    "firstaid" -> L10n(ja = "救護", en = "First aid", zhHant = "急救站", zhHans = "急救站", ko = "구호실")
+    else -> L10n(ja = "施設", en = "Place", zhHant = "設施", zhHans = "设施", ko = "시설")
 }
 
-/** All keys of [Str], for the completeness test. */
+/** All static keys of [Str], for the completeness and parity tests. */
 internal fun allStrings(): List<Pair<String, L10n>> =
     Str::class.java.declaredFields.filter { it.type == L10n::class.java }.map { f ->
         f.isAccessible = true

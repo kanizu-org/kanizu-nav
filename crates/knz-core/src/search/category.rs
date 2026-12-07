@@ -174,30 +174,62 @@ impl PoiCategory {
         }
     }
 
-    /// Words a traveller types for this category, in either language.
+    /// Words a traveller types for this category, in all five languages.
     /// Generic vocabulary only — never an operator's product name.
     pub fn synonyms(self) -> &'static [&'static str] {
         match self {
-            Self::Restroom => &["トイレ", "お手洗い", "化粧室", "便所", "toilet", "restroom", "wc", "bathroom", "lavatory"],
-            Self::Locker => &["コインロッカー", "ロッカー", "荷物預かり", "coin locker", "locker", "luggage storage"],
-            Self::Elevator => &["エレベーター", "昇降機", "elevator", "lift"],
-            Self::Escalator => &["エスカレーター", "escalator"],
-            Self::Stairs => &["階段", "stairs", "staircase"],
-            Self::Gate => &["改札", "改札口", "ticket gate", "fare gate", "gate"],
-            Self::Ticketing => &["きっぷうりば", "切符売り場", "券売機", "窓口", "ticket office", "tickets", "ticket machine"],
-            Self::Information => &["案内所", "インフォメーション", "information", "info desk"],
-            Self::Atm => &["ATM", "銀行", "cash machine", "bank"],
-            Self::Bus => &["バス", "バスのりば", "バス停", "bus", "bus stop"],
-            Self::Taxi => &["タクシー", "タクシーのりば", "taxi", "cab"],
-            Self::FirstAid => &["救護室", "救護", "first aid", "medical"],
-            Self::Aed => &["AED", "除細動器", "defibrillator"],
-            Self::NursingRoom => &["授乳室", "ベビールーム", "おむつ替え", "nursing room", "baby room", "mothers room"],
-            Self::WaitingRoom => &["待合室", "waiting room", "lounge"],
-            Self::Food => &["飲食", "レストラン", "カフェ", "食事", "restaurant", "cafe", "food"],
-            Self::Shop => &["ショップ", "売店", "shop", "store"],
-            Self::Platform => &["ホーム", "のりば", "platform", "track"],
-            Self::Exit => &["出口", "出入口", "exit", "entrance"],
-            Self::Walkway => &["通路", "連絡通路", "walkway", "passage"],
+            Self::Restroom => {
+                &["トイレ", "お手洗い", "化粧室", "便所", "toilet", "restroom", "wc", "bathroom", "lavatory", "厕所", "洗手间", "卫生间", "化妆室", "화장실"]
+            }
+            Self::Locker => &[
+                "コインロッカー",
+                "ロッカー",
+                "荷物預かり",
+                "coin locker",
+                "locker",
+                "luggage storage",
+                "储物柜",
+                "置物柜",
+                "寄物柜",
+                "行李寄存",
+                "물품보관함",
+                "코인라커",
+                "라커",
+            ],
+            Self::Elevator => &["エレベーター", "昇降機", "elevator", "lift", "电梯", "升降机", "엘리베이터", "승강기"],
+            Self::Escalator => &["エスカレーター", "escalator", "扶梯", "电扶梯", "手扶梯", "에스컬레이터"],
+            Self::Stairs => &["階段", "stairs", "staircase", "楼梯", "阶梯", "계단"],
+            Self::Gate => &["改札", "改札口", "ticket gate", "fare gate", "gate", "检票口", "验票口", "闸机", "闸门", "개찰구"],
+            Self::Ticketing => &[
+                "きっぷうりば",
+                "切符売り場",
+                "券売機",
+                "窓口",
+                "ticket office",
+                "tickets",
+                "ticket machine",
+                "售票处",
+                "售票机",
+                "车票",
+                "매표소",
+                "승차권",
+                "티켓",
+            ],
+            Self::Information => &["案内所", "インフォメーション", "information", "info desk", "服务台", "询问处", "咨询处", "问讯处", "안내소", "안내데스크"],
+            Self::Atm => &["ATM", "銀行", "cash machine", "bank", "取款机", "提款机", "外币兑换", "은행", "현금인출기", "환전"],
+            Self::Bus => &["バス", "バスのりば", "バス停", "bus", "bus stop", "公交站", "公车站", "巴士站", "버스", "버스정류장"],
+            Self::Taxi => &["タクシー", "タクシーのりば", "taxi", "cab", "出租车", "计程车", "的士", "택시", "택시승강장"],
+            Self::FirstAid => &["救護室", "救護", "first aid", "medical", "医务室", "急救", "诊所", "의무실", "구호실"],
+            Self::Aed => &["AED", "除細動器", "defibrillator", "除颤器", "제세동기"],
+            Self::NursingRoom => {
+                &["授乳室", "ベビールーム", "おむつ替え", "nursing room", "baby room", "mothers room", "哺乳室", "育婴室", "母婴室", "수유실", "유아휴게실"]
+            }
+            Self::WaitingRoom => &["待合室", "waiting room", "lounge", "候车室", "休息室", "대합실"],
+            Self::Food => &["飲食", "レストラン", "カフェ", "食事", "restaurant", "cafe", "food", "餐厅", "餐饮", "咖啡厅", "음식점", "식당", "카페"],
+            Self::Shop => &["ショップ", "売店", "shop", "store", "商店", "便利店", "상점", "매점", "편의점"],
+            Self::Platform => &["ホーム", "のりば", "platform", "track", "月台", "站台", "승강장", "플랫폼"],
+            Self::Exit => &["出口", "出入口", "exit", "entrance", "출구", "출입구"],
+            Self::Walkway => &["通路", "連絡通路", "walkway", "passage", "通道", "통로"],
             Self::Room | Self::Other => &[],
         }
     }
@@ -217,10 +249,12 @@ impl PoiCategory {
 }
 
 /// Extra vocabulary for any POI that asserts wheelchair access.
-pub const WHEELCHAIR_SYNONYMS: &[&str] = &["バリアフリー", "車いす", "車椅子", "accessible", "wheelchair", "barrier free"];
+pub const WHEELCHAIR_SYNONYMS: &[&str] =
+    &["バリアフリー", "車いす", "車椅子", "accessible", "wheelchair", "barrier free", "无障碍", "轮椅", "무장애", "휠체어"];
 
 /// Extra vocabulary for wheelchair-accessible restrooms specifically.
-pub const ACCESSIBLE_RESTROOM_SYNONYMS: &[&str] = &["多目的トイレ", "多機能トイレ", "だれでもトイレ", "accessible restroom", "accessible toilet"];
+pub const ACCESSIBLE_RESTROOM_SYNONYMS: &[&str] =
+    &["多目的トイレ", "多機能トイレ", "だれでもトイレ", "accessible restroom", "accessible toilet", "无障碍厕所", "多功能厕所", "장애인화장실"];
 
 /// The 9 station quick-chips shown at the top of the station browse sheet, in
 /// canonical display order. Shells show only chips with `count > 0` in the
@@ -294,10 +328,28 @@ impl QuickChip {
     pub fn needles(self) -> &'static [&'static str] {
         match self {
             Self::Restroom | Self::Locker | Self::TicketOffice | Self::Atm => &[],
-            Self::ReservedSeat => &["reserved", "reservedseat", "指定席", "していせき"],
-            Self::SouvenirBento => &["souvenir", "gift", "bento", "lunchbox", "土産", "みやげ", "弁当", "べんとう", "駅弁", "えきべん", "銘菓", "めいか"],
-            Self::Convenience => &["convenience", "kiosk", "cvs", "こんびに", "売店", "ばいてん"],
-            Self::Cafe => &["cafe", "coffee", "espresso", "teahouse", "かふぇ", "こひ", "珈琲", "喫茶", "きっさ"],
+            Self::ReservedSeat => &["reserved", "reservedseat", "指定席", "していせき", "지정석"],
+            Self::SouvenirBento => &[
+                "souvenir",
+                "gift",
+                "bento",
+                "lunchbox",
+                "土产",
+                "みやげ",
+                "弁当",
+                "べんとう",
+                "站弁",
+                "えきべん",
+                "铭果",
+                "めいか",
+                "便当",
+                "伴手礼",
+                "纪念品",
+                "기념품",
+                "도시락",
+            ],
+            Self::Convenience => &["convenience", "kiosk", "cvs", "こんびに", "卖店", "ばいてん", "便利店", "超商", "편의점"],
+            Self::Cafe => &["cafe", "coffee", "espresso", "teahouse", "かふぇ", "こひ", "珈琲", "吃茶", "きっさ", "咖啡", "카페"],
             Self::Takeout => &[
                 "takeout",
                 "takeaway",
@@ -306,7 +358,7 @@ impl QuickChip {
                 "sandwich",
                 "onigiri",
                 "ていくあうと",
-                "持ち帰り",
+                "持ち归り",
                 "もちかえり",
                 "ぱんや",
                 "ぱん屋",
@@ -317,6 +369,10 @@ impl QuickChip {
                 "惣菜",
                 "そうざい",
                 "でり",
+                "面包",
+                "外卖",
+                "테이크아웃",
+                "베이커리",
             ],
         }
     }

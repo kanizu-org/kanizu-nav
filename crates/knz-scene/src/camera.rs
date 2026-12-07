@@ -423,6 +423,11 @@ pub struct Camera {
     /// Centre and half-extent of the station (explode factor 1), for the clip planes.
     scene_center: Vec3,
     scene_half: Vec3,
+    /// Look-ahead lead of a followed view, as a fraction of the free area's
+    /// height: the focus shows this far below the free area's centre, leaving
+    /// the sightline ahead (up the screen) open. Set by the nav camera
+    /// director ([`crate::nav_camera`]); `0` elsewhere.
+    lead: f32,
 }
 
 impl Camera {
@@ -446,6 +451,7 @@ impl Camera {
             max_span: 400.0,
             scene_center: Vec3::ZERO,
             scene_half: vec3(140.0, 20.0, 140.0),
+            lead: 0.0,
         }
     }
 
@@ -476,7 +482,47 @@ impl Camera {
     /// where the focus then shows; see [`Rig::shift_x`].
     fn centre_on_free_area(&mut self) {
         self.centred = true;
-        [self.goal.shift_x, self.goal.shift_y] = self.free_centre_offset();
+        let [x, y] = self.free_centre_offset();
+        let [_, y0, _, y1] = free_area(self.viewport, self.padding);
+        [self.goal.shift_x, self.goal.shift_y] = [x, y + self.lead * (y1 - y0)];
+    }
+
+    /// Shows a followed focus `fraction` of the free area's height below its
+    /// centre ([`Rig::shift_y`]), so a traveller looking up the screen sees
+    /// more of the way ahead. A view that is not centred keeps its shift
+    /// until it is framed or follows again. Clamped to `0..=0.3`.
+    pub fn set_follow_lead(&mut self, fraction: f32) {
+        let fraction = if fraction.is_finite() { fraction.clamp(0.0, 0.3) } else { 0.0 };
+        if fraction == self.lead {
+            return;
+        }
+        self.lead = fraction;
+        if self.centred {
+            self.centre_on_free_area();
+        }
+    }
+
+    /// The look-ahead lead in force; see [`set_follow_lead`](Self::set_follow_lead).
+    pub fn follow_lead(&self) -> f32 {
+        self.lead
+    }
+
+    /// The focus chases a moving subject ([`follow`](Self::follow)) and is
+    /// kept at the free area's centre: no gesture has taken the view over
+    /// since the last follow.
+    pub fn is_following(&self) -> bool {
+        self.centred && (self.chase[X] || self.chase[N])
+    }
+
+    /// The bearing chases a moving subject's heading (heading-up).
+    pub fn is_following_bearing(&self) -> bool {
+        self.chase[AZIMUTH]
+    }
+
+    /// Stops chasing a heading: the bearing eases to its last goal and stays
+    /// there (north-up or fixed-bearing follow).
+    pub fn release_bearing(&mut self) {
+        self.release(AZIMUTH);
     }
 
     /// Size in logical points.
@@ -678,6 +724,8 @@ impl Camera {
         if points.is_empty() {
             return;
         }
+        // A framed view is not a followed one: no look-ahead lead shifts the framing off the free area's centre.
+        self.lead = 0.0;
         self.centre_on_free_area();
         let (az, tilt) = (self.goal.azimuth, self.goal.tilt);
         let (sin_a, cos_a) = az.sin_cos();
