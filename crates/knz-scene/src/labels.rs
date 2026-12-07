@@ -36,7 +36,9 @@ use knz_core::package::poi::PoiIdx;
 use knz_core::search::category::PoiCategory;
 
 use crate::camera::CameraSnapshot;
-use crate::math::{Aabb, Vec3};
+use crate::label_text::estimate_box_width_pt;
+use crate::math::{vec3, Aabb, Vec3};
+use crate::route::RoutePath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LabelKind {
@@ -111,8 +113,8 @@ impl Default for LabelOptions {
     fn default() -> Self {
         Self {
             box_pt: [112.0, 26.0],
-            tier1_max_mpp: 0.45,
-            tier2_max_mpp: 0.2,
+            tier1_max_mpp: 0.60,
+            tier2_max_mpp: 0.24,
             lift_m: 1.2,
             pinned: None,
             marker_box_pt: [64.0, 36.0],
@@ -736,17 +738,18 @@ pub struct Occluder<'a> {
 /// floor, and a kerb or a platform edge beside it, never do.
 const OCCLUDER_CLEARANCE_M: f32 = 0.05;
 
-/// True when the straight line from `anchor` to the viewer passes through a solid cell of a slab above it.
-fn is_occluded(anchor: Vec3, viewer: Vec3, occluders: &[Occluder<'_>]) -> bool {
+/// Zero-allocation slab occlusion test backed by `(floor_idx, slab_y)` in [`LabelScratch`].
+fn is_occluded_indexed<'a>(anchor: Vec3, viewer: Vec3, occluders: &[(usize, f32)], mask_of: &impl Fn(usize) -> Option<&'a SlabMask>) -> bool {
     let sight = viewer - anchor;
-    occluders.iter().any(|slab| {
-        let rise = slab.y - anchor.y;
+    occluders.iter().any(|&(floor, slab_y)| {
+        let rise = slab_y - anchor.y;
         // Only slabs between the two: above the anchor, below the viewer.
         if rise <= OCCLUDER_CLEARANCE_M || sight.y <= rise {
             return false;
         }
+        let Some(mask) = mask_of(floor) else { return false };
         let t = rise / sight.y;
-        slab.mask.covers(anchor.x + sight.x * t, anchor.z + sight.z * t)
+        mask.covers(anchor.x + sight.x * t, anchor.z + sight.z * t)
     })
 }
 
@@ -790,8 +793,8 @@ impl Grid {
         (a, b)
     }
 
-    /// Inserts `rect` (`[x0, y0, x1, y1]`) unless it overlaps an accepted box.
-    fn try_insert(&mut self, rect: [f32; 4]) -> bool {
+    /// True when `rect` (`[x0, y0, x1, y1]`) does not overlap any accepted box.
+    fn can_insert(&self, rect: [f32; 4]) -> bool {
         let t = TOUCH_PT;
         let (c0, c1) = self.span(rect[0], rect[2], self.cols);
         let (r0, r1) = self.span(rect[1], rect[3], self.rows);
@@ -802,14 +805,104 @@ impl Grid {
                 }
             }
         }
+        true
+    }
+
+    /// Inserts `rect` (`[x0, y0, x1, y1]`) unconditionally into the grid.
+    fn insert(&mut self, rect: [f32; 4]) {
+        let (c0, c1) = self.span(rect[0], rect[2], self.cols);
+        let (r0, r1) = self.span(rect[1], rect[3], self.rows);
         for r in r0..=r1 {
             for c in c0..=c1 {
                 self.cells[r * self.cols + c].push(rect);
             }
         }
+    }
+
+    /// Inserts `rect` (`[x0, y0, x1, y1]`) unless it overlaps an accepted box.
+    fn try_insert(&mut self, rect: [f32; 4]) -> bool {
+        if !self.can_insert(rect) {
+            return false;
+        }
+        self.insert(rect);
         true
     }
 }
+
+/// 4 sticky placement sides around a POI anchor (packed into `KnzLabelAnchor::tier` bits 6-7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum LabelSide {
+    #[default]
+    Right = 0,
+    Left = 1,
+    Top = 2,
+    Bottom = 3,
+}
+
+impl LabelSide {
+    const ALL: [Self; 4] = [Self::Right, Self::Left, Self::Top, Self::Bottom];
+}
+
+/// Per-source stateful tracking across frames (zero per-frame heap allocation once sized).
+#[derive(Debug, Clone, Copy)]
+struct LabelState {
+    /// Last emitted active degradation level (`None` = hidden / not currently shown).
+    shown_degrade: Option<DegradeLevel>,
+    /// Last emitted sticky placement side.
+    side: LabelSide,
+    /// Accumulated dwell time (ms) that a strictly better target has been eligible and clear.
+    upgrade_dwell_ms: f32,
+    /// Candidate degradation level currently dwelling for promotion.
+    dwell_target: Option<DegradeLevel>,
+    /// Remaining fade-out timer (ms) while `leaving` is emitted.
+    leaving_ms: f32,
+    /// Post-change anti-bounce cooldown (ms): prevents A→B→A flicker within 500 ms.
+    cooldown_ms: f32,
+    /// Last known screen anchor and style for smooth leaving fade-out.
+    last_x: f32,
+    last_y: f32,
+    last_depth: f32,
+    last_degrade: DegradeLevel,
+    last_side: LabelSide,
+    /// Last frame sequence in which this source was emitted as active.
+    active_gen: u64,
+}
+
+impl Default for LabelState {
+    fn default() -> Self {
+        Self {
+            shown_degrade: None,
+            side: LabelSide::Right,
+            upgrade_dwell_ms: 0.0,
+            dwell_target: None,
+            leaving_ms: 0.0,
+            cooldown_ms: 0.0,
+            last_x: 0.0,
+            last_y: 0.0,
+            last_depth: 1.0,
+            last_degrade: DegradeLevel::Full,
+            last_side: LabelSide::Right,
+            active_gen: 0,
+        }
+    }
+}
+
+/// Fade-out duration for `leaving: true` labels, in milliseconds (matches shell `LabelFader` 150 ms).
+const LEAVING_FADE_MS: f32 = 150.0;
+/// Minimum cooldown after a downgrade or exit before a label may promote again, preventing `< 500 ms` A→B→A bounces.
+const ANTI_BOUNCE_COOLDOWN_MS: f32 = 550.0;
+/// Ahead window along the active route kept clear of non-pinned POI labels during Trip mode, in metres.
+const ROUTE_KEEP_CLEAR_AHEAD_M: f32 = 60.0;
+/// Screen-space clearance around the route ribbon centreline, in logical points.
+const ROUTE_KEEP_CLEAR_PT: f32 = 16.0;
+/// Camera speed thresholds above which non-pinned POI promotions freeze (pan pt/s, rot/tilt rad/s, log-zoom /s).
+const MOTION_FREEZE_PAN_PT_S: f32 = 60.0;
+const MOTION_FREEZE_ROT_RAD_S: f32 = 0.15;
+const MOTION_FREEZE_ZOOM_S: f32 = 0.20;
+/// Brief settle tail (ms) after rapid camera motion stops (>= ANTI_BOUNCE_COOLDOWN_MS so all
+/// priorities resume dwelling in unison without lower-priority labels sneaking in ahead of higher-priority ones).
+const MOTION_SETTLE_TAIL_MS: f32 = 560.0;
 
 /// Buffers the label pass reuses from frame to frame.
 #[derive(Debug, Clone, Default)]
@@ -829,6 +922,14 @@ pub struct LabelScratch {
     /// The last frame's bearing, tilt, span, lens, focus height and size: a
     /// frame that keeps them all only slides the view.
     last_view: Option<[f32; 7]>,
+    /// Previous frame's `(target_x, target_y, target_z, azimuth, tilt, span)` for motion-freeze detection.
+    last_motion_cam: Option<([f32; 3], f32, f32, f32)>,
+    /// Remaining motion-settle tail (ms) after rapid camera motion ends.
+    motion_tail_ms: f32,
+    /// Last scene clock timestamp (seconds) seen by this scratch, for exact `dt_ms`.
+    last_clock_s: Option<f64>,
+    /// Monotonic pass counter; `0` means no pass has initialized per-label state yet.
+    frame_gen: u64,
     sides: Sides,
     /// The sources of the POI labels this frame keeps under the chrome,
     /// ascending, and the last frame's.
@@ -844,6 +945,21 @@ pub struct LabelScratch {
     /// Host markers occupy `0..result_pins_start`; result-set pins occupy `result_pins_start..`.
     markers: Vec<VisibleMarker>,
     result_pins_start: usize,
+    /// Reusable occluder list `(floor_idx, exploded_slab_y)` eliminating per-frame `Vec<Occluder>` allocs.
+    occluders: Vec<(usize, f32)>,
+    /// Reusable screen-space segments `[x0, y0, x1, y1]` for the 60 m ahead route keep-clear corridor.
+    route_segs: Vec<[f32; 4]>,
+    /// Per-source hysteresis, 180 ms dwell, sticky side, and leaving state (indexed by source).
+    states: Vec<LabelState>,
+    /// Sources currently active in the previous frame, used to detect newly leaving labels in O(active).
+    prev_active: Vec<usize>,
+    /// Sources currently emitting `leaving: true` fade-outs.
+    leaving_sources: Vec<usize>,
+    /// Scratch swap buffer for `leaving_sources`.
+    next_leaving: Vec<usize>,
+    /// True when at least one eligible label is still dwelling, cooling down, or motion-frozen
+    /// so the host display link keeps ticking until labels settle.
+    pending_promotion: bool,
 }
 
 impl LabelScratch {
@@ -861,6 +977,24 @@ impl LabelScratch {
     pub fn visible_result_pins(&self) -> &[VisibleMarker] {
         &self.markers[self.result_pins_start()..]
     }
+
+    /// True while labels still have active `leaving` fades or pending dwell/motion-settle promotions.
+    pub fn is_settling(&self) -> bool {
+        !self.leaving_sources.is_empty() || self.pending_promotion
+    }
+
+    /// Resets stateful hysteresis / dwell / leaving memory (e.g. after a station switch).
+    pub fn reset_state(&mut self) {
+        self.frame_gen = 0;
+        self.last_clock_s = None;
+        self.last_motion_cam = None;
+        self.motion_tail_ms = 0.0;
+        self.pending_promotion = false;
+        self.states.clear();
+        self.prev_active.clear();
+        self.leaving_sources.clear();
+        self.next_leaving.clear();
+    }
 }
 
 /// 4-level label degradation cascade.
@@ -871,6 +1005,28 @@ pub enum DegradeLevel {
     Name = 1,
     Icon = 2,
     Dot = 3,
+}
+
+impl DegradeLevel {
+    const ALL: [Self; 4] = [Self::Full, Self::Name, Self::Icon, Self::Dot];
+
+    fn downgrade_one(self) -> Option<Self> {
+        match self {
+            Self::Full => Some(Self::Name),
+            Self::Name => Some(Self::Icon),
+            Self::Icon => Some(Self::Dot),
+            Self::Dot => None,
+        }
+    }
+
+    fn upgrade_one(self) -> Option<Self> {
+        match self {
+            Self::Full => None,
+            Self::Name => Some(Self::Full),
+            Self::Icon => Some(Self::Name),
+            Self::Dot => Some(Self::Icon),
+        }
+    }
 }
 
 /// A label that survived decluttering this frame.
@@ -887,32 +1043,260 @@ pub struct VisibleLabel {
     pub tier: u8,
     /// 4-level degradation for this label.
     pub degrade: DegradeLevel,
+    /// Sticky placement side (`Right`, `Left`, `Top`, `Bottom`).
+    pub side: LabelSide,
+    /// Smooth fade-out state when leaving the viewport, zoom band, or collision slot.
+    pub leaving: bool,
 }
 
-/// Computes the degradation level for the current zoom.
-fn degrade_for_zoom(camera: &CameraSnapshot, options: &LabelOptions) -> DegradeLevel {
-    let mpp = camera.metres_per_point();
+/// Computes the per-label collision box size `[width_pt, height_pt]` for a
+/// degradation level, using measured CJK/Latin `em_cells` from [`crate::label_text`].
+pub fn box_for_degrade(em_cells: f32, degrade: DegradeLevel, base_box: [f32; 2], is_floor: bool) -> [f32; 2] {
+    if is_floor {
+        return base_box;
+    }
+    match degrade {
+        DegradeLevel::Full => [estimate_box_width_pt(em_cells, true, base_box[0]), base_box[1]],
+        DegradeLevel::Name => {
+            let w = estimate_box_width_pt(em_cells, false, base_box[0]);
+            let h = (base_box[1] * 0.85).min(22.0).min(base_box[1]);
+            [w, h]
+        }
+        DegradeLevel::Icon => [28.0_f32.min(base_box[0]), 26.0_f32.min(base_box[1])],
+        DegradeLevel::Dot => [12.0_f32.min(base_box[0]), 12.0_f32.min(base_box[1])],
+    }
+}
+
+/// Computes the screen-space collision rectangle `[x0, y0, x1, y1]` for a label
+/// anchored at `(x, y)` with `box_pt = [w, h]` placed on `side`.
+/// Every side rect always covers the anchor core so no anchor pin sits under another label.
+pub fn side_rect(x: f32, y: f32, [w, h]: [f32; 2], side: LabelSide, is_floor: bool) -> [f32; 4] {
+    if is_floor || w <= 28.0 {
+        return [x - w * 0.5, y - h * 0.5, x + w * 0.5, y + h * 0.5];
+    }
+    let pad = (w * 0.5).min(16.0);
+    let vpad = (h * 0.5).min(6.0);
+    match side {
+        LabelSide::Right => [x - pad, y - h * 0.5, x - pad + w, y + h * 0.5],
+        LabelSide::Left => [x + pad - w, y - h * 0.5, x + pad, y + h * 0.5],
+        LabelSide::Top => [x - w * 0.5, y + vpad - h, x + w * 0.5, y + vpad],
+        LabelSide::Bottom => [x - w * 0.5, y - vpad, x + w * 0.5, y - vpad + h],
+    }
+}
+
+/// Computes the degradation level for the current zoom with `±options.degrade_hysteresis`
+/// deadband around `options.degrade_bands_mpp` (`[0.60, 0.24, 0.10]` m/pt).
+fn zoom_target_degrade(mpp: f32, prev: Option<DegradeLevel>, options: &LabelOptions) -> DegradeLevel {
     let [b0, b1, b2] = options.degrade_bands_mpp;
-    if mpp > b0 {
-        DegradeLevel::Dot
-    } else if mpp > b1 {
-        DegradeLevel::Icon
-    } else if mpp > b2 {
-        DegradeLevel::Name
+    let Some(mut cur) = prev else {
+        return if mpp > b0 {
+            DegradeLevel::Dot
+        } else if mpp > b1 {
+            DegradeLevel::Icon
+        } else if mpp > b2 {
+            DegradeLevel::Name
+        } else {
+            DegradeLevel::Full
+        };
+    };
+    let h = options.degrade_hysteresis.clamp(0.0, 0.45);
+    let up = 1.0 + h;
+    let down = 1.0 - h;
+    // Downgrade immediately once past the upper deadband edge.
+    while let Some(next) = cur.downgrade_one() {
+        let limit = match cur {
+            DegradeLevel::Full => b2 * up,
+            DegradeLevel::Name => b1 * up,
+            DegradeLevel::Icon => b0 * up,
+            DegradeLevel::Dot => f32::INFINITY,
+        };
+        if mpp > limit {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    // Request upgrade once below the lower deadband edge.
+    while let Some(next) = cur.upgrade_one() {
+        let limit = match cur {
+            DegradeLevel::Dot => b0 * down,
+            DegradeLevel::Icon => b1 * down,
+            DegradeLevel::Name => b2 * down,
+            DegradeLevel::Full => 0.0,
+        };
+        if mpp < limit {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Tier eligibility with zoom-band hysteresis so tier-2 labels degrade through
+/// `Icon` (`0.24 m/pt`) and tier-1 through `Dot` (`0.60 m/pt`) instead of being
+/// hard-culled early or flickering at band boundaries.
+fn tier_allowed(tier: u8, mpp: f32, prev_shown: bool, options: &LabelOptions) -> bool {
+    if tier == 0 {
+        return true;
+    }
+    let h = options.degrade_hysteresis.clamp(0.0, 0.45);
+    let limit = if tier == 1 { options.tier1_max_mpp } else { options.tier2_max_mpp };
+    if prev_shown {
+        mpp <= limit * (1.0 + h)
     } else {
-        DegradeLevel::Full
+        mpp <= limit
     }
 }
 
-fn max_tier(camera: &CameraSnapshot, options: &LabelOptions) -> u8 {
-    let mpp = camera.metres_per_point();
-    if mpp <= options.tier2_max_mpp {
-        2
-    } else if mpp <= options.tier1_max_mpp {
-        1
-    } else {
-        0
+/// Shortest signed angular difference `a - b` in `[-pi, pi]`.
+fn angle_diff(a: f32, b: f32) -> f32 {
+    let mut d = (a - b) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    } else if d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
     }
+    d
+}
+
+/// True when segment `(ax, ay) -> (bx, by)` intersects the axis-aligned box `[x0, y0, x1, y1]`.
+fn segment_intersects_rect(seg: [f32; 4], rect: [f32; 4]) -> bool {
+    let [ax, ay, bx, by] = seg;
+    let [x0, y0, x1, y1] = rect;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    for (p, d, lo, hi) in [(ax, dx, x0, x1), (ay, dy, y0, y1)] {
+        if d.abs() < 1e-6 {
+            if p < lo || p > hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (lo - p) * inv;
+            let mut t2 = (hi - p) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// True when `rect` encroaches within [`ROUTE_KEEP_CLEAR_PT`] of any projected segment
+/// in the 60 m ahead route-ribbon corridor.
+fn rect_near_route(rect: [f32; 4], route_segs: &[[f32; 4]]) -> bool {
+    if route_segs.is_empty() {
+        return false;
+    }
+    let inflated = [rect[0] - ROUTE_KEEP_CLEAR_PT, rect[1] - ROUTE_KEEP_CLEAR_PT, rect[2] + ROUTE_KEEP_CLEAR_PT, rect[3] + ROUTE_KEEP_CLEAR_PT];
+    route_segs.iter().any(|&seg| segment_intersects_rect(seg, inflated))
+}
+
+/// Collects screen-space segments of the active route in `[progress_m, progress_m + 60 m]`
+/// into `out` with zero steady-state allocations.
+fn collect_route_keep_clear(
+    route: Option<&RoutePath>,
+    progress_m: f32,
+    explode: f32,
+    camera: &CameraSnapshot,
+    floor_y_shown: &impl Fn(f32) -> bool,
+    out: &mut Vec<[f32; 4]>,
+) {
+    out.clear();
+    let Some(route) = route else { return };
+    if !progress_m.is_finite() || progress_m < 0.0 || route.points.len() < 2 {
+        return;
+    }
+    let start_m = progress_m;
+    let end_m = progress_m + ROUTE_KEEP_CLEAR_AHEAD_M;
+    for pair in route.points.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if b.dist_m < start_m {
+            continue;
+        }
+        if a.dist_m > end_m {
+            break;
+        }
+        if !floor_y_shown(b.hop_floor_y[0]) && !floor_y_shown(b.hop_floor_y[1]) {
+            continue;
+        }
+        let seg_len = (b.dist_m - a.dist_m).max(1e-5);
+        let t0 = ((start_m - a.dist_m) / seg_len).clamp(0.0, 1.0);
+        let t1 = ((end_m - a.dist_m) / seg_len).clamp(0.0, 1.0);
+        if t1 <= t0 {
+            continue;
+        }
+        let lerp_pt = |t: f32| {
+            let e = a.enu[0] + (b.enu[0] - a.enu[0]) * t;
+            let n = a.enu[1] + (b.enu[1] - a.enu[1]) * t;
+            let u = a.enu[2] + (b.enu[2] - a.enu[2]) * t;
+            vec3(e, u * explode, -n)
+        };
+        let p0 = camera.project(lerp_pt(t0));
+        let p1 = camera.project(lerp_pt(t1));
+        if p0.in_depth_range && p1.in_depth_range && p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite() {
+            out.push([p0.x, p0.y, p1.x, p1.y]);
+        }
+    }
+}
+
+/// Tries to find the highest-detail `(DegradeLevel, LabelSide, rect)` starting at
+/// `start_level` (down to `Dot`) that fits in `grid` and stays clear of `route_segs`.
+/// For text levels (`Full`/`Name`), tries `preferred_side` first, then alternate sides,
+/// before downgrading to a smaller cascade level.
+#[allow(clippy::too_many_arguments)]
+fn find_best_placement(
+    x: f32,
+    y: f32,
+    em_cells: f32,
+    start_level: DegradeLevel,
+    preferred_side: LabelSide,
+    is_floor: bool,
+    is_pinned: bool,
+    options: &LabelOptions,
+    grid: &Grid,
+    route_segs: &[[f32; 4]],
+) -> Option<(DegradeLevel, LabelSide, [f32; 4])> {
+    if is_floor {
+        let rect = side_rect(x, y, options.box_pt, LabelSide::Right, true);
+        return grid.can_insert(rect).then_some((DegradeLevel::Full, LabelSide::Right, rect));
+    }
+    let check_route = !is_pinned && !route_segs.is_empty();
+    for level in DegradeLevel::ALL {
+        if level < start_level {
+            continue;
+        }
+        let b = box_for_degrade(em_cells, level, options.box_pt, false);
+        if matches!(level, DegradeLevel::Icon | DegradeLevel::Dot) {
+            let rect = side_rect(x, y, b, LabelSide::Right, false);
+            if grid.can_insert(rect) && (!check_route || !rect_near_route(rect, route_segs)) {
+                return Some((level, LabelSide::Right, rect));
+            }
+        } else {
+            // Try sticky/preferred side first, then the remaining 3 sides before downgrading.
+            let sides = [
+                preferred_side,
+                LabelSide::ALL[(preferred_side as usize + 1) % 4],
+                LabelSide::ALL[(preferred_side as usize + 2) % 4],
+                LabelSide::ALL[(preferred_side as usize + 3) % 4],
+            ];
+            for side in sides {
+                let rect = side_rect(x, y, b, side, false);
+                if grid.can_insert(rect) && (!check_route || !rect_near_route(rect, route_segs)) {
+                    return Some((level, side, rect));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Where one source lands, when its floor is on show.
@@ -934,14 +1318,16 @@ struct Placed {
 const CHROME_HYSTERESIS_PT: f32 = 4.0;
 
 #[allow(clippy::too_many_arguments)]
-fn place(
+fn place<'a>(
     source: &LabelSource,
     camera: &CameraSnapshot,
     floor_state: &impl Fn(usize) -> Option<f32>,
     floor_hull: &impl Fn(usize) -> Option<SlabHull>,
-    occluders: &[Occluder<'_>],
+    occluders: &[(usize, f32)],
+    slab_mask: &impl Fn(usize) -> Option<&'a SlabMask>,
     options: &LabelOptions,
-    max_tier: u8,
+    mpp: f32,
+    prev_shown: bool,
     wanted: &impl Fn(&LabelSource) -> bool,
     was_under_chrome: bool,
 ) -> Option<Placed> {
@@ -972,7 +1358,8 @@ fn place(
     placed.under_chrome = matches!(source.kind, LabelKind::Poi(_))
         && options.pinned != Some(source.kind)
         && ((top > 0.0 && py - half < top + slack) || (bottom < h && py + half > bottom - slack));
-    let tier_ok = source.tier <= max_tier || options.nav_pinned.rank(source.kind).is_some();
+    let pinned = options.pinned == Some(source.kind) || options.nav_pinned.rank(source.kind).is_some();
+    let tier_ok = pinned || matches!(source.kind, LabelKind::Floor(_)) || tier_allowed(source.tier, mpp, prev_shown, options);
     let in_bounds = hull_used || (px >= x0 && px <= x1 && py >= y0 && py <= y1);
     if wanted(source) && tier_ok && in_depth_range && in_bounds {
         // A floor tag names its storey from the slab's perimeter and stays up while the
@@ -980,7 +1367,7 @@ fn place(
         // The viewer's end of the sight line is the anchor's point on the near plane,
         // which holds for the plan's parallel rays as for a perspective.
         let hideable = matches!(source.kind, LabelKind::Poi(_)) && !occluders.is_empty();
-        placed.occluded = hideable && is_occluded(world, camera.screen_ray(px, py).origin, occluders);
+        placed.occluded = hideable && is_occluded_indexed(world, camera.screen_ray(px, py).origin, occluders, slab_mask);
         placed.candidate = !placed.occluded;
     }
     Some(placed)
@@ -1012,11 +1399,12 @@ fn rect_under_a_control(rect: [f32; 4], camera: &CameraSnapshot) -> bool {
 /// above, and clear of the markers placed before it, is on show and keeps
 /// its box from the labels. One that is not reserves nothing.
 #[allow(clippy::too_many_arguments)]
-fn claim_markers(
+fn claim_markers<'a>(
     markers: &[Marker],
     camera: &CameraSnapshot,
     floor_state: &impl Fn(usize) -> Option<f32>,
-    occluders: &[Occluder<'_>],
+    occluders: &[(usize, f32)],
+    slab_mask: &impl Fn(usize) -> Option<&'a SlabMask>,
     options: &LabelOptions,
     grid: &mut Grid,
     order: &mut Vec<usize>,
@@ -1039,7 +1427,7 @@ fn claim_markers(
         if !on_screen || rect_under_a_control(rect, camera) {
             continue;
         }
-        if !occluders.is_empty() && is_occluded(world, camera.screen_ray(p.x, p.y).origin, occluders) {
+        if !occluders.is_empty() && is_occluded_indexed(world, camera.screen_ray(p.x, p.y).origin, occluders, slab_mask) {
             continue;
         }
         if grid.try_insert(rect) {
@@ -1055,12 +1443,13 @@ fn claim_markers(
 /// stays visible when opening Place Detail. Returns the selected pin's catalog
 /// index when it was placed.
 #[allow(clippy::too_many_arguments)]
-fn claim_result_pins(
+fn claim_result_pins<'a>(
     result_set: &ResultSet,
     sources: &[LabelSource],
     camera: &CameraSnapshot,
     floor_state: &impl Fn(usize) -> Option<f32>,
-    occluders: &[Occluder<'_>],
+    occluders: &[(usize, f32)],
+    slab_mask: &impl Fn(usize) -> Option<&'a SlabMask>,
     options: &LabelOptions,
     grid: &mut Grid,
     out: &mut Vec<VisibleMarker>,
@@ -1084,7 +1473,7 @@ fn claim_result_pins(
         if !in_view || !clear_of_ui {
             return false;
         }
-        if !occluders.is_empty() && is_occluded(world, camera.screen_ray(p.x, p.y).origin, occluders) {
+        if !occluders.is_empty() && is_occluded_indexed(world, camera.screen_ray(p.x, p.y).origin, occluders, slab_mask) {
             return false;
         }
         if is_pinned {
@@ -1290,7 +1679,7 @@ pub fn project_labels(
     occluders: &[Occluder<'_>],
     options: &LabelOptions,
 ) -> Vec<LabelAnchor> {
-    project_labels_where(sources, camera, floor_state, |_| None, 0, occluders, options, |_| true)
+    project_labels_where(sources, &[], camera, floor_state, |_| None, 0, occluders, options, |_| true)
 }
 
 /// [`project_labels`] over the sources `wanted` accepts. A source it turns
@@ -1299,6 +1688,7 @@ pub fn project_labels(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_labels_where(
     sources: &[LabelSource],
+    em_widths: &[f32],
     camera: &CameraSnapshot,
     floor_state: impl Fn(usize) -> Option<f32>,
     floor_hull: impl Fn(usize) -> Option<SlabHull>,
@@ -1307,12 +1697,14 @@ pub(crate) fn project_labels_where(
     options: &LabelOptions,
     wanted: impl Fn(&LabelSource) -> bool,
 ) -> Vec<LabelAnchor> {
-    let max_tier = max_tier(camera, options);
+    let mpp = camera.metres_per_point();
+    let occ_idx: Vec<(usize, f32)> = occluders.iter().enumerate().map(|(i, o)| (i, o.y)).collect();
+    let slab_mask = |idx: usize| occluders.get(idx).map(|o| o.mask);
     let mut anchors: Vec<LabelAnchor> = Vec::with_capacity(sources.len());
     let (mut candidates, mut under_chrome) = (Vec::new(), Vec::new());
     for (i, source) in sources.iter().enumerate() {
         let mut anchor = LabelAnchor { kind: source.kind, x: 0.0, y: 0.0, depth: 1.0, tier: source.tier, visible: false, occluded: false };
-        if let Some(placed) = place(source, camera, &floor_state, &floor_hull, occluders, options, max_tier, &wanted, false) {
+        if let Some(placed) = place(source, camera, &floor_state, &floor_hull, &occ_idx, &slab_mask, options, mpp, false, &wanted, false) {
             (anchor.x, anchor.y, anchor.depth, anchor.occluded) = (placed.x, placed.y, placed.depth, placed.occluded);
             if placed.candidate {
                 candidates.push((i, placed.x, placed.y, placed.depth));
@@ -1335,12 +1727,17 @@ pub(crate) fn project_labels_where(
     candidates.sort_by(|a, b| claim_order(sources, options, a.0, b.0));
     let mut grid = Grid::default();
     grid.reset(camera.viewport, options.box_pt);
-    let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
+    let zoom_degrade = zoom_target_degrade(mpp, None, options);
     for (i, x, y, _) in candidates {
-        // Under a floating control, a POI label or a floor tag keeps its room, as under the chrome, but is not drawn.
-        let rect = [x - hw, y - hh, x + hw, y + hh];
+        let is_floor = matches!(sources[i].kind, LabelKind::Floor(_));
+        let is_pinned = options.pinned == Some(sources[i].kind) || options.nav_pinned.rank(sources[i].kind).is_some();
+        let em = em_widths.get(i).copied().unwrap_or(0.0);
+        let start_level = if is_floor || is_pinned { DegradeLevel::Full } else { zoom_degrade };
         let covered = options.pinned != Some(sources[i].kind) && under_a_control(x, y, options.box_pt[1], camera, 0.0);
-        anchors[i].visible = grid.try_insert(rect) && under_chrome.binary_search(&i).is_err() && !covered;
+        if let Some((_, _, rect)) = find_best_placement(x, y, em, start_level, LabelSide::Right, is_floor, is_pinned, options, &grid, &[]) {
+            grid.insert(rect);
+            anchors[i].visible = under_chrome.binary_search(&i).is_err() && !covered;
+        }
     }
     anchors
 }
@@ -1372,19 +1769,50 @@ pub(crate) fn project_visible_labels_where(
     scratch: &mut LabelScratch,
     out: &mut Vec<VisibleLabel>,
 ) {
-    project_visible_labels_with_hulls(sources, markers, result_set, camera, floor_state, |_| None, 0, occluders, options, wanted, spreading, scratch, out);
+    let occ_count = occluders.len();
+    project_visible_labels_with_hulls(
+        sources,
+        &[],
+        markers,
+        result_set,
+        camera,
+        floor_state,
+        |_| None,
+        0,
+        occ_count,
+        |i| occluders.get(i).map(|o| o.y),
+        |i| occluders.get(i).map(|o| o.mask),
+        None,
+        -1.0,
+        1.0,
+        |_| true,
+        None,
+        options,
+        wanted,
+        spreading,
+        scratch,
+        out,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn project_visible_labels_with_hulls(
+pub(crate) fn project_visible_labels_with_hulls<'a>(
     sources: &[LabelSource],
+    em_widths: &[f32],
     markers: &[Marker],
     result_set: &ResultSet,
     camera: &CameraSnapshot,
     floor_state: impl Fn(usize) -> Option<f32>,
     floor_hull: impl Fn(usize) -> Option<SlabHull>,
     active_floor: usize,
-    occluders: &[Occluder<'_>],
+    occluder_count: usize,
+    occluder_y: impl Fn(usize) -> Option<f32>,
+    slab_mask: impl Fn(usize) -> Option<&'a SlabMask>,
+    route: Option<&RoutePath>,
+    route_progress_m: f32,
+    explode: f32,
+    floor_y_shown: impl Fn(f32) -> bool,
+    clock_s: Option<f64>,
     options: &LabelOptions,
     wanted: impl Fn(&LabelSource) -> bool,
     spreading: bool,
@@ -1392,7 +1820,7 @@ pub(crate) fn project_visible_labels_with_hulls(
     out: &mut Vec<VisibleLabel>,
 ) {
     out.clear();
-    let max_tier = max_tier(camera, options);
+    let mpp = camera.metres_per_point();
     let LabelScratch {
         candidates,
         tags,
@@ -1401,6 +1829,10 @@ pub(crate) fn project_visible_labels_with_hulls(
         last_tags,
         was_held,
         last_view,
+        last_motion_cam,
+        motion_tail_ms,
+        last_clock_s,
+        frame_gen,
         sides,
         under_chrome,
         was_under_chrome,
@@ -1409,7 +1841,83 @@ pub(crate) fn project_visible_labels_with_hulls(
         marker_order,
         markers: visible_markers,
         result_pins_start,
+        occluders,
+        route_segs,
+        states,
+        prev_active,
+        leaving_sources,
+        next_leaving,
+        pending_promotion,
     } = scratch;
+
+    *pending_promotion = false;
+
+    // Frame delta in milliseconds from monotonic scene clock (0.0 on single-frame / unticked passes).
+    let dt_ms = match (clock_s, *last_clock_s) {
+        (Some(now), Some(prev)) if now > prev => ((now - prev) * 1000.0).clamp(0.0, 100.0) as f32,
+        _ => 0.0,
+    };
+    if let Some(now) = clock_s {
+        *last_clock_s = Some(now);
+    }
+
+    // Detect rapid camera pan / rotation / tilt / zoom to freeze non-pinned POI promotions.
+    let rig = &camera.rig;
+    let viewport_resized = last_view.is_some_and(|v| v[5] != camera.viewport[0] || v[6] != camera.viewport[1]);
+    let cur_cam = ([camera.target.x, camera.target.y, camera.target.z], rig.azimuth, rig.tilt, rig.span);
+    let rapid_motion = if dt_ms > 0.0 && !viewport_resized {
+        if let Some((pt, paz, ptilt, pspan)) = *last_motion_cam {
+            let dt_s = (dt_ms * 0.001).max(1e-4);
+            let pan_m = (cur_cam.0[0] - pt[0]).hypot(cur_cam.0[2] - pt[2]);
+            let pan_pt_s = (pan_m / mpp.max(1e-4)) / dt_s;
+            let d_az = angle_diff(cur_cam.1, paz).abs() / dt_s;
+            let d_tilt = (cur_cam.2 - ptilt).abs() / dt_s;
+            let d_zoom = (cur_cam.3.max(1e-3) / pspan.max(1e-3)).ln().abs() / dt_s;
+            pan_pt_s > MOTION_FREEZE_PAN_PT_S || d_az > MOTION_FREEZE_ROT_RAD_S || d_tilt > MOTION_FREEZE_ROT_RAD_S || d_zoom > MOTION_FREEZE_ZOOM_S
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if viewport_resized {
+        *motion_tail_ms = 0.0;
+    } else if rapid_motion {
+        *motion_tail_ms = MOTION_SETTLE_TAIL_MS;
+    } else if dt_ms > 0.0 && *motion_tail_ms > 0.0 {
+        *motion_tail_ms = (*motion_tail_ms - dt_ms).max(0.0);
+    }
+    let motion_frozen = rapid_motion || *motion_tail_ms > 0.0;
+    *last_motion_cam = Some(cur_cam);
+
+    // Populate reusable occluder list (zero per-frame heap allocation).
+    occluders.clear();
+    for f in 0..occluder_count {
+        if let Some(y) = occluder_y(f) {
+            occluders.push((f, y));
+        }
+    }
+
+    // Collect 60 m ahead route-ribbon keep-clear corridor in Trip mode (zero steady-state alloc).
+    collect_route_keep_clear(route, route_progress_m, explode, camera, &floor_y_shown, route_segs);
+
+    // Ensure per-source state buffer matches `sources.len()` without per-frame allocation.
+    let initialized = *frame_gen > 0 && states.len() == sources.len();
+    if states.len() != sources.len() {
+        states.clear();
+        states.resize(sources.len(), LabelState::default());
+        prev_active.clear();
+        leaving_sources.clear();
+    } else if dt_ms > 0.0 {
+        for st in states.iter_mut() {
+            if st.cooldown_ms > 0.0 {
+                st.cooldown_ms = (st.cooldown_ms - dt_ms).max(0.0);
+            }
+        }
+    }
+    *frame_gen = frame_gen.wrapping_add(1).max(1);
+    let this_gen = *frame_gen;
+
     candidates.clear();
     std::mem::swap(under_chrome, was_under_chrome);
     under_chrome.clear();
@@ -1428,7 +1936,10 @@ pub(crate) fn project_visible_labels_with_hulls(
     };
     for (i, source) in sources.iter().enumerate() {
         let was_under = was_under_chrome.binary_search(&i).is_ok();
-        if let Some(placed) = place(source, camera, &floor_state, &floor_hull, occluders, options, max_tier, &keep, was_under).filter(|p| p.candidate) {
+        let prev_shown = initialized && states[i].shown_degrade.is_some();
+        if let Some(placed) =
+            place(source, camera, &floor_state, &floor_hull, occluders, &slab_mask, options, mpp, prev_shown, &keep, was_under).filter(|p| p.candidate)
+        {
             candidates.push((i, placed.x, placed.y, placed.depth));
             if placed.under_chrome {
                 under_chrome.push(i);
@@ -1437,7 +1948,6 @@ pub(crate) fn project_visible_labels_with_hulls(
     }
     cap_floor_tags(sources, candidates, active_floor);
     let floor_tags = candidates.iter().filter(|c| matches!(sources[c.0].kind, LabelKind::Floor(_))).map(|&(i, x, y, _)| (i, x, y));
-    let rig = &camera.rig;
     let view = [rig.azimuth, rig.tilt, rig.span, rig.lens, camera.target.y, camera.viewport[0], camera.viewport[1]];
     let slides = last_view.replace(view) == Some(view) && !spreading;
     let still = slides || floor_tags.clone().eq(last_tags.iter().copied());
@@ -1454,28 +1964,237 @@ pub(crate) fn project_visible_labels_with_hulls(
     drop_floor_tags(sources, candidates, held, options.box_pt[1], camera);
     candidates.sort_unstable_by(|a, b| claim_order(sources, options, a.0, b.0));
     grid.reset(camera.viewport, options.box_pt);
-    claim_markers(markers, camera, &floor_state, occluders, options, grid, marker_order, visible_markers);
+    claim_markers(markers, camera, &floor_state, occluders, &slab_mask, options, grid, marker_order, visible_markers);
     *result_pins_start = visible_markers.len();
-    let pinned_result = claim_result_pins(result_set, sources, camera, &floor_state, occluders, options, grid, visible_markers);
-    let (hw, hh) = (options.box_pt[0] * 0.5, options.box_pt[1] * 0.5);
+    let pinned_result = claim_result_pins(result_set, sources, camera, &floor_state, occluders, &slab_mask, options, grid, visible_markers);
     std::mem::swap(under_controls, was_under_controls);
     under_controls.clear();
+
+    let use_stateful_dwell = initialized && dt_ms > 0.0 && options.degrade_dwell_ms > 0.0;
     for &(i, x, y, depth) in candidates.iter() {
         // Avoid duplicating a selected POI that is already shown as a result pin.
         if pinned_result == Some(i as u32) {
             continue;
         }
-        let rect = [x - hw, y - hh, x + hw, y + hh];
+        let is_floor = matches!(sources[i].kind, LabelKind::Floor(_));
+        let is_pinned = options.pinned == Some(sources[i].kind) || options.nav_pinned.rank(sources[i].kind).is_some();
+        let em = em_widths.get(i).copied().unwrap_or(0.0);
         let slack = if was_under_controls.binary_search(&i).is_ok() { CHROME_HYSTERESIS_PT } else { 0.0 };
         let covered = options.pinned != Some(sources[i].kind) && under_a_control(x, y, options.box_pt[1], camera, slack);
         if covered {
             under_controls.push(i);
         }
-        if grid.try_insert(rect) && under_chrome.binary_search(&i).is_err() && !covered {
-            out.push(VisibleLabel { source: i as u32, x, y, depth, tier: sources[i].tier, degrade: degrade_for_zoom(camera, options) });
+        let suppressed_by_ui = under_chrome.binary_search(&i).is_ok() || covered;
+
+        let prev = if initialized { states[i].shown_degrade } else { None };
+        let preferred_side = if prev.is_some() { states[i].side } else { LabelSide::Right };
+        let zoom_target = if is_floor || is_pinned { DegradeLevel::Full } else { zoom_target_degrade(mpp, prev, options) };
+
+        // Determine desired placement for this frame.
+        let desired = find_best_placement(x, y, em, zoom_target, preferred_side, is_floor, is_pinned, options, grid, route_segs);
+
+        // Apply hysteresis, instant downgrade, 180 ms upgrade dwell, anti-bounce cooldown,
+        // and motion/rotation freeze for non-pinned, non-floor POI labels on ticked frames.
+        let chosen = if is_floor || is_pinned || !use_stateful_dwell {
+            states[i].upgrade_dwell_ms = 0.0;
+            states[i].dwell_target = None;
+            desired
+        } else {
+            match (prev, desired) {
+                // Hidden or colliding out: instant downgrade/hide + anti-bounce cooldown.
+                (prev_opt, None) => {
+                    states[i].upgrade_dwell_ms = 0.0;
+                    states[i].dwell_target = None;
+                    if prev_opt.is_some() {
+                        states[i].cooldown_ms = ANTI_BOUNCE_COOLDOWN_MS;
+                    }
+                    None
+                }
+                // Staying at the same level or downgrading: instant!
+                (Some(p), Some((d, side, rect))) if d >= p => {
+                    states[i].upgrade_dwell_ms = 0.0;
+                    states[i].dwell_target = None;
+                    if d > p {
+                        states[i].cooldown_ms = ANTI_BOUNCE_COOLDOWN_MS;
+                        if motion_frozen && zoom_target <= p {
+                            // Pure collision during rapid camera motion: step out cleanly once
+                            // instead of strobing `Full → Name → Icon → Dot → Hidden`.
+                            None
+                        } else {
+                            Some((d, side, rect))
+                        }
+                    } else {
+                        Some((d, side, rect))
+                    }
+                }
+                // Promoting (either Hidden -> Visible or lower detail -> higher detail):
+                // suppressed during rapid motion/rotation/zoom or anti-bounce cooldown,
+                // and gated by `options.degrade_dwell_ms` (180 ms).
+                (prev_opt, Some((d, side, rect))) => {
+                    if motion_frozen || states[i].cooldown_ms > 0.0 {
+                        if !suppressed_by_ui {
+                            *pending_promotion = true;
+                        }
+                        states[i].upgrade_dwell_ms = 0.0;
+                        states[i].dwell_target = None;
+                        if let Some(p) = prev_opt {
+                            let keep_level = p.max(zoom_target);
+                            let keep_fit = find_best_placement(x, y, em, keep_level, preferred_side, false, false, options, grid, route_segs);
+                            match keep_fit {
+                                Some((kd, kside, krect)) if kd == p => Some((kd, kside, krect)),
+                                _ => {
+                                    states[i].cooldown_ms = ANTI_BOUNCE_COOLDOWN_MS;
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        if states[i].dwell_target.is_some_and(|prev_t| d >= prev_t) {
+                            states[i].dwell_target = Some(d);
+                            states[i].upgrade_dwell_ms += dt_ms;
+                        } else {
+                            states[i].dwell_target = Some(d);
+                            states[i].upgrade_dwell_ms = dt_ms;
+                        }
+                        if states[i].upgrade_dwell_ms >= options.degrade_dwell_ms {
+                            states[i].upgrade_dwell_ms = 0.0;
+                            states[i].dwell_target = None;
+                            Some((d, side, rect))
+                        } else {
+                            if !suppressed_by_ui {
+                                *pending_promotion = true;
+                            }
+                            if let Some(p) = prev_opt {
+                                let keep_level = p.max(zoom_target);
+                                find_best_placement(x, y, em, keep_level, preferred_side, false, false, options, grid, route_segs)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some((degrade, side, rect)) = chosen {
+            grid.insert(rect);
+            if !suppressed_by_ui {
+                out.push(VisibleLabel { source: i as u32, x, y, depth, tier: sources[i].tier, degrade, side, leaving: false });
+                let st = &mut states[i];
+                st.shown_degrade = Some(degrade);
+                st.side = side;
+                st.leaving_ms = 0.0;
+                st.last_x = x;
+                st.last_y = y;
+                st.last_depth = depth;
+                st.last_degrade = degrade;
+                st.last_side = side;
+                st.active_gen = this_gen;
+            }
         }
     }
     under_controls.sort_unstable();
+
+    // Update leaving fade-out state for previously active POI labels that dropped out this frame.
+    let [vw, vh] = camera.viewport;
+    let [_, free_top, _, free_bottom] = camera.free_area();
+    if dt_ms > 0.0 && !quiet {
+        let half_h = options.box_pt[1] * 0.5;
+        let blocked_by_ui = |x: f32, y: f32| {
+            (free_top > 0.0 && y - half_h < free_top) || (free_bottom < vh && y + half_h > free_bottom) || under_a_control(x, y, options.box_pt[1], camera, 0.0)
+        };
+        for &src in prev_active.iter() {
+            if src < states.len() && states[src].active_gen != this_gen {
+                let st = &mut states[src];
+                if let Some(prev_deg) = st.shown_degrade.take() {
+                    st.upgrade_dwell_ms = 0.0;
+                    st.dwell_target = None;
+                    st.cooldown_ms = ANTI_BOUNCE_COOLDOWN_MS;
+                    if matches!(sources[src].kind, LabelKind::Poi(_)) {
+                        // Re-project to current screen position if still on screen.
+                        if let Some(y_off) = floor_state(sources[src].floor) {
+                            let world = sources[src].position + Vec3 { x: 0.0, y: y_off + options.lift_m, z: 0.0 };
+                            let p = camera.project(world);
+                            if p.in_depth_range && p.x.is_finite() && p.y.is_finite() {
+                                st.last_x = p.x;
+                                st.last_y = p.y;
+                                st.last_depth = p.depth;
+                            }
+                        }
+                        if !blocked_by_ui(st.last_x, st.last_y) {
+                            st.leaving_ms = LEAVING_FADE_MS;
+                            st.last_degrade = prev_deg;
+                            st.last_side = st.side;
+                            if !leaving_sources.contains(&src) {
+                                leaving_sources.push(src);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        next_leaving.clear();
+        for &src in leaving_sources.iter() {
+            if src >= states.len() || states[src].active_gen == this_gen {
+                continue;
+            }
+            let st = &mut states[src];
+            st.leaving_ms -= dt_ms;
+            if st.leaving_ms > 0.0 {
+                if let Some(y_off) = floor_state(sources[src].floor) {
+                    let world = sources[src].position + Vec3 { x: 0.0, y: y_off + options.lift_m, z: 0.0 };
+                    let p = camera.project(world);
+                    if p.in_depth_range && p.x.is_finite() && p.y.is_finite() {
+                        st.last_x = p.x;
+                        st.last_y = p.y;
+                        st.last_depth = p.depth;
+                    }
+                }
+                if st.last_x >= 0.0 && st.last_x <= vw && st.last_y >= 0.0 && st.last_y <= vh && !blocked_by_ui(st.last_x, st.last_y) {
+                    out.push(VisibleLabel {
+                        source: src as u32,
+                        x: st.last_x,
+                        y: st.last_y,
+                        depth: st.last_depth,
+                        tier: sources[src].tier,
+                        degrade: st.last_degrade,
+                        side: st.last_side,
+                        leaving: true,
+                    });
+                    next_leaving.push(src);
+                } else {
+                    st.leaving_ms = 0.0;
+                }
+            } else {
+                st.leaving_ms = 0.0;
+            }
+        }
+        std::mem::swap(leaving_sources, next_leaving);
+    } else {
+        // Quiet result-set mode or unticked pass: clear leaving and drop inactive states cleanly.
+        for &src in leaving_sources.iter() {
+            if src < states.len() {
+                states[src].leaving_ms = 0.0;
+            }
+        }
+        leaving_sources.clear();
+        for &src in prev_active.iter() {
+            if src < states.len() && states[src].active_gen != this_gen {
+                states[src].shown_degrade = None;
+                states[src].upgrade_dwell_ms = 0.0;
+                states[src].dwell_target = None;
+            }
+        }
+    }
+
+    prev_active.clear();
+    for lbl in out.iter() {
+        if !lbl.leaving {
+            prev_active.push(lbl.source as usize);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1552,6 +2271,9 @@ mod tests {
 
     fn camera(span: f32) -> CameraSnapshot {
         let mut camera = Camera::new(1000, 800);
+        if span > 400.0 {
+            camera.set_scene_bounds(&Aabb { min: vec3(-span, 0.0, -span), max: vec3(span, 3.0, span) });
+        }
         camera.fly_to(Some(0.0), Some(0.0), None, Some(span), None, None);
         camera.snap();
         camera.snapshot(1.0)
@@ -2205,5 +2927,318 @@ mod tests {
             anchor.0 >= fx0 && anchor.0 <= fx1 && anchor.1 >= fy0 && anchor.1 <= fy1 && (0.0..=1.0).contains(&anchor.2),
             "anchor {anchor:?} outside free_area {fx0}..{fx1}, {fy0}..{fy1}"
         );
+    }
+
+    #[test]
+    fn zoom_hysteresis_and_180ms_upgrade_dwell_with_instant_downgrade() {
+        let options = LabelOptions::default();
+        let sources = [source(0, 0.0, 0.0, 0, 0, 1.0)];
+        let ems = [4.0f32];
+        let mut scratch = LabelScratch::default();
+        let mut out = Vec::new();
+        let mut clock = 0.0f64;
+
+        let mut step = |span: f32, dt_s: f64| -> DegradeLevel {
+            clock += dt_s;
+            let cam = camera(span);
+            project_visible_labels_with_hulls(
+                &sources,
+                &ems,
+                &[],
+                &ResultSet::default(),
+                &cam,
+                |_| Some(0.0),
+                |_| None,
+                0,
+                0,
+                |_| None,
+                |_| None,
+                None,
+                -1.0,
+                1.0,
+                |_| true,
+                Some(clock),
+                &options,
+                |_| true,
+                false,
+                &mut scratch,
+                &mut out,
+            );
+            out.iter().find(|l| !l.leaving && l.source == 0).expect("landmark visible").degrade
+        };
+
+        // Start close: 0.08 m/pt -> Full.
+        assert_eq!(step(64.0, 0.0), DegradeLevel::Full);
+        // Inside +10% deadband above 0.10 (0.105 m/pt = span 84): stays Full!
+        assert_eq!(step(84.0, 0.016), DegradeLevel::Full);
+        // Cross past 0.10 * 1.10 = 0.11 (0.115 m/pt = span 92): INSTANT downgrade to Name!
+        assert_eq!(step(92.0, 0.016), DegradeLevel::Name);
+        // Let the anti-bounce cooldown + motion tail settle while staying in the -10% deadband (0.095 m/pt = span 76):
+        // must remain Name inside the deadband even after > 1 second!
+        for _ in 0..40 {
+            assert_eq!(step(76.0, 0.030), DegradeLevel::Name, "must stay Name inside ±10% deadband");
+        }
+        // Cross below 0.10 * 0.90 = 0.09 (0.085 m/pt = span 68) smoothly:
+        // first ramp slowly so zoom rate stays below MOTION_FREEZE_ZOOM_S, then dwell 180 ms.
+        for s in [74.0, 72.0, 70.0, 68.0] {
+            let _ = step(s, 0.20);
+        }
+        // Wait out any motion tail from the initial ramp, then verify 180 ms dwell:
+        let mut scratch2 = LabelScratch::default();
+        clock = 0.0;
+        let mut step_clean = |span: f32, dt_s: f64| -> DegradeLevel {
+            clock += dt_s;
+            let cam = camera(span);
+            project_visible_labels_with_hulls(
+                &sources,
+                &ems,
+                &[],
+                &ResultSet::default(),
+                &cam,
+                |_| Some(0.0),
+                |_| None,
+                0,
+                0,
+                |_| None,
+                |_| None,
+                None,
+                -1.0,
+                1.0,
+                |_| true,
+                Some(clock),
+                &options,
+                |_| true,
+                false,
+                &mut scratch2,
+                &mut out,
+            );
+            out.iter().find(|l| !l.leaving && l.source == 0).expect("landmark visible").degrade
+        };
+        // Start at 0.12 m/pt (span 96) -> Name.
+        assert_eq!(step_clean(96.0, 0.0), DegradeLevel::Name);
+        // Zoom gently (< 0.20/s) down to 0.0875 m/pt (span 70 < 0.09 m/pt) without triggering rapid-motion freeze.
+        let mut span = 96.0f32;
+        while span > 72.1 {
+            span = (span - 0.5).max(72.1);
+            assert_eq!(step_clean(span, 0.05), DegradeLevel::Name);
+        }
+        // Now cross gently below 0.09 m/pt (span 71.5 = 0.089375 m/pt): must dwell >= 180 ms!
+        assert_eq!(step_clean(71.5, 0.06), DegradeLevel::Name); // 60 ms < 180 ms
+        assert_eq!(step_clean(71.5, 0.06), DegradeLevel::Name); // 120 ms < 180 ms
+        assert_eq!(step_clean(71.5, 0.05), DegradeLevel::Name); // 170 ms < 180 ms
+        assert_eq!(step_clean(71.5, 0.02), DegradeLevel::Full); // 190 ms >= 180 ms -> Full!
+    }
+
+    #[test]
+    fn four_sticky_sides_and_cascade_box_sizes_rescue_crowded_labels() {
+        let cam = camera(80.0); // 10 pt/m, 0.10 m/pt (Full)
+        let options = LabelOptions::default();
+        // High-priority landmark at (500, 400) claims Right side [484, 387, 568, 413].
+        // Neighbour 35 pt left at (465, 400) collides on Right side [449, 533], so it flips to Left side [397, 481]!
+        let sources = [source(0, 0.0, 0.0, 0, 0, 10.0), source(1, -3.5, 0.0, 0, 0, 5.0)];
+        let ems = [4.0f32, 4.0f32];
+        let mut scratch = LabelScratch::default();
+        let mut out = Vec::new();
+        project_visible_labels_with_hulls(
+            &sources,
+            &ems,
+            &[],
+            &ResultSet::default(),
+            &cam,
+            |_| Some(0.0),
+            |_| None,
+            0,
+            0,
+            |_| None,
+            |_| None,
+            None,
+            -1.0,
+            1.0,
+            |_| true,
+            Some(0.0),
+            &options,
+            |_| true,
+            false,
+            &mut scratch,
+            &mut out,
+        );
+        let l0 = out.iter().find(|l| l.source == 0).expect("landmark 0");
+        let l1 = out.iter().find(|l| l.source == 1).expect("neighbour rescued on alternate side");
+        assert_eq!(l0.side, LabelSide::Right);
+        assert_ne!(l1.side, LabelSide::Right, "expected alternate placement side, got {:?}", l1.side);
+        assert_eq!(l1.degrade, DegradeLevel::Full, "alternate side rescues Full before downgrading");
+
+        // Box sizes strictly shrink across Full -> Name -> Icon -> Dot.
+        let full_b = box_for_degrade(8.0, DegradeLevel::Full, options.box_pt, false);
+        let name_b = box_for_degrade(8.0, DegradeLevel::Name, options.box_pt, false);
+        let icon_b = box_for_degrade(8.0, DegradeLevel::Icon, options.box_pt, false);
+        let dot_b = box_for_degrade(8.0, DegradeLevel::Dot, options.box_pt, false);
+        assert!(full_b[0] > name_b[0] && name_b[0] > icon_b[0] && icon_b[0] > dot_b[0], "{full_b:?} > {name_b:?} > {icon_b:?} > {dot_b:?}");
+    }
+
+    #[test]
+    fn route_60m_ahead_keep_clear_suppresses_clutter_but_preserves_pinned_landmarks() {
+        use crate::route::{RoutePath, RoutePoint};
+        let cam = camera(80.0); // 10 pt/m
+        let route = RoutePath {
+            points: vec![
+                RoutePoint { enu: [0.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [80.0, 0.0, 0.0], dist_m: 80.0, hop_floor_y: [0.0, 0.0] },
+            ],
+            length_m: 80.0,
+            legs: Vec::new(),
+        };
+        // POI 0: right on the route 20 m ahead (non-pinned -> must yield to route keep-clear).
+        // POI 1: right on the route 30 m ahead (nav_pinned -> MUST survive!).
+        // POI 2: right on the route 75 m ahead (beyond 60 m window -> stays visible!).
+        let sources = [source(0, 20.0, 0.0, 0, 0, 1.0), source(1, 30.0, 0.0, 0, 0, 1.0), source(2, 75.0, 0.0, 0, 0, 1.0)];
+        let options = LabelOptions { nav_pinned: PinnedSet::from_pois([1]), ..LabelOptions::default() };
+        let mut scratch = LabelScratch::default();
+        let mut out = Vec::new();
+        project_visible_labels_with_hulls(
+            &sources,
+            &[4.0, 4.0, 4.0],
+            &[],
+            &ResultSet::default(),
+            &cam,
+            |_| Some(0.0),
+            |_| None,
+            0,
+            0,
+            |_| None,
+            |_| None,
+            Some(&route),
+            0.0,
+            1.0,
+            |_| true,
+            Some(0.0),
+            &options,
+            |_| true,
+            false,
+            &mut scratch,
+            &mut out,
+        );
+        let active: Vec<u32> = out.iter().filter(|l| !l.leaving).map(|l| l.source).collect();
+        assert!(!active.contains(&0), "non-pinned POI on 60 m ahead corridor must be cleared: {active:?}");
+        assert!(active.contains(&1), "nav_pinned POI must survive route keep-clear: {active:?}");
+        // Beyond 60 m (75 m is outside viewport x = 500 + 750 = 1250 -> test 40 m ahead with progress=0 vs progress=15):
+        let sources2 = [source(0, 20.0, 0.0, 0, 0, 1.0), source(1, 20.0, 10.0, 0, 0, 1.0)];
+        let mut scratch2 = LabelScratch::default();
+        // At progress_m = 30.0, POI 0 at x=20 m is BEHIND the traveller (< 30 m), so it is NOT cleared!
+        project_visible_labels_with_hulls(
+            &sources2,
+            &[4.0, 4.0],
+            &[],
+            &ResultSet::default(),
+            &cam,
+            |_| Some(0.0),
+            |_| None,
+            0,
+            0,
+            |_| None,
+            |_| None,
+            Some(&route),
+            30.0,
+            1.0,
+            |_| true,
+            Some(0.0),
+            &LabelOptions::default(),
+            |_| true,
+            false,
+            &mut scratch2,
+            &mut out,
+        );
+        assert!(out.iter().any(|l| l.source == 0 && !l.leaving), "POI behind route_progress_m must stay visible");
+    }
+
+    #[test]
+    fn leaving_flag_emits_brief_fade_when_label_exits_band() {
+        let options = LabelOptions::default();
+        let sources = [source(0, 0.0, 0.0, 0, 2, 1.0)]; // tier 2
+        let mut scratch = LabelScratch::default();
+        let mut out = Vec::new();
+        // Frame 0: zoomed in (0.10 m/pt) -> tier-2 POI visible, leaving == false.
+        let close = camera(80.0);
+        project_visible_labels_with_hulls(
+            &sources,
+            &[4.0],
+            &[],
+            &ResultSet::default(),
+            &close,
+            |_| Some(0.0),
+            |_| None,
+            0,
+            0,
+            |_| None,
+            |_| None,
+            None,
+            -1.0,
+            1.0,
+            |_| true,
+            Some(0.0),
+            &options,
+            |_| true,
+            false,
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].leaving);
+
+        // Frame 1 (+16 ms): zoomed far out (0.50 m/pt > 0.24 * 1.1) -> exits tier-2 band with `leaving == true`!
+        let wide = camera(400.0);
+        project_visible_labels_with_hulls(
+            &sources,
+            &[4.0],
+            &[],
+            &ResultSet::default(),
+            &wide,
+            |_| Some(0.0),
+            |_| None,
+            0,
+            0,
+            |_| None,
+            |_| None,
+            None,
+            -1.0,
+            1.0,
+            |_| true,
+            Some(0.016),
+            &options,
+            |_| true,
+            false,
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(out[0].leaving, "expected leaving=true on band exit");
+
+        // After > 150 ms, leaving fade completes and label disappears cleanly.
+        for step in 2..=15 {
+            project_visible_labels_with_hulls(
+                &sources,
+                &[4.0],
+                &[],
+                &ResultSet::default(),
+                &wide,
+                |_| Some(0.0),
+                |_| None,
+                0,
+                0,
+                |_| None,
+                |_| None,
+                None,
+                -1.0,
+                1.0,
+                |_| true,
+                Some(step as f64 * 0.016),
+                &options,
+                |_| true,
+                false,
+                &mut scratch,
+                &mut out,
+            );
+        }
+        assert!(out.is_empty(), "leaving fade must finish within 150 ms");
     }
 }

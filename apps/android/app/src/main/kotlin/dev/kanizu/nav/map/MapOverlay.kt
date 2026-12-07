@@ -1,91 +1,279 @@
 package dev.kanizu.nav.map
 
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.os.LocaleList
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.LabelInfo
+import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.ui.SnColor
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
- * What the library leaves to the platform: label text and the position dot,
- * drawn where the latest frame put them. Text is laid out once per label and
- * language and only moved afterwards.
+ * What the library leaves to the platform: cached haloed label bitmaps,
+ * 4-level degradation cascade (Full / Name / Icon / Dot), 3D floor tags with
+ * route-floor accent rings, and the position dot. Each haloed label is
+ * rasterized once into [LabelBitmapCache] (<= 4 MiB) and blitted per frame.
  */
 @Composable
 fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier: Modifier = Modifier) {
-    val measurer = rememberTextMeasurer(cacheSize = 256)
+    val densityObj = LocalDensity.current
     // Map labels follow the font scale, but no further than half again their size: the map stays legible.
-    val scale = LocalDensity.current.fontScale.coerceAtMost(MAX_LABEL_SCALE)
-    val layouts = remember(catalog, lang, scale) { HashMap<Int, Pair<TextLayoutResult, TextLayoutResult?>>() }
+    val scale = densityObj.fontScale.coerceAtMost(MAX_LABEL_SCALE)
+    val darkTheme = isSystemInDarkTheme()
+    val themeKey = if (darkTheme) 1 else 0
+    val dprKey = (densityObj.density * 100f).roundToInt()
+    val bitmapCache = remember { LabelBitmapCache() }
+
+    DisposableEffect(bitmapCache) {
+        onDispose { bitmapCache.clear() }
+    }
+
     Canvas(modifier) {
         frame ?: return@Canvas
+        bitmapCache.invalidateIfNeeded(frame.packageGeneration, themeKey, lang.ordinal, dprKey)
+
         // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
         val dot = frame.position?.takeIf { it.onScreen && it.floorShown }?.let { Offset(pt(it.xPt), pt(it.yPt)) }
         val dotClearance = DOT_CLEARANCE_PT.dp.toPx()
+
         for (label in frame.labels.asReversed()) {
             val info = catalog.getOrNull(label.labelId) ?: continue
-            val text = info.name?.get(lang)?.takeIf { it.isNotBlank() } ?: continue
-            val (fill, halo) = layouts.getOrPut(label.labelId * 4 + (if (label.selected) 1 else 0) + (if (label.floorTag) 2 else 0)) {
-                // Han glyphs in the reading language's regional forms.
-                val style = styleFor(label, scale / fontScale).copy(localeList = androidx.compose.ui.text.intl.LocaleList(lang.bcp47))
-                if (label.floorTag) {
-                    measurer.measure(text, style.copy(color = SnColor.onAccent)) to null
-                } else {
-                    val ink = if (label.selected) SnColor.brandInk else if (label.tier == 0) SnColor.ink else SnColor.ink2
-                    // A paper halo keeps the name legible over any slab colour.
-                    measurer.measure(text, style.copy(color = ink)) to
-                        measurer.measure(text, style.copy(color = SnColor.paper))
-                }
-            }
             val at = Offset(pt(label.xPt), pt(label.yPt))
-            val topLeft = Offset(at.x - fill.size.width / 2f, at.y - fill.size.height / 2f)
-            // The drawn box: the floor tag's plate, or the text with its halo.
-            val pad = if (label.floorTag) Offset(8.dp.toPx(), 3.dp.toPx()) else Offset(1.5.dp.toPx(), 1.5.dp.toPx())
-            // The library places labels without knowing where the dot is: a name under the puck yields to it.
-            // The selected name stays: it is the one the user picked, often the destination they are arriving at.
-            if (dot != null && !label.selected && boxNearPoint(at.x, at.y, fill.size.width / 2f + pad.x, fill.size.height / 2f + pad.y, dot.x, dot.y, dotClearance)) continue
-            if (label.floorTag) {
-                drawRoundRect(
-                    color = SnColor.ink,
-                    topLeft = topLeft - pad,
-                    size = Size(fill.size.width + pad.x * 2, fill.size.height + pad.y * 2),
-                    cornerRadius = CornerRadius(6.dp.toPx()),
-                    alpha = label.alpha,
+            val effectiveAlpha = (if (label.leaving) label.alpha * LEAVING_ALPHA_SCALE else label.alpha).coerceIn(0f, 1f)
+            if (effectiveAlpha <= 0.005f) continue
+
+            val degrade = if (label.floorTag) MapFrame.DEGRADE_FULL else label.degradeLevel
+
+            // Level 3: non-blue category dot (no bitmap needed).
+            if (!label.floorTag && degrade == MapFrame.DEGRADE_DOT) {
+                val dotR = 4.dp.toPx()
+                if (dot != null && !label.selected && boxNearPoint(at.x, at.y, dotR, dotR, dot.x, dot.y, dotClearance)) continue
+                val fill = Color(DotPalette.colorFor(info.category))
+                drawCircle(SnColor.surface.copy(alpha = effectiveAlpha), radius = dotR + 1.5.dp.toPx(), center = at)
+                drawCircle(fill.copy(alpha = effectiveAlpha), radius = dotR, center = at)
+                continue
+            }
+
+            val text = info.name?.get(lang)?.takeIf { it.isNotBlank() }
+            if (text == null && degrade != MapFrame.DEGRADE_ICON) continue
+
+            val key = LabelBitmapCache.Key(
+                labelId = label.labelId,
+                degrade = degrade,
+                routeFloor = label.routeFloor,
+                selected = label.selected,
+                fontScale = scale,
+            )
+            val entry = bitmapCache[key] ?: run {
+                val bmp = rasterizeLabelBitmap(
+                    label = label,
+                    info = info,
+                    text = text.orEmpty(),
+                    lang = lang,
+                    degrade = degrade,
+                    density = density,
+                    fontScale = scale,
                 )
+                bitmapCache.putBitmap(key, bmp)
             }
-            // The halo: the name in paper, nudged a point and a half round all eight ways.
-            halo?.let { h ->
-                val r = 1.5.dp.toPx()
-                for ((dx, dy) in HALO) drawText(h, topLeft = topLeft + Offset(dx * r, dy * r), alpha = label.alpha)
-            }
-            drawText(fill, topLeft = topLeft, alpha = label.alpha)
+            val img = entry.imageBitmap ?: continue
+
+            val halfW = entry.widthPx / 2f
+            val halfH = entry.heightPx / 2f
+            val center = sideAdjustedCenter(at, entry.widthPx.toFloat(), entry.heightPx.toFloat(), label, degrade, density)
+            if (dot != null && !label.selected && boxNearPoint(center.x, center.y, halfW, halfH, dot.x, dot.y, dotClearance)) continue
+
+            val topLeft = IntOffset((center.x - halfW).roundToInt(), (center.y - halfH).roundToInt())
+            drawImage(image = img, dstOffset = topLeft, alpha = effectiveAlpha)
         }
         frame.position?.let { drawPosition(it) }
     }
 }
 
+/** Shifts a text label bitmap according to the library's 4 sticky placement sides (`Right`/`Left`/`Top`/`Bottom`). */
+private fun sideAdjustedCenter(
+    anchor: Offset,
+    widthPx: Float,
+    heightPx: Float,
+    label: MapFrame.LabelAnchor,
+    degrade: Int,
+    density: Float,
+): Offset {
+    if (label.floorTag || degrade >= MapFrame.DEGRADE_ICON) return anchor
+    val anchorPad = min(widthPx * 0.5f, 14f * density)
+    val vPad = min(heightPx * 0.5f, 6f * density)
+    return when (label.stickySide) {
+        MapFrame.SIDE_LEFT -> Offset(anchor.x + anchorPad - widthPx * 0.5f, anchor.y)
+        MapFrame.SIDE_TOP -> Offset(anchor.x, anchor.y + vPad - heightPx * 0.5f)
+        MapFrame.SIDE_BOTTOM -> Offset(anchor.x, anchor.y - vPad + heightPx * 0.5f)
+        else -> Offset(anchor.x - anchorPad + widthPx * 0.5f, anchor.y)
+    }
+}
+
+/** Rasterizes one label (floor tag, icon pill, compact name, or full haloed label) into a cached ARGB_8888 bitmap. */
+private fun rasterizeLabelBitmap(
+    label: MapFrame.LabelAnchor,
+    info: LabelInfo,
+    text: String,
+    lang: Lang,
+    degrade: Int,
+    density: Float,
+    fontScale: Float,
+): Bitmap {
+    val tier = label.stickyTier
+    if (!label.floorTag && degrade == MapFrame.DEGRADE_ICON) {
+        val sizePx = ceil(26f * density).toInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = AndroidCanvas(bmp)
+        val cx = sizePx / 2f
+        val cy = sizePx / 2f
+        val r = 10f * density
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = SnColor.surface.toArgb()
+            style = Paint.Style.FILL
+        }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (label.selected) SnColor.brand.toArgb() else DotPalette.colorFor(info.category)
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(cx, cy, r + 2f * density, borderPaint)
+        canvas.drawCircle(cx, cy, r, fillPaint)
+        val glyph = (text.firstOrNull() ?: '•').uppercaseChar().toString()
+        val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = SnColor.onAccent.toArgb()
+            textSize = 11f * density * fontScale
+            typeface = Typeface.DEFAULT_BOLD
+            textAlign = Paint.Align.CENTER
+            textLocales = LocaleList.forLanguageTags(lang.bcp47)
+        }
+        val fm = glyphPaint.fontMetrics
+        canvas.drawText(glyph, cx, cy - (fm.ascent + fm.descent) / 2f, glyphPaint)
+        return bmp
+    }
+
+    val spSize = when {
+        label.floorTag -> 12f
+        label.selected || tier == 0 -> 13f
+        tier == 1 -> 12f
+        else -> 11.5f
+    }
+    val bold = label.floorTag || label.selected || tier == 0
+    val displayText = if (!label.floorTag && degrade == MapFrame.DEGRADE_NAME && text.length > 10) {
+        text.take(9).trimEnd() + "…"
+    } else {
+        text
+    }
+
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = spSize * density * fontScale
+        typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        textLocales = LocaleList.forLanguageTags(lang.bcp47)
+        color = when {
+            label.floorTag -> SnColor.onAccent.toArgb()
+            label.selected -> SnColor.brandInk.toArgb()
+            tier == 0 -> SnColor.ink.toArgb()
+            else -> SnColor.ink2.toArgb()
+        }
+    }
+    val fm = fillPaint.fontMetrics
+    val textW = fillPaint.measureText(displayText)
+    val textH = fm.descent - fm.ascent
+
+    if (label.floorTag) {
+        val ringExtra = if (label.routeFloor) 2.5f * density else 0f
+        val padX = 8f * density
+        val padY = 3f * density
+        val w = ceil(textW + (padX + ringExtra) * 2f).toInt().coerceAtLeast(1)
+        val h = ceil(textH + (padY + ringExtra) * 2f).toInt().coerceAtLeast(1)
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = AndroidCanvas(bmp)
+        val plate = RectF(ringExtra, ringExtra, w - ringExtra, h - ringExtra)
+        val radius = 6f * density
+        val platePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = SnColor.ink.toArgb()
+            style = Paint.Style.FILL
+        }
+        canvas.drawRoundRect(plate, radius, radius, platePaint)
+        if (label.routeFloor) {
+            val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = SnColor.route.toArgb()
+                style = Paint.Style.STROKE
+                strokeWidth = 2f * density
+            }
+            val ringRect = RectF(1f * density, 1f * density, w - 1f * density, h - 1f * density)
+            canvas.drawRoundRect(ringRect, radius + 1.5f * density, radius + 1.5f * density, ringPaint)
+        }
+        val baseline = ringExtra + padY - fm.ascent
+        canvas.drawText(displayText, ringExtra + padX, baseline, fillPaint)
+        return bmp
+    }
+
+    val haloStroke = 3f * density
+    val haloPad = haloStroke
+    val dotLead = if (degrade == MapFrame.DEGRADE_FULL) 11f * density else 0f
+    val w = ceil(dotLead + textW + haloPad * 2f).toInt().coerceAtLeast(1)
+    val h = ceil(textH + haloPad * 2f).toInt().coerceAtLeast(1)
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    val baseline = haloPad - fm.ascent
+    val textX = haloPad + dotLead
+
+    if (degrade == MapFrame.DEGRADE_FULL) {
+        val dotCy = h / 2f
+        val dotCx = haloPad + 4f * density
+        val dotR = 3.5f * density
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = SnColor.paper.toArgb()
+            style = Paint.Style.FILL
+        }
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (label.selected) SnColor.brand.toArgb() else DotPalette.colorFor(info.category)
+            style = Paint.Style.FILL
+        }
+        canvas.drawCircle(dotCx, dotCy, dotR + 1.5f * density, ringPaint)
+        canvas.drawCircle(dotCx, dotCy, dotR, dotPaint)
+    }
+
+    // Single stroked paper halo pass baked once into the cached bitmap.
+    val haloPaint = Paint(fillPaint).apply {
+        color = SnColor.paper.toArgb()
+        style = Paint.Style.STROKE
+        strokeWidth = haloStroke
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+    canvas.drawText(displayText, textX, baseline, haloPaint)
+    canvas.drawText(displayText, textX, baseline, fillPaint)
+    return bmp
+}
+
 /** The puck's outer edge (its 11.5 pt shadow) plus a little air, in points. */
 private const val DOT_CLEARANCE_PT = 15f
+
+/** Opacity multiplier applied when a label carries `KNZ_LABEL_LEAVING`. */
+private const val LEAVING_ALPHA_SCALE = 0.45f
 
 /**
  * True when the box centred on ([cx], [cy]) with half-extents [halfW] × [halfH]
@@ -97,18 +285,7 @@ internal fun boxNearPoint(cx: Float, cy: Float, halfW: Float, halfH: Float, px: 
     return dx * dx + dy * dy < radius * radius
 }
 
-private val HALO = listOf(-1f to -1f, 0f to -1f, 1f to -1f, -1f to 0f, 1f to 0f, -1f to 1f, 0f to 1f, 1f to 1f)
-
 private const val MAX_LABEL_SCALE = 1.5f
-
-/** [capped] is what is left of the font scale after the cap: 1 up to a scale of 1.5, less above it. */
-private fun styleFor(label: MapFrame.LabelAnchor, capped: Float): TextStyle = when {
-    label.floorTag -> TextStyle(fontSize = 12.sp * capped, fontWeight = FontWeight.Bold)
-    label.selected -> TextStyle(fontSize = 13.sp * capped, fontWeight = FontWeight.Bold)
-    label.tier == 0 -> TextStyle(fontSize = 13.sp * capped, fontWeight = FontWeight.Bold)
-    label.tier == 1 -> TextStyle(fontSize = 12.sp * capped, fontWeight = FontWeight.Medium)
-    else -> TextStyle(fontSize = 11.5.sp * capped, fontWeight = FontWeight.Medium)
-}
 
 /** The you-are-here puck: accuracy disc, white ring, route-blue dot, and a heading cone when there is one. */
 private fun DrawScope.drawPosition(p: MapFrame.PositionAnchor) {

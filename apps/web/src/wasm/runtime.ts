@@ -12,6 +12,7 @@ import {
   LABEL_SELECTED,
   LABEL_SIDE_MASK,
   LABEL_SIDE_SHIFT,
+  LABEL_TIER_MASK,
   LOAD_STAGE,
   MARKER,
   openMapWithFallback,
@@ -28,7 +29,21 @@ import {
   type WasmModules,
 } from '../../../../crates/knz-ffi/web/knz-web.js';
 
-export { DEGRADE, LABEL_DEGRADE_MASK, LABEL_DEGRADE_SHIFT, LABEL_FLOOR_TAG, LABEL_LEAVING, LABEL_MARKER, LABEL_ROUTE_FLOOR, LABEL_SELECTED, LABEL_SIDE_MASK, LABEL_SIDE_SHIFT, MARKER, SIDE };
+export {
+  DEGRADE,
+  LABEL_DEGRADE_MASK,
+  LABEL_DEGRADE_SHIFT,
+  LABEL_FLOOR_TAG,
+  LABEL_LEAVING,
+  LABEL_MARKER,
+  LABEL_ROUTE_FLOOR,
+  LABEL_SELECTED,
+  LABEL_SIDE_MASK,
+  LABEL_SIDE_SHIFT,
+  LABEL_TIER_MASK,
+  MARKER,
+  SIDE,
+};
 
 /** Walk from the traveller to one POI, as Rust measured it. */
 export interface WalkInfo {

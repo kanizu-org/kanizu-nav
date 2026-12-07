@@ -1584,6 +1584,7 @@ impl Map {
             None => self.glide.clear(),
         }
         self.scene.set_position_halo(nav::halo(estimate.as_ref(), nav.as_ref()));
+        self.scene.set_trip_active(nav.is_some());
         let cue = if self.route.is_some() { nav::maneuver_along(nav.as_ref(), progress_m) } else { None };
         self.scene.set_route_cue(cue);
         let key = nav::pins_key(nav.as_ref());
@@ -1630,6 +1631,7 @@ impl Map {
         };
         let animating = self.scene.tick(dt_s) | gliding | pacing_floor;
         self.scene.visible_labels(&self.label_options, &mut self.scratch, &mut self.visible);
+        let labels_settling = !self.scene.reduced_motion() && self.scratch.is_settling();
         let position = self.position();
 
         let mut status = FrameStatus::Skipped;
@@ -1649,7 +1651,7 @@ impl Map {
         let can_draw = self.renderer.is_some() && self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
         let pacing = if self.suspended {
             Pacing::Idle
-        } else if animating {
+        } else if animating || labels_settling {
             Pacing::Full
         } else if self.scene.route_flows() || ((self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost) {
             Pacing::Slow
@@ -1719,8 +1721,8 @@ impl Map {
                     floor_tag: is_floor,
                     marker: false,
                     degrade: label.degrade as u8,
-                    side: 0,
-                    leaving: false,
+                    side: label.side as u8,
+                    leaving: label.leaving,
                     route_floor,
                 }
             }

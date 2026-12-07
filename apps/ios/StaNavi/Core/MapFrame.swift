@@ -39,7 +39,7 @@ struct MapFrame: Equatable {
         var degradeLevel: UInt8 { (flags & MapFrame.labelDegradeMask) >> MapFrame.labelDegradeShift }
         var leaving: Bool { flags & MapFrame.labelLeaving != 0 }
         var routeFloor: Bool { flags & MapFrame.labelRouteFloor != 0 }
-        var stickyTier: UInt8 { tier & 0x3F }
+        var stickyTier: UInt8 { tier & MapFrame.labelTierMask }
         var stickySide: UInt8 { (tier & MapFrame.labelSideMask) >> MapFrame.labelSideShift }
     }
 
@@ -105,6 +105,8 @@ struct MapFrame: Equatable {
     static let labelMarker: UInt8 = 0x04
 
     /// 4-level degradation cascade (flags bits 3-4).
+    /// Note: `degradeFull..degradeDot` are post-shift values (`(flags & labelDegradeMask) >> labelDegradeShift`),
+    /// unlike the pre-shifted C macros `KNZ_LABEL_DEGRADE_*` in `knz_ffi.h`.
     static let labelDegradeMask: UInt8 = 0x18
     static let labelDegradeShift: UInt8 = 3
     static let degradeFull: UInt8 = 0
@@ -116,6 +118,10 @@ struct MapFrame: Equatable {
     static let labelRouteFloor: UInt8 = 0x40
 
     /// 4 sticky sides (tier bits 6-7).
+    /// Note: `sideRight..sideBottom` are post-shift values (`(tier & labelSideMask) >> labelSideShift`),
+    /// unlike the pre-shifted C macros `KNZ_LABEL_SIDE_*` in `knz_ffi.h`.
+    /// Always mask raw `tier` with `labelTierMask` (`stickyTier`) before comparing tier or marker class.
+    static let labelTierMask: UInt8 = 0x3F
     static let labelSideMask: UInt8 = 0xC0
     static let labelSideShift: UInt8 = 6
     static let sideRight: UInt8 = 0
@@ -140,7 +146,7 @@ struct MapFrame: Equatable {
                 markers.append(
                     MarkerAnchor(
                         id: record.labelId,
-                        markerClass: record.tier,
+                        markerClass: record.stickyTier,
                         x: record.x,
                         y: record.y,
                         selected: record.flags & labelSelected != 0

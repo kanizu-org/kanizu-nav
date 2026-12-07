@@ -1702,8 +1702,11 @@ fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
     let half = knz_scene::labels::CONTROL_CLEARANCE_WIDTH_PT * 0.5;
     let clear = |l: &KnzLabelAnchor| [l.x_pt - half, l.y_pt - 13.0, l.x_pt + half, l.y_pt + 13.0];
     assert!(labels.iter().all(|l| !under_a_control(clear(l), &controls)), "{labels:?}");
-    // The ticket office gives way to the restrooms beside it: their collision boxes overlap.
-    assert!(!shown.iter().any(|n| n == "Ticket Office"), "{shown:?}");
+    // The ticket office beside the restrooms degrades to an icon/dot pill (never overlapping as a full/name label).
+    assert!(
+        labels.iter().filter(|l| name(l.label_id) == "Ticket Office").all(|l| ((l.flags & KNZ_LABEL_DEGRADE_MASK) >> KNZ_LABEL_DEGRADE_SHIFT) >= 2),
+        "{labels:?}"
+    );
 }
 
 #[test]

@@ -575,6 +575,29 @@ export const POS_HAS_HEADING = 1 << 2;
 export const POS_FLOOR_LOCKED = 1 << 3;
 export const POS_ON_SCREEN = 1 << 4;
 
+/**
+ * Label flags and bit masks matching `KnzLabelAnchor` in `crates/knz-ffi/src/map/records.rs`.
+ *
+ * Note: `DEGRADE` and `SIDE` hold **post-shift** values (`(flags & LABEL_DEGRADE_MASK) >> LABEL_DEGRADE_SHIFT`,
+ * `(tier & LABEL_SIDE_MASK) >> LABEL_SIDE_SHIFT`), unlike the pre-shifted C macros `KNZ_LABEL_DEGRADE_*` /
+ * `KNZ_LABEL_SIDE_*` in `knz_ffi.h`. Always mask `tier` with `LABEL_TIER_MASK` (`0x3F`) before reading tier or
+ * marker class.
+ */
+export const LABEL_SELECTED = 1 << 0;
+export const LABEL_FLOOR_TAG = 1 << 1;
+export const LABEL_MARKER = 1 << 2;
+export const LABEL_DEGRADE_MASK = 0x18;
+export const LABEL_DEGRADE_SHIFT = 3;
+export const DEGRADE = { FULL: 0, NAME: 1, ICON: 2, DOT: 3 } as const;
+export type LabelDegrade = (typeof DEGRADE)[keyof typeof DEGRADE];
+export const LABEL_LEAVING = 1 << 5;
+export const LABEL_ROUTE_FLOOR = 1 << 6;
+export const LABEL_TIER_MASK = 0x3f;
+export const LABEL_SIDE_MASK = 0xc0;
+export const LABEL_SIDE_SHIFT = 6;
+export const SIDE = { RIGHT: 0, LEFT: 1, TOP: 2, BOTTOM: 3 } as const;
+export type LabelSide = (typeof SIDE)[keyof typeof SIDE];
+
 /** Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`. */
 export const REST_AZIMUTH_3D = -0.42;
 

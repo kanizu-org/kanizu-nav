@@ -24,6 +24,7 @@ declare module '*knz-web.js' {
   export const LABEL_SELECTED: number;
   export const LABEL_FLOOR_TAG: number;
   export const LABEL_MARKER: number;
+  /** Post-shift degradation levels (`(flags & LABEL_DEGRADE_MASK) >> LABEL_DEGRADE_SHIFT`). */
   export const LABEL_DEGRADE_MASK: number;
   export const LABEL_DEGRADE_SHIFT: number;
   export const DEGRADE: {
@@ -34,6 +35,9 @@ declare module '*knz-web.js' {
   };
   export const LABEL_LEAVING: number;
   export const LABEL_ROUTE_FLOOR: number;
+  /** Lower 6 bits of `tier` holding label tier (0-2) or marker class (0-4). */
+  export const LABEL_TIER_MASK: number;
+  /** Post-shift sticky placement sides (`(tier & LABEL_SIDE_MASK) >> LABEL_SIDE_SHIFT`). */
   export const LABEL_SIDE_MASK: number;
   export const LABEL_SIDE_SHIFT: number;
   export const SIDE: {

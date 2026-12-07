@@ -1,31 +1,63 @@
+import CoreGraphics
+import CoreText
 import SwiftUI
 import UIKit
 
-/// What the library leaves to the platform (ADR-02): label text and the
-/// position dot, drawn with the system's text stack where the latest frame
-/// put them. Hidden from VoiceOver: the same places are reachable through
-/// search and the sheets.
+/// What the library leaves to the platform (ADR-02): cached haloed label
+/// bitmaps, 4-level degradation cascade (Full / Name / Icon / Dot), 3D floor
+/// tags with route-floor accent rings, and the position dot. Hidden from
+/// VoiceOver: the same places are reachable through search and the sheets.
 struct MapOverlay: View {
     let frames: FrameStore
     let catalog: [LabelInfo]
     let lang: Lang
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var bitmapCache = LabelBitmapCache()
+
+    private struct PreparedLabel {
+        let label: MapFrame.LabelAnchor
+        let degrade: UInt8
+        let image: UIImage?
+        let dotColor: Color
+        let center: CGPoint
+        let halfWidth: CGFloat
+        let halfHeight: CGFloat
+        let alpha: CGFloat
+    }
 
     var body: some View {
-        // Read here, not inside the Canvas closure, so the overlay redraws when a new frame lands.
+        // Read frame and populate `@MainActor` `LabelBitmapCache` here before entering
+        // the nonisolated `Canvas` renderer closure.
         let frame = frames.frame
         let scale = labelScale
+        let prepared = prepareLabels(frame: frame, scale: scale)
         Canvas { context, size in
             guard let frame else { return }
             // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
             let dot: CGPoint? = frame.position.flatMap { p in p.onScreen && p.floorShown ? CGPoint(x: p.x, y: p.y) : nil }
-            for label in frame.labels.reversed() {
-                guard label.labelId >= 0, label.labelId < catalog.count,
-                      let name = catalog[label.labelId].name?.get(lang), !name.isBlank else { continue }
-                // A copy draws to the same canvas, at the label's own opacity.
+            for item in prepared {
+                if let dot, !item.label.selected,
+                   boxNearPoint(
+                       center: item.center,
+                       halfWidth: item.halfWidth,
+                       halfHeight: item.halfHeight,
+                       point: dot,
+                       radius: MapOverlay.dotClearance
+                   ) {
+                    continue
+                }
                 var faded = context
-                faded.opacity = label.alpha
-                draw(label, name, scale: scale, clearOf: dot, in: &faded)
+                faded.opacity = item.alpha
+                if !item.label.floorTag && item.degrade == MapFrame.degradeDot {
+                    let dotR: CGFloat = 4
+                    faded.fill(circle(item.center, dotR + 1.5), with: .color(SnColor.surface))
+                    faded.fill(circle(item.center, dotR), with: .color(item.dotColor))
+                } else if let image = item.image {
+                    let resolved = faded.resolve(Image(uiImage: image))
+                    faded.draw(resolved, at: item.center)
+                }
             }
             if let position = frame.position {
                 drawPosition(position, in: &context, size: size)
@@ -43,58 +75,272 @@ struct MapOverlay: View {
         return min(UIFontMetrics(forTextStyle: .caption1).scaledValue(for: 1, compatibleWith: traits), 1.5)
     }
 
-    private func font(_ label: MapFrame.LabelAnchor, scale: CGFloat) -> Font {
+    @MainActor
+    private func prepareLabels(frame: MapFrame?, scale: CGFloat) -> [PreparedLabel] {
+        guard let frame else { return [] }
+        let themeKey = colorScheme == .dark ? 1 : 0
+        let localeKey = Lang.allCases.firstIndex(of: lang) ?? 0
+        let dprKey = Int((max(displayScale, 1) * 100).rounded())
+        bitmapCache.invalidateIfNeeded(
+            generation: frame.packageGeneration,
+            theme: themeKey,
+            locale: localeKey,
+            dpr: dprKey
+        )
+
+        var out: [PreparedLabel] = []
+        out.reserveCapacity(frame.labels.count)
+        for label in frame.labels.reversed() {
+            guard label.labelId >= 0, label.labelId < catalog.count else { continue }
+            let info = catalog[label.labelId]
+            let alpha = min(max(label.leaving ? label.alpha * MapOverlay.leavingAlphaScale : label.alpha, 0), 1)
+            if alpha <= 0.005 { continue }
+
+            let degrade = label.floorTag ? MapFrame.degradeFull : label.degradeLevel
+            let at = CGPoint(x: label.x, y: label.y)
+            let uiDot = DotPalette.color(for: info.category)
+
+            if !label.floorTag && degrade == MapFrame.degradeDot {
+                out.append(
+                    PreparedLabel(
+                        label: label,
+                        degrade: degrade,
+                        image: nil,
+                        dotColor: Color(uiColor: uiDot),
+                        center: at,
+                        halfWidth: 5.5,
+                        halfHeight: 5.5,
+                        alpha: alpha
+                    )
+                )
+                continue
+            }
+
+            let rawName = info.name?.get(lang)
+            let name = (rawName != nil && !(rawName!.isBlank)) ? rawName! : ""
+            if name.isEmpty && degrade != MapFrame.degradeIcon { continue }
+
+            let key = LabelBitmapCache.Key(
+                labelId: label.labelId,
+                degrade: degrade,
+                routeFloor: label.routeFloor,
+                selected: label.selected,
+                fontScale: scale
+            )
+            let image: UIImage
+            if let cached = bitmapCache.get(key) {
+                image = cached
+            } else {
+                let rendered = rasterizeLabel(
+                    label: label,
+                    info: info,
+                    name: name,
+                    degrade: degrade,
+                    scale: scale,
+                    displayScale: max(displayScale, 1)
+                )
+                bitmapCache.set(key, image: rendered)
+                image = rendered
+            }
+
+            let center = sideAdjustedCenter(anchor: at, size: image.size, label: label, degrade: degrade)
+            out.append(
+                PreparedLabel(
+                    label: label,
+                    degrade: degrade,
+                    image: image,
+                    dotColor: Color(uiColor: uiDot),
+                    center: center,
+                    halfWidth: image.size.width / 2,
+                    halfHeight: image.size.height / 2,
+                    alpha: alpha
+                )
+            )
+        }
+        return out
+    }
+
+    private func sideAdjustedCenter(anchor: CGPoint, size: CGSize, label: MapFrame.LabelAnchor, degrade: UInt8) -> CGPoint {
+        if label.floorTag || degrade >= MapFrame.degradeIcon {
+            return anchor
+        }
+        let anchorPad = min(size.width * 0.5, 14)
+        let vPad = min(size.height * 0.5, 6)
+        switch label.stickySide {
+        case MapFrame.sideLeft:
+            return CGPoint(x: anchor.x + anchorPad - size.width * 0.5, y: anchor.y)
+        case MapFrame.sideTop:
+            return CGPoint(x: anchor.x, y: anchor.y + vPad - size.height * 0.5)
+        case MapFrame.sideBottom:
+            return CGPoint(x: anchor.x, y: anchor.y - vPad + size.height * 0.5)
+        default:
+            return CGPoint(x: anchor.x - anchorPad + size.width * 0.5, y: anchor.y)
+        }
+    }
+
+    private func uiFont(_ label: MapFrame.LabelAnchor, scale: CGFloat) -> UIFont {
+        let tier = label.stickyTier
         let size: CGFloat
-        let weight: Font.Weight
+        let weight: UIFont.Weight
         if label.floorTag {
             size = 12
             weight = .bold
-        } else if label.selected || label.tier == 0 {
+        } else if label.selected || tier == 0 {
             size = 13
             weight = .bold
-        } else if label.tier == 1 {
+        } else if tier == 1 {
             size = 12
             weight = .medium
         } else {
             size = 11.5
             weight = .medium
         }
-        return Font.system(size: size * scale, weight: weight)
+        return UIFont.systemFont(ofSize: size * scale, weight: weight)
     }
 
-    /// Draws one label, unless it would sit under the position `dot`.
-    private func draw(_ label: MapFrame.LabelAnchor, _ name: String, scale: CGFloat, clearOf dot: CGPoint?, in context: inout GraphicsContext) {
-        let at = CGPoint(x: label.x, y: label.y)
-        let font = self.font(label, scale: scale)
-        let ink = label.floorTag ? SnColor.onAccent : label.selected ? SnColor.brandInk : label.tier == 0 ? SnColor.ink : SnColor.ink2
-        let text = context.resolve(Text(name).font(font).foregroundStyle(ink))
-        let size = text.measure(in: CGSize(width: 400, height: 100))
-        // The drawn box: the floor tag's plate, or the text with its halo.
-        let pad = label.floorTag ? CGSize(width: 8, height: 3) : CGSize(width: 1.5, height: 1.5)
-        // The library places labels without knowing where the dot is: a name under the puck yields to it.
-        // The selected name stays: it is the one the user picked, often the destination they are arriving at.
-        if let dot, !label.selected,
-           boxNearPoint(center: at, halfWidth: size.width / 2 + pad.width, halfHeight: size.height / 2 + pad.height, point: dot, radius: MapOverlay.dotClearance) {
-            return
+    private func rasterizeLabel(
+        label: MapFrame.LabelAnchor,
+        info: LabelInfo,
+        name: String,
+        degrade: UInt8,
+        scale: CGFloat,
+        displayScale: CGFloat
+    ) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = displayScale
+        format.opaque = false
+
+        if !label.floorTag && degrade == MapFrame.degradeIcon {
+            let canvasSize = CGSize(width: 26, height: 26)
+            let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
+            return renderer.image { _ in
+                let center = CGPoint(x: 13, y: 13)
+                let borderRect = CGRect(x: center.x - 12, y: center.y - 12, width: 24, height: 24)
+                UIColor(SnColor.surface).setFill()
+                UIBezierPath(ovalIn: borderRect).fill()
+
+                let innerRect = CGRect(x: center.x - 10, y: center.y - 10, width: 20, height: 20)
+                let fillColor = label.selected ? UIColor(SnColor.brand) : DotPalette.color(for: info.category)
+                fillColor.setFill()
+                UIBezierPath(ovalIn: innerRect).fill()
+
+                let glyph = name.first.map { String($0).uppercased() } ?? "•"
+                let glyphFont = UIFont.systemFont(ofSize: 11 * scale, weight: .bold)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: glyphFont,
+                    .foregroundColor: UIColor(SnColor.onAccent),
+                    NSAttributedString.Key(rawValue: kCTLanguageAttributeName as String): lang.bcp47,
+                ]
+                let str = NSAttributedString(string: glyph, attributes: attrs)
+                let strSize = str.size()
+                str.draw(at: CGPoint(x: center.x - strSize.width / 2, y: center.y - strSize.height / 2))
+            }
         }
+
+        let tier = label.stickyTier
+        let font = uiFont(label, scale: scale)
+        let displayName: String
+        if !label.floorTag && degrade == MapFrame.degradeName && name.count > 10 {
+            displayName = String(name.prefix(9)).trimmingCharacters(in: .whitespaces) + "…"
+        } else {
+            displayName = name
+        }
+
+        let inkColor: UIColor
         if label.floorTag {
-            let tag = CGRect(x: at.x - size.width / 2 - 8, y: at.y - size.height / 2 - 3, width: size.width + 16, height: size.height + 6)
-            context.fill(Path(roundedRect: tag, cornerRadius: 6), with: .color(SnColor.ink))
-            context.draw(text, at: at)
-            return
+            inkColor = UIColor(SnColor.onAccent)
+        } else if label.selected {
+            inkColor = UIColor(SnColor.brandInk)
+        } else if tier == 0 {
+            inkColor = UIColor(SnColor.ink)
+        } else {
+            inkColor = UIColor(SnColor.ink2)
         }
-        // A paper halo keeps the name legible over any slab colour: the name in paper, nudged 1.5 pt round all eight ways.
-        let halo = context.resolve(Text(name).font(font).foregroundStyle(SnColor.paper))
-        for (dx, dy) in MapOverlay.halo {
-            context.draw(halo, at: CGPoint(x: at.x + dx * 1.5, y: at.y + dy * 1.5))
+
+        let langKey = NSAttributedString.Key(rawValue: kCTLanguageAttributeName as String)
+        let fillAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: inkColor,
+            langKey: lang.bcp47,
+        ]
+        let fillStr = NSAttributedString(string: displayName, attributes: fillAttrs)
+        let textSize = fillStr.size()
+
+        if label.floorTag {
+            let ringExtra: CGFloat = label.routeFloor ? 2.5 : 0
+            let padX: CGFloat = 8
+            let padY: CGFloat = 3
+            let canvasSize = CGSize(
+                width: ceil(textSize.width + (padX + ringExtra) * 2),
+                height: ceil(textSize.height + (padY + ringExtra) * 2)
+            )
+            let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
+            return renderer.image { _ in
+                let plate = CGRect(
+                    x: ringExtra,
+                    y: ringExtra,
+                    width: canvasSize.width - ringExtra * 2,
+                    height: canvasSize.height - ringExtra * 2
+                )
+                UIColor(SnColor.ink).setFill()
+                UIBezierPath(roundedRect: plate, cornerRadius: 6).fill()
+                if label.routeFloor {
+                    let ringRect = CGRect(x: 1, y: 1, width: canvasSize.width - 2, height: canvasSize.height - 2)
+                    let ringPath = UIBezierPath(roundedRect: ringRect, cornerRadius: 7.5)
+                    ringPath.lineWidth = 2
+                    UIColor(SnColor.route).setStroke()
+                    ringPath.stroke()
+                }
+                fillStr.draw(at: CGPoint(x: ringExtra + padX, y: ringExtra + padY))
+            }
         }
-        context.draw(text, at: at)
+
+        let haloPad: CGFloat = 3
+        let dotLead: CGFloat = degrade == MapFrame.degradeFull ? 11 : 0
+        let canvasSize = CGSize(
+            width: ceil(dotLead + textSize.width + haloPad * 2),
+            height: ceil(textSize.height + haloPad * 2)
+        )
+        let paperColor = UIColor(SnColor.paper)
+        let haloAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: paperColor,
+            .strokeColor: paperColor,
+            .strokeWidth: 24.0,
+            langKey: lang.bcp47,
+        ]
+        let haloStr = NSAttributedString(string: displayName, attributes: haloAttrs)
+
+        let renderer = UIGraphicsImageRenderer(size: canvasSize, format: format)
+        return renderer.image { ctx in
+            let cg = ctx.cgContext
+            cg.setLineJoin(.round)
+            cg.setLineCap(.round)
+
+            if degrade == MapFrame.degradeFull {
+                let dotCenter = CGPoint(x: haloPad + 4, y: canvasSize.height / 2)
+                paperColor.setFill()
+                UIBezierPath(
+                    ovalIn: CGRect(x: dotCenter.x - 5, y: dotCenter.y - 5, width: 10, height: 10)
+                ).fill()
+                let dotColor = label.selected ? UIColor(SnColor.brand) : DotPalette.color(for: info.category)
+                dotColor.setFill()
+                UIBezierPath(
+                    ovalIn: CGRect(x: dotCenter.x - 3.5, y: dotCenter.y - 3.5, width: 7, height: 7)
+                ).fill()
+            }
+
+            let textOrigin = CGPoint(x: haloPad + dotLead, y: haloPad)
+            haloStr.draw(at: textOrigin)
+            fillStr.draw(at: textOrigin)
+        }
     }
 
     /// The puck's outer edge (its 11.5 pt shadow) plus a little air, in points.
     static let dotClearance: CGFloat = 15
 
-    private static let halo: [(CGFloat, CGFloat)] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+    /// Opacity multiplier applied when a label carries `KNZ_LABEL_LEAVING`.
+    private static let leavingAlphaScale: CGFloat = 0.45
 
     /// The you-are-here puck: accuracy disc, white ring, route-blue dot, and a heading cone when there is one.
     private func drawPosition(_ p: MapFrame.PositionAnchor, in context: inout GraphicsContext, size: CGSize) {
