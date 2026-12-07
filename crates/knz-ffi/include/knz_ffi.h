@@ -177,6 +177,14 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                                                                    keywords and readings
  *   "track.update"             {x, y | lon, lat, level_id?, accuracy_m?} → progress on the active guidance
  *   "track.reset"              —                                   → {}
+ *   "content.load_sidecar"     {path, lang?}                       → as "content.summary"  opens a place-content
+ *                              sidecar zip (stores.json + images/...) beside the package, joined by exact poi_id;
+ *                              on error the sidecar loaded before stays. Dropped when a staged package commits.
+ *   "content.clear_sidecar"    —                                   → {cleared}
+ *   "content.summary"          {lang?, badge?}                     → {loaded, matched, unmatched, rejected_images,
+ *                                                                    records: [{poi_id, summary?, description?, hours?,
+ *                                                                    hero_image?, phone?, url?, badges}]}
+ *   "content.image"            {poi_id}                            → {image: {path, base64} | null}  the hero photo
  *
  * A location is {node_id} | {poi_id} | {x, y, level_id} | {lon, lat, level_id}.
  * profile is "shortest" | "fastest" | "step_free".

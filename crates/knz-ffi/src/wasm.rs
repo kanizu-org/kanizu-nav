@@ -193,6 +193,21 @@ impl KnzSession {
     pub fn stage_package(&mut self, package: &KnzPackage) -> bool {
         self.inner.stage_package(&package.inner)
     }
+
+    /// Replaces the session's rich-content sidecar with the archive in
+    /// `bytes`, kept where it is like a package (`content.*` calls read it).
+    /// On failure the previous sidecar stays; `call("content.summary", …)` reports what loaded.
+    #[wasm_bindgen(js_name = loadSidecar)]
+    pub fn load_sidecar(&mut self, bytes: JsBytes) -> Result<(), JsError> {
+        checked_len(&bytes, "the sidecar").map_err(js_error)?;
+        self.inner.load_sidecar(knz_core::content::SidecarArchive::Source(Box::new(JsArchive(bytes)))).map_err(js_error)
+    }
+
+    /// The hero photo of `poi_id` from the sidecar, empty when it has none.
+    #[wasm_bindgen(js_name = contentImage)]
+    pub fn content_image(&self, poi_id: &str) -> Result<Vec<u8>, JsError> {
+        Ok(self.inner.content_image(poi_id).map_err(js_error)?.unwrap_or_default())
+    }
 }
 
 #[wasm_bindgen(js_name = knzAbiVersion)]

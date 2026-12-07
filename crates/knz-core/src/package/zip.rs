@@ -370,12 +370,14 @@ impl ArchiveIndex {
             entries.push(ZipEntry { name, method, crc32, compressed_size, uncompressed_size, header_offset, data_offset });
         }
 
-        let mut order: Vec<u32> = (0..entries.len() as u32).collect();
-        order.sort_unstable_by_key(|&i| entries[i as usize].header_offset);
-        for pair in order.windows(2) {
-            let (a, b) = (&entries[pair[0] as usize], &entries[pair[1] as usize]);
-            if b.header_offset < a.data_offset + a.compressed_size {
-                return Err(PackageError::OverlappingEntries { a: a.name.clone(), b: b.name.clone() });
+        // Every pair, rather than neighbours after a sort: at most
+        // `max_entries`² / 2 comparisons, and no sort routine in the web build.
+        for (i, a) in entries.iter().enumerate() {
+            for b in &entries[i + 1..] {
+                let (a, b) = if a.header_offset <= b.header_offset { (a, b) } else { (b, a) };
+                if b.header_offset < a.data_offset + a.compressed_size {
+                    return Err(PackageError::OverlappingEntries { a: a.name.clone(), b: b.name.clone() });
+                }
             }
         }
 
