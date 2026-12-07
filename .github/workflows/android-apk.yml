@@ -10,14 +10,12 @@
 # build, including apps/android/scripts/build-native.sh (cargo-ndk for
 # libknz_ffi.so, the NDK's clang for libknz_jni.so, and the fixtures).
 #
-# To save Actions minutes it runs only on pushes to main and on demand
-# (workflow_dispatch), not on pull requests; ci.yml covers every pull request.
-# Build a branch's APK with `gh workflow run android-apk.yml --ref <branch>`.
+# GitHub Actions minutes are reserved strictly for macOS/iOS builds, so Android
+# APKs are built locally (or on demand via workflow_dispatch:
+# `gh workflow run android-apk.yml --ref <branch>`).
 name: Android APK
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 # One run per ref; a run already building an APK is not cancelled.
