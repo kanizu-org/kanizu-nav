@@ -738,7 +738,8 @@ private struct LockerBaysSection: View {
                     }
                     .padding(.horizontal, SnSpace.s3)
                     .padding(.vertical, SnSpace.s2)
-                    .accessibilityElement(children: .combine)
+                    // `.contain`, not `.combine`: keeps the inner `detail.lockerBays.demoData` badge queryable.
+                    .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("detail.lockerBays.\(row.size.code)")
                 }
             }

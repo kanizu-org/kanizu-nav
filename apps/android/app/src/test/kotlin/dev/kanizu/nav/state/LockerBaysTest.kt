@@ -1,5 +1,6 @@
 package dev.kanizu.nav.state
 
+import dev.kanizu.nav.BuildConfig
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.LockerBays
@@ -8,6 +9,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class LockerBaysTest {
@@ -33,6 +35,8 @@ class LockerBaysTest {
 
     @Test
     fun debug_build_simulates_availability_on_every_row_deterministically() {
+        // The generator is also gated on `BuildConfig.DEBUG`, so this only holds for `testDebugUnitTest`.
+        assumeTrue(BuildConfig.DEBUG)
         val poi = locker(LockerBays(small = 2, medium = 2, large = 2))
         val block = LockerBaysContent.block(poi, isDebugBuild = true)!!
         assertEquals(3, block.rows.size)
