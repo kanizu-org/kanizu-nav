@@ -506,3 +506,32 @@ fn five_language_han_fold_dual_romaji_hangul_osa_facets_designators_and_natural_
     let pos_sakura = shops.iter().position(|id| id == "poi-sort-sakura").unwrap();
     assert!(pos_aoi < pos_sakura, "ja-Hira あおいしょてん must sort before さくらしょてん: {shops:?}");
 }
+
+#[test]
+fn osa_typo_recovery_sets_name_match_for_named_pois_only() {
+    let pkg = demo();
+
+    // 4+ char OSA-1 transposition of a named POI (`"Bakery"` -> `"bakrey"`):
+    // must keep `name_match == true` so `search.complete` does not drop it.
+    let hits = run(&pkg, &SearchQuery::new("bakrey"));
+    let bakery = hits.iter().find(|h| pkg.pois().get(h.poi).id == "poi-bakery").expect("OSA-1 recovers poi-bakery");
+    assert!(bakery.name_match, "typo-recovered named POI must have name_match = true");
+
+    // Category-only OSA-1 typo (`"toilet"` -> `"toielt"`): recovers restrooms
+    // whose own names do not contain `"toilet"`, keeping `name_match == false`.
+    let hits = run(&pkg, &SearchQuery::new("toielt"));
+    let restroom = hits.iter().find(|h| pkg.pois().get(h.poi).id == "poi-restroom-m").expect("OSA-1 recovers restroom category");
+    assert!(!restroom.name_match, "category-only typo recovery must keep name_match = false");
+}
+
+#[test]
+fn accessibility_boost_requires_prefix_not_stray_substring() {
+    let pkg = demo();
+    for query in ["wheelchair", "wheel", "accessible"] {
+        let hits = set(&pkg, query);
+        assert!(hits.contains("poi-restroom-acc") && hits.contains("poi-elevator-a"), "{query:?} must boost accessible POIs: {hits:?}");
+    }
+    // `"chair"` is only a substring of `"wheelchair"` (quality 60 < SCORE_PREFIX * WEIGHT_ROMAJI = 72)
+    // and must not light up every accessible POI in the station.
+    assert!(find(&pkg, "chair").is_empty(), "'chair' must not trigger the wheelchair accessibility boost");
+}
