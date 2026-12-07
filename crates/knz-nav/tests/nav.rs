@@ -301,7 +301,7 @@ fn elevator_waiting_wrong_stop_and_express_pass_through_behave_cleanly() {
     let st = trip.on_estimate(&pkg, &fix);
     assert!(matches!(st.phase, TripPhase::Transition { stage: RideStage::WrongStop, .. }));
     assert_eq!(st.banner.tone, Tone::Attention);
-    assert!(st.banner.primary.text.contains("1F") && st.banner.primary.text.contains("B1F"), "banner: {}", st.banner.primary.text);
+    assert_eq!(st.banner.primary.text, "This is 1F · stay on for B1F");
     assert!(st.cues.iter().any(|c| c.kind == CueKind::WrongStop));
     assert!(!trip.reroute_needed(), "never reroute during WrongStop/Riding");
 

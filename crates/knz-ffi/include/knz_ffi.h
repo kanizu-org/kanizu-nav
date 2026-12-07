@@ -468,6 +468,8 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *   "map.set_cutaway"        {mode: "cutaway" | "ghost"}           → view   storeys above the active one in 3D
  *   "map.set_explode"        {factor}                              → view   vertical spread, clamped to 1–4
  *   "map.set_reduced_motion" {reduced}                             → view   snap instead of easing; chevrons stand still
+ *   "map.set_theme"          {scheme: "light" | "dark"}            → view   light daylight or dark remapped map theme
+ *                            Added without an ABI bump: an older core answers "unknown_method".
  *   "map.frame_station"      —                                     → view   fit the station into the unpadded area,
  *                            and again whenever the padding changes until the view is moved
  *   "map.frame_route"        —                                     → {framed}  false without an active route

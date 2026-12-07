@@ -3,10 +3,11 @@
 //! Three checks, each recording today's look so a later change to the theme,
 //! the light or the shaders is a reviewed decision and not an accident:
 //!
-//! 1. **Contrast model** (no GPU, runs everywhere): the light rig of
-//!    [`Theme`] applied to the massing [`Palette`] exactly as `mesh.wgsl`
-//!    shades an upward face, then the luminance gap between the wall and every
-//!    floor fill, and the WCAG contrast of the route core on every floor fill.
+//! 1. **Contrast model** (no GPU, runs everywhere): the exposure-normalised
+//!    light rig of [`Theme`] applied to the massing [`Palette`] exactly as
+//!    `mesh.wgsl` shades an upward face (including `dark_remap` in dark mode),
+//!    then the luminance gap between the wall and every floor fill, and the
+//!    WCAG contrast of the route core and rim on every floor fill.
 //! 2. **Contrast as rendered** (GPU): the same numbers read back from a
 //!    rendered three-quarter frame, by finding the pixels each floor fill and
 //!    the route core turned into. The model and the frame must agree.
@@ -14,15 +15,13 @@
 //!    synthetic station against PNGs under `tests/golden/`, compared in
 //!    CIEDE2000.
 //!
-//! Today the theme misses one target the route-colour and exposure change
-//! (`PR-V1`) sets: an upward face is lit 1.18× and clips, so the wall and the
-//! free floor end up 0.035 apart in luminance after shading (0.109 as
-//! albedo). The route target (3.0:1 on every floor fill) holds for today's
-//! pine at about 9:1; it is there for the blue route, which sits near 3.4:1
-//! on the blue-tinted paid floor. The targets are checked only in strict
-//! mode ([`STRICT`], or `KNZ_STRICT_VISUAL_GATES=1`); without it the numbers
-//! are printed (`--nocapture`) and the harness itself is held to account:
-//! model and GPU agree, and the frames match their goldens.
+//! Strict mode ([`STRICT`]) is enabled as of `PR-V1`: up-facing exposure is
+//! normalised so the wall (`Palette::wall`) keeps its `≥ 0.08` luminance lead
+//! over every floor fill after shading, the blue route core holds `≥ 3.0:1`
+//! (`#1A73E8` light, `#5B9BFF` dark) and its outer rim holds `≥ 5.4:1` on
+//! light 3D floors (`#0F4FB8`, `~5.6:1` on paid, `~6.1:1` on free), and
+//! `dark_remap` matches the dark plan fills while preserving high-chroma
+//! accents (`sat > 0.35`).
 //!
 //! GPU tests skip when no adapter is usable (as in `render.rs`); set
 //! `KNZ_REQUIRE_GPU=1` to make that a failure. Rewrite the goldens after an
@@ -34,15 +33,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use knz_render::{png, render_to_rgba, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
-use knz_scene::palette::{srgb_to_linear, Srgb};
+use knz_scene::palette::{srgb_to_linear, PlanPalette, Srgb};
 use knz_scene::testkit::{self, nodes, StationOptions};
+use knz_scene::theme::dark_remap;
 use knz_scene::{Palette, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
 
-/// `PR-V1` turns this on: the wall (`Palette::wall`) ≥ 0.08 luminance over every floor fill after
-/// shading, and the route core ≥ 3.0:1 on every floor fill.
-const STRICT: bool = false;
+/// Strict visual gates (enabled in `PR-V1`): the wall (`Palette::wall`) ≥ 0.08
+/// luminance over every floor fill after shading, route core ≥ 3.0:1 on every
+/// floor fill (both themes), light route rim ≥ 5.4:1 on every floor fill, and
+/// dark_remap parity + high-chroma accent passthrough.
+const STRICT: bool = true;
 const WALL_GAP_MIN: f32 = 0.08;
 const ROUTE_CONTRAST_MIN: f32 = 3.0;
+const ROUTE_RIM_CONTRAST_MIN: f32 = 5.4;
+const DARK_ROUTE_CONTRAST_MIN: f32 = 4.5;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -172,20 +176,25 @@ fn ciede2000_matches_the_published_reference_pairs() {
 
 // ── Contrast model ──────────────────────────────────────────────────────────
 
-/// What `mesh.wgsl`'s `shade` multiplies an upward face's albedo by.
+/// What `mesh.wgsl`'s `shade` multiplies an upward face's albedo by
+/// (exposure-normalised so the brightest channel is at most 1.0).
 fn up_light(theme: &Theme) -> [f32; 3] {
-    let rig = theme.light;
-    let sun = rig.sun_direction().y;
-    let direct = sun.max(0.0) * rig.sun + sun.abs() * rig.back;
-    rig.sky_color.map(|c| c * rig.ambient + direct)
+    theme.light.up_light()
 }
 
 /// An upward face of `albedo` as the sRGB8 pixel it renders to: the vertex
-/// colour quantised to linear 8-bit (as `Srgb::vertex` bakes it), lit, clamped and encoded.
-fn shaded_up(albedo: Srgb, theme: &Theme) -> [u8; 3] {
+/// colour quantised to linear 8-bit (as `Srgb::vertex` bakes it), optionally
+/// dark-remapped, lit, clamped and encoded.
+fn shaded_up(albedo: Srgb, theme: &Theme, is_paper: bool) -> [u8; 3] {
     let light = up_light(theme);
     let v = albedo.vertex();
-    [0, 1, 2].map(|i| linear_to_srgb8(f32::from(v[i]) / 255.0 * light[i]))
+    let mut lin = [0, 1, 2].map(|i| f32::from(v[i]) / 255.0);
+    if theme.dark_remap > 0.0 {
+        let remapped = dark_remap(lin, is_paper);
+        let s = theme.dark_remap.clamp(0.0, 1.0);
+        lin = [0, 1, 2].map(|i| lin[i] + (remapped[i] - lin[i]) * s);
+    }
+    [0, 1, 2].map(|i| linear_to_srgb8(lin[i] * light[i]))
 }
 
 fn floor_fills(p: &Palette) -> [(&'static str, Srgb); 6] {
@@ -203,26 +212,31 @@ fn floor_fills(p: &Palette) -> [(&'static str, Srgb); 6] {
 fn contrast_after_shading_is_recorded_and_held_in_strict_mode() {
     let (theme, palette) = (Theme::STA_NAVI, Palette::STA_NAVI);
     let light = up_light(&theme);
-    // The rig as Arena 1 measured it: an upward face is lit about 1.18x, so it clips.
-    assert!((light[0] - 1.180).abs() < 0.005 && (light[1] - 1.173).abs() < 0.005 && (light[2] - 1.151).abs() < 0.005, "{light:?}");
-    let wall = luminance8(shaded_up(palette.wall, &theme));
-    let wall_top = luminance8(shaded_up(palette.wall_cap, &theme));
+    // Exposure-normalised daylight rig: brightest channel is 1.000 (no 1.18x clip).
+    assert!((light[0] - 1.000).abs() < 0.005 && (light[1] - 0.994).abs() < 0.005 && (light[2] - 0.976).abs() < 0.005, "{light:?}");
+    let wall = luminance8(shaded_up(palette.wall, &theme, true));
+    let wall_top = luminance8(shaded_up(palette.wall_cap, &theme, true));
     let route = luminance8(theme.route.rgb8());
+    let rim = luminance8(theme.route_rim.rgb8());
     println!();
     println!(
         "Up-face light {:.3} / {:.3} / {:.3}; wall #{:06x} → L {:.4}; wall top #{:06x} → L {:.4}",
         light[0], light[1], light[2], palette.wall.0, wall, palette.wall_cap.0, wall_top
     );
-    println!("| floor fill | albedo | shaded L | albedo L | wall − floor (shaded) | wall − floor (albedo) | route #{:06x} on it |", theme.route.0);
-    println!("|---|---|---|---|---|---|---|");
+    println!(
+        "| floor fill | albedo | shaded L | albedo L | wall − floor (shaded) | wall − floor (albedo) | route #{:06x} | rim #{:06x} |",
+        theme.route.0, theme.route_rim.0
+    );
+    println!("|---|---|---|---|---|---|---|---|");
     let mut misses = Vec::new();
     for (name, fill) in floor_fills(&palette) {
-        let shaded = luminance8(shaded_up(fill, &theme));
+        let shaded = luminance8(shaded_up(fill, &theme, false));
         let albedo = luminance_linear(fill.linear());
         let gap = wall - shaded;
         let ratio = contrast(route, shaded);
+        let rim_ratio = contrast(rim, shaded);
         println!(
-            "| {name} | #{:06x} | {shaded:.4} | {albedo:.4} | {gap:+.4} | {:+.4} | {ratio:.2}:1 |",
+            "| {name} | #{:06x} | {shaded:.4} | {albedo:.4} | {gap:+.4} | {:+.4} | {ratio:.2}:1 | {rim_ratio:.2}:1 |",
             fill.0,
             luminance_linear(palette.wall.linear()) - albedo
         );
@@ -233,7 +247,42 @@ fn contrast_after_shading_is_recorded_and_held_in_strict_mode() {
         if ratio < ROUTE_CONTRAST_MIN {
             misses.push(format!("route on {name} floor = {ratio:.2}:1 (needs ≥ {ROUTE_CONTRAST_MIN}:1)"));
         }
+        if rim_ratio < ROUTE_RIM_CONTRAST_MIN {
+            misses.push(format!("route rim on {name} floor = {rim_ratio:.2}:1 (needs ≥ {ROUTE_RIM_CONTRAST_MIN}:1)"));
+        }
     }
+
+    // Dark theme: dark_remap + exposure-normalised dark rig + vivid high-chroma accents.
+    let dark = Theme::STA_NAVI_DARK;
+    let dark_wall = luminance8(shaded_up(palette.wall, &dark, true));
+    let dark_route = luminance8(dark.route.rgb8());
+    for (name, fill) in floor_fills(&palette) {
+        let shaded = luminance8(shaded_up(fill, &dark, false));
+        let ratio = contrast(dark_route, shaded);
+        if dark_wall <= shaded + 0.04 {
+            misses.push(format!("dark wall L {dark_wall:.4} did not separate from dark {name} floor L {shaded:.4}"));
+        }
+        if ratio < DARK_ROUTE_CONTRAST_MIN {
+            misses.push(format!("dark route on {name} floor = {ratio:.2}:1 (needs ≥ {DARK_ROUTE_CONTRAST_MIN}:1)"));
+        }
+    }
+    // dark_remap floors agree with Kanizu's dark plan fills within ΔE00 6.
+    for (name, baked, plan_dark) in [("free", palette.zone_free, PlanPalette::DARK.free), ("paid", palette.zone_paid, PlanPalette::DARK.paid)] {
+        let remapped = dark_remap(baked.linear(), false).map(linear_to_srgb8);
+        let de = delta_e00(remapped, plan_dark.rgb8());
+        if de > 6.0 {
+            misses.push(format!("dark_remap {name} ΔE00 = {de:.2} against PlanPalette::DARK (needs ≤ 6.0)"));
+        }
+    }
+    // High-chroma accents (sat > 0.35) pass through dark_remap untouched.
+    for (name, accent) in [("tactile", palette.tactile), ("shaft_cap", palette.shaft_cap), ("gate_green", palette.gate_green)] {
+        let remapped = dark_remap(accent.linear(), false).map(linear_to_srgb8);
+        let de = delta_e00(remapped, accent.rgb8());
+        if de > 1.0 {
+            misses.push(format!("dark_remap crushed high-chroma accent {name} #{:06x} → {remapped:?} (ΔE00 {de:.2})", accent.0));
+        }
+    }
+
     println!("strict-mode misses today: {}", misses.len());
     misses.iter().for_each(|m| println!("  {m}"));
     if strict() {
@@ -325,14 +374,14 @@ fn contrast_as_rendered_matches_the_model() {
     let close = station.shoot(&mut scene, W, H);
 
     let (route_px, route_l) = cluster(&close, theme.route.rgb8());
-    let (top_px, top_l) = cluster(&overview, shaded_up(palette.wall_cap, &theme));
+    let (top_px, top_l) = cluster(&overview, shaded_up(palette.wall_cap, &theme, true));
     println!();
     println!("Rendered 3D oblique {W}x{H}, light theme: route core {route_px} px at L {route_l:.4} (close-up); wall tops {top_px} px at L {top_l:.4}");
     println!("| floor fill | model pixel | rendered px | rendered L | model L | wall top − floor | route core on it |");
     println!("|---|---|---|---|---|---|---|");
     let mut seen = 0;
     for (name, fill) in floor_fills(&palette) {
-        let want = shaded_up(fill, &theme);
+        let want = shaded_up(fill, &theme, false);
         let (n, l) = cluster(&overview, want);
         let model = luminance8(want);
         let shown = n * 1000 > total;
@@ -354,9 +403,24 @@ fn contrast_as_rendered_matches_the_model() {
     assert!(route_px > 200, "the route core resolves in the close-up: {route_px} px");
     assert!((route_l - luminance8(theme.route.rgb8())).abs() < 0.005, "the route core is drawn unlit: L {route_l:.4}");
     assert!(seen >= 4, "most floor fills are found in the frame");
-    let (free_px, _) = cluster(&overview, shaded_up(palette.zone_free, &theme));
-    let (paid_px, _) = cluster(&overview, shaded_up(palette.zone_paid, &theme));
+    let (free_px, _) = cluster(&overview, shaded_up(palette.zone_free, &theme, false));
+    let (paid_px, _) = cluster(&overview, shaded_up(palette.zone_paid, &theme, false));
     assert!(free_px * 50 > total && paid_px * 200 > total, "free {free_px} px, paid {paid_px} px");
+
+    // Dark theme 3D oblique: remapped floors match the model and dark route core resolves.
+    let dark = Theme::STA_NAVI_DARK;
+    let mut dark_scene = station.scene(ViewMode::Oblique3d, dark, W, H);
+    let dark_overview = station.shoot(&mut dark_scene, W, H);
+    let (dark_free_px, dark_free_l) = cluster(&dark_overview, shaded_up(palette.zone_free, &dark, false));
+    let (dark_paid_px, dark_paid_l) = cluster(&dark_overview, shaded_up(palette.zone_paid, &dark, false));
+    assert!(dark_free_px * 50 > total && dark_paid_px * 200 > total, "dark free {dark_free_px} px, dark paid {dark_paid_px} px");
+    assert!((dark_free_l - luminance8(shaded_up(palette.zone_free, &dark, false))).abs() < 0.01);
+    assert!((dark_paid_l - luminance8(shaded_up(palette.zone_paid, &dark, false))).abs() < 0.01);
+    dark_scene.camera_mut().fly_to(Some(middle[0]), Some(middle[1]), Some(middle[2]), Some(16.0), None, None);
+    let dark_close = station.shoot(&mut dark_scene, W, H);
+    let (dark_route_px, dark_route_l) = cluster(&dark_close, dark.route.rgb8());
+    assert!(dark_route_px > 200, "dark route core resolves in close-up: {dark_route_px} px");
+    assert!((dark_route_l - luminance8(dark.route.rgb8())).abs() < 0.005, "dark route core is unlit: L {dark_route_l:.4}");
 }
 
 // ── Golden frames ───────────────────────────────────────────────────────────

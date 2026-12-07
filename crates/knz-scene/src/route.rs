@@ -218,7 +218,26 @@ pub struct RoutePin {
     pub radius_m: f32,
 }
 
-/// 20 bytes: position `f32 × 3`, walked distance `f32`, across `f32`.
+/// Minimum and maximum on-screen ribbon width in logical points.
+pub const RIBBON_MIN_WIDTH_PT: f32 = 5.0;
+pub const RIBBON_MAX_WIDTH_PT: f32 = 14.0;
+/// Direction chevron spacing as a multiple of the active ribbon width.
+pub const RIBBON_CHEVRON_RATIO: f32 = 2.9;
+
+/// World-space ribbon width clamped so the ribbon stays between
+/// [`RIBBON_MIN_WIDTH_PT`] and [`RIBBON_MAX_WIDTH_PT`] logical points across
+/// overview and close-up zooms without rebuilding the ribbon mesh.
+pub fn screen_clamped_width_m(base_width_m: f32, metres_per_point: f32) -> f32 {
+    let mpp = if metres_per_point.is_finite() { metres_per_point.max(1e-6) } else { 1.0 };
+    base_width_m.clamp(RIBBON_MIN_WIDTH_PT * mpp, RIBBON_MAX_WIDTH_PT * mpp)
+}
+
+/// 32 bytes: centreline position `f32 × 3`, half-width expansion offset
+/// `f32 × 3`, walked distance `f32`, across `f32`.
+///
+/// The vertex shader expands ribbon vertices as `position + offset * half_width_m`,
+/// where `half_width_m` comes from [`screen_clamped_width_m`]. Pin vertices keep
+/// `offset = [0, 0, 0]` and store their final position directly.
 ///
 /// `across` runs `-1..1` over the width of the ribbon. On a pin its magnitude
 /// runs from [`PIN_ACROSS_CENTER`] to [`PIN_ACROSS_RIM`] and its sign is
@@ -227,16 +246,22 @@ pub struct RoutePin {
 #[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RibbonVertex {
     pub position: [f32; 3],
+    pub offset: [f32; 3],
     pub along_m: f32,
     pub across: f32,
 }
 
-pub const RIBBON_VERTEX_STRIDE: usize = 20;
+pub const RIBBON_VERTEX_STRIDE: usize = 32;
 const _: () = assert!(std::mem::size_of::<RibbonVertex>() == RIBBON_VERTEX_STRIDE);
 
 impl RibbonVertex {
     pub fn as_bytes(vertices: &[Self]) -> &[u8] {
         bytemuck::cast_slice(vertices)
+    }
+
+    /// World position of this vertex when expanded by `half_width_m`.
+    pub fn expanded_position(&self, half_width_m: f32) -> Vec3 {
+        Vec3::from(self.position) + Vec3::from(self.offset) * half_width_m
     }
 }
 
@@ -268,8 +293,9 @@ impl RibbonMesh {
     }
 
     pub fn bounds(&self) -> Aabb {
+        let half = self.width_m * 0.5;
         let mut b = Aabb::EMPTY;
-        self.vertices.iter().for_each(|v| b.grow(v.position.into()));
+        self.vertices.iter().for_each(|v| b.grow(v.expanded_position(half)));
         b
     }
 }
@@ -390,12 +416,11 @@ fn is_steep(a: Vec3, b: Vec3) -> bool {
 struct Builder {
     vertices: Vec<RibbonVertex>,
     indices: Vec<u32>,
-    half: f32,
 }
 
 impl Builder {
-    fn vertex(&mut self, p: Vec3, along: f32, across: f32) -> u32 {
-        self.vertices.push(RibbonVertex { position: p.to_array(), along_m: along, across });
+    fn vertex(&mut self, p: Vec3, offset: Vec3, along: f32, across: f32) -> u32 {
+        self.vertices.push(RibbonVertex { position: p.to_array(), offset: offset.to_array(), along_m: along, across });
         (self.vertices.len() - 1) as u32
     }
 
@@ -419,9 +444,9 @@ impl Builder {
             let miter = (before + after).normalize_or(after);
             // Limit the miter so a hairpin does not shoot a spike across the floor.
             let scale = 1.0 / miter.dot(after).max(0.4);
-            let offset = miter * (self.half * scale);
-            let left = self.vertex(p.position + offset, p.along_m, 1.0);
-            let right = self.vertex(p.position - offset, p.along_m, -1.0);
+            let dir = miter * scale;
+            let left = self.vertex(p.position, dir, p.along_m, 1.0);
+            let right = self.vertex(p.position, -dir, p.along_m, -1.0);
             if let Some((pl, pr)) = prev {
                 self.indices.extend([pl, pr, right, pl, right, left]);
             }
@@ -435,12 +460,11 @@ impl Builder {
         let side = axis.cross(heading).normalize_or(vec3(1.0, 0.0, 0.0));
         let other = axis.cross(side).normalize_or(vec3(0.0, 0.0, 1.0));
         for s in [side, other] {
-            let o = s * self.half;
             let i = [
-                self.vertex(a.position + o, a.along_m, 1.0),
-                self.vertex(a.position - o, a.along_m, -1.0),
-                self.vertex(b.position - o, b.along_m, -1.0),
-                self.vertex(b.position + o, b.along_m, 1.0),
+                self.vertex(a.position, s, a.along_m, 1.0),
+                self.vertex(a.position, -s, a.along_m, -1.0),
+                self.vertex(b.position, -s, b.along_m, -1.0),
+                self.vertex(b.position, s, b.along_m, 1.0),
             ];
             self.indices.extend([i[0], i[1], i[2], i[0], i[2], i[3]]);
         }
@@ -468,13 +492,13 @@ impl Builder {
     /// A puck: an up-facing disc at `pin.position` and a skirt down to `foot_y`.
     fn pin(&mut self, pin: &RoutePin, along: f32, foot_y: f32) {
         let sign = pin.kind.across_sign();
-        let centre = self.vertex(pin.position, along, sign * PIN_ACROSS_CENTER);
+        let centre = self.vertex(pin.position, Vec3::ZERO, along, sign * PIN_ACROSS_CENTER);
         let first = self.vertices.len() as u32;
         for s in 0..PIN_SEGMENTS {
             let angle = s as f32 / PIN_SEGMENTS as f32 * std::f32::consts::TAU;
             let rim = pin.position + vec3(angle.cos(), 0.0, angle.sin()) * pin.radius_m;
-            self.vertex(rim, along, sign * PIN_ACROSS_RIM);
-            self.vertex(vec3(rim.x, foot_y, rim.z), along, sign * PIN_ACROSS_RIM);
+            self.vertex(rim, Vec3::ZERO, along, sign * PIN_ACROSS_RIM);
+            self.vertex(vec3(rim.x, foot_y, rim.z), Vec3::ZERO, along, sign * PIN_ACROSS_RIM);
         }
         for s in 0..PIN_SEGMENTS {
             let (a, b) = (first + 2 * s, first + 2 * ((s + 1) % PIN_SEGMENTS));
@@ -492,7 +516,7 @@ const PIN_FOOT_M: f32 = 0.03;
 /// Builds the ribbon for the current view state.
 pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
     let runs = visible_runs(path, params);
-    let mut builder = Builder { vertices: Vec::new(), indices: Vec::new(), half: params.width_m * 0.5 };
+    let mut builder = Builder { vertices: Vec::new(), indices: Vec::new() };
     for run in &runs {
         builder.run(run);
     }
@@ -557,8 +581,9 @@ mod tests {
 
     /// Bounds of the ribbon proper, without the pins.
     fn ribbon_bounds(mesh: &RibbonMesh) -> Aabb {
+        let half = mesh.width_m * 0.5;
         let mut b = Aabb::EMPTY;
-        mesh.vertices.iter().filter(|v| !is_pin(v)).for_each(|v| b.grow(v.position.into()));
+        mesh.vertices.iter().filter(|v| !is_pin(v)).for_each(|v| b.grow(v.expanded_position(half)));
         b
     }
 
@@ -762,16 +787,30 @@ mod tests {
         };
         let p = params(ViewMode::Oblique3d, 0.0, 0.0);
         let mesh = build_ribbon(&path, &p);
+        let half = p.width_m * 0.5;
         // The ribbon comes first in the mesh; the two pins follow.
         assert_eq!(mesh.vertices.iter().position(is_pin), Some(4));
         for t in mesh.indices[..6].chunks_exact(3) {
-            let v = |i: u32| Vec3::from(mesh.vertices[i as usize].position);
+            let v = |i: u32| mesh.vertices[i as usize].expanded_position(half);
             assert!(t.iter().all(|&i| i < 4) && (v(t[1]) - v(t[0])).cross(v(t[2]) - v(t[0])).y > 0.0);
         }
         assert_eq!(mesh.triangle_count(), 2 + 2 * 3 * PIN_SEGMENTS as usize);
         let b = ribbon_bounds(&mesh);
         assert!((b.max.z - b.min.z - p.width_m).abs() < 1e-4);
         assert!(mesh.vertices.iter().any(|v| v.across == 1.0) && mesh.vertices.iter().any(|v| v.across == -1.0));
+    }
+
+    #[test]
+    fn screen_space_ribbon_width_clamps_between_5_and_14_pt() {
+        // Wide overview (1.0 m/pt): base 1.1 m would be 1.1 pt; clamped up to 5 pt (5.0 m).
+        let wide = screen_clamped_width_m(1.1, 1.0);
+        assert!((wide / 1.0 - RIBBON_MIN_WIDTH_PT).abs() < 1e-5, "{wide}");
+        // Corridor zoom (0.15 m/pt): base 1.1 m is 7.33 pt, inside 5..14 pt, so kept verbatim.
+        let mid = screen_clamped_width_m(1.1, 0.15);
+        assert!((mid - 1.1).abs() < 1e-5, "{mid}");
+        // Close-up walk zoom (0.03 m/pt): base 1.1 m would be 36.7 pt; clamped down to 14 pt (0.42 m).
+        let close = screen_clamped_width_m(1.1, 0.03);
+        assert!((close / 0.03 - RIBBON_MAX_WIDTH_PT).abs() < 1e-5, "{close}");
     }
 
     #[test]
@@ -785,9 +824,11 @@ mod tests {
             length_m: 11.0,
             legs: Vec::new(),
         };
-        let mesh = build_ribbon(&path, &params(ViewMode::Oblique3d, 5.0, 5.0));
+        let p = params(ViewMode::Oblique3d, 5.0, 5.0);
+        let mesh = build_ribbon(&path, &p);
+        let half = p.width_m * 0.5;
         // Upright ribbons have horizontal extent in both x and z around the shaft.
-        let shaft: Vec<Vec3> = mesh.vertices.iter().filter(|v| !is_pin(v)).map(|v| Vec3::from(v.position)).filter(|p| p.y > 1.5).collect();
+        let shaft: Vec<Vec3> = mesh.vertices.iter().filter(|v| !is_pin(v)).map(|v| v.expanded_position(half)).filter(|p| p.y > 1.5).collect();
         let mut b = Aabb::EMPTY;
         shaft.iter().for_each(|p| b.grow(*p));
         assert!(b.extent().x > 0.9 && b.extent().z > 0.9 && b.max.y > 5.0, "{b:?}");

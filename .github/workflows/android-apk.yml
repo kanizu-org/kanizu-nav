@@ -10,31 +10,20 @@
 # build, including apps/android/scripts/build-native.sh (cargo-ndk for
 # libknz_ffi.so, the NDK's clang for libknz_jni.so, and the fixtures).
 #
-# Pull requests run it only when this file, the Android app, or the Rust crates
-# that feed knz-ffi and the fixtures change.
+# To save Actions minutes it runs only on pushes to main and on demand
+# (workflow_dispatch), not on pull requests; ci.yml covers every pull request.
+# Build a branch's APK with `gh workflow run android-apk.yml --ref <branch>`.
 name: Android APK
 
 on:
   push:
     branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - ".github/workflows/android-apk.yml"
-      - "apps/android/**"
-      - "crates/knz-core/**"
-      - "crates/knz-ffi/**"
-      - "crates/knz-nav/**"
-      - "crates/knz-position/**"
-      - "crates/knz-render/**"
-      - "crates/knz-scene/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
   workflow_dispatch:
 
+# One run per ref; a run already building an APK is not cancelled.
 concurrency:
-  group: android-apk-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -42,7 +31,6 @@ permissions:
 jobs:
   apk:
     name: Installable APK (arm64-v8a, debug-signed)
-    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:

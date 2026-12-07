@@ -65,7 +65,7 @@ use knz_core::{LoadedPackage, NavSession, OpenOptions, Profile, RouteRequest};
 use knz_render::{Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
 use knz_scene::route::RoutePath;
 use knz_scene::testkit::{self, StationOptions};
-use knz_scene::{CutawayMode, Scene, SceneAssets, SceneOptions, ViewMode};
+use knz_scene::{CutawayMode, FrameSnapshot, Scene, SceneAssets, SceneOptions, ViewMode};
 
 /// The system allocator, counting what passes through it.
 struct Counting;
@@ -531,13 +531,14 @@ fn plan_frames(
     allocs: &mut Vec<FrameAllocs>,
 ) -> Vec<f64> {
     let mut times = Vec::with_capacity(frames);
+    let mut frame = FrameSnapshot::default();
     allocs.clear();
     allocs.reserve(frames);
     for i in 0..2 * frames {
         let start = Instant::now();
         let mut meter = AllocMeter::start();
         animate_plan(scene, i, frames);
-        let frame = scene.snapshot();
+        scene.snapshot_into(&mut frame);
         let scene_allocs = meter.lap();
         let drawn = renderer.render(gpu, &frame, &target.attachments);
         let render_allocs = meter.lap();
@@ -643,16 +644,18 @@ fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<
     scene.set_explode(STEADY_EXPLODE);
     scene.settle();
     gpu.validated(|| {
+        let mut frame = FrameSnapshot::default();
         for i in 0..config.frames {
             animate(&mut scene, i, config.frames);
-            renderer.render(gpu, &scene.snapshot(), &target.attachments);
+            scene.snapshot_into(&mut frame);
+            renderer.render(gpu, &frame, &target.attachments);
             gpu.wait_idle();
         }
         for i in 0..config.frames {
             let start = Instant::now();
             let mut meter = AllocMeter::start();
             animate(&mut scene, i, config.frames);
-            let frame = scene.snapshot();
+            scene.snapshot_into(&mut frame);
             let scene_allocs = meter.lap();
             let scene_elapsed = ms(start.elapsed());
             let stats = renderer.render(gpu, &frame, &target.attachments);
@@ -727,8 +730,8 @@ fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<
         let (mut stats, mut allocs) = ((0, 0), Vec::new());
         let whole = gpu.validated(|| plan_frames(gpu, &mut renderer, &target, &mut flat, config.frames, &mut stats, &mut allocs))?;
         if let Some(probe) = &probe {
-            // 2D: the globals, draw uniforms and plan inks.
-            let floor = gpu.validated(|| probe.measure(gpu, FrameShape { writes: 3, draws: stats.0 as usize }))?;
+            // 2D: the globals and draw uniforms (unchanged plan inks are cached, not re-uploaded).
+            let floor = gpu.validated(|| probe.measure(gpu, FrameShape { writes: 2, draws: stats.0 as usize }))?;
             plan.allocs = Some(summarise(&allocs, floor));
         }
         flat.camera_mut().zoom_by(0.25);

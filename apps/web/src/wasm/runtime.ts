@@ -171,6 +171,7 @@ class KnzWebRuntime {
   private lastResultSetKey = '';
   private lastMarkersKey = '';
   private reducedMotion = false;
+  private themeScheme: 'light' | 'dark' = 'light';
   private suspended = false;
   private recovering = false;
 
@@ -332,6 +333,13 @@ class KnzWebRuntime {
     }
   }
 
+  public setTheme(scheme: 'light' | 'dark'): void {
+    this.themeScheme = scheme;
+    if (this.map) {
+      this.mapCall('map.set_theme', { scheme });
+    }
+  }
+
   public setSuspended(suspended: boolean): void {
     this.suspended = suspended;
     if (!this.map) return;
@@ -447,6 +455,9 @@ class KnzWebRuntime {
             map = module.glue.KnzMap.withSession(pkg, session);
             if (this.reducedMotion) {
               map.call('map.set_reduced_motion', JSON.stringify({ reduced: true }));
+            }
+            if (this.themeScheme !== 'light') {
+              map.call('map.set_theme', JSON.stringify({ scheme: this.themeScheme }));
             }
             map.onGpuLost(() => this.wake());
             const { w, h, dpr } = this.viewportMetrics();

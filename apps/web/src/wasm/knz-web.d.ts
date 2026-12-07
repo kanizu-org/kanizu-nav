@@ -145,6 +145,7 @@ declare module '*knz-web.js' {
         cutaway: 'cutaway' | 'ghost';
         explode: number;
         reduced_motion: boolean;
+        theme: 'light' | 'dark';
         azimuth_rad: number;
         tilt_rad: number;
         span_m: number;

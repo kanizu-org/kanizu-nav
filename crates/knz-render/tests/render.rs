@@ -100,13 +100,13 @@ fn differing(a: &[u8], b: &[u8], threshold: u8) -> usize {
     a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(a, b)| a.abs_diff(*b) > threshold)).count()
 }
 
-/// The ribbon's deep pine (`#144A3F`), including its antialiased blend into
-/// the white casing and the cream floor: green and blue lead red, and blue
-/// trails green only a little. A lift's teal lid (blue over green), the gate
-/// and train greens (green far over blue) and the pale floors are not it.
-fn is_route_pine(p: [u8; 3]) -> bool {
+/// The ribbon's route blue (`#1A73E8` core / `#0F4FB8` rim), including its
+/// antialiased blend into the white casing: blue leads green strongly and
+/// green leads red. Paid floors (`#cfe2f2`), glass, lift lids (`#0f6d72`) and
+/// gate readers (`#1fb6da`) do not reach `b >= g + 50`.
+fn is_route_blue(p: [u8; 3]) -> bool {
     let [r, g, b] = p.map(i16::from);
-    r < 175 && g >= r + 8 && b >= r + 4 && g + 2 >= b && g - b <= 22
+    b > 130 && b >= g + 50 && g >= r + 25
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn hero_frame_is_lit_on_a_warm_grey_backdrop() {
     // Track beds read as mid grey, and nothing is crushed to black: there are no cast shadows.
     assert!(count(&rgba, |p| p[0] < 200 && p[0] > 60 && p[0].abs_diff(p[2]) < 40) > 500);
     assert!(count(&rgba, |p| p.iter().all(|c| *c < 24)) < total / 500, "nothing is black");
-    let ribbon = count(&rgba, is_route_pine);
+    let ribbon = count(&rgba, is_route_blue);
     assert!(ribbon > 150, "{ribbon} pixels of route ribbon");
 
     assert!(stats.draw_calls > 5);
@@ -166,7 +166,7 @@ fn hero_in<const N: usize>(formats: [wgpu::TextureFormat; N]) -> Option<[Vec<u8>
 #[test]
 fn a_bgra_swapchain_format_shows_the_same_frame_as_rgba() {
     let Some([rgba, bgra]) = hero_in([wgpu::TextureFormat::Rgba8UnormSrgb, wgpu::TextureFormat::Bgra8UnormSrgb]) else { return };
-    assert!(count(&rgba, is_route_pine) > 150, "the reference frame shows the route");
+    assert!(count(&rgba, is_route_blue) > 150, "the reference frame shows the route");
     // Same shaders, same blending, same encoding: only the byte order in memory differs.
     assert_eq!(differing(&rgba, &bgra, 0), 0, "a CAMetalLayer's format changes no pixel");
 }
@@ -183,7 +183,7 @@ fn a_linear_target_is_encoded_by_the_shader() {
     let off = differing(&srgb, &linear, 2);
     assert!(off < total / 12, "{off} of {total} pixels differ: an unencoded frame would differ nearly everywhere");
     assert!(differing(&srgb, &linear, 48) < total / 200, "no pixel is far off");
-    assert!(count(&linear, is_route_pine) > 150, "the route keeps its colour");
+    assert!(count(&linear, is_route_blue) > 150, "the route keeps its colour");
 }
 
 #[test]
@@ -349,9 +349,9 @@ fn cutaway_removes_upper_floors_and_xrays_the_route_below() {
     let (mut bold, mut tint) = (0, 0);
     for (a, b) in bare.chunks_exact(4).zip(routed.chunks_exact(4)) {
         let delta = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-        if is_route_pine([b[0], b[1], b[2]]) {
+        if is_route_blue([b[0], b[1], b[2]]) {
             bold += 1;
-        } else if (8..90).contains(&delta) && b[2] > b[0] {
+        } else if (8..120).contains(&delta) && b[2] > b[0] {
             tint += 1;
         }
     }
@@ -478,7 +478,7 @@ fn the_gles_backend_renders_the_same_frame() {
     let (rgba, _, _) = gles.shoot(&mut scene);
     assert!(near(pixel(&rgba, 0, 0), BACKDROP, 1));
     assert!(count(&rgba, |p| !near(p, BACKDROP, 6)) > (W * H / 8) as usize);
-    let ribbon = count(&rgba, is_route_pine);
+    let ribbon = count(&rgba, is_route_blue);
     assert!(ribbon > 60, "{ribbon} pixels of route ribbon");
 
     // And it agrees with the primary backend, up to rasterisation differences.

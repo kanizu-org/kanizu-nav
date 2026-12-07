@@ -22,6 +22,7 @@ final class StationStore {
     let abiVersion = Int(Knz.abiVersion)
     @ObservationIgnored private var lang: Lang = Locale.preferredLanguages.first?.hasPrefix("ja") == true ? .ja : .en
     @ObservationIgnored private var reducedMotion = false
+    @ObservationIgnored private var themeScheme = "light"
     @ObservationIgnored private var loaded: Loaded?
     private let loads = LatestLoad<Loaded>()
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
@@ -101,11 +102,19 @@ final class StationStore {
         mapHost.requestRender()
     }
 
+    /// Map colour scheme (`"light"` or `"dark"`): updates the 2D plan palette and 3D dark remap.
+    func setTheme(_ scheme: String) {
+        themeScheme = scheme
+        _ = try? loaded?.map.call("map.set_theme", KnzJSON.encode(["scheme": scheme]))
+        mapHost.requestRender()
+    }
+
     func open(_ entry: PackageEntry) {
         loading = true
         let reduced = reducedMotion
+        let scheme = themeScheme
         loads.start(
-            build: { try Self.build(entry, reducedMotion: reduced) },
+            build: { try Self.build(entry, reducedMotion: reduced, themeScheme: scheme) },
             install: { [weak self] next in self?.install(next) },
             failed: { [weak self] error in
                 guard let self else { return }
@@ -133,7 +142,7 @@ final class StationStore {
         self.controller = controller
     }
 
-    private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool) throws -> Loaded {
+    private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool, themeScheme: String) throws -> Loaded {
         // Documents is shared with Finder and Files: open a private copy that nothing else writes to.
         let url = try entry.bundled ? entry.url : Packages.openableCopy(of: entry.url)
         // Every byte the first time a file is opened, the index on later opens of the same file;
@@ -150,6 +159,7 @@ final class StationStore {
                 let pois = try KnzJSON.decode([Poi].self, package.describe("pois"))
                 let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
                 if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
+                if themeScheme != "light" { _ = try m.call("map.set_theme", KnzJSON.encode(["scheme": themeScheme])) }
                 return Loaded(entry: entry, url: url, package: package, session: s, map: m, info: info, pois: pois, catalog: catalog)
             } catch {
                 map?.close()

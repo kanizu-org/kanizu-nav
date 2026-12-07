@@ -633,6 +633,12 @@ mod tests {
                 hidden: false,
                 priority: 1.0,
                 chip_mask: 0,
+                frontage_xy: None,
+                salience: None,
+                signage_code: None,
+                entrances: Vec::new(),
+                name_generic: false,
+                name_machine: false,
             };
             poi.chip_mask = QuickChip::mask_of(&poi);
             poi
@@ -675,6 +681,12 @@ mod tests {
                 hidden: false,
                 priority: 1.0,
                 chip_mask: 0,
+                frontage_xy: None,
+                salience: None,
+                signage_code: None,
+                entrances: Vec::new(),
+                name_generic: false,
+                name_machine: false,
             };
             poi.chip_mask = QuickChip::mask_of(&poi);
             poi
