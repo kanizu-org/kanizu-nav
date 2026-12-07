@@ -25,7 +25,7 @@ use knz_render::{FrameStatus, Gpu, GpuOptions, MeshUpload, RenderError, Renderer
 use knz_scene::camera::Obstacles;
 use knz_scene::labels::{result_pin_under, LabelKind, LabelOptions, LabelScratch, Marker, MarkerClass, VisibleLabel, MAX_MARKERS};
 use knz_scene::route::RoutePath;
-use knz_scene::{CutawayMode, PickOptions, PositionAnchor, Scene, SceneAssets, UserPosition, ViewMode, Viewport};
+use knz_scene::{ColorScheme, CutawayMode, FrameSnapshot, PickOptions, PositionAnchor, Scene, SceneAssets, Theme, UserPosition, ViewMode, Viewport};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -164,6 +164,12 @@ struct MotionCall {
     reduced: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeCall {
+    scheme: String,
+}
+
 /// Any subset of the camera's goal, in station metres and radians.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -291,6 +297,8 @@ pub struct Map {
     label_options: LabelOptions,
     scratch: LabelScratch,
     visible: Vec<VisibleLabel>,
+    /// Reusable frame snapshot buffer so steady-state frames do not allocate.
+    frame: FrameSnapshot,
     /// The last frame showed no markers: the station was not drawn yet.
     markers_hidden: bool,
     /// Set by the device's lost callback, which only [`attach_opened`](Self::attach_opened) installs.
@@ -342,6 +350,7 @@ impl Map {
             label_options: LabelOptions::default(),
             scratch: LabelScratch::default(),
             visible: Vec::new(),
+            frame: FrameSnapshot::default(),
             markers_hidden: false,
             gpu_lost: Arc::default(),
             gpu_error: Arc::default(),
@@ -848,12 +857,17 @@ impl Map {
         }
         self.markers_hidden = pending;
         if let (Some(gpu), Some(renderer), true) = (&self.gpu, &mut self.renderer, self.presenter.is_attached() && !self.suspended) {
-            let mut frame = self.scene.snapshot();
+            self.scene.snapshot_into(&mut self.frame);
             if pending {
                 // The backdrop only: the renderer has no meshes yet.
-                (frame.opaque, frame.ghost, frame.glass, frame.props, frame.route) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
+                self.frame.opaque.clear();
+                self.frame.ghost.clear();
+                self.frame.glass.clear();
+                self.frame.props.clear();
+                self.frame.route = None;
+                self.frame.plan = None;
             }
-            status = self.presenter.render_to_surface(gpu, renderer, &frame).0;
+            status = self.presenter.render_to_surface(gpu, renderer, &self.frame).0;
         }
         if status == FrameStatus::Presented && !pending {
             self.dirty = false;
@@ -1023,6 +1037,7 @@ impl Map {
             "cutaway": match self.scene.cutaway_mode() { CutawayMode::Cutaway => "cutaway", CutawayMode::Ghost => "ghost" },
             "explode": self.scene.explode(),
             "reduced_motion": self.scene.reduced_motion(),
+            "theme": self.scene.theme().scheme().as_str(),
             "azimuth_rad": rig.azimuth,
             "tilt_rad": rig.tilt,
             "span_m": rig.span,
@@ -1136,6 +1151,7 @@ impl Map {
     /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` | view state |
     /// | `map.set_explode` | `{factor}` (clamped to 1–4) | view state |
     /// | `map.set_reduced_motion` | `{reduced}` | view state |
+    /// | `map.set_theme` | `{scheme: "light" \| "dark"}` | view state |
     /// | `map.frame_station` | — | view state; until a gesture or another camera command moves the view, a new padding frames the station again |
     /// | `map.focus_poi` | `{poi_id, select?}` | `{focused}`: false for a POI with no label; until a gesture, the floor rail or another camera command moves the view, a new padding centres the POI again |
     /// | `map.frame_route` | — | `{framed}`: false without an active route |
@@ -1194,6 +1210,12 @@ impl Map {
             "map.set_reduced_motion" => {
                 let call: MotionCall = parse(payload)?;
                 self.scene.set_reduced_motion(call.reduced);
+                self.view_json()
+            }
+            "map.set_theme" => {
+                let call: ThemeCall = parse(payload)?;
+                let scheme = ColorScheme::from_name(&call.scheme).ok_or_else(|| invalid(format!("unknown theme scheme {:?}", call.scheme)))?;
+                self.scene.set_theme(Theme::for_scheme(scheme));
                 self.view_json()
             }
             "map.frame_station" => {

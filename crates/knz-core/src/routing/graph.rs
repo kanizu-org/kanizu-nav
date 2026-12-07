@@ -186,6 +186,12 @@ pub struct Edge {
     pub key: Option<Box<str>>,
     pub name: Option<L10n>,
     pub door_hint: Option<DoorHint>,
+    /// Outward bearing on leaving the edge at `from` when walked `to → from`,
+    /// compass degrees clockwise from north in `[0, 360)` (schema 1.4, optional).
+    pub start_bearing_deg: Option<f32>,
+    /// Outward bearing on leaving the edge at `to` when walked `from → to`,
+    /// compass degrees clockwise from north in `[0, 360)` (schema 1.4, optional).
+    pub end_bearing_deg: Option<f32>,
     via_start: u32,
     via_len: u32,
 }
@@ -401,6 +407,14 @@ struct RawEdge<'a> {
     connector_id: Option<Cow<'a, str>>,
     name: Option<RawL10n>,
     ic_only: Option<bool>,
+    start_bearing_deg: Option<f64>,
+    end_bearing_deg: Option<f64>,
+}
+
+/// A finite compass bearing folded into `[0, 360)`; anything else is dropped.
+fn bearing(raw: Option<f64>) -> Option<f32> {
+    let deg = (raw? as f32).rem_euclid(360.0);
+    deg.is_finite().then_some(if deg >= 360.0 { 0.0 } else { deg })
 }
 
 fn door_side(raw: Option<&str>) -> Option<DoorSide> {
@@ -434,6 +448,18 @@ impl UnionFind {
         // The smaller index becomes the root, so group identity is input-order stable.
         if ra != rb {
             self.0[ra.max(rb) as usize] = ra.min(rb);
+        }
+    }
+}
+
+impl Edge {
+    /// The authored outward bearing on leaving this edge, walked forward
+    /// (`from → to`) or `reversed`.
+    pub fn exit_bearing_deg(&self, reversed: bool) -> Option<f32> {
+        if reversed {
+            self.start_bearing_deg
+        } else {
+            self.end_bearing_deg
         }
     }
 }
@@ -593,6 +619,8 @@ impl Graph {
                 key: non_empty(&e.key),
                 name: e.name.clone().map(|n| RawL10n::resolve(Some(n), "")).filter(|n| !n.ja.is_empty()),
                 door_hint: e.door_hint.as_ref().map(|h| DoorHint { entry: door_side(h.entry.as_deref()), exit: door_side(h.exit.as_deref()) }),
+                start_bearing_deg: bearing(e.start_bearing_deg),
+                end_bearing_deg: bearing(e.end_bearing_deg),
                 via_start,
                 via_len: via_xyz.len() as u32 - via_start,
             });

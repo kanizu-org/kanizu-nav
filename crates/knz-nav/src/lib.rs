@@ -5,12 +5,15 @@
 //! workspace size-optimised profile (`opt-level = "s"`) while `knz-core` keeps
 //! `opt-level = 3` for routing and search hot paths.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
+pub mod landmarks;
+pub mod phrases;
 pub mod trip;
 pub mod types;
 
 pub use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalDirection, VerticalMode};
+pub use landmarks::{EscalatorBank, Landmark, LandmarkIndex, Relation};
 pub use trip::Trip;
 pub use types::{
     camera_intent, nav_stage, nav_view_flag, Arrival, Banner, BannerText, Confidence, Cue, CueKind, Glyph, Haptic, Hud, LevelRef, Lookahead, ManeuverStage,

@@ -597,6 +597,12 @@ mod tests {
             step_free_reachable: true,
             hidden: false,
             priority: 1.0,
+            frontage_xy: None,
+            salience: None,
+            signage_code: None,
+            entrances: Vec::new(),
+            name_generic: false,
+            name_machine: false,
         };
 
         let coffee_stand = make_poi("コーヒースタンド", "コーヒースタンド");

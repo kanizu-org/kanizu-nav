@@ -69,6 +69,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     val abiVersion: Int by lazy { KnzPackage.abiVersion }
 
     private var lang = if (Locale.getDefault().language == "ja") Lang.Ja else Lang.En
+    @Volatile private var themeScheme = "light"
 
     init {
         mapHost.onError = { error, failed ->
@@ -92,6 +93,13 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     fun setLang(next: Lang) {
         lang = next
         _controller.value?.setLang(next)
+    }
+
+    /** Map colour scheme (`"light"` or `"dark"`): updates the 2D plan palette and 3D dark remap. */
+    fun setTheme(scheme: String) {
+        themeScheme = scheme
+        runCatching { loaded?.map?.call("map.set_theme", """{"scheme":"$scheme"}""") }
+        mapHost.requestRender()
     }
 
     fun open(entry: PackageEntry) {
@@ -137,6 +145,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
             val catalog = KnzJson.decodeFromString<LabelCatalog>(map.call("map.labels_catalog", "")).labels
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")
+            val scheme = themeScheme
+            if (scheme != "light") map.call("map.set_theme", """{"scheme":"$scheme"}""")
             val controller = StationController(session, requestRender = mapHost::requestRender).also {
                 it.map = map
                 it.load(info, pois, lang)

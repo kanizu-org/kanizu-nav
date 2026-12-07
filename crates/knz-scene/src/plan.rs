@@ -318,7 +318,7 @@ impl FloorPlan {
 }
 
 /// What one frame draws of the plans: the storeys drawn flat, in plan view.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlanFrame {
     /// World `y` the [shell](PlanSet::shell) is drawn at: the active storey's.
     pub shell_y: f32,
@@ -342,34 +342,38 @@ pub struct PlanDraw {
 }
 
 impl PlanFrame {
-    /// The plan frame of a scene in plan view: every storey `shown` that has a
-    /// plan, each at `y_of(floor)`, with the selected unit `(floor, feature)`
-    /// of the floor meshes' feature tables highlighted. `None` when no storey
-    /// on show has a plan.
-    pub(crate) fn of(
+    /// Populates `self` for a scene in plan view, reusing `self.floors`
+    /// capacity so steady-state 2D frames do not allocate. Returns `false`
+    /// when no storey on show has a plan.
+    pub(crate) fn fill(
+        &mut self,
         assets: &SceneAssets,
         theme: &Theme,
         shown: impl Fn(usize) -> bool,
         y_of: impl Fn(usize) -> f32,
         selected: Option<(usize, u32)>,
         active: usize,
-    ) -> Option<Self> {
-        let floors: Vec<PlanDraw> = (0..assets.floors.len())
-            .filter(|&floor| shown(floor))
-            .filter_map(|floor| {
-                let plan = assets.plans.floor(floor)?;
-                let highlight_unit = selected
-                    .filter(|&(f, _)| f == floor)
-                    .and_then(|(_, feature)| assets.floors[floor].features.id(feature))
-                    .and_then(|id| plan.unit_index(id))
-                    .unwrap_or(NO_UNIT);
-                Some(PlanDraw { floor, y: y_of(floor), highlight_unit })
-            })
-            .collect();
-        if floors.is_empty() {
-            return None;
+    ) -> bool {
+        self.floors.clear();
+        for floor in 0..assets.floors.len() {
+            if !shown(floor) {
+                continue;
+            }
+            let Some(plan) = assets.plans.floor(floor) else { continue };
+            let highlight_unit = selected
+                .filter(|&(f, _)| f == floor)
+                .and_then(|(_, feature)| assets.floors[floor].features.id(feature))
+                .and_then(|id| plan.unit_index(id))
+                .unwrap_or(NO_UNIT);
+            self.floors.push(PlanDraw { floor, y: y_of(floor), highlight_unit });
         }
-        Some(Self { shell_y: y_of(active), floors, inks: ink_table(&theme.plan), outline_pt: theme.plan_outline_pt })
+        if self.floors.is_empty() {
+            return false;
+        }
+        self.shell_y = y_of(active);
+        self.inks = ink_table(&theme.plan);
+        self.outline_pt = theme.plan_outline_pt;
+        true
     }
 }
 

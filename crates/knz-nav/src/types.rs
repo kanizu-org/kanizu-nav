@@ -4,9 +4,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use knz_core::guidance::VerticalDirection;
 use knz_core::package::levels::LevelIdx;
-use knz_core::package::manifest::Locale;
+use knz_core::package::manifest::{EscalatorStandSide, Locale};
 use knz_core::routing::graph::{ConnectorKind, DoorHint, NO_ASSET};
 use knz_core::routing::{Fence, Profile};
+
+use crate::landmarks::EscalatorBank;
 
 /// Generates a compact `Serialize` impl for a unit enum backed by a single
 /// static slice lookup (avoids `serde_derive`'s per-variant `serialize_unit_variant`
@@ -255,8 +257,13 @@ pub struct Banner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lookahead: Option<Lookahead>,
     pub tone: Tone,
-    /// Pinned landmark POI IDs (populated by G2 landmark selection).
+    /// Landmark POI IDs for the map to pin: the one `primary` names (or the
+    /// object the step uses), then the lookahead's.
     pub anchors: [Option<String>; 2],
+    /// The first anchor's Japanese name, for a second line under a
+    /// non-Japanese UI: what the station's own signs say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_ja: Option<String>,
 }
 
 /// One floor leg in the compact trip strip.
@@ -300,6 +307,12 @@ pub struct TransitionState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub door: Option<DoorHint>,
     pub stops: Vec<String>,
+    /// Which escalator of a side-by-side bank to take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bank: Option<EscalatorBank>,
+    /// The station's standing side, on escalators, when the package states one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stand_side: Option<EscalatorStandSide>,
 }
 
 /// Actionable chip / prompt surfaced to the shell.

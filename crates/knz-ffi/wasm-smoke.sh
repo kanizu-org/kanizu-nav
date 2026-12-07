@@ -303,6 +303,9 @@ const codeOf = (run) => {
   // View calls: the camera comes back in the view state.
   const call = (method, payload) => JSON.parse(map.call(method, payload === undefined ? "" : JSON.stringify(payload)));
   assert.equal(call("map.set_reduced_motion", { reduced: true }).reduced_motion, true);
+  assert.equal(call("map.set_theme", { scheme: "dark" }).theme, "dark");
+  assert.equal(call("map.set_theme", { scheme: "light" }).theme, "light");
+  assert.equal(codeOf(() => map.call("map.set_theme", JSON.stringify({ scheme: "sepia" }))), "invalid_request");
   assert.equal(call("map.set_mode", { mode: "oblique_3d" }).mode, "oblique_3d");
   const flown = call("map.fly_to", { azimuth_rad: 0.7, tilt_rad: 0.9, span_m: 120 });
   assert.ok(Math.abs(flown.azimuth_rad - 0.7) < 1e-4 && Math.abs(flown.span_m - 120) < 1e-3, JSON.stringify(flown));

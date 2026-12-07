@@ -20,6 +20,7 @@ struct Globals {
     params: vec4<f32>,
     pin_origin: vec4<f32>,
     pin_destination: vec4<f32>,
+    route_rim: vec4<f32>,
 };
 
 struct Draw {
