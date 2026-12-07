@@ -1,0 +1,390 @@
+import Foundation
+import XCTest
+@testable import StaNavi
+
+final class FakeSensorCollector: SensorCollecting {
+    weak var delegate: SensorCollectorDelegate?
+    private(set) var isActive = false
+    var flushedPayloads: [[String: Any]] = []
+
+    func start() { isActive = true }
+    func stop() { isActive = false }
+
+    func simulateFlush(_ payload: [String: Any]) {
+        delegate?.sensorCollector(self, didFlush: payload)
+    }
+}
+
+final class LiveSensorCollectorTests: XCTestCase {
+    func testFakeSensorCollectorStartStop() {
+        let collector = FakeSensorCollector()
+        XCTAssertFalse(collector.isActive)
+        collector.start()
+        XCTAssertTrue(collector.isActive)
+        collector.stop()
+        XCTAssertFalse(collector.isActive)
+    }
+
+    func testFakeSensorCollectorDelegateReceivesFlush() {
+        let collector = FakeSensorCollector()
+        let receiver = FlushReceiver()
+        collector.delegate = receiver
+        collector.start()
+
+        let payload: [String: Any] = [
+            "steps": [
+                [
+                    "timestamp_ms": Int64(1000),
+                    "step_length_m": 0.7,
+                    "heading_deg": 45.0,
+                    "heading_accuracy_deg": 15.0,
+                    "yaw_rel_deg": 90.0,
+                    "pose_changed": false,
+                ] as [String: Any]
+            ],
+            "baro": [
+                ["timestamp_ms": Int64(1100), "pressure_hpa": 1005.0] as [String: Any]
+            ],
+        ]
+        collector.simulateFlush(payload)
+        XCTAssertEqual(receiver.payloads.count, 1)
+
+        let received = receiver.payloads[0]
+        let steps = received["steps"] as? [[String: Any]]
+        XCTAssertEqual(steps?.count, 1)
+        XCTAssertEqual(steps?.first?["yaw_rel_deg"] as? Double, 90.0)
+        XCTAssertEqual(steps?.first?["pose_changed"] as? Bool, false)
+
+        let baro = received["baro"] as? [[String: Any]]
+        XCTAssertEqual(baro?.count, 1)
+    }
+
+    func testClockwiseYawOrientationFromAttitudeRad() {
+        // CMAttitude.yaw is CCW around +Z: -pi/2 rad CCW = +90 deg CW.
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: 0.0), 0.0, accuracy: 0.001)
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: -.pi / 2.0), 90.0, accuracy: 0.001)
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: .pi / 2.0), 270.0, accuracy: 0.001)
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: .pi), 180.0, accuracy: 0.001)
+    }
+
+    func testPoseChangeDetects3DGravityFlips() {
+        // Small jitter (< 40 deg) does not trigger pose change.
+        XCTAssertFalse(LiveSensorCollector.didPoseChange(
+            prev: (x: 0.0, y: 0.0, z: -1.0),
+            curr: (x: 0.2, y: 0.0, z: -0.98)
+        ))
+        // 180 deg flip in X/Y plane (z unchanged at 0) MUST trigger pose change.
+        XCTAssertTrue(LiveSensorCollector.didPoseChange(
+            prev: (x: 1.0, y: 0.0, z: 0.0),
+            curr: (x: -1.0, y: 0.0, z: 0.0)
+        ))
+        // 90 deg portrait -> flat shift triggers pose change.
+        XCTAssertTrue(LiveSensorCollector.didPoseChange(
+            prev: (x: 0.0, y: -1.0, z: 0.0),
+            curr: (x: 0.0, y: 0.0, z: -1.0)
+        ))
+    }
+
+    func testBootTimeToEpochMsConversion() {
+        let nowEpochS: TimeInterval = 1_700_000_000.0
+        let uptimeS: TimeInterval = 12_345.0
+        let sampleBootS: TimeInterval = 12_344.5
+        let epochMs = LiveSensorCollector.bootTimeToEpochMs(
+            sampleBootS,
+            nowEpochS: nowEpochS,
+            systemUptimeS: uptimeS
+        )
+        XCTAssertEqual(epochMs, Int64(1_699_999_999_500))
+    }
+
+    func testPedometerCumulativeStepDeltaAndClampedStride() {
+        let first = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 3,
+            lastCumulativeSteps: 0,
+            cumulativeDistanceM: 2.1,
+            lastCumulativeDistanceM: 0.0
+        )
+        XCTAssertEqual(first.deltaSteps, 3)
+        XCTAssertEqual(first.stepLengthM, 0.7, accuracy: 0.001)
+
+        // Coalesced callback with no new steps emits 0 steps.
+        let zero = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 3,
+            lastCumulativeSteps: 3,
+            cumulativeDistanceM: 2.1,
+            lastCumulativeDistanceM: 2.1
+        )
+        XCTAssertEqual(zero.deltaSteps, 0)
+
+        // Extreme distance clamps stride length to [0.35, 1.2].
+        let longStride = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 5,
+            lastCumulativeSteps: 3,
+            cumulativeDistanceM: 12.1,
+            lastCumulativeDistanceM: 2.1
+        )
+        XCTAssertEqual(longStride.deltaSteps, 2)
+        XCTAssertEqual(longStride.stepLengthM, 1.2, accuracy: 0.001)
+
+        let shortStride = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 7,
+            lastCumulativeSteps: 5,
+            cumulativeDistanceM: 12.3,
+            lastCumulativeDistanceM: 12.1
+        )
+        XCTAssertEqual(shortStride.deltaSteps, 2)
+        XCTAssertEqual(shortStride.stepLengthM, 0.35, accuracy: 0.001)
+    }
+
+    func testCompassHeadingHandling() {
+        // Negative accuracy -> invalid heading -> 180 deg uncertainty, heading_true = false.
+        let invalid = LiveSensorCollector.compassHeading(trueHeading: -1, magneticHeading: 90, headingAccuracy: -1)
+        XCTAssertEqual(invalid.headingDeg, 0.0)
+        XCTAssertEqual(invalid.accuracyDeg, 180.0)
+        XCTAssertFalse(invalid.isTrue)
+
+        // Valid true heading sets heading_true = true.
+        let trueH = LiveSensorCollector.compassHeading(trueHeading: 123.5, magneticHeading: 130.0, headingAccuracy: 12.0)
+        XCTAssertEqual(trueH.headingDeg, 123.5)
+        XCTAssertEqual(trueH.accuracyDeg, 12.0)
+        XCTAssertTrue(trueH.isTrue)
+
+        // Magnetic-only heading (trueHeading < 0) sets heading_true = false.
+        let magH = LiveSensorCollector.compassHeading(trueHeading: -1.0, magneticHeading: 215.0, headingAccuracy: 20.0)
+        XCTAssertEqual(magH.headingDeg, 215.0)
+        XCTAssertEqual(magH.accuracyDeg, 20.0)
+        XCTAssertFalse(magH.isTrue)
+    }
+
+    func testBarometerFallbackGraceful() {
+        let collector = FakeSensorCollector()
+        let receiver = FlushReceiver()
+        collector.delegate = receiver
+        collector.start()
+
+        let payload: [String: Any] = [
+            "steps": [
+                ["timestamp_ms": Int64(2000), "step_length_m": 0.7, "heading_deg": 90.0] as [String: Any]
+            ],
+        ]
+        collector.simulateFlush(payload)
+        XCTAssertEqual(receiver.payloads.count, 1)
+        XCTAssertNil(receiver.payloads[0]["baro"])
+    }
+
+    func testGnssOutdoorGating() {
+        let collector = FakeSensorCollector()
+        let receiver = FlushReceiver()
+        collector.delegate = receiver
+        collector.start()
+
+        let goodGnss: [String: Any] = [
+            "radio": [
+                ["timestamp_ms": Int64(3000), "lon": 139.7, "lat": 35.6, "accuracy_m": 25.0, "source": "gnss_outdoor"] as [String: Any]
+            ],
+        ]
+        collector.simulateFlush(goodGnss)
+        XCTAssertEqual(receiver.payloads.count, 1)
+        let radio = receiver.payloads[0]["radio"] as? [[String: Any]]
+        XCTAssertEqual(radio?.count, 1)
+        XCTAssertEqual(radio?.first?["source"] as? String, "gnss_outdoor")
+    }
+
+    func testArrivedOnFloorChipString() {
+        let floorName = "2F"
+        let result = Str.arrivedOnFloor(floorName)
+        XCTAssertEqual(result.en, "Arrived on 2F")
+        XCTAssertEqual(result.ja, "2Fに到着")
+    }
+
+    func testFixSheetStrings() {
+        XCTAssertEqual(Str.fixMyLocation.en, "Fix my location")
+        XCTAssertEqual(Str.fixMyLocation.ja, "現在地を修正する")
+        XCTAssertEqual(Str.fixSheetTitle.en, "Fix location")
+        XCTAssertEqual(Str.fixSheetHint.en, "Tap a nearby exit, gate, or landmark")
+    }
+
+    func testSessionQueueSerializesAndCompletesOnMainThread() {
+        final class EchoCaller: JSONCaller {
+            func call(_ method: String, _ payload: String) throws -> String {
+                "{\"method\":\"\(method)\"}"
+            }
+        }
+        let queue = SessionQueue(session: EchoCaller())
+        let syncOut = try? queue.callSync("position.estimate", "")
+        XCTAssertEqual(syncOut, "{\"method\":\"position.estimate\"}")
+
+        let exp = expectation(description: "async completion on main thread")
+        queue.callAsync("position.sensors", "{}") { result in
+            XCTAssertTrue(Thread.isMainThread)
+            if case .success(let value) = result {
+                XCTAssertEqual(value, "{\"method\":\"position.sensors\"}")
+            } else {
+                XCTFail("Expected success")
+            }
+            exp.fulfill()
+        }
+        waitForExpectations(timeout: 2.0)
+    }
+
+    func testSessionQueueCloseDrainsInFlightCallsBeforeClosingSession() {
+        final class BlockingCaller: JSONCaller {
+            let started = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            var callFinished = false
+            var closedAfterCallFinished = false
+
+            func call(_ method: String, _ payload: String) throws -> String {
+                started.signal()
+                release.wait()
+                callFinished = true
+                return "{}"
+            }
+        }
+
+        let caller = BlockingCaller()
+        let queue = SessionQueue(session: caller, onClose: {
+            caller.closedAfterCallFinished = caller.callFinished
+        })
+
+        let asyncDone = expectation(description: "in-flight async call completes")
+        queue.callAsync("position.sensors", "{}") { _ in
+            asyncDone.fulfill()
+        }
+
+        XCTAssertEqual(caller.started.wait(timeout: .now() + 2.0), .success)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            caller.release.signal()
+        }
+
+        // close() must wait for the in-flight callAsync block to finish before running onClose.
+        queue.close()
+        XCTAssertTrue(caller.closedAfterCallFinished)
+        XCTAssertThrowsError(try queue.callSync("position.estimate", ""))
+        waitForExpectations(timeout: 2.0)
+    }
+}
+
+final class TripRecorderTests: XCTestCase {
+    func testStartStopProducesFile() {
+        let recorder = TripRecorder()
+        recorder.start(stationId: "test-station", packageGeneration: 1)
+        XCTAssertTrue(recorder.isRecording)
+
+        recorder.recordSensors([
+            "steps": [
+                ["timestamp_ms": Int64(1000), "step_length_m": 0.7, "heading_deg": 45.0, "yaw_rel_deg": 3.0] as [String: Any]
+            ],
+            "baro": [
+                ["timestamp_ms": Int64(1100), "pressure_hpa": 1005.0] as [String: Any]
+            ],
+        ])
+        recorder.recordPin(levelId: "level-1f", timestamp: 2000)
+        recorder.recordConfirmFloor(levelId: "level-2f", timestamp: 3000)
+
+        let url = recorder.stop()
+        XCTAssertNotNil(url)
+        XCTAssertFalse(recorder.isRecording)
+
+        guard let url else { return }
+        let content = try? String(contentsOf: url, encoding: .utf8)
+        XCTAssertNotNil(content)
+
+        let lines = content?.split(separator: "\n") ?? []
+        XCTAssertEqual(lines.count, 4)
+
+        let header = try? JSONSerialization.jsonObject(with: Data(lines[0].utf8)) as? [String: Any]
+        XCTAssertEqual(header?["schema"] as? String, "knztrip-v1")
+        XCTAssertEqual(header?["station_id"] as? String, "test-station")
+
+        let sensors = try? JSONSerialization.jsonObject(with: Data(lines[1].utf8)) as? [String: Any]
+        XCTAssertEqual(sensors?["kind"] as? String, "sensors")
+        let steps = sensors?["steps"] as? [[String: Any]]
+        XCTAssertNotNil(steps)
+        XCTAssertNil(steps?.first?["heading_accuracy_deg"], "heading_accuracy_deg should be redacted")
+
+        let pin = try? JSONSerialization.jsonObject(with: Data(lines[2].utf8)) as? [String: Any]
+        XCTAssertEqual(pin?["kind"] as? String, "pin")
+        XCTAssertEqual(pin?["level_id"] as? String, "level-1f")
+
+        let confirm = try? JSONSerialization.jsonObject(with: Data(lines[3].utf8)) as? [String: Any]
+        XCTAssertEqual(confirm?["kind"] as? String, "confirm_floor")
+        XCTAssertEqual(confirm?["level_id"] as? String, "level-2f")
+
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func testCleanRoomRedactionOmitsBssids() {
+        let recorder = TripRecorder()
+        recorder.start(stationId: "redact-test", packageGeneration: 2)
+
+        recorder.recordSensors([
+            "steps": [
+                [
+                    "timestamp_ms": Int64(5000),
+                    "step_length_m": 0.65,
+                    "heading_deg": 90.0,
+                    "heading_accuracy_deg": 20.0,
+                    "yaw_rel_deg": 1.5,
+                    "pose_changed": true,
+                ] as [String: Any]
+            ],
+            "radio": [
+                ["timestamp_ms": Int64(5500), "bssid": "aa:bb:cc:dd:ee:ff", "rssi": -65] as [String: Any]
+            ],
+        ])
+
+        let url = recorder.stop()
+        guard let url else { XCTFail("Expected file"); return }
+        let content = try? String(contentsOf: url, encoding: .utf8)
+        let lines = content?.split(separator: "\n") ?? []
+        XCTAssertEqual(lines.count, 2)
+
+        let sensors = try? JSONSerialization.jsonObject(with: Data(lines[1].utf8)) as? [String: Any]
+        XCTAssertNil(sensors?["radio"], "Radio with raw BSSIDs must not be recorded")
+        let steps = sensors?["steps"] as? [[String: Any]]
+        XCTAssertEqual(steps?.first?["pose_changed"] as? Bool, true)
+        XCTAssertEqual(steps?.first?["yaw_rel_deg"] as? Double, 1.5)
+        XCTAssertNil(steps?.first?["heading_accuracy_deg"])
+
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func testStopBeforeStartReturnsNil() {
+        let recorder = TripRecorder()
+        XCTAssertNil(recorder.stop())
+        XCTAssertFalse(recorder.isRecording)
+    }
+
+    func testCoalescedStepsDistributedEvenlyWithin2sInterval() {
+        let endMs: Int64 = 10_000
+        let lastPedometerEndMs: Int64 = 8_000
+        let maxEmittedTs: Int64 = 8_500
+
+        let timestamps = LiveSensorCollector.distributeStepTimestamps(
+            deltaSteps: 4,
+            endMs: endMs,
+            lastPedometerEndMs: lastPedometerEndMs,
+            maxEmittedTimestampMs: maxEmittedTs
+        )
+
+        XCTAssertEqual(timestamps.count, 4)
+        for i in 1..<timestamps.count {
+            XCTAssertGreaterThan(timestamps[i], timestamps[i - 1], "Timestamps must be monotonically increasing")
+            XCTAssertGreaterThan(timestamps[i] - timestamps[i - 1], 1, "Spacing must be > 1 ms")
+        }
+        for ts in timestamps {
+            XCTAssertGreaterThanOrEqual(ts, maxEmittedTs - 900, "Timestamps must respect reorder_tolerance_ms")
+            XCTAssertLessThanOrEqual(ts, endMs)
+        }
+        XCTAssertEqual(timestamps.last, endMs)
+    }
+}
+
+private final class FlushReceiver: SensorCollectorDelegate {
+    var payloads: [[String: Any]] = []
+
+    func sensorCollector(_ collector: any SensorCollecting, didFlush payload: [String: Any]) {
+        payloads.append(payload)
+    }
+}

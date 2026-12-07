@@ -257,7 +257,29 @@ data class Estimate(
     @SerialName("accuracy_m") val accuracyM: Double = 0.0,
     @SerialName("heading_deg") val headingDeg: Double? = null,
     val tier: String = "",
+    @SerialName("suggested_level_id") val suggestedLevelId: String? = null,
+    @SerialName("zone_ambiguous") val zoneAmbiguous: Boolean = false,
 )
+
+@Serializable
+data class QuickPick(
+    val kind: String = "gate",
+    @SerialName("node_id") val nodeId: Long = 0,
+    @SerialName("level_id") val levelId: String = "",
+    @SerialName("poi_id") val poiId: String? = null,
+    @SerialName("label_ja") val labelJa: String = "",
+    @SerialName("label_en") val labelEn: String = "",
+) {
+    val id: String get() = poiId ?: "node-$nodeId"
+
+    fun label(lang: Lang): String = when (lang) {
+        Lang.Ja -> labelJa.ifBlank { labelEn }
+        else -> labelEn.ifBlank { labelJa }
+    }
+}
+
+@Serializable
+data class QuickPicksResult(val picks: List<QuickPick> = emptyList())
 
 @Serializable
 data class PositionResult(

@@ -14,6 +14,7 @@ use knz_core::package::poi::PoiIdx;
 use knz_core::package::LoadedPackage;
 
 use crate::circulation::{synthesize, CirculationSpec};
+use crate::connector_views::ConnectorViews;
 use crate::error::SceneError;
 use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, MeshPart};
 use crate::label_text::{capped_em_width, FULL_LABEL_MAX_CELLS};
@@ -156,9 +157,14 @@ pub struct SceneAssets {
     pub circulation: Range<u32>,
     pub circulation_features: FeatureTable,
     pub circulation_source: CirculationSource,
+    /// True once station circulation 3D geometry is resident (or the package declares none).
+    pub circulation_3d_ready: bool,
     /// Parsed `3d/circulation_spec.json` read in Stage 0 so Stage 2 synthesises
     /// without re-reading the archive (and metadata is available immediately).
     pub circulation_spec: Option<CirculationSpec>,
+    /// Indexed `3d/connector_views.json` cutaway views (or zero-schema fallback
+    /// synthesized from graph geometry when the JSON is absent), built once at load.
+    pub connector_views: ConnectorViews,
     pub prop_catalog: Option<PropCatalog>,
     pub props: PropInstances,
     pub pick: PickIndex,
@@ -612,6 +618,8 @@ impl SceneAssets {
             }
             None => (None, CirculationSource::None),
         };
+        let circulation_3d_ready = manifest.entries.circulation_spec.is_none() && manifest.entries.circulation_glb.is_none();
+        let connector_views = ConnectorViews::from_package(pkg, &mut warnings)?;
 
         let mut plan_metas = vec![FloorPlan::default(); floors.len()];
         let mut shell_meta = FloorPlan::default();
@@ -755,7 +763,9 @@ impl SceneAssets {
             circulation: 0..0,
             circulation_features: FeatureTable::default(),
             circulation_source,
+            circulation_3d_ready,
             circulation_spec,
+            connector_views,
             prop_catalog: None,
             props: PropInstances::default(),
             pick,
@@ -1041,6 +1051,7 @@ impl SceneAssets {
         self.circulation = range.clone();
         self.circulation_features = decoded.features;
         self.circulation_source = decoded.source;
+        self.circulation_3d_ready = true;
         self.recompute_bounds();
         range
     }
@@ -1184,6 +1195,7 @@ impl SceneAssets {
         let circulation = meshes.len() as u32..(meshes.len() + circulation_chunks.len()) as u32;
         meshes.extend(circulation_chunks);
 
+        let connector_views = ConnectorViews::from_package(pkg, &mut warnings)?;
         let (props, prop_catalog) = match manifest.entries.prop_instances.as_deref() {
             Some(path) => {
                 // The manifest names the app-bundled catalog the placements are drawn from.
@@ -1252,7 +1264,9 @@ impl SceneAssets {
             circulation,
             circulation_features,
             circulation_source,
+            circulation_3d_ready: true,
             circulation_spec: None,
+            connector_views,
             prop_catalog,
             props,
             pick: if options.pick_index { PickIndex::from_parts(pick_parts) } else { PickIndex::default() },
@@ -1336,6 +1350,11 @@ impl SceneAssets {
     /// Finds a unit by its stable id across all floors: `(floor, feature)`.
     pub fn find_unit(&self, unit_id: &str) -> Option<(usize, u32)> {
         self.floors.iter().enumerate().find_map(|(i, f)| f.features.find(unit_id).map(|feature| (i, feature)))
+    }
+
+    /// Indexed cutaway connector views (authored `3d/connector_views.json` or graph fallback).
+    pub fn connector_views(&self) -> &ConnectorViews {
+        &self.connector_views
     }
 }
 

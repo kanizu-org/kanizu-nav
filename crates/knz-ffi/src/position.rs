@@ -546,6 +546,94 @@ mod tests {
     }
 
     #[test]
+    fn sensors_batch_preserves_yaw_pose_and_gates_outdoor_gnss() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let graph = package.core().graph();
+        let outdoor_edge = (0..graph.edge_count() as u32).find(|&e| graph.edge(e).outdoor).expect("demo station has an outdoor edge");
+        let outdoor_node_idx = graph.edge(outdoor_edge).from;
+        let outdoor_node_id = graph.node_id(outdoor_node_idx);
+        let mut session = Session::new(&package);
+
+        let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": outdoor_node_id }, "timestamp_ms": 1_000 }));
+        let pin_seq = pinned["estimate"]["seq"].as_u64().unwrap();
+
+        let sensors = json!({
+            "steps": [
+                {
+                    "timestamp_ms": 1_200,
+                    "step_length_m": 0.7,
+                    "heading_deg": 45.0,
+                    "heading_accuracy_deg": 15.0,
+                    "yaw_rel_deg": 3.5,
+                    "pose_changed": false,
+                    "heading_true": true
+                },
+                {
+                    "timestamp_ms": 1_450,
+                    "step_length_m": 0.7,
+                    "heading_deg": 48.0,
+                    "heading_accuracy_deg": 20.0,
+                    "yaw_rel_deg": 6.0,
+                    "pose_changed": true,
+                    "heading_true": false
+                }
+            ],
+            "baro": [
+                { "timestamp_ms": 1_100, "pressure_hpa": 1_005.0 },
+                { "timestamp_ms": 1_350, "pressure_hpa": 1_005.1 }
+            ]
+        });
+        let after = call(&mut session, "position.sensors", sensors);
+        let after_steps_seq = after["estimate"]["seq"].as_u64().unwrap();
+        assert!(after_steps_seq > pin_seq, "expected seq to advance after steps+baro");
+        assert!(after["estimate"]["accuracy_m"].as_f64().is_some_and(f64::is_finite));
+
+        let xyz = graph.node_xyz(outdoor_node_idx);
+        let [lon, lat] = knz_position::radio::to_lon_lat(package.core(), xyz[0], xyz[1]);
+
+        let gnss_good = json!({
+            "radio": [{
+                "timestamp_ms": 2_000,
+                "lon": lon,
+                "lat": lat,
+                "accuracy_m": 15.0,
+                "source": "gnss_outdoor"
+            }]
+        });
+        let good_res = call(&mut session, "position.sensors", gnss_good);
+        let good_seq = good_res["estimate"]["seq"].as_u64().unwrap();
+        assert!(good_seq > after_steps_seq, "valid outdoor GNSS near outdoor node must advance seq: {good_res}");
+        assert_eq!(good_res["estimate"]["tier"], "radio", "valid outdoor GNSS must fuse as radio: {good_res}");
+        assert_eq!(good_res["estimate"]["radio"]["verdict"], "accepted", "valid outdoor GNSS must be accepted: {good_res}");
+
+        let gnss_poor = json!({
+            "radio": [{
+                "timestamp_ms": 2_500,
+                "lon": lon,
+                "lat": lat,
+                "accuracy_m": 45.0,
+                "source": "gnss_outdoor"
+            }]
+        });
+        let poor_res = call(&mut session, "position.sensors", gnss_poor);
+        let poor_seq = poor_res["estimate"]["seq"].as_u64().unwrap();
+        assert_eq!(poor_res["estimate"]["radio"]["verdict"], "outlier", "accuracy_m > 30.0 must be gated out as outlier: {poor_res}");
+        assert_ne!(poor_res["estimate"]["tier"], "radio", "gated-out GNSS must not fuse as radio: {poor_res}");
+
+        let gnss_bad = json!({
+            "radio": [{
+                "timestamp_ms": 3_000,
+                "lon": lon,
+                "lat": lat,
+                "accuracy_m": -5.0,
+                "source": "gnss_outdoor"
+            }]
+        });
+        let bad_res = call(&mut session, "position.sensors", gnss_bad);
+        assert_eq!(bad_res["estimate"]["seq"].as_u64().unwrap(), poor_seq, "negative accuracy_m must be dropped with unchanged seq: {bad_res}");
+    }
+
+    #[test]
     fn confirm_floor_and_confirm_zone_round_trip_through_json_bridge() {
         let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
         let mut session = Session::new(&package);

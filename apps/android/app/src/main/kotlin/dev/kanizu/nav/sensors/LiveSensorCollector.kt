@@ -1,0 +1,273 @@
+package dev.kanizu.nav.sensors
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlin.math.acos
+import kotlin.math.sqrt
+
+interface SensorCollecting {
+    val isActive: Boolean
+    fun start()
+    fun stop()
+    fun refreshPermissions() {}
+}
+
+interface SensorCollectorListener {
+    fun onSensorFlush(payload: JsonObject)
+}
+
+class LiveSensorCollector(
+    private val context: Context,
+    private val listener: SensorCollectorListener,
+) : SensorCollecting, SensorEventListener, LocationListener {
+
+    override var isActive: Boolean = false
+        private set
+
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+    private val handler = Handler(Looper.getMainLooper())
+
+    private val pendingSteps = mutableListOf<JsonObject>()
+    private val pendingBaro = mutableListOf<JsonObject>()
+    private val pendingRadio = mutableListOf<JsonObject>()
+
+    private var gameRotationVector: FloatArray? = null
+    private var rotationVector: FloatArray? = null
+    private var currentGravity: FloatArray? = null
+    private var prevStepGravity: FloatArray? = null
+    private var stepDetectorRegistered = false
+    private var locationRegistered = false
+    private val rotationMatrix = FloatArray(9)
+    private val orientation = FloatArray(3)
+
+    private val flushRunnable = object : Runnable {
+        override fun run() {
+            if (!isActive) return
+            flush()
+            handler.postDelayed(this, FLUSH_INTERVAL_MS)
+        }
+    }
+
+    override fun start() {
+        if (isActive) return
+        isActive = true
+        gameRotationVector = null
+        rotationVector = null
+        currentGravity = null
+        prevStepGravity = null
+        stepDetectorRegistered = false
+        locationRegistered = false
+
+        registerStepDetectorIfPermitted()
+        // Magnetometer-free gyro yaw for steel-immune yaw_rel_deg; fall back to TYPE_ROTATION_VECTOR only if absent.
+        val gameRv = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        if (gameRv != null) {
+            sensorManager.registerListener(this, gameRv, SensorManager.SENSOR_DELAY_GAME, handler)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
+        }
+
+        startLocationIfPermitted()
+        handler.postDelayed(flushRunnable, FLUSH_INTERVAL_MS)
+    }
+
+    override fun stop() {
+        if (!isActive) return
+        isActive = false
+        handler.removeCallbacks(flushRunnable)
+        sensorManager.unregisterListener(this)
+        try { locationManager?.removeUpdates(this) } catch (_: SecurityException) {}
+        stepDetectorRegistered = false
+        locationRegistered = false
+        pendingSteps.clear()
+        pendingBaro.clear()
+        pendingRadio.clear()
+        gameRotationVector = null
+        rotationVector = null
+        currentGravity = null
+        prevStepGravity = null
+    }
+
+    override fun refreshPermissions() {
+        if (!isActive) return
+        if (!stepDetectorRegistered) {
+            registerStepDetectorIfPermitted()
+        }
+        if (!locationRegistered) {
+            startLocationIfPermitted()
+        }
+    }
+
+    private fun registerStepDetectorIfPermitted() {
+        val permitted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        if (!permitted) return
+        sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)?.let {
+            stepDetectorRegistered = sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST, handler)
+        }
+    }
+
+    private fun startLocationIfPermitted() {
+        val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (fine || coarse) {
+            try {
+                locationManager?.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 5f, this, Looper.getMainLooper())
+                locationRegistered = true
+            } catch (_: SecurityException) {
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+    }
+
+    // MARK: - SensorEventListener
+
+    override fun onSensorChanged(event: SensorEvent) {
+        if (!isActive) return
+        val ts = System.currentTimeMillis()
+        when (event.sensor.type) {
+            Sensor.TYPE_STEP_DETECTOR -> {
+                val hasCompass = rotationVector != null
+                val headingDeg = if (hasCompass) computeClockwiseDeg(rotationVector!!) else 0.0
+                val headingAccDeg = if (hasCompass) 25.0 else 180.0
+                val yawSource = gameRotationVector ?: rotationVector
+                val yawRelDeg = yawSource?.let { computeClockwiseDeg(it) }
+
+                val currG = currentGravity
+                val poseChanged = if (currG != null) {
+                    val changed = prevStepGravity?.let { didPoseChange(it, currG) } ?: false
+                    prevStepGravity = currG.copyOf()
+                    changed
+                } else {
+                    false
+                }
+
+                val step = buildJsonObject {
+                    put("timestamp_ms", ts)
+                    put("step_length_m", 0.7)
+                    put("heading_deg", headingDeg)
+                    put("heading_accuracy_deg", headingAccDeg)
+                    put("heading_true", false)
+                    yawRelDeg?.let { put("yaw_rel_deg", it) }
+                    put("pose_changed", poseChanged)
+                }
+                pendingSteps.add(step)
+            }
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> {
+                gameRotationVector = event.values.copyOf()
+            }
+            Sensor.TYPE_ROTATION_VECTOR -> {
+                rotationVector = event.values.copyOf()
+            }
+            Sensor.TYPE_PRESSURE -> {
+                val entry = buildJsonObject {
+                    put("timestamp_ms", ts)
+                    put("pressure_hpa", event.values[0].toDouble())
+                }
+                pendingBaro.add(entry)
+            }
+            Sensor.TYPE_GRAVITY -> {
+                if (event.values.size >= 3) {
+                    currentGravity = floatArrayOf(event.values[0], event.values[1], event.values[2])
+                }
+            }
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
+    // MARK: - LocationListener
+
+    override fun onLocationChanged(location: Location) {
+        if (!isActive) return
+        if (location.accuracy > 30f || location.accuracy <= 0f) return
+        val entry = buildJsonObject {
+            put("timestamp_ms", location.time)
+            put("lon", location.longitude)
+            put("lat", location.latitude)
+            put("accuracy_m", location.accuracy.toDouble())
+            put("source", "gnss_outdoor")
+        }
+        pendingRadio.add(entry)
+    }
+
+    // MARK: - Orientation
+
+    private fun computeClockwiseDeg(rv: FloatArray): Double {
+        SensorManager.getRotationMatrixFromVector(rotationMatrix, rv)
+        SensorManager.getOrientation(rotationMatrix, orientation)
+        return clockwiseDegFromAzimuthRad(orientation[0])
+    }
+
+    // MARK: - Flush
+
+    private fun flush() {
+        if (pendingSteps.isEmpty() && pendingBaro.isEmpty() && pendingRadio.isEmpty()) return
+
+        val payload = buildJsonObject {
+            if (pendingSteps.isNotEmpty()) put("steps", JsonArray(pendingSteps.toList()))
+            if (pendingBaro.isNotEmpty()) put("baro", JsonArray(pendingBaro.toList()))
+            if (pendingRadio.isNotEmpty()) put("radio", JsonArray(pendingRadio.toList()))
+        }
+        pendingSteps.clear()
+        pendingBaro.clear()
+        pendingRadio.clear()
+        listener.onSensorFlush(payload)
+    }
+
+    companion object {
+        private const val FLUSH_INTERVAL_MS = 250L
+        const val POSE_CHANGE_THRESHOLD_RAD = 0.7
+
+        /**
+         * Normalises Android `SensorManager.getOrientation` azimuth (radians clockwise from reference
+         * axis) to a direct orientation angle in `[0, 360)` degrees — NOT a per-step delta.
+         */
+        fun clockwiseDegFromAzimuthRad(azimuthRad: Float): Double {
+            if (!azimuthRad.isFinite()) return 0.0
+            val deg = Math.toDegrees(azimuthRad.toDouble()) % 360.0
+            return if (deg < 0.0) deg + 360.0 else deg
+        }
+
+        /** True when the 3D angle between previous and current `TYPE_GRAVITY` vectors exceeds 40° (0.7 rad). */
+        fun didPoseChange(
+            prev: FloatArray,
+            curr: FloatArray,
+            thresholdRad: Double = POSE_CHANGE_THRESHOLD_RAD,
+        ): Boolean {
+            if (prev.size < 3 || curr.size < 3) return false
+            val magPrev = sqrt((prev[0] * prev[0] + prev[1] * prev[1] + prev[2] * prev[2]).toDouble())
+            val magCurr = sqrt((curr[0] * curr[0] + curr[1] * curr[1] + curr[2] * curr[2]).toDouble())
+            if (magPrev <= 1e-6 || magCurr <= 1e-6) return false
+            val dot = ((prev[0] * curr[0] + prev[1] * curr[1] + prev[2] * curr[2]).toDouble()) / (magPrev * magCurr)
+            return acos(dot.coerceIn(-1.0, 1.0)) > thresholdRad
+        }
+    }
+}

@@ -113,6 +113,19 @@ struct MenuView: View {
                 }
 
                 Section {
+                    Toggle(Str.liveSensors.get(lang), isOn: Binding(get: { state.liveSensorsEnabled }, set: { controller?.setLiveSensorsEnabled($0) }))
+                        .tint(SnColor.brand)
+                        .accessibilityIdentifier("menu.liveSensors")
+                    Toggle(Str.tripRecording.get(lang), isOn: Binding(get: { state.tripRecordingEnabled }, set: { controller?.setTripRecordingEnabled($0) }))
+                        .tint(SnColor.brand)
+                        .accessibilityIdentifier("menu.tripRecording")
+                } header: {
+                    Text(Str.liveSensors.get(lang))
+                } footer: {
+                    Text(Str.tripRecordingHint.get(lang))
+                }
+
+                Section {
                     ForEach(store.packages) { entry in
                         Button {
                             store.open(entry)

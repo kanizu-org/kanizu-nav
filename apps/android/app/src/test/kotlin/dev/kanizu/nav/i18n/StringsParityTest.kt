@@ -91,6 +91,7 @@ class StringsParityTest {
             Str.rerouteFromFloorLabel("2F"),
             Str.elevatorWaitPrompt(45),
             Str.wrongStopBadge("2F", "B1F"),
+            Str.arrivedOnFloor("2F"),
         )
 
         for (item in helpers) {

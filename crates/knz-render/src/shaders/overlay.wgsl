@@ -76,6 +76,9 @@ const FLIGHT_CENTER: f32 = 5.0;
 const FLIGHT_GLOW_ALPHA: f32 = 0.85;
 // Opacity of the stretches on other storeys in a single-floor view.
 const OFF_FLOOR_ALPHA: f32 = 0.26;
+// Slightly softer opacity for off-floor upright elevator flights so crossed
+// quads stay sleek inside the hoistway instead of harsh translucent X-fins.
+const OFF_FLOOR_FLIGHT_ALPHA: f32 = 0.16;
 
 fn is_flight(across: f32) -> bool {
     return abs(across) > 3.5;
@@ -183,7 +186,8 @@ fn fs_route_offfloor(in: RouteVaryings) -> @location(0) vec4<f32> {
     let body = 1.0 - smoothstep(0.86 - aa, 0.86 + aa, edge);
     let ahead = step(globals.route_done.w, in.along);
     let color = mix(globals.route_done.rgb, globals.route_color.rgb, ahead);
-    return vec4<f32>(display(color), OFF_FLOOR_ALPHA * body);
+    let alpha = select(OFF_FLOOR_ALPHA, OFF_FLOOR_FLIGHT_ALPHA, is_flight(in.across));
+    return vec4<f32>(display(color), alpha * body);
 }
 
 // The traveller's accuracy halo: a soft route-tinted disc on the walking

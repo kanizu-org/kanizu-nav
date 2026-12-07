@@ -344,6 +344,12 @@ export const STR = {
   voiceOff: { ja: 'オフ', en: 'Off', 'zh-Hant': '關閉', 'zh-Hans': '关闭', ko: '끔' },
   voiceAlerts: { ja: '通知のみ', en: 'Alerts', 'zh-Hant': '僅提醒', 'zh-Hans': '仅提醒', ko: '알림만' },
   voiceFull: { ja: 'すべて', en: 'Full', 'zh-Hant': '完整', 'zh-Hans': '完整', ko: '전체' },
+  arrivedOnFloor: { ja: '{floor}に到着', en: 'Arrived on {floor}', 'zh-Hant': '已抵達{floor}', 'zh-Hans': '已到达{floor}', ko: '{floor}에 도착' },
+  fixMyLocation: { ja: '現在地を修正する', en: 'Fix my location', 'zh-Hant': '修正我的位置', 'zh-Hans': '修正我的位置', ko: '내 위치 수정' },
+  fixSheetTitle: { ja: '現在地を修正', en: 'Fix location', 'zh-Hant': '修正位置', 'zh-Hans': '修正位置', ko: '위치 수정' },
+  fixSheetHint: { ja: '近くの出口・改札・目印をタップしてください', en: 'Tap a nearby exit, gate, or landmark', 'zh-Hant': '請點選附近的出口、閘門或地標', 'zh-Hans': '请点选附近的出口、闸机或地标', ko: '근처 출구, 개찰구 또는 랜드마크를 탭하세요' },
+  paidZone: { ja: '改札内', en: 'Inside gates', 'zh-Hant': '付費區', 'zh-Hans': '付费区', ko: '개찰구 안' },
+  freeZone: { ja: '改札外', en: 'Outside gates', 'zh-Hant': '非付費區', 'zh-Hans': '非付费区', ko: '개찰구 밖' },
 } as const satisfies Record<string, UiString>;
 
 export type StrKey = keyof typeof STR;
@@ -724,6 +730,12 @@ const _UNREVIEWED_STRINGS: Readonly<Record<string, readonly Lang[]>> = {
   'voiceOff': ['zh-Hant', 'zh-Hans', 'ko'],
   'voiceAlerts': ['zh-Hant', 'zh-Hans', 'ko'],
   'voiceFull': ['zh-Hant', 'zh-Hans', 'ko'],
+  'arrivedOnFloor': ['zh-Hant', 'zh-Hans', 'ko'],
+  'fixMyLocation': ['zh-Hant', 'zh-Hans', 'ko'],
+  'fixSheetTitle': ['zh-Hant', 'zh-Hans', 'ko'],
+  'fixSheetHint': ['zh-Hant', 'zh-Hans', 'ko'],
+  'paidZone': ['zh-Hant', 'zh-Hans', 'ko'],
+  'freeZone': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.restroom': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.locker': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.elevator': ['zh-Hant', 'zh-Hans', 'ko'],

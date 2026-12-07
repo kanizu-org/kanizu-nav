@@ -84,6 +84,8 @@ fun MenuSheet(
     onVoicePref: (VoicePreference) -> Unit = {},
     onHapticsEnabled: (Boolean) -> Unit = {},
     onPrepareHaptics: (Boolean) -> Unit = {},
+    onLiveSensorsEnabled: (Boolean) -> Unit = {},
+    onTripRecordingEnabled: (Boolean) -> Unit = {},
 ) {
     val lang = state.lang
     val sheet = rememberModalBottomSheetState()
@@ -167,6 +169,14 @@ fun MenuSheet(
                 if (state.hapticsEnabled) {
                     row { SwitchRow(Str.prepareHaptics.get(lang), state.prepareHaptics, onPrepareHaptics) }
                 }
+            }
+
+            MenuSection(
+                Str.liveSensors.get(lang),
+                footer = { Text(Str.tripRecordingHint.get(lang)) },
+            ) {
+                row { SwitchRow(Str.liveSensors.get(lang), state.liveSensorsEnabled, onLiveSensorsEnabled) }
+                row { SwitchRow(Str.tripRecording.get(lang), state.tripRecordingEnabled, onTripRecordingEnabled) }
             }
 
             MenuSection(

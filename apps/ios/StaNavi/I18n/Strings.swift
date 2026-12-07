@@ -145,6 +145,16 @@ enum Str {
     static let headphonesAlerts = L10n("ヘッドホン接続中：通知のみ", "Headphones: alerts only", zhHant: "耳機已連接：僅提醒", zhHans: "耳机已连接：仅提醒", ko: "헤드폰 연결됨: 알림만")
     static let haptics = L10n("振動", "Haptics", zhHant: "觸覺回饋", zhHans: "触觉反馈", ko: "햅틱")
     static let prepareHaptics = L10n("事前通知バイブ", "Prepare haptics", zhHant: "預備觸覺回饋", zhHans: "预备触觉反馈", ko: "사전 알림 햅틱")
+    static let fixMyLocation = L10n("現在地を修正する", "Fix my location", zhHant: "修正我的位置", zhHans: "修正我的位置", ko: "내 위치 수정")
+    static let fixSheetTitle = L10n("現在地を修正", "Fix location", zhHant: "修正位置", zhHans: "修正位置", ko: "위치 수정")
+    static let fixSheetHint = L10n("近くの出口・改札・目印をタップしてください", "Tap a nearby exit, gate, or landmark", zhHant: "請點選附近的出口、閘門或地標", zhHans: "请点选附近的出口、闸机或地标", ko: "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
+    static let paidZone = L10n("改札内", "Inside gates", zhHant: "付費區", zhHans: "付费区", ko: "개찰구 안")
+    static let freeZone = L10n("改札外", "Outside gates", zhHant: "非付費區", zhHans: "非付费区", ko: "개찰구 밖")
+    static let liveSensors = L10n("ライブセンサー", "Live sensors", zhHant: "即時感測器", zhHans: "实时传感器", ko: "실시간 센서")
+    static let tripRecording = L10n("歩行記録", "Trip recording", zhHant: "行程記錄", zhHans: "行程记录", ko: "여행 기록")
+    static let tripRecordingHint = L10n("デバッグ用の歩行データを記録します（個人情報は含まれません）", "Record walk data for debugging (no personal data included)", zhHant: "記錄步行資料供除錯使用（不包含個人資料）", zhHans: "记录步行数据供调试使用（不包含个人数据）", ko: "디버깅용 보행 데이터를 기록합니다 (개인 정보 미포함)")
+    static let motionPermission = L10n("モーションセンサーを使用して歩数とフロア検出を行います", "Motion sensors are used for step counting and floor detection", zhHant: "使用動作感測器進行步數計算和樓層偵測", zhHans: "使用运动传感器进行步数计算和楼层检测", ko: "동작 센서를 사용하여 걸음 수 계산 및 층 감지를 수행합니다")
+    static let locationPermission = L10n("屋外GPSは建物の出入口付近でのみ使用します", "Outdoor GPS is used only near building entrances", zhHant: "室外GPS僅在建築物入口附近使用", zhHans: "室外GPS仅在建筑物入口附近使用", ko: "실외 GPS는 건물 출입구 근처에서만 사용됩니다")
 
     static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates", zhHant: "顯示閘門內的 \(count) 個地點", zhHans: "显示闸机内的 \(count) 个地点", ko: "개찰구 안 \(count)곳 표시") }
     static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates", zhHant: "顯示閘門外的 \(count) 個地點", zhHans: "显示闸机外的 \(count) 个地点", ko: "개찰구 밖 \(count)곳 표시") }
@@ -164,6 +174,7 @@ enum Str {
     static func rerouteFromFloorLabel(_ floor: String) -> L10n { L10n("\(floor)から再検索", "Reroute from \(floor)", zhHant: "從 \(floor) 重新規劃", zhHans: "从 \(floor) 重新规划", ko: "\(floor)에서 경로 재탐색") }
     static func elevatorWaitPrompt(_ seconds: Int) -> L10n { L10n("エレベーター待ち \(seconds)秒", "Waiting for elevator (\(seconds)s)", zhHant: "等候電梯已 \(seconds) 秒", zhHans: "等候电梯已 \(seconds) 秒", ko: "엘리베이터 대기 \(seconds)초") }
     static func wrongStopBadge(_ observed: String, _ target: String) -> L10n { L10n("\(observed)（途中階）· \(target)まで乗ったまま", "This is \(observed) · stay on for \(target)", zhHant: "目前為 \(observed)（中途樓層）· 請續搭至 \(target)", zhHans: "当前为 \(observed)（中途楼层）· 请继续乘坐至 \(target)", ko: "\(observed)(중간층) · \(target)까지 계속 탑승") }
+    static func arrivedOnFloor(_ floor: String) -> L10n { L10n("\(floor)に到着", "Arrived on \(floor)", zhHant: "已抵達\(floor)", zhHans: "已到达\(floor)", ko: "\(floor)에 도착") }
 
     static func resultCount(_ count: Int, _ lang: Lang) -> String {
         (count == 1 ? resultCountOne(count) : resultCountOther(count)).get(lang)
@@ -312,6 +323,16 @@ enum Str {
         ("headphonesAlerts", headphonesAlerts),
         ("haptics", haptics),
         ("prepareHaptics", prepareHaptics),
+        ("fixMyLocation", fixMyLocation),
+        ("fixSheetTitle", fixSheetTitle),
+        ("fixSheetHint", fixSheetHint),
+        ("paidZone", paidZone),
+        ("freeZone", freeZone),
+        ("liveSensors", liveSensors),
+        ("tripRecording", tripRecording),
+        ("tripRecordingHint", tripRecordingHint),
+        ("motionPermission", motionPermission),
+        ("locationPermission", locationPermission),
     ]
 
     #if DEBUG
@@ -477,6 +498,17 @@ enum Str {
         "headphonesAlerts": [.zhHant, .zhHans, .ko],
         "haptics": [.zhHant, .zhHans, .ko],
         "prepareHaptics": [.zhHant, .zhHans, .ko],
+        "arrivedOnFloor": [.zhHant, .zhHans, .ko],
+        "fixMyLocation": [.zhHant, .zhHans, .ko],
+        "fixSheetTitle": [.zhHant, .zhHans, .ko],
+        "fixSheetHint": [.zhHant, .zhHans, .ko],
+        "paidZone": [.zhHant, .zhHans, .ko],
+        "freeZone": [.zhHant, .zhHans, .ko],
+        "liveSensors": [.zhHant, .zhHans, .ko],
+        "tripRecording": [.zhHant, .zhHans, .ko],
+        "tripRecordingHint": [.zhHant, .zhHans, .ko],
+        "motionPermission": [.zhHant, .zhHans, .ko],
+        "locationPermission": [.zhHant, .zhHans, .ko],
         "category.restroom": [.zhHant, .zhHans, .ko],
         "category.locker": [.zhHant, .zhHans, .ko],
         "category.elevator": [.zhHant, .zhHans, .ko],

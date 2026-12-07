@@ -103,6 +103,8 @@ export interface QuickPickItem {
   poi_id: string | null;
   node_id: number;
   level_id: string;
+  label_ja?: string;
+  label_en?: string;
   name?: L10n;
 }
 
@@ -324,6 +326,9 @@ export interface RustPositionEstimate {
   accuracy_m: number;
   heading_deg: number | null;
   fence: RustFence;
+  suggested_level_id?: string;
+  zone_ambiguous?: boolean;
+  floor_short_name?: string;
 }
 
 export interface RustRouteProgress {

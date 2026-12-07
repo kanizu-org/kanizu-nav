@@ -64,6 +64,29 @@ struct StationSheet: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .background(
+                Color.clear
+                    .sheet(isPresented: Binding(
+                        get: { store.controller?.state.fixSheetOpen ?? false },
+                        set: { open in if !open { store.controller?.closeFixSheet() } }
+                    )) {
+                        FixLocationSheet(
+                            quickPicks: state.quickPicks,
+                            hasZones: state.hasZones,
+                            zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                            floorName: { levelId in
+                                state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+                            },
+                            lang: state.lang,
+                            onPick: { store.controller?.applyQuickPick($0) },
+                            onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
+                            onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
+                            onClose: { store.controller?.closeFixSheet() }
+                        )
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                    }
+            )
     }
 
     private func detents(for kind: SheetKind) -> Set<PresentationDetent> {
@@ -182,6 +205,7 @@ struct StationSheet: View {
             ScrollView {
                 NavHud(
                     navigation: navigation,
+                    here: state.here,
                     floorName: floorName,
                     lang: lang,
                     onOverview: { controller?.setFollowing($0) },
@@ -195,8 +219,9 @@ struct StationSheet: View {
                     onAcceptReroute: { controller?.acceptReroute() },
                     onDismissReroute: { controller?.dismissReroute() },
                     onConfirmFloor: { controller?.confirmFloor($0) },
+                    onConfirmArrivedFloor: { controller?.confirmArrivedFloor($0) },
                     onConfirmArrival: { controller?.confirmArrival() },
-                    onFixPosition: { controller?.armTeleport(true) },
+                    onFixPosition: { controller?.openFixSheet() },
                     onTakeStairsAlt: { controller?.setNavOptions(profile: .fastest) },
                     onProfile: { controller?.setNavOptions(profile: $0) },
                     onPreferIndoor: { controller?.setNavOptions(preferIndoor: $0) },
@@ -954,6 +979,7 @@ private struct StepList: View {
 /// with actionable prompt cards, mid-trip options, and step list in the expanded detent.
 private struct NavHud: View {
     let navigation: Navigation
+    let here: Estimate?
     let floorName: (String?) -> String
     let lang: Lang
     let onOverview: (Bool) -> Void
@@ -963,6 +989,7 @@ private struct NavHud: View {
     let onAcceptReroute: () -> Void
     let onDismissReroute: () -> Void
     let onConfirmFloor: (String) -> Void
+    let onConfirmArrivedFloor: (String) -> Void
     let onConfirmArrival: () -> Void
     let onFixPosition: () -> Void
     let onTakeStairsAlt: () -> Void
@@ -994,6 +1021,17 @@ private struct NavHud: View {
         let startIdx = min(max(nav?.stepIndex ?? 0, 0), steps.count)
         let canBlockConnector = nav?.transition?.assetId != nil
             || steps.dropFirst(startIdx).contains { ($0.assetId?.isBlank == false) }
+        let arrivedFloorTarget: (levelId: String, shortName: String)? = {
+            guard !arrived else { return nil }
+            if let suggested = here?.suggestedLevelId, !suggested.isBlank {
+                return (suggested, floorName(suggested))
+            }
+            if let transition = nav?.transition, !transition.to.levelId.isBlank {
+                let short = transition.to.shortName.isBlank ? floorName(transition.to.levelId) : transition.to.shortName
+                return (transition.to.levelId, short)
+            }
+            return nil
+        }()
 
         VStack(alignment: .leading, spacing: SnSpace.s2) {
             HStack(alignment: .lastTextBaseline, spacing: 8) {
@@ -1062,6 +1100,14 @@ private struct NavHud: View {
             }
             .padding(.horizontal, SnSpace.s4)
 
+            if let target = arrivedFloorTarget {
+                SnButton(Str.arrivedOnFloor(target.shortName).get(lang), .tinted, small: true) {
+                    onConfirmArrivedFloor(target.levelId)
+                }
+                .padding(.horizontal, SnSpace.s4)
+                .accessibilityIdentifier("nav.arrivedOnFloor")
+            }
+
             if let prompt = nav?.prompt {
                 NavPromptCard(
                     prompt: prompt,
@@ -1092,6 +1138,7 @@ private struct NavHud: View {
                     onPrevStep: onPrevStep,
                     onNextStep: onNextStep,
                     onBlockConnector: onBlockConnector,
+                    onFixPosition: onFixPosition,
                     onVoicePref: onVoicePref,
                     onHapticsEnabled: onHapticsEnabled,
                     onPrepareHaptics: onPrepareHaptics
@@ -1272,6 +1319,7 @@ private struct NavOptionsPanel: View {
     let onPrevStep: () -> Void
     let onNextStep: () -> Void
     let onBlockConnector: () -> Void
+    let onFixPosition: () -> Void
     let onVoicePref: (VoicePreference) -> Void
     let onHapticsEnabled: (Bool) -> Void
     let onPrepareHaptics: (Bool) -> Void
@@ -1364,6 +1412,9 @@ private struct NavOptionsPanel: View {
                     .accessibilityIdentifier("nav.step.next")
             }
 
+            SnButton(Str.fixMyLocation.get(lang), .soft, small: true, action: onFixPosition)
+                .accessibilityIdentifier("nav.fixLocation")
+
             if canBlockConnector {
                 SnButton(Str.blockCurrentConnector.get(lang), .danger, small: true, action: onBlockConnector)
                     .accessibilityIdentifier("nav.blockConnector")
@@ -1373,5 +1424,99 @@ private struct NavOptionsPanel: View {
         .background(SnColor.surfaceSunken, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nav.optionsPanel")
+    }
+}
+
+/// Tier 0 Fix Sheet: effort-ordered quick picks (`position.quick_picks`), fare-zone confirmation
+/// (`position.confirm_zone`), and fallback map-tap teleport (`position.pin`).
+private struct FixLocationSheet: View {
+    let quickPicks: [QuickPick]
+    let hasZones: Bool
+    let zoneAmbiguous: Bool
+    let floorName: (String?) -> String
+    let lang: Lang
+    let onPick: (QuickPick) -> Void
+    let onConfirmZone: (Bool) -> Void
+    let onTapOnMap: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: SnSpace.s3) {
+                    Text(Str.fixSheetHint.get(lang))
+                        .font(SnText.callout)
+                        .foregroundStyle(SnColor.ink2)
+                        .padding(.horizontal, SnSpace.s4)
+
+                    if hasZones || zoneAmbiguous {
+                        HStack(spacing: SnSpace.s2) {
+                            SnButton(Str.paidZone.get(lang), zoneAmbiguous ? .primary : .soft, small: true) {
+                                onConfirmZone(true)
+                            }
+                            .accessibilityIdentifier("fix.zone.paid")
+                            SnButton(Str.freeZone.get(lang), zoneAmbiguous ? .tinted : .soft, small: true) {
+                                onConfirmZone(false)
+                            }
+                            .accessibilityIdentifier("fix.zone.free")
+                        }
+                        .padding(.horizontal, SnSpace.s4)
+                    }
+
+                    if !quickPicks.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(quickPicks.enumerated()), id: \.element.id) { index, pick in
+                                Button { onPick(pick) } label: {
+                                    HStack(spacing: SnSpace.s3) {
+                                        Image(systemName: pick.kind == "platform" ? "tram.fill" : "door.left.hand.open")
+                                            .font(.body)
+                                            .foregroundStyle(SnColor.brand)
+                                            .frame(width: 24)
+                                            .accessibilityHidden(true)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(pick.label(lang))
+                                                .font(SnText.body.weight(.medium))
+                                                .foregroundStyle(SnColor.ink)
+                                                .lineLimit(1)
+                                            Text(categoryLabel(pick.kind).get(lang))
+                                                .font(SnText.caption)
+                                                .foregroundStyle(SnColor.ink3)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: SnSpace.s2)
+                                        Tag(text: floorName(pick.levelId), background: SnColor.ink, foreground: SnColor.onAccent)
+                                    }
+                                    .padding(.horizontal, SnSpace.s3)
+                                    .padding(.vertical, SnSpace.s2)
+                                    .frame(minHeight: SnSpace.hit)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("fix.pick.\(pick.id)")
+                                if index + 1 < quickPicks.count {
+                                    Divider().padding(.leading, 24 + SnSpace.s3 + SnSpace.s3)
+                                }
+                            }
+                        }
+                        .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                        .padding(.horizontal, SnSpace.s4)
+                    }
+
+                    SnButton(Str.pickOnMap.get(lang), .tinted, action: onTapOnMap)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityIdentifier("fix.tapOnMap")
+                }
+                .padding(.top, SnSpace.s2)
+                .padding(.bottom, SnSpace.s4)
+            }
+            .navigationTitle(Str.fixSheetTitle.get(lang))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(Str.close.get(lang), action: onClose)
+                        .accessibilityIdentifier("fix.close")
+                }
+            }
+        }
     }
 }

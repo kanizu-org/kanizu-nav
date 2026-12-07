@@ -13,12 +13,15 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use knz_core::guidance::GuidedRoute;
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::poi::PoiIdx;
+use knz_core::package::LoadedPackage;
 
 use crate::assets::SceneAssets;
 use crate::blend::TiltBlend;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
+use crate::connector_views::ConnectorViews;
 use crate::labels::{
     project_labels_where, project_visible_labels_with_hulls, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, ResultSet,
     VisibleLabel, MAX_MARKERS,
@@ -29,6 +32,7 @@ use crate::plan::PlanFrame;
 use crate::props::CatalogId;
 use crate::route::{build_ribbon_where, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
 use crate::theme::{LightRig, Theme};
+use crate::transition::{self, TransitionPlan};
 
 /// Which storeys the 3D view shows around the active one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -446,6 +450,8 @@ pub struct Scene {
     halo_alpha: Fade,
     /// See [`RouteFrame::cue_along_m`].
     route_cue_m: f32,
+    /// True while active navigation reports the traveller inside an elevator transition.
+    riding_elevator: bool,
 }
 
 /// Why [`Scene::set_markers`] turned a set of markers down.
@@ -512,6 +518,7 @@ impl Scene {
             halo: None,
             halo_alpha: Fade { cur: 0.0, goal: 0.0 },
             route_cue_m: -1.0,
+            riding_elevator: false,
         };
         scene.apply_visibility_goals();
         scene.camera.set_focus_elevation(scene.active_y());
@@ -588,6 +595,42 @@ impl Scene {
             }
         }
         mask
+    }
+
+    /// True once station circulation 3D meshes are resident (or the package has none).
+    pub fn is_circulation_3d_ready(&self) -> bool {
+        self.assets.circulation_3d_ready
+    }
+
+    /// Indexed cutaway connector views loaded with this scene's assets.
+    pub fn connector_views(&self) -> &ConnectorViews {
+        &self.assets.connector_views
+    }
+
+    /// Builds a deterministic 3D cutaway [`TransitionPlan`] for `route.transitions[transition_index]`,
+    /// incorporating this scene's loaded [`ConnectorViews`] and live floor 3D readiness.
+    pub fn plan_transition(&self, pkg: &LoadedPackage, route: &GuidedRoute, transition_index: usize) -> Option<TransitionPlan> {
+        transition::plan_transition(pkg, route, transition_index, &self.assets.connector_views, &self.assets, |floor| self.is_floor_3d_ready(floor))
+    }
+
+    /// Builds a [`TransitionPlan`] for every vertical transition on `route`, in route order.
+    pub fn plan_all_transitions(&self, pkg: &LoadedPackage, route: &GuidedRoute) -> Vec<TransitionPlan> {
+        transition::plan_all_transitions(pkg, route, &self.assets.connector_views, &self.assets, |floor| self.is_floor_3d_ready(floor))
+    }
+
+    /// Plans the active or approaching vertical transition on `route` for the
+    /// scene's current `route_progress_m` (clamped to `>= 0`) within `lookahead_m`.
+    pub fn active_transition_plan(&self, pkg: &LoadedPackage, route: &GuidedRoute, lookahead_m: f64) -> Option<TransitionPlan> {
+        let progress = f64::from(self.route_progress_m.max(0.0));
+        self.active_transition_plan_at(pkg, route, progress, lookahead_m)
+    }
+
+    /// Plans the active or approaching vertical transition on `route` at explicit
+    /// walked distance `progress_m` within `lookahead_m`.
+    pub fn active_transition_plan_at(&self, pkg: &LoadedPackage, route: &GuidedRoute, progress_m: f64, lookahead_m: f64) -> Option<TransitionPlan> {
+        transition::active_transition_plan(pkg, route, progress_m, lookahead_m, &self.assets.connector_views, &self.assets, |floor| {
+            self.is_floor_3d_ready(floor)
+        })
     }
 
     /// The colours and light the frame is drawn with.
@@ -779,12 +822,13 @@ impl Scene {
     }
 
     pub fn set_route(&mut self, route: Option<RoutePath>) {
+        if route.is_none() {
+            self.riding_elevator = false;
+            self.trip_active = false;
+        }
         self.route = route;
         self.ribbon = None;
         self.route_progress_m = -1.0;
-        if self.route.is_none() {
-            self.trip_active = false;
-        }
         if self.cutaway == CutawayMode::RouteStack {
             self.apply_visibility_goals();
         }
@@ -794,6 +838,13 @@ impl Scene {
     /// label keep-clear while preserving `MAX_PINNED = 8` navigation landmarks).
     pub fn set_trip_active(&mut self, active: bool) {
         self.trip_active = active;
+    }
+
+    /// Marks whether active navigation is currently inside an elevator ride,
+    /// so 3D cutaway views ground the dot and halo inside the cab instead of
+    /// floating above the active slab.
+    pub fn set_riding_elevator(&mut self, riding: bool) {
+        self.riding_elevator = riding;
     }
 
     pub fn route(&self) -> Option<&RoutePath> {
@@ -1489,9 +1540,10 @@ impl Scene {
             if !floor.is_some_and(|f| self.is_floor_shown(f)) {
                 return None;
             }
-            let [east, north, up] = h.enu;
+            let [east, north, _] = h.enu;
+            let world_y = self.grounded_world_y(h.enu, floor);
             Some(HaloFrame {
-                center: vec3(east, up * k + HALO_LIFT_M, -north),
+                center: vec3(east, world_y + HALO_LIFT_M, -north),
                 radius_m: h.radius_m.max(0.0),
                 alpha: self.halo_alpha.cur,
                 color: theme.route.linear(),
@@ -1593,6 +1645,101 @@ impl Scene {
         Some(LabelUnder::Poi(source, poi, self.assets.poi_ids.get(poi as usize)?.clone()))
     }
 
+    /// True when the traveller is currently on a vertical elevator ride (either
+    /// explicitly flagged by active navigation or on a steep route segment).
+    fn is_on_elevator(&self, enu: [f32; 3]) -> bool {
+        if self.riding_elevator {
+            return true;
+        }
+        let Some(route) = &self.route else { return false };
+        if self.route_progress_m >= 0.0 {
+            let mut matched = false;
+            for pair in route.points.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                if self.route_progress_m >= a.dist_m - 1e-3 && self.route_progress_m <= b.dist_m + 1e-3 {
+                    matched = true;
+                    if crate::route::is_steep(Vec3::from_enu(a.enu), Vec3::from_enu(b.enu)) {
+                        return true;
+                    }
+                }
+            }
+            if matched {
+                return false;
+            }
+        }
+        for pair in route.points.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if crate::route::is_steep(Vec3::from_enu(a.enu), Vec3::from_enu(b.enu)) {
+                let z_lo = a.enu[2].min(b.enu[2]) - 0.1;
+                let z_hi = a.enu[2].max(b.enu[2]) + 0.1;
+                if enu[2] >= z_lo && enu[2] <= z_hi {
+                    let dx = enu[0] - a.enu[0];
+                    let dy = enu[1] - a.enu[1];
+                    if dx * dx + dy * dy <= 2.5 * 2.5 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Exploded world `y` for the traveller dot and accuracy halo, grounded to
+    /// the visible cutaway geometry in 3D oblique views so elevator rides and
+    /// clipped climbs never float in empty cut-away air.
+    fn grounded_world_y(&self, enu: [f32; 3], floor: Option<usize>) -> f32 {
+        let k = self.explode.cur;
+        let raw_y = enu[2] * k;
+        if self.camera.mode() != ViewMode::Oblique3d {
+            return raw_y;
+        }
+        let on_elevator = self.is_on_elevator(enu);
+        if self.single_floor_3d() {
+            if let Some(f) = floor.filter(|&f| self.is_floor_shown(f)) {
+                let floor_y = self.assets.floors[f].y * k;
+                if on_elevator {
+                    return floor_y;
+                }
+                return raw_y.clamp(floor_y, floor_y + UPWARD_CLIP_HEIGHT_M);
+            }
+            return raw_y;
+        }
+        match self.cutaway {
+            CutawayMode::Stack | CutawayMode::RouteStack => {
+                let mut min_shown_y = f32::INFINITY;
+                let mut max_shown_y = f32::NEG_INFINITY;
+                for (i, f) in self.assets.floors.iter().enumerate() {
+                    if self.is_floor_shown(i) {
+                        let fy = f.y * k;
+                        min_shown_y = min_shown_y.min(fy);
+                        max_shown_y = max_shown_y.max(fy);
+                    }
+                }
+                if !min_shown_y.is_finite() || !max_shown_y.is_finite() {
+                    return raw_y;
+                }
+                let hi = if on_elevator { max_shown_y } else { max_shown_y + UPWARD_CLIP_HEIGHT_M };
+                raw_y.clamp(min_shown_y, hi)
+            }
+            CutawayMode::StackGhost => {
+                let mut min_vis_y = f32::INFINITY;
+                let mut max_vis_y = f32::NEG_INFINITY;
+                for (i, f) in self.assets.floors.iter().enumerate() {
+                    if self.fades[i].goal > HIDDEN {
+                        let fy = f.y * k;
+                        min_vis_y = min_vis_y.min(fy);
+                        max_vis_y = max_vis_y.max(fy);
+                    }
+                }
+                if !min_vis_y.is_finite() || !max_vis_y.is_finite() {
+                    return raw_y;
+                }
+                raw_y.clamp(min_vis_y, max_vis_y)
+            }
+            CutawayMode::SingleFloor => raw_y,
+        }
+    }
+
     /// Projects the traveller's position for the current view. `None` for a
     /// position that is not finite.
     pub fn project_position(&self, position: &UserPosition) -> Option<PositionAnchor> {
@@ -1602,8 +1749,10 @@ impl Scene {
         }
         let k = self.explode.cur;
         let camera = self.camera.snapshot(k);
+        let floor = position.level.and_then(|level| self.assets.floor_of_level(level));
+        let world_y = self.grounded_world_y(position.enu, floor);
         // Elevations spread with the storeys, as the circulation and the ribbon do.
-        let world = |east: f32, north: f32| vec3(east, up * k, -north);
+        let world = |east: f32, north: f32| vec3(east, world_y, -north);
         let centre = camera.project(world(east, north));
         let [w, h] = camera.viewport;
         // One metre to the right on screen: the bearing's east and north components.
@@ -1616,7 +1765,6 @@ impl Scene {
             let ahead = camera.project(world(east + sin_h, north + cos_h));
             (ahead.x - centre.x).atan2(centre.y - ahead.y)
         });
-        let floor = position.level.and_then(|level| self.assets.floor_of_level(level));
         Some(PositionAnchor {
             x: centre.x,
             y: centre.y,
@@ -1988,5 +2136,85 @@ mod tests {
         assert!(scene.is_floor_shown(0), "1F shown");
         assert!(!scene.is_floor_shown(1), "express-elevator pass-through 2F must remain hidden");
         assert!(scene.is_floor_shown(2), "3F shown");
+    }
+
+    #[test]
+    fn traveller_dot_and_halo_are_grounded_vertically_in_3d_cutaway_and_single_floor_views() {
+        let bounds = Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 14.0, 30.0) };
+        let make_floor = |idx: u16, y: f32| FloorAsset {
+            group: 0,
+            level: idx,
+            levels: vec![idx],
+            short_name: format!("{}F", idx + 1),
+            ordinal: i32::from(idx),
+            y,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds: Aabb { min: vec3(-40.0, y, -30.0), max: vec3(40.0, y + 3.0, 30.0) },
+            slab_bounds: Aabb { min: vec3(-40.0, y, -30.0), max: vec3(40.0, y + 3.0, 30.0) },
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        let assets = Arc::new(SceneAssets { floors: vec![make_floor(0, 0.0), make_floor(1, 5.0), make_floor(2, 10.0)], bounds, ..SceneAssets::default() });
+        let mut scene = Scene::new(assets, 1280, 800);
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.set_cutaway_mode(CutawayMode::SingleFloor);
+        scene.set_active_floor(0);
+        scene.settle();
+
+        // 1. SingleFloor + elevator ride: mid-shaft z=3.5 m pins both dot & halo to active slab (0.0 m).
+        scene.set_riding_elevator(true);
+        let at_slab = scene.project_position(&UserPosition { enu: [10.0, 0.0, 0.0], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
+        let mid_lift = scene.project_position(&UserPosition { enu: [10.0, 0.0, 3.5], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
+        assert!((mid_lift.x - at_slab.x).abs() < 1e-3 && (mid_lift.y - at_slab.y).abs() < 1e-3, "elevator dot must stay seated on active slab");
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 3.5], level: Some(0), radius_m: 3.0, alpha: 0.4 }));
+        scene.settle();
+        let halo = scene.snapshot().halo.expect("halo on active floor");
+        assert!((halo.center.y - HALO_LIFT_M).abs() < 1e-4, "elevator halo must stay seated at slab + lift, got {}", halo.center.y);
+
+        // 2. SingleFloor + stairs: clamps cleanly to [active_y, active_y + UPWARD_CLIP_HEIGHT_M].
+        scene.set_riding_elevator(false);
+        let stair_low = scene.project_position(&UserPosition { enu: [10.0, 0.0, -1.5], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
+        assert!((stair_low.y - at_slab.y).abs() < 1e-3, "stair dot never sinks below active slab");
+        let stair_clip =
+            scene.project_position(&UserPosition { enu: [10.0, 0.0, UPWARD_CLIP_HEIGHT_M], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
+        let stair_high = scene.project_position(&UserPosition { enu: [10.0, 0.0, 4.0], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
+        assert!((stair_high.y - stair_clip.y).abs() < 1e-3, "stair dot clamps at upward clip plane");
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 4.0], level: Some(0), radius_m: 3.0, alpha: 0.4 }));
+        scene.settle();
+        let halo_clip = scene.snapshot().halo.expect("halo clipped");
+        assert!((halo_clip.center.y - (UPWARD_CLIP_HEIGHT_M + HALO_LIFT_M)).abs() < 1e-4, "stair halo clamps at clip plane, got {}", halo_clip.center.y);
+
+        // 3. Stack (cutaway) with active=2F (5.0 m): 1F (0.0 m) & 2F (5.0 m) shown, 3F (10.0 m) hidden.
+        scene.set_cutaway_mode(CutawayMode::Stack);
+        scene.set_active_floor(1);
+        scene.set_explode(1.5);
+        scene.settle();
+        let k = scene.explode();
+        scene.set_riding_elevator(true);
+        // Riding between shown 1F and 2F keeps full 3D exploded travel inside the hoistway.
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 2.5], level: Some(0), radius_m: 3.0, alpha: 0.4 }));
+        scene.settle();
+        let mid_stack_halo = scene.snapshot().halo.expect("mid-stack halo");
+        assert!((mid_stack_halo.center.y - (2.5 * k + HALO_LIFT_M)).abs() < 1e-3);
+        // Riding upward toward hidden 3F clamps at max_shown_y (5.0 * k), never poking into cut-away air.
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 8.0], level: Some(1), radius_m: 3.0, alpha: 0.4 }));
+        scene.settle();
+        let clamped_stack_halo = scene.snapshot().halo.expect("clamped stack halo");
+        assert!((clamped_stack_halo.center.y - (5.0 * k + HALO_LIFT_M)).abs() < 1e-3);
+
+        // 4. StackGhost: allows full travel up to ghosted 3F (10.0 * k), clamped against overshoot above 3F.
+        scene.set_cutaway_mode(CutawayMode::StackGhost);
+        scene.settle();
+        let k_ghost = scene.explode();
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 8.0], level: Some(1), radius_m: 3.0, alpha: 0.4 }));
+        scene.settle();
+        let ghost_halo = scene.snapshot().halo.expect("ghost halo");
+        assert!((ghost_halo.center.y - (8.0 * k_ghost + HALO_LIFT_M)).abs() < 1e-3);
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 14.0], level: Some(1), radius_m: 3.0, alpha: 0.4 }));
+        scene.settle();
+        let ghost_top = scene.snapshot().halo.expect("ghost top clamped");
+        assert!((ghost_top.center.y - (10.0 * k_ghost + HALO_LIFT_M)).abs() < 1e-3);
     }
 }

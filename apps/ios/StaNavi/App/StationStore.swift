@@ -27,6 +27,8 @@ final class StationStore {
     private let loads = LatestLoad<Loaded>()
     private let guidanceHaptics = GuidanceHaptics()
     private let guidanceSpeaker = GuidanceSpeaker()
+    private let sensorCollector = LiveSensorCollector()
+    private let tripRecorder = TripRecorder()
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
 
     /// One package's native set, before and after it is installed.
@@ -36,16 +38,18 @@ final class StationStore {
         let url: URL
         let package: Knz.Package
         let session: Knz.Session
+        let sessionQueue: SessionQueue
         let map: Knz.Map
         let info: PackageInfo
         let pois: [Poi]
         let catalog: [LabelInfo]
 
-        init(entry: PackageEntry, url: URL, package: Knz.Package, session: Knz.Session, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
+        init(entry: PackageEntry, url: URL, package: Knz.Package, session: Knz.Session, sessionQueue: SessionQueue, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
             self.entry = entry
             self.url = url
             self.package = package
             self.session = session
+            self.sessionQueue = sessionQueue
             self.map = map
             self.info = info
             self.pois = pois
@@ -55,7 +59,7 @@ final class StationStore {
         /// Frees a set the host never took. Once installed, the host owns `map`.
         func close() {
             map.close()
-            session.close()
+            sessionQueue.close()
             package.close()
         }
     }
@@ -129,15 +133,17 @@ final class StationStore {
     }
 
     private func install(_ next: Loaded) {
+        self.controller?.shutdownSensors()
         guidanceSpeaker.cancel()
         let old = loaded
         loaded = next
         // The old map is detached and freed by the host before anything else of the old set goes.
         mapHost.setMap(next.map)
-        old?.session.close()
+        old?.sessionQueue.close()
         old?.package.close()
+        let sessionQueue = next.sessionQueue
         let controller = StationController(
-            session: next.session,
+            session: sessionQueue,
             requestRender: { [weak host = self.mapHost] in host?.requestRender() },
             onSpeak: { [weak speaker = self.guidanceSpeaker] text, lang in
                 MainActor.assumeIsolated { speaker?.speak(text, lang: lang) }
@@ -150,7 +156,10 @@ final class StationStore {
             },
             isHeadphonesConnected: {
                 GuidanceSpeaker.isHeadphonesConnected()
-            }
+            },
+            sessionQueue: sessionQueue,
+            sensorCollector: sensorCollector,
+            tripRecorder: tripRecorder
         )
         controller.map = next.map
         controller.load(info: next.info, pois: next.pois, lang: lang)
@@ -179,7 +188,8 @@ final class StationStore {
                 let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
                 if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
                 if themeScheme != "light" { _ = try m.call("map.set_theme", KnzJSON.encode(["scheme": themeScheme])) }
-                return Loaded(entry: entry, url: url, package: package, session: s, map: m, info: info, pois: pois, catalog: catalog)
+                let sessionQueue = SessionQueue(session: s)
+                return Loaded(entry: entry, url: url, package: package, session: s, sessionQueue: sessionQueue, map: m, info: info, pois: pois, catalog: catalog)
             } catch {
                 map?.close()
                 session?.close()
