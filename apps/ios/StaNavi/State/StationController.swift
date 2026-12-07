@@ -318,7 +318,7 @@ final class StationController {
     func setLang(_ lang: Lang) {
         state.lang = lang
         guard state.phase.navigation != nil else { return }
-        if let res = navCall("nav.set_options", ["locale": lang.code, "now_ms": timestamp()]),
+        if let res = navCall("nav.set_options", ["locale": lang.ui.code, "now_ms": timestamp()]),
            let nextNav = res.nav {
             liveNav = nextNav
             if var nav = state.phase.navigation {
@@ -925,7 +925,7 @@ final class StationController {
 
         let started = navCall("nav.start", [
             "mode": "live",
-            "locale": s.lang.code,
+            "locale": s.lang.ui.code,
             "profile": preview.profile.rawValue,
             "prefer_indoor": preview.preferIndoor,
             "demo_speed": s.walkSpeed,
@@ -1006,7 +1006,7 @@ final class StationController {
         if replay {
             let started = navCall("nav.start", [
                 "mode": "live",
-                "locale": state.lang.code,
+                "locale": state.lang.ui.code,
                 "profile": navigation.profile.rawValue,
                 "prefer_indoor": navigation.preferIndoor,
                 "demo_speed": state.walkSpeed,
