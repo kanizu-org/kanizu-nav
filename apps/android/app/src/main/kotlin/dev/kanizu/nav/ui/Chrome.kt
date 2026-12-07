@@ -365,8 +365,9 @@ fun MapControls(
 }
 
 /**
- * Single floor / All floors in one tap (`map.set_cutaway_mode`). The spread only means something
- * for the stack, so its slider shows there, with the clamp a tall stack puts on it.
+ * Single floor / All floors with a collapsible popover. The resting control is a compact pill;
+ * tapping it opens a popup with a segmented mode switch and (when stacking) a spread slider.
+ * The popup auto-dismisses on floor change, Back press, or outside tap.
  */
 @Composable
 private fun LayersControl(
@@ -383,49 +384,105 @@ private fun LayersControl(
     val storeys = FloorRailModel.stackStoreys(rail, activeFloor)
     val limit = FloorRailModel.explodeMax(storeys)
     val drawn = FloorRailModel.effectiveExplode(explode, mode, storeys)
-    val label = "${Str.floorLayers.get(lang)}: ${(if (stack) Str.allFloors else Str.singleFloor).get(lang)}"
+    var open by remember { mutableStateOf(false) }
+
+    LaunchedEffect(activeFloor) { open = false }
+
     Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
-        Row(
-            Modifier
-                .testTag("layers-toggle")
-                .defaultMinSize(minWidth = SnSpace.hit + SnSpace.s1, minHeight = SnSpace.hit + SnSpace.s1)
-                .material(RoundedCornerShape(SnRadius.md))
-                .clickable(role = Role.Switch) { onMode(if (stack) CutawayMode.SingleFloor else CutawayMode.Stack) }
-                .semantics {
-                    contentDescription = label
-                    stateDescription = if (stack) "${"%.1f".format(java.util.Locale.US, drawn)}×" else Str.singleFloor.get(lang)
-                }
-                .padding(horizontal = SnSpace.s2),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SnSpace.s1),
-        ) {
-            SnIcon(SnIcons.layers, SnColor.ink, size = 18.sp)
-            Text(if (stack) Str.allFloors.get(lang) else Str.singleFloor.get(lang), style = SnText.micro, color = SnColor.ink, maxLines = 1)
-        }
-        if (stack) {
-            Column(
+        Box {
+            Row(
                 Modifier
-                    .testTag("layers-spread")
-                    .width(176.dp)
+                    .testTag("layers-toggle")
+                    .defaultMinSize(minWidth = SnSpace.hit + SnSpace.s1, minHeight = SnSpace.hit + SnSpace.s1)
                     .material(RoundedCornerShape(SnRadius.md))
-                    .padding(horizontal = SnSpace.s3, vertical = SnSpace.s1),
+                    .clickable(role = Role.Button) { open = !open }
+                    .semantics {
+                        contentDescription = "${Str.floorLayers.get(lang)}: ${(if (stack) Str.allFloors else Str.singleFloor).get(lang)}"
+                        stateDescription = if (stack) "${"%.1f".format(java.util.Locale.US, drawn)}×" else Str.singleFloor.get(lang)
+                    }
+                    .padding(horizontal = SnSpace.s2),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SnSpace.s1),
             ) {
-                Text("${Str.explode.get(lang)}  ${"%.1f".format(java.util.Locale.US, drawn)}×", style = SnText.caption, color = SnColor.ink2)
-                Slider(
-                    value = explode.coerceIn(1f, FloorRailModel.EXPLODE_MAX_SHORT),
-                    onValueChange = onExplode,
-                    valueRange = 1f..FloorRailModel.EXPLODE_MAX_SHORT,
-                    modifier = Modifier.height(32.dp).semantics { contentDescription = Str.explode.get(lang) },
-                    colors = SliderDefaults.colors(thumbColor = SnColor.surface, activeTrackColor = SnColor.brand, inactiveTrackColor = SnColor.fillPress),
+                SnIcon(SnIcons.layers, SnColor.ink, size = 18.sp)
+                Text(
+                    if (stack) "${"%.1f".format(java.util.Locale.US, drawn)}×" else Str.singleFloor.get(lang),
+                    style = SnText.micro, color = SnColor.ink, maxLines = 1,
                 )
-                if (explode > limit + 0.01f) {
-                    val k = "%.2f".format(java.util.Locale.US, limit).trimEnd('0').trimEnd('.')
-                    Text(
-                        Str.explodeLimited(storeys, k).get(lang),
-                        style = SnText.caption,
-                        color = SnColor.ink2,
-                        modifier = Modifier.testTag("layers-hint").semantics { liveRegion = LiveRegionMode.Polite },
-                    )
+            }
+            if (open) {
+                val popupOffsetY = with(androidx.compose.ui.platform.LocalDensity.current) {
+                    (SnSpace.hit + SnSpace.s1 + SnSpace.s2).roundToPx()
+                }
+                androidx.compose.ui.window.Popup(
+                    alignment = Alignment.TopEnd,
+                    offset = androidx.compose.ui.unit.IntOffset(0, popupOffsetY),
+                    onDismissRequest = { open = false },
+                    properties = androidx.compose.ui.window.PopupProperties(focusable = true),
+                ) {
+                    Column(
+                        Modifier
+                            .testTag("layers-popup")
+                            .width(210.dp)
+                            .material(RoundedCornerShape(SnRadius.md))
+                            .padding(horizontal = SnSpace.s3, vertical = SnSpace.s2),
+                        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(SnRadius.sm))
+                                .background(SnColor.fillPress)
+                                .selectableGroup(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                        ) {
+                            val opts = listOf(CutawayMode.SingleFloor to Str.singleFloor, CutawayMode.Stack to Str.allFloors)
+                            for ((m, str) in opts) {
+                                val selected = mode == m
+                                Text(
+                                    str.get(lang),
+                                    style = SnText.caption,
+                                    color = if (selected) SnColor.ink else SnColor.ink2,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .testTag(if (m == CutawayMode.SingleFloor) "layers-mode-single" else "layers-mode-stack")
+                                        .weight(1f)
+                                        .selectable(selected = selected, role = Role.Tab) {
+                                            onMode(m)
+                                            if (m == CutawayMode.SingleFloor) open = false
+                                        }
+                                        .then(if (selected) Modifier.background(SnColor.surface, RoundedCornerShape(SnRadius.sm)) else Modifier)
+                                        .padding(vertical = SnSpace.s1)
+                                        .padding(horizontal = SnSpace.s2),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                )
+                            }
+                        }
+                        if (stack) {
+                            Column(
+                                Modifier.testTag("layers-spread"),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text("${Str.explode.get(lang)}  ${"%.1f".format(java.util.Locale.US, drawn)}×", style = SnText.caption, color = SnColor.ink2)
+                                Slider(
+                                    value = explode.coerceIn(1f, FloorRailModel.EXPLODE_MAX_SHORT),
+                                    onValueChange = onExplode,
+                                    valueRange = 1f..FloorRailModel.EXPLODE_MAX_SHORT,
+                                    modifier = Modifier.height(32.dp).semantics { contentDescription = Str.explode.get(lang) },
+                                    colors = SliderDefaults.colors(thumbColor = SnColor.surface, activeTrackColor = SnColor.brand, inactiveTrackColor = SnColor.fillPress),
+                                )
+                                if (explode > limit + 0.01f) {
+                                    val k = "%.2f".format(java.util.Locale.US, limit).trimEnd('0').trimEnd('.')
+                                    Text(
+                                        Str.explodeLimited(storeys, k).get(lang),
+                                        style = SnText.caption,
+                                        color = SnColor.ink2,
+                                        modifier = Modifier.testTag("layers-hint").semantics { liveRegion = LiveRegionMode.Polite },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <!-- wgpu picks Vulkan where the driver is usable and falls back to GLES 3. -->
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 

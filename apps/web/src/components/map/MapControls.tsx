@@ -66,6 +66,8 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
     if (!is3d) setOpen(false);
   }, [is3d]);
 
+  useEffect(() => { setOpen(false); }, [activeLevel]);
+
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
@@ -74,10 +76,10 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false);
     };
-    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointerdown', onDown, true);
     window.addEventListener('keydown', onKey);
     return () => {
-      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey);
     };
   }, [open]);
@@ -118,7 +120,7 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
         <div className="sn-viewctl__pop" data-stack={stack}>
           <div className="sn-layers" role="radiogroup" aria-label={t('floorLayers')}>
             {layerOptions.map((o) => (
-              <button key={o.mode} type="button" role="radio" aria-checked={cutawayMode === o.mode} className="sn-layers__opt" onClick={() => setCutawayMode(o.mode)}>
+              <button key={o.mode} type="button" role="radio" aria-checked={cutawayMode === o.mode} className="sn-layers__opt" onClick={() => { setCutawayMode(o.mode); if (o.mode === 'single_floor') setOpen(false); }}>
                 {o.label}
               </button>
             ))}

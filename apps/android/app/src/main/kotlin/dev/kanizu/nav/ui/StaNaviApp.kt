@@ -150,6 +150,7 @@ fun StaNaviApp(vm: StationViewModel) {
                         vm.mapHost,
                         onTap = { x, y -> vm.controller.value?.onMapTap(x, y) },
                         onUserGesture = { vm.controller.value?.onUserGesture() },
+                        onPointerDownChanged = vm::setMapPointerDown,
                     )
                 },
                 modifier = Modifier.fillMaxSize(),
@@ -339,6 +340,13 @@ fun StaNaviApp(vm: StationViewModel) {
                             onFixPosition = { controller?.armTeleport(true) },
                             onBlockConnector = { controller?.blockCurrentConnector() },
                             onPeekFloor = { idx, levelId -> controller?.peekRouteFloor(idx, levelId) },
+                            voicePref = state.voicePref,
+                            hapticsEnabled = state.hapticsEnabled,
+                            prepareHaptics = state.prepareHaptics,
+                            isHeadphones = vm.isHeadphonesConnected(),
+                            onVoicePref = { controller?.setVoicePref(it) },
+                            onHapticsEnabled = { controller?.setHapticsEnabled(it) },
+                            onPrepareHaptics = { controller?.setPrepareHaptics(it) },
                         )
                         is Phase.PickOnMap -> Unit
                     }
@@ -359,6 +367,10 @@ fun StaNaviApp(vm: StationViewModel) {
                     onPlaying = { controller?.setPlaying(it) },
                     onTeleport = { controller?.armTeleport() },
                     onResetHome = { controller?.resetHome() },
+                    isHeadphones = vm.isHeadphonesConnected(),
+                    onVoicePref = { controller?.setVoicePref(it) },
+                    onHapticsEnabled = { controller?.setHapticsEnabled(it) },
+                    onPrepareHaptics = { controller?.setPrepareHaptics(it) },
                 )
             }
         }

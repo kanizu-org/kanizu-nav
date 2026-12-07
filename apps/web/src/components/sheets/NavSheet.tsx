@@ -247,12 +247,14 @@ export function NavHeader() {
   const navOptionsOpen = useApp((s) => s.navOptionsOpen);
   const playing = useApp((s) => s.playing);
   const profile = useApp((s) => s.profile);
+  const voicePref = useApp((s) => s.voicePref);
   const {
     setNavOverview,
     setNavOptionsOpen,
     setActiveLevel,
     setFollow,
     setPlaying,
+    setVoicePref,
     stepNav,
     setMidTripProfile,
     endNav,
@@ -328,6 +330,22 @@ export function NavHeader() {
                 {t(PROFILE_SHORT[p])}
               </Button>
             ))}
+          </div>
+          <div className="sn-nav-options__voice">
+            <span className="sn-sub sn-sign text-xs">{t('voiceGuidance')}</span>
+            <div className="flex gap-1.5">
+              {(['off', 'alerts', 'full'] as const).map((v) => (
+                <Button
+                  key={v}
+                  size="sm"
+                  variant={voicePref === v ? 'primary' : 'soft'}
+                  className="flex-1"
+                  onClick={() => setVoicePref(v)}
+                >
+                  {t(v === 'off' ? 'voiceOff' : v === 'alerts' ? 'voiceAlerts' : 'voiceFull')}
+                </Button>
+              ))}
+            </div>
           </div>
           <div className="sn-nav-options__step">
             <Button size="sm" variant="soft" onClick={() => stepNav(-1)} aria-label={t('prev')}>

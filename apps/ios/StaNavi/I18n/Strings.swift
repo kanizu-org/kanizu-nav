@@ -136,6 +136,15 @@ enum Str {
     static let filterAll = L10n("すべて", "All", zhHant: "全部", zhHans: "全部", ko: "전체")
     static let formatGateOne = L10n("改札通過", "1 ticket gate", zhHant: "經過 1 個驗票閘門", zhHans: "经过 1 个检票闸机", ko: "개찰구 1곳 통과")
     static let rerouteOfferPlain = L10n("新しい経路が利用できます", "New route available", zhHant: "有新的路線可用", zhHans: "有新的路线可用", ko: "새로운 경로를 이용할 수 있습니다")
+    static let voiceGuidance = L10n("音声案内", "Voice guidance", zhHant: "語音導航", zhHans: "语音导航", ko: "음성 안내")
+    static let voiceOff = L10n("オフ", "Off", zhHant: "關閉", zhHans: "关闭", ko: "끔")
+    static let voiceAlerts = L10n("通知のみ", "Alerts", zhHant: "僅提醒", zhHans: "仅提醒", ko: "알림만")
+    static let voiceFull = L10n("すべて", "Full", zhHant: "完整", zhHans: "完整", ko: "전체")
+    static let voiceAuto = L10n("自動", "Auto", zhHant: "自動", zhHans: "自动", ko: "자동")
+    static let speakerMuted = L10n("スピーカー：消音中", "Speaker muted", zhHant: "揚聲器已靜音", zhHans: "扬声器已静音", ko: "스피커 음소거됨")
+    static let headphonesAlerts = L10n("ヘッドホン接続中：通知のみ", "Headphones: alerts only", zhHant: "耳機已連接：僅提醒", zhHans: "耳机已连接：仅提醒", ko: "헤드폰 연결됨: 알림만")
+    static let haptics = L10n("振動", "Haptics", zhHant: "觸覺回饋", zhHans: "触觉反馈", ko: "햅틱")
+    static let prepareHaptics = L10n("事前通知バイブ", "Prepare haptics", zhHant: "預備觸覺回饋", zhHans: "预备触觉反馈", ko: "사전 알림 햅틱")
 
     static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates", zhHant: "顯示閘門內的 \(count) 個地點", zhHans: "显示闸机内的 \(count) 个地点", ko: "개찰구 안 \(count)곳 표시") }
     static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates", zhHant: "顯示閘門外的 \(count) 個地點", zhHans: "显示闸机外的 \(count) 个地点", ko: "개찰구 밖 \(count)곳 표시") }
@@ -294,6 +303,15 @@ enum Str {
         ("filterAll", filterAll),
         ("formatGateOne", formatGateOne),
         ("rerouteOfferPlain", rerouteOfferPlain),
+        ("voiceGuidance", voiceGuidance),
+        ("voiceOff", voiceOff),
+        ("voiceAlerts", voiceAlerts),
+        ("voiceFull", voiceFull),
+        ("voiceAuto", voiceAuto),
+        ("speakerMuted", speakerMuted),
+        ("headphonesAlerts", headphonesAlerts),
+        ("haptics", haptics),
+        ("prepareHaptics", prepareHaptics),
     ]
 
     #if DEBUG
@@ -450,6 +468,15 @@ enum Str {
         "rerouteFromFloorLabel": [.zhHant, .zhHans, .ko],
         "elevatorWaitPrompt": [.zhHant, .zhHans, .ko],
         "wrongStopBadge": [.zhHant, .zhHans, .ko],
+        "voiceGuidance": [.zhHant, .zhHans, .ko],
+        "voiceOff": [.zhHant, .zhHans, .ko],
+        "voiceAlerts": [.zhHant, .zhHans, .ko],
+        "voiceFull": [.zhHant, .zhHans, .ko],
+        "voiceAuto": [.zhHant, .zhHans, .ko],
+        "speakerMuted": [.zhHant, .zhHans, .ko],
+        "headphonesAlerts": [.zhHant, .zhHans, .ko],
+        "haptics": [.zhHant, .zhHans, .ko],
+        "prepareHaptics": [.zhHant, .zhHans, .ko],
         "category.restroom": [.zhHant, .zhHans, .ko],
         "category.locker": [.zhHant, .zhHans, .ko],
         "category.elevator": [.zhHant, .zhHans, .ko],

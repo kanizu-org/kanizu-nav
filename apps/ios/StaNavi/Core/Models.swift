@@ -949,6 +949,16 @@ struct NavCue: Decodable, Equatable {
 
     enum CodingKeys: String, CodingKey { case cueSeq, kind, stepIndex, haptic, spoken, voiceLevel, expiresAtM, timestampMs }
 
+    init(
+        cueSeq: Int64 = 0, kind: String = "", stepIndex: Int? = nil,
+        haptic: String? = nil, spoken: BannerText? = nil,
+        voiceLevel: String = "alerts", expiresAtM: Double? = nil, timestampMs: Int64 = 0
+    ) {
+        self.cueSeq = cueSeq; self.kind = kind; self.stepIndex = stepIndex
+        self.haptic = haptic; self.spoken = spoken; self.voiceLevel = voiceLevel
+        self.expiresAtM = expiresAtM; self.timestampMs = timestampMs
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         cueSeq = try c.value(.cueSeq, or: 0)

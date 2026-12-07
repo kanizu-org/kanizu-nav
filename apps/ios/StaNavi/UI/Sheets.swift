@@ -203,7 +203,14 @@ struct StationSheet: View {
                     onTogglePlay: { controller?.setPlaying(!navigation.walk.playing) },
                     onPrevStep: { controller?.navStepPrev() },
                     onNextStep: { controller?.navStepNext() },
-                    onBlockConnector: { controller?.blockCurrentConnector() }
+                    onBlockConnector: { controller?.blockCurrentConnector() },
+                    voicePref: state.voicePref,
+                    hapticsEnabled: state.hapticsEnabled,
+                    prepareHaptics: state.prepareHaptics,
+                    isHeadphones: controller?.isHeadphonesConnectedNow ?? false,
+                    onVoicePref: { controller?.setVoicePref($0) },
+                    onHapticsEnabled: { controller?.setHapticsEnabled($0) },
+                    onPrepareHaptics: { controller?.setPrepareHaptics($0) }
                 )
             }
         }
@@ -965,6 +972,13 @@ private struct NavHud: View {
     let onPrevStep: () -> Void
     let onNextStep: () -> Void
     let onBlockConnector: () -> Void
+    let voicePref: VoicePreference
+    let hapticsEnabled: Bool
+    let prepareHaptics: Bool
+    let isHeadphones: Bool
+    let onVoicePref: (VoicePreference) -> Void
+    let onHapticsEnabled: (Bool) -> Void
+    let onPrepareHaptics: (Bool) -> Void
 
     var body: some View {
         let nav = navigation.nav
@@ -1067,13 +1081,20 @@ private struct NavHud: View {
                 NavOptionsPanel(
                     navigation: navigation,
                     canBlockConnector: canBlockConnector,
+                    voicePref: voicePref,
+                    hapticsEnabled: hapticsEnabled,
+                    prepareHaptics: prepareHaptics,
+                    isHeadphones: isHeadphones,
                     lang: lang,
                     onProfile: onProfile,
                     onPreferIndoor: onPreferIndoor,
                     onTogglePlay: onTogglePlay,
                     onPrevStep: onPrevStep,
                     onNextStep: onNextStep,
-                    onBlockConnector: onBlockConnector
+                    onBlockConnector: onBlockConnector,
+                    onVoicePref: onVoicePref,
+                    onHapticsEnabled: onHapticsEnabled,
+                    onPrepareHaptics: onPrepareHaptics
                 )
                 .padding(.horizontal, SnSpace.s4)
                 .padding(.top, SnSpace.s1)
@@ -1240,6 +1261,10 @@ private struct NavPromptCard: View {
 private struct NavOptionsPanel: View {
     let navigation: Navigation
     let canBlockConnector: Bool
+    let voicePref: VoicePreference
+    let hapticsEnabled: Bool
+    let prepareHaptics: Bool
+    let isHeadphones: Bool
     let lang: Lang
     let onProfile: (RouteProfile) -> Void
     let onPreferIndoor: (Bool) -> Void
@@ -1247,6 +1272,9 @@ private struct NavOptionsPanel: View {
     let onPrevStep: () -> Void
     let onNextStep: () -> Void
     let onBlockConnector: () -> Void
+    let onVoicePref: (VoicePreference) -> Void
+    let onHapticsEnabled: (Bool) -> Void
+    let onPrepareHaptics: (Bool) -> Void
 
     var body: some View {
         let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing
@@ -1276,6 +1304,56 @@ private struct NavOptionsPanel: View {
             .padding(.vertical, 6)
             .background(SnColor.surface, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
             .accessibilityIdentifier("nav.preferIndoor")
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Str.voiceGuidance.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink2)
+                Segmented(
+                    options: VoicePreference.allCases,
+                    selected: voicePref,
+                    onSelect: onVoicePref,
+                    identifier: { "nav.voice.\($0.rawValue)" }
+                ) { option, active in
+                    Text(option.label.get(lang))
+                        .font(SnText.caption)
+                        .foregroundStyle(active ? SnColor.ink : SnColor.ink2)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .accessibilityLabel(Str.voiceGuidance.get(lang))
+                if voicePref == .auto {
+                    Text((isHeadphones ? Str.headphonesAlerts : Str.speakerMuted).get(lang))
+                        .font(SnText.micro)
+                        .foregroundStyle(SnColor.ink3)
+                        .accessibilityIdentifier("nav.voice.status")
+                }
+            }
+
+            Toggle(isOn: Binding(get: { hapticsEnabled }, set: onHapticsEnabled)) {
+                Text(Str.haptics.get(lang))
+                    .font(SnText.callout)
+                    .foregroundStyle(SnColor.ink)
+            }
+            .tint(SnColor.brand)
+            .padding(.horizontal, SnSpace.s3)
+            .padding(.vertical, 6)
+            .background(SnColor.surface, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+            .accessibilityIdentifier("nav.haptics")
+
+            if hapticsEnabled {
+                Toggle(isOn: Binding(get: { prepareHaptics }, set: onPrepareHaptics)) {
+                    Text(Str.prepareHaptics.get(lang))
+                        .font(SnText.callout)
+                        .foregroundStyle(SnColor.ink)
+                }
+                .tint(SnColor.brand)
+                .padding(.horizontal, SnSpace.s3)
+                .padding(.vertical, 6)
+                .background(SnColor.surface, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+                .accessibilityIdentifier("nav.prepareHaptics")
+            }
 
             HStack(spacing: SnSpace.s2) {
                 SnButton(Str.prevStep.get(lang), .soft, small: true, action: onPrevStep)

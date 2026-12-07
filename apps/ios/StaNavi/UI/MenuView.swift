@@ -79,6 +79,40 @@ struct MenuView: View {
                 }
 
                 Section {
+                    ForEach(VoicePreference.allCases, id: \.self) { option in
+                        Button {
+                            controller?.setVoicePref(option)
+                        } label: {
+                            HStack {
+                                Text(option.label.get(lang))
+                                    .foregroundStyle(option == state.voicePref ? SnColor.brandInk : SnColor.ink)
+                                Spacer()
+                                if option == state.voicePref {
+                                    Image(systemName: "checkmark").foregroundStyle(SnColor.brand).accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        .accessibilityAddTraits(option == state.voicePref ? [.isSelected] : [])
+                        .accessibilityIdentifier("menu.voice.\(option.rawValue)")
+                    }
+                    Toggle(Str.haptics.get(lang), isOn: Binding(get: { state.hapticsEnabled }, set: { controller?.setHapticsEnabled($0) }))
+                        .tint(SnColor.brand)
+                        .accessibilityIdentifier("menu.haptics")
+                    if state.hapticsEnabled {
+                        Toggle(Str.prepareHaptics.get(lang), isOn: Binding(get: { state.prepareHaptics }, set: { controller?.setPrepareHaptics($0) }))
+                            .tint(SnColor.brand)
+                            .accessibilityIdentifier("menu.prepareHaptics")
+                    }
+                } header: {
+                    Text(Str.voiceGuidance.get(lang))
+                } footer: {
+                    if state.voicePref == .auto {
+                        let headphones = controller?.isHeadphonesConnectedNow ?? false
+                        Text((headphones ? Str.headphonesAlerts : Str.speakerMuted).get(lang))
+                    }
+                }
+
+                Section {
                     ForEach(store.packages) { entry in
                         Button {
                             store.open(entry)

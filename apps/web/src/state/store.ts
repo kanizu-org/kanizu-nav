@@ -9,7 +9,8 @@ import { emptyStation } from '../wasm/stationAdapter.ts';
 import type { RustNavResponse, ViewMode } from '../wasm/types.ts';
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
-import { cancelPendingOffRoute, emitNavProgress, getRustNavState, navState, nextNavNowMs, pointAt, setRustNavState, type DemoWalkSpeed } from './nav.ts';
+import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
+import { cancelPendingOffRoute, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
@@ -166,6 +167,7 @@ export interface AppState {
   endpointsOpen: boolean;
   /** Active nav: mid-trip options card open inside the nav sheet. */
   navOptionsOpen: boolean;
+  voicePref: VoicePreference;
 
   setLocale(l: Locale): void;
   setLang(l: Lang): void;
@@ -181,6 +183,7 @@ export interface AppState {
   setSidebarCollapsed(c: boolean): void;
   setEndpointsOpen(o: boolean): void;
   setNavOptionsOpen(o: boolean): void;
+  setVoicePref(v: VoicePreference): void;
   setPositionAvailable(v: boolean): void;
 
   goHome(): void;
@@ -359,6 +362,7 @@ export const useApp = create<AppState>((set, get) => ({
   sidebarCollapsed: false,
   endpointsOpen: false,
   navOptionsOpen: false,
+  voicePref: persisted<VoicePreference>('voicePref', 'off'),
 
   setLocale(locale) {
     get().setLang(locale);
@@ -394,11 +398,25 @@ export const useApp = create<AppState>((set, get) => ({
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),
   setNavOptionsOpen: (navOptionsOpen) => set({ navOptionsOpen }),
+  setVoicePref: (v) => {
+    persist('voicePref', v);
+    set({ voicePref: v });
+    if (v === 'off') cancelSpeech();
+    if (get().mode === 'nav' && knzRuntime.hasSession()) {
+      const res = knzRuntime.navSetOptions({ voice: resolveVoiceMode(v), nowMs: nextNavNowMs() });
+      if (res?.nav) setRustNavState(res.nav);
+    }
+  },
   setPositionAvailable: (positionAvailable) => set({ positionAvailable, rerouteNote: null }),
 
   goHome: () => {
     cancelPendingOffRoute();
     const s = get();
+    if (s.mode === 'nav') {
+      resetCueDispatcher();
+    } else {
+      cancelSpeech();
+    }
     set({
       ...exitRouteView(s),
       mode: 'home',
@@ -420,7 +438,14 @@ export const useApp = create<AppState>((set, get) => ({
   },
   openSearch: (pick = null) => {
     const s = get();
-    if (pick === null) cancelPendingOffRoute();
+    if (pick === null) {
+      cancelPendingOffRoute();
+      if (s.mode === 'nav') {
+        resetCueDispatcher();
+      } else {
+        cancelSpeech();
+      }
+    }
     set({
       ...(pick === null ? { ...exitRouteView(s), playing: false, navOverview: false, preNavEndpoints: null, activeNavRoute: null } : {}),
       mode: 'search',
@@ -484,6 +509,7 @@ export const useApp = create<AppState>((set, get) => ({
         : s.station;
     cancelPendingOffRoute();
     const wasNav = s.mode === 'nav';
+    if (wasNav) resetCueDispatcher();
     set({
       station: nextStation,
       hereNodeId: nodeId,
@@ -511,6 +537,7 @@ export const useApp = create<AppState>((set, get) => ({
     const defaultNode = s.station.nodeCoords[s.station.hereNodeId];
     cancelPendingOffRoute();
     const wasNav = s.mode === 'nav';
+    if (wasNav) resetCueDispatcher();
     set({
       hereNodeId: s.station.hereNodeId,
       baseHereNodeId: s.station.hereNodeId,
@@ -714,6 +741,8 @@ export const useApp = create<AppState>((set, get) => ({
   setAllowStairsPreview: (allowStairsPreview) => set({ allowStairsPreview }),
   startNav: () => {
     cancelPendingOffRoute();
+    resetCueDispatcher();
+    initVoicePref(() => get().voicePref);
     const s = get();
     set({
       mode: 'nav',
@@ -738,6 +767,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
   endNav: () => {
     cancelPendingOffRoute();
+    resetCueDispatcher();
     const s = get();
     if (knzRuntime.hasSession() && getRustNavState() != null) {
       knzRuntime.navEnd(nextNavNowMs());
@@ -766,6 +796,7 @@ export const useApp = create<AppState>((set, get) => ({
   setStep: (stepIndex) => set({ stepIndex, follow: true, navOverview: false }),
   setPlaying: (playing) => {
     const s = get();
+    if (!playing) cancelSpeech();
     set({ playing, follow: playing && !s.navOverview ? true : s.follow });
     if (s.mode === 'nav' && knzRuntime.hasSession()) {
       const cur = getRustNavState();
@@ -983,6 +1014,7 @@ export const useApp = create<AppState>((set, get) => ({
   usePackage(station, bundleSlug = null) {
     cancelPendingOffRoute();
     const s = get();
+    if (s.mode === 'nav') resetCueDispatcher();
     const hydratedStation = hydrateStationLockers(station);
     const fallbackProfiles = hydratedStation.meta.source === 'synthetic' ? SYNTHETIC_STORE_PROFILES : [];
     const nextSceneVersion = s.sceneVersion + 1;

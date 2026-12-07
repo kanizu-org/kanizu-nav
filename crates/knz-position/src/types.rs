@@ -173,7 +173,8 @@ pub struct PositionEstimate {
     pub walked_since_fix_m: f32,
     #[serde(skip)]
     pub mode_ambiguous: bool,
-    #[serde(skip)]
+    /// The posterior straddles a fare-gate line (paid vs unpaid): callers
+    /// should ask "Inside / Outside gates?" instead of trusting the side.
     pub zone_ambiguous: bool,
     pub baro: Option<BaroTelemetry>,
     pub radio: Option<RadioTelemetry>,

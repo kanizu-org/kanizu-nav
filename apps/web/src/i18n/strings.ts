@@ -340,6 +340,10 @@ export const STR = {
   rerouteNoticeAlt: { ja: '{blocked} が運転休止中のため、別の経路に変更しました。', en: '{blocked} is out of service — rerouted.', 'zh-Hant': '因 {blocked} 暫停服務，已改道其他路線。', 'zh-Hans': '因 {blocked} 暂停服务，已改道其他路线。', ko: '{blocked} 운행 중단으로 다른 경로로 변경되었습니다.' },
   reroutingAroundToast: { ja: '{id} を避けて再検索しました', en: 'Rerouting around {id}', 'zh-Hant': '已避開 {id} 重新規劃路線', 'zh-Hans': '已避开 {id} 重新规划路线', ko: '{id}을(를) 피해 경로를 재탐색했습니다' },
   simOutageToast: { ja: '{id} の休止を再現しました', en: 'Simulated outage on {id}', 'zh-Hant': '已模擬 {id} 暫停服務', 'zh-Hans': '已模拟 {id} 暂停服务', ko: '{id} 운행 중단을 시뮬레이션했습니다' },
+  voiceGuidance: { ja: '音声案内', en: 'Voice guidance', 'zh-Hant': '語音導航', 'zh-Hans': '语音导航', ko: '음성 안내' },
+  voiceOff: { ja: 'オフ', en: 'Off', 'zh-Hant': '關閉', 'zh-Hans': '关闭', ko: '끔' },
+  voiceAlerts: { ja: '通知のみ', en: 'Alerts', 'zh-Hant': '僅提醒', 'zh-Hans': '仅提醒', ko: '알림만' },
+  voiceFull: { ja: 'すべて', en: 'Full', 'zh-Hant': '完整', 'zh-Hans': '完整', ko: '전체' },
 } as const satisfies Record<string, UiString>;
 
 export type StrKey = keyof typeof STR;
@@ -716,6 +720,10 @@ const _UNREVIEWED_STRINGS: Readonly<Record<string, readonly Lang[]>> = {
   'rerouteNoticeAlt': ['zh-Hant', 'zh-Hans', 'ko'],
   'reroutingAroundToast': ['zh-Hant', 'zh-Hans', 'ko'],
   'simOutageToast': ['zh-Hant', 'zh-Hans', 'ko'],
+  'voiceGuidance': ['zh-Hant', 'zh-Hans', 'ko'],
+  'voiceOff': ['zh-Hant', 'zh-Hans', 'ko'],
+  'voiceAlerts': ['zh-Hant', 'zh-Hans', 'ko'],
+  'voiceFull': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.restroom': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.locker': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.elevator': ['zh-Hant', 'zh-Hans', 'ko'],
@@ -741,4 +749,4 @@ const _UNREVIEWED_STRINGS: Readonly<Record<string, readonly Lang[]>> = {
  * not yet reviewed by native speakers. Empty in production builds; never render in release UI.
  */
 export const UNREVIEWED_STRING_KEYS: Readonly<Record<string, readonly Lang[]>> =
-  typeof import.meta !== 'undefined' && import.meta.env && !import.meta.env.DEV ? {} : _UNREVIEWED_STRINGS;
+  (import.meta.env ? !import.meta.env.DEV : false) ? {} : _UNREVIEWED_STRINGS;

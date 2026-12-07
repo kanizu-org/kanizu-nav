@@ -83,6 +83,35 @@ const PROVISIONAL_BARO_MAX_WALK_M: f32 = 80.0;
 /// Sustained barometer plateau (`|vz| < 0.10 m/s`) while `in_cab` at an intermediate
 /// elevator stop after which a zero-step / wheelchair rider is treated as alighted.
 const CAB_INTERMEDIATE_ALIGHT_MS: i64 = 12_500;
+/// Outdoor GNSS fixes claiming worse than this are not positioning anyone (`G-GNSS`).
+const GNSS_MAX_ACCURACY_M: f32 = 30.0;
+/// A GNSS fix this good may cold-start the engine on an outdoor plaza.
+const GNSS_COLD_START_ACCURACY_M: f32 = 15.0;
+/// A GNSS fix fuses only while an outdoor node lies within this walk of the beam.
+const GNSS_OUTDOOR_REACH_M: f32 = 15.0;
+/// A radio seed may lie this much further by walking than by straight line
+/// from the estimate (plus 30 %); further, it is across a wall or a gate line.
+const SEED_DETOUR_SLACK_M: f32 = 6.0;
+const SEED_DETOUR_FACTOR: f32 = 1.3;
+/// Longest walk the seed guard floods.
+const SEED_REACH_MAX_M: f32 = 200.0;
+/// Relocalising across a wall or a gate line needs this many mutually
+/// consistent fixes spanning this long, or a second source agreeing (`G-GATEWALL`).
+const BARRIER_RELOCALIZE_FIXES: u32 = 8;
+const BARRIER_RELOCALIZE_MS: i64 = 6_000;
+/// `zone_ambiguous` turns on when the minority fare zone holds this share of
+/// the posterior, and off again below the lower one.
+const ZONE_AMBIGUOUS_ON: f32 = 0.25;
+const ZONE_AMBIGUOUS_OFF: f32 = 0.15;
+/// PDR walked since the last absolute fix after which an estimate is never
+/// better than Fair (`accuracy_m > 5 m`), and the floor it is held at.
+const PDR_FAIR_CAP_M: f32 = 40.0;
+const PDR_FAIR_ACCURACY_M: f32 = 5.5;
+/// A unimodal straight corridor bounds drift across the corridor: PDR alone
+/// never pushes such an estimate past this (Poor starts above 12 m).
+const STRAIGHT_CORRIDOR_MAX_ACCURACY_M: f32 = 11.5;
+/// Drift growth once at least two radio fixes calibrated the stride.
+const CALIBRATED_DRIFT_FACTOR: f32 = 0.75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -229,6 +258,11 @@ pub struct EngineStats {
     pub dropped_clock_jumps: u32,
     /// Divergence reseeds: the barometer confirmed a storey change no state could follow.
     pub divergence_reseeds: u32,
+    /// BLE scans whose storey vote bled through an atrium from another
+    /// storey and were re-decoded on the locked storey's beacons alone.
+    pub atrium_rescues: u32,
+    /// Radio seeds dropped because walking to them crosses a wall or a gate line.
+    pub seeds_guarded: u32,
 }
 
 /// A confirmed barometric transition the beam has not followed yet.
@@ -249,6 +283,7 @@ struct Divergence {
 struct Streak {
     count: u32,
     xy: [f32; 2],
+    since_ms: i64,
 }
 
 /// Last reported spatial mode on a storey, for display-mode hysteresis (`F-3`).
@@ -346,6 +381,8 @@ pub struct PositionEngine {
     walked_since_emit_m: f32,
     /// Learned multiplier on the platform's step length.
     stride_scale: f32,
+    /// Radio fixes that have calibrated `stride_scale` (saturating).
+    stride_fixes: u8,
     /// Per-source radio relocalization streaks (indexed by `RadioSource::index`).
     streaks: [Option<Streak>; 4],
     reported_mode: Option<ReportedMode>,
@@ -361,7 +398,13 @@ pub struct PositionEngine {
 
 impl PositionEngine {
     /// `O(nodes + edges)`; run it on the platform's background queue with the package load.
-    pub fn new(pkg: Arc<LoadedPackage>, config: EngineConfig) -> Self {
+    /// An explicit non-zero `config.declination_deg` wins; otherwise the
+    /// package's `.knznav` 1.4 `magnetic_declination_deg` seeds the compass
+    /// true-north conversion offline (`0` when the package predates it).
+    pub fn new(pkg: Arc<LoadedPackage>, mut config: EngineConfig) -> Self {
+        if config.declination_deg == 0.0 || !config.declination_deg.is_finite() {
+            config.declination_deg = pkg.manifest().magnetic_declination_deg.unwrap_or(0.0);
+        }
         let topo = Topology::build(pkg.graph(), pkg.levels());
         let hmm = Hmm::new(config.hmm, pkg.graph().node_count());
         Self {
@@ -408,6 +451,7 @@ impl PositionEngine {
             walked_since_fix_m: 0.0,
             walked_since_emit_m: 0.0,
             stride_scale: 1.0,
+            stride_fixes: 0,
             streaks: [None; 4],
             reported_mode: None,
             challenger_ticks: 0,
@@ -459,9 +503,51 @@ impl PositionEngine {
     }
 
     /// Fuses a BLE scan through the installed beacon table.
+    ///
+    /// Atrium rescue (`G-ATRIUM`): when the scan's storey vote names a storey
+    /// the barometer-settled lock contradicts (beacons bleeding through a void
+    /// from the storey above or below), the scan is re-decoded on the locked
+    /// storey's beacons alone, so it still fixes the horizontal position
+    /// instead of being thrown away or flipping the floor.
     pub fn on_ble_scan(&mut self, mask: &GraphOverlayMask, scan: &BleScan) -> Option<PositionEstimate> {
-        let observation = self.ble.as_ref()?.decode(&self.pkg, scan)?;
-        self.on_radio(mask, &observation)
+        let ble = self.ble.as_ref()?;
+        let mut observation = ble.decode(&self.pkg, scan)?;
+        let obs_level = observation.level_id.as_deref().and_then(|id| self.pkg.levels().index_of(id));
+        let mut rescued = false;
+        if let Some(level) = obs_level.and_then(|l| self.atrium_rescue_level(l, observation.timestamp_ms)) {
+            if let Some(r) = ble.decode_for_floor(&self.pkg, scan, level) {
+                observation = r;
+                rescued = true;
+            }
+        }
+        let prev_seq = self.seq;
+        let result = self.on_radio(mask, &observation);
+        if rescued && result.is_some() && self.seq != prev_seq {
+            self.stats.atrium_rescues += 1;
+        }
+        result
+    }
+
+    /// Fare-gate edge the active route crosses next: stepping through it
+    /// costs nothing, any other gate costs a crossing penalty (`F-11`).
+    pub fn set_expected_gate(&mut self, edge_id: Option<u32>) {
+        let graph = self.pkg.graph();
+        let edge = edge_id.and_then(|id| graph.edge_index(id)).filter(|&e| graph.edge(e).fare_gate);
+        self.hmm.set_expected_gate(edge);
+    }
+
+    /// The locked storey's canonical level when a radio claim of `level` is
+    /// one the settled barometer contradicts: same rule as the `WrongFloor` veto.
+    fn atrium_rescue_level(&self, level: LevelIdx, now_ms: i64) -> Option<LevelIdx> {
+        let locked = self.locked?;
+        let levels = self.pkg.levels();
+        if self.baro_ref_provisional || levels.get(level).group == locked || self.vertical.is_active_motion() {
+            return None;
+        }
+        let z = self.baro_height(now_ms)?;
+        let here = self.summary(Some(locked))?;
+        let settled = here.group == locked && (z - here.settled_z.unwrap_or(here.xyz[2])).abs() < 1.5;
+        settled.then(|| levels.groups()[locked as usize].canonical_level)
     }
 
     /// Fuses a Wi-Fi RTT ranging result through the installed responder table.
@@ -546,6 +632,7 @@ impl PositionEngine {
         self.walked_since_fix_m = 0.0;
         self.walked_since_emit_m = 0.0;
         self.stride_scale = 1.0;
+        self.stride_fixes = 0;
         self.streaks = [None; 4];
         self.reported_mode = None;
         self.challenger_ticks = 0;
@@ -1746,17 +1833,33 @@ impl PositionEngine {
         // Gate on the accuracy the source claims; an inflated sigma would
         // widen the gate exactly for the source least worth trusting.
         let sigma_gate = obs.accuracy_m.max(obs.source.min_sigma_m());
-        let sigma = if gnss { sigma_gate * self.config.gnss_indoor_inflation } else { sigma_gate };
         let level = if gnss { None } else { obs.level_id.as_deref().and_then(|id| self.pkg.levels().index_of(id)) };
-        let obs_group = level.map(|l| self.pkg.levels().get(l).group);
+        let mut obs_group = level.map(|l| self.pkg.levels().get(l).group);
+        let here = self.summary(self.locked);
 
-        let Some(here) = self.summary(self.locked) else {
-            // No position yet: a radio fix with a storey can start the engine.
-            let level = level?;
-            let seeds = self.seeds_around(xy, level, sigma);
+        // GNSS fuses at 1.0× its sigma outdoors (and on a plaza cold start),
+        // inflated while the beam is inside a station.
+        let indoor_gnss = gnss && here.as_ref().is_some_and(|h| !self.pkg.graph().edge(h.edge).outdoor);
+        let sigma = if indoor_gnss { sigma_gate * self.config.gnss_indoor_inflation } else { sigma_gate };
+
+        let Some(here) = here else {
+            // No position yet: a radio fix with a storey can start the engine,
+            // and so can a good GNSS fix on an outdoor plaza.
+            let (seeds, cold_level) = if gnss {
+                if obs.accuracy_m > GNSS_COLD_START_ACCURACY_M {
+                    return None;
+                }
+                let (seeds, level) = self.outdoor_seeds(xy, sigma)?;
+                obs_group = Some(self.pkg.levels().get(level).group);
+                (seeds, level)
+            } else {
+                let level = level?;
+                (self.seeds_around(xy, level, sigma), level)
+            };
             if !self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true) {
                 return None;
             }
+            let level = cold_level;
             self.locked = obs_group;
             self.last_commit_ms = None;
             self.divergence = None;
@@ -1780,7 +1883,7 @@ impl PositionEngine {
             return Some(self.emit(mask, obs.timestamp_ms, Tier::Radio, Some(telemetry)));
         };
 
-        let sigma_est2 = here.spread_m.powi(2) + (self.config.dr_growth_per_m * self.walked_since_fix_m).powi(2) + 1.0;
+        let sigma_est2 = here.spread_m.powi(2) + (self.drift_growth_per_m() * self.walked_since_fix_m).powi(2) + 1.0;
         let d2 = ((xy[0] - here.xyz[0]).powi(2) + (xy[1] - here.xyz[1]).powi(2)) / (sigma_gate * sigma_gate + sigma_est2);
 
         // Veto wrong-floor radio claims even during barometer quarantine (`F-7`):
@@ -1799,19 +1902,38 @@ impl PositionEngine {
                 _ => false,
             }
         };
+        // Outdoor GNSS gate (`G-GNSS`): a fix claiming worse than 30 m says
+        // nothing, and indoors one fuses only within a short walk of an
+        // outdoor node, so it never drags a traveller onto an exterior road.
+        if gnss && (obs.accuracy_m > GNSS_MAX_ACCURACY_M || (indoor_gnss && !self.outdoor_within_reach(GNSS_OUTDOOR_REACH_M))) {
+            return self.reject_radio(mask, obs, d2, RadioVerdict::Outlier);
+        }
         let src_idx = obs.source.index();
-        let verdict = if floor_contradicted {
+        let mut verdict = if floor_contradicted {
             RadioVerdict::WrongFloor
         } else if d2.is_nan() || d2 > self.config.radio_gate_d2 {
-            let count = match self.streaks[src_idx] {
-                Some(s) if (s.xy[0] - xy[0]).hypot(s.xy[1] - xy[1]) < 2.0 * sigma_gate + 3.0 => s.count + 1,
-                _ => 1,
+            let agree = 2.0 * sigma_gate + 3.0;
+            let (count, since_ms) = match self.streaks[src_idx] {
+                Some(s) if (s.xy[0] - xy[0]).hypot(s.xy[1] - xy[1]) < agree => (s.count + 1, s.since_ms),
+                _ => (1, obs.timestamp_ms),
             };
-            self.streaks[src_idx] = Some(Streak { count, xy });
-            if count >= self.config.radio_relocalize_after && !gnss {
+            self.streaks[src_idx] = Some(Streak { count, xy, since_ms });
+            if count < self.config.radio_relocalize_after || gnss {
+                RadioVerdict::Outlier
+            } else if self.fix_reachable(xy, level, sigma, &here) {
                 RadioVerdict::Relocalized
             } else {
-                RadioVerdict::Outlier
+                // Across a wall or a gate line: 8 fixes over 6 s, or a second
+                // non-GNSS source with its own streak at the same spot.
+                let sustained = count >= BARRIER_RELOCALIZE_FIXES && obs.timestamp_ms.saturating_sub(since_ms) >= BARRIER_RELOCALIZE_MS;
+                let corroborated = self.streaks.iter().enumerate().any(|(i, s)| {
+                    i != src_idx && i != RadioSource::GnssOutdoor.index() && s.is_some_and(|s| s.count >= 2 && (s.xy[0] - xy[0]).hypot(s.xy[1] - xy[1]) < agree)
+                });
+                if sustained || corroborated {
+                    RadioVerdict::Relocalized
+                } else {
+                    RadioVerdict::Outlier
+                }
             }
         } else {
             RadioVerdict::Accepted
@@ -1853,35 +1975,45 @@ impl PositionEngine {
                 let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
                 if let Some(seed_level) = seed_level {
                     let base = -shift - self.config.reseed_penalty;
-                    let seeds = self.seeds_around(xy, seed_level, sigma);
-                    self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, base, false);
+                    let mut seeds = self.seeds_around(xy, seed_level, sigma);
+                    if gnss {
+                        seeds.retain(|&n| self.node_outdoor(n));
+                    }
+                    // Topological seed door: a seed the beam cannot walk to
+                    // without a long detour or a gate is radio noise across a wall.
+                    self.guard_seeds(&mut seeds, &here);
+                    if !seeds.is_empty() {
+                        self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, base, false);
+                    }
                 }
                 if sigma <= 5.0 {
                     self.walked_since_fix_m = 0.0;
                 }
             }
             RadioVerdict::Relocalized => {
-                self.stats.radio_relocalized += 1;
-                self.streaks = [None; 4];
-                // The beam is re-placed: a mismatch measured against the old
-                // one says nothing about the new.
-                self.divergence = None;
-                self.force_relocated = true;
-                self.reported_mode = None;
-                self.challenger_ticks = 0;
-                self.corridor_run = CorridorRun::default();
                 let seed_level = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level));
-                if let Some(seed_level) = seed_level {
-                    let seeds = self.seeds_around(xy, seed_level, sigma);
-                    if self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true)
-                        && (self.baro_ref.is_none() || self.baro_ref_provisional)
-                    {
+                let seeds = seed_level.map(|sl| self.seeds_around(xy, sl, sigma)).unwrap_or_default();
+                let projected =
+                    seed_level.is_some() && !seeds.is_empty() && self.hmm.add_projected(ctx(&self.pkg, &self.topo, &self.gate), &seeds, xy, sigma, 0.0, true);
+                if !projected {
+                    verdict = RadioVerdict::Outlier;
+                    self.stats.radio_rejected += 1;
+                } else {
+                    self.stats.radio_relocalized += 1;
+                    self.streaks = [None; 4];
+                    self.divergence = None;
+                    self.force_relocated = true;
+                    self.reported_mode = None;
+                    self.challenger_ticks = 0;
+                    self.corridor_run = CorridorRun::default();
+                    self.hmm_version = self.hmm_version.wrapping_add(1);
+                    if self.baro_ref.is_none() || self.baro_ref_provisional {
                         if let Some(new_group) = obs_group {
                             if self.locked != Some(new_group) {
                                 self.commit_floor(new_group, obs.timestamp_ms);
                                 let z = self
                                     .summary(Some(new_group))
-                                    .map_or_else(|| self.pkg.levels().get(seed_level).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
+                                    .map_or_else(|| self.pkg.levels().get(seed_level.unwrap()).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
                                 self.calibrate_baro(obs.timestamp_ms, z, None, false);
                             }
                             if self.baro_ref_provisional {
@@ -1927,6 +2059,7 @@ impl PositionEngine {
         let gain = self.config.stride_calibration_gain * (walked / 5.0).min(1.0) / (1.0 + (sigma / 3.0).powi(2));
         let (lo, hi) = self.config.stride_scale_range;
         self.stride_scale = (self.stride_scale * (1.0 + gain * (ratio - 1.0))).clamp(lo, hi);
+        self.stride_fixes = self.stride_fixes.saturating_add(1);
     }
 
     /// Learned multiplier on the platform's step length (1 until radio fixes calibrate it).
@@ -1948,6 +2081,125 @@ impl PositionEngine {
             }
         }
         seeds
+    }
+
+    /// True when `node` touches an outdoor edge.
+    fn node_outdoor(&self, node: NodeIdx) -> bool {
+        let graph = self.pkg.graph();
+        self.topo.incident(node).iter().any(|&(e, _)| graph.edge(e).outdoor)
+    }
+
+    /// Is an outdoor node within `radius_m` of walking from the beam?
+    fn outdoor_within_reach(&mut self, radius_m: f32) -> bool {
+        self.hmm.reach(ctx(&self.pkg, &self.topo, &self.gate), radius_m);
+        let graph = self.pkg.graph();
+        (0..graph.node_count() as NodeIdx).any(|n| self.hmm.reach_dist(n).is_some() && self.node_outdoor(n))
+    }
+
+    /// Outdoor-plaza nodes around a GNSS fix for a cold start: those within
+    /// `max(2.5σ, 10 m)` of `xy` on the storey of the nearest one.
+    fn outdoor_seeds(&self, xy: [f32; 2], sigma: f32) -> Option<(Vec<NodeIdx>, LevelIdx)> {
+        let graph = self.pkg.graph();
+        let r2 = (2.5 * sigma).max(10.0).powi(2);
+        let d2 = |n: NodeIdx| {
+            let p = graph.node_xyz(n);
+            (p[0] - xy[0]).powi(2) + (p[1] - xy[1]).powi(2)
+        };
+        let near = |n: &NodeIdx| d2(*n) <= r2 && self.node_outdoor(*n);
+        let nearest = (0..graph.node_count() as NodeIdx).filter(near).min_by(|&a, &b| d2(a).total_cmp(&d2(b)).then_with(|| a.cmp(&b)))?;
+        let group = self.topo.node_group[nearest as usize];
+        let seeds: Vec<NodeIdx> = (0..graph.node_count() as NodeIdx).filter(|n| near(n) && self.topo.node_group[*n as usize] == group).collect();
+        Some((seeds, graph.node_level(nearest)))
+    }
+
+    /// Drops the radio seeds on the beam's own storey that the beam cannot
+    /// walk to within `1.3 × straight line + 6 m` of `here` without crossing a
+    /// fare gate. Seeds on another storey pass: a storey claim answers to the
+    /// barometer veto and the wrong-floor likelihood, not to walking distance.
+    fn guard_seeds(&mut self, seeds: &mut Vec<NodeIdx>, here: &Summary) {
+        let graph = self.pkg.graph();
+        let straight = |n: NodeIdx| {
+            let p = graph.node_xyz(n);
+            (p[0] - here.xyz[0]).hypot(p[1] - here.xyz[1])
+        };
+        let same_storey = |n: NodeIdx| self.topo.node_group[n as usize] == here.group;
+        let far = seeds.iter().filter(|&&n| same_storey(n)).map(|&n| straight(n)).fold(f32::NEG_INFINITY, f32::max);
+        if far == f32::NEG_INFINITY {
+            return;
+        }
+        let radius = (SEED_DETOUR_FACTOR * far + SEED_DETOUR_SLACK_M + here.spread_m).min(SEED_REACH_MAX_M);
+        self.hmm.reach(ctx(&self.pkg, &self.topo, &self.gate), radius);
+        let before = seeds.len();
+        let topo = &self.topo;
+        let hmm = &self.hmm;
+        seeds.retain(|&n| {
+            topo.node_group[n as usize] != here.group
+                || hmm.reach_dist(n).is_some_and(|walk| walk <= SEED_DETOUR_FACTOR * straight(n) + SEED_DETOUR_SLACK_M + here.spread_m)
+        });
+        self.stats.seeds_guarded += (before - seeds.len()) as u32;
+    }
+
+    /// Can the beam walk to a fix at `xy` (on `level`, or the locked storey)
+    /// without a wall-sized detour or a fare gate?
+    fn fix_reachable(&mut self, xy: [f32; 2], level: Option<LevelIdx>, sigma: f32, here: &Summary) -> bool {
+        let Some(level) = level.or_else(|| self.locked.map(|g| self.pkg.levels().groups()[g as usize].canonical_level)) else { return true };
+        let radius = (2.5 * sigma).max(10.0);
+        let Some(snap) = self.pkg.snap_xy(xy[0], xy[1], level, LevelScope::Floor, radius) else { return false };
+        let n = snap.node;
+        if self.topo.node_group[n as usize] != here.group {
+            return true;
+        }
+        let graph = self.pkg.graph();
+        let p = graph.node_xyz(n);
+        let straight = (p[0] - here.xyz[0]).hypot(p[1] - here.xyz[1]);
+        let reach_radius = (SEED_DETOUR_FACTOR * straight + SEED_DETOUR_SLACK_M + here.spread_m).min(SEED_REACH_MAX_M);
+        self.hmm.reach(ctx(&self.pkg, &self.topo, &self.gate), reach_radius);
+        self.hmm.reach_dist(n).is_some_and(|walk| walk <= SEED_DETOUR_FACTOR * straight + SEED_DETOUR_SLACK_M + here.spread_m)
+    }
+
+    /// An outlier the engine refuses before the HMM sees it.
+    fn reject_radio(&mut self, mask: &GraphOverlayMask, obs: &RadioObservation, d2: f32, verdict: RadioVerdict) -> Option<PositionEstimate> {
+        self.stats.radio_rejected += 1;
+        if self.hmm.is_empty() {
+            return None;
+        }
+        let telemetry = RadioTelemetry { source: obs.source, verdict, mahalanobis_d2: d2 };
+        Some(self.emit(mask, obs.timestamp_ms, Tier::Sensor, Some(telemetry)))
+    }
+
+    /// Dead-reckoning uncertainty growth per metre: calibrated strides drift less.
+    fn drift_growth_per_m(&self) -> f32 {
+        self.config.dr_growth_per_m * if self.stride_fixes >= 2 { CALIBRATED_DRIFT_FACTOR } else { 1.0 }
+    }
+
+    /// Honest accuracy (`G-CALIB`): spread plus calibrated drift growth; after
+    /// `40 m` of PDR never better than Fair; in a unimodal straight corridor
+    /// PDR alone never worse than Fair; two modes are as far apart as they are.
+    fn honest_accuracy(&self, s: &Summary, mode_ambiguous: bool) -> f32 {
+        let walked = self.walked_since_fix_m;
+        let mut acc = (s.spread_m.powi(2) + (self.drift_growth_per_m() * walked).powi(2) + 0.25).sqrt();
+        if walked >= PDR_FAIR_CAP_M {
+            acc = acc.max(PDR_FAIR_ACCURACY_M);
+            let straight = self.corridor_run.run_m >= 8.0 && s.cluster_mass >= 0.85 && !mode_ambiguous;
+            if straight {
+                acc = acc.min(STRAIGHT_CORRIDOR_MAX_ACCURACY_M.max(s.spread_m));
+            }
+        }
+        if let Some(b) = s.mode_b.filter(|_| mode_ambiguous) {
+            acc = acc.max(0.5 * (b.xyz[0] - s.mode_a.xyz[0]).hypot(b.xyz[1] - s.mode_a.xyz[1]));
+        }
+        if acc.is_finite() {
+            acc.min(UNKNOWN_ACCURACY_M)
+        } else {
+            UNKNOWN_ACCURACY_M
+        }
+    }
+
+    /// `zone_ambiguous` with hysteresis: the posterior straddles a gate line.
+    fn update_zone_ambiguous(&mut self) {
+        let paid = self.hmm.paid_mass(ctx(&self.pkg, &self.topo, &self.gate));
+        let minority = paid.min(1.0 - paid);
+        self.zone_ambiguous = if self.zone_ambiguous { minority >= ZONE_AMBIGUOUS_OFF } else { minority >= ZONE_AMBIGUOUS_ON };
     }
 
     // --- Output ---------------------------------------------------------------
@@ -2025,6 +2277,7 @@ impl PositionEngine {
     #[inline(never)]
     fn emit(&mut self, mask: &GraphOverlayMask, timestamp_ms: i64, tier: Tier, radio: Option<RadioTelemetry>) -> PositionEstimate {
         self.support_lock();
+        self.update_zone_ambiguous();
         self.seq += 1;
         let fence = self.fence(mask);
         let baro_alt = self.baro_height(timestamp_ms);
@@ -2081,8 +2334,7 @@ impl PositionEngine {
                     rm.group = report_group;
                 }
                 let interior = chosen.t > 1e-4 && chosen.t < 1.0 - 1e-4;
-                let accuracy = (s.spread_m.powi(2) + (self.config.dr_growth_per_m * self.walked_since_fix_m).powi(2) + 0.25).sqrt();
-                let accuracy = if accuracy.is_finite() { accuracy.min(UNKNOWN_ACCURACY_M) } else { UNKNOWN_ACCURACY_M };
+                let accuracy = self.honest_accuracy(&s, mode_ambiguous);
                 let floor_locked = self.locked == Some(report_group) && !intermediate_stop;
                 PositionEstimate {
                     fence,

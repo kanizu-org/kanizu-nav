@@ -54,6 +54,7 @@ import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.StripSegment
+import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
 import dev.kanizu.nav.state.Format
@@ -672,6 +673,13 @@ fun NavHud(
     onFixPosition: () -> Unit = {},
     onBlockConnector: () -> Unit = {},
     onPeekFloor: (Int, String) -> Unit = { _, _ -> },
+    voicePref: VoicePreference = VoicePreference.AUTO,
+    hapticsEnabled: Boolean = true,
+    prepareHaptics: Boolean = false,
+    isHeadphones: Boolean = false,
+    onVoicePref: (VoicePreference) -> Unit = {},
+    onHapticsEnabled: (Boolean) -> Unit = {},
+    onPrepareHaptics: (Boolean) -> Unit = {},
 ) {
     val navState = phase.nav
     val hud = navState?.hud
@@ -785,6 +793,10 @@ fun NavHud(
                 preferIndoor = phase.preferIndoor,
                 playing = phase.walk.playing,
                 hasConnectorAhead = hasConnectorAhead,
+                voicePref = voicePref,
+                hapticsEnabled = hapticsEnabled,
+                prepareHaptics = prepareHaptics,
+                isHeadphones = isHeadphones,
                 lang = lang,
                 onSelectProfile = onSelectProfile,
                 onPreferIndoor = onPreferIndoor,
@@ -792,6 +804,9 @@ fun NavHud(
                 onStepPrev = onStepPrev,
                 onStepNext = onStepNext,
                 onBlockConnector = onBlockConnector,
+                onVoicePref = onVoicePref,
+                onHapticsEnabled = onHapticsEnabled,
+                onPrepareHaptics = onPrepareHaptics,
                 modifier = Modifier.padding(horizontal = SnSpace.s4),
             )
         }
@@ -990,6 +1005,10 @@ private fun NavOptionsPanel(
     preferIndoor: Boolean,
     playing: Boolean,
     hasConnectorAhead: Boolean,
+    voicePref: VoicePreference,
+    hapticsEnabled: Boolean,
+    prepareHaptics: Boolean,
+    isHeadphones: Boolean,
     lang: Lang,
     onSelectProfile: (RouteProfile) -> Unit,
     onPreferIndoor: (Boolean) -> Unit,
@@ -997,6 +1016,9 @@ private fun NavOptionsPanel(
     onStepPrev: () -> Unit,
     onStepNext: () -> Unit,
     onBlockConnector: () -> Unit,
+    onVoicePref: (VoicePreference) -> Unit,
+    onHapticsEnabled: (Boolean) -> Unit,
+    onPrepareHaptics: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -1031,6 +1053,65 @@ private fun NavOptionsPanel(
         ) {
             Text(Str.preferIndoor.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f))
             SnSwitch(preferIndoor)
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(Str.voiceGuidance.get(lang), style = SnText.caption, color = SnColor.ink2)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
+                val options = listOf(
+                    VoicePreference.AUTO to Str.voiceAuto,
+                    VoicePreference.OFF to Str.voiceOff,
+                    VoicePreference.ALERTS to Str.voiceAlerts,
+                    VoicePreference.FULL to Str.voiceFull,
+                )
+                for ((pref, label) in options) {
+                    SnButton(
+                        label.get(lang),
+                        if (pref == voicePref) ButtonKind.Primary else ButtonKind.Soft,
+                        Modifier.weight(1f).testTag("nav.voice.${pref.name.lowercase()}"),
+                        small = true,
+                    ) { onVoicePref(pref) }
+                }
+            }
+            if (voicePref == VoicePreference.AUTO) {
+                Text(
+                    (if (isHeadphones) Str.headphonesAlerts else Str.speakerMuted).get(lang),
+                    style = SnText.micro,
+                    color = SnColor.ink3,
+                    modifier = Modifier.testTag("nav.voice.status"),
+                )
+            }
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(SnRadius.sm))
+                .background(SnColor.fill)
+                .toggleable(hapticsEnabled, role = Role.Switch, onValueChange = onHapticsEnabled)
+                .minimumInteractiveComponentSize()
+                .padding(horizontal = SnSpace.s3, vertical = SnSpace.s1)
+                .testTag("nav.haptics"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            Text(Str.haptics.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f))
+            SnSwitch(hapticsEnabled)
+        }
+        if (hapticsEnabled) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(SnRadius.sm))
+                    .background(SnColor.fill)
+                    .toggleable(prepareHaptics, role = Role.Switch, onValueChange = onPrepareHaptics)
+                    .minimumInteractiveComponentSize()
+                    .padding(horizontal = SnSpace.s3, vertical = SnSpace.s1)
+                    .testTag("nav.prepareHaptics"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+            ) {
+                Text(Str.prepareHaptics.get(lang), style = SnText.callout, color = SnColor.ink, modifier = Modifier.weight(1f))
+                SnSwitch(prepareHaptics)
+            }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
             SnButton(Str.prevStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronLeft, onClick = onStepPrev)
