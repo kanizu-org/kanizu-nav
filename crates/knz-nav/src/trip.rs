@@ -1947,28 +1947,34 @@ impl Trip {
         if let Some(lookahead) = banner.lookahead.as_mut() {
             phrases::cap(&mut lookahead.text);
         }
-        let (a, b) = self.anchor_steps();
+        let (a, b) = self.anchor_steps(step_index);
         let pick = |step: Option<usize>| step.and_then(|i| self.landmark(i));
         let (a, b) = (pick(a), pick(b));
         banner.anchors = [a.map(|l| l.id.clone()), b.map(|l| l.id.clone())];
-        // Non-Japanese UIs show the anchor as written on the station's signs, too.
-        banner.anchor_ja = a.filter(|l| self.options.locale != Locale::Ja && l.name.ja != l.name.en).map(|l| l.name.ja.clone());
+        // Non-Japanese UIs also show what the primary line names as the
+        // station's own signs write it.
+        if self.options.locale == Locale::Ja {
+            banner.anchor_ja = None;
+        }
         (banner, to_m, [a.map_or(u32::MAX, |l| l.poi), b.map_or(u32::MAX, |l| l.poi)])
     }
 
     /// The steps whose landmarks the banner shows: its own and its lookahead's.
-    fn anchor_steps(&self) -> (Option<usize>, Option<usize>) {
+    fn anchor_steps(&self, step_index: usize) -> (Option<usize>, Option<usize>) {
         let last = self.route.steps.len().saturating_sub(1);
         match &self.state.phase {
             TripPhase::Guiding { maneuver, .. } => {
-                let idx = (*maneuver as usize).min(last);
+                let idx = self.guiding_step(*maneuver, step_index);
                 (Some(idx), self.route.steps.get(idx + 1..).and_then(|rest| rest.iter().position(is_decision_step)).map(|off| idx + 1 + off))
             }
+            // A warning names no landmark, so the map pins none.
+            TripPhase::Transition { stage: RideStage::WrongStop, .. } => (None, None),
+            TripPhase::Transition { stage: RideStage::Orient, .. } if self.orient_wrong_way => (None, None),
             TripPhase::Transition { transition, stage } => {
                 let Some(tr) = self.route.transitions.get(*transition as usize) else { return (None, None) };
                 let after = tr.step_indices.last().map(|&i| i + 1);
                 match stage {
-                    RideStage::Alight | RideStage::Orient => (after, None),
+                    RideStage::Alight | RideStage::Orient => (after, after.and_then(|i| self.chained_after(i))),
                     _ => (tr.step_indices.first().copied(), after),
                 }
             }
@@ -1979,6 +1985,35 @@ impl Trip {
 
     fn landmark(&self, step: usize) -> Option<&Landmark> {
         self.landmarks.get(step).and_then(Option::as_ref)
+    }
+
+    /// The step a guiding banner speaks of: the one the user paged to in
+    /// step-through, the upcoming maneuver otherwise.
+    fn guiding_step(&self, maneuver: u32, step_index: usize) -> usize {
+        let idx = if self.options.mode == NavMode::StepThrough { step_index } else { maneuver as usize };
+        idx.min(self.route.steps.len().saturating_sub(1))
+    }
+
+    /// The next decision after step `idx`, when it comes close enough behind
+    /// it (or changes floor) to show as the lookahead.
+    fn chained_after(&self, idx: usize) -> Option<usize> {
+        let at_m = step_start_m(self.route.steps.get(idx)?);
+        let next = idx + 1 + self.route.steps.get(idx + 1..)?.iter().position(is_decision_step)?;
+        let step = &self.route.steps[next];
+        let close = step_start_m(step) - at_m <= 15.0 || step.floor_change.is_some();
+        (close && step.maneuver != Maneuver::Arrive).then_some(next)
+    }
+
+    /// The Japanese name of what `step_phrase(idx)` names, when it differs
+    /// from the English one.
+    fn named_ja(&self, idx: usize) -> Option<String> {
+        let step = self.route.steps.get(idx)?;
+        let name = match step.maneuver {
+            Maneuver::PassTicketGate | Maneuver::Arrive => step.name.as_ref().or_else(|| self.landmark(idx).map(|l| &l.name)),
+            m if act_for(m).is_some() => self.landmark(idx).map(|l| &l.name),
+            _ => None,
+        }?;
+        (name.ja != name.en).then(|| name.ja.clone())
     }
 
     #[inline(never)]
@@ -2025,7 +2060,9 @@ impl Trip {
                     return (simple(Glyph::Continue, self.step_phrase(step_index), Tone::Route), 0.0);
                 };
                 let to_m = (tr.start_m - progress_m).max(0.0);
-                let glyph = connector_glyph(tr.kind, tr.direction);
+                let exit_step = self.exit_step(tr).filter(|_| matches!(stage, RideStage::Alight | RideStage::Orient));
+                // Off the connector the arrow matches the ribbon's first bend.
+                let glyph = exit_step.map_or_else(|| connector_glyph(tr.kind, tr.direction), step_glyph);
                 let (countdown_m, approximate) = if matches!(stage, RideStage::Approach) { format_countdown(to_m) } else { (None, false) };
                 let to_name = tr.to_short_name(levels);
                 let ti = *transition as usize;
@@ -2039,7 +2076,12 @@ impl Trip {
                     RideStage::WrongStop => unreachable!(),
                 };
                 let lookahead = self.transition_lookahead(tr, *stage);
-                (Banner { glyph, chained: None, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None], anchor_ja: None }, to_m)
+                // Only the orient line names a landmark (or nothing at all).
+                let anchor_ja = match (stage, exit_step) {
+                    (RideStage::Orient, Some(step)) if act_for(step.maneuver).is_some() => tr.step_indices.last().and_then(|&i| self.named_ja(i + 1)),
+                    _ => None,
+                };
+                (Banner { glyph, chained: None, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None], anchor_ja }, to_m)
             }
             TripPhase::OffRoute { offer } => {
                 let primary = match offer {
@@ -2055,12 +2097,16 @@ impl Trip {
             TripPhase::WrongFloor { observed, expected } => {
                 (simple(Glyph::Warning, self.phrase2(Phrase::WrongFloor, &observed.short_name, &expected.short_name), Tone::Attention), 0.0)
             }
-            TripPhase::Arrived => (simple(Glyph::Arrive, self.arrived_text(), Tone::Success), 0.0),
+            TripPhase::Arrived => {
+                let last = self.route.steps.len().saturating_sub(1);
+                (Banner { anchor_ja: self.named_ja(last), ..simple(Glyph::Arrive, self.arrived_text(), Tone::Success) }, 0.0)
+            }
             TripPhase::Arriving => {
                 let total_m = self.route.cumulative_m.last().copied().unwrap_or(0.0);
                 let rem = (total_m - progress_m).max(0.0);
                 let (countdown_m, approximate) = format_countdown(rem);
-                let primary = self.step_phrase(self.route.steps.len().saturating_sub(1));
+                let last = self.route.steps.len().saturating_sub(1);
+                let primary = self.step_phrase(last);
                 (
                     Banner {
                         glyph: Glyph::Arrive,
@@ -2071,7 +2117,7 @@ impl Trip {
                         lookahead: None,
                         tone: Tone::Route,
                         anchors: [None, None],
-                        anchor_ja: None,
+                        anchor_ja: self.named_ja(last),
                     },
                     rem,
                 )
@@ -2079,7 +2125,7 @@ impl Trip {
             TripPhase::Paused { .. } => (simple(Glyph::Continue, self.phrase0(Phrase::Paused), Tone::Route), 0.0),
             TripPhase::Ended => (simple(Glyph::Arrive, self.phrase0(Phrase::Ended), Tone::Route), 0.0),
             TripPhase::Guiding { maneuver, .. } => {
-                let idx = (*maneuver as usize).min(self.route.steps.len().saturating_sub(1));
+                let idx = self.guiding_step(*maneuver, step_index);
                 let step = &self.route.steps[idx];
                 let at_m = step_start_m(step);
                 let to_m = (at_m - progress_m).max(0.0);
@@ -2102,8 +2148,9 @@ impl Trip {
                     };
                     show.then_some(Lookahead { glyph: step_glyph(next_step), text })
                 });
-                let primary = if self.options.mode == NavMode::StepThrough { self.step_phrase(step_index) } else { self.step_phrase(idx) };
-                (Banner { glyph, chained, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None], anchor_ja: None }, to_m)
+                let primary = self.step_phrase(idx);
+                let anchor_ja = self.named_ja(idx);
+                (Banner { glyph, chained, countdown_m, approximate, primary, lookahead, tone: Tone::Route, anchors: [None, None], anchor_ja }, to_m)
             }
         }
     }
@@ -2131,6 +2178,10 @@ impl Trip {
                     None => self.phrase0(Phrase::GateDefault),
                 }
             }
+            Maneuver::Arrive => match &step.name {
+                Some(name) => phrases::render_fit(Phrase::Arrive, locale, name.get(locale), None, ""),
+                None => BannerText::new(step.instruction.get(locale), locale),
+            },
             _ => match self.route.transitions.iter().position(|t| t.step_indices.first() == Some(&idx)) {
                 Some(ti) => self.transition_approach_text(ti, &self.route.transitions[ti]),
                 None => BannerText::new(step.instruction.get(locale), locale),
@@ -2182,6 +2233,12 @@ impl Trip {
     }
 
     fn transition_lookahead(&self, tr: &RouteTransition, stage: RideStage) -> Option<Lookahead> {
+        let after = tr.step_indices.last().map(|&i| i + 1)?;
+        if matches!(stage, RideStage::Alight | RideStage::Orient) {
+            // The primary line already says the first move off; show the one after it.
+            let next = self.chained_after(after)?;
+            return Some(Lookahead { glyph: step_glyph(&self.route.steps[next]), text: self.step_phrase(next) });
+        }
         if tr.kind == ConnectorKind::Elevator && tr.door_hint.and_then(|h| h.exit) == Some(DoorSide::Rear) {
             return Some(Lookahead { glyph: Glyph::Continue, text: self.phrase0(Phrase::DoorsBehind) });
         }
@@ -2191,7 +2248,6 @@ impl Trip {
                 return Some(Lookahead { glyph: Glyph::Continue, text: self.phrase0(phrase) });
             }
         }
-        let after = tr.step_indices.last().map(|&i| i + 1)?;
         let next_step = self.route.steps.get(after)?;
         if next_step.maneuver == Maneuver::Arrive {
             return None;
@@ -2228,11 +2284,9 @@ impl Trip {
     }
 
     fn arrived_text(&self) -> BannerText {
-        let locale = self.options.locale;
-        if let Some(last) = self.route.steps.last() {
-            BannerText::new(last.instruction.get(locale), locale)
-        } else {
-            self.phrase0(Phrase::ArrivedFallback)
+        match self.route.steps.len() {
+            0 => self.phrase0(Phrase::ArrivedFallback),
+            n => self.step_phrase(n - 1),
         }
     }
 }
@@ -2515,5 +2569,85 @@ fn phase_to_stage_u8(phase: &TripPhase) -> u8 {
         TripPhase::Arrived => nav_stage::ARRIVED,
         TripPhase::Paused { .. } => nav_stage::PAUSED,
         TripPhase::Ended => nav_stage::ENDED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use knz_core::guidance::Labels;
+    use knz_core::package::OpenOptions;
+    use knz_core::routing::{RouteOutcome, RouteRequest};
+    use knz_core::session::NavSession;
+    use knz_core::testkit::{demo_station, rfc3339, DemoOptions, GraphAuthor, LEVEL_1F, LEVEL_2F, NOW_MS};
+    use serde_json::json;
+
+    use super::*;
+
+    /// A lift with a named car on 1F and lockers at the 2F doors, where the
+    /// corridor turns left.
+    fn lift_trip() -> (Arc<LoadedPackage>, Trip) {
+        let mut g = GraphAuthor::new();
+        g.node(1, 0.0, -20.0, LEVEL_1F, "walk");
+        g.node(2, 0.0, 0.0, LEVEL_1F, "elevator");
+        g.node(3, 0.0, 0.0, LEVEL_2F, "elevator");
+        g.node(4, -20.0, 0.0, LEVEL_2F, "walk");
+        g.edge(1, 2, json!({}));
+        g.edge(2, 3, json!({ "connector": "elevator", "asset_id": "ev-x", "width_m": 0.9, "end_bearing_deg": 0.0 }));
+        g.edge(3, 4, json!({}));
+        let pois = vec![
+            g.poi("poi-car", json!({ "ja": "東エレベーター", "en": "East Elevator" }), "elevator", LEVEL_1F, (0.5, 0.5), 2),
+            g.poi("poi-lockers", json!({ "ja": "ロッカー", "en": "Lockers" }), "locker", LEVEL_2F, (1.0, 2.0), 3),
+        ];
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        fixture.graph = g.graph("1.1");
+        fixture.pois = json!({ "pois": pois });
+        fixture.manifest.as_object_mut().unwrap().remove("portals");
+        let pkg = Arc::new(LoadedPackage::from_bytes(fixture.build().into(), &OpenOptions::default()).unwrap());
+        let mut session = NavSession::new(pkg.clone());
+        let overlay =
+            json!({ "station_id": "demo-central", "generated_at": rfc3339(NOW_MS - 60_000), "valid_until": rfc3339(NOW_MS + 900_000), "outages": [] });
+        session.apply_overlay_json(&serde_json::to_vec(&overlay).unwrap()).unwrap();
+        let graph = pkg.graph();
+        let request = RouteRequest::new(graph.node_index(1).unwrap(), graph.node_index(4).unwrap(), Profile::StepFree);
+        let RouteOutcome::Route(route) = session.route(&request, NOW_MS).unwrap() else { panic!("no route") };
+        let guided = session.guide(&route, &Labels::default());
+        let trip = Trip::start(&pkg, guided, TripOptions { locale: Locale::En, profile: Profile::StepFree, ..TripOptions::default() }, 0);
+        (pkg, trip)
+    }
+
+    fn banner_in(trip: &mut Trip, pkg: &LoadedPackage, stage: RideStage, wrong_way: bool) -> (Banner, [u32; 2]) {
+        trip.state.phase = TripPhase::Transition { transition: 0, stage };
+        trip.orient_wrong_way = wrong_way;
+        let (banner, _, pois) = trip.build_banner(pkg.levels(), 0.0, 0, None);
+        (banner, pois)
+    }
+
+    #[test]
+    fn anchor_ja_only_rides_along_with_a_named_landmark() {
+        let (pkg, mut trip) = lift_trip();
+        let lockers = pkg.pois().index_of("poi-lockers").unwrap();
+
+        let (orient, pois) = banner_in(&mut trip, &pkg, RideStage::Orient, false);
+        assert_eq!(orient.primary.text, "Turn left at Lockers");
+        assert_eq!(orient.anchor_ja.as_deref(), Some("ロッカー"));
+        assert_eq!(pois[0], lockers);
+
+        // Warnings name nothing, so they pin nothing.
+        for (stage, wrong_way) in [(RideStage::WrongStop, false), (RideStage::Orient, true)] {
+            let (banner, pois) = banner_in(&mut trip, &pkg, stage, wrong_way);
+            assert_eq!(banner.tone, Tone::Attention, "{stage:?}");
+            assert_eq!((banner.anchor_ja, banner.anchors), (None, [None, None]), "{stage:?}");
+            assert_eq!(pois, [u32::MAX; 2], "{stage:?}");
+        }
+
+        // Status lines keep the map pin but name no landmark.
+        for stage in [RideStage::Approach, RideStage::Board, RideStage::Waiting, RideStage::Riding, RideStage::Alight] {
+            let (banner, _) = banner_in(&mut trip, &pkg, stage, false);
+            assert_eq!(banner.anchor_ja, None, "{stage:?}: {}", banner.primary.text);
+        }
+        let (approach, _) = banner_in(&mut trip, &pkg, RideStage::Approach, false);
+        assert_eq!(approach.anchors[0].as_deref(), Some("poi-car"), "the map still pins the lift");
     }
 }

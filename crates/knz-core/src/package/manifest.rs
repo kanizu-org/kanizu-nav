@@ -47,21 +47,62 @@ pub enum Locale {
 }
 
 /// `{ "ja": …, "en": … }`, a bare string, or absent — as found across
-/// manifests, graph edges and POI indexes.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+/// manifests, graph edges and POI indexes. Other locale keys are skipped.
+#[derive(Debug, Clone)]
 pub(crate) enum RawL10n {
     Text(String),
     Pair {
         ja: Option<String>,
         en: Option<String>,
         /// Schema 1.4: the name is a generic label ("Shop"), not a sign.
-        #[serde(default, rename = "_generic", deserialize_with = "de_flag")]
         generic: bool,
         /// Schema 1.4: some of the text is machine-translated.
-        #[serde(default, rename = "_machine", deserialize_with = "de_flag")]
         machine: bool,
     },
+}
+
+/// Hand-written rather than `#[serde(untagged)]`, which buffers every value
+/// through serde's private `Content` tree and costs the web build its code.
+impl<'de> Deserialize<'de> for RawL10n {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RawL10n;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or a {ja, en} map")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<RawL10n, E> {
+                Ok(RawL10n::Text(v.to_owned()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<RawL10n, E> {
+                Ok(RawL10n::Text(v))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<RawL10n, A::Error> {
+                let (mut ja, mut en, mut generic, mut machine) = (None, None, false, false);
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match &*key {
+                        "ja" => ja = map.next_value()?,
+                        "en" => en = map.next_value()?,
+                        "_generic" => generic = map.next_value::<Flag>()?.0,
+                        "_machine" => machine = map.next_value::<Flag>()?.0,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RawL10n::Pair { ja, en, generic, machine })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct Flag(bool);
+
+impl<'de> Deserialize<'de> for Flag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de_flag(deserializer).map(Flag)
+    }
 }
 
 /// `true`, a non-empty language list or a non-empty string read as set;
@@ -288,13 +329,42 @@ struct RawManifest {
     portals: Vec<RawPortal>,
     #[serde(default)]
     credits: Vec<String>,
-    #[serde(default)]
-    conventions: RawConventions,
+    #[serde(default, deserialize_with = "de_conventions")]
+    conventions: Conventions,
 }
 
-#[derive(Deserialize, Default)]
-struct RawConventions {
-    escalator_stand_side: Option<String>,
+/// `manifest.conventions`: a map, or `null` for none. Unknown members and
+/// stand sides this reader predates are skipped.
+fn de_conventions<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Conventions, D::Error> {
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Conventions;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a conventions map")
+        }
+        fn visit_unit<E>(self) -> Result<Conventions, E> {
+            Ok(Conventions::default())
+        }
+        fn visit_none<E>(self) -> Result<Conventions, E> {
+            Ok(Conventions::default())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Conventions, A::Error> {
+            let mut out = Conventions::default();
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "escalator_stand_side" {
+                    out.escalator_stand_side = match map.next_value::<Option<std::borrow::Cow<'de, str>>>()?.as_deref() {
+                        Some("left") => Some(EscalatorStandSide::Left),
+                        Some("right") => Some(EscalatorStandSide::Right),
+                        _ => None,
+                    };
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_any(V)
 }
 
 #[derive(Deserialize)]
@@ -500,13 +570,7 @@ impl Manifest {
             checksums: raw.checksums,
             portals,
             credits: raw.credits,
-            conventions: Conventions {
-                escalator_stand_side: match raw.conventions.escalator_stand_side.as_deref() {
-                    Some("left") => Some(EscalatorStandSide::Left),
-                    Some("right") => Some(EscalatorStandSide::Right),
-                    _ => None,
-                },
-            },
+            conventions: raw.conventions,
         })
     }
 }

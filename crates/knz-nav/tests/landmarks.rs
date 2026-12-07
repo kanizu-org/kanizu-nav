@@ -410,3 +410,161 @@ fn every_banner_on_the_demo_and_random_stations_obeys_the_rules() {
         }
     }
 }
+
+/// A single-door lift at the origin, entered from `from` on 1F; the 2F
+/// corridor runs `corridor` from the doors.
+fn one_door_lift(from: (f64, f64), exit_bearing: f64, corridor: &[(f64, f64)], pois: impl Fn(&GraphAuthor) -> Vec<Value>) -> Arc<LoadedPackage> {
+    let mut g = GraphAuthor::new();
+    g.node(1, from.0, from.1, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_1F, "elevator");
+    g.node(3, 0.0, 0.0, LEVEL_2F, "elevator");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "connector": "elevator", "asset_id": "ev-x", "width_m": 0.9, "boarding_s": 6.0, "end_bearing_deg": exit_bearing }));
+    let mut prev = 3;
+    for (k, &(x, y)) in corridor.iter().enumerate() {
+        let id = 4 + k as u64;
+        g.node(id, x, y, LEVEL_2F, "walk");
+        g.edge(prev, id, json!({}));
+        prev = id;
+    }
+    let pois = pois(&g);
+    open(&station(&g, pois))
+}
+
+#[test]
+fn a_landmark_off_the_lift_is_read_along_the_exit_axis_never_behind_the_shaft() {
+    // Doors open south; the corridor runs west, so the first move is a right turn.
+    // Approached from the south (the doors face back the way you came) and from the west.
+    for from in [(0.0, -20.0), (-20.0, 0.0)] {
+        let pkg = one_door_lift(from, 180.0, &[(-20.0, 0.0)], |g| {
+            let mut behind = g.poi("poi-behind", json!({ "ja": "北口", "en": "North Exit" }), "exit", LEVEL_2F, (0.0, 2.0), 3);
+            behind["salience"] = json!(1.0);
+            let front = g.poi("poi-front", json!({ "ja": "ロッカー", "en": "Lockers" }), "locker", LEVEL_2F, (0.5, -2.0), 3);
+            vec![behind, front]
+        });
+        let guided = guide(&pkg, 1, 4, Profile::StepFree);
+        let exit = guided.transitions[0].step_indices.last().unwrap() + 1;
+        assert_eq!(guided.steps[exit].maneuver, Maneuver::TurnRight, "from {from:?}");
+        let picked = select(&pkg, &LandmarkIndex::build(&pkg), &guided);
+        let lm = picked[exit].as_ref().expect("the POI in front of the doors");
+        assert_eq!((lm.id.as_str(), lm.relation), ("poi-front", Relation::At), "from {from:?}");
+
+        let states = demo_walk(&pkg, &guided, Locale::En);
+        assert_eq!(stage_texts(&states, RideStage::Orient).first().map(String::as_str), Some("Turn right at Lockers"), "from {from:?}");
+
+        // Behind the shaft only: nothing to name, and certainly not "after".
+        let pkg = one_door_lift(from, 180.0, &[(-20.0, 0.0)], |g| {
+            vec![g.poi("poi-behind", json!({ "ja": "北口", "en": "North Exit" }), "exit", LEVEL_2F, (-1.0, 3.0), 3)]
+        });
+        let guided = guide(&pkg, 1, 4, Profile::StepFree);
+        assert_eq!(select(&pkg, &LandmarkIndex::build(&pkg), &guided)[exit], None, "from {from:?}");
+    }
+}
+
+#[test]
+fn alight_and_orient_never_repeat_the_primary_or_say_doors_behind() {
+    // Rear doors: in on the south face, out on the north. Left at the doors,
+    // then right 8 m later.
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, -20.0, LEVEL_1F, "walk");
+    g.node(2, 0.0, 0.0, LEVEL_1F, "elevator");
+    g.node(3, 0.0, 0.0, LEVEL_2F, "elevator");
+    g.node(4, -8.0, 0.0, LEVEL_2F, "walk");
+    g.node(5, -8.0, 20.0, LEVEL_2F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "connector": "elevator", "asset_id": "ev-x", "width_m": 0.9, "boarding_s": 6.0, "door_hint": { "entry": "front", "exit": "rear" } }));
+    g.edge(3, 4, json!({}));
+    g.edge(4, 5, json!({}));
+    let lockers = g.poi("poi-lockers", json!({ "ja": "ロッカー", "en": "Lockers" }), "locker", LEVEL_2F, (1.0, 2.0), 3);
+    let pkg = open(&station(&g, vec![lockers]));
+    let guided = guide(&pkg, 1, 5, Profile::StepFree);
+    let states = demo_walk(&pkg, &guided, Locale::En);
+    let lookahead = |s: &NavState| s.banner.lookahead.as_ref().map(|l| l.text.text.clone());
+
+    let riding: Vec<_> = states.iter().filter(|s| matches!(s.phase, TripPhase::Transition { stage: RideStage::Board | RideStage::Riding, .. })).collect();
+    assert!(!riding.is_empty() && riding.iter().all(|s| lookahead(s).as_deref() == Some("Doors open behind you")));
+
+    let off: Vec<_> = states.iter().filter(|s| matches!(s.phase, TripPhase::Transition { stage: RideStage::Alight | RideStage::Orient, .. })).collect();
+    assert!(off.iter().any(|s| matches!(s.phase, TripPhase::Transition { stage: RideStage::Orient, .. })));
+    for s in &off {
+        let look = lookahead(s);
+        assert_ne!(look.as_deref(), Some("Doors open behind you"), "{:?}", s.phase);
+        assert_ne!(look.as_deref(), Some(s.banner.primary.text.as_str()), "{:?}", s.phase);
+        // The move after the first one, 8 m on.
+        assert_eq!(look.as_deref(), Some("Turn right"), "{:?}", s.phase);
+        // The banner arrow is the first move off, as the ribbon bends.
+        assert_eq!(s.banner.glyph, knz_nav::Glyph::TurnLeft, "{:?}", s.phase);
+    }
+    assert_eq!(stage_texts(&states, RideStage::Orient).first().map(String::as_str), Some("Turn left at Lockers"));
+
+    // With nothing close behind the first move, nothing is shown at all.
+    let pkg = elevator_station(json!({ "end_bearing_deg": 0.0, "door_hint": { "entry": "front", "exit": "rear" } }), Vec::new());
+    for s in demo_walk(&pkg, &guide(&pkg, 1, 4, Profile::StepFree), Locale::En) {
+        if matches!(s.phase, TripPhase::Transition { stage: RideStage::Alight | RideStage::Orient, .. }) {
+            assert_eq!(s.banner.lookahead, None, "{:?}: {:?}", s.phase, s.banner.primary.text);
+        }
+    }
+}
+
+#[test]
+fn fare_gate_named_only_in_the_graph_still_shows_its_sign_name() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "gate");
+    g.node(3, 22.0, 0.0, LEVEL_1F, "gate");
+    g.node(4, 40.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+    g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-a", "name": { "ja": "中央改札", "en": "Central Gate" } }));
+    g.edge(3, 4, json!({ "fare_zone_id": "paid-a" }));
+    let pkg = open(&station(&g, Vec::new()));
+    let guided = guide(&pkg, 1, 4, Profile::Fastest);
+    let en = demo_walk(&pkg, &guided, Locale::En);
+    let gate = en.iter().find(|s| s.banner.primary.text == "Through Central Gate").expect("gate banner");
+    assert_eq!(gate.banner.anchor_ja.as_deref(), Some("中央改札"));
+    let ja = demo_walk(&pkg, &guided, Locale::Ja);
+    assert!(ja.iter().all(|s| s.banner.anchor_ja.is_none()), "already in Japanese");
+}
+
+#[test]
+fn step_through_starts_on_the_start_step_not_the_first_turn() {
+    let g = corner();
+    let pkg = open(&station(&g, vec![poi(&g, "poi-info", "案内所", "Info Desk", "information", (31.0, -3.0))]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+    assert_eq!(guided.steps[0].maneuver, Maneuver::Start);
+    let trip = start(&pkg, guided, Locale::En, NavMode::StepThrough);
+    let banner = &trip.state().banner;
+    assert_eq!(trip.state().step_index, 0);
+    assert_eq!(banner.glyph, knz_nav::Glyph::Start);
+    assert_eq!(banner.anchors[0], None, "the start names no landmark");
+    assert_eq!(banner.anchor_ja, None);
+    assert_eq!(trip.nav_view().anchors[0], u32::MAX);
+}
+
+#[test]
+fn arrival_keeps_its_verb_when_the_destination_name_is_long() {
+    let g = corner();
+    let pkg = open(&station(&g, Vec::new()));
+    let labels = Labels {
+        origin: Labels::default().origin,
+        destination: knz_core::package::manifest::L10n::new("とても長い名前の待合スペース北側", "Extraordinarily Long Waiting Lounge North"),
+    };
+    let mut session = NavSession::new(pkg.clone());
+    let overlay = json!({ "station_id": "demo-central", "generated_at": rfc3339(NOW_MS - 60_000), "valid_until": rfc3339(NOW_MS + 900_000), "outages": [] });
+    session.apply_overlay_json(&serde_json::to_vec(&overlay).unwrap()).unwrap();
+    let graph = pkg.graph();
+    let request = RouteRequest::new(graph.node_index(1).unwrap(), graph.node_index(3).unwrap(), Profile::Fastest);
+    let RouteOutcome::Route(route) = session.route(&request, NOW_MS).unwrap() else { panic!("route") };
+    let guided = session.guide(&route, &labels);
+    for (locale, verb) in [(Locale::Ja, "に到着"), (Locale::En, "Arrive at ")] {
+        let states = demo_walk(&pkg, &guided, locale);
+        let arrive: Vec<_> = states.iter().filter(|s| matches!(s.phase, TripPhase::Arriving | TripPhase::Arrived)).collect();
+        assert!(!arrive.is_empty());
+        for s in arrive {
+            let t = &s.banner.primary.text;
+            assert!(t.contains('…') && (t.ends_with(verb) || t.starts_with(verb)), "{locale:?}: {t:?}");
+            assert_banner_rules(&s.banner);
+            let expect_ja = (locale == Locale::En).then_some("とても長い名前の待合スペース北側");
+            assert_eq!(s.banner.anchor_ja.as_deref(), expect_ja);
+        }
+    }
+}

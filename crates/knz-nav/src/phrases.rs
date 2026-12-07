@@ -76,6 +76,8 @@ pub enum Phrase {
     BankEscalatorDown,
     StandLeft,
     StandRight,
+    /// `{0}` destination.
+    Arrive,
 }
 
 const PHRASES: &[[&str; LOCALES]] = &[
@@ -128,6 +130,7 @@ const PHRASES: &[[&str; LOCALES]] = &[
     ["{0}のエスカレーター（下り）", "{0} escalator, down"],
     ["左側に立つ", "Stand on the left"],
     ["右側に立つ", "Stand on the right"],
+    ["{0}に到着", "Arrive at {0}"],
 ];
 
 /// The verb of a maneuver, slotted into [`Phrase::ActAt`] and friends.
@@ -299,7 +302,7 @@ mod tests {
 
     #[test]
     fn table_is_complete_and_never_says_before() {
-        assert_eq!(PHRASES.len(), Phrase::StandRight as usize + 1);
+        assert_eq!(PHRASES.len(), Phrase::Arrive as usize + 1);
         assert_eq!(ACTS.len(), Act::Straight as usize + 1);
         for row in PHRASES.iter().chain(ACTS).chain(SIDES) {
             for tpl in row {

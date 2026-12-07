@@ -209,14 +209,30 @@ fn object_anchor(pkg: &LoadedPackage, index: &LandmarkIndex, route: &GuidedRoute
 
 /// Where step `i` turns: its floor, the vertex, the unit incoming direction
 /// and how far back along the incoming leg "after" may reach.
+///
+/// Off a lift or escalator the traveller faces the authored exit axis and
+/// has walked nothing on this floor yet, so nothing behind the doors counts.
 fn turn_frame(pkg: &LoadedPackage, route: &GuidedRoute, i: usize) -> Option<(LevelIdx, [f32; 2], [f32; 2], f32)> {
     let v_idx = route.steps[i].point_range.0 as usize;
     let v = route.points.get(v_idx)?;
-    let back = (0..v_idx).rev().map(|j| route.points[j].xyz).find(|p| (v.xyz[0] - p[0]).hypot(v.xyz[1] - p[1]) >= 2.0)?;
-    let (dx, dy) = (v.xyz[0] - back[0], v.xyz[1] - back[1]);
+    let frame = |u: [f32; 2], back: f32| Some((pkg.levels().canonical(v.level), [v.xyz[0], v.xyz[1]], u, back));
+    let exit = route.transitions.iter().find(|t| t.step_indices.last().map(|&s| s + 1) == Some(i));
+    if let Some(deg) = exit.and_then(|t| t.exit_bearing_deg) {
+        // Compass bearing, clockwise from north, to `[east, north]`.
+        let rad = deg.to_radians();
+        return frame([rad.sin(), rad.cos()], 0.0);
+    }
+    let levels = pkg.levels();
+    let back = (0..v_idx)
+        .rev()
+        .map(|j| &route.points[j])
+        .take_while(|p| levels.same_floor(p.level, v.level))
+        .find(|p| (v.xyz[0] - p.xyz[0]).hypot(v.xyz[1] - p.xyz[1]) >= 2.0)?;
+    let (dx, dy) = (v.xyz[0] - back.xyz[0], v.xyz[1] - back.xyz[1]);
     let len = dx.hypot(dy);
-    let prev_leg = i.checked_sub(1).map_or(0.0, |p| route.steps[p].distance_m as f32);
-    Some((pkg.levels().canonical(v.level), [v.xyz[0], v.xyz[1]], [dx / len, dy / len], prev_leg.min(AFTER_M)))
+    // A shaft or flight's length is not ground walked on this floor.
+    let prev_leg = i.checked_sub(1).map(|p| &route.steps[p]).filter(|s| s.floor_change.is_none()).map_or(0.0, |s| s.distance_m as f32);
+    frame([dx / len, dy / len], prev_leg.min(AFTER_M))
 }
 
 /// `(along, lateral)` of `p` from `v` in the frame of unit direction `u`;
@@ -233,7 +249,9 @@ pub fn relation(along: f32, lateral: f32, back: f32) -> Option<Relation> {
     // The cone's apex sits behind the furthest "after" landmark, so a POI the
     // traveller has already passed by the time the banner shows is never named.
     let apex_along = along + back + CONE_APEX_BACK_M;
-    if lateral.abs() > LATERAL_M || apex_along <= 0.0 || apex_along < CONE_COS * apex_along.hypot(lateral) {
+    // Nothing behind where the traveller started this leg: the route origin,
+    // or the back wall of the lift they just stepped out of.
+    if along < -back.max(0.5) || lateral.abs() > LATERAL_M || apex_along <= 0.0 || apex_along < CONE_COS * apex_along.hypot(lateral) {
         return None;
     }
     if along.abs() <= AT_M {
@@ -351,6 +369,11 @@ mod tests {
         // A short incoming leg limits "after" to the leg itself.
         assert_eq!(relation(-6.0, 1.0, 5.0), None);
         assert_eq!(relation(-4.5, 1.0, 5.0), Some(Relation::After));
+        // Fresh off a lift: nothing behind the doors, not even "at".
+        assert_eq!(relation(-2.0, 0.0, 0.0), None);
+        assert_eq!(relation(-1.0, 3.0, 2.0), Some(Relation::At));
+        assert_eq!(relation(-3.0, 3.0, 2.0), None);
+        assert_eq!(relation(2.0, 0.0, 0.0), Some(Relation::At));
     }
 
     #[test]

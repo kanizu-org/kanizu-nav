@@ -145,7 +145,9 @@ fn fare_gate_edge_name_reaches_its_step() {
     let gate = guided.steps.iter().find(|s| s.maneuver == Maneuver::PassTicketGate).expect("gate step");
     let name = gate.name.as_ref().expect("gate name");
     assert_eq!((name.ja.as_str(), name.en.as_str()), ("中央改札", "Central Gate"));
-    assert!(guided.steps.iter().filter(|s| s.maneuver != Maneuver::PassTicketGate).all(|s| s.name.is_none()));
+    assert!(guided.steps.iter().filter(|s| !matches!(s.maneuver, Maneuver::PassTicketGate | Maneuver::Arrive)).all(|s| s.name.is_none()));
+    let arrive = guided.steps.last().filter(|s| s.maneuver == Maneuver::Arrive).expect("arrive step");
+    assert_eq!(arrive.name.as_ref().map(|n| n.en.as_str()), Some("your destination"), "an arrival names its destination");
 }
 
 #[test]
@@ -161,7 +163,14 @@ fn poi_frontage_salience_sign_code_entrances_and_name_flags() {
     shop["salience"] = json!(1.7);
     shop["signage_code"] = json!("S4");
     shop["entrances"] = json!([1, 2, 999_999, 5_000_000_000_u64]);
-    let mut kiosk = g.poi("poi-kiosk", json!({ "ja": "売店", "en": "Kiosk", "_machine": ["en"] }), "shop", LEVEL_1F, (15.0, 2.0), 2);
+    let mut kiosk = g.poi(
+        "poi-kiosk",
+        json!({ "ja": "売店", "zh-Hant": "小賣店", "en": "Kiosk", "ko": { "future": true }, "_machine": ["en"] }),
+        "shop",
+        LEVEL_1F,
+        (15.0, 2.0),
+        2,
+    );
     kiosk["salience"] = json!(-0.5);
     kiosk["signage_code"] = json!("");
     kiosk["frontage"] = json!([200.0, 95.0]);
@@ -184,6 +193,7 @@ fn poi_frontage_salience_sign_code_entrances_and_name_flags() {
     assert_eq!(kiosk.signage_code, None, "an empty code is no code");
     assert_eq!(kiosk.frontage_xy, None, "an out-of-range frontage is dropped");
     assert!(!kiosk.name_generic && kiosk.name_machine);
+    assert_eq!((kiosk.name.ja.as_str(), kiosk.name.en.as_str()), ("売店", "Kiosk"), "other locales are skipped, not misread");
 
     let unnamed = pois.get(pois.index_of("poi-unnamed").unwrap());
     assert!(unnamed.name_generic, "a fallback id is not a name anyone can read");
@@ -196,6 +206,8 @@ fn manifest_conventions_escalator_stand_side() {
         (json!({ "escalator_stand_side": "right", "future_hint": [1, 2] }), Some(EscalatorStandSide::Right)),
         (json!({ "escalator_stand_side": "none" }), None),
         (json!({}), None),
+        (json!(null), None),
+        (json!({ "escalator_stand_side": null }), None),
     ] {
         let mut fixture = demo_station(&DemoOptions::v1_1());
         fixture.manifest["conventions"] = raw;

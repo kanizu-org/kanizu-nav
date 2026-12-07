@@ -101,7 +101,7 @@ pub struct Step {
     /// Signed heading change entering this step; positive is left.
     pub turn_deg: Option<f32>,
     /// Authored name of the fare gate or connector this step uses
-    /// (`edges[].name`), for landmark phrasing. The step's `instruction`
+    /// (`edges[].name`), or the destination of an arrival, for landmark phrasing. The step's `instruction`
     /// already carries it for the step list.
     #[serde(skip)]
     pub name: Option<L10n>,
@@ -922,7 +922,7 @@ pub fn build(pkg: &LoadedPackage, route: &Route, labels: &Labels) -> GuidedRoute
         ic_only: false,
         gate_direction: None,
         turn_deg: None,
-        name: None,
+        name: Some(labels.destination.clone()),
     });
 
     let mut level_ids: Vec<String> = vec![b.level_id(origin_level)];
