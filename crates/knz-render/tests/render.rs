@@ -62,8 +62,11 @@ impl Bench {
         assert_eq!(self.renderer.format(), format);
     }
 
+    /// The stacked ("All floors") view at true scale, on the storey at `active_y`.
     fn scene(&self, mode: ViewMode, active_y: f32) -> Scene {
         let mut scene = Scene::new(self.assets.clone(), W, H);
+        scene.set_cutaway_mode(CutawayMode::Stack);
+        scene.set_explode(1.0);
         scene.set_mode(mode);
         scene.set_active_floor(self.assets.floor_at(active_y).expect("floor"));
         scene.frame_station();
@@ -135,9 +138,9 @@ fn hero_frame_is_lit_on_a_warm_grey_backdrop() {
     let total = (W * H) as usize;
     let model = count(&rgba, |p| !near(p, BACKDROP, 6));
     assert!(model > total / 6, "only {model} of {total} pixels show the model");
-    // Sunlit cream floors: bright, and warmer than they are blue.
-    let cream = count(&rgba, |p| p[0] > 235 && p[1] > 230 && p[2] > 200 && p[0] > p[2].saturating_add(8));
-    assert!(cream > total / 20, "{cream} cream pixels");
+    // The storeys below the active platform recede towards cool slate: bright, and bluer than they are warm.
+    let slate = count(&rgba, |p| p.iter().all(|c| *c > 185) && p[2] >= p[0]);
+    assert!(slate > total / 25, "{slate} receded slate pixels");
     // Track beds read as mid grey, and nothing is crushed to black: there are no cast shadows.
     assert!(count(&rgba, |p| p[0] < 200 && p[0] > 60 && p[0].abs_diff(p[2]) < 40) > 500);
     assert!(count(&rgba, |p| p.iter().all(|c| *c < 24)) < total / 500, "nothing is black");
@@ -213,17 +216,28 @@ fn a_presenter_without_a_surface_skips_frames_and_detaches_any_number_of_times()
 }
 
 #[test]
-fn props_take_one_draw_call_per_catalog_id() {
+fn props_take_one_draw_call_per_catalog_id_and_storey_recession() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
-    for (mode, y) in [(ViewMode::Oblique3d, 11.0), (ViewMode::Oblique3d, 0.0)] {
+    for (mode, y, single) in [(ViewMode::Oblique3d, 11.0, false), (ViewMode::Oblique3d, 0.0, false), (ViewMode::Oblique3d, 11.0, true)] {
         let mut scene = bench.scene(mode, y);
+        if single {
+            scene.set_cutaway_mode(CutawayMode::SingleFloor);
+        }
         let (_, with_props, frame) = bench.shoot(&mut scene);
-        let mut catalogs: Vec<_> = frame.props.iter().map(|p| p.catalog as usize).collect();
+        // A stack draws each catalog id once per run of storeys at one recession; a single floor once.
+        let mut catalogs: Vec<_> = frame.props.iter().map(|p| (p.catalog as usize, p.recede.to_bits())).collect();
         let draws = catalogs.len();
         catalogs.sort_unstable();
         catalogs.dedup();
-        assert_eq!(catalogs.len(), draws, "a catalog id was drawn twice");
-        assert!(draws >= 4, "{draws} prop batches");
+        assert_eq!(catalogs.len(), draws, "a catalog id was drawn twice at one recession");
+        let runs = frame.props.iter().map(|p| p.recede.to_bits()).collect::<std::collections::BTreeSet<_>>().len();
+        assert!(runs <= knz_scene::scene::STACK_WINDOW, "{runs} recession runs");
+        if single {
+            assert!(frame.props.iter().all(|p| p.recede == 0.0), "a single floor is not receded");
+        } else if y > 0.0 {
+            assert!(runs >= 3, "the storeys below the platform recede by rank: {runs} runs");
+        }
+        assert!(draws >= 2, "{draws} prop batches");
         // Massing and exactly one draw per batch.
         let massing = (frame.opaque.len() + frame.glass.len() + 2 * frame.ghost.len()) as u32;
         assert_eq!(with_props.draw_calls, massing + draws as u32);
@@ -360,6 +374,32 @@ fn cutaway_removes_upper_floors_and_xrays_the_route_below() {
 }
 
 #[test]
+fn a_single_floor_hints_the_route_on_other_storeys_in_one_faint_pass() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    let mut scene = bench.scene(ViewMode::Oblique3d, 6.0);
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    scene.frame_station();
+    let (bare, bare_stats, _) = bench.shoot(&mut scene);
+    scene.set_route(Some(testkit::plan_route(&bench.package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+    let (routed, routed_stats, frame) = bench.shoot(&mut scene);
+    let mesh = &frame.route.as_ref().expect("a route").mesh;
+    assert!(!mesh.off_floor().is_empty() && mesh.on_floor_end > 0, "2F walks the route and hints 1F and 3F");
+    assert_eq!(routed_stats.draw_calls, bare_stats.draw_calls + 3, "off-floor tint + x-ray + visible");
+    // The hint is a faint tint (26 %), never the bold ribbon.
+    let route = scene.theme().route.rgb8();
+    let faint = bare.chunks_exact(4).zip(routed.chunks_exact(4)).filter(|(a, b)| {
+        let delta = a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        (6..90).contains(&delta) && b[2] > b[0] && !near([b[0], b[1], b[2]], route, 30)
+    });
+    assert!(faint.count() > 300, "the stretches on other storeys show as a tint");
+    // Stacked, the same route has no off-floor part.
+    scene.set_cutaway_mode(CutawayMode::Stack);
+    let (_, stacked, frame) = bench.shoot(&mut scene);
+    assert!(frame.route.as_ref().unwrap().mesh.off_floor().is_empty());
+    assert!(stacked.draw_calls > 0);
+}
+
+#[test]
 fn route_pins_mark_only_the_ends_on_a_floor_in_view() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
     let theme = knz_scene::Theme::default();
@@ -401,7 +441,7 @@ fn ghost_mode_blends_one_translucent_layer() {
     let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
     let mut scene = bench.scene(ViewMode::Oblique3d, 0.0);
     let (cut, cut_stats, _) = bench.shoot(&mut scene);
-    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.set_cutaway_mode(CutawayMode::StackGhost);
     let (ghosted, ghost_stats, frame) = bench.shoot(&mut scene);
     assert!(!frame.ghost.is_empty());
     // Prepass + colour pass per ghost item.

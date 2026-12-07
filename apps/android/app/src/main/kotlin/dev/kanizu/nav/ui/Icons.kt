@@ -96,6 +96,36 @@ object SnIcons {
         }
     }
 
+    /** `chevron.up` / `chevron.down`: the compact floor rail's steppers. */
+    val chevronUp: ImageVector by lazy {
+        stroked("chevronUp", SEMIBOLD) {
+            moveTo(6f, 14.5f); lineTo(12f, 8.5f); lineTo(18f, 14.5f)
+        }
+    }
+    val chevronDown: ImageVector by lazy {
+        stroked("chevronDown", SEMIBOLD) {
+            moveTo(6f, 9.5f); lineTo(12f, 15.5f); lineTo(18f, 9.5f)
+        }
+    }
+
+    /** `square.grid.2x2`: every floor at once. */
+    val floorGrid: ImageVector by lazy {
+        stroked("floorGrid", MEDIUM) {
+            for ((x, y) in listOf(4.5f to 4.5f, 13.5f to 4.5f, 4.5f to 13.5f, 13.5f to 13.5f)) {
+                moveTo(x, y); lineTo(x + 6f, y); lineTo(x + 6f, y + 6f); lineTo(x, y + 6f); close()
+            }
+        }
+    }
+
+    /** `square.3.layers.3d`: Single floor / All floors in 3D. */
+    val layers: ImageVector by lazy {
+        stroked("layers", MEDIUM) {
+            moveTo(12f, 3.5f); lineTo(21f, 8f); lineTo(12f, 12.5f); lineTo(3f, 8f); close()
+            moveTo(3f, 12f); lineTo(12f, 16.5f); lineTo(21f, 12f)
+            moveTo(3f, 16f); lineTo(12f, 20.5f); lineTo(21f, 16f)
+        }
+    }
+
     /** `location.fill`: current location shortcut. */
     val location: ImageVector by lazy {
         ImageVector.Builder("location", 24.dp, 24.dp, 24f, 24f).apply {

@@ -30,6 +30,7 @@ import {
   SYNTHETIC_STORE_PROFILES,
 } from '../src/data/storePages.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
+import { effectiveExplode, explodeMax, floorGroups, offsetRange, offWindow, railEntries, railWindow, stackedLevels, stackStoreys } from '../src/state/floorRail.ts';
 import {
   DEMO_SPEED_MULTIPLIERS,
   demoWalkSpeedMps,
@@ -476,6 +477,58 @@ await check('10. zoom gesture keeps cameraSpanM synchronized so locate preserves
     Math.abs(located.span_m - Math.min(zoomedSpan, 80)) < 1e-3,
     `locate must preserve zoomed span ${Math.min(zoomedSpan, 80)}, got ${located.span_m}`,
   );
+  map.free();
+});
+
+await check('11. floor rail: compact window, steppers, gaps, stack bracket and spread clamp', () => {
+  // Seven storeys or fewer: every floor, no window.
+  assert.deepEqual(railWindow(7, 3), { start: 0, end: 7, compact: false });
+  // A 12-storey tower (top-down: 30F 29F 28F 7F 6F 5F 4F 3F 2F 1F B1 B2): five pills around the active floor.
+  const ords = [30, 29, 28, 7, 6, 5, 4, 3, 2, 1, -1, -2];
+  const floors = ords.map((o) => ({ levelId: `L${o}`, ordinal: o }));
+  assert.deepEqual(railWindow(12, 0), { start: 0, end: 5, compact: true });
+  assert.deepEqual(railWindow(12, 11), { start: 7, end: 12, compact: true });
+  const mid = railWindow(12, 4);
+  assert.deepEqual(mid, { start: 2, end: 7, compact: true });
+  const [lo, hi] = offsetRange(12, 4);
+  assert.deepEqual(railWindow(12, 4, lo), { start: 0, end: 5, compact: true });
+  assert.deepEqual(railWindow(12, 4, hi), { start: 7, end: 12, compact: true });
+  // 28F ⋯ 7F skips storeys: one divider, in a compact window only.
+  const entries = railEntries(floors, mid);
+  assert.deepEqual(entries.filter((e) => e.kind === 'gap'), [{ kind: 'gap', above: 2, below: 3 }]);
+  assert.equal(entries.filter((e) => e.kind === 'floor').length, 5);
+  assert.equal(railEntries(floors.slice(0, 7), railWindow(7, 0)).filter((e) => e.kind === 'gap').length, 0);
+  // Steppers carry the route and result counts past either end.
+  const past = offWindow(floors, mid, new Set(['L30', 'L-2']), new Map([['L29', 2], ['L1', 3], ['L-1', 1]]));
+  assert.deepEqual(past.above, { route: true, count: 2, floors: 2 });
+  assert.deepEqual(past.below, { route: true, count: 4, floors: 5 });
+  // "All floors" stacks the active storey and at most four below.
+  assert.deepEqual([...stackedLevels(floors, 'L5')].sort(), ['L1', 'L2', 'L3', 'L4', 'L5']);
+  assert.equal(stackStoreys(floors, 'L5'), 5);
+  assert.equal(stackStoreys(floors, 'L-2'), 1);
+  // Dynamic spread ceiling: 2.2× for one storey down to 1.15× for five; single floor never spreads.
+  assert.ok(Math.abs(explodeMax(1) - 2.2) < 1e-9 && Math.abs(explodeMax(5) - 1.15) < 1e-9 && Math.abs(explodeMax(9) - 1.15) < 1e-9);
+  assert.equal(effectiveExplode(2.0, 'single_floor', 2), 1);
+  assert.equal(effectiveExplode(2.0, 'stack', 5), 1.15);
+  assert.equal(effectiveExplode(1.4, 'stack', 2), 1.4);
+  assert.deepEqual(floorGroups(floors).map((g) => [g.key, g.floors.length]), [['above', 10], ['below', 2]]);
+});
+
+await check('12. map.set_cutaway_mode: single floor by default, stack keeps the requested spread', () => {
+  const map = webgpuGlue.KnzMap.withSession(pkg, session);
+  map.setViewport(780, 1688, 2, 64, 68, 180, 0);
+  const call = (method: string, payload: unknown) => JSON.parse(map.call(method, JSON.stringify(payload)));
+  call('map.set_mode', { mode: 'oblique_3d' });
+  const view = () => JSON.parse(map.describe()).view as { cutaway_mode: string; explode: number; explode_requested: number; explode_max: number };
+  assert.equal(view().cutaway_mode, 'single_floor');
+  call('map.set_explode', { factor: 2.0 });
+  call('map.set_cutaway_mode', { mode: 'stack' });
+  const v = view();
+  assert.equal(v.cutaway_mode, 'stack');
+  assert.ok(Math.abs(v.explode_requested - 2.0) < 1e-6, `requested ${v.explode_requested}`);
+  assert.ok(v.explode_max >= 1.15 - 1e-6 && v.explode_max <= 2.2 + 1e-6, `explode_max ${v.explode_max}`);
+  call('map.set_cutaway_mode', { mode: 'single_floor' });
+  assert.equal(view().cutaway_mode, 'single_floor');
   map.free();
 });
 

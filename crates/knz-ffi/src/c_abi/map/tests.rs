@@ -567,7 +567,23 @@ fn map_calls_drive_the_view_and_report_typed_errors() {
     // Storeys are stacked in 3D, so their name tags join the labels.
     assert!(labels.iter().chain(&host.frame(0.0).1).any(|l| l.flags & KNZ_LABEL_FLOOR_TAG != 0));
 
+    // 3D opens on the active storey alone, its spread request kept for "All floors".
+    assert_eq!(
+        (view["cutaway_mode"].as_str(), view["cutaway"].as_str(), view["explode_max"].as_f64()),
+        (Some("single_floor"), Some("single_floor"), Some(1.0))
+    );
+    assert!((view["explode_requested"].as_f64().unwrap() - 1.4).abs() < 1e-6, "{view}");
+    let stack = host.ok("map.set_cutaway_mode", json!({ "mode": "stack" }));
+    assert_eq!((stack["cutaway_mode"].as_str(), stack["cutaway"].as_str()), (Some("stack"), Some("cutaway")));
+    assert!(stack["explode_max"].as_f64().unwrap() > 1.15 && stack["explode_max"].as_f64().unwrap() <= 2.2 + 1e-6, "{stack}");
+    assert_eq!(host.ok("map.set_cutaway_mode", json!({ "mode": "single_floor" }))["cutaway_mode"], "single_floor");
+    assert_eq!(host.ok("map.set_cutaway_mode", json!({ "mode": "cutaway" }))["cutaway_mode"], "stack", "\"cutaway\" is \"stack\"");
+    assert_eq!(host.ok("map.set_cutaway_mode", json!({ "mode": "stack_ghost" }))["cutaway"], "ghost");
+    assert_eq!(host.err("map.set_cutaway_mode", json!({ "mode": "exploded" })), "invalid_request");
     assert_eq!(host.ok("map.set_cutaway", json!({ "mode": "ghost" }))["cutaway"], "ghost");
+    let spread = host.ok("map.set_explode", json!({ "factor": 3.5 }));
+    assert_eq!(spread["explode_requested"].as_f64(), Some(3.5), "the request is kept as given: {spread}");
+    assert!(spread["explode_max"].as_f64().unwrap() < 3.5, "and clamped by what the stack allows: {spread}");
     assert_eq!(host.ok("map.set_explode", json!({ "factor": 2.5 }))["explode"].as_f64().map(|v| v >= 1.0), Some(true));
     assert_eq!(host.ok("map.frame_route", Value::Null)["framed"], false, "there is no route to frame");
 
@@ -1669,6 +1685,9 @@ fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
     host.settle();
     let to_cafe = json!({ "from": { "poi_id": "poi-entrance-sw" }, "to": { "poi_id": "poi-cafe" }, "profile": "shortest", "now_unix_ms": NOW_MS });
     assert_eq!(host.session("route.plan", to_cafe)["outcome"], "route");
+    // The screenshot predates single-floor focus: the stack at true scale.
+    host.ok("map.set_cutaway_mode", json!({ "mode": "stack" }));
+    host.ok("map.set_explode", json!({ "factor": 1.0 }));
     host.ok("map.set_mode", json!({ "mode": "oblique_3d" }));
     host.ok("map.frame_route", Value::Null);
     let (frame, labels) = host.settle();

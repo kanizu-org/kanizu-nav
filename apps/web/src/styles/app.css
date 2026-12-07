@@ -861,6 +861,99 @@ button {
   box-shadow: 0 0 0 1.5px var(--sn-color-surface);
 }
 
+/* Compact rail (more than seven storeys): five whole pills, steppers that say what lies past
+   either end, a ⋯ divider where the window skips storeys, and a grid of every floor. */
+.sn-rail--compact { overflow: visible; max-height: none; align-items: center; }
+.sn-rail__step {
+  position: relative;
+  flex: none;
+  width: 48px;
+  height: 32px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--sn-color-ink-2);
+  transition: transform var(--sn-dur-press) var(--sn-ease-out), opacity var(--sn-dur-fast) ease;
+}
+.sn-rail__step:active:not(:disabled) { transform: scale(0.92); }
+.sn-rail__step:disabled { opacity: 0.32; }
+/* route past this end: the same blue bar the floors carry */
+.sn-rail__step-route {
+  position: absolute;
+  right: 3px;
+  top: 26%;
+  bottom: 26%;
+  width: 3.5px;
+  border-radius: 2px;
+  background: var(--sn-color-route);
+}
+.sn-rail__gap {
+  flex: none;
+  height: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--sn-color-ink-3, var(--sn-color-ink-2));
+}
+/* "All floors" stacks these: a bracket down the rail's left edge */
+.sn-rail__cell[data-stacked='true']::before {
+  content: '';
+  position: absolute;
+  left: 1px;
+  top: 0;
+  bottom: 0;
+  width: 2.5px;
+  background: var(--sn-color-ink-2);
+  opacity: 0.55;
+}
+.sn-rail__cell[data-stacked='true']:not(:has(+ [data-stacked='true']))::before { bottom: 18%; border-bottom-left-radius: 2px; }
+.sn-rail__cell:not([data-stacked='true']) + .sn-rail__cell[data-stacked='true']::before { top: 18%; }
+.sn-rail__all {
+  flex: none;
+  width: 48px;
+  height: 36px;
+  margin-top: 2px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--sn-color-ink-2);
+}
+.sn-rail__all[aria-expanded='true'] { background: var(--sn-color-fill); color: var(--sn-color-ink); }
+.sn-floorgrid {
+  position: absolute;
+  right: calc(100% + 10px);
+  top: 0;
+  width: min(272px, calc(100vw - 96px));
+  max-height: min(440px, calc(100dvh - 160px));
+  overflow: auto;
+  padding: 12px;
+  border-radius: var(--sn-radius-md, 16px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--sn-shadow-float);
+  transition: opacity var(--sn-dur-base) var(--sn-ease-out), transform var(--sn-dur-base) var(--sn-ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateX(6px);
+  }
+}
+.sn-floorgrid__title { margin: 0 0 6px; font-size: 0.6875rem; font-weight: 700; color: var(--sn-color-ink-2); }
+.sn-floorgrid__cells { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.sn-floorgrid__cell {
+  position: relative;
+  height: 44px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--sn-color-ink);
+  background: var(--sn-color-fill);
+}
+.sn-floorgrid__cell[aria-current='true'] { background: var(--sn-color-ink); color: var(--sn-color-on-accent); }
+.sn-floorgrid__cell[data-stacked='true'] { box-shadow: inset 2.5px 0 0 var(--sn-color-ink-2); }
+.sn-floorgrid__cell[aria-current='true'] .sn-rail__route { background: var(--sn-color-surface); }
+
 /* ═══════════════════════════ map controls ════════════════════════════ */
 
 /* phone: the controls ride on the sheet */
@@ -957,6 +1050,32 @@ button {
   }
 }
 
+/* Floor display: one tap between the active storey alone and "All floors"; the spread only
+   means something for the stack, so it shows there, with the clamp a tall stack imposes. */
+.sn-viewctl__pop:has(.sn-layers) { gap: 12px; }
+.sn-layers {
+  display: inline-grid;
+  grid-auto-flow: column;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 11px;
+  background: var(--sn-color-fill);
+}
+.sn-layers__opt {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  white-space: nowrap;
+  color: var(--sn-color-ink-2);
+  transition: background var(--sn-dur-fast) ease, color var(--sn-dur-fast) ease;
+}
+.sn-layers__opt[aria-checked='true'] { background: var(--sn-color-surface); color: var(--sn-color-ink); box-shadow: var(--sn-shadow-thumb); }
+.sn-layers__spread { display: flex; flex-direction: column; align-items: flex-start; }
+.sn-layers__hint { margin-top: -6px; font-size: 0.6875rem; color: var(--sn-color-ink-2); white-space: nowrap; }
+.sn-viewctl[data-vertical='true'] .sn-viewctl__pop:has(.sn-layers__hint) { height: auto; min-height: 46px; padding-block: 6px; }
+
 .sn-slider { display: flex; align-items: center; width: 112px; height: 42px; touch-action: none; user-select: none; }
 .sn-slider__track { position: relative; width: 100%; height: 5px; border-radius: 3px; background: var(--sn-color-fill-press); }
 .sn-slider__indicator { border-radius: 3px; background: var(--sn-color-brand); }
@@ -1026,6 +1145,8 @@ button {
 }
 .sn-cluster > * + .sn-rail--embedded { margin-top: 5px; }
 .sn-rail--embedded .sn-rail__cell { width: 44px; height: 36px; border-radius: 12px; }
+.sn-rail--embedded .sn-rail__step,
+.sn-rail--embedded .sn-rail__all { width: 44px; height: 28px; }
 /* the count rides the cell's corner, clear of the floor name */
 .sn-rail--embedded .sn-rail__count { top: -4px; right: -4px; min-width: 15px; height: 15px; padding: 0 3px; }
 .sn-viewctl[data-vertical='true'] {

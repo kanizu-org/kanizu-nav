@@ -42,6 +42,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.kanizu.nav.StationViewModel
+import dev.kanizu.nav.state.FloorRailModel
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.map.MapOverlay
@@ -222,8 +223,19 @@ fun StaNaviApp(vm: StationViewModel) {
                     }
                     if (info != null && phase !is Phase.Search) {
                         val in3d = frame?.viewMode == MapFrame.VIEW_OBLIQUE_3D
+                        val rail = remember(info) { FloorRailModel.railFloors(info) }
+                        val floorOfLevel = remember(info) { info.levels.mapNotNull { l -> l.floor?.let { l.levelId to it } }.toMap() }
+                        // A category's results, per storey: badged on the rail and on the steppers past it.
+                        val counts = (phase as? Phase.Results)?.takeIf { it.categoryId != null }?.results
+                            ?.mapNotNull { floorOfLevel[it.levelId] }?.groupingBy { it }?.eachCount().orEmpty()
                         MapControls(
                             floors = info.floors,
+                            rail = rail,
+                            counts = counts,
+                            cutawayMode = state.cutawayMode,
+                            explode = state.explode,
+                            onCutawayMode = { controller?.setCutawayMode(it) },
+                            onExplode = { controller?.setExplode(it) },
                             activeFloor = frame?.activeFloor ?: 0,
                             routeFloors = routeFloors,
                             // A route paged floor by floor in the plan: the rail offers only its storeys.

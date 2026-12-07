@@ -775,7 +775,7 @@ fn bench(label: &str, source: &Source, config: &Config, gpu: &Gpu, gles: Option<
     // CPU picking: a grid of rays over the settled 3D view, the middle storey
     // active so the floors above it are cut away and must not be hit.
     let middle = assets.floors.len() / 2;
-    scene.set_cutaway_mode(CutawayMode::Cutaway);
+    scene.set_cutaway_mode(CutawayMode::Stack);
     scene.set_active_floor(middle);
     scene.frame_station();
     scene.settle();

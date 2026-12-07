@@ -88,6 +88,7 @@ fn storeys(pkg: &LoadedPackage) -> Vec<FloorAsset> {
             context: Vec::new(),
             features: FeatureTable::default(),
             bounds: Aabb::EMPTY,
+            slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
         })
         .collect()

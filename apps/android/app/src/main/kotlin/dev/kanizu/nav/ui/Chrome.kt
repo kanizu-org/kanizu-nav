@@ -1,6 +1,30 @@
 package dev.kanizu.nav.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.stateDescription
+import dev.kanizu.nav.state.CutawayMode
+import dev.kanizu.nav.state.FloorGroupKey
+import dev.kanizu.nav.state.FloorRailModel
+import dev.kanizu.nav.state.OffWindow
+import dev.kanizu.nav.state.RailEntry
+import dev.kanizu.nav.state.RailFloor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -112,10 +136,12 @@ private fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Mo
     }
 }
 
-/** Floor rail, 2D/3D, and re-centre, floating at the trailing edge. */
+/** Floor rail, 2D/3D, Single floor / All floors, and re-centre, floating at the trailing edge. */
 @Composable
 fun MapControls(
     floors: List<FloorGroup>,
+    /** Every storey top-down with its ordinal ([FloorRailModel.railFloors]). */
+    rail: List<RailFloor>,
     activeFloor: Int,
     routeFloors: Set<Int>,
     /** Only these storeys on the rail (a route paged floor by floor), or null for every storey. */
@@ -129,9 +155,17 @@ fun MapControls(
     /** Each control's bounds in the window as it moves, `[left, top, right, bottom]` in pixels, by name, and null once it is gone. */
     onObstacle: (String, FloatArray?) -> Unit,
     modifier: Modifier = Modifier,
+    /** Search results per floor index, badged on the rail and its steppers. */
+    counts: Map<Int, Int> = emptyMap(),
+    cutawayMode: CutawayMode = CutawayMode.SingleFloor,
+    explode: Float = FloorRailModel.DEFAULT_EXPLODE,
+    onCutawayMode: (CutawayMode) -> Unit = {},
+    onExplode: (Float) -> Unit = {},
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(SnSpace.s2), horizontalAlignment = Alignment.End) {
-        FloorRail(floors, activeFloor, routeFloors, railFloors, lang, onFloor, Modifier.obstacle("rail", onObstacle))
+        val shown = if (railFloors == null) rail else rail.filter { it.index in railFloors }
+        val stacked = if (is3D && cutawayMode == CutawayMode.Stack) FloorRailModel.stackedFloors(rail, activeFloor) else emptySet()
+        FloorRail(floors, shown, activeFloor, routeFloors, counts, stacked, lang, onFloor, Modifier.obstacle("rail", onObstacle))
         val control = RoundedCornerShape(SnRadius.md)
         val modeLabel = (if (is3D) Str.view2d else Str.view3d).get(lang)
         Box(
@@ -147,8 +181,79 @@ fun MapControls(
             // The button keeps its size at a large font scale; the label shrinks to fit it.
             Text(if (is3D) "2D" else "3D", style = SnText.sign, color = SnColor.ink, maxLines = 1, autoSize = signAutoSize)
         }
+        if (is3D) {
+            LayersControl(rail, activeFloor, cutawayMode, explode, lang, onCutawayMode, onExplode, Modifier.obstacle("layers", onObstacle))
+        }
         if (showRecenter) {
             SnIconButton(SnIcons.headingUp, Str.recenter.get(lang), Modifier.obstacle("recenter", onObstacle).material(control), onRecenter)
+        }
+    }
+}
+
+/**
+ * Single floor / All floors in one tap (`map.set_cutaway_mode`). The spread only means something
+ * for the stack, so its slider shows there, with the clamp a tall stack puts on it.
+ */
+@Composable
+private fun LayersControl(
+    rail: List<RailFloor>,
+    activeFloor: Int,
+    mode: CutawayMode,
+    explode: Float,
+    lang: Lang,
+    onMode: (CutawayMode) -> Unit,
+    onExplode: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val stack = mode == CutawayMode.Stack
+    val storeys = FloorRailModel.stackStoreys(rail, activeFloor)
+    val limit = FloorRailModel.explodeMax(storeys)
+    val drawn = FloorRailModel.effectiveExplode(explode, mode, storeys)
+    val label = "${Str.floorLayers.get(lang)}: ${(if (stack) Str.allFloors else Str.singleFloor).get(lang)}"
+    Column(modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+        Row(
+            Modifier
+                .testTag("layers-toggle")
+                .defaultMinSize(minWidth = SnSpace.hit + SnSpace.s1, minHeight = SnSpace.hit + SnSpace.s1)
+                .material(RoundedCornerShape(SnRadius.md))
+                .clickable(role = Role.Switch) { onMode(if (stack) CutawayMode.SingleFloor else CutawayMode.Stack) }
+                .semantics {
+                    contentDescription = label
+                    stateDescription = if (stack) "${"%.1f".format(drawn)}×" else Str.singleFloor.get(lang)
+                }
+                .padding(horizontal = SnSpace.s2),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s1),
+        ) {
+            SnIcon(SnIcons.layers, SnColor.ink, size = 18.sp)
+            Text(if (stack) Str.allFloors.get(lang) else "1F", style = SnText.micro, color = SnColor.ink, maxLines = 1)
+        }
+        if (stack) {
+            Column(
+                Modifier
+                    .testTag("layers-spread")
+                    .width(176.dp)
+                    .material(RoundedCornerShape(SnRadius.md))
+                    .padding(horizontal = SnSpace.s3, vertical = SnSpace.s1),
+            ) {
+                Text("${Str.explode.get(lang)}  ${"%.1f".format(drawn)}×", style = SnText.caption, color = SnColor.ink2)
+                Slider(
+                    value = explode.coerceIn(1f, FloorRailModel.EXPLODE_MAX_SHORT),
+                    onValueChange = onExplode,
+                    valueRange = 1f..FloorRailModel.EXPLODE_MAX_SHORT,
+                    modifier = Modifier.height(32.dp).semantics { contentDescription = Str.explode.get(lang) },
+                    colors = SliderDefaults.colors(thumbColor = SnColor.surface, activeTrackColor = SnColor.brand, inactiveTrackColor = SnColor.fillPress),
+                )
+                if (explode > limit + 0.01f) {
+                    val k = "%.2f".format(limit).trimEnd('0').trimEnd('.')
+                    Text(
+                        Str.explodeLimited(storeys, k).get(lang),
+                        style = SnText.caption,
+                        color = SnColor.ink2,
+                        modifier = Modifier.testTag("layers-hint").semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
         }
     }
 }
@@ -163,43 +268,227 @@ private fun Modifier.obstacle(name: String, report: (String, FloatArray?) -> Uni
 private val signAutoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = SnText.sign.fontSize, stepSize = 0.5.sp)
 
 /**
- * Floor switcher (`FloorRail.tsx`): every storey (or only [only]) always visible, top storey first;
- * the one in view is an ink tag; storeys the route touches carry a route-blue bar.
+ * Floor switcher (`FloorRail.tsx`): top storey first; the one in view is an ink tag; storeys the
+ * route touches carry a route-blue bar. Up to seven storeys it shows them all. A taller station
+ * gets the compact rail: five whole pills around the active floor, steppers that carry what lies
+ * past either end, a `⋯` divider where the window skips storeys, a bracket over the storeys
+ * "All floors" stacks, and a button to every floor in a grouped sheet ([FloorRailModel]).
  */
 @Composable
-private fun FloorRail(floors: List<FloorGroup>, activeFloor: Int, routeFloors: Set<Int>, only: Set<Int>?, lang: Lang, onFloor: (Int) -> Unit, modifier: Modifier = Modifier) {
-    val order = floors.indices.filter { only == null || it in only }.sortedByDescending { floors[it].zM }
+fun FloorRail(
+    floors: List<FloorGroup>,
+    rail: List<RailFloor>,
+    activeFloor: Int,
+    routeFloors: Set<Int>,
+    counts: Map<Int, Int>,
+    stacked: Set<Int>,
+    lang: Lang,
+    onFloor: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activePosition = rail.indexOfFirst { it.index == activeFloor }.coerceAtLeast(0)
+    var offset by remember { mutableIntStateOf(0) }
+    var gridOpen by remember { mutableStateOf(false) }
+    // A new active floor centres the window on it again.
+    LaunchedEffect(activeFloor, rail.size) { offset = 0 }
+    val window = FloorRailModel.railWindow(rail.size, activePosition, offset)
+    val range = FloorRailModel.offsetRange(rail.size, activePosition)
     Column(
         modifier
+            .testTag("floor-rail")
             .material(RoundedCornerShape(SnRadius.rail))
             .padding(SnSpace.s1)
             .semantics { contentDescription = Str.floors.get(lang) }
             .selectableGroup(),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        for (index in order) {
-            val active = index == activeFloor
-            val onRoute = index in routeFloors
-            val name = floors[index].shortName
-            val label = listOfNotNull("${Str.floor.get(lang)} $name", Str.onRoute.get(lang).takeIf { onRoute }).joinToString(", ")
+        val (above, below) = FloorRailModel.offWindow(rail, window, routeFloors, counts)
+        if (window.compact) {
+            RailStepper(up = true, above, enabled = offset > range.first, lang) { offset = (offset - 1).coerceIn(range) }
+        }
+        for (entry in FloorRailModel.railEntries(rail, window)) {
+            when (entry) {
+                is RailEntry.Gap -> Box(
+                    Modifier
+                        .size(width = 48.dp, height = 14.dp)
+                        .semantics { contentDescription = Str.floorsGap(floors[rail[entry.above].index].shortName, floors[rail[entry.below].index].shortName).get(lang) },
+                    contentAlignment = Alignment.Center,
+                ) { Text("⋯", style = SnText.micro, color = SnColor.ink3) }
+                is RailEntry.Floor -> {
+                    val index = rail[entry.position].index
+                    RailCell(floors[index].shortName, index == activeFloor, index in routeFloors, counts[index] ?: 0, window.compact && index in stacked, lang) { onFloor(index) }
+                }
+            }
+        }
+        if (window.compact) {
+            RailStepper(up = false, below, enabled = offset < range.last, lang) { offset = (offset + 1).coerceIn(range) }
             Box(
                 Modifier
-                    .size(width = 48.dp, height = SnSpace.hit)
-                    .clip(RoundedCornerShape(SnRadius.md))
-                    .selectable(selected = active, role = Role.Tab) { onFloor(index) }
-                    .background(if (active) SnColor.ink else Color.Transparent)
-                    .semantics { contentDescription = label },
+                    .testTag("rail-all-floors")
+                    .size(width = 48.dp, height = 36.dp)
+                    .clip(RoundedCornerShape(SnRadius.sm))
+                    .clickable(role = Role.Button) { gridOpen = true }
+                    .semantics { contentDescription = Str.allFloorsOpen.get(lang) },
                 contentAlignment = Alignment.Center,
-            ) {
-                Text(name, style = SnText.sign, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 8.dp))
-                if (onRoute) {
-                    Box(
-                        Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(end = 3.dp)
-                            .size(width = 3.dp, height = 18.dp)
-                            .clip(CircleShape)
-                            .background(if (active) SnColor.surface else SnColor.route),
-                    )
+            ) { SnIcon(SnIcons.floorGrid, SnColor.ink2, size = 16.sp) }
+        }
+    }
+    if (gridOpen) {
+        AllFloorsSheet(floors, rail, activeFloor, routeFloors, counts, stacked, lang, onDismiss = { gridOpen = false }) {
+            onFloor(it)
+            gridOpen = false
+        }
+    }
+}
+
+@Composable
+private fun RailCell(name: String, active: Boolean, onRoute: Boolean, count: Int, stacked: Boolean, lang: Lang, onClick: () -> Unit) {
+    val label = listOfNotNull(
+        "${Str.floor.get(lang)} $name",
+        Str.onRoute.get(lang).takeIf { onRoute },
+        Str.stackedFloors.get(lang).takeIf { stacked },
+        count.takeIf { it > 0 }?.toString(),
+    ).joinToString(", ")
+    Box(
+        Modifier
+            .testTag("rail-floor-$name")
+            .size(width = 48.dp, height = SnSpace.hit)
+            .clip(RoundedCornerShape(SnRadius.md))
+            .selectable(selected = active, role = Role.Tab, onClick = onClick)
+            .background(if (active) SnColor.ink else Color.Transparent)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (stacked) {
+            // "All floors" stacks this storey: a bracket down the rail's leading edge.
+            Box(Modifier.align(Alignment.CenterStart).padding(start = 1.dp).size(width = 2.5.dp, height = SnSpace.hit).background(SnColor.ink2.copy(alpha = 0.55f)))
+        }
+        Text(name, style = SnText.sign, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 8.dp))
+        if (onRoute) RouteBar(active, Modifier.align(Alignment.CenterEnd))
+        if (count > 0) CountBadge(count, Modifier.align(Alignment.TopEnd))
+    }
+}
+
+@Composable
+private fun RouteBar(onInk: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .padding(end = 3.dp)
+            .size(width = 3.dp, height = 18.dp)
+            .clip(CircleShape)
+            .background(if (onInk) SnColor.surface else SnColor.route),
+    )
+}
+
+@Composable
+private fun CountBadge(count: Int, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .defaultMinSize(minWidth = 16.dp, minHeight = 16.dp)
+            .clip(CircleShape)
+            .background(SnColor.dest)
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(count.toString(), style = SnText.micro.copy(fontSize = 10.sp, lineHeight = 12.sp), color = SnColor.onAccent) }
+}
+
+/** A compact-rail stepper: moves the window one floor and says what lies past this end. */
+@Composable
+private fun RailStepper(up: Boolean, past: OffWindow, enabled: Boolean, lang: Lang, onClick: () -> Unit) {
+    val label = listOfNotNull(
+        "${(if (up) Str.floorsAbove else Str.floorsBelow).get(lang)} (${past.floors})",
+        Str.onRoute.get(lang).takeIf { past.route },
+        past.count.takeIf { it > 0 }?.toString(),
+    ).joinToString(", ")
+    Box(
+        Modifier
+            .testTag(if (up) "rail-step-up" else "rail-step-down")
+            .size(width = 48.dp, height = 32.dp)
+            .clip(RoundedCornerShape(SnRadius.sm))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        SnIcon(if (up) SnIcons.chevronUp else SnIcons.chevronDown, if (enabled) SnColor.ink2 else SnColor.ink4, size = 16.sp)
+        if (past.route) RouteBar(false, Modifier.align(Alignment.CenterEnd).testTag(if (up) "rail-step-up-route" else "rail-step-down-route"))
+        if (past.count > 0) CountBadge(past.count, Modifier.align(Alignment.TopEnd))
+    }
+}
+
+/** Every floor of a tall station in one grouped grid, one tap from the compact rail. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AllFloorsSheet(
+    floors: List<FloorGroup>,
+    rail: List<RailFloor>,
+    activeFloor: Int,
+    routeFloors: Set<Int>,
+    counts: Map<Int, Int>,
+    stacked: Set<Int>,
+    lang: Lang,
+    onDismiss: () -> Unit,
+    onPick: (Int) -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        shape = RoundedCornerShape(topStart = SnRadius.sheet, topEnd = SnRadius.sheet),
+        containerColor = SnColor.paper,
+        contentColor = SnColor.ink,
+        tonalElevation = 0.dp,
+        scrimColor = SnColor.dim,
+        dragHandle = { GrabberBar(Modifier.padding(top = SnSheet.grabberTop, bottom = SnSheet.grabberTop)) },
+    ) {
+        Column(
+            Modifier
+                .testTag("all-floors-sheet")
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = SnSpace.gutter)
+                .padding(bottom = SnSpace.s6),
+            verticalArrangement = Arrangement.spacedBy(SnSpace.s3),
+        ) {
+            Text(Str.allFloorsOpen.get(lang), style = SnText.headline, color = SnColor.ink, modifier = Modifier.semantics { heading() })
+            for ((key, group) in FloorRailModel.floorGroups(rail)) {
+                val title = when (key) {
+                    FloorGroupKey.Above -> Str.floorsGroupAbove
+                    FloorGroupKey.Ground -> Str.floorsGroupGround
+                    FloorGroupKey.Below -> Str.floorsGroupBelow
+                }.get(lang)
+                Text(title, style = SnText.caption, color = SnColor.ink2, modifier = Modifier.semantics { heading() })
+                for (row in group.chunked(4)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
+                        for (floor in row) {
+                            val index = floor.index
+                            val active = index == activeFloor
+                            val name = floors[index].shortName
+                            val count = counts[index] ?: 0
+                            Box(
+                                Modifier
+                                    .testTag("grid-floor-$name")
+                                    .weight(1f)
+                                    .height(SnSpace.hit)
+                                    .clip(RoundedCornerShape(SnRadius.sm))
+                                    .background(if (active) SnColor.ink else SnColor.fill)
+                                    .selectable(selected = active, role = Role.Tab) { onPick(index) }
+                                    .semantics {
+                                        contentDescription = listOfNotNull(
+                                            "${Str.floor.get(lang)} $name",
+                                            Str.onRoute.get(lang).takeIf { index in routeFloors },
+                                            Str.stackedFloors.get(lang).takeIf { index in stacked },
+                                            count.takeIf { it > 0 }?.toString(),
+                                        ).joinToString(", ")
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(name, style = SnText.sign, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1, autoSize = signAutoSize)
+                                if (index in routeFloors) RouteBar(active, Modifier.align(Alignment.CenterEnd))
+                                if (count > 0) CountBadge(count, Modifier.align(Alignment.TopEnd))
+                            }
+                        }
+                        // Keep a short last row on the grid's columns.
+                        repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
                 }
             }
         }

@@ -218,6 +218,10 @@ struct UiState: Equatable {
     var toast: Toast?
     /// The markers the shell draws over the map, as last handed to `map.set_markers`.
     var markers: [MapMarker] = []
+    /// What 3D shows around the active storey: the storey alone (the default) or "All floors".
+    var cutawayMode: CutawayMode = .singleFloor
+    /// The spread "All floors" was asked for; the map draws it within `FloorRailModel.explodeMax`.
+    var explode = FloorRailModel.defaultExplode
 
     var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
 }
@@ -291,7 +295,12 @@ final class StationController {
         next.preferIndoor = state.preferIndoor
         next.autoWalk = state.autoWalk
         next.walkSpeed = state.walkSpeed
+        next.cutawayMode = state.cutawayMode
+        next.explode = state.explode
         state = next
+        // A new map opens on a single floor at the default spread: carry the user's choice over.
+        if next.cutawayMode != .singleFloor { mapCall("map.set_cutaway_mode", ["mode": next.cutawayMode.rawValue]) }
+        if next.explode != FloorRailModel.defaultExplode { mapCall("map.set_explode", ["factor": next.explode]) }
         threeD = false
         sentMarkers = []
         sentResultSet = []
@@ -1044,6 +1053,20 @@ final class StationController {
 
     /// The 2D / 3D button. A route preview keeps its whole-trip overview in 3D; its plan starts on the
     /// first leg and pages from storey to storey.
+    /// Single floor / All floors in 3D (`map.set_cutaway_mode`); the spread request is kept across both.
+    func setCutawayMode(_ mode: CutawayMode) {
+        guard mode != state.cutawayMode else { return }
+        state.cutawayMode = mode
+        mapCall("map.set_cutaway_mode", ["mode": mode.rawValue])
+    }
+
+    /// The "All floors" spread the user asked for; the map clamps what it draws to the stack's height.
+    func setExplode(_ factor: Double) {
+        let k = min(max(factor, 1), FloorRailModel.explodeMaxShort)
+        state.explode = k
+        mapCall("map.set_explode", ["factor": k])
+    }
+
     func setMapMode(threeD: Bool) {
         setMode(threeD: threeD)
         if var preview = state.phase.preview, preview.selected?.isRoute == true, !preview.floors.isEmpty {

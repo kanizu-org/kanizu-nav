@@ -49,6 +49,7 @@ export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') 
 }
 import { WALK_SPEED_MPS, type L10n, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
+import type { CutawayMode } from '../state/floorRail.ts';
 import {
   adaptRustRoute,
   adaptSearchHits,
@@ -454,6 +455,7 @@ class KnzWebRuntime {
       signal?: AbortSignal;
       initialViewMode?: ViewMode;
       initialExplode?: number;
+      initialCutawayMode?: CutawayMode;
       positionAvailable?: boolean;
       deferMount?: boolean;
     },
@@ -587,6 +589,9 @@ class KnzWebRuntime {
       if (opts.initialViewMode === '3d') {
         this.viewMode = '3d';
         result.map.call('map.set_mode', JSON.stringify({ mode: 'oblique_3d' }));
+        if (opts.initialCutawayMode != null) {
+          result.map.call('map.set_cutaway_mode', JSON.stringify({ mode: opts.initialCutawayMode }));
+        }
         if (opts.initialExplode != null) {
           result.map.call('map.set_explode', JSON.stringify({ factor: opts.initialExplode }));
         }
@@ -924,6 +929,11 @@ class KnzWebRuntime {
 
   public setExplode(factor: number): void {
     this.mapCall('map.set_explode', { factor: Math.max(1, Math.min(4, factor)) });
+  }
+
+  /** 3D shows the active storey alone (`single_floor`) or "All floors" (`stack`). */
+  public setCutawayMode(mode: CutawayMode): void {
+    this.mapCall('map.set_cutaway_mode', { mode });
   }
 
   public focusPoi(poiId: string, select = true): boolean {

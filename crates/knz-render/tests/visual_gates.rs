@@ -11,9 +11,14 @@
 //! 2. **Contrast as rendered** (GPU): the same numbers read back from a
 //!    rendered three-quarter frame, by finding the pixels each floor fill and
 //!    the route core turned into. The model and the frame must agree.
-//! 3. **Golden frames** (GPU): `{light, dark} × {2D plan, 3D oblique}` of the
-//!    synthetic station against PNGs under `tests/golden/`, compared in
-//!    CIEDE2000.
+//! 3. **Golden frames** (GPU): `{light, dark} × {2D plan, 3D oblique stack,
+//!    3D single floor}` of the synthetic station against PNGs under
+//!    `tests/golden/`, compared in CIEDE2000.
+//! 4. **Stack recession** (no GPU, then GPU): the storeys below the active
+//!    one, receded by rank through [`knz_scene::recede`] exactly as
+//!    `mesh.wgsl` draws them, keep the route at `≥ 4.5:1`, leave the active
+//!    storey `≥ 1.35×` the wall/floor relief of the one below it, and drain
+//!    railway context to `≤ 0.5×` its chroma; the rendered stack agrees.
 //!
 //! Strict mode ([`STRICT`]) is enabled as of `PR-V1`: up-facing exposure is
 //! normalised so the wall (`Palette::wall`) keeps its `≥ 0.08` luminance lead
@@ -34,9 +39,11 @@ use std::sync::Arc;
 
 use knz_render::{png, render_to_rgba, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
 use knz_scene::palette::{srgb_to_linear, PlanPalette, Srgb};
+use knz_scene::recede::{recede_up_face, VEIL_DARK, VEIL_LIGHT};
+use knz_scene::scene::{recession, RECEDE_MAX};
 use knz_scene::testkit::{self, nodes, StationOptions};
 use knz_scene::theme::dark_remap;
-use knz_scene::{Palette, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
+use knz_scene::{CutawayMode, Palette, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
 
 /// Strict visual gates (enabled in `PR-V1`): the wall (`Palette::wall`) ≥ 0.08
 /// luminance over every floor fill after shading, route core ≥ 3.0:1 on every
@@ -47,6 +54,12 @@ const WALL_GAP_MIN: f32 = 0.08;
 const ROUTE_CONTRAST_MIN: f32 = 3.0;
 const ROUTE_RIM_CONTRAST_MIN: f32 = 5.4;
 const DARK_ROUTE_CONTRAST_MIN: f32 = 4.5;
+/// The route on any receded storey (rim in light, core in dark).
+const RECEDED_ROUTE_CONTRAST_MIN: f32 = 4.5;
+/// The active storey's wall/floor relief over the storey one rank below it.
+const ACTIVE_DOMINANCE_MIN: f32 = 1.35;
+/// Railway context past `r = 0.5` keeps at most this share of its chroma.
+const RAIL_CHROMA_MAX: f64 = 0.5;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -186,15 +199,20 @@ fn up_light(theme: &Theme) -> [f32; 3] {
 /// colour quantised to linear 8-bit (as `Srgb::vertex` bakes it), optionally
 /// dark-remapped, lit, clamped and encoded.
 fn shaded_up(albedo: Srgb, theme: &Theme, is_paper: bool) -> [u8; 3] {
+    receded_up(albedo, theme, is_paper, 0.0, false)
+}
+
+/// [`shaded_up`] on a storey receded by `r` (`rail` for railway context).
+fn receded_up(albedo: Srgb, theme: &Theme, is_paper: bool, r: f32, rail: bool) -> [u8; 3] {
     let light = up_light(theme);
     let v = albedo.vertex();
     let mut lin = [0, 1, 2].map(|i| f32::from(v[i]) / 255.0);
+    let scheme = theme.dark_remap.clamp(0.0, 1.0);
     if theme.dark_remap > 0.0 {
         let remapped = dark_remap(lin, is_paper);
-        let s = theme.dark_remap.clamp(0.0, 1.0);
-        lin = [0, 1, 2].map(|i| lin[i] + (remapped[i] - lin[i]) * s);
+        lin = [0, 1, 2].map(|i| lin[i] + (remapped[i] - lin[i]) * scheme);
     }
-    [0, 1, 2].map(|i| linear_to_srgb8(lin[i] * light[i]))
+    recede_up_face(lin, light, r, rail, scheme).map(linear_to_srgb8)
 }
 
 fn floor_fills(p: &Palette) -> [(&'static str, Srgb); 6] {
@@ -290,6 +308,95 @@ fn contrast_after_shading_is_recorded_and_held_in_strict_mode() {
     }
 }
 
+// ── Stack recession ─────────────────────────────────────────────────────────
+
+/// Chroma (CIE C*ab) of an sRGB8 pixel.
+fn chroma(p: [u8; 3]) -> f64 {
+    let [_, a, b] = lab(p);
+    a.hypot(b)
+}
+
+/// Chroma of `p` of its own: its distance in `a*b*` from the slate `veil`, which is not quite neutral.
+fn chroma_beyond(p: [u8; 3], veil: Srgb) -> f64 {
+    let ([_, a, b], [_, va, vb]) = (lab(p), lab(veil.rgb8()));
+    (a - va).hypot(b - vb)
+}
+
+#[test]
+fn the_shader_recedes_with_the_cpu_mirror_constants() {
+    let shader = knz_render::SHADERS.iter().find(|(name, _)| *name == "mesh.wgsl").expect("mesh.wgsl").1;
+    for (name, veil) in [("VEIL_LIGHT", VEIL_LIGHT), ("VEIL_DARK", VEIL_DARK)] {
+        let line = shader.lines().find(|l| l.starts_with(&format!("const {name}"))).expect(name);
+        for v in veil.linear() {
+            assert!(line.contains(&format!("{v:.4}")), "{name}: `{line}` does not hold {v:.4}");
+        }
+    }
+    // r_i = clamp(1 − 0.62^Δs, 0, 0.82): the active storey is untouched, a full window is capped.
+    assert_eq!(recession(0), 0.0);
+    assert!((recession(1) - 0.38).abs() < 1e-6 && (recession(2) - 0.6156).abs() < 1e-4);
+    assert_eq!(recession(4), RECEDE_MAX);
+    assert_eq!(recession(9), RECEDE_MAX);
+}
+
+#[test]
+fn receded_storeys_keep_the_route_legible_the_active_storey_dominant_and_the_rails_quiet() {
+    let palette = Palette::STA_NAVI;
+    println!();
+    println!("| theme | Δs | r | min route contrast | min dominance (Δs = 1) | max rail chroma share |");
+    println!("|---|---|---|---|---|---|");
+    let mut misses = Vec::new();
+    for (theme_name, theme) in [("light", Theme::STA_NAVI), ("dark", Theme::STA_NAVI_DARK)] {
+        let dark = theme.dark_remap > 0.0;
+        let veil = if dark { VEIL_DARK } else { VEIL_LIGHT };
+        // The route reads by its rim on light floors and by its core on dark ones.
+        let route = luminance8(if dark { theme.route.rgb8() } else { theme.route_rim.rgb8() });
+        let relief = |r: f32| -> Vec<f32> {
+            let wall = luminance8(receded_up(palette.wall, &theme, true, r, false));
+            floor_fills(&palette).iter().map(|(_, fill)| (wall - luminance8(receded_up(*fill, &theme, false, r, false))).abs()).collect()
+        };
+        let active = relief(0.0);
+        for steps in 1..=4u32 {
+            let r = recession(steps);
+            let worst_route = floor_fills(&palette)
+                .iter()
+                .map(|(_, fill)| contrast(route, luminance8(receded_up(*fill, &theme, false, r, false))))
+                .fold(f32::INFINITY, f32::min);
+            if worst_route < RECEDED_ROUTE_CONTRAST_MIN {
+                misses.push(format!("{theme_name} Δs {steps}: route at {worst_route:.2}:1 on a receded floor (needs ≥ {RECEDED_ROUTE_CONTRAST_MIN}:1)"));
+            }
+            let dominance = active.iter().zip(relief(r)).map(|(a, b)| a / b.max(1e-4)).fold(f32::INFINITY, f32::min);
+            if steps == 1 && dominance < ACTIVE_DOMINANCE_MIN {
+                misses.push(format!("{theme_name}: active storey only {dominance:.2}× the relief of the one below (needs ≥ {ACTIVE_DOMINANCE_MIN}×)"));
+            }
+            // Track beds, and the line colours a railway context carries on its trains (stood in for by the
+            // palette's accents): whatever of them has chroma to speak of.
+            let rail_share = [palette.ballast, palette.sleeper, palette.rail_head, palette.steel_rail, palette.gate_green, palette.shaft_cap, palette.tactile]
+                .iter()
+                .filter(|c| chroma(receded_up(**c, &theme, false, 0.0, true)) > 8.0)
+                .map(|c| chroma_beyond(receded_up(*c, &theme, false, r, true), veil) / chroma(receded_up(*c, &theme, false, 0.0, true)))
+                .fold(0.0f64, f64::max);
+            if r >= 0.5 && rail_share > RAIL_CHROMA_MAX {
+                misses.push(format!("{theme_name} Δs {steps}: railway context keeps {:.0}% of its chroma (needs ≤ 50%)", rail_share * 100.0));
+            }
+            println!(
+                "| {theme_name} | {steps} | {r:.3} | {worst_route:.2}:1 | {} | {rail_share:.2} |",
+                if steps == 1 { format!("{dominance:.2}×") } else { "–".into() }
+            );
+        }
+        // Without recession (every storey drawn as the active one) nothing dominates.
+        let flat = active.iter().zip(relief(0.0)).map(|(a, b)| a / b.max(1e-4)).fold(f32::INFINITY, f32::min);
+        assert!(flat < ACTIVE_DOMINANCE_MIN, "the dominance gate means something: {flat:.2}× with no recession");
+    }
+    // Wayfinding accents keep about half their chroma one rank down, where plain fills lose most of theirs.
+    let theme = Theme::STA_NAVI;
+    for accent in [palette.tactile, palette.shaft_cap, palette.gate_green] {
+        let share = chroma(receded_up(accent, &theme, false, recession(1), false)) / chroma(receded_up(accent, &theme, false, 0.0, false));
+        assert!(share > 0.5, "accent #{:06x} keeps only {:.0}% of its chroma", accent.0, share * 100.0);
+    }
+    misses.iter().for_each(|m| println!("  {m}"));
+    assert!(misses.is_empty(), "stack recession: {misses:#?}");
+}
+
 // ── Rendering ───────────────────────────────────────────────────────────────
 
 struct Station {
@@ -315,10 +422,16 @@ impl Station {
     }
 
     /// The fixed views of the matrix: the concourse plan, and the hero three-quarter view
-    /// of the upper platform with the storeys spread; both with the long route.
+    /// of the upper platform, every storey stacked ("All floors") and spread or the
+    /// platform alone (`single`); all with the long route.
     fn scene(&self, mode: ViewMode, theme: Theme, width: u32, height: u32) -> Scene {
+        self.scene_with(mode, CutawayMode::Stack, theme, width, height)
+    }
+
+    fn scene_with(&self, mode: ViewMode, cutaway: CutawayMode, theme: Theme, width: u32, height: u32) -> Scene {
         let mut scene = Scene::new(self.assets.clone(), width, height);
         scene.set_theme(theme);
+        scene.set_cutaway_mode(cutaway);
         scene.set_mode(mode);
         let (y, explode) = match mode {
             ViewMode::Plan2d => (0.0, 1.0),
@@ -329,6 +442,15 @@ impl Station {
         scene.settle();
         scene.set_explode(explode);
         scene.set_route(Some(testkit::plan_route(&self.package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
+        scene.frame_station();
+        scene.settle();
+        scene
+    }
+
+    /// The ground-floor concourse alone in 3D, framed on its slab, with the long route.
+    fn concourse(&self, theme: Theme, width: u32, height: u32) -> Scene {
+        let mut scene = self.scene_with(ViewMode::Oblique3d, CutawayMode::SingleFloor, theme, width, height);
+        scene.set_active_floor(self.assets.floor_at(0.0).expect("1F"));
         scene.frame_station();
         scene.settle();
         scene
@@ -361,8 +483,8 @@ fn contrast_as_rendered_matches_the_model() {
     let theme = Theme::STA_NAVI;
     let palette = station.assets.palette;
     let total = (W * H) as usize;
-    // The floors: the hero three-quarter view, where every fill shows.
-    let mut scene = station.scene(ViewMode::Oblique3d, theme, W, H);
+    // The floors: the concourse alone in 3D, where every fill shows at r = 0.
+    let mut scene = station.concourse(theme, W, H);
     let overview = station.shoot(&mut scene, W, H);
     // The route: framed whole its ribbon is a few pixels wide and its core
     // never resolves, so close up on the middle of its run on the active storey.
@@ -409,7 +531,7 @@ fn contrast_as_rendered_matches_the_model() {
 
     // Dark theme 3D oblique: remapped floors match the model and dark route core resolves.
     let dark = Theme::STA_NAVI_DARK;
-    let mut dark_scene = station.scene(ViewMode::Oblique3d, dark, W, H);
+    let mut dark_scene = station.concourse(dark, W, H);
     let dark_overview = station.shoot(&mut dark_scene, W, H);
     let (dark_free_px, dark_free_l) = cluster(&dark_overview, shaded_up(palette.zone_free, &dark, false));
     let (dark_paid_px, dark_paid_l) = cluster(&dark_overview, shaded_up(palette.zone_paid, &dark, false));
@@ -421,6 +543,36 @@ fn contrast_as_rendered_matches_the_model() {
     let (dark_route_px, dark_route_l) = cluster(&dark_close, dark.route.rgb8());
     assert!(dark_route_px > 200, "dark route core resolves in close-up: {dark_route_px} px");
     assert!((dark_route_l - luminance8(dark.route.rgb8())).abs() < 0.005, "dark route core is unlit: L {dark_route_l:.4}");
+}
+
+#[test]
+fn the_rendered_stack_recedes_as_the_model_does() {
+    const W: u32 = 640;
+    const H: u32 = 400;
+    let Some(mut station) = Station::new() else { return };
+    let total = (W * H) as usize;
+    let palette = station.assets.palette;
+    for theme in [Theme::STA_NAVI, Theme::STA_NAVI_DARK] {
+        // 3F active over 2F, 1F and B1F: one, two and three ranks down.
+        let mut scene = station.scene(ViewMode::Oblique3d, theme, W, H);
+        let frame = station.shoot(&mut scene, W, H);
+        let mut found = 0;
+        for steps in 1..=3u32 {
+            for (name, fill) in floor_fills(&palette) {
+                let want = receded_up(fill, &theme, false, recession(steps), false);
+                let (n, l) = cluster(&frame, want);
+                if n * 1000 > total {
+                    found += 1;
+                    let model = luminance8(want);
+                    assert!((l - model).abs() < 0.01, "Δs {steps} {name}: rendered L {l:.4}, model {model:.4}");
+                }
+            }
+        }
+        assert!(found >= 2, "receded floor fills are found in the frame as the model draws them ({found})");
+        // The active platform keeps its unreceded fill.
+        let (platform, _) = cluster(&frame, shaded_up(palette.zone_platform, &theme, false));
+        assert!(platform * 1000 > total, "the active platform is drawn unreceded: {platform} px");
+    }
 }
 
 // ── Golden frames ───────────────────────────────────────────────────────────
@@ -524,9 +676,13 @@ fn golden_frames_match_light_dark_plan_and_oblique() {
     println!("|---|---|---|---|---|");
     let mut failures = Vec::new();
     for (theme_name, theme) in [("light", Theme::STA_NAVI), ("dark", Theme::STA_NAVI_DARK)] {
-        for (mode_name, mode) in [("plan", ViewMode::Plan2d), ("oblique", ViewMode::Oblique3d)] {
+        for (mode_name, mode, cutaway) in [
+            ("plan", ViewMode::Plan2d, CutawayMode::Stack),
+            ("oblique", ViewMode::Oblique3d, CutawayMode::Stack),
+            ("single_floor", ViewMode::Oblique3d, CutawayMode::SingleFloor),
+        ] {
             let name = format!("{theme_name}-{mode_name}");
-            let mut scene = station.scene(mode, theme, GOLDEN_W, GOLDEN_H);
+            let mut scene = station.scene_with(mode, cutaway, theme, GOLDEN_W, GOLDEN_H);
             let frame = station.shoot(&mut scene, GOLDEN_W, GOLDEN_H);
             let path = golden_dir().join(format!("{name}.png"));
             if update {

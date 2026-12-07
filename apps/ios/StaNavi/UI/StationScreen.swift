@@ -104,17 +104,23 @@ struct StationScreen: View {
                     if let info = state.station, !isSearching(state.phase) {
                         MapControls(
                             floors: info.floors,
+                            rail: FloorRailModel.railFloors(info),
                             activeFloor: store.mapHost.frames.activeFloor,
                             routeFloors: routeFloors(state),
                             railFloors: railFloors(state),
                             is3D: store.mapHost.frames.is3D,
                             showRecenter: navigation.map { !$0.following && !$0.arrived } ?? false,
                             lang: lang,
+                            counts: floorCounts(state),
+                            cutawayMode: state.cutawayMode,
+                            explode: state.explode,
                             onFloor: { floor in
                                 floorTaps += 1
                                 controller?.setFloor(floor)
                             },
                             onMode: { controller?.setMapMode(threeD: !store.mapHost.frames.is3D) },
+                            onCutawayMode: { controller?.setCutawayMode($0) },
+                            onExplode: { controller?.setExplode($0) },
                             onRecenter: { controller?.setFollowing(true) },
                             // Labels stay out from under the controls, and framing keeps clear of them.
                             onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) }
@@ -205,6 +211,20 @@ struct StationScreen: View {
         guard let floors = state.phase.preview?.floors, !store.mapHost.frames.is3D else { return nil }
         let shown = Set(floors.compactMap(\.floorIndex))
         return shown.isEmpty ? nil : shown
+    }
+
+    /// A category's results, per storey: badged on the rail and on the steppers past it.
+    private func floorCounts(_ state: UiState) -> [Int: Int] {
+        guard let results = state.phase.results, results.categoryId != nil, let levels = state.station?.levels else { return [:] }
+        var floorOf: [String: Int] = [:]
+        for level in levels {
+            if let floor = level.floor { floorOf[level.levelId] = floor }
+        }
+        var counts: [Int: Int] = [:]
+        for poi in results.results {
+            if let floor = floorOf[poi.levelId] { counts[floor, default: 0] += 1 }
+        }
+        return counts
     }
 
     /// The storeys the route on show passes through: the floor rail marks them.

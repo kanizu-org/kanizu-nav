@@ -6,6 +6,7 @@ import type { DemoBundleEntry } from '../knznav/open.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import { emptyStation } from '../wasm/stationAdapter.ts';
 import type { ViewMode } from '../wasm/types.ts';
+import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelPendingOffRoute, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
@@ -89,7 +90,10 @@ export interface AppState {
   preRouteViewMode: ViewMode | null;
   /** True once the user manually toggles 2D/3D while in Route Preview or Nav. */
   routeViewModeOverridden: boolean;
+  /** The floor spread asked for in "All floors"; the map clamps what it draws (`explodeMax`). */
   explode: number;
+  /** 3D shows the active storey alone (the default) or every storey below it too. */
+  cutawayMode: CutawayMode;
   activeLevel: string;
   bearing: number;
 
@@ -155,6 +159,7 @@ export interface AppState {
   setStylePreset(s: StylePreset): void;
   setViewMode(m: ViewMode): void;
   setExplode(k: number): void;
+  setCutawayMode(mode: CutawayMode): void;
   setActiveLevel(id: string): void;
   setBearing(b: number): void;
   setDetent(d: Detent): void;
@@ -239,7 +244,8 @@ export const useApp = create<AppState>((set, get) => ({
   viewMode: '2d',
   preRouteViewMode: null,
   routeViewModeOverridden: false,
-  explode: 1.6,
+  explode: DEFAULT_EXPLODE,
+  cutawayMode: 'single_floor',
   activeLevel: initialStation.defaultLevelId,
   bearing: 0,
 
@@ -300,6 +306,7 @@ export const useApp = create<AppState>((set, get) => ({
     set({ viewMode, routeViewModeOverridden });
   },
   setExplode: (explode) => set({ explode }),
+  setCutawayMode: (cutawayMode) => set({ cutawayMode }),
   setActiveLevel: (activeLevel) => set({ activeLevel }),
   setBearing: (bearing) => set({ bearing }),
   setDetent: (detent) => set({ detent }),

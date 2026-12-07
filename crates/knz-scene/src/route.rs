@@ -16,10 +16,16 @@
 //!   floor (or, in plan, on another storey) gets none, so a pin never marks
 //!   a spot the view does not show.
 //!
+//! - In a **single-floor** 3D view only the stretches walked on the active
+//!   storey are the ribbon proper; every other stretch follows it in the index
+//!   buffer from [`RibbonMesh::on_floor_end`], for a backend to hint faintly.
+//!
 //! Each vertex carries the real walked distance and its position across the
 //! ribbon; backends animate direction chevrons and the "walked so far" tint
 //! from those two numbers and the constants in [`RibbonMesh`]. Pin vertices
-//! ride in the same mesh and are told apart by `|across| >= 2`.
+//! ride in the same mesh and are told apart by `|across|` in
+//! `2..=3`; upright flights (lift rides) carry `|across|` in `4..=6`, so a
+//! backend can glow them through the shaft that hides them.
 
 use std::ops::Range;
 
@@ -179,11 +185,23 @@ pub struct RibbonParams {
     pub pin_radius_m: f32,
     /// Height of a puck's top face above the ribbon.
     pub pin_height_m: f32,
+    /// A 3D view of the active storey alone: the stretches on other storeys
+    /// are built after [`RibbonMesh::on_floor_end`].
+    pub single_floor: bool,
 }
 
 impl RibbonParams {
     pub fn new(mode: ViewMode, explode: f32, active_y: f32, max_visible_y: f32) -> Self {
-        Self { mode, explode, active_y, max_visible_y, width_m: 1.1, lift_m: 0.35, pin_radius_m: 1.6, pin_height_m: 0.3 }
+        Self { mode, explode, active_y, max_visible_y, width_m: 1.1, lift_m: 0.35, pin_radius_m: 1.6, pin_height_m: 0.3, single_floor: false }
+    }
+
+    /// The same view showing only the active storey (in 3D) when `single` is set.
+    pub fn single_floor(self, single: bool) -> Self {
+        Self { single_floor: single, ..self }
+    }
+
+    fn single_floor_3d(&self) -> bool {
+        self.single_floor && self.mode == ViewMode::Oblique3d
     }
 }
 
@@ -208,6 +226,8 @@ impl PinKind {
 pub const PIN_ACROSS_CENTER: f32 = 2.0;
 /// `|across|` on a pin's rim and down its side.
 pub const PIN_ACROSS_RIM: f32 = 3.0;
+/// `|across|` down the middle of an upright flight; its edges are one either side.
+pub const FLIGHT_ACROSS_CENTER: f32 = 5.0;
 
 /// A pin that is part of the current ribbon mesh.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -263,6 +283,25 @@ impl RibbonVertex {
     pub fn expanded_position(&self, half_width_m: f32) -> Vec3 {
         Vec3::from(self.position) + Vec3::from(self.offset) * half_width_m
     }
+
+    /// On an endpoint pin.
+    pub fn is_pin(&self) -> bool {
+        (PIN_ACROSS_CENTER..=PIN_ACROSS_RIM).contains(&self.across.abs())
+    }
+
+    /// On an upright flight.
+    pub fn is_flight(&self) -> bool {
+        self.across.abs() >= FLIGHT_ACROSS_CENTER - 1.0
+    }
+
+    /// `-1..1` across the ribbon, wherever the vertex is on it (`across` itself for a pin).
+    pub fn across_ribbon(&self) -> f32 {
+        if self.is_flight() {
+            self.across - FLIGHT_ACROSS_CENTER * self.across.signum()
+        } else {
+            self.across
+        }
+    }
 }
 
 /// The ribbon for one frame's view state, in exploded world space.
@@ -270,6 +309,9 @@ impl RibbonVertex {
 pub struct RibbonMesh {
     pub vertices: Vec<RibbonVertex>,
     pub indices: Vec<u32>,
+    /// Indices before this one are the ribbon proper and its pins; the rest
+    /// (only in a single-floor 3D view) are the stretches on other storeys.
+    pub on_floor_end: u32,
     /// Number of disjoint visible stretches.
     pub runs: usize,
     /// The route ends that are in view; their pucks follow the ribbon in the mesh.
@@ -290,6 +332,11 @@ impl RibbonMesh {
 
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
+    }
+
+    /// The indices of the stretches on other storeys.
+    pub fn off_floor(&self) -> Range<u32> {
+        self.on_floor_end..self.indices.len() as u32
     }
 
     pub fn bounds(&self) -> Aabb {
@@ -323,8 +370,8 @@ pub fn visible_pins(path: &RoutePath, params: &RibbonParams) -> Vec<RoutePin> {
     }
     let cut = params.max_visible_y + LEVEL_EPS;
     let in_view = |point: &RoutePoint, floor_y: f32| match params.mode {
-        ViewMode::Oblique3d => floor_y <= cut && point.enu[2] <= cut,
-        ViewMode::Plan2d => (floor_y - params.active_y).abs() <= LEVEL_EPS,
+        ViewMode::Oblique3d if !params.single_floor => floor_y <= cut && point.enu[2] <= cut,
+        _ => (floor_y - params.active_y).abs() <= LEVEL_EPS,
     };
     [(PinKind::Origin, first, first.hop_floor_y[0]), (PinKind::Destination, last, last.hop_floor_y[1])]
         .into_iter()
@@ -339,6 +386,20 @@ pub fn visible_pins(path: &RoutePath, params: &RibbonParams) -> Vec<RoutePin> {
 
 /// The stretches of `path` that the current view shows.
 pub fn visible_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint>> {
+    runs_where(path, params, true)
+}
+
+/// In a single-floor 3D view, the stretches on other storeys; none otherwise.
+pub fn off_floor_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint>> {
+    if params.single_floor_3d() {
+        runs_where(path, params, false)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The runs of segments whose being in view is `shown`.
+fn runs_where(path: &RoutePath, params: &RibbonParams, shown: bool) -> Vec<Vec<RunPoint>> {
     let lift = |p: &RoutePoint| lifted(p, params);
     let cut = params.max_visible_y + LEVEL_EPS;
     let mut runs: Vec<Vec<RunPoint>> = Vec::new();
@@ -347,6 +408,12 @@ pub fn visible_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint
         let (prev, p) = (&pair[0], &pair[1]);
         let [la, lb] = p.hop_floor_y;
         let on = match params.mode {
+            // Single floor: what is walked on the active storey, and the level run-up to a connector leaving it.
+            ViewMode::Oblique3d if params.single_floor => {
+                let near = |y: f32| (y - params.active_y).abs() <= LEVEL_EPS;
+                let level = |y: f32| (y - params.active_y).abs() <= 0.05;
+                (near(la) && near(lb)) || ((near(la) || near(lb)) && level(prev.enu[2]) && level(p.enu[2]))
+            }
             ViewMode::Oblique3d => {
                 if la > cut || lb > cut {
                     // The hop climbs past the cut: keep only its level run-up on the lower floor.
@@ -359,7 +426,7 @@ pub fn visible_runs(path: &RoutePath, params: &RibbonParams) -> Vec<Vec<RunPoint
             // A plan shows one floor: the stretches on it, and the foot of any connector leaving it.
             ViewMode::Plan2d => (la - params.active_y).abs() <= LEVEL_EPS || (lb - params.active_y).abs() <= LEVEL_EPS,
         };
-        if on {
+        if on == shown {
             if !open {
                 runs.push(vec![lift(prev)]);
                 open = true;
@@ -454,17 +521,19 @@ impl Builder {
         }
     }
 
-    /// Two crossed upright ribbons along one steep segment.
+    /// Two crossed upright ribbons along one steep segment, `across` shifted
+    /// by [`FLIGHT_ACROSS_CENTER`] so a backend can glow them through a shaft.
     fn flight(&mut self, a: RunPoint, b: RunPoint, heading: Vec3) {
         let axis = (b.position - a.position).normalize_or(Vec3::UP);
         let side = axis.cross(heading).normalize_or(vec3(1.0, 0.0, 0.0));
         let other = axis.cross(side).normalize_or(vec3(0.0, 0.0, 1.0));
+        let (left, right) = (FLIGHT_ACROSS_CENTER + 1.0, FLIGHT_ACROSS_CENTER - 1.0);
         for s in [side, other] {
             let i = [
-                self.vertex(a.position, s, a.along_m, 1.0),
-                self.vertex(a.position, -s, a.along_m, -1.0),
-                self.vertex(b.position, -s, b.along_m, -1.0),
-                self.vertex(b.position, s, b.along_m, 1.0),
+                self.vertex(a.position, s, a.along_m, left),
+                self.vertex(a.position, -s, a.along_m, right),
+                self.vertex(b.position, -s, b.along_m, right),
+                self.vertex(b.position, s, b.along_m, left),
             ];
             self.indices.extend([i[0], i[1], i[2], i[0], i[2], i[3]]);
         }
@@ -529,9 +598,14 @@ pub fn build_ribbon(path: &RoutePath, params: &RibbonParams) -> RibbonMesh {
         };
         builder.pin(pin, along, top - params.pin_height_m - params.lift_m + PIN_FOOT_M);
     }
+    let on_floor_end = builder.indices.len() as u32;
+    for run in &off_floor_runs(path, params) {
+        builder.run(run);
+    }
     RibbonMesh {
         vertices: builder.vertices,
         indices: builder.indices,
+        on_floor_end,
         runs: runs.len(),
         pins,
         length_m: path.length_m,
@@ -576,7 +650,7 @@ mod tests {
     }
 
     fn is_pin(v: &RibbonVertex) -> bool {
-        v.across.abs() >= PIN_ACROSS_CENTER
+        v.is_pin()
     }
 
     /// Bounds of the ribbon proper, without the pins.
@@ -832,5 +906,50 @@ mod tests {
         let mut b = Aabb::EMPTY;
         shaft.iter().for_each(|p| b.grow(*p));
         assert!(b.extent().x > 0.9 && b.extent().z > 0.9 && b.max.y > 5.0, "{b:?}");
+    }
+
+    #[test]
+    fn a_single_floor_view_draws_its_own_storey_and_hints_the_rest_after_it() {
+        let path = path();
+        // 2F of the 1F → stairs → 2F → lift → 3F walk, alone in 3D.
+        let p = params(ViewMode::Oblique3d, 5.0, 5.0).single_floor(true);
+        let mesh = build_ribbon(&path, &p);
+        let end = mesh.on_floor_end as usize;
+        assert!(end > 0 && end < mesh.indices.len(), "both parts: {end} of {}", mesh.indices.len());
+        let at = |i: &u32| Vec3::from(mesh.vertices[*i as usize].position);
+        // Before the split: the 2F concourse at ribbon height, nothing of the stairs or the ride.
+        assert!(mesh.indices[..end].iter().all(|i| (at(i).y - (5.0 + p.lift_m)).abs() < 0.05), "the active storey only");
+        // After it: the 1F walk, the stairs and the lift ride.
+        let off: Vec<f32> = mesh.indices[end..].iter().map(|i| at(i).y).collect();
+        assert!(off.iter().any(|y| *y < 1.0) && off.iter().any(|y| *y > 9.0), "{off:?}");
+        assert!(mesh.indices[end..].iter().all(|i| !mesh.vertices[*i as usize].is_pin()), "off-floor stretches carry no pins");
+        // Neither end of the route is on 2F: no pins at all.
+        assert!(mesh.pins.is_empty());
+        // Stacked, every index is the ribbon proper.
+        let stacked = build_ribbon(&path, &params(ViewMode::Oblique3d, 5.0, 5.0));
+        assert_eq!(stacked.on_floor_end as usize, stacked.indices.len());
+        assert!(stacked.off_floor().is_empty());
+        // A plan has no off-floor part either.
+        let plan = build_ribbon(&path, &params(ViewMode::Plan2d, 5.0, 5.0).single_floor(true));
+        assert!(plan.off_floor().is_empty());
+        // On 1F alone the origin pin stands, and the climb is hinted.
+        let first = build_ribbon(&path, &params(ViewMode::Oblique3d, 0.0, 0.0).single_floor(true));
+        assert_eq!(kinds(&first), [PinKind::Origin]);
+        assert!(!first.off_floor().is_empty());
+    }
+
+    #[test]
+    fn lift_rides_are_flights_a_shader_tells_from_ribbon_and_pins() {
+        let mesh = build_ribbon(&path(), &params(ViewMode::Oblique3d, 10.0, 10.0));
+        let flights: Vec<&RibbonVertex> = mesh.vertices.iter().filter(|v| v.is_flight()).collect();
+        // The lift ride (its filleted corners included): two crossed upright quads per steep segment.
+        assert!(!flights.is_empty() && flights.len() % 8 == 0, "{}", flights.len());
+        assert!(flights.iter().all(|v| (FLIGHT_ACROSS_CENTER - 1.0..=FLIGHT_ACROSS_CENTER + 1.0).contains(&v.across) && !v.is_pin()));
+        assert!(flights.iter().all(|v| v.across_ribbon().abs() == 1.0));
+        // They stand where the ride is: between 2F and 3F.
+        assert!(flights.iter().all(|v| v.position[1] > 5.0 && v.position[1] < 11.0));
+        // Flat ribbon and pins keep their bands.
+        assert!(mesh.vertices.iter().filter(|v| !v.is_flight() && !v.is_pin()).all(|v| v.across.abs() == 1.0));
+        assert_eq!(mesh.vertices.iter().filter(|v| v.is_pin()).count(), 2 * (1 + 2 * PIN_SEGMENTS as usize));
     }
 }

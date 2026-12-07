@@ -20,6 +20,7 @@ enum SnColor {
     static let brandInk = Color(hex: 0x0B565A)
     static let brandSoft = Color(hex: 0xE0F1F2)
     static let route = Color(hex: 0x1A73E8)
+    static let dest = Color(hex: 0xE0452B)
     static let routeSoft = Color(hex: 0xE6F0FD)
     static let stepfreeSoft = Color(hex: 0xE2F3E8)
     static let stepfreeInk = Color(hex: 0x126B34)

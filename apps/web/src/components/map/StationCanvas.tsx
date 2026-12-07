@@ -119,6 +119,7 @@ export function StationCanvas() {
   const viewMode = useApp((s) => s.viewMode);
   const activeLevel = useApp((s) => s.activeLevel);
   const explode = useApp((s) => s.explode);
+  const cutawayMode = useApp((s) => s.cutawayMode);
   const mode = useApp((s) => s.mode);
   const returnMode = useApp((s) => s.returnMode);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
@@ -340,9 +341,10 @@ export function StationCanvas() {
   useLayoutEffect(() => {
     if (!knzRuntime.hasSession()) return;
     knzRuntime.setMode(viewMode);
+    knzRuntime.setCutawayMode(cutawayMode);
     knzRuntime.setExplode(viewMode === '3d' ? explode : 1);
     if (activeLevel) knzRuntime.setFloor(activeLevel);
-  }, [viewMode, explode, activeLevel, sceneVersion]);
+  }, [viewMode, explode, cutawayMode, activeLevel, sceneVersion]);
 
   // Keep Rust PositionEngine in sync with positionAvailable and hereNodeId when not actively walking.
   useEffect(() => {

@@ -29,14 +29,74 @@ use crate::props::CatalogId;
 use crate::route::{build_ribbon, RibbonMesh, RibbonParams, RoutePath};
 use crate::theme::{LightRig, Theme};
 
-/// What happens to the floors above the active one in 3D.
+/// Which storeys the 3D view shows around the active one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CutawayMode {
-    /// Removed entirely (the default: a floor is either there or it is not).
+    /// The default: the active storey alone, with its same-ordinal siblings
+    /// in neighbouring buildings and the circulation touching it.
     #[default]
-    Cutaway,
-    /// Kept as a single translucent layer.
-    Ghost,
+    SingleFloor,
+    /// "All floors": the active storey on top of the storeys below it (at
+    /// most [`STACK_WINDOW`] of them), receded by rank; the floors above are removed.
+    Stack,
+    /// [`Stack`](Self::Stack) with the floors above kept as one translucent layer.
+    StackGhost,
+}
+
+impl CutawayMode {
+    /// The name `map.set_cutaway_mode` takes and `map.describe` reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleFloor => "single_floor",
+            Self::Stack => "stack",
+            Self::StackGhost => "stack_ghost",
+        }
+    }
+
+    /// Parses a mode name; `"cutaway"` and `"ghost"` are the names the stack modes had before.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "single_floor" => Some(Self::SingleFloor),
+            "stack" | "cutaway" => Some(Self::Stack),
+            "stack_ghost" | "ghost" => Some(Self::StackGhost),
+            _ => None,
+        }
+    }
+
+    /// True for the modes that show more than the active storey.
+    pub fn is_stack(self) -> bool {
+        self != Self::SingleFloor
+    }
+}
+
+/// Most storeys (distinct ordinals) a [`CutawayMode::Stack`] shows: the active one and four below.
+pub const STACK_WINDOW: usize = 5;
+/// The floor spread a new scene asks for: what "All floors" opens at.
+pub const DEFAULT_EXPLODE: f32 = 1.4;
+/// Spread bounds of [`explode_max`]: a tall stack is never spread wider than the first.
+pub const EXPLODE_MAX_TALL: f32 = 1.15;
+pub const EXPLODE_MAX_SHORT: f32 = 2.2;
+/// Thickness of a storey's slab under its walking surface, in metres: the
+/// band `mesh.wgsl` shades as plinth (sides) and soffit (underside).
+pub const SLAB_THICKNESS_M: f32 = 0.4;
+/// Recession of a storey `steps` ranks below the active one.
+const RECEDE_BASE: f32 = 0.62;
+pub const RECEDE_MAX: f32 = 0.82;
+/// [`DrawItem::slab_y`] of geometry that belongs to no single storey.
+pub const NO_SLAB: f32 = -1.0e6;
+
+/// The widest spread that keeps `storeys` visible storeys on screen:
+/// [`EXPLODE_MAX_SHORT`] for one, down to [`EXPLODE_MAX_TALL`] for a full
+/// [`STACK_WINDOW`], linearly between.
+pub fn explode_max(storeys: usize) -> f32 {
+    let t = storeys.saturating_sub(1) as f32 / (STACK_WINDOW - 1) as f32;
+    (EXPLODE_MAX_SHORT - (EXPLODE_MAX_SHORT - EXPLODE_MAX_TALL) * t).clamp(EXPLODE_MAX_TALL, EXPLODE_MAX_SHORT)
+}
+
+/// How far a storey `steps` ranks below the active one recedes:
+/// `clamp(1 − 0.62^steps, 0, 0.82)`, so `0` for the active storey.
+pub fn recession(steps: u32) -> f32 {
+    (1.0 - RECEDE_BASE.powi(steps.min(16) as i32)).clamp(0.0, RECEDE_MAX)
 }
 
 /// Feature id meaning "nothing highlighted" in a [`DrawItem`].
@@ -66,6 +126,12 @@ pub struct DrawItem {
     pub opacity: f32,
     /// Feature to tint as selected, or [`NO_HIGHLIGHT`].
     pub highlight_feature: u32,
+    /// Stepped stack recession (`0` on the active storey, see [`recession`]).
+    pub recede: f32,
+    /// Railway context, tamed harder once receded past `0.5`.
+    pub rail: bool,
+    /// Exploded world `y` of the storey's walking surface, or [`NO_SLAB`].
+    pub slab_y: f32,
 }
 
 /// One instanced draw: a contiguous run of one catalog entry's placements.
@@ -75,6 +141,8 @@ pub struct PropDraw {
     /// Index into [`PropInstances::batches`](crate::props::PropInstances::batches).
     pub batch: usize,
     pub instances: Range<u32>,
+    /// Recession of the storeys these instances stand on.
+    pub recede: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +159,8 @@ pub struct FloorFrame {
     pub opacity: f32,
     /// World offset added to the floor's geometry by the explosion.
     pub y_offset: f32,
+    /// Stepped stack recession, `0` on the active storey.
+    pub recede: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -162,7 +232,7 @@ impl Default for FrameSnapshot {
         Self {
             camera: CameraSnapshot::default(),
             mode: ViewMode::Plan2d,
-            cutaway: CutawayMode::Cutaway,
+            cutaway: CutawayMode::SingleFloor,
             explode: 1.0,
             active_floor: 0,
             time_s: 0.0,
@@ -282,6 +352,7 @@ struct Fade {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RibbonKey {
     mode: ViewMode,
+    cutaway_mode: CutawayMode,
     explode: u32,
     active_y: u32,
     max_visible_y: u32,
@@ -295,8 +366,12 @@ pub struct Scene {
     viewport: Viewport,
     active: usize,
     cutaway: CutawayMode,
+    /// The spread the user asked for; the scene eases to it clamped by [`explode_max`].
+    explode_requested: f32,
     explode: Fade,
     fades: Vec<Fade>,
+    /// Stepped stack recession per storey, eased like the fades.
+    recedes: Vec<Fade>,
     /// True once a storey's Stage 2 3D geometry is resident on the GPU.
     floor_3d_ready: Vec<bool>,
     /// Progressive 3D load ease (`0.0..=1.0`) per storey: eases to `1.0` when 3D arrives.
@@ -355,8 +430,10 @@ impl Scene {
             camera,
             viewport: Viewport::new(width, height),
             active,
-            cutaway: CutawayMode::Cutaway,
+            cutaway: CutawayMode::SingleFloor,
+            explode_requested: DEFAULT_EXPLODE,
             explode: Fade { cur: 1.0, goal: 1.0 },
+            recedes: fades.clone(),
             fades,
             floor_3d_ready,
             floor_load_i,
@@ -479,8 +556,40 @@ impl Scene {
         self.cutaway
     }
 
+    /// The spread drawn this frame (`1` = true scale).
     pub fn explode(&self) -> f32 {
         self.explode.cur
+    }
+
+    /// The spread the user asked for, kept as given while the view clamps it.
+    pub fn explode_requested(&self) -> f32 {
+        self.explode_requested
+    }
+
+    /// The widest spread the current view allows: [`explode_max`] of the
+    /// storeys a stack shows, `1` while a single floor is shown in 3D.
+    pub fn explode_limit(&self) -> f32 {
+        if self.single_floor_3d() {
+            1.0
+        } else {
+            explode_max(self.visible_storeys())
+        }
+    }
+
+    fn single_floor_3d(&self) -> bool {
+        self.cutaway == CutawayMode::SingleFloor
+    }
+
+    /// Distinct ordinals among the storeys on show (at least one).
+    fn visible_storeys(&self) -> usize {
+        let floors = &self.assets.floors;
+        let shown = |i: usize| self.fades[i].goal > 0.5;
+        // Bottom-up, so equal ordinals of neighbouring buildings are counted once.
+        (0..floors.len()).filter(|&i| shown(i) && !(0..i).any(|j| shown(j) && floors[j].ordinal == floors[i].ordinal)).count().max(1)
+    }
+
+    fn apply_explode_goal(&mut self) {
+        self.explode.goal = self.explode_requested.clamp(1.0, self.explode_limit());
     }
 
     fn active_y(&self) -> f32 {
@@ -542,9 +651,11 @@ impl Scene {
         self.apply_visibility_goals();
     }
 
-    /// Floor explosion: `1` is true scale, the UI offers up to `2.5`.
+    /// Floor explosion: `1` is true scale. The request is kept (clamped to
+    /// `1..=4`); the scene eases to it within [`explode_limit`](Self::explode_limit).
     pub fn set_explode(&mut self, factor: f32) {
-        self.explode.goal = factor.clamp(1.0, 4.0);
+        self.explode_requested = factor.clamp(1.0, 4.0);
+        self.apply_explode_goal();
     }
 
     /// Highlights a unit by its stable id. `None` clears; an unknown id clears and returns false.
@@ -585,9 +696,27 @@ impl Scene {
             return;
         }
         let top = self.active_y();
+        if self.camera.mode() == ViewMode::Oblique3d && self.single_floor_3d() {
+            // The slabs of the storey on show, not the station's tracks: a small upper floor fills the view.
+            let ordinal = self.assets.floors.get(self.active).map_or(0, |f| f.ordinal);
+            let mut slab = Aabb::EMPTY;
+            for (_, f) in self.assets.floors.iter().enumerate().filter(|(i, f)| *i == self.active || f.ordinal == ordinal) {
+                slab.union(&f.slab_bounds());
+            }
+            if !slab.is_empty() {
+                let corners = [
+                    vec3(slab.min.x, top, slab.min.z),
+                    vec3(slab.max.x, top, slab.min.z),
+                    vec3(slab.min.x, top, slab.max.z),
+                    vec3(slab.max.x, top, slab.max.z),
+                ];
+                self.camera.frame_points(&corners, self.explode.goal, FrameOptions::default());
+                return;
+            }
+        }
         let bottom = match self.camera.mode() {
             ViewMode::Plan2d => top,
-            ViewMode::Oblique3d => self.assets.floors.iter().map(|f| f.y).fold(top, f32::min),
+            ViewMode::Oblique3d => self.assets.floors.iter().zip(&self.fades).filter(|(_, fade)| fade.goal > 0.5).map(|(f, _)| f.y).fold(top, f32::min),
         };
         let mut corners = Vec::with_capacity(8);
         for y in [bottom, top] {
@@ -680,24 +809,45 @@ impl Scene {
         true
     }
 
-    /// Target opacity of every storey for the current mode and active floor.
+    /// Target opacity and recession of every storey for the current mode and
+    /// active floor, and the spread the view allows with them.
     fn apply_visibility_goals(&mut self) {
         let active_y = self.active_y();
         let active_ordinal = self.assets.floors.get(self.active).map_or(0, |f| f.ordinal);
         let ghost = self.theme.ghost_alpha;
-        for (i, floor) in self.assets.floors.iter().enumerate() {
+        let mode = self.camera.mode();
+        let floors = &self.assets.floors;
+        // Storey ranks below the active one: distinct ordinals counted downwards.
+        let steps_below = |ordinal: i32| -> u32 {
+            let between = |o: i32| o >= ordinal && o < active_ordinal;
+            (0..floors.len()).filter(|&j| between(floors[j].ordinal) && !floors[..j].iter().any(|f| f.ordinal == floors[j].ordinal)).count() as u32
+        };
+        for (i, floor) in floors.iter().enumerate() {
             let above = floor.y > active_y + crate::mesh::LEVEL_EPS;
-            self.fades[i].goal = match self.camera.mode() {
+            let sibling = i == self.active || floor.ordinal == active_ordinal;
+            let steps = if above || sibling { 0 } else { steps_below(floor.ordinal).max(1) };
+            let (goal, recede) = match (mode, self.cutaway) {
                 // A plan shows one storey: the active floor and its siblings in other buildings.
-                ViewMode::Plan2d => f32::from(u8::from(i == self.active || floor.ordinal == active_ordinal)),
-                // 3D cuts the building at the active floor, whatever the spread.
-                ViewMode::Oblique3d if !above => 1.0,
-                ViewMode::Oblique3d => match self.cutaway {
-                    CutawayMode::Cutaway => 0.0,
-                    CutawayMode::Ghost => ghost,
-                },
+                (ViewMode::Plan2d, _) => (f32::from(u8::from(sibling)), 0.0),
+                // Single floor: the plan's storey, standing in 3D.
+                (ViewMode::Oblique3d, CutawayMode::SingleFloor) => (f32::from(u8::from(sibling)), 0.0),
+                // A stack cuts the building at the active floor, whatever the spread, and keeps a window below it.
+                (ViewMode::Oblique3d, _) if !above => {
+                    if sibling {
+                        (1.0, 0.0)
+                    } else if (steps as usize) < STACK_WINDOW {
+                        (1.0, recession(steps))
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
+                (ViewMode::Oblique3d, CutawayMode::StackGhost) => (ghost, 0.0),
+                (ViewMode::Oblique3d, _) => (0.0, 0.0),
             };
+            self.fades[i].goal = goal;
+            self.recedes[i].goal = recede;
         }
+        self.apply_explode_goal();
     }
 
     /// True when the storey is (or is becoming) solid: pickable and labelled.
@@ -709,7 +859,7 @@ impl Scene {
     pub fn settle(&mut self) {
         self.camera.snap();
         self.explode.cur = self.explode.goal;
-        self.fades.iter_mut().for_each(|f| f.cur = f.goal);
+        self.fades.iter_mut().chain(&mut self.recedes).for_each(|f| f.cur = f.goal);
         for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
             *load_i = if ready { 1.0 } else { 0.0 };
         }
@@ -741,7 +891,7 @@ impl Scene {
             true
         };
         moving |= approach(&mut self.explode, EXPLODE_RATE, 0.0008);
-        for fade in &mut self.fades {
+        for fade in self.fades.iter_mut().chain(&mut self.recedes) {
             moving |= approach(fade, FADE_RATE, 0.004);
         }
         for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
@@ -767,9 +917,10 @@ impl Scene {
 
     fn ribbon(&mut self) -> Option<Arc<RibbonMesh>> {
         let route = self.route.as_ref()?;
-        let params = RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), self.max_visible_y());
+        let params = RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), self.max_visible_y()).single_floor(self.single_floor_3d());
         let key = RibbonKey {
             mode: params.mode,
+            cutaway_mode: self.cutaway,
             explode: params.explode.to_bits(),
             active_y: params.active_y.to_bits(),
             max_visible_y: params.max_visible_y.to_bits(),
@@ -785,22 +936,34 @@ impl Scene {
         }
     }
 
-    /// Opacity of a circulation group: it fades with the storey it rises to.
-    fn band_opacity(&self, group: &IndexGroup) -> f32 {
-        let Some(band) = group.band else { return 1.0 };
+    /// Opacity and recession of a circulation group: it fades and recedes
+    /// with the storey it rises to.
+    fn band_opacity(&self, group: &IndexGroup) -> (f32, f32) {
+        let Some(band) = group.band else { return (1.0, 0.0) };
         if band.hi_y == f32::NEG_INFINITY {
-            return 1.0;
+            return (1.0, 0.0);
         }
+        let floor = self.assets.floor_at(band.hi_y);
         let fade = |y: f32| self.assets.floor_at(y).map(|i| self.fades[i].cur);
         let active_y = self.active_y();
-        match self.camera.mode() {
+        let recede = floor.map_or(0.0, |i| self.recedes[i].cur);
+        let opacity = match self.camera.mode() {
+            // Single floor: what touches the active storey, at its opacity.
+            ViewMode::Oblique3d if self.single_floor_3d() => {
+                if band.touches(active_y) {
+                    self.fades[self.active].cur
+                } else {
+                    0.0
+                }
+            }
             ViewMode::Oblique3d => fade(band.hi_y).unwrap_or(if band.visible_in_cutaway(active_y) { 1.0 } else { 0.0 }),
             // A plan keeps whatever touches the active floor, including the foot of a flight leaving it.
             ViewMode::Plan2d => match (fade(band.lo_y), fade(band.hi_y)) {
                 (None, None) => f32::from(u8::from(band.touches(active_y))),
                 (a, b) => a.unwrap_or(0.0).max(b.unwrap_or(0.0)),
             },
-        }
+        };
+        (opacity, recede)
     }
 
     /// Builds the frame. Rebuilds the route ribbon only when its inputs changed.
@@ -829,7 +992,7 @@ impl Scene {
             } else {
                 FloorState::Ghost
             };
-            out.floors.push(FloorFrame { state, opacity, y_offset: self.floor_offset(i) });
+            out.floors.push(FloorFrame { state, opacity, y_offset: self.floor_offset(i), recede: self.recedes[i].cur });
         }
 
         let mode = self.camera.mode();
@@ -888,41 +1051,45 @@ impl Scene {
         out.ghost.clear();
         out.glass.clear();
         let (opaque, ghost, glass) = (&mut out.opaque, &mut out.ghost, &mut out.glass);
-        let mut emit = |mesh: u32, chunk: &MeshChunk, explode: Mat4, bounds: Aabb, highlight: u32, opacity_of: &dyn Fn(&IndexGroup) -> f32| {
-            if !frustum.intersects(&bounds) {
-                return;
-            }
-            let model = explode * chunk.model;
-            let normal_matrix = model.normal_matrix();
-            // Merge neighbouring groups that end up in the same pass at the same opacity.
-            let mut run: Option<(Layer, f32, u32, u32)> = None;
-            let mut flush = |run: Option<(Layer, f32, u32, u32)>| {
-                let Some((layer, opacity, first_index, index_count)) = run else { return };
-                let item = DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity, highlight_feature: highlight };
-                match layer {
-                    Layer::Opaque if opacity >= OPAQUE => opaque.push(DrawItem { opacity: 1.0, ..item }),
-                    Layer::Opaque => ghost.push(item),
-                    // Glass on a ghosted floor would stack a second translucent layer: drop it.
-                    Layer::Glass if opacity >= OPAQUE => glass.push(DrawItem { opacity: 1.0, ..item }),
-                    Layer::Glass => {}
+        // `look`: whether the chunk is railway context, and its slab's exploded `y` (or `NO_SLAB`).
+        let mut emit =
+            |mesh: u32, chunk: &MeshChunk, explode: Mat4, bounds: Aabb, highlight: u32, look: (bool, f32), opacity_of: &dyn Fn(&IndexGroup) -> (f32, f32)| {
+                if !frustum.intersects(&bounds) {
+                    return;
                 }
-            };
-            for group in &chunk.groups {
-                let opacity = opacity_of(group);
-                if opacity <= HIDDEN {
-                    flush(run.take());
-                    continue;
-                }
-                match &mut run {
-                    Some((layer, o, start, count)) if *layer == group.layer && *o == opacity && *start + *count == group.start => *count += group.count,
-                    _ => {
+                let (rail, slab_y) = look;
+                let model = explode * chunk.model;
+                let normal_matrix = model.normal_matrix();
+                // Merge neighbouring groups that end up in the same pass at the same opacity and recession.
+                let mut run: Option<(Layer, (f32, f32), u32, u32)> = None;
+                let mut flush = |run: Option<(Layer, (f32, f32), u32, u32)>| {
+                    let Some((layer, (opacity, recede), first_index, index_count)) = run else { return };
+                    let item = DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity, highlight_feature: highlight, recede, rail, slab_y };
+                    match layer {
+                        Layer::Opaque if opacity >= OPAQUE => opaque.push(DrawItem { opacity: 1.0, ..item }),
+                        Layer::Opaque => ghost.push(item),
+                        // Glass on a ghosted floor would stack a second translucent layer: drop it.
+                        Layer::Glass if opacity >= OPAQUE => glass.push(DrawItem { opacity: 1.0, ..item }),
+                        Layer::Glass => {}
+                    }
+                };
+                for group in &chunk.groups {
+                    let look = opacity_of(group);
+                    let opacity = look.0;
+                    if opacity <= HIDDEN {
                         flush(run.take());
-                        run = Some((group.layer, opacity, group.start, group.count));
+                        continue;
+                    }
+                    match &mut run {
+                        Some((layer, o, start, count)) if *layer == group.layer && *o == look && *start + *count == group.start => *count += group.count,
+                        _ => {
+                            flush(run.take());
+                            run = Some((group.layer, look, group.start, group.count));
+                        }
                     }
                 }
-            }
-            flush(run.take());
-        };
+                flush(run.take());
+            };
 
         // Floors top-down: from above, the nearest slab draws first and culls what it covers.
         for i in (0..assets.floors.len()).rev() {
@@ -936,12 +1103,13 @@ impl Scene {
                 Some((f, feature)) if f == i => feature,
                 _ => NO_HIGHLIGHT,
             };
-            let opacity = frame.opacity;
+            let look = (frame.opacity, frame.recede);
+            let slab_y = floor.y + frame.y_offset;
             for mesh in floor.meshes.clone().chain(floor.context.iter().copied()) {
                 let chunk = &assets.meshes[mesh as usize];
                 let bounds = Aabb { min: chunk.bounds.min + vec3(0.0, frame.y_offset, 0.0), max: chunk.bounds.max + vec3(0.0, frame.y_offset, 0.0) };
                 let is_floor_mesh = floor.meshes.contains(&mesh);
-                emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, &|_| opacity);
+                emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, (!is_floor_mesh, slab_y), &|_| look);
             }
         }
         // Circulation stretches between its floors as they spread apart. A plan draws its own stairs.
@@ -954,20 +1122,35 @@ impl Scene {
                     max: vec3(chunk.bounds.max.x, chunk.bounds.max.y * k, chunk.bounds.max.z),
                 };
                 let bounds = Aabb { min: bounds.min.min(bounds.max), max: bounds.max.max(bounds.min) };
-                emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, &|group| self.band_opacity(group));
+                emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (false, NO_SLAB), &|group| self.band_opacity(group));
             }
         }
 
-        // Props: the storeys that are solid are contiguous in every batch.
+        // Props: one draw per batch for each run of solid storeys at one recession, bottom-up.
         out.props.clear();
         if !plan_only_view {
-            let shown = assets.floors.iter().zip(&out.floors).filter(|(_, frame)| frame.opacity > 0.5).map(|(f, _)| f.y);
-            let (lo, hi) = shown.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
-            for (batch, b) in assets.props.batches.iter().enumerate() {
-                let instances = b.range_between(lo, hi);
-                if !instances.is_empty() {
-                    out.props.push(PropDraw { catalog: b.catalog, batch, instances });
+            let frames = &out.floors;
+            let shown = |i: usize| frames[i].opacity > 0.5;
+            let mut i = 0;
+            while i < assets.floors.len() {
+                if !shown(i) {
+                    i += 1;
+                    continue;
                 }
+                let recede = frames[i].recede;
+                let lo = assets.floors[i].y;
+                let mut end = i + 1;
+                while end < assets.floors.len() && shown(end) && frames[end].recede == recede {
+                    end += 1;
+                }
+                let hi = assets.floors[end - 1].y;
+                for (batch, b) in assets.props.batches.iter().enumerate() {
+                    let instances = b.range_between(lo, hi);
+                    if !instances.is_empty() {
+                        out.props.push(PropDraw { catalog: b.catalog, batch, instances, recede });
+                    }
+                }
+                i = end;
             }
         }
 
@@ -1211,6 +1394,7 @@ mod tests {
             context: Vec::new(),
             features: FeatureTable::default(),
             bounds,
+            slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
         }
     }
@@ -1235,6 +1419,8 @@ mod tests {
                 ..SceneAssets::default()
             };
             let mut scene = Scene::new(Arc::new(assets), 1280, 800);
+            scene.set_cutaway_mode(CutawayMode::Stack);
+            scene.set_explode(1.0);
             scene.set_mode(ViewMode::Oblique3d);
             scene.frame_station();
             scene.settle();
@@ -1319,6 +1505,7 @@ mod tests {
             context: Vec::new(),
             features: FeatureTable::default(),
             bounds,
+            slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
         };
         let labels = vec![
