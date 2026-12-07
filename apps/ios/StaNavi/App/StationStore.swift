@@ -38,16 +38,18 @@ final class StationStore {
         let url: URL
         let package: Knz.Package
         let session: Knz.Session
+        let sessionQueue: SessionQueue
         let map: Knz.Map
         let info: PackageInfo
         let pois: [Poi]
         let catalog: [LabelInfo]
 
-        init(entry: PackageEntry, url: URL, package: Knz.Package, session: Knz.Session, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
+        init(entry: PackageEntry, url: URL, package: Knz.Package, session: Knz.Session, sessionQueue: SessionQueue, map: Knz.Map, info: PackageInfo, pois: [Poi], catalog: [LabelInfo]) {
             self.entry = entry
             self.url = url
             self.package = package
             self.session = session
+            self.sessionQueue = sessionQueue
             self.map = map
             self.info = info
             self.pois = pois
@@ -57,7 +59,7 @@ final class StationStore {
         /// Frees a set the host never took. Once installed, the host owns `map`.
         func close() {
             map.close()
-            session.close()
+            sessionQueue.close()
             package.close()
         }
     }
@@ -137,9 +139,9 @@ final class StationStore {
         loaded = next
         // The old map is detached and freed by the host before anything else of the old set goes.
         mapHost.setMap(next.map)
-        old?.session.close()
+        old?.sessionQueue.close()
         old?.package.close()
-        let sessionQueue = SessionQueue(session: next.session)
+        let sessionQueue = next.sessionQueue
         let controller = StationController(
             session: sessionQueue,
             requestRender: { [weak host = self.mapHost] in host?.requestRender() },
@@ -186,7 +188,8 @@ final class StationStore {
                 let catalog = try KnzJSON.decode(LabelCatalog.self, m.call("map.labels_catalog", "")).labels
                 if reducedMotion { _ = try m.call("map.set_reduced_motion", #"{"reduced":true}"#) }
                 if themeScheme != "light" { _ = try m.call("map.set_theme", KnzJSON.encode(["scheme": themeScheme])) }
-                return Loaded(entry: entry, url: url, package: package, session: s, map: m, info: info, pois: pois, catalog: catalog)
+                let sessionQueue = SessionQueue(session: s)
+                return Loaded(entry: entry, url: url, package: package, session: s, sessionQueue: sessionQueue, map: m, info: info, pois: pois, catalog: catalog)
             } catch {
                 map?.close()
                 session?.close()

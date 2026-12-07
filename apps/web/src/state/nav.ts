@@ -77,6 +77,8 @@ export function subscribeRustNavState(fn: () => void): () => void {
  */
 export const navState = {
   active: false,
+  /** Active guided route geometry currently tracked by the nav loop (if any). */
+  route: null as GuidedRoute | null,
   /** Metres walked along the active route. */
   progress: 0,
   total: 0,

@@ -290,6 +290,7 @@ function applyNavReplan(
   if (adapted) {
     const total = adapted.cumulative[adapted.cumulative.length - 1] ?? 0;
     const rebasedProgress = Math.min(total, Math.max(0, res.nav?.progress_m ?? 0));
+    navState.route = adapted;
     navState.total = total;
     navState.progress = rebasedProgress;
     navState.easeTarget = null;
@@ -429,14 +430,21 @@ export const useApp = create<AppState>((set, get) => ({
     }
     set({
       fixModalOpen: false,
+      playing: false,
       hereNodeId: est?.node_id ?? item.node_id,
       activeLevel: canon,
       suggestedLevelId: est?.suggested_level_id ?? null,
       zoneAmbiguous: Boolean(est?.zone_ambiguous),
       ...(res.nav ? { stepIndex: res.nav.step_index } : {}),
     });
+    navState.easeTarget = null;
     if (res.route_progress) {
       navState.progress = res.route_progress.progress_m;
+      const activeRoute = s.activeNavRoute?.route ?? navState.route;
+      if (activeRoute) {
+        pointAt(activeRoute, navState.progress, navState);
+        navState.placed = true;
+      }
       emitNavProgress();
     }
   },

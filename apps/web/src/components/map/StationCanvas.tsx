@@ -494,6 +494,7 @@ export function StationCanvas() {
     const initActive = activeRef.current;
     if (mode !== 'nav' || !hasActiveRoute || !initActive || !knzRuntime.hasSession()) {
       navState.active = false;
+      navState.route = null;
       navState.easeTarget = null;
       navState.nudgeX = 0;
       navState.nudgeY = 0;
@@ -504,6 +505,7 @@ export function StationCanvas() {
 
     const initRoute = initActive.route;
     const initTotal = initRoute.cumulative[initRoute.cumulative.length - 1] ?? 0;
+    navState.route = initRoute;
     navState.total = initTotal;
     Object.assign(navState, {
       active: true,
@@ -587,6 +589,7 @@ export function StationCanvas() {
       if (!knzRuntime.hasSession()) return;
       const curRoute = activeRef.current?.route;
       if (!curRoute) return;
+      navState.route = curRoute;
       const total = curRoute.cumulative[curRoute.cumulative.length - 1] ?? 0;
       navState.total = total;
       const isReduced = reducedRef.current;

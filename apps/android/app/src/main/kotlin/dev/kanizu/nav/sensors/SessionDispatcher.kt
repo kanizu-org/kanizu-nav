@@ -5,6 +5,8 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Serialises every [JsonCaller] call on a dedicated single-thread executor so
@@ -15,17 +17,44 @@ class SessionDispatcher(private val session: JsonCaller) : JsonCaller, Closeable
         Thread(r, "knz-session-serial").apply { isDaemon = true }
     }
     private val dispatcher = executor.asCoroutineDispatcher()
+    private val closed = AtomicBoolean(false)
 
     override fun call(method: String, payload: String): String = callBlocking(method, payload)
 
     suspend fun callAsync(method: String, payload: String): String = withContext(dispatcher) {
+        check(!closed.get()) { "session is closed" }
         session.call(method, payload)
     }
 
     fun callBlocking(method: String, payload: String): String =
-        executor.submit<String> { session.call(method, payload) }.get()
+        executor.submit<String> {
+            check(!closed.get()) { "session is closed" }
+            session.call(method, payload)
+        }.get()
+
+    /**
+     * Drains every in-flight and queued call on the serial executor before closing [target]
+     * and shutting down the executor, preventing `KnzNative.sessionFree` from racing an
+     * in-flight `KnzNative.sessionCall`.
+     */
+    fun closeSession(target: AutoCloseable? = session as? AutoCloseable) {
+        if (!closed.compareAndSet(false, true)) return
+        val ranClose = AtomicBoolean(false)
+        runCatching {
+            executor.submit {
+                if (ranClose.compareAndSet(false, true)) {
+                    target?.close()
+                }
+            }.get()
+        }
+        dispatcher.close()
+        runCatching { executor.awaitTermination(5, TimeUnit.SECONDS) }
+        if (ranClose.compareAndSet(false, true)) {
+            runCatching { target?.close() }
+        }
+    }
 
     override fun close() {
-        dispatcher.close()
+        closeSession(session as? AutoCloseable)
     }
 }

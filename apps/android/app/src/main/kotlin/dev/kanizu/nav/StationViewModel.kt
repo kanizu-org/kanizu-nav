@@ -60,8 +60,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         /** Frees a set the host never took. Once installed, the host owns [map] and the rest is freed in [install]'s order. */
         override fun close() {
             map.close()
-            dispatcher.close()
-            session.close()
+            dispatcher.closeSession(session)
             pkg.close()
         }
     }
@@ -172,8 +171,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         // The old map is detached and freed by the host before anything of the old set goes.
         mapHost.setMap(next.map)
         old?.let {
-            it.dispatcher.close()
-            it.session.close()
+            it.dispatcher.closeSession(it.session)
             it.pkg.close()
         }
         _catalog.value = next.catalog
@@ -220,8 +218,11 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             return Loaded(entry, file, pkg, session, dispatcher, map, catalog, controller)
         } catch (e: Throwable) {
             map?.close()
-            dispatcher?.close()
-            session?.close()
+            if (dispatcher != null) {
+                dispatcher.closeSession(session)
+            } else {
+                session?.close()
+            }
             pkg.close()
             throw e
         }
@@ -234,8 +235,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         guidanceSpeaker.shutdown()
         mapHost.release()
         loaded?.let {
-            it.dispatcher.close()
-            it.session.close()
+            it.dispatcher.closeSession(it.session)
             it.pkg.close()
         }
         loaded = null

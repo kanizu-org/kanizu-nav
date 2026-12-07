@@ -1289,4 +1289,44 @@ final class StationControllerTests: XCTestCase {
         wired.endNav()
         XCTAssertGreaterThan(cancels, cancelsBeforeEnd)
     }
+
+    func testApplyQuickPickAndMapTeleportPauseDemoWalkAndRebaseProgress() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertEqual(navigation?.walk.playing, true)
+
+        controller.tick(1.0)
+        XCTAssertGreaterThan(try XCTUnwrap(navigation?.walk.progressM), 0.0)
+
+        let scrubsBeforeQuickPick = session.count("position.scrub")
+        let pick = QuickPick(kind: "gate", nodeId: 10, levelId: "level-1f", poiId: "poi-cafe", labelJa: "カフェ", labelEn: "Cafe")
+        controller.applyQuickPick(pick)
+
+        let afterPick = try XCTUnwrap(navigation)
+        XCTAssertFalse(afterPick.walk.playing, "applyQuickPick must pause Demo Walk so 60 Hz ticks do not overwrite the Tier 0 fix")
+        XCTAssertEqual(afterPick.walk.progressM, session.quickPickProgressM, accuracy: 1e-9)
+
+        // Subsequent 60 Hz ticks must not call position.scrub and clobber the manual fix.
+        controller.tick(1.0 / 60.0)
+        controller.tick(1.0 / 60.0)
+        XCTAssertEqual(session.count("position.scrub"), scrubsBeforeQuickPick)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), session.quickPickProgressM, accuracy: 1e-9)
+
+        // Resuming and launching map teleport from Fix Sheet must also pause Demo Walk immediately.
+        controller.setPlaying(true)
+        XCTAssertEqual(navigation?.walk.playing, true)
+        controller.startMapTeleportFromFixSheet()
+        XCTAssertEqual(navigation?.walk.playing, false)
+        XCTAssertTrue(controller.state.teleportArmed)
+
+        // Tapping the map while teleportArmed rebases progressM and keeps Demo Walk paused.
+        let scrubsBeforePin = session.count("position.scrub")
+        map.pickJSON = #"{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[12.0,30.0,0.0]}}"#
+        controller.onMapTap(x: 100, y: 200)
+        XCTAssertFalse(controller.state.teleportArmed)
+        XCTAssertEqual(navigation?.walk.playing, false)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), session.pinProgressM, accuracy: 1e-9)
+        controller.tick(1.0 / 60.0)
+        XCTAssertEqual(session.count("position.scrub"), scrubsBeforePin)
+    }
 }

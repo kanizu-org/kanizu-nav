@@ -6,6 +6,7 @@ import dev.kanizu.nav.core.NavResponse
 import dev.kanizu.nav.core.NavState
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
+import dev.kanizu.nav.core.QuickPick
 import dev.kanizu.nav.ui.SnSheet
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.double
@@ -447,5 +448,49 @@ class ActiveNavStateTest {
         controller.setLang(Lang.Ko)
         controller.setPlaying(true)
         assertEquals("ko", session.last("nav.start")!!["locale"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun apply_quick_pick_and_map_teleport_pause_demo_walk_and_rebase_progress() {
+        val (controller, session, map) = newController()
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+        controller.directions(cafe)
+        controller.startNav()
+        assertTrue((controller.state.value.phase as Phase.Navigating).walk.playing)
+
+        controller.tick(1.0)
+        assertTrue((controller.state.value.phase as Phase.Navigating).walk.progressM > 0.0)
+
+        val scrubsBeforeQuickPick = session.count("position.scrub")
+        val pick = QuickPick(kind = "gate", nodeId = 10L, levelId = "level-1f", poiId = "poi-cafe", labelJa = "カフェ", labelEn = "Cafe")
+        controller.applyQuickPick(pick)
+
+        val afterPick = controller.state.value.phase as Phase.Navigating
+        assertFalse("applyQuickPick must pause Demo Walk so 60 Hz ticks do not overwrite the Tier 0 fix", afterPick.walk.playing)
+        assertEquals(session.quickPickProgressM, afterPick.walk.progressM, 1e-9)
+
+        // Subsequent 60 Hz ticks must not emit position.scrub and clobber the manual fix.
+        controller.tick(1.0 / 60.0)
+        controller.tick(1.0 / 60.0)
+        assertEquals(scrubsBeforeQuickPick, session.count("position.scrub"))
+        assertEquals(session.quickPickProgressM, (controller.state.value.phase as Phase.Navigating).walk.progressM, 1e-9)
+
+        // Resuming and starting map teleport from Fix Sheet must also pause Demo Walk immediately.
+        controller.setPlaying(true)
+        assertTrue((controller.state.value.phase as Phase.Navigating).walk.playing)
+        controller.startMapTeleportFromFixSheet()
+        assertFalse((controller.state.value.phase as Phase.Navigating).walk.playing)
+        assertTrue(controller.state.value.teleportArmed)
+
+        // Tapping the map while teleportArmed rebases progressM and keeps Demo Walk paused.
+        val scrubsBeforePin = session.count("position.scrub")
+        map.pickJson = """{"hit":{"floor":1,"level_id":"level-1f","unit_id":null,"poi_id":"poi-cafe","enu":[12.0,30.0,0.0]}}"""
+        controller.onMapTap(100f, 200f)
+        assertFalse(controller.state.value.teleportArmed)
+        val afterPin = controller.state.value.phase as Phase.Navigating
+        assertFalse(afterPin.walk.playing)
+        assertEquals(session.pinProgressM, afterPin.walk.progressM, 1e-9)
+        controller.tick(1.0 / 60.0)
+        assertEquals(scrubsBeforePin, session.count("position.scrub"))
     }
 }

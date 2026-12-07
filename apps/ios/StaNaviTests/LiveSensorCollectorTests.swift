@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import StaNavi
 
@@ -223,6 +224,43 @@ final class LiveSensorCollectorTests: XCTestCase {
             }
             exp.fulfill()
         }
+        waitForExpectations(timeout: 2.0)
+    }
+
+    func testSessionQueueCloseDrainsInFlightCallsBeforeClosingSession() {
+        final class BlockingCaller: JSONCaller {
+            let started = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            var callFinished = false
+            var closedAfterCallFinished = false
+
+            func call(_ method: String, _ payload: String) throws -> String {
+                started.signal()
+                release.wait()
+                callFinished = true
+                return "{}"
+            }
+        }
+
+        let caller = BlockingCaller()
+        let queue = SessionQueue(session: caller, onClose: {
+            caller.closedAfterCallFinished = caller.callFinished
+        })
+
+        let asyncDone = expectation(description: "in-flight async call completes")
+        queue.callAsync("position.sensors", "{}") { _ in
+            asyncDone.fulfill()
+        }
+
+        XCTAssertEqual(caller.started.wait(timeout: .now() + 2.0), .success)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            caller.release.signal()
+        }
+
+        // close() must wait for the in-flight callAsync block to finish before running onClose.
+        queue.close()
+        XCTAssertTrue(caller.closedAfterCallFinished)
+        XCTAssertThrowsError(try queue.callSync("position.estimate", ""))
         waitForExpectations(timeout: 2.0)
     }
 }

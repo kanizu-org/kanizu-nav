@@ -1366,9 +1366,11 @@ final class StationController: SensorCollectorDelegate {
         if state.tripRecordingEnabled {
             tripRecorder?.recordPin(levelId: result.estimate?.levelId ?? pick.levelId, timestamp: ts)
         }
+        pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
         state.fixSheetOpen = false
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        syncSensorsForNavigation()
         toast(Str.teleportedToast)
     }
 
@@ -1382,8 +1384,26 @@ final class StationController: SensorCollectorDelegate {
     }
 
     func startMapTeleportFromFixSheet() {
-        state.fixSheetOpen = false
-        armTeleport(true)
+        pauseLiveWalkForManualFix()
+        var s = state
+        s.fixSheetOpen = false
+        s.teleportArmed = true
+        if var navigation = s.phase.navigation, let w = liveWalk {
+            navigation.walk = w
+            s.phase = .navigating(navigation)
+        }
+        state = s
+        syncSensorsForNavigation()
+    }
+
+    private func pauseLiveWalkForManualFix(rebasedProgressM: Double? = nil) {
+        guard let navigation = state.phase.navigation else { return }
+        var pausedWalk = liveWalk ?? navigation.walk
+        pausedWalk.playing = false
+        if let rebasedProgressM {
+            pausedWalk.progressM = min(max(rebasedProgressM, 0), pausedWalk.totalM)
+        }
+        liveWalk = pausedWalk
     }
 
     func acceptReroute() {
@@ -1879,8 +1899,10 @@ final class StationController: SensorCollectorDelegate {
                 tripRecorder?.recordPin(levelId: levelId, timestamp: ts)
             }
             if state.phase.navigation != nil {
+                pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
                 followedLevel = nil
                 applyPositionResult(result, forcePublish: true)
+                syncSensorsForNavigation()
             } else {
                 state.here = estimate
             }

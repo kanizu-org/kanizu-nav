@@ -61,6 +61,8 @@ final class FakeSession: JSONCaller {
     var guidanceOverrideJSON: String? = nil
     var detourGuidanceJSON: String? = nil
     var estimateHeadingDeg: Double? = nil
+    var quickPickProgressM: Double = 35.0
+    var pinProgressM: Double = 42.0
     var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
     var searchHitsJSON: String? = nil
     private(set) var calls: [Call] = []
@@ -101,7 +103,20 @@ final class FakeSession: JSONCaller {
         switch method {
         case "position.pin":
             seq += 1
+            if navActive {
+                let p = pinProgressM
+                navProgressM = p
+                let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
+                return #"{"estimate":\#(estimateJSON(x, y, seq: seq)),"route_progress":{"progress_m":\#(p),"remaining_m":\#(max(0, 70 - p)),"remaining_s":\#(max(0, 70 - p) / 1.2),"step_index":2,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]},"nav":\#(navStateJSON(progressM: p))}"#
+            }
             return #"{"estimate":\#(estimateJSON(0, 0, seq: seq))}"#
+        case "position.quick_pick":
+            seq += 1
+            let p = quickPickProgressM
+            navProgressM = p
+            let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
+            let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
+            return #"{"estimate":\#(estimateJSON(x, y, seq: seq)),"route_progress":{"progress_m":\#(p),"remaining_m":\#(max(0, 70 - p)),"remaining_s":\#(max(0, 70 - p) / 1.2),"step_index":2,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)}"#
         case "route.plan":
             if let code = routePlanErrorCode {
                 throw KnzError(code: code, message: "simulated \(code)")

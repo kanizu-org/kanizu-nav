@@ -1367,9 +1367,11 @@ class StationController(
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordPin(result.estimate?.levelId ?: pick.levelId, ts)
         }
+        pauseLiveWalkForManualFix(result.routeProgress?.progressM)
         _state.update { it.copy(fixSheetOpen = false) }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        syncSensorsForNavigation()
         toast(Str.teleportedToast)
     }
 
@@ -1387,7 +1389,24 @@ class StationController(
     }
 
     fun startMapTeleportFromFixSheet() {
-        _state.update { it.copy(fixSheetOpen = false, teleportArmed = true) }
+        pauseLiveWalkForManualFix()
+        val walkSnapshot = liveWalk
+        _state.update { s ->
+            val phase = s.phase as? Phase.Navigating
+            s.copy(
+                fixSheetOpen = false,
+                teleportArmed = true,
+                phase = phase?.copy(walk = walkSnapshot ?: phase.walk) ?: s.phase,
+            )
+        }
+        syncSensorsForNavigation()
+    }
+
+    private fun pauseLiveWalkForManualFix(rebasedProgressM: Double? = null) {
+        val phase = state.value.phase as? Phase.Navigating ?: return
+        val curWalk = liveWalk ?: phase.walk
+        val nextProgressM = rebasedProgressM?.coerceIn(0.0, curWalk.totalM) ?: curWalk.progressM
+        liveWalk = curWalk.copy(progressM = nextProgressM, playing = false)
     }
 
     fun acceptReroute() {
@@ -1913,8 +1932,10 @@ class StationController(
             estimate.levelId?.let { tripRecorder?.recordPin(it, ts) }
         }
         if (state.value.phase is Phase.Navigating) {
+            pauseLiveWalkForManualFix(result.routeProgress?.progressM)
             followedLevel = null
             applyPositionResult(result, forcePublish = true)
+            syncSensorsForNavigation()
         } else {
             _state.update { it.copy(here = estimate) }
         }

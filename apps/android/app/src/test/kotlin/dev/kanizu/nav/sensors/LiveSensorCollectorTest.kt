@@ -14,6 +14,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class FakeSensorCollector(private val listener: SensorCollectorListener) : SensorCollecting {
     override var isActive: Boolean = false
@@ -176,5 +180,46 @@ class LiveSensorCollectorTest {
         assertEquals("Fix my location", dev.kanizu.nav.i18n.Str.fixMyLocation.en)
         assertEquals("Fix location", dev.kanizu.nav.i18n.Str.fixSheetTitle.en)
         assertEquals("Tap a nearby exit, gate, or landmark", dev.kanizu.nav.i18n.Str.fixSheetHint.en)
+    }
+
+    @Test
+    fun `session dispatcher closeSession drains in-flight calls before closing session`() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val callFinished = AtomicBoolean(false)
+        val closedAfterFinish = AtomicBoolean(false)
+        val closeCount = AtomicInteger(0)
+
+        val caller = JsonCaller { _, _ ->
+            started.countDown()
+            assertTrue(release.await(2, TimeUnit.SECONDS))
+            callFinished.set(true)
+            "{}"
+        }
+        val target = AutoCloseable {
+            closedAfterFinish.set(callFinished.get())
+            closeCount.incrementAndGet()
+        }
+        val dispatcher = SessionDispatcher(caller)
+
+        val worker = Thread {
+            dispatcher.callBlocking("position.sensors", "{}")
+        }.apply { start() }
+
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        Thread {
+            Thread.sleep(50)
+            release.countDown()
+        }.start()
+
+        dispatcher.closeSession(target)
+        worker.join(2000)
+
+        assertTrue("target.close() must run only after in-flight call finishes", closedAfterFinish.get())
+        assertEquals(1, closeCount.get())
+        // Subsequent close is idempotent and subsequent calls fail instead of reaching the closed session.
+        dispatcher.closeSession(target)
+        assertEquals(1, closeCount.get())
+        assertTrue(runCatching { dispatcher.callBlocking("position.estimate", "") }.isFailure)
     }
 }
