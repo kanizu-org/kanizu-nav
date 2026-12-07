@@ -8,24 +8,24 @@ enum Format {
 
     /// Whole minutes, at least one; under a minute is "< 1 min".
     static func minutes(_ s: Double, _ lang: Lang) -> String {
-        if s < 60 { return lang == .ja ? "1分未満" : "< 1 min" }
+        if s < 60 { return Str.lessThanMin.get(lang) }
         let m = max(1, Int((s / 60).rounded()))
-        return lang == .ja ? "\(m)分" : "\(m) min"
+        return Str.formatMinutes(m).get(lang)
     }
 
-    /// The HUD's lead line: "残り 3分" / "3 min".
+    /// The HUD's lead line: "残り 3分" / "3 min" / "剩餘 3 分鐘" / "剩余 3 分钟" / "남은 시간 3분".
     static func remaining(_ s: Double, _ lang: Lang) -> String {
         if s < 60 { return minutes(s, lang) }
-        return lang == .ja ? "残り \(minutes(s, lang))" : minutes(s, lang)
+        return Str.formatRemaining(minutes(s, lang)).get(lang)
     }
 
-    /// "12:34 着" / "arrive 12:34", `remainingS` from `nowMs`.
+    /// "12:34 着" / "arrive 12:34" / "12:34 抵達" / "12:34 到达" / "12:34 도착", `remainingS` from `nowMs`.
     static func arrival(nowMs: Int64, remainingS: Double, _ lang: Lang, calendar: Calendar = .current) -> String {
         let remainingMs = remainingS.isFinite ? Int64(remainingS * 1000) : 0
         let date = Date(timeIntervalSince1970: Double(nowMs + remainingMs) / 1000)
         let parts = calendar.dateComponents([.hour, .minute], from: date)
         let hhmm = String(format: "%d:%02d", parts.hour ?? 0, parts.minute ?? 0)
-        return lang == .ja ? "\(hhmm) 着" : "arrive \(hhmm)"
+        return Str.formatArrival(hhmm).get(lang)
     }
 
     /// Collapsed floor progression such as "1F → B2F", or nil when no known floor names exist.
@@ -42,8 +42,8 @@ enum Format {
     /// Gate passage note when a route crosses one or more ticket gates; nil when zero.
     static func gateNote(_ gates: Int, _ lang: Lang) -> String? {
         guard gates > 0 else { return nil }
-        if gates == 1 { return lang == .ja ? "改札通過" : "1 ticket gate" }
-        return lang == .ja ? "改札 \(gates)か所" : "\(gates) ticket gates"
+        if gates == 1 { return Str.formatGateOne.get(lang) }
+        return Str.formatGateMany(gates).get(lang)
     }
 
     /// Preview summary line: floors, walking time, distance, and optional gate note.

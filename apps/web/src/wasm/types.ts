@@ -1,4 +1,4 @@
-import type { L10n } from '../domain/types.ts';
+import type { L10n, Lang } from '../domain/types.ts';
 
 export interface PkgLevelInfo {
   level_id: string;
@@ -509,7 +509,7 @@ export interface RustNavState {
   step_index: number;
   step_count: number;
   progress_m: number;
-  locale: 'ja' | 'en';
+  locale: Lang;
   voice: RustVoiceMode;
 }
 

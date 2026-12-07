@@ -680,7 +680,7 @@ struct NowCall {
 struct NavOptionsCall {
     mode: Option<NavMode>,
     locale: Option<Locale>,
-    /// BCP-47 UI language; guidance speaks Japanese for `ja`, English otherwise.
+    /// BCP-47 UI language (`ja`, `en`, `zh-Hant`, `zh-Hans`, `ko`).
     lang: Option<Lang>,
     voice: Option<VoiceMode>,
     profile: Option<Profile>,
@@ -1863,5 +1863,26 @@ mod nav_tests {
 
         // Stale tap on nav.reroute.accept must now fail with no_reroute_offer!
         assert_eq!(session.call("nav.reroute.accept", b"{\"now_ms\":9000}").unwrap_err().code, "no_reroute_offer");
+    }
+
+    #[test]
+    fn nav_start_and_set_options_accept_all_five_bcp47_locales() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        call(&mut session, "route.plan", json!({ "from": { "node_id": 100 }, "to": { "node_id": 241 }, "profile": "fastest", "now_unix_ms": NOW_MS }));
+
+        let started = call(&mut session, "nav.start", json!({ "mode": "demo", "locale": "zh-TW", "now_ms": 0 }));
+        assert_eq!(started["nav"]["locale"], "zh-Hant");
+        assert_eq!(started["nav"]["banner"]["primary"]["lang"], "zh-Hant");
+
+        for (tag, expected) in [("zh-CN", "zh-Hans"), ("ko", "ko"), ("ja", "ja"), ("en", "en"), ("zh-HK", "zh-Hant")] {
+            let switched = call(&mut session, "nav.set_options", json!({ "locale": tag, "now_ms": 1_000 }));
+            assert_eq!(switched["nav"]["locale"], expected, "locale={tag}");
+            assert_eq!(switched["nav"]["banner"]["primary"]["lang"], expected, "banner lang for locale={tag}");
+        }
+        // `lang` field also carries all five languages into `nav.set_options`.
+        let via_lang = call(&mut session, "nav.set_options", json!({ "lang": "ko-KR", "now_ms": 2_000 }));
+        assert_eq!(via_lang["nav"]["locale"], "ko");
+        assert_eq!(via_lang["nav"]["banner"]["primary"]["lang"], "ko");
     }
 }

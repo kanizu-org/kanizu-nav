@@ -132,7 +132,7 @@ export function HomeBody() {
                   <span className="block sn-row__title truncate">{direction.replace(/^for\s+/, '')}</span>
                   <span className="flex items-center gap-1.5 sn-sub whitespace-nowrap">
                     <FloorTag>{floorShort(station, p.levelId)}</FloorTag>
-                    {hasPosition && <span className="sn-sign">{formatWalk(costOf(p), locale)}</span>}
+                    {hasPosition && <span className="sn-sign">{formatWalk(costOf(p), lang)}</span>}
                     {line && <span className="min-w-0 truncate">{pickL10n(line.name, lang)}</span>}
                   </span>
                 </span>
@@ -172,7 +172,7 @@ export function HomeBody() {
           {t('mySpots')}
           {savedPois.length > 0 && (
             <button type="button" className="sn-link" onClick={() => openCategory('saved')}>
-              {countLabel(savedPois.length, locale)}
+              {countLabel(savedPois.length, lang)}
             </button>
           )}
         </h2>

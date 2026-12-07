@@ -7,6 +7,7 @@
 use knz_core::guidance::tracker::{remaining_duration_s, Progress, RouteTracker, TrackerConfig};
 use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
 use knz_core::nav::{EstimateTier, MotionState, PositionEstimateView, VerticalMode};
+use knz_core::package::l10n::CompactL10n;
 use knz_core::package::levels::{LevelIdx, Levels};
 use knz_core::package::manifest::{EscalatorStandSide, Locale};
 use knz_core::package::LoadedPackage;
@@ -840,7 +841,7 @@ impl Trip {
                 self.state.prompt = None;
                 if !self.arrived_emitted {
                     self.arrived_emitted = true;
-                    let spoken = self.arrived_text();
+                    let spoken = self.arrived_spoken();
                     self.emit_cue(
                         CueKind::Arrived,
                         Some(self.route.steps.len().saturating_sub(1) as u32),
@@ -1583,7 +1584,7 @@ impl Trip {
                 self.state.prompt = None;
                 if !self.arrived_emitted {
                     self.arrived_emitted = true;
-                    let spoken = self.arrived_text();
+                    let spoken = self.arrived_spoken();
                     self.emit_cue(
                         CueKind::Arrived,
                         Some(self.route.steps.len().saturating_sub(1) as u32),
@@ -1696,7 +1697,7 @@ impl Trip {
             self.state.phase = TripPhase::Arrived;
             if !self.arrived_emitted {
                 self.arrived_emitted = true;
-                let spoken = self.arrived_text();
+                let spoken = self.arrived_spoken();
                 self.emit_cue(CueKind::Arrived, Some(step_idx as u32), Some(Haptic::Success), Some(spoken), VoiceLevel::Alerts, None, now_ms);
             }
         } else {
@@ -1720,7 +1721,7 @@ impl Trip {
             return;
         }
         self.prepared_steps[step_idx] = true;
-        let spoken = self.step_phrase(step_idx);
+        let spoken = self.step_spoken(step_idx);
         self.emit_cue(CueKind::Prepare, Some(step_idx as u32), None, Some(spoken), VoiceLevel::Full, Some(at_m + 2.0), now_ms);
     }
 
@@ -1732,7 +1733,7 @@ impl Trip {
             return;
         }
         self.imminent_steps[step_idx] = true;
-        let spoken = self.step_phrase(step_idx);
+        let spoken = self.step_spoken(step_idx);
         self.emit_cue(CueKind::Imminent, Some(step_idx as u32), Some(Haptic::Tick), Some(spoken), VoiceLevel::Full, Some(at_m + 2.0), now_ms);
     }
 
@@ -1741,7 +1742,7 @@ impl Trip {
             return;
         }
         self.boarded_transitions[ti] = true;
-        let spoken = self.step_phrase(step_idx);
+        let spoken = self.step_spoken(step_idx);
         self.emit_cue(CueKind::Act, Some(step_idx as u32), Some(Haptic::Double), Some(spoken), VoiceLevel::Full, Some(at_m + 3.0), now_ms);
     }
 
@@ -2016,16 +2017,31 @@ impl Trip {
         (close && step.maneuver != Maneuver::Arrive).then_some(next)
     }
 
-    /// The Japanese name of what `step_phrase(idx)` names, when it differs
-    /// from the English one.
+    /// The Japanese physical-signage name of what `step_phrase(idx)` names,
+    /// only on non-Japanese locales and only when distinct from the displayed name.
     fn named_ja(&self, idx: usize) -> Option<String> {
+        let locale = self.options.locale;
+        if locale == Locale::Ja {
+            return None;
+        }
+        let lang = locale.as_lang();
         let step = self.route.steps.get(idx)?;
-        let name = match step.maneuver {
-            Maneuver::PassTicketGate | Maneuver::Arrive => step.name.as_ref().or_else(|| self.landmark(idx).map(|l| &l.name)),
-            m if act_for(m).is_some() => self.landmark(idx).map(|l| &l.name),
+        match step.maneuver {
+            Maneuver::PassTicketGate => {
+                if let Some(name) = step.name.as_ref() {
+                    return name.secondary_ja(lang).map(str::to_owned);
+                }
+                self.landmark(idx).and_then(|l| l.anchor_ja(locale)).map(str::to_owned)
+            }
+            Maneuver::Arrive => {
+                if let Some(name) = step.name.as_ref().filter(|n| !is_default_destination(n)) {
+                    return name.secondary_ja(lang).map(str::to_owned);
+                }
+                self.landmark(idx).and_then(|l| l.anchor_ja(locale)).map(str::to_owned)
+            }
+            m if act_for(m).is_some() => self.landmark(idx).and_then(|l| l.anchor_ja(locale)).map(str::to_owned),
             _ => None,
-        }?;
-        (name.ja != name.en).then(|| name.ja.clone())
+        }
     }
 
     #[inline(never)]
@@ -2171,28 +2187,67 @@ impl Trip {
 
     /// The banner line for step `idx`: landmark first, metres never.
     fn step_phrase(&self, idx: usize) -> BannerText {
+        self.render_step(idx, false)
+    }
+
+    /// Spoken TTS line for step `idx`: uses `ja-Hira` readings on Japanese when
+    /// available and omits banner ellipsis truncation.
+    fn step_spoken(&self, idx: usize) -> BannerText {
+        self.render_step(idx, true)
+    }
+
+    fn render_step(&self, idx: usize, spoken: bool) -> BannerText {
         let locale = self.options.locale;
         let Some(step) = self.route.steps.get(idx) else {
             return BannerText::new("", locale);
         };
         if let Some(act) = act_for(step.maneuver) {
             return match self.landmark(idx) {
-                Some(lm) => self.landmark_phrase(lm, act),
+                Some(lm) => self.landmark_phrase(lm, act, spoken),
                 None => self.phrase0(turn_phrase(act)),
             };
         }
+        fn compact_text(c: &CompactL10n, locale: Locale, spoken: bool) -> &str {
+            if spoken && locale == Locale::Ja {
+                c.reading().unwrap_or_else(|| c.ja())
+            } else {
+                c.get(locale.as_lang())
+            }
+        }
+        let format_named = |phrase: Phrase, text: &str| -> BannerText {
+            if spoken {
+                phrases::render(phrase, locale, text, "")
+            } else {
+                phrases::render_fit(phrase, locale, text, None, "")
+            }
+        };
         match step.maneuver {
+            Maneuver::Start => self.phrase0(Phrase::Start),
             Maneuver::Continue => self.phrase0(Phrase::Straight),
             Maneuver::PassTicketGate => {
-                let name = step.name.as_ref().or_else(|| self.landmark(idx).map(|l| &l.name));
-                match name {
-                    Some(name) => phrases::render_fit(Phrase::Gate, locale, name.get(locale), None, ""),
-                    None => self.phrase0(Phrase::GateDefault),
+                if let Some(name) = step.name.as_ref() {
+                    format_named(Phrase::Gate, compact_text(name, locale, spoken))
+                } else if let Some(lm) = self.landmark(idx) {
+                    let text = if spoken { lm.spoken_name(locale) } else { lm.display_name(locale) };
+                    format_named(Phrase::Gate, text)
+                } else {
+                    self.phrase0(Phrase::GateDefault)
                 }
             }
-            Maneuver::Arrive => match &step.name {
-                Some(name) => phrases::render_fit(Phrase::Arrive, locale, name.get(locale), None, ""),
-                None => BannerText::new(step.instruction.get(locale), locale),
+            Maneuver::Arrive => {
+                if let Some(name) = step.name.as_ref().filter(|n| !is_default_destination(n)) {
+                    format_named(Phrase::Arrive, compact_text(name, locale, spoken))
+                } else if let Some(lm) = self.landmark(idx) {
+                    let text = if spoken { lm.spoken_name(locale) } else { lm.display_name(locale) };
+                    format_named(Phrase::Arrive, text)
+                } else {
+                    self.phrase0(Phrase::ArrivedFallback)
+                }
+            }
+            Maneuver::TakeMovingWalkway => self.phrase0(Phrase::MovingWalkway),
+            Maneuver::TakeRamp => match self.route.transitions.iter().position(|t| t.step_indices.first() == Some(&idx)) {
+                Some(ti) => self.transition_approach_text(ti, &self.route.transitions[ti]),
+                None => self.phrase0(Phrase::Ramp),
             },
             _ => match self.route.transitions.iter().position(|t| t.step_indices.first() == Some(&idx)) {
                 Some(ti) => self.transition_approach_text(ti, &self.route.transitions[ti]),
@@ -2201,13 +2256,17 @@ impl Trip {
         }
     }
 
-    fn landmark_phrase(&self, lm: &Landmark, act: Act) -> BannerText {
+    fn landmark_phrase(&self, lm: &Landmark, act: Act, spoken: bool) -> BannerText {
         let locale = self.options.locale;
         let phrase = match lm.relation {
             Relation::At => Phrase::ActAt,
             Relation::After => Phrase::ActAfter,
         };
-        phrases::render_fit(phrase, locale, lm.name.get(locale), lm.code.as_deref(), act_word(act, locale))
+        if spoken {
+            phrases::render(phrase, locale, lm.spoken_name(locale), act_word(act, locale))
+        } else {
+            phrases::render_fit(phrase, locale, lm.display_name(locale), lm.code.as_deref(), act_word(act, locale))
+        }
     }
 
     /// The short name of the floor a transition ends on.
@@ -2290,7 +2349,7 @@ impl Trip {
         let Some(step) = self.exit_step(tr) else { return self.alight_text(tr) };
         let after = tr.step_indices.last().map_or(0, |&i| i + 1);
         match (act_for(step.maneuver), self.landmark(after)) {
-            (Some(act), Some(lm)) => self.landmark_phrase(lm, act),
+            (Some(act), Some(lm)) => self.landmark_phrase(lm, act, false),
             (act, _) => self.phrase2(Phrase::ExitAct, "", act_word(act.unwrap_or(Act::Straight), self.options.locale)),
         }
     }
@@ -2301,6 +2360,17 @@ impl Trip {
             n => self.step_phrase(n - 1),
         }
     }
+
+    fn arrived_spoken(&self) -> BannerText {
+        match self.route.steps.len() {
+            0 => self.phrase0(Phrase::ArrivedFallback),
+            n => self.step_spoken(n - 1),
+        }
+    }
+}
+
+fn is_default_destination(name: &CompactL10n) -> bool {
+    name.ja() == "目的地" && name.en() == "your destination"
 }
 
 // ---- Pure geometry & metadata helpers ----------------------------------------

@@ -58,13 +58,14 @@ impl Lang {
         }
     }
 
-    /// The language of generated copy (guidance, chip labels), which ships
-    /// in Japanese and English only.
+    /// The corresponding five-language guidance [`Locale`].
     pub fn locale(self) -> Locale {
-        if self == Lang::Ja {
-            Locale::Ja
-        } else {
-            Locale::En
+        match self {
+            Lang::Ja => Locale::Ja,
+            Lang::En => Locale::En,
+            Lang::ZhHant => Locale::ZhHant,
+            Lang::ZhHans => Locale::ZhHans,
+            Lang::Ko => Locale::Ko,
         }
     }
 
@@ -78,7 +79,16 @@ impl From<Locale> for Lang {
         match locale {
             Locale::Ja => Lang::Ja,
             Locale::En => Lang::En,
+            Locale::ZhHant => Lang::ZhHant,
+            Locale::ZhHans => Lang::ZhHans,
+            Locale::Ko => Lang::Ko,
         }
+    }
+}
+
+impl From<Lang> for Locale {
+    fn from(lang: Lang) -> Self {
+        lang.locale()
     }
 }
 
@@ -198,6 +208,11 @@ impl CompactL10n {
     /// `ja` and `en`, as [`L10n::new`].
     pub fn new(ja: &str, en: &str) -> Self {
         Self::from_slots([ja, en, "", "", "", ""], 0)
+    }
+
+    /// Packs all five languages plus an optional `ja-Hira` reading.
+    pub fn with_all(ja: &str, en: &str, zh_hant: &str, zh_hans: &str, ko: &str, ja_hira: &str) -> Self {
+        Self::from_slots([ja, en, zh_hant, zh_hans, ko, ja_hira], 0)
     }
 
     /// One text for every language.
@@ -364,7 +379,13 @@ mod tests {
         for lang in Lang::ALL {
             assert_eq!(Lang::parse(lang.tag()), lang);
         }
-        assert_eq!(Lang::Ko.locale(), Locale::En);
+        assert_eq!(Lang::Ko.locale(), Locale::Ko);
+        assert_eq!(Lang::ZhHant.locale(), Locale::ZhHant);
+        assert_eq!(Lang::ZhHans.locale(), Locale::ZhHans);
+        for locale in Locale::ALL {
+            assert_eq!(Locale::parse(locale.tag()), locale);
+            assert_eq!(Lang::from(locale).locale(), locale);
+        }
     }
 
     #[test]

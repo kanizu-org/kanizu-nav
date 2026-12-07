@@ -15,7 +15,7 @@ import { RowMenu } from '../ui/RowMenu.tsx';
 import { HeroCard, PoiRow } from './PoiRow.tsx';
 
 export function CategoryHeader() {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const category = useApp((s) => s.category);
   const resultQuery = useApp((s) => s.resultQuery);
@@ -59,7 +59,7 @@ export function CategoryHeader() {
         {chipMeta && <StaNaviIcon iconId={chipMeta.iconId} size={24} />}
         <h1 className="sn-h1 flex-1 sn-clamp-1">{heading}</h1>
         <span className="sn-sub sn-sign" aria-live="polite">
-          {countLabel(results.length, locale)}
+          {countLabel(results.length, lang)}
         </span>
         <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={goHome}>
           <X size={18} strokeWidth={2.4} aria-hidden />

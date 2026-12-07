@@ -1,176 +1,489 @@
-/// UI copy, ja and en for every key. The same words as the Android shell's
-/// `i18n/Strings.kt`, which takes them from the web prototype's
-/// `apps/web/src/i18n/strings.ts`; keys marked `// ios` are new to this shell.
-enum Str {
-    static let appName = L10n("ステナビ", "Sta.Navi")
-    static let searchPlaceholder = L10n("店・設備・のりばを検索", "Search this station")
-    static let back = L10n("戻る", "Back")
-    static let close = L10n("閉じる", "Close")
-    static let menu = L10n("メニュー", "Menu")
-    static let language = L10n("言語", "Language")
-    static let switchLang = L10n("Switch to English", "日本語に切り替え")
-    static let here = L10n("現在地", "Current location")
-    static let youAreHere = L10n("現在地", "You are here")
-    static let floors = L10n("フロア切り替え", "Floor switcher")
-    static let floor = L10n("フロア", "Floor") // ios: VoiceOver label of a floor button
-    static let noResults = L10n("見つかりませんでした", "Nothing found")
-    static let noResultsHint = L10n(
-        "ひらがな・英語でも検索できます。「といれ」「locker」「かいさつ」など。",
-        "Try another word — kana and English both work: \"toilet\", \"locker\", \"といれ\"."
-    )
-    static let goHere = L10n("ここへ行く", "Directions")
-    static let startHere = L10n("ここから出発", "Start from here")
-    static let stepFreeAccess = L10n("段差なしで行けます", "Step-free access")
-    static let from = L10n("出発", "From")
-    static let to = L10n("到着", "To")
-    static let profile = L10n("経路の種類", "Route type")
-    static let fastest = L10n("最速", "Fastest")
-    static let shortest = L10n("最短", "Shortest")
-    static let stepFree = L10n("段差なし", "Step-free")
-    static let preferIndoor = L10n("屋内を優先", "Prefer indoors")
-    static let swapEndpoints = L10n("出発と到着を入れ替え", "Swap start and destination")
-    static let chooseStart = L10n("出発地を選択", "Choose start")
-    static let chooseDestination = L10n("目的地を選択", "Choose destination")
-    static let pickOnMap = L10n("地図上で選択", "Pick on map")
-    static let pickStartOnMapPrompt = L10n("地図で出発地を選択", "Choose start on map")
-    static let pickDestinationOnMapPrompt = L10n("地図で目的地を選択", "Choose destination on map")
-    static let confirm = L10n("決定", "Confirm")
-    static let pickedPoint = L10n("地図上の地点", "Picked point")
-    static let selectedPoint = L10n("指定した場所", "Selected point") // a spot tapped on the floor, not a place
-    static let selectedPointHint = L10n("地図上でタップした地点です。", "A spot you tapped on the map.")
-    static let directionsHere = L10n("ここへ案内", "Directions here")
-    static let nextFloor = L10n("次のフロアへ", "Next floor") // VoiceOver: a floor-change bubble on a route
-    static let previousFloor = L10n("前のフロアへ", "Previous floor") // VoiceOver: a floor-change bubble on a route
-    static let pickOffMapToast = L10n("駅構内の地点に合わせてください", "Move the pin onto the station")
-    static let sameEndpointsTitle = L10n("出発地と目的地が同じです", "Start and destination are the same")
-    static let sameEndpointsBody = L10n("出発地または目的地を変更してください。", "Choose a different start or destination to plan a route.")
-    static let start = L10n("案内開始", "Start")
-    static let stepList = L10n("経路の詳細", "Step by step")
-    static let noStairs = L10n("階段・エスカレーターなし", "No stairs or escalators")
-    static let noRouteTitle = L10n("段差のない経路がありません", "No step-free route")
-    static let noRouteBody = L10n(
-        "この経路で使えるエレベーターがすべて運転休止中です。階段を使う経路へ自動で切り替えることはありません。",
-        "Every elevator on this journey is out of service. We will never switch you to stairs automatically."
-    )
-    static let noRouteHelp = L10n("駅係員がお手伝いします", "Station staff can help")
-    static let noRouteGeneric = L10n("この条件で通れる経路が見つかりません。", "No route satisfies this profile.")
-    static let noRouteFoundTitle = L10n("経路が見つかりません", "No route found")
-    static let noRouteFoundBody = L10n("別の地点または施設を選んでやり直してください。", "Choose another point or place and try again.")
-    static let remaining = L10n("残り", "Left")
-    static let end = L10n("終了", "End")
-    static let done = L10n("完了", "Done")
-    static let overview = L10n("全体", "Overview")
-    static let headingUp = L10n("進行方向", "Heading-up")
-    static let options = L10n("オプション", "Options")
-    static let navNow = L10n("すぐ", "Now")
-    static let prevStep = L10n("前へ", "Back")
-    static let nextStep = L10n("次へ", "Next")
-    static let acceptReroute = L10n("新しい経路へ", "Use new route")
-    static let keepRoute = L10n("今の経路を維持", "Keep current")
-    static let fareGateChange = L10n("改札通過が変わります", "Changes fare gates")
-    static let switchToFloor = L10n("に切替", "Switch to")
-    static let rerouteFromFloor = L10n("から再検索", "Reroute from")
-    static let takeStairsAlt = L10n("階段・エスカレーターに変更", "Take stairs / escalator")
-    static let fixPosition = L10n("現在地を修正", "Fix position")
-    static let confirmArrival = L10n("到着を確定", "Confirm arrival")
-    static let stepFreeBlockedNav = L10n("エレベーター休止のため段差なし経路へ変更できません", "Step-free route unavailable due to outage")
-    static let blockCurrentConnector = L10n("この設備を避けて迂回", "Blocked? Reroute")
-    static let doorFront = L10n("前のドアが開きます", "Front doors open")
-    static let doorRear = L10n("後ろのドアが開きます", "Rear doors open")
-    static let doorLeft = L10n("左のドアが開きます", "Left doors open")
-    static let doorRight = L10n("右のドアが開きます", "Right doors open")
-    static let expandFloors = L10n("全フロアを表示", "Show all floors")
-    static let routeProgress = L10n("経路の進み具合", "Route progress")
-    static let arrived = L10n("到着しました", "You have arrived")
-    static let arrivedShort = L10n("到着", "Arrived")
-    static let demoWalkSimulator = L10n("デモ歩行シミュレーター", "Demo Walk Simulator")
-    static let demoWalkHint = L10n(
-        "案内中の自動歩行・速度・ルート外れやEV休止を再現します。",
-        "Simulate live walking, speed, off-route rerouting, and elevator outages."
-    )
-    static let autoDemoWalk = L10n("案内開始時に自動歩行", "Auto-walk on start")
-    static let demoWalkStartHint = L10n("案内開始後に再生・シーク・再現ツールが使えます。", "Start navigation to use playback, scrubbing, and simulation tools.")
-    static let pause = L10n("一時停止", "Pause")
-    static let resume = L10n("再開", "Resume")
-    static let replay = L10n("もう一度", "Replay")
-    static let walkSpeed = L10n("歩行速度", "Walk speed")
-    static let moveStartPoint = L10n("地図で現在地を移動", "Move starting point")
-    static let resetStartPoint = L10n("元の位置に戻す", "Reset")
-    static let pickTeleportPrompt = L10n("マップ上の施設または通路をタップして現在地を移動", "Tap a facility or spot on the map to move your location")
-    static let teleportedToast = L10n("現在地を移動しました", "Starting point moved")
-    static let startPointResetToast = L10n("現在地を元の位置に戻しました", "Starting point reset")
-    static let view3d = L10n("3D表示に切り替え", "Switch to 3D")
-    static let view2d = L10n("2D表示に切り替え", "Switch to 2D")
-    static let recenter = L10n("現在地に戻る", "Re-centre")
-    static let floorLayers = L10n("フロア表示", "Floor display")
-    static let singleFloor = L10n("1フロア", "Single floor")
-    static let allFloors = L10n("全フロア", "All floors")
-    static let explode = L10n("階層の間隔", "Floor spread")
-    static func explodeLimited(_ n: Int, _ k: String) -> L10n { L10n("\(n)フロアは\(k)倍まで", "Up to \(k)× for \(n) floors") }
-    static let floorsAbove = L10n("上の階", "Floors above")
-    static let floorsBelow = L10n("下の階", "Floors below")
-    static func floorsGap(_ a: String, _ b: String) -> L10n { L10n("\(a)〜\(b)の間の階なし", "No floors between \(a) and \(b)") }
-    static let allFloorsOpen = L10n("すべての階を表示", "Show all floors")
-    static let floorsGroupAbove = L10n("上層階", "Upper floors")
-    static let floorsGroupGround = L10n("1階", "Ground level")
-    static let floorsGroupBelow = L10n("地下", "Below ground")
-    static let stackedFloors = L10n("全フロア表示中", "Shown in All floors")
-    static let dataPackage = L10n("駅データ", "Station data")
-    static let synthetic = L10n("合成データ（実在の駅ではありません）", "Synthetic fixture (not a real station)")
-    static let loadFailed = L10n("読み込めませんでした", "Could not load package")
-    static let loading = L10n("読み込み中…", "Loading…")
-    static let floorCountUnit = L10n("フロア", "floors")
-    static let prototypeNote = L10n("ステナビ 試作版 · 表示内容はすべてデモです", "Sta.Navi prototype · all content is demo data")
-    static let bundled = L10n("同梱（合成）", "Bundled (synthetic)")
-    static let onDevice = L10n("端末内", "On this device")
-    static let documentsHint = L10n( // ios
-        "Finder または「ファイル」アプリで .knznav をこのアプリの書類フォルダに置くと、ここに表示されます。",
-        "Copy a .knznav into this app's Documents folder (Finder or the Files app) and it appears here."
-    )
-    static let cancel = L10n("キャンセル", "Cancel")
-    static let coreInfo = L10n("コアライブラリ", "Core library")
-    static let stationMap = L10n("駅構内マップ", "Station map") // ios: VoiceOver label of the map
-    static let onRoute = L10n("経路が通るフロア", "on the route") // ios: VoiceOver hint of a floor the route touches
-    static let selected = L10n("選択中", "selected") // ios
-    static let categoriesHeader = L10n("施設をさがす", "Browse places")
-    static let searchResults = L10n("検索結果", "Search results")
-    static let filterThisFloor = L10n("このフロア", "This floor")
-    static let filterAccessible = L10n("多目的", "Accessible")
-    static let filterAll = L10n("すべて", "All")
-    static let filterPaid = L10n("改札内", "Inside gates")
-    static let filterFree = L10n("改札外", "Outside gates")
-    static let noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters")
-    static let resetFilters = L10n("条件をリセット", "Reset filters")
-    static let sameSideOfGates = L10n("改札を出ずに行けます", "Same side of the gates")
-    static let route = L10n("経路", "Route")
-    static let go = L10n("案内", "Go")
+// GENERATED FROM i18n/strings.json — DO NOT EDIT BY HAND
+// Regenerate with: node scripts/gen-strings.mjs
 
-    static func walkMinutes(_ minutes: Int) -> L10n { L10n("徒歩\(minutes)分", "\(minutes) min") }
-    static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates") }
-    static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates") }
-    static func showOtherFloors(_ count: Int) -> L10n { L10n("ほかの階の\(count)件を表示", "Show \(count) on other floors") }
+/// Five-language UI copy generated from `i18n/strings.json` (shared single source of truth
+/// across Web, Android, and iOS). Every key ships in `ja`, `en`, `zh-Hant`, `zh-Hans`, and `ko`.
+enum Str {
+    static let appName = L10n("ステナビ", "Sta.Navi", zhHant: "Sta.Navi", zhHans: "Sta.Navi", ko: "Sta.Navi")
+    static let searchPlaceholder = L10n("店・設備・のりばを検索", "Search this station", zhHant: "搜尋商店、設施、月台", zhHans: "搜索商店、设施、站台", ko: "매장·시설·승강장 검색")
+    static let back = L10n("戻る", "Back", zhHant: "返回", zhHans: "返回", ko: "뒤로")
+    static let cancel = L10n("キャンセル", "Cancel", zhHant: "取消", zhHans: "取消", ko: "취소")
+    static let close = L10n("閉じる", "Close", zhHant: "關閉", zhHans: "关闭", ko: "닫기")
+    static let menu = L10n("メニュー", "Menu", zhHant: "選單", zhHans: "菜单", ko: "메뉴")
+    static let language = L10n("言語", "Language", zhHant: "語言", zhHans: "语言", ko: "언어")
+    static let switchLang = L10n("Switch to English", "日本語に切り替え", zhHant: "切換語言", zhHans: "切换语言", ko: "언어 전환")
+    static let here = L10n("現在地", "Current location", zhHant: "目前位置", zhHans: "当前位置", ko: "현재 위치")
+    static let youAreHere = L10n("現在地", "You are here", zhHant: "您在這裡", zhHans: "您在这里", ko: "현재 위치")
+    static let filterPaid = L10n("改札内", "Inside gates", zhHant: "閘門內", zhHans: "闸机内", ko: "개찰구 안")
+    static let filterFree = L10n("改札外", "Outside gates", zhHant: "閘門外", zhHans: "闸机外", ko: "개찰구 밖")
+    static let min = L10n("分", "min", zhHant: "分鐘", zhHans: "分钟", ko: "분")
+    static let lessThanMin = L10n("1分未満", "< 1 min", zhHant: "未滿 1 分鐘", zhHans: "不足 1 分钟", ko: "1분 미만")
+    static let floor = L10n("フロア", "Floor", zhHant: "樓層", zhHans: "楼层", ko: "층")
+    static let floors = L10n("フロア切り替え", "Floor switcher", zhHant: "切換樓層", zhHans: "切换楼层", ko: "층 전환")
+    static let allFloors = L10n("全フロア", "All floors", zhHant: "所有樓層", zhHans: "全部楼层", ko: "전체 층")
+    static let noResults = L10n("見つかりませんでした", "Nothing found", zhHant: "找不到相關結果", zhHans: "未找到相关结果", ko: "검색 결과가 없습니다")
+    static let noResultsHint = L10n("ひらがな・英語でも検索できます。「といれ」「locker」「かいさつ」など。", "Try another word — kana and English both work: \"toilet\", \"locker\", \"といれ\".", zhHant: "試試其他關鍵字，支援中文、英文與日文假名，例如「廁所」、「電梯」、「toilet」。", zhHans: "试试其他关键词，支持中文、英文和日文假名，例如“洗手间”、“电梯”、“toilet”。", ko: "다른 검색어를 입력해 보세요. 한국어, 영어, 일본어 모두 지원합니다 (예: 화장실, 엘리베이터, toilet).")
+    static let noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters", zhHant: "沒有符合篩選條件的設施", zhHans: "没有符合筛选条件的设施", ko: "조건에 맞는 시설이 없습니다")
+    static let resetFilters = L10n("条件をリセット", "Reset filters", zhHant: "重設篩選條件", zhHans: "重置筛选条件", ko: "필터 초기화")
+    static let sameSideOfGates = L10n("改札を出ずに行けます", "Same side of the gates", zhHant: "免出驗票閘門即可抵達", zhHans: "无需经过检票闸机", ko: "개찰구를 통과하지 않고 이동 가능")
+    static let filterAccessible = L10n("多目的", "Accessible", zhHant: "無障礙", zhHans: "无障碍", ko: "배리어프리")
+    static let pickOnMap = L10n("地図上で選択", "Pick on map", zhHant: "在地圖上選擇", zhHans: "在地图上选择", ko: "지도에서 선택")
+    static let done = L10n("完了", "Done", zhHant: "完成", zhHans: "完成", ko: "완료")
+    static let route = L10n("経路", "Route", zhHant: "路線", zhHans: "路线", ko: "경로")
+    static let go = L10n("案内", "Go", zhHant: "前往", zhHans: "前往", ko: "안내")
+    static let goHere = L10n("ここへ行く", "Directions", zhHant: "路線導引", zhHans: "路线导航", ko: "길찾기")
+    static let startHere = L10n("ここから出発", "Start from here", zhHant: "從這裡出發", zhHans: "从这里出发", ko: "여기서 출발")
+    static let stepFreeAccess = L10n("段差なしで行けます", "Step-free access", zhHant: "可無階梯抵達", zhHans: "可无台阶到达", ko: "계단 없이 이동 가능")
+    static let from = L10n("出発", "From", zhHant: "出發", zhHans: "出发", ko: "출발")
+    static let to = L10n("到着", "To", zhHant: "抵達", zhHans: "到达", ko: "도착")
+    static let swapEndpoints = L10n("出発と到着を入れ替え", "Swap start and destination", zhHant: "交換出發與抵達", zhHans: "交换出发与到达", ko: "출발지와 도착지 바꾸기")
+    static let chooseDestination = L10n("目的地を選択", "Choose destination", zhHant: "選擇目的地", zhHans: "选择目的地", ko: "목적지 선택")
+    static let chooseStart = L10n("出発地を選択", "Choose start", zhHant: "選擇出發地", zhHans: "选择出发地", ko: "출발지 선택")
+    static let profile = L10n("経路の種類", "Route type", zhHant: "路線類型", zhHans: "路线类型", ko: "경로 유형")
+    static let fastest = L10n("最速", "Fastest", zhHant: "最快", zhHans: "最快", ko: "최단 시간")
+    static let shortest = L10n("最短", "Shortest", zhHant: "最短距離", zhHans: "最短距离", ko: "최단 거리")
+    static let stepFree = L10n("段差なし", "Step-free", zhHant: "無階梯", zhHans: "无台阶", ko: "계단 없음")
+    static let preferIndoor = L10n("屋内を優先", "Prefer indoors", zhHant: "優先走室內", zhHans: "优先走室内", ko: "실내 경로 우선")
+    static let pickStartOnMapPrompt = L10n("地図で出発地を選択", "Choose start on map", zhHant: "在地圖上選擇出發地", zhHans: "在地图上选择出发地", ko: "지도에서 출발지 선택")
+    static let pickDestinationOnMapPrompt = L10n("地図で目的地を選択", "Choose destination on map", zhHant: "在地圖上選擇目的地", zhHans: "在地图上选择目的地", ko: "지도에서 목적지 선택")
+    static let confirm = L10n("決定", "Confirm", zhHant: "確定", zhHans: "确定", ko: "확인")
+    static let pickedPoint = L10n("地図上の地点", "Picked point", zhHant: "地圖上的地點", zhHans: "地图上的地点", ko: "지도 위 지점")
+    static let selectedPoint = L10n("指定した場所", "Selected point", zhHant: "指定地點", zhHans: "指定地点", ko: "선택한 위치")
+    static let selectedPointHint = L10n("地図上でタップした地点です。", "A spot you tapped on the map.", zhHant: "您在地圖上點選的地點。", zhHans: "您在地图上点击的地点。", ko: "지도에서 탭한 위치입니다.")
+    static let directionsHere = L10n("ここへ案内", "Directions here", zhHant: "導航至此處", zhHans: "导航至此处", ko: "여기로 길안내")
+    static let nextFloor = L10n("次のフロアへ", "Next floor", zhHant: "前往下一樓層", zhHans: "前往下一楼层", ko: "다음 층으로")
+    static let previousFloor = L10n("前のフロアへ", "Previous floor", zhHant: "返回上一樓層", zhHans: "返回上一楼层", ko: "이전 층으로")
+    static let pickOffMapToast = L10n("駅構内の地点に合わせてください", "Move the pin onto the station", zhHant: "請將標記移至車站內區域", zhHans: "请将标记移至车站内区域", ko: "핀을 역 구내로 맞춰 주세요")
+    static let sameEndpointsTitle = L10n("出発地と目的地が同じです", "Start and destination are the same", zhHant: "出發地與目的地相同", zhHans: "出发地与目的地相同", ko: "출발지와 목적지가 같습니다")
+    static let sameEndpointsBody = L10n("出発地または目的地を変更してください。", "Choose a different start or destination to plan a route.", zhHant: "請變更出發地或目的地以規劃路線。", zhHans: "请更改出发地或目的地以规划路线。", ko: "경로를 탐색하려면 출발지 또는 목적지를 변경해 주세요.")
+    static let start = L10n("案内開始", "Start", zhHant: "開始導引", zhHans: "开始导航", ko: "안내 시작")
+    static let stepList = L10n("経路の詳細", "Step by step", zhHant: "詳細路線", zhHans: "详细路线", ko: "상세 경로")
+    static let noStairs = L10n("階段・エスカレーターなし", "No stairs or escalators", zhHant: "不含樓梯與電扶梯", zhHans: "不含楼梯和自动扶梯", ko: "계단·에스컬레이터 없음")
+    static let noRouteTitle = L10n("段差のない経路がありません", "No step-free route", zhHant: "找不到無階梯路線", zhHans: "找不到无台阶路线", ko: "계단 없는 경로가 없습니다")
+    static let noRouteBody = L10n("この経路で使えるエレベーターがすべて運転休止中です。階段を使う経路へ自動で切り替えることはありません。", "Every elevator on this journey is out of service. We will never switch you to stairs automatically.", zhHant: "此路線可用的電梯目前全數暫停服務。系統不會自動改為需要走樓梯的路線。", zhHans: "此路线可用的电梯目前全部暂停服务。系统不会自动切换为需要走楼梯的路线。", ko: "이 경로에서 이용할 수 있는 엘리베이터가 모두 운행 중단되었습니다. 계단을 이용하는 경로로 자동 전환되지 않습니다.")
+    static let noRouteHelp = L10n("駅係員がお手伝いします", "Station staff can help", zhHant: "站務人員可提供協助", zhHans: "车站工作人员可提供协助", ko: "역무원이 도와드릴 수 있습니다")
+    static let noRouteGeneric = L10n("この条件で通れる経路が見つかりません。", "No route satisfies this profile.", zhHant: "找不到符合此條件的可行路線。", zhHans: "找不到符合此条件的可行路线。", ko: "이 조건으로 이동할 수 있는 경로를 찾을 수 없습니다.")
+    static let noRouteFoundTitle = L10n("経路が見つかりません", "No route found", zhHant: "找不到路線", zhHans: "找不到路线", ko: "경로를 찾을 수 없습니다")
+    static let noRouteFoundBody = L10n("別の地点または施設を選んでやり直してください。", "Choose another point or place and try again.", zhHant: "請選擇其他地點或設施後再試一次。", zhHans: "请选择其他地点或设施后再试一次。", ko: "다른 지점이나 시설을 선택해 다시 시도해 주세요.")
+    static let remaining = L10n("残り", "Left", zhHant: "剩餘", zhHans: "剩余", ko: "남은 시간")
+    static let nextStep = L10n("次へ", "Next", zhHant: "下一步", zhHans: "下一步", ko: "다음")
+    static let prevStep = L10n("前へ", "Back", zhHant: "上一步", zhHans: "上一步", ko: "이전")
+    static let end = L10n("終了", "End", zhHant: "結束", zhHans: "结束", ko: "종료")
+    static let moveStartPoint = L10n("地図で現在地を移動", "Move starting point", zhHant: "在地圖上移動目前位置", zhHans: "在地图上移动当前位置", ko: "지도에서 현재 위치 이동")
+    static let resetStartPoint = L10n("元の位置に戻す", "Reset", zhHant: "重設位置", zhHans: "重置位置", ko: "초기화")
+    static let pickTeleportPrompt = L10n("マップ上の施設または通路をタップして現在地を移動", "Tap a facility or spot on the map to move your location", zhHant: "點按地圖上的設施或通道以移動您的位置", zhHans: "点击地图上的设施或通道以移动您的位置", ko: "지도에서 시설이나 통로를 눌러 현재 위치를 이동하세요")
+    static let teleportedToast = L10n("現在地を移動しました", "Starting point moved", zhHant: "已移動目前位置", zhHans: "已移动当前位置", ko: "현재 위치가 이동되었습니다")
+    static let startPointResetToast = L10n("現在地を元の位置に戻しました", "Starting point reset", zhHant: "已恢復原始位置", zhHans: "已恢复原始位置", ko: "현재 위치가 초기화되었습니다")
+    static let demoWalkSimulator = L10n("デモ歩行シミュレーター", "Demo Walk Simulator", zhHant: "模擬步行測試器", zhHans: "模拟步行测试器", ko: "데모 보행 시뮬레이터")
+    static let demoWalkHint = L10n("案内中の自動歩行・速度・ルート外れやEV休止を再現します。", "Simulate live walking, speed, off-route rerouting, and elevator outages.", zhHant: "模擬導引中的自動步行、速度、偏離路線重新規劃與電梯暫停服務。", zhHans: "模拟导航中的自动步行、速度、偏离路线重新规划与电梯暂停服务。", ko: "안내 중 자동 보행, 속도, 경로 이탈 재탐색 및 엘리베이터 운행 중단을 시뮬레이션합니다.")
+    static let autoDemoWalk = L10n("案内開始時に自動歩行", "Auto-walk on start", zhHant: "開始導引時自動步行", zhHans: "开始导航时自动步行", ko: "안내 시작 시 자동 보행")
+    static let demoWalkStartHint = L10n("案内開始後に再生・シーク・再現ツールが使えます。", "Start navigation to use playback, scrubbing, and simulation tools.", zhHant: "開始導引後即可使用播放、拖曳進度與模擬工具。", zhHans: "开始导航后即可使用播放、拖动进度和模拟工具。", ko: "안내를 시작하면 재생, 탐색 및 시뮬레이션 도구를 사용할 수 있습니다.")
+    static let pause = L10n("一時停止", "Pause", zhHant: "暫停", zhHans: "暂停", ko: "일시정지")
+    static let resume = L10n("再開", "Resume", zhHant: "繼續", zhHans: "继续", ko: "재개")
+    static let replay = L10n("もう一度", "Replay", zhHant: "重播", zhHans: "重播", ko: "다시 재생")
+    static let walkSpeed = L10n("歩行速度", "Walk speed", zhHant: "步行速度", zhHans: "步行速度", ko: "보행 속도")
+    static let overview = L10n("全体", "Overview", zhHant: "總覽", zhHans: "总览", ko: "전체 보기")
+    static let headingUp = L10n("進行方向", "Heading-up", zhHant: "前進方向朝上", zhHans: "前进方向朝上", ko: "진행 방향")
+    static let routeProgress = L10n("経路の進み具合", "Route progress", zhHant: "路線進度", zhHans: "路线进度", ko: "경로 진행률")
+    static let recenter = L10n("現在地に戻る", "Re-centre", zhHant: "回到目前位置", zhHans: "回到当前位置", ko: "현재 위치로")
+    static let arrived = L10n("到着しました", "You have arrived", zhHant: "已抵達目的地", zhHans: "已到达目的地", ko: "도착했습니다")
+    static let arrivedShort = L10n("到着", "Arrived", zhHant: "已抵達", zhHans: "已到达", ko: "도착")
+    static let options = L10n("オプション", "Options", zhHant: "選項", zhHans: "选项", ko: "옵션")
+    static let navNow = L10n("すぐ", "Now", zhHant: "立即", zhHans: "立即", ko: "지금")
+    static let acceptReroute = L10n("新しい経路へ", "Use new route", zhHant: "採用新路線", zhHans: "使用新路线", ko: "새 경로 사용")
+    static let keepRoute = L10n("今の経路を維持", "Keep current", zhHant: "維持目前路線", zhHans: "保持当前路线", ko: "현재 경로 유지")
+    static let fareGateChange = L10n("改札通過が変わります", "Changes fare gates", zhHant: "驗票閘門通行方式有變更", zhHans: "检票闸机通行方式有变更", ko: "개찰구 통과 여부가 변경됩니다")
+    static let switchToFloor = L10n("に切替", "Switch to", zhHant: "切換至", zhHans: "切换至", ko: "전환:")
+    static let rerouteFromFloor = L10n("から再検索", "Reroute from", zhHant: "從此處重新規劃", zhHans: "从此处重新规划", ko: "경로 재탐색:")
+    static let takeStairsAlt = L10n("階段・エスカレーターに変更", "Take stairs / escalator", zhHant: "改走樓梯／電扶梯", zhHans: "改走楼梯/自动扶梯", ko: "계단·에스컬레이터로 변경")
+    static let fixPosition = L10n("現在地を修正", "Fix position", zhHant: "修正目前位置", zhHans: "修正当前位置", ko: "현재 위치 수정")
+    static let confirmArrival = L10n("到着を確定", "Confirm arrival", zhHant: "確認已抵達", zhHans: "确认已到达", ko: "도착 확인")
+    static let stepFreeBlockedNav = L10n("エレベーター休止のため段差なし経路へ変更できません", "Step-free route unavailable due to outage", zhHant: "因電梯暫停服務，無法切換至無階梯路線", zhHans: "因电梯暂停服务，无法切换至无台阶路线", ko: "엘리베이터 운행 중단으로 계단 없는 경로로 변경할 수 없습니다")
+    static let doorFront = L10n("前のドアが開きます", "Front doors open", zhHant: "前方車門開啟", zhHans: "前方门开启", ko: "앞쪽 문이 열립니다")
+    static let doorRear = L10n("後ろのドアが開きます", "Rear doors open", zhHant: "後方車門開啟", zhHans: "后方门开启", ko: "뒤쪽 문이 열립니다")
+    static let doorLeft = L10n("左のドアが開きます", "Left doors open", zhHant: "左側門開啟", zhHans: "左侧门开启", ko: "왼쪽 문이 열립니다")
+    static let doorRight = L10n("右のドアが開きます", "Right doors open", zhHant: "右側門開啟", zhHans: "右侧门开启", ko: "오른쪽 문이 열립니다")
+    static let blockCurrentConnector = L10n("この設備を避けて迂回", "Blocked? Reroute", zhHant: "無法通行？改道繞行", zhHans: "无法通行？绕行路线", ko: "이용 불가? 우회하기")
+    static let expandFloors = L10n("全フロアを表示", "Show all floors", zhHant: "顯示所有樓層", zhHans: "显示全部楼层", ko: "모든 층 표시")
+    static let view3d = L10n("3D表示に切り替え", "Switch to 3D", zhHant: "切換至 3D 檢視", zhHans: "切换至 3D 视图", ko: "3D 보기로 전환")
+    static let view2d = L10n("2D表示に切り替え", "Switch to 2D", zhHant: "切換至 2D 檢視", zhHans: "切换至 2D 视图", ko: "2D 보기로 전환")
+    static let explode = L10n("階層の間隔", "Floor spread", zhHant: "樓層間距", zhHans: "楼层间距", ko: "층 간격")
+    static let floorLayers = L10n("フロア表示", "Floor display", zhHant: "樓層顯示", zhHans: "楼层显示", ko: "층 표시")
+    static let singleFloor = L10n("1フロア", "Single floor", zhHant: "單一樓層", zhHans: "单层显示", ko: "단일 층")
+    static let floorsAbove = L10n("上の階", "Floors above", zhHant: "較高樓層", zhHans: "上方楼层", ko: "위층")
+    static let floorsBelow = L10n("下の階", "Floors below", zhHant: "較低樓層", zhHans: "下方楼层", ko: "아래층")
+    static let allFloorsOpen = L10n("すべての階を表示", "Show all floors", zhHant: "顯示全部樓層", zhHans: "显示所有楼层", ko: "모든 층 보기")
+    static let floorsGroupAbove = L10n("上層階", "Upper floors", zhHant: "地上樓層", zhHans: "地上楼层", ko: "지상층")
+    static let floorsGroupGround = L10n("1階", "Ground level", zhHant: "地面層", zhHans: "地面层", ko: "1층")
+    static let floorsGroupBelow = L10n("地下", "Below ground", zhHant: "地下樓層", zhHans: "地下楼层", ko: "지하층")
+    static let onRoute = L10n("経路が通るフロア", "on the route", zhHant: "路線行經的樓層", zhHans: "路线途经的楼层", ko: "경로가 지나는 층")
+    static let stackedFloors = L10n("全フロア表示中", "Shown in All floors", zhHant: "正顯示所有樓層", zhHans: "正显示全部楼层", ko: "전체 층 표시 중")
+    static let dataPackage = L10n("駅データ", "Station data", zhHant: "車站資料", zhHans: "车站数据", ko: "역 데이터")
+    static let synthetic = L10n("合成データ（実在の駅ではありません）", "Synthetic fixture (not a real station)", zhHant: "模擬資料（非真實車站）", zhHans: "模拟数据（非真实车站）", ko: "가상 데이터 (실제 역이 아닙니다)")
+    static let loading = L10n("読み込み中…", "Loading…", zhHant: "載入中…", zhHans: "加载中…", ko: "불러오는 중…")
+    static let loadFailed = L10n("読み込めませんでした", "Could not load package", zhHant: "無法載入套件", zhHans: "无法加载数据包", ko: "패키지를 불러올 수 없습니다")
+    static let floorCountUnit = L10n("フロア", "floors", zhHant: "層樓", zhHans: "层楼", ko: "개 층")
+    static let stationMap = L10n("駅構内マップ", "Station map", zhHant: "車站平面圖", zhHans: "车站平面图", ko: "역 구내 지도")
+    static let prototypeNote = L10n("ステナビ 試作版 · 表示内容はすべてデモです", "Sta.Navi prototype · all content is demo data", zhHant: "Sta.Navi 原型版 · 顯示內容皆為示範資料", zhHans: "Sta.Navi 原型版 · 显示内容均为演示数据", ko: "Sta.Navi 프로토타입 · 표시된 내용은 모두 데모 데이터입니다")
+    static let bundled = L10n("同梱（合成）", "Bundled (synthetic)", zhHant: "內建（模擬）", zhHans: "内置（模拟）", ko: "내장 (가상)")
+    static let onDevice = L10n("端末内", "On this device", zhHant: "本機檔案", zhHans: "本地文件", ko: "기기 저장소")
+    static let documentsHint = L10n("Finder または「ファイル」アプリで .knznav をこのアプリの書類フォルダに置くと、ここに表示されます。", "Copy a .knznav into this app's Documents folder (Finder or the Files app) and it appears here.", zhHant: "透過 Finder 或「檔案」App 將 .knznav 複製至此 App 的文件資料夾後，即會顯示於此處。", zhHans: "通过访达或“文件”App 将 .knznav 复制到此 App 的文稿文件夹后，即会显示在此处。", ko: "Finder 또는 '파일' 앱으로 .knznav를 이 앱의 문서 폴더에 복사하면 여기에 표시됩니다.")
+    static let coreInfo = L10n("コアライブラリ", "Core library", zhHant: "核心函式庫", zhHans: "核心库", ko: "코어 라이브러리")
+    static let selected = L10n("選択中", "selected", zhHant: "已選取", zhHans: "已选中", ko: "선택됨")
+    static let categoriesHeader = L10n("施設をさがす", "Browse places", zhHant: "瀏覽設施", zhHans: "浏览设施", ko: "시설 찾아보기")
+    static let searchResults = L10n("検索結果", "Search results", zhHant: "搜尋結果", zhHans: "搜索结果", ko: "검색 결과")
+    static let filterThisFloor = L10n("このフロア", "This floor", zhHant: "此樓層", zhHans: "本楼层", ko: "현재 층")
+    static let filterAll = L10n("すべて", "All", zhHant: "全部", zhHans: "全部", ko: "전체")
+    static let formatGateOne = L10n("改札通過", "1 ticket gate", zhHant: "經過 1 個驗票閘門", zhHans: "经过 1 个检票闸机", ko: "개찰구 1곳 통과")
+    static let rerouteOfferPlain = L10n("新しい経路が利用できます", "New route available", zhHant: "有新的路線可用", zhHans: "有新的路线可用", ko: "새로운 경로를 이용할 수 있습니다")
+
+    static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates", zhHant: "顯示閘門內的 \(count) 個地點", zhHans: "显示闸机内的 \(count) 个地点", ko: "개찰구 안 \(count)곳 표시") }
+    static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates", zhHant: "顯示閘門外的 \(count) 個地點", zhHans: "显示闸机外的 \(count) 个地点", ko: "개찰구 밖 \(count)곳 표시") }
+    static func showOtherFloors(_ count: Int) -> L10n { L10n("ほかの階の\(count)件を表示", "Show \(count) on other floors", zhHant: "顯示其他樓層的 \(count) 個地點", zhHans: "显示其他楼层的 \(count) 个地点", ko: "다른 층 \(count)곳 표시") }
+    static func explodeLimited(_ n: Int, _ k: String) -> L10n { L10n("\(n)フロアは\(k)倍まで", "Up to \(k)× for \(n) floors", zhHant: "\(n) 個樓層最多展開 \(k)×", zhHans: "\(n) 个楼层最多展开 \(k)×", ko: "\(n)개 층은 최대 \(k)×") }
+    static func floorsGap(_ a: String, _ b: String) -> L10n { L10n("\(a)〜\(b)の間の階なし", "No floors between \(a) and \(b)", zhHant: "\(a) 與 \(b) 之間無其他樓層", zhHans: "\(a) 与 \(b) 之间无其他楼层", ko: "\(a)과(와) \(b) 사이에 층 없음") }
+    static func walkMinutes(_ minutes: Int) -> L10n { L10n("徒歩\(minutes)分", "\(minutes) min", zhHant: "步行 \(minutes) 分鐘", zhHans: "步行 \(minutes) 分钟", ko: "도보 \(minutes)분") }
+    static func resultCountOne(_ count: Int) -> L10n { L10n("\(count)件", "\(count) place", zhHant: "\(count) 個地點", zhHans: "\(count) 个地点", ko: "\(count)곳") }
+    static func resultCountOther(_ count: Int) -> L10n { L10n("\(count)件", "\(count) places", zhHant: "\(count) 個地點", zhHans: "\(count) 个地点", ko: "\(count)곳") }
+    static func formatMinutes(_ m: Int) -> L10n { L10n("\(m)分", "\(m) min", zhHant: "\(m) 分鐘", zhHans: "\(m) 分钟", ko: "\(m)분") }
+    static func formatRemaining(_ time: String) -> L10n { L10n("残り \(time)", "\(time)", zhHant: "剩餘 \(time)", zhHans: "剩余 \(time)", ko: "남은 시간 \(time)") }
+    static func formatArrival(_ hhmm: String) -> L10n { L10n("\(hhmm) 着", "arrive \(hhmm)", zhHant: "\(hhmm) 抵達", zhHans: "\(hhmm) 到达", ko: "\(hhmm) 도착") }
+    static func formatGateMany(_ count: Int) -> L10n { L10n("改札 \(count)か所", "\(count) ticket gates", zhHant: "經過 \(count) 個驗票閘門", zhHans: "经过 \(count) 个检票闸机", ko: "개찰구 \(count)곳 통과") }
+    static func rerouteOfferDelta(_ sign: String, _ mins: Int) -> L10n { L10n("別ルートがあります (\(sign)\(mins)分)", "New route available (\(sign)\(mins) min)", zhHant: "有替代路線（\(sign)\(mins) 分鐘）", zhHans: "有替代路线（\(sign)\(mins) 分钟）", ko: "다른 경로 있음 (\(sign)\(mins)분)") }
+    static func wrongFloorHeadline(_ observed: String, _ expected: String) -> L10n { L10n("現在 \(observed) のようです（経路は \(expected)）", "On \(observed) · route continues on \(expected)", zhHant: "目前似乎位於 \(observed)（路線在 \(expected)）", zhHans: "当前似乎位于 \(observed)（路线在 \(expected)）", ko: "현재 \(observed)에 있는 것 같습니다 (경로는 \(expected))") }
+    static func switchToFloorLabel(_ floor: String) -> L10n { L10n("\(floor)に切替", "Switch to \(floor)", zhHant: "切換至 \(floor)", zhHans: "切换至 \(floor)", ko: "\(floor)(으)로 전환") }
+    static func rerouteFromFloorLabel(_ floor: String) -> L10n { L10n("\(floor)から再検索", "Reroute from \(floor)", zhHant: "從 \(floor) 重新規劃", zhHans: "从 \(floor) 重新规划", ko: "\(floor)에서 경로 재탐색") }
+    static func elevatorWaitPrompt(_ seconds: Int) -> L10n { L10n("エレベーター待ち \(seconds)秒", "Waiting for elevator (\(seconds)s)", zhHant: "等候電梯已 \(seconds) 秒", zhHans: "等候电梯已 \(seconds) 秒", ko: "엘리베이터 대기 \(seconds)초") }
+    static func wrongStopBadge(_ observed: String, _ target: String) -> L10n { L10n("\(observed)（途中階）· \(target)まで乗ったまま", "This is \(observed) · stay on for \(target)", zhHant: "目前為 \(observed)（中途樓層）· 請續搭至 \(target)", zhHans: "当前为 \(observed)（中途楼层）· 请继续乘坐至 \(target)", ko: "\(observed)(중간층) · \(target)까지 계속 탑승") }
 
     static func resultCount(_ count: Int, _ lang: Lang) -> String {
-        if lang.ui == .ja { return "\(count)件" }
-        return count == 1 ? "1 place" : "\(count) places"
+        (count == 1 ? resultCountOne(count) : resultCountOther(count)).get(lang)
     }
+
+    /// All static keys of `Str`, for the completeness and parity tests.
+    static let allStrings: [(String, L10n)] = [
+        ("appName", appName),
+        ("searchPlaceholder", searchPlaceholder),
+        ("back", back),
+        ("cancel", cancel),
+        ("close", close),
+        ("menu", menu),
+        ("language", language),
+        ("switchLang", switchLang),
+        ("here", here),
+        ("youAreHere", youAreHere),
+        ("filterPaid", filterPaid),
+        ("filterFree", filterFree),
+        ("min", min),
+        ("lessThanMin", lessThanMin),
+        ("floor", floor),
+        ("floors", floors),
+        ("allFloors", allFloors),
+        ("noResults", noResults),
+        ("noResultsHint", noResultsHint),
+        ("noMatchFilters", noMatchFilters),
+        ("resetFilters", resetFilters),
+        ("sameSideOfGates", sameSideOfGates),
+        ("filterAccessible", filterAccessible),
+        ("pickOnMap", pickOnMap),
+        ("done", done),
+        ("route", route),
+        ("go", go),
+        ("goHere", goHere),
+        ("startHere", startHere),
+        ("stepFreeAccess", stepFreeAccess),
+        ("from", from),
+        ("to", to),
+        ("swapEndpoints", swapEndpoints),
+        ("chooseDestination", chooseDestination),
+        ("chooseStart", chooseStart),
+        ("profile", profile),
+        ("fastest", fastest),
+        ("shortest", shortest),
+        ("stepFree", stepFree),
+        ("preferIndoor", preferIndoor),
+        ("pickStartOnMapPrompt", pickStartOnMapPrompt),
+        ("pickDestinationOnMapPrompt", pickDestinationOnMapPrompt),
+        ("confirm", confirm),
+        ("pickedPoint", pickedPoint),
+        ("selectedPoint", selectedPoint),
+        ("selectedPointHint", selectedPointHint),
+        ("directionsHere", directionsHere),
+        ("nextFloor", nextFloor),
+        ("previousFloor", previousFloor),
+        ("pickOffMapToast", pickOffMapToast),
+        ("sameEndpointsTitle", sameEndpointsTitle),
+        ("sameEndpointsBody", sameEndpointsBody),
+        ("start", start),
+        ("stepList", stepList),
+        ("noStairs", noStairs),
+        ("noRouteTitle", noRouteTitle),
+        ("noRouteBody", noRouteBody),
+        ("noRouteHelp", noRouteHelp),
+        ("noRouteGeneric", noRouteGeneric),
+        ("noRouteFoundTitle", noRouteFoundTitle),
+        ("noRouteFoundBody", noRouteFoundBody),
+        ("remaining", remaining),
+        ("nextStep", nextStep),
+        ("prevStep", prevStep),
+        ("end", end),
+        ("moveStartPoint", moveStartPoint),
+        ("resetStartPoint", resetStartPoint),
+        ("pickTeleportPrompt", pickTeleportPrompt),
+        ("teleportedToast", teleportedToast),
+        ("startPointResetToast", startPointResetToast),
+        ("demoWalkSimulator", demoWalkSimulator),
+        ("demoWalkHint", demoWalkHint),
+        ("autoDemoWalk", autoDemoWalk),
+        ("demoWalkStartHint", demoWalkStartHint),
+        ("pause", pause),
+        ("resume", resume),
+        ("replay", replay),
+        ("walkSpeed", walkSpeed),
+        ("overview", overview),
+        ("headingUp", headingUp),
+        ("routeProgress", routeProgress),
+        ("recenter", recenter),
+        ("arrived", arrived),
+        ("arrivedShort", arrivedShort),
+        ("options", options),
+        ("navNow", navNow),
+        ("acceptReroute", acceptReroute),
+        ("keepRoute", keepRoute),
+        ("fareGateChange", fareGateChange),
+        ("switchToFloor", switchToFloor),
+        ("rerouteFromFloor", rerouteFromFloor),
+        ("takeStairsAlt", takeStairsAlt),
+        ("fixPosition", fixPosition),
+        ("confirmArrival", confirmArrival),
+        ("stepFreeBlockedNav", stepFreeBlockedNav),
+        ("doorFront", doorFront),
+        ("doorRear", doorRear),
+        ("doorLeft", doorLeft),
+        ("doorRight", doorRight),
+        ("blockCurrentConnector", blockCurrentConnector),
+        ("expandFloors", expandFloors),
+        ("view3d", view3d),
+        ("view2d", view2d),
+        ("explode", explode),
+        ("floorLayers", floorLayers),
+        ("singleFloor", singleFloor),
+        ("floorsAbove", floorsAbove),
+        ("floorsBelow", floorsBelow),
+        ("allFloorsOpen", allFloorsOpen),
+        ("floorsGroupAbove", floorsGroupAbove),
+        ("floorsGroupGround", floorsGroupGround),
+        ("floorsGroupBelow", floorsGroupBelow),
+        ("onRoute", onRoute),
+        ("stackedFloors", stackedFloors),
+        ("dataPackage", dataPackage),
+        ("synthetic", synthetic),
+        ("loading", loading),
+        ("loadFailed", loadFailed),
+        ("floorCountUnit", floorCountUnit),
+        ("stationMap", stationMap),
+        ("prototypeNote", prototypeNote),
+        ("bundled", bundled),
+        ("onDevice", onDevice),
+        ("documentsHint", documentsHint),
+        ("coreInfo", coreInfo),
+        ("selected", selected),
+        ("categoriesHeader", categoriesHeader),
+        ("searchResults", searchResults),
+        ("filterThisFloor", filterThisFloor),
+        ("filterAll", filterAll),
+        ("formatGateOne", formatGateOne),
+        ("rerouteOfferPlain", rerouteOfferPlain),
+    ]
+
+    #if DEBUG
+    /// Q8 debug-only inventory of UI string keys carrying machine/initial-draft translations
+    /// not yet reviewed by native speakers. Empty in release builds; never render in release UI.
+    static let unreviewedStringKeys: [String: [Lang]] = [
+        "appName": [.zhHant, .zhHans, .ko],
+        "searchPlaceholder": [.zhHant, .zhHans, .ko],
+        "back": [.zhHant, .zhHans, .ko],
+        "cancel": [.zhHant, .zhHans, .ko],
+        "close": [.zhHant, .zhHans, .ko],
+        "menu": [.zhHant, .zhHans, .ko],
+        "language": [.zhHant, .zhHans, .ko],
+        "switchLang": [.zhHant, .zhHans, .ko],
+        "here": [.zhHant, .zhHans, .ko],
+        "youAreHere": [.zhHant, .zhHans, .ko],
+        "filterPaid": [.zhHant, .zhHans, .ko],
+        "filterFree": [.zhHant, .zhHans, .ko],
+        "min": [.zhHant, .zhHans, .ko],
+        "lessThanMin": [.zhHant, .zhHans, .ko],
+        "floor": [.zhHant, .zhHans, .ko],
+        "floors": [.zhHant, .zhHans, .ko],
+        "allFloors": [.zhHant, .zhHans, .ko],
+        "noResults": [.zhHant, .zhHans, .ko],
+        "noResultsHint": [.zhHant, .zhHans, .ko],
+        "noMatchFilters": [.zhHant, .zhHans, .ko],
+        "resetFilters": [.zhHant, .zhHans, .ko],
+        "sameSideOfGates": [.zhHant, .zhHans, .ko],
+        "showInsideGates": [.zhHant, .zhHans, .ko],
+        "showOutsideGates": [.zhHant, .zhHans, .ko],
+        "showOtherFloors": [.zhHant, .zhHans, .ko],
+        "filterAccessible": [.zhHant, .zhHans, .ko],
+        "pickOnMap": [.zhHant, .zhHans, .ko],
+        "done": [.zhHant, .zhHans, .ko],
+        "route": [.zhHant, .zhHans, .ko],
+        "go": [.zhHant, .zhHans, .ko],
+        "goHere": [.zhHant, .zhHans, .ko],
+        "startHere": [.zhHant, .zhHans, .ko],
+        "stepFreeAccess": [.zhHant, .zhHans, .ko],
+        "from": [.zhHant, .zhHans, .ko],
+        "to": [.zhHant, .zhHans, .ko],
+        "swapEndpoints": [.zhHant, .zhHans, .ko],
+        "chooseDestination": [.zhHant, .zhHans, .ko],
+        "chooseStart": [.zhHant, .zhHans, .ko],
+        "profile": [.zhHant, .zhHans, .ko],
+        "fastest": [.zhHant, .zhHans, .ko],
+        "shortest": [.zhHant, .zhHans, .ko],
+        "stepFree": [.zhHant, .zhHans, .ko],
+        "preferIndoor": [.zhHant, .zhHans, .ko],
+        "pickStartOnMapPrompt": [.zhHant, .zhHans, .ko],
+        "pickDestinationOnMapPrompt": [.zhHant, .zhHans, .ko],
+        "confirm": [.zhHant, .zhHans, .ko],
+        "pickedPoint": [.zhHant, .zhHans, .ko],
+        "selectedPoint": [.zhHant, .zhHans, .ko],
+        "selectedPointHint": [.zhHant, .zhHans, .ko],
+        "directionsHere": [.zhHant, .zhHans, .ko],
+        "nextFloor": [.zhHant, .zhHans, .ko],
+        "previousFloor": [.zhHant, .zhHans, .ko],
+        "pickOffMapToast": [.zhHant, .zhHans, .ko],
+        "sameEndpointsTitle": [.zhHant, .zhHans, .ko],
+        "sameEndpointsBody": [.zhHant, .zhHans, .ko],
+        "start": [.zhHant, .zhHans, .ko],
+        "stepList": [.zhHant, .zhHans, .ko],
+        "noStairs": [.zhHant, .zhHans, .ko],
+        "noRouteTitle": [.zhHant, .zhHans, .ko],
+        "noRouteBody": [.zhHant, .zhHans, .ko],
+        "noRouteHelp": [.zhHant, .zhHans, .ko],
+        "noRouteGeneric": [.zhHant, .zhHans, .ko],
+        "noRouteFoundTitle": [.zhHant, .zhHans, .ko],
+        "noRouteFoundBody": [.zhHant, .zhHans, .ko],
+        "remaining": [.zhHant, .zhHans, .ko],
+        "nextStep": [.zhHant, .zhHans, .ko],
+        "prevStep": [.zhHant, .zhHans, .ko],
+        "end": [.zhHant, .zhHans, .ko],
+        "moveStartPoint": [.zhHant, .zhHans, .ko],
+        "resetStartPoint": [.zhHant, .zhHans, .ko],
+        "pickTeleportPrompt": [.zhHant, .zhHans, .ko],
+        "teleportedToast": [.zhHant, .zhHans, .ko],
+        "startPointResetToast": [.zhHant, .zhHans, .ko],
+        "demoWalkSimulator": [.zhHant, .zhHans, .ko],
+        "demoWalkHint": [.zhHant, .zhHans, .ko],
+        "autoDemoWalk": [.zhHant, .zhHans, .ko],
+        "demoWalkStartHint": [.zhHant, .zhHans, .ko],
+        "pause": [.zhHant, .zhHans, .ko],
+        "resume": [.zhHant, .zhHans, .ko],
+        "replay": [.zhHant, .zhHans, .ko],
+        "walkSpeed": [.zhHant, .zhHans, .ko],
+        "overview": [.zhHant, .zhHans, .ko],
+        "headingUp": [.zhHant, .zhHans, .ko],
+        "routeProgress": [.zhHant, .zhHans, .ko],
+        "recenter": [.zhHant, .zhHans, .ko],
+        "arrived": [.zhHant, .zhHans, .ko],
+        "arrivedShort": [.zhHant, .zhHans, .ko],
+        "options": [.zhHant, .zhHans, .ko],
+        "navNow": [.zhHant, .zhHans, .ko],
+        "acceptReroute": [.zhHant, .zhHans, .ko],
+        "keepRoute": [.zhHant, .zhHans, .ko],
+        "fareGateChange": [.zhHant, .zhHans, .ko],
+        "switchToFloor": [.zhHant, .zhHans, .ko],
+        "rerouteFromFloor": [.zhHant, .zhHans, .ko],
+        "takeStairsAlt": [.zhHant, .zhHans, .ko],
+        "fixPosition": [.zhHant, .zhHans, .ko],
+        "confirmArrival": [.zhHant, .zhHans, .ko],
+        "stepFreeBlockedNav": [.zhHant, .zhHans, .ko],
+        "doorFront": [.zhHant, .zhHans, .ko],
+        "doorRear": [.zhHant, .zhHans, .ko],
+        "doorLeft": [.zhHant, .zhHans, .ko],
+        "doorRight": [.zhHant, .zhHans, .ko],
+        "blockCurrentConnector": [.zhHant, .zhHans, .ko],
+        "expandFloors": [.zhHant, .zhHans, .ko],
+        "view3d": [.zhHant, .zhHans, .ko],
+        "view2d": [.zhHant, .zhHans, .ko],
+        "explode": [.zhHant, .zhHans, .ko],
+        "floorLayers": [.zhHant, .zhHans, .ko],
+        "singleFloor": [.zhHant, .zhHans, .ko],
+        "explodeLimited": [.zhHant, .zhHans, .ko],
+        "floorsAbove": [.zhHant, .zhHans, .ko],
+        "floorsBelow": [.zhHant, .zhHans, .ko],
+        "floorsGap": [.zhHant, .zhHans, .ko],
+        "allFloorsOpen": [.zhHant, .zhHans, .ko],
+        "floorsGroupAbove": [.zhHant, .zhHans, .ko],
+        "floorsGroupGround": [.zhHant, .zhHans, .ko],
+        "floorsGroupBelow": [.zhHant, .zhHans, .ko],
+        "onRoute": [.zhHant, .zhHans, .ko],
+        "stackedFloors": [.zhHant, .zhHans, .ko],
+        "dataPackage": [.zhHant, .zhHans, .ko],
+        "synthetic": [.zhHant, .zhHans, .ko],
+        "loading": [.zhHant, .zhHans, .ko],
+        "loadFailed": [.zhHant, .zhHans, .ko],
+        "floorCountUnit": [.zhHant, .zhHans, .ko],
+        "stationMap": [.zhHant, .zhHans, .ko],
+        "prototypeNote": [.zhHant, .zhHans, .ko],
+        "bundled": [.zhHant, .zhHans, .ko],
+        "onDevice": [.zhHant, .zhHans, .ko],
+        "documentsHint": [.zhHant, .zhHans, .ko],
+        "coreInfo": [.zhHant, .zhHans, .ko],
+        "selected": [.zhHant, .zhHans, .ko],
+        "categoriesHeader": [.zhHant, .zhHans, .ko],
+        "searchResults": [.zhHant, .zhHans, .ko],
+        "filterThisFloor": [.zhHant, .zhHans, .ko],
+        "filterAll": [.zhHant, .zhHans, .ko],
+        "walkMinutes": [.zhHant, .zhHans, .ko],
+        "resultCountOne": [.zhHant, .zhHans, .ko],
+        "resultCountOther": [.zhHant, .zhHans, .ko],
+        "formatMinutes": [.zhHant, .zhHans, .ko],
+        "formatRemaining": [.zhHant, .zhHans, .ko],
+        "formatArrival": [.zhHant, .zhHans, .ko],
+        "formatGateOne": [.zhHant, .zhHans, .ko],
+        "formatGateMany": [.zhHant, .zhHans, .ko],
+        "rerouteOfferDelta": [.zhHant, .zhHans, .ko],
+        "rerouteOfferPlain": [.zhHant, .zhHans, .ko],
+        "wrongFloorHeadline": [.zhHant, .zhHans, .ko],
+        "switchToFloorLabel": [.zhHant, .zhHans, .ko],
+        "rerouteFromFloorLabel": [.zhHant, .zhHans, .ko],
+        "elevatorWaitPrompt": [.zhHant, .zhHans, .ko],
+        "wrongStopBadge": [.zhHant, .zhHans, .ko],
+        "category.restroom": [.zhHant, .zhHans, .ko],
+        "category.locker": [.zhHant, .zhHans, .ko],
+        "category.elevator": [.zhHant, .zhHans, .ko],
+        "category.escalator": [.zhHant, .zhHans, .ko],
+        "category.stairs": [.zhHant, .zhHans, .ko],
+        "category.gate": [.zhHant, .zhHans, .ko],
+        "category.food": [.zhHant, .zhHans, .ko],
+        "category.platform": [.zhHant, .zhHans, .ko],
+        "category.exit": [.zhHant, .zhHans, .ko],
+        "category.shop": [.zhHant, .zhHans, .ko],
+        "category.info": [.zhHant, .zhHans, .ko],
+        "category.firstaid": [.zhHant, .zhHans, .ko],
+        "category.other": [.zhHant, .zhHans, .ko],
+    ]
+    #else
+    static let unreviewedStringKeys: [String: [Lang]] = [:]
+    #endif
 }
 
-/// Category names for a POI's `category`, as the web prototype's CATEGORY_LABEL words them.
+/// Category names for a POI's `category`, generated from `i18n/strings.json`.
 func categoryLabel(_ category: String) -> L10n {
     switch category {
-    case "restroom", "toilet": return L10n("トイレ", "Restrooms")
-    case "locker", "coinlocker": return L10n("コインロッカー", "Coin lockers")
-    case "elevator": return L10n("エレベーター", "Elevators")
-    case "escalator": return L10n("エスカレーター", "Escalator")
-    case "stairs": return L10n("階段", "Stairs")
-    case "gate", "faregate": return L10n("改札", "Ticket gates")
-    case "food", "restaurant", "cafe": return L10n("カフェ・食事", "Cafes & food")
-    case "platform": return L10n("のりば", "Platforms")
-    case "exit", "entrance": return L10n("出口", "Exits")
-    case "shop", "retail": return L10n("ショップ", "Shops")
-    case "info", "information", "ticketing": return L10n("案内・きっぷ", "Info & tickets")
-    case "firstaid": return L10n("救護", "First aid")
-    default: return L10n("施設", "Place")
+    case "restroom", "toilet": return L10n("トイレ", "Restrooms", zhHant: "廁所", zhHans: "洗手间", ko: "화장실")
+    case "locker", "coinlocker": return L10n("コインロッカー", "Coin lockers", zhHant: "寄物櫃", zhHans: "寄存柜", ko: "물품보관함")
+    case "elevator": return L10n("エレベーター", "Elevators", zhHant: "電梯", zhHans: "电梯", ko: "엘리베이터")
+    case "escalator": return L10n("エスカレーター", "Escalator", zhHant: "電扶梯", zhHans: "自动扶梯", ko: "에스컬레이터")
+    case "stairs": return L10n("階段", "Stairs", zhHant: "樓梯", zhHans: "楼梯", ko: "계단")
+    case "gate", "faregate": return L10n("改札", "Ticket gates", zhHant: "驗票閘門", zhHans: "检票闸机", ko: "개찰구")
+    case "food", "restaurant", "cafe": return L10n("カフェ・食事", "Cafes & food", zhHant: "咖啡・餐飲", zhHans: "咖啡·餐饮", ko: "카페·식사")
+    case "platform": return L10n("のりば", "Platforms", zhHant: "月台", zhHans: "站台", ko: "승강장")
+    case "exit", "entrance": return L10n("出口", "Exits", zhHant: "出口", zhHans: "出口", ko: "출구")
+    case "shop", "retail": return L10n("ショップ", "Shops", zhHant: "商店", zhHans: "商店", ko: "상점")
+    case "info", "information", "ticketing": return L10n("案内・きっぷ", "Info & tickets", zhHant: "服務台・票務", zhHans: "咨询·票务", ko: "안내·승차권")
+    case "firstaid": return L10n("救護", "First aid", zhHant: "急救站", zhHans: "急救站", ko: "구호실")
+    default: return L10n("施設", "Place", zhHant: "設施", zhHans: "设施", ko: "시설")
     }
 }

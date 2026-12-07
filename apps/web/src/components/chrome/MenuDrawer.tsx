@@ -105,7 +105,7 @@ export function MenuDrawer() {
             <span className="sn-demo-bundle__main">
               <span className="sn-demo-bundle__slug truncate">{t('mySpots')}</span>
               <span className="sn-sub sn-sign">
-                {savedCount > 0 ? countLabel(savedCount, locale) : t('mySpotsEmpty')}
+                {savedCount > 0 ? countLabel(savedCount, lang) : t('mySpotsEmpty')}
               </span>
             </span>
             <ChevronRight size={17} strokeWidth={2.2} color="var(--sn-color-ink-3)" className="flex-none" aria-hidden />

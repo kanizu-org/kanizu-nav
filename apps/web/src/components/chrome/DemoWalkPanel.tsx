@@ -3,7 +3,7 @@ import { useMemo, useSyncExternalStore, type CSSProperties } from 'react';
 import { toast } from 'sonner';
 import { formatMetres } from '../../domain/format.ts';
 import type { GuidedRoute } from '../../domain/guidance.ts';
-import { useT } from '../../i18n/index.ts';
+import { formatStr, useT } from '../../i18n/index.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
 import { floorOf, ROUTE_COLOR, useActiveRoute, useRouteSet } from '../../state/derived.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
@@ -51,7 +51,7 @@ export function replayDemoWalk(route: GuidedRoute) {
   navState.placed = true;
   const started = knzRuntime.navStart({
     mode: 'live',
-    locale: s.locale,
+    locale: s.lang,
     profile: s.profile,
     demoSpeed: s.demoSpeed,
     nowMs: nextNavNowMs(),
@@ -75,7 +75,7 @@ export function replayDemoWalk(route: GuidedRoute) {
  * keeping the active turn-by-turn NavSheet 100% pure production Apple Maps UI.
  */
 export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const reduced = useReducedMotion();
   const station = useApp((s) => s.station);
   const mode = useApp((s) => s.mode);
@@ -169,11 +169,7 @@ export function DemoWalkPanel({ onAction }: { onAction?: () => void }) {
       .map((c) => c.connectorId!);
     rerouteAround(nextOutageStep.connectorId, fromNodeId, prevElevators);
     onAction?.();
-    toast(
-      locale === 'ja'
-        ? `${nextOutageStep.connectorId} の休止を再現しました`
-        : `Simulated outage on ${nextOutageStep.connectorId}`,
-    );
+    toast(formatStr('simOutageToast', lang, { id: nextOutageStep.connectorId }));
   };
 
   const simulateOffRoute = () => {

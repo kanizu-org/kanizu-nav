@@ -242,11 +242,7 @@ fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Modifier) 
 @Composable
 private fun TransitionCueRow(transition: TransitionState, lang: Lang) {
     val wrongStopText = if (transition.stage == "wrong_stop" && transition.observedStop != null) {
-        if (lang == Lang.Ja) {
-            "${transition.observedStop.shortName}（途中階）· ${transition.to.shortName}まで乗ったまま"
-        } else {
-            "This is ${transition.observedStop.shortName} · stay on for ${transition.to.shortName}"
-        }
+        Str.wrongStopBadge(transition.observedStop.shortName, transition.to.shortName).get(lang)
     } else {
         "${transition.from.shortName} → ${transition.to.shortName}"
     }

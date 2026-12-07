@@ -229,11 +229,7 @@ impl BannerText {
 
     #[inline(never)]
     pub(crate) fn owned(text: String, locale: Locale) -> Self {
-        let lang = match locale {
-            Locale::Ja => "ja",
-            Locale::En => "en",
-        };
-        Self { text, lang }
+        Self { text, lang: locale.tag() }
     }
 }
 

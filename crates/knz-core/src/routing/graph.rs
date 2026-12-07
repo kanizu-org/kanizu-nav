@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::PackageError;
 use crate::geo::EnuProjector;
+use crate::package::l10n::CompactL10n;
 use crate::package::levels::{LevelIdx, Levels};
-use crate::package::manifest::{json_error, L10n, RawL10n, SchemaVersion};
+use crate::package::manifest::{json_error, RawL10n, SchemaVersion};
 
 pub type NodeIdx = u32;
 pub type EdgeIdx = u32;
@@ -184,7 +185,7 @@ pub struct Edge {
     pub width_m: Option<f32>,
     pub unit_id: Option<Box<str>>,
     pub key: Option<Box<str>>,
-    pub name: Option<L10n>,
+    pub name: Option<CompactL10n>,
     pub door_hint: Option<DoorHint>,
     /// Outward bearing on leaving the edge at `from` when walked `to → from`,
     /// compass degrees clockwise from north in `[0, 360)` (schema 1.4, optional).
@@ -619,7 +620,7 @@ impl Graph {
                 width_m: e.width_m.map(|w| w as f32),
                 unit_id: non_empty(&e.unit_id),
                 key: non_empty(&e.key),
-                name: e.name.clone().map(|n| RawL10n::resolve(Some(n), "")).filter(|n| !n.ja.is_empty()),
+                name: e.name.clone().map(|n| RawL10n::compact(Some(n), "")).filter(|n| !n.ja().is_empty()),
                 door_hint: e.door_hint.as_ref().map(|h| DoorHint { entry: door_side(h.entry.as_deref()), exit: door_side(h.exit.as_deref()) }),
                 start_bearing_deg: bearing(e.start_bearing_deg),
                 end_bearing_deg: bearing(e.end_bearing_deg),

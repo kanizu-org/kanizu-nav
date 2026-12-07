@@ -889,7 +889,6 @@ private fun NavPromptCard(
         "reroute_offer" -> {
             val mins = (kotlin.math.abs(prompt.deltaS) / 60.0).let { kotlin.math.round(it).toInt().coerceAtLeast(1) }
             val sign = if (prompt.deltaS >= 0) "+" else "-"
-            val deltaText = if (lang == Lang.Ja) "$sign${mins}分" else "$sign$mins min"
             Column(
                 modifier
                     .fillMaxWidth()
@@ -904,7 +903,7 @@ private fun NavPromptCard(
                     horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
                 ) {
                     Text(
-                        if (lang == Lang.Ja) "別ルートがあります ($deltaText)" else "New route available ($deltaText)",
+                        Str.rerouteOfferDelta(sign, mins).get(lang),
                         style = SnText.callout.copy(fontWeight = FontWeight.Bold),
                         color = SnColor.warn,
                         modifier = Modifier.weight(1f),
@@ -933,14 +932,13 @@ private fun NavPromptCard(
                     verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
                 ) {
                     Text(
-                        if (lang == Lang.Ja) "現在 ${obs.shortName} のようです（経路は ${exp.shortName}）"
-                        else "On ${obs.shortName} · route continues on ${exp.shortName}",
+                        Str.wrongFloorHeadline(obs.shortName, exp.shortName).get(lang),
                         style = SnText.callout.copy(fontWeight = FontWeight.Bold),
                         color = SnColor.warn,
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
-                        val switchLabel = if (lang == Lang.Ja) "${exp.shortName}${Str.switchToFloor.get(lang)}" else "${Str.switchToFloor.get(lang)} ${exp.shortName}"
-                        val rerouteLabel = if (lang == Lang.Ja) "${obs.shortName}${Str.rerouteFromFloor.get(lang)}" else "${Str.rerouteFromFloor.get(lang)} ${obs.shortName}"
+                        val switchLabel = Str.switchToFloorLabel(exp.shortName).get(lang)
+                        val rerouteLabel = Str.rerouteFromFloorLabel(obs.shortName).get(lang)
                         SnButton(switchLabel, ButtonKind.Primary, Modifier.weight(1f), small = true) { onConfirmFloor(exp.levelId) }
                         SnButton(rerouteLabel, ButtonKind.Soft, Modifier.weight(1f), small = true) { onConfirmFloor(obs.levelId) }
                     }
@@ -958,7 +956,7 @@ private fun NavPromptCard(
                 verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
             ) {
                 Text(
-                    if (lang == Lang.Ja) "エレベーター待ち ${prompt.waitedS}秒" else "Waiting for elevator (${prompt.waitedS}s)",
+                    Str.elevatorWaitPrompt(prompt.waitedS).get(lang),
                     style = SnText.callout.copy(fontWeight = FontWeight.Bold),
                     color = SnColor.route,
                 )

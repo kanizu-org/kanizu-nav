@@ -70,10 +70,10 @@ export function MarkersLayer() {
   const pinPos = useMemo(() => {
     if (pinPoi) return { id: pinPoi.id, levelId: pinPoi.levelId, label: markerLabel(pinPoi, lang) };
     if (routing && routeTo === 'map' && toMapPin) {
-      return { id: 'map-dest', levelId: toMapPin.levelId, label: mapPinName(station, toMapPin.levelId)[locale] };
+      return { id: 'map-dest', levelId: toMapPin.levelId, label: pickL10n(mapPinName(station, toMapPin.levelId), lang) };
     }
     return null;
-  }, [pinPoi, routing, routeTo, toMapPin, station, locale]);
+  }, [pinPoi, routing, routeTo, toMapPin, station, lang]);
 
   const returnMode = useApp((s) => s.returnMode);
   const categoryIds = useMemo(
@@ -347,7 +347,7 @@ export function MarkersLayer() {
     const pickTarget = useApp.getState().mapPick;
     selectPoi(p.id);
     if (pickTarget) {
-      toast(STR[pickTarget === 'teleport' ? 'teleportedToast' : pickTarget === 'from' ? 'originSetToast' : 'destSetToast'][locale]);
+      toast(STR[pickTarget === 'teleport' ? 'teleportedToast' : pickTarget === 'from' ? 'originSetToast' : 'destSetToast'][lang]);
     }
   };
 

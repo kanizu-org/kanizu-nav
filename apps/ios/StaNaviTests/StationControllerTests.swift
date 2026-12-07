@@ -1185,4 +1185,27 @@ final class StationControllerTests: XCTestCase {
         // Route begins heading due north (0 deg) -> camera azimuth must be 0, not -225 deg from estimate.heading_deg.
         XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0.0, accuracy: 1e-9)
     }
+
+    func testNavStartAndSetOptionsForwardFiveLanguageLocales() {
+        controller.setLang(.zhHant)
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertEqual(session.last("nav.start")?.string("locale"), "zh-Hant")
+        XCTAssertEqual(navigation?.nav?.locale, "zh-Hant")
+
+        controller.setLang(.ko)
+        XCTAssertEqual(session.last("nav.set_options")?.string("locale"), "ko")
+        XCTAssertEqual(navigation?.nav?.locale, "ko")
+
+        controller.setLang(.zhHans)
+        XCTAssertEqual(session.last("nav.set_options")?.string("locale"), "zh-Hans")
+        XCTAssertEqual(navigation?.nav?.locale, "zh-Hans")
+
+        // Replaying after arrival also forwards the active 5-language locale in nav.start.
+        for _ in 0..<400 { controller.tick(0.25) }
+        XCTAssertEqual(navigation?.arrived, true)
+        controller.setLang(.ko)
+        controller.setPlaying(true)
+        XCTAssertEqual(session.last("nav.start")?.string("locale"), "ko")
+    }
 }
