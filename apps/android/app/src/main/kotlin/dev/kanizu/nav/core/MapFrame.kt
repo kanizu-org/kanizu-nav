@@ -17,6 +17,13 @@ data class MapFrame(
     val position: PositionAnchor?,
     val labels: List<LabelAnchor>,
     val markers: List<MarkerAnchor> = emptyList(),
+    val loadStage: Int = LOAD_STAGE_COMPLETE,
+    val activeFloor3D: Boolean = true,
+    val readyFloorsCount: Int = 0,
+    val totalFloorsCount: Int = 0,
+    val floors3dMask: Int = 0,
+    val floorsPlanMask: Int = 0,
+    val loadI: Float = 1f,
 ) {
     /** A marker set with `map.set_markers` or `map.set_result_set`, on show this frame: [id] is the shell's own (or catalog `labelId` for result pins), [markerClass] a `MARKER_*`. */
     data class MarkerAnchor(
@@ -52,12 +59,17 @@ data class MapFrame(
     }
 
     companion object {
-        const val FRAME_BYTES = 72
+        const val FRAME_BYTES = 88
         const val LABEL_BYTES = 20
 
         const val PACING_IDLE = 0
         const val PACING_SLOW = 1
         const val PACING_FULL = 2
+
+        const val LOAD_STAGE_0_ACTIVE_2D = 0
+        const val LOAD_STAGE_1_PLANS = 1
+        const val LOAD_STAGE_2_MESHES = 2
+        const val LOAD_STAGE_COMPLETE = 3
 
         const val SURFACE_PRESENTED = 0
         const val SURFACE_SKIPPED = 1
@@ -130,6 +142,13 @@ data class MapFrame(
                 position = position,
                 labels = labels,
                 markers = markers,
+                loadStage = u8(72),
+                activeFloor3D = u8(73) != 0,
+                readyFloorsCount = u8(74),
+                totalFloorsCount = u8(75),
+                floors3dMask = b.getInt(76),
+                floorsPlanMask = b.getInt(80),
+                loadI = b.getFloat(84),
             )
         }
     }

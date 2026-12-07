@@ -15,13 +15,13 @@ use knz_core::package::LoadedPackage;
 
 use crate::circulation::{synthesize, CirculationSpec};
 use crate::error::SceneError;
-use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, MeshPart, PickSoup};
+use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, MeshPart};
 use crate::labels::{tier_of, LabelKind, LabelSource, SlabMask};
 use crate::math::{vec3, Aabb, Vec3};
 use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
 use crate::palette::Palette;
-use crate::pick::PickIndex;
-use crate::plan::PlanSet;
+use crate::pick::{PickIndex, PickPart, PlanPick2d};
+use crate::plan::{build_storey_plan, FloorPlan, PlanSet, PlanStore};
 use crate::props::{PropCatalog, PropInstances, CATALOG_VERSION};
 
 #[derive(Debug, Clone, Copy)]
@@ -78,12 +78,13 @@ fn slab_mask(chunks: &[MeshChunk]) -> SlabMask {
     chunks.iter().for_each(|c| bounds.union(&c.bounds));
     let mut mask = SlabMask::new(&bounds);
     for chunk in chunks {
-        let world: Vec<Vec3> = (0..chunk.vertices.len()).map(|i| chunk.world_position(i)).collect();
+        let len = chunk.vertices.len();
         for group in chunk.groups.iter().filter(|g| g.layer == Layer::Opaque) {
             let indices = chunk.indices.get(group.start as usize..(group.start + group.count) as usize).unwrap_or(&[]);
             for t in indices.chunks_exact(3) {
-                if let (Some(&a), Some(&b), Some(&c)) = (world.get(usize::from(t[0])), world.get(usize::from(t[1])), world.get(usize::from(t[2]))) {
-                    mask.add_triangle(a, b, c);
+                let (i0, i1, i2) = (usize::from(t[0]), usize::from(t[1]), usize::from(t[2]));
+                if i0 < len && i1 < len && i2 < len {
+                    mask.add_triangle(chunk.world_position(i0), chunk.world_position(i1), chunk.world_position(i2));
                 }
             }
         }
@@ -113,6 +114,9 @@ pub struct SceneAssets {
     pub circulation: Range<u32>,
     pub circulation_features: FeatureTable,
     pub circulation_source: CirculationSource,
+    /// Parsed `3d/circulation_spec.json` read in Stage 0 so Stage 2 synthesises
+    /// without re-reading the archive (and metadata is available immediately).
+    pub circulation_spec: Option<CirculationSpec>,
     pub prop_catalog: Option<PropCatalog>,
     pub props: PropInstances,
     pub pick: PickIndex,
@@ -200,22 +204,6 @@ fn stream_jobs<T: Send>(weights: &[usize], parallel: bool, job: impl Fn(usize) -
             return;
         }
     }
-}
-
-/// Runs `side` beside `main`, on a thread of its own when `parallel` (not
-/// on `wasm32`), and returns what `side` returned once both are done.
-fn beside<S: Send>(parallel: bool, side: impl FnOnce() -> S + Send, main: impl FnOnce()) -> S {
-    #[cfg(not(target_arch = "wasm32"))]
-    if parallel {
-        return std::thread::scope(|scope| {
-            let side = scope.spawn(side);
-            main();
-            side.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        });
-    }
-    let _ = parallel;
-    main();
-    side()
 }
 
 /// The parallel path of [`stream_jobs`], on `workers` threads within `budget`.
@@ -391,7 +379,7 @@ enum Decoded {
     Floor {
         chunks: Vec<MeshChunk>,
         features: FeatureTable,
-        pick: Vec<PickSoup>,
+        pick: Vec<PickPart>,
         slab: SlabMask,
     },
     Context(Vec<MeshPart>),
@@ -439,7 +427,9 @@ fn decode_job(pkg: &LoadedPackage, job: &Job<'_>, floor_refs: &[FloorRef], palet
             let chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
             // From the floor GLB alone: tracks and trains are not storeys.
             let slab = if derive { slab_mask(&chunks) } else { SlabMask::default() };
-            Ok(Decoded::Floor { chunks, features: glb.features, pick: glb.pick, slab })
+            // Build per-floor PickPart inline so raw PickSoups never accumulate across floors.
+            let pick = if derive && pick { glb.pick.into_iter().filter_map(PickPart::build).collect() } else { Vec::new() };
+            Ok(Decoded::Floor { chunks, features: glb.features, pick, slab })
         }
         Job::Context(path) => Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Context(glb.parts))),
         Job::Circulation { spec, glb } => {
@@ -480,7 +470,539 @@ fn drawn_parts(parts: Vec<MeshPart>, floors: &[FloorAsset]) -> impl Iterator<Ite
     })
 }
 
+/// Result of single-pass Stage 2 decode for one storey's 3D floor GLB.
+pub struct Floor3dDecoded {
+    pub floor: usize,
+    pub chunks: Vec<MeshChunk>,
+    pub features: FeatureTable,
+    pub(crate) pick: Vec<PickPart>,
+    pub slab: SlabMask,
+    pub bounds: Aabb,
+}
+
+impl Floor3dDecoded {
+    /// Drops CPU vertex/index vectors on every chunk after GPU upload, leaving
+    /// only chunk metadata (bounds, groups, model, counts) for `SceneAssets`.
+    pub fn release_geometry(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.release_geometry();
+        }
+    }
+}
+
+/// Result of single-pass Stage 2 decode for station circulation (parametric spec + optional fallback/legacy GLB).
+pub struct Circulation3dDecoded {
+    pub chunks: Vec<MeshChunk>,
+    pub features: FeatureTable,
+    pub source: CirculationSource,
+    pub warnings: Vec<String>,
+}
+
+impl Circulation3dDecoded {
+    pub fn release_geometry(&mut self) {
+        for chunk in &mut self.chunks {
+            chunk.release_geometry();
+        }
+    }
+}
+
+/// Result of single-pass Stage 2 decode for per-floor context meshes (tracks).
+pub struct Context3dDecoded {
+    /// `(target_floor_index, chunks, bounds)` per context part.
+    pub parts: Vec<(usize, Vec<MeshChunk>, Aabb)>,
+    pub warnings: Vec<String>,
+}
+
+impl Context3dDecoded {
+    pub fn release_geometry(&mut self) {
+        for (_, chunks, _) in &mut self.parts {
+            for chunk in chunks {
+                chunk.release_geometry();
+            }
+        }
+    }
+}
+
+/// Result of Stage 2 decode for instanced props.
+pub struct Props3dDecoded {
+    pub catalog: PropCatalog,
+    pub instances: PropInstances,
+}
+
+fn floor_refs_of(floors: &[FloorAsset]) -> Vec<FloorRef> {
+    let mut refs = Vec::new();
+    for f in floors {
+        if !refs.iter().any(|r: &FloorRef| (r.y - f.y).abs() <= LEVEL_EPS) {
+            refs.push(FloorRef { ordinal: f.ordinal, y: f.y });
+        }
+    }
+    refs
+}
+
 impl SceneAssets {
+    /// Stage 0 zero-GLB open: builds floor metadata, parses `circulation_spec.json`
+    /// if present, builds the active storey's multi-level 2D plan + shell via
+    /// streaming 64 KiB DEFLATE, seeds `FeatureTable` / `PlanPick2d` / `SlabMask` /
+    /// labels / unit links, and places CPU plan buffers in the returned
+    /// [`PlanStore`] (keeping only lightweight metadata on `SceneAssets`).
+    ///
+    /// Reads **zero** `.glb` bytes.
+    pub fn stage0_from_package(pkg: &LoadedPackage, initial_floor: Option<usize>, options: &SceneOptions) -> Result<(Self, PlanStore, usize), SceneError> {
+        let levels = pkg.levels();
+        let manifest = pkg.manifest();
+        let mut warnings = Vec::new();
+        let (mut floors, _, _) = plan(pkg);
+        let active_floor = initial_floor.filter(|&f| f < floors.len()).or_else(|| floors.iter().position(|f| f.ordinal == 0)).unwrap_or(0);
+
+        // Read `3d/circulation_spec.json` in Stage 0 (small JSON, zero GLB reads).
+        let (circulation_spec, circulation_source) = match manifest.entries.circulation_spec.as_deref() {
+            Some(path) => {
+                let spec = CirculationSpec::parse(path, &pkg.read_text_entry(path)?)?;
+                (Some(spec), CirculationSource::ParametricSpec)
+            }
+            None => (None, CirculationSource::None),
+        };
+
+        let mut plan_metas = vec![FloorPlan::default(); floors.len()];
+        let mut shell_meta = FloorPlan::default();
+        let mut plan_store = PlanStore::new(floors.len());
+        let mut pick = PickIndex::empty(floors.len());
+
+        // Build active storey's multi-level 2D plan + shell in one streaming IMDF pass.
+        if options.plans && !floors.is_empty() {
+            match build_storey_plan(pkg, &floors[active_floor], true) {
+                Ok((active_plan, shell_plan)) => {
+                    if !active_plan.is_empty() {
+                        floors[active_floor].features = FeatureTable::from_units(&active_plan.units);
+                        floors[active_floor].slab = active_plan.slab_mask();
+                        floors[active_floor].bounds.union(&active_plan.bounds);
+                        if options.pick_index {
+                            if let Some(pick2d) = PlanPick2d::build(&active_plan, floors[active_floor].y) {
+                                pick.set_floor_plan2d(active_floor, pick2d);
+                            }
+                        }
+                        plan_metas[active_floor] = active_plan.meta_only();
+                        plan_store.floors[active_floor] = Some(active_plan);
+                    }
+                    if let Some(shell) = shell_plan {
+                        if !shell.is_empty() {
+                            shell_meta = shell.meta_only();
+                            plan_store.shell = Some(shell);
+                        }
+                    }
+                }
+                Err(error) => {
+                    warnings.push(format!("no 2D plan: {error}"));
+                }
+            }
+        }
+
+        // Seed station and per-floor fallback bounds from the shell footprint
+        // (when IMDF is present), else POIs and graph nodes, so `frame_station`
+        // and SW-corner floor tags sit at the building perimeter in Stage 0
+        // instead of landing on interior concourse POIs.
+        let floor_groups: Vec<GroupIdx> = floors.iter().map(|f| f.group).collect();
+        let floor_of_level = |level: LevelIdx| {
+            let group = levels.get(level).group;
+            floor_groups.iter().position(|&g| g == group)
+        };
+        let mut station_bounds = Aabb::EMPTY;
+        if !shell_meta.bounds.is_empty() {
+            station_bounds.union(&shell_meta.bounds);
+        }
+        for floor in &floors {
+            if !floor.bounds.is_empty() {
+                station_bounds.union(&floor.bounds);
+            }
+        }
+        let all_pois = pkg.pois().all();
+        if station_bounds.is_empty() {
+            for poi in all_pois {
+                let p = Vec3::from_enu(poi.xyz);
+                station_bounds.grow(p);
+                if let Some(f) = floor_of_level(poi.level) {
+                    let y = floors[f].y;
+                    floors[f].bounds.grow(vec3(p.x, y, p.z));
+                }
+            }
+            let graph = pkg.graph();
+            for n in 0..graph.node_count() as u32 {
+                let p = Vec3::from_enu(graph.node_xyz(n));
+                station_bounds.grow(p);
+                if let Some(f) = floor_of_level(graph.node_level(n)) {
+                    let y = floors[f].y;
+                    floors[f].bounds.grow(vec3(p.x, y, p.z));
+                }
+            }
+        } else {
+            // Extend Y span to cover every storey elevation.
+            for floor in &floors {
+                station_bounds.min.y = station_bounds.min.y.min(floor.y);
+                station_bounds.max.y = station_bounds.max.y.max(floor.y);
+            }
+        }
+        // Give any floor without its own plan/3D bounds the station's horizontal footprint.
+        if !station_bounds.is_empty() {
+            for floor in &mut floors {
+                if floor.bounds.is_empty() {
+                    floor.bounds =
+                        Aabb { min: vec3(station_bounds.min.x, floor.y, station_bounds.min.z), max: vec3(station_bounds.max.x, floor.y, station_bounds.max.z) };
+                }
+            }
+        }
+
+        // Label sources: POIs on storeys that have a mesh, and one tag per storey.
+        let mut labels: Vec<LabelSource> = all_pois
+            .iter()
+            .enumerate()
+            .filter(|(_, poi)| !poi.hidden)
+            .filter_map(|(i, poi)| {
+                let floor = floor_of_level(poi.level)?;
+                Some(LabelSource {
+                    kind: LabelKind::Poi(i as u32),
+                    position: Vec3::from_enu(poi.xyz),
+                    floor,
+                    tier: tier_of(poi.category),
+                    priority: poi.priority,
+                })
+            })
+            .collect();
+        for (i, floor) in floors.iter().enumerate() {
+            if !floor.bounds.is_empty() {
+                labels.push(LabelSource {
+                    kind: LabelKind::Floor(i),
+                    position: vec3(floor.bounds.min.x, floor.y, floor.bounds.max.z),
+                    floor: i,
+                    tier: 0,
+                    priority: 1.0e6,
+                });
+            }
+        }
+
+        let mut unit_pois: HashMap<(usize, u32), PoiIdx> = HashMap::new();
+        let poi_units = link_units(all_pois.iter().map(|poi| poi.unit_id.as_deref()), &floors);
+        for (i, poi) in all_pois.iter().enumerate().filter(|(_, poi)| !poi.hidden) {
+            let Some(unit) = poi_units[i] else { continue };
+            let holder = unit_pois.entry(unit).or_insert(i as PoiIdx);
+            if poi.priority > all_pois[*holder as usize].priority {
+                *holder = i as PoiIdx;
+            }
+        }
+        let poi_ids = all_pois.iter().map(|poi| poi.id.clone()).collect();
+
+        let assets = Self {
+            meshes: Vec::new(),
+            floors,
+            context_meshes: 0..0,
+            circulation: 0..0,
+            circulation_features: FeatureTable::default(),
+            circulation_source,
+            circulation_spec,
+            prop_catalog: None,
+            props: PropInstances::default(),
+            pick,
+            labels,
+            poi_ids,
+            unit_pois,
+            poi_units,
+            bounds: station_bounds,
+            palette: options.palette,
+            plans: PlanSet { floors: plan_metas, shell: shell_meta },
+            warnings,
+        };
+        Ok((assets, plan_store, active_floor))
+    }
+
+    /// Re-links POI ↔ unit mappings for storey `floor` after Stage 1 plan units
+    /// or Stage 2 GLB features arrive (preserving Stage 0 prefix indices).
+    fn relink_floor_units(&mut self, floor: usize, pkg: &LoadedPackage) {
+        let Some(floor_asset) = self.floors.get(floor) else { return };
+        let all_pois = pkg.pois().all();
+        if self.poi_units.len() != all_pois.len() {
+            self.poi_units.resize(all_pois.len(), None);
+        }
+        for (i, poi) in all_pois.iter().enumerate() {
+            let Some(unit_id) = poi.unit_id.as_deref() else { continue };
+            let prev = self.poi_units[i];
+            // Keep existing lower-floor link if already found on a lower storey.
+            if let Some((existing_floor, _)) = prev {
+                if existing_floor < floor {
+                    continue;
+                }
+            }
+            if let Some(feature) = floor_asset.features.find(unit_id) {
+                if let Some((old_floor, old_feature)) = prev {
+                    if (old_floor, old_feature) != (floor, feature) && self.unit_pois.get(&(old_floor, old_feature)) == Some(&(i as PoiIdx)) {
+                        self.unit_pois.remove(&(old_floor, old_feature));
+                    }
+                }
+                self.poi_units[i] = Some((floor, feature));
+                if !poi.hidden {
+                    let holder = self.unit_pois.entry((floor, feature)).or_insert(i as PoiIdx);
+                    if poi.priority > all_pois[*holder as usize].priority {
+                        *holder = i as PoiIdx;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Installs Stage 1 metadata (`PlanMeta`, `PlanPick2d`, `SlabMask`, seeded
+    /// unit features) for `floor` once its 2D plan has been built.
+    pub fn apply_floor_plan_meta(&mut self, floor: usize, meta: FloorPlan, pick2d: Option<PlanPick2d>, slab: SlabMask, pkg: &LoadedPackage) {
+        if floor >= self.floors.len() {
+            return;
+        }
+        if self.plans.floors.len() <= floor {
+            self.plans.floors.resize(floor + 1, FloorPlan::default());
+        }
+        if !meta.is_empty() {
+            if self.floors[floor].features.is_empty() && !meta.units.is_empty() {
+                self.floors[floor].features = FeatureTable::from_units(&meta.units);
+                self.relink_floor_units(floor, pkg);
+            }
+            if self.floors[floor].meshes.is_empty() {
+                self.floors[floor].slab = slab;
+                let y = self.floors[floor].y;
+                self.floors[floor].bounds = Aabb { min: vec3(meta.bounds.min.x, y, meta.bounds.min.z), max: vec3(meta.bounds.max.x, y, meta.bounds.max.z) };
+            } else {
+                self.floors[floor].bounds.union(&meta.bounds);
+            }
+            self.bounds.union(&self.floors[floor].bounds);
+            if let Some(pick) = pick2d {
+                self.pick.set_floor_plan2d(floor, pick);
+            }
+            self.plans.floors[floor] = meta;
+            self.refresh_floor_label(floor);
+        }
+    }
+
+    fn refresh_floor_label(&mut self, floor: usize) {
+        let Some(f) = self.floors.get(floor) else { return };
+        if f.bounds.is_empty() {
+            return;
+        }
+        let pos = vec3(f.bounds.min.x, f.y, f.bounds.max.z);
+        if let Some(lbl) = self.labels.iter_mut().find(|l| l.kind == LabelKind::Floor(floor)) {
+            lbl.position = pos;
+        }
+    }
+
+    /// Single-pass Stage 2 decode for one storey's 3D floor GLB: decodes the GLB
+    /// once, preserves `prefix_features` indices via
+    /// [`FeatureTable::intern_preserving_prefix`], and builds `SlabMask` and
+    /// inline [`PickPart`]s.
+    pub fn decode_floor_3d(
+        pkg: &LoadedPackage,
+        floor: usize,
+        group: GroupIdx,
+        prefix_features: &FeatureTable,
+        palette: &Palette,
+        collect_pick: bool,
+    ) -> Result<Option<Floor3dDecoded>, SceneError> {
+        let path = pkg
+            .levels()
+            .groups()
+            .get(group as usize)
+            .ok_or_else(|| SceneError::schema("levels", format!("floor group {group} is not in this package")))?
+            .glb_path
+            .as_str();
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let Ok(slice) = pkg.glb(path) else { return Ok(None) };
+        let mut glb = decode_glb(path, &slice.bytes[..slice.declared_len as usize], &DecodeOptions { banding: Banding::None, collect_pick, palette })?;
+        let mut chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
+        let features = FeatureTable::intern_preserving_prefix(prefix_features, glb.features, &mut chunks, &mut glb.pick);
+        let slab = slab_mask(&chunks);
+        let pick = if collect_pick { glb.pick.into_iter().filter_map(PickPart::build).collect() } else { Vec::new() };
+        let mut bounds = Aabb::EMPTY;
+        for c in &chunks {
+            bounds.union(&c.bounds);
+        }
+        Ok(Some(Floor3dDecoded { floor, chunks, features, pick, slab, bounds }))
+    }
+
+    /// Single-pass Stage 2 decode for station circulation using the cached Stage 0
+    /// `CirculationSpec` (if any) plus fallback/legacy GLB.
+    pub fn decode_circulation_3d(
+        pkg: &LoadedPackage,
+        floors: &[FloorAsset],
+        cached_spec: Option<&CirculationSpec>,
+        palette: &Palette,
+    ) -> Result<Option<Circulation3dDecoded>, SceneError> {
+        let manifest = pkg.manifest();
+        let spec_path = manifest.entries.circulation_spec.as_deref();
+        let glb_path = if spec_path.is_some() { manifest.entries.circulation_fallback_glb.as_deref() } else { manifest.entries.circulation_glb.as_deref() };
+        if spec_path.is_none() && glb_path.is_none() {
+            return Ok(None);
+        }
+        let floor_refs = floor_refs_of(floors);
+        let mut chunks = Vec::new();
+        let mut features = FeatureTable::default();
+        let mut source = CirculationSource::None;
+        let mut warnings = Vec::new();
+        if let Some(path) = glb_path {
+            match pkg.glb(path) {
+                Ok(slice) => {
+                    let glb = decode_glb(
+                        path,
+                        &slice.bytes[..slice.declared_len as usize],
+                        &DecodeOptions { banding: Banding::Circulation { floors: &floor_refs }, collect_pick: false, palette },
+                    )?;
+                    chunks = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
+                    features = glb.features;
+                    source = CirculationSource::LegacyGlb;
+                }
+                Err(_) => warnings.push(format!("mesh not available: {path}")),
+            }
+        }
+        if let Some(path) = spec_path {
+            let owned_spec;
+            let spec = match cached_spec {
+                Some(spec) => spec,
+                None => {
+                    owned_spec = CirculationSpec::parse(path, &pkg.read_text_entry(path)?)?;
+                    &owned_spec
+                }
+            };
+            let synth = synthesize(spec, &floor_refs, palette);
+            if synth.delegated_to_fallback > 0 && manifest.entries.circulation_fallback_glb.is_none() {
+                warnings.push(format!("{} irregular stair(s) have no circulation_fallback_glb", synth.delegated_to_fallback));
+            }
+            let mut merged_features = synth.features;
+            let dropped = append_fallback_features(&mut merged_features, std::mem::take(&mut features), &mut chunks);
+            if dropped > 0 {
+                warnings.push(format!("{dropped} circulation_fallback_glb feature(s) exceed the feature id range"));
+            }
+            chunks.splice(0..0, synth.chunks);
+            features = merged_features;
+            source = CirculationSource::ParametricSpec;
+        }
+        Ok(Some(Circulation3dDecoded { chunks, features, source, warnings }))
+    }
+
+    /// Single-pass Stage 2 decode for per-floor context meshes (railway tracks).
+    pub fn decode_context_3d(pkg: &LoadedPackage, floors: &[FloorAsset], palette: &Palette) -> Result<Option<Context3dDecoded>, SceneError> {
+        let Some(path) = pkg.manifest().entries.context_glb.as_deref() else { return Ok(None) };
+        let Ok(slice) = pkg.glb(path) else {
+            return Ok(Some(Context3dDecoded { parts: Vec::new(), warnings: vec![format!("mesh not available: {path}")] }));
+        };
+        let glb = decode_glb(path, &slice.bytes[..slice.declared_len as usize], &DecodeOptions { banding: Banding::None, collect_pick: false, palette })?;
+        let mut warnings = Vec::new();
+        let mut out = Vec::new();
+        for (part, bounds) in drawn_parts(glb.parts, floors) {
+            let by_ordinal = part.tag.floor_ordinal.and_then(|o| floors.iter().position(|f| f.ordinal == o));
+            let target = by_ordinal.unwrap_or_else(|| {
+                warnings.push("context node has no matching floor ordinal; attached by elevation".to_owned());
+                floors.iter().rposition(|f| f.y <= bounds.center().y + 1.0).unwrap_or(0)
+            });
+            out.push((target, part.chunks, bounds));
+        }
+        Ok(Some(Context3dDecoded { parts: out, warnings }))
+    }
+
+    /// Stage 2 decode for instanced props (`instances.json` + bundled catalog).
+    pub fn decode_props_3d(pkg: &LoadedPackage, floors: &[FloorAsset], palette: &Palette) -> Result<Option<Props3dDecoded>, SceneError> {
+        let manifest = pkg.manifest();
+        let Some(path) = manifest.entries.prop_instances.as_deref() else { return Ok(None) };
+        let Some(version) = manifest.asset_catalog_version.as_deref() else {
+            return Err(SceneError::schema("manifest.json", "asset_catalog_version: required when entries.prop_instances is present"));
+        };
+        if version != CATALOG_VERSION {
+            return Err(SceneError::UnsupportedCatalog { entry: "manifest.json".to_owned(), version: version.to_owned() });
+        }
+        let floor_refs = floor_refs_of(floors);
+        let instances = PropInstances::parse(path, &pkg.read_text_entry(path)?, &floor_refs, Some(version))?;
+        Ok(Some(Props3dDecoded { catalog: PropCatalog::stanavi_v1(palette), instances }))
+    }
+
+    /// Recomputes `self.bounds` from 3D meshes when every storey has loaded its
+    /// 3D geometry (matching `SceneAssets::from_package` exactly), otherwise
+    /// unioning loaded meshes with the remaining storeys' Stage 0/1 bounds.
+    fn recompute_bounds(&mut self) {
+        let mut bounds = Aabb::EMPTY;
+        for m in &self.meshes {
+            bounds.union(&m.bounds);
+        }
+        for f in &self.floors {
+            if f.meshes.is_empty() && !f.bounds.is_empty() {
+                bounds.union(&f.bounds);
+            }
+        }
+        if !bounds.is_empty() {
+            self.bounds = bounds;
+        }
+    }
+
+    /// Installs a Stage 2 floor's metadata (geometry already uploaded & released)
+    /// into `self`, returning the `Range<u32>` in [`Self::meshes`] assigned to it.
+    pub fn apply_floor_3d(&mut self, mut decoded: Floor3dDecoded, pkg: &LoadedPackage) -> Range<u32> {
+        let floor = decoded.floor;
+        decoded.release_geometry();
+        let start = self.meshes.len() as u32;
+        for chunk in decoded.chunks {
+            self.meshes.push(chunk);
+        }
+        let range = start..self.meshes.len() as u32;
+        if let Some(f) = self.floors.get_mut(floor) {
+            f.meshes = range.clone();
+            f.features = decoded.features;
+            f.slab = decoded.slab;
+            if !decoded.bounds.is_empty() {
+                f.bounds = decoded.bounds;
+            }
+        }
+        self.recompute_bounds();
+        self.pick.set_floor_mesh3d(floor, decoded.pick);
+        self.relink_floor_units(floor, pkg);
+        self.refresh_floor_label(floor);
+        range
+    }
+
+    /// Installs Stage 2 circulation metadata into `self`, returning its range in [`Self::meshes`].
+    pub fn apply_circulation_3d(&mut self, mut decoded: Circulation3dDecoded) -> Range<u32> {
+        decoded.release_geometry();
+        self.warnings.extend(decoded.warnings);
+        let start = self.meshes.len() as u32;
+        for chunk in decoded.chunks {
+            self.meshes.push(chunk);
+        }
+        let range = start..self.meshes.len() as u32;
+        self.circulation = range.clone();
+        self.circulation_features = decoded.features;
+        self.circulation_source = decoded.source;
+        self.recompute_bounds();
+        range
+    }
+
+    /// Installs Stage 2 context metadata into `self`, returning its range in [`Self::meshes`].
+    pub fn apply_context_3d(&mut self, mut decoded: Context3dDecoded) -> Range<u32> {
+        decoded.release_geometry();
+        self.warnings.extend(decoded.warnings);
+        let start = self.meshes.len() as u32;
+        for (target, chunks, _) in decoded.parts {
+            for chunk in chunks {
+                let idx = self.meshes.len() as u32;
+                if let Some(floor) = self.floors.get_mut(target) {
+                    floor.context.push(idx);
+                    floor.bounds.union(&chunk.bounds);
+                }
+                self.meshes.push(chunk);
+            }
+        }
+        let range = start..self.meshes.len() as u32;
+        self.context_meshes = range.clone();
+        self.recompute_bounds();
+        range
+    }
+
+    /// Installs Stage 2 instanced props into `self`.
+    pub fn apply_props_3d(&mut self, decoded: Props3dDecoded) {
+        self.prop_catalog = Some(decoded.catalog);
+        self.props = decoded.instances;
+    }
+
     /// Decodes a package's 3D content. Missing meshes degrade to warnings;
     /// malformed ones are errors.
     pub fn from_package(pkg: &LoadedPackage, options: &SceneOptions) -> Result<Self, SceneError> {
@@ -493,43 +1015,44 @@ impl SceneAssets {
         let weights: Vec<usize> = jobs.iter().map(|job| job.weight(pkg)).collect();
         let mut decoded: Vec<Option<Decoded>> = jobs.iter().map(|_| None).collect();
         let mut failed = None;
-        let decode = || {
-            stream_jobs(
-                &weights,
-                options.parallel,
-                |i| {
-                    let mut done = decode_job(pkg, &jobs[i], &floor_refs, palette, true, options.pick_index)?;
-                    if !options.keep_geometry {
-                        done.release_geometry();
-                    }
-                    Ok(done)
-                },
-                |i, done| match done {
-                    Ok(done) => {
-                        decoded[i] = Some(done);
-                        ControlFlow::Continue(())
-                    }
-                    // No other job starts: the package is refused whatever they decode to.
-                    Err(error) => {
-                        failed = Some(error);
-                        ControlFlow::Break(())
-                    }
-                },
-            )
-        };
-        let plans = || if options.plans { PlanSet::from_package(pkg, &floors) } else { Ok(PlanSet::default()) };
-        let plans = beside(options.parallel, plans, decode);
+        stream_jobs(
+            &weights,
+            options.parallel,
+            |i| {
+                let mut done = decode_job(pkg, &jobs[i], &floor_refs, palette, true, options.pick_index)?;
+                if !options.keep_geometry {
+                    done.release_geometry();
+                }
+                Ok(done)
+            },
+            |i, done| match done {
+                Ok(done) => {
+                    decoded[i] = Some(done);
+                    ControlFlow::Continue(())
+                }
+                // No other job starts: the package is refused whatever they decode to.
+                Err(error) => {
+                    failed = Some(error);
+                    ControlFlow::Break(())
+                }
+            },
+        );
         if let Some(error) = failed {
             return Err(error);
         }
-        // A plan that cannot be built leaves its storeys drawn from their meshes.
-        let plans = plans.unwrap_or_else(|error| {
-            warnings.push(format!("no 2D plan: {error}"));
+        // Strict serialization: build 2D plans AFTER 3D GLB decode finishes so
+        // plan scans and 3D decode buffers never overlap in peak memory.
+        let plans = if options.plans {
+            PlanSet::from_package(pkg, &floors).unwrap_or_else(|error| {
+                warnings.push(format!("no 2D plan: {error}"));
+                PlanSet::default()
+            })
+        } else {
             PlanSet::default()
-        });
+        };
 
         let mut meshes: Vec<MeshChunk> = Vec::new();
-        let mut pick_soups: Vec<Vec<PickSoup>> = vec![Vec::new(); floors.len()];
+        let mut pick_parts: Vec<Vec<PickPart>> = vec![Vec::new(); floors.len()];
         let mut circulation = None;
         let mut context_parts = Vec::new();
         for (i, done) in decoded.into_iter().enumerate() {
@@ -545,7 +1068,7 @@ impl SceneAssets {
                     floor.meshes = start..meshes.len() as u32;
                     floor.features = features;
                     floor.slab = slab;
-                    pick_soups[i] = pick;
+                    pick_parts[i] = pick;
                 }
                 Decoded::Context(parts) => context_parts = parts,
                 Decoded::Circulation(c) => {
@@ -659,9 +1182,10 @@ impl SceneAssets {
             circulation,
             circulation_features,
             circulation_source,
+            circulation_spec: None,
             prop_catalog,
             props,
-            pick: if options.pick_index { PickIndex::build(pick_soups) } else { PickIndex::default() },
+            pick: if options.pick_index { PickIndex::from_parts(pick_parts) } else { PickIndex::default() },
             labels,
             poi_ids,
             unit_pois,
@@ -887,5 +1411,32 @@ mod tests {
         for (id, unit) in asked.iter().zip(&linked) {
             assert_eq!(id.and_then(|id| assets.find_unit(id)), *unit, "{id:?}");
         }
+    }
+
+    #[test]
+    fn relink_floor_units_removes_stale_upper_floor_unit_poi_entry() {
+        let pkg = knz_core::LoadedPackage::from_vec(
+            crate::testkit::synthetic_station(&crate::testkit::StationOptions::v1_2()).build(),
+            &knz_core::OpenOptions::default(),
+        )
+        .expect("package");
+        let (poi_idx, unit_id) = pkg
+            .pois()
+            .all()
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| (!p.hidden).then(|| p.unit_id.as_deref().map(|u| (i as PoiIdx, u.to_owned()))).flatten())
+            .expect("visible POI with unit_id");
+        let mut assets = SceneAssets { floors: vec![floor(&[]), floor(&[&unit_id])], ..SceneAssets::default() };
+        assets.relink_floor_units(1, &pkg);
+        assert_eq!(assets.poi_units[poi_idx as usize], Some((1, 0)));
+        assert_eq!(assets.unit_pois.get(&(1, 0)), Some(&poi_idx));
+
+        // Now lower floor 0 arrives with the same unit_id: POI moves to floor 0 and stale (1, 0) is removed.
+        assets.floors[0] = floor(&[&unit_id]);
+        assets.relink_floor_units(0, &pkg);
+        assert_eq!(assets.poi_units[poi_idx as usize], Some((0, 0)));
+        assert_eq!(assets.unit_pois.get(&(0, 0)), Some(&poi_idx));
+        assert!(!assets.unit_pois.contains_key(&(1, 0)), "stale upper-floor unit_pois entry must be removed");
     }
 }

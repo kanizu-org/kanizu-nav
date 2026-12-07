@@ -207,8 +207,10 @@ impl std::fmt::Debug for LoadedPackage {
     }
 }
 
-fn sha256_tag(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+/// Chunk size for streaming `Verify::Full` SHA-256 over `ArchiveSource` STORE entries.
+const VERIFY_CHUNK_BYTES: usize = 256 << 10;
+
+fn sha256_tag_of_digest(digest: impl IntoIterator<Item = u8>) -> String {
     let mut tag = String::with_capacity(7 + 64);
     tag.push_str("sha256:");
     for byte in digest {
@@ -216,6 +218,10 @@ fn sha256_tag(bytes: &[u8]) -> String {
         tag.push(char::from_digit(u32::from(byte & 0xf), 16).expect("nibble"));
     }
     tag
+}
+
+fn sha256_tag(bytes: &[u8]) -> String {
+    sha256_tag_of_digest(Sha256::digest(bytes))
 }
 
 /// `content_hash` = SHA-256 over one `"<path>:sha256:<hex>\n"` line per
@@ -243,8 +249,11 @@ struct Verifier<'a> {
 
 impl<'a> Verifier<'a> {
     fn check(&mut self, name: &str, bytes: &[u8], expected: Option<&String>) -> Result<String, PackageError> {
-        let actual = sha256_tag(bytes);
-        self.bytes_hashed += bytes.len() as u64;
+        self.check_hash(name, sha256_tag(bytes), bytes.len() as u64, expected)
+    }
+
+    fn check_hash(&mut self, name: &str, actual: String, len: u64, expected: Option<&String>) -> Result<String, PackageError> {
+        self.bytes_hashed += len;
         self.hashed.push(name.to_owned());
         match expected {
             Some(expected) if *expected != actual => Err(PackageError::ChecksumMismatch { name: name.to_owned(), expected: expected.clone(), actual }),
@@ -278,13 +287,32 @@ impl<'a> Verifier<'a> {
                 }
             }
             let sum = match entry.method {
-                Method::Stored => {
-                    let bytes = self.archive.stored(self.data, &entry.name)?;
-                    self.check(&entry.name, &bytes, checksums.get(&entry.name))?
-                }
+                Method::Stored => match self.data {
+                    Data::Resident(_) => {
+                        let bytes = self.archive.stored(self.data, &entry.name)?;
+                        self.check(&entry.name, &bytes, checksums.get(&entry.name))?
+                    }
+                    Data::Source(_) => {
+                        let mut hasher = Sha256::new();
+                        let mut pos = 0u64;
+                        while pos < entry.compressed_size {
+                            let len = ((entry.compressed_size - pos) as usize).min(VERIFY_CHUNK_BYTES);
+                            let chunk = self.data.range(entry.data_offset + pos, len, "entry payload")?;
+                            hasher.update(&chunk);
+                            pos += len as u64;
+                        }
+                        self.check_hash(&entry.name, sha256_tag_of_digest(hasher.finalize()), entry.compressed_size, checksums.get(&entry.name))?
+                    }
+                },
                 Method::Deflated => {
-                    let bytes = self.archive.read(self.data, &entry.name, u64::MAX)?;
-                    self.check(&entry.name, &bytes, checksums.get(&entry.name))?
+                    let mut hasher = Sha256::new();
+                    let mut total = 0u64;
+                    self.archive.stream_entry(self.data, &entry.name, u64::MAX, |chunk| -> Result<(), PackageError> {
+                        hasher.update(chunk);
+                        total += chunk.len() as u64;
+                        Ok(())
+                    })?;
+                    self.check_hash(&entry.name, sha256_tag_of_digest(hasher.finalize()), total, checksums.get(&entry.name))?
                 }
             };
             actual.insert(entry.name.clone(), sum);
@@ -587,6 +615,13 @@ impl LoadedPackage {
     /// Bytes of a JSON / GeoJSON / SVG entry, inflated under the size cap.
     pub fn read_text_entry(&self, path: &str) -> Result<std::borrow::Cow<'_, [u8]>, PackageError> {
         self.archive.read(self.backing.data(), path, self.max_json_bytes)
+    }
+
+    /// Streams a JSON / GeoJSON / SVG entry in bounded chunks (64 KiB DEFLATE
+    /// ring buffer), enforcing the text size cap and CRC-32 without inflating
+    /// the whole entry into a contiguous buffer.
+    pub fn stream_text_entry<E: From<PackageError>>(&self, path: &str, on_chunk: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        self.archive.stream_entry(self.backing.data(), path, self.max_json_bytes, on_chunk)
     }
 
     /// Hashes every member against the manifest: `content_hash` and all

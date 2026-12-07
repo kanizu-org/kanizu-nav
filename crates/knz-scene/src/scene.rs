@@ -44,6 +44,8 @@ pub const NO_HIGHLIGHT: u32 = u32::MAX;
 
 /// Exponential rate of floor fades, 1/s.
 const FADE_RATE: f32 = 9.0;
+/// Exponential rate of progressive 3D floor load-in (`load_i`), 1/s.
+const LOAD_EASE_RATE: f32 = 8.0;
 /// Exponential rate of the explosion, 1/s.
 const EXPLODE_RATE: f32 = 12.0;
 const OPAQUE: f32 = 0.995;
@@ -295,6 +297,10 @@ pub struct Scene {
     cutaway: CutawayMode,
     explode: Fade,
     fades: Vec<Fade>,
+    /// True once a storey's Stage 2 3D geometry is resident on the GPU.
+    floor_3d_ready: Vec<bool>,
+    /// Progressive 3D load ease (`0.0..=1.0`) per storey: eases to `1.0` when 3D arrives.
+    floor_load_i: Vec<f32>,
     selected: Option<(usize, u32)>,
     route: Option<RoutePath>,
     route_progress_m: f32,
@@ -341,6 +347,8 @@ impl Scene {
         let mut camera = Camera::new(width, height);
         camera.set_scene_bounds(&assets.bounds);
         let fades = vec![Fade { cur: 0.0, goal: 0.0 }; assets.floors.len()];
+        let floor_3d_ready: Vec<bool> = assets.floors.iter().map(|f| !f.meshes.is_empty()).collect();
+        let floor_load_i: Vec<f32> = floor_3d_ready.iter().map(|&r| if r { 1.0 } else { 0.0 }).collect();
         let mut scene = Self {
             assets,
             theme: Theme::default(),
@@ -350,6 +358,8 @@ impl Scene {
             cutaway: CutawayMode::Cutaway,
             explode: Fade { cur: 1.0, goal: 1.0 },
             fades,
+            floor_3d_ready,
+            floor_load_i,
             selected: None,
             route: None,
             route_progress_m: -1.0,
@@ -369,6 +379,72 @@ impl Scene {
 
     pub fn assets(&self) -> &Arc<SceneAssets> {
         &self.assets
+    }
+
+    /// Mutable access to this scene's assets for progressive Stage 1 / Stage 2
+    /// updates (zero-copy when this scene owns the sole `Arc`).
+    pub fn assets_mut(&mut self) -> &mut SceneAssets {
+        Arc::make_mut(&mut self.assets)
+    }
+
+    /// Updates the camera's scene bounds after Stage 1 or Stage 2 expands them.
+    pub fn refresh_camera_bounds(&mut self) {
+        self.camera.set_scene_bounds(&self.assets.bounds);
+    }
+
+    /// Marks `floor`'s Stage 2 3D geometry as resident on the GPU and begins
+    /// its `load_i` ease (`0.0 -> 1.0`, or immediate `1.0` under reduced motion).
+    pub fn mark_floor_3d_ready(&mut self, floor: usize) {
+        if let Some(ready) = self.floor_3d_ready.get_mut(floor) {
+            *ready = true;
+        }
+        if let Some(load_i) = self.floor_load_i.get_mut(floor) {
+            if self.reduced_motion {
+                *load_i = 1.0;
+            }
+        }
+    }
+
+    /// Marks `floor`'s 3D geometry as evicted (low-RAM / iOS Safari LRU cap):
+    /// falls back cleanly to its 2D plan until re-uploaded.
+    pub fn mark_floor_3d_evicted(&mut self, floor: usize) {
+        if let Some(ready) = self.floor_3d_ready.get_mut(floor) {
+            *ready = false;
+        }
+        if let Some(load_i) = self.floor_load_i.get_mut(floor) {
+            *load_i = 0.0;
+        }
+    }
+
+    /// True once `floor`'s 3D geometry is resident on the GPU.
+    pub fn is_floor_3d_ready(&self, floor: usize) -> bool {
+        self.floor_3d_ready.get(floor).copied().unwrap_or(false)
+    }
+
+    /// Progressive 3D load ease (`0.0..=1.0`) for `floor`.
+    pub fn floor_load_i(&self, floor: usize) -> f32 {
+        self.floor_load_i.get(floor).copied().unwrap_or(0.0)
+    }
+
+    /// Progressive 3D load ease (`0.0..=1.0`) for the active storey.
+    pub fn active_load_i(&self) -> f32 {
+        self.floor_load_i(self.active)
+    }
+
+    /// Number of storeys whose 3D meshes are currently resident on the GPU.
+    pub fn ready_3d_floors_count(&self) -> usize {
+        self.floor_3d_ready.iter().filter(|&&r| r).count()
+    }
+
+    /// Bitmask of storeys (`i < 32`) whose 3D meshes are resident on the GPU.
+    pub fn ready_3d_floors_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, &ready) in self.floor_3d_ready.iter().take(32).enumerate() {
+            if ready {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
     }
 
     /// The colours and light the frame is drawn with.
@@ -634,6 +710,9 @@ impl Scene {
         self.camera.snap();
         self.explode.cur = self.explode.goal;
         self.fades.iter_mut().for_each(|f| f.cur = f.goal);
+        for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
+            *load_i = if ready { 1.0 } else { 0.0 };
+        }
     }
 
     /// True while the route chevrons flow: a route is set and motion is not reduced.
@@ -664,6 +743,15 @@ impl Scene {
         moving |= approach(&mut self.explode, EXPLODE_RATE, 0.0008);
         for fade in &mut self.fades {
             moving |= approach(fade, FADE_RATE, 0.004);
+        }
+        for (load_i, &ready) in self.floor_load_i.iter_mut().zip(&self.floor_3d_ready) {
+            if ready && *load_i < 1.0 {
+                *load_i += (1.0 - *load_i) * (1.0 - (-dt * LOAD_EASE_RATE).exp());
+                if (1.0 - *load_i) < 0.005 {
+                    *load_i = 1.0;
+                }
+                moving = true;
+            }
         }
         moving
     }
@@ -744,11 +832,19 @@ impl Scene {
             out.floors.push(FloorFrame { state, opacity, y_offset: self.floor_offset(i) });
         }
 
-        let has_plan = match self.camera.mode() {
+        let mode = self.camera.mode();
+        let has_plan = match mode {
             ViewMode::Plan2d => {
                 let mut plan = out.plan.take().unwrap_or_default();
-                let filled =
-                    plan.fill(assets, &self.theme, |i| self.is_floor_shown(i), |i| assets.floors[i].y + out.floors[i].y_offset, self.selected, self.active);
+                let filled = plan.fill(
+                    assets,
+                    &self.theme,
+                    |i| self.is_floor_shown(i),
+                    |i| assets.floors[i].y + out.floors[i].y_offset,
+                    self.selected,
+                    self.active,
+                    true,
+                );
                 if filled {
                     out.plan = Some(plan);
                     true
@@ -757,12 +853,36 @@ impl Scene {
                 }
             }
             ViewMode::Oblique3d => {
-                out.plan = None;
-                false
+                // Early-3D progressive fallback: any shown storey whose 3D GLB
+                // has not finished decoding yet draws its already-uploaded 2D
+                // plan in 3D perspective at its slab elevation (zero blank frames).
+                let needs_fallback = (0..assets.floors.len()).any(|i| self.is_floor_shown(i) && !self.floor_3d_ready[i] && assets.plans.floor(i).is_some());
+                if needs_fallback {
+                    let mut plan = out.plan.take().unwrap_or_default();
+                    let filled = plan.fill(
+                        assets,
+                        &self.theme,
+                        |i| self.is_floor_shown(i) && !self.floor_3d_ready[i],
+                        |i| assets.floors[i].y + out.floors[i].y_offset,
+                        self.selected,
+                        self.active,
+                        false,
+                    );
+                    if filled {
+                        out.plan = Some(plan);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    out.plan = None;
+                    false
+                }
             }
         };
-        // A storey drawn from its plan is not drawn from its meshes, even while it fades.
-        let flat = |i: usize| has_plan && assets.plans.floor(i).is_some();
+        // A storey drawn from its plan is not drawn from its meshes.
+        let plan_only_view = mode == ViewMode::Plan2d && has_plan;
+        let flat = |i: usize| has_plan && (mode == ViewMode::Plan2d || !self.floor_3d_ready[i]) && assets.plans.floor(i).is_some();
 
         out.opaque.clear();
         out.ghost.clear();
@@ -826,7 +946,7 @@ impl Scene {
         }
         // Circulation stretches between its floors as they spread apart. A plan draws its own stairs.
         let explode = Mat4::explode_y(k, 0.0);
-        if !has_plan {
+        if !plan_only_view {
             for mesh in assets.circulation.clone() {
                 let chunk = &assets.meshes[mesh as usize];
                 let bounds = Aabb {
@@ -840,7 +960,7 @@ impl Scene {
 
         // Props: the storeys that are solid are contiguous in every batch.
         out.props.clear();
-        if !has_plan {
+        if !plan_only_view {
             let shown = assets.floors.iter().zip(&out.floors).filter(|(_, frame)| frame.opacity > 0.5).map(|(f, _)| f.y);
             let (lo, hi) = shown.fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)));
             for (batch, b) in assets.props.batches.iter().enumerate() {

@@ -2,11 +2,12 @@
 //! [`FrameSnapshot`] into one render pass.
 
 use std::num::NonZeroU64;
+use std::ops::Range;
 
 use knz_scene::math::Mat4;
 use knz_scene::mesh::{index_bytes, MeshChunk, Vertex, VERTEX_OFFSETS, VERTEX_STRIDE};
 use knz_scene::plan::{FloorPlan, PlanSegment, PlanVertex, INK_SLOTS, PLAN_SEGMENT_STRIDE, PLAN_VERTEX_STRIDE};
-use knz_scene::props::INSTANCE_STRIDE;
+use knz_scene::props::{PropCatalog, PropInstances, INSTANCE_STRIDE};
 use knz_scene::route::{screen_clamped_width_m, RibbonVertex, RIBBON_CHEVRON_RATIO, RIBBON_VERTEX_STRIDE};
 use knz_scene::scene::{DrawItem, FrameSnapshot, NO_HIGHLIGHT};
 use knz_scene::SceneAssets;
@@ -218,6 +219,13 @@ struct RouteBuffers {
     index_count: u32,
 }
 
+/// Metres-per-point threshold above which fine `ORDER_DETAIL` / `ORDER_OPENING`
+/// outline segments are skipped in 2D overview LOD (zero extra GPU buffers).
+const PLAN_DETAIL_LOD_MPP: f32 = 0.35;
+/// Only skip the fine-detail tail on dense real-world plans (thousands of
+/// segments); sparse plans draw all segments at negligible cost.
+const PLAN_DETAIL_LOD_MIN_SEGMENTS: u32 = 1024;
+
 /// One plan on the GPU.
 struct PlanBuffers {
     vertices: wgpu::Buffer,
@@ -225,12 +233,14 @@ struct PlanBuffers {
     index_count: u32,
     segments: wgpu::Buffer,
     segment_count: u32,
+    detail_segment_start: u32,
+    bytes: u64,
 }
 
 impl PlanBuffers {
-    /// `None` for a plan with nothing to draw.
+    /// `None` for a plan with nothing to draw or already-released CPU vectors.
     fn upload(gpu: &Gpu, plan: &FloorPlan) -> Option<Self> {
-        if plan.is_empty() {
+        if plan.is_empty() || !plan.has_geometry() {
             return None;
         }
         let buffer = |label, bytes: &[u8], usage| {
@@ -240,6 +250,7 @@ impl PlanBuffers {
             buffer.unmap();
             buffer
         };
+        let bytes = plan.gpu_bytes() as u64;
         // Index buffers hold nothing but indices: WebGL2 forbids mixing.
         Some(Self {
             vertices: buffer("knz plan vertices", PlanVertex::as_bytes(&plan.vertices), wgpu::BufferUsages::VERTEX),
@@ -247,7 +258,164 @@ impl PlanBuffers {
             index_count: plan.indices.len() as u32,
             segments: buffer("knz plan segments", PlanSegment::as_bytes(&plan.segments), wgpu::BufferUsages::VERTEX),
             segment_count: plan.segments.len() as u32,
+            detail_segment_start: plan.detail_segment_start.min(plan.segments.len() as u32),
+            bytes,
         })
+    }
+
+    /// Consumes `plan` by value so its CPU geometry vectors are dropped on return.
+    fn upload_owned(gpu: &Gpu, plan: FloorPlan) -> Option<Self> {
+        Self::upload(gpu, &plan)
+    }
+}
+
+/// One storey's (or the shell's) 2D plan uploaded to the GPU independently of
+/// 3D [`MeshUpload`], consumable by [`Renderer::install_plan_upload`].
+pub struct PlanUpload {
+    buffers: PlanBuffers,
+}
+
+impl PlanUpload {
+    /// Uploads `plan` to `gpu` and drops its CPU geometry vectors on return.
+    pub fn from_plan(gpu: &Gpu, plan: FloorPlan) -> Option<Self> {
+        PlanBuffers::upload_owned(gpu, plan).map(|buffers| Self { buffers })
+    }
+
+    pub fn gpu_bytes(&self) -> u64 {
+        self.buffers.bytes
+    }
+}
+
+/// One Stage 2 batch (a single floor, circulation, or context) uploaded into
+/// its own GPU vertex/index pages so floors arrive incrementally and can be
+/// evicted independently on low-RAM devices.
+pub struct MeshBatchUpload {
+    vertex_pages: Vec<wgpu::Buffer>,
+    index_pages: Vec<wgpu::Buffer>,
+    slots: Vec<MeshSlot>,
+    vertex_bytes: u64,
+    index_bytes: u64,
+}
+
+impl MeshBatchUpload {
+    pub fn from_chunks(gpu: &Gpu, chunks: &[MeshChunk]) -> Self {
+        Self::from_chunk_slices(gpu, &[chunks])
+    }
+
+    pub fn from_chunk_slices(gpu: &Gpu, slices: &[&[MeshChunk]]) -> Self {
+        let total: usize = slices.iter().map(|s| s.len()).sum();
+        if total == 0 {
+            return Self { vertex_pages: Vec::new(), index_pages: Vec::new(), slots: Vec::new(), vertex_bytes: 0, index_bytes: 0 };
+        }
+        let mut slots = Vec::with_capacity(total);
+        let (mut vertex_sizes, mut index_sizes) = (vec![0u64], vec![0u64]);
+        for &chunks in slices {
+            for chunk in chunks {
+                let (vertex_bytes, index_bytes) = (chunk.vertex_bytes() as u64, chunk.index_bytes() as u64);
+                let (vertex_page, vertex_offset) = place(&mut vertex_sizes, vertex_bytes);
+                let (index_page, index_offset) = place(&mut index_sizes, index_bytes);
+                slots.push(MeshSlot {
+                    vertex_page,
+                    vertex_offset,
+                    vertex_bytes,
+                    index_page,
+                    index_offset,
+                    index_bytes,
+                    index_count: chunk.index_count() as u32,
+                });
+            }
+        }
+        let make_pages = |label, sizes: &[u64], usage: wgpu::BufferUsages| -> Vec<wgpu::Buffer> {
+            sizes
+                .iter()
+                .map(|&size| {
+                    gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size: size.max(4),
+                        usage: usage | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                })
+                .collect()
+        };
+        let vertex_pages = make_pages("knz floor vertices", &vertex_sizes, wgpu::BufferUsages::VERTEX);
+        let index_pages = make_pages("knz floor indices", &index_sizes, wgpu::BufferUsages::INDEX);
+        for (chunk, slot) in slices.iter().flat_map(|s| s.iter()).zip(&slots) {
+            if chunk.has_geometry() && (chunk.vertex_bytes() as u64, chunk.index_bytes() as u64) == (slot.vertex_bytes, slot.index_bytes) {
+                write_padded(gpu, &vertex_pages[slot.vertex_page], slot.vertex_offset, Vertex::as_bytes(&chunk.vertices));
+                write_padded(gpu, &index_pages[slot.index_page], slot.index_offset, index_bytes(&chunk.indices));
+            }
+        }
+        gpu.queue.submit(std::iter::empty());
+        Self { vertex_pages, index_pages, slots, vertex_bytes: vertex_sizes.iter().sum(), index_bytes: index_sizes.iter().sum() }
+    }
+
+    pub fn gpu_bytes(&self) -> u64 {
+        self.vertex_bytes + self.index_bytes
+    }
+}
+
+/// Handle to GPU pages installed by [`Renderer::install_mesh_batch`], enabling
+/// per-floor LRU eviction on low-RAM / iOS Safari devices.
+#[derive(Debug, Clone)]
+pub struct InstalledPages {
+    vertex_pages: Range<usize>,
+    index_pages: Range<usize>,
+    mesh_range: Range<u32>,
+    vertex_bytes: u64,
+    index_bytes: u64,
+}
+
+impl InstalledPages {
+    pub fn gpu_bytes(&self) -> u64 {
+        self.vertex_bytes + self.index_bytes
+    }
+}
+
+/// Stage 2 instanced prop catalog & per-batch instance buffers uploaded off-frame.
+pub struct PropsUpload {
+    vertex_pages: Vec<wgpu::Buffer>,
+    index_pages: Vec<wgpu::Buffer>,
+    prop_meshes: Vec<(MeshSlot, Mat4)>,
+    prop_instances: Vec<wgpu::Buffer>,
+    vertex_bytes: u64,
+    index_bytes: u64,
+    instance_bytes: u64,
+}
+
+impl PropsUpload {
+    pub fn from_decoded(gpu: &Gpu, catalog: &PropCatalog, instances: &PropInstances) -> Self {
+        let batch = MeshBatchUpload::from_chunks(gpu, &catalog.meshes);
+        let prop_meshes = batch.slots.into_iter().zip(catalog.meshes.iter().map(|c| c.model)).collect();
+        let mut instance_bytes = 0u64;
+        let mut scratch = Vec::new();
+        let prop_instances = instances
+            .batches
+            .iter()
+            .map(|b| {
+                scratch.clear();
+                b.raw().iter().for_each(|raw| floats(&mut scratch, raw));
+                instance_bytes += scratch.len() as u64;
+                let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("knz instances"),
+                    size: (scratch.len() as u64).max(INSTANCE_STRIDE as u64),
+                    usage: wgpu::BufferUsages::VERTEX,
+                    mapped_at_creation: true,
+                });
+                buffer.slice(..).get_mapped_range_mut().slice(..scratch.len()).copy_from_slice(&scratch);
+                buffer.unmap();
+                buffer
+            })
+            .collect();
+        Self {
+            vertex_pages: batch.vertex_pages,
+            index_pages: batch.index_pages,
+            prop_meshes,
+            prop_instances,
+            vertex_bytes: batch.vertex_bytes,
+            index_bytes: batch.index_bytes,
+            instance_bytes,
+        }
     }
 }
 
@@ -273,9 +441,9 @@ pub struct Renderer {
     draws: wgpu::Buffer,
     draws_bind: wgpu::BindGroup,
     draw_capacity: u64,
-    vertex_pages: Vec<wgpu::Buffer>,
-    index_pages: Vec<wgpu::Buffer>,
-    meshes: Vec<MeshSlot>,
+    vertex_pages: Vec<Option<wgpu::Buffer>>,
+    index_pages: Vec<Option<wgpu::Buffer>>,
+    meshes: Vec<Option<MeshSlot>>,
     /// Indexed by `CatalogId as usize`: the mesh and its dequantisation matrix.
     prop_meshes: Vec<(MeshSlot, Mat4)>,
     /// Indexed like `SceneAssets::props.batches`.
@@ -711,12 +879,173 @@ impl Renderer {
     /// They must be on this renderer's device.
     pub fn install(&mut self, meshes: MeshUpload) -> UploadStats {
         let MeshUpload { vertex_pages, index_pages, meshes, prop_meshes, prop_instances, plans, plan_shell, stats } = meshes;
-        (self.vertex_pages, self.index_pages, self.meshes, self.prop_meshes, self.prop_instances) =
-            (vertex_pages, index_pages, meshes, prop_meshes, prop_instances);
-        (self.plans, self.plan_shell) = (plans, plan_shell);
+        self.vertex_pages = vertex_pages.into_iter().map(Some).collect();
+        self.index_pages = index_pages.into_iter().map(Some).collect();
+        self.meshes = meshes.into_iter().map(Some).collect();
+        (self.prop_meshes, self.prop_instances) = (prop_meshes, prop_instances);
+        let has_uploaded_plans = plans.iter().any(Option::is_some) || plan_shell.is_some();
+        if has_uploaded_plans || (self.plans.is_empty() && self.plan_shell.is_none()) {
+            (self.plans, self.plan_shell) = (plans, plan_shell);
+        }
         self.upload = stats;
         self.route = None;
         stats
+    }
+
+    /// Installs an already-uploaded storey 2D plan independently of 3D meshes.
+    pub fn install_plan_upload(&mut self, floor: usize, upload: PlanUpload) {
+        if self.plans.len() <= floor {
+            self.plans.resize_with(floor + 1, || None);
+        }
+        let had = self.plans[floor].take();
+        if let Some(old) = had {
+            self.upload.plan_bytes = self.upload.plan_bytes.saturating_sub(old.bytes);
+            self.upload.buffers = self.upload.buffers.saturating_sub(3);
+        }
+        self.upload.plan_bytes += upload.buffers.bytes;
+        self.upload.buffers += 3;
+        self.plans[floor] = Some(upload.buffers);
+    }
+
+    /// Installs an already-uploaded station shell 2D plan independently of 3D meshes.
+    pub fn install_plan_shell_upload(&mut self, upload: PlanUpload) {
+        if let Some(old) = self.plan_shell.take() {
+            self.upload.plan_bytes = self.upload.plan_bytes.saturating_sub(old.bytes);
+            self.upload.buffers = self.upload.buffers.saturating_sub(3);
+        }
+        self.upload.plan_bytes += upload.buffers.bytes;
+        self.upload.buffers += 3;
+        self.plan_shell = Some(upload.buffers);
+    }
+
+    /// Uploads and installs storey `floor`'s 2D plan by value, dropping its CPU
+    /// vectors immediately on return.
+    pub fn install_plan(&mut self, gpu: &Gpu, floor: usize, plan: FloorPlan) -> bool {
+        match PlanUpload::from_plan(gpu, plan) {
+            Some(upload) => {
+                self.install_plan_upload(floor, upload);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Uploads and installs the station shell 2D plan by value, dropping its CPU
+    /// vectors immediately on return.
+    pub fn install_plan_shell(&mut self, gpu: &Gpu, shell: FloorPlan) -> bool {
+        match PlanUpload::from_plan(gpu, shell) {
+            Some(upload) => {
+                self.install_plan_shell_upload(upload);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn has_plan(&self, floor: usize) -> bool {
+        self.plans.get(floor).and_then(Option::as_ref).is_some()
+    }
+
+    pub fn has_plan_shell(&self) -> bool {
+        self.plan_shell.is_some()
+    }
+
+    pub fn has_any_plan(&self) -> bool {
+        self.plan_shell.is_some() || self.plans.iter().any(Option::is_some)
+    }
+
+    /// Bitmask of storeys (`i < 32`) whose 2D plan buffers are resident on the GPU.
+    pub fn plans_gpu_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, slot) in self.plans.iter().take(32).enumerate() {
+            if slot.is_some() {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
+    }
+
+    /// Installs one Stage 2 mesh batch (a floor, circulation, or context) at
+    /// mesh index `first_mesh` without disturbing already-uploaded plans or
+    /// other floors.
+    pub fn install_mesh_batch(&mut self, first_mesh: u32, batch: MeshBatchUpload) -> InstalledPages {
+        let v_start = self.vertex_pages.len();
+        let i_start = self.index_pages.len();
+        let count = batch.slots.len();
+        let buf_added = batch.vertex_pages.len() + batch.index_pages.len();
+        self.vertex_pages.extend(batch.vertex_pages.into_iter().map(Some));
+        self.index_pages.extend(batch.index_pages.into_iter().map(Some));
+        let end = first_mesh as usize + count;
+        if self.meshes.len() < end {
+            self.meshes.resize(end, None);
+        }
+        for (k, mut slot) in batch.slots.into_iter().enumerate() {
+            slot.vertex_page += v_start;
+            slot.index_page += i_start;
+            self.meshes[first_mesh as usize + k] = Some(slot);
+        }
+        self.upload.meshes += count;
+        self.upload.vertex_bytes += batch.vertex_bytes;
+        self.upload.index_bytes += batch.index_bytes;
+        self.upload.buffers += buf_added;
+        InstalledPages {
+            vertex_pages: v_start..self.vertex_pages.len(),
+            index_pages: i_start..self.index_pages.len(),
+            mesh_range: first_mesh..end as u32,
+            vertex_bytes: batch.vertex_bytes,
+            index_bytes: batch.index_bytes,
+        }
+    }
+
+    /// Evicts a single floor's GPU vertex/index buffers (low-RAM / iOS Safari LRU cap).
+    pub fn evict_pages(&mut self, installed: InstalledPages) {
+        let mut freed_bufs = 0usize;
+        for p in installed.vertex_pages {
+            if let Some(buf) = self.vertex_pages.get_mut(p).and_then(Option::take) {
+                buf.destroy();
+                freed_bufs += 1;
+            }
+        }
+        for p in installed.index_pages {
+            if let Some(buf) = self.index_pages.get_mut(p).and_then(Option::take) {
+                buf.destroy();
+                freed_bufs += 1;
+            }
+        }
+        let mut freed_meshes = 0usize;
+        for idx in installed.mesh_range {
+            if self.meshes.get_mut(idx as usize).and_then(Option::take).is_some() {
+                freed_meshes += 1;
+            }
+        }
+        self.upload.meshes = self.upload.meshes.saturating_sub(freed_meshes);
+        self.upload.vertex_bytes = self.upload.vertex_bytes.saturating_sub(installed.vertex_bytes);
+        self.upload.index_bytes = self.upload.index_bytes.saturating_sub(installed.index_bytes);
+        self.upload.buffers = self.upload.buffers.saturating_sub(freed_bufs);
+    }
+
+    /// Installs Stage 2 instanced props independently of floor mesh uploads.
+    pub fn install_props(&mut self, props: PropsUpload) {
+        let v_start = self.vertex_pages.len();
+        let i_start = self.index_pages.len();
+        let buf_added = props.vertex_pages.len() + props.index_pages.len() + props.prop_instances.len();
+        self.vertex_pages.extend(props.vertex_pages.into_iter().map(Some));
+        self.index_pages.extend(props.index_pages.into_iter().map(Some));
+        self.prop_meshes = props
+            .prop_meshes
+            .into_iter()
+            .map(|(mut slot, model)| {
+                slot.vertex_page += v_start;
+                slot.index_page += i_start;
+                (slot, model)
+            })
+            .collect();
+        self.prop_instances = props.prop_instances;
+        self.upload.meshes += self.prop_meshes.len();
+        self.upload.vertex_bytes += props.vertex_bytes;
+        self.upload.index_bytes += props.index_bytes;
+        self.upload.instance_bytes += props.instance_bytes;
+        self.upload.buffers += buf_added;
     }
 
     fn write_globals(&mut self, gpu: &Gpu, frame: &FrameSnapshot) {
@@ -824,7 +1153,7 @@ impl Renderer {
         // The plans this frame draws that are on the GPU, shell first.
         self.plan_draws.clear();
         if let Some(plan) = &frame.plan {
-            if self.plan_shell.is_some() {
+            if plan.draw_shell && self.plan_shell.is_some() {
                 self.plan_draws.push(PlanDrawSlot { floor: None, y: plan.shell_y, highlight: -8.0 });
             }
             for draw in &plan.floors {
@@ -882,43 +1211,50 @@ impl Renderer {
 
         let draw_items = |pass: &mut wgpu::RenderPass<'_>, items: &[DrawItem], base: usize| -> (u32, u64) {
             let mut bound = usize::MAX;
+            let mut draws = 0u32;
             let mut triangles = 0u64;
             for (i, item) in items.iter().enumerate() {
-                let mesh = &self.meshes[item.mesh as usize];
+                let Some(mesh) = self.meshes.get(item.mesh as usize).and_then(Option::as_ref) else { continue };
+                let (Some(vbuf), Some(ibuf)) =
+                    (self.vertex_pages.get(mesh.vertex_page).and_then(Option::as_ref), self.index_pages.get(mesh.index_page).and_then(Option::as_ref))
+                else {
+                    continue;
+                };
                 if bound != item.mesh as usize {
-                    pass.set_vertex_buffer(0, self.vertex_pages[mesh.vertex_page].slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
-                    pass.set_index_buffer(
-                        self.index_pages[mesh.index_page].slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes),
-                        wgpu::IndexFormat::Uint16,
-                    );
+                    pass.set_vertex_buffer(0, vbuf.slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
+                    pass.set_index_buffer(ibuf.slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes), wgpu::IndexFormat::Uint16);
                     bound = item.mesh as usize;
                 }
                 pass.set_bind_group(1, &self.draws_bind, &offset(base + i));
                 draw_indexed(pass, item.first_index..item.first_index + item.index_count, 1);
+                draws += 1;
                 triangles += u64::from(item.index_count / 3);
             }
-            (items.len() as u32, triangles)
+            (draws, triangles)
         };
         let draw_props = |pass: &mut wgpu::RenderPass<'_>| -> (u32, u64, u32) {
-            let (mut triangles, mut instances) = (0u64, 0u32);
+            let (mut draws, mut triangles, mut instances) = (0u32, 0u64, 0u32);
             for (i, draw) in frame.props.iter().take(prop_draws).enumerate() {
                 let (mesh, _) = &self.prop_meshes[draw.catalog as usize];
                 let Some(buffer) = self.prop_instances.get(draw.batch) else { continue };
+                let (Some(vbuf), Some(ibuf)) =
+                    (self.vertex_pages.get(mesh.vertex_page).and_then(Option::as_ref), self.index_pages.get(mesh.index_page).and_then(Option::as_ref))
+                else {
+                    continue;
+                };
                 let count = draw.instances.end - draw.instances.start;
                 let stride = INSTANCE_STRIDE as u64;
-                pass.set_vertex_buffer(0, self.vertex_pages[mesh.vertex_page].slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
+                pass.set_vertex_buffer(0, vbuf.slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
                 // A slice per run instead of `first_instance`, which WebGL2 lacks.
                 pass.set_vertex_buffer(1, buffer.slice(u64::from(draw.instances.start) * stride..u64::from(draw.instances.end) * stride));
-                pass.set_index_buffer(
-                    self.index_pages[mesh.index_page].slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes),
-                    wgpu::IndexFormat::Uint16,
-                );
+                pass.set_index_buffer(ibuf.slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes), wgpu::IndexFormat::Uint16);
                 pass.set_bind_group(1, &self.draws_bind, &offset(prop_base + i));
                 draw_indexed(pass, 0..mesh.index_count, count);
+                draws += 1;
                 triangles += u64::from(mesh.index_count / 3) * u64::from(count);
                 instances += count;
             }
-            (prop_draws as u32, triangles, instances)
+            (draws, triangles, instances)
         };
 
         {
@@ -972,12 +1308,18 @@ impl Renderer {
                     count((1, u64::from(plan.index_count / 3)));
                 }
                 pass.set_pipeline(&self.pipelines.plan_segment);
+                let overview_lod = frame.camera.metres_per_point() > PLAN_DETAIL_LOD_MPP;
                 for (k, &entry) in self.plan_draws.iter().enumerate() {
-                    let Some(plan) = plan_of(entry).filter(|p| p.segment_count > 0) else { continue };
+                    let Some(plan) = plan_of(entry) else { continue };
+                    let seg_count =
+                        if overview_lod && plan.segment_count > PLAN_DETAIL_LOD_MIN_SEGMENTS { plan.detail_segment_start } else { plan.segment_count };
+                    if seg_count == 0 {
+                        continue;
+                    }
                     pass.set_bind_group(1, &self.draws_bind, &offset(plan_base + k));
                     pass.set_vertex_buffer(0, plan.segments.slice(..));
-                    pass.draw(0..6, 0..plan.segment_count);
-                    count((1, 2 * u64::from(plan.segment_count)));
+                    pass.draw(0..6, 0..seg_count);
+                    count((1, 2 * u64::from(seg_count)));
                 }
             }
 

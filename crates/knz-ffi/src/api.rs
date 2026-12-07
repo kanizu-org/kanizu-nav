@@ -1641,7 +1641,7 @@ mod nav_tests {
 
     #[test]
     fn nav_methods_round_trip_and_publish_copy_nav_view() {
-        assert_eq!(ABI_VERSION, 3, "G1 must stay on ABI v3");
+        assert_eq!(ABI_VERSION, 4, "PR-F15 bumps ABI to v4");
         let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
         let mut session = Session::new(&package);
         let bridge = session.bridge();

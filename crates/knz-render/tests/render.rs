@@ -537,3 +537,28 @@ fn outlines_through_the_near_plane_hold_while_the_lens_flattens() {
         }
     }
 }
+
+#[test]
+fn dense_plan_overview_lod_skips_detail_segments_when_zoomed_out() {
+    let Some(mut bench) = Bench::new(&StationOptions::v1_2(), &GpuOptions::default()) else { return };
+    // Build a dense 2D plan (> 1024 segments) with half structural and half detail segments.
+    let active = bench.assets.floors.iter().position(|f| f.ordinal == 0).unwrap();
+    let mut dense = bench.assets.plans.floors[active].clone();
+    let base_count = dense.segments.len();
+    dense.detail_segment_start = 1000;
+    let sample_seg = dense.segments[0];
+    dense.segments.resize(2000, sample_seg);
+    assert!(base_count < 2000);
+    bench.renderer.install_plan(&bench.gpu, active, dense);
+
+    let mut scene = bench.scene(ViewMode::Plan2d, 0.0);
+    // Zoomed in (mpp = 40 / 400 = 0.10 <= 0.35): draws all 2000 segments.
+    scene.camera_mut().fly_to(Some(0.0), Some(0.0), None, Some(40.0), None, None);
+    let (_, close_stats, _) = bench.shoot(&mut scene);
+
+    // Zoomed out (mpp = 220 / 400 = 0.55 > 0.35): skips segments[1000..2000] = 1000 segments = 2000 triangles!
+    scene.camera_mut().fly_to(Some(0.0), Some(0.0), None, Some(220.0), None, None);
+    let (_, far_stats, _) = bench.shoot(&mut scene);
+
+    assert_eq!(close_stats.triangles - far_stats.triangles, 2000, "overview LOD drops fine detail segments: close={close_stats:?}, far={far_stats:?}");
+}

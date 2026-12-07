@@ -30,6 +30,10 @@ const SIG_LOCAL: u32 = 0x0403_4b50;
 const EOCD_LEN: usize = 22;
 const CENTRAL_LEN: usize = 46;
 const LOCAL_LEN: usize = 30;
+/// Streaming inflate ring-buffer size (power of 2, >= 32 KiB LZ dictionary).
+const STREAM_OUT_BYTES: usize = 64 << 10;
+/// Streaming compressed / stored chunk read size for `Data::Source`.
+const STREAM_IN_BYTES: usize = 64 << 10;
 
 /// An archive held where the reader cannot borrow it (in the browser, a
 /// JavaScript `ArrayBuffer` outside the wasm memory): ranges are copied in
@@ -441,6 +445,123 @@ impl ArchiveIndex {
         }
         Ok(bytes)
     }
+
+    /// Streams entry `name`'s uncompressed bytes into `on_chunk` in bounded
+    /// chunks (64 KiB ring buffer for DEFLATE, zero-copy slice for resident
+    /// STORE, 64 KiB chunks for source STORE), enforcing `cap`, the declared
+    /// uncompressed size, and CRC-32 without materialising the whole entry.
+    pub fn stream_entry<'a, E: From<PackageError>>(
+        &self,
+        data: impl Into<Data<'a>>,
+        name: &str,
+        cap: u64,
+        mut on_chunk: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let entry = self.require(name)?;
+        let limit = cap.min(self.limits.max_inflated_entry);
+        if entry.uncompressed_size > limit {
+            return Err(PackageError::EntryTooLarge { name: name.to_owned(), size: entry.uncompressed_size, limit }.into());
+        }
+        let data = data.into();
+        let mut crc = crc32fast::Hasher::new();
+        match entry.method {
+            Method::Stored => match data {
+                Data::Resident(_) => {
+                    let bytes = self.payload(data, entry)?;
+                    crc.update(&bytes);
+                    if crc.finalize() != entry.crc32 {
+                        return Err(PackageError::CrcMismatch { name: name.to_owned() }.into());
+                    }
+                    if !bytes.is_empty() {
+                        on_chunk(&bytes)?;
+                    }
+                    Ok(())
+                }
+                Data::Source(_) => {
+                    let mut pos = 0u64;
+                    while pos < entry.compressed_size {
+                        let chunk_len = ((entry.compressed_size - pos) as usize).min(STREAM_IN_BYTES);
+                        let bytes = data.range(entry.data_offset + pos, chunk_len, "entry payload")?;
+                        crc.update(&bytes);
+                        on_chunk(&bytes)?;
+                        pos += chunk_len as u64;
+                    }
+                    if crc.finalize() != entry.crc32 {
+                        return Err(PackageError::CrcMismatch { name: name.to_owned() }.into());
+                    }
+                    Ok(())
+                }
+            },
+            Method::Deflated => {
+                use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+                use miniz_oxide::inflate::TINFLStatus;
+
+                let mut decomp = Box::new(DecompressorOxide::default());
+                let mut out = vec![0u8; STREAM_OUT_BYTES];
+                let mut out_pos = 0usize;
+                let mut total_out = 0u64;
+                let mut in_offset = 0u64;
+                let mut in_buf: Cow<'_, [u8]> = Cow::Borrowed(&[]);
+                let mut in_pos = 0usize;
+
+                loop {
+                    if in_pos >= in_buf.len() && in_offset < entry.compressed_size {
+                        let remaining = entry.compressed_size - in_offset;
+                        let take = match data {
+                            Data::Resident(_) => remaining as usize,
+                            Data::Source(_) => (remaining as usize).min(STREAM_IN_BYTES),
+                        };
+                        in_buf = data.range(entry.data_offset + in_offset, take, "entry payload")?;
+                        in_offset += take as u64;
+                        in_pos = 0;
+                    }
+                    let has_more_input = in_offset < entry.compressed_size;
+                    let mut flags = inflate_flags::TINFL_FLAG_IGNORE_ADLER32;
+                    if has_more_input {
+                        flags |= inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
+                    }
+                    let (status, consumed, written) = decompress(&mut decomp, &in_buf[in_pos..], &mut out, out_pos, flags);
+                    in_pos += consumed;
+                    if written > 0 {
+                        total_out = total_out.saturating_add(written as u64);
+                        if total_out > entry.uncompressed_size {
+                            return Err(PackageError::EntryTooLarge { name: name.to_owned(), size: total_out, limit: entry.uncompressed_size }.into());
+                        }
+                        let slice = &out[out_pos..out_pos + written];
+                        crc.update(slice);
+                        on_chunk(slice)?;
+                        out_pos = (out_pos + written) & (STREAM_OUT_BYTES - 1);
+                    }
+                    match status {
+                        TINFLStatus::Done => break,
+                        TINFLStatus::HasMoreOutput => {
+                            if total_out >= entry.uncompressed_size {
+                                return Err(PackageError::EntryTooLarge {
+                                    name: name.to_owned(),
+                                    size: entry.uncompressed_size + 1,
+                                    limit: entry.uncompressed_size,
+                                }
+                                .into());
+                            }
+                        }
+                        TINFLStatus::NeedsMoreInput => {
+                            if !has_more_input && in_pos >= in_buf.len() {
+                                return Err(PackageError::Inflate { name: name.to_owned(), reason: "corrupt DEFLATE stream" }.into());
+                            }
+                        }
+                        _ => return Err(PackageError::Inflate { name: name.to_owned(), reason: "corrupt DEFLATE stream" }.into()),
+                    }
+                }
+                if total_out != entry.uncompressed_size {
+                    return Err(PackageError::Inflate { name: name.to_owned(), reason: "decompressed size differs from header" }.into());
+                }
+                if crc.finalize() != entry.crc32 {
+                    return Err(PackageError::CrcMismatch { name: name.to_owned() }.into());
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -456,5 +577,132 @@ mod tests {
         for bad in ["", "/etc/passwd", "../x", "a/../b", "a/./b", "a//b", "C:/x", "a\\b", "a\0b", "./a", ".."] {
             assert!(validate_name(bad, &limits).is_err(), "{bad:?}");
         }
+    }
+
+    fn build_single_zip(name: &str, payload: &[u8], method: Method, declared_uncompressed: Option<u32>, crc_override: Option<u32>) -> Vec<u8> {
+        let crc = crc_override.unwrap_or_else(|| crc32fast::hash(payload));
+        let compressed = match method {
+            Method::Stored => payload.to_vec(),
+            Method::Deflated => miniz_oxide::deflate::compress_to_vec(payload, 6),
+        };
+        let method_code: u16 = match method {
+            Method::Stored => 0,
+            Method::Deflated => 8,
+        };
+        let uncomp = declared_uncompressed.unwrap_or(payload.len() as u32);
+        let comp = compressed.len() as u32;
+        let name_bytes = name.as_bytes();
+        let mut out = Vec::new();
+        // Local header
+        out.extend_from_slice(&SIG_LOCAL.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method_code.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp.to_le_bytes());
+        out.extend_from_slice(&uncomp.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&compressed);
+        let cd_offset = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&SIG_CENTRAL.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method_code.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&comp.to_le_bytes());
+        out.extend_from_slice(&uncomp.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        let cd_size = out.len() as u32 - cd_offset;
+        // EOCD
+        out.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    struct VecSource(Vec<u8>);
+    impl ArchiveSource for VecSource {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+            Ok(self.0[offset as usize..offset as usize + len].to_vec())
+        }
+    }
+
+    #[test]
+    fn stream_entry_inflates_multi_ring_deflate_and_stored_from_resident_and_source() {
+        // 210 KiB payload with mixed compressible + pseudo-random bytes so both
+        // compressed input (> 64 KiB) and uncompressed output (> 3x 64 KiB ring) wrap.
+        let mut payload = Vec::with_capacity(210 * 1024);
+        let mut state = 0x1234_5678u32;
+        for i in 0..(210 * 1024) {
+            if (i / 1024) % 3 == 0 {
+                payload.push(b'a' + (i % 13) as u8);
+            } else {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                payload.push((state >> 24) as u8);
+            }
+        }
+        for method in [Method::Deflated, Method::Stored] {
+            let zip = build_single_zip("imdf/unit.geojson", &payload, method, None, None);
+            let index = ArchiveIndex::parse(&zip, ZipLimits::default()).expect("parse");
+
+            // Resident path
+            let mut got = Vec::new();
+            index
+                .stream_entry(&zip, "imdf/unit.geojson", u64::MAX, |chunk| -> Result<(), PackageError> {
+                    got.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .expect("stream resident");
+            assert_eq!(got, payload);
+
+            // ArchiveSource path
+            let source = VecSource(zip);
+            let mut got_src = Vec::new();
+            index
+                .stream_entry(Data::Source(&source), "imdf/unit.geojson", u64::MAX, |chunk| -> Result<(), PackageError> {
+                    assert!(chunk.len() <= STREAM_OUT_BYTES);
+                    got_src.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .expect("stream source");
+            assert_eq!(got_src, payload);
+        }
+    }
+
+    #[test]
+    fn stream_entry_rejects_bomb_and_crc_mismatch() {
+        let payload = vec![b'x'; 128 * 1024];
+        // Declared smaller than actual stream output: zip-bomb check must trigger.
+        let bomb = build_single_zip("bomb.json", &payload, Method::Deflated, Some(4096), None);
+        let index = ArchiveIndex::parse(&bomb, ZipLimits::default()).expect("parse");
+        let err = index.stream_entry(&bomb, "bomb.json", u64::MAX, |_| -> Result<(), PackageError> { Ok(()) }).unwrap_err();
+        assert!(matches!(err, PackageError::EntryTooLarge { .. }), "{err:?}");
+
+        // Bad CRC32
+        let bad_crc = build_single_zip("bad.json", &payload, Method::Deflated, None, Some(0xdead_beef));
+        let index = ArchiveIndex::parse(&bad_crc, ZipLimits::default()).expect("parse");
+        let err = index.stream_entry(&bad_crc, "bad.json", u64::MAX, |_| -> Result<(), PackageError> { Ok(()) }).unwrap_err();
+        assert!(matches!(err, PackageError::CrcMismatch { .. }), "{err:?}");
     }
 }

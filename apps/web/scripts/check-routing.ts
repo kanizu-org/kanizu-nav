@@ -459,7 +459,33 @@ await check('9. walking-time rows match the route preview and search.nearest gro
   }
 });
 
-await check('10. five languages: BCP-47 tags, Rust-resolved names and the Japanese signage second line', () => {
+await check('10. zoom gesture keeps cameraSpanM synchronized so locate preserves zoom span', () => {
+  const map = webgpuGlue.KnzMap.withSession(pkg, session);
+  map.setViewport(780, 1688, 2, 64, 68, 180, 0);
+  const initialView = JSON.parse(map.describe()).view as { span_m: number };
+  assert.ok(Math.abs(map.cameraSpanM() - initialView.span_m) < 1e-3, 'cameraSpanM matches describe().view.span_m');
+
+  // Zoom in aggressively via pinch/wheel gesture so span drops well below 80 m.
+  map.gesture(195, 320, 0, 0, 4.0, 0, 0);
+  const zoomedSpan = map.cameraSpanM();
+  const zoomedView = JSON.parse(map.describe()).view as { span_m: number };
+  assert.ok(zoomedSpan < initialView.span_m * 0.5, `expected zoom gesture to shrink span: ${zoomedSpan} vs ${initialView.span_m}`);
+  assert.ok(Math.abs(zoomedSpan - zoomedView.span_m) < 1e-3, 'cameraSpanM stays synchronized after zoom gesture');
+
+  // Locate centers on current node using `Math.min(curSpan, 80)` and preserves the zoomed-in span.
+  const here = station.nodeCoords[station.hereNodeId];
+  assert.ok(here, 'station must have hereNodeId coordinates');
+  const located = JSON.parse(
+    map.call('map.fly_to', JSON.stringify({ east: here.x, north: here.y, span_m: Math.min(zoomedSpan, 80) })),
+  ) as { span_m: number };
+  assert.ok(
+    Math.abs(located.span_m - Math.min(zoomedSpan, 80)) < 1e-3,
+    `locate must preserve zoomed span ${Math.min(zoomedSpan, 80)}, got ${located.span_m}`,
+  );
+  map.free();
+});
+
+await check('11. five languages: BCP-47 tags, Rust-resolved names and the Japanese signage second line', () => {
   for (const [tag, lang] of [['ja-JP', 'ja'], ['en-GB', 'en'], ['zh-TW', 'zh-Hant'], ['zh-HK', 'zh-Hant'], ['zh-CN', 'zh-Hans'], ['zh', 'zh-Hans'], ['ko-KR', 'ko'], ['fr', 'en'], ['', 'ja']] as const) {
     assert.equal(parseLang(tag), lang, tag);
   }

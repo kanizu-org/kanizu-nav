@@ -5,6 +5,7 @@ import {
   LABEL_FLOOR_TAG,
   LABEL_MARKER,
   LABEL_SELECTED,
+  LOAD_STAGE,
   MARKER,
   openMapWithFallback,
   PACING,
@@ -130,6 +131,22 @@ function queryBackendOverride(): WasmBackend | undefined {
   return raw === 'webgpu' || raw === 'webgl2' ? raw : undefined;
 }
 
+/**
+ * Detects iOS / iPadOS Safari or low-RAM devices (`deviceMemory <= 4 GiB`)
+ * where simultaneously resident 3D floor meshes should be capped at 2.
+ */
+function isLowRamWebDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  if (typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 4) {
+    return true;
+  }
+  const ua = nav.userAgent || '';
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  if (nav.platform === 'MacIntel' && (nav.maxTouchPoints ?? 0) > 1) return true;
+  return false;
+}
+
 export interface OpenedStationResult {
   station: Station;
   backend: WasmBackend;
@@ -164,6 +181,11 @@ class KnzWebRuntime {
   private currentBlob: Blob | null = null;
   private syntheticBlobPromise: Promise<Blob> | null = null;
   private view: RustMapView | null = null;
+  private viewDirty = false;
+  private viewMode: ViewMode = '2d';
+  private lastAzimuthRad = Number.NaN;
+  private lastLoadProgressKey = '';
+  private loadNoProgressTicks = 0;
 
   private padding: Padding = { top: 64, right: 68, bottom: 180, left: 0 };
   private lastViewportKey = '';
@@ -206,6 +228,9 @@ class KnzWebRuntime {
   }
 
   public getView(): RustMapView | null {
+    if (this.viewDirty && this.map) {
+      this.syncViewFromDescribe();
+    }
     return this.view;
   }
 
@@ -264,7 +289,8 @@ class KnzWebRuntime {
   }
 
   public viewportMetrics(): { w: number; h: number; dpr: number } {
-    const dpr = Math.min(3, Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1));
+    const maxDpr = this.viewMode === '3d' ? 2 : 3;
+    const dpr = Math.min(maxDpr, Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1));
     const cw = this.container?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 390);
     const ch = this.container?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 844);
     return {
@@ -389,6 +415,8 @@ class KnzWebRuntime {
         this.mountCanvasInternal(result.canvas);
       }
       this.gpuDesc = targetMap.gpuDescription() ?? null;
+      this.lastLoadProgressKey = '';
+      this.loadNoProgressTicks = 0;
       this.applyViewport(true);
       this.renderOnce(0);
       this.publishDebugHandle();
@@ -453,6 +481,9 @@ class KnzWebRuntime {
           let map: KnzMap | null = null;
           try {
             map = module.glue.KnzMap.withSession(pkg, session);
+            if (isLowRamWebDevice()) {
+              map.setMaxResident3dFloors(2);
+            }
             if (this.reducedMotion) {
               map.call('map.set_reduced_motion', JSON.stringify({ reduced: true }));
             }
@@ -554,11 +585,13 @@ class KnzWebRuntime {
         }
       }
       if (opts.initialViewMode === '3d') {
+        this.viewMode = '3d';
         result.map.call('map.set_mode', JSON.stringify({ mode: 'oblique_3d' }));
         if (opts.initialExplode != null) {
           result.map.call('map.set_explode', JSON.stringify({ factor: opts.initialExplode }));
         }
       } else {
+        this.viewMode = '2d';
         result.map.call('map.set_mode', JSON.stringify({ mode: 'plan_2d' }));
       }
       result.map.call('map.frame_station', '');
@@ -635,6 +668,10 @@ class KnzWebRuntime {
     this.gpuDesc = null;
     this.catalog = [];
     this.view = null;
+    this.viewDirty = false;
+    this.lastAzimuthRad = Number.NaN;
+    this.lastLoadProgressKey = '';
+    this.loadNoProgressTicks = 0;
     this.lastFrameOut = null;
     this.lastLabelCount = 0;
     this.lastResultSetKey = '';
@@ -658,7 +695,19 @@ class KnzWebRuntime {
       timings: this.timings,
       labelCount: this.catalog.length,
       canvas: this.canvas,
-      view: () => this.view,
+      view: () => this.getView(),
+      load: () =>
+        this.lastFrameOut
+          ? {
+              stage: this.lastFrameOut.loadStage,
+              activeFloor3d: this.lastFrameOut.activeFloor3d,
+              readyFloors: this.lastFrameOut.readyFloorsCount,
+              totalFloors: this.lastFrameOut.totalFloorsCount,
+              floors3dMask: this.lastFrameOut.floors3dMask,
+              floorsPlanMask: this.lastFrameOut.floorsPlanMask,
+              loadI: this.lastFrameOut.loadI,
+            }
+          : null,
       routeEpoch: () => this.routeEpoch,
       lastRouteFramed: () => this.lastRouteFramed,
     };
@@ -703,21 +752,43 @@ class KnzWebRuntime {
       void this.recover('GPU device lost');
       return;
     }
-    if (out.pacing === PACING.IDLE) {
+    let stillLoading = false;
+    if (out.loadStage < LOAD_STAGE.COMPLETE) {
+      // Advance Stage 1 / Stage 2 within <= 4 ms and draw at least one more frame to show the new batch.
+      const progressKey = `${out.loadStage}:${out.floorsPlanMask}:${out.floors3dMask}:${out.readyFloorsCount}`;
+      const nextStage = this.map.stepLoad(out.pacing === PACING.FULL ? 2.0 : 4.0);
+      const progressed = nextStage !== out.loadStage || progressKey !== this.lastLoadProgressKey;
+      this.lastLoadProgressKey = progressKey;
+      if (progressed) {
+        this.loadNoProgressTicks = 0;
+        stillLoading = true;
+      } else if (
+        out.surfaceStatus !== SURFACE.SKIPPED &&
+        out.pacing !== PACING.IDLE &&
+        this.loadNoProgressTicks < Math.max(4, out.totalFloorsCount + 4)
+      ) {
+        this.loadNoProgressTicks++;
+        stillLoading = true;
+      }
+    } else {
+      this.lastLoadProgressKey = '';
+      this.loadNoProgressTicks = 0;
+    }
+    if (out.pacing === PACING.IDLE && !stillLoading) {
       this.running = false;
       return;
     }
-    if (out.pacing === PACING.SLOW) {
-      // 30 fps pacing when only route chevrons flow.
-      this.slowTimerId = window.setTimeout(() => {
-        this.slowTimerId = 0;
-        if (!this.running || !this.map || this.suspended) return;
-        this.rafId = requestAnimationFrame(this.tick);
-      }, 33);
+    if (out.pacing === PACING.FULL) {
+      this.rafId = requestAnimationFrame(this.tick);
       return;
     }
-    // PACING.FULL
-    this.rafId = requestAnimationFrame(this.tick);
+    // Cooperative Stage 1/2 slicing when idle/slow: keep frames responsive while finishing quickly.
+    const delayMs = stillLoading ? 16 : 33;
+    this.slowTimerId = window.setTimeout(() => {
+      this.slowTimerId = 0;
+      if (!this.running || !this.map || this.suspended) return;
+      this.rafId = requestAnimationFrame(this.tick);
+    }, delayMs);
   };
 
   private renderOnce(dt: number): FrameOut | null {
@@ -751,6 +822,8 @@ class KnzWebRuntime {
     }
 
     if (out.pacing === PACING.FULL) {
+      this.syncAzimuthFast();
+    } else if (this.viewDirty) {
       this.syncViewFromDescribe();
     }
 
@@ -761,11 +834,23 @@ class KnzWebRuntime {
     return out;
   }
 
+  /** Zero-JSON, zero-allocation camera azimuth poll for 60 Hz compass updates. */
+  private syncAzimuthFast(): void {
+    if (!this.map) return;
+    const az = this.map.cameraAzimuthRad();
+    if (!Number.isFinite(az) || az === this.lastAzimuthRad) return;
+    this.lastAzimuthRad = az;
+    if (this.view) this.view.azimuth_rad = az;
+    this.bearingListener?.(az);
+  }
+
   private syncViewFromDescribe(): void {
     if (!this.map) return;
     try {
       const desc = JSON.parse(this.map.describe()) as { view: RustMapView };
       this.view = desc.view;
+      this.viewDirty = false;
+      this.lastAzimuthRad = desc.view.azimuth_rad;
       this.bearingListener?.(desc.view.azimuth_rad);
     } catch {
       /* map freed */
@@ -781,7 +866,11 @@ class KnzWebRuntime {
       const parsed = JSON.parse(raw) as T;
       if (parsed && typeof parsed === 'object' && 'azimuth_rad' in (parsed as Record<string, unknown>)) {
         this.view = parsed as unknown as RustMapView;
+        this.viewDirty = false;
+        this.lastAzimuthRad = this.view.azimuth_rad;
         this.bearingListener?.(this.view.azimuth_rad);
+      } else if (method === 'map.frame_route' || method === 'map.focus_poi') {
+        this.viewDirty = true;
       }
       this.wake();
       return parsed;
@@ -803,7 +892,16 @@ class KnzWebRuntime {
     if (!this.map) return;
     this.map.gesture(cx, cy, panDx, panDy, zoomFactor, dAzimuthRad, dTiltRad);
     if (dAzimuthRad !== 0) {
-      this.syncViewFromDescribe();
+      this.syncAzimuthFast();
+    }
+    if (zoomFactor !== 1) {
+      const span = this.map.cameraSpanM();
+      if (this.view && Number.isFinite(span)) {
+        this.view.span_m = span;
+      }
+      this.viewDirty = true;
+    } else if (dTiltRad !== 0) {
+      this.viewDirty = true;
     }
     this.wake();
   }
@@ -814,7 +912,9 @@ class KnzWebRuntime {
   }
 
   public setMode(mode: ViewMode): void {
+    this.viewMode = mode;
     this.mapCall('map.set_mode', { mode: mode === '3d' ? 'oblique_3d' : 'plan_2d' });
+    this.applyViewport();
   }
 
   public setFloor(levelId: string): void {
