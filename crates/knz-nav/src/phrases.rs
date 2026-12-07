@@ -156,6 +156,10 @@ pub enum Phrase {
     ActAt,
     /// `{0}` landmark, `{1}` [`Act`]: pass the landmark, then turn.
     ActAfter,
+    /// `{0}` landmark, `{1}` [`Act`]: prominent landmark directly ahead across a T-junction.
+    ActBefore,
+    /// `{0}` landmark: mid-leg confirmation along a long straight leg.
+    ContinuePast,
     /// `{1}` [`Act`]: a second maneuver close behind the first.
     ThenAct,
     /// `{1}` [`Act`]: the first move out of a lift or off an escalator.
@@ -276,6 +280,10 @@ const PHRASES: &[[&str; LOCALES]] = &[
     ["{0}で{1}", "{1} at {0}", "在{0}{1}", "在{0}{1}", "{0}에서 {1}"],
     // ActAfter
     ["{0}を過ぎて{1}", "{1} after {0}", "過了{0}{1}", "过了{0}{1}", "{0}{0:을} 지나 {1}"],
+    // ActBefore
+    ["{0}の手前で{1}", "{1} before {0}", "在{0}前{1}", "在{0}前{1}", "{0} 앞에서 {1}"],
+    // ContinuePast
+    ["{0}を過ぎて直進", "Continue past {0}", "經過{0}直走", "经过{0}直行", "{0}{0:을} 지나 직진"],
     // ThenAct
     ["すぐ{1}", "Then {1}", "接著{1}", "接着{1}", "바로 {1}"],
     // ExitAct
@@ -503,20 +511,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_is_complete_and_never_says_before() {
+    fn table_is_complete_and_respects_wording_rules() {
         assert_eq!(PHRASES.len(), Phrase::Ramp as usize + 1);
         assert_eq!(ACTS.len(), Act::Straight as usize + 1);
         assert_eq!(SIDES.len(), Side::Right as usize + 1);
-        for row in PHRASES.iter().chain(ACTS).chain(SIDES) {
+        for (idx, row) in PHRASES.iter().enumerate() {
             for tpl in row {
                 assert!(!tpl.is_empty());
                 let lower = tpl.to_lowercase();
-                assert!(!lower.contains("before") && !tpl.contains("手前"), "\"before\" phrasing is banned: {tpl}");
+                if idx != Phrase::ActBefore as usize {
+                    assert!(!lower.contains("before") && !tpl.contains("手前"), "\"before\" is reserved for ActBefore: {tpl}");
+                }
                 // Metres belong to the countdown.
                 assert!(
                     !lower.contains(" m ") && !lower.ends_with(" m") && !tpl.contains("メートル") && !tpl.contains("公尺") && !tpl.contains("미터"),
                     "{tpl}"
                 );
+            }
+        }
+        for row in ACTS.iter().chain(SIDES) {
+            for tpl in row {
+                assert!(!tpl.is_empty());
             }
         }
     }

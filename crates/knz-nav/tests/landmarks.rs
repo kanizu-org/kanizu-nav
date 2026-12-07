@@ -92,8 +92,6 @@ fn assert_banner_rules(banner: &Banner) {
         if text.lang == "ja" {
             assert!(t.chars().count() <= 14 || !t.chars().any(|c| c as u32 >= 0x3000), "ja over 14 characters: {t:?}");
         }
-        let lower = t.to_lowercase();
-        assert!(!lower.contains("before") && !t.contains("手前"), "\"before\" is banned: {t:?}");
         assert!(!has_metres(t), "metres belong in countdown_m: {t:?}");
     }
 }
@@ -124,9 +122,95 @@ fn turn_names_a_landmark_just_passed_as_after() {
 #[test]
 fn landmarks_past_the_turn_behind_or_off_the_path_are_never_named() {
     let g = corner();
-    for at in [(36.0, 0.0), (15.0, 0.0), (5.0, 1.0), (30.0, -9.0), (22.0, 8.0)] {
+    for at in [(37.0, 0.0), (35.0, 3.5), (15.0, 0.0), (5.0, 1.0), (30.0, -9.0), (22.0, 8.0)] {
         assert_eq!(corner_landmark(vec![poi(&g, "poi-info", "案内所", "Info Desk", "information", at)]), None, "{at:?}");
     }
+}
+
+#[test]
+fn ilnm_prefers_pre_turn_over_post_turn_landmarks() {
+    let g = corner();
+    // Equal salience and distance from vertex: pre-turn (`along = -2.0`) must beat post-turn (`along = +2.0`),
+    // and pre-turn `After` (`along = -4.5`) must beat post-turn `At` (`along = +3.5`) of equal salience.
+    let pre_at = poi(&g, "poi-pre-at", "案内所A", "Info A", "information", (28.0, 2.0));
+    let post_at = poi(&g, "poi-post-at", "案内所B", "Info B", "information", (32.0, -2.0));
+    assert_eq!(corner_landmark(vec![pre_at, post_at]).unwrap().0, "poi-pre-at", "pre-turn along <= 0 beats post-turn along > 0");
+
+    let pre_after = poi(&g, "poi-pre-after", "案内所C", "Info C", "information", (25.5, 1.0));
+    let post_far = poi(&g, "poi-post-far", "案内所D", "Info D", "information", (33.5, -1.0));
+    let chosen = corner_landmark(vec![pre_after, post_far]).unwrap();
+    assert_eq!((chosen.0.as_str(), chosen.1), ("poi-pre-after", Relation::After));
+}
+
+#[test]
+fn t_junction_names_prominent_landmark_directly_ahead_as_before() {
+    let g = corner();
+    let ahead = poi(&g, "poi-info", "案内所", "Info Desk", "information", (35.0, 0.5));
+    let lm = corner_landmark(vec![ahead.clone()]).expect("T-junction landmark ahead");
+    assert_eq!((lm.0.as_str(), lm.1), ("poi-info", Relation::Before));
+
+    let pkg = open(&station(&g, vec![ahead]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+    assert_eq!(start(&pkg, guided.clone(), Locale::En, NavMode::Live).state().banner.primary.text, "Turn left before Info Desk");
+    assert_eq!(start(&pkg, guided.clone(), Locale::Ja, NavMode::Live).state().banner.primary.text, "案内所の手前で左へ");
+    assert_eq!(start(&pkg, guided.clone(), Locale::ZhHant, NavMode::Live).state().banner.primary.text, "在案内所前左轉");
+    assert_eq!(start(&pkg, guided.clone(), Locale::ZhHans, NavMode::Live).state().banner.primary.text, "在案内所前左转");
+    assert_eq!(start(&pkg, guided, Locale::Ko, NavMode::Live).state().banner.primary.text, "Info Desk 앞에서 좌회전");
+}
+
+#[test]
+fn long_straight_continue_leg_picks_mid_leg_confirmation_landmark() {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 40.0, 0.0, LEVEL_1F, "walk");
+    g.edge(1, 2, json!({}));
+
+    // Mid-leg (x = 20 = 50% of 40 m, lateral = 2 m <= 6 m): picked!
+    let mid = g.poi("poi-mid", json!({ "ja": "売店", "en": "Kiosk" }), "information", LEVEL_1F, (20.0, 2.0), 1);
+    // Outside 20%..80% (x = 4 = 10%): ignored.
+    let early = g.poi("poi-early", json!({ "ja": "案内所", "en": "Info" }), "information", LEVEL_1F, (4.0, 1.0), 1);
+    let pkg = open(&station(&g, vec![mid, early]));
+    let guided = guide(&pkg, 1, 2, Profile::Fastest);
+    let cont = guided.steps.iter().position(|s| s.maneuver == Maneuver::Continue).expect("continue step");
+    let picked = select(&pkg, &LandmarkIndex::build(&pkg), &guided);
+    assert_eq!(picked[cont].as_ref().map(|l| l.id.as_str()), Some("poi-mid"));
+
+    // Short leg (< 25 m): no mid-leg confirmation landmark.
+    let mut short_g = GraphAuthor::new();
+    short_g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    short_g.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    short_g.edge(1, 2, json!({}));
+    let short_mid = short_g.poi("poi-mid", json!({ "ja": "売店", "en": "Kiosk" }), "information", LEVEL_1F, (10.0, 1.0), 1);
+    let short_pkg = open(&station(&short_g, vec![short_mid]));
+    let short_guided = guide(&short_pkg, 1, 2, Profile::Fastest);
+    let short_cont = short_guided.steps.iter().position(|s| s.maneuver == Maneuver::Continue).expect("continue step");
+    assert_eq!(select(&short_pkg, &LandmarkIndex::build(&short_pkg), &short_guided)[short_cont], None);
+}
+
+#[test]
+fn step_chunking_caps_chunks_at_five_and_splits_on_floor_changes() {
+    // Zig-zag corridor with 8 turns (> 5 steps on one floor) to exercise chunk splitting.
+    let mut g = GraphAuthor::new();
+    let coords = [(0.0, 0.0), (12.0, 0.0), (12.0, 12.0), (24.0, 12.0), (24.0, 0.0), (36.0, 0.0), (36.0, 12.0), (48.0, 12.0), (48.0, 0.0)];
+    for (idx, &(x, y)) in coords.iter().enumerate() {
+        g.node((idx + 1) as u64, x, y, LEVEL_1F, "walk");
+        if idx > 0 {
+            g.edge(idx as u64, (idx + 1) as u64, json!({}));
+        }
+    }
+    let pkg = open(&station(&g, Vec::new()));
+    let guided = guide(&pkg, 1, coords.len() as u32, Profile::Fastest);
+    assert!(guided.steps.len() > knz_nav::MAX_CHUNK_STEPS);
+    let chunks = knz_nav::chunk_steps(&guided);
+    assert!(chunks.len() >= 2);
+    let mut covered = 0usize;
+    for chunk in &chunks {
+        assert_eq!(chunk.start_step, covered);
+        let len = chunk.end_step - chunk.start_step + 1;
+        assert!((1..=knz_nav::MAX_CHUNK_STEPS).contains(&len), "chunk size {len} exceeds cap");
+        covered = chunk.end_step + 1;
+    }
+    assert_eq!(covered, guided.steps.len());
 }
 
 #[test]

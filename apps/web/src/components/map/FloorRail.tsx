@@ -45,10 +45,9 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
   const reducedMotion = useReducedMotion();
   const station = useApp((s) => s.station);
   const activeLevel = useApp((s) => s.activeLevel);
-  const setActiveLevel = useApp((s) => s.setActiveLevel);
+  const peekFloor = useApp((s) => s.peekFloor);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const mode = useApp((s) => s.mode);
-  const setFollow = useApp((s) => s.setFollow);
   const results = useCategoryResults();
   const active = useActiveRoute();
   const hasPosition = useHasPosition();
@@ -181,11 +180,10 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
 
   const pick = (levelId: string) => {
     if (mode === 'nav') {
-      setFollow(false);
       setNavExpanded(false);
     }
     setGridOpen(false);
-    setActiveLevel(levelId);
+    peekFloor(levelId);
   };
   const cell = (f: Floor) => {
     const isActive = f.levelId === activeLevel;

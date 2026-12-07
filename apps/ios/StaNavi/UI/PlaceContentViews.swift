@@ -63,6 +63,7 @@ struct ArrivalSidecarThumbnail: View {
     let photoKey: String
     let side: CGFloat
     let load: () async -> CGImage?
+    var identifier: String = "nav.arrival.hero"
     @State private var image: CGImage?
 
     var body: some View {
@@ -73,7 +74,7 @@ struct ArrivalSidecarThumbnail: View {
                     .scaledToFill()
                     .frame(width: side, height: side)
                     .clipShape(RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
-                    .accessibilityIdentifier("nav.arrival.hero")
+                    .accessibilityIdentifier(identifier)
             } else {
                 Color.clear.frame(width: 0, height: 0)
             }

@@ -452,8 +452,7 @@ export function NavHeader() {
   const {
     setNavOverview,
     setNavOptionsOpen,
-    setActiveLevel,
-    setFollow,
+    peekFloor,
     setPlaying,
     setVoicePref,
     stepNav,
@@ -511,9 +510,7 @@ export function NavHeader() {
   })();
 
   const onPeekFloor = (idx: number, levelId: string) => {
-    setFollow(false);
-    const canon = station.levelAlias[levelId] ?? levelId;
-    setActiveLevel(canon);
+    peekFloor(levelId);
     knzRuntime.showRouteFloor(idx);
   };
 

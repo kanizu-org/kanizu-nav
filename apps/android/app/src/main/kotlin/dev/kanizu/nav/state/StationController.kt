@@ -238,6 +238,8 @@ sealed interface Phase {
         val optionsOpen: Boolean = false,
         /** Heading-up camera on the traveller; false while the whole route is shown or the user moved the map. */
         val following: Boolean = true,
+        /** True while the user manually inspects another floor during active nav (`ManualPeek`), locking the viewed floor until Recenter/Locate. */
+        val manualPeek: Boolean = false,
         /** The followed camera turns with the walking direction; the Compass keeps following but holds north up. */
         val headingUp: Boolean = true,
     ) : Phase {
@@ -492,7 +494,13 @@ class StationController(
         returnToMySpots = false
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
         syncMarkers()
+        pendingAnchorUrl?.let { pending ->
+            pendingAnchorUrl = null
+            scanAnchor(pending)
+        }
     }
+
+    private var pendingAnchorUrl: String? = null
 
     fun setLang(lang: Lang) {
         _state.update { it.copy(lang = lang) }
@@ -1438,7 +1446,7 @@ class StationController(
                 MapMarker(MARKER_DESIGNATED, MarkerKind.DesignatedPoint, phase.point.levelId, phase.point.x, phase.point.y),
             )
             is Phase.Preview -> {
-                val floor = phase.leg?.takeIf { !threeD }?.let { phase.floors.getOrNull(it) }
+                val floor = phase.leg?.let { phase.floors.getOrNull(it) }
                 listOfNotNull(
                     floor?.nextAnchor?.let { a ->
                         MapMarker(MARKER_NEXT, MarkerKind.TransitionNext, floor.levelId, a.eastM, a.northM, phase.floors.getOrNull(floor.legIndex + 1)?.shortName)
@@ -1965,6 +1973,74 @@ class StationController(
         toast(Str.positionUpdatedToast)
     }
 
+    /**
+     * Resolves a scanned anchor URL (`https://`, `knznav://`, `stanavi://`) or bare typed sign code
+     * (`A3`, `EV-2`, `B1-N4`) through `position.scan_anchor`, locking floor & position and routing to
+     * `to` if the URL specifies a destination POI in the loaded station.
+     */
+    fun scanAnchor(payload: String): Boolean {
+        val trimmed = payload.trim()
+        if (trimmed.isEmpty()) return false
+        val ts = timestamp()
+        val result = runCatching {
+            decode<PositionResult>(mirrored("position.scan_anchor", buildJsonObject {
+                put("payload", trimmed)
+                put("timestamp_ms", ts)
+            }))
+        }.getOrNull() ?: return false
+        val est = result.estimate ?: return false
+        if (state.value.tripRecordingEnabled) {
+            tripRecorder?.recordPin(est.levelId ?: result.anchor?.levelId.orEmpty(), ts)
+        }
+        pauseLiveWalkForManualFix(result.routeProgress?.progressM)
+        _state.update { s ->
+            val navPhase = s.phase as? Phase.Navigating
+            s.copy(
+                fixSheetOpen = false,
+                noPositionDialogOpen = false,
+                phase = navPhase?.copy(manualPeek = false) ?: s.phase,
+            )
+        }
+        followedLevel = null
+        applyPositionResult(result, forcePublish = true)
+        if (state.value.phase !is Phase.Navigating) {
+            est.levelId?.takeIf { it.isNotBlank() }?.let { level ->
+                mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
+            }
+            if (est.xyz.size >= 2) {
+                mapCall("map.fly_to", buildJsonObject {
+                    put("east", est.xyz[0])
+                    put("north", est.xyz[1])
+                    put("span_m", 60.0)
+                })
+            }
+        }
+        val preview = state.value.phase as? Phase.Preview
+        if (preview != null && preview.needsOrigin) {
+            replanPreview(preview)
+        }
+        syncSensorsForNavigation()
+        toast(Str.positionUpdatedToast)
+        val toPoiId = (result.to ?: result.anchor?.to)?.trim()?.takeIf { it.isNotEmpty() }
+        if (toPoiId != null) {
+            state.value.pois.firstOrNull { it.poiId == toPoiId }?.let { dest ->
+                directions(dest)
+            }
+        }
+        return true
+    }
+
+    /** Deep-link entry point for incoming `https://` Universal/App Links and `knznav://`/`stanavi://` URIs. */
+    fun handleIncomingAnchorUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return false
+        if (state.value.station == null) {
+            pendingAnchorUrl = trimmed
+            return false
+        }
+        return scanAnchor(trimmed)
+    }
+
     fun confirmZone(paid: Boolean) {
         val ts = timestamp()
         val result = runCatching {
@@ -2165,10 +2241,13 @@ class StationController(
         }
     }
 
-    /** Peeks a floor leg from the compact trip strip during active navigation. */
+    /** Peeks a floor leg from the compact trip strip during active navigation (enters `ManualPeek`). */
     fun peekRouteFloor(legIndex: Int, levelId: String) {
         if (state.value.phase !is Phase.Navigating) return
-        onUserGesture()
+        _state.update { s ->
+            val cur = s.phase as? Phase.Navigating ?: return@update s
+            s.copy(phase = cur.copy(following = false, manualPeek = true))
+        }
         mapCall("map.show_route_floor", buildJsonObject { put("leg_index", legIndex) })
         if (levelId.isNotBlank()) {
             mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
@@ -2220,7 +2299,13 @@ class StationController(
         val phase = state.value.phase as? Phase.Navigating ?: return
         _state.update { s ->
             val cur = s.phase as? Phase.Navigating ?: return@update s
-            s.copy(phase = cur.copy(following = following, headingUp = following || cur.headingUp))
+            s.copy(
+                phase = cur.copy(
+                    following = following,
+                    manualPeek = if (following) false else cur.manualPeek,
+                    headingUp = following || cur.headingUp,
+                ),
+            )
         }
         if (following) {
             followedLevel = null
@@ -2304,8 +2389,8 @@ class StationController(
             RouteEndpoint.CurrentLocation -> null
         }
         val destStepLevel = navPhase.plan.guidance?.steps?.lastOrNull()?.levelId
-        val levelId = finalHere?.levelId
-            ?: navPhase.nav?.arrival?.level?.levelId
+        val levelId = navPhase.nav?.arrival?.level?.levelId?.takeIf { it.isNotBlank() }
+            ?: finalHere?.levelId
             ?: destStepLevel
             ?: destEndpointLevel
         val east = finalHere?.xyz?.getOrNull(0) ?: destPoint?.xyz?.getOrNull(0) ?: destEndpointEast
@@ -2443,7 +2528,7 @@ class StationController(
     private fun follow() {
         val s = state.value
         val phase = s.phase as? Phase.Navigating ?: return
-        if (!phase.following) return
+        if (!phase.following || phase.manualPeek) return
         val guidance = phase.plan.guidance ?: return
         val here = liveHere ?: s.here
         val progress = liveProgress ?: phase.progress
@@ -2519,8 +2604,14 @@ class StationController(
      */
     fun setFloor(floor: Int) {
         onUserGesture()
+        if (state.value.phase is Phase.Navigating) {
+            _state.update { s ->
+                val cur = s.phase as? Phase.Navigating ?: return@update s
+                s.copy(phase = cur.copy(following = false, manualPeek = true))
+            }
+        }
         val preview = state.value.phase as? Phase.Preview
-        if (preview != null && !threeD && preview.floors.isNotEmpty()) {
+        if (preview != null && preview.floors.isNotEmpty()) {
             val leg = preview.floors.indexOfFirst { it.floorIndex == floor }
             if (leg >= 0) return showRouteLeg(leg)
             _state.update { it.copy(phase = preview.copy(leg = null)) }

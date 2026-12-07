@@ -67,6 +67,7 @@ class FakeSession(
     var estimateHeadingDeg: Double? = null,
     var quickPickProgressM: Double = 35.0,
     var pinProgressM: Double = 42.0,
+    var scanAnchorJson: String? = null,
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
 ) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
@@ -146,6 +147,7 @@ class FakeSession(
                 val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F", estimateHeadingDeg) else estimateJson(x, y, ++seq, headingDeg = estimateHeadingDeg)
                 """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
             }
+            "position.scan_anchor" -> scanAnchorJson ?: throw IllegalStateException("unknown_anchor")
             "nav.start" -> {
                 navActive = true
                 navPaused = false

@@ -1,5 +1,6 @@
 package dev.kanizu.nav
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,6 +17,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        intent?.dataString?.let { vm.handleIncomingAnchorUrl(it) }
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -29,6 +31,12 @@ class MainActivity : ComponentActivity() {
                 StaNaviApp(vm)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let { vm.handleIncomingAnchorUrl(it) }
     }
 
     override fun onResume() {

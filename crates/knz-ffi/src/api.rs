@@ -548,6 +548,23 @@ struct RerouteCall {
     request: RouteCall,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReverseRouteCall {
+    from: Option<Location>,
+    to: Option<Location>,
+    profile: Option<Profile>,
+    prefer_indoor: Option<bool>,
+    min_width_m: Option<f32>,
+    fare_policy: Option<FarePolicy>,
+    #[serde(default)]
+    now_unix_ms: i64,
+    #[serde(default = "default_true")]
+    guidance: bool,
+    #[serde(default)]
+    labels: LabelsIn,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WalkingRank {
@@ -864,9 +881,30 @@ impl Session {
         })
     }
 
-    /// Serialises an outcome. With `call.guidance` a route becomes the active
+    /// Serialises `guided` and enriches each step with its selected landmark POI id (when any)
+    /// and cognitive `<= 5`-step chunk boundaries.
+    #[inline(never)]
+    fn guidance_json(&self, guided: &GuidedRoute) -> Value {
+        let mut val = to_value(guided);
+        let pkg = self.nav.package();
+        let index = knz_nav::LandmarkIndex::build(pkg);
+        let selected = knz_nav::landmarks::select(pkg, &index, guided);
+        if let Some(steps) = val.get_mut("steps").and_then(Value::as_array_mut) {
+            for (step_val, lm) in steps.iter_mut().zip(selected.iter()) {
+                if let Some(lm) = lm {
+                    if let Some(obj) = step_val.as_object_mut() {
+                        obj.insert("landmark_poi_id".into(), json!(lm.id));
+                    }
+                }
+            }
+        }
+        val["chunks"] = to_value(&knz_nav::chunk_steps(guided));
+        val
+    }
+
+    /// Serialises an outcome. With `guidance` a route becomes the active
     /// guidance and a refusal ends it; without, the outcome is only reported.
-    fn finish(&mut self, outcome: RouteOutcome, call: RouteCall) -> Value {
+    fn finish_with(&mut self, outcome: RouteOutcome, meta: ActiveRouteMeta, attach_guidance: bool) -> Value {
         let pkg = self.pkg();
         let graph = pkg.graph();
         let mut out = to_value(&outcome);
@@ -878,25 +916,16 @@ impl Session {
         out["origin_node_id"] = json!(graph.node_id(origin));
         out["destination_node_id"] = json!(graph.node_id(destination));
         match outcome {
-            RouteOutcome::Route(route) if call.guidance => {
-                let defaults = Labels::default();
-                let labels = Labels {
-                    origin: call.labels.origin.map_or(defaults.origin, L10n::from),
-                    destination: call.labels.destination.map_or(defaults.destination, L10n::from),
-                };
-                let guided = self.nav.guide(&route, &labels);
-                out["guidance"] = to_value(&guided);
-                self.route_meta = Some(ActiveRouteMeta {
-                    profile: call.profile,
-                    prefer_indoor: call.prefer_indoor,
-                    min_width_m: call.min_width_m,
-                    fare_policy: call.fare_policy,
-                    labels,
-                });
+            RouteOutcome::Route(route) if attach_guidance => {
+                let guided = self.nav.guide(&route, &meta.labels);
+                out["guidance"] = self.guidance_json(&guided);
+                let profile = meta.profile;
+                let prefer_indoor = meta.prefer_indoor;
+                self.route_meta = Some(meta);
                 let new_dest = route.destination;
                 if let Some(trip) = self.trip.as_mut() {
                     if !trip.is_ended() && trip.route().destination == new_dest {
-                        trip.update_route_profile(call.profile, call.prefer_indoor);
+                        trip.update_route_profile(profile, prefer_indoor);
                         let now = trip.last_now_ms();
                         trip.replace_route(&pkg, guided.clone(), RerouteReason::Detour, now);
                     } else {
@@ -910,7 +939,7 @@ impl Session {
                 self.pending_reroute = None;
             }
             // A refusal ends the active guidance: there is nothing safe to follow.
-            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) if call.guidance => {
+            RouteOutcome::StepFreeBlockedByOutage(_) | RouteOutcome::NoRoute(_) if attach_guidance => {
                 self.guided = None;
                 self.route = None;
                 self.route_meta = None;
@@ -923,11 +952,51 @@ impl Session {
         out
     }
 
+    fn finish(&mut self, outcome: RouteOutcome, call: RouteCall) -> Value {
+        let defaults = Labels::default();
+        let labels = Labels {
+            origin: call.labels.origin.map_or(defaults.origin, L10n::from),
+            destination: call.labels.destination.map_or(defaults.destination, L10n::from),
+        };
+        let meta =
+            ActiveRouteMeta { profile: call.profile, prefer_indoor: call.prefer_indoor, min_width_m: call.min_width_m, fare_policy: call.fare_policy, labels };
+        self.finish_with(outcome, meta, call.guidance)
+    }
+
     fn route(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let call: RouteCall = parse(payload)?;
         let request = self.request(&call)?;
         let outcome = self.nav.route(&request, call.now_unix_ms)?;
         Ok(self.finish(outcome, call))
+    }
+
+    /// Profile-safe reverse route (`REV-SAFE`): swaps origin and destination and runs
+    /// full A* routing under the active profile and overlay mask (never polyline reversal).
+    fn reverse_route(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let call: ReverseRouteCall = parse_or_default(payload)?;
+        let pkg = self.nav.package();
+        let (from, to) = match (&call.from, &call.to) {
+            (Some(orig_from), Some(orig_to)) => (orig_to.node(pkg)?, orig_from.node(pkg)?),
+            (None, None) => {
+                let active = self.route.as_ref().ok_or_else(|| ApiError::new("no_active_route", "there is no active route to reverse"))?;
+                (active.destination, active.origin)
+            }
+            _ => return Err(ApiError::new("invalid_request", "give both from and to, or omit both to reverse the active route")),
+        };
+        let prev = self.route_meta.as_ref();
+        let profile = call.profile.or_else(|| prev.map(|m| m.profile)).unwrap_or(Profile::Fastest);
+        let prefer_indoor = call.prefer_indoor.or_else(|| prev.map(|m| m.prefer_indoor)).unwrap_or(false);
+        let min_width_m = call.min_width_m.or_else(|| prev.and_then(|m| m.min_width_m));
+        let fare_policy = call.fare_policy.or_else(|| prev.map(|m| m.fare_policy)).unwrap_or_default();
+        let defaults = Labels::default();
+        let labels = Labels {
+            origin: call.labels.origin.map(L10n::from).or_else(|| prev.map(|m| m.labels.destination.clone())).unwrap_or(defaults.origin),
+            destination: call.labels.destination.map(L10n::from).or_else(|| prev.map(|m| m.labels.origin.clone())).unwrap_or(defaults.destination),
+        };
+        let request = RouteRequest { prefer_indoor, min_width_m, fare_policy, ..RouteRequest::new(from, to, profile) };
+        let outcome = self.nav.route(&request, call.now_unix_ms)?;
+        let meta = ActiveRouteMeta { profile, prefer_indoor, min_width_m, fare_policy, labels };
+        Ok(self.finish_with(outcome, meta, call.guidance))
     }
 
     fn reroute(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
@@ -1385,7 +1454,7 @@ impl Session {
                 if let Some(trip) = self.trip.as_mut() {
                     trip.replace_route(&pkg, new_guided.clone(), reason, now_ms);
                 }
-                let guidance = to_value(&new_guided);
+                let guidance = self.guidance_json(&new_guided);
                 self.route = Some(Arc::new(new_route));
                 self.guided = Some(Arc::new(new_guided));
                 self.tracker.reset();
@@ -1477,7 +1546,7 @@ impl Session {
                     if let Some(trip) = self.trip.as_mut() {
                         trip.replace_route(&pkg, new_guided.clone(), RerouteReason::AcceptedOffer, call.now_ms);
                     }
-                    let guidance = to_value(&new_guided);
+                    let guidance = self.guidance_json(&new_guided);
                     self.route = Some(new_route);
                     self.guided = Some(Arc::new(new_guided));
                     self.tracker.reset();
@@ -1596,6 +1665,7 @@ impl Session {
     /// | `asset.block` / `asset.unblock` | `{asset_id}` | `{asset_id, blocked, fence}` |
     /// | `asset.clear_user_blocks` | — | `{fence}` |
     /// | `route.plan` | route request | `{outcome: "route" \| "step_free_blocked_by_outage" \| "no_route", …}` |
+    /// | `route.reverse` | `{from?, to?, profile?, now_unix_ms?, …}` | profile-safe A* reverse route (as `route.plan`) |
     /// | `route.reroute_avoiding` | `{asset_id \| step_index, request}` | as `route.plan` |
     /// | `route.clear` | — | `{fence}`; ends the active guidance and takes its route off every map |
     /// | `search.query` | search request | `{fence, hits, recovery?}` |
@@ -1640,6 +1710,7 @@ impl Session {
                 json!({ "fence": self.fence_json() })
             }
             "route.plan" => self.route(payload)?,
+            "route.reverse" => self.reverse_route(payload)?,
             "route.reroute_avoiding" => self.reroute(payload)?,
             "route.clear" => {
                 // The traveller backed out of a preview or ended the trip: nothing left to follow or draw.
@@ -2043,5 +2114,70 @@ mod content_tests {
         session.load_sidecar(SidecarArchive::Bytes(sidecar_zip(&stores))).unwrap();
         assert_eq!(session.content_image("poi-cafe").unwrap().unwrap(), b"\xff\xd8\xff synthetic");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn route_reverse_recomputes_profile_safe_astar_across_one_way_escalator() {
+        use knz_core::testkit::{GraphAuthor, LEVEL_1F, LEVEL_2F, NOW_MS};
+
+        // 1F (node 1) -> 2F (node 2) has a fast ONE-WAY UP escalator (`esc-up`),
+        // a slower bidirectional stairs (`stairs-1`), and a step-free elevator (`ev-1`).
+        let mut g = GraphAuthor::new();
+        g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+        g.node(2, 10.0, 0.0, LEVEL_2F, "walk");
+        g.node(10, 2.0, 0.0, LEVEL_1F, "landing");
+        g.node(11, 8.0, 0.0, LEVEL_2F, "landing");
+        g.node(20, 2.0, 12.0, LEVEL_1F, "landing");
+        g.node(21, 8.0, 12.0, LEVEL_2F, "landing");
+        g.node(30, 2.0, -15.0, LEVEL_1F, "elevator");
+        g.node(31, 8.0, -15.0, LEVEL_2F, "elevator");
+
+        // Fast one-way UP escalator: 10 -> 11 only
+        g.edge(1, 10, json!({}));
+        g.edge(10, 11, json!({ "connector": "escalator", "step_free": false, "one_way": true, "asset_id": "esc-up", "time_s": 5.0 }));
+        g.edge(11, 2, json!({}));
+
+        // Bidirectional stairs (longer detour)
+        g.edge(1, 20, json!({}));
+        g.edge(20, 21, json!({ "connector": "stairs", "step_free": false, "asset_id": "stairs-1", "time_s": 20.0 }));
+        g.edge(21, 2, json!({}));
+
+        // Bidirectional step-free elevator (longest due to boarding)
+        g.edge(1, 30, json!({}));
+        g.edge(30, 31, json!({ "connector": "elevator", "step_free": true, "asset_id": "ev-1", "time_s": 35.0, "boarding_s": 15.0 }));
+        g.edge(31, 2, json!({}));
+
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        fixture.graph = g.graph("1.1");
+        fixture.manifest.as_object_mut().unwrap().remove("portals");
+        let package = Package::from_vec(fixture.build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+
+        // Forward (1 -> 2, fastest) takes the fast one-way UP escalator.
+        let fwd = call(&mut session, "route.plan", json!({ "from": { "node_id": 1 }, "to": { "node_id": 2 }, "profile": "fastest", "now_unix_ms": NOW_MS }));
+        assert_eq!(fwd["outcome"], "route");
+        let fwd_connectors: Vec<&str> = fwd["guidance"]["summary"]["connectors"].as_array().unwrap().iter().filter_map(|c| c["asset_id"].as_str()).collect();
+        assert_eq!(fwd_connectors, vec!["esc-up"], "forward fastest route should ride esc-up");
+
+        // Reverse (2 -> 1, fastest) MUST NOT walk backward down the up-only escalator; it must route via stairs-1!
+        let rev = call(&mut session, "route.reverse", json!({ "now_unix_ms": NOW_MS }));
+        assert_eq!(rev["outcome"], "route");
+        assert_eq!(rev["origin_node_id"], 2);
+        assert_eq!(rev["destination_node_id"], 1);
+        let rev_connectors: Vec<&str> = rev["guidance"]["summary"]["connectors"].as_array().unwrap().iter().filter_map(|c| c["asset_id"].as_str()).collect();
+        assert_eq!(rev_connectors, vec!["stairs-1"], "reverse fastest route must take stairs-1, never esc-up backwards");
+        assert!(rev["guidance"]["chunks"].is_array());
+
+        // Step-free reverse must take the elevator, and blocking ev-1 refuses rather than falling back to stairs!
+        let rev_sf =
+            call(&mut session, "route.reverse", json!({ "from": { "node_id": 1 }, "to": { "node_id": 2 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        assert_eq!(rev_sf["outcome"], "route");
+        let sf_connectors: Vec<&str> = rev_sf["guidance"]["summary"]["connectors"].as_array().unwrap().iter().filter_map(|c| c["asset_id"].as_str()).collect();
+        assert_eq!(sf_connectors, vec!["ev-1"]);
+
+        call(&mut session, "asset.block", json!({ "asset_id": "ev-1" }));
+        let rev_sf_blocked =
+            call(&mut session, "route.reverse", json!({ "from": { "node_id": 1 }, "to": { "node_id": 2 }, "profile": "step_free", "now_unix_ms": NOW_MS }));
+        assert_eq!(rev_sf_blocked["outcome"], "step_free_blocked_by_outage");
     }
 }

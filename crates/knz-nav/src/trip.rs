@@ -2072,6 +2072,7 @@ impl Trip {
                 }
                 self.landmark(idx).and_then(|l| l.anchor_ja(locale)).map(str::to_owned)
             }
+            Maneuver::Continue => self.landmark(idx).and_then(|l| l.anchor_ja(locale)).map(str::to_owned),
             m if act_for(m).is_some() => self.landmark(idx).and_then(|l| l.anchor_ja(locale)).map(str::to_owned),
             _ => None,
         }
@@ -2256,7 +2257,17 @@ impl Trip {
         };
         match step.maneuver {
             Maneuver::Start => self.phrase0(Phrase::Start),
-            Maneuver::Continue => self.phrase0(Phrase::Straight),
+            Maneuver::Continue => {
+                if let Some(lm) = self.landmark(idx) {
+                    if spoken {
+                        phrases::render(Phrase::ContinuePast, locale, lm.spoken_name(locale), "")
+                    } else {
+                        phrases::render_fit(Phrase::ContinuePast, locale, lm.display_name(locale), lm.code.as_deref(), "")
+                    }
+                } else {
+                    self.phrase0(Phrase::Straight)
+                }
+            }
             Maneuver::PassTicketGate => {
                 if let Some(name) = step.name.as_ref() {
                     format_named(Phrase::Gate, compact_text(name, locale, spoken))
@@ -2294,6 +2305,7 @@ impl Trip {
         let phrase = match lm.relation {
             Relation::At => Phrase::ActAt,
             Relation::After => Phrase::ActAfter,
+            Relation::Before => Phrase::ActBefore,
         };
         if spoken {
             phrases::render(phrase, locale, lm.spoken_name(locale), act_word(act, locale))
@@ -2411,7 +2423,7 @@ fn is_default_destination(name: &CompactL10n) -> bool {
 #[inline(never)]
 fn destination_guard_metadata(graph: &Graph, route: &GuidedRoute) -> (Vec<u32>, u32, Option<u32>, ZoneIdx) {
     let dest_node_id = graph.node_id(route.destination);
-    let dest_zone = graph.node_zone(route.destination);
+    let dest_zone = route.hop_edges.iter().rev().map(|&e| graph.edge(e)).find(|e| !e.fare_gate).map_or_else(|| graph.node_zone(route.destination), |e| e.zone);
     let mut edge_ids = Vec::new();
     let mut from_node_id = None;
     if let Some(&last_edge_idx) = route.hop_edges.last() {

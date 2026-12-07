@@ -102,8 +102,30 @@ impl AnchorRegistry {
         self.anchors.binary_search_by(|a| a.anchor_id.as_str().cmp(id)).ok().map(|i| &self.anchors[i])
     }
 
+    fn by_id_ci(&self, id: &str) -> Option<&AnchorSpec> {
+        let needle = id.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.anchors.iter().find(|a| a.anchor_id.trim().eq_ignore_ascii_case(needle))
+    }
+
     fn by_external_code(&self, code: &str) -> Option<&AnchorSpec> {
         self.anchors.iter().find(|a| a.external_codes.iter().any(|c| c == code))
+    }
+
+    fn by_external_code_ci(&self, code: &str) -> Option<&AnchorSpec> {
+        let needle = code.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.anchors.iter().find(|a| {
+            a.external_codes.iter().any(|c| {
+                let trimmed = c.trim();
+                trimmed.eq_ignore_ascii_case(needle)
+                    || (!needle.contains(':') && trimmed.split_once(':').is_some_and(|(_, suffix)| suffix.trim().eq_ignore_ascii_case(needle)))
+            })
+        })
     }
 }
 
@@ -141,6 +163,9 @@ pub struct ResolvedAnchor {
     pub level: LevelIdx,
     pub level_id: String,
     pub facing_deg: Option<f32>,
+    /// Optional destination POI id carried by an anchor URL (`?to=<poi_id>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
 }
 
 fn node_by_unit(pkg: &LoadedPackage, unit: &str) -> Option<NodeIdx> {
@@ -153,6 +178,20 @@ fn node_by_unit(pkg: &LoadedPackage, unit: &str) -> Option<NodeIdx> {
 
 fn node_by_poi(pkg: &LoadedPackage, id: &str) -> Option<NodeIdx> {
     pkg.pois().index_of(id).map(|p| pkg.pois().get(p).node)
+}
+
+/// Case-insensitive trimmed match against `Poi::signage_code` (and `Poi::asset_id` fallback).
+fn node_by_sign_code(pkg: &LoadedPackage, code: &str) -> Option<NodeIdx> {
+    let needle = code.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    pkg.pois()
+        .all()
+        .iter()
+        .find(|p| p.signage_code.as_deref().is_some_and(|c| c.trim().eq_ignore_ascii_case(needle)))
+        .or_else(|| pkg.pois().all().iter().find(|p| p.asset_id.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(needle))))
+        .map(|p| p.node)
 }
 
 fn floor_code(pkg: &LoadedPackage, code: &str) -> Option<LevelIdx> {
@@ -204,6 +243,7 @@ fn resolve_spec(pkg: &LoadedPackage, spec: &AnchorSpec) -> Result<ResolvedAnchor
         level,
         level_id: pkg.levels().get(level).level_id.clone(),
         facing_deg: spec.facing_deg.filter(|f| f.is_finite()).map(|f| f.rem_euclid(360.0)),
+        to: None,
     })
 }
 
@@ -218,10 +258,19 @@ fn at_node(pkg: &LoadedPackage, node: NodeIdx, matched: AnchorMatch) -> Resolved
         level,
         level_id: pkg.levels().get(level).level_id.clone(),
         facing_deg: None,
+        to: None,
     }
 }
 
 const URI_PREFIXES: [&str; 2] = ["knznav://anchor?", "stanavi://anchor?"];
+
+/// Parsed fields of a sign URI (`https://`, `knznav://anchor?`, `stanavi://anchor?`).
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedUri {
+    canonical: String,
+    facing: Option<f32>,
+    to: Option<String>,
+}
 
 fn percent_decode(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
@@ -248,12 +297,48 @@ fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// A sign URI as the prefix form it stands for, and the facing it gives.
+/// Extracts the query string from an anchor URI (`knznav://anchor?`, `stanavi://anchor?`, or
+/// `https://<host><path>?<query>`). Returns `None` for non-URI payloads or unrelated custom routes,
+/// and `Some(Err(..))` for unsupported schemes (e.g. `http://`) or malformed `https://` URLs.
+fn extract_uri_query<'a>(payload: &'a str, invalid: &impl Fn(&str) -> PositionError) -> Option<Result<&'a str, PositionError>> {
+    if let Some(prefix) = URI_PREFIXES.iter().find(|p| payload.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p))) {
+        let query = payload[prefix.len()..].split('#').next().unwrap_or("");
+        return Some(Ok(query));
+    }
+    let (scheme, after_scheme) = payload.split_once("://")?;
+    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("knznav") || scheme.eq_ignore_ascii_case("stanavi") {
+        // Non-anchor custom routes (e.g. `knznav://route?...`) are not anchor URIs.
+        return None;
+    }
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Some(Err(invalid("only https://, knznav:// and stanavi:// anchor URIs are supported")));
+    }
+    if payload.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return Some(Err(invalid("URL contains whitespace or control characters")));
+    }
+    let (authority_and_path, raw_query) = match after_scheme.split_once('?') {
+        Some(parts) => parts,
+        None => return Some(Err(invalid("missing query string"))),
+    };
+    let host = authority_and_path.split('/').next().unwrap_or("");
+    if host.is_empty() || host.contains('@') || host.starts_with('.') || host.ends_with('.') {
+        return Some(Err(invalid("missing or invalid host")));
+    }
+    let query = raw_query.split('#').next().unwrap_or("");
+    Some(Ok(query))
+}
+
+/// A sign URI as the prefix form it stands for, optional facing bearing, and optional `to` POI id.
 /// `None` when `payload` is not an anchor URI at all.
-fn parse_uri(payload: &str) -> Option<Result<(String, Option<f32>), PositionError>> {
-    let prefix = URI_PREFIXES.iter().find(|p| payload.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))?;
-    let query = &payload[prefix.len()..];
+fn parse_uri(payload: &str) -> Option<Result<ParsedUri, PositionError>> {
     let invalid = |reason: &str| PositionError::InvalidInput(format!("anchor URI {payload:?}: {reason}"));
+    let query = match extract_uri_query(payload, &invalid)? {
+        Ok(q) => q,
+        Err(err) => return Some(Err(err)),
+    };
     let parse = || {
         let mut fields: Vec<(&str, String)> = Vec::new();
         for pair in query.split('&').filter(|pair| !pair.is_empty()) {
@@ -269,6 +354,7 @@ fn parse_uri(payload: &str) -> Option<Result<(String, Option<f32>), PositionErro
             None => None,
             Some(h) => Some(h.parse::<f32>().ok().filter(|h| h.is_finite()).ok_or_else(|| invalid("h is not a bearing"))?.rem_euclid(360.0)),
         };
+        let to = field("to").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let targets: Vec<String> = ["anchor", "node", "unit", "poi", "code"]
             .into_iter()
             .filter_map(|key| {
@@ -281,20 +367,24 @@ fn parse_uri(payload: &str) -> Option<Result<(String, Option<f32>), PositionErro
             })
             .collect();
         match <[String; 1]>::try_from(targets) {
-            Ok([canonical]) => Ok((canonical, facing)),
+            Ok([canonical]) => Ok(ParsedUri { canonical, facing, to }),
             Err(_) => Err(invalid("give exactly one of anchor, node, unit, poi and code")),
         }
     };
     Some(parse())
 }
 
-/// Resolves a scanned QR / NFC payload.
+/// Resolves a scanned QR / NFC payload or typed sign code.
 pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) -> Result<ResolvedAnchor, PositionError> {
     let payload = payload.trim();
+    if payload.is_empty() {
+        return Err(PositionError::UnknownAnchor(String::new()));
+    }
     if let Some(uri) = parse_uri(payload) {
-        let (canonical, facing) = uri?;
+        let ParsedUri { canonical, facing, to } = uri?;
         let mut resolved = resolve(pkg, registry, &canonical)?;
         resolved.facing_deg = facing.or(resolved.facing_deg);
+        resolved.to = to;
         return Ok(resolved);
     }
     let unknown = || PositionError::UnknownAnchor(payload.to_owned());
@@ -304,7 +394,7 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
     let graph = pkg.graph();
     if let Some((scheme, rest)) = payload.split_once(':') {
         match scheme {
-            "anchor" => return registry.by_id(rest).ok_or_else(unknown).and_then(|spec| resolve_spec(pkg, spec)),
+            "anchor" => return registry.by_id(rest).or_else(|| registry.by_id_ci(rest)).ok_or_else(unknown).and_then(|spec| resolve_spec(pkg, spec)),
             "node" => {
                 let id: u32 = rest.parse().map_err(|_| unknown())?;
                 return graph.node_index(id).map(|n| at_node(pkg, n, AnchorMatch::Node)).ok_or(PositionError::UnknownNode(id));
@@ -312,19 +402,31 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
             "unit" => return node_by_unit(pkg, rest).map(|n| at_node(pkg, n, AnchorMatch::Unit)).ok_or_else(unknown),
             "poi" => return node_by_poi(pkg, rest).map(|n| at_node(pkg, n, AnchorMatch::Poi)).ok_or_else(|| PositionError::UnknownPoi(rest.to_owned())),
             "ext" => {
-                if let Some(spec) = registry.by_external_code(rest) {
+                if let Some(spec) = registry.by_external_code(rest).or_else(|| registry.by_external_code_ci(rest)) {
                     return resolve_spec(pkg, spec);
                 }
-                let level = floor_code(pkg, rest).ok_or_else(unknown)?;
-                return Ok(ResolvedAnchor {
-                    anchor_id: None,
-                    matched: AnchorMatch::FloorCode,
-                    node: None,
-                    node_id: None,
-                    level,
-                    level_id: pkg.levels().get(level).level_id.clone(),
-                    facing_deg: None,
-                });
+                if let Some(level) = floor_code(pkg, rest) {
+                    return Ok(ResolvedAnchor {
+                        anchor_id: None,
+                        matched: AnchorMatch::FloorCode,
+                        node: None,
+                        node_id: None,
+                        level,
+                        level_id: pkg.levels().get(level).level_id.clone(),
+                        facing_deg: None,
+                        to: None,
+                    });
+                }
+                // Bare sign codes passed via `?code=A3` / `?code=EV-2` without a namespace.
+                if !rest.contains(':') {
+                    if let Some(spec) = registry.by_id_ci(rest) {
+                        return resolve_spec(pkg, spec);
+                    }
+                    if let Some(node) = node_by_sign_code(pkg, rest) {
+                        return Ok(at_node(pkg, node, AnchorMatch::Poi));
+                    }
+                }
+                return Err(unknown());
             }
             _ => {}
         }
@@ -338,26 +440,55 @@ pub fn resolve(pkg: &LoadedPackage, registry: &AnchorRegistry, payload: &str) ->
     if let Some(node) = node_by_poi(pkg, payload) {
         return Ok(at_node(pkg, node, AnchorMatch::Poi));
     }
+    if let Some(spec) = registry.by_id_ci(payload).or_else(|| registry.by_external_code_ci(payload)) {
+        return resolve_spec(pkg, spec);
+    }
+    if let Some(node) = node_by_sign_code(pkg, payload) {
+        return Ok(at_node(pkg, node, AnchorMatch::Poi));
+    }
     Err(unknown())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use knz_core::package::{LoadedPackage, OpenOptions};
+    use knz_core::testkit::{demo_station, DemoOptions, GraphAuthor, LEVEL_1F};
+    use serde_json::json;
 
-    fn canonical(payload: &str) -> Result<(String, Option<f32>), PositionError> {
+    fn canonical(payload: &str) -> Result<ParsedUri, PositionError> {
         parse_uri(payload).expect("an anchor URI")
     }
 
     #[test]
     fn anchor_uris_map_onto_the_prefix_forms() {
-        assert_eq!(canonical("knznav://anchor?anchor=QR-0001").unwrap(), ("anchor:QR-0001".into(), None));
-        assert_eq!(canonical("knznav://anchor?node=210&h=450").unwrap(), ("node:210".into(), Some(90.0)));
-        assert_eq!(canonical("knznav://anchor?unit=unit-ev%20b").unwrap(), ("unit:unit-ev b".into(), None));
-        assert_eq!(canonical("KNZNAV://anchor?poi=poi-info").unwrap(), ("poi:poi-info".into(), None));
-        assert_eq!(canonical("knznav://anchor?code=signage%3AINFO-1").unwrap(), ("ext:signage:INFO-1".into(), None));
-        assert_eq!(canonical("knznav://anchor?code=2F&ns=signage&v=3").unwrap(), ("ext:signage:2F".into(), None));
-        assert_eq!(canonical("stanavi://anchor?node=7").unwrap(), ("node:7".into(), None));
+        assert_eq!(canonical("knznav://anchor?anchor=QR-0001").unwrap(), ParsedUri { canonical: "anchor:QR-0001".into(), facing: None, to: None });
+        assert_eq!(canonical("knznav://anchor?node=210&h=450").unwrap(), ParsedUri { canonical: "node:210".into(), facing: Some(90.0), to: None });
+        assert_eq!(canonical("knznav://anchor?unit=unit-ev%20b").unwrap(), ParsedUri { canonical: "unit:unit-ev b".into(), facing: None, to: None });
+        assert_eq!(canonical("KNZNAV://anchor?poi=poi-info").unwrap(), ParsedUri { canonical: "poi:poi-info".into(), facing: None, to: None });
+        assert_eq!(canonical("knznav://anchor?code=signage%3AINFO-1").unwrap(), ParsedUri { canonical: "ext:signage:INFO-1".into(), facing: None, to: None });
+        assert_eq!(canonical("knznav://anchor?code=2F&ns=signage&v=3").unwrap(), ParsedUri { canonical: "ext:signage:2F".into(), facing: None, to: None });
+        assert_eq!(canonical("stanavi://anchor?node=7").unwrap(), ParsedUri { canonical: "node:7".into(), facing: None, to: None });
+    }
+
+    #[test]
+    fn https_universal_anchor_urls_parse_target_heading_and_destination() {
+        assert_eq!(
+            canonical("https://nav.example.invalid/s/demo/anchor?anchor=QR-0001&h=135&to=poi-cafe").unwrap(),
+            ParsedUri { canonical: "anchor:QR-0001".into(), facing: Some(135.0), to: Some("poi-cafe".into()) }
+        );
+        assert_eq!(
+            canonical("HTTPS://nav.example.invalid/?code=A3&h=-90&to=poi%2Dgate%201#frag").unwrap(),
+            ParsedUri { canonical: "ext:A3".into(), facing: Some(270.0), to: Some("poi-gate 1".into()) }
+        );
+        assert_eq!(
+            canonical("https://nav.example.invalid/app?bundle=demo&poi=poi-info&to=poi-exit").unwrap(),
+            ParsedUri { canonical: "poi:poi-info".into(), facing: None, to: Some("poi-exit".into()) }
+        );
+        assert_eq!(
+            canonical("https://nav.example.invalid/anchor?code=B1-N4&ns=signage").unwrap(),
+            ParsedUri { canonical: "ext:signage:B1-N4".into(), facing: None, to: None }
+        );
     }
 
     #[test]
@@ -373,11 +504,74 @@ mod tests {
             "knznav://anchor?anchor=%-1",
             "knznav://anchor?anchor=%a",
             "knznav://anchor?node=1&h=north",
+            "http://nav.example.invalid/anchor?anchor=QR-0001",
+            "ftp://nav.example.invalid/anchor?anchor=QR-0001",
+            "file:///tmp/anchor?anchor=QR-0001",
+            "javascript://nav.example.invalid/?anchor=QR-0001",
+            "https://nav.example.invalid/anchor",
+            "https://?anchor=QR-0001",
+            "https://user@nav.example.invalid/anchor?anchor=QR-0001",
+            "https://nav.example.invalid/anchor?anchor=QR-0001&to=%zz",
+            "https://nav.example.invalid/anchor?anchor=QR-0001&to=",
+            "https://nav.example.invalid/anchor?anchor=QR-0001&code=A3",
+            "https://nav.example.invalid/anchor?code=A3&h=NaN",
         ] {
             assert_eq!(canonical(bad).unwrap_err().code(), "invalid_request", "{bad}");
         }
-        for not_a_uri in ["node:1", "knznav://route?node=1", "QR-0001"] {
+        for not_a_uri in ["node:1", "knznav://route?node=1", "QR-0001", "A3", "EV-2"] {
             assert!(parse_uri(not_a_uri).is_none(), "{not_a_uri}");
         }
+    }
+
+    #[test]
+    fn bare_sign_codes_and_https_urls_resolve_case_insensitively() {
+        let mut g = GraphAuthor::new();
+        g.node(10, 0.0, 0.0, LEVEL_1F, "walk");
+        g.node(11, 10.0, 0.0, LEVEL_1F, "walk");
+        g.node(12, 20.0, 0.0, LEVEL_1F, "walk");
+        g.edge(10, 11, json!({}));
+        g.edge(11, 12, json!({}));
+
+        let mut exit_a3 = g.poi("poi-exit-a3", json!({ "ja": "A3出口", "en": "Exit A3" }), "exit", LEVEL_1F, (0.0, 0.0), 10);
+        exit_a3["signage_code"] = json!("A3");
+        let mut ev2 = g.poi("poi-ev-2", json!({ "ja": "エレベーター2", "en": "Elevator 2" }), "elevator", LEVEL_1F, (10.0, 0.0), 11);
+        ev2["asset_id"] = json!("EV-2");
+
+        let mut fixture = demo_station(&DemoOptions::v1_1());
+        fixture.graph = g.graph("1.1");
+        fixture.pois = json!({ "pois": [exit_a3, ev2] });
+        fixture.manifest.as_object_mut().unwrap().remove("portals");
+        let pkg = LoadedPackage::from_bytes(fixture.build().into(), &OpenOptions::default()).unwrap();
+
+        let registry = AnchorRegistry::new(vec![AnchorSpec {
+            anchor_id: "B1-N4".into(),
+            node_id: Some(12),
+            external_codes: vec!["signage:C9".into()],
+            facing_deg: Some(45.0),
+            ..AnchorSpec::default()
+        }]);
+
+        // Bare sign codes (case-insensitive + trimmed)
+        let r_a3 = resolve(&pkg, &registry, "  a3 ").unwrap();
+        assert_eq!((r_a3.matched, r_a3.node_id), (AnchorMatch::Poi, Some(10)));
+
+        let r_ev2 = resolve(&pkg, &registry, "ev-2").unwrap();
+        assert_eq!((r_ev2.matched, r_ev2.node_id), (AnchorMatch::Poi, Some(11)));
+
+        let r_reg = resolve(&pkg, &registry, "b1-n4").unwrap();
+        assert_eq!((r_reg.matched, r_reg.node_id, r_reg.facing_deg), (AnchorMatch::Registry, Some(12), Some(45.0)));
+
+        let r_ext = resolve(&pkg, &registry, "c9").unwrap();
+        assert_eq!((r_ext.matched, r_ext.node_id), (AnchorMatch::Registry, Some(12)));
+
+        // HTTPS universal URL with sign code + heading + destination
+        let r_https = resolve(&pkg, &registry, "https://nav.example.invalid/anchor?code=a3&h=200&to=poi-ev-2").unwrap();
+        assert_eq!(r_https.node_id, Some(10));
+        assert_eq!(r_https.facing_deg, Some(200.0));
+        assert_eq!(r_https.to.as_deref(), Some("poi-ev-2"));
+
+        // Unknown sign code & empty input
+        assert_eq!(resolve(&pkg, &registry, "NO-SUCH-CODE").unwrap_err().code(), "unknown_anchor");
+        assert_eq!(resolve(&pkg, &registry, "   ").unwrap_err().code(), "unknown_anchor");
     }
 }

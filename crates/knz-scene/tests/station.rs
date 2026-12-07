@@ -1602,6 +1602,7 @@ fn zoom_sliding_3d_floor_tags_stay_visible_on_zoom_and_cap_at_six() {
             level: i as u16,
             levels: vec![i as u16],
             short_name: format!("{}F", i + 1),
+            building_id: None,
             ordinal: i as i32,
             y,
             meshes: 0..0,

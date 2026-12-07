@@ -8,6 +8,9 @@ struct StaNaviApp: App {
         WindowGroup {
             StationScreen(store: store)
                 .tint(SnColor.brand)
+                .onOpenURL { url in
+                    store.handleIncomingAnchorUrl(url.absoluteString)
+                }
         }
     }
 }

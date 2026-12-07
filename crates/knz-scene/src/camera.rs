@@ -649,6 +649,7 @@ impl Camera {
 
     /// Animates towards any subset of the rig. A non-finite value is ignored.
     pub fn fly_to(&mut self, x: Option<f32>, n: Option<f32>, y_m: Option<f32>, span: Option<f32>, azimuth: Option<f32>, tilt: Option<f32>) {
+        let before = self.goal;
         let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
         let (x, n, y_m, span, azimuth, tilt) = (finite(x), finite(n), finite(y_m), finite(span), finite(azimuth), finite(tilt));
         for (field, value) in [(X, x), (N, n), (AZIMUTH, azimuth)] {
@@ -676,6 +677,9 @@ impl Camera {
             self.goal.tilt = next_tilt;
             self.goal.lens = crate::blend::lens(crate::blend::tau_from_tilt(next_tilt));
             self.mode = if next_tilt > 0.0 { ViewMode::Oblique3d } else { ViewMode::Plan2d };
+        }
+        if self.goal == before {
+            self.next_duration = FLY_DURATION_S;
         }
     }
 
@@ -2653,5 +2657,14 @@ mod tests {
             camera.tick(1.0 / 60.0);
         }
         assert!((camera.rig().x - 20.0).abs() < 1e-3, "default 650 ms move should finish by 0.67 s");
+
+        // A no-op fly_to (goal unchanged) still clears next_duration so it never leaks to a later move.
+        camera.set_next_fly_duration_s(2.0);
+        camera.fly_to(Some(20.0), Some(0.0), None, None, None, None);
+        camera.fly_to(Some(35.0), Some(0.0), None, None, None, None);
+        for _ in 0..42 {
+            camera.tick(1.0 / 60.0);
+        }
+        assert!((camera.rig().x - 35.0).abs() < 1e-3, "stale 2.0 s override must not leak past a no-op fly_to");
     }
 }

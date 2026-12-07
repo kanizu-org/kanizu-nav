@@ -422,6 +422,7 @@ export function adaptRustGuidance(
       gateDirection: st.gate_direction ?? undefined,
       turn,
       outdoor: st.outdoor || undefined,
+      landmarkPoiId: st.landmark_poi_id ?? undefined,
     };
   });
 

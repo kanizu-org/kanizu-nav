@@ -1,11 +1,12 @@
-import { LocateFixed, MapPin, PhoneCall, Star, TriangleAlert } from 'lucide-react';
-import { Fragment } from 'react';
+import { LocateFixed, MapPin, PhoneCall, QrCode, Star, TriangleAlert } from 'lucide-react';
+import { Fragment, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { formatMetres, formatWalk } from '../../domain/format.ts';
 import type { RouteProfile } from '../../domain/types.ts';
 import { Picto, StepIcon } from '../../icons/index.tsx';
 import { useT } from '../../i18n/index.ts';
 import { PROFILE_LABEL, PROFILE_SHORT } from '../../i18n/strings.ts';
+import { encodeQr, qrToSvgPath } from '../../lib/qr.ts';
 import { floorOf, floorShort, useActiveRoute, useRouteNeeds, useRouteSet, type ActiveRoute } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
@@ -222,6 +223,80 @@ export function RouteFacts({ active }: { active: ActiveRoute }) {
   );
 }
 
+function RouteQrHandoff() {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const routeFrom = useApp((s) => s.routeFrom);
+  const routeTo = useApp((s) => s.routeTo);
+  const hereNodeId = useApp((s) => s.hereNodeId);
+  const fromMapPin = useApp((s) => s.fromMapPin);
+  const activeBundleSlug = useApp((s) => s.activeBundleSlug);
+
+  const handoff = useMemo(() => {
+    if (!open) return null;
+    const base =
+      typeof location !== 'undefined' && location.host
+        ? `https://${location.host}${location.pathname}`
+        : 'https://nav.example.invalid/';
+    const qp = new URLSearchParams();
+    if (routeFrom && routeFrom !== 'here' && routeFrom !== 'map') {
+      qp.set('poi', routeFrom);
+    } else if (routeFrom === 'map' && fromMapPin?.nodeId != null) {
+      qp.set('node', String(fromMapPin.nodeId));
+    } else if (hereNodeId) {
+      qp.set('node', String(hereNodeId));
+    }
+    if (routeTo && routeTo !== 'here' && routeTo !== 'map') {
+      qp.set('to', routeTo);
+    }
+    if (activeBundleSlug) {
+      qp.set('bundle', activeBundleSlug);
+    }
+    if (!qp.has('poi') && !qp.has('node')) return null;
+    const url = `${base}?${qp.toString()}`;
+    const matrix = encodeQr(url);
+    if (!matrix) return null;
+    const quiet = 2;
+    return {
+      url,
+      size: matrix.size + quiet * 2,
+      path: qrToSvgPath(matrix, quiet),
+    };
+  }, [open, routeFrom, routeTo, hereNodeId, fromMapPin, activeBundleSlug]);
+
+  return (
+    <div className="sn-qr-handoff" data-testid="route-qr-handoff">
+      <Button
+        size="sm"
+        variant={open ? 'tinted' : 'soft'}
+        aria-expanded={open}
+        data-testid="route-qr-toggle"
+        onClick={() => setOpen((v) => !v)}
+      >
+        <QrCode size={15} strokeWidth={2.2} aria-hidden />
+        <span>{t('sendToPhoneQr')}</span>
+      </Button>
+      {open && handoff && (
+        <div className="sn-qr-card" role="region" aria-label={t('sendToPhoneQr')} data-testid="route-qr-popover">
+          <svg
+            className="sn-qr-card__svg"
+            viewBox={`0 0 ${handoff.size} ${handoff.size}`}
+            width={156}
+            height={156}
+            shapeRendering="crispEdges"
+            role="img"
+            aria-label={t('sendToPhoneQr')}
+          >
+            <rect width={handoff.size} height={handoff.size} fill="#ffffff" />
+            <path d={handoff.path} fill="#111318" />
+          </svg>
+          <p className="sn-qr-card__hint m-0">{t('sendToPhoneQrHint')}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function RouteBody() {
   const { t } = useT();
   const set = useRouteSet();
@@ -271,6 +346,7 @@ export function RouteBody() {
           </div>
         )}
         <RouteFacts active={active} />
+        <RouteQrHandoff />
       </div>
       <section>
         <h2 className="sn-sec__title px-4">{t('stepList')}</h2>

@@ -143,6 +143,9 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                              ends the active guidance. "guidance": false plans a preview and leaves the
  *                              trip in progress alone, whether the preview finds a route or is refused.
  *   "route.reroute_avoiding"   {asset_id | step_index, request}    → as "route.plan"
+ *   "route.reverse"            {from?, to?, profile?, prefer_indoor?, min_width_m?,
+ *                               fare_policy?, now_unix_ms?, guidance?, labels?}
+ *                              → as "route.plan" (profile-safe A* in reverse; never polyline flip)
  *   "route.clear"              —                                   → {fence}  ends the active guidance; its route
  *                                                                    leaves every map of the session
  *   "search.query"             {text?, lang?, locale?, level_id?, category?, step_free_only?,

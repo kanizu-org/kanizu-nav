@@ -59,6 +59,9 @@ pub struct FloorAsset {
     /// Every member level, canonical first.
     pub levels: Vec<LevelIdx>,
     pub short_name: String,
+    /// Optional building identifier from the canonical level (`floors[].building_id`),
+    /// used for `z_m`-based sibling wing alignment in multi-building hubs.
+    pub building_id: Option<String>,
     pub ordinal: i32,
     /// World `y` of the slab in metres (explode factor 1).
     pub y: f32,
@@ -394,6 +397,7 @@ fn plan(pkg: &LoadedPackage) -> (Vec<FloorAsset>, Vec<FloorRef>, Vec<Job<'_>>) {
             level: g.canonical_level,
             levels: g.members.clone(),
             short_name: g.short_name.clone(),
+            building_id: levels.get(g.canonical_level).building_id.clone(),
             ordinal: levels.get(g.canonical_level).ordinal,
             y: (g.z_m - datum) as f32,
             meshes: 0..0,
@@ -1370,6 +1374,7 @@ mod tests {
             level: 0,
             levels: Vec::new(),
             short_name: String::new(),
+            building_id: None,
             ordinal: 0,
             y: 0.0,
             meshes: 0..0,

@@ -171,6 +171,8 @@ struct Navigation: Equatable {
     var optionsOpen = false
     /// Heading-up camera on the traveller; false while the whole route is shown or the user moved the map.
     var following = true
+    /// True while the user manually inspects another floor during active nav (`ManualPeek`), locking the viewed floor until Recenter/Locate.
+    var manualPeek = false
     /// The followed camera turns with the walking direction; the Compass keeps following but holds north up.
     var headingUp = true
 
@@ -548,7 +550,13 @@ final class StationController: SensorCollectorDelegate {
         returnToMySpots = false
         if let home { pin(at: ["poi_id": home.poiId]) }
         syncMarkers()
+        if let pending = pendingAnchorUrl {
+            pendingAnchorUrl = nil
+            _ = scanAnchor(pending)
+        }
     }
+
+    private var pendingAnchorUrl: String?
 
     func setLang(_ lang: Lang) {
         state.lang = lang
@@ -1529,7 +1537,7 @@ final class StationController: SensorCollectorDelegate {
         case .designated(let point):
             phaseMarkers = [MapMarker(id: StationController.markerDesignated, kind: .designatedPoint, levelId: point.levelId, eastM: point.x, northM: point.y)]
         case .preview(let preview):
-            if !threeD, let leg = preview.leg, preview.floors.indices.contains(leg) {
+            if let leg = preview.leg, preview.floors.indices.contains(leg) {
                 let floor = preview.floors[leg]
                 let name = { (i: Int) in preview.floors.indices.contains(i) ? preview.floors[i].shortName : nil }
                 if let a = floor.nextAnchor {
@@ -2026,6 +2034,64 @@ final class StationController: SensorCollectorDelegate {
         toast(Str.positionUpdatedToast)
     }
 
+    /// Resolves a scanned anchor URL (`https://`, `knznav://`, `stanavi://`) or bare typed sign code
+    /// (`A3`, `EV-2`, `B1-N4`) through `position.scan_anchor`, locking floor & position and routing to
+    /// `to` if the URL specifies a destination POI in the loaded station.
+    @discardableResult
+    func scanAnchor(_ payload: String) -> Bool {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let ts = timestamp()
+        guard let raw = try? mirrored("position.scan_anchor", ["payload": trimmed, "timestamp_ms": ts]),
+              let result = try? KnzJSON.decode(PositionResult.self, raw),
+              let est = result.estimate else { return false }
+        if state.tripRecordingEnabled {
+            tripRecorder?.recordPin(levelId: est.levelId ?? result.anchor?.levelId ?? "", timestamp: ts)
+        }
+        pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
+        var s = state
+        s.fixSheetOpen = false
+        s.noPositionDialogOpen = false
+        if var navigation = s.phase.navigation {
+            navigation.manualPeek = false
+            s.phase = .navigating(navigation)
+        }
+        state = s
+        followedLevel = nil
+        applyPositionResult(result, forcePublish: true)
+        if state.phase.navigation == nil {
+            if let level = est.levelId, !level.isBlank {
+                mapCall("map.set_floor", ["level_id": level])
+            }
+            if est.xyz.count >= 2 {
+                mapCall("map.fly_to", ["east": est.xyz[0], "north": est.xyz[1], "span_m": 60.0])
+            }
+        }
+        if let preview = state.phase.preview, preview.needsOrigin {
+            replanPreview(preview)
+        }
+        syncSensorsForNavigation()
+        toast(Str.positionUpdatedToast)
+        let toPoiId = (result.to ?? result.anchor?.to)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let toPoiId, !toPoiId.isEmpty,
+           let dest = state.pois.first(where: { $0.poiId == toPoiId }) {
+            directions(to: dest)
+        }
+        return true
+    }
+
+    /// Deep-link entry point for incoming `https://` Universal Links and `knznav://`/`stanavi://` URIs.
+    @discardableResult
+    func handleIncomingAnchorUrl(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if state.station == nil {
+            pendingAnchorUrl = trimmed
+            return false
+        }
+        return scanAnchor(trimmed)
+    }
+
     func confirmZone(paid: Bool) {
         let ts = timestamp()
         guard let raw = try? mirrored("position.confirm_zone", ["paid": paid, "timestamp_ms": ts]),
@@ -2209,10 +2275,12 @@ final class StationController: SensorCollectorDelegate {
         }
     }
 
-    /// Peeks a floor leg from the compact trip strip during active navigation.
+    /// Peeks a floor leg from the compact trip strip during active navigation (enters `ManualPeek`).
     func peekRouteFloor(legIndex: Int, levelId: String) {
-        guard state.phase.navigation != nil else { return }
-        onUserGesture()
+        guard var navigation = state.phase.navigation else { return }
+        navigation.following = false
+        navigation.manualPeek = true
+        state.phase = .navigating(navigation)
         mapCall("map.show_route_floor", ["leg_index": legIndex])
         if !levelId.isBlank {
             mapCall("map.set_floor", ["level_id": levelId])
@@ -2258,7 +2326,10 @@ final class StationController: SensorCollectorDelegate {
     func setFollowing(_ following: Bool) {
         guard var navigation = state.phase.navigation else { return }
         navigation.following = following
-        if following { navigation.headingUp = true }
+        if following {
+            navigation.manualPeek = false
+            navigation.headingUp = true
+        }
         state.phase = .navigating(navigation)
         if following {
             followedLevel = nil
@@ -2347,8 +2418,9 @@ final class StationController: SensorCollectorDelegate {
             destEndpointEast = nil
             destEndpointNorth = nil
         }
-        let levelId = finalHere?.levelId
-            ?? nav.nav?.arrival?.level.levelId
+        let arrivalLevelId = nav.nav?.arrival?.level.levelId.isBlank == false ? nav.nav?.arrival?.level.levelId : nil
+        let levelId = arrivalLevelId
+            ?? finalHere?.levelId
             ?? destStepLevel
             ?? destEndpointLevel
         let east = (finalHere?.xyz.count ?? 0) > 0 ? finalHere?.xyz[0] : ((destPoint?.xyz.count ?? 0) > 0 ? destPoint?.xyz[0] : destEndpointEast)
@@ -2475,7 +2547,7 @@ final class StationController: SensorCollectorDelegate {
     /// Heading-up camera: centre on the traveller with the way ahead pointing up, on the traveller's storey.
     private func follow() {
         let s = state
-        guard let navigation = s.phase.navigation, navigation.following, let guidance = navigation.plan.guidance else { return }
+        guard let navigation = s.phase.navigation, navigation.following, !navigation.manualPeek, let guidance = navigation.plan.guidance else { return }
         let here = liveHere ?? s.here
         let progress = liveProgress ?? navigation.progress
         let walkProgressM = (liveWalk ?? navigation.walk).progressM
@@ -2551,7 +2623,12 @@ final class StationController: SensorCollectorDelegate {
     /// preview's plan, a storey the route is walked on pages to its leg.
     func setFloor(_ floor: Int) {
         onUserGesture()
-        if var preview = state.phase.preview, !threeD, !preview.floors.isEmpty {
+        if var navigation = state.phase.navigation {
+            navigation.following = false
+            navigation.manualPeek = true
+            state.phase = .navigating(navigation)
+        }
+        if var preview = state.phase.preview, !preview.floors.isEmpty {
             if let leg = preview.floors.firstIndex(where: { $0.floorIndex == floor }) {
                 showRouteLeg(leg)
                 return

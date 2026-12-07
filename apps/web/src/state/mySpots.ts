@@ -4,6 +4,8 @@ import type { LocationInput, RustMarkerInput } from '../wasm/types.ts';
 export const MY_SPOTS_STORAGE_KEY = 'kanizu_my_spots_v1';
 export const MAX_SPOTS_PER_STATION = 10;
 export const MAX_SPOT_NAME_LEN = 40;
+export const MARKER_TRANSITION_NEXT_ID = 10;
+export const MARKER_TRANSITION_BACK_ID = 11;
 export const MARKER_SAVED_SPOT_BASE = 100;
 const POINT_MATCH_EPSILON_M = 0.5;
 
@@ -411,6 +413,7 @@ export function buildMapMarkers(params: {
   toMapPin: MapMarkerPinLike | null;
   selectedMapPoint: MapMarkerPinLike | null;
   savedSpots: readonly ResolvedMySpot[];
+  transitionMarkers?: readonly RustMarkerInput[];
 }): RustMarkerInput[] {
   const markers: RustMarkerInput[] = [];
   if (params.mode === 'route' || params.mode === 'nav') {
@@ -431,6 +434,9 @@ export function buildMapMarkers(params: {
         east_m: params.toMapPin.x,
         north_m: params.toMapPin.y,
       });
+    }
+    if (params.transitionMarkers && params.transitionMarkers.length > 0) {
+      markers.push(...params.transitionMarkers);
     }
   } else if (params.mode === 'detail' && params.selectedMapPoint) {
     markers.push({

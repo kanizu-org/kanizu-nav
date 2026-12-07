@@ -473,8 +473,9 @@ struct GuideStep: Decodable, Equatable {
     var levelId: String?
     var assetId: String?
     var stepFree: Bool
+    var landmarkPoiId: String?
 
-    enum CodingKeys: String, CodingKey { case instruction, maneuver, distanceM, durationS, cumulativeM, levelId, assetId, stepFree }
+    enum CodingKeys: String, CodingKey { case instruction, maneuver, distanceM, durationS, cumulativeM, levelId, assetId, stepFree, landmarkPoiId }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -486,6 +487,7 @@ struct GuideStep: Decodable, Equatable {
         levelId = try c.decodeIfPresent(String.self, forKey: .levelId)
         assetId = try c.decodeIfPresent(String.self, forKey: .assetId)
         stepFree = try c.value(.stepFree, or: true)
+        landmarkPoiId = try c.decodeIfPresent(String.self, forKey: .landmarkPoiId)
     }
 }
 
@@ -638,18 +640,43 @@ struct QuickPicksResult: Decodable {
     }
 }
 
+struct AnchorResult: Decodable, Equatable {
+    var anchorId: String?
+    var matched: String
+    var nodeId: Int64?
+    var levelId: String
+    var facingDeg: Double?
+    var to: String?
+
+    enum CodingKeys: String, CodingKey { case anchorId, matched, nodeId, levelId, facingDeg, to }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        anchorId = try c.decodeIfPresent(String.self, forKey: .anchorId)
+        matched = try c.value(.matched, or: "")
+        nodeId = try c.decodeIfPresent(Int64.self, forKey: .nodeId)
+        levelId = try c.value(.levelId, or: "")
+        facingDeg = try c.decodeIfPresent(Double.self, forKey: .facingDeg)
+        to = try c.decodeIfPresent(String.self, forKey: .to)
+    }
+}
+
 struct PositionResult: Decodable {
     var estimate: Estimate?
     var routeProgress: RouteProgress?
     var nav: NavState?
+    var anchor: AnchorResult?
+    var to: String?
 
-    enum CodingKeys: String, CodingKey { case estimate, routeProgress, nav }
+    enum CodingKeys: String, CodingKey { case estimate, routeProgress, nav, anchor, to }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         estimate = try c.decodeIfPresent(Estimate.self, forKey: .estimate)
         routeProgress = try c.decodeIfPresent(RouteProgress.self, forKey: .routeProgress)
         nav = try c.decodeIfPresent(NavState.self, forKey: .nav)
+        anchor = try c.decodeIfPresent(AnchorResult.self, forKey: .anchor)
+        to = try c.decodeIfPresent(String.self, forKey: .to)
     }
 }
 

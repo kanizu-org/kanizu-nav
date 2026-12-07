@@ -2,6 +2,7 @@ package dev.kanizu.nav.ui
 
 import android.provider.Settings
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -45,12 +46,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -77,6 +80,7 @@ import dev.kanizu.nav.state.FloorRailModel
 import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RailFloor
+import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.state.Toast
@@ -88,14 +92,20 @@ import kotlin.math.roundToInt
 
 /** The top of the screen: menu and search field, or menu and the step under way while navigating. */
 @Composable
-fun TopChrome(state: UiState, onMenu: () -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
+fun TopChrome(
+    state: UiState,
+    onMenu: () -> Unit,
+    onSearch: () -> Unit,
+    modifier: Modifier = Modifier,
+    heroForPoi: @Composable (String) -> ImageBitmap? = { null },
+) {
     val lang = state.lang
     Row(modifier, verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(SnSpace.s2)) {
         // The menu stays beside the banner while navigating: the demo walk's pause and resume live in it.
         SnIconButton(SnIcons.menu, Str.menu.get(lang), Modifier.material(CircleShape), onMenu)
         val nav = state.phase as? Phase.Navigating
         if (nav != null) {
-            NavBanner(nav, lang, Modifier.weight(1f))
+            NavBanner(nav, lang, Modifier.weight(1f), heroForPoi = heroForPoi)
         } else {
             SearchField(state.station?.name?.get(lang).orEmpty(), lang, onSearch, Modifier.weight(1f))
         }
@@ -130,10 +140,22 @@ private fun SearchField(stationName: String, lang: Lang, onClick: () -> Unit, mo
  * lookahead cue, and transition stage / stop strip / door hint.
  */
 @Composable
-fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Modifier) {
+fun NavBanner(
+    nav: Phase.Navigating,
+    lang: Lang,
+    modifier: Modifier = Modifier,
+    heroForPoi: @Composable (String) -> ImageBitmap? = { null },
+) {
     val state = nav.nav
     val banner = state?.banner
     val transition = state?.transition
+    val steps = nav.plan.guidance?.steps.orEmpty()
+    val currentStep = state?.stepIndex?.let { steps.getOrNull(it) }
+    val destPoiId = (nav.destination as? RouteEndpoint.Place)?.poi?.poiId
+    val bannerThumbPoiId = banner?.anchors?.firstOrNull { !it.isNullOrBlank() }
+        ?: currentStep?.landmarkPoiId
+        ?: if (nav.arrived || currentStep?.maneuver == "arrive") destPoiId else null
+    val bannerThumbHero = bannerThumbPoiId?.let { heroForPoi(it) }
     val bgColor = when {
         banner != null -> when (banner.tone) {
             "attention" -> SnColor.warn
@@ -218,6 +240,17 @@ fun NavBanner(nav: Phase.Navigating, lang: Lang, modifier: Modifier = Modifier) 
                 if (transition != null) {
                     TransitionCueRow(transition, lang)
                 }
+            }
+            if (bannerThumbHero != null) {
+                Image(
+                    bitmap = bannerThumbHero,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(SnRadius.sm))
+                        .testTag("nav.banner.sidecarThumb"),
+                )
             }
         } else {
             // Brief fallback when a fake session doesn't emit NavState.

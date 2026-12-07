@@ -1055,9 +1055,64 @@ class StationControllerTest {
         val beforeDetails = map.calls.size
         controller.openArrivedDetails()
         assertEquals(Phase.Detail(cafe), controller.state.value.phase)
-        val detailCalls = map.calls.drop(beforeDetails).filter { it.first.startsWith("map.") }
+        val detailCalls = map.calls.drop(beforeDetails).filter { it.first == "map.frame_station" || it.first == "map.set_mode" || it.first == "map.focus_poi" }
         assertTrue(detailCalls.none { it.first == "map.frame_station" })
         assertTrue(detailCalls.none { it.first == "map.set_mode" })
         assertEquals(cafe.poiId, detailCalls.last { it.first == "map.focus_poi" }.second!!["poi_id"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun scan_anchor_and_https_deep_link_update_position_and_route_to_destination() {
+        session.scanAnchorJson = """
+            {
+              "estimate": {"seq": 9, "xyz": [20.0, 5.0, 0.0], "level_id": "level-1f", "floor_short_name": "1F", "tier": "anchor", "accuracy_m": 1.0, "floor_locked": true},
+              "anchor": {"anchor_id": "A3", "matched": "sign_code", "node_id": 1, "level_id": "level-1f", "to": "${cafe.poiId}"},
+              "to": "${cafe.poiId}"
+            }
+        """.trimIndent()
+        val ok = controller.handleIncomingAnchorUrl("https://nav.example.invalid/anchor?code=A3&to=${cafe.poiId}")
+        assertTrue(ok)
+        assertEquals("level-1f", controller.state.value.here?.levelId)
+        val preview = controller.state.value.phase as? Phase.Preview
+        assertNotNull("https anchor URL with `to` should open route preview", preview)
+        assertEquals(RouteEndpoint.Place(cafe), preview!!.destination)
+    }
+
+    @Test
+    fun transition_bubbles_render_in_3d_when_inspecting_a_route_floor() {
+        map.responses["map.route_floors"] = ROUTE_FLOORS_JSON
+        controller.directions(cafe)
+        controller.setMapMode(threeD = true)
+        assertNull("3D overview starts on full trip", (controller.state.value.phase as Phase.Preview).leg)
+        // Picking a route storey on the floor rail in 3D pages to that leg and surfaces TransitionNext!
+        controller.setFloor(1)
+        val preview = controller.state.value.phase as Phase.Preview
+        assertEquals(0, preview.leg)
+        val bubble = sentMarkers().single()
+        assertEquals("transition_next", bubble["class"]!!.jsonPrimitive.content)
+        assertEquals("B1F", controller.state.value.markers.single().floorName)
+    }
+
+    @Test
+    fun manual_peek_locks_viewed_floor_during_active_nav_until_recenter() {
+        controller.directions(cafe)
+        controller.startNav()
+        assertTrue((controller.state.value.phase as Phase.Navigating).following)
+        assertFalse((controller.state.value.phase as Phase.Navigating).manualPeek)
+
+        // Tapping another floor enters ManualPeek and locks floor against subsequent position updates.
+        controller.setFloor(0)
+        var nav = controller.state.value.phase as Phase.Navigating
+        assertFalse(nav.following)
+        assertTrue(nav.manualPeek)
+        val setFloorsBeforeTick = map.count("map.set_floor")
+        controller.tick(0.25)
+        assertEquals("ManualPeek must prevent follow() from snapping floor back", setFloorsBeforeTick, map.count("map.set_floor"))
+
+        // Recenter / Locate releases ManualPeek and snaps back to the live floor.
+        controller.locate()
+        nav = controller.state.value.phase as Phase.Navigating
+        assertTrue(nav.following)
+        assertFalse(nav.manualPeek)
     }
 }

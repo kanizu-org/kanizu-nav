@@ -178,6 +178,9 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             let pressure_hpa = opt_f64(&obj, "pressure_hpa")?.map(|v| v as f32);
             let (anchor, estimate) = engine.scan_anchor(mask, scan_payload, timestamp_ms, pressure_hpa)?;
             let mut out = estimate_json(nav, &mut guidance, Some(estimate), prev_seq);
+            if let Some(to) = &anchor.to {
+                out["to"] = json!(to);
+            }
             out["anchor"] = to_value(&anchor);
             out
         }
@@ -354,6 +357,17 @@ mod tests {
         assert_eq!(scanned["anchor"]["matched"], "node");
         assert_eq!(scanned["estimate"]["tier"], "anchor");
         assert_eq!(scanned["estimate"]["baro"]["filtered_hpa"], 1_004.0);
+
+        let scanned = call(
+            &mut session,
+            "position.scan_anchor",
+            json!({ "payload": format!("https://nav.example.invalid/anchor?node={node_id}&h=120&to=poi-cafe"), "timestamp_ms": 4_500 }),
+        );
+        assert_eq!(scanned["anchor"]["matched"], "node");
+        assert_eq!(scanned["anchor"]["facing_deg"], 120.0);
+        assert_eq!(scanned["anchor"]["to"], "poi-cafe");
+        assert_eq!(scanned["to"], "poi-cafe");
+        assert_eq!(scanned["estimate"]["heading_deg"], 120.0);
 
         let error = session.call("position.scan_anchor", json!({ "payload": "QR-nowhere", "timestamp_ms": 5_000 }).to_string().as_bytes()).unwrap_err();
         assert_eq!(error.code, "unknown_anchor");

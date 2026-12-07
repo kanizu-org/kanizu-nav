@@ -166,6 +166,10 @@ object Str {
     val fixMyLocation = L10n(ja = "現在地を修正する", en = "Fix my location", zhHant = "修正我的位置", zhHans = "修正我的位置", ko = "내 위치 수정")
     val fixSheetTitle = L10n(ja = "現在地を修正", en = "Fix location", zhHant = "修正位置", zhHans = "修正位置", ko = "위치 수정")
     val fixSheetHint = L10n(ja = "近くの出口・改札・目印をタップしてください", en = "Tap a nearby exit, gate, or landmark", zhHant = "請點選附近的出口、閘門或地標", zhHans = "请点选附近的出口、闸机或地标", ko = "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
+    val signCodeLabel = L10n(ja = "案内表示コード", en = "Sign code", zhHant = "指示牌代碼", zhHans = "指示牌代码", ko = "안내 표지 코드")
+    val signCodePlaceholder = L10n(ja = "案内コードを入力（例: A3, EV-2）", en = "Enter sign code (e.g. A3, EV-2)", zhHant = "輸入指示牌代碼（例：A3, EV-2）", zhHans = "输入指示牌代码（例：A3, EV-2）", ko = "표지 코드 입력 (예: A3, EV-2)")
+    val signCodeSubmit = L10n(ja = "適用", en = "Apply", zhHant = "套用", zhHans = "应用", ko = "적용")
+    val signCodeNotFound = L10n(ja = "この案内コードは見つかりませんでした", en = "Sign code not found in this station", zhHant = "在此車站找不到此指示牌代碼", zhHans = "在此车站找不到此指示牌代码", ko = "이 역에서 해당 표지 코드를 찾을 수 없습니다")
     val paidZone = L10n(ja = "改札内", en = "Inside gates", zhHant = "付費區", zhHans = "付费区", ko = "개찰구 안")
     val freeZone = L10n(ja = "改札外", en = "Outside gates", zhHant = "非付費區", zhHans = "非付费区", ko = "개찰구 밖")
     val liveSensors = L10n(ja = "ライブセンサー", en = "Live sensors", zhHant = "即時感測器", zhHans = "实时传感器", ko = "실시간 센서")
@@ -429,6 +433,10 @@ object Str {
         "fixMyLocation" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "fixSheetTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "fixSheetHint" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "signCodeLabel" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "signCodePlaceholder" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "signCodeSubmit" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "signCodeNotFound" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "paidZone" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "freeZone" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "liveSensors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
