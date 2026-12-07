@@ -509,6 +509,7 @@ class Scenario {
   url(params = {}) {
     const u = new URL(this.baseUrl + '/');
     u.searchParams.set('lang', this.opts.lang);
+    u.searchParams.set('skipOnboarding', '1');
     if (this.opts.bundle !== 'synthetic') u.searchParams.set('bundle', this.opts.bundle);
     for (const [k, v] of Object.entries(params)) u.searchParams.set(k, v);
     return u.toString();
@@ -518,6 +519,14 @@ class Scenario {
     this.context = await this.browser.newContext({ ...this.contextOptions, ...contextOverrides });
     this.context.setDefaultTimeout(this.opts.timeout);
     await this.context.addInitScript(PROBE);
+    await this.context.addInitScript(() => {
+      try {
+        localStorage.setItem('kanizu_terms_accepted_v1', 'true');
+        localStorage.setItem('kanizu_tutorial_seen_v1', 'true');
+      } catch {
+        /* storage may be unavailable on non-origin documents */
+      }
+    });
     if (this.routes) await this.routes(this.context);
     else if (this.opts.bundle === 'synthetic') {
       // Hermetic synthetic runs: never auto-preload local-data/ bundles, and no 404 on targets without the endpoint.

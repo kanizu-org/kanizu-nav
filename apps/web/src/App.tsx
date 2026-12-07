@@ -18,6 +18,7 @@ import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
 import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
+import { isDevBuild } from './data/aboutContent.ts';
 import { useT } from './i18n/index.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
 import { knzRuntime } from './wasm/runtime.ts';
@@ -141,12 +142,13 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       const s = useApp.getState();
       if (e.key === 'Escape') {
-        if (s.menuOpen || isEditable(e.target)) return;
+        if (s.menuOpen || !s.termsAccepted || s.tutorialOpen || isEditable(e.target)) return;
         if (s.opsOpen) return s.setOpsOpen(false);
         if (s.mode === 'home' && !s.mapPick) return;
         s.back();
         return;
       }
+      if (!isDevBuild() || !s.termsAccepted || s.tutorialOpen) return;
       if (e.metaKey || e.ctrlKey || e.altKey || isEditable(e.target)) return;
       if (e.defaultPrevented || e.repeat) return;
       if (e.key === ' ' && s.mode === 'nav') {
@@ -261,7 +263,7 @@ export function App() {
         )}
         <MenuDrawer />
         <OnboardingModals />
-        <DropOverlay />
+        {isDevBuild() && <DropOverlay />}
         <Toaster
           position="top-center"
           offset={{ top: 'calc(env(safe-area-inset-top, 0px) + 16px)' }}

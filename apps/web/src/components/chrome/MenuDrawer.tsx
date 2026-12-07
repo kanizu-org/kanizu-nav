@@ -63,9 +63,17 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
     };
   }, [open, menuConfig.showDeveloper, setDemoBundles]);
 
+  const handleDrawerOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setActiveLegalDoc(null);
+      setLicencesOpen(false);
+      setQ8Open(false);
+    }
+    setMenuOpen(nextOpen);
+  };
+
   return (
-    <>
-      <Drawer open={open} onOpenChange={setMenuOpen} title={t('menu')} closeLabel={t('close')}>
+    <Drawer open={open} onOpenChange={handleDrawerOpenChange} title={t('menu')} closeLabel={t('close')}>
         <div className="grid gap-6 px-4 pt-3">
           <section>
             <h3 className="sn-sec__title">{t('language')}</h3>
@@ -348,18 +356,17 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
             </section>
           )}
         </div>
-      </Drawer>
 
-      {activeLegalDoc && (
-        <LegalDocumentModal
-          doc={getLegalDocument(activeLegalDoc, lang)}
-          onClose={() => setActiveLegalDoc(null)}
-        />
-      )}
-      {licencesOpen && <LicencesModal onClose={() => setLicencesOpen(false)} />}
-      {q8Open && menuConfig.showDeveloper && (
-        <Q8InspectorModal lang={lang} keys={unreviewedKeys} onClose={() => setQ8Open(false)} />
-      )}
-    </>
+        {activeLegalDoc && (
+          <LegalDocumentModal
+            doc={getLegalDocument(activeLegalDoc, lang)}
+            onClose={() => setActiveLegalDoc(null)}
+          />
+        )}
+        {licencesOpen && <LicencesModal onClose={() => setLicencesOpen(false)} />}
+        {q8Open && menuConfig.showDeveloper && (
+          <Q8InspectorModal lang={lang} keys={unreviewedKeys} onClose={() => setQ8Open(false)} />
+        )}
+      </Drawer>
   );
 }

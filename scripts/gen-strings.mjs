@@ -3,13 +3,17 @@
  * Deterministic 5-language UI string table generator for Web, Android, and iOS.
  *
  * Reads:  i18n/strings.json
+ *         i18n/licences.json
  * Writes: apps/web/src/i18n/strings.ts
  *         apps/android/app/src/main/kotlin/dev/kanizu/nav/i18n/Strings.kt
  *         apps/ios/StaNavi/I18n/Strings.swift
+ *         apps/web/src/data/licences.json
+ *         apps/android/app/src/main/resources/licences.json
+ *         apps/ios/StaNavi/Resources/licences.json
  *
  * Usage:
- *   node scripts/gen-strings.mjs          # regenerate all 3 shell string files
- *   node scripts/gen-strings.mjs --check  # validate i18n/strings.json & verify files are in sync
+ *   node scripts/gen-strings.mjs          # regenerate all 3 shell string files & sync licences.json
+ *   node scripts/gen-strings.mjs --check  # validate i18n/strings.json & verify strings + licences are in sync
  */
 
 import fs from 'node:fs';
@@ -24,6 +28,13 @@ const SOURCE_PATH = path.join(REPO_ROOT, 'i18n', 'strings.json');
 const WEB_OUT = path.join(REPO_ROOT, 'apps', 'web', 'src', 'i18n', 'strings.ts');
 const ANDROID_OUT = path.join(REPO_ROOT, 'apps', 'android', 'app', 'src', 'main', 'kotlin', 'dev', 'kanizu', 'nav', 'i18n', 'Strings.kt');
 const IOS_OUT = path.join(REPO_ROOT, 'apps', 'ios', 'StaNavi', 'I18n', 'Strings.swift');
+
+const LICENCES_SOURCE_PATH = path.join(REPO_ROOT, 'i18n', 'licences.json');
+const LICENCES_OUTPUTS = [
+  path.join(REPO_ROOT, 'apps', 'web', 'src', 'data', 'licences.json'),
+  path.join(REPO_ROOT, 'apps', 'android', 'app', 'src', 'main', 'resources', 'licences.json'),
+  path.join(REPO_ROOT, 'apps', 'ios', 'StaNavi', 'Resources', 'licences.json'),
+];
 
 const LANGS = ['ja', 'en', 'zh-Hant', 'zh-Hans', 'ko'];
 const VALID_TARGETS = new Set(['web', 'android', 'ios']);
@@ -592,6 +603,20 @@ function main() {
     process.exit(1);
   }
 
+  if (!fs.existsSync(LICENCES_SOURCE_PATH)) {
+    console.error(`Missing source licences catalog: ${LICENCES_SOURCE_PATH}`);
+    process.exit(1);
+  }
+
+  let licencesSourceBuf;
+  try {
+    licencesSourceBuf = fs.readFileSync(LICENCES_SOURCE_PATH);
+    JSON.parse(licencesSourceBuf.toString('utf8'));
+  } catch (err) {
+    console.error(`Failed to parse ${LICENCES_SOURCE_PATH}: ${err.message}`);
+    process.exit(1);
+  }
+
   const outputs = [
     [WEB_OUT, generateWeb(data)],
     [ANDROID_OUT, generateAndroid(data)],
@@ -613,11 +638,24 @@ function main() {
         stale = true;
       }
     }
+    for (const outPath of LICENCES_OUTPUTS) {
+      const rel = path.relative(REPO_ROOT, outPath);
+      if (!fs.existsSync(outPath)) {
+        console.error(`Missing synced licences file: ${rel}`);
+        stale = true;
+        continue;
+      }
+      const actualBuf = fs.readFileSync(outPath);
+      if (!actualBuf.equals(licencesSourceBuf)) {
+        console.error(`Out-of-sync licences file: ${rel} (run: node scripts/gen-strings.mjs)`);
+        stale = true;
+      }
+    }
     if (stale) {
       process.exit(1);
     }
     console.log(
-      `OK: i18n/strings.json validated (${Object.keys(data.strings).length} strings, ${Object.keys(data.categories).length} categories, 5 languages) and all 3 shell outputs are in sync.`,
+      `OK: i18n/strings.json validated (${Object.keys(data.strings).length} strings, ${Object.keys(data.categories).length} categories, 5 languages) and all 3 shell string & licences outputs are in sync.`,
     );
     return;
   }
@@ -626,6 +664,11 @@ function main() {
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, content, 'utf8');
     console.log(`Generated ${path.relative(REPO_ROOT, outPath)}`);
+  }
+  for (const outPath of LICENCES_OUTPUTS) {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, licencesSourceBuf);
+    console.log(`Synced ${path.relative(REPO_ROOT, outPath)}`);
   }
 }
 

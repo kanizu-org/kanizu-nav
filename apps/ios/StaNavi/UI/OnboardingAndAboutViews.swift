@@ -82,6 +82,7 @@ struct TermsConsentView: View {
             .padding(SnSpace.s4)
             .accessibilityIdentifier("onboarding.consent")
         }
+        .accessibilityAddTraits(.isModal)
         .sheet(item: $inspectedDoc) { kind in
             NavigationStack {
                 LegalDocumentView(
@@ -182,6 +183,7 @@ struct OnboardingTutorialView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(SnColor.paper.ignoresSafeArea())
         .accessibilityIdentifier("onboarding.tutorial")
+        .accessibilityAddTraits(.isModal)
     }
 }
 

@@ -1,3 +1,4 @@
+import { Dialog } from '@base-ui/react/dialog';
 import { ChevronRight, CornerUpRight, Layers, MapPin, Route, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -37,39 +38,33 @@ export function LegalDocumentModal({
 }) {
   const { t, lang } = useT();
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   return (
-    <div className="sn-modal-backdrop" role="dialog" aria-modal="true" aria-label={doc.title}>
-      <div className="sn-modal-card sn-modal-card--doc" lang={lang}>
-        <div className="sn-modal-head">
-          <h2 className="sn-h1 flex-1 m-0">{doc.title}</h2>
-          <button
-            type="button"
-            className="sn-icon-btn sn-icon-btn--soft sn-icon-btn--sm"
-            aria-label={t('close')}
-            onClick={onClose}
-          >
-            <X size={18} strokeWidth={2.4} aria-hidden />
-          </button>
-        </div>
-        <div className="sn-modal-body">
-          <div className="mb-3">
-            <Pill tone="neutral">{doc.badge}</Pill>
-          </div>
-          <p className="sn-doc-text m-0">{doc.body}</p>
-        </div>
-      </div>
-    </div>
+    <Dialog.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop forceRender className="sn-modal-backdrop" />
+        <Dialog.Viewport className="sn-modal-viewport">
+          <Dialog.Popup className="sn-modal-card sn-modal-card--doc" lang={lang}>
+            <div className="sn-modal-head">
+              <Dialog.Title className="sn-h1 flex-1 m-0">{doc.title}</Dialog.Title>
+              <Dialog.Close className="sn-icon-btn sn-icon-btn--soft sn-icon-btn--sm" aria-label={t('close')}>
+                <X size={18} strokeWidth={2.4} aria-hidden />
+              </Dialog.Close>
+            </div>
+            <div className="sn-modal-body">
+              <div className="mb-3">
+                <Pill tone="neutral">{doc.badge}</Pill>
+              </div>
+              <p className="sn-doc-text m-0">{doc.body}</p>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Viewport>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -78,47 +73,41 @@ export function LicencesModal({ onClose }: { onClose: () => void }) {
   const { t, lang } = useT();
   const entries = useMemo(() => getLicenceEntries(), []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   return (
-    <div className="sn-modal-backdrop" role="dialog" aria-modal="true" aria-label={t('openSourceLicences')}>
-      <div className="sn-modal-card sn-modal-card--doc" lang={lang}>
-        <div className="sn-modal-head">
-          <h2 className="sn-h1 flex-1 m-0">{t('openSourceLicences')}</h2>
-          <button
-            type="button"
-            className="sn-icon-btn sn-icon-btn--soft sn-icon-btn--sm"
-            aria-label={t('close')}
-            onClick={onClose}
-          >
-            <X size={18} strokeWidth={2.4} aria-hidden />
-          </button>
-        </div>
-        <div className="sn-modal-body">
-          <p className="sn-sub m-0 mb-3">{t('licencesIntro')}</p>
-          <div className="sn-licence-list">
-            {entries.map((entry) => (
-              <div key={entry.name} className="sn-licence-item">
-                <div className="flex items-center gap-2">
-                  <span className="sn-row__title flex-1">{entry.name}</span>
-                  <Pill tone="neutral">{entry.license}</Pill>
-                </div>
-                {entry.notice && <p className="sn-sub m-0 mt-1">{entry.notice}</p>}
+    <Dialog.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop forceRender className="sn-modal-backdrop" />
+        <Dialog.Viewport className="sn-modal-viewport">
+          <Dialog.Popup className="sn-modal-card sn-modal-card--doc" lang={lang}>
+            <div className="sn-modal-head">
+              <Dialog.Title className="sn-h1 flex-1 m-0">{t('openSourceLicences')}</Dialog.Title>
+              <Dialog.Close className="sn-icon-btn sn-icon-btn--soft sn-icon-btn--sm" aria-label={t('close')}>
+                <X size={18} strokeWidth={2.4} aria-hidden />
+              </Dialog.Close>
+            </div>
+            <div className="sn-modal-body">
+              <p className="sn-sub m-0 mb-3">{t('licencesIntro')}</p>
+              <div className="sn-licence-list">
+                {entries.map((entry) => (
+                  <div key={entry.name} className="sn-licence-item">
+                    <div className="flex items-center gap-2">
+                      <span className="sn-row__title flex-1">{entry.name}</span>
+                      <Pill tone="neutral">{entry.license}</Pill>
+                    </div>
+                    {entry.notice && <p className="sn-sub m-0 mt-1">{entry.notice}</p>}
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    </div>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Viewport>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -134,45 +123,39 @@ export function Q8InspectorModal({
 }) {
   const { t } = useT();
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   return (
-    <div className="sn-modal-backdrop" role="dialog" aria-modal="true" aria-label={t('q8UnreviewedInspector')}>
-      <div className="sn-modal-card sn-modal-card--doc" lang={lang}>
-        <div className="sn-modal-head">
-          <h2 className="sn-h1 flex-1 m-0">{t('q8UnreviewedInspector')}</h2>
-          <button
-            type="button"
-            className="sn-icon-btn sn-icon-btn--soft sn-icon-btn--sm"
-            aria-label={t('close')}
-            onClick={onClose}
-          >
-            <X size={18} strokeWidth={2.4} aria-hidden />
-          </button>
-        </div>
-        <div className="sn-modal-body">
-          <p className="sn-sub m-0 mb-3">
-            {keys.length === 0 ? t('q8AllReviewed') : formatStr('q8UnreviewedCount', lang, { count: keys.length })}
-          </p>
-          {keys.length > 0 && (
-            <ul className="sn-q8-list">
-              {keys.map((k) => (
-                <li key={k}>{k}</li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </div>
-    </div>
+    <Dialog.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop forceRender className="sn-modal-backdrop" />
+        <Dialog.Viewport className="sn-modal-viewport">
+          <Dialog.Popup className="sn-modal-card sn-modal-card--doc" lang={lang}>
+            <div className="sn-modal-head">
+              <Dialog.Title className="sn-h1 flex-1 m-0">{t('q8UnreviewedInspector')}</Dialog.Title>
+              <Dialog.Close className="sn-icon-btn sn-icon-btn--soft sn-icon-btn--sm" aria-label={t('close')}>
+                <X size={18} strokeWidth={2.4} aria-hidden />
+              </Dialog.Close>
+            </div>
+            <div className="sn-modal-body">
+              <p className="sn-sub m-0 mb-3">
+                {keys.length === 0 ? t('q8AllReviewed') : formatStr('q8UnreviewedCount', lang, { count: keys.length })}
+              </p>
+              {keys.length > 0 && (
+                <ul className="sn-q8-list">
+                  {keys.map((k) => (
+                    <li key={k}>{k}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </Dialog.Popup>
+        </Dialog.Viewport>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -182,49 +165,52 @@ function TermsConsentModal({ onAgree }: { onAgree: () => void }) {
   const [inspectedDoc, setInspectedDoc] = useState<LegalDocumentKind | null>(null);
 
   return (
-    <>
-      <div
-        className="sn-modal-backdrop"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t('consentTitle')}
-        data-testid="onboarding-consent"
-      >
-        <div className="sn-modal-card" lang={lang}>
-          <div className="sn-modal-consent">
-            <span className="sn-modal-eyebrow">{t('appName')}</span>
-            <h2 className="sn-h1 m-0">{t('consentTitle')}</h2>
-            <p className="sn-sub m-0">{t('consentBody')}</p>
-          </div>
+    <Dialog.Root
+      open
+      disablePointerDismissal
+      onOpenChange={(nextOpen, details) => {
+        if (!nextOpen) details.cancel();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop forceRender className="sn-modal-backdrop" />
+        <Dialog.Viewport className="sn-modal-viewport">
+          <Dialog.Popup className="sn-modal-card" lang={lang} data-testid="onboarding-consent">
+            <div className="sn-modal-consent">
+              <span className="sn-modal-eyebrow">{t('appName')}</span>
+              <Dialog.Title className="sn-h1 m-0">{t('consentTitle')}</Dialog.Title>
+              <p className="sn-sub m-0">{t('consentBody')}</p>
+            </div>
 
-          <div className="sn-about-list mt-4">
-            <button
-              type="button"
-              className="sn-row sn-about-row"
-              data-testid="consent-terms"
-              onClick={() => setInspectedDoc('terms')}
-            >
-              <span className="sn-row__title flex-1">{t('termsOfUse')}</span>
-              <ChevronRight size={17} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="sn-row sn-about-row"
-              data-testid="consent-privacy"
-              onClick={() => setInspectedDoc('privacy')}
-            >
-              <span className="sn-row__title flex-1">{t('privacyPolicy')}</span>
-              <ChevronRight size={17} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
-            </button>
-          </div>
+            <div className="sn-about-list mt-4">
+              <button
+                type="button"
+                className="sn-row sn-about-row"
+                data-testid="consent-terms"
+                onClick={() => setInspectedDoc('terms')}
+              >
+                <span className="sn-row__title flex-1">{t('termsOfUse')}</span>
+                <ChevronRight size={17} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="sn-row sn-about-row"
+                data-testid="consent-privacy"
+                onClick={() => setInspectedDoc('privacy')}
+              >
+                <span className="sn-row__title flex-1">{t('privacyPolicy')}</span>
+                <ChevronRight size={17} strokeWidth={2.2} color="var(--sn-color-ink-3)" aria-hidden />
+              </button>
+            </div>
 
-          <div className="mt-5">
-            <Button variant="primary" block data-testid="consent-agree" onClick={onAgree}>
-              {t('agreeAndContinue')}
-            </Button>
-          </div>
-        </div>
-      </div>
+            <div className="mt-5">
+              <Button variant="primary" block data-testid="consent-agree" onClick={onAgree}>
+                {t('agreeAndContinue')}
+              </Button>
+            </div>
+          </Dialog.Popup>
+        </Dialog.Viewport>
+      </Dialog.Portal>
 
       {inspectedDoc && (
         <LegalDocumentModal
@@ -232,7 +218,7 @@ function TermsConsentModal({ onAgree }: { onAgree: () => void }) {
           onClose={() => setInspectedDoc(null)}
         />
       )}
-    </>
+    </Dialog.Root>
   );
 }
 
@@ -251,89 +237,87 @@ function OnboardingTutorialModal({ onComplete }: { onComplete: () => void }) {
         setPage((p) => Math.min(cards.length - 1, p + 1));
       } else if (e.key === 'ArrowLeft') {
         setPage((p) => Math.max(0, p - 1));
-      } else if (e.key === 'Escape') {
-        onComplete();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cards.length, onComplete]);
+  }, [cards.length]);
 
   return (
-    <div
-      className="sn-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t('tutorialTitle')}
-      data-testid="onboarding-tutorial"
+    <Dialog.Root
+      open
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen) onComplete();
+      }}
     >
-      <div
-        className="sn-modal-card sn-modal-card--tutorial"
-        lang={lang}
-        onTouchStart={(e) => {
-          touchStartX.current = e.touches[0]?.clientX ?? null;
-        }}
-        onTouchEnd={(e) => {
-          const start = touchStartX.current;
-          touchStartX.current = null;
-          const end = e.changedTouches[0]?.clientX;
-          if (start == null || end == null) return;
-          const delta = end - start;
-          if (delta < -40) setPage((p) => Math.min(cards.length - 1, p + 1));
-          else if (delta > 40) setPage((p) => Math.max(0, p - 1));
-        }}
-      >
-        <div className="sn-modal-head">
-          <h2 className="sn-h1 flex-1 m-0">{t('tutorialTitle')}</h2>
-          <button
-            type="button"
-            className="sn-link"
-            data-testid="tutorial-skip"
-            onClick={onComplete}
+      <Dialog.Portal>
+        <Dialog.Backdrop forceRender className="sn-modal-backdrop" />
+        <Dialog.Viewport className="sn-modal-viewport">
+          <Dialog.Popup
+            className="sn-modal-card sn-modal-card--tutorial"
+            lang={lang}
+            data-testid="onboarding-tutorial"
+            onTouchStart={(e) => {
+              touchStartX.current = e.touches[0]?.clientX ?? null;
+            }}
+            onTouchEnd={(e) => {
+              const start = touchStartX.current;
+              touchStartX.current = null;
+              const end = e.changedTouches[0]?.clientX;
+              if (start == null || end == null) return;
+              const delta = end - start;
+              if (delta < -40) setPage((p) => Math.min(cards.length - 1, p + 1));
+              else if (delta > 40) setPage((p) => Math.max(0, p - 1));
+            }}
           >
-            {t('tutorialSkip')}
-          </button>
-        </div>
-
-        <div className="sn-tutorial-card" key={card.index}>
-          <div className="sn-tutorial-illus">
-            <div className="sn-tutorial-badge">
-              <TutorialIllustration icon={card.icon} />
+            <div className="sn-modal-head">
+              <Dialog.Title className="sn-h1 flex-1 m-0">{t('tutorialTitle')}</Dialog.Title>
+              <Dialog.Close className="sn-link" data-testid="tutorial-skip">
+                {t('tutorialSkip')}
+              </Dialog.Close>
             </div>
-            <Pill tone="neutral">{card.placeholderCaption}</Pill>
-          </div>
-          <h3 className="sn-tutorial-card__title m-0">{card.title}</h3>
-          <p className="sn-sub m-0">{card.body}</p>
-        </div>
 
-        <div className="sn-tutorial-dots" role="tablist" aria-label={t('tutorialTitle')}>
-          {cards.map((c) => (
-            <button
-              key={c.index}
-              type="button"
-              role="tab"
-              aria-selected={c.index === page}
-              aria-label={`${c.index + 1} / ${cards.length}`}
-              className="sn-tutorial-dot"
-              data-active={c.index === page || undefined}
-              onClick={() => setPage(c.index)}
-            />
-          ))}
-        </div>
+            <div className="sn-tutorial-card" key={card.index}>
+              <div className="sn-tutorial-illus">
+                <div className="sn-tutorial-badge">
+                  <TutorialIllustration icon={card.icon} />
+                </div>
+                <Pill tone="neutral">{card.placeholderCaption}</Pill>
+              </div>
+              <h3 className="sn-tutorial-card__title m-0">{card.title}</h3>
+              <p className="sn-sub m-0">{card.body}</p>
+            </div>
 
-        <Button
-          variant="primary"
-          block
-          data-testid="tutorial-primary"
-          onClick={() => {
-            if (isLast) onComplete();
-            else setPage((p) => Math.min(cards.length - 1, p + 1));
-          }}
-        >
-          {isLast ? t('tutorialGetStarted') : t('next')}
-        </Button>
-      </div>
-    </div>
+            <div className="sn-tutorial-dots" role="tablist" aria-label={t('tutorialTitle')}>
+              {cards.map((c) => (
+                <button
+                  key={c.index}
+                  type="button"
+                  role="tab"
+                  aria-selected={c.index === page}
+                  aria-label={`${c.index + 1} / ${cards.length}`}
+                  className="sn-tutorial-dot"
+                  data-active={c.index === page || undefined}
+                  onClick={() => setPage(c.index)}
+                />
+              ))}
+            </div>
+
+            <Button
+              variant="primary"
+              block
+              data-testid="tutorial-primary"
+              onClick={() => {
+                if (isLast) onComplete();
+                else setPage((p) => Math.min(cards.length - 1, p + 1));
+              }}
+            >
+              {isLast ? t('tutorialGetStarted') : t('next')}
+            </Button>
+          </Dialog.Popup>
+        </Dialog.Viewport>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 

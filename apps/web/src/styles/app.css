@@ -3092,13 +3092,20 @@ button.sn-step:active { background: var(--sn-color-fill); }
   position: fixed;
   inset: 0;
   z-index: calc(var(--sn-z-modal) + 10);
+  background: var(--sn-color-scrim);
+}
+.sn-modal-viewport {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--sn-z-modal) + 10);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
-  background: var(--sn-color-scrim);
+  pointer-events: none;
 }
 .sn-modal-card {
+  pointer-events: auto;
   width: min(100%, 440px);
   max-height: calc(100dvh - 32px);
   overflow-y: auto;
@@ -3106,6 +3113,7 @@ button.sn-step:active { background: var(--sn-color-fill); }
   border-radius: var(--sn-radius-lg);
   background: var(--sn-color-paper);
   box-shadow: var(--sn-shadow-float), 0 24px 64px rgb(21 24 28 / 0.22);
+  outline: none;
 }
 .sn-modal-card--doc {
   display: flex;
