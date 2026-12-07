@@ -131,7 +131,7 @@ enum class ButtonKind(val bg: Color, val fg: Color) {
     Danger(SnColor.dangerSoft, SnColor.danger),
 }
 
-/** A filled button. A long title, or a large font scale, takes a second line. */
+/** A filled button. A long title, or a large font scale, takes a second line unless [maxLines] is 1. */
 @Composable
 fun SnButton(
     text: String,
@@ -140,6 +140,7 @@ fun SnButton(
     enabled: Boolean = true,
     small: Boolean = false,
     icon: ImageVector? = null,
+    maxLines: Int = 2,
     onClick: () -> Unit,
 ) {
     val fg = if (enabled) kind.fg else SnColor.ink3
@@ -151,8 +152,8 @@ fun SnButton(
             .defaultMinSize(minHeight = if (small) 36.dp else SnSpace.hit + 4.dp)
             .clip(RoundedCornerShape(SnRadius.md))
             .background(if (enabled) kind.bg else SnColor.fill)
-            .padding(horizontal = if (small) 14.dp else SnSpace.s4, vertical = if (small) 4.dp else 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(SnSpace.s2, Alignment.CenterHorizontally),
+            .padding(horizontal = if (small) 10.dp else SnSpace.s4, vertical = if (small) 4.dp else 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (small) 6.dp else SnSpace.s2, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         icon?.let { SnIcon(it, fg, size = 19.sp) }
@@ -160,7 +161,8 @@ fun SnButton(
             text,
             style = if (small) SnText.caption else SnText.callout.copy(fontWeight = FontWeight.Bold),
             color = fg,
-            maxLines = 2,
+            maxLines = maxLines,
+            softWrap = maxLines > 1,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
             modifier = Modifier.weight(1f, fill = false),

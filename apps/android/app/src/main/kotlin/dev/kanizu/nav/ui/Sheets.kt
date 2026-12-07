@@ -751,9 +751,10 @@ fun NavHud(
                 SnButton(
                     (if (following) Str.overview else Str.headingUp).get(lang),
                     if (following) ButtonKind.Soft else ButtonKind.Tinted,
-                    Modifier.weight(1f).fillMaxHeight().testTag("nav.hud.overview"),
+                    Modifier.weight(1.25f).fillMaxHeight().testTag("nav.hud.overview"),
                     small = true,
                     icon = if (following) SnIcons.map else SnIcons.headingUp,
+                    maxLines = 1,
                 ) { onOverview(!following) }
                 SnButton(
                     Str.options.get(lang),
@@ -761,13 +762,15 @@ fun NavHud(
                     Modifier.weight(1f).fillMaxHeight().testTag("nav.hud.options"),
                     small = true,
                     icon = SnIcons.sliders,
+                    maxLines = 1,
                     onClick = onToggleOptions,
                 )
                 SnButton(
                     Str.end.get(lang),
                     ButtonKind.Danger,
-                    Modifier.widthIn(min = 76.dp).fillMaxHeight().testTag("nav.hud.end"),
+                    Modifier.widthIn(min = 68.dp).fillMaxHeight().testTag("nav.hud.end"),
                     small = true,
+                    maxLines = 1,
                     onClick = onEnd,
                 )
             }

@@ -4,6 +4,7 @@
 //! session's lock-free [`NavView`] from the bridge; nothing takes the session
 //! lock, and nothing here allocates per frame.
 
+use knz_core::routing::graph::{ConnectorKind, Graph, NO_ASSET};
 use knz_nav::types::{nav_stage, nav_view_flag};
 use knz_nav::NavView;
 use knz_position::Tier;
@@ -59,6 +60,18 @@ pub(super) fn halo(estimate: Option<&BridgeEstimate>, nav: Option<&NavView>) -> 
     let (estimate, nav) = (estimate?, nav.filter(|n| n.active)?);
     let accuracy_m = if estimate.accuracy_m.is_finite() { estimate.accuracy_m.max(0.0) } else { return None };
     Some(PositionHalo { enu: estimate.xyz, level: estimate.level.or(nav.level), radius_m: accuracy_m, alpha: halo_alpha(accuracy_m, nav.confidence) })
+}
+
+/// True while the trip is actively transitioning through an elevator shaft.
+pub(super) fn is_riding_elevator(nav: Option<&NavView>, graph: &Graph) -> bool {
+    let Some(nav) = nav.filter(|n| n.active) else { return false };
+    if !matches!(nav.stage, nav_stage::BOARD | nav_stage::WAITING | nav_stage::RIDING | nav_stage::WRONG_STOP | nav_stage::ALIGHT) {
+        return false;
+    }
+    if nav.transition_asset == NO_ASSET {
+        return false;
+    }
+    graph.assets().get(nav.transition_asset as usize).is_some_and(|a| a.connector == Some(ConnectorKind::Elevator))
 }
 
 /// What decides the pinned landmarks — step, transition, anchors, stage and
@@ -177,5 +190,24 @@ mod tests {
         assert_eq!(cue(Some(&orienting)), NavCue { active: true, orient: true, exit_axis_deg: Some(90.0) });
         assert_eq!(cue(Some(&nav())), NavCue { active: true, orient: false, exit_axis_deg: None });
         assert_eq!(cue(None), NavCue::default());
+    }
+
+    #[test]
+    fn is_riding_elevator_distinguishes_elevator_transitions_from_stairs_and_walking() {
+        let pkg = knz_core::package::LoadedPackage::from_bytes(
+            knz_core::testkit::demo_station(&knz_core::testkit::DemoOptions::v1_1()).build().into(),
+            &knz_core::package::OpenOptions::default(),
+        )
+        .unwrap();
+        let graph = pkg.graph();
+        let elev = graph.resolve_asset("ev-a").expect("elevator asset");
+        let stairs = graph.resolve_asset("stairs-north").expect("stairs asset");
+
+        assert!(is_riding_elevator(Some(&NavView { stage: nav_stage::RIDING, transition_asset: elev, ..nav() }), graph));
+        assert!(is_riding_elevator(Some(&NavView { stage: nav_stage::BOARD, transition_asset: elev, ..nav() }), graph));
+        assert!(!is_riding_elevator(Some(&NavView { stage: nav_stage::CRUISE, transition_asset: elev, ..nav() }), graph));
+        assert!(!is_riding_elevator(Some(&NavView { stage: nav_stage::RIDING, transition_asset: stairs, ..nav() }), graph));
+        assert!(!is_riding_elevator(Some(&NavView { stage: nav_stage::RIDING, transition_asset: NO_ASSET, ..nav() }), graph));
+        assert!(!is_riding_elevator(None, graph));
     }
 }

@@ -374,7 +374,7 @@ export function NavHeader() {
             <Button
               size="sm"
               variant={followingHeadingUp ? 'soft' : 'tinted'}
-              className="flex-1"
+              className="flex-1 whitespace-nowrap"
               onClick={() => setNavOverview(followingHeadingUp)}
             >
               {followingHeadingUp ? (
@@ -392,14 +392,14 @@ export function NavHeader() {
             <Button
               size="sm"
               variant={navOptionsOpen ? 'tinted' : 'soft'}
-              className="flex-1"
+              className="flex-1 whitespace-nowrap"
               aria-expanded={navOptionsOpen}
               onClick={() => setNavOptionsOpen(!navOptionsOpen)}
             >
               <SlidersHorizontal size={15} strokeWidth={2.2} aria-hidden />
               <span>{t('navOptions')}</span>
             </Button>
-            <Button size="sm" variant="danger" className="min-w-[74px]" onClick={endNav}>
+            <Button size="sm" variant="danger" className="min-w-[74px] whitespace-nowrap" onClick={endNav}>
               <span>{t('end')}</span>
             </Button>
           </>
