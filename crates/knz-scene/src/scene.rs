@@ -13,12 +13,15 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use knz_core::guidance::GuidedRoute;
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::poi::PoiIdx;
+use knz_core::package::LoadedPackage;
 
-use crate::assets::SceneAssets;
+use crate::assets::{CirculationSource, SceneAssets};
 use crate::blend::TiltBlend;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
+use crate::connector_views::ConnectorViews;
 use crate::labels::{
     project_labels_where, project_visible_labels_with_hulls, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, ResultSet,
     VisibleLabel, MAX_MARKERS,
@@ -29,6 +32,7 @@ use crate::plan::PlanFrame;
 use crate::props::CatalogId;
 use crate::route::{build_ribbon_where, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
 use crate::theme::{LightRig, Theme};
+use crate::transition::{self, TransitionPlan};
 
 /// Which storeys the 3D view shows around the active one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -582,6 +586,42 @@ impl Scene {
             }
         }
         mask
+    }
+
+    /// True once station circulation 3D meshes are resident (or the package has none).
+    pub fn is_circulation_3d_ready(&self) -> bool {
+        !self.assets.circulation.is_empty() || self.assets.circulation_source == CirculationSource::None
+    }
+
+    /// Indexed cutaway connector views loaded with this scene's assets.
+    pub fn connector_views(&self) -> &ConnectorViews {
+        &self.assets.connector_views
+    }
+
+    /// Builds a deterministic 3D cutaway [`TransitionPlan`] for `route.transitions[transition_index]`,
+    /// incorporating this scene's loaded [`ConnectorViews`] and live floor 3D readiness.
+    pub fn plan_transition(&self, pkg: &LoadedPackage, route: &GuidedRoute, transition_index: usize) -> Option<TransitionPlan> {
+        transition::plan_transition(pkg, route, transition_index, &self.assets.connector_views, &self.assets, |floor| self.is_floor_3d_ready(floor))
+    }
+
+    /// Builds a [`TransitionPlan`] for every vertical transition on `route`, in route order.
+    pub fn plan_all_transitions(&self, pkg: &LoadedPackage, route: &GuidedRoute) -> Vec<TransitionPlan> {
+        transition::plan_all_transitions(pkg, route, &self.assets.connector_views, &self.assets, |floor| self.is_floor_3d_ready(floor))
+    }
+
+    /// Plans the active or approaching vertical transition on `route` for the
+    /// scene's current `route_progress_m` (clamped to `>= 0`) within `lookahead_m`.
+    pub fn active_transition_plan(&self, pkg: &LoadedPackage, route: &GuidedRoute, lookahead_m: f64) -> Option<TransitionPlan> {
+        let progress = f64::from(self.route_progress_m.max(0.0));
+        self.active_transition_plan_at(pkg, route, progress, lookahead_m)
+    }
+
+    /// Plans the active or approaching vertical transition on `route` at explicit
+    /// walked distance `progress_m` within `lookahead_m`.
+    pub fn active_transition_plan_at(&self, pkg: &LoadedPackage, route: &GuidedRoute, progress_m: f64, lookahead_m: f64) -> Option<TransitionPlan> {
+        transition::active_transition_plan(pkg, route, progress_m, lookahead_m, &self.assets.connector_views, &self.assets, |floor| {
+            self.is_floor_3d_ready(floor)
+        })
     }
 
     /// The colours and light the frame is drawn with.

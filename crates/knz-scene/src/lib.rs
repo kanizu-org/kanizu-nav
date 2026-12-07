@@ -44,6 +44,7 @@ pub mod assets;
 pub mod blend;
 pub mod camera;
 pub mod circulation;
+pub mod connector_views;
 pub mod error;
 pub mod glb;
 pub mod labels;
@@ -59,15 +60,18 @@ pub mod recede;
 pub mod route;
 pub mod scene;
 pub mod theme;
+pub mod transition;
 
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
 pub use assets::{Circulation3dDecoded, Context3dDecoded, Floor3dDecoded, Props3dDecoded, SceneAssets, SceneOptions};
 pub use camera::{Camera, CameraSnapshot, ViewMode, Viewport};
+pub use connector_views::{ConnectorEndpoint, ConnectorStop, ConnectorView, ConnectorViewKind, ConnectorViewSource, ConnectorViews};
 pub use error::SceneError;
 pub use palette::{Palette, PlanPalette};
 pub use pick::PlanPick2d;
 pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanSet, PlanStore};
 pub use scene::{CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition};
 pub use theme::{ColorScheme, Theme};
+pub use transition::{InsetAnchors, InsetCamera, PassThroughRing, PipSpec, TransitionDirection, TransitionFloorReadiness, TransitionKey, TransitionPlan};
