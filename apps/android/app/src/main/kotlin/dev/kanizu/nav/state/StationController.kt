@@ -209,6 +209,10 @@ data class UiState(
     val toast: Toast? = null,
     /** The markers the shell draws over the map, as last handed to `map.set_markers`. */
     val markers: List<MapMarker> = emptyList(),
+    /** What 3D shows around the active storey: the storey alone (the default) or "All floors". */
+    val cutawayMode: CutawayMode = CutawayMode.SingleFloor,
+    /** The spread "All floors" was asked for; the map draws it within [FloorRailModel.explodeMax]. */
+    val explode: Float = FloorRailModel.DEFAULT_EXPLODE,
 ) {
     val canUseCurrentLocation: Boolean get() = here != null || homePoiId != null
 }
@@ -281,7 +285,12 @@ class StationController(
             preferIndoor = state.value.preferIndoor,
             autoWalk = state.value.autoWalk,
             walkSpeed = state.value.walkSpeed,
+            cutawayMode = state.value.cutawayMode,
+            explode = state.value.explode,
         )
+        // A new map opens on a single floor at the default spread: carry the user's choice over.
+        if (state.value.cutawayMode != CutawayMode.SingleFloor) mapCall("map.set_cutaway_mode", buildJsonObject { put("mode", state.value.cutawayMode.wire) })
+        if (state.value.explode != FloorRailModel.DEFAULT_EXPLODE) mapCall("map.set_explode", buildJsonObject { put("factor", state.value.explode) })
         threeD = false
         sentMarkers = emptyList()
         sentResultSet = emptyList()
@@ -1496,6 +1505,20 @@ class StationController(
             }
         }
         syncMarkers()
+    }
+
+    /** Single floor / All floors in 3D (`map.set_cutaway_mode`); the spread request is kept across both. */
+    fun setCutawayMode(mode: CutawayMode) {
+        if (mode == state.value.cutawayMode) return
+        _state.update { it.copy(cutawayMode = mode) }
+        mapCall("map.set_cutaway_mode", buildJsonObject { put("mode", mode.wire) })
+    }
+
+    /** The "All floors" spread the user asked for; the map clamps what it draws to the stack's height. */
+    fun setExplode(factor: Float) {
+        val k = factor.coerceIn(1f, FloorRailModel.EXPLODE_MAX_SHORT)
+        _state.update { it.copy(explode = k) }
+        mapCall("map.set_explode", buildJsonObject { put("factor", k) })
     }
 
     /**

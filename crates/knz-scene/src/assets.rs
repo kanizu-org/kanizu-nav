@@ -67,9 +67,24 @@ pub struct FloorAsset {
     /// Feature metadata of the floor GLB.
     pub features: FeatureTable,
     pub bounds: Aabb,
+    /// [`bounds`](Self::bounds) without the railway context: the storey's own
+    /// slab, what framing a single floor fits. Empty until known.
+    pub slab_bounds: Aabb,
     /// Where the floor GLB's opaque geometry is solid in plan: what hides
     /// the labels of the storeys below while this one is on show.
     pub slab: SlabMask,
+}
+
+impl FloorAsset {
+    /// The storey's own footprint, tracks left out: [`slab_bounds`](Self::slab_bounds)
+    /// once known, else [`bounds`](Self::bounds).
+    pub fn slab_bounds(&self) -> Aabb {
+        if self.slab_bounds.is_empty() {
+            self.bounds
+        } else {
+            self.slab_bounds
+        }
+    }
 }
 
 /// The plan footprint of a floor's opaque triangles. Glass does not hide a label.
@@ -349,6 +364,7 @@ fn plan(pkg: &LoadedPackage) -> (Vec<FloorAsset>, Vec<FloorRef>, Vec<Job<'_>>) {
             context: Vec::new(),
             features: FeatureTable::default(),
             bounds: Aabb::EMPTY,
+            slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
         })
         .collect();
@@ -650,6 +666,10 @@ impl SceneAssets {
                 }
             }
         }
+        // No context is attached in Stage 0: the bounds so far are the storeys' own.
+        for floor in &mut floors {
+            floor.slab_bounds = floor.bounds;
+        }
 
         // Label sources: POIs on storeys that have a mesh, and one tag per storey.
         let mut labels: Vec<LabelSource> = all_pois
@@ -765,8 +785,10 @@ impl SceneAssets {
                 self.floors[floor].slab = slab;
                 let y = self.floors[floor].y;
                 self.floors[floor].bounds = Aabb { min: vec3(meta.bounds.min.x, y, meta.bounds.min.z), max: vec3(meta.bounds.max.x, y, meta.bounds.max.z) };
+                self.floors[floor].slab_bounds = self.floors[floor].bounds;
             } else {
                 self.floors[floor].bounds.union(&meta.bounds);
+                self.floors[floor].slab_bounds.union(&meta.bounds);
             }
             self.bounds.union(&self.floors[floor].bounds);
             if let Some(pick) = pick2d {
@@ -951,6 +973,7 @@ impl SceneAssets {
             f.slab = decoded.slab;
             if !decoded.bounds.is_empty() {
                 f.bounds = decoded.bounds;
+                f.slab_bounds = decoded.bounds;
             }
         }
         self.recompute_bounds();
@@ -1065,6 +1088,8 @@ impl SceneAssets {
                         floor.bounds.union(&chunk.bounds);
                         meshes.push(chunk);
                     }
+                    // The context below widens `bounds` with tracks; the slab keeps the storey's own.
+                    floor.slab_bounds = floor.bounds;
                     floor.meshes = start..meshes.len() as u32;
                     floor.features = features;
                     floor.slab = slab;
@@ -1286,6 +1311,7 @@ mod tests {
             context: Vec::new(),
             features: FeatureTable { ids: ids.iter().map(|&id| id.into()).collect(), kinds: vec![Default::default(); ids.len()] },
             bounds: Aabb::EMPTY,
+            slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
         }
     }

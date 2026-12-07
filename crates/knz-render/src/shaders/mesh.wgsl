@@ -31,15 +31,16 @@ struct Globals {
     pin_origin: vec4<f32>,
     // rgb = destination pin colour, w = dark_remap scheme (0 light .. 1 dark).
     pin_destination: vec4<f32>,
-    // rgb = route outer rim colour, w unused.
+    // rgb = route outer rim colour, w = slab thickness in metres (set with or without a route).
     route_rim: vec4<f32>,
 };
 
 struct Draw {
     model: mat4x4<f32>,
     normal: mat4x4<f32>,
-    // x = opacity, y unused,
-    // z = highlighted feature id (or a value no id reaches), w unused.
+    // x = opacity, y = stepped stack recession r (0 on the active storey; +2 on railway context),
+    // z = highlighted feature id (or a value no id reaches), w = exploded world y of the storey's
+    // walking surface (far below everything for geometry of no single storey).
     params: vec4<f32>,
 };
 
@@ -73,9 +74,11 @@ struct Varyings {
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) feature: vec2<u32>,
     @location(3) opacity: f32,
+    // Height above the storey's walking surface: the slab band is below 0.
+    @location(4) h_rel: f32,
 };
 
-fn finish(world: vec3<f32>, normal: vec3<f32>, in: VertexIn) -> Varyings {
+fn finish(world: vec3<f32>, normal: vec3<f32>, in: VertexIn, h_rel: f32) -> Varyings {
     var out: Varyings;
     var clip = globals.view_proj * vec4<f32>(world, 1.0);
     // Baked AO strips and hairlines lie on the surface they decorate.
@@ -87,6 +90,7 @@ fn finish(world: vec3<f32>, normal: vec3<f32>, in: VertexIn) -> Varyings {
     out.color = in.color;
     out.feature = in.feature;
     out.opacity = draw.params.x;
+    out.h_rel = h_rel;
     return out;
 }
 
@@ -94,7 +98,7 @@ fn finish(world: vec3<f32>, normal: vec3<f32>, in: VertexIn) -> Varyings {
 fn vs_mesh(in: VertexIn) -> Varyings {
     let world = (draw.model * vec4<f32>(in.position.xyz, 1.0)).xyz;
     let normal = (draw.normal * vec4<f32>(in.normal.xyz, 0.0)).xyz;
-    return finish(world, normal, in);
+    return finish(world, normal, in, world.y - draw.params.w);
 }
 
 fn place_prop(local: vec3<f32>, inst: InstanceIn) -> vec3<f32> {
@@ -115,7 +119,8 @@ fn vs_prop(in: VertexIn, inst: InstanceIn) -> Varyings {
     let c = cos(inst.place.w);
     let n = in.normal.xyz / inst.size.xyz;
     let normal = vec3<f32>(c * n.x + s * n.z, n.y, -s * n.x + c * n.z);
-    return finish(world, normal, in);
+    // A prop stands on its slab: none of it is in the slab band.
+    return finish(world, normal, in, 1.0);
 }
 
 // What reaches the target. An sRGB target encodes linear light in hardware;
@@ -140,6 +145,55 @@ fn dark_remap(albedo: vec3<f32>, is_paper: bool) -> vec3<f32> {
     let sat = (cmax - cmin) / max(cmax, 1e-5);
     let keep = smoothstep(0.35, 0.55, sat);
     return mix(remapped, albedo, keep);
+}
+
+// Stepped stack recession, mirroring `knz_scene::recede`. A storey `s` ranks
+// below the active one recedes by r = clamp(1 - 0.62^s, 0, 0.82): its chroma
+// drains towards its own luminance and the lit colour veils towards cool
+// slate. High-chroma wayfinding accents (lift caps, tactile strips, fare
+// gates) keep more of both; railway context past r = 0.5 keeps none.
+const VEIL_LIGHT: vec3<f32> = vec3<f32>(0.6867, 0.7157, 0.7454); // #D8DCE0
+const VEIL_DARK: vec3<f32> = vec3<f32>(0.0176, 0.0232, 0.0296); // #242A30
+
+fn saturation(c: vec3<f32>) -> f32 {
+    let cmax = max(c.r, max(c.g, c.b));
+    let cmin = min(c.r, min(c.g, c.b));
+    return (cmax - cmin) / max(cmax, 1e-5);
+}
+
+fn accent_keep(albedo: vec3<f32>, r: f32, rail: bool) -> f32 {
+    let tamed = rail && r >= 0.5;
+    return select(smoothstep(0.35, 0.55, saturation(albedo)), 0.0, tamed);
+}
+
+fn recede_albedo(albedo: vec3<f32>, r: f32, rail: bool, keep: f32) -> vec3<f32> {
+    let y = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    var k = r * mix(1.0, 0.45, keep);
+    if (rail && r >= 0.5) {
+        k = min(1.0, r + 0.25);
+    }
+    return mix(albedo, vec3<f32>(y), k);
+}
+
+fn veil(color: vec3<f32>, r: f32, keep: f32) -> vec3<f32> {
+    let slate = mix(VEIL_LIGHT, VEIL_DARK, globals.pin_destination.w);
+    return mix(color, slate, r * mix(0.75, 0.35, keep));
+}
+
+// The sides and underside of a storey's slab, `h` below its walking surface:
+// a plinth that darkens towards its foot and a soffit in shade.
+fn slab_shade(h: f32, n: vec3<f32>) -> f32 {
+    let t = max(globals.route_rim.w, 0.01);
+    if (h >= -0.01 || h < -t - 0.05) {
+        return 1.0;
+    }
+    if (n.y < -0.5) {
+        return 0.72;
+    }
+    if (n.y < 0.5) {
+        return mix(0.80, 0.94, clamp((h + t) / t, 0.0, 1.0));
+    }
+    return 1.0;
 }
 
 // Kanizu's `shade_color` with exposure normalisation: a sky / ground hemisphere,
@@ -170,15 +224,22 @@ fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
     if (selected) {
         albedo = mix(albedo, globals.highlight.rgb, globals.highlight.w);
     }
+    let rail = draw.params.y > 1.5;
+    let r = clamp(draw.params.y - select(0.0, 2.0, rail), 0.0, 1.0);
+    let keep = accent_keep(albedo, r, rail);
+    albedo = recede_albedo(albedo, r, rail, keep);
     if (material == CLASS_EDGE) {
-        // Wall-top hairlines stay crisp whatever the light does.
-        return vec4<f32>(display(albedo), in.opacity);
+        // Wall-top hairlines stay crisp whatever the light does, and recede with their storey.
+        return vec4<f32>(display(veil(albedo, r, keep)), in.opacity);
     }
     if (material == CLASS_PAPER && !selected) {
         // In plan, wall tops are inked in so walls read as drawn lines.
         albedo *= 1.0 - 0.5 * globals.params.z * smoothstep(0.6, 0.9, n.y);
     }
-    var color = shade(n, albedo);
+    // A receded storey's relief is compressed: its faces turn towards the sky together.
+    let relief = normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.6 * r));
+    var color = shade(relief, albedo) * slab_shade(in.h_rel, n);
+    color = veil(color, r, keep);
     var alpha = in.opacity;
     if (material == CLASS_GLASS) {
         alpha = in.opacity * in.color.a;

@@ -11,7 +11,7 @@ use knz_scene::math::Vec3;
 use knz_scene::mesh::snorm_position;
 use knz_scene::props::CatalogId;
 use knz_scene::route::PinKind;
-use knz_scene::scene::{FloorState, NO_HIGHLIGHT};
+use knz_scene::scene::{explode_max, recession, FloorState, NO_HIGHLIGHT, NO_SLAB, RECEDE_MAX, STACK_WINDOW};
 use knz_scene::testkit::{nodes, open_station, plan_route, synthetic_station, GlbAuthor, GlbEncoding, StationOptions, UNIT_TICKET_OFFICE};
 use knz_scene::{CutawayMode, DrawItem, FrameSnapshot, PickOptions, Scene, SceneAssets, SceneOptions, Theme, UserPosition, ViewMode, Viewport};
 
@@ -24,8 +24,16 @@ fn assets(options: &StationOptions) -> Arc<SceneAssets> {
     Arc::new(SceneAssets::from_package(&open_station(options), &SceneOptions::default()).expect("scene assets"))
 }
 
+/// The stacked ("All floors") view at true scale these tests were written against;
+/// a new scene shows a single floor at a 1.4× spread.
+fn stacked(scene: &mut Scene) {
+    scene.set_cutaway_mode(CutawayMode::Stack);
+    scene.set_explode(1.0);
+}
+
 fn scene_3d(options: &StationOptions, active: usize) -> Scene {
     let mut scene = Scene::new(assets(options), 1280, 800);
+    stacked(&mut scene);
     scene.set_mode(ViewMode::Oblique3d);
     assert!(scene.set_active_floor(active));
     scene.frame_station();
@@ -303,7 +311,7 @@ fn cutaway_removes_upper_floors_and_rising_connectors_but_keeps_shafts_below() {
 #[test]
 fn ghost_mode_keeps_upper_floors_as_one_translucent_layer() {
     let mut scene = scene_3d(&StationOptions::v1_2(), F1);
-    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.set_cutaway_mode(CutawayMode::StackGhost);
     scene.settle();
     let frame = scene.snapshot();
     let assets = scene.assets().clone();
@@ -324,7 +332,7 @@ fn ghost_mode_keeps_upper_floors_as_one_translucent_layer() {
 #[test]
 fn a_new_theme_refades_the_ghosted_floors() {
     let mut scene = scene_3d(&StationOptions::v1_2(), F1);
-    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.set_cutaway_mode(CutawayMode::StackGhost);
     scene.settle();
     let fainter = Theme { ghost_alpha: 0.3, ..*scene.theme() };
     scene.set_theme(fainter);
@@ -355,6 +363,7 @@ fn floors_fade_instead_of_popping() {
 #[test]
 fn plan_view_shows_exactly_the_active_storey() {
     let mut scene = Scene::new(assets(&StationOptions::v1_2()), 1280, 800);
+    stacked(&mut scene);
     assert_eq!(scene.mode(), ViewMode::Plan2d);
     assert_eq!(scene.active_floor(), F1, "a station opens on its ground floor");
     let frame = scene.snapshot();
@@ -372,6 +381,7 @@ fn plan_view_shows_exactly_the_active_storey() {
     let options = SceneOptions { plans: false, ..SceneOptions::default() };
     let assets = Arc::new(SceneAssets::from_package(&open_station(&StationOptions::v1_2()), &options).expect("scene assets"));
     let mut scene = Scene::new(assets.clone(), 1280, 800);
+    stacked(&mut scene);
     let frame = scene.snapshot();
     assert!(frame.plan.is_none());
     let feature = |id: &str| assets.circulation_features.find(id).unwrap() as u16;
@@ -388,9 +398,15 @@ fn explode_lifts_floors_and_stretches_circulation() {
     scene.settle();
     let frame = scene.snapshot();
     let assets = scene.assets().clone();
-    assert_eq!(frame.explode, 2.0);
-    // Each floor rises by its own elevation: gaps double, slabs keep their thickness.
-    assert_eq!(frame.floors.iter().map(|f| f.y_offset).collect::<Vec<_>>(), [-6.0, 0.0, 6.0, 11.0]);
+    // Four storeys on show: the request is kept, the spread clamped to what four allow.
+    let k = explode_max(4);
+    assert!(k > 1.15 && k < 2.0, "{k}");
+    assert_eq!((scene.explode_requested(), frame.explode), (2.0, k));
+    // Each floor rises by its own elevation: gaps widen by the spread, slabs keep their thickness.
+    let offsets: Vec<f32> = frame.floors.iter().map(|f| f.y_offset).collect();
+    for (got, y) in offsets.iter().zip([-6.0f32, 0.0, 6.0, 11.0]) {
+        assert!((got - y * (k - 1.0)).abs() < 1e-4, "{offsets:?}");
+    }
     let top_of = |frame: &FrameSnapshot, floor: usize| {
         frame
             .opaque
@@ -400,7 +416,7 @@ fn explode_lifts_floors_and_stretches_circulation() {
             .map(|(p, _)| p.y)
             .fold(f32::NEG_INFINITY, f32::max)
     };
-    assert!((top_of(&frame, F3) - top_of(&before, F3) - 11.0).abs() < 0.02);
+    assert!((top_of(&frame, F3) - top_of(&before, F3) - 11.0 * (k - 1.0)).abs() < 0.02);
     assert!((top_of(&frame, F1) - top_of(&before, F1)).abs() < 0.02);
     // Circulation stretches so every flight still lands on its floors.
     let stairs = assets.circulation_features.find("stairs-b").unwrap() as u16;
@@ -413,8 +429,16 @@ fn explode_lifts_floors_and_stretches_circulation() {
         .map(|(p, _)| p.y)
         .collect();
     let (lo, hi) = ys.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &y| (lo.min(y), hi.max(y)));
-    assert!(lo > 11.0 && lo < 12.6 && hi > 21.9 && hi < 24.5, "stairs-b spans {lo} .. {hi}");
+    assert!(lo > 6.0 * k - 1.0 && lo < 6.0 * k + 0.6 && hi > 11.0 * k - 0.1 && hi < 11.0 * k + 2.5, "stairs-b spans {lo} .. {hi}");
     assert!(frame.props.iter().all(|p| !p.instances.is_empty()));
+
+    // Two storeys allow more of the request; a single floor none of it, and the request survives both.
+    scene.set_active_floor(F1);
+    scene.settle();
+    assert_eq!((scene.explode(), scene.explode_limit()), (explode_max(2), explode_max(2)));
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    scene.settle();
+    assert_eq!((scene.explode(), scene.explode_limit(), scene.explode_requested()), (1.0, 1.0, 2.0));
 }
 
 #[test]
@@ -452,8 +476,9 @@ fn route_ribbon_is_sliced_at_the_cutaway_plane() {
     scene.set_explode(2.0);
     scene.settle();
     let spread = scene.snapshot().route.unwrap();
-    assert!(spread.mesh.bounds().max.y > 22.0);
-    assert_eq!(pins(&spread), [(PinKind::Origin, 0.0), (PinKind::Destination, 22.0)]);
+    let k = scene.explode();
+    assert!(k > 1.2 && spread.mesh.bounds().max.y > 11.0 * k);
+    assert_eq!(pins(&spread), [(PinKind::Origin, 0.0), (PinKind::Destination, (11.0 * k + 0.65).floor())]);
     assert_eq!((spread.color, spread.xray_alpha), (scene.theme().route.linear(), scene.theme().route_xray_alpha));
 
     // Along-route metres are real metres whatever the spread.
@@ -489,7 +514,7 @@ fn picking_resolves_units_skips_cut_floors_and_stays_under_a_millisecond() {
     let where_3f_was = scene.snapshot().camera.project(Vec3::from_enu([0.0, 29.0, 11.0]));
     assert!(scene.pick(where_3f_was.x, where_3f_was.y).is_none_or(|hit| hit.floor <= F1));
     // Ghosted floors are not hit either.
-    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.set_cutaway_mode(CutawayMode::StackGhost);
     scene.settle();
     assert!(!scene.snapshot().ghost.is_empty());
     assert!(floors_hit(&scene).iter().all(|&floor| floor <= F1), "a ghosted floor was hit");
@@ -508,7 +533,7 @@ fn picking_resolves_units_skips_cut_floors_and_stays_under_a_millisecond() {
 
     // Latency over a spread of rays (even unoptimised, a pick is far below the 1 ms gate).
     scene.set_mode(ViewMode::Oblique3d);
-    scene.set_cutaway_mode(CutawayMode::Cutaway);
+    scene.set_cutaway_mode(CutawayMode::Stack);
     scene.set_active_floor(F3);
     scene.settle();
     let mut times = Vec::new();
@@ -632,7 +657,7 @@ fn labels_under_an_upper_slab_are_occluded_until_the_slab_is_cut_away() {
 
     // Ghosted upper storeys are see-through: they hide no label on the active one.
     scene.set_active_floor(F1);
-    scene.set_cutaway_mode(CutawayMode::Ghost);
+    scene.set_cutaway_mode(CutawayMode::StackGhost);
     scene.settle();
     let ghosted = scene.labels(&options);
     assert!(ghosted.iter().zip(&assets.labels).all(|(a, s)| s.floor != F1 || !a.occluded));
@@ -673,6 +698,7 @@ fn taps_resolve_point_pois_and_the_poi_that_names_a_unit() {
     let options = StationOptions::v1_2();
     let pkg = open_station(&options);
     let mut scene = Scene::new(assets(&options), 1280, 800);
+    stacked(&mut scene);
     scene.frame_station();
     scene.settle();
 
@@ -716,6 +742,7 @@ fn a_tapped_label_names_its_own_unit_never_the_one_under_the_finger() {
     let options = StationOptions::v1_2();
     let pkg = open_station(&options);
     let mut scene = Scene::new(assets(&options), 1280, 800);
+    stacked(&mut scene);
     let (office, concourse) = (scene.assets().find_unit(UNIT_TICKET_OFFICE).unwrap(), scene.assets().find_unit("unit-1f-concourse").unwrap());
     let index = |poi_id: &str| pkg.pois().index_of(poi_id).unwrap() as usize;
     assert_eq!(scene.assets().poi_units[index("poi-ticket-office")], Some(office));
@@ -791,6 +818,7 @@ fn points_not_pixels_drive_labels_framing_and_picking() {
     let options = StationOptions::v1_2();
     let build = |viewport: Viewport| {
         let mut scene = Scene::new(assets(&options), 1, 1);
+        stacked(&mut scene);
         assert!(scene.set_viewport(viewport));
         scene.set_mode(ViewMode::Oblique3d);
         scene.set_route(Some(plan_route(&open_station(&options), nodes::ENTRANCE, nodes::PLATFORM_3F)));
@@ -853,6 +881,7 @@ fn the_position_anchor_follows_the_camera_and_the_cutaway() {
     let options = StationOptions::v1_2();
     let pkg = open_station(&options);
     let mut scene = Scene::new(assets(&options), 1000, 800);
+    stacked(&mut scene);
     scene.frame_station();
     scene.settle();
     let level_1f = pkg.levels().index_of("level-1f").unwrap();
@@ -890,6 +919,7 @@ fn focusing_a_poi_switches_storey_and_centres_it_in_the_free_area() {
     let options = StationOptions::v1_2();
     let pkg = open_station(&options);
     let mut scene = Scene::new(assets(&options), 1, 1);
+    stacked(&mut scene);
     assert!(scene.set_viewport(Viewport::new(786, 1704).with_scale_factor(2.0).with_padding_pt(0.0, 0.0, 400.0, 0.0)));
     scene.set_mode(ViewMode::Oblique3d);
     scene.settle();
@@ -907,6 +937,7 @@ fn floor_tags_glide_through_a_full_turn() {
     // A phone in portrait, all four storeys on show, turned through a full circle in 0.01 rad steps.
     let options = StationOptions::v1_2();
     let mut scene = Scene::new(assets(&options), 390, 844);
+    stacked(&mut scene);
     scene.set_mode(ViewMode::Oblique3d);
     assert!(scene.set_active_floor(F3));
     scene.frame_station();
@@ -949,6 +980,7 @@ fn floor_tags_glide_through_a_full_turn() {
 /// A phone in portrait with all four storeys on show in 3D, as `floor_tags_glide_through_a_full_turn` sets it up.
 fn four_storeys_on_a_phone() -> (Scene, Vec<usize>) {
     let mut scene = Scene::new(assets(&StationOptions::v1_2()), 390, 844);
+    stacked(&mut scene);
     scene.set_mode(ViewMode::Oblique3d);
     assert!(scene.set_active_floor(F3));
     scene.frame_station();
@@ -1078,11 +1110,11 @@ fn decoded_geometry_is_byte_for_byte_what_it_was() {
     // Taken before the decoder learnt to write meshopt output straight into the
     // chunks: any change here changes what every backend draws.
     let cases: [(&str, StationOptions, [&str; 5]); 4] = [
-        ("v1.2 meshopt", StationOptions::v1_2(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "3cee688cc9c65b7f"]),
+        ("v1.2 meshopt", StationOptions::v1_2(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "facff8dec6eed8bf"]),
         (
             "v1.2 plain",
             StationOptions { meshopt: false, ..StationOptions::v1_2() },
-            ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "3cee688cc9c65b7f"],
+            ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "facff8dec6eed8bf"],
         ),
         ("legacy", StationOptions::legacy(), ["eea0af59379c49a1", "d201f682f7627edb", "7829285400b55950", "cd0c1200aceb2087", "7cd124a42404b293"]),
         (
@@ -1190,4 +1222,75 @@ fn geometry_that_decodes_differently_is_refused() {
         })
         .unwrap_err();
     assert!(error.to_string().contains("other meshes"), "{error}");
+}
+
+#[test]
+fn single_floor_is_the_3d_default_and_all_floors_recede_by_rank() {
+    let assets = assets(&StationOptions::v1_2());
+    let mut scene = Scene::new(assets.clone(), 1280, 800);
+    assert_eq!(scene.cutaway_mode(), CutawayMode::SingleFloor, "a new scene focuses one storey");
+    scene.set_mode(ViewMode::Oblique3d);
+    scene.set_active_floor(B1);
+    scene.frame_station();
+    scene.settle();
+    // The basement alone: its storey and its tracks, at true scale and unreceded.
+    let frame = scene.snapshot();
+    let states: Vec<FloorState> = frame.floors.iter().map(|f| f.state).collect();
+    assert_eq!(states, [FloorState::Opaque, FloorState::Hidden, FloorState::Hidden, FloorState::Hidden]);
+    assert_eq!((frame.explode, scene.explode_requested()), (1.0, 1.4));
+    assert!(frame.opaque.iter().chain(&frame.glass).all(|d| d.recede == 0.0));
+    assert!(frame.opaque.iter().any(|d| d.rail), "the basement's tracks are railway context");
+    assert!(frame.opaque.iter().all(|d| d.rail == assets.floors[B1].context.contains(&d.mesh)));
+    // Only the connectors touching the basement: the flights up to 1F, nothing between upper storeys.
+    let touching = |frame: &FrameSnapshot| -> Vec<f32> {
+        frame.opaque.iter().filter(|i| assets.circulation.contains(&i.mesh)).flat_map(|i| drawn(&assets, i)).map(|(p, _)| p.y).collect()
+    };
+    let ys = touching(&frame);
+    assert!(!ys.is_empty() && ys.iter().all(|y| *y < 4.0), "circulation above 1F is hidden: {:?}", ys.iter().fold(f32::MIN, |a, b| a.max(*b)));
+    // Framed on the storey's own slab, not on the station.
+    let slab = assets.floors[B1].slab_bounds();
+    assert!(!slab.is_empty() && assets.floors[B1].bounds.extent().x > slab.extent().x + 1.0, "the tracks run past the slab: {slab:?}");
+
+    // "All floors" from 3F: every storey below on show, receded one rank further each, spread as far as four allow.
+    scene.set_active_floor(F3);
+    scene.set_cutaway_mode(CutawayMode::Stack);
+    scene.settle();
+    let frame = scene.snapshot();
+    assert!(frame.floors.iter().all(|f| f.state == FloorState::Opaque));
+    let recedes: Vec<f32> = frame.floors.iter().map(|f| f.recede).collect();
+    assert_eq!(recedes, [recession(3), recession(2), recession(1), 0.0]);
+    assert!((frame.explode - 1.4).abs() < 1e-6 && scene.explode_limit() >= 1.4, "the default spread fits four storeys");
+    for item in frame.opaque.iter().filter(|i| !assets.circulation.contains(&i.mesh)) {
+        let floor = assets.floors.iter().position(|f| f.meshes.contains(&item.mesh) || f.context.contains(&item.mesh)).expect("a storey's chunk");
+        assert_eq!(item.recede, recedes[floor]);
+        assert!((item.slab_y - (assets.floors[floor].y + frame.floors[floor].y_offset)).abs() < 1e-4);
+    }
+    assert!(frame.opaque.iter().filter(|i| assets.circulation.contains(&i.mesh)).all(|i| i.slab_y == NO_SLAB));
+    // Props: one run per recession, none receded more than the cap.
+    assert!(frame.props.iter().any(|p| p.recede == 0.0) && frame.props.iter().any(|p| p.recede > 0.5));
+    assert!(frame.props.iter().all(|p| p.recede <= RECEDE_MAX));
+
+    // Back to a single floor: the spread eases home and the request is still there.
+    scene.set_cutaway_mode(CutawayMode::SingleFloor);
+    scene.settle();
+    let frame = scene.snapshot();
+    assert_eq!((frame.explode, scene.explode_requested()), (1.0, 1.4));
+    assert_eq!(frame.floors.iter().filter(|f| f.state != FloorState::Hidden).count(), 1);
+}
+
+#[test]
+fn a_stack_shows_at_most_five_storeys_and_tall_stacks_spread_less() {
+    assert_eq!(STACK_WINDOW, 5);
+    assert_eq!(explode_max(1), 2.2);
+    assert_eq!(explode_max(STACK_WINDOW), 1.15);
+    assert!((1..STACK_WINDOW).all(|n| explode_max(n) > explode_max(n + 1)));
+    assert_eq!(explode_max(40), 1.15);
+    assert_eq!(recession(1), 1.0 - 0.62);
+    assert!((1..8).all(|s| recession(s) <= recession(s + 1) && recession(s) <= RECEDE_MAX));
+    assert_eq!(CutawayMode::from_name("cutaway"), Some(CutawayMode::Stack));
+    assert_eq!(CutawayMode::from_name("ghost"), Some(CutawayMode::StackGhost));
+    for mode in [CutawayMode::SingleFloor, CutawayMode::Stack, CutawayMode::StackGhost] {
+        assert_eq!(CutawayMode::from_name(mode.as_str()), Some(mode));
+    }
+    assert_eq!(CutawayMode::from_name("exploded"), None);
 }

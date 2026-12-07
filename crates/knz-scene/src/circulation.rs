@@ -16,7 +16,7 @@ use crate::error::SceneError;
 use crate::glb::{FeatureKind, FeatureTable, FloorRef};
 use crate::math::{vec3, Vec3};
 use crate::mesh::{Band, Layer, MaterialClass, MeshChunk, TriSoup, LEVEL_EPS, NO_FEATURE};
-use crate::palette::Palette;
+use crate::palette::{Palette, Srgb};
 
 pub const COORDINATE_FRAME: &str = "local_z_up_m";
 
@@ -260,6 +260,9 @@ pub struct SynthCirculation {
 /// Height of a storey-less shaft top above its last stop.
 const CAB_HEIGHT_M: f32 = 2.7;
 const GUARD_HEIGHT_M: f32 = 0.95;
+/// The rail down the middle of a wide flight: half its width, and its metallic base.
+const CENTER_RAIL_HALF_M: f32 = 0.045;
+const CENTER_RAIL: Srgb = Srgb(0xC2C9CE);
 
 /// An OBB's horizontal frame in world space.
 #[derive(Clone, Copy)]
@@ -408,7 +411,9 @@ impl Synth<'_> {
             self.guard(&frame, &nosing, if ascending { -(hv - 0.04) } else { hv - 0.04 }, 0.06, panel, rail);
         }
         if run.has_center_rail {
-            self.extrude(&frame, &nosing, -0.03, 0.03, GUARD_HEIGHT_M - 0.12, GUARD_HEIGHT_M, rail, rail, MaterialClass::Metal);
+            // 9 cm of brushed metal: a 6 cm dark rail aliased into a jagged black line down a wide flight.
+            let metal = CENTER_RAIL.vertex();
+            self.extrude(&frame, &nosing, -CENTER_RAIL_HALF_M, CENTER_RAIL_HALF_M, GUARD_HEIGHT_M - 0.12, GUARD_HEIGHT_M, metal, metal, MaterialClass::Metal);
         }
     }
 

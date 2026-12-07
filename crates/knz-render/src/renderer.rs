@@ -9,7 +9,7 @@ use knz_scene::mesh::{index_bytes, MeshChunk, Vertex, VERTEX_OFFSETS, VERTEX_STR
 use knz_scene::plan::{FloorPlan, PlanSegment, PlanVertex, INK_SLOTS, PLAN_SEGMENT_STRIDE, PLAN_VERTEX_STRIDE};
 use knz_scene::props::{PropCatalog, PropInstances, INSTANCE_STRIDE};
 use knz_scene::route::{screen_clamped_width_m, RibbonVertex, RIBBON_CHEVRON_RATIO, RIBBON_VERTEX_STRIDE};
-use knz_scene::scene::{DrawItem, FrameSnapshot, NO_HIGHLIGHT};
+use knz_scene::scene::{DrawItem, FrameSnapshot, NO_HIGHLIGHT, NO_SLAB, SLAB_THICKNESS_M};
 use knz_scene::SceneAssets;
 
 use crate::gpu::{Gpu, RenderError};
@@ -206,8 +206,14 @@ struct Pipelines {
     ghost_prepass: wgpu::RenderPipeline,
     ghost_color: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
+    route_offfloor: wgpu::RenderPipeline,
     route_xray: wgpu::RenderPipeline,
     route_visible: wgpu::RenderPipeline,
+}
+
+/// `Draw.params.y` of a massing draw: its recession, `+ 2` for railway context.
+fn recede_param(recede: f32, rail: bool) -> f32 {
+    recede.clamp(0.0, 1.0) + if rail { 2.0 } else { 0.0 }
 }
 
 struct RouteBuffers {
@@ -217,6 +223,8 @@ struct RouteBuffers {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+    /// Indices from here on are the stretches on other storeys.
+    on_floor_end: u32,
 }
 
 /// Metres-per-point threshold above which fine `ORDER_DETAIL` / `ORDER_OPENING`
@@ -760,6 +768,8 @@ impl Renderer {
             glass: lit("knz glass", "vs_mesh", ("fs_lit", alpha, all), &mesh_buffers, (Less, false, 0, 0.0)),
             // 3. Route ribbon: where it is hidden (depth Greater) as a tint,
             //    then where it is in view, biased towards the camera.
+            // 3a. Single floor: the stretches on other storeys as a faint tint, under everything after it.
+            route_offfloor: over("knz route off-floor", "vs_route", ("fs_route_offfloor", alpha, all), &[ROUTE_LAYOUT], (Always, false, 0, 0.0)),
             route_xray: over("knz route x-ray", "vs_route", ("fs_route_xray", alpha, all), &[ROUTE_LAYOUT], (Greater, false, 0, 0.0)),
             route_visible: over("knz route", "vs_route", ("fs_route_visible", None, all), &[ROUTE_LAYOUT], (LessEqual, true, -2, -1.0)),
         };
@@ -1065,10 +1075,11 @@ impl Renderer {
                     v3(r.casing_color, chevron_spacing_m),
                     r.mesh.chevron_speed_mps,
                     [v3(r.origin_color, half_width_m), v3(r.destination_color, scheme)],
-                    v3(r.rim_color, 0.0),
+                    v3(r.rim_color, SLAB_THICKNESS_M),
                 )
             }
-            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, [[0.0; 4], [0.0, 0.0, 0.0, scheme]], [0.0; 4]),
+            // The slab thickness is the massing's, route or not.
+            None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, [[0.0; 4], [0.0, 0.0, 0.0, scheme]], [0.0, 0.0, 0.0, SLAB_THICKNESS_M]),
         };
         let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, h.strength));
         let backdrop = frame.clear_color;
@@ -1126,6 +1137,7 @@ impl Renderer {
                 vertices: buffer("knz route vertices", vertices.len(), wgpu::BufferUsages::VERTEX),
                 indices: buffer("knz route indices", indices.len(), wgpu::BufferUsages::INDEX),
                 index_count: 0,
+                on_floor_end: 0,
             });
         }
         let buffers = self.route.as_mut().expect("route buffers");
@@ -1133,6 +1145,7 @@ impl Renderer {
         gpu.queue.write_buffer(&buffers.indices, 0, indices);
         buffers.mesh = Some(route.mesh.clone());
         buffers.index_count = route.mesh.indices.len() as u32;
+        buffers.on_floor_end = route.mesh.on_floor_end.min(buffers.index_count);
     }
 
     /// Renders one frame into `target`. The work is submitted, not awaited:
@@ -1176,11 +1189,11 @@ impl Renderer {
         };
         for item in lists.iter().flat_map(|l| l.iter()) {
             let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
-            write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, 0.0, highlight, 0.0]);
+            write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), highlight, item.slab_y]);
         }
         for draw in frame.props.iter().take(prop_draws) {
             let (_, model) = &self.prop_meshes[draw.catalog as usize];
-            write(&mut self.scratch, model, &Mat4::IDENTITY, [1.0, 0.0, -8.0, 0.0]);
+            write(&mut self.scratch, model, &Mat4::IDENTITY, [1.0, recede_param(draw.recede, false), -8.0, NO_SLAB]);
         }
         // An outline's width in clip space: two units span the viewport.
         let [w, h] = frame.camera.viewport.map(|v| v.max(1.0));
@@ -1333,14 +1346,22 @@ impl Renderer {
             }
 
             if let Some(route) = &self.route {
-                let triangles = u64::from(route.index_count / 3);
+                let on_floor = route.on_floor_end;
                 pass.set_vertex_buffer(0, route.vertices.slice(..));
                 pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.set_pipeline(&self.pipelines.route_xray);
-                draw_indexed(&mut pass, 0..route.index_count, 1);
-                pass.set_pipeline(&self.pipelines.route_visible);
-                draw_indexed(&mut pass, 0..route.index_count, 1);
-                count((2, triangles * 2));
+                if on_floor < route.index_count {
+                    pass.set_pipeline(&self.pipelines.route_offfloor);
+                    draw_indexed(&mut pass, on_floor..route.index_count, 1);
+                    count((1, u64::from((route.index_count - on_floor) / 3)));
+                }
+                if on_floor > 0 {
+                    let triangles = u64::from(on_floor / 3);
+                    pass.set_pipeline(&self.pipelines.route_xray);
+                    draw_indexed(&mut pass, 0..on_floor, 1);
+                    pass.set_pipeline(&self.pipelines.route_visible);
+                    draw_indexed(&mut pass, 0..on_floor, 1);
+                    count((2, triangles * 2));
+                }
             }
             if ghost > 0 {
                 pass.set_pipeline(&self.pipelines.ghost_prepass);

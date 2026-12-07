@@ -14,6 +14,7 @@
 //! | [`scene`] | Floor cutaway / ghost / explode state machine → [`FrameSnapshot`] |
 //! | [`theme`] | What the renderer colours by itself: backdrop, light, selection, route, the 2D plan palette (Kanizu's Sta.Navi) |
 //! | [`plan`] | IMDF → flat 2D plan of a storey in Kanizu's look: streaming GeoJSON scan, ear clipping, hairline outlines, fare-zone tint |
+//! | [`recede`] | Stepped stack recession of the storeys below the active one, mirrored from `mesh.wgsl` |
 //! | [`route`] | Route ribbon mesh, sliced at the cutaway plane |
 //! | [`pick`] | CPU BVH picking (no GPU readback) |
 //! | [`labels`] | Label anchor projection and collision culling (glyphs stay native, ADR-02) |
@@ -51,6 +52,7 @@ pub mod palette;
 pub mod pick;
 pub mod plan;
 pub mod props;
+pub mod recede;
 pub mod route;
 pub mod scene;
 pub mod theme;

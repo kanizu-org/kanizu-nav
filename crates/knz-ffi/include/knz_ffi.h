@@ -500,8 +500,15 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            (KNZ_LABEL_FLOOR_TAG) is a miss: neither the POI label nor the unit under it.
  *   "map.set_floor"          {level_id | floor}                    → view
  *   "map.set_mode"           {mode: "plan_2d" | "oblique_3d"}      → view
- *   "map.set_cutaway"        {mode: "cutaway" | "ghost"}           → view   storeys above the active one in 3D
- *   "map.set_explode"        {factor}                              → view   vertical spread, clamped to 1–4
+ *   "map.set_cutaway_mode"   {mode: "single_floor" | "stack" | "stack_ghost" | "cutaway"}  → view   which storeys 3D
+ *                            shows: "single_floor" (the default) the active storey, its same-ordinal siblings and
+ *                            the circulation touching it; "stack" ("All floors"; "cutaway" is an alias) the active
+ *                            storey over up to four below, receded by rank; "stack_ghost" a stack with the storeys
+ *                            above ghosted. Added without an ABI bump: an older core answers "unknown_method".
+ *   "map.set_cutaway"        {mode: "cutaway" | "ghost"}           → view   the stack modes by their older names
+ *   "map.set_explode"        {factor}                              → view   vertical spread, clamped to 1–4 and kept as
+ *                            explode_requested; the view eases to it within explode_max (1 for a single floor,
+ *                            2.2 for two storeys down to 1.15 for nine or more)
  *   "map.set_reduced_motion" {reduced}                             → view   snap instead of easing; chevrons stand still
  *   "map.set_theme"          {scheme: "light" | "dark"}            → view   light daylight or dark remapped map theme
  *                            Added without an ABI bump: an older core answers "unknown_method".
@@ -567,7 +574,8 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            area, keeping clear of the padding and the obstacles; in 3D frames the whole route
  *                            as "map.frame_route" does. shown is false, changing nothing, without a route or
  *                            for a leg it does not have.
- * view is {active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m};
+ * view is {active_floor, level_id, mode, cutaway, cutaway_mode, explode, explode_requested, explode_max,
+ * reduced_motion, azimuth_rad, tilt_rad, span_m}; cutaway is "single_floor" | "cutaway" | "ghost";
  * the last three are where the camera is headed, in map.fly_to's units.
  * Error codes: "invalid_request", "unknown_method", "unknown_level", "unknown_poi".
  */

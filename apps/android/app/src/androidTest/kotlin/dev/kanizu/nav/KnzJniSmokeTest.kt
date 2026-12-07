@@ -13,6 +13,9 @@ import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.PositionResult
 import dev.kanizu.nav.core.RoutePlan
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertThrows
@@ -70,6 +73,15 @@ class KnzJniSmokeTest {
                     assertEquals(MapFrame.SURFACE_SKIPPED, frame.surfaceStatus)
                     assertNotNull("the walked position is projected", frame.position)
                     assertEquals(info.generation, frame.packageGeneration)
+
+                    // Single floor / All floors cross JNI as a JSON command: no ABI change.
+                    val view = { json: String -> KnzJson.parseToJsonElement(json).jsonObject }
+                    assertEquals("single_floor", view(map.call("map.set_mode", """{"mode":"oblique_3d"}"""))["cutaway_mode"]!!.jsonPrimitive.content)
+                    map.call("map.set_explode", """{"factor":2.0}""")
+                    val stack = view(map.call("map.set_cutaway_mode", """{"mode":"stack"}"""))
+                    assertEquals("stack", stack["cutaway_mode"]!!.jsonPrimitive.content)
+                    assertEquals(2.0, stack["explode_requested"]!!.jsonPrimitive.double, 1e-6)
+                    assertEquals("invalid_request", assertThrows(KnzException::class.java) { map.call("map.set_cutaway_mode", """{"mode":"sideways"}""") }.code)
                 }
                 session.call("route.clear", "")
                 val error = assertThrows(KnzException::class.java) { session.call("position.scrub", """{"progress_m":1,"timestamp_ms":2}""") }

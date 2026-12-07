@@ -59,8 +59,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(stats)
     };
 
-    // The whole station, pulled apart, with a route from the street to the top platform.
+    // The whole station ("All floors"), pulled apart, with a route from the street to the top platform.
     let mut hero = Scene::new(assets.clone(), width, height);
+    hero.set_cutaway_mode(CutawayMode::Stack);
     hero.set_mode(ViewMode::Oblique3d);
     hero.set_active_floor(top);
     hero.set_explode(2.1);
@@ -69,15 +70,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     hero.frame_station();
     shoot("hero_3d.png", &mut hero)?;
 
-    // What a shell shows on entering 3D: the preset angle, framed on the station.
+    // What a shell shows on entering 3D: the preset angle, the active storey alone, framed on its slab.
     let mut preset = Scene::new(assets.clone(), width, height);
     preset.set_mode(ViewMode::Oblique3d);
     preset.set_active_floor(top);
+    preset.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_3F)));
     preset.frame_station();
     shoot("default_3d.png", &mut preset)?;
 
-    // The same angle with the storeys spread as far as Kanizu spreads them by default.
-    preset.set_explode(1.6);
+    // One tap on "All floors": the storeys below, receded by rank, at the default spread.
+    preset.set_cutaway_mode(CutawayMode::Stack);
     preset.frame_station();
     shoot("exploded_3d.png", &mut preset)?;
 
@@ -85,7 +87,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // to the basement platform shows through the slab as an x-ray.
     let mut cutaway = Scene::new(assets.clone(), width, height);
     cutaway.set_mode(ViewMode::Oblique3d);
-    cutaway.set_cutaway_mode(CutawayMode::Cutaway);
+    cutaway.set_cutaway_mode(CutawayMode::Stack);
     cutaway.set_active_floor(ground);
     cutaway.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
     cutaway.select_unit(Some(testkit::UNIT_TICKET_OFFICE));
@@ -94,7 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     shoot("cutaway_1f_route.png", &mut cutaway)?;
 
     // The same view with the storeys above kept as a single translucent ghost layer.
-    cutaway.set_cutaway_mode(CutawayMode::Ghost);
+    cutaway.set_cutaway_mode(CutawayMode::StackGhost);
     shoot("ghost_1f_route.png", &mut cutaway)?;
 
     // The same floor as a north-up plan.
@@ -130,7 +132,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // through the slab, framed so the x-ray is wide. Translucent draws,
     // blended on linear values everywhere.
     fresh.set_mode(ViewMode::Oblique3d);
-    fresh.set_cutaway_mode(CutawayMode::Ghost);
+    fresh.set_cutaway_mode(CutawayMode::StackGhost);
     fresh.set_route(Some(testkit::plan_route(&package, nodes::ENTRANCE, nodes::PLATFORM_B1)));
     fresh.frame_route();
     shoot("ghost_1f_route_plain.png", &mut fresh)?;

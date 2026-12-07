@@ -1,9 +1,10 @@
 import { Layers, Navigation, Navigation2 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useEffect, useRef, useState, type Ref } from 'react';
+import { useEffect, useMemo, useRef, useState, type Ref } from 'react';
 import { toast } from 'sonner';
 import { useT } from '../../i18n/index.ts';
 import { wrapAngleRad } from '../../state/nav.ts';
+import { effectiveExplode, EXPLODE_MAX_SHORT, explodeMax, stackStoreys, type CutawayMode } from '../../state/floorRail.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
 import { REST_AZIMUTH_3D } from '../../wasm/types.ts';
@@ -34,8 +35,10 @@ function useNorthUp() {
 }
 
 /**
- * 2D / 3D and the floor spread as one control. The spread slider is one tap away rather
- * than always open, so the resting control is a single compact pill.
+ * 2D / 3D and the floor layers as one control. In 3D the layers button opens a one-tap
+ * `Single floor` / `All floors` switch; the floor spread slider only exists for `All floors`,
+ * with a hint when the stack is too tall for the spread asked for. The resting control is a
+ * single compact pill.
  */
 function ViewControl({ vertical = false }: { vertical?: boolean }) {
   const { t } = useT();
@@ -43,9 +46,21 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
   const setViewMode = useApp((s) => s.setViewMode);
   const explode = useApp((s) => s.explode);
   const setExplode = useApp((s) => s.setExplode);
+  const cutawayMode = useApp((s) => s.cutawayMode);
+  const setCutawayMode = useApp((s) => s.setCutawayMode);
+  const station = useApp((s) => s.station);
+  const activeLevel = useApp((s) => s.activeLevel);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const is3d = viewMode === '3d';
+  const stack = cutawayMode === 'stack';
+  const storeys = useMemo(() => stackStoreys(station.floors, activeLevel), [station, activeLevel]);
+  const drawn = effectiveExplode(explode, cutawayMode, storeys);
+  const limit = explodeMax(storeys);
+  const layerOptions: { mode: CutawayMode; label: string }[] = [
+    { mode: 'single_floor', label: t('singleFloor') },
+    { mode: 'stack', label: t('allFloors') },
+  ];
 
   useEffect(() => {
     if (!is3d) setOpen(false);
@@ -87,14 +102,37 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
         </button>
       </div>
       {is3d && (
-        <button type="button" className="sn-viewctl__spread" aria-expanded={open} aria-label={`${t('explodeOpen')} (${explode.toFixed(1)}×)`} onClick={() => setOpen(!open)}>
+        <button
+          type="button"
+          className="sn-viewctl__spread"
+          aria-expanded={open}
+          aria-label={`${t('floorLayers')}: ${stack ? `${t('allFloors')} (${drawn.toFixed(1)}×)` : t('singleFloor')}`}
+          onClick={() => setOpen(!open)}
+          data-stack={stack}
+        >
           <Layers size={17} strokeWidth={2.2} aria-hidden />
-          <span className="sn-sign">{explode.toFixed(1)}×</span>
+          <span className="sn-sign">{stack ? `${drawn.toFixed(1)}×` : t('singleFloor')}</span>
         </button>
       )}
       {is3d && open && (
-        <div className="sn-viewctl__pop">
-          <Slider value={explode} min={1} max={3.2} step={0.05} onChange={setExplode} label={t('explode')} format={(v) => `${v.toFixed(1)}×`} />
+        <div className="sn-viewctl__pop" data-stack={stack}>
+          <div className="sn-layers" role="radiogroup" aria-label={t('floorLayers')}>
+            {layerOptions.map((o) => (
+              <button key={o.mode} type="button" role="radio" aria-checked={cutawayMode === o.mode} className="sn-layers__opt" onClick={() => setCutawayMode(o.mode)}>
+                {o.label}
+              </button>
+            ))}
+          </div>
+          {stack && (
+            <div className="sn-layers__spread">
+              <Slider value={Math.min(explode, EXPLODE_MAX_SHORT)} min={1} max={EXPLODE_MAX_SHORT} step={0.05} onChange={setExplode} label={t('explode')} format={(v) => `${v.toFixed(1)}×`} />
+              {explode > limit + 0.01 && (
+                <span className="sn-layers__hint" role="status">
+                  {t('explodeLimited').replace('{n}', String(storeys)).replace('{k}', limit.toFixed(2).replace(/0$/, ''))}
+                </span>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

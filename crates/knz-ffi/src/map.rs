@@ -1754,6 +1754,13 @@ impl Map {
         })
     }
 
+    fn set_cutaway_mode(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
+        let call: ModeCall = parse(payload)?;
+        let mode = CutawayMode::from_name(&call.mode).ok_or_else(|| invalid(format!("unknown cutaway mode {:?}", call.mode)))?;
+        self.scene.set_cutaway_mode(mode);
+        Ok(self.view_json())
+    }
+
     fn view_json(&self) -> Value {
         let floor = self.scene.active_floor();
         // Where the camera is headed, in `map.fly_to`'s units: what it shows once the animation settles.
@@ -1762,8 +1769,15 @@ impl Map {
             "active_floor": floor,
             "level_id": self.level_id(floor),
             "mode": match self.scene.mode() { ViewMode::Plan2d => "plan_2d", ViewMode::Oblique3d => "oblique_3d" },
-            "cutaway": match self.scene.cutaway_mode() { CutawayMode::Cutaway => "cutaway", CutawayMode::Ghost => "ghost" },
+            "cutaway": match self.scene.cutaway_mode() {
+                CutawayMode::SingleFloor => "single_floor",
+                CutawayMode::Stack => "cutaway",
+                CutawayMode::StackGhost => "ghost",
+            },
+            "cutaway_mode": self.scene.cutaway_mode().as_str(),
             "explode": self.scene.explode(),
+            "explode_requested": self.scene.explode_requested(),
+            "explode_max": self.scene.explode_limit(),
             "reduced_motion": self.scene.reduced_motion(),
             "theme": self.scene.theme().scheme().as_str(),
             "azimuth_rad": rig.azimuth,
@@ -1895,8 +1909,9 @@ impl Map {
     /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}`; a hit on a POI's label carries that POI's own `unit_id`, null for a point POI; a tap on a drawn floor tag is a miss |
     /// | `map.set_floor` | `{level_id \| floor}` | view state |
     /// | `map.set_mode` | `{mode: "plan_2d" \| "oblique_3d"}` | view state |
-    /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` | view state |
-    /// | `map.set_explode` | `{factor}` (clamped to 1–4) | view state |
+    /// | `map.set_cutaway_mode` | `{mode: "single_floor" \| "stack" \| "stack_ghost" \| "cutaway"}` (`"cutaway"` is `"stack"`) | view state: 3D shows the active storey alone (the default) or "All floors" stacked below it |
+    /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` (or any `map.set_cutaway_mode` name) | view state |
+    /// | `map.set_explode` | `{factor}` (clamped to 1–4; the view eases to it within `explode_max`) | view state |
     /// | `map.set_reduced_motion` | `{reduced}` | view state |
     /// | `map.set_theme` | `{scheme: "light" \| "dark"}` | view state |
     /// | `map.frame_station` | — | view state; until a gesture or another camera command moves the view, a new padding frames the station again |
@@ -1911,7 +1926,9 @@ impl Map {
     /// | `map.route_floors` | — | `{floors: [{leg_index, level_id, floor_index, short_name, next_anchor?, prev_anchor?}]}`; each anchor `{east_m, north_m, to_level_id, to_floor_index, connector}`; `[]` without a route |
     /// | `map.show_route_floor` | `{leg_index \| floor}` | `{shown, leg_index, view}`: the leg's storey becomes the active one; in plan its leg is framed, in 3D the whole route |
     ///
-    /// View state is `{active_floor, level_id, mode, cutaway, explode, reduced_motion, azimuth_rad, tilt_rad, span_m}`;
+    /// View state is `{active_floor, level_id, mode, cutaway, cutaway_mode, explode, explode_requested, explode_max, reduced_motion,
+    /// azimuth_rad, tilt_rad, span_m}`; `explode` is the spread drawn, `explode_requested` the one asked for and `explode_max`
+    /// the widest the view allows (`1` for a single floor);
     /// the last three are where the camera is headed: what it shows once the current animation settles.
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<String, ApiError> {
         let out = match method {
@@ -1937,15 +1954,9 @@ impl Map {
                 });
                 self.view_json()
             }
-            "map.set_cutaway" => {
-                let call: ModeCall = parse(payload)?;
-                self.scene.set_cutaway_mode(match call.mode.as_str() {
-                    "cutaway" => CutawayMode::Cutaway,
-                    "ghost" => CutawayMode::Ghost,
-                    other => return Err(invalid(format!("unknown cutaway mode {other:?}"))),
-                });
-                self.view_json()
-            }
+            "map.set_cutaway_mode" => self.set_cutaway_mode(payload)?,
+            // The name the stack modes were set by before single-floor focus.
+            "map.set_cutaway" => self.set_cutaway_mode(payload)?,
             "map.set_explode" => {
                 let call: ExplodeCall = parse(payload)?;
                 if !call.factor.is_finite() {

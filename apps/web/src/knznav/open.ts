@@ -33,6 +33,7 @@ async function openBlobWithTicket(
     signal: ticket.signal,
     initialViewMode: s.viewMode,
     initialExplode: s.explode,
+    initialCutawayMode: s.cutawayMode,
     positionAvailable: s.positionAvailable,
     deferMount: true,
   });
