@@ -1,15 +1,17 @@
 /**
  * Clean-room Store Pages data model, synthetic demo fixtures,
  * and optional dev-only sidecar loader (`/__demo-stores/<stationId>.json`).
+ * Sideloaded `.zip` sidecars arrive through the Rust core instead (`placeContent.ts`).
+ * A profile attaches to the one POI whose id is its `poi_id`, never by name.
  */
 import type { Locale, Poi } from '../domain/types.ts';
+import type { ContentBadge } from './placeContent.ts';
 
 export interface StoreProfile {
   poi_id: string;
-  match_names?: string[];
-  display_name_ja: string;
-  display_name_en: string;
-  category_badge: string;
+  display_name_ja?: string;
+  display_name_en?: string;
+  category_badge?: string;
   category_badge_ja?: string;
   /** Resolved URL or data URI; relative paths are resolved under `/__demo-stores/`. */
   hero_image?: string;
@@ -17,9 +19,17 @@ export interface StoreProfile {
   building_label?: string;
   building_label_ja?: string;
   hours?: string;
-  description_ja: string;
-  description_en: string;
+  description_ja?: string;
+  description_en?: string;
   tags?: string[];
+  /** Sidecar records: text already in the reader's language, as the core resolved it. */
+  summary?: string;
+  description?: string;
+  phone?: string;
+  url?: string;
+  badges?: ContentBadge[];
+  /** The hero photo lives in the sidecar `.zip` (`heroPhotos`, keyed by `poi_id`). */
+  sidecar_hero?: boolean;
 }
 
 export interface StoreSidecarFile {
@@ -30,6 +40,17 @@ export interface StoreSidecarFile {
 
 const DEMO_STORES_PREFIX = '/__demo-stores/';
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:svg\+xml|png|jpeg|jpg|webp|avif|gif)(?:;charset=[^;,]+)?(?:;base64)?,/i;
+
+/** `raw` parsed as an `https:` URL with a host, else `undefined`; never throws (`"https://"` is not a link). */
+export function safeHttpsUrl(raw?: string | null): URL | undefined {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const url = new URL(raw.trim());
+    return url.protocol === 'https:' && url.hostname ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Resolve a `hero_image` value to a safe browser URL or data URI.
@@ -302,7 +323,6 @@ const HERO_TSUKINO_WAGASHI = svgUri(`
 export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
   {
     poi_id: 'poi-cafe',
-    match_names: ['カフェ そら', 'Cafe Sora'],
     display_name_ja: 'カフェ そら',
     display_name_en: 'Cafe Sora',
     category_badge: 'Cafe & Roastery',
@@ -320,7 +340,6 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
   },
   {
     poi_id: 'poi-bakery',
-    match_names: ['ぱんや', 'Panya Bakery'],
     display_name_ja: 'ぱんや',
     display_name_en: 'Panya Bakery',
     category_badge: 'Bakery & Cafe',
@@ -338,7 +357,6 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
   },
   {
     poi_id: 'poi-curry',
-    match_names: ['カレー', 'Curry House'],
     display_name_ja: 'カレーハウス',
     display_name_en: 'Curry House',
     category_badge: 'Dining',
@@ -356,7 +374,6 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
   },
   {
     poi_id: 'poi-sushi',
-    match_names: ['すし', 'Sushi Bar'],
     display_name_ja: 'すし処',
     display_name_en: 'Sushi Bar',
     category_badge: 'Sushi & Washoku',
@@ -374,7 +391,6 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
   },
   {
     poi_id: 'poi-books',
-    match_names: ['ほんや', 'Honya Books'],
     display_name_ja: 'ほんや',
     display_name_en: 'Honya Books',
     category_badge: 'Books & Stationery',
@@ -392,43 +408,17 @@ export const SYNTHETIC_STORE_PROFILES: StoreProfile[] = [
   },
 ];
 
-/** NFKC-normalized, trimmed, collapsed-whitespace, case-insensitive key for fuzzy name matching. */
+/** NFKC-normalized, trimmed, collapsed-whitespace, case-insensitive key for tag lookup. */
 export function normalizeStoreName(value: string): string {
   return value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
 /**
- * Match a POI against loaded Store Profiles:
- *  1. Exact `poi.id === store.poi_id` match first.
- *  2. NFKC-normalized case-insensitive fallback comparing `poi.name.ja` / `poi.name.en`
- *     against `match_names`, `display_name_ja`, and `display_name_en`.
+ * The profile whose `poi_id` is exactly this POI's id. No name fallback: a POI that merely
+ * shares a name with a store (a second branch, a same-named kiosk) gets nothing.
  */
 export function matchStoreProfile(poi: Poi, stores: readonly StoreProfile[]): StoreProfile | undefined {
-  if (!stores.length) return undefined;
-
-  for (const s of stores) {
-    if (s.poi_id && s.poi_id === poi.id) return s;
-  }
-
-  const poiNames = new Set<string>();
-  for (const raw of [poi.name.ja, poi.name.en]) {
-    if (raw) {
-      const norm = normalizeStoreName(raw);
-      if (norm) poiNames.add(norm);
-    }
-  }
-  if (poiNames.size === 0) return undefined;
-
-  for (const s of stores) {
-    const candidates = [s.display_name_ja, s.display_name_en, ...(s.match_names ?? [])];
-    for (const c of candidates) {
-      if (!c) continue;
-      const norm = normalizeStoreName(c);
-      if (norm && poiNames.has(norm)) return s;
-    }
-  }
-
-  return undefined;
+  return stores.find((s) => s.poi_id === poi.id);
 }
 
 function sanitizeStoreProfile(raw: unknown): StoreProfile | null {
@@ -441,13 +431,10 @@ function sanitizeStoreProfile(raw: unknown): StoreProfile | null {
   const description_ja = typeof o.description_ja === 'string' ? o.description_ja.trim() : '';
   const description_en = typeof o.description_en === 'string' ? o.description_en.trim() : '';
 
-  if (!poi_id && !display_name_ja && !display_name_en) return null;
+  if (!poi_id) return null;
 
   return {
     poi_id,
-    match_names: Array.isArray(o.match_names)
-      ? o.match_names.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      : undefined,
     display_name_ja: display_name_ja || display_name_en,
     display_name_en: display_name_en || display_name_ja,
     category_badge: category_badge || 'Shop',

@@ -1,4 +1,5 @@
 import { toast } from 'sonner';
+import { isSidecarFile, loadedText, MAX_SIDECAR_BYTES, PLACE_CONTENT_COPY } from '../data/placeContent.ts';
 import { pickL10n } from '../i18n/lang.ts';
 import { STR } from '../i18n/strings.ts';
 import {
@@ -95,6 +96,51 @@ export async function openPackage(file: File): Promise<boolean> {
     return false;
   } finally {
     finishPackageLoad(ticket.gen);
+  }
+}
+
+/** Reads `file` into the core as the open station's sidecar; throws without reading it when it is too large. */
+async function loadSidecarFile(file: Blob): Promise<number> {
+  if (file.size > MAX_SIDECAR_BYTES) {
+    throw new Error(`sidecar_too_large: ${file.size} bytes; the limit is ${MAX_SIDECAR_BYTES}`);
+  }
+  return useApp.getState().loadPlaceContent(new Uint8Array(await file.arrayBuffer())).matched;
+}
+
+function sidecarLoaded(matched: number): true {
+  const s = useApp.getState();
+  s.showToast(loadedText(matched, s.lang));
+  return true;
+}
+
+function sidecarFailed(err: unknown): false {
+  console.error(err);
+  const s = useApp.getState();
+  s.showAlert(PLACE_CONTENT_COPY.failed[s.lang], errorText(err));
+  return false;
+}
+
+/**
+ * Join a sideloaded place-content `.zip` (`stores.json` + `images/…`) to the open station.
+ * The Rust core reads it in this tab and matches records by exact `poi_id`; nothing leaves the device.
+ */
+export async function openPlaceContent(file: File): Promise<boolean> {
+  try {
+    return sidecarLoaded(await loadSidecarFile(file));
+  } catch (err) {
+    return sidecarFailed(err);
+  }
+}
+
+/** A dropped file: a sidecar `.zip` joins the open station, anything else (or bigger than any sidecar) opens as a package. */
+export async function openDroppedFile(file: File): Promise<boolean> {
+  if (!isSidecarFile(file) || file.size > MAX_SIDECAR_BYTES) return openPackage(file);
+  try {
+    return sidecarLoaded(await loadSidecarFile(file));
+  } catch (err) {
+    // No `stores.json`: a package that happens to be named `.zip`.
+    if (err instanceof Error && err.message.startsWith('missing_entry')) return openPackage(file);
+    return sidecarFailed(err);
   }
 }
 

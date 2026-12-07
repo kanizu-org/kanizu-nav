@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.add
@@ -42,6 +43,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.util.Base64
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -169,8 +171,10 @@ data class ResultFilter(
     val thisFloor: Boolean = false,
     val paid: PaidFilter = PaidFilter.All,
     val accessibleOnly: Boolean = false,
+    /** Only places whose sideloaded content carries this service badge. */
+    val badge: ContentBadge? = null,
 ) {
-    val isActive: Boolean get() = thisFloor || paid != PaidFilter.All || accessibleOnly
+    val isActive: Boolean get() = thisFloor || paid != PaidFilter.All || accessibleOnly || badge != null
 }
 
 /** Where the traveller is in the app's flow; each phase owns the bottom sheet. */
@@ -294,6 +298,8 @@ data class UiState(
     val clearPositionConfirmOpen: Boolean = false,
     /** Resolved device-local saved places for the active station (PR-F11). */
     val mySpots: List<ResolvedMySpot> = emptyList(),
+    /** Rich place content from the station's sidecar, joined by `poi_id`; empty without one. */
+    val placeContent: PlaceContent = PlaceContent(),
 ) {
     val canUseCurrentLocation: Boolean get() = here != null
     val positionStatus: PositionStatus get() = PositionStatus.of(here)
@@ -385,6 +391,68 @@ class StationController(
     /** Timestamps for positioning inputs: the wall clock, but never going backwards. */
     private fun timestamp(): Long = maxOf(now(), clock + 1).also { clock = it }
 
+    // ── Place content (sidecar) ──────────────────────────────────────────
+
+    /**
+     * Loads the sidecar at [path] beside the open package (`content.load_sidecar`); a bad one
+     * leaves whatever was loaded before. With [announce], a toast says how it went.
+     */
+    fun loadSidecar(path: String, announce: Boolean = true): Boolean {
+        val lang = state.value.lang
+        val payload = buildJsonObject {
+            put("path", path)
+            put("lang", lang.code)
+        }
+        val summary = runCatching { decode<ContentSummary>(session.call("content.load_sidecar", payload.toString())) }.getOrNull()
+        if (summary == null) {
+            if (announce) toast(PlaceContentStrings.failed)
+            return false
+        }
+        _state.update { it.copy(placeContent = PlaceContent.of(summary)) }
+        refreshResults()
+        if (announce) toast(PlaceContentStrings.loaded(summary.matched))
+        return true
+    }
+
+    /** Says a sidecar could not be read before it reached the core (a file the picker could not copy). */
+    fun loadSidecarFailed() = toast(PlaceContentStrings.failed)
+
+    /** Drops the sidecar: every place goes back to what the package says of it. */
+    fun clearSidecar() {
+        runCatching { session.call("content.clear_sidecar", "") }
+        _state.update { it.copy(placeContent = PlaceContent()) }
+        refreshResults()
+    }
+
+    /** The hero photo of [poiId] as stored in the sidecar (encoded), or null when it has none. */
+    fun contentImage(poiId: String): ByteArray? {
+        if (state.value.placeContent[poiId]?.heroImage == null) return null
+        val payload = buildJsonObject { put("poi_id", poiId) }
+        return runCatching {
+            val image = decode<ContentImageResult>(session.call("content.image", payload.toString())).image ?: return null
+            Base64.getDecoder().decode(image.base64)
+        }.getOrNull()
+    }
+
+    private fun contentSummary(lang: Lang): ContentSummary? {
+        val payload = buildJsonObject { put("lang", lang.code) }
+        return runCatching { decode<ContentSummary>(session.call("content.summary", payload.toString())) }.getOrNull()
+    }
+
+    /** A badge filter on a result set means nothing once its sidecar is gone or swapped: queried again. */
+    private fun refreshResults() {
+        val results = state.value.phase as? Phase.Results ?: return
+        val badge = results.filter.badge
+        val filter = if (badge != null && badge !in state.value.placeContent.badges) results.filter.copy(badge = null) else results.filter
+        setResultFilter(filter, activeLevelId = null)
+    }
+
+    @Serializable
+    private class ContentImage(val base64: String)
+
+    @Serializable
+    private class ContentImageResult(val image: ContentImage? = null)
+
     // ── Loading ──────────────────────────────────────────────────────────
 
     fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
@@ -428,6 +496,8 @@ class StationController(
 
     fun setLang(lang: Lang) {
         _state.update { it.copy(lang = lang) }
+        // Sidecar text is resolved per language by the core: the same records, read again.
+        if (state.value.placeContent.loaded) contentSummary(lang)?.let { summary -> _state.update { it.copy(placeContent = it.placeContent.copy(records = PlaceContent.of(summary).records)) } }
         val navPhase = state.value.phase as? Phase.Navigating ?: return
         val res = navCall("nav.set_options", buildJsonObject {
             put("locale", lang.code)
@@ -677,7 +747,8 @@ class StationController(
         val s = state.value
         val payload = buildJsonObject {
             put("lang", s.lang.bcp47)
-            put("limit", 200)
+            // The badge filter runs on the hits, so it must see every match, not the first 200.
+            put("limit", if (filter.badge != null) PlaceContent.BADGE_SEARCH_LIMIT else 200)
             walkingRank(s)
             categoryId?.let { put("category", it) }
             query?.takeIf { it.isNotBlank() }?.let { put("text", it) }
@@ -686,7 +757,8 @@ class StationController(
             if (filter.accessibleOnly) put("accessible_only", true)
         }
         val found = runCatching { decode<SearchResult>(session.call("search.query", payload.toString())) }.getOrNull()
-        val rawHits = found?.hits?.filter { !it.hidden }.orEmpty()
+        val badge = filter.badge
+        val rawHits = found?.hits?.filter { !it.hidden && (badge == null || s.placeContent.has(it.poiId, badge)) }.orEmpty()
         val hits = if (s.canUseCurrentLocation) {
             rawHits
         } else {

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Observation
 import os
@@ -12,6 +13,8 @@ import os
 final class StationStore {
     let mapHost = MapHost()
     let onboarding: OnboardingCoordinator
+    /// Downsampled sidecar hero photos of the station on show; emptied on every station or sidecar swap.
+    let heroPhotos = HeroPhotoCache()
 
     private(set) var controller: StationController?
     private(set) var catalog: [LabelInfo] = []
@@ -177,11 +180,103 @@ final class StationStore {
         )
         controller.map = next.map
         controller.load(info: next.info, pois: next.pois, lang: lang)
+        heroPhotos.clear()
+        if let sidecar = Sidecars.find(next.entry.title, in: Sidecars.searchDirs()) {
+            controller.loadSidecar(path: sidecar.path, announce: false)
+        }
         catalog = next.catalog
         current = next.entry
         error = nil
         loading = false
         self.controller = controller
+    }
+
+    // MARK: Place content (sidecar)
+
+    /// The hero photo of `poiId` from the sidecar: from the cache, else read from the session and
+    /// decoded to a thumbnail off the main thread. Nil for a place without one.
+    func heroPhoto(for poiId: String) async -> CGImage? {
+        guard let controller else { return nil }
+        let content = controller.state.placeContent
+        guard StoreSections.of(content[poiId]).hero else { return nil }
+        let key = content.heroKey(poiId)
+        if let hit = heroPhotos.get(key) { return hit.image }
+        let image: CGImage? = await withCheckedContinuation { continuation in
+            heroDecoding.async {
+                let data = controller.contentImage(poiId, of: content)
+                continuation.resume(returning: data.flatMap { HeroPhotoDecoding.decode($0) })
+            }
+        }
+        // A photo of a sidecar or station that is gone by now is not cached.
+        guard let image, self.controller === controller, controller.state.placeContent.token == content.token else { return nil }
+        heroPhotos.put(key, HeroPhotoCache.Photo(image: image))
+        return image
+    }
+
+    /// Imports the sidecar the document picker returned for the station on show: copied into
+    /// Application Support, loaded, and kept as that station's sidecar only once the core took it.
+    func importSidecar(_ url: URL) {
+        guard let controller, let entry = current else { return }
+        Task { @MainActor [weak self] in
+            let copy = await Self.copySidecar(url)
+            guard let self, self.controller === controller else {
+                if let copy { try? FileManager.default.removeItem(at: copy) }
+                return
+            }
+            guard let copy else {
+                controller.loadSidecarFailed()
+                return
+            }
+            guard controller.loadSidecar(path: copy.path) else {
+                try? FileManager.default.removeItem(at: copy)
+                return
+            }
+            self.heroPhotos.clear()
+            // The core keeps the file open: renaming it into place leaves that handle valid.
+            if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+                let target = Sidecars.imported(support, entry.title)
+                if rename(copy.path, target.path) != 0 { try? FileManager.default.removeItem(at: copy) }
+            }
+        }
+    }
+
+    /// Removes the imported sidecar of the station on show and drops the loaded one.
+    func clearSidecar() {
+        guard let controller, let entry = current else { return }
+        heroPhotos.clear()
+        controller.clearSidecar()
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            try? FileManager.default.removeItem(at: Sidecars.imported(support, entry.title))
+        }
+    }
+
+    /// A private, protected copy of a picked file in `Application Support/sidecars`, refused past `Sidecars.maxBytes`.
+    private nonisolated static func copySidecar(_ source: URL) async -> URL? {
+        await withCheckedContinuation { continuation in
+            packageListing.async {
+                let scoped = source.startAccessingSecurityScopedResource()
+                defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+                let fileManager = FileManager.default
+                guard let size = ((try? fileManager.attributesOfItem(atPath: source.path))?[.size] as? NSNumber)?.int64Value,
+                      size > 0, size <= Sidecars.maxBytes,
+                      let support = try? fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let dir = support.appendingPathComponent(Sidecars.dirName, isDirectory: true)
+                // Named like the installs' temporaries, so a copy a kill interrupted is swept at launch.
+                let tmp = dir.appendingPathComponent(".sidecar.\(UUID().uuidString).tmp")
+                do {
+                    try fileManager.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.protectionKey: Packages.protection])
+                    try fileManager.copyItem(at: source, to: tmp)
+                    try fileManager.setAttributes([.protectionKey: Packages.protection], ofItemAtPath: tmp.path)
+                    continuation.resume(returning: tmp)
+                } catch {
+                    try? fileManager.removeItem(at: tmp)
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
     }
 
     private nonisolated static func build(_ entry: PackageEntry, reducedMotion: Bool, themeScheme: String) throws -> Loaded {
@@ -216,3 +311,6 @@ final class StationStore {
 
 /// One package listing at a time: each may reinstall the bundled fixtures.
 private let packageListing = DispatchQueue(label: "dev.kanizu.nav.packages", qos: .userInitiated)
+
+/// Sidecar hero photos decode here, one at a time, off the main thread.
+private let heroDecoding = DispatchQueue(label: "dev.kanizu.nav.hero-photos", qos: .userInitiated)

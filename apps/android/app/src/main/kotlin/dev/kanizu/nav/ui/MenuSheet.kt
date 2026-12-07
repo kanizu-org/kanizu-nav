@@ -61,6 +61,7 @@ import dev.kanizu.nav.state.DemoWalk
 import dev.kanizu.nav.state.LegalDocumentKind
 import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.PlaceContentStrings
 import dev.kanizu.nav.state.UiState
 import kotlinx.coroutines.launch
 import java.io.File
@@ -98,6 +99,8 @@ fun MenuSheet(
     onTripRecordingEnabled: (Boolean) -> Unit = {},
     onOpenTutorial: () -> Unit = {},
     onOpenMySpots: () -> Unit = {},
+    onLoadPlaceContent: () -> Unit = {},
+    onClearPlaceContent: () -> Unit = {},
     appVersion: String = BuildConfig.VERSION_NAME,
     isDebugBuild: Boolean = BuildConfig.DEBUG,
 ) {
@@ -155,6 +158,23 @@ fun MenuSheet(
                     DisclosureRow(summary, tag = "menu.mySpots") {
                         onOpenMySpots()
                         close()
+                    }
+                }
+            }
+
+            if (state.station != null) {
+                val content = state.placeContent
+                MenuSection(
+                    PlaceContentStrings.section.get(lang),
+                    footer = if (content.loaded) {
+                        { Text(PlaceContentStrings.loaded(content.records.size).get(lang)) }
+                    } else {
+                        null
+                    },
+                ) {
+                    row { ButtonRow(PlaceContentStrings.load.get(lang), tag = "menu.placeContent.load") { onLoadPlaceContent() } }
+                    if (content.loaded) {
+                        row { ButtonRow(PlaceContentStrings.clear.get(lang), tag = "menu.placeContent.clear", onClick = onClearPlaceContent) }
                     }
                 }
             }
@@ -345,13 +365,14 @@ private fun MenuSection(header: String, footer: (@Composable ColumnScope.() -> U
 
 /** A row that is an action: its title in the brand colour, as a button in a system list. */
 @Composable
-private fun ButtonRow(text: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun ButtonRow(text: String, enabled: Boolean = true, tag: String? = null, onClick: () -> Unit) {
     Box(
         Modifier
             .fillMaxWidth()
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .minimumInteractiveComponentSize()
-            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2),
+            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2)
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier),
         contentAlignment = Alignment.CenterStart,
     ) {
         Text(text, style = SnText.row, color = if (enabled) SnColor.brand else SnColor.ink4)

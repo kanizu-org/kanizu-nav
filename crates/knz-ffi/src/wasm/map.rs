@@ -107,7 +107,7 @@ impl KnzPackageBuilder {
     /// Copies `chunk` in after what came before.
     pub fn append(&mut self, chunk: &JsBytes) -> Result<(), JsError> {
         let bytes = self.buffer()?;
-        let (len, filled, reserved) = (checked_len(chunk, "the chunk").map_err(js_error)?, self.filled, self.len);
+        let (len, filled, reserved) = (checked_len(chunk, "the chunk", MAX_PACKAGE_BYTES).map_err(js_error)?, self.filled, self.len);
         let end = filled
             .checked_add(len)
             .filter(|end| *end <= reserved)

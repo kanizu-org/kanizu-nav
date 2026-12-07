@@ -80,6 +80,10 @@ declare module '*knz-web.js' {
     free(): void;
     call(method: string, payloadJson: string): string;
     stagePackage(pkg: KnzPackage): boolean;
+    /** Replaces the rich-content sidecar with the `.zip` in `bytes` (kept by reference). */
+    loadSidecar(bytes: Uint8Array): void;
+    /** The sidecar hero photo of `poiId`; empty when it has none. */
+    contentImage(poiId: string): Uint8Array;
   }
 
   export interface KnzMap {

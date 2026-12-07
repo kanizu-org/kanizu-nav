@@ -22,6 +22,7 @@ import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx'
 import { FixLocationDialog, SnAlertDialog, SnChoiceDialog, SnConfirmDialog } from './components/ui/Dialog.tsx';
 import { ToastPill } from './components/ui/ToastPill.tsx';
 import { isDevBuild } from './data/aboutContent.ts';
+import { storeSections } from './data/placeContent.ts';
 import { useT } from './i18n/index.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
 import { knzRuntime } from './wasm/runtime.ts';
@@ -94,7 +95,8 @@ export function App() {
     dismissAlert,
   } = useApp.getState();
   const selectedStore = useSelectedStoreProfile();
-  const isStoreDetail = mode === 'detail' && Boolean(selectedStore);
+  // Only a hero photo floats the grab pill over the sheet; any other store keeps the plain sticky header.
+  const isStoreDetail = mode === 'detail' && storeSections(selectedStore).hero;
   const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
   const rideRef = useRef<HTMLDivElement>(null);
 

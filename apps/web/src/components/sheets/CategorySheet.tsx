@@ -2,6 +2,7 @@ import { ArrowUpDown, Check, CornerUpRight, Ellipsis, Flag, MapPin, Pencil, Star
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { isDevBuild } from '../../data/aboutContent.ts';
+import { BADGE_LABEL, presentBadges } from '../../data/placeContent.ts';
 import type { CategoryId } from '../../domain/types.ts';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
@@ -38,6 +39,9 @@ export function CategoryHeader() {
   const { setFilter, setSort, goHome } = useApp.getState();
   const results = useCategoryResults();
   const filteredSaved = useFilteredSavedSpots();
+  const storeProfiles = useApp((s) => s.storeProfiles);
+  // Service chips light up only for badges some place in this station carries.
+  const badgeChips = useMemo(() => presentBadges(storeProfiles), [storeProfiles]);
   if (!category && !resultQuery) return null;
   const itemCount = category === 'saved' ? filteredSaved.length : results.length;
 
@@ -103,6 +107,11 @@ export function CategoryHeader() {
             {t('filterAccessible')}
           </Chip>
         )}
+        {badgeChips.map((badge) => (
+          <Chip key={badge} active={filters.badge === badge} onClick={() => setFilter('badge', filters.badge === badge ? null : badge)}>
+            {BADGE_LABEL[badge][lang]}
+          </Chip>
+        ))}
         {station.hasZones && (
           <>
             <Chip active={filters.zone === 'unpaid'} onClick={() => setFilter('zone', filters.zone === 'unpaid' ? null : 'unpaid')}>

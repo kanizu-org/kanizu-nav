@@ -282,7 +282,9 @@ struct StationSheet: View {
                     onFilter: { controller?.setResultFilter($0, activeLevelId: activeLevelId) },
                     onPick: { controller?.selectPoi($0.poiId) },
                     onRoute: { controller?.directions(to: $0) },
-                    onClose: { controller?.back() }
+                    onClose: { controller?.back() },
+                    content: state.placeContent,
+                    loadHero: { poiId in await store.heroPhoto(for: poiId) }
                 )
             }
         case .mySpots:
@@ -310,7 +312,10 @@ struct StationSheet: View {
                     onDirections: { controller?.directions(to: poi) },
                     onStartHere: { controller?.startFromHere(poi) },
                     onToggleSave: { controller?.toggleSavePoi(poi) },
-                    onRenameSpot: { id, name in controller?.renameMySpot(id: id, newName: name) }
+                    onRenameSpot: { id, name in controller?.renameMySpot(id: id, newName: name) },
+                    content: state.placeContent[poi.poiId],
+                    photoKey: state.placeContent.heroKey(poi.poiId),
+                    loadHero: { await store.heroPhoto(for: poi.poiId) }
                 )
             }
         case .designated(let point):
@@ -666,8 +671,21 @@ private struct ResultsContent: View {
     let onPick: (Poi) -> Void
     let onRoute: (Poi) -> Void
     let onClose: () -> Void
+    var content = PlaceContent()
+    var loadHero: (String) async -> CGImage? = { _ in nil }
 
     private var hero: Poi? { hasPosition ? Poi.hero(of: resultSet.results) : nil }
+
+    /// The category icon of `poi`, or its sidecar photo when it has one.
+    @ViewBuilder
+    private func icon(_ poi: Poi, size: CGFloat) -> some View {
+        let fallback = StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: size)
+        if StoreSections.of(content[poi.poiId]).hero {
+            SidecarThumbnail(photoKey: content.heroKey(poi.poiId), side: size + 12, load: { await loadHero(poi.poiId) }, fallback: AnyView(fallback))
+        } else {
+            fallback
+        }
+    }
 
     var body: some View {
         let filter = resultSet.filter
@@ -738,6 +756,18 @@ private struct ResultsContent: View {
                             onFilter(next)
                         }
                     }
+                    // Service chips light up only for badges the station's sidecar actually carries.
+                    ForEach(content.badges, id: \.self) { badge in
+                        FilterChipButton(
+                            title: badge.label.get(lang),
+                            active: filter.badge == badge,
+                            identifier: "results.filter.badge.\(badge.rawValue)"
+                        ) {
+                            var next = filter
+                            next.badge = filter.badge == badge ? nil : badge
+                            onFilter(next)
+                        }
+                    }
                 }
                 .padding(.horizontal, SnSpace.s4)
             }
@@ -781,7 +811,7 @@ private struct ResultsContent: View {
                 .accessibilityIdentifier("results.empty")
             } else {
                 if let hero {
-                    HeroCard(poi: hero, floor: floorName(hero.levelId), hasZones: hasZones, lang: lang, onPick: { onPick(hero) }, onRoute: { onRoute(hero) })
+                    HeroCard(poi: hero, floor: floorName(hero.levelId), hasZones: hasZones, lang: lang, onPick: { onPick(hero) }, onRoute: { onRoute(hero) }, icon: AnyView(icon(hero, size: 34)), record: content[hero.poiId])
                         .padding(.horizontal, SnSpace.s4)
                 }
                 // The hero is not listed again below its card.
@@ -791,7 +821,7 @@ private struct ResultsContent: View {
                         HStack(spacing: 0) {
                         Button { onPick(poi) } label: {
                             HStack(spacing: SnSpace.s3) {
-                                StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 28)
+                                icon(poi, size: 28)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(poi.name.get(lang))
                                         .font(SnText.body.weight(.medium))
@@ -805,6 +835,7 @@ private struct ResultsContent: View {
                                         .foregroundStyle(SnColor.ink3)
                                         .lineLimit(1)
                                         .environment(\.locale, lang == .ja ? lang.locale : japaneseSignageLocale)
+                                    ContentLine(record: content[poi.poiId], lang: lang)
                                 }
                                 Spacer(minLength: SnSpace.s2)
                                 if hasPosition, let minutes = poi.walkMinutes {
@@ -846,17 +877,20 @@ private struct HeroCard: View {
     let lang: Lang
     let onPick: () -> Void
     let onRoute: () -> Void
+    let icon: AnyView
+    let record: ContentRecord?
 
     var body: some View {
         HStack(spacing: SnSpace.s3) {
             Button(action: onPick) {
                 HStack(spacing: SnSpace.s3) {
-                    StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 34)
+                    icon
                     VStack(alignment: .leading, spacing: 2) {
                         Text(poi.name.get(lang))
                             .font(SnText.headline)
                             .foregroundStyle(SnColor.ink)
                             .lineLimit(1)
+                        ContentLine(record: record, lang: lang)
                         Text([poi.walkMinutes.map { Str.walkMinutes($0).get(lang) }, floor, hasZones ? Str.sameSideOfGates.get(lang) : nil].compactMap { $0 }.joined(separator: " · "))
                             .font(SnText.caption)
                             .foregroundStyle(SnColor.ink3)
@@ -927,6 +961,9 @@ private struct DetailContent: View {
     let onStartHere: () -> Void
     let onToggleSave: () -> Void
     let onRenameSpot: (String, String) -> Void
+    let content: ContentRecord?
+    let photoKey: String
+    let loadHero: () async -> CGImage?
 
     @State private var renaming = false
     @State private var renameDraft = ""
@@ -979,6 +1016,9 @@ private struct DetailContent: View {
                 }
                 .padding(.horizontal, SnSpace.s4)
                 .accessibilityIdentifier("detail.renameSpot")
+            }
+            if let content {
+                PlaceContentSections(record: content, photoKey: photoKey, title: title.get(lang), lang: lang, loadHero: loadHero)
             }
         }
         .alert(MySpotStrings.rename.get(lang), isPresented: $renaming) {
