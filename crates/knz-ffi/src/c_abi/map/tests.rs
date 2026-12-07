@@ -746,7 +746,7 @@ fn the_map_follows_the_session_without_ever_taking_its_lock() {
     assert_eq!(position.tier, 0, "a pin is a manual fix");
     assert_eq!(position.floor, first.active_floor);
     assert!((0.0..=390.0).contains(&position.x_pt) && (0.0..=844.0).contains(&position.y_pt));
-    assert!(position.accuracy_m > 0.0 && position.accuracy_radius_pt > 0.0);
+    assert!(position.accuracy_m > 0.0 && position.accuracy_radius_pt == 0.0, "GPU draws the Explore halo, so screen radius is zeroed");
     // The dot is re-projected every frame: it moved with the drag though the estimate did not change.
     assert!((second.position.x_pt - position.x_pt - 12.0).abs() < 0.05, "{} → {}", position.x_pt, second.position.x_pt);
     assert_eq!(second.position.seq, position.seq);
@@ -2291,4 +2291,57 @@ fn position_stale_flag_tracks_sensor_age_and_keeps_abi_5_layout() {
     );
     let (f_recovered, _) = host.frame(0.0);
     assert_eq!(f_recovered.position.flags & KNZ_POSITION_STALE, 0, "fresh sensor fix should clear KNZ_POSITION_STALE");
+}
+
+#[test]
+fn explore_idle_clock_stale_transition_zeroes_screen_radius_tints_gpu_halo_and_returns_idle() {
+    let host = Host::open();
+    host.set_viewport(&viewport(390, 844, 1.0));
+    host.ok("map.set_floor", json!({ "level_id": "level-1f" }));
+
+    // Seed with a manual pin then walk several PDR steps in Explore mode so the
+    // live Sensor fix has a visible accuracy halo (`accuracy_m > 2 m`) without active nav.
+    let _ = host.session("position.pin", json!({ "at": { "node_id": nodes::ENTRANCE }, "timestamp_ms": 1_000 }));
+    let steps: Vec<_> = (0..10)
+        .map(|i| {
+            json!({
+                "timestamp_ms": 2_000 + i * 500,
+                "step_length_m": 0.7,
+                "heading_deg": 90.0,
+                "heading_accuracy_deg": 25.0,
+                "mag_field_ut": 46.0
+            })
+        })
+        .collect();
+    let _ = host.session("position.sensors", json!({ "steps": steps }));
+
+    // Settle initial animations (glide/halo). While fresh in Explore mode:
+    // - GPU owns the halo, so screen accuracy_radius_pt is 0 (no host double halo)
+    // - GPU halo uses route blue
+    // - pacing stays KNZ_PACING_SLOW so an idle host wakes when STALE_AGE_S elapses
+    let (fresh, _) = host.settle();
+    assert_ne!(fresh.position.flags & KNZ_POSITION_PRESENT, 0);
+    assert_eq!(fresh.position.flags & KNZ_POSITION_STALE, 0);
+    assert!(fresh.position.accuracy_m > 1.5, "sensor fix has non-trivial accuracy");
+    assert_eq!(fresh.position.accuracy_radius_pt, 0.0, "Explore mode GPU halo zeroes host screen disc");
+    assert_eq!(fresh.pacing, KNZ_PACING_SLOW, "fresh live sensor fix wakes host until STALE_AGE_S");
+    {
+        let mut map = unsafe { &*host.map }.lock();
+        let halo = map.scene_mut().snapshot().halo.expect("Explore GPU halo active");
+        assert_eq!(halo.color, map.scene().theme().route.linear(), "fresh GPU halo is route blue");
+    }
+
+    // Simulate an idle pause (wall/monotonic clock advances past STALE_AGE_S = 10 s),
+    // then resume with dt = 0.0 (matching Android MapHost's idle-resume dt reset).
+    unsafe { &*host.map }.lock().advance_estimate_clock_for_test(11.0);
+    let (stale, _) = host.frame(0.0);
+    assert_ne!(stale.position.flags & KNZ_POSITION_STALE, 0, "dt=0 resume after idle clock >10s sets KNZ_POSITION_STALE");
+    assert_eq!(stale.position.accuracy_radius_pt, 0.0);
+    assert_eq!(stale.pacing, KNZ_PACING_IDLE, "pacing returns to Idle once stale is painted");
+    {
+        let mut map = unsafe { &*host.map }.lock();
+        let halo = map.scene_mut().snapshot().halo.expect("stale Explore GPU halo remains visible");
+        assert_eq!(halo.color, map.scene().theme().ink3.linear(), "stale GPU halo uses muted slate theme.ink3");
+        assert_ne!(halo.color, map.scene().theme().route.linear());
+    }
 }

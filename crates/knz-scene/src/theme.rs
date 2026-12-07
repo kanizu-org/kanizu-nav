@@ -141,6 +141,8 @@ pub struct Theme {
     pub selection_strength: f32,
     /// Core of the route ribbon still to walk.
     pub route: Srgb,
+    /// Muted slate ink for stale/degraded position halos (aligned with `--sn-color-ink-3`).
+    pub ink3: Srgb,
     /// Crisp outer rim around the route core (`>= 5.5:1` on light floors).
     pub route_rim: Srgb,
     /// Core of the route ribbon already walked.
@@ -183,6 +185,8 @@ impl Theme {
         selection_strength: 0.42,
         // Aligned with all three shells (`--sn-color-route: #1a73e8`).
         route: Srgb(0x1a73e8),
+        // Aligned with all three shells (`--sn-color-ink-3: #68707a`).
+        ink3: Srgb(0x68707a),
         route_rim: Srgb(0x0f4fb8),
         route_done: Srgb(0x9abef2),
         route_casing: Srgb(0xffffff),
@@ -204,6 +208,7 @@ impl Theme {
         light: LightRig { sky_color: [0.92, 0.95, 1.0], ground_color: [0.55, 0.56, 0.60], ambient: 0.62, ..Self::STA_NAVI.light },
         selection: Srgb(0x7fc8b8),
         route: Srgb(0x5b9bff),
+        ink3: Srgb(0x8c949e),
         route_rim: Srgb(0x2e6fd6),
         route_done: Srgb(0x3d5f94),
         route_casing: Srgb(0x0e1418),
@@ -246,6 +251,8 @@ mod tests {
     fn stanavi_theme_values() {
         let light = Theme::STA_NAVI;
         assert_eq!(light.route.rgb8(), [0x1a, 0x73, 0xe8]);
+        assert_eq!(light.ink3.rgb8(), [0x68, 0x70, 0x7a]);
+        assert_ne!(light.ink3, light.route, "stale slate halo is distinct from route blue");
         assert_eq!(light.route_rim.rgb8(), [0x0f, 0x4f, 0xb8]);
         assert_eq!(light.route_done.rgb8(), [0x9a, 0xbe, 0xf2]);
         assert_eq!(light.selection.rgb8(), [0x14, 0x4a, 0x3f]);

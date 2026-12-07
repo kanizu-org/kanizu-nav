@@ -657,7 +657,7 @@ fn an_accuracy_halo_tints_the_floor_in_one_draw_and_fades_out() {
     let b = bench.assets.bounds;
     let (east, north) = ((b.min.x + b.max.x) * 0.5, -(b.min.z + b.max.z) * 0.5);
     let (bare, bare_stats, _) = bench.shoot(&mut scene);
-    let halo = PositionHalo { enu: [east, north, 0.0], level: Some(level), radius_m: 8.0, alpha: halo_alpha(8.0, 1) };
+    let halo = PositionHalo { enu: [east, north, 0.0], level: Some(level), radius_m: 8.0, alpha: halo_alpha(8.0, 1), stale: false };
     assert_eq!(halo.alpha, HALO_MAX_ALPHA);
     scene.set_position_halo(Some(halo));
     let (haloed, halo_stats, frame) = bench.shoot(&mut scene);

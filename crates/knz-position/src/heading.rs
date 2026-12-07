@@ -437,9 +437,19 @@ impl HeadingFilter {
 
     /// `MAG-VETO`: rejects magnetometer observations when `|B|` falls outside Earth's
     /// clean indoor band (`20..=75 µT`) or jumps by `> 12 µT` in one step, recovering
-    /// only after `MAG_RECOVER_CLEAN_STEPS` consecutive stable in-band samples.
+    /// only after `MAG_RECOVER_CLEAN_STEPS` consecutive stable in-band samples (or
+    /// consecutive absent `|B|` readings so missing telemetry cannot wedge the filter).
     fn update_mag_veto(&mut self, mag_field_ut: Option<f32>) -> bool {
         let Some(b) = mag_field_ut else {
+            self.prev_mag_ut = None;
+            if self.mag_vetoed {
+                self.mag_clean_streak = self.mag_clean_streak.saturating_add(1);
+                if self.mag_clean_streak >= MAG_RECOVER_CLEAN_STEPS {
+                    self.mag_vetoed = false;
+                    self.mag_clean_streak = 0;
+                    return false;
+                }
+            }
             return self.mag_vetoed;
         };
         let in_band = b.is_finite() && (MAG_BAND_MIN_UT..=MAG_BAND_MAX_UT).contains(&b);
@@ -679,5 +689,32 @@ mod tests {
         assert!(f.is_mag_vetoed());
         assert!(angle_diff_deg(h1, 90.0).abs() < 1.0, "mag-only veto must hold prior heading, got {h1}");
         assert!(s1 >= 60.0, "mag-only veto must report wide sigma, got {s1}");
+    }
+
+    #[test]
+    fn mag_veto_clears_when_mag_field_ut_is_absent_for_consecutive_steps() {
+        let mut f = HeadingFilter::new(0.0);
+        let mk = |t: i64, hdg: f32, mag_ut: Option<f32>| PdrStep {
+            timestamp_ms: t,
+            step_length_m: 0.7,
+            heading_deg: hdg,
+            heading_accuracy_deg: 20.0,
+            yaw_rel_deg: None,
+            pose_changed: false,
+            heading_true: true,
+            mag_field_ut: mag_ut,
+        };
+        f.on_step(&mk(1_000, 90.0, Some(48.0)), 0.7, false);
+        f.on_step(&mk(1_500, 250.0, Some(110.0)), 0.7, false);
+        assert!(f.is_mag_vetoed());
+
+        // 1st and 2nd None steps keep veto latched, 3rd clears it so sigma is never permanently wedged.
+        f.on_step(&mk(2_000, 100.0, None), 0.7, false);
+        assert!(f.is_mag_vetoed());
+        f.on_step(&mk(2_500, 100.0, None), 0.7, false);
+        assert!(f.is_mag_vetoed());
+        let (h3, s3) = f.on_step(&mk(3_000, 100.0, None), 0.7, false);
+        assert!(!f.is_mag_vetoed(), "consecutive None |B| steps must release MAG-VETO");
+        assert!(angle_diff_deg(h3, 100.0).abs() < 1.0 && s3 <= 25.0, "heading should resume normally, got ({h3}, {s3})");
     }
 }

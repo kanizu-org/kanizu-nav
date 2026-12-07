@@ -399,8 +399,8 @@ typedef struct KnzPositionAnchor {
   uint8_t reserved;
   float x_pt;
   float y_pt;
-  float accuracy_radius_pt; /* radius of the accuracy disc on screen; 0 during a trip, when the
-                               map draws the halo itself around the raw estimate (PR-G4) */
+  float accuracy_radius_pt; /* radius of the accuracy disc on screen; 0 whenever the map draws the
+                               GPU ground halo itself around the raw estimate (active nav & Explore) */
   float heading_screen_rad; /* radians clockwise from straight up */
   float accuracy_m;         /* 1-sigma horizontal uncertainty */
   uint32_t reserved2;

@@ -234,6 +234,37 @@ class LiveSensorCollectorTest {
     }
 
     @Test
+    fun `heading accuracy prefers rotation vector values 4 over unreliable fallback status`() {
+        val accurateRv = floatArrayOf(0f, 0f, 0f, 1f, Math.toRadians(14.0).toFloat())
+        assertEquals(
+            14.0,
+            LiveSensorCollector.headingAccuracyDeg(accurateRv, SensorManager.SENSOR_STATUS_UNRELIABLE),
+            0.05,
+        )
+
+        val tinyRv = floatArrayOf(0f, 0f, 0f, 1f, 0.0f)
+        assertEquals(
+            5.0,
+            LiveSensorCollector.headingAccuracyDeg(tinyRv, SensorManager.SENSOR_STATUS_UNRELIABLE),
+            0.001,
+        )
+
+        // Unavailable sentinel (-1f) or short array falls back cleanly to onAccuracyChanged status.
+        val unavailableRv = floatArrayOf(0f, 0f, 0f, 1f, -1f)
+        assertEquals(
+            40.0,
+            LiveSensorCollector.headingAccuracyDeg(unavailableRv, SensorManager.SENSOR_STATUS_ACCURACY_LOW),
+            0.001,
+        )
+        val shortRv = floatArrayOf(0f, 0f, 0f, 1f)
+        assertEquals(
+            20.0,
+            LiveSensorCollector.headingAccuracyDeg(shortRv, SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM),
+            0.001,
+        )
+    }
+
+    @Test
     fun `magnetic field magnitude computes microtesla norm and rejects invalid inputs`() {
         assertEquals(50.0, LiveSensorCollector.magneticFieldMagnitudeUt(floatArrayOf(30f, 0f, 40f))!!, 0.001)
         assertEquals(100.0, LiveSensorCollector.magneticFieldMagnitudeUt(floatArrayOf(80f, -60f, 0f))!!, 0.001)

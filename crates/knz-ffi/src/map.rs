@@ -71,6 +71,53 @@ pub enum Pacing {
     Full = 2,
 }
 
+/// Monotonic clock timestamp used to measure position estimate age even across
+/// idle pauses when hosts resume with `dt_s == 0.0`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct ClockInstant(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ClockInstant {
+    fn now() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    fn elapsed_s(self, now: Self) -> f32 {
+        now.0.saturating_duration_since(self.0).as_secs_f32()
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-map"))]
+#[derive(Clone, Copy)]
+struct ClockInstant(f64);
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm-map"))]
+impl ClockInstant {
+    fn now() -> Self {
+        Self(wasm_bindgen_futures::js_sys::Date::now())
+    }
+
+    fn elapsed_s(self, now: Self) -> f32 {
+        ((now.0 - self.0).max(0.0) / 1000.0) as f32
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "wasm-map")))]
+#[derive(Clone, Copy)]
+struct ClockInstant;
+
+#[cfg(all(target_arch = "wasm32", not(feature = "wasm-map")))]
+impl ClockInstant {
+    fn now() -> Self {
+        Self
+    }
+
+    fn elapsed_s(self, _now: Self) -> f32 {
+        0.0
+    }
+}
+
 /// Whether a frame is still owed after this one. A presented frame pays the debt unless
 /// the mesh worker is still streaming. A PiP Pass 1 that the 30 Hz cap held back always
 /// owes one: it needs another tick even when nothing else moves or was marked dirty.
@@ -441,6 +488,13 @@ pub struct Map {
     estimate: Option<BridgeEstimate>,
     /// Elapsed render-clock seconds since the current `estimate.seq` arrived.
     estimate_age_s: f32,
+    /// Real monotonic clock captured when the current `estimate.seq` arrived.
+    estimate_received_at: Option<ClockInstant>,
+    /// Last `KNZ_POSITION_STALE` state applied to the scene's GPU halo.
+    last_stale: bool,
+    /// Test-only synthetic monotonic clock offset (seconds) for deterministic idle-stale tests.
+    #[cfg(test)]
+    test_clock_offset_s: f32,
     /// Hysteresis latch for the GPU dashed off-route tether (`>= 2.0 m` on / `< 1.5 m` off).
     tether_shown: bool,
     /// The trip under way, as the session last published it (`PR-G4`).
@@ -526,6 +580,10 @@ impl Map {
             last_pip_cached_hit: false,
             estimate: None,
             estimate_age_s: 0.0,
+            estimate_received_at: None,
+            last_stale: false,
+            #[cfg(test)]
+            test_clock_offset_s: 0.0,
             tether_shown: false,
             nav: None,
             director: NavCamera::new(),
@@ -567,6 +625,11 @@ impl Map {
 
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scene_mut(&mut self) -> &mut Scene {
+        &mut self.scene
     }
 
     /// The landmarks the trip in progress pins for the label layout.
@@ -1625,12 +1688,30 @@ impl Map {
         };
         if estimate_changed {
             self.estimate_age_s = 0.0;
+            self.estimate_received_at = estimate.map(|_| ClockInstant::now());
+            #[cfg(test)]
+            {
+                self.test_clock_offset_s = 0.0;
+            }
         }
         self.apply_nav(estimate, nav, progress_m);
         self.estimate = estimate;
         self.nav = nav;
         self.sync_pip_plan();
         self.dirty = true;
+    }
+
+    fn current_estimate_age_s(&self) -> f32 {
+        let real_elapsed = self.estimate_received_at.map_or(0.0, |t0| t0.elapsed_s(ClockInstant::now()));
+        #[cfg(test)]
+        let real_elapsed = real_elapsed + self.test_clock_offset_s;
+        self.estimate_age_s.max(real_elapsed).min(3600.0)
+    }
+
+    /// Advances the synthetic monotonic clock for deterministic idle-stale tests.
+    #[cfg(test)]
+    pub(crate) fn advance_estimate_clock_for_test(&mut self, delta_s: f32) {
+        self.test_clock_offset_s += delta_s.max(0.0);
     }
 
     /// The trip's share of the picture: the gliding dot, the halo of the raw
@@ -1647,7 +1728,10 @@ impl Map {
             None => self.glide.clear(),
         }
         self.scene.set_riding_elevator(nav::is_riding_elevator(nav.as_ref(), self.package.graph()));
-        self.scene.set_position_halo(nav::halo(estimate.as_ref(), nav.as_ref()));
+        let age_s = self.current_estimate_age_s();
+        let stale = estimate.as_ref().is_some_and(|e| nav::is_stale(e, nav.as_ref(), age_s));
+        self.last_stale = stale;
+        self.scene.set_position_halo(nav::halo(estimate.as_ref(), nav.as_ref(), stale));
         let tether = nav::tether(estimate.as_ref(), nav.as_ref(), self.tether_shown);
         self.tether_shown = tether.is_some();
         self.scene.set_off_route_tether(tether);
@@ -1666,9 +1750,10 @@ impl Map {
         let e = self.estimate?;
         let enu = self.glide.shown().unwrap_or(e.xyz);
         let mut anchor = self.scene.project_position(&UserPosition { enu, level: e.level, accuracy_m: e.accuracy_m, heading_deg: e.heading_deg })?;
-        if self.nav.is_some() {
-            // The renderer draws the halo during a trip, around the raw estimate: the host's disc centred on the
-            // dot would double it, and its radius is 0 (hosts draw no disc that small).
+        let stale = nav::is_stale(&e, self.nav.as_ref(), self.current_estimate_age_s());
+        if nav::halo(Some(&e), self.nav.as_ref(), stale).is_some() {
+            // The GPU renderer draws the ground halo around the raw estimate (both active nav and
+            // Explore mode): zero the screen radius so host overlays never draw a second disc.
             anchor.accuracy_radius_pt = 0.0;
         }
         Some(FramePosition {
@@ -1676,7 +1761,7 @@ impl Map {
             seq: e.seq,
             tier: e.tier,
             floor_locked: e.floor_locked,
-            stale: nav::is_stale(&e, self.nav.as_ref(), self.estimate_age_s),
+            stale,
             accuracy_m: if e.accuracy_m.is_finite() { e.accuracy_m } else { 0.0 },
         })
     }
@@ -1692,6 +1777,13 @@ impl Map {
         self.unrendered = false;
         if self.estimate.is_some() && dt_s.is_finite() && dt_s > 0.0 {
             self.estimate_age_s = (self.estimate_age_s + dt_s.min(60.0)).min(3600.0);
+        }
+        let age_s = self.current_estimate_age_s();
+        let stale_now = self.estimate.as_ref().is_some_and(|e| nav::is_stale(e, self.nav.as_ref(), age_s));
+        if stale_now != self.last_stale {
+            self.last_stale = stale_now;
+            self.scene.set_position_halo(nav::halo(self.estimate.as_ref(), self.nav.as_ref(), stale_now));
+            self.dirty = true;
         }
         let worker_running = self.drain_worker();
         let cue = nav::cue(self.nav.as_ref());
@@ -1729,7 +1821,8 @@ impl Map {
         let viewport = self.scene.viewport();
         let can_draw = self.renderer.is_some() && self.presenter.is_attached() && !self.suspended && viewport.width_px > 0 && viewport.height_px > 0;
         let owed = (self.dirty || worker_running) && can_draw && status != FrameStatus::SurfaceLost;
-        let pacing = frame_pacing(self.suspended, animating || labels_settling, self.scene.route_flows(), owed);
+        let awaiting_stale = !stale_now && self.estimate.as_ref().is_some_and(|e| nav::can_age_stale(e, self.nav.as_ref()));
+        let pacing = frame_pacing(self.suspended, animating || labels_settling, self.scene.route_flows() || awaiting_stale, owed);
         let active_floor = self.scene.active_floor();
         let floors_plan_mask = self.renderer.as_ref().map_or_else(|| self.plan_meta_mask(), Renderer::plans_gpu_mask);
         let (pip_active, pip_ready, pip_elevator, pip_transition_index) = match (self.scene.pip_config().is_valid_active(), self.scene.pip_plan()) {

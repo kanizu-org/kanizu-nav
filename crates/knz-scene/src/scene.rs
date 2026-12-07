@@ -124,6 +124,8 @@ const OPAQUE: f32 = 0.995;
 const HIDDEN: f32 = 0.01;
 /// The halo floats this far above the walking surface, under the ribbon.
 const HALO_LIFT_M: f32 = 0.2;
+/// Alpha multiplier applied to stale/degraded GPU accuracy halos.
+const STALE_HALO_ALPHA_SCALE: f32 = 0.65;
 
 /// One indexed draw: a range of one mesh chunk with its final transform.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -214,7 +216,7 @@ pub struct HaloFrame {
     pub radius_m: f32,
     /// Opacity, `0..=1`.
     pub alpha: f32,
-    /// Linear RGB: the theme's route blue.
+    /// Linear RGB: route blue when fresh, muted slate (`theme.ink3`) when stale.
     pub color: [f32; 3],
 }
 
@@ -228,6 +230,8 @@ pub struct PositionHalo {
     pub radius_m: f32,
     /// Opacity to ease to; see [`halo_alpha`](crate::nav_camera::halo_alpha).
     pub alpha: f32,
+    /// True when the estimate is stale/degraded: tints muted slate (`theme.ink3`) with subdued alpha.
+    pub stale: bool,
 }
 
 /// Dashed off-route tether connecting the raw position estimate to the matched route point.
@@ -1694,8 +1698,8 @@ impl Scene {
             Some(HaloFrame {
                 center: vec3(east, world_y + HALO_LIFT_M, -north),
                 radius_m: h.radius_m.max(0.0),
-                alpha: self.halo_alpha.cur,
-                color: theme.route.linear(),
+                alpha: if h.stale { self.halo_alpha.cur * STALE_HALO_ALPHA_SCALE } else { self.halo_alpha.cur },
+                color: if h.stale { theme.ink3.linear() } else { theme.route.linear() },
             })
         });
         out.highlight = self.selected.map(|(floor, feature)| Highlight { floor, feature, color: theme.selection.linear(), strength: theme.selection_strength });
@@ -2522,7 +2526,7 @@ mod tests {
         let at_slab = scene.project_position(&UserPosition { enu: [10.0, 0.0, 0.0], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
         let mid_lift = scene.project_position(&UserPosition { enu: [10.0, 0.0, 3.5], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
         assert!((mid_lift.x - at_slab.x).abs() < 1e-3 && (mid_lift.y - at_slab.y).abs() < 1e-3, "elevator dot must stay seated on active slab");
-        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 3.5], level: Some(0), radius_m: 3.0, alpha: 0.4 }));
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 3.5], level: Some(0), radius_m: 3.0, alpha: 0.4, stale: false }));
         scene.settle();
         let halo = scene.snapshot().halo.expect("halo on active floor");
         assert!((halo.center.y - HALO_LIFT_M).abs() < 1e-4, "elevator halo must stay seated at slab + lift, got {}", halo.center.y);
@@ -2535,7 +2539,7 @@ mod tests {
             scene.project_position(&UserPosition { enu: [10.0, 0.0, UPWARD_CLIP_HEIGHT_M], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
         let stair_high = scene.project_position(&UserPosition { enu: [10.0, 0.0, 4.0], level: Some(0), accuracy_m: 3.0, heading_deg: None }).unwrap();
         assert!((stair_high.y - stair_clip.y).abs() < 1e-3, "stair dot clamps at upward clip plane");
-        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 4.0], level: Some(0), radius_m: 3.0, alpha: 0.4 }));
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 4.0], level: Some(0), radius_m: 3.0, alpha: 0.4, stale: false }));
         scene.settle();
         let halo_clip = scene.snapshot().halo.expect("halo clipped");
         assert!((halo_clip.center.y - (UPWARD_CLIP_HEIGHT_M + HALO_LIFT_M)).abs() < 1e-4, "stair halo clamps at clip plane, got {}", halo_clip.center.y);
@@ -2548,12 +2552,12 @@ mod tests {
         let k = scene.explode();
         scene.set_riding_elevator(true);
         // Riding between shown 1F and 2F keeps full 3D exploded travel inside the hoistway.
-        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 2.5], level: Some(0), radius_m: 3.0, alpha: 0.4 }));
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 2.5], level: Some(0), radius_m: 3.0, alpha: 0.4, stale: false }));
         scene.settle();
         let mid_stack_halo = scene.snapshot().halo.expect("mid-stack halo");
         assert!((mid_stack_halo.center.y - (2.5 * k + HALO_LIFT_M)).abs() < 1e-3);
         // Riding upward toward hidden 3F clamps at max_shown_y (5.0 * k), never poking into cut-away air.
-        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 8.0], level: Some(1), radius_m: 3.0, alpha: 0.4 }));
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 8.0], level: Some(1), radius_m: 3.0, alpha: 0.4, stale: false }));
         scene.settle();
         let clamped_stack_halo = scene.snapshot().halo.expect("clamped stack halo");
         assert!((clamped_stack_halo.center.y - (5.0 * k + HALO_LIFT_M)).abs() < 1e-3);
@@ -2562,14 +2566,48 @@ mod tests {
         scene.set_cutaway_mode(CutawayMode::StackGhost);
         scene.settle();
         let k_ghost = scene.explode();
-        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 8.0], level: Some(1), radius_m: 3.0, alpha: 0.4 }));
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 8.0], level: Some(1), radius_m: 3.0, alpha: 0.4, stale: false }));
         scene.settle();
         let ghost_halo = scene.snapshot().halo.expect("ghost halo");
         assert!((ghost_halo.center.y - (8.0 * k_ghost + HALO_LIFT_M)).abs() < 1e-3);
-        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 14.0], level: Some(1), radius_m: 3.0, alpha: 0.4 }));
+        scene.set_position_halo(Some(PositionHalo { enu: [10.0, 0.0, 14.0], level: Some(1), radius_m: 3.0, alpha: 0.4, stale: false }));
         scene.settle();
         let ghost_top = scene.snapshot().halo.expect("ghost top clamped");
         assert!((ghost_top.center.y - (10.0 * k_ghost + HALO_LIFT_M)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn stale_gpu_halo_uses_muted_slate_ink3_and_subdued_alpha() {
+        let bounds = Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 4.0, 30.0) };
+        let floor = FloorAsset {
+            group: 0,
+            level: 0,
+            levels: vec![0],
+            short_name: "1F".into(),
+            ordinal: 0,
+            y: 0.0,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds,
+            slab_bounds: bounds,
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        let mut scene = Scene::new(Arc::new(SceneAssets { floors: vec![floor], bounds, ..SceneAssets::default() }), 390, 844);
+        scene.settle();
+
+        scene.set_position_halo(Some(PositionHalo { enu: [2.0, 3.0, 0.0], level: Some(0), radius_m: 5.0, alpha: 0.22, stale: false }));
+        scene.settle_halo();
+        let fresh = scene.snapshot().halo.expect("fresh halo");
+        assert_eq!(fresh.color, scene.theme().route.linear());
+        assert!((fresh.alpha - 0.22).abs() < 1e-5);
+
+        scene.set_position_halo(Some(PositionHalo { enu: [2.0, 3.0, 0.0], level: Some(0), radius_m: 5.0, alpha: 0.22, stale: true }));
+        let stale = scene.snapshot().halo.expect("stale halo");
+        assert_eq!(stale.color, scene.theme().ink3.linear(), "stale GPU halo must use theme.ink3 muted slate");
+        assert_ne!(stale.color, scene.theme().route.linear());
+        assert!(stale.alpha < fresh.alpha && stale.alpha > 0.0, "stale halo alpha {} should be subdued below {}", stale.alpha, fresh.alpha);
     }
 
     #[test]

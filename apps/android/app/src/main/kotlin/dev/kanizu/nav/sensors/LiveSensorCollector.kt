@@ -172,10 +172,10 @@ class LiveSensorCollector(
         val ts = System.currentTimeMillis()
         when (event.sensor.type) {
             Sensor.TYPE_STEP_DETECTOR -> {
-                val hasCompass = rotationVector != null
-                val headingDeg = if (hasCompass) computeClockwiseDeg(rotationVector!!) else 0.0
-                val headingAccDeg = if (hasCompass) headingAccuracyDegForStatus(effectiveCompassStatus()) else 180.0
-                val yawSource = gameRotationVector ?: rotationVector
+                val rv = rotationVector
+                val headingDeg = if (rv != null) computeClockwiseDeg(rv) else 0.0
+                val headingAccDeg = if (rv != null) headingAccuracyDeg(rv, effectiveCompassStatus()) else 180.0
+                val yawSource = gameRotationVector ?: rv
                 val yawRelDeg = yawSource?.let { computeClockwiseDeg(it) }
 
                 val currG = currentGravity
@@ -313,6 +313,21 @@ class LiveSensorCollector(
             if (magPrev <= 1e-6 || magCurr <= 1e-6) return false
             val dot = ((prev[0] * curr[0] + prev[1] * curr[1] + prev[2] * curr[2]).toDouble()) / (magPrev * magCurr)
             return acos(dot.coerceIn(-1.0, 1.0)) > thresholdRad
+        }
+
+        /**
+         * Resolves 1-sigma heading accuracy in degrees from `TYPE_ROTATION_VECTOR`:
+         * prefers `values[4]` (estimated heading accuracy in radians when present, finite, and `>= 0`),
+         * clamped to `[5.0, 180.0]`, falling back to `onAccuracyChanged` status mapping when unavailable.
+         */
+        fun headingAccuracyDeg(rotationVectorValues: FloatArray, fallbackStatus: Int): Double {
+            if (rotationVectorValues.size >= 5) {
+                val rad = rotationVectorValues[4]
+                if (rad.isFinite() && rad >= 0f) {
+                    return Math.toDegrees(rad.toDouble()).coerceIn(5.0, 180.0)
+                }
+            }
+            return headingAccuracyDegForStatus(fallbackStatus)
         }
 
         /** Maps Android `SensorManager.SENSOR_STATUS_*` accuracy levels to 1-sigma heading uncertainty in degrees. */

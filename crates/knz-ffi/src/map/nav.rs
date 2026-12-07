@@ -63,13 +63,16 @@ pub(super) fn dot_enu(estimate: &BridgeEstimate, nav: Option<&NavView>) -> [f32;
     }
 }
 
+/// True when an estimate can age into `KNZ_POSITION_STALE` without new fixes
+/// (i.e. live `Sensor` or `Radio` fixes outside Demo Walk).
+pub(super) fn can_age_stale(estimate: &BridgeEstimate, nav: Option<&NavView>) -> bool {
+    !nav.is_some_and(|n| n.active && n.mode == MODE_DEMO) && !matches!(estimate.tier, Tier::Manual | Tier::Anchor)
+}
+
 /// True when the estimate should be presented as stale/degraded (`KNZ_POSITION_STALE`).
 /// Fresh `Manual` / `Anchor` pins and synthetic Demo Walks are never marked stale.
 pub(super) fn is_stale(estimate: &BridgeEstimate, nav: Option<&NavView>, estimate_age_s: f32) -> bool {
-    if nav.is_some_and(|n| n.active && n.mode == MODE_DEMO) {
-        return false;
-    }
-    if matches!(estimate.tier, Tier::Manual | Tier::Anchor) {
+    if !can_age_stale(estimate, nav) {
         return false;
     }
     if !estimate.accuracy_m.is_finite() || estimate.accuracy_m >= STALE_ACCURACY_M {
@@ -83,7 +86,7 @@ pub(super) fn is_stale(estimate: &BridgeEstimate, nav: Option<&NavView>, estimat
 
 /// The halo of the raw estimate in both active navigation and Explore mode,
 /// except for exact manual pins (`accuracy_m <= 1.0`).
-pub(super) fn halo(estimate: Option<&BridgeEstimate>, nav: Option<&NavView>) -> Option<PositionHalo> {
+pub(super) fn halo(estimate: Option<&BridgeEstimate>, nav: Option<&NavView>, stale: bool) -> Option<PositionHalo> {
     let estimate = estimate?;
     if !estimate.accuracy_m.is_finite() || estimate.accuracy_m <= 0.0 {
         return None;
@@ -103,7 +106,7 @@ pub(super) fn halo(estimate: Option<&BridgeEstimate>, nav: Option<&NavView>) -> 
         },
     };
     let level = estimate.level.or_else(|| active_nav.and_then(|n| n.level));
-    Some(PositionHalo { enu: estimate.xyz, level, radius_m: accuracy_m, alpha: halo_alpha(accuracy_m, confidence) })
+    Some(PositionHalo { enu: estimate.xyz, level, radius_m: accuracy_m, alpha: halo_alpha(accuracy_m, confidence), stale })
 }
 
 /// Subtle dashed off-route tether connecting raw estimate to matched route point when
@@ -242,14 +245,16 @@ mod tests {
         }
         assert!(is_exact(&estimate, Some(&NavView { mode: MODE_DEMO, ..snapped })));
         // The halo stays on the raw estimate, off the snapped dot, and fades with confidence.
-        let h = halo(Some(&estimate), Some(&snapped)).expect("a trip draws a halo");
-        assert_eq!((h.enu, h.radius_m, h.alpha), ([1.0, 2.0, 0.0], 3.0, halo_alpha(3.0, snapped.confidence)));
+        let h = halo(Some(&estimate), Some(&snapped), false).expect("a trip draws a halo");
+        assert_eq!((h.enu, h.radius_m, h.alpha, h.stale), ([1.0, 2.0, 0.0], 3.0, halo_alpha(3.0, snapped.confidence), false));
         // Explore mode also draws a halo for finite accuracy > 0 (except Manual exact pin <= 1.0 m).
-        let explore_h = halo(Some(&estimate), None).expect("Explore mode draws a halo for sensor fix");
-        assert_eq!((explore_h.enu, explore_h.radius_m, explore_h.alpha), ([1.0, 2.0, 0.0], 3.0, halo_alpha(3.0, 2)));
+        let explore_h = halo(Some(&estimate), None, false).expect("Explore mode draws a halo for sensor fix");
+        assert_eq!((explore_h.enu, explore_h.radius_m, explore_h.alpha, explore_h.stale), ([1.0, 2.0, 0.0], 3.0, halo_alpha(3.0, 2), false));
+        let stale_h = halo(Some(&estimate), None, true).expect("stale Explore fix carries stale flag");
+        assert!(stale_h.stale);
         let exact_pin = BridgeEstimate { tier: Tier::Manual, accuracy_m: 1.0, ..estimate };
-        assert!(halo(Some(&exact_pin), None).is_none(), "exact Manual pin <= 1 m hides Explore halo");
-        assert!(halo(None, Some(&snapped)).is_none());
+        assert!(halo(Some(&exact_pin), None, false).is_none(), "exact Manual pin <= 1 m hides Explore halo");
+        assert!(halo(None, Some(&snapped), false).is_none());
     }
 
     #[test]
