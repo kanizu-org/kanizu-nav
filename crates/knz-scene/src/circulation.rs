@@ -257,12 +257,21 @@ pub struct SynthCirculation {
     pub delegated_to_fallback: usize,
 }
 
-/// Height of a storey-less shaft top above its last stop.
-const CAB_HEIGHT_M: f32 = 2.7;
+/// True-scale height of an elevator cab/enclosure at each stop (Arena 6).
+pub const CAB_HEIGHT_M: f32 = 2.55;
+/// True-scale elevator door opening height (Arena 6).
+pub const DOOR_HEIGHT_M: f32 = 2.10;
+/// Length of brushed-metal comb plates at each escalator boarding landing (Arena 1).
+pub const ESCALATOR_COMB_M: f32 = 0.6;
 const GUARD_HEIGHT_M: f32 = 0.95;
 /// The rail down the middle of a wide flight: half its width, and its metallic base.
 const CENTER_RAIL_HALF_M: f32 = 0.045;
 const CENTER_RAIL: Srgb = Srgb(0xC2C9CE);
+/// Alpha (0..=255) of translucent glass elevator hoistway shaft walls.
+const HOISTWAY_GLASS_ALPHA: u8 = 84;
+/// Width of the metallic pass-through collar ring around the hoistway at
+/// intermediate storeys an elevator passes without stopping.
+const PASSTHROUGH_RING_WIDTH_M: f32 = 0.14;
 
 /// An OBB's horizontal frame in world space.
 #[derive(Clone, Copy)]
@@ -448,10 +457,19 @@ impl Synth<'_> {
         self.soup.set_group(Layer::Opaque, Some(band));
         let frame = Frame::new(&e.obb, false);
         let (hu, hv) = (e.obb.hu, e.obb.hv);
-        let profile = Self::incline_profile(hu, e.z0, e.z1, 1.2);
+        let flat = 1.2f32.min(hu * 0.3);
+        let profile = Self::incline_profile(hu, e.z0, e.z1, flat);
         let wall = 0.14f32.min(hv * 0.3);
         // Truss with the dark step band on top.
         self.extrude(&frame, &profile, -hv, hv, -0.5, 0.0, p.escalator_side.vertex(), p.escalator_tread.vertex(), MaterialClass::Metal);
+        // 0.6 m brushed-metal comb plates at both boarding landings (Arena 1).
+        let comb = ESCALATOR_COMB_M.min(flat * 0.85);
+        let (inner_b0, inner_b1) = (-hv + wall, hv - wall);
+        if comb > 0.05 && inner_b1 > inner_b0 + 0.05 {
+            let comb_metal = p.rail.vertex();
+            self.extrude(&frame, &[(-hu, e.z0), (-hu + comb, e.z0)], inner_b0, inner_b1, 0.002, 0.018, comb_metal, comb_metal, MaterialClass::Metal);
+            self.extrude(&frame, &[(hu - comb, e.z1), (hu, e.z1)], inner_b0, inner_b1, 0.002, 0.018, comb_metal, comb_metal, MaterialClass::Metal);
+        }
         for (suppressed, sign) in [(e.suppress_pos_v, 1.0f32), (e.suppress_neg_v, -1.0)] {
             if suppressed {
                 continue;
@@ -488,8 +506,12 @@ impl Synth<'_> {
         }
     }
 
-    /// One storey-high slice of shaft per floor the elevator passes, each
-    /// closed with its own roof so the highest visible slice reads as a cab.
+    /// True-scale `2.55 m` cab/enclosure + `2.10 m` doors + teal lift cap at
+    /// every stop (`Band::storey`), crisp intermediate floor pass-through rings
+    /// where the shaft passes without stopping (`Band::storey`), and a
+    /// translucent glass hoistway shaft spanning between floors (`Layer::Glass`,
+    /// multi-storey `Band`) so the vertical blue route line and teal caps stay
+    /// legible at every `k ∈ [1.0, 2.2]` (Arena 6).
     fn elevator(&mut self, e: &Elevator) {
         let p = self.palette;
         let ring: Vec<[f32; 2]> = e.footprint_ring.iter().map(|q| [q[0], -q[1]]).collect();
@@ -501,7 +523,6 @@ impl Synth<'_> {
         let mut stops: Vec<&Stop> = e.stops.iter().collect();
         stops.sort_by(|a, b| a.z_m.total_cmp(&b.z_m));
         let (first, last) = (stops[0].z_m, stops[stops.len() - 1].z_m);
-        let top = e.z_max.max(last + CAB_HEIGHT_M);
 
         // Slice boundaries: every stop, plus every floor the shaft passes without stopping.
         let mut cuts: Vec<f32> = stops.iter().map(|s| s.z_m).collect();
@@ -509,22 +530,116 @@ impl Synth<'_> {
         cuts.sort_by(f32::total_cmp);
         cuts.dedup_by(|a, b| (*a - *b).abs() <= LEVEL_EPS);
 
+        // Orient the footprint ring clockwise seen from +Y so side faces point outwards.
+        let n = ring.len();
+        let area: f32 = (0..n).map(|i| ring[i][0] * ring[(i + 1) % n][1] - ring[(i + 1) % n][0] * ring[i][1]).sum();
+        let oriented: Vec<[f32; 2]> = if area < 0.0 { ring.iter().rev().copied().collect() } else { ring.clone() };
+        // Slightly inset glass hoistway so it never z-fights with the true-scale cab or pass-through collar.
+        let glass_ring: Vec<[f32; 2]> = oriented
+            .iter()
+            .map(|q| {
+                let (dx, dz) = (q[0] - centroid[0], q[1] - centroid[1]);
+                let len = dx.hypot(dz).max(1e-4);
+                let shrink = (len - 0.02).max(len * 0.85) / len;
+                [centroid[0] + dx * shrink, centroid[1] + dz * shrink]
+            })
+            .collect();
+
         for (i, &base) in cuts.iter().enumerate() {
-            let ceiling = cuts.get(i + 1).copied().unwrap_or(top);
-            let bottom = if i == 0 { e.z_min.min(base) } else { base };
             let stop = stops.iter().find(|s| (s.z_m - base).abs() <= LEVEL_EPS);
             let storey = stop.and_then(|s| self.floor_y(s.floor_ordinal)).unwrap_or_else(|| self.at_or_below(base));
-            self.soup.set_group(Layer::Opaque, Some(Band::storey(storey)));
-            self.soup.prism(&ring, bottom, ceiling, p.shaft.vertex(), p.shaft_cap_base.vertex(), MaterialClass::Matte);
 
-            // In-service cap: a teal inset on the roof.
-            let inset: Vec<[f32; 2]> = ring.iter().map(|q| [centroid[0] + (q[0] - centroid[0]) * 0.62, centroid[1] + (q[1] - centroid[1]) * 0.62]).collect();
-            self.soup.prism(&inset, ceiling, ceiling + 0.06, p.shaft_cap.vertex(), p.shaft_cap.vertex(), MaterialClass::Matte);
+            if let Some(stop) = stop {
+                // True-scale 2.55 m cab/enclosure, never vertically stretched on explode.
+                let cab_top = base + CAB_HEIGHT_M;
+                let cab_bottom = if i == 0 { e.z_min.min(base).max(base - 0.4) } else { base };
+                self.soup.set_group(Layer::Opaque, Some(Band::storey(storey)));
+                self.soup.prism(&oriented, cab_bottom, cab_top, p.shaft.vertex(), p.shaft_cap_base.vertex(), MaterialClass::Matte);
 
-            let Some(stop) = stop else { continue };
-            for side in &stop.door_sides {
-                self.door(&ring, centroid, [side[0], -side[1]], base);
+                // In-service teal lift cap on top of the true-scale 2.55 m cab.
+                let inset: Vec<[f32; 2]> =
+                    oriented.iter().map(|q| [centroid[0] + (q[0] - centroid[0]) * 0.62, centroid[1] + (q[1] - centroid[1]) * 0.62]).collect();
+                self.soup.prism(&inset, cab_top, cab_top + 0.06, p.shaft_cap.vertex(), p.shaft_cap.vertex(), MaterialClass::Matte);
+
+                for side in &stop.door_sides {
+                    self.door(&oriented, centroid, [side[0], -side[1]], base);
+                }
+            } else {
+                // Intermediate floor the elevator passes without stopping: crisp open pass-through ring collar.
+                self.soup.set_group(Layer::Opaque, Some(Band::storey(storey)));
+                self.pass_through_ring(&oriented, centroid, base);
             }
+
+            // Translucent glass hoistway shaft connecting consecutive storeys (stretches with explode `k`).
+            if let Some(&next_base) = cuts.get(i + 1) {
+                let next_stop = stops.iter().find(|s| (s.z_m - next_base).abs() <= LEVEL_EPS);
+                let next_storey = next_stop.and_then(|s| self.floor_y(s.floor_ordinal)).unwrap_or_else(|| self.at_or_below(next_base));
+                let shaft_band = Band { lo_y: storey.min(next_storey), hi_y: storey.max(next_storey) };
+                self.soup.set_group(Layer::Glass, Some(shaft_band));
+                let glass_col = p.glass.vertex_alpha(HOISTWAY_GLASS_ALPHA);
+                for edge in 0..n {
+                    let (a, b) = (glass_ring[edge], glass_ring[(edge + 1) % n]);
+                    self.soup.quad(
+                        vec3(b[0], base, b[1]),
+                        vec3(a[0], base, a[1]),
+                        vec3(a[0], next_base, a[1]),
+                        vec3(b[0], next_base, b[1]),
+                        glass_col,
+                        MaterialClass::Glass,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A crisp open collar ring hugging the hoistway at an intermediate storey
+    /// the elevator passes without stopping, keeping the shaft and vertical
+    /// route line clearly visible through the slab.
+    fn pass_through_ring(&mut self, ring: &[[f32; 2]], centroid: [f32; 2], base: f32) {
+        let p = self.palette;
+        let n = ring.len();
+        if n < 3 {
+            return;
+        }
+        let outer: Vec<[f32; 2]> = ring
+            .iter()
+            .map(|q| {
+                let (dx, dz) = (q[0] - centroid[0], q[1] - centroid[1]);
+                let len = dx.hypot(dz).max(1e-4);
+                [q[0] + dx / len * PASSTHROUGH_RING_WIDTH_M, q[1] + dz / len * PASSTHROUGH_RING_WIDTH_M]
+            })
+            .collect();
+        let (y0, y1) = (base - 0.08, base + 0.16);
+        let side = p.shaft_reveal.vertex();
+        let top = p.shaft_cap_base.vertex();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let (ia, ib) = (ring[i], ring[j]);
+            let (oa, ob) = (outer[i], outer[j]);
+            // Top face of the collar strip.
+            self.soup.quad_facing(
+                vec3(ia[0], y1, ia[1]),
+                vec3(oa[0], y1, oa[1]),
+                vec3(ob[0], y1, ob[1]),
+                vec3(ib[0], y1, ib[1]),
+                Vec3::UP,
+                top,
+                MaterialClass::Metal,
+            );
+            // Bottom face of the collar strip.
+            self.soup.quad_facing(
+                vec3(ia[0], y0, ia[1]),
+                vec3(ib[0], y0, ib[1]),
+                vec3(ob[0], y0, ob[1]),
+                vec3(oa[0], y0, oa[1]),
+                -Vec3::UP,
+                side,
+                MaterialClass::Metal,
+            );
+            // Outer rim facing outwards.
+            self.soup.quad(vec3(ob[0], y0, ob[1]), vec3(oa[0], y0, oa[1]), vec3(oa[0], y1, oa[1]), vec3(ob[0], y1, ob[1]), side, MaterialClass::Metal);
+            // Inner rim facing inwards towards the shaft opening.
+            self.soup.quad(vec3(ia[0], y0, ia[1]), vec3(ib[0], y0, ib[1]), vec3(ib[0], y1, ib[1]), vec3(ia[0], y1, ia[1]), side, MaterialClass::Metal);
         }
     }
 
@@ -564,8 +679,8 @@ impl Synth<'_> {
             self.soup.quad_facing(at(-half, 0.0), at(half, 0.0), at(half, height), at(-half, height), facing, color, MaterialClass::Metal);
         };
         let half = (len * 0.32).min(0.65);
-        panel(half + 0.09, 2.25, 0.025, p.shaft_reveal.vertex());
-        panel(half, 2.1, 0.05, p.shaft_door.vertex());
+        panel(half + 0.09, DOOR_HEIGHT_M + 0.15, 0.025, p.shaft_reveal.vertex());
+        panel(half, DOOR_HEIGHT_M, 0.05, p.shaft_door.vertex());
     }
 }
 
@@ -747,12 +862,18 @@ mod tests {
         storeys.sort_by(f32::total_cmp);
         storeys.dedup();
         assert_eq!(storeys, vec![-5.0, 0.0, 5.0]);
-        // Cut at 1F: the shaft stands up to the 2F plane and no higher.
+        // Glass hoistway shaft spans between consecutive storeys (B1F..1F and 1F..2F).
+        let glass_bands: Vec<Band> = synth.chunks.iter().flat_map(|c| c.groups.iter().filter(|g| g.layer == Layer::Glass).filter_map(|g| g.band)).collect();
+        assert!(glass_bands.contains(&Band { lo_y: -5.0, hi_y: 0.0 }) && glass_bands.contains(&Band { lo_y: 0.0, hi_y: 5.0 }), "{glass_bands:?}");
+        // Cut at 1F: B1F true-scale cab (-5..-2.45), B1F..1F glass shaft (-5..0), and 1F pass-through ring (-0.08..0.16).
         let visible = bounds_of(&synth.chunks, |b| b.visible_in_cutaway(0.0));
-        assert!((visible.max.y - 5.06).abs() < 0.05 && (visible.min.y + 6.0).abs() < 0.05, "{visible:?}");
-        // Plan at 1F shows only the 1F slice.
+        assert!(visible.max.y < 0.25 && visible.min.y <= -5.0, "{visible:?}");
+        // True-scale 2.55 m cab + 0.06 m teal cap on 2F (5.0..7.61).
+        let f2_cab = bounds_of(&synth.chunks, |b| *b == Band::storey(5.0));
+        assert!((f2_cab.max.y - (5.0 + CAB_HEIGHT_M + 0.06)).abs() < 0.05, "{f2_cab:?}");
+        // Plan at 1F shows the 1F pass-through ring and touching glass hoistway spans.
         let plan = bounds_of(&synth.chunks, |b| b.touches(0.0));
-        assert!(plan.min.y > -0.05 && plan.max.y < 5.1, "{plan:?}");
+        assert!(plan.min.y >= -5.1 && plan.max.y <= 5.1, "{plan:?}");
     }
 
     #[test]

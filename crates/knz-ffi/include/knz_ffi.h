@@ -587,8 +587,12 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            area, keeping clear of the padding and the obstacles; in 3D frames the whole route
  *                            as "map.frame_route" does. shown is false, changing nothing, without a route or
  *                            for a leg it does not have.
+ *   "map.gesture_end"        —                                     → view   finalises a tilt gesture: snaps pitch < 8 deg
+ *                            cleanly back to exact 0.0 2D ortho ("plan_2d") while preserving the current bearing.
+ *                            Added without an ABI bump.
  * view is {active_floor, level_id, mode, cutaway, cutaway_mode, explode, explode_requested, explode_max,
- * reduced_motion, azimuth_rad, tilt_rad, span_m}; cutaway is "single_floor" | "cutaway" | "ghost";
+ * reduced_motion, azimuth_rad, tilt_rad, span_m}; cutaway is "single_floor" | "cutaway" | "ghost" | "route_stack";
+ * cutaway_mode is "single_floor" | "stack" | "stack_ghost" | "route_stack";
  * the last three are where the camera is headed, in map.fly_to's units.
  * Error codes: "invalid_request", "unknown_method", "unknown_level", "unknown_poi".
  */

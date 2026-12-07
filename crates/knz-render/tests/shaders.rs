@@ -37,8 +37,27 @@ fn every_entry_point_translates_to_glsl_es_300() {
             translated += 1;
         }
     }
-    // vs_mesh, vs_prop, fs_lit, fs_depth_only; route ×4; the accuracy halo's two; the plan's two vertex stages and one fragment.
-    assert_eq!(translated, 13);
+    // vs_mesh, vs_prop, fs_lit, fs_lit_clip, fs_depth_only; route ×4; the accuracy halo's two;
+    // the plan's two vertex stages and two fragment stages (`fs_plan`, `fs_plan_depth_only`).
+    assert_eq!(translated, 15);
+}
+
+#[test]
+fn fs_lit_stays_free_of_discard_while_fs_lit_clip_discards() {
+    let (module, info) = compile("mesh.wgsl", knz_render::MESH_WGSL);
+    let translate = |entry: &str| {
+        let options = glsl::Options { version: glsl::Version::Embedded { version: 300, is_webgl: true }, ..Default::default() };
+        let pipeline = glsl::PipelineOptions { shader_stage: ShaderStage::Fragment, entry_point: entry.to_owned(), multiview: None };
+        let mut out = String::new();
+        let mut writer = glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, naga::proc::BoundsCheckPolicies::default())
+            .unwrap_or_else(|e| panic!("mesh.wgsl::{entry}: {e}"));
+        writer.write().unwrap_or_else(|e| panic!("mesh.wgsl::{entry}: {e}"));
+        out
+    };
+    let lit = translate("fs_lit");
+    let lit_clip = translate("fs_lit_clip");
+    assert!(!lit.contains("discard"), "fs_lit must stay 100% free of discard for TBDR Early-Z HSR:\n{lit}");
+    assert!(lit_clip.contains("discard"), "fs_lit_clip must discard fragments above the cutaway clip plane:\n{lit_clip}");
 }
 
 #[test]

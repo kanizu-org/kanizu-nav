@@ -86,9 +86,14 @@ class MapSurfaceView(
                 multi = false
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                val wasTilt = mode == TwoFinger.Tilt
                 multi = true
                 moved = true
                 val lifting = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+                if (wasTilt && lifting >= 0 && e.pointerCount - 1 < 2) {
+                    host.endTiltGesture()
+                    mode = TwoFinger.Undecided
+                }
                 beginTwoFinger(e, lifting)
             }
             MotionEvent.ACTION_MOVE -> if (e.pointerCount == 1) drag(e) else twoFinger(e)
@@ -97,6 +102,8 @@ class MapSurfaceView(
                     isPointerDown = false
                     onPointerDownChanged(false)
                 }
+                if (mode == TwoFinger.Tilt) host.endTiltGesture()
+                mode = TwoFinger.Undecided
                 if (e.actionMasked == MotionEvent.ACTION_UP && !moved && !multi && e.eventTime - downTime < TAP_TIMEOUT_MS) {
                     onTap(e.x / density, e.y / density)
                 }
@@ -120,11 +127,15 @@ class MapSurfaceView(
         val ids = (0 until e.pointerCount).filter { it != lifting }
         if (ids.size == 1) {
             // Back to one finger: carry on dragging from where it is.
+            mode = TwoFinger.Undecided
             lastX = e.getX(ids[0])
             lastY = e.getY(ids[0])
             return
         }
-        if (ids.size < 2) return
+        if (ids.size < 2) {
+            mode = TwoFinger.Undecided
+            return
+        }
         val (a, b) = ids
         lastCx = (e.getX(a) + e.getX(b)) / 2
         lastCy = (e.getY(a) + e.getY(b)) / 2

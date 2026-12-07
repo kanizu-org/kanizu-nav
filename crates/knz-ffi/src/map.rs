@@ -1520,7 +1520,7 @@ impl Map {
     /// any non-finite value, or a zoom factor that is not positive, is ignored.
     #[allow(clippy::too_many_arguments)]
     pub fn gesture(&mut self, cx_pt: f32, cy_pt: f32, pan_dx_pt: f32, pan_dy_pt: f32, zoom_factor: f32, d_azimuth_rad: f32, d_tilt_rad: f32) {
-        self.scene.camera_mut().gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
+        self.scene.gesture(cx_pt, cy_pt, pan_dx_pt, pan_dy_pt, zoom_factor, d_azimuth_rad, d_tilt_rad);
         self.auto_frame = AutoFrame::Off;
         self.dirty = true;
     }
@@ -1841,6 +1841,7 @@ impl Map {
                 CutawayMode::SingleFloor => "single_floor",
                 CutawayMode::Stack => "cutaway",
                 CutawayMode::StackGhost => "ghost",
+                CutawayMode::RouteStack => "route_stack",
             },
             "cutaway_mode": self.scene.cutaway_mode().as_str(),
             "explode": self.scene.explode(),
@@ -1977,8 +1978,9 @@ impl Map {
     /// | `map.pick` | `{x_pt, y_pt, select?, hit_radius_pt?}` | `{hit: null \| {floor, level_id, unit_id, poi_id, enu}}`; a hit on a POI's label carries that POI's own `unit_id`, null for a point POI; a tap on a drawn floor tag is a miss |
     /// | `map.set_floor` | `{level_id \| floor}` | view state |
     /// | `map.set_mode` | `{mode: "plan_2d" \| "oblique_3d"}` | view state |
-    /// | `map.set_cutaway_mode` | `{mode: "single_floor" \| "stack" \| "stack_ghost" \| "cutaway"}` (`"cutaway"` is `"stack"`) | view state: 3D shows the active storey alone (the default) or "All floors" stacked below it |
+    /// | `map.set_cutaway_mode` | `{mode: "single_floor" \| "stack" \| "stack_ghost" \| "route_stack" \| "cutaway"}` (`"cutaway"` is `"stack"`) | view state: 3D shows the active storey alone (the default), "All floors" stacked below it, or only the active route's storeys (`"route_stack"`, falling back to `"single_floor"` without a route) |
     /// | `map.set_cutaway` | `{mode: "cutaway" \| "ghost"}` (or any `map.set_cutaway_mode` name) | view state |
+    /// | `map.gesture_end` | — | view state: finalises a tilt gesture, snapping pitch `< 8°` cleanly back to exact `0.0` 2D ortho (`"plan_2d"`) while keeping bearing |
     /// | `map.set_explode` | `{factor}` (clamped to 1–4; the view eases to it within `explode_max`) | view state |
     /// | `map.set_reduced_motion` | `{reduced}` | view state |
     /// | `map.set_theme` | `{scheme: "light" \| "dark"}` | view state |
@@ -2025,6 +2027,10 @@ impl Map {
             "map.set_cutaway_mode" => self.set_cutaway_mode(payload)?,
             // The name the stack modes were set by before single-floor focus.
             "map.set_cutaway" => self.set_cutaway_mode(payload)?,
+            "map.gesture_end" => {
+                self.scene.end_tilt_gesture();
+                self.view_json()
+            }
             "map.set_explode" => {
                 let call: ExplodeCall = parse(payload)?;
                 if !call.factor.is_finite() {

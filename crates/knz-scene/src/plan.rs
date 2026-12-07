@@ -39,7 +39,7 @@ pub use earcut::triangulate;
 
 use crate::assets::{FloorAsset, SceneAssets};
 use crate::error::SceneError;
-use crate::labels::SlabMask;
+use crate::labels::{SlabHull, SlabMask};
 use crate::math::{vec3, Aabb};
 use crate::palette::{PlanPalette, Srgb};
 use crate::theme::Theme;
@@ -269,6 +269,8 @@ pub struct FloorPlan {
     pub units: Vec<Box<str>>,
     /// World bounds, `y = 0`.
     pub bounds: Aabb,
+    /// Compact 8-point convex/oriented hull of this storey's plan footprint.
+    pub slab_hull: SlabHull,
     /// `(vertices, indices, segments)` counts preserved when CPU vectors have
     /// been dropped via [`release_geometry`](Self::release_geometry).
     released: Option<(u32, u32, u32)>,
@@ -321,6 +323,7 @@ impl FloorPlan {
     /// live geometry buffers on GPU upload).
     pub fn meta_only(&self) -> Self {
         let counts = self.released.unwrap_or((self.vertices.len() as u32, self.indices.len() as u32, self.segments.len() as u32));
+        let slab_hull = if self.slab_hull.is_valid() { self.slab_hull } else { self.slab_hull() };
         Self {
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -328,6 +331,7 @@ impl FloorPlan {
             detail_segment_start: self.detail_segment_start,
             units: self.units.clone(),
             bounds: self.bounds,
+            slab_hull,
             released: Some(counts),
         }
     }
@@ -359,6 +363,20 @@ impl FloorPlan {
             mask.add_triangle(vec3(a.position[0], 0.0, a.position[1]), vec3(b.position[0], 0.0, b.position[1]), vec3(c.position[0], 0.0, c.position[1]));
         }
         mask
+    }
+
+    /// Extracts the compact 8-point [`SlabHull`] of this storey's plan
+    /// footprint (units when present, else all fill vertices) for Stage 0/1
+    /// zoom-sliding 3D floor tags.
+    pub fn slab_hull(&self) -> SlabHull {
+        let mut hull = SlabHull::from_points_xz(self.vertices.iter().filter(|v| v.unit != NO_UNIT).map(|v| v.position));
+        if !hull.is_valid() {
+            hull = SlabHull::from_points_xz(self.vertices.iter().map(|v| v.position));
+        }
+        if !hull.is_valid() {
+            hull = SlabHull::from_aabb(&self.bounds);
+        }
+        hull
     }
 
     pub fn index_bytes(&self) -> &[u8] {
@@ -414,6 +432,9 @@ pub struct PlanFrame {
     pub inks: [[f32; 4]; INK_SLOTS],
     /// Width of every outline, in logical points.
     pub outline_pt: f32,
+    /// Opacity of the 2D plan (`1.0` in pure 2D; `0 < alpha < 1` during
+    /// mid-tilt cross-fade rendered via `plan_prepass` + `Equal` `plan_color`).
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -440,6 +461,7 @@ impl PlanFrame {
         selected: Option<(usize, u32)>,
         active: usize,
         draw_shell: bool,
+        alpha: f32,
     ) -> bool {
         self.floors.clear();
         for floor in 0..assets.floors.len() {
@@ -461,6 +483,7 @@ impl PlanFrame {
         self.draw_shell = draw_shell;
         self.inks = ink_table(&theme.plan);
         self.outline_pt = theme.plan_outline_pt;
+        self.alpha = alpha.clamp(0.0, 1.0);
         true
     }
 }
@@ -740,7 +763,7 @@ impl Builder {
                 for k in 0..shape.parts.len() {
                     let points: Vec<[f64; 2]> = shape.part(k).iter().map(|&p| project(p)).collect();
                     for pair in points.windows(2) {
-                        segment(&mut self.lines[order], pair[0], pair[1], paint.line);
+                        segment(&mut self.lines[order], pair[0], pair[1], paint.line, order);
                     }
                 }
             }
@@ -767,7 +790,7 @@ impl Builder {
                         self.ring.extend(open.iter().map(|&p| project(p)));
                         let ring = &self.ring[start..];
                         for (k, &a) in ring.iter().enumerate() {
-                            segment(&mut self.lines[order], a, ring[(k + 1) % ring.len()], paint.line);
+                            segment(&mut self.lines[order], a, ring[(k + 1) % ring.len()], paint.line, order);
                         }
                     }
                     let Some(ink) = paint.fill else { continue };
@@ -812,13 +835,14 @@ impl Builder {
         for [x, z] in corners {
             plan.bounds.grow(vec3(x, 0.0, z));
         }
+        plan.slab_hull = plan.slab_hull();
         plan
     }
 }
 
-fn segment(out: &mut Vec<PlanSegment>, a: [f64; 2], b: [f64; 2], ink: Ink) {
+fn segment(out: &mut Vec<PlanSegment>, a: [f64; 2], b: [f64; 2], ink: Ink, order: usize) {
     if a != b {
-        out.push(PlanSegment { a: [a[0] as f32, a[1] as f32], b: [b[0] as f32, b[1] as f32], ink: ink as u16, pad: 0 });
+        out.push(PlanSegment { a: [a[0] as f32, a[1] as f32], b: [b[0] as f32, b[1] as f32], ink: ink as u16, pad: order as u16 });
     }
 }
 

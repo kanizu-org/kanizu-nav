@@ -17,16 +17,17 @@ use knz_core::package::levels::LevelIdx;
 use knz_core::package::poi::PoiIdx;
 
 use crate::assets::SceneAssets;
+use crate::blend::TiltBlend;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
 use crate::labels::{
-    project_labels_where, project_visible_labels_where, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, ResultSet,
+    project_labels_where, project_visible_labels_with_hulls, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, ResultSet,
     VisibleLabel, MAX_MARKERS,
 };
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
 use crate::plan::PlanFrame;
 use crate::props::CatalogId;
-use crate::route::{build_ribbon, RibbonMesh, RibbonParams, RoutePath};
+use crate::route::{build_ribbon_where, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
 use crate::theme::{LightRig, Theme};
 
 /// Which storeys the 3D view shows around the active one.
@@ -41,6 +42,10 @@ pub enum CutawayMode {
     Stack,
     /// [`Stack`](Self::Stack) with the floors above kept as one translucent layer.
     StackGhost,
+    /// Route-focused stack: only the storeys touched by the active route (plus
+    /// the active storey and touching connectors); falls back cleanly to
+    /// [`SingleFloor`](Self::SingleFloor) when no route is active.
+    RouteStack,
 }
 
 impl CutawayMode {
@@ -50,6 +55,7 @@ impl CutawayMode {
             Self::SingleFloor => "single_floor",
             Self::Stack => "stack",
             Self::StackGhost => "stack_ghost",
+            Self::RouteStack => "route_stack",
         }
     }
 
@@ -59,6 +65,7 @@ impl CutawayMode {
             "single_floor" => Some(Self::SingleFloor),
             "stack" | "cutaway" => Some(Self::Stack),
             "stack_ghost" | "ghost" => Some(Self::StackGhost),
+            "route_stack" => Some(Self::RouteStack),
             _ => None,
         }
     }
@@ -187,6 +194,9 @@ pub struct RouteFrame {
     /// Walked distance of the next maneuver, where the ribbon carries a
     /// directional arrowhead on the leg leaving it; negative for none.
     pub cue_along_m: f32,
+    /// Walked distance at the `+1.8 m` upward-connector cutaway tip, where
+    /// the ribbon carries a directional arrowhead; negative for none.
+    pub upward_cut_along_m: f32,
 }
 
 /// The accuracy halo around the traveller, drawn on the floor by the backend.
@@ -247,6 +257,10 @@ pub struct FrameSnapshot {
     pub floors: Vec<FloorFrame>,
     /// Depth-tested, depth-writing massing, nearest floors first.
     pub opaque: Vec<DrawItem>,
+    /// Upward-leaving connectors clipped at head height (`clip_y`) via dedicated `fs_lit_clip`.
+    pub opaque_clipped: Vec<DrawItem>,
+    /// Exploded world `y` plane above which [`opaque_clipped`](Self::opaque_clipped) discards fragments.
+    pub clip_y: f32,
     /// Single-layer translucent floors: depth prepass, then equal-depth blend.
     pub ghost: Vec<DrawItem>,
     /// Alpha-blended glass on opaque floors.
@@ -275,6 +289,8 @@ impl Default for FrameSnapshot {
             plan_ink: 0.0,
             floors: Vec::new(),
             opaque: Vec::new(),
+            opaque_clipped: Vec::new(),
+            clip_y: f32::INFINITY,
             ghost: Vec::new(),
             glass: Vec::new(),
             props: Vec::new(),
@@ -289,12 +305,12 @@ impl Default for FrameSnapshot {
 impl FrameSnapshot {
     /// Indexed draws the frame issues for massing.
     pub fn draw_item_count(&self) -> usize {
-        self.opaque.len() + self.ghost.len() + self.glass.len()
+        self.opaque.len() + self.opaque_clipped.len() + self.ghost.len() + self.glass.len()
     }
 
     pub fn triangle_count(&self) -> usize {
         let tris = |items: &[DrawItem]| items.iter().map(|d| d.index_count as usize / 3).sum::<usize>();
-        tris(&self.opaque) + tris(&self.ghost) + tris(&self.glass) + self.route.as_ref().map_or(0, |r| r.mesh.triangle_count())
+        tris(&self.opaque) + tris(&self.opaque_clipped) + tris(&self.ghost) + tris(&self.glass) + self.route.as_ref().map_or(0, |r| r.mesh.triangle_count())
     }
 }
 
@@ -387,9 +403,11 @@ struct Fade {
 struct RibbonKey {
     mode: ViewMode,
     cutaway_mode: CutawayMode,
+    single_floor: bool,
     explode: u32,
     active_y: u32,
     max_visible_y: u32,
+    visible_hash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -618,8 +636,16 @@ impl Scene {
         }
     }
 
+    fn route_touches_floor(&self, floor: usize) -> bool {
+        route_touches_floor_in(&self.assets, self.route.as_ref(), floor)
+    }
+
+    fn has_route_floors(&self) -> bool {
+        (0..self.assets.floors.len()).any(|i| self.route_touches_floor(i))
+    }
+
     fn single_floor_3d(&self) -> bool {
-        self.cutaway == CutawayMode::SingleFloor
+        self.cutaway == CutawayMode::SingleFloor || (self.cutaway == CutawayMode::RouteStack && !self.has_route_floors())
     }
 
     /// Distinct ordinals among the storeys on show (at least one).
@@ -667,6 +693,30 @@ impl Scene {
     pub fn set_mode(&mut self, mode: ViewMode) {
         self.camera.set_mode(mode);
         self.apply_visibility_goals();
+    }
+
+    /// Direct-manipulation gesture forwarded to the camera, keeping floor
+    /// visibility synced when a tilt crosses between 2D and 3D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gesture(&mut self, cx: f32, cy: f32, pan_dx: f32, pan_dy: f32, zoom: f32, d_azimuth: f32, d_tilt: f32) {
+        let before = self.camera.mode();
+        self.camera.gesture(cx, cy, pan_dx, pan_dy, zoom, d_azimuth, d_tilt);
+        if self.camera.mode() != before {
+            self.apply_visibility_goals();
+        }
+    }
+
+    /// Finalises a tilt gesture, snapping pitch `< 8°` back to exact `0.0`
+    /// 2D ortho (`ViewMode::Plan2d`) while keeping the current bearing.
+    pub fn end_tilt_gesture(&mut self) -> bool {
+        let snapped = self.camera.end_tilt_gesture();
+        if snapped {
+            self.apply_visibility_goals();
+            if self.reduced_motion {
+                self.settle();
+            }
+        }
+        snapped
     }
 
     /// Makes a storey the active one. Returns false for an unknown index.
@@ -719,6 +769,9 @@ impl Scene {
         self.route = route;
         self.ribbon = None;
         self.route_progress_m = -1.0;
+        if self.cutaway == CutawayMode::RouteStack {
+            self.apply_visibility_goals();
+        }
     }
 
     pub fn route(&self) -> Option<&RoutePath> {
@@ -885,11 +938,25 @@ impl Scene {
         let active_ordinal = self.assets.floors.get(self.active).map_or(0, |f| f.ordinal);
         let ghost = self.theme.ghost_alpha;
         let mode = self.camera.mode();
-        let floors = &self.assets.floors;
+        let assets = &*self.assets;
+        let route = self.route.as_ref();
+        let floors = &assets.floors;
+        let touches_route = |floor: usize| route_touches_floor_in(assets, route, floor);
+        let route_stack_active = self.cutaway == CutawayMode::RouteStack && (0..floors.len()).any(&touches_route);
         // Storey ranks below the active one: distinct ordinals counted downwards.
         let steps_below = |ordinal: i32| -> u32 {
             let between = |o: i32| o >= ordinal && o < active_ordinal;
             (0..floors.len()).filter(|&j| between(floors[j].ordinal) && !floors[..j].iter().any(|f| f.ordinal == floors[j].ordinal)).count() as u32
+        };
+        let route_steps_from_active = |ordinal: i32| -> u32 {
+            let (lo, hi) = if ordinal < active_ordinal { (ordinal, active_ordinal) } else { (active_ordinal, ordinal) };
+            let between = |o: i32| o != active_ordinal && o >= lo && o <= hi;
+            (0..floors.len())
+                .filter(|&j| {
+                    let o = floors[j].ordinal;
+                    between(o) && touches_route(j) && !(0..j).any(|k| floors[k].ordinal == o && touches_route(k))
+                })
+                .count() as u32
         };
         for (i, floor) in floors.iter().enumerate() {
             let above = floor.y > active_y + crate::mesh::LEVEL_EPS;
@@ -900,6 +967,18 @@ impl Scene {
                 (ViewMode::Plan2d, _) => (f32::from(u8::from(sibling)), 0.0),
                 // Single floor: the plan's storey, standing in 3D.
                 (ViewMode::Oblique3d, CutawayMode::SingleFloor) => (f32::from(u8::from(sibling)), 0.0),
+                // RouteStack without an active route falls back cleanly to SingleFloor.
+                (ViewMode::Oblique3d, CutawayMode::RouteStack) if !route_stack_active => (f32::from(u8::from(sibling)), 0.0),
+                // RouteStack with an active route shows only the active storey and storeys touched by the route.
+                (ViewMode::Oblique3d, CutawayMode::RouteStack) => {
+                    if sibling {
+                        (1.0, 0.0)
+                    } else if touches_route(i) {
+                        (1.0, recession(route_steps_from_active(floor.ordinal).max(1)))
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
                 // A stack cuts the building at the active floor, whatever the spread, and keeps a window below it.
                 (ViewMode::Oblique3d, _) if !above => {
                     if sibling {
@@ -949,7 +1028,12 @@ impl Scene {
             return false;
         }
         self.time_s += f64::from(dt);
+        let before_mode = self.camera.mode();
         let mut moving = self.camera.tick(dt);
+        if self.camera.mode() != before_mode {
+            self.apply_visibility_goals();
+            moving = true;
+        }
         let approach = |fade: &mut Fade, rate: f32, eps: f32| -> bool {
             if fade.cur == fade.goal {
                 return false;
@@ -988,18 +1072,36 @@ impl Scene {
 
     fn ribbon(&mut self) -> Option<Arc<RibbonMesh>> {
         let route = self.route.as_ref()?;
-        let params = RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), self.max_visible_y()).single_floor(self.single_floor_3d());
+        let single_floor = self.single_floor_3d();
+        let upward_clip = if self.camera.mode() == ViewMode::Oblique3d && self.cutaway != CutawayMode::StackGhost { UPWARD_CLIP_HEIGHT_M } else { 0.0 };
+        let max_visible_y = self.max_visible_y();
+        let params =
+            RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), max_visible_y).single_floor(single_floor).upward_clip(upward_clip);
+        let mut visible_hash = 0xcbf2_9ce4_8422_2325u64;
+        for (i, fade) in self.fades.iter().enumerate() {
+            if fade.goal > 0.5 {
+                visible_hash ^= (i as u64).wrapping_add(1);
+                visible_hash = visible_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
         let key = RibbonKey {
             mode: params.mode,
             cutaway_mode: self.cutaway,
+            single_floor,
             explode: params.explode.to_bits(),
             active_y: params.active_y.to_bits(),
             max_visible_y: params.max_visible_y.to_bits(),
+            visible_hash,
         };
         match &self.ribbon {
             Some((cached, mesh)) if *cached == key => Some(mesh.clone()),
             _ => {
-                let mesh = Arc::new(build_ribbon(route, &params));
+                let assets = &*self.assets;
+                let fades = &self.fades;
+                let mesh = Arc::new(build_ribbon_where(route, &params, |y| match assets.floor_at(y) {
+                    Some(f) => fades.get(f).is_some_and(|fade| fade.goal > 0.5),
+                    None => y <= max_visible_y + crate::mesh::LEVEL_EPS,
+                }));
                 self.ribbon = Some((key, mesh.clone()));
                 self.ribbon_generation += 1;
                 Some(mesh)
@@ -1063,61 +1165,63 @@ impl Scene {
         }
 
         let mode = self.camera.mode();
-        let has_plan = match mode {
-            ViewMode::Plan2d => {
-                let mut plan = out.plan.take().unwrap_or_default();
-                let filled = plan.fill(
-                    assets,
-                    &self.theme,
-                    |i| self.is_floor_shown(i),
-                    |i| assets.floors[i].y + out.floors[i].y_offset,
-                    self.selected,
-                    self.active,
-                    true,
-                );
-                if filled {
-                    out.plan = Some(plan);
-                    true
-                } else {
-                    false
-                }
+        let tilt_blend = TiltBlend::from_tilt(camera.rig.tilt, self.reduced_motion);
+        let has_any_plan = (0..assets.floors.len()).any(|i| assets.plans.floor(i).is_some());
+        let needs_progressive_fallback = (0..assets.floors.len()).any(|i| self.is_floor_shown(i) && !self.floor_3d_ready[i] && assets.plans.floor(i).is_some());
+        let has_plan = if tilt_blend.plan_alpha > HIDDEN {
+            let plan_alpha = if needs_progressive_fallback { 1.0 } else { tilt_blend.plan_alpha };
+            let mut plan = out.plan.take().unwrap_or_default();
+            let filled = plan.fill(
+                assets,
+                &self.theme,
+                |i| self.is_floor_shown(i),
+                |i| assets.floors[i].y + out.floors[i].y_offset,
+                self.selected,
+                self.active,
+                true,
+                plan_alpha,
+            );
+            if filled {
+                out.plan = Some(plan);
+                true
+            } else {
+                false
             }
-            ViewMode::Oblique3d => {
-                // Early-3D progressive fallback: any shown storey whose 3D GLB
-                // has not finished decoding yet draws its already-uploaded 2D
-                // plan in 3D perspective at its slab elevation (zero blank frames).
-                let needs_fallback = (0..assets.floors.len()).any(|i| self.is_floor_shown(i) && !self.floor_3d_ready[i] && assets.plans.floor(i).is_some());
-                if needs_fallback {
-                    let mut plan = out.plan.take().unwrap_or_default();
-                    let filled = plan.fill(
-                        assets,
-                        &self.theme,
-                        |i| self.is_floor_shown(i) && !self.floor_3d_ready[i],
-                        |i| assets.floors[i].y + out.floors[i].y_offset,
-                        self.selected,
-                        self.active,
-                        false,
-                    );
-                    if filled {
-                        out.plan = Some(plan);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    out.plan = None;
-                    false
-                }
+        } else if needs_progressive_fallback {
+            // Early-3D progressive fallback: any shown storey whose 3D GLB
+            // has not finished decoding yet draws its already-uploaded 2D
+            // plan in 3D perspective at its slab elevation (zero blank frames).
+            let mut plan = out.plan.take().unwrap_or_default();
+            let filled = plan.fill(
+                assets,
+                &self.theme,
+                |i| self.is_floor_shown(i) && !self.floor_3d_ready[i],
+                |i| assets.floors[i].y + out.floors[i].y_offset,
+                self.selected,
+                self.active,
+                false,
+                1.0,
+            );
+            if filled {
+                out.plan = Some(plan);
+                true
+            } else {
+                false
             }
+        } else {
+            out.plan = None;
+            false
         };
-        // A storey drawn from its plan is not drawn from its meshes.
-        let plan_only_view = mode == ViewMode::Plan2d && has_plan;
-        let flat = |i: usize| has_plan && (mode == ViewMode::Plan2d || !self.floor_3d_ready[i]) && assets.plans.floor(i).is_some();
+        // In pure 2D with IMDF plans, the 2D plan replaces floor massing, circulation and props.
+        let plan_only_view = has_plan && tilt_blend.mesh_alpha <= HIDDEN;
+        let mesh_alpha = if has_any_plan { tilt_blend.mesh_alpha } else { 1.0 };
 
         out.opaque.clear();
+        out.opaque_clipped.clear();
+        out.clip_y = f32::INFINITY;
         out.ghost.clear();
         out.glass.clear();
-        let (opaque, ghost, glass) = (&mut out.opaque, &mut out.ghost, &mut out.glass);
+        let (opaque, opaque_clipped, ghost, glass) = (&mut out.opaque, &mut out.opaque_clipped, &mut out.ghost, &mut out.glass);
         // `look`: whether the chunk is railway context, and its slab's exploded `y` (or `NO_SLAB`).
         let mut emit =
             |mesh: u32, chunk: &MeshChunk, explode: Mat4, bounds: Aabb, highlight: u32, look: (bool, f32), opacity_of: &dyn Fn(&IndexGroup) -> (f32, f32)| {
@@ -1161,7 +1265,10 @@ impl Scene {
         // Floors top-down: from above, the nearest slab draws first and culls what it covers.
         for i in (0..assets.floors.len()).rev() {
             let frame = out.floors[i];
-            if frame.state == FloorState::Hidden || flat(i) {
+            let floor_has_plan = assets.plans.floor(i).is_some();
+            let floor_mesh_alpha = if floor_has_plan { tilt_blend.mesh_alpha } else { 1.0 };
+            let effective_opacity = frame.opacity * floor_mesh_alpha;
+            if frame.state == FloorState::Hidden || effective_opacity <= HIDDEN || (floor_has_plan && !self.floor_3d_ready[i]) {
                 continue;
             }
             let floor = &assets.floors[i];
@@ -1170,7 +1277,7 @@ impl Scene {
                 Some((f, feature)) if f == i => feature,
                 _ => NO_HIGHLIGHT,
             };
-            let look = (frame.opacity, frame.recede);
+            let look = (effective_opacity, frame.recede);
             let slab_y = floor.y + frame.y_offset;
             for mesh in floor.meshes.clone().chain(floor.context.iter().copied()) {
                 let chunk = &assets.meshes[mesh as usize];
@@ -1179,23 +1286,126 @@ impl Scene {
                 emit(mesh, chunk, explode, bounds, if is_floor_mesh { highlight } else { NO_HIGHLIGHT }, (!is_floor_mesh, slab_y), &|_| look);
             }
         }
-        // Circulation stretches between its floors as they spread apart. A plan draws its own stairs.
-        let explode = Mat4::explode_y(k, 0.0);
-        if !plan_only_view {
+        // Circulation: true-scale storey cabs/rings translate with their slab (no vertical stretch),
+        // multi-storey flights & glass hoistways stretch with `k` (keeping `explode_y(k, 0)` once
+        // `tau > 0.05`), and upward-leaving flights from `active_y` into a hidden upper storey
+        // route to `opaque_clipped` (`fs_lit_clip` at `active_y * k + 1.8 m`).
+        if !plan_only_view && mesh_alpha > HIDDEN {
+            let active_y = self.active_y();
+            let multi_explode = crate::blend::circulation_explode_matrix(tilt_blend.tau, k, active_y);
+            let use_upward_clip = mode == ViewMode::Oblique3d && self.cutaway != CutawayMode::StackGhost;
+            let route_stack_active = self.cutaway == CutawayMode::RouteStack && self.has_route_floors();
+            let has_shown_at_or_below = |y: f32| assets.floors.iter().enumerate().any(|(i, f)| self.is_floor_shown(i) && f.y <= y + crate::mesh::LEVEL_EPS);
+            let has_shown_at_or_above = |y: f32| assets.floors.iter().enumerate().any(|(i, f)| self.is_floor_shown(i) && f.y >= y - crate::mesh::LEVEL_EPS);
+            let clip_plane = active_y * k + UPWARD_CLIP_HEIGHT_M;
+            let mut any_clipped = false;
+
             for mesh in assets.circulation.clone() {
                 let chunk = &assets.meshes[mesh as usize];
-                let bounds = Aabb {
-                    min: vec3(chunk.bounds.min.x, chunk.bounds.min.y * k, chunk.bounds.min.z),
-                    max: vec3(chunk.bounds.max.x, chunk.bounds.max.y * k, chunk.bounds.max.z),
+                let min_y = (chunk.bounds.min.y * k).min(chunk.bounds.min.y);
+                let max_y = (chunk.bounds.max.y * k).max(chunk.bounds.max.y);
+                let bounds = Aabb { min: vec3(chunk.bounds.min.x, min_y, chunk.bounds.min.z), max: vec3(chunk.bounds.max.x, max_y, chunk.bounds.max.z) };
+                if !frustum.intersects(&bounds) {
+                    continue;
+                }
+                type CircRun = (Layer, bool, (f32, f32), (f32, f32), u32, u32);
+                let mut run: Option<CircRun> = None;
+                let mut flush_circ = |run: Option<CircRun>| {
+                    let Some((layer, clipped, (opacity, recede), (y_scale, y_offset), first_index, index_count)) = run else { return };
+                    let model = Mat4::explode_y(y_scale, y_offset) * chunk.model;
+                    let normal_matrix = model.normal_matrix();
+                    let item = DrawItem {
+                        mesh,
+                        first_index,
+                        index_count,
+                        model,
+                        normal_matrix,
+                        opacity,
+                        highlight_feature: NO_HIGHLIGHT,
+                        recede,
+                        rail: false,
+                        slab_y: NO_SLAB,
+                    };
+                    if clipped {
+                        if opacity >= OPAQUE {
+                            opaque_clipped.push(DrawItem { opacity: 1.0, ..item });
+                            any_clipped = true;
+                        }
+                    } else {
+                        match layer {
+                            Layer::Opaque if opacity >= OPAQUE => opaque.push(DrawItem { opacity: 1.0, ..item }),
+                            Layer::Opaque => ghost.push(item),
+                            Layer::Glass if opacity >= OPAQUE => glass.push(DrawItem { opacity: 1.0, ..item }),
+                            Layer::Glass => {}
+                        }
+                    }
                 };
-                let bounds = Aabb { min: bounds.min.min(bounds.max), max: bounds.max.max(bounds.min) };
-                emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (false, NO_SLAB), &|group| self.band_opacity(group));
+                for group in &chunk.groups {
+                    let (explode_params, (opacity, recede), clipped) = match group.band {
+                        None => ((multi_explode.0[5], multi_explode.0[13]), (mesh_alpha, 0.0), false),
+                        Some(band) if band.hi_y == f32::NEG_INFINITY => ((multi_explode.0[5], multi_explode.0[13]), (mesh_alpha, 0.0), false),
+                        Some(band) if band.is_storey() => {
+                            let y = band.lo_y;
+                            let (fade, recede) = match assets.floor_at(y) {
+                                Some(i) => (self.fades[i].cur, self.recedes[i].cur),
+                                None => (f32::from(u8::from(band.touches(active_y))), 0.0),
+                            };
+                            ((1.0, y * (k - 1.0)), (fade * mesh_alpha, recede), false)
+                        }
+                        Some(band) if group.layer == Layer::Glass => {
+                            let visible =
+                                (has_shown_at_or_below(band.lo_y) && has_shown_at_or_above(band.hi_y)) || (mode == ViewMode::Plan2d && band.touches(active_y));
+                            ((multi_explode.0[5], multi_explode.0[13]), (if visible { mesh_alpha } else { 0.0 }, 0.0), false)
+                        }
+                        Some(band) => {
+                            let upper_shown = assets.floor_at(band.hi_y).is_some_and(|f| self.is_floor_shown(f));
+                            let lower_shown = assets.floor_at(band.lo_y).is_some_and(|f| self.is_floor_shown(f));
+                            let upward_from_active = use_upward_clip
+                                && (band.lo_y - active_y).abs() <= crate::mesh::LEVEL_EPS
+                                && band.hi_y > active_y + crate::mesh::LEVEL_EPS
+                                && !upper_shown;
+                            if upward_from_active {
+                                let active_fade = self.fades.get(self.active).map_or(1.0, |f| f.cur);
+                                ((multi_explode.0[5], multi_explode.0[13]), (active_fade * mesh_alpha, 0.0), true)
+                            } else if mode == ViewMode::Oblique3d && route_stack_active {
+                                let (op, rec) = if lower_shown && upper_shown {
+                                    assets.floor_at(band.hi_y).map_or((1.0, 0.0), |i| (self.fades[i].cur, self.recedes[i].cur))
+                                } else {
+                                    (0.0, 0.0)
+                                };
+                                ((multi_explode.0[5], multi_explode.0[13]), (op * mesh_alpha, rec), false)
+                            } else {
+                                let (op, rec) = self.band_opacity(group);
+                                ((multi_explode.0[5], multi_explode.0[13]), (op * mesh_alpha, rec), false)
+                            }
+                        }
+                    };
+                    if opacity <= HIDDEN {
+                        flush_circ(run.take());
+                        continue;
+                    }
+                    match &mut run {
+                        Some((layer, c, o, ep, start, count))
+                            if *layer == group.layer && *c == clipped && *o == (opacity, recede) && *ep == explode_params && *start + *count == group.start =>
+                        {
+                            *count += group.count;
+                        }
+                        _ => {
+                            flush_circ(run.take());
+                            run = Some((group.layer, clipped, (opacity, recede), explode_params, group.start, group.count));
+                        }
+                    }
+                }
+                flush_circ(run.take());
+            }
+            if any_clipped {
+                out.clip_y = clip_plane;
             }
         }
 
         // Props: one draw per batch for each run of solid storeys at one recession, bottom-up.
         out.props.clear();
-        if !plan_only_view {
+        if !plan_only_view && mesh_alpha >= OPAQUE {
             let frames = &out.floors;
             let shown = |i: usize| frames[i].opacity > 0.5;
             let mut i = 0;
@@ -1233,18 +1443,22 @@ impl Scene {
         out.light = theme.light;
         out.dark_remap = theme.dark_remap;
         out.plan_ink = 1.0 - camera.rig.lens.clamp(0.0, 1.0);
-        out.route = ribbon.map(|mesh| RouteFrame {
-            mesh,
-            generation: self.ribbon_generation,
-            progress_m: self.route_progress_m,
-            color: theme.route.linear(),
-            rim_color: theme.route_rim.linear(),
-            done_color: theme.route_done.linear(),
-            casing_color: theme.route_casing.linear(),
-            origin_color: theme.route_origin.linear(),
-            destination_color: theme.route_destination.linear(),
-            xray_alpha: theme.route_xray_alpha,
-            cue_along_m: self.route_cue_m,
+        out.route = ribbon.map(|mesh| {
+            let upward_cut_along_m = mesh.upward_cut_along_m.unwrap_or(-1.0);
+            RouteFrame {
+                mesh,
+                generation: self.ribbon_generation,
+                progress_m: self.route_progress_m,
+                color: theme.route.linear(),
+                rim_color: theme.route_rim.linear(),
+                done_color: theme.route_done.linear(),
+                casing_color: theme.route_casing.linear(),
+                origin_color: theme.route_origin.linear(),
+                destination_color: theme.route_destination.linear(),
+                xray_alpha: theme.route_xray_alpha,
+                cue_along_m: self.route_cue_m,
+                upward_cut_along_m,
+            }
         });
         out.halo = self.halo.filter(|_| self.halo_alpha.cur > 0.002).and_then(|h| {
             // On a storey the view shows, or not at all: a halo must not hang over a cut-away floor.
@@ -1405,6 +1619,8 @@ impl Scene {
             &self.assets.labels,
             &camera,
             |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
+            |floor| floors.get(floor).map(|f| f.slab_hull),
+            self.active,
             &self.slabs(),
             options,
             |source| floor_tags || !matches!(source.kind, LabelKind::Floor(_)),
@@ -1425,12 +1641,14 @@ impl Scene {
         let floors = &self.assets.floors;
         let floor_tags = self.camera.mode() == ViewMode::Oblique3d;
         let spreading = self.explode.cur != self.explode.goal;
-        project_visible_labels_where(
+        project_visible_labels_with_hulls(
             &self.assets.labels,
             &self.markers,
             &self.result_set,
             &camera,
             |floor| self.is_floor_shown(floor).then(|| floors[floor].y * (k - 1.0)),
+            |floor| floors.get(floor).map(|f| f.slab_hull),
+            self.active,
             &self.slabs(),
             options,
             |source| floor_tags || !matches!(source.kind, LabelKind::Floor(_)),
@@ -1447,12 +1665,35 @@ impl Scene {
     }
 }
 
+/// True when `route` walks on `floor` or uses a non-steep connector
+/// (stairs/escalator/ramp) landing on `floor`. Steep express-elevator
+/// pass-through storeys with no walked leg stay hidden.
+fn route_touches_floor_in(assets: &SceneAssets, route: Option<&RoutePath>, floor: usize) -> bool {
+    let Some(route) = route else { return false };
+    if route.legs.iter().any(|leg| assets.floor_of_level(leg.level) == Some(floor)) {
+        return true;
+    }
+    let Some(y) = assets.floors.get(floor).map(|f| f.y) else { return false };
+    let near_floor = |fy: f32| (fy - y).abs() <= crate::mesh::LEVEL_EPS;
+    if route.legs.is_empty() {
+        if let (Some(first), Some(last)) = (route.points.first(), route.points.last()) {
+            if near_floor(first.hop_floor_y[0]) || near_floor(last.hop_floor_y[1]) {
+                return true;
+            }
+        }
+    }
+    route.points.windows(2).any(|pair| {
+        let (prev, p) = (&pair[0], &pair[1]);
+        !crate::route::is_steep(Vec3::from_enu(prev.enu), Vec3::from_enu(p.enu)) && (near_floor(p.hop_floor_y[0]) || near_floor(p.hop_floor_y[1]))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::assets::FloorAsset;
     use crate::glb::{FeatureTable, PickSoup};
-    use crate::labels::{LabelSource, SlabMask};
+    use crate::labels::{LabelSource, SlabHull, SlabMask};
     use crate::pick::PickIndex;
 
     /// One room (feature 0) as wide as `bounds`, on the floor plane, for the pick index.
@@ -1478,6 +1719,7 @@ mod tests {
             bounds,
             slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
         }
     }
 
@@ -1589,6 +1831,7 @@ mod tests {
             bounds,
             slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
         };
         let labels = vec![
             LabelSource { kind: LabelKind::Poi(0), position: corner, floor: 0, tier: 0, priority: 1.0 },
@@ -1613,5 +1856,104 @@ mod tests {
         scene.settle();
         let anchors = scene.labels(&LabelOptions::default());
         assert!(anchors[1].visible && !anchors[0].visible, "{anchors:?}");
+    }
+
+    #[test]
+    fn route_stack_keeps_intermediate_stair_landing_storey_and_hides_express_elevator_passthrough() {
+        use crate::mesh::{Band, IndexGroup, Layer, MeshChunk};
+        use crate::route::{RouteLeg, RoutePoint};
+
+        let bounds = Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 14.0, 30.0) };
+        let make_floor = |idx: u16, y: f32| FloorAsset {
+            group: 0,
+            level: idx,
+            levels: vec![idx],
+            short_name: format!("{}F", idx + 1),
+            ordinal: i32::from(idx),
+            y,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds: Aabb { min: vec3(-40.0, y, -30.0), max: vec3(40.0, y + 3.0, 30.0) },
+            slab_bounds: Aabb { min: vec3(-40.0, y, -30.0), max: vec3(40.0, y + 3.0, 30.0) },
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        // Two stair circulation flights: 1F->2F and 2F->3F.
+        let mut circ_chunk = MeshChunk::default();
+        circ_chunk.model = Mat4::IDENTITY;
+        circ_chunk.bounds = bounds;
+        circ_chunk.groups = vec![
+            IndexGroup { layer: Layer::Opaque, start: 0, count: 6, band: Some(Band { lo_y: 0.0, hi_y: 5.0 }) },
+            IndexGroup { layer: Layer::Opaque, start: 6, count: 6, band: Some(Band { lo_y: 5.0, hi_y: 10.0 }) },
+        ];
+        let assets = Arc::new(SceneAssets {
+            floors: vec![make_floor(0, 0.0), make_floor(1, 5.0), make_floor(2, 10.0)],
+            meshes: vec![circ_chunk],
+            circulation: 0..1,
+            bounds,
+            ..SceneAssets::default()
+        });
+        let mut scene = Scene::new(assets, 1280, 800);
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.set_cutaway_mode(CutawayMode::RouteStack);
+        scene.set_active_floor(0);
+
+        // Multi-flight stair route: 1F -> stair1 -> 2F (walked == false, so 2F omitted from legs) -> stair2 -> 3F.
+        let build_path = |pts: &[([f32; 3], [f32; 2])]| -> RoutePath {
+            let mut dist = 0.0f32;
+            let mut points = Vec::new();
+            for (i, (enu, hop)) in pts.iter().enumerate() {
+                if i > 0 {
+                    let p = pts[i - 1].0;
+                    dist += ((enu[0] - p[0]).powi(2) + (enu[1] - p[1]).powi(2) + (enu[2] - p[2]).powi(2)).sqrt();
+                }
+                points.push(RoutePoint { enu: *enu, dist_m: dist, hop_floor_y: *hop });
+            }
+            RoutePath {
+                points,
+                length_m: dist,
+                // Walked legs only on 1F and 3F (2F landing has walked == false).
+                legs: vec![RouteLeg { level: 0, points: 0..2, entry: None, exit: None }, RouteLeg { level: 2, points: 4..6, entry: None, exit: None }],
+            }
+        };
+
+        let multi_stair = build_path(&[
+            ([0.0, 0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 0.0, 0.0], [0.0, 0.0]),
+            ([18.0, 0.0, 5.0], [0.0, 5.0]),
+            ([26.0, 0.0, 10.0], [5.0, 10.0]),
+            ([36.0, 0.0, 10.0], [10.0, 10.0]),
+            ([40.0, 0.0, 10.0], [10.0, 10.0]),
+        ]);
+        scene.set_route(Some(multi_stair));
+        scene.set_explode(1.6);
+        scene.settle();
+        assert!(scene.is_floor_shown(0), "1F origin must be shown");
+        assert!(scene.is_floor_shown(1), "2F intermediate stair-landing storey must be shown in RouteStack");
+        assert!(scene.is_floor_shown(2), "3F destination must be shown");
+        let frame = scene.snapshot();
+        // Both stair flights (1F->2F and 2F->3F) are emitted cleanly as opaque circulation (not clipped/floating).
+        assert!(frame.opaque_clipped.is_empty(), "neither stair flight should clip when 2F is shown");
+        let circ_indices: u32 = frame.opaque.iter().filter(|d| d.mesh == 0).map(|d| d.index_count).sum();
+        assert_eq!(circ_indices, 12, "both stair flights (1F->2F and 2F->3F) must be drawn anchored");
+        let route = frame.route.as_ref().expect("route frame");
+        assert_eq!(route.mesh.runs, 1, "continuous multi-flight stair ribbon across 1F -> 2F -> 3F");
+        assert!(route.upward_cut_along_m < 0.0, "no cutaway slice when all stair storeys are shown");
+
+        // Express elevator with steep pass-through node at 2F (walked == false): 2F stays hidden!
+        let express_elevator = build_path(&[
+            ([0.0, 0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 0.0, 5.0], [0.0, 5.0]),
+            ([10.0, 0.0, 10.0], [5.0, 10.0]),
+            ([20.0, 0.0, 10.0], [10.0, 10.0]),
+            ([24.0, 0.0, 10.0], [10.0, 10.0]),
+        ]);
+        scene.set_route(Some(express_elevator));
+        scene.settle();
+        assert!(scene.is_floor_shown(0), "1F shown");
+        assert!(!scene.is_floor_shown(1), "express-elevator pass-through 2F must remain hidden");
+        assert!(scene.is_floor_shown(2), "3F shown");
     }
 }
