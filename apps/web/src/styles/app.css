@@ -934,38 +934,78 @@ button {
   box-shadow: 0 0 0 1.5px var(--sn-color-surface);
 }
 
-/* Compact rail (more than seven storeys): five whole pills, steppers that say what lies past
-   either end, a ⋯ divider where the window skips storeys, and a grid of every floor. */
-.sn-rail--compact { overflow: visible; max-height: none; align-items: center; }
-.sn-rail__step {
-  position: relative;
-  flex: none;
-  width: 48px;
-  height: 32px;
-  border-radius: 12px;
-  display: grid;
-  place-items: center;
-  color: var(--sn-color-ink-2);
-  transition: transform var(--sn-dur-press) var(--sn-ease-out), opacity var(--sn-dur-fast) ease;
+/* Scrollable rail (more than six storeys): every floor in a bounded vertical scroll viewport
+   (5.5 rows tall so a half-row peek signals scrollability), top/bottom fade masks, off-screen
+   route/result edge cues, a hairline divider, and a pinned grid button for every floor. */
+.sn-rail--scrollable {
+  overflow: visible;
+  max-height: none;
+  align-items: center;
+  padding: 0 0 4px;
 }
-.sn-rail__step:active:not(:disabled) { transform: scale(0.92); }
-.sn-rail__step:disabled { opacity: 0.32; }
-/* route past this end: the same blue bar the floors carry */
-.sn-rail__step-route {
+.sn-rail__viewport {
+  position: relative;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.sn-rail__list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 4px;
+  max-height: 250px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+.sn-rail__list::-webkit-scrollbar { display: none; }
+.sn-rail__list[data-fade-top='true'] {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%);
+}
+.sn-rail__list[data-fade-bottom='true'] {
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+.sn-rail__list[data-fade-top='true'][data-fade-bottom='true'] {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+}
+.sn-rail__edge-cue {
   position: absolute;
-  right: 3px;
-  top: 26%;
-  bottom: 26%;
-  width: 3.5px;
-  border-radius: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  pointer-events: none;
+}
+.sn-rail__edge-cue--top { top: 2px; }
+.sn-rail__edge-cue--bottom { bottom: 2px; }
+.sn-rail__edge-route {
+  width: 16px;
+  height: 3px;
+  border-radius: 999px;
   background: var(--sn-color-route);
 }
-.sn-rail__gap {
+.sn-rail__edge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--sn-color-dest);
+}
+.sn-rail__divider {
   flex: none;
-  height: 14px;
-  display: grid;
-  place-items: center;
-  color: var(--sn-color-ink-3, var(--sn-color-ink-2));
+  width: 32px;
+  height: var(--sn-hairline, 1px);
+  margin: 3px 0;
+  background: var(--sn-color-hairline);
 }
 /* "All floors" stacks these: a bracket down the rail's left edge */
 .sn-rail__cell[data-stacked='true']::before {
@@ -984,7 +1024,6 @@ button {
   flex: none;
   width: 48px;
   height: 36px;
-  margin-top: 2px;
   border-radius: 12px;
   display: grid;
   place-items: center;
@@ -1218,7 +1257,7 @@ button {
 }
 .sn-cluster > * + .sn-rail--embedded { margin-top: 5px; }
 .sn-rail--embedded .sn-rail__cell { width: 44px; height: 36px; border-radius: 12px; }
-.sn-rail--embedded .sn-rail__step,
+.sn-rail--embedded .sn-rail__list { max-height: 206px; }
 .sn-rail--embedded .sn-rail__all { width: 44px; height: 28px; }
 /* the count rides the cell's corner, clear of the floor name */
 .sn-rail--embedded .sn-rail__count { top: -4px; right: -4px; min-width: 15px; height: 15px; padding: 0 3px; }
@@ -1240,6 +1279,7 @@ button {
   .sn-rail--embedded .sn-rail__cell,
   .sn-viewctl[data-vertical='true'] .sn-viewtoggle button,
   .sn-viewctl[data-vertical='true'] .sn-viewtoggle__thumb { height: 44px; }
+  .sn-rail--embedded .sn-rail__list { max-height: 250px; }
 }
 .sn-viewctl[data-vertical='true'] .sn-viewctl__spread {
   flex-direction: column;
@@ -2919,6 +2959,7 @@ button.sn-step:active { background: var(--sn-color-fill); }
   .sn-step[data-current='true']:hover { background: var(--sn-tone-soft); }
   .sn-link:hover { text-decoration-color: currentColor; }
   .sn-rail__cell:not([data-active='true']):hover,
+  .sn-rail__all:hover,
   .sn-cluster__cell:hover,
   .sn-viewctl__spread:hover,
   .sn-seg__item:not([data-pressed]):hover { background: rgb(21 24 28 / 0.06); }

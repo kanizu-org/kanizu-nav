@@ -16,10 +16,14 @@
 /** Which storeys 3D shows around the active one (`map.set_cutaway_mode`). */
 export type CutawayMode = 'single_floor' | 'stack';
 
-/** The rail shows every floor up to this many storeys. */
+/** The rail shows every floor up to this many storeys (legacy compact window helper). */
 export const RAIL_COMPACT_ABOVE = 7;
-/** Whole pills in the compact rail's window. */
+/** Whole pills in the compact rail's window (legacy compact window helper). */
 export const RAIL_WINDOW = 5;
+/** The rail shows every floor at natural height up to this many storeys; above it, it scrolls. */
+export const RAIL_SCROLL_ABOVE = 6;
+/** Visible rows in the bounded scroll viewport (5 full pills + a half-row peek). */
+export const RAIL_VISIBLE_ROWS = 5.5;
 /** Most storeys "All floors" stacks: the active one and four below (`knz_scene::scene::STACK_WINDOW`). */
 export const STACK_WINDOW = 5;
 /** The spread "All floors" opens at (`knz_scene::scene::DEFAULT_EXPLODE`). */
@@ -139,4 +143,62 @@ export function floorGroups<F extends RailFloor>(floors: readonly F[]): { key: F
     { key: 'below', floors: floors.filter((f) => f.ordinal < 0) },
   ];
   return groups.filter((g) => g.floors.length > 0);
+}
+
+/** Scroll edge fades and off-viewport route/result cues for the scrollable floor rail. */
+export interface RailScrollCues {
+  canScrollUp: boolean;
+  canScrollDown: boolean;
+  routeAbove: boolean;
+  routeBelow: boolean;
+  countAbove: number;
+  countBelow: number;
+}
+
+/** True when the rail bounds its viewport and pins the All floors grid button. */
+export function isScrollableRail(count: number): boolean {
+  return count > RAIL_SCROLL_ABOVE;
+}
+
+/** Target scrollTop (px) that centres `activeIndex` inside `viewportHeight`. */
+export function centeredScrollTop(activeIndex: number, count: number, rowHeight: number, viewportHeight: number): number {
+  if (count <= 0 || rowHeight <= 0 || viewportHeight <= 0) return 0;
+  const pos = Math.min(Math.max(0, activeIndex), count - 1);
+  const maxScroll = Math.max(0, count * rowHeight - viewportHeight);
+  const itemCentre = (pos + 0.5) * rowHeight;
+  return Math.min(Math.max(0, itemCentre - viewportHeight * 0.5), maxScroll);
+}
+
+/** Edge-fade visibility and off-viewport route/result cues for the current scroll position. */
+export function scrollCues(
+  floors: readonly RailFloor[],
+  scrollTop: number,
+  viewportHeight: number,
+  rowHeight: number,
+  routeLevels: ReadonlySet<string>,
+  counts: ReadonlyMap<string, number>,
+): RailScrollCues {
+  if (floors.length === 0 || rowHeight <= 0 || viewportHeight <= 0) {
+    return { canScrollUp: false, canScrollDown: false, routeAbove: false, routeBelow: false, countAbove: 0, countBelow: 0 };
+  }
+  const maxScroll = Math.max(0, floors.length * rowHeight - viewportHeight);
+  if (maxScroll <= 1) {
+    return { canScrollUp: false, canScrollDown: false, routeAbove: false, routeBelow: false, countAbove: 0, countBelow: 0 };
+  }
+  const clamped = Math.min(Math.max(0, scrollTop), maxScroll);
+  const edgeEpsilon = 2;
+  const canScrollUp = clamped > edgeEpsilon;
+  const canScrollDown = clamped < maxScroll - edgeEpsilon;
+  const firstVisible = Math.min(Math.max(0, Math.floor((clamped + rowHeight * 0.25) / rowHeight)), floors.length);
+  const lastVisibleExclusive = Math.min(Math.max(firstVisible, Math.ceil((clamped + viewportHeight - rowHeight * 0.25) / rowHeight)), floors.length);
+  const above = canScrollUp ? floors.slice(0, firstVisible) : [];
+  const below = canScrollDown ? floors.slice(lastVisibleExclusive) : [];
+  return {
+    canScrollUp,
+    canScrollDown,
+    routeAbove: above.some((f) => routeLevels.has(f.levelId)),
+    routeBelow: below.some((f) => routeLevels.has(f.levelId)),
+    countAbove: above.reduce((n, f) => n + (counts.get(f.levelId) ?? 0), 0),
+    countBelow: below.reduce((n, f) => n + (counts.get(f.levelId) ?? 0), 0),
+  };
 }

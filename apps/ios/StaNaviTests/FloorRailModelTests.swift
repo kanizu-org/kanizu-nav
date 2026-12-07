@@ -78,4 +78,35 @@ final class FloorRailModelTests: XCTestCase {
         XCTAssertEqual(map.count("map.set_cutaway_mode"), 2)
         XCTAssertEqual(map.count("map.set_explode"), 2)
     }
+
+    func testScrollableRailThresholdCentringAndEdgeCues() {
+        XCTAssertFalse(FloorRailModel.isScrollable(6))
+        XCTAssertTrue(FloorRailModel.isScrollable(7))
+        XCTAssertTrue(FloorRailModel.isScrollable(15))
+
+        let rowHeight = 44.0
+        let viewportHeight = rowHeight * FloorRailModel.railVisibleRows // 242.0
+        let maxScroll = 12.0 * rowHeight - viewportHeight // 286.0
+
+        XCTAssertEqual(FloorRailModel.centeredScrollOffset(activePosition: 0, count: 12, rowHeight: rowHeight, viewportHeight: viewportHeight), 0, accuracy: 1e-6)
+        XCTAssertEqual(FloorRailModel.centeredScrollOffset(activePosition: 11, count: 12, rowHeight: rowHeight, viewportHeight: viewportHeight), maxScroll, accuracy: 1e-6)
+        XCTAssertEqual(FloorRailModel.centeredScrollOffset(activePosition: 5, count: 12, rowHeight: rowHeight, viewportHeight: viewportHeight), 121, accuracy: 1e-6)
+
+        let route: Set<Int> = [index(30), index(-2)]
+        let counts = [index(29): 2, index(-1): 3]
+
+        let topCues = FloorRailModel.scrollCues(tower, scrollOffset: 0, viewportHeight: viewportHeight, rowHeight: rowHeight, routeFloors: route, counts: counts)
+        XCTAssertEqual(topCues, RailScrollCues(canScrollUp: false, canScrollDown: true, routeAbove: false, routeBelow: true, countAbove: 0, countBelow: 3))
+
+        let midCues = FloorRailModel.scrollCues(tower, scrollOffset: 121, viewportHeight: viewportHeight, rowHeight: rowHeight, routeFloors: route, counts: counts)
+        XCTAssertEqual(midCues, RailScrollCues(canScrollUp: true, canScrollDown: true, routeAbove: true, routeBelow: true, countAbove: 2, countBelow: 3))
+
+        let botCues = FloorRailModel.scrollCues(tower, scrollOffset: maxScroll, viewportHeight: viewportHeight, rowHeight: rowHeight, routeFloors: route, counts: counts)
+        XCTAssertEqual(botCues, RailScrollCues(canScrollUp: true, canScrollDown: false, routeAbove: true, routeBelow: false, countAbove: 2, countBelow: 0))
+
+        XCTAssertEqual(FloorRailModel.scrollRowTick(scrollOffset: 0, rowHeight: rowHeight, count: 12), 0)
+        XCTAssertEqual(FloorRailModel.scrollRowTick(scrollOffset: 21, rowHeight: rowHeight, count: 12), 0)
+        XCTAssertEqual(FloorRailModel.scrollRowTick(scrollOffset: 23, rowHeight: rowHeight, count: 12), 1)
+        XCTAssertEqual(FloorRailModel.scrollRowTick(scrollOffset: 999, rowHeight: rowHeight, count: 12), 11)
+    }
 }
