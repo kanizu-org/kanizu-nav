@@ -82,7 +82,7 @@ function OriginPrompt() {
 }
 
 export function RouteHeader() {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const set = useRouteSet();
   const active = useActiveRoute();
   const needs = useRouteNeeds();
@@ -107,9 +107,9 @@ export function RouteHeader() {
       value: p,
       tone: p,
       none: !r,
-      ariaLabel: `${t(PROFILE_LABEL[p])}: ${r ? formatWalk(r.path.costM, locale) : t('noRouteShort')}`,
+      ariaLabel: `${t(PROFILE_LABEL[p])}: ${r ? formatWalk(r.path.costM, lang) : t('noRouteShort')}`,
       label: t(PROFILE_SHORT[p]),
-      detail: r ? formatWalk(r.path.costM, locale) : t('noRouteShort'),
+      detail: r ? formatWalk(r.path.costM, lang) : t('noRouteShort'),
     };
   });
 
@@ -120,7 +120,7 @@ export function RouteHeader() {
         <div className="mt-3.5">
           <div className="flex items-center gap-3">
             <div className="flex-1 min-w-0 flex items-baseline gap-2">
-              <span className="sn-bigtime sn-sign">{formatWalk(active.route.path.costM, locale)}</span>
+              <span className="sn-bigtime sn-sign">{formatWalk(active.route.path.costM, lang)}</span>
               <span className="sn-sub sn-sign">{formatMetres(active.route.path.lengthM)}</span>
             </div>
             {/* one brand colour for the primary action, whatever the profile */}

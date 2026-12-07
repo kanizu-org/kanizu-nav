@@ -175,9 +175,7 @@ private struct TransitionCueRow: View {
     var body: some View {
         let wrongStopText: String? = {
             guard transition.stage == "wrong_stop", let observed = transition.observedStop else { return nil }
-            return lang == .ja
-                ? "ここは \(observed.shortName) · \(transition.to.shortName) まで乗ったまま"
-                : "This is \(observed.shortName) · stay on for \(transition.to.shortName)"
+            return Str.wrongStopBadge(observed.shortName, transition.to.shortName).get(lang)
         }()
         let doorText: String? = {
             guard let exit = transition.door?.exit else { return nil }

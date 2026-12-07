@@ -106,7 +106,7 @@ export function PoiRow({
         <span className="sn-row__meta">
           <FloorTag>{store?.floor_label || floorShort(station, poi.levelId)}</FloorTag>
           {station.hasZones && <span>{poi.zone === 'paid' ? t('paid') : t('unpaid')}</span>}
-          {inlineTime && hasPosition && Number.isFinite(cost) && <span className="sn-sign">{formatWalk(cost, locale)}</span>}
+          {inlineTime && hasPosition && Number.isFinite(cost) && <span className="sn-sign">{formatWalk(cost, lang)}</span>}
           {storeBadge ? <span className="sn-row__store-badge">{storeBadge}</span> : <PoiStatus poi={poi} />}
         </span>
         {poi.restroom && <AmenityStrip amenities={poi.restroom} />}
@@ -115,7 +115,7 @@ export function PoiRow({
       {/* a walking time is only ever shown from a known position */}
       {!inlineTime && hasPosition && (
         <span className="sn-row__time sn-sign">
-          {formatWalk(cost, locale)}
+          {formatWalk(cost, lang)}
           {/* real walked metres from Rust — never seconds reinterpreted as metres */}
           {Number.isFinite(cost) && walk && <small>{formatMetres(walk.walkM)}</small>}
         </span>
@@ -143,7 +143,7 @@ export function PoiRow({
 
 /** Full-width #1 same-zone pick above a result list: minutes, floor, gate note, one-tap route. */
 export function HeroCard({ poi, cost, onSelect, onRoute }: { poi: Poi; cost: number; onSelect(poi: Poi): void; onRoute(poi: Poi): void }) {
-  const { t, locale, lang } = useT();
+  const { t, lang } = useT();
   const signage = secondaryJa(poi.name, lang);
   const station = useApp((s) => s.station);
   const walk = useWalkOf()(poi);
@@ -173,7 +173,7 @@ export function HeroCard({ poi, cost, onSelect, onRoute }: { poi: Poi; cost: num
           </span>
         </span>
         <span className="sn-row__time sn-sign">
-          {formatWalk(cost, locale)}
+          {formatWalk(cost, lang)}
           {walk && <small>{formatMetres(walk.walkM)}</small>}
         </span>
       </button>

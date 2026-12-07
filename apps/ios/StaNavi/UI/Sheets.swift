@@ -1151,9 +1151,9 @@ private struct NavPromptCard: View {
                 let sign = prompt.deltaS >= 0 ? "+" : "-"
                 let summary: String = {
                     if deltaMin > 0 {
-                        return lang == .ja ? "新しい経路（\(sign)\(deltaMin)分）" : "New route available (\(sign)\(deltaMin) min)"
+                        return Str.rerouteOfferDelta(sign, deltaMin).get(lang)
                     }
-                    return lang == .ja ? "新しい経路が利用できます" : "New route available"
+                    return Str.rerouteOfferPlain.get(lang)
                 }()
                 Text(summary)
                     .font(SnText.callout)
@@ -1174,34 +1174,26 @@ private struct NavPromptCard: View {
                 let headline: String = {
                     let o = obs?.shortName ?? "—"
                     let e = exp?.shortName ?? "—"
-                    return lang == .ja
-                        ? "\(o) にいるようです（案内は \(e)）"
-                        : "Looks like you're on \(o) (route is on \(e))"
+                    return Str.wrongFloorHeadline(o, e).get(lang)
                 }()
                 Text(headline)
                     .font(SnText.callout)
                     .foregroundStyle(fg)
                 HStack(spacing: SnSpace.s2) {
                     if let obs {
-                        let label = lang == .ja
-                            ? "\(obs.shortName)\(Str.rerouteFromFloor.get(lang))"
-                            : "\(Str.rerouteFromFloor.get(lang)) \(obs.shortName)"
+                        let label = Str.rerouteFromFloorLabel(obs.shortName).get(lang)
                         SnButton(label, .primary, small: true) { onConfirmFloor(obs.levelId) }
                             .accessibilityIdentifier("nav.prompt.confirmObserved")
                     }
                     if let exp {
-                        let label = lang == .ja
-                            ? "\(exp.shortName)\(Str.switchToFloor.get(lang))"
-                            : "\(Str.switchToFloor.get(lang)) \(exp.shortName)"
+                        let label = Str.switchToFloorLabel(exp.shortName).get(lang)
                         SnButton(label, .soft, small: true) { onConfirmFloor(exp.levelId) }
                             .accessibilityIdentifier("nav.prompt.confirmExpected")
                     }
                 }
 
             case "elevator_wait_alternative":
-                let title = lang == .ja
-                    ? "エレベーター待ちが長くなっています（\(prompt.waitedS)秒）"
-                    : "Long elevator wait (\(prompt.waitedS)s)"
+                let title = Str.elevatorWaitPrompt(prompt.waitedS).get(lang)
                 Text(title)
                     .font(SnText.callout)
                     .foregroundStyle(fg)

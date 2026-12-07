@@ -12,14 +12,14 @@ import { Button } from '../ui/Button.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
 export function SearchHeader() {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const pick = useApp((s) => s.pick);
   const query = useApp((s) => s.query);
   const count = useSearchHits().length;
   // One fixed-height line: the result count changes with every keystroke, the layout never does.
   return (
     <div className="px-4 pb-2 h-6 sn-sub flex items-center" aria-live="polite">
-      {query.trim() ? countLabel(count, locale) : pick === 'from' ? t('searchFrom') : pick === 'to' ? t('searchTo') : t('categories')}
+      {query.trim() ? countLabel(count, lang) : pick === 'from' ? t('searchFrom') : pick === 'to' ? t('searchTo') : t('categories')}
     </div>
   );
 }

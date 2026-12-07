@@ -29,8 +29,8 @@ extension KeyedDecodingContainer {
     }
 }
 
-/// A UI language by its BCP-47 tag. Package names resolve in all five; the
-/// chrome reads `ui` (Japanese or English) until the full string table lands.
+/// A UI language by its BCP-47 tag. Package names and UI strings resolve in all
+/// five; `ui` is the 2-language locale for Rust `nav.*` calls until PR-F7 lands.
 enum Lang: String, CaseIterable {
     case ja
     case en
@@ -83,9 +83,9 @@ enum Lang: String, CaseIterable {
 let japaneseSignageLocale = Locale(identifier: "ja")
 
 /// A localized string from a package or the UI copy. Package text from the
-/// Rust core carries all five languages already resolved, the `ja-Hira`
-/// reading, and `_generic` / `_fallback` when `ja` is not the text on a sign.
-/// UI copy has `ja` and `en` only.
+/// Rust core and generated UI copy carry all five languages; package text may
+/// also carry the `ja-Hira` reading and `_generic` / `_fallback` when `ja` is
+/// not the text on a sign.
 struct L10n: Decodable, Hashable {
     var ja: String
     var en: String
@@ -96,9 +96,18 @@ struct L10n: Decodable, Hashable {
     var generic = false
     var fallback: [String] = []
 
-    init(_ ja: String, _ en: String) {
+    init(
+        _ ja: String,
+        _ en: String,
+        zhHant: String? = nil,
+        zhHans: String? = nil,
+        ko: String? = nil
+    ) {
         self.ja = ja
         self.en = en
+        self.zhHant = zhHant
+        self.zhHans = zhHans
+        self.ko = ko
     }
 
     // `convertFromSnakeCase` leaves hyphenated keys and leading underscores as they are.
