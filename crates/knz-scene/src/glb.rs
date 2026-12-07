@@ -376,11 +376,8 @@ impl FeatureTable {
         }
         for soup in pick_soups.iter_mut() {
             for f in &mut soup.features {
-                if let Some(&mapped) = remap.get(*f as usize) {
-                    if mapped != NO_FEATURE {
-                        *f = u32::from(mapped);
-                    }
-                }
+                let mapped = remap.get(*f as usize).copied().unwrap_or(NO_FEATURE);
+                *f = u32::from(mapped);
             }
         }
         merged
@@ -1542,5 +1539,23 @@ mod tests {
         let hull = convex_hull(&pts);
         assert_eq!(hull.len(), 4);
         assert!(!hull.contains(&2) && !hull.contains(&5));
+    }
+
+    #[test]
+    fn intern_preserving_prefix_maps_missing_and_overflow_pick_features_to_no_feature() {
+        // Prefix fills MAX_FEATURES - 1 slots so only one new incoming id fits; the second overflows to NO_FEATURE.
+        let prefix_ids: Vec<Box<str>> = (0..MAX_FEATURES - 1).map(|i| format!("p{i}").into_boxed_str()).collect();
+        let prefix = FeatureTable { ids: prefix_ids, kinds: vec![FeatureKind::Unit; MAX_FEATURES - 1] };
+        let incoming = FeatureTable { ids: vec!["p0".into(), "new-fits".into(), "new-overflow".into()], kinds: vec![FeatureKind::Unit; 3] };
+        let mut chunks = Vec::new();
+        let mut soups = vec![PickSoup {
+            model: Mat4::IDENTITY,
+            triangles: vec![[[0; 3]; 3]; 4],
+            // 0 -> p0 (0), 1 -> new-fits (MAX_FEATURES - 1), 2 -> overflow (NO_FEATURE), 99 -> missing (NO_FEATURE)
+            features: vec![0, 1, 2, 99],
+        }];
+        let merged = FeatureTable::intern_preserving_prefix(&prefix, incoming, &mut chunks, &mut soups);
+        assert_eq!(merged.len(), MAX_FEATURES);
+        assert_eq!(soups[0].features, vec![0, (MAX_FEATURES - 1) as u32, u32::from(NO_FEATURE), u32::from(NO_FEATURE)]);
     }
 }

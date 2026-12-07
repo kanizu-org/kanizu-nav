@@ -22,7 +22,7 @@ use knz_core::routing::{Fence, Route};
 use knz_core::search::category::stanavi_icon_of_poi;
 use knz_core::LoadedPackage;
 use knz_position::Tier;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use knz_render::InstalledPages;
 #[cfg(not(target_arch = "wasm32"))]
 use knz_render::PlanUpload;
@@ -343,8 +343,9 @@ struct ProgressiveBuild {
 }
 
 /// Cooperative `<= 4 ms/frame` Stage 1 → Stage 2 loader for single-threaded WebAssembly.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 struct WasmLoadStepper {
+    shell_pending: bool,
     stage1_plans: Vec<usize>,
     stage2_floors: Vec<usize>,
     circulation_pending: bool,
@@ -377,6 +378,9 @@ pub struct Map {
     scene: Scene,
     /// Per-map CPU plan buffer store consumed on GPU upload (never retained in `Arc<SceneAssets>`).
     plan_store: PlanStore,
+    /// Bit `i` (`i < 64`) set once storey `i` has been scanned for IMDF 2D plan units,
+    /// so switching to an empty storey does not re-scan IMDF on every `set_floor`.
+    scanned_plan_floors: u64,
     package: Arc<LoadedPackage>,
     bridge: Option<MapBridge>,
     /// The bridge revision already applied to the scene.
@@ -412,7 +416,7 @@ pub struct Map {
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<ProgressiveBuild>,
     /// Web cooperative `<= 4 ms/frame` Stage 1 → Stage 2 stepper.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     stepper: Option<WasmLoadStepper>,
     /// Why the last background build failed, until [`take_build_error`](Self::take_build_error) reports it.
     pub(crate) build_error: Option<ApiError>,
@@ -426,6 +430,9 @@ pub struct Map {
     /// How often a renderer was built, each time decoding the meshes again.
     #[cfg(test)]
     pub(crate) geometry_decodes: u32,
+    /// How often `build_storey_plan` ran on demand (for empty-floor scan caching tests).
+    #[cfg(test)]
+    pub(crate) plan_scans: u32,
 }
 
 impl Map {
@@ -436,7 +443,8 @@ impl Map {
     pub fn new(package: &Package, bridge: Option<MapBridge>) -> Result<Self, ApiError> {
         let core = package.core().clone();
         let options = SceneOptions { keep_geometry: false, ..SceneOptions::default() };
-        let (assets, plan_store, _active) = SceneAssets::stage0_from_package(&core, None, &options)?;
+        let (assets, plan_store, active) = SceneAssets::stage0_from_package(&core, None, &options)?;
+        let scanned_plan_floors = if active < 64 { 1u64 << active } else { 0 };
         Ok(Self {
             presenter: SurfacePresenter::new(),
             renderer: None,
@@ -444,6 +452,7 @@ impl Map {
             // A placeholder size: nothing is framed or drawn before `set_viewport`.
             scene: Scene::new(Arc::new(assets), 390, 844),
             plan_store,
+            scanned_plan_floors,
             fence: Fence { package_generation: core.generation(), overlay_revision: 0 },
             package: core,
             bridge,
@@ -466,7 +475,7 @@ impl Map {
             gpu_error: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(any(target_arch = "wasm32", test))]
             stepper: None,
             build_error: None,
             #[cfg(test)]
@@ -475,6 +484,8 @@ impl Map {
             resize_calls: 0,
             #[cfg(test)]
             geometry_decodes: 0,
+            #[cfg(test)]
+            plan_scans: 0,
         })
     }
 
@@ -493,6 +504,11 @@ impl Map {
     /// Current camera azimuth in radians (zero JSON, zero allocation).
     pub fn camera_azimuth_rad(&self) -> f32 {
         self.scene.camera().rig().azimuth
+    }
+
+    /// Current camera goal span in metres (zero JSON, zero allocation).
+    pub fn camera_span_m(&self) -> f32 {
+        self.scene.camera().goal().span
     }
 
     /// Sets an optional cap on simultaneously resident 3D floor meshes (e.g.
@@ -527,38 +543,125 @@ impl Map {
         mask
     }
 
+    fn mark_floor_plan_scanned(&mut self, floor: usize) {
+        if floor < 64 {
+            self.scanned_plan_floors |= 1u64 << floor;
+        }
+    }
+
+    fn is_floor_plan_scanned(&self, floor: usize) -> bool {
+        floor < 64 && (self.scanned_plan_floors & (1u64 << floor)) != 0
+    }
+
     /// Ensures storey `floor`'s 2D plan metadata and `PlanPick2d` exist on CPU
     /// (on-demand single-storey streaming scan if Stage 1 has not reached it yet),
-    /// uploading it immediately if a renderer is attached.
+    /// uploading it immediately if a renderer is attached. Also rebuilds and
+    /// uploads a floor whose metadata survived a GPU reset while its `PlanStore`
+    /// and GPU buffers were dropped.
     fn ensure_floor_plan_ready(&mut self, floor: usize) {
         if floor >= self.scene.assets().floors.len() {
             return;
         }
-        if self.scene.assets().plans.floor(floor).is_some() {
-            if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
-                if !renderer.has_plan(floor) {
-                    if let Some(plan) = self.plan_store.take_floor(floor) {
+        let has_meta = self.scene.assets().plans.floor(floor).is_some();
+        if has_meta {
+            let needs_gpu_upload = match (&self.gpu, &mut self.renderer) {
+                (Some(gpu), Some(renderer)) => {
+                    if renderer.has_plan(floor) {
+                        false
+                    } else if let Some(plan) = self.plan_store.take_floor(floor) {
                         renderer.install_plan(gpu, floor, plan);
+                        false
+                    } else {
+                        true
                     }
                 }
+                _ => false,
+            };
+            if !needs_gpu_upload {
+                return;
             }
+        } else if self.is_floor_plan_scanned(floor) {
             return;
         }
         if self.package.manifest().entries.imdf_manifest.is_none() {
             return;
         }
+        #[cfg(test)]
+        {
+            self.plan_scans += 1;
+        }
         let floor_asset = self.scene.assets().floors[floor].clone();
         if let Ok((plan, _)) = build_storey_plan(&self.package, &floor_asset, false) {
+            self.mark_floor_plan_scanned(floor);
             if !plan.is_empty() {
-                let meta = plan.meta_only();
-                let pick2d = PlanPick2d::build(&plan, floor_asset.y);
-                let slab = plan.slab_mask();
-                self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
+                if !has_meta {
+                    let meta = plan.meta_only();
+                    let pick2d = PlanPick2d::build(&plan, floor_asset.y);
+                    let slab = plan.slab_mask();
+                    self.scene.assets_mut().apply_floor_plan_meta(floor, meta, pick2d, slab, &self.package);
+                    self.scene.refresh_camera_bounds();
+                }
                 if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
                     renderer.install_plan(gpu, floor, plan);
                 } else if floor < self.plan_store.floors.len() {
                     self.plan_store.floors[floor] = Some(plan);
                 }
+            }
+        }
+    }
+
+    /// Ensures the station 2D shell plan is uploaded when attaching while
+    /// suspended skipped [`upload_stage0_plans`](Self::upload_stage0_plans).
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn ensure_shell_plan_ready(&mut self) {
+        if self.package.manifest().entries.imdf_manifest.is_none() {
+            return;
+        }
+        if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+            if renderer.has_plan_shell() {
+                return;
+            }
+            if let Some(shell) = self.plan_store.take_shell() {
+                if !shell.is_empty() {
+                    renderer.install_plan_shell(gpu, shell);
+                }
+                return;
+            }
+        } else {
+            return;
+        }
+        if self.scene.assets().floors.is_empty() {
+            return;
+        }
+        let active = self.scene.active_floor().min(self.scene.assets().floors.len() - 1);
+        let floor_asset = self.scene.assets().floors[active].clone();
+        #[cfg(test)]
+        {
+            self.plan_scans += 1;
+        }
+        if let Ok((plan, shell)) = build_storey_plan(&self.package, &floor_asset, true) {
+            self.mark_floor_plan_scanned(active);
+            if !plan.is_empty() {
+                if self.scene.assets().plans.floor(active).is_none() {
+                    let meta = plan.meta_only();
+                    let pick2d = PlanPick2d::build(&plan, floor_asset.y);
+                    let slab = plan.slab_mask();
+                    self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, &self.package);
+                    self.scene.refresh_camera_bounds();
+                }
+                if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+                    if !renderer.has_plan(active) {
+                        renderer.install_plan(gpu, active, plan);
+                    }
+                }
+            }
+            if let Some(shell) = shell.filter(|s| !s.is_empty()) {
+                if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
+                    renderer.install_plan_shell(gpu, shell);
+                }
+            }
+            if let Some(stepper) = &mut self.stepper {
+                stepper.stage1_plans.retain(|&f| f != active);
             }
         }
     }
@@ -776,11 +879,14 @@ impl Map {
         if (need_rebuild_active || need_rebuild_shell) && active < self.scene.assets().floors.len() {
             let floor_asset = self.scene.assets().floors[active].clone();
             if let Ok((plan, shell)) = build_storey_plan(&self.package, &floor_asset, need_rebuild_shell) {
+                self.mark_floor_plan_scanned(active);
                 if need_rebuild_active && !plan.is_empty() {
-                    let meta = plan.meta_only();
-                    let pick2d = PlanPick2d::build(&plan, floor_asset.y);
-                    let slab = plan.slab_mask();
-                    self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, &self.package);
+                    if self.scene.assets().plans.floor(active).is_none() {
+                        let meta = plan.meta_only();
+                        let pick2d = PlanPick2d::build(&plan, floor_asset.y);
+                        let slab = plan.slab_mask();
+                        self.scene.assets_mut().apply_floor_plan_meta(active, meta, pick2d, slab, &self.package);
+                    }
                     gpu.validated(|| {
                         renderer.install_plan(gpu, active, plan);
                     })?;
@@ -879,27 +985,7 @@ impl Map {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let floor_count = self.scene.assets().floors.len();
-            let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
-            let manifest = self.package.manifest();
-            let stage1_plans: Vec<usize> = if has_imdf { (0..floor_count).filter(|&f| !renderer.has_plan(f)).collect() } else { Vec::new() };
-            let stage2_floors: Vec<usize> = (0..floor_count).collect();
-            let circulation_pending = manifest.entries.circulation_spec.is_some()
-                || manifest.entries.circulation_glb.is_some()
-                || manifest.entries.circulation_fallback_glb.is_some();
-            let props_pending = manifest.entries.prop_instances.is_some();
-            let context_pending = manifest.entries.context_glb.is_some();
-            let stepper = WasmLoadStepper { stage1_plans, stage2_floors, circulation_pending, props_pending, context_pending, resident_floors: Vec::new() };
-            self.load_stage = if !stepper.stage1_plans.is_empty() {
-                LoadStage::Stage1Plans
-            } else if stepper.has_stage2_work(self.scene.active_floor(), self.max_resident_3d_floors) {
-                LoadStage::Stage2Meshes
-            } else {
-                LoadStage::Complete
-            };
-            self.stepper = Some(stepper);
-            self.renderer = Some(renderer);
-            self.dirty = true;
+            self.install_wasm_stepper(renderer);
             Ok(())
         }
 
@@ -952,6 +1038,9 @@ impl Map {
                 }
             }
             WorkerMsg::Stage1Done => {
+                for f in 0..self.scene.assets().floors.len() {
+                    self.mark_floor_plan_scanned(f);
+                }
                 if self.load_stage != LoadStage::Complete {
                     self.load_stage = LoadStage::Stage2Meshes;
                 }
@@ -1026,11 +1115,60 @@ impl Map {
         self.load_stage != LoadStage::Complete && self.stepper.is_some()
     }
 
+    /// Builds `WasmLoadStepper` for `renderer` and installs both onto `self`.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn install_wasm_stepper(&mut self, renderer: Renderer) {
+        let floor_count = self.scene.assets().floors.len();
+        let has_imdf = self.package.manifest().entries.imdf_manifest.is_some();
+        let manifest = self.package.manifest();
+        let shell_pending = has_imdf && !renderer.has_plan_shell();
+        let stage1_plans: Vec<usize> = if has_imdf { (0..floor_count).filter(|&f| !renderer.has_plan(f)).collect() } else { Vec::new() };
+        let stage2_floors: Vec<usize> = (0..floor_count).collect();
+        let circulation_pending =
+            manifest.entries.circulation_spec.is_some() || manifest.entries.circulation_glb.is_some() || manifest.entries.circulation_fallback_glb.is_some();
+        let props_pending = manifest.entries.prop_instances.is_some();
+        let context_pending = manifest.entries.context_glb.is_some();
+        let stepper =
+            WasmLoadStepper { shell_pending, stage1_plans, stage2_floors, circulation_pending, props_pending, context_pending, resident_floors: Vec::new() };
+        self.load_stage = if stepper.shell_pending || !stepper.stage1_plans.is_empty() {
+            LoadStage::Stage1Plans
+        } else if stepper.has_stage2_work(self.scene.active_floor(), self.max_resident_3d_floors) {
+            LoadStage::Stage2Meshes
+        } else {
+            LoadStage::Complete
+        };
+        self.stepper = Some(stepper);
+        self.renderer = Some(renderer);
+        self.dirty = true;
+    }
+
+    /// Test-only helper that drives the exact WebAssembly cooperative stepper
+    /// path (`upload_stage0_plans` + [`WasmLoadStepper`] + [`step_load`](Self::step_load))
+    /// on a headless native GPU.
+    #[cfg(all(not(target_arch = "wasm32"), test))]
+    pub(crate) fn build_renderer_with_stepper(&mut self, format: wgpu::TextureFormat) -> Result<(), ApiError> {
+        if self.renderer.as_ref().is_some_and(|renderer| renderer.format() == format) {
+            return Ok(());
+        }
+        self.geometry_decodes += 1;
+        self.cancel_build();
+        self.reset_3d_gpu_state();
+        let Some(gpu) = &self.gpu else { return Err(ApiError::new("gpu_unavailable", "no device to draw with")) };
+        let gpu = gpu.clone();
+        let mut renderer = gpu.validated(|| Renderer::new(&gpu, format, RendererOptions::default()))?;
+        if !self.suspended {
+            self.upload_stage0_plans(&gpu, &mut renderer)?;
+        }
+        self.load_stage = LoadStage::Stage0Active2d;
+        self.install_wasm_stepper(renderer);
+        Ok(())
+    }
+
     /// Cooperative single-threaded Stage 1 → Stage 2 loader for WebAssembly.
     /// Runs at most `budget_ms` (clamped to `0.5..=16.0`, doing at least one
     /// unit of work per call when work remains) and returns the updated
     /// [`LoadStage`].
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     pub fn step_load(&mut self, budget_ms: f64, now_ms: impl Fn() -> f64) -> LoadStage {
         if self.suspended || self.gpu.is_none() || self.renderer.is_none() || self.stepper.is_none() {
             return self.load_stage;
@@ -1046,6 +1184,18 @@ impl Map {
             let active = self.scene.active_floor();
             let route_mask = self.route_floors_mask();
             let cap = self.max_resident_3d_floors;
+
+            // Deferred Stage 0 shell (when attaching while suspended skipped upload_stage0_plans).
+            if self.stepper.as_ref().is_some_and(|s| s.shell_pending) {
+                did_work = true;
+                self.load_stage = LoadStage::Stage1Plans;
+                if let Some(s) = &mut self.stepper {
+                    s.shell_pending = false;
+                }
+                self.ensure_shell_plan_ready();
+                self.dirty = true;
+                continue;
+            }
 
             // Stage 1: stream one remaining 2D plan per slice.
             let next_plan = self.stepper.as_mut().and_then(|s| s.pop_next_plan(active, route_mask));
@@ -1074,7 +1224,7 @@ impl Map {
             self.dirty = true;
 
             if let Some(stepper) = &self.stepper {
-                if stepper.stage1_plans.is_empty() && !stepper.has_stage2_work(active, cap) {
+                if !stepper.shell_pending && stepper.stage1_plans.is_empty() && !stepper.has_stage2_work(active, cap) {
                     self.load_stage = LoadStage::Complete;
                     break;
                 }
@@ -1083,7 +1233,7 @@ impl Map {
         self.load_stage
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     fn execute_wasm_stage2_task(&mut self, task: Stage2Task, active: usize, cap: Option<usize>) -> Result<(), ApiError> {
         let Some(gpu) = self.gpu.clone() else { return Ok(()) };
         let palette = self.scene.assets().palette;
@@ -1162,7 +1312,14 @@ impl Map {
     /// was for goes with it, and the next attach builds again. A build that
     /// is already done is drained instead.
     fn cancel_build(&mut self) {
+        #[cfg(all(not(target_arch = "wasm32"), test))]
+        let had_stepper = self.stepper.take().is_some();
+        #[cfg(not(all(not(target_arch = "wasm32"), test)))]
+        let had_stepper = false;
         if !self.drain_worker() {
+            if had_stepper {
+                self.renderer = None;
+            }
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1176,7 +1333,7 @@ impl Map {
         {
             self.worker = None;
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", test))]
         {
             self.stepper = None;
         }
@@ -1265,7 +1422,7 @@ impl Map {
         {
             self.worker = None;
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", test))]
         {
             self.stepper = None;
         }
@@ -1669,7 +1826,7 @@ impl Map {
 
     fn on_active_floor_changed(&mut self, floor: usize) {
         self.update_worker_priority();
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", test))]
         if let Some(stepper) = &mut self.stepper {
             stepper.touch_resident(floor);
             if !self.scene.is_floor_3d_ready(floor) {
@@ -1679,7 +1836,7 @@ impl Map {
                 }
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", test)))]
         let _ = floor;
     }
 
@@ -1926,7 +2083,7 @@ enum Stage2Task {
     Context,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 impl WasmLoadStepper {
     fn is_resident(&self, floor: usize) -> bool {
         self.resident_floors.iter().any(|(f, _)| *f == floor)
@@ -2047,7 +2204,7 @@ fn run_native_progressive_worker(
     let upload_gated = |build: &mut dyn FnMut()| -> Result<bool, ApiError> {
         let mut val_err: Option<ApiError> = None;
         let ran = gate.submit(&mut || {
-            if let Err(e) = gpu.validated(|| build()) {
+            if let Err(e) = gpu.validated(&mut *build) {
                 val_err = Some(e.into());
             }
         });

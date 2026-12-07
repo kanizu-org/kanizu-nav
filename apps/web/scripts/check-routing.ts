@@ -422,6 +422,32 @@ await check('8. search.categories, map.set_result_set pins/quiet mode, and one-l
   useApp.getState().goHome();
 });
 
+await check('9. zoom gesture keeps cameraSpanM synchronized so locate preserves zoom span', () => {
+  const map = webgpuGlue.KnzMap.withSession(pkg, session);
+  map.setViewport(780, 1688, 2, 64, 68, 180, 0);
+  const initialView = JSON.parse(map.describe()).view as { span_m: number };
+  assert.ok(Math.abs(map.cameraSpanM() - initialView.span_m) < 1e-3, 'cameraSpanM matches describe().view.span_m');
+
+  // Zoom in aggressively via pinch/wheel gesture so span drops well below 80 m.
+  map.gesture(195, 320, 0, 0, 4.0, 0, 0);
+  const zoomedSpan = map.cameraSpanM();
+  const zoomedView = JSON.parse(map.describe()).view as { span_m: number };
+  assert.ok(zoomedSpan < initialView.span_m * 0.5, `expected zoom gesture to shrink span: ${zoomedSpan} vs ${initialView.span_m}`);
+  assert.ok(Math.abs(zoomedSpan - zoomedView.span_m) < 1e-3, 'cameraSpanM stays synchronized after zoom gesture');
+
+  // Locate centers on current node using `Math.min(curSpan, 80)` and preserves the zoomed-in span.
+  const here = station.nodeCoords[station.hereNodeId];
+  assert.ok(here, 'station must have hereNodeId coordinates');
+  const located = JSON.parse(
+    map.call('map.fly_to', JSON.stringify({ east: here.x, north: here.y, span_m: Math.min(zoomedSpan, 80) })),
+  ) as { span_m: number };
+  assert.ok(
+    Math.abs(located.span_m - Math.min(zoomedSpan, 80)) < 1e-3,
+    `locate must preserve zoomed span ${Math.min(zoomedSpan, 80)}, got ${located.span_m}`,
+  );
+  map.free();
+});
+
 session.free();
 pkg.free();
 

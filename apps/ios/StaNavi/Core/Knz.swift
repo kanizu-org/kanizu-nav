@@ -44,7 +44,7 @@ struct KnzError: Error, LocalizedError, Equatable {
     var errorDescription: String? { "\(code): \(message)" }
 }
 
-/// Swift handles over `knz_ffi.h` (ABI 3, feature `render`).
+/// Swift handles over `knz_ffi.h` (ABI 4, feature `render`).
 ///
 /// Every handle is closed exactly once: by `close()` when its owner decides
 /// (the order matters for a map, see `MapHost`), or by `deinit` as a backstop.

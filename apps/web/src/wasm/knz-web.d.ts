@@ -93,6 +93,7 @@ declare module '*knz-web.js' {
     labelsPtr(): number;
     labelCapacity(): number;
     cameraAzimuthRad(): number;
+    cameraSpanM(): number;
     stepLoad(budgetMs: number): number;
     setMaxResident3dFloors(max: number): void;
     call(method: string, payloadJson: string): string;

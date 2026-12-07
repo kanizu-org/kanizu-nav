@@ -152,8 +152,11 @@ class KnzWebRuntime {
   private currentBlob: Blob | null = null;
   private syntheticBlobPromise: Promise<Blob> | null = null;
   private view: RustMapView | null = null;
+  private viewDirty = false;
   private viewMode: ViewMode = '2d';
   private lastAzimuthRad = Number.NaN;
+  private lastLoadProgressKey = '';
+  private loadNoProgressTicks = 0;
 
   private padding: Padding = { top: 64, right: 68, bottom: 180, left: 0 };
   private lastViewportKey = '';
@@ -196,6 +199,9 @@ class KnzWebRuntime {
   }
 
   public getView(): RustMapView | null {
+    if (this.viewDirty && this.map) {
+      this.syncViewFromDescribe();
+    }
     return this.view;
   }
 
@@ -380,6 +386,8 @@ class KnzWebRuntime {
         this.mountCanvasInternal(result.canvas);
       }
       this.gpuDesc = targetMap.gpuDescription() ?? null;
+      this.lastLoadProgressKey = '';
+      this.loadNoProgressTicks = 0;
       this.applyViewport(true);
       this.renderOnce(0);
       this.publishDebugHandle();
@@ -631,7 +639,10 @@ class KnzWebRuntime {
     this.gpuDesc = null;
     this.catalog = [];
     this.view = null;
+    this.viewDirty = false;
     this.lastAzimuthRad = Number.NaN;
+    this.lastLoadProgressKey = '';
+    this.loadNoProgressTicks = 0;
     this.lastFrameOut = null;
     this.lastLabelCount = 0;
     this.lastResultSetKey = '';
@@ -655,7 +666,7 @@ class KnzWebRuntime {
       timings: this.timings,
       labelCount: this.catalog.length,
       canvas: this.canvas,
-      view: () => this.view,
+      view: () => this.getView(),
       load: () =>
         this.lastFrameOut
           ? {
@@ -715,8 +726,24 @@ class KnzWebRuntime {
     let stillLoading = false;
     if (out.loadStage < LOAD_STAGE.COMPLETE) {
       // Advance Stage 1 / Stage 2 within <= 4 ms and draw at least one more frame to show the new batch.
-      this.map.stepLoad(out.pacing === PACING.FULL ? 2.0 : 4.0);
-      stillLoading = true;
+      const progressKey = `${out.loadStage}:${out.floorsPlanMask}:${out.floors3dMask}:${out.readyFloorsCount}`;
+      const nextStage = this.map.stepLoad(out.pacing === PACING.FULL ? 2.0 : 4.0);
+      const progressed = nextStage !== out.loadStage || progressKey !== this.lastLoadProgressKey;
+      this.lastLoadProgressKey = progressKey;
+      if (progressed) {
+        this.loadNoProgressTicks = 0;
+        stillLoading = true;
+      } else if (
+        out.surfaceStatus !== SURFACE.SKIPPED &&
+        out.pacing !== PACING.IDLE &&
+        this.loadNoProgressTicks < Math.max(4, out.totalFloorsCount + 4)
+      ) {
+        this.loadNoProgressTicks++;
+        stillLoading = true;
+      }
+    } else {
+      this.lastLoadProgressKey = '';
+      this.loadNoProgressTicks = 0;
     }
     if (out.pacing === PACING.IDLE && !stillLoading) {
       this.running = false;
@@ -767,6 +794,8 @@ class KnzWebRuntime {
 
     if (out.pacing === PACING.FULL) {
       this.syncAzimuthFast();
+    } else if (this.viewDirty) {
+      this.syncViewFromDescribe();
     }
 
     const snap = this.currentSnapshot();
@@ -791,6 +820,7 @@ class KnzWebRuntime {
     try {
       const desc = JSON.parse(this.map.describe()) as { view: RustMapView };
       this.view = desc.view;
+      this.viewDirty = false;
       this.lastAzimuthRad = desc.view.azimuth_rad;
       this.bearingListener?.(desc.view.azimuth_rad);
     } catch {
@@ -807,7 +837,11 @@ class KnzWebRuntime {
       const parsed = JSON.parse(raw) as T;
       if (parsed && typeof parsed === 'object' && 'azimuth_rad' in (parsed as Record<string, unknown>)) {
         this.view = parsed as unknown as RustMapView;
+        this.viewDirty = false;
+        this.lastAzimuthRad = this.view.azimuth_rad;
         this.bearingListener?.(this.view.azimuth_rad);
+      } else if (method === 'map.frame_route' || method === 'map.focus_poi') {
+        this.viewDirty = true;
       }
       this.wake();
       return parsed;
@@ -830,6 +864,15 @@ class KnzWebRuntime {
     this.map.gesture(cx, cy, panDx, panDy, zoomFactor, dAzimuthRad, dTiltRad);
     if (dAzimuthRad !== 0) {
       this.syncAzimuthFast();
+    }
+    if (zoomFactor !== 1) {
+      const span = this.map.cameraSpanM();
+      if (this.view && Number.isFinite(span)) {
+        this.view.span_m = span;
+      }
+      this.viewDirty = true;
+    } else if (dTiltRad !== 0) {
+      this.viewDirty = true;
     }
     this.wake();
   }

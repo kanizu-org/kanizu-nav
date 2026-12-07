@@ -317,8 +317,8 @@ enum StreamState {
     SkipValue { depth: usize, in_str: bool, esc: bool },
     /// Inside `"features": [ ... ]`, between elements.
     InArray,
-    /// Accumulating one feature object `{ ... }` (or skipping a non-object element) in `buf`.
-    InElement { depth: usize, in_str: bool, esc: bool, is_object: bool },
+    /// Accumulating one feature object `{ ... }` in `buf`.
+    InElement { depth: usize, in_str: bool, esc: bool },
     /// After the root object closed.
     Done,
 }
@@ -483,39 +483,27 @@ impl FeatureStreamScanner {
                     } else if b == b'{' {
                         self.buf.clear();
                         self.buf.push(b'{');
-                        self.state = StreamState::InElement { depth: 1, in_str: false, esc: false, is_object: true };
-                        i += 1;
-                    } else if b == b'[' {
-                        self.state = StreamState::InElement { depth: 1, in_str: false, esc: false, is_object: false };
-                        i += 1;
-                    } else if b == b'"' {
-                        self.state = StreamState::InElement { depth: 0, in_str: true, esc: false, is_object: false };
+                        self.state = StreamState::InElement { depth: 1, in_str: false, esc: false };
                         i += 1;
                     } else {
-                        self.state = StreamState::InElement { depth: 0, in_str: false, esc: false, is_object: false };
-                        i += 1;
+                        return Err(JsonError { at: pos, reason: "expected feature object" }.into());
                     }
                 }
-                StreamState::InElement { mut depth, mut in_str, mut esc, is_object } => {
+                StreamState::InElement { mut depth, mut in_str, mut esc } => {
                     let start_i = i;
                     let mut finished = false;
                     while i < chunk.len() {
                         let c = chunk[i];
+                        i += 1;
                         if in_str {
-                            i += 1;
                             if esc {
                                 esc = false;
                             } else if c == b'\\' {
                                 esc = true;
                             } else if c == b'"' {
                                 in_str = false;
-                                if depth == 0 {
-                                    finished = true;
-                                    break;
-                                }
                             }
-                        } else if depth > 0 {
-                            i += 1;
+                        } else {
                             match c {
                                 b'"' => in_str = true,
                                 b'{' | b'[' => {
@@ -533,28 +521,17 @@ impl FeatureStreamScanner {
                                 }
                                 _ => {}
                             }
-                        } else if c == b',' || c == b']' {
-                            finished = true;
-                            break;
-                        } else {
-                            i += 1;
                         }
                     }
-                    if is_object {
-                        self.buf.extend_from_slice(&chunk[start_i..i]);
-                    }
+                    self.buf.extend_from_slice(&chunk[start_i..i]);
                     if finished {
                         self.state = StreamState::InArray;
-                        if is_object {
-                            let mut c = Cursor { s: &self.buf, i: 0 };
-                            let parsed = feature(&mut c).map_err(E::from)?;
-                            each(parsed)?;
-                            self.buf.clear();
-                        } else {
-                            each(FeatureRef::default())?;
-                        }
+                        let mut c = Cursor { s: &self.buf, i: 0 };
+                        let parsed = feature(&mut c).map_err(E::from)?;
+                        each(parsed)?;
+                        self.buf.clear();
                     } else {
-                        self.state = StreamState::InElement { depth, in_str, esc, is_object };
+                        self.state = StreamState::InElement { depth, in_str, esc };
                     }
                 }
                 StreamState::Done => {
@@ -582,8 +559,7 @@ impl FeatureStreamScanner {
 fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
     let mut out = FeatureRef::default();
     if c.peek() != Some(b'{') {
-        c.skip()?;
-        return Ok(out);
+        return c.fail("expected feature object");
     }
     c.object(|c, key| match key {
         b"id" => {
@@ -828,5 +804,13 @@ mod tests {
         let mut bad = FeatureStreamScanner::new();
         let _ = bad.feed(br#"{"features":[{"id":"x""#, |_| -> Result<()> { Ok(()) });
         assert!(bad.finish().is_err());
+
+        // Non-object elements inside `features` return an error in both scanners.
+        for non_obj in [r#"{"features":[123]}"#, r#"{"features":["str"]}"#, r#"{"features":[null]}"#, r#"{"features":[[1]]}"#, r#"{"features":[garbage]}"#] {
+            assert!(scan(non_obj).is_err(), "slice scanner should reject {non_obj}");
+            let mut stream = FeatureStreamScanner::new();
+            let res = stream.feed(non_obj.as_bytes(), |_| -> Result<()> { Ok(()) });
+            assert!(res.is_err(), "stream scanner should reject {non_obj}");
+        }
     }
 }

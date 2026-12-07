@@ -567,6 +567,12 @@ impl KnzMap {
         self.map.borrow().camera_azimuth_rad()
     }
 
+    /// Current camera goal span in metres (zero JSON, zero allocation).
+    #[wasm_bindgen(js_name = cameraSpanM)]
+    pub fn camera_span_m(&self) -> f32 {
+        self.map.borrow().camera_span_m()
+    }
+
     /// Runs one cooperative slice of Stage 1 (remaining 2D plans) → Stage 2
     /// (priority-queued 3D floors) within `budget_ms` (e.g. `2.0..=4.0` ms),
     /// returning the updated `KNZ_LOAD_STAGE_*` byte (`0..=3`).

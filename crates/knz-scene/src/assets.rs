@@ -723,13 +723,19 @@ impl SceneAssets {
         }
         for (i, poi) in all_pois.iter().enumerate() {
             let Some(unit_id) = poi.unit_id.as_deref() else { continue };
+            let prev = self.poi_units[i];
             // Keep existing lower-floor link if already found on a lower storey.
-            if let Some((existing_floor, _)) = self.poi_units[i] {
+            if let Some((existing_floor, _)) = prev {
                 if existing_floor < floor {
                     continue;
                 }
             }
             if let Some(feature) = floor_asset.features.find(unit_id) {
+                if let Some((old_floor, old_feature)) = prev {
+                    if (old_floor, old_feature) != (floor, feature) && self.unit_pois.get(&(old_floor, old_feature)) == Some(&(i as PoiIdx)) {
+                        self.unit_pois.remove(&(old_floor, old_feature));
+                    }
+                }
                 self.poi_units[i] = Some((floor, feature));
                 if !poi.hidden {
                     let holder = self.unit_pois.entry((floor, feature)).or_insert(i as PoiIdx);
@@ -1405,5 +1411,32 @@ mod tests {
         for (id, unit) in asked.iter().zip(&linked) {
             assert_eq!(id.and_then(|id| assets.find_unit(id)), *unit, "{id:?}");
         }
+    }
+
+    #[test]
+    fn relink_floor_units_removes_stale_upper_floor_unit_poi_entry() {
+        let pkg = knz_core::LoadedPackage::from_vec(
+            crate::testkit::synthetic_station(&crate::testkit::StationOptions::v1_2()).build(),
+            &knz_core::OpenOptions::default(),
+        )
+        .expect("package");
+        let (poi_idx, unit_id) = pkg
+            .pois()
+            .all()
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| (!p.hidden).then(|| p.unit_id.as_deref().map(|u| (i as PoiIdx, u.to_owned()))).flatten())
+            .expect("visible POI with unit_id");
+        let mut assets = SceneAssets { floors: vec![floor(&[]), floor(&[&unit_id])], ..SceneAssets::default() };
+        assets.relink_floor_units(1, &pkg);
+        assert_eq!(assets.poi_units[poi_idx as usize], Some((1, 0)));
+        assert_eq!(assets.unit_pois.get(&(1, 0)), Some(&poi_idx));
+
+        // Now lower floor 0 arrives with the same unit_id: POI moves to floor 0 and stale (1, 0) is removed.
+        assets.floors[0] = floor(&[&unit_id]);
+        assets.relink_floor_units(0, &pkg);
+        assert_eq!(assets.poi_units[poi_idx as usize], Some((0, 0)));
+        assert_eq!(assets.unit_pois.get(&(0, 0)), Some(&poi_idx));
+        assert!(!assets.unit_pois.contains_key(&(1, 0)), "stale upper-floor unit_pois entry must be removed");
     }
 }

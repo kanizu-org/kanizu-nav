@@ -321,3 +321,123 @@ fn a_detach_or_a_drop_stops_a_mesh_build_for_good() {
     assert!(gate.wait_done(PROMPTLY), "the worker returns");
     assert_eq!(gate.batches(), 0);
 }
+
+fn drive_stepper_to_complete(map: &mut Map) {
+    let t = std::cell::Cell::new(0.0f64);
+    for _ in 0..64 {
+        let stage = map.step_load(16.0, || {
+            let next = t.get() + 1.0;
+            t.set(next);
+            next
+        });
+        if stage == LoadStage::Complete {
+            return;
+        }
+    }
+    panic!("stepper did not reach Complete; stuck at {:?}", map.load_stage());
+}
+
+#[test]
+fn reset_gpu_reattach_and_step_load_reuploads_every_floor_plan() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = Map::new(&package, None).expect("map");
+    map.set_viewport(Viewport::new(W, H)).expect("viewport");
+
+    // Initial Web stepper attach + Stage 1/2 completion.
+    map.gpu = Some(device);
+    map.build_renderer_with_stepper(RGBA).expect("first stepper build");
+    drive_stepper_to_complete(&mut map);
+    let expected_plan_mask = map.plan_meta_mask();
+    assert!(expected_plan_mask.count_ones() >= 2, "fixture must have multi-floor 2D plans: {expected_plan_mask:#b}");
+    let renderer = map.renderer.as_ref().expect("renderer");
+    assert_eq!(renderer.plans_gpu_mask(), expected_plan_mask, "initial stepper load uploads every floor plan");
+    assert!(renderer.has_plan_shell(), "initial stepper load uploads shell plan");
+
+    // Simulate WebGPU device loss / WebGL context recovery (`resetGpu` -> re-attach -> `stepLoad`).
+    // Metadata persists in SceneAssets while PlanStore buffers and GPU buffers are gone.
+    map.drop_gpu();
+    assert!(map.renderer.is_none() && map.gpu.is_none());
+    assert_eq!(map.plan_meta_mask(), expected_plan_mask, "plan metadata survives resetGpu");
+
+    map.gpu = gpu(&GpuOptions::default());
+    map.build_renderer_with_stepper(RGBA).expect("re-attach after resetGpu");
+    drive_stepper_to_complete(&mut map);
+    let recovered = map.renderer.as_ref().expect("recovered renderer");
+    assert_eq!(recovered.plans_gpu_mask(), expected_plan_mask, "after resetGpu + stepLoad, every floor with a plan must be re-uploaded to the GPU");
+    assert!(recovered.has_plan_shell(), "after resetGpu + stepLoad, shell plan must be re-uploaded");
+}
+
+#[test]
+fn wasm_stepper_suspended_attach_uploads_shell_and_plans_after_resume() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = Map::new(&package, None).expect("map");
+    map.set_viewport(Viewport::new(W, H)).expect("viewport");
+
+    // First attach while suspended: Stage 0 upload is skipped.
+    map.set_suspended(true);
+    map.gpu = Some(device);
+    map.build_renderer_with_stepper(RGBA).expect("suspended attach");
+    assert!(!map.renderer.as_ref().expect("renderer").has_plan_shell(), "no GPU shell upload while suspended");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), 0, "no GPU plan upload while suspended");
+    assert_eq!(map.step_load(16.0, || 0.0), LoadStage::Stage1Plans, "step_load is a no-op while suspended");
+
+    // Resume and drive stepper: shell and all floor plans upload cleanly.
+    map.set_suspended(false);
+    drive_stepper_to_complete(&mut map);
+    let expected_mask = map.plan_meta_mask();
+    assert!(map.renderer.as_ref().expect("renderer").has_plan_shell(), "shell plan uploaded after resume");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), expected_mask, "every floor plan uploaded after resume");
+
+    // Same check after resetGpu when PlanStore was already consumed.
+    map.drop_gpu();
+    map.set_suspended(true);
+    map.gpu = gpu(&GpuOptions::default());
+    map.build_renderer_with_stepper(RGBA).expect("suspended re-attach after resetGpu");
+    assert!(!map.renderer.as_ref().expect("renderer").has_plan_shell());
+    map.set_suspended(false);
+    drive_stepper_to_complete(&mut map);
+    assert!(map.renderer.as_ref().expect("renderer").has_plan_shell(), "shell rebuilt and uploaded after suspended recovery");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), expected_mask);
+}
+
+#[test]
+fn empty_floor_is_not_rescanned_on_repeated_set_floor() {
+    let base = package(&StationOptions::v1_2());
+    let base_map = Map::new(&base, None).expect("base map");
+    let active = base_map.scene.active_floor();
+    let empty_floor = (0..base_map.scene.assets().floors.len()).find(|&f| f != active).expect("non-active floor");
+    let empty_level_id = base_map.level_id(empty_floor).expect("level_id").to_owned();
+
+    let package_bytes = synthetic_station(&StationOptions::v1_2()).build_with(|name, bytes| {
+        if name.starts_with("imdf/") && name.ends_with(".geojson") && name != "imdf/level.geojson" {
+            if let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                if let Some(features) = doc.get_mut("features").and_then(serde_json::Value::as_array_mut) {
+                    features.retain(|f| f.pointer("/properties/level_id").and_then(serde_json::Value::as_str) != Some(empty_level_id.as_str()));
+                }
+                *bytes = serde_json::to_vec(&doc).expect("serialize");
+            }
+        }
+    });
+    let pkg = Package::from_vec(package_bytes, Verify::Index).expect("package");
+    let mut map = Map::new(&pkg, None).expect("map");
+    let empty_floor = map.floor_of_level_id(&empty_level_id).expect("empty floor");
+    let other_floor = active;
+    assert!(map.scene.assets().plans.floor(empty_floor).is_none());
+
+    // First switch to the empty floor scans it once.
+    map.call("map.set_floor", format!(r#"{{"floor":{empty_floor}}}"#).as_bytes()).expect("set empty floor");
+    let scans_after_first = map.plan_scans;
+    assert_eq!(scans_after_first, 1, "first visit to empty floor scans IMDF once");
+
+    // Switching away and back repeatedly must not trigger additional scans of the empty floor.
+    map.call("map.set_floor", format!(r#"{{"floor":{other_floor}}}"#).as_bytes()).expect("set other floor");
+    let scans_after_other = map.plan_scans;
+    map.call("map.set_floor", format!(r#"{{"floor":{empty_floor}}}"#).as_bytes()).expect("set empty floor again");
+    assert_eq!(map.plan_scans, scans_after_other, "revisiting empty floor must not re-scan IMDF");
+    map.call("map.set_floor", format!(r#"{{"floor":{empty_floor}}}"#).as_bytes()).expect("set empty floor third time");
+    assert_eq!(map.plan_scans, scans_after_other, "repeated set_floor on empty floor must not re-scan IMDF");
+}
