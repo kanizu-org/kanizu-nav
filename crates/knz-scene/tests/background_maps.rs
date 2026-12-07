@@ -9,7 +9,7 @@ use knz_core::LoadedPackage;
 use knz_scene::math::{Aabb, Frustum};
 use knz_scene::plan::{build_storey_plan, ink_table, FloorPlan, Ink, OutdoorSurfaceKind, CONTEXT_RECEDED_CLARITY, NO_UNIT};
 use knz_scene::scene::{GROUND_RECEDE_DARK, GROUND_RECEDE_LIGHT};
-use knz_scene::testkit::{synthetic_station, StationOptions, GROUND_TILES};
+use knz_scene::testkit::{nodes, plan_route, synthetic_station, StationOptions, GROUND_TILES};
 use knz_scene::{CutawayMode, FrameSnapshot, PlanPalette, Scene, SceneAssets, SceneOptions, Theme, ViewMode};
 
 const B1: usize = 0;
@@ -337,6 +337,54 @@ fn a_basement_on_its_own_is_never_covered_by_the_street() {
     assert!(drawn(F1, CutawayMode::SingleFloor));
     assert!(drawn(F2, CutawayMode::SingleFloor));
     assert!(drawn(F1, CutawayMode::Stack));
+}
+
+#[test]
+fn a_basement_route_to_the_street_never_buries_the_basement() {
+    // B1F -> 1F exit to the street: RouteStack shows 1F above the active B1F,
+    // and StackGhost keeps the storeys above as a translucent layer. In both
+    // the streetscape stays away while B1F is active.
+    let pkg = station(&with_ground());
+    let assets = assets(&pkg);
+    let route = plan_route(&pkg, nodes::PLATFORM_B1, nodes::ENTRANCE);
+    for cutaway in [CutawayMode::RouteStack, CutawayMode::StackGhost, CutawayMode::Stack, CutawayMode::SingleFloor] {
+        let mut scene = scene(&assets, ViewMode::Oblique3d, B1, cutaway);
+        scene.set_route(Some(route.clone()));
+        scene.settle();
+        if cutaway == CutawayMode::RouteStack {
+            assert!(scene.is_floor_shown(F1), "the route's 1F is on show");
+        }
+        assert!(ground_items(&assets, &scene.snapshot()).is_empty(), "{cutaway:?} with B1F active");
+        // Up at the street the same route draws the streetscape again.
+        scene.set_active_floor(F1);
+        scene.settle();
+        assert!(!ground_items(&assets, &scene.snapshot()).is_empty(), "{cutaway:?} with 1F active");
+    }
+}
+
+#[test]
+fn the_streetscape_fades_in_with_the_tilt_out_of_plan_view() {
+    let assets = assets(&station(&with_ground()));
+    let mut scene = scene(&assets, ViewMode::Plan2d, F1, CutawayMode::SingleFloor);
+    scene.set_mode(ViewMode::Oblique3d);
+    let mut seen_ghosted = false;
+    for _ in 0..240 {
+        scene.tick(1.0 / 60.0);
+        let frame = scene.snapshot();
+        let ground: Vec<_> = frame.ghost.iter().chain(&frame.opaque).filter(|d| assets.ground_meshes.contains(&d.mesh)).collect();
+        if ground.is_empty() {
+            continue;
+        }
+        // Mid-tilt it rides with the ghosted floors, never ahead of them as an opaque slab.
+        if frame.ghost.iter().any(|d| assets.ground_meshes.contains(&d.mesh)) {
+            seen_ghosted = true;
+            assert!(ground.iter().all(|d| d.opacity < 1.0));
+            assert!(frame.opaque.iter().all(|d| !assets.ground_meshes.contains(&d.mesh)));
+        }
+    }
+    assert!(seen_ghosted, "the streetscape faded in rather than popping in");
+    let settled = scene.snapshot();
+    assert!(settled.opaque.iter().any(|d| assets.ground_meshes.contains(&d.mesh)), "opaque once the tilt settles");
 }
 
 #[test]

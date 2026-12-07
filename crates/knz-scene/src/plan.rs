@@ -691,7 +691,7 @@ impl PlanFrame {
         }
         self.shell_y = y_of(active);
         self.draw_shell = draw_shell;
-        self.context_clarity = if assets.floors.get(active).is_some_and(|f| f.ordinal == 0) { 1.0 } else { CONTEXT_RECEDED_CLARITY };
+        self.context_clarity = if assets.street_floor() == Some(active) { 1.0 } else { CONTEXT_RECEDED_CLARITY };
         self.inks = ink_table(&theme.plan);
         recede_context_inks(&mut self.inks, theme.backdrop, self.context_clarity);
         self.outline_pt = theme.plan_outline_pt;

@@ -1213,21 +1213,22 @@ impl Scene {
     }
 
     /// Where and how the background streetscape draws: the street-level
-    /// storey's explode offset, and its recession. `None` while a storey
-    /// below street level is on show with every storey at or above it cut
-    /// away: the ground would hide the basement the traveller chose.
-    fn ground_look(&self) -> Option<(f32, f32)> {
+    /// storey's explode offset, the fade of the storeys at and above it, and
+    /// its recession. `None` while the active storey is below street level, in
+    /// every cutaway: the ground would bury the basement the traveller chose.
+    fn ground_look(&self) -> Option<(f32, f32, f32)> {
         let floors = &self.assets.floors;
-        let below_street = floors.get(self.active).is_some_and(|f| f.ordinal < 0);
-        if below_street && !(0..floors.len()).any(|i| floors[i].ordinal >= 0 && self.is_floor_shown(i)) {
+        let base = if self.theme.dark_remap > 0.5 { GROUND_RECEDE_DARK } else { GROUND_RECEDE_LIGHT };
+        let Some(street) = self.assets.street_floor() else { return Some((0.0, 1.0, base)) };
+        let ordinal = floors[street].ordinal;
+        // Below street level the streetscape would bury the active basement,
+        // whatever else the cutaway shows.
+        if floors.get(self.active).is_some_and(|f| f.ordinal < ordinal) {
             return None;
         }
-        let base = if self.theme.dark_remap > 0.5 { GROUND_RECEDE_DARK } else { GROUND_RECEDE_LIGHT };
-        let street = floors.iter().position(|f| f.ordinal == 0).or_else(|| floors.iter().position(|f| f.ordinal > 0));
-        Some(match street {
-            Some(i) => (self.floor_offset(i), base.max(self.recedes.get(i).map_or(0.0, |r| r.cur))),
-            None => (0.0, base),
-        })
+        // It fades in with the storeys at and above the street.
+        let fade = floors.iter().zip(&self.fades).filter(|(f, _)| f.ordinal >= ordinal).map(|(_, fade)| fade.cur).fold(0.0, f32::max);
+        Some((self.floor_offset(street), fade, base.max(self.recedes.get(street).map_or(0.0, |r| r.cur))))
     }
 
     fn floor_offset(&self, floor: usize) -> f32 {
@@ -1457,13 +1458,15 @@ impl Scene {
         }
         // The streetscape, at street level and receded, culled chunk by chunk.
         if !plan_only_view && mesh_alpha > HIDDEN {
-            if let Some((y_offset, recede)) = self.ground_look() {
+            if let Some((y_offset, fade, recede)) = self.ground_look() {
+                // Tilting out of 2D it fades in with the storeys, never popping in opaque.
+                let opacity = mesh_alpha * fade;
                 let explode = Mat4::explode_y(1.0, y_offset);
                 let lift = vec3(0.0, y_offset, 0.0);
                 for mesh in assets.ground_meshes.clone() {
                     let chunk = &assets.meshes[mesh as usize];
                     let bounds = Aabb { min: chunk.bounds.min + lift, max: chunk.bounds.max + lift };
-                    emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), &|_| (1.0, recede));
+                    emit(mesh, chunk, explode, bounds, NO_HIGHLIGHT, (true, NO_SLAB), &|_| (opacity, recede));
                 }
             }
         }

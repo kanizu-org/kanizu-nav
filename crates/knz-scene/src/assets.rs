@@ -1393,6 +1393,12 @@ impl SceneAssets {
         MeshStats::of(&self.meshes)
     }
 
+    /// The street-level storey: ordinal `0`, else the lowest above ground (an
+    /// elevated-only station). The background maps sit at its level.
+    pub fn street_floor(&self) -> Option<usize> {
+        street_floor(self.floors.iter().map(|f| f.ordinal))
+    }
+
     /// Index of the storey whose slab is at world `y`.
     pub fn floor_at(&self, y: f32) -> Option<usize> {
         self.floors.iter().position(|f| (f.y - y).abs() <= LEVEL_EPS)
@@ -1414,11 +1420,27 @@ impl SceneAssets {
     }
 }
 
+/// Index of the street-level ordinal among `ordinals`: `0`, else the lowest
+/// above ground. Basement-only stations have none.
+pub fn street_floor(ordinals: impl Iterator<Item = i32> + Clone) -> Option<usize> {
+    let lowest_above = ordinals.clone().enumerate().filter(|&(_, o)| o > 0).min_by_key(|&(_, o)| o).map(|(i, _)| i);
+    ordinals.clone().position(|o| o == 0).or(lowest_above)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn the_street_is_ordinal_zero_else_the_lowest_storey_above_ground() {
+        let street = |ordinals: &[i32]| street_floor(ordinals.iter().copied());
+        assert_eq!(street(&[-1, 0, 1, 2]), Some(1));
+        assert_eq!(street(&[3, 2, 1]), Some(2), "elevated only");
+        assert_eq!(street(&[-2, -1]), None, "underground only");
+        assert_eq!(street(&[]), None);
+    }
 
     fn floor(ids: &[&str]) -> FloorAsset {
         FloorAsset {
