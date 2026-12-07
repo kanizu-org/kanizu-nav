@@ -1,18 +1,24 @@
-//! Bilingual POI search.
+//! Five-language station POI search (`ja`, `en`, `zh-Hant`, `zh-Hans`, `ko`).
 //!
 //! Every searchable string is normalised once at load and laid end to end in
-//! an arena. A query is then a single substring scan over that arena — a few
-//! hundred kilobytes for a mega-hub — rather than one string search per
-//! field, which keeps a keystroke well under the 2 ms budget.
+//! compact arenas (plain + Han-folded, primary Hepburn romaji, degeminated
+//! kana romaji skeleton, Hangul Jamo, and Hangul Choseong) plus a deduplicated
+//! token dictionary for O(L) char-level OSA / Damerau-Levenshtein ED1 typo
+//! recovery and a sorted designator table (`#plat:<n>`, `#exit:<code>`).
 //!
-//! Scoring follows the web prototype: exact 100, prefix 80, substring 60,
-//! typo-tolerant subsequence 25, scaled by a per-field weight, plus a small
-//! priority bonus; results are ranked by relevance tier, then distance.
+//! Scoring: exact 100, prefix 80, substring 60, OSA-1 typo 30, scaled by a
+//! per-field weight, plus soft floor/zone facet boosts and a small priority
+//! bonus; results rank by relevance tier, fare-zone class, then distance (or
+//! `ja-Hira` natural-numeric order when no position is known).
 
 pub mod category;
+pub mod han_fold;
 pub mod normalize;
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::package::l10n::Lang;
 use crate::package::levels::{LevelIdx, Levels};
@@ -21,22 +27,29 @@ use crate::routing::graph::{ZoneIdx, UNPAID_ZONE};
 use crate::routing::spatial::LevelScope;
 use crate::routing::walk::{PoiWalk, WalkTier};
 use category::{PoiCategory, QuickChip, ACCESSIBLE_RESTROOM_SYNONYMS, WHEELCHAIR_SYNONYMS};
-use normalize::{has_kana, kana_to_romaji, normalize, romaji_fold};
+use normalize::{hangul_to_choseong, hangul_to_jamo, has_kana, is_choseong_query, kana_to_romaji, normalize, romaji_fold, romaji_skeleton, tokenize};
 
 const SCORE_EXACT: f32 = 100.0;
 const SCORE_PREFIX: f32 = 80.0;
 const SCORE_SUBSTRING: f32 = 60.0;
-const SCORE_FUZZY: f32 = 25.0;
+const SCORE_TYPO: f32 = 30.0;
 
 const WEIGHT_NAME: f32 = 1.0;
 const WEIGHT_ROMAJI: f32 = 0.9;
+const WEIGHT_SKELETON: f32 = 0.72;
+const WEIGHT_JAMO: f32 = 0.85;
+const WEIGHT_CHOSEONG: f32 = 0.75;
 const WEIGHT_KEYWORD: f32 = 0.85;
 const WEIGHT_CATEGORY: f32 = 0.7;
 
-/// Shortest query the typo-tolerant pass accepts, and how many stray
-/// characters it forgives.
-const FUZZY_MIN_LEN: usize = 4;
-const FUZZY_SLACK: usize = 2;
+/// Soft facet boost (> `TIER_WIDTH`, so matching floor/zone rises cleanly
+/// without hiding non-matching POIs such as `"Exit B1"` on 1F).
+const FACET_BOOST: f32 = 20.0;
+
+/// Shortest ASCII / non-ASCII query length eligible for OSA-1 typo matching.
+const OSA_MIN_ASCII_LEN: usize = 4;
+const OSA_MIN_CJK_LEN: usize = 3;
+const OSA_MAX_TOKEN_LEN: usize = 24;
 
 const PRIORITY_BONUS: f32 = 0.4;
 const TIER_WIDTH: f32 = 12.0;
@@ -90,42 +103,247 @@ impl Arena {
             }
         }
     }
+}
 
-    /// Typo-tolerant pass for POIs nothing else matched.
-    fn scan_fuzzy(&self, needle: &[u8], scale: f32, best: &mut [f32]) {
-        for field in 0..self.field_start.len() {
-            let poi = self.field_poi[field] as usize;
-            if best[poi] > 0.0 {
+/// One deduplicated token in the OSA-1 vocabulary dictionary.
+#[derive(Debug, Clone)]
+struct VocabEntry {
+    token: Box<str>,
+    char_len: u8,
+    first_byte: u8,
+    last_byte: u8,
+    ascii: bool,
+    /// Range into [`VocabIndex::postings`].
+    posting_start: u32,
+    posting_len: u32,
+    /// Optional category link when this token came from a category synonym.
+    category: Option<PoiCategory>,
+    accessible_only: bool,
+}
+
+/// Deduplicated vocabulary sorted by `(char_len, token)` for `< 80 µs` OSA-1
+/// typo queries across all five scripts.
+#[derive(Debug, Clone, Default)]
+struct VocabIndex {
+    entries: Vec<VocabEntry>,
+    postings: Vec<(PoiIdx, f32)>,
+    /// Start index in `entries` for each `char_len` in `0..=OSA_MAX_TOKEN_LEN + 1`.
+    len_starts: [u32; OSA_MAX_TOKEN_LEN + 2],
+}
+
+impl VocabIndex {
+    fn build(mut raw_poi: Vec<(String, PoiIdx, f32)>, raw_cat: Vec<(String, Option<PoiCategory>, bool)>) -> Self {
+        // Combine into unified sorted list of tokens.
+        enum Src {
+            Poi(PoiIdx, f32),
+            Cat(Option<PoiCategory>, bool),
+        }
+        let mut items: Vec<(u8, String, Src)> = Vec::with_capacity(raw_poi.len() + raw_cat.len());
+        for (tok, poi, weight) in raw_poi.drain(..) {
+            let clen = tok.chars().count();
+            if (2..=OSA_MAX_TOKEN_LEN).contains(&clen) {
+                items.push((clen as u8, tok, Src::Poi(poi, weight)));
+            }
+        }
+        for (tok, cat, acc) in raw_cat {
+            let clen = tok.chars().count();
+            if (2..=OSA_MAX_TOKEN_LEN).contains(&clen) {
+                items.push((clen as u8, tok, Src::Cat(cat, acc)));
+            }
+        }
+        let src_key = |src: &Src| match *src {
+            Src::Poi(poi, _) => (0u8, poi),
+            Src::Cat(_, _) => (1u8, 0),
+        };
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| src_key(&a.2).cmp(&src_key(&b.2))));
+
+        let mut entries: Vec<VocabEntry> = Vec::new();
+        let mut postings: Vec<(PoiIdx, f32)> = Vec::new();
+        let mut i = 0;
+        while i < items.len() {
+            let clen = items[i].0;
+            let token = items[i].1.clone();
+            let posting_start = postings.len() as u32;
+            let mut cat_link: Option<(Option<PoiCategory>, bool)> = None;
+            while i < items.len() && items[i].0 == clen && items[i].1 == token {
+                match items[i].2 {
+                    Src::Poi(poi, weight) => {
+                        if let Some(last) = postings[posting_start as usize..].last_mut().filter(|p| p.0 == poi) {
+                            if weight > last.1 {
+                                last.1 = weight;
+                            }
+                        } else {
+                            postings.push((poi, weight));
+                        }
+                    }
+                    Src::Cat(cat, acc) => {
+                        let replace = match cat_link {
+                            None => true,
+                            Some((prev_cat, prev_acc)) => (prev_acc && !acc) || (prev_cat.is_none() && cat.is_some() && !acc),
+                        };
+                        if replace {
+                            cat_link = Some((cat, acc));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let posting_len = postings.len() as u32 - posting_start;
+            let (category, accessible_only) = cat_link.unwrap_or((None, false));
+            let bytes = token.as_bytes();
+            let first_byte = bytes[0];
+            let last_byte = bytes[bytes.len() - 1];
+            let ascii = token.is_ascii();
+            entries.push(VocabEntry {
+                token: token.into_boxed_str(),
+                char_len: clen,
+                first_byte,
+                last_byte,
+                ascii,
+                posting_start,
+                posting_len,
+                category,
+                accessible_only,
+            });
+        }
+
+        let mut len_starts = [entries.len() as u32; OSA_MAX_TOKEN_LEN + 2];
+        let mut cur_len = 0usize;
+        for (idx, e) in entries.iter().enumerate() {
+            let l = usize::from(e.char_len).min(OSA_MAX_TOKEN_LEN);
+            while cur_len <= l {
+                len_starts[cur_len] = idx as u32;
+                cur_len += 1;
+            }
+        }
+        Self { entries, postings, len_starts }
+    }
+
+    /// Scans deduplicated tokens with `|tok_len - q_len| <= 1` using exact
+    /// O(L) char-level OSA / Damerau-Levenshtein ED <= 1.
+    fn scan_osa1(&self, query: &str, pois: &PoiTable, best: &mut [f32]) {
+        let q_ascii = query.is_ascii();
+        let q_bytes = query.as_bytes();
+        let q_len = if q_ascii { q_bytes.len() } else { query.chars().count() };
+        let min_len = if q_ascii { OSA_MIN_ASCII_LEN } else { OSA_MIN_CJK_LEN };
+        if q_len < min_len || q_len > OSA_MAX_TOKEN_LEN {
+            return;
+        }
+        let q_first = q_bytes[0];
+        let q_last = q_bytes[q_bytes.len() - 1];
+        let q_chars: Vec<char> = if q_ascii { Vec::new() } else { query.chars().collect() };
+
+        let lo = q_len.saturating_sub(1);
+        let hi = (q_len + 1).min(OSA_MAX_TOKEN_LEN);
+        let start = self.len_starts[lo] as usize;
+        let end = self.len_starts[hi + 1] as usize;
+
+        let mut by_cat = [false; PoiCategory::ALL.len()];
+        let mut acc_by_cat = [false; PoiCategory::ALL.len()];
+        let mut acc_any = false;
+        let mut buf: Vec<char> = Vec::new();
+
+        for entry in &self.entries[start..end] {
+            // Exact necessary condition for OSA ED <= 1 on length >= 3:
+            // at least one endpoint byte must match. Rejects >95% in 2 cycles.
+            if entry.first_byte != q_first && entry.last_byte != q_last {
                 continue;
             }
-            if subsequence(needle, self.field_bytes(field)) {
-                best[poi] = SCORE_FUZZY * self.field_weight[field] * scale;
+            let matched = if q_ascii && entry.ascii {
+                osa_ed_le_1_bytes(q_bytes, entry.token.as_bytes())
+            } else if q_ascii != entry.ascii {
+                continue;
+            } else {
+                buf.clear();
+                buf.extend(entry.token.chars());
+                osa_ed_le_1(&q_chars, &buf)
+            };
+            if !matched {
+                continue;
+            }
+            let p_start = entry.posting_start as usize;
+            let p_end = p_start + entry.posting_len as usize;
+            for &(poi, weight) in &self.postings[p_start..p_end] {
+                let score = SCORE_TYPO * weight;
+                let slot = &mut best[poi as usize];
+                if score > *slot {
+                    *slot = score;
+                }
+            }
+            if let Some(cat) = entry.category {
+                if entry.accessible_only {
+                    acc_by_cat[cat as usize] = true;
+                } else {
+                    by_cat[cat as usize] = true;
+                }
+            } else if entry.accessible_only {
+                acc_any = true;
+            }
+        }
+
+        let cat_score = SCORE_TYPO * WEIGHT_CATEGORY;
+        if by_cat.iter().any(|&v| v) || acc_by_cat.iter().any(|&v| v) || acc_any {
+            for (slot, poi) in best.iter_mut().zip(pois.all()) {
+                let c = poi.category as usize;
+                let hit = by_cat[c] || (poi.accessible && (acc_by_cat[c] || acc_any));
+                if hit && cat_score > *slot {
+                    *slot = cat_score;
+                }
             }
         }
     }
 }
 
-/// The bytes of `needle` appear in order inside a window of `needle.len() +
-/// FUZZY_SLACK` bytes of `text`: forgives a dropped or extra letter without
-/// matching half the station.
-fn subsequence(needle: &[u8], text: &[u8]) -> bool {
-    let first = needle[0];
-    let mut from = 0;
-    while let Some(offset) = text[from..].iter().position(|&b| b == first) {
-        let start = from + offset;
-        let end = text.len().min(start + needle.len() + FUZZY_SLACK);
-        let mut matched = 0;
-        for &b in &text[start..end] {
-            if b == needle[matched] {
-                matched += 1;
-                if matched == needle.len() {
-                    return true;
-                }
-            }
-        }
-        from = start + 1;
+/// Fast ASCII byte-slice OSA ED <= 1 (zero UTF-8 decoding, zero allocations).
+#[inline]
+fn osa_ed_le_1_bytes(a: &[u8], b: &[u8]) -> bool {
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
     }
-    false
+    let min_l = la.min(lb);
+    let mut p = 0;
+    while p < min_l && a[p] == b[p] {
+        p += 1;
+    }
+    if p == la && p == lb {
+        return true;
+    }
+    if la == lb {
+        a[p + 1..] == b[p + 1..] || (p + 1 < la && a[p] == b[p + 1] && a[p + 1] == b[p] && a[p + 2..] == b[p + 2..])
+    } else if la > lb {
+        a[p + 1..] == b[p..]
+    } else {
+        a[p..] == b[p + 1..]
+    }
+}
+
+/// Exact O(L) Optimal String Alignment (Damerau-Levenshtein) distance <= 1 on
+/// Unicode scalar values: handles 1 substitution, 1 insertion, 1 deletion, or
+/// 1 adjacent transposition with zero allocations.
+pub(crate) fn osa_ed_le_1(a: &[char], b: &[char]) -> bool {
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    let min_l = la.min(lb);
+    let mut p = 0;
+    while p < min_l && a[p] == b[p] {
+        p += 1;
+    }
+    if p == la && p == lb {
+        return true;
+    }
+    if la == lb {
+        // 1 substitution at `p`, OR 1 adjacent transposition at `(p, p + 1)`.
+        a[p + 1..] == b[p + 1..] || (p + 1 < la && a[p] == b[p + 1] && a[p + 1] == b[p] && a[p + 2..] == b[p + 2..])
+    } else if la > lb {
+        // 1 deletion from `a` at `p`.
+        a[p + 1..] == b[p..]
+    } else {
+        // 1 insertion into `a` at `p`.
+        a[p..] == b[p + 1..]
+    }
 }
 
 /// One searchable term attached to a whole category.
@@ -136,12 +354,23 @@ struct CategoryTerm {
     accessible_only: bool,
     plain: String,
     romaji: Option<String>,
+    romaji_skeleton: Option<String>,
+    jamo: Option<String>,
+    choseong: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchIndex {
     plain: Arena,
     romaji: Arena,
+    romaji_skeleton: Arena,
+    jamo: Arena,
+    choseong: Arena,
+    vocab: VocabIndex,
+    /// Sorted `(designator_key, poi_idx)` pairs (`#plat:3`, `#exit:a1`, …).
+    designators: Vec<(Box<str>, PoiIdx)>,
+    /// Pre-folded `ja-Hira` / hiragana sort key per POI (zero-alloc no-position sort).
+    ja_sort_keys: Vec<Box<str>>,
     category_terms: Vec<CategoryTerm>,
 }
 
@@ -167,7 +396,7 @@ pub enum PaidFilter {
 #[derive(Debug, Clone)]
 pub struct SearchQuery<'a> {
     pub text: &'a str,
-    /// Language of the names shown to the user; selects `match_range_utf16`.
+    /// Language of the names shown to the user; selects `match_range_utf16` and no-position sort.
     pub lang: Lang,
     pub level: Option<LevelIdx>,
     pub level_scope: LevelScope,
@@ -289,22 +518,369 @@ fn literal_range(name: &str, query: &str) -> Option<(u32, u32)> {
     Some((start, start + utf16_len(&needle)))
 }
 
+// ---- Designator extraction (`#plat:<n>`, `#exit:<code>`) -------------------
+
+fn is_platform_text(norm: &str) -> bool {
+    norm.contains("番线")
+        || norm.contains("ほむ")
+        || norm.contains("のりば")
+        || norm.contains("platform")
+        || norm.contains("track")
+        || norm.contains("月台")
+        || norm.contains("站台")
+        || norm.contains("승강장")
+        || norm.contains("플랫폼")
+}
+
+fn is_exit_text(norm: &str) -> bool {
+    norm.contains("出口") || norm.contains("出入口") || norm.ends_with('口') || norm.contains("exit") || norm.contains("출구")
+}
+
+/// Extracts digit runs from `text` preserving boundaries (`"3・4番線"` → `["3", "4"]`).
+fn extract_digit_runs(raw: &str, out: &mut Vec<String>) {
+    let mut cur = String::new();
+    for c in raw.nfkc() {
+        if c.is_ascii_digit() {
+            cur.push(c);
+        } else if !cur.is_empty() {
+            let trimmed = cur.trim_start_matches('0');
+            out.push(if trimmed.is_empty() { "0".to_owned() } else { trimmed.to_owned() });
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        let trimmed = cur.trim_start_matches('0');
+        out.push(if trimmed.is_empty() { "0".to_owned() } else { trimmed.to_owned() });
+    }
+}
+
+/// Extracts short alphanumeric exit codes (like `a1`, `b2`, `c12`, `east2`)
+/// from an exit name or signage code.
+fn extract_exit_codes(raw: &str, out: &mut Vec<String>) {
+    let mut toks = tokenize(raw);
+    for tok in toks.drain(..) {
+        // Strip trailing "出口" / "出入口" / "口" / "출구" attached to a short code (`a1出口` → `a1`).
+        let stripped = tok
+            .strip_suffix("出入口")
+            .or_else(|| tok.strip_suffix("出口"))
+            .or_else(|| tok.strip_suffix('口'))
+            .or_else(|| tok.strip_suffix("출구"))
+            .unwrap_or(&tok);
+        if stripped.is_empty() || matches!(stripped, "exit" | "entrance" | "gate") {
+            continue;
+        }
+        // Short alphanumeric code (`a1`, `b12`, `e2`, `1`, `3a`) or cardinal (`east`, `west`, `north`, `south`).
+        let is_short_code =
+            stripped.len() <= 5 && stripped.is_ascii() && stripped.chars().all(|c| c.is_ascii_alphanumeric()) && stripped.chars().any(|c| c.is_ascii_digit());
+        if is_short_code {
+            out.push(stripped.to_owned());
+        }
+    }
+}
+
+fn push_poi_designators(poi: &Poi, idx: PoiIdx, out: &mut Vec<(Box<str>, PoiIdx)>) {
+    let mut nums = Vec::new();
+    let mut exits = Vec::new();
+    let mut consider = |raw: &str| {
+        let norm = normalize(raw);
+        if poi.category == PoiCategory::Platform || is_platform_text(&norm) {
+            extract_digit_runs(raw, &mut nums);
+        }
+        if poi.category == PoiCategory::Exit || is_exit_text(&norm) {
+            extract_exit_codes(raw, &mut exits);
+        }
+    };
+    for text in poi.name.texts() {
+        consider(text);
+    }
+    if let Some(short) = &poi.short_name {
+        for text in short.texts() {
+            consider(text);
+        }
+    }
+    if let Some(code) = &poi.signage_code {
+        let norm_code = normalize(code);
+        if !norm_code.is_empty() {
+            if poi.category == PoiCategory::Exit {
+                exits.push(norm_code);
+            } else if poi.category == PoiCategory::Platform {
+                extract_digit_runs(code, &mut nums);
+            }
+        }
+    }
+    for n in nums {
+        out.push((format!("#plat:{n}").into_boxed_str(), idx));
+    }
+    for c in exits {
+        out.push((format!("#exit:{c}").into_boxed_str(), idx));
+    }
+}
+
+/// Parses a query's explicit (`#plat:3`, `#exit:a1`) or implicit (`3番線`,
+/// `platform 3`, `A1出口`, `exit a1`) designator keys.
+fn query_designators(raw: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    // Explicit `#plat:<n>` / `#exit:<code>` tokens.
+    for word in raw.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("#plat:") {
+            let clean: String = rest.nfkc().filter(char::is_ascii_digit).collect();
+            if !clean.is_empty() {
+                let trimmed = clean.trim_start_matches('0');
+                keys.push(format!("#plat:{}", if trimmed.is_empty() { "0" } else { trimmed }));
+            }
+        } else if let Some(rest) = lower.strip_prefix("#exit:") {
+            let clean = normalize(rest);
+            if !clean.is_empty() {
+                keys.push(format!("#exit:{clean}"));
+            }
+        }
+    }
+    if !keys.is_empty() {
+        return keys;
+    }
+    // Implicit platform/exit designators in natural queries (`"3番線"`, `"platform 3"`, `"exit a1"`).
+    let norm = normalize(raw);
+    if is_platform_text(&norm) {
+        let mut nums = Vec::new();
+        extract_digit_runs(raw, &mut nums);
+        for n in nums {
+            keys.push(format!("#plat:{n}"));
+        }
+    }
+    if is_exit_text(&norm) {
+        let mut exits = Vec::new();
+        extract_exit_codes(raw, &mut exits);
+        for c in exits {
+            keys.push(format!("#exit:{c}"));
+        }
+    }
+    keys
+}
+
+// ---- Multi-token soft floor & zone facets ----------------------------------
+
+#[derive(Debug, Default)]
+struct ParsedFacets {
+    floor: Option<LevelIdx>,
+    paid: Option<PaidFilter>,
+    accessible: bool,
+    content_tokens: Vec<String>,
+}
+
+/// Canonicalises a floor label (`"B1F"`, `"b1"`, `"地下1階"`, `"지하1층"`,
+/// `"1F"`, `"1階"`, `"1층"`, `"1层"`, `"M2F"`, `"m2"`) so floor facets match
+/// package `Level::short_name` across all five languages.
+fn floor_key(raw: &str) -> Option<String> {
+    let norm = normalize(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    // Explicit basement prefixes: 地下1階 / 地下1层 / 지하1층 / b1 / b1f
+    let basement_body = norm.strip_prefix("地下").or_else(|| norm.strip_prefix("지하")).or_else(|| norm.strip_prefix('b'));
+    if let Some(rest) = basement_body {
+        let digits = rest
+            .strip_suffix('f')
+            .or_else(|| rest.strip_suffix('阶'))
+            .or_else(|| rest.strip_suffix('层'))
+            .or_else(|| rest.strip_suffix('층'))
+            .or_else(|| rest.strip_suffix('楼'))
+            .unwrap_or(rest);
+        if !digits.is_empty() && digits.len() <= 2 && digits.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("b{digits}"));
+        }
+    }
+    // Mezzanine: m2 / m2f / mb1 / mb1f
+    if let Some(rest) = norm.strip_prefix('m') {
+        let body = rest.strip_suffix('f').unwrap_or(rest);
+        let (sub, digits) = match body.strip_prefix('b') {
+            Some(d) => ("mb", d),
+            None => ("m", body),
+        };
+        if !digits.is_empty() && digits.len() <= 2 && digits.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("{sub}{digits}"));
+        }
+    }
+    // Above-ground: 1f / 2f / 1階 / 2층 / 2层 / 2楼 (must carry a floor suffix so plain `"2"` stays a platform number!)
+    let above = norm
+        .strip_suffix('f')
+        .or_else(|| norm.strip_suffix('阶'))
+        .or_else(|| norm.strip_suffix('层'))
+        .or_else(|| norm.strip_suffix('층'))
+        .or_else(|| norm.strip_suffix('楼'));
+    if let Some(digits) = above {
+        if !digits.is_empty() && digits.len() <= 2 && digits.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("{digits}f"));
+        }
+    }
+    None
+}
+
+fn match_level_facet(token: &str, levels: &Levels) -> Option<LevelIdx> {
+    let key = floor_key(token)?;
+    for (idx, level) in levels.all().iter().enumerate() {
+        if floor_key(&level.short_name).as_deref() == Some(key.as_str()) {
+            return Some(idx as LevelIdx);
+        }
+    }
+    None
+}
+
+fn parse_multi_token_facets(raw: &str, levels: &Levels) -> Option<ParsedFacets> {
+    let raw_words: Vec<&str> = raw.split_whitespace().collect();
+    if raw_words.len() < 2 {
+        return None;
+    }
+    let mut facets = ParsedFacets::default();
+    for word in raw_words {
+        if word.starts_with('#') {
+            continue;
+        }
+        let norm = normalize(word);
+        if norm.is_empty() {
+            continue;
+        }
+        if facets.floor.is_none() {
+            if let Some(lvl) = match_level_facet(&norm, levels) {
+                facets.floor = Some(lvl);
+                continue;
+            }
+        }
+        match norm.as_str() {
+            "inside" | "paid" | "改札内" | "闸内" | "개찰구안" => {
+                facets.paid = Some(PaidFilter::Paid);
+                continue;
+            }
+            "outside" | "free" | "unpaid" | "改札外" | "闸外" | "개찰구밖" => {
+                facets.paid = Some(PaidFilter::Free);
+                continue;
+            }
+            "wheelchair" | "accessible" | "barrierfree" | "車いす" | "车椅子" | "轮椅" | "无障碍" | "휠체어" | "무장애" => {
+                facets.accessible = true;
+                continue;
+            }
+            _ => {}
+        }
+        facets.content_tokens.push(word.to_owned());
+    }
+    Some(facets)
+}
+
+// ---- `ja-Hira` natural-numeric no-position sort ----------------------------
+
+/// Folds a single sort-key character: katakana → hiragana, ASCII/fullwidth
+/// digits → ASCII digits, ASCII letters → lowercase. Zero heap allocations.
+#[inline]
+fn fold_sort_char(c: char) -> char {
+    match c {
+        'A'..='Z' => c.to_ascii_lowercase(),
+        'ァ'..='ヶ' | 'ヽ' | 'ヾ' => char::from_u32(c as u32 - 0x60).unwrap_or(c),
+        '０'..='９' => char::from_u32('0' as u32 + (c as u32 - '０' as u32)).unwrap_or(c),
+        'Ａ'..='Ｚ' => char::from_u32('a' as u32 + (c as u32 - 'Ａ' as u32)).unwrap_or(c),
+        'ａ'..='ｚ' => char::from_u32('a' as u32 + (c as u32 - 'ａ' as u32)).unwrap_or(c),
+        other => other,
+    }
+}
+
+/// Zero-allocation natural-numeric comparator: numeric runs compare by integer
+/// value (`2番線` before `10番線`), katakana folds to hiragana so Gojūon order agrees.
+pub(crate) fn cmp_natural(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().map(fold_sort_char).peekable();
+    let mut bi = b.chars().map(fold_sort_char).peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ca), Some(cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let (mut va, mut la) = (0u64, 0usize);
+                while let Some(&d) = ai.peek().filter(|c| c.is_ascii_digit()) {
+                    va = va.saturating_mul(10).saturating_add(u64::from(d as u8 - b'0'));
+                    la += 1;
+                    ai.next();
+                }
+                let (mut vb, mut lb) = (0u64, 0usize);
+                while let Some(&d) = bi.peek().filter(|c| c.is_ascii_digit()) {
+                    vb = vb.saturating_mul(10).saturating_add(u64::from(d as u8 - b'0'));
+                    lb += 1;
+                    bi.next();
+                }
+                match va.cmp(&vb).then_with(|| la.cmp(&lb)) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            (Some(ca), Some(cb)) => {
+                ai.next();
+                bi.next();
+                match ca.cmp(&cb) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+        }
+    }
+}
+
+fn prefold_sort_key(text: &str) -> Box<str> {
+    let folded: String = text.nfkc().flat_map(char::to_lowercase).map(fold_sort_char).collect();
+    folded.into_boxed_str()
+}
+
+// ---- SearchIndex -----------------------------------------------------------
+
 impl SearchIndex {
     pub(crate) fn build(pois: &PoiTable) -> Self {
         let mut index = Self::default();
+        let mut raw_vocab_poi: Vec<(String, PoiIdx, f32)> = Vec::new();
+        let mut raw_vocab_cat: Vec<(String, Option<PoiCategory>, bool)> = Vec::new();
+        let mut designators: Vec<(Box<str>, PoiIdx)> = Vec::new();
+        index.ja_sort_keys = Vec::with_capacity(pois.len());
+
         for (i, poi) in pois.all().iter().enumerate() {
+            index.ja_sort_keys.push(prefold_sort_key(poi.name.reading().unwrap_or_else(|| poi.name.ja())));
             let i = i as PoiIdx;
             let mut add = |weight: f32, raw: &str| {
                 let plain = normalize(raw);
-                // The romaji arena holds romanised kana and Latin text in one
-                // folded spelling, so kana queries reach Latin names and
-                // loosely spelled Latin queries reach kana names.
+                if plain.is_empty() {
+                    return;
+                }
+                // Dual romaji streams:
+                // - Primary `romaji` preserves consonant gemination (`kitte` != `kite`, `"access"` stays `"access"`).
+                // - Secondary `romaji_skeleton` degeminates kana-derived romaji (`koinrokka` -> `koinroka`).
                 if let Some(romaji) = kana_to_romaji(&plain) {
-                    index.romaji.push(i, weight * WEIGHT_ROMAJI, &romaji_fold(&romaji));
+                    let folded = romaji_fold(&romaji);
+                    let skel = romaji_skeleton(&folded);
+                    index.romaji.push(i, weight * WEIGHT_ROMAJI, &folded);
+                    raw_vocab_poi.push((folded.clone(), i, weight * WEIGHT_ROMAJI));
+                    if skel != folded {
+                        index.romaji_skeleton.push(i, weight * WEIGHT_SKELETON, &skel);
+                        raw_vocab_poi.push((skel, i, weight * WEIGHT_SKELETON));
+                    }
                 } else if plain.is_ascii() {
-                    index.romaji.push(i, weight * WEIGHT_ROMAJI, &romaji_fold(&plain));
+                    let folded = romaji_fold(&plain);
+                    index.romaji.push(i, weight * WEIGHT_ROMAJI, &folded);
+                }
+                // Korean Hangul Jamo (full compound vowel/coda) + Choseong streams.
+                if let Some(jamo) = hangul_to_jamo(&plain) {
+                    index.jamo.push(i, weight * WEIGHT_JAMO, &jamo);
+                }
+                if let Some(cho) = hangul_to_choseong(&plain) {
+                    index.choseong.push(i, weight * WEIGHT_CHOSEONG, &cho);
                 }
                 index.plain.push(i, weight, &plain);
+                raw_vocab_poi.push((plain, i, weight));
+                for tok in tokenize(raw) {
+                    if let Some(r) = kana_to_romaji(&tok) {
+                        let f = romaji_fold(&r);
+                        let s = romaji_skeleton(&f);
+                        if s != f {
+                            raw_vocab_poi.push((s, i, weight * WEIGHT_SKELETON));
+                        }
+                        raw_vocab_poi.push((f, i, weight * WEIGHT_ROMAJI));
+                    }
+                    raw_vocab_poi.push((tok, i, weight));
+                }
             };
             // Every language the package names the POI in, and its reading.
             for text in poi.name.texts() {
@@ -326,12 +902,34 @@ impl SearchIndex {
             for keyword in &poi.keywords {
                 add(WEIGHT_KEYWORD, keyword);
             }
+            push_poi_designators(poi, i, &mut designators);
         }
 
         let mut term = |category: Option<PoiCategory>, accessible_only: bool, raw: &str| {
             let plain = normalize(raw);
-            let romaji = kana_to_romaji(&plain).map(|r| romaji_fold(&r));
-            index.category_terms.push(CategoryTerm { category, accessible_only, plain, romaji });
+            let romaji = if let Some(r) = kana_to_romaji(&plain) {
+                Some(romaji_fold(&r))
+            } else if plain.is_ascii() {
+                Some(romaji_fold(&plain))
+            } else {
+                None
+            };
+            let romaji_skel = kana_to_romaji(&plain).map(|r| romaji_skeleton(&romaji_fold(&r))).filter(|s| Some(s.as_str()) != romaji.as_deref());
+            let jamo = hangul_to_jamo(&plain);
+            let choseong = hangul_to_choseong(&plain);
+            raw_vocab_cat.push((plain.clone(), category, accessible_only));
+            if let Some(r) = &romaji {
+                raw_vocab_cat.push((r.clone(), category, accessible_only));
+            }
+            if let Some(s) = &romaji_skel {
+                raw_vocab_cat.push((s.clone(), category, accessible_only));
+            }
+            if !accessible_only {
+                for tok in tokenize(raw) {
+                    raw_vocab_cat.push((tok, category, false));
+                }
+            }
+            index.category_terms.push(CategoryTerm { category, accessible_only, plain, romaji, romaji_skeleton: romaji_skel, jamo, choseong });
         };
         for category in PoiCategory::ALL {
             for synonym in category.synonyms() {
@@ -344,12 +942,127 @@ impl SearchIndex {
         for synonym in ACCESSIBLE_RESTROOM_SYNONYMS {
             term(Some(PoiCategory::Restroom), true, synonym);
         }
+
+        designators.sort();
+        designators.dedup();
+        index.designators = designators;
+        index.vocab = VocabIndex::build(raw_vocab_poi, raw_vocab_cat);
         index
+    }
+
+    fn scan_designators(&self, keys: &[String], best: &mut [f32]) {
+        for key in keys {
+            let start = self.designators.partition_point(|(k, _)| k.as_ref() < key.as_str());
+            for (k, poi) in &self.designators[start..] {
+                if k.as_ref() != key.as_str() {
+                    break;
+                }
+                let score = SCORE_EXACT * WEIGHT_NAME;
+                let slot = &mut best[*poi as usize];
+                if score > *slot {
+                    *slot = score;
+                }
+            }
+        }
+    }
+
+    /// Scores a single text query (plain, dual romaji, Hangul Jamo/Choseong,
+    /// category synonyms, designators, and OSA-1 vocab fallback).
+    fn score_phrase(&self, raw: &str, pois: &PoiTable, best: &mut [f32], named: &mut [bool]) {
+        let plain = normalize(raw);
+        if plain.is_empty() {
+            return;
+        }
+        let desigs = query_designators(raw);
+        if !desigs.is_empty() {
+            self.scan_designators(&desigs, best);
+        }
+
+        let romaji =
+            if has_kana(&plain) { kana_to_romaji(&plain).map(|r| romaji_fold(&r)) } else { Some(romaji_fold(&plain)).filter(|folded| folded.is_ascii()) };
+        let romaji_skel = romaji.as_deref().map(romaji_skeleton);
+        let choseong_only = is_choseong_query(&plain);
+        let jamo = (!choseong_only).then(|| hangul_to_jamo(&plain)).flatten();
+
+        // Explicit `#plat:...` / `#exit:...` queries rely strictly on designators.
+        let trimmed = raw.trim();
+        let explicit_desig = trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("#plat:") || p.eq_ignore_ascii_case("#exit:"));
+        if !explicit_desig {
+            self.plain.scan(&plain, 1.0, best);
+            if let Some(r) = &romaji {
+                self.romaji.scan(r, 1.0, best);
+                if let Some(s) = &romaji_skel {
+                    self.romaji_skeleton.scan(s, 1.0, best);
+                }
+            }
+            if choseong_only {
+                self.choseong.scan(&plain, 1.0, best);
+            } else if let Some(j) = &jamo {
+                self.jamo.scan(j, 1.0, best);
+            }
+        }
+        for (n, &s) in named.iter_mut().zip(best.iter()) {
+            if s > 0.0 {
+                *n = true;
+            }
+        }
+
+        if !explicit_desig {
+            let mut by_category = [0.0f32; PoiCategory::ALL.len()];
+            let mut accessible_by_category = [0.0f32; PoiCategory::ALL.len()];
+            let mut accessible_boost = 0.0f32;
+            for term in &self.category_terms {
+                let mut quality = term_quality(&plain, &term.plain);
+                if let (Some(q), Some(t)) = (&romaji, &term.romaji) {
+                    quality = quality.max(term_quality(q, t) * WEIGHT_ROMAJI);
+                }
+                if let (Some(q), Some(t)) = (&romaji_skel, &term.romaji_skeleton) {
+                    quality = quality.max(term_quality(q, t) * WEIGHT_SKELETON);
+                }
+                if choseong_only {
+                    if let Some(t) = &term.choseong {
+                        quality = quality.max(term_quality(&plain, t) * WEIGHT_CHOSEONG);
+                    }
+                } else if let (Some(q), Some(t)) = (&jamo, &term.jamo) {
+                    quality = quality.max(term_quality(q, t) * WEIGHT_JAMO);
+                }
+                let score = quality * WEIGHT_CATEGORY;
+                match (term.category, term.accessible_only) {
+                    (Some(category), false) => by_category[category as usize] = by_category[category as usize].max(score),
+                    (Some(category), true) => accessible_by_category[category as usize] = accessible_by_category[category as usize].max(score),
+                    // "Accessible" describes every kind of POI, so only a
+                    // query that starts the word selects on it; a stray
+                    // substring would light up the whole station.
+                    (None, true) if quality >= SCORE_PREFIX * WEIGHT_SKELETON => accessible_boost = accessible_boost.max(score),
+                    (None, _) => {}
+                }
+            }
+            for (slot, poi) in best.iter_mut().zip(pois.all()) {
+                let category = poi.category as usize;
+                let boost = by_category[category].max(if poi.accessible { accessible_by_category[category].max(accessible_boost) } else { 0.0 });
+                if boost > *slot {
+                    *slot = boost;
+                }
+            }
+
+            // Char-level OSA-1 typo recovery over the deduplicated vocab dictionary.
+            let any_hit = best.iter().any(|&s| s > 0.0);
+            if !any_hit && !choseong_only {
+                self.vocab.scan_osa1(&plain, pois, best);
+                if let Some(r) = romaji.as_deref().filter(|r| *r != plain.as_str()) {
+                    self.vocab.scan_osa1(r, pois, best);
+                }
+                if let Some(s) = romaji_skel.as_deref().filter(|s| *s != plain.as_str() && Some(*s) != romaji.as_deref()) {
+                    self.vocab.scan_osa1(s, pois, best);
+                }
+            }
+        }
     }
 
     /// Ranked hits for `query`. Text is optional: with a category, `near`,
     /// level or zone filter and empty text this lists everything that passes
-    /// the filters, nearest first.
+    /// the filters, nearest first (or `ja-Hira` natural-numeric order when no
+    /// position is known).
     pub fn search(&self, pois: &PoiTable, levels: &Levels, query: &SearchQuery) -> Vec<SearchHit> {
         let plain = normalize(query.text);
         let browsing = plain.is_empty();
@@ -367,57 +1080,92 @@ impl SearchIndex {
         }
 
         let mut best = vec![0.0f32; pois.len()];
-        let mut named: Vec<bool> = Vec::new();
+        let mut named = vec![false; pois.len()];
         let mut category_only: Vec<bool> = Vec::new();
         if !browsing {
-            // Latin input is also compared in folded-romaji space against
-            // romanised kana; kana input is romanised first.
-            let romaji = if has_kana(&plain) {
-                kana_to_romaji(&plain).map(|r| romaji_fold(&r))
-            } else {
-                // Latin once macrons are folded away (`kōen`); kanji stay out.
-                Some(romaji_fold(&plain)).filter(|folded| folded.is_ascii())
-            };
-            self.plain.scan(&plain, 1.0, &mut best);
-            if let Some(romaji) = &romaji {
-                self.romaji.scan(romaji, 1.0, &mut best);
-            }
-            named.extend(best.iter().map(|&score| score > 0.0));
+            // 1. Score the full query first (so `"Exit B1"` or `"coin locker"`
+            //    gets exact/prefix credit directly).
+            self.score_phrase(query.text, pois, &mut best, &mut named);
 
-            let mut by_category = [0.0f32; PoiCategory::ALL.len()];
-            let mut accessible_by_category = [0.0f32; PoiCategory::ALL.len()];
-            let mut accessible_boost = 0.0f32;
-            for term in &self.category_terms {
-                let quality = term_quality(&plain, &term.plain).max(match (&romaji, &term.romaji) {
-                    (Some(q), Some(t)) => term_quality(q, t) * WEIGHT_ROMAJI,
-                    _ => 0.0,
-                });
-                let score = quality * WEIGHT_CATEGORY;
-                match (term.category, term.accessible_only) {
-                    (Some(category), false) => by_category[category as usize] = by_category[category as usize].max(score),
-                    (Some(category), true) => accessible_by_category[category as usize] = accessible_by_category[category as usize].max(score),
-                    // "Accessible" describes every kind of POI, so only a
-                    // query that starts the word selects on it; a stray
-                    // substring would light up the whole station.
-                    (None, true) if quality >= SCORE_PREFIX * WEIGHT_ROMAJI => accessible_boost = accessible_boost.max(score),
-                    (None, _) => {}
+            // 2. Multi-token soft floor/zone/accessibility facets & AND-token scoring.
+            // Only split into per-token matching when a soft facet was recognized OR
+            // the whole query had no direct hits (avoiding splitting spaced-out kana
+            // like `"ト イ レ"` into single-character noise).
+            if let Some(facets) = parse_multi_token_facets(query.text, levels) {
+                let has_facet = facets.floor.is_some() || facets.paid.is_some() || facets.accessible;
+                let whole_matched = best.iter().any(|&s| s > 0.0);
+                let multi_content_ok = !whole_matched && facets.content_tokens.iter().all(|t| t.chars().count() >= 2 || t.chars().all(|c| c.is_ascii_digit()));
+                if !facets.content_tokens.is_empty() && (has_facet || multi_content_ok) {
+                    let mut combined = vec![0.0f32; pois.len()];
+                    let mut tok_scores = vec![0.0f32; pois.len()];
+                    let mut tok_named = vec![false; pois.len()];
+                    for (t_idx, tok) in facets.content_tokens.iter().enumerate() {
+                        tok_scores.fill(0.0);
+                        tok_named.fill(false);
+                        self.score_phrase(tok, pois, &mut tok_scores, &mut tok_named);
+                        if t_idx == 0 {
+                            combined.copy_from_slice(&tok_scores);
+                        } else {
+                            for (c, &ts) in combined.iter_mut().zip(&tok_scores) {
+                                *c = if *c > 0.0 && ts > 0.0 { (*c + ts) * 0.5 } else { 0.0 };
+                            }
+                        }
+                        for (n, (&c, &tn)) in named.iter_mut().zip(combined.iter().zip(&tok_named)) {
+                            if c > 0.0 && tn {
+                                *n = true;
+                            }
+                        }
+                    }
+                    // Apply soft boosts for matching floor/zone/access facets
+                    // WITHOUT dropping non-matching floors (e.g., `"Exit B1"` on 1F).
+                    for (i, poi) in pois.all().iter().enumerate() {
+                        let mut score = combined[i];
+                        if score > 0.0 {
+                            if let Some(lvl) = facets.floor {
+                                if levels.same_floor(poi.level, lvl) {
+                                    score += FACET_BOOST;
+                                }
+                            }
+                            if let Some(paid) = facets.paid {
+                                if has_zones && ((paid == PaidFilter::Paid && poi.zone != UNPAID_ZONE) || (paid == PaidFilter::Free && poi.zone == UNPAID_ZONE))
+                                {
+                                    score += FACET_BOOST;
+                                }
+                            }
+                            if facets.accessible && poi.accessible {
+                                score += FACET_BOOST;
+                            }
+                            if score > best[i] {
+                                best[i] = score;
+                            }
+                        }
+                    }
+                } else if has_facet {
+                    // Facet-only multi-token query (e.g., `"wheelchair b1"`):
+                    // score POIs matching the declared facets.
+                    for (i, poi) in pois.all().iter().enumerate() {
+                        let mut score = 0.0f32;
+                        if let Some(lvl) = facets.floor {
+                            if levels.same_floor(poi.level, lvl) {
+                                score += SCORE_SUBSTRING * WEIGHT_CATEGORY;
+                            }
+                        }
+                        if facets.accessible && poi.accessible {
+                            score += SCORE_SUBSTRING * WEIGHT_CATEGORY;
+                        }
+                        if let Some(paid) = facets.paid {
+                            if has_zones && ((paid == PaidFilter::Paid && poi.zone != UNPAID_ZONE) || (paid == PaidFilter::Free && poi.zone == UNPAID_ZONE)) {
+                                score += SCORE_SUBSTRING * WEIGHT_CATEGORY;
+                            }
+                        }
+                        if score > best[i] {
+                            best[i] = score;
+                        }
+                    }
                 }
             }
-            for (slot, poi) in best.iter_mut().zip(pois.all()) {
-                let category = poi.category as usize;
-                let boost = by_category[category].max(if poi.accessible { accessible_by_category[category].max(accessible_boost) } else { 0.0 });
-                if boost > *slot {
-                    *slot = boost;
-                }
-            }
-            category_only.extend(best.iter().zip(&named).map(|(&score, &named)| score > 0.0 && !named));
 
-            if plain.is_ascii() && plain.len() >= FUZZY_MIN_LEN {
-                self.plain.scan_fuzzy(plain.as_bytes(), 1.0, &mut best);
-                if let Some(romaji) = romaji.as_deref().filter(|r| r.len() >= FUZZY_MIN_LEN) {
-                    self.romaji.scan_fuzzy(romaji.as_bytes(), 1.0, &mut best);
-                }
-            }
+            category_only.extend(best.iter().zip(&named).map(|(&score, &was_named)| score > 0.0 && !was_named));
         }
 
         let mut hits: Vec<SearchHit> = Vec::new();
@@ -450,8 +1198,15 @@ impl SearchIndex {
             });
         }
 
+        let sort_text = |idx: PoiIdx| -> &str {
+            if query.lang == Lang::Ja {
+                &self.ja_sort_keys[idx as usize]
+            } else {
+                pois.get(idx).name.get(query.lang)
+            }
+        };
         let class = |hit: &SearchHit| hit.walk.map_or(0, |walk| walk_class(pois.get(hit.poi), &walk));
-        hits.sort_by(|a, b| {
+        let cmp_hit = |a: &SearchHit, b: &SearchHit| {
             let tier = |hit: &SearchHit| (hit.score / TIER_WIDTH).round() as i32;
             tier(b)
                 .cmp(&tier(a))
@@ -459,10 +1214,21 @@ impl SearchIndex {
                 .then_with(|| class(a).cmp(&class(b)))
                 // Within a relevance tier the closer POI wins; unknown distances go last.
                 .then_with(|| a.distance.unwrap_or(f32::INFINITY).total_cmp(&b.distance.unwrap_or(f32::INFINITY)))
+                // When no position is known, order within a tier by `ja-Hira` natural-numeric sort
+                // (e.g. `2番線` before `10番線`, sorted by reading).
+                .then_with(|| if a.distance.is_none() && b.distance.is_none() { cmp_natural(sort_text(a.poi), sort_text(b.poi)) } else { Ordering::Equal })
                 .then_with(|| b.score.total_cmp(&a.score))
                 .then_with(|| a.poi.cmp(&b.poi))
-        });
-        hits.truncate(query.limit);
+        };
+        if query.limit == 0 {
+            hits.clear();
+        } else if hits.len() > query.limit {
+            hits.select_nth_unstable_by(query.limit, cmp_hit);
+            hits.truncate(query.limit);
+            hits.sort_by(cmp_hit);
+        } else {
+            hits.sort_by(cmp_hit);
+        }
         hits
     }
 
@@ -507,23 +1273,47 @@ impl SearchIndex {
             return Vec::new();
         }
         let romaji = if has_kana(&plain) { kana_to_romaji(&plain).map(|r| romaji_fold(&r)) } else { Some(romaji_fold(&plain)).filter(|f| f.is_ascii()) };
-        let quality = |term_plain: &str, term_romaji: Option<&str>| {
-            term_quality(&plain, term_plain).max(match (&romaji, term_romaji) {
-                (Some(q), Some(t)) => term_quality(q, t) * WEIGHT_ROMAJI,
-                _ => 0.0,
-            })
+        let romaji_skel = romaji.as_deref().map(romaji_skeleton);
+        let choseong_only = is_choseong_query(&plain);
+        let jamo = (!choseong_only).then(|| hangul_to_jamo(&plain)).flatten();
+        let quality = |term_plain: &str, term_romaji: Option<&str>, term_skel: Option<&str>, term_jamo: Option<&str>, term_cho: Option<&str>| {
+            let mut q = term_quality(&plain, term_plain);
+            if let (Some(qr), Some(tr)) = (&romaji, term_romaji) {
+                q = q.max(term_quality(qr, tr) * WEIGHT_ROMAJI);
+            }
+            if let (Some(qs), Some(ts)) = (&romaji_skel, term_skel) {
+                q = q.max(term_quality(qs, ts) * WEIGHT_SKELETON);
+            }
+            if choseong_only {
+                if let Some(tc) = term_cho {
+                    q = q.max(term_quality(&plain, tc) * WEIGHT_CHOSEONG);
+                }
+            } else if let (Some(qj), Some(tj)) = (&jamo, term_jamo) {
+                q = q.max(term_quality(qj, tj) * WEIGHT_JAMO);
+            }
+            q
         };
         let mut by_category = [0.0f32; PoiCategory::ALL.len()];
         for term in self.category_terms.iter().filter(|t| !t.accessible_only) {
             if let Some(category) = term.category {
                 let slot = &mut by_category[category as usize];
-                *slot = slot.max(quality(&term.plain, term.romaji.as_deref()));
+                *slot = slot.max(quality(&term.plain, term.romaji.as_deref(), term.romaji_skeleton.as_deref(), term.jamo.as_deref(), term.choseong.as_deref()));
             }
         }
         let mut out: Vec<Completion> = Vec::new();
         for chip in QuickChip::ALL {
             let (ja, en) = chip.label();
-            let mut score = chip.needles().iter().chain([&ja, &en, &chip.id()]).map(|t| quality(&normalize(t), None)).fold(0.0, f32::max);
+            let mut score = chip
+                .needles()
+                .iter()
+                .chain([&ja, &en, &chip.id()])
+                .map(|t| {
+                    let norm = normalize(t);
+                    let tj = hangul_to_jamo(&norm);
+                    let tc = hangul_to_choseong(&norm);
+                    quality(&norm, None, None, tj.as_deref(), tc.as_deref())
+                })
+                .fold(0.0, f32::max);
             if let Some(category) = chip.category() {
                 score = score.max(by_category[category as usize]);
                 by_category[category as usize] = 0.0;
@@ -565,8 +1355,6 @@ fn term_quality(query: &str, term: &str) -> f32 {
         SCORE_PREFIX
     } else if term.contains(query) {
         SCORE_SUBSTRING
-    } else if query.is_ascii() && query.len() >= FUZZY_MIN_LEN && subsequence(query.as_bytes(), term.as_bytes()) {
-        SCORE_FUZZY
     } else {
         0.0
     }
@@ -600,4 +1388,60 @@ fn passes(poi: &Poi, levels: &Levels, has_zones: bool, query: &SearchQuery) -> b
         && (!query.accessible_only || poi.accessible)
         && query.zone.is_none_or(|z| poi.zone == z)
         && paid_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osa_ed1_handles_substitution_insertion_deletion_and_transposition() {
+        let ok = |a: &str, b: &str| {
+            let ac: Vec<char> = a.chars().collect();
+            let bc: Vec<char> = b.chars().collect();
+            osa_ed_le_1(&ac, &bc)
+        };
+        // Exact, substitution, deletion, insertion, transposition
+        assert!(ok("toilet", "toilet"));
+        assert!(ok("toilat", "toilet"));
+        assert!(ok("elevtor", "elevator"));
+        assert!(ok("toillet", "toilet"));
+        assert!(ok("toielt", "toilet"));
+        assert!(ok("koinkoka", "koinroka"));
+        assert!(ok("とれい", "といれ"));
+        assert!(ok("화장살", "화장실"));
+        // Edit distance >= 2 rejected
+        assert!(!ok("zzzz", "toilet"));
+        assert!(!ok("tloiet", "toilet"));
+        assert!(!ok("abc", "abcde"));
+    }
+
+    #[test]
+    fn vocab_build_deduplicates_postings_keeping_max_weight() {
+        let vocab = VocabIndex::build(
+            vec![
+                ("cafe".into(), 5, 0.7),
+                ("cafe".into(), 2, 0.5),
+                ("cafe".into(), 5, 1.0),
+                ("cafe".into(), 2, 0.4),
+                ("cafe".into(), 5, 0.85),
+                ("gate".into(), 1, 1.0),
+            ],
+            vec![("cafe".into(), Some(PoiCategory::Food), false)],
+        );
+        let cafe = vocab.entries.iter().find(|e| e.token.as_ref() == "cafe").expect("cafe entry");
+        let start = cafe.posting_start as usize;
+        let slice = &vocab.postings[start..start + cafe.posting_len as usize];
+        assert_eq!(slice, &[(2, 0.5), (5, 1.0)]);
+        assert_eq!(cafe.category, Some(PoiCategory::Food));
+    }
+
+    #[test]
+    fn natural_sort_orders_numeric_runs_and_kana() {
+        assert_eq!(cmp_natural("2番線", "10番線"), Ordering::Less);
+        assert_eq!(cmp_natural("Platform 2", "Platform 10"), Ordering::Less);
+        assert_eq!(cmp_natural("A2出口", "A10出口"), Ordering::Less);
+        assert_eq!(cmp_natural("あおいかふぇ", "さくらしょてん"), Ordering::Less);
+        assert_eq!(cmp_natural("アオイ", "さくら"), Ordering::Less);
+    }
 }

@@ -16,10 +16,10 @@ cd "$(dirname "$0")/../../.."
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 [ -x "$cargo_bin/cargo" ] && PATH=$cargo_bin:$PATH
 
-# The browser builds knz-core for size (`s`); native iOS / Android keep the
+# The browser builds knz-core for size (`z`); native iOS / Android keep the
 # `opt-level = 3` from Cargo.toml.
 # (Cargo reads no environment override for a hyphenated package name.)
-core_opt="profile.release.package.knz-core.opt-level=\"${KNZ_WASM_CORE_OPT_LEVEL:-s}\""
+core_opt="profile.release.package.knz-core.opt-level=\"${KNZ_WASM_CORE_OPT_LEVEL:-z}\""
 backends=
 while [ $# -gt 0 ] && [ "$1" != -- ]; do
     case $1 in

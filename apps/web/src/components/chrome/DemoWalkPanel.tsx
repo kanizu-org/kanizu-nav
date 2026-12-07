@@ -51,7 +51,7 @@ export function replayDemoWalk(route: GuidedRoute) {
   navState.placed = true;
   const started = knzRuntime.navStart({
     mode: 'live',
-    locale: s.locale,
+    locale: s.lang,
     profile: s.profile,
     demoSpeed: s.demoSpeed,
     nowMs: nextNavNowMs(),

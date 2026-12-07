@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::l10n::{machine_bit_of, CompactL10n, MACHINE_ALL, SLOT_KEYS};
+use super::l10n::{machine_bit_of, CompactL10n, Lang, MACHINE_ALL, SLOT_KEYS};
 use crate::error::PackageError;
 use crate::geo::{Anchor, Frame};
 use crate::time::{parse_rfc3339, UnixMillis};
@@ -35,16 +35,53 @@ impl L10n {
     pub fn get(&self, locale: Locale) -> &str {
         match locale {
             Locale::Ja => &self.ja,
-            Locale::En => &self.en,
+            Locale::En | Locale::ZhHant | Locale::ZhHans | Locale::Ko => &self.en,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Guidance and UI locale across the five BCP-47 languages the core ships.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Locale {
+    #[default]
     Ja,
     En,
+    ZhHant,
+    ZhHans,
+    Ko,
+}
+
+impl Locale {
+    pub const ALL: [Locale; 5] = [Locale::Ja, Locale::En, Locale::ZhHant, Locale::ZhHans, Locale::Ko];
+
+    /// Canonical BCP-47 tag: `ja`, `en`, `zh-Hant`, `zh-Hans`, `ko`.
+    pub fn tag(self) -> &'static str {
+        self.as_lang().tag()
+    }
+
+    /// Parses a BCP-47 tag leniently (`zh-TW`/`zh-HK`/`zh-MO` → `ZhHant`,
+    /// `zh-CN`/`zh-SG`/`zh` → `ZhHans`, `ko` → `Ko`, `ja`/empty → `Ja`,
+    /// anything else → `En`).
+    pub fn parse(tag: &str) -> Self {
+        Lang::parse(tag).locale()
+    }
+
+    pub fn as_lang(self) -> Lang {
+        Lang::from(self)
+    }
+}
+
+impl Serialize for Locale {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.tag())
+    }
+}
+
+impl<'de> Deserialize<'de> for Locale {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let tag = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
+        Ok(Locale::parse(&tag))
+    }
 }
 
 /// `{ "ja": …, "en": …, "zh-Hant": …, … }`, a bare string, or absent — as
@@ -381,6 +418,7 @@ impl RawL10n {
     }
 
     /// Same fallback chain as the web loader: `ja ← en ← fallback`, `en ← ja`.
+    #[cfg(test)]
     pub(crate) fn resolve(raw: Option<Self>, fallback: &str) -> L10n {
         let compact = Self::compact(raw, fallback);
         L10n::new(compact.ja(), compact.en())

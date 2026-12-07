@@ -370,7 +370,7 @@ export const useApp = create<AppState>((set, get) => ({
     if (typeof document !== 'undefined') document.documentElement.lang = lang;
     set({ lang, locale });
     if (get().mode === 'nav' && knzRuntime.hasSession()) {
-      const res = knzRuntime.navSetOptions({ locale, nowMs: nextNavNowMs() });
+      const res = knzRuntime.navSetOptions({ locale: lang, nowMs: nextNavNowMs() });
       if (res?.nav) setRustNavState(res.nav);
     }
   },

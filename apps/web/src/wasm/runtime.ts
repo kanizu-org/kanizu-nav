@@ -47,7 +47,7 @@ export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') 
     prefer_indoor: profile === 'indoor',
   };
 }
-import { WALK_SPEED_MPS, type L10n, type RouteProfile, type Station } from '../domain/types.ts';
+import { WALK_SPEED_MPS, type L10n, type Lang, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
 import type { CutawayMode } from '../state/floorRail.ts';
 import {
@@ -1218,7 +1218,7 @@ class KnzWebRuntime {
 
   public navStart(opts: {
     mode?: RustNavMode;
-    locale?: 'ja' | 'en';
+    locale?: Lang;
     voice?: RustVoiceMode;
     profile?: RouteProfile;
     preferIndoor?: boolean;
@@ -1291,7 +1291,7 @@ class KnzWebRuntime {
 
   public navSetOptions(opts: {
     mode?: RustNavMode;
-    locale?: 'ja' | 'en';
+    locale?: Lang;
     voice?: RustVoiceMode;
     profile?: RouteProfile;
     preferIndoor?: boolean;

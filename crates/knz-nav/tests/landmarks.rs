@@ -61,7 +61,7 @@ fn corner_landmark(pois: Vec<Value>) -> Option<(String, Relation, String, String
     let guided = guide(&pkg, 1, 3, Profile::Fastest);
     let turn = guided.steps.iter().position(|s| s.maneuver == Maneuver::TurnLeft).expect("left turn");
     let picked = select(&pkg, &LandmarkIndex::build(&pkg), &guided);
-    picked[turn].as_ref().map(|lm| (lm.id.clone(), lm.relation, lm.name.ja.clone(), lm.name.en.clone()))
+    picked[turn].as_ref().map(|lm| (lm.id.clone(), lm.relation, lm.name.ja().to_owned(), lm.name.en().to_owned()))
 }
 
 fn start(pkg: &Arc<LoadedPackage>, guided: GuidedRoute, locale: Locale, mode: NavMode) -> Trip {
@@ -566,5 +566,132 @@ fn arrival_keeps_its_verb_when_the_destination_name_is_long() {
             let expect_ja = (locale == Locale::En).then_some("とても長い名前の待合スペース北側");
             assert_eq!(s.banner.anchor_ja.as_deref(), expect_ja);
         }
+    }
+}
+
+#[test]
+fn five_language_demo_walk_ja_hira_spoken_category_name_and_honest_anchor_ja() {
+    let g = corner();
+    // Landmark with all 5 languages + ja-Hira reading at the turn vertex.
+    let mut gate_shop = g.poi(
+        "poi-bookshop",
+        json!({
+            "ja": "東口書店",
+            "en": "East Exit Books",
+            "zh-Hant": "東口書店",
+            "zh-Hans": "东口书店",
+            "ko": "동쪽 서점",
+            "ja-Hira": "ひがしぐちしょてん",
+        }),
+        "shop",
+        LEVEL_1F,
+        (30.0, -3.0),
+        2,
+    );
+    gate_shop["salience"] = json!(0.95);
+    let pkg = open(&station(&g, vec![gate_shop]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+
+    for locale in Locale::ALL {
+        let states = demo_walk(&pkg, &guided, locale);
+        assert!(!states.is_empty());
+        for s in &states {
+            assert_eq!(s.locale, locale);
+            assert_eq!(s.banner.primary.lang, locale.tag());
+            assert_banner_rules(&s.banner);
+        }
+        let turn = states
+            .iter()
+            .find(|s| matches!(s.phase, TripPhase::Guiding { .. }) && s.banner.anchors[0].as_deref() == Some("poi-bookshop"))
+            .expect("turn banner names poi-bookshop");
+        match locale {
+            Locale::Ja => {
+                assert_eq!(turn.banner.primary.text, "東口書店で左へ");
+                assert_eq!(turn.banner.anchor_ja, None);
+            }
+            Locale::En => {
+                assert_eq!(turn.banner.primary.text, "Turn left at East Exit Books");
+                assert_eq!(turn.banner.anchor_ja.as_deref(), Some("東口書店"));
+            }
+            Locale::ZhHant => {
+                assert_eq!(turn.banner.primary.text, "在東口書店左轉");
+                // Display text equals the physical Japanese sign -> anchor_ja suppressed.
+                assert_eq!(turn.banner.anchor_ja, None);
+            }
+            Locale::ZhHans => {
+                assert_eq!(turn.banner.primary.text, "在东口书店左转");
+                assert_eq!(turn.banner.anchor_ja.as_deref(), Some("東口書店"));
+            }
+            Locale::Ko => {
+                assert_eq!(turn.banner.primary.text, "동쪽 서점에서 좌회전");
+                assert_eq!(turn.banner.anchor_ja.as_deref(), Some("東口書店"));
+            }
+        }
+    }
+
+    // Japanese cues use ja-Hira reading for TTS while visual banner keeps Kanji.
+    let mut ja_trip = start(&pkg, guided.clone(), Locale::Ja, NavMode::Demo);
+    let mut spoken_texts: Vec<String> = Vec::new();
+    for tick in 1..=2_000 {
+        let state = ja_trip.tick(&pkg, tick * 250).clone();
+        for cue in &state.cues {
+            if let Some(spoken) = &cue.spoken {
+                assert_eq!(spoken.lang, "ja");
+                spoken_texts.push(spoken.text.clone());
+            }
+        }
+        if matches!(state.phase, TripPhase::Arrived) {
+            break;
+        }
+    }
+    assert!(spoken_texts.iter().any(|t| t == "ひがしぐちしょてんで左へ"), "Japanese TTS cue should use ja-Hira reading: {spoken_texts:?}");
+
+    // Cross-language category_name resolution from CompactL10n when POI name lacks ko/zh.
+    let mut restroom = g.poi("poi-wc", json!({ "ja": "トイレ", "en": "Restroom" }), "restroom", LEVEL_1F, (24.0, -2.0), 2);
+    restroom["category_name"] = json!({
+        "ja": "トイレ",
+        "en": "Restroom",
+        "zh-Hant": "洗手間",
+        "zh-Hans": "洗手间",
+        "ko": "화장실",
+    });
+    restroom["salience"] = json!(0.9);
+    let pkg2 = open(&station(&g, vec![restroom]));
+    let guided2 = guide(&pkg2, 1, 3, Profile::Fastest);
+    let ko_states = demo_walk(&pkg2, &guided2, Locale::Ko);
+    let ko_turn = ko_states.iter().find(|s| s.banner.anchors[0].as_deref() == Some("poi-wc")).expect("ko turn banner");
+    // 화장실 ends in ㄹ batchim -> Eul is 을 ("화장실을 지나 좌회전")!
+    assert_eq!(ko_turn.banner.primary.text, "화장실을 지나 좌회전");
+    assert_eq!(ko_turn.banner.anchor_ja.as_deref(), Some("トイレ"));
+
+    let zh_states = demo_walk(&pkg2, &guided2, Locale::ZhHans);
+    let zh_turn = zh_states.iter().find(|s| s.banner.anchors[0].as_deref() == Some("poi-wc")).expect("zh-Hans turn banner");
+    assert_eq!(zh_turn.banner.primary.text, "过了洗手间左转");
+    assert_eq!(zh_turn.banner.anchor_ja.as_deref(), Some("トイレ"));
+}
+
+#[test]
+fn generic_poi_with_sign_code_shows_code_not_category_name_across_all_locales() {
+    let g = corner();
+    let mut shop = g.poi("poi-shop-s4", json!({ "ja": "店舗", "en": "Shop", "_generic": true }), "shop", LEVEL_1F, (31.0, -2.0), 2);
+    shop["signage_code"] = json!("S4");
+    shop["category_name"] = json!({
+        "ja": "店舗",
+        "en": "Shop",
+        "zh-Hant": "商店",
+        "zh-Hans": "商店",
+        "ko": "매장",
+    });
+    let pkg = open(&station(&g, vec![shop]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+
+    for (locale, expected) in
+        [(Locale::Ja, "S4で左へ"), (Locale::En, "Turn left at S4"), (Locale::ZhHant, "在S4左轉"), (Locale::ZhHans, "在S4左转"), (Locale::Ko, "S4에서 좌회전")]
+    {
+        let trip = start(&pkg, guided.clone(), locale, NavMode::Live);
+        let banner = &trip.state().banner;
+        assert_eq!(banner.primary.text, expected, "locale {locale:?} must show sign code S4, not category_name");
+        assert_eq!(banner.anchor_ja, None, "locale {locale:?} shows S4 directly so anchor_ja is omitted");
+        assert_banner_rules(banner);
     }
 }

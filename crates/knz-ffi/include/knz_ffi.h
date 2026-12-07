@@ -215,6 +215,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *
  * Active navigation state machine (`knz-nav::Trip`):
  *   "nav.start"                  {mode?: "live"|"step_through"|"demo", locale?, lang?, voice?, profile?, prefer_indoor?, demo_speed?, now_ms?} → {nav}
+ *                                `locale` / `lang` accept any of the five BCP-47 languages ("ja" | "en" | "zh-Hant" | "zh-Hans" | "ko";
+ *                                zh-TW/zh-HK → zh-Hant, other zh → zh-Hans, unknown → "en").
  *   "nav.state"                  —                                 → {nav}  compact snapshot (<= 2 KB, no step list)
  *   "nav.tick"                   {now_ms}                          → {nav}  time-driven updates & demo pacing
  *   "nav.pause"                  {now_ms?}                         → {nav}
