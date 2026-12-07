@@ -105,15 +105,20 @@ final class StationControllerTests: XCTestCase {
         controller.endNav()
         XCTAssertEqual(controller.state.phase, .browse)
         XCTAssertEqual(session.count("route.clear"), 1)
-        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
-        // End drops the destination's selection and undoes heading-up even when the map was already in 2D: the
-        // traveller's storey, north, flat, then re-frame.
+        // Arrival exit preserves view mode and heading instead of forcing a 2D north-up whole-station snap:
+        // clears selection, ensures destination storey, and smoothly eases over 800 ms to browse span.
+        let endCalls = Array(map.calls.dropFirst(beforeEnd))
         XCTAssertEqual(
-            map.calls.dropFirst(beforeEnd).map { $0.method },
-            ["map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"]
+            endCalls.map { $0.method },
+            ["map.clear_selection", "map.set_floor", "map.fly_to"]
         )
-        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0, accuracy: 1e-9)
-        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("tilt_rad")), 0, accuracy: 1e-9)
+        XCTAssertFalse(endCalls.contains { $0.method == "map.set_mode" })
+        XCTAssertFalse(endCalls.contains { $0.method == "map.frame_station" })
+        let exitFly = try XCTUnwrap(map.last("map.fly_to"))
+        XCTAssertEqual(try XCTUnwrap(exitFly.double("span_m")), StationController.arrivalExitSpanM, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(exitFly.double("duration_ms")), StationController.arrivalExitDurationMs, accuracy: 1e-9)
+        XCTAssertNil(exitFly.double("azimuth_rad"))
+        XCTAssertNil(exitFly.double("tilt_rad"))
         // The traveller stays where the walk ended.
         XCTAssertEqual(try XCTUnwrap(controller.state.here?.xyz.first), 40, accuracy: 1e-9)
     }
@@ -177,12 +182,14 @@ final class StationControllerTests: XCTestCase {
         controller.endNav()
         let here = try XCTUnwrap(controller.state.here)
         XCTAssertEqual(here.floorShortName, "B1F")
-        // The map is framed on the storey the "you are here" pill names, before the framing reads it.
+        // The map lands on the destination storey before easing out to browse, without forcing whole-station overview.
         let ending = Array(map.calls.dropFirst(beforeEnd))
         XCTAssertEqual(ending.last { $0.method == "map.set_floor" }?.payload?.string("level_id"), here.levelId)
         let floorAt = try XCTUnwrap(ending.firstIndex { $0.method == "map.set_floor" })
-        let frameAt = try XCTUnwrap(ending.firstIndex { $0.method == "map.frame_station" })
-        XCTAssertLessThan(floorAt, frameAt)
+        let flyAt = try XCTUnwrap(ending.firstIndex { $0.method == "map.fly_to" })
+        XCTAssertLessThan(floorAt, flyAt)
+        XCTAssertFalse(ending.contains { $0.method == "map.frame_station" })
+        XCTAssertFalse(ending.contains { $0.method == "map.set_mode" })
     }
 
     func testBackingOutOfAPreviewPutsTheMapBackInPlanBeforeFocusingTheDestination() {
@@ -1353,5 +1360,66 @@ final class StationControllerTests: XCTestCase {
         XCTAssertNotNil(azimuthRad, "follow must emit azimuth when live sensors provide heading")
         let resolvedHeadingDeg = -(azimuthRad ?? 0) * 180 / .pi
         XCTAssertEqual(resolvedHeadingDeg, liveHeading, accuracy: 0.5)
+    }
+
+    func testArrivalExitPreservesFloorModeAndHeadingWhileMidTripCancelResetsToPlan() throws {
+        // 1. Mid-trip cancel (BEFORE arriving) still calls showStationPlan() (2D north-up overview).
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.tick(0.2)
+        XCTAssertEqual(navigation?.arrived, false)
+        let beforeCancel = map.calls.count
+        controller.endNav()
+        let cancelCalls = Array(map.calls.dropFirst(beforeCancel))
+        XCTAssertEqual(
+            cancelCalls.map { $0.method },
+            ["map.clear_selection", "map.set_floor", "map.set_mode", "map.fly_to", "map.frame_station"]
+        )
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
+
+        // 2. Arrived exit preserves 3D mode, destination floor, and heading with 800 ms smooth ease.
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.setMapMode(threeD: true)
+        controller.confirmArrival()
+        XCTAssertEqual(navigation?.arrived, true)
+        let beforeDone = map.calls.count
+        controller.endNav()
+        XCTAssertEqual(controller.state.phase, .browse)
+        let doneCalls = Array(map.calls.dropFirst(beforeDone))
+        XCTAssertEqual(doneCalls.map { $0.method }, ["map.clear_selection", "map.set_floor", "map.fly_to"])
+        XCTAssertFalse(doneCalls.contains { $0.method == "map.set_mode" })
+        XCTAssertFalse(doneCalls.contains { $0.method == "map.frame_station" })
+        let exitFly = try XCTUnwrap(doneCalls.last { $0.method == "map.fly_to" }?.payload)
+        XCTAssertEqual(try XCTUnwrap(exitFly.double("span_m")), StationController.arrivalExitSpanM, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(exitFly.double("duration_ms")), StationController.arrivalExitDurationMs, accuracy: 1e-9)
+        XCTAssertNil(exitFly.double("azimuth_rad"))
+        XCTAssertNil(exitFly.double("tilt_rad"))
+        XCTAssertNil(exitFly["follow"])
+    }
+
+    func testArrivalOpenDetailsAndMySpotQuickSaveWorkOnArrivedDestination() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.confirmArrival()
+        XCTAssertEqual(navigation?.arrived, true)
+
+        // Quick-save destination right on the arrival card.
+        let saved = controller.toggleSavePoi(cafe)
+        if case .saved = saved {
+            // expected
+        } else {
+            XCTFail("expected .saved, got \(saved)")
+        }
+        XCTAssertTrue(controller.state.mySpots.contains { $0.poi?.poiId == cafe.poiId })
+
+        // View details transitions directly to .detail(cafe) without resetting to whole-station 2D plan.
+        let beforeDetails = map.calls.count
+        controller.openArrivedDetails()
+        XCTAssertEqual(controller.state.phase, .detail(cafe))
+        let detailCalls = Array(map.calls.dropFirst(beforeDetails))
+        XCTAssertFalse(detailCalls.contains { $0.method == "map.frame_station" })
+        XCTAssertFalse(detailCalls.contains { $0.method == "map.set_mode" })
+        XCTAssertEqual(detailCalls.last { $0.method == "map.focus_poi" }?.payload?.string("poi_id"), cafe.poiId)
     }
 }

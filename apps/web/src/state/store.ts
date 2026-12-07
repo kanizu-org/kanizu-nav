@@ -24,6 +24,9 @@ import {
 import { pickL10n } from '../i18n/lang.ts';
 import { formatStr } from '../i18n/strings.ts';
 
+export const ARRIVAL_EXIT_SPAN_M = 64;
+export const ARRIVAL_EXIT_DURATION_MS = 800;
+
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
 export type CategoryKey = CategoryId | 'saved' | (string & {});
@@ -286,6 +289,7 @@ export interface AppState {
   setAllowStairsPreview(v: boolean): void;
   startNav(): void;
   endNav(): void;
+  finishArrivalNav(opts?: { openDetails?: boolean }): void;
   setStep(i: number): void;
   setPlaying(p: boolean): void;
   setAutoDemoWalk(v: boolean): void;
@@ -1177,10 +1181,15 @@ export const useApp = create<AppState>((set, get) => ({
     });
   },
   endNav: () => {
+    const curNav = getRustNavState();
+    if (curNav?.phase.kind === 'arrived') {
+      get().finishArrivalNav();
+      return;
+    }
     cancelPendingOffRoute();
     resetCueDispatcher();
     const s = get();
-    if (knzRuntime.hasSession() && getRustNavState() != null) {
+    if (knzRuntime.hasSession() && curNav != null) {
       knzRuntime.navEnd(nextNavNowMs());
     }
     if (s.activeNavRoute !== null) {
@@ -1206,6 +1215,74 @@ export const useApp = create<AppState>((set, get) => ({
       hereNodeId: s.baseHereNodeId,
       viewMode: s.routeViewModeOverridden ? s.viewMode : '3d',
     });
+  },
+  finishArrivalNav: (opts) => {
+    cancelPendingOffRoute();
+    resetCueDispatcher();
+    const s = get();
+    const rustNav = getRustNavState();
+    const destPoi =
+      s.routeTo && s.routeTo !== 'here' && s.routeTo !== 'map'
+        ? s.station.pois.find((p) => p.id === s.routeTo)
+        : undefined;
+    const destPin = s.routeTo === 'map' ? s.toMapPin : null;
+    const arrivalLevelRaw = rustNav?.arrival?.level.level_id ?? destPoi?.levelId ?? destPin?.levelId ?? s.activeLevel;
+    const destLevel = (arrivalLevelRaw && (s.station.levelAlias[arrivalLevelRaw] ?? arrivalLevelRaw)) || s.activeLevel;
+    const east = navState.placed ? navState.x : (destPoi?.x ?? destPin?.x);
+    const north = navState.placed ? navState.y : (destPoi?.y ?? destPin?.y);
+    const arrivedNodeId = destPoi?.nodeId ?? destPin?.nodeId ?? s.hereNodeId;
+    const openDetails = Boolean(opts?.openDetails && destPoi);
+
+    if (knzRuntime.hasSession()) {
+      if (rustNav != null) {
+        knzRuntime.navEnd(nextNavNowMs());
+      }
+      knzRuntime.clearRoute();
+    }
+    setRustNavState(null);
+
+    // Preserve destination floor, current 2D/3D view mode, and current compass heading.
+    set({
+      preRouteViewMode: null,
+      routeViewModeOverridden: false,
+      viewMode: s.viewMode,
+      activeLevel: destLevel,
+      routeTo: null,
+      routeFrom: 'here',
+      fromMapPin: null,
+      toMapPin: null,
+      preNavEndpoints: null,
+      activeNavRoute: null,
+      mapPick: null,
+      selectedPoiId: openDetails && destPoi ? destPoi.id : null,
+      selectedMapPoint: null,
+      mode: openDetails && destPoi ? 'detail' : 'home',
+      detent: openDetails && destPoi ? 'half' : 'peek',
+      stepIndex: 0,
+      playing: false,
+      follow: false,
+      navOverview: false,
+      navOptionsOpen: false,
+      fixModalOpen: false,
+      suggestedLevelId: null,
+      zoneAmbiguous: false,
+      hereNodeId: arrivedNodeId,
+      baseHereNodeId: arrivedNodeId,
+      rerouteNote: null,
+      allowStairsPreview: false,
+      endpointsOpen: false,
+    });
+
+    if (knzRuntime.hasSession() && !openDetails) {
+      knzRuntime.clearSelection();
+      if (destLevel) knzRuntime.setFloor(destLevel);
+      knzRuntime.flyTo({
+        ...(east != null && Number.isFinite(east) ? { east } : {}),
+        ...(north != null && Number.isFinite(north) ? { north } : {}),
+        span_m: ARRIVAL_EXIT_SPAN_M,
+        duration_ms: ARRIVAL_EXIT_DURATION_MS,
+      });
+    }
   },
   setStep: (stepIndex) => set({ stepIndex, follow: true, navOverview: false }),
   setPlaying: (playing) => {

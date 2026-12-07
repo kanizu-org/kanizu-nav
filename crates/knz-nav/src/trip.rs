@@ -6,12 +6,12 @@
 
 use knz_core::guidance::tracker::{remaining_duration_s, Progress, RouteTracker, TrackerConfig};
 use knz_core::guidance::{GuidedRoute, Maneuver, RouteTransition, Step, VerticalDirection};
-use knz_core::nav::{EstimateTier, MotionState, PositionEstimateView, VerticalMode};
+use knz_core::nav::{estimate_flag, EstimateTier, MotionState, PositionEstimateView, VerticalMode};
 use knz_core::package::l10n::CompactL10n;
 use knz_core::package::levels::{LevelIdx, Levels};
 use knz_core::package::manifest::{EscalatorStandSide, Locale};
 use knz_core::package::LoadedPackage;
-use knz_core::routing::graph::{ConnectorKind, DoorSide, Graph, NodeIdx, NO_ASSET};
+use knz_core::routing::graph::{ConnectorKind, DoorSide, Graph, NodeIdx, ZoneIdx, NO_ASSET};
 use knz_core::routing::spatial::LevelScope;
 use knz_core::routing::{Fence, Profile};
 
@@ -233,6 +233,7 @@ pub struct Trip {
     destination_edge_ids: Vec<u32>,
     destination_node_id: u32,
     destination_from_node_id: Option<u32>,
+    destination_zone: ZoneIdx,
 
     // Demo pacer
     demo: DemoTimeline,
@@ -263,7 +264,7 @@ impl Trip {
         });
         let step_count = guided.steps.len();
         let tr_count = guided.transitions.len();
-        let (destination_edge_ids, destination_node_id, destination_from_node_id) = destination_guard_metadata(pkg.graph(), &guided);
+        let (destination_edge_ids, destination_node_id, destination_from_node_id, destination_zone) = destination_guard_metadata(pkg.graph(), &guided);
         let demo = DemoTimeline::build(pkg.graph(), &guided);
         let strip_template = build_strip(pkg, &guided);
         let landmark_index = LandmarkIndex::build(pkg);
@@ -392,6 +393,7 @@ impl Trip {
             destination_edge_ids,
             destination_node_id,
             destination_from_node_id,
+            destination_zone,
             demo,
             demo_seq: 0,
             strip_template,
@@ -959,7 +961,7 @@ impl Trip {
         self.last_now_ms = now_ms;
         let step_count = guided.steps.len();
         let tr_count = guided.transitions.len();
-        let (destination_edge_ids, destination_node_id, destination_from_node_id) = destination_guard_metadata(pkg.graph(), &guided);
+        let (destination_edge_ids, destination_node_id, destination_from_node_id, destination_zone) = destination_guard_metadata(pkg.graph(), &guided);
         self.demo = DemoTimeline::build(pkg.graph(), &guided);
         if self.options.mode == NavMode::Demo {
             self.started_ms = now_ms;
@@ -1001,6 +1003,7 @@ impl Trip {
         self.destination_edge_ids = destination_edge_ids;
         self.destination_node_id = destination_node_id;
         self.destination_from_node_id = destination_from_node_id;
+        self.destination_zone = destination_zone;
         self.state.fence = self.route.fence;
         self.state.step_count = step_count as u32;
         self.state.prompt = None;
@@ -1556,7 +1559,7 @@ impl Trip {
         let total_m = self.route.cumulative_m.last().copied().unwrap_or(0.0);
         let remaining_m = (total_m - progress.progress_m).max(0.0);
         let dest_pt = self.route.points.last().copied();
-        let on_dest_floor = est.level.zip(dest_pt).is_none_or(|(obs, dest)| levels.same_floor(obs, dest.level));
+        let on_dest_floor = dest_pt.is_none_or(|dest| est.level.is_some_and(|obs| levels.same_floor(obs, dest.level)));
 
         // Mark any decision step we have clearly passed as done (without firing stale cues).
         for (i, step) in self.route.steps.iter().enumerate() {
@@ -1573,7 +1576,7 @@ impl Trip {
             let arrival_radius = est.accuracy_m.clamp(self.config.arrival_min_m, self.config.arrival_max_m);
             let euclid_dest = dest_pt.map_or(0.0, |d| (est.xyz[0] - d.xyz[0]).hypot(est.xyz[1] - d.xyz[1]));
             let near_dest = remaining_m <= f64::from(arrival_radius) && euclid_dest <= arrival_radius;
-            if near_dest && self.on_destination_edge(est, progress) {
+            if near_dest && self.on_destination_edge(pkg.graph(), est, progress, remaining_m) {
                 if self.confidence == Confidence::Poor || self.confidence == Confidence::None {
                     // Under Poor confidence, offer confirmation instead of declaring Arrived.
                     self.state.phase = TripPhase::Arriving;
@@ -1630,20 +1633,46 @@ impl Trip {
         self.state.phase = TripPhase::Guiding { maneuver: man as u32, stage };
     }
 
-    /// Destination-edge arrival guard: ensures a parallel corridor 4 m away
-    /// cannot trigger premature arrival.
-    fn on_destination_edge(&self, est: &PositionEstimateView, progress: &Progress) -> bool {
+    /// Destination-edge arrival guard: ensures a parallel corridor behind a
+    /// concourse wall or across a ticket gate cannot trigger premature arrival.
+    #[inline(never)]
+    fn on_destination_edge(&self, graph: &Graph, est: &PositionEstimateView, progress: &Progress, remaining_m: f64) -> bool {
+        if (est.flags & estimate_flag::ZONE_AMBIGUOUS) != 0 {
+            return false;
+        }
+        for s in &self.route.steps {
+            if s.maneuver == Maneuver::PassTicketGate && s.cumulative_m > progress.progress_m + 0.5 {
+                return false;
+            }
+        }
+        if est.node_id != 0 {
+            if let Some(node) = graph.node_index(est.node_id) {
+                if graph.node_zone(node) != self.destination_zone {
+                    return false;
+                }
+            }
+        }
         // Zero-length route (origin == destination).
         if self.destination_edge_ids.is_empty() {
             return true;
         }
-        // Explicit edge id from positioning engine: MUST be one of the destination's edges.
+        // Explicit edge id from positioning engine: MUST be on a destination edge in the same fare zone.
         if let Some(eid) = est.edge_id {
-            if self.destination_edge_ids.contains(&eid) {
-                return true;
+            if let Some(i) = graph.edge_index(eid) {
+                let edge = graph.edge(i);
+                if edge.fare_gate {
+                    return est.node_id == self.destination_node_id && remaining_m <= 1.5 && progress.distance_from_route_m <= 1.5;
+                }
+                if edge.zone != self.destination_zone {
+                    return false;
+                }
+                if self.destination_edge_ids.contains(&eid) {
+                    return true;
+                }
+                let touches_dest = edge.from == self.route.destination || edge.to == self.route.destination;
+                return touches_dest && est.node_id == self.destination_node_id && progress.distance_from_route_m <= 1.5;
             }
-            // Unless the estimate is explicitly snapped to the destination node itself.
-            return est.node_id == self.destination_node_id && progress.distance_from_route_m <= 1.5;
+            return self.destination_edge_ids.contains(&eid);
         }
         // Explicit node id without edge_id.
         if est.node_id != 0 {
@@ -1653,9 +1682,13 @@ impl Trip {
             return false;
         }
         // Fallback for raw synthetic fixes with no graph edge/node attached:
-        // must match the final polyline segment tightly (not 4 m laterally off in a parallel corridor).
-        let last_seg = self.route.points.len().saturating_sub(1);
-        self.tracker.matched_segment() == Some(last_seg) && progress.distance_from_route_m <= 2.5
+        // must match the final hop within the final 5 m polyline stretch tightly.
+        if let (Some(seg), Some(last)) = (self.tracker.matched_segment(), self.route.points.last()) {
+            if let Some(pt) = self.route.points.get(seg) {
+                return pt.hop == last.hop && remaining_m <= 5.0 && progress.distance_from_route_m <= 2.5;
+            }
+        }
+        false
     }
 
     fn jump_to_step(&mut self, pkg: &LoadedPackage, step_idx: usize, now_ms: i64) {
@@ -2375,24 +2408,31 @@ fn is_default_destination(name: &CompactL10n) -> bool {
 
 // ---- Pure geometry & metadata helpers ----------------------------------------
 
-fn destination_guard_metadata(graph: &Graph, route: &GuidedRoute) -> (Vec<u32>, u32, Option<u32>) {
+#[inline(never)]
+fn destination_guard_metadata(graph: &Graph, route: &GuidedRoute) -> (Vec<u32>, u32, Option<u32>, ZoneIdx) {
     let dest_node_id = graph.node_id(route.destination);
+    let dest_zone = graph.node_zone(route.destination);
     let mut edge_ids = Vec::new();
     let mut from_node_id = None;
     if let Some(&last_edge_idx) = route.hop_edges.last() {
         let last_edge = graph.edge(last_edge_idx);
         edge_ids.push(last_edge.id);
         let other = if last_edge.to == route.destination { last_edge.from } else { last_edge.to };
-        from_node_id = Some(graph.node_id(other));
+        if !last_edge.fare_gate && graph.node_zone(other) == dest_zone {
+            from_node_id = Some(graph.node_id(other));
+        }
         if last_edge.geom_len_m < 1.0 && route.hop_edges.len() >= 2 {
             let prev_edge = graph.edge(route.hop_edges[route.hop_edges.len() - 2]);
-            if graph.node_level(prev_edge.from) == graph.node_level(route.destination) || graph.node_level(prev_edge.to) == graph.node_level(route.destination)
+            if !prev_edge.fare_gate
+                && prev_edge.zone == dest_zone
+                && (graph.node_level(prev_edge.from) == graph.node_level(route.destination)
+                    || graph.node_level(prev_edge.to) == graph.node_level(route.destination))
             {
                 edge_ids.push(prev_edge.id);
             }
         }
     }
-    (edge_ids, dest_node_id, from_node_id)
+    (edge_ids, dest_node_id, from_node_id, dest_zone)
 }
 
 fn remaining_gates(route: &GuidedRoute, progress_m: f64) -> Vec<Option<String>> {

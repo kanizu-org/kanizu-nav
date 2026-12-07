@@ -92,6 +92,7 @@ enum Str {
     static let recenter = L10n("現在地に戻る", "Re-centre", zhHant: "回到目前位置", zhHans: "回到当前位置", ko: "현재 위치로")
     static let arrived = L10n("到着しました", "You have arrived", zhHant: "已抵達目的地", zhHans: "已到达目的地", ko: "도착했습니다")
     static let arrivedShort = L10n("到着", "Arrived", zhHant: "已抵達", zhHans: "已到达", ko: "도착")
+    static let viewDetails = L10n("詳細を見る", "View details", zhHant: "查看詳情", zhHans: "查看详情", ko: "상세 보기")
     static let options = L10n("オプション", "Options", zhHant: "選項", zhHans: "选项", ko: "옵션")
     static let navNow = L10n("すぐ", "Now", zhHant: "立即", zhHans: "立即", ko: "지금")
     static let acceptReroute = L10n("新しい経路へ", "Use new route", zhHant: "採用新路線", zhHans: "使用新路线", ko: "새 경로 사용")
@@ -325,6 +326,7 @@ enum Str {
         ("recenter", recenter),
         ("arrived", arrived),
         ("arrivedShort", arrivedShort),
+        ("viewDetails", viewDetails),
         ("options", options),
         ("navNow", navNow),
         ("acceptReroute", acceptReroute),
@@ -546,6 +548,7 @@ enum Str {
         "recenter": [.zhHant, .zhHans, .ko],
         "arrived": [.zhHant, .zhHans, .ko],
         "arrivedShort": [.zhHant, .zhHans, .ko],
+        "viewDetails": [.zhHant, .zhHans, .ko],
         "options": [.zhHant, .zhHans, .ko],
         "navNow": [.zhHant, .zhHans, .ko],
         "acceptReroute": [.zhHant, .zhHans, .ko],

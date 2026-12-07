@@ -58,6 +58,33 @@ struct SidecarThumbnail: View {
     }
 }
 
+/// Compact square sidecar thumbnail for the arrival card; zero placeholder box until loaded.
+struct ArrivalSidecarThumbnail: View {
+    let photoKey: String
+    let side: CGFloat
+    let load: () async -> CGImage?
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: side, height: side)
+                    .clipShape(RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+                    .accessibilityIdentifier("nav.arrival.hero")
+            } else {
+                Color.clear.frame(width: 0, height: 0)
+            }
+        }
+        .task(id: photoKey) {
+            image = nil
+            image = await load()
+        }
+    }
+}
+
 /// The rich sections of a place's detail sheet, each only when its data is there.
 struct PlaceContentSections: View {
     let record: ContentRecord

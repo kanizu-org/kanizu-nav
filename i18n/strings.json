@@ -2330,6 +2330,15 @@
       "ko": "도착",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "viewDetails": {
+      "targets": ["web", "android", "ios"],
+      "ja": "詳細を見る",
+      "en": "View details",
+      "zh-Hant": "查看詳情",
+      "zh-Hans": "查看详情",
+      "ko": "상세 보기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "step": {
       "targets": ["web"],
       "ja": "ステップ",

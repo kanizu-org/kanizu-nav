@@ -321,6 +321,10 @@ final class StationController: SensorCollectorDelegate {
 
     /// Metres across the view's height while following: a few shopfronts either side.
     static let followSpanM = 48.0
+    /// Comfortable browse span (metres) eased to on arrival exit.
+    static let arrivalExitSpanM = 64.0
+    /// Smooth exit-to-browse camera ease duration (ms) when leaving an arrived trip.
+    static let arrivalExitDurationMs = 800.0
     /// Minimum interval (seconds) between routine HUD/progress `@Observable` publishes during 60 Hz Demo Walk.
     static let hudPublishIntervalS = 0.2
     /// Heartbeat interval (seconds) for time-driven `nav.tick` updates while paused or stationary.
@@ -1352,6 +1356,24 @@ final class StationController: SensorCollectorDelegate {
             case .limitReached:
                 break
             }
+        } else if case .navigating(var nav) = state.phase,
+                  case .picked(var picked) = nav.destination,
+                  picked.levelId == point.levelId,
+                  hypot(picked.x - point.x, picked.y - point.y) < 0.5 {
+            switch res {
+            case .saved(let spot), .updated(let spot):
+                picked.savedSpotId = spot.id
+                picked.label = spot.name
+                nav.destination = .picked(picked)
+                state.phase = .navigating(nav)
+            case .removed:
+                picked.savedSpotId = nil
+                picked.label = nil
+                nav.destination = .picked(picked)
+                state.phase = .navigating(nav)
+            case .limitReached:
+                break
+            }
         }
         refreshMySpots()
         switch res {
@@ -2254,12 +2276,37 @@ final class StationController: SensorCollectorDelegate {
         state.phase = .navigating(navigation)
     }
 
-    /// Ends the trip and goes back to the 2D station view, north up.
+    /// Ends the trip: on arrival, smoothly eases out to browse over 800 ms preserving
+    /// destination floor, 2D/3D mode, and heading; mid-trip cancel returns to 2D station plan.
     func endNav() {
-        guard state.phase.navigation != nil else { return }
+        guard let nav = state.phase.navigation else { return }
+        let wasArrived = nav.arrived || liveNav?.phase.isArrived == true
+        let finalHere = liveHere ?? state.here
+        let arrivedTarget = wasArrived ? arrivalTarget(of: nav, finalHere: finalHere) : nil
+        teardownNavigation(finalHere: finalHere)
+        if let target = arrivedTarget {
+            exitToBrowseAtArrival(levelId: target.levelId, east: target.east, north: target.north)
+        } else {
+            showStationPlan()
+        }
+        syncMarkers()
+        syncResultSet()
+    }
+
+    /// Finishes an arrived trip and opens the destination POI's detail sheet without resetting camera mode/heading.
+    func openArrivedDetails() {
+        guard let nav = state.phase.navigation,
+              case .place(let poi) = nav.destination else { return }
+        let finalHere = liveHere ?? state.here
+        teardownNavigation(finalHere: finalHere)
+        selectPoi(poi.poiId)
+        syncMarkers()
+        syncResultSet()
+    }
+
+    private func teardownNavigation(finalHere: Estimate?) {
         stopLiveSensorsAndRecording()
         resetGuidance()
-        let finalHere = liveHere ?? state.here
         if liveNav != nil {
             _ = navCall("nav.end", ["now_ms": timestamp()])
         }
@@ -2278,9 +2325,51 @@ final class StationController: SensorCollectorDelegate {
         s.phase = .browse
         state = s
         liveHere = nil
-        showStationPlan()
-        syncMarkers()
-        syncResultSet()
+    }
+
+    private func arrivalTarget(of nav: Navigation, finalHere: Estimate?) -> (levelId: String?, east: Double?, north: Double?) {
+        let destPoint = nav.plan.guidance?.points.last
+        let destStepLevel = nav.plan.guidance?.steps.last?.levelId
+        let destEndpointLevel: String?
+        let destEndpointEast: Double?
+        let destEndpointNorth: Double?
+        switch nav.destination {
+        case .place(let poi):
+            destEndpointLevel = poi.levelId
+            destEndpointEast = poi.xyz.count > 0 ? poi.xyz[0] : nil
+            destEndpointNorth = poi.xyz.count > 1 ? poi.xyz[1] : nil
+        case .picked(let point):
+            destEndpointLevel = point.levelId
+            destEndpointEast = point.x
+            destEndpointNorth = point.y
+        case .currentLocation:
+            destEndpointLevel = nil
+            destEndpointEast = nil
+            destEndpointNorth = nil
+        }
+        let levelId = finalHere?.levelId
+            ?? nav.nav?.arrival?.level.levelId
+            ?? destStepLevel
+            ?? destEndpointLevel
+        let east = (finalHere?.xyz.count ?? 0) > 0 ? finalHere?.xyz[0] : ((destPoint?.xyz.count ?? 0) > 0 ? destPoint?.xyz[0] : destEndpointEast)
+        let north = (finalHere?.xyz.count ?? 0) > 1 ? finalHere?.xyz[1] : ((destPoint?.xyz.count ?? 0) > 1 ? destPoint?.xyz[1] : destEndpointNorth)
+        return (levelId: levelId, east: east, north: north)
+    }
+
+    /// Smooth 800 ms exit-to-browse on arrival: preserves the destination floor,
+    /// current 2D/3D view mode, and current compass heading while easing out to a
+    /// comfortable browse span centered on the arrived location (instant snap under
+    /// reduced motion).
+    private func exitToBrowseAtArrival(levelId: String?, east: Double?, north: Double?) {
+        clearSelection()
+        if let levelId { mapCall("map.set_floor", ["level_id": levelId]) }
+        var payload: [String: Any] = [
+            "span_m": Self.arrivalExitSpanM,
+            "duration_ms": Self.arrivalExitDurationMs,
+        ]
+        if let east, east.isFinite { payload["east"] = east }
+        if let north, north.isFinite { payload["north"] = north }
+        mapCall("map.fly_to", payload)
     }
 
     /// The plain station view a route leaves behind: no selection, the traveller's storey, in plan, north up, framed whole.

@@ -355,6 +355,40 @@ struct StationSheet: View {
         case .pickOnMap:
             EmptyView()
         case .navigating(let navigation):
+            let destPoi: Poi? = {
+                if case .place(let poi) = navigation.destination { return poi }
+                return nil
+            }()
+            let destPoint: PickedPoint? = {
+                if case .picked(let point) = navigation.destination { return point }
+                return nil
+            }()
+            let destSavedSpot: MySpot? = {
+                if let poi = destPoi {
+                    return state.mySpots.first { $0.poi?.poiId == poi.poiId }?.spot
+                }
+                if let point = destPoint {
+                    return state.mySpots.first { resolved in
+                        if let savedId = point.savedSpotId, resolved.spot.id == savedId { return true }
+                        return resolved.spot.poiId == nil &&
+                            resolved.resolvedLevelId == point.levelId &&
+                            hypot(resolved.eastM - point.x, resolved.northM - point.y) < 0.5
+                    }?.spot
+                }
+                return nil
+            }()
+            let destContent: ContentRecord? = destPoi.flatMap { state.placeContent[$0.poiId] }
+            let destPhotoKey: String = destPoi.map { state.placeContent.heroKey($0.poiId) } ?? ""
+            let onToggleSaveDest: (() -> Void)? = {
+                if let poi = destPoi {
+                    return { _ = controller?.toggleSavePoi(poi) }
+                }
+                if let point = destPoint {
+                    return { _ = controller?.toggleSavePoint(point) }
+                }
+                return nil
+            }()
+            let onViewDetailsDest: (() -> Void)? = destPoi != nil ? { controller?.openArrivedDetails() } : nil
             ScrollView {
                 NavHud(
                     navigation: navigation,
@@ -391,7 +425,16 @@ struct StationSheet: View {
                     onPrepareHaptics: { controller?.setPrepareHaptics($0) },
                     positionStatus: state.positionStatus,
                     zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
-                    onZonePrompt: { controller?.openZoneDialog() }
+                    onZonePrompt: { controller?.openZoneDialog() },
+                    savedSpot: destSavedSpot,
+                    destinationContent: destContent,
+                    destinationPhotoKey: destPhotoKey,
+                    loadDestinationHero: {
+                        guard let poi = destPoi else { return nil }
+                        return await store.heroPhoto(for: poi.poiId)
+                    },
+                    onToggleSaveDestination: onToggleSaveDest,
+                    onViewDetails: onViewDetailsDest
                 )
             }
         }
@@ -1680,6 +1723,12 @@ private struct NavHud: View {
     var positionStatus: PositionStatus = .locked
     var zoneAmbiguous: Bool = false
     var onZonePrompt: () -> Void = {}
+    var savedSpot: MySpot? = nil
+    var destinationContent: ContentRecord? = nil
+    var destinationPhotoKey: String = ""
+    var loadDestinationHero: () async -> CGImage? = { nil }
+    var onToggleSaveDestination: (() -> Void)? = nil
+    var onViewDetails: (() -> Void)? = nil
 
     var body: some View {
         let nav = navigation.nav
@@ -1708,53 +1757,63 @@ private struct NavHud: View {
         }()
 
         VStack(alignment: .leading, spacing: SnSpace.s2) {
-            HStack(alignment: .lastTextBaseline, spacing: 8) {
-                Text(arrived ? Str.arrivedShort.get(lang) : Format.remaining(remainingS, lang))
-                    .font(SnText.title.monospacedDigit())
-                    .foregroundStyle(arrived ? SnColor.ok : SnColor.ink)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .accessibilityIdentifier("nav.remaining")
-                if !arrived {
+            if arrived {
+                ArrivalCard(
+                    destination: navigation.destination,
+                    arrival: nav?.arrival,
+                    floorName: floorName,
+                    lang: lang,
+                    savedSpot: savedSpot,
+                    content: destinationContent,
+                    photoKey: destinationPhotoKey,
+                    loadHero: loadDestinationHero,
+                    onToggleSave: onToggleSaveDestination,
+                    onViewDetails: onViewDetails,
+                    onDone: onEnd
+                )
+                .padding(.horizontal, SnSpace.s4)
+            } else {
+                HStack(alignment: .lastTextBaseline, spacing: 8) {
+                    Text(Format.remaining(remainingS, lang))
+                        .font(SnText.title.monospacedDigit())
+                        .foregroundStyle(SnColor.ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .accessibilityIdentifier("nav.remaining")
                     Text("\(Format.metres(remainingM)) · \(Format.arrival(nowMs: Int64(Date().timeIntervalSince1970 * 1000), remainingS: remainingS, lang))")
                         .font(SnText.caption.monospacedDigit())
                         .foregroundStyle(SnColor.ink2)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
+                    if positionStatus == .ambiguous {
+                        Tag(
+                            text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
+                            background: SnColor.warnSoft,
+                            foreground: SnColor.warn
+                        )
+                        .accessibilityIdentifier("nav.hud.positionAmbiguous")
+                    }
                 }
-                if !arrived && positionStatus == .ambiguous {
-                    Tag(
-                        text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
-                        background: SnColor.warnSoft,
-                        foreground: SnColor.warn
-                    )
-                    .accessibilityIdentifier("nav.hud.positionAmbiguous")
+                .padding(.horizontal, SnSpace.s4)
+
+                if zoneAmbiguous {
+                    SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityIdentifier("nav.hud.zoneAmbiguous")
                 }
-            }
-            .padding(.horizontal, SnSpace.s4)
 
-            if !arrived && zoneAmbiguous {
-                SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
-                    .padding(.horizontal, SnSpace.s4)
-                    .accessibilityIdentifier("nav.hud.zoneAmbiguous")
-            }
-
-            if !strip.isEmpty {
-                NavTripStrip(segments: strip, stripAt: stripAt, lang: lang, onPeekFloor: onPeekFloor)
-                    .padding(.horizontal, SnSpace.s4)
-            } else {
-                ProgressView(value: fraction)
-                    .tint(SnColor.route)
-                    .padding(.horizontal, SnSpace.s4)
-                    .accessibilityLabel(Str.routeProgress.get(lang))
-                    .accessibilityIdentifier("nav.progress")
-            }
-
-            HStack(spacing: 8) {
-                if arrived {
-                    SnButton(Str.done.get(lang), .primary, small: true, action: onEnd)
-                        .accessibilityIdentifier("nav.done")
+                if !strip.isEmpty {
+                    NavTripStrip(segments: strip, stripAt: stripAt, lang: lang, onPeekFloor: onPeekFloor)
+                        .padding(.horizontal, SnSpace.s4)
                 } else {
+                    ProgressView(value: fraction)
+                        .tint(SnColor.route)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityLabel(Str.routeProgress.get(lang))
+                        .accessibilityIdentifier("nav.progress")
+                }
+
+                HStack(spacing: 8) {
                     let following = navigation.following
                     Button { onOverview(!following) } label: {
                         Label(
@@ -1785,8 +1844,8 @@ private struct NavHud: View {
                     .buttonStyle(SnButtonStyle(kind: .danger, small: true))
                     .accessibilityIdentifier("nav.end")
                 }
+                .padding(.horizontal, SnSpace.s4)
             }
-            .padding(.horizontal, SnSpace.s4)
 
             if let target = arrivedFloorTarget {
                 SnButton(Str.arrivedOnFloor(target.shortName).get(lang), .tinted, small: true) {
@@ -1840,6 +1899,161 @@ private struct NavHud: View {
         }
         .padding(.top, SnSpace.s3)
         .padding(.bottom, SnSpace.s4)
+    }
+}
+
+private struct ArrivalCard: View {
+    let destination: RouteEndpoint
+    let arrival: NavArrival?
+    let floorName: (String?) -> String
+    let lang: Lang
+    let savedSpot: MySpot?
+    let content: ContentRecord?
+    let photoKey: String
+    let loadHero: () async -> CGImage?
+    let onToggleSave: (() -> Void)?
+    let onViewDetails: (() -> Void)?
+    let onDone: () -> Void
+
+    private var poi: Poi? {
+        if case .place(let p) = destination { return p }
+        return nil
+    }
+
+    private var title: String {
+        if let spot = savedSpot { return spot.name }
+        return destination.label(lang, floorName: floorName)
+    }
+
+    private var secondaryJa: String? {
+        guard let ja = poi?.name.secondaryJa(lang), ja != title else { return nil }
+        return ja
+    }
+
+    private var floorTag: String? {
+        if let short = arrival?.level.shortName, !short.isBlank { return short }
+        switch destination {
+        case .place(let p):
+            let name = floorName(p.levelId)
+            return (!name.isBlank && name != "—") ? name : nil
+        case .picked(let pt):
+            if let short = pt.floorShortName, !short.isBlank { return short }
+            let name = floorName(pt.levelId)
+            return (!name.isBlank && name != "—") ? name : nil
+        case .currentLocation:
+            return nil
+        }
+    }
+
+    var body: some View {
+        let sections = StoreSections.of(content)
+        let hasHours = sections.hours && !(content?.hours ?? "").isBlank
+        let hasBadges = sections.badges
+        let showSidecarMeta = content != nil && (hasHours || hasBadges)
+        let isSaved = savedSpot != nil
+
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            HStack(spacing: SnSpace.s2) {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(SnColor.ok)
+                    Text(Str.arrived.get(lang))
+                        .font(SnText.callout.weight(.bold))
+                        .foregroundStyle(SnColor.ok)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("nav.remaining")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(SnColor.ok.opacity(0.12), in: Capsule())
+
+                if let floorTag {
+                    Tag(text: floorTag, background: SnColor.ink, foreground: SnColor.onAccent)
+                        .accessibilityIdentifier("nav.arrival.floor")
+                }
+            }
+
+            HStack(alignment: .center, spacing: SnSpace.s3) {
+                if sections.hero, !photoKey.isBlank {
+                    ArrivalSidecarThumbnail(photoKey: photoKey, side: 56, load: loadHero)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(SnText.title)
+                        .foregroundStyle(SnColor.ink)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("nav.arrival.title")
+                    if let secondaryJa {
+                        Text(secondaryJa)
+                            .font(SnText.caption)
+                            .foregroundStyle(SnColor.ink2)
+                            .lineLimit(1)
+                            .environment(\.locale, Locale(identifier: "ja"))
+                            .accessibilityIdentifier("nav.arrival.secondaryJa")
+                    }
+                }
+                Spacer(minLength: SnSpace.s1)
+                if let onToggleSave {
+                    Button(action: onToggleSave) {
+                        HStack(spacing: 5) {
+                            Image(systemName: isSaved ? "star.fill" : "star")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(isSaved ? SnColor.star : SnColor.ink2)
+                            Text((isSaved ? MySpotStrings.saved : MySpotStrings.save).get(lang))
+                                .font(SnText.caption.weight(.semibold))
+                                .foregroundStyle(isSaved ? SnColor.warn : SnColor.ink)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(isSaved ? SnColor.starSoft : SnColor.fill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("nav.arrival.save")
+                }
+            }
+
+            if showSidecarMeta, let record = content {
+                VStack(alignment: .leading, spacing: SnSpace.s2) {
+                    if hasHours, let hours = record.hours {
+                        HStack(spacing: SnSpace.s2) {
+                            Text(PlaceContentStrings.hours.get(lang))
+                                .font(SnText.caption.weight(.semibold))
+                            Text(hours)
+                                .font(SnText.caption)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(SnColor.ink2)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("nav.arrival.hours")
+                    }
+                    if hasBadges {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: SnSpace.s1) {
+                                ForEach(Array(record.contentBadges.prefix(3)), id: \.self) { badge in
+                                    Tag(text: badge.label.get(lang), background: SnColor.brandSoft, foreground: SnColor.brandInk)
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("nav.arrival.badges")
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("nav.arrival.sidecar")
+            }
+
+            HStack(spacing: SnSpace.s2) {
+                if poi != nil, let onViewDetails {
+                    SnButton(Str.viewDetails.get(lang), .soft, small: true, action: onViewDetails)
+                        .accessibilityIdentifier("nav.arrival.details")
+                }
+                SnButton(Str.done.get(lang), .primary, small: true, action: onDone)
+                    .accessibilityIdentifier("nav.done")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nav.arrival.card")
     }
 }
 
@@ -2014,6 +2228,12 @@ private struct NavOptionsPanel: View {
     var positionStatus: PositionStatus = .locked
     var zoneAmbiguous: Bool = false
     var onZonePrompt: () -> Void = {}
+    var savedSpot: MySpot? = nil
+    var destinationContent: ContentRecord? = nil
+    var destinationPhotoKey: String = ""
+    var loadDestinationHero: () async -> CGImage? = { nil }
+    var onToggleSaveDestination: (() -> Void)? = nil
+    var onViewDetails: (() -> Void)? = nil
 
     var body: some View {
         let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing

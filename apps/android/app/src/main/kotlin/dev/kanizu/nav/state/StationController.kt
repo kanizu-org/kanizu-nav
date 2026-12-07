@@ -1264,6 +1264,20 @@ class StationController(
                     is SaveSpotResult.Removed -> Phase.Designated(p.point.copy(savedSpotId = null, label = null))
                     is SaveSpotResult.LimitReached -> p
                 }
+                is Phase.Navigating -> {
+                    val picked = (p.destination as? RouteEndpoint.Picked)?.point
+                    if (picked != null && picked.levelId == point.levelId && kotlin.math.hypot(picked.x - point.x, picked.y - point.y) < 0.5) {
+                        val updatedPoint = when (res) {
+                            is SaveSpotResult.Saved -> picked.copy(savedSpotId = res.spot.id, label = res.spot.name)
+                            is SaveSpotResult.Updated -> picked.copy(savedSpotId = res.spot.id, label = res.spot.name)
+                            is SaveSpotResult.Removed -> picked.copy(savedSpotId = null, label = null)
+                            is SaveSpotResult.LimitReached -> picked
+                        }
+                        p.copy(destination = RouteEndpoint.Picked(updatedPoint))
+                    } else {
+                        p
+                    }
+                }
                 else -> p
             }
             cur.copy(phase = nextPhase)
@@ -2229,10 +2243,34 @@ class StationController(
     }
 
     fun endNav() {
-        if (state.value.phase !is Phase.Navigating) return
+        val navPhase = state.value.phase as? Phase.Navigating ?: return
+        val wasArrived = navPhase.arrived || liveNav?.phase?.isArrived == true
+        val finalHere = liveHere ?: state.value.here
+        val arrivedTarget = if (wasArrived) arrivalTargetOf(navPhase, finalHere) else null
+        teardownNavigation(finalHere)
+        if (arrivedTarget != null) {
+            exitToBrowseAtArrival(arrivedTarget.first, arrivedTarget.second, arrivedTarget.third)
+        } else {
+            showStationPlan()
+        }
+        syncMarkers()
+        syncResultSet()
+    }
+
+    /** Finishes an arrived trip and opens the destination POI's detail sheet without resetting camera mode/heading. */
+    fun openArrivedDetails() {
+        val navPhase = state.value.phase as? Phase.Navigating ?: return
+        val poi = (navPhase.destination as? RouteEndpoint.Place)?.poi ?: return
+        val finalHere = liveHere ?: state.value.here
+        teardownNavigation(finalHere)
+        selectPoi(poi.poiId)
+        syncMarkers()
+        syncResultSet()
+    }
+
+    private fun teardownNavigation(finalHere: Estimate?) {
         stopLiveSensorsAndRecording()
         resetGuidance()
-        val finalHere = liveHere ?: state.value.here
         if (liveNav != null) {
             navCall("nav.end", buildJsonObject { put("now_ms", timestamp()) })
         }
@@ -2246,9 +2284,50 @@ class StationController(
         clearRoute()
         _state.update { it.copy(here = finalHere ?: it.here, phase = Phase.Browse, fixSheetOpen = false, teleportArmed = false) }
         liveHere = null
-        showStationPlan()
-        syncMarkers()
-        syncResultSet()
+    }
+
+    private fun arrivalTargetOf(navPhase: Phase.Navigating, finalHere: Estimate?): Triple<String?, Double?, Double?> {
+        val destPoint = navPhase.plan.guidance?.points?.lastOrNull()
+        val destEndpointLevel = when (val d = navPhase.destination) {
+            is RouteEndpoint.Place -> d.poi.levelId
+            is RouteEndpoint.Picked -> d.point.levelId
+            RouteEndpoint.CurrentLocation -> null
+        }
+        val destEndpointEast = when (val d = navPhase.destination) {
+            is RouteEndpoint.Place -> d.poi.xyz.getOrNull(0)
+            is RouteEndpoint.Picked -> d.point.x
+            RouteEndpoint.CurrentLocation -> null
+        }
+        val destEndpointNorth = when (val d = navPhase.destination) {
+            is RouteEndpoint.Place -> d.poi.xyz.getOrNull(1)
+            is RouteEndpoint.Picked -> d.point.y
+            RouteEndpoint.CurrentLocation -> null
+        }
+        val destStepLevel = navPhase.plan.guidance?.steps?.lastOrNull()?.levelId
+        val levelId = finalHere?.levelId
+            ?: navPhase.nav?.arrival?.level?.levelId
+            ?: destStepLevel
+            ?: destEndpointLevel
+        val east = finalHere?.xyz?.getOrNull(0) ?: destPoint?.xyz?.getOrNull(0) ?: destEndpointEast
+        val north = finalHere?.xyz?.getOrNull(1) ?: destPoint?.xyz?.getOrNull(1) ?: destEndpointNorth
+        return Triple(levelId, east, north)
+    }
+
+    /**
+     * Smooth 800 ms exit-to-browse on arrival: preserves the destination floor,
+     * current 2D/3D view mode, and current compass heading while easing out to a
+     * comfortable browse span centered on the arrived location (instant snap under
+     * reduced motion).
+     */
+    private fun exitToBrowseAtArrival(levelId: String?, east: Double?, north: Double?) {
+        clearSelection()
+        levelId?.let { level -> mapCall("map.set_floor", buildJsonObject { put("level_id", level) }) }
+        mapCall("map.fly_to", buildJsonObject {
+            east?.takeIf { it.isFinite() }?.let { put("east", it) }
+            north?.takeIf { it.isFinite() }?.let { put("north", it) }
+            put("span_m", ARRIVAL_EXIT_SPAN_M)
+            put("duration_ms", ARRIVAL_EXIT_DURATION_MS)
+        })
     }
 
     /**
@@ -2579,6 +2658,10 @@ class StationController(
     companion object {
         /** Metres across the view's height while following: a few shopfronts either side. */
         const val FOLLOW_SPAN_M = 48.0
+        /** Comfortable browse span (metres) eased to on arrival exit. */
+        const val ARRIVAL_EXIT_SPAN_M = 64.0
+        /** Smooth exit-to-browse camera ease duration (ms) when leaving an arrived trip. */
+        const val ARRIVAL_EXIT_DURATION_MS = 800.0
         /** Minimum interval (seconds) between routine HUD/progress StateFlow publishes during 60 Hz Demo Walk. */
         const val HUD_PUBLISH_INTERVAL_S = 0.2
         /** Heartbeat interval (seconds) for time-driven `nav.tick` updates while stationary/paused. */

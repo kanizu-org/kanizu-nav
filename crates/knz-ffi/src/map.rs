@@ -274,6 +274,8 @@ struct FlyToCall {
     /// host sends it only to a core that knows it.
     #[serde(default)]
     follow: bool,
+    /// Optional ease duration in milliseconds for non-follow `fly_to` moves (defaults to 650 ms).
+    duration_ms: Option<f32>,
 }
 
 /// A control floating over the map, in the viewport's points.
@@ -2329,22 +2331,24 @@ impl Map {
             }
             "map.fly_to" => {
                 let call: FlyToCall = parse(payload)?;
-                let values = [call.east, call.north, call.span_m, call.azimuth_rad, call.tilt_rad];
+                let values = [call.east, call.north, call.span_m, call.azimuth_rad, call.tilt_rad, call.duration_ms];
                 if values.iter().flatten().any(|v| !v.is_finite()) {
                     return Err(invalid("every value given must be finite"));
                 }
                 self.auto_frame = AutoFrame::Off;
                 let camera = self.scene.camera_mut();
                 let positioned = call.east.is_some() || call.north.is_some();
+                if positioned && call.azimuth_rad.is_none() {
+                    camera.release_bearing();
+                }
                 if call.follow {
                     self.director.note_follow(call.east, call.north, call.azimuth_rad);
-                    if positioned && call.azimuth_rad.is_none() {
-                        // North-up or fixed-bearing follow: the heading is no longer chased, so no lead either.
-                        camera.release_bearing();
-                    }
                     camera.follow(call.east, call.north, call.azimuth_rad);
                     camera.fly_to(None, None, None, call.span_m, None, call.tilt_rad);
                 } else {
+                    if let Some(ms) = call.duration_ms {
+                        camera.set_next_fly_duration_s(ms * 0.001);
+                    }
                     camera.fly_to(call.east, call.north, None, call.span_m, call.azimuth_rad, call.tilt_rad);
                     if positioned {
                         // A jump to a place shows it at the free area's centre, not in a followed view's lower third.
