@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// The top of the screen: menu and search field, or menu and the step under way while navigating.
 struct TopChrome: View {
@@ -417,12 +418,13 @@ private struct LayersControl: View {
 }
 
 /// Floor switcher (`FloorRail.tsx`): top storey first; the one in view is an ink tag; storeys the
-/// route touches carry a route-blue bar. Up to seven storeys it shows them all. A taller station
-/// gets the compact rail: five whole pills around the active floor, steppers that carry what lies
-/// past either end, a `⋯` divider where the window skips storeys, a bracket over the storeys
-/// "All floors" stacks, and a button to every floor in a grouped sheet (`FloorRailModel`).
-/// While `navigating` it collapses to a single current-floor chip (tap to expand), ahead of both
-/// the full and the compact rail; picking a floor collapses it again.
+/// route touches carry a route-blue bar. Up to six storeys it shows them all at natural height.
+/// A taller station renders every floor in a bounded vertical scroll viewport (`5.5` rows tall so
+/// a half-row peek signals scrollability) with top/bottom edge fades, off-screen route/result cues,
+/// a bracket over the storeys "All floors" stacks, and a pinned button to every floor in a grouped
+/// sheet (`FloorRailModel`).
+/// While `navigating` it collapses to a single current-floor chip (tap to expand); picking a floor
+/// collapses it again.
 struct FloorRail: View {
     let floors: [FloorGroup]
     let rail: [RailFloor]
@@ -433,10 +435,13 @@ struct FloorRail: View {
     var navigating = false
     let lang: Lang
     let onFloor: (Int) -> Void
-    @State private var expanded = false
 
-    @State private var offset = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var expanded = false
     @State private var gridOpen = false
+    @State private var scrollOffset: CGFloat = 0
+    @State private var lastScrollRow: Int? = nil
+    @State private var suppressHapticsUntil: Date = .distantPast
 
     var body: some View {
         Group {
@@ -450,7 +455,24 @@ struct FloorRail: View {
         .onChange(of: navigating) {
             expanded = false
             gridOpen = false
+            scrollOffset = expectedScrollOffset()
+            lastScrollRow = nil
         }
+    }
+
+    private func expectedScrollOffset() -> CGFloat {
+        guard FloorRailModel.isScrollable(rail.count) else { return 0 }
+        let rowHeight = Double(SnSpace.hit)
+        let contentViewportHeight = rowHeight * FloorRailModel.railVisibleRows
+        let activePosition = rail.firstIndex(where: { $0.index == activeFloor }) ?? 0
+        return CGFloat(
+            FloorRailModel.centeredScrollOffset(
+                activePosition: activePosition,
+                count: rail.count,
+                rowHeight: rowHeight,
+                viewportHeight: contentViewportHeight
+            )
+        )
     }
 
     /// Picking a floor (a pill or the grid) collapses the active-navigation rail back to its chip.
@@ -460,9 +482,17 @@ struct FloorRail: View {
         onFloor(index)
     }
 
+    private func triggerSelectionHaptic() {
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
     private var chip: some View {
         let current = floors[activeFloor]
-        return Button { expanded = true } label: {
+        return Button {
+            scrollOffset = expectedScrollOffset()
+            lastScrollRow = nil
+            expanded = true
+        } label: {
             VStack(spacing: 1) {
                 Text(current.shortName)
                     .font(SnText.sign)
@@ -480,47 +510,152 @@ struct FloorRail: View {
         }
         .buttonStyle(.plain)
         .padding(4)
+        .background {
+            Color.clear
+                .contentShape(RoundedRectangle(cornerRadius: SnRadius.rail, style: .continuous))
+                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in })
+        }
         .material(RoundedRectangle(cornerRadius: SnRadius.rail, style: .continuous))
         .accessibilityLabel("\(Str.floor.get(lang)) \(current.shortName) · \(Str.expandFloors.get(lang))")
         .accessibilityIdentifier("floor.chip")
     }
 
     @ViewBuilder private var fullRail: some View {
-        let activePosition = max(0, rail.firstIndex { $0.index == activeFloor } ?? 0)
-        let window = FloorRailModel.railWindow(count: rail.count, activePosition: activePosition, offset: offset)
-        let range = FloorRailModel.offsetRange(count: rail.count, activePosition: activePosition)
-        let past = FloorRailModel.offWindow(rail, window: window, routeFloors: routeFloors, counts: counts)
+        let scrollable = FloorRailModel.isScrollable(rail.count)
+        let rowHeight = SnSpace.hit
+        let verticalPadding: CGFloat = 4
+        let viewportHeight = rowHeight * CGFloat(FloorRailModel.railVisibleRows)
+        let cues: RailScrollCues = scrollable
+            ? FloorRailModel.scrollCues(
+                rail,
+                scrollOffset: Double(scrollOffset),
+                viewportHeight: Double(viewportHeight),
+                rowHeight: Double(rowHeight),
+                routeFloors: routeFloors,
+                counts: counts
+            )
+            : RailScrollCues(canScrollUp: false, canScrollDown: false, routeAbove: false, routeBelow: false, countAbove: 0, countBelow: 0)
+
         VStack(spacing: 0) {
-            if window.compact {
-                RailStepper(up: true, past: past.above, enabled: offset > range.lowerBound, lang: lang) {
-                    offset = min(max(offset - 1, range.lowerBound), range.upperBound)
+            if scrollable {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 0) {
+                            ForEach(rail, id: \.index) { entry in
+                                let index = entry.index
+                                FloorButton(
+                                    name: floors[index].shortName,
+                                    active: index == activeFloor,
+                                    onRoute: routeFloors.contains(index),
+                                    count: counts[index] ?? 0,
+                                    stacked: stacked.contains(index),
+                                    lang: lang,
+                                    action: {
+                                        triggerSelectionHaptic()
+                                        pick(index)
+                                    }
+                                )
+                                .id(index)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, verticalPadding)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: FloorRailScrollOffsetKey.self,
+                                    value: -geo.frame(in: .named("floor-rail-scroll")).minY
+                                )
+                            }
+                        )
+                    }
+                    .coordinateSpace(.named("floor-rail-scroll"))
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(width: 56, height: viewportHeight + verticalPadding * 2)
+                    .accessibilityIdentifier("floor.scroll")
+                    .onPreferenceChange(FloorRailScrollOffsetKey.self) { next in
+                        let clamped = max(0, next)
+                        if abs(clamped - scrollOffset) > 0.5 {
+                            scrollOffset = clamped
+                        }
+                        let row = FloorRailModel.scrollRowTick(
+                            scrollOffset: Double(clamped),
+                            rowHeight: Double(rowHeight),
+                            count: rail.count
+                        )
+                        if let prev = lastScrollRow, prev != row, Date() >= suppressHapticsUntil {
+                            triggerSelectionHaptic()
+                        }
+                        lastScrollRow = row
+                    }
+                    .mask {
+                        VStack(spacing: 0) {
+                            LinearGradient(
+                                colors: [cues.canScrollUp ? .clear : .black, .black],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 18)
+                            Color.black
+                            LinearGradient(
+                                colors: [.black, cues.canScrollDown ? .clear : .black],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 18)
+                        }
+                    }
+                    .overlay(alignment: .top) {
+                        if cues.routeAbove || cues.countAbove > 0 {
+                            OffscreenEdgeCue(
+                                above: true,
+                                route: cues.routeAbove,
+                                count: cues.countAbove,
+                                lang: lang
+                            )
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if cues.routeBelow || cues.countBelow > 0 {
+                            OffscreenEdgeCue(
+                                above: false,
+                                route: cues.routeBelow,
+                                count: cues.countBelow,
+                                lang: lang
+                            )
+                        }
+                    }
+                    .onAppear {
+                        scrollOffset = expectedScrollOffset()
+                        lastScrollRow = nil
+                        suppressHapticsUntil = Date().addingTimeInterval(0.2)
+                        if rail.contains(where: { $0.index == activeFloor }) {
+                            proxy.scrollTo(activeFloor, anchor: .center)
+                        }
+                    }
+                    .onChange(of: activeFloor) { _, nextFloor in
+                        guard rail.contains(where: { $0.index == nextFloor }) else { return }
+                        suppressHapticsUntil = Date().addingTimeInterval(0.35)
+                        if reduceMotion {
+                            proxy.scrollTo(nextFloor, anchor: .center)
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                proxy.scrollTo(nextFloor, anchor: .center)
+                            }
+                        }
+                    }
+                    .onChange(of: rail.count) { _, _ in
+                        guard rail.contains(where: { $0.index == activeFloor }) else { return }
+                        scrollOffset = expectedScrollOffset()
+                        lastScrollRow = nil
+                        suppressHapticsUntil = Date().addingTimeInterval(0.2)
+                        proxy.scrollTo(activeFloor, anchor: .center)
+                    }
                 }
-            }
-            ForEach(FloorRailModel.railEntries(rail, window: window), id: \.self) { entry in
-                switch entry {
-                case let .gap(above, below):
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(SnColor.ink3)
-                        .frame(width: 48, height: 14)
-                        .accessibilityLabel(Str.floorsGap(floors[rail[above].index].shortName, floors[rail[below].index].shortName).get(lang))
-                case let .floor(position):
-                    let index = rail[position].index
-                    FloorButton(
-                        name: floors[index].shortName,
-                        active: index == activeFloor,
-                        onRoute: routeFloors.contains(index),
-                        count: counts[index] ?? 0,
-                        stacked: window.compact && stacked.contains(index),
-                        lang: lang,
-                        action: { pick(index) }
-                    )
-                }
-            }
-            if window.compact {
-                RailStepper(up: false, past: past.below, enabled: offset < range.upperBound, lang: lang) {
-                    offset = min(max(offset + 1, range.lowerBound), range.upperBound)
-                }
+                Rectangle()
+                    .fill(SnColor.hairline)
+                    .frame(width: 32, height: 1)
+                    .padding(.vertical, 3)
                 Button { gridOpen = true } label: {
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 14, weight: .semibold))
@@ -531,15 +666,36 @@ struct FloorRail: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Str.allFloorsOpen.get(lang))
                 .accessibilityIdentifier("floor.all")
+            } else {
+                ForEach(rail, id: \.index) { entry in
+                    let index = entry.index
+                    FloorButton(
+                        name: floors[index].shortName,
+                        active: index == activeFloor,
+                        onRoute: routeFloors.contains(index),
+                        count: counts[index] ?? 0,
+                        stacked: false,
+                        lang: lang,
+                        action: {
+                            triggerSelectionHaptic()
+                            pick(index)
+                        }
+                    )
+                }
             }
         }
-        .padding(4)
+        .padding(.top, scrollable ? 0 : 4)
+        .padding(.bottom, 4)
+        .padding(.horizontal, scrollable ? 0 : 4)
+        .background {
+            // Swallow stray touches on rail padding/divider so gestures never pan the map underneath.
+            Color.clear
+                .contentShape(RoundedRectangle(cornerRadius: SnRadius.rail, style: .continuous))
+                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in })
+        }
         .material(RoundedRectangle(cornerRadius: SnRadius.rail, style: .continuous))
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Str.floors.get(lang))
-        // A new active floor centres the window on it again.
-        .onChange(of: activeFloor) { offset = 0 }
-        .onChange(of: rail.count) { offset = 0 }
         .sheet(isPresented: $gridOpen) {
             AllFloorsSheet(floors: floors, rail: rail, activeFloor: activeFloor, routeFloors: routeFloors, counts: counts, stacked: stacked, lang: lang) { index in
                 pick(index)
@@ -550,33 +706,47 @@ struct FloorRail: View {
     }
 }
 
-/// A compact-rail stepper: moves the window one floor and says what lies past this end.
-private struct RailStepper: View {
-    let up: Bool
-    let past: OffWindow
-    let enabled: Bool
+private struct FloorRailScrollOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// Compact edge cue signaling route floors or category results scrolled off the visible rail window.
+private struct OffscreenEdgeCue: View {
+    let above: Bool
+    let route: Bool
+    let count: Int
     let lang: Lang
-    let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: up ? "chevron.up" : "chevron.down")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(enabled ? SnColor.ink2 : SnColor.ink4)
-                .frame(width: 48, height: 32)
-                .overlay(alignment: .trailing) {
-                    if past.route { RouteBar(onInk: false) }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if past.count > 0 { CountBadge(count: past.count) }
-                }
-                .contentShape(Rectangle())
+        HStack(spacing: 3) {
+            if route {
+                Capsule()
+                    .fill(SnColor.route)
+                    .frame(width: 16, height: 3)
+            }
+            if count > 0 {
+                Circle()
+                    .fill(SnColor.dest)
+                    .frame(width: 6, height: 6)
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .accessibilityLabel("\((up ? Str.floorsAbove : Str.floorsBelow).get(lang)) (\(past.floors))")
-        .accessibilityValue([past.route ? Str.onRoute.get(lang) : nil, past.count > 0 ? "\(past.count)" : nil].compactMap { $0 }.joined(separator: ", "))
-        .accessibilityIdentifier(up ? "floor.step.up" : "floor.step.down")
+        .padding(.top, above ? 2 : 0)
+        .padding(.bottom, above ? 0 : 2)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(
+            [
+                (above ? Str.floorsAbove : Str.floorsBelow).get(lang),
+                route ? Str.onRoute.get(lang) : nil,
+                count > 0 ? "\(count)" : nil,
+            ]
+            .compactMap { $0 }
+            .joined(separator: ", ")
+        )
+        .accessibilityIdentifier(above ? "floor.offscreen.above" : "floor.offscreen.below")
     }
 }
 

@@ -7,6 +7,7 @@ import dev.kanizu.nav.core.Poi
 import kotlinx.serialization.json.float
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -90,5 +91,44 @@ class FloorRailModelTest {
         assertEquals(CutawayMode.Stack, controller.state.value.cutawayMode)
         assertEquals(2, map.count("map.set_cutaway_mode"))
         assertEquals(2, map.count("map.set_explode"))
+    }
+
+    @Test
+    fun scrollable_rail_threshold_centring_and_edge_cues() {
+        assertFalse(FloorRailModel.isScrollable(6))
+        assertTrue(FloorRailModel.isScrollable(7))
+        assertTrue(FloorRailModel.isScrollable(15))
+
+        val rowHeight = 44f
+        val viewportHeight = rowHeight * FloorRailModel.RAIL_VISIBLE_ROWS // 242f
+        val maxScroll = 12 * rowHeight - viewportHeight // 286f
+
+        // Top and bottom active floors clamp cleanly to 0 and maxScroll.
+        assertEquals(0f, FloorRailModel.centeredScrollOffset(0, 12, rowHeight, viewportHeight), 1e-4f)
+        assertEquals(maxScroll, FloorRailModel.centeredScrollOffset(11, 12, rowHeight, viewportHeight), 1e-4f)
+        // Middle floor (index 5, centre at 242f) centres at 242 - 121 = 121f.
+        assertEquals(121f, FloorRailModel.centeredScrollOffset(5, 12, rowHeight, viewportHeight), 1e-4f)
+
+        val byOrdinal = tower.associate { it.ordinal to it.index }
+        val route = setOf(byOrdinal.getValue(30), byOrdinal.getValue(-2))
+        val counts = mapOf(byOrdinal.getValue(29) to 2, byOrdinal.getValue(-1) to 3)
+
+        // At top: cannot scroll up, can scroll down, route & count below.
+        val topCues = FloorRailModel.scrollCues(tower, 0f, viewportHeight, rowHeight, route, counts)
+        assertEquals(RailScrollCues(false, true, false, true, 0, 3), topCues)
+
+        // At centre (scroll = 121f): can scroll both ways, route and counts on both sides.
+        val midCues = FloorRailModel.scrollCues(tower, 121f, viewportHeight, rowHeight, route, counts)
+        assertEquals(RailScrollCues(true, true, true, true, 2, 3), midCues)
+
+        // At bottom (scroll = maxScroll): can scroll up, cannot scroll down, route & count above.
+        val botCues = FloorRailModel.scrollCues(tower, maxScroll, viewportHeight, rowHeight, route, counts)
+        assertEquals(RailScrollCues(true, false, true, false, 2, 0), botCues)
+
+        // Row tick detents advance once per row height.
+        assertEquals(0, FloorRailModel.scrollRowTick(0f, rowHeight, 12))
+        assertEquals(0, FloorRailModel.scrollRowTick(21f, rowHeight, 12))
+        assertEquals(1, FloorRailModel.scrollRowTick(23f, rowHeight, 12))
+        assertEquals(11, FloorRailModel.scrollRowTick(999f, rowHeight, 12))
     }
 }

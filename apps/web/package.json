@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "check:strings": "node ../../scripts/gen-strings.mjs --check && node --experimental-strip-types scripts/check-strings.ts",
     "test:wheel": "node --experimental-strip-types scripts/check-wheel-target.ts",
+    "test:rail": "node --experimental-strip-types scripts/check-floor-rail.ts",
     "test:labels": "node --experimental-strip-types scripts/check-label-cache.ts",
     "test:routing": "node scripts/build-wasm.mjs --if-missing && node --experimental-strip-types scripts/check-routing.ts && npm run test:cue && npm run test:labels",
     "test:cue": "node --experimental-strip-types scripts/check-cue-dispatcher.ts",
