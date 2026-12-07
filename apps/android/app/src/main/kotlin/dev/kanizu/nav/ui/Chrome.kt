@@ -1,69 +1,68 @@
 package dev.kanizu.nav.ui
 
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.stateDescription
-import dev.kanizu.nav.state.CutawayMode
-import dev.kanizu.nav.state.FloorGroupKey
-import dev.kanizu.nav.state.FloorRailModel
-import dev.kanizu.nav.state.OffWindow
-import dev.kanizu.nav.state.RailEntry
-import dev.kanizu.nav.state.RailFloor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,12 +70,19 @@ import dev.kanizu.nav.core.FloorGroup
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.TransitionState
 import dev.kanizu.nav.i18n.Str
+import dev.kanizu.nav.state.CutawayMode
+import dev.kanizu.nav.state.FloorGroupKey
+import dev.kanizu.nav.state.FloorRailModel
 import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.RailFloor
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.Toast
 import dev.kanizu.nav.state.UiState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlin.math.roundToInt
 
 /** The top of the screen: menu and search field, or menu and the step under way while navigating. */
 @Composable
@@ -500,12 +506,13 @@ private val signAutoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSiz
 
 /**
  * Floor switcher (`FloorRail.tsx`): top storey first; the one in view is an ink tag; storeys the
- * route touches carry a route-blue bar. Up to seven storeys it shows them all. A taller station
- * gets the compact rail: five whole pills around the active floor, steppers that carry what lies
- * past either end, a `⋯` divider where the window skips storeys, a bracket over the storeys
- * "All floors" stacks, and a button to every floor in a grouped sheet ([FloorRailModel]).
- * While [navigating] it collapses to a single current-floor chip (tap to expand), ahead of both
- * the full and the compact rail; picking a floor collapses it again.
+ * route touches carry a route-blue bar. Up to six storeys it shows them all at natural height.
+ * A taller station renders all storeys in a bounded vertical scroll viewport (`5.5` rows tall so
+ * a half-row peek signals scrollability) with top/bottom edge fades, off-screen route/result cues,
+ * a bracket over the storeys "All floors" stacks, and a pinned button to every floor in a grouped
+ * sheet ([FloorRailModel]).
+ * While [navigating] it collapses to a single current-floor chip (tap to expand); picking a floor
+ * collapses it again.
  */
 @Composable
 fun FloorRail(
@@ -521,14 +528,19 @@ fun FloorRail(
     navigating: Boolean = false,
 ) {
     val activePosition = rail.indexOfFirst { it.index == activeFloor }.coerceAtLeast(0)
-    var offset by remember { mutableIntStateOf(0) }
     // Entering or leaving active navigation collapses the rail to its chip and closes the grid.
     var expanded by remember(navigating) { mutableStateOf(false) }
     var gridOpen by remember(navigating) { mutableStateOf(false) }
-    // A new active floor centres the window on it again.
-    LaunchedEffect(activeFloor, rail.size) { offset = 0 }
-    val window = FloorRailModel.railWindow(rail.size, activePosition, offset)
-    val range = FloorRailModel.offsetRange(rail.size, activePosition)
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val context = LocalContext.current
+    val reducedMotion = remember(context) {
+        try {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     if (navigating && !expanded && floors.size > 1) {
         val idx = activeFloor.coerceIn(0, floors.lastIndex)
@@ -538,6 +550,7 @@ fun FloorRail(
             modifier
                 .testTag("nav.floorChip")
                 .material(RoundedCornerShape(SnRadius.rail))
+                .consumeRailPointerEvents()
                 .padding(SnSpace.s1),
         ) {
             Box(
@@ -565,38 +578,139 @@ fun FloorRail(
         return
     }
 
+    val scrollable = FloorRailModel.isScrollable(rail.size)
+
     Column(
         modifier
             .testTag("floor-rail")
             .material(RoundedCornerShape(SnRadius.rail))
+            .consumeRailPointerEvents()
             .padding(SnSpace.s1)
             .semantics { contentDescription = Str.floors.get(lang) }
             .selectableGroup(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        val (above, below) = FloorRailModel.offWindow(rail, window, routeFloors, counts)
-        if (window.compact) {
-            RailStepper(up = true, above, enabled = offset > range.first, lang) { offset = (offset - 1).coerceIn(range) }
-        }
-        for (entry in FloorRailModel.railEntries(rail, window)) {
-            when (entry) {
-                is RailEntry.Gap -> Box(
-                    Modifier
-                        .size(width = 48.dp, height = 14.dp)
-                        .semantics { contentDescription = Str.floorsGap(floors[rail[entry.above].index].shortName, floors[rail[entry.below].index].shortName).get(lang) },
-                    contentAlignment = Alignment.Center,
-                ) { Text("⋯", style = SnText.micro, color = SnColor.ink3) }
-                is RailEntry.Floor -> {
-                    val index = rail[entry.position].index
-                    RailCell(floors[index].shortName, index == activeFloor, index in routeFloors, counts[index] ?: 0, window.compact && index in stacked, lang) {
-                        expanded = false
-                        onFloor(index)
+        if (scrollable) {
+            val viewportHeight = SnSpace.hit * FloorRailModel.RAIL_VISIBLE_ROWS
+            val rowHeightPx = with(density) { SnSpace.hit.toPx() }
+            val viewportHeightPx = with(density) { viewportHeight.toPx() }
+            val scrollState = rememberScrollState()
+            var programmaticScroll by remember { mutableStateOf(false) }
+            var hasInitialScrolled by remember(rail.size) { mutableStateOf(false) }
+
+            LaunchedEffect(activeFloor, rail.size, expanded) {
+                snapshotFlow { scrollState.maxValue }.first { it < Int.MAX_VALUE }
+                val target = FloorRailModel.centeredScrollOffset(activePosition, rail.size, rowHeightPx, viewportHeightPx)
+                    .roundToInt()
+                    .coerceIn(0, scrollState.maxValue)
+                programmaticScroll = true
+                try {
+                    if (!hasInitialScrolled || reducedMotion) {
+                        scrollState.scrollTo(target)
+                    } else {
+                        scrollState.animateScrollTo(target)
                     }
+                    hasInitialScrolled = true
+                } finally {
+                    programmaticScroll = false
                 }
             }
-        }
-        if (window.compact) {
-            RailStepper(up = false, below, enabled = offset < range.last, lang) { offset = (offset + 1).coerceIn(range) }
+
+            LaunchedEffect(scrollState, rail.size, rowHeightPx) {
+                var lastRow: Int? = null
+                snapshotFlow {
+                    FloorRailModel.scrollRowTick(scrollState.value.toFloat(), rowHeightPx, rail.size)
+                }
+                    .distinctUntilChanged()
+                    .collect { row ->
+                        if (lastRow != null && scrollState.isScrollInProgress && !programmaticScroll) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        }
+                        lastRow = row
+                    }
+            }
+
+            val cues by remember(rail, routeFloors, counts, viewportHeightPx, rowHeightPx) {
+                derivedStateOf {
+                    FloorRailModel.scrollCues(
+                        floors = rail,
+                        scrollOffset = scrollState.value.toFloat(),
+                        viewportHeight = viewportHeightPx,
+                        rowHeight = rowHeightPx,
+                        routeFloors = routeFloors,
+                        counts = counts,
+                    )
+                }
+            }
+
+            Box(Modifier.width(48.dp).height(viewportHeight)) {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .testTag("rail-scroll-list")
+                        .verticalScroll(scrollState),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    for (entry in rail) {
+                        val index = entry.index
+                        RailCell(
+                            name = floors[index].shortName,
+                            active = index == activeFloor,
+                            onRoute = index in routeFloors,
+                            count = counts[index] ?: 0,
+                            stacked = index in stacked,
+                            lang = lang,
+                        ) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            expanded = false
+                            onFloor(index)
+                        }
+                    }
+                }
+                if (cues.canScrollUp) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(18.dp)
+                            .background(Brush.verticalGradient(listOf(SnColor.material, SnColor.material.copy(alpha = 0f)))),
+                    )
+                }
+                if (cues.canScrollDown) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(18.dp)
+                            .background(Brush.verticalGradient(listOf(SnColor.material.copy(alpha = 0f), SnColor.material))),
+                    )
+                }
+                if (cues.routeAbove || cues.countAbove > 0) {
+                    OffscreenEdgeCue(
+                        above = true,
+                        route = cues.routeAbove,
+                        count = cues.countAbove,
+                        lang = lang,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                    )
+                }
+                if (cues.routeBelow || cues.countBelow > 0) {
+                    OffscreenEdgeCue(
+                        above = false,
+                        route = cues.routeBelow,
+                        count = cues.countBelow,
+                        lang = lang,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                }
+            }
+            Box(
+                Modifier
+                    .padding(vertical = 3.dp)
+                    .width(32.dp)
+                    .height(1.dp)
+                    .background(SnColor.hairline),
+            )
             Box(
                 Modifier
                     .testTag("rail-all-floors")
@@ -606,6 +720,22 @@ fun FloorRail(
                     .semantics { contentDescription = Str.allFloorsOpen.get(lang) },
                 contentAlignment = Alignment.Center,
             ) { SnIcon(SnIcons.floorGrid, SnColor.ink2, size = 16.sp) }
+        } else {
+            for (entry in rail) {
+                val index = entry.index
+                RailCell(
+                    name = floors[index].shortName,
+                    active = index == activeFloor,
+                    onRoute = index in routeFloors,
+                    count = counts[index] ?: 0,
+                    stacked = false,
+                    lang = lang,
+                ) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    expanded = false
+                    onFloor(index)
+                }
+            }
         }
     }
     if (gridOpen) {
@@ -613,6 +743,63 @@ fun FloorRail(
             expanded = false
             gridOpen = false
             onFloor(it)
+        }
+    }
+}
+
+/**
+ * Consumes any leftover pointer changes on the floor rail during the final pass so horizontal
+ * wiggles, overscroll drags, or touches on padding/dividers never bleed through to the map surface.
+ */
+private fun Modifier.consumeRailPointerEvents(): Modifier = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Final)
+            for (change in event.changes) {
+                if (!change.isConsumed) change.consume()
+            }
+        }
+    }
+}
+
+/** Compact edge cue signaling route floors or category results scrolled off the visible rail window. */
+@Composable
+private fun OffscreenEdgeCue(
+    above: Boolean,
+    route: Boolean,
+    count: Int,
+    lang: Lang,
+    modifier: Modifier = Modifier,
+) {
+    val label = listOfNotNull(
+        (if (above) Str.floorsAbove else Str.floorsBelow).get(lang),
+        Str.onRoute.get(lang).takeIf { route },
+        count.takeIf { it > 0 }?.toString(),
+    ).joinToString(", ")
+    Row(
+        modifier
+            .testTag(if (above) "rail-offscreen-above" else "rail-offscreen-below")
+            .padding(top = if (above) 2.dp else 0.dp, bottom = if (above) 0.dp else 2.dp)
+            .semantics { contentDescription = label },
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (route) {
+            Box(
+                Modifier
+                    .testTag(if (above) "rail-offscreen-above-route" else "rail-offscreen-below-route")
+                    .size(width = 16.dp, height = 3.dp)
+                    .clip(CircleShape)
+                    .background(SnColor.route),
+            )
+        }
+        if (count > 0) {
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(SnColor.dest),
+            )
         }
     }
 }
@@ -668,30 +855,7 @@ private fun CountBadge(count: Int, modifier: Modifier = Modifier) {
     ) { Text(count.toString(), style = SnText.micro.copy(fontSize = 10.sp, lineHeight = 12.sp), color = SnColor.onAccent) }
 }
 
-/** A compact-rail stepper: moves the window one floor and says what lies past this end. */
-@Composable
-private fun RailStepper(up: Boolean, past: OffWindow, enabled: Boolean, lang: Lang, onClick: () -> Unit) {
-    val label = listOfNotNull(
-        "${(if (up) Str.floorsAbove else Str.floorsBelow).get(lang)} (${past.floors})",
-        Str.onRoute.get(lang).takeIf { past.route },
-        past.count.takeIf { it > 0 }?.toString(),
-    ).joinToString(", ")
-    Box(
-        Modifier
-            .testTag(if (up) "rail-step-up" else "rail-step-down")
-            .size(width = 48.dp, height = 32.dp)
-            .clip(RoundedCornerShape(SnRadius.sm))
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = label },
-        contentAlignment = Alignment.Center,
-    ) {
-        SnIcon(if (up) SnIcons.chevronUp else SnIcons.chevronDown, if (enabled) SnColor.ink2 else SnColor.ink4, size = 16.sp)
-        if (past.route) RouteBar(false, Modifier.align(Alignment.CenterEnd).testTag(if (up) "rail-step-up-route" else "rail-step-down-route"))
-        if (past.count > 0) CountBadge(past.count, Modifier.align(Alignment.TopEnd))
-    }
-}
-
-/** Every floor of a tall station in one grouped grid, one tap from the compact rail. */
+/** Every floor of a tall station in one grouped grid, one tap from the scrollable rail. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AllFloorsSheet(

@@ -28,22 +28,34 @@ sealed interface RailEntry {
 /** What lies past one end of the window: what that stepper carries as a badge. */
 data class OffWindow(val route: Boolean, val count: Int, val floors: Int)
 
+/** Scroll edge fades and off-viewport route/result cues for the scrollable floor rail. */
+data class RailScrollCues(
+    val canScrollUp: Boolean,
+    val canScrollDown: Boolean,
+    val routeAbove: Boolean,
+    val routeBelow: Boolean,
+    val countAbove: Int,
+    val countBelow: Int,
+)
+
 enum class FloorGroupKey { Above, Ground, Below }
 
 /**
  * The floor rail's arithmetic, one for one with `apps/web/src/state/floorRail.ts`
  * (and `FloorRailModel.swift`).
  *
- * - Up to [RAIL_COMPACT_ABOVE] storeys the rail shows every floor.
- * - Above that it shows [RAIL_WINDOW] whole pills around the active floor, with steppers that
- *   carry what lies past either end, a `⋯` divider where the window skips storeys, and one tap
- *   to every floor in a grouped grid.
+ * - Up to [RAIL_SCROLL_ABOVE] storeys the rail shows every floor at natural height.
+ * - Above that it shows every floor in a bounded vertical scroll viewport ([RAIL_VISIBLE_ROWS]
+ *   rows tall so a half-row peek signals scrollability) with top/bottom edge fades, off-screen
+ *   route/result cues, and a pinned button to every floor in a grouped grid.
  * - "All floors" (`stack`) stacks the active storey over up to [STACK_WINDOW] − 1 below it, and
  *   the spread it may open to narrows as the stack grows ([explodeMax]).
  */
 object FloorRailModel {
     const val RAIL_COMPACT_ABOVE = 7
     const val RAIL_WINDOW = 5
+    const val RAIL_SCROLL_ABOVE = 6
+    const val RAIL_VISIBLE_ROWS = 5.5f
     const val STACK_WINDOW = 5
     const val DEFAULT_EXPLODE = 1.4f
     const val EXPLODE_MAX_SHORT = 2.2f
@@ -120,4 +132,56 @@ object FloorRailModel {
         FloorGroupKey.Ground to floors.filter { it.ordinal == 0 },
         FloorGroupKey.Below to floors.filter { it.ordinal < 0 },
     ).filter { it.second.isNotEmpty() }
+
+    /** True when the rail bounds its viewport and pins the All floors grid button. */
+    fun isScrollable(count: Int): Boolean = count > RAIL_SCROLL_ABOVE
+
+    /** Target scroll offset (px) that centres [activePosition] inside [viewportHeight]. */
+    fun centeredScrollOffset(activePosition: Int, count: Int, rowHeight: Float, viewportHeight: Float): Float {
+        if (count <= 0 || rowHeight <= 0f || viewportHeight <= 0f) return 0f
+        val pos = activePosition.coerceIn(0, count - 1)
+        val maxScroll = maxOf(0f, count * rowHeight - viewportHeight)
+        val itemCentre = (pos + 0.5f) * rowHeight
+        return (itemCentre - viewportHeight * 0.5f).coerceIn(0f, maxScroll)
+    }
+
+    /** Edge-fade visibility and off-viewport route/result cues for the current scroll position. */
+    fun scrollCues(
+        floors: List<RailFloor>,
+        scrollOffset: Float,
+        viewportHeight: Float,
+        rowHeight: Float,
+        routeFloors: Set<Int>,
+        counts: Map<Int, Int>,
+    ): RailScrollCues {
+        if (floors.isEmpty() || rowHeight <= 0f || viewportHeight <= 0f) {
+            return RailScrollCues(false, false, false, false, 0, 0)
+        }
+        val maxScroll = maxOf(0f, floors.size * rowHeight - viewportHeight)
+        if (maxScroll <= 1f) {
+            return RailScrollCues(false, false, false, false, 0, 0)
+        }
+        val clamped = scrollOffset.coerceIn(0f, maxScroll)
+        val edgeEpsilon = 2f
+        val canScrollUp = clamped > edgeEpsilon
+        val canScrollDown = clamped < maxScroll - edgeEpsilon
+        val firstVisible = kotlin.math.floor((clamped + rowHeight * 0.25f) / rowHeight).toInt().coerceIn(0, floors.size)
+        val lastVisibleExclusive = kotlin.math.ceil((clamped + viewportHeight - rowHeight * 0.25f) / rowHeight).toInt().coerceIn(firstVisible, floors.size)
+        val above = if (canScrollUp) floors.subList(0, firstVisible) else emptyList()
+        val below = if (canScrollDown) floors.subList(lastVisibleExclusive, floors.size) else emptyList()
+        return RailScrollCues(
+            canScrollUp = canScrollUp,
+            canScrollDown = canScrollDown,
+            routeAbove = above.any { it.index in routeFloors },
+            routeBelow = below.any { it.index in routeFloors },
+            countAbove = above.sumOf { counts[it.index] ?: 0 },
+            countBelow = below.sumOf { counts[it.index] ?: 0 },
+        )
+    }
+
+    /** Floor row index currently aligned with the top of the viewport, for haptic tick detents. */
+    fun scrollRowTick(scrollOffset: Float, rowHeight: Float, count: Int): Int {
+        if (count <= 0 || rowHeight <= 0f) return 0
+        return kotlin.math.floor((maxOf(0f, scrollOffset) + rowHeight * 0.5f) / rowHeight).toInt().coerceIn(0, count - 1)
+    }
 }

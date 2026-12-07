@@ -6,11 +6,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.kanizu.nav.core.FloorGroup
 import dev.kanizu.nav.core.Lang
@@ -36,37 +36,35 @@ class FloorRailComposeTest {
     private val rail = names.indices.reversed().map { RailFloor(it, ordinals[it]) }
 
     @Test
-    fun a_tall_station_gets_a_five_pill_window_with_steppers_and_a_gap() {
+    fun a_tall_station_gets_a_scrollable_rail_without_steppers_and_pinned_all_floors() {
         var active by mutableIntStateOf(names.indexOf("5F"))
         compose.setContent {
             FloorRail(floors, rail, active, routeFloors = setOf(names.indexOf("30F")), counts = emptyMap(), stacked = emptySet(), lang = Lang.En, onFloor = { active = it })
         }
-        for (n in listOf("3F", "4F", "5F", "6F", "7F")) compose.onNodeWithTag("rail-floor-$n").assertIsDisplayed()
-        compose.onNodeWithTag("rail-floor-28F").assertDoesNotExist()
-        compose.onNodeWithTag("rail-floor-5F").assertIsSelected()
-        // The route touches 30F, past the top of the window: the up stepper carries its dot.
-        compose.onNodeWithTag("rail-step-up-route", useUnmergedTree = true).assertExists()
-        compose.onNodeWithTag("rail-step-down-route", useUnmergedTree = true).assertDoesNotExist()
-        // Two steps up reach 28F, with a divider over the storeys it skips.
-        compose.onNodeWithTag("rail-step-up").performClick()
-        compose.onNodeWithTag("rail-step-up").performClick()
-        compose.onNodeWithTag("rail-floor-28F").assertIsDisplayed().performClick()
-        assertEquals(names.indexOf("28F"), active)
-    }
+        // Stepper arrows are gone; all floors live inside the bounded scrollable rail.
+        compose.onNodeWithTag("rail-step-up").assertDoesNotExist()
+        compose.onNodeWithTag("rail-step-down").assertDoesNotExist()
+        compose.onNodeWithTag("rail-scroll-list").assertIsDisplayed()
+        compose.onNodeWithTag("rail-all-floors").assertIsDisplayed()
+        compose.onNodeWithTag("rail-floor-5F").assertIsDisplayed().assertIsSelected()
+        for (n in names) compose.onNodeWithTag("rail-floor-$n").assertExists()
 
-    @Test
-    fun the_steppers_stop_at_either_end() {
-        compose.setContent {
-            FloorRail(floors, rail, names.indexOf("30F"), emptySet(), emptyMap(), emptySet(), Lang.En, onFloor = {})
-        }
-        compose.onNodeWithTag("rail-step-up").assertIsNotEnabled()
+        // The route touches 30F, scrolled off above the active 5F window: top edge cue shows route.
+        compose.onNodeWithTag("rail-offscreen-above-route", useUnmergedTree = true).assertExists()
+        compose.onNodeWithTag("rail-offscreen-below-route", useUnmergedTree = true).assertDoesNotExist()
+
+        // Scroll directly to distant top and bottom floors without steppers.
+        compose.onNodeWithTag("rail-floor-28F").performScrollTo().assertIsDisplayed().performClick()
+        assertEquals(names.indexOf("28F"), active)
+        compose.onNodeWithTag("rail-floor-B2").performScrollTo().assertIsDisplayed().performClick()
+        assertEquals(names.indexOf("B2"), active)
     }
 
     @Test
     fun every_floor_is_one_tap_away_in_the_all_floors_sheet() {
         var active by mutableIntStateOf(names.indexOf("5F"))
         compose.setContent { FloorRail(floors, rail, active, emptySet(), emptyMap(), emptySet(), Lang.En, onFloor = { active = it }) }
-        compose.onNodeWithTag("rail-all-floors").performClick()
+        compose.onNodeWithTag("rail-all-floors").assertIsDisplayed().performClick()
         compose.onNodeWithTag("all-floors-sheet").assertIsDisplayed()
         compose.onNodeWithTag("grid-floor-B2").performClick()
         assertEquals(names.indexOf("B2"), active)
@@ -74,12 +72,14 @@ class FloorRailComposeTest {
     }
 
     @Test
-    fun seven_storeys_or_fewer_keep_the_full_rail() {
-        val short = rail.filter { it.index < 7 }
+    fun six_storeys_or_fewer_keep_the_full_rail_without_scroll_or_grid() {
+        val short = rail.filter { it.index < 6 }
         compose.setContent { FloorRail(floors, short, 2, emptySet(), emptyMap(), emptySet(), Lang.En, onFloor = {}) }
         compose.onNodeWithTag("rail-step-up").assertDoesNotExist()
+        compose.onNodeWithTag("rail-step-down").assertDoesNotExist()
+        compose.onNodeWithTag("rail-scroll-list").assertDoesNotExist()
         compose.onNodeWithTag("rail-all-floors").assertDoesNotExist()
-        for (n in names.take(7)) compose.onNodeWithTag("rail-floor-$n").assertExists()
+        for (n in names.take(6)) compose.onNodeWithTag("rail-floor-$n").assertIsDisplayed()
     }
 
     @Test

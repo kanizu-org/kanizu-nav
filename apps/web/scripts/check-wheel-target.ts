@@ -88,6 +88,11 @@ try {
   const allFloors = app.appendChild(new MockElement('div', 'sn-all-floors'));
   const allFloorsBtn = allFloors.appendChild(new MockElement('button'));
 
+  const floorRail = app.appendChild(new MockElement('nav', 'sn-rail', 'sn-rail--scrollable'));
+  const floorRailList = floorRail.appendChild(new MockElement('div', 'sn-rail__list'));
+  const floorRailCell = floorRailList.appendChild(new MockElement('button', 'sn-rail__cell'));
+  const floorRailAll = floorRail.appendChild(new MockElement('button', 'sn-rail__all'));
+
   const popover = app.appendChild(new MockElement('div', 'sn-popover'));
   const popoverBtn = popover.appendChild(new MockElement('button'));
 
@@ -124,12 +129,16 @@ try {
   assert.equal(shouldForwardMapWheel(drawerPopup as unknown as EventTarget, host), false, '.sn-drawer child');
   assert.equal(shouldForwardMapWheel(allFloors as unknown as EventTarget, host), false, '.sn-all-floors');
   assert.equal(shouldForwardMapWheel(allFloorsBtn as unknown as EventTarget, host), false, '.sn-all-floors child');
+  assert.equal(shouldForwardMapWheel(floorRail as unknown as EventTarget, host), false, '.sn-rail');
+  assert.equal(shouldForwardMapWheel(floorRailList as unknown as EventTarget, host), false, '.sn-rail__list');
+  assert.equal(shouldForwardMapWheel(floorRailCell as unknown as EventTarget, host), false, '.sn-rail__cell');
+  assert.equal(shouldForwardMapWheel(floorRailAll as unknown as EventTarget, host), false, '.sn-rail__all');
   assert.equal(shouldForwardMapWheel(popoverBtn as unknown as EventTarget, host), false, 'popover chrome');
   assert.equal(shouldForwardMapWheel(detachedText as unknown as EventTarget, host), false, 'detached text');
   assert.equal(shouldForwardMapWheel(nonNodeTarget, host), false, 'non-Node EventTarget');
   assert.equal(shouldForwardMapWheel(null, host), false, 'null target');
 
-  console.log('check-wheel-target: all 27 assertions passed');
+  console.log('check-wheel-target: all 31 assertions passed');
 } finally {
   Object.assign(globalThis, { Node: prevNode, Element: prevElement });
 }
