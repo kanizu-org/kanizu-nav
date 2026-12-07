@@ -7,6 +7,7 @@ mod common;
 
 use common::{demo, edge_between, expect_route, fresh_session, node, open, request};
 use knz_core::guidance::{GuidedRoute, Labels, Maneuver};
+use knz_core::package::l10n::Lang;
 use knz_core::package::manifest::EscalatorStandSide;
 use knz_core::package::LoadedPackage;
 use knz_core::routing::Profile;
@@ -187,16 +188,21 @@ fn poi_frontage_salience_sign_code_entrances_and_name_flags() {
     assert_eq!(shop.signage_code.as_deref(), Some("S4"));
     assert_eq!(shop.entrances, [node(&pkg, 1), node(&pkg, 2)], "unknown and out-of-range entrance ids drop out");
     assert!(shop.name_generic && !shop.name_machine);
+    assert_eq!(shop.name.is_generic(), shop.name_generic);
 
     let kiosk = pois.get(pois.index_of("poi-kiosk").unwrap());
     assert_eq!(kiosk.salience, Some(0.0));
     assert_eq!(kiosk.signage_code, None, "an empty code is no code");
     assert_eq!(kiosk.frontage_xy, None, "an out-of-range frontage is dropped");
     assert!(!kiosk.name_generic && kiosk.name_machine);
-    assert_eq!((kiosk.name.ja.as_str(), kiosk.name.en.as_str()), ("売店", "Kiosk"), "other locales are skipped, not misread");
+    assert_eq!((kiosk.name.ja(), kiosk.name.en()), ("売店", "Kiosk"));
+    assert_eq!(kiosk.name.get(Lang::ZhHant), "小賣店", "schema 1.4 languages are read");
+    assert_eq!(kiosk.name.get(Lang::Ko), "Kiosk", "a shape this reader predates is skipped, not misread");
+    assert!(kiosk.name.is_machine(Lang::En) && !kiosk.name.is_machine(Lang::ZhHant));
 
     let unnamed = pois.get(pois.index_of("poi-unnamed").unwrap());
     assert!(unnamed.name_generic, "a fallback id is not a name anyone can read");
+    assert!(unnamed.name.is_generic() && !unnamed.name.ja_is_signage(), "the name says so too");
 }
 
 #[test]

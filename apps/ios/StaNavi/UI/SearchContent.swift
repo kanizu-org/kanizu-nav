@@ -113,11 +113,16 @@ struct SearchContent: View {
                         HStack(spacing: SnSpace.s3) {
                             StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 28)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(poi.name.get(lang)).font(SnText.body.weight(.medium)).foregroundStyle(SnColor.ink).lineLimit(1)
+                                Text(poi.name.get(lang))
+                                    .font(SnText.body.weight(.medium))
+                                    .foregroundStyle(SnColor.ink)
+                                    .lineLimit(1)
+                                    .environment(\.locale, lang.locale)
                                 Text(([categoryLabel(poi.category).get(lang)] + [poi.name.other(lang)].compactMap { $0 }).joined(separator: " · "))
                                     .font(SnText.caption)
                                     .foregroundStyle(SnColor.ink3)
                                     .lineLimit(1)
+                                    .environment(\.locale, lang == .ja ? lang.locale : japaneseSignageLocale)
                             }
                             Spacer(minLength: 0)
                             Tag(text: floorName(poi.levelId), background: SnColor.ink, foreground: SnColor.onAccent)

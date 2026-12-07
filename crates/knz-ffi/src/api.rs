@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use knz_core::guidance::tracker::{Observation, RouteTracker, TrackerConfig};
 use knz_core::guidance::{GuidedRoute, Labels};
+use knz_core::package::l10n::{CompactL10n, Lang};
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::manifest::{L10n, Locale};
 use knz_core::package::poi::Poi;
@@ -241,8 +242,8 @@ impl Package {
         StationSummary {
             station_id: manifest.station_id.clone(),
             schema_version: format!("{}.{}", manifest.schema_version.major, manifest.schema_version.minor),
-            name_ja: manifest.name.ja.clone(),
-            name_en: manifest.name.en.clone(),
+            name_ja: manifest.name.ja().to_owned(),
+            name_en: manifest.name.en().to_owned(),
             raw_floor_count: count(manifest.floors.len()),
             dedup_floor_count: count(pkg.levels().distinct_floor_glbs()),
             node_count: count(graph.node_count()),
@@ -279,6 +280,7 @@ impl Package {
                 "level_id": level.level_id,
                 "short_name": level.short_name,
                 "name": level.name,
+                "building_id": level.building_id,
                 "ordinal": level.ordinal,
                 "z_m": level.z_m,
                 "floor": level.group,
@@ -299,6 +301,7 @@ impl Package {
             "asset_catalog_version": manifest.asset_catalog_version,
             "mesh_encoding": manifest.mesh_encoding,
             "context_glb": manifest.entries.context_glb.as_deref().map(|path| self.mesh(path)),
+            "buildings": manifest.buildings,
             "portals": manifest.portals.iter().zip(pkg.portal_nodes()).map(|(portal, node)| json!({
                 "id": portal.id,
                 "level_id": portal.level_id,
@@ -332,6 +335,32 @@ impl Package {
     }
 }
 
+/// The text a host shows for `l10n` in `lang`, and the Japanese sign under it.
+fn text_json(l10n: &CompactL10n, lang: Lang) -> Value {
+    json!({ "text": l10n.get(lang), "secondary_ja": l10n.secondary_ja(lang), "is_machine": l10n.is_machine(lang) })
+}
+
+/// A POI's names resolved for `lang`: one place hosts read display text from.
+#[inline(never)]
+fn display_json(pkg: &LoadedPackage, poi: &Poi, lang: Lang) -> Value {
+    let level = pkg.levels().get(poi.level);
+    let building = level.building_id.as_deref().and_then(|id| pkg.manifest().building(id));
+    json!({
+        "lang": lang,
+        "name": poi.name.get(lang),
+        // The Japanese physical-signage second line, when the UI is not Japanese.
+        "secondary_ja": poi.name.secondary_ja(lang),
+        // Machine-translated: for the About disclosure, never a map badge.
+        "is_machine": poi.name.is_machine(lang),
+        "is_generic": poi.name_generic,
+        "reading": poi.name.reading(),
+        "short_name": poi.short_name.as_ref().map(|s| s.get(lang)),
+        "category_name": poi.kind.as_ref().map(|k| k.get(lang)),
+        "level": text_json(&level.name, lang),
+        "building": building.map(|b| text_json(&b.name, lang)),
+    })
+}
+
 fn poi_json(pkg: &LoadedPackage, poi: &Poi) -> Value {
     let zone = &pkg.graph().zones()[poi.zone as usize];
     json!({
@@ -349,12 +378,16 @@ fn poi_json(pkg: &LoadedPackage, poi: &Poi) -> Value {
         "accessible": poi.accessible,
         "step_free_reachable": poi.step_free_reachable,
         "hidden": poi.hidden,
+        "short_name": poi.short_name,
+        "category_name": poi.kind,
+        "asset_id": poi.asset_id,
+        "is_machine": poi.name_machine,
     })
 }
 
 /// Staffed desks by step-free walk from the origin; reachable first.
 #[inline(never)]
-fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk]) -> Value {
+fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk], lang: Option<Lang>) -> Value {
     // Nearest first; unreachable desks walk forever and sort last. Walking
     // seconds are never negative, so their bit patterns order like the values.
     let mut desks: Vec<(u32, u32)> = pkg.pois().staff_desks().iter().map(|&i| (walks[i as usize].walk_s.to_bits(), i)).collect();
@@ -364,7 +397,7 @@ fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk]) -> Value {
         .take(MAX_STAFF_POIS)
         .map(|&(_, i)| {
             let (poi, walk) = (pkg.pois().get(i), walks[i as usize]);
-            json!({
+            let mut out = json!({
                 "poi_id": poi.id,
                 "name": poi.name,
                 "category": poi.category,
@@ -372,7 +405,11 @@ fn staff_json(pkg: &LoadedPackage, walks: &[PoiWalk]) -> Value {
                 "node_id": pkg.graph().node_id(poi.node),
                 "reachable_step_free": walk.reachable(),
                 "eta_s": Some(walk.walk_s).filter(|s| s.is_finite()),
-            })
+            });
+            if let Some(lang) = lang {
+                out["display"] = display_json(pkg, poi, lang);
+            }
+            out
         })
         .collect()
 }
@@ -567,6 +604,8 @@ struct SearchFrame {
     profile: Option<Profile>,
     /// Asked for, or implied by a step-free walking rank (ADR-05).
     step_free_only: bool,
+    /// Display language; hits carry `display` only when the call named one.
+    lang: Option<Lang>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -575,6 +614,9 @@ struct SearchCall {
     #[serde(default)]
     text: String,
     locale: Option<Locale>,
+    /// BCP-47 UI language (`ja`, `en`, `zh-Hant`, `zh-Hans`, `ko`): hits carry
+    /// `display` names resolved for it. Defaults to `locale`, then `ja`.
+    lang: Option<Lang>,
     level_id: Option<String>,
     #[serde(default)]
     exact_level: bool,
@@ -614,6 +656,15 @@ struct TrackCall {
     accuracy_m: Option<f32>,
 }
 
+/// `station.info` and `poi.get`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LangCall {
+    #[serde(default)]
+    lang: Lang,
+    poi_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct AssetCall {
     asset_id: String,
@@ -629,6 +680,8 @@ struct NowCall {
 struct NavOptionsCall {
     mode: Option<NavMode>,
     locale: Option<Locale>,
+    /// BCP-47 UI language; guidance speaks Japanese for `ja`, English otherwise.
+    lang: Option<Lang>,
     voice: Option<VoiceMode>,
     profile: Option<Profile>,
     prefer_indoor: Option<bool>,
@@ -895,7 +948,7 @@ impl Session {
     #[inline(never)]
     fn search(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let call: SearchCall = parse(payload)?;
-        let SearchFrame { pkg, level, walks, profile, step_free_only } = self.search_frame(&call)?;
+        let SearchFrame { pkg, level, walks, profile, step_free_only, lang } = self.search_frame(&call)?;
         let (chip, category) = match call.category.as_deref() {
             None => (None, None),
             Some(name) => match QuickChip::parse(name) {
@@ -912,7 +965,7 @@ impl Session {
             Some(near) => Some(Near { xyz: near.at.point(&pkg)?.0, radius_m: near.radius_m }),
         };
         let query = SearchQuery {
-            locale: call.locale.unwrap_or(Locale::Ja),
+            lang: lang.or(call.locale.map(Lang::from)).unwrap_or_default(),
             level,
             level_scope: if call.exact_level { LevelScope::Exact } else { LevelScope::Floor },
             category,
@@ -927,11 +980,16 @@ impl Session {
             limit: call.limit.unwrap_or(50),
             ..SearchQuery::new(&call.text)
         };
-        let mut found = self.nav.search(&query);
-        if walks.is_some() {
-            self.out_of_service_last(&pkg, &mut found);
-        }
-        let hits: Vec<Value> = found.iter().map(|hit| self.hit_json(&pkg, hit, profile)).collect();
+        let found = if walks.is_some() {
+            // Demote broken lifts before the limit cuts, so `limit: 1` keeps a working one.
+            let mut all = self.nav.search(&SearchQuery { limit: usize::MAX, ..query.clone() });
+            self.out_of_service_last(&pkg, &mut all);
+            all.truncate(query.limit);
+            all
+        } else {
+            self.nav.search(&query)
+        };
+        let hits: Vec<Value> = found.iter().map(|hit| self.hit_json(&pkg, hit, profile, lang)).collect();
         let mut out = json!({ "fence": self.fence_json(), "hits": hits });
         if found.is_empty() {
             let recovery = pkg.search_index().recover(pkg.pois(), pkg.levels(), &query);
@@ -955,7 +1013,7 @@ impl Session {
         let profile = call.rank_by_walking.as_ref().map(|r| r.profile);
         // ADR-05: ranking by step-free walks never shows a stepped place.
         let step_free_only = call.step_free_only || profile == Some(Profile::StepFree);
-        Ok(SearchFrame { pkg, level, walks, profile, step_free_only })
+        Ok(SearchFrame { pkg, level, walks, profile, step_free_only, lang: call.lang })
     }
 
     /// Moves hits whose own lift, escalator or gate is out of service to
@@ -990,9 +1048,12 @@ impl Session {
 
     /// A search hit: the POI plus its score, highlight and walk.
     #[inline(never)]
-    fn hit_json(&self, pkg: &LoadedPackage, hit: &SearchHit, profile: Option<Profile>) -> Value {
+    fn hit_json(&self, pkg: &LoadedPackage, hit: &SearchHit, profile: Option<Profile>, lang: Option<Lang>) -> Value {
         let poi = pkg.pois().get(hit.poi);
         let mut out = poi_json(pkg, poi);
+        if let Some(lang) = lang {
+            out["display"] = display_json(pkg, poi, lang);
+        }
         out["score"] = json!(hit.score);
         out["match_range_utf16"] = json!(hit.match_range_utf16);
         // Unreachable on foot serialises as null.
@@ -1022,9 +1083,9 @@ impl Session {
     #[inline(never)]
     fn complete(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let call: SearchCall = parse(payload)?;
-        let SearchFrame { pkg, level, walks, profile, step_free_only } = self.search_frame(&call)?;
+        let SearchFrame { pkg, level, walks, profile, step_free_only, lang } = self.search_frame(&call)?;
         let base = SearchQuery {
-            locale: call.locale.unwrap_or(Locale::Ja),
+            lang: lang.or(call.locale.map(Lang::from)).unwrap_or_default(),
             level,
             step_free_only,
             accessible_only: call.accessible_only,
@@ -1049,13 +1110,13 @@ impl Session {
                 json!({ "kind": if c.chip.is_some() { "chip" } else { "category" }, "id": id, "label": label, "icon_id": icon, "count": hits.len(), "nearest_walk_s": nearest })
             })
             .collect();
-        let places: Vec<Value> = index
-            .search(pkg.pois(), pkg.levels(), &base)
-            .iter()
-            .filter(|h| h.name_match)
-            .take(call.places.unwrap_or(5))
-            .map(|hit| self.hit_json(&pkg, hit, profile))
-            .collect();
+        let mut places = index.search(pkg.pois(), pkg.levels(), &base);
+        places.retain(|h| h.name_match);
+        if walks.is_some() {
+            // As `search.query`: a broken lift is never the first suggestion.
+            self.out_of_service_last(&pkg, &mut places);
+        }
+        let places: Vec<Value> = places.iter().take(call.places.unwrap_or(5)).map(|hit| self.hit_json(&pkg, hit, profile, lang)).collect();
         Ok(json!({ "fence": self.fence_json(), "completions": completions, "places": places }))
     }
 
@@ -1064,7 +1125,7 @@ impl Session {
     #[inline(never)]
     fn nearest(&mut self, payload: &[u8]) -> Result<Value, ApiError> {
         let call: SearchCall = parse(payload)?;
-        let SearchFrame { pkg, level, walks, profile, step_free_only } = self.search_frame(&call)?;
+        let SearchFrame { pkg, level, walks, profile, step_free_only, lang } = self.search_frame(&call)?;
         let rank = call.rank_by_walking.as_ref();
         let profile = profile.unwrap_or(Profile::Fastest);
         // Step-free walks with every outage lifted: told apart "blocked by an
@@ -1078,7 +1139,7 @@ impl Session {
                 None => (None, Some(PoiCategory::parse(name).ok_or_else(|| ApiError::new("unknown_category", format!("unknown category {name:?}")))?)),
             };
             let query = SearchQuery {
-                locale: call.locale.unwrap_or(Locale::Ja),
+                lang: lang.or(call.locale.map(Lang::from)).unwrap_or_default(),
                 level,
                 level_scope: if call.exact_level { LevelScope::Exact } else { LevelScope::Floor },
                 chip,
@@ -1102,7 +1163,7 @@ impl Session {
                     let poi = pkg.pois().get(h.poi);
                     h.walk.is_some_and(|w| w.reachable() && (w.tier == WalkTier::SameZone || poi.category.is_gate_boundary()))
                 })
-                .map(|h| self.hit_json(&pkg, h, Some(profile)));
+                .map(|h| self.hit_json(&pkg, h, Some(profile), lang));
 
             let mut group = json!({
                 "id": name,
@@ -1122,7 +1183,7 @@ impl Session {
                 let blocked = unblocked.as_ref().is_some_and(|free| hits.iter().any(|h| free[h.poi as usize].reachable()));
                 if blocked {
                     group["step_free_blocked_by_outage"] = json!(true);
-                    group["staff_assistance_pois"] = staff_json(&pkg, walks);
+                    group["staff_assistance_pois"] = staff_json(&pkg, walks, lang);
                 }
             }
             if hits.is_empty() {
@@ -1131,10 +1192,46 @@ impl Session {
                     group["recovery"] = recovery_json(&pkg, &recovery);
                 }
             }
-            group["hits"] = hits.iter().take(call.limit.unwrap_or(5)).map(|h| self.hit_json(&pkg, h, Some(profile))).collect();
+            group["hits"] = hits.iter().take(call.limit.unwrap_or(5)).map(|h| self.hit_json(&pkg, h, Some(profile), lang)).collect();
             groups.push(group);
         }
         Ok(json!({ "fence": self.fence_json(), "position_known": walks.is_some(), "groups": groups }))
+    }
+
+    /// `station.info`: the station, its levels and buildings named in `lang`.
+    #[inline(never)]
+    fn station_info(&self, payload: &[u8]) -> Result<Value, ApiError> {
+        let LangCall { lang, .. } = parse_or_default(payload)?;
+        let pkg = self.pkg();
+        let manifest = pkg.manifest();
+        Ok(json!({
+            "fence": self.fence_json(),
+            "lang": lang,
+            "station_id": manifest.station_id,
+            "name": text_json(&manifest.name, lang),
+            "levels": pkg.levels().all().iter().map(|level| json!({
+                "level_id": level.level_id,
+                "short_name": level.short_name,
+                "building_id": level.building_id,
+                "name": text_json(&level.name, lang),
+            })).collect::<Vec<_>>(),
+            "buildings": manifest.buildings.iter().map(|b| json!({ "building_id": b.building_id, "name": text_json(&b.name, lang) })).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// `poi.get`: one POI with its names resolved for `lang`.
+    fn poi_get(&self, payload: &[u8]) -> Result<Value, ApiError> {
+        let LangCall { lang, poi_id } = parse(payload)?;
+        let pkg = self.pkg();
+        let id = poi_id.ok_or_else(|| ApiError::new("invalid_request", "poi.get needs poi_id"))?;
+        let index = pkg.pois().index_of(&id).ok_or_else(|| ApiError::new("unknown_poi", format!("POI {id:?} is not in this package")))?;
+        let poi = pkg.pois().get(index);
+        let mut out = poi_json(&pkg, poi);
+        out["display"] = display_json(&pkg, poi, lang);
+        out["keywords"] = json!(poi.keywords);
+        out["readings"] = json!(poi.readings);
+        out["fence"] = self.fence_json();
+        Ok(out)
     }
 
     fn categories(&self) -> Value {
@@ -1317,7 +1414,7 @@ impl Session {
                 let meta = self.route_meta.as_ref();
                 let options = TripOptions {
                     mode: call.mode.unwrap_or_default(),
-                    locale: call.locale.unwrap_or(Locale::Ja),
+                    locale: call.locale.or(call.lang.map(Lang::locale)).unwrap_or(Locale::Ja),
                     voice: call.voice.unwrap_or_default(),
                     profile: call.profile.unwrap_or_else(|| meta.map_or(Profile::Fastest, |m| m.profile)),
                     prefer_indoor: call.prefer_indoor.unwrap_or_else(|| meta.is_some_and(|m| m.prefer_indoor)),
@@ -1414,7 +1511,12 @@ impl Session {
                 let cur = self.trip.as_ref().ok_or_else(|| ApiError::new("no_active_trip", "no navigation trip is active"))?.options();
                 self.trip.as_mut().expect("checked").command(
                     &pkg,
-                    TripCommand::SetOptions { mode: call.mode, locale: call.locale, voice: call.voice, demo_speed: call.demo_speed },
+                    TripCommand::SetOptions {
+                        mode: call.mode,
+                        locale: call.locale.or(call.lang.map(Lang::locale)),
+                        voice: call.voice,
+                        demo_speed: call.demo_speed,
+                    },
                     call.now_ms,
                 )?;
                 let next_profile = call.profile.unwrap_or(cur.profile);
@@ -1444,9 +1546,11 @@ impl Session {
     /// | `route.reroute_avoiding` | `{asset_id \| step_index, request}` | as `route.plan` |
     /// | `route.clear` | — | `{fence}`; ends the active guidance and takes its route off every map |
     /// | `search.query` | search request | `{fence, hits, recovery?}` |
-    /// | `search.complete` | `{text, locale?, rank_by_walking?, …}` | `{fence, completions, places}` |
+    /// | `search.complete` | `{text, lang?, locale?, rank_by_walking?, …}` | `{fence, completions, places}` |
     /// | `search.nearest` | `{categories, rank_by_walking?, …}` | `{fence, position_known, groups}` |
     /// | `search.categories` | — | `{fence, has_zones, chips, categories}` |
+    /// | `station.info` | `{lang?}` | `{fence, lang, station_id, name, levels, buildings}` named in `lang` |
+    /// | `poi.get` | `{poi_id, lang?}` | the POI with `display` names for `lang` |
     /// | `track.update` | `{x, y \| lon, lat, level_id?, accuracy_m?}` | progress along the active guidance |
     /// | `track.reset` | — | `{}` |
     /// | `position.*` | see [`crate::position::call`] | `{estimate, …}` |
@@ -1494,6 +1598,8 @@ impl Session {
             "search.complete" => self.complete(payload)?,
             "search.nearest" => self.nearest(payload)?,
             "search.categories" => self.categories(),
+            "station.info" => self.station_info(payload)?,
+            "poi.get" => self.poi_get(payload)?,
             "track.update" => self.track(payload)?,
             "track.reset" => {
                 self.tracker.reset();

@@ -214,10 +214,20 @@ class StationControllerTest {
         controller.openSearch()
         controller.setQuery("caf")
         val query = session.calls.last { it.first == "search.query" }.second!!
-        assertEquals("en", query["locale"]!!.jsonPrimitive.content)
+        assertEquals("en", query["lang"]!!.jsonPrimitive.content)
         assertEquals(listOf("poi-cafe"), (controller.state.value.phase as Phase.Search).results.map { it.poiId })
         controller.setQuery("")
         assertNull(session.calls.drop(session.calls.indexOfLast { it.first == "search.query" } + 1).firstOrNull { it.first == "search.query" })
+    }
+
+    @Test
+    fun every_language_reaches_the_core_as_its_bcp47_tag() {
+        controller.openSearch()
+        for ((lang, tag) in listOf(Lang.Ja to "ja", Lang.En to "en", Lang.ZhHant to "zh-Hant", Lang.ZhHans to "zh-Hans", Lang.Ko to "ko")) {
+            controller.setLang(lang)
+            controller.setQuery("caf$tag")
+            assertEquals(tag, session.calls.last { it.first == "search.query" }.second!!["lang"]!!.jsonPrimitive.content)
+        }
     }
 
     /** Asserts that [action] asked the host for at least one frame after its last map or mirrored session call. */

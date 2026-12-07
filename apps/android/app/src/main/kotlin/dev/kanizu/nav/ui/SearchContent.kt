@@ -174,10 +174,10 @@ fun SearchContent(
                 ) {
                     StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 28.dp)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(poi.name.get(lang), style = SnText.body.copy(fontWeight = FontWeight.Medium), color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(poi.name.get(lang), style = SnText.body.copy(fontWeight = FontWeight.Medium).inLang(lang), color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             listOfNotNull(categoryLabel(poi.category).get(lang), poi.name.other(lang)).joinToString(" · "),
-                            style = SnText.caption,
+                            style = if (lang == Lang.Ja) SnText.caption else SnText.caption.copy(localeList = JapaneseSignage),
                             color = SnColor.ink3,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,

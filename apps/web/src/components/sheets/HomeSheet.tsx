@@ -4,7 +4,7 @@ import { formatWalk } from '../../domain/format.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PoiTile } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
-import { countLabel, useT } from '../../i18n/index.ts';
+import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
@@ -79,7 +79,7 @@ export function HomeHeader() {
 const NEAREST: CategoryId[] = ['restroom', 'locker', 'elevator', 'gate', 'food'];
 
 export function HomeBody() {
-  const { t, locale } = useT();
+  const { t, locale, lang } = useT();
   const station = useApp((s) => s.station);
   const saved = useApp((s) => s.saved);
   const savedNames = useApp((s) => s.savedNames);
@@ -101,7 +101,7 @@ export function HomeBody() {
   // the best-known one when we do not.
   const picks = useMemo(() => {
     const kinds = NEAREST.filter((c) => station.pois.some((p) => p.category === c));
-    const res = hasPosition ? knzRuntime.nearest(kinds, locale, hereNodeId, profile) : null;
+    const res = hasPosition ? knzRuntime.nearest(kinds, lang, hereNodeId, profile) : null;
     const byId = new Map(station.pois.map((p) => [p.id, p]));
     return kinds
       .map((c, i) => {
@@ -112,7 +112,7 @@ export function HomeBody() {
       })
       .filter((p): p is Poi => !!p);
     // sceneVersion / blocked: outages and package swaps change the answer
-  }, [station, costOf, hasPosition, locale, hereNodeId, profile, sceneVersion, blocked]);
+  }, [station, costOf, hasPosition, lang, hereNodeId, profile, sceneVersion, blocked]);
   const savedPois = saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
   const elevators = station.elevators;
   const down = elevators.filter((e) => blocked.includes(e.assetId));
@@ -125,7 +125,7 @@ export function HomeBody() {
             const line = station.lines.find((l) => l.id === p.lineId);
             const { direction } = platformParts(p, locale);
             return (
-              <button key={p.id} type="button" className="sn-linecard" onClick={() => selectPoi(p.id)} aria-label={p.name[locale]}>
+              <button key={p.id} type="button" className="sn-linecard" onClick={() => selectPoi(p.id)} aria-label={pickL10n(p.name, lang)}>
                 <PoiTile poi={p} line={line} surface="list" size={34} />
                 <span className="min-w-0">
                   {/* the card is a departure board: the destination alone, "for" is implied */}
@@ -133,7 +133,7 @@ export function HomeBody() {
                   <span className="flex items-center gap-1.5 sn-sub whitespace-nowrap">
                     <FloorTag>{floorShort(station, p.levelId)}</FloorTag>
                     {hasPosition && <span className="sn-sign">{formatWalk(costOf(p), locale)}</span>}
-                    {line && <span className="min-w-0 truncate">{line.name[locale]}</span>}
+                    {line && <span className="min-w-0 truncate">{pickL10n(line.name, lang)}</span>}
                   </span>
                 </span>
               </button>

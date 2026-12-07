@@ -262,7 +262,9 @@ export function buildStationFromPackage(
       category: mapped.category,
       stanaviIcon: p.stanavi_icon ?? undefined,
       kind: mapped.kind,
+      // Rust resolved every language (and the provenance a Japanese second line needs) into the map.
       name: {
+        ...p.name,
         ja: p.name?.ja || p.name?.en || p.poi_id,
         en: p.name?.en || p.name?.ja || p.poi_id,
       },
@@ -314,6 +316,7 @@ export function buildStationFromPackage(
     meta: {
       id: info.station_id,
       name: {
+        ...info.name,
         ja: info.name?.ja || info.name?.en || info.station_id,
         en: info.name?.en || info.name?.ja || info.station_id,
       },

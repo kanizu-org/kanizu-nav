@@ -11,19 +11,76 @@ val KnzJson = Json {
     coerceInputValues = true
 }
 
-/** A bilingual string from a package. */
+/**
+ * A localized string from a package or the UI copy. Package text from the Rust core carries all five
+ * UI languages already resolved (`zh-Hant`, `zh-Hans`, `ko` next to `ja` / `en`), the `ja-Hira` reading,
+ * and `_generic` / `_fallback` when `ja` is not the text on a physical sign. UI copy has `ja` / `en` only.
+ */
 @Serializable
-data class L10n(val ja: String = "", val en: String = "") {
+data class L10n(
+    val ja: String = "",
+    val en: String = "",
+    @SerialName("zh-Hant") val zhHant: String? = null,
+    @SerialName("zh-Hans") val zhHans: String? = null,
+    val ko: String? = null,
+    @SerialName("ja-Hira") val jaHira: String? = null,
+    @SerialName("_generic") val generic: Boolean = false,
+    @SerialName("_fallback") val fallback: List<String> = emptyList(),
+) {
+    /** The text for [lang]: its own, else English (the chrome fallback until the full string table), else Japanese. */
     fun get(lang: Lang): String = when (lang) {
         Lang.Ja -> ja.ifBlank { en }
         Lang.En -> en.ifBlank { ja }
+        Lang.ZhHant -> zhHant?.takeIf { it.isNotBlank() } ?: en.ifBlank { ja }
+        Lang.ZhHans -> zhHans?.takeIf { it.isNotBlank() } ?: en.ifBlank { ja }
+        Lang.Ko -> ko?.takeIf { it.isNotBlank() } ?: en.ifBlank { ja }
     }
 
-    /** The other language, shown under the first as a subtitle; null when it says the same thing. */
-    fun other(lang: Lang): String? = get(if (lang == Lang.Ja) Lang.En else Lang.Ja).takeIf { it != get(lang) }
+    /**
+     * The Japanese physical-signage second line: `ja` when the UI is not Japanese, the shown text differs
+     * from it, and it is a real sign (not a generic label or another language standing in for it).
+     */
+    fun secondaryJa(lang: Lang): String? =
+        ja.takeIf { lang != Lang.Ja && !generic && "ja" !in fallback && it.isNotBlank() && it != get(lang) }
+
+    /** The line under the first: English under Japanese, the Japanese sign under any other language; null when it says the same thing. */
+    fun other(lang: Lang): String? = if (lang == Lang.Ja) get(Lang.En).takeIf { it != get(lang) } else secondaryJa(lang)
 }
 
-enum class Lang(val code: String) { Ja("ja"), En("en") }
+/** A UI language by its BCP-47 tag. [ui] is the chrome language until the five-language string table lands. */
+enum class Lang(val code: String, val autonym: String) {
+    Ja("ja", "日本語"),
+    En("en", "English"),
+    ZhHant("zh-Hant", "繁體中文"),
+    ZhHans("zh-Hans", "简体中文"),
+    Ko("ko", "한국어");
+
+    /** BCP-47 tag, as Rust and `LocaleList` take it. */
+    val bcp47: String get() = code
+
+    /** Chrome language: Japanese for [Ja], English otherwise. */
+    val ui: Lang get() = if (this == Ja) Ja else En
+
+    companion object {
+        /**
+         * A BCP-47 tag as the Rust core reads it: zh-TW/zh-HK/zh-MO are Traditional, any other zh Simplified,
+         * empty is Japanese, a language the app does not ship English.
+         */
+        fun parse(tag: String?): Lang {
+            val parts = tag.orEmpty().trim().lowercase().split('-', '_')
+            return when (parts.first()) {
+                "", "ja" -> Ja
+                "ko" -> Ko
+                "zh" -> if (parts.drop(1).any { it == "hant" || it == "tw" || it == "hk" || it == "mo" }) ZhHant else ZhHans
+                else -> En
+            }
+        }
+
+        /** The device language, read the same way. */
+        fun of(locale: java.util.Locale): Lang =
+            parse(listOf(locale.language, locale.script, locale.country).filter { it.isNotEmpty() }.joinToString("-"))
+    }
+}
 
 @Serializable
 data class Fence(

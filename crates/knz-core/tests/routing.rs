@@ -275,7 +275,7 @@ fn golden_step_free_blocked_by_outage() {
     assert_eq!(desks, [("poi-ticket-office", true), ("poi-info", false), ("poi-firstaid", false)]);
     let desk = &blocked.staff_assistance_pois[0];
     assert_eq!((desk.category, desk.level_id.as_str(), desk.node_id), (PoiCategory::Ticketing, "level-1f", 101));
-    assert_eq!((desk.name.ja.as_str(), desk.name.en.as_str()), ("きっぷうりば", "Ticket Office"));
+    assert_eq!((desk.name.ja(), desk.name.en()), ("きっぷうりば", "Ticket Office"));
     assert!(close(desk.eta_s.unwrap(), 20.0 / f64::from(pkg.graph().time_model().walk_mps)));
     assert!(blocked.staff_assistance_pois[1].eta_s.is_none());
 

@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import { lockerFree, openState } from '../domain/format.ts';
 import type { GuidedRoute, RouteMetrics } from '../domain/guidance.ts';
-import { WALK_SPEED_MPS, type L10n, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
+import { WALK_SPEED_MPS, type L10n, type Lang, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
+import { pickL10n } from '../i18n/lang.ts';
 import { knzRuntime, type WalkInfo } from '../wasm/runtime.ts';
 import type { LocationInput, RustRouteSuccess } from '../wasm/types.ts';
 import { useApp, type CategoryKey, type Filters, type MapPin, type RouteEndpoint, type SortKey } from './store.ts';
@@ -336,16 +337,18 @@ export function sortPois(
   pois: Poi[],
   sort: SortKey,
   costOf: (p: Poi) => number,
-  locale: 'ja' | 'en',
+  lang: Lang,
   rankOf: (p: Poi) => number = () => 0,
+  outOfServiceOf: (p: Poi) => boolean = () => false,
 ): Poi[] {
   const list = [...pois];
-  if (sort === 'name') list.sort((a, b) => a.name[locale].localeCompare(b.name[locale], locale));
+  if (sort === 'name') list.sort((a, b) => pickL10n(a.name, lang).localeCompare(pickL10n(b.name, lang), lang));
   else if (sort === 'vacancy') {
     list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || compareCost(costOf(a), costOf(b)));
   } else {
-    // Same side of the fare gates first, however close the other side looks.
-    list.sort((a, b) => rankOf(a) - rankOf(b) || compareCost(costOf(a), costOf(b)));
+    // A broken lift never sorts ahead of a working one; then the same side of the fare gates
+    // first, however close the other side looks.
+    list.sort((a, b) => Number(outOfServiceOf(a)) - Number(outOfServiceOf(b)) || rankOf(a) - rankOf(b) || compareCost(costOf(a), costOf(b)));
   }
   return list;
 }
@@ -377,12 +380,13 @@ export function useCategoryResults(): Poi[] {
   const sort = useApp((s) => s.sort);
   const saved = useApp((s) => s.saved);
   const activeLevel = useApp((s) => s.activeLevel);
-  const locale = useApp((s) => s.locale);
+  const lang = useApp((s) => s.lang);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const profile = useApp((s) => s.profile);
   const costOf = useCostOf();
   const walkOf = useWalkOf();
   const rankOf = useMemo(() => (p: Poi) => walkOf(p)?.rankClass ?? 2, [walkOf]);
+  const outOfServiceOf = useMemo(() => (p: Poi) => walkOf(p)?.outOfService ?? false, [walkOf]);
   const hasPosition = useHasPosition();
   const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
   return useMemo(() => {
@@ -390,7 +394,7 @@ export function useCategoryResults(): Poi[] {
     const by = effectiveSort(sort, category, hasPosition);
     const effectiveFilters: Filters = station.hasZones ? filters : { ...filters, zone: null };
     if (category === 'saved') {
-      return sortPois(applyFilters(poisOfCategory(station, 'saved', saved), effectiveFilters, activeLevel), by, costOf, locale);
+      return sortPois(applyFilters(poisOfCategory(station, 'saved', saved), effectiveFilters, activeLevel), by, costOf, lang);
     }
     if (knzRuntime.hasSession()) {
       const paid: 'paid' | 'free' | null =
@@ -399,7 +403,7 @@ export function useCategoryResults(): Poi[] {
         {
           category,
           text: resultQuery,
-          locale,
+          lang,
           levelId: effectiveFilters.thisFloor ? activeLevel : null,
           paid,
           accessibleOnly: effectiveFilters.accessible,
@@ -415,11 +419,11 @@ export function useCategoryResults(): Poi[] {
           if (effectiveFilters.vacant && (lockerFree(p.locker) ?? 1) <= 0) return false;
           return true;
         });
-      return sortPois(clientFiltered, by, costOf, locale, rankOf);
+      return sortPois(clientFiltered, by, costOf, lang, rankOf, outOfServiceOf);
     }
     if (!category) return [];
-    return sortPois(applyFilters(poisOfCategory(station, category, saved), effectiveFilters, activeLevel), by, costOf, locale, rankOf);
-  }, [station, sceneVersion, category, resultQuery, filters, sort, saved, locale, costOf, rankOf, activeLevel, hasPosition, hereNodeId, poiById, profile]);
+    return sortPois(applyFilters(poisOfCategory(station, category, saved), effectiveFilters, activeLevel), by, costOf, lang, rankOf, outOfServiceOf);
+  }, [station, sceneVersion, category, resultQuery, filters, sort, saved, lang, costOf, rankOf, outOfServiceOf, activeLevel, hasPosition, hereNodeId, poiById, profile]);
 }
 
 export function floorOf(station: Station, levelId: string) {

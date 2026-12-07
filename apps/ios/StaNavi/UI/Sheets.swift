@@ -225,10 +225,21 @@ private struct BilingualTitle: View {
                     .font(SnText.title)
                     .foregroundStyle(SnColor.ink)
                     .lineLimit(2)
+                    .environment(\.locale, lang.locale)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier(identifier)
-                if let other = name.other(lang) {
-                    Text(other).font(SnText.callout).foregroundStyle(SnColor.ink3).lineLimit(1)
+                if lang == .ja {
+                    if let other = name.other(lang) {
+                        Text(other).font(SnText.callout).foregroundStyle(SnColor.ink3).lineLimit(1)
+                    }
+                } else if let signage = name.secondaryJa(lang) {
+                    // What the sign in front of the visitor says, in Japanese glyphs.
+                    Text(signage)
+                        .font(SnText.callout)
+                        .foregroundStyle(SnColor.ink3)
+                        .lineLimit(1)
+                        .environment(\.locale, japaneseSignageLocale)
+                        .accessibilityIdentifier("\(identifier).signage-ja")
                 }
             }
             Spacer(minLength: SnSpace.s2)
@@ -478,11 +489,14 @@ private struct ResultsContent: View {
                                         .font(SnText.body.weight(.medium))
                                         .foregroundStyle(SnColor.ink)
                                         .lineLimit(1)
+                                        .environment(\.locale, lang.locale)
                                     let subtitle = ([categoryLabel(poi.category).get(lang)] + [poi.name.other(lang)].compactMap { $0 }).joined(separator: " · ")
+                                    // Outside Japanese, the line ends with the Japanese sign: Japanese glyphs.
                                     Text(subtitle)
                                         .font(SnText.caption)
                                         .foregroundStyle(SnColor.ink3)
                                         .lineLimit(1)
+                                        .environment(\.locale, lang == .ja ? lang.locale : japaneseSignageLocale)
                                 }
                                 Spacer(minLength: SnSpace.s2)
                                 if let minutes = poi.walkMinutes {

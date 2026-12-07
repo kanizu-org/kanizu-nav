@@ -58,6 +58,44 @@ export interface PkgPoi {
   accessible: boolean;
   step_free_reachable: boolean;
   hidden: boolean;
+  /** Schema 1.4: the shorter form the name states, resolved for every language. */
+  short_name?: L10n | null;
+  category_name?: L10n | null;
+  asset_id?: string | null;
+  is_machine?: boolean;
+  /** Names resolved by Rust for the call's `lang` (search calls that pass one, `poi.get`). */
+  display?: RustPoiDisplay;
+}
+
+/** A localized text resolved by Rust for one UI language, with its Japanese physical-signage second line. */
+export interface RustText {
+  text: string;
+  secondary_ja: string | null;
+  is_machine: boolean;
+}
+
+export interface RustPoiDisplay {
+  lang: import('../domain/types.ts').Lang;
+  name: string;
+  secondary_ja: string | null;
+  /** Machine-translated: for the About disclosure, never a map badge. */
+  is_machine: boolean;
+  is_generic: boolean;
+  reading: string | null;
+  short_name: string | null;
+  category_name: string | null;
+  level: RustText;
+  building: RustText | null;
+}
+
+/** `station.info`. */
+export interface RustStationInfo {
+  fence: RustFence;
+  lang: import('../domain/types.ts').Lang;
+  station_id: string;
+  name: RustText;
+  levels: { level_id: string; short_name: string; building_id: string | null; name: RustText }[];
+  buildings: { building_id: string; name: RustText }[];
 }
 
 export interface QuickPickItem {

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::l10n::{machine_bit_of, CompactL10n, MACHINE_ALL, SLOT_KEYS};
 use crate::error::PackageError;
 use crate::geo::{Anchor, Frame};
 use crate::time::{parse_rfc3339, UnixMillis};
@@ -46,19 +47,25 @@ pub enum Locale {
     En,
 }
 
-/// `{ "ja": …, "en": … }`, a bare string, or absent — as found across
-/// manifests, graph edges and POI indexes. Other locale keys are skipped.
+/// `{ "ja": …, "en": …, "zh-Hant": …, … }`, a bare string, or absent — as
+/// found across manifests, graph edges and POI indexes. Unknown keys are skipped.
 #[derive(Debug, Clone)]
 pub(crate) enum RawL10n {
     Text(String),
-    Pair {
-        ja: Option<String>,
-        en: Option<String>,
-        /// Schema 1.4: the name is a generic label ("Shop"), not a sign.
-        generic: bool,
-        /// Schema 1.4: some of the text is machine-translated.
-        machine: bool,
-    },
+    Map(Box<RawMap>),
+}
+
+/// A schema 1.4 `LocalizedText` as read: one optional text per slot
+/// (`ja`, `en`, `zh-Hant`, `zh-Hans`, `ko`, `ja-Hira`) and its provenance.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RawMap {
+    slots: [Option<String>; 6],
+    /// `_generic`: a generic label ("Shop"), not a sign.
+    generic: bool,
+    /// `_fallback: ["ja"]`: the `ja` text is not the Japanese name.
+    ja_fallback: bool,
+    /// `_machine`: [`CompactL10n`] machine bits of the keys a machine wrote.
+    machine: u8,
 }
 
 /// Hand-written rather than `#[serde(untagged)]`, which buffers every value
@@ -78,19 +85,21 @@ impl<'de> Deserialize<'de> for RawL10n {
                 Ok(RawL10n::Text(v))
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<RawL10n, A::Error> {
-                let (mut ja, mut en, mut generic, mut machine) = (None, None, false, false);
+                let mut raw = RawMap::default();
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
                     match &*key {
-                        "ja" => ja = map.next_value()?,
-                        "en" => en = map.next_value()?,
-                        "_generic" => generic = map.next_value::<Flag>()?.0,
-                        "_machine" => machine = map.next_value::<Flag>()?.0,
-                        _ => {
-                            map.next_value::<serde::de::IgnoredAny>()?;
-                        }
+                        "_generic" => raw.generic = map.next_value::<Flag>()?.0,
+                        "_fallback" => raw.ja_fallback = map.next_value::<JaFallback>()?.0,
+                        "_machine" => raw.machine = map.next_value::<MachineKeys>()?.0,
+                        key => match SLOT_KEYS.iter().position(|k| *k == key) {
+                            Some(i) => raw.slots[i] = map.next_value::<SlotText>()?.0,
+                            None => {
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        },
                     }
                 }
-                Ok(RawL10n::Pair { ja, en, generic, machine })
+                Ok(RawL10n::Map(Box::new(raw)))
             }
         }
         deserializer.deserialize_any(V)
@@ -102,6 +111,210 @@ struct Flag(bool);
 impl<'de> Deserialize<'de> for Flag {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         de_flag(deserializer).map(Flag)
+    }
+}
+
+/// `_fallback`: `true`, `"ja"`, or a list of keys that holds `"ja"` marks
+/// the `ja` text as not Japanese; a list naming only other keys does not.
+struct JaFallback(bool);
+
+impl<'de> Deserialize<'de> for JaFallback {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NamesJa { list: false }).map(JaFallback)
+    }
+}
+
+/// Whether a `_fallback` value names `ja`; inside a list only the string
+/// `"ja"` does.
+#[derive(Clone, Copy)]
+struct NamesJa {
+    list: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for NamesJa {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for NamesJa {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a fallback flag or key list")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
+        Ok(v && !self.list)
+    }
+    fn visit_str<E>(self, v: &str) -> Result<bool, E> {
+        Ok(v == "ja")
+    }
+    fn visit_unit<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_none<E>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+        Ok(false)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut ja = false;
+        while let Some(names) = seq.next_element_seed(NamesJa { list: true })? {
+            ja |= names;
+        }
+        Ok(ja)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+/// `_machine`: a list of the keys a machine wrote, one key, or `true` for
+/// all of them (shapes earlier writers used); anything else is none.
+struct MachineKeys(u8);
+
+impl<'de> Deserialize<'de> for MachineKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = MachineKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("machine-written keys")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<MachineKeys, E> {
+                Ok(MachineKeys(if v { MACHINE_ALL } else { 0 }))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<MachineKeys, E> {
+                Ok(MachineKeys(match machine_bit_of(v) {
+                    0 if !v.is_empty() => MACHINE_ALL,
+                    bit => bit,
+                }))
+            }
+            fn visit_unit<E>(self) -> Result<MachineKeys, E> {
+                Ok(MachineKeys(0))
+            }
+            fn visit_none<E>(self) -> Result<MachineKeys, E> {
+                Ok(MachineKeys(0))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<MachineKeys, E> {
+                Ok(MachineKeys(0))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<MachineKeys, E> {
+                Ok(MachineKeys(0))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<MachineKeys, E> {
+                Ok(MachineKeys(0))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<MachineKeys, A::Error> {
+                let mut bits = 0;
+                while let Some(key) = seq.next_element::<ListedKey>()? {
+                    bits |= key.0;
+                }
+                Ok(MachineKeys(bits))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<MachineKeys, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MachineKeys(0))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+/// A slot's text; a shape this reader predates (a map, a number) reads as absent.
+struct SlotText(Option<String>);
+
+impl<'de> Deserialize<'de> for SlotText {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SlotText;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<SlotText, E> {
+                Ok(SlotText(Some(v.to_owned())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<SlotText, E> {
+                Ok(SlotText(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<SlotText, E> {
+                Ok(SlotText(None))
+            }
+            fn visit_unit<E>(self) -> Result<SlotText, E> {
+                Ok(SlotText(None))
+            }
+            fn visit_none<E>(self) -> Result<SlotText, E> {
+                Ok(SlotText(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<SlotText, E> {
+                Ok(SlotText(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<SlotText, E> {
+                Ok(SlotText(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<SlotText, E> {
+                Ok(SlotText(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<SlotText, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(SlotText(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<SlotText, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(SlotText(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// One `_machine` list element: a known key's bit, else `0`.
+struct ListedKey(u8);
+
+impl<'de> Deserialize<'de> for ListedKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ListedKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<ListedKey, E> {
+                Ok(ListedKey(machine_bit_of(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ListedKey, E> {
+                Ok(ListedKey(0))
+            }
+            fn visit_unit<E>(self) -> Result<ListedKey, E> {
+                Ok(ListedKey(0))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ListedKey, E> {
+                Ok(ListedKey(0))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ListedKey, E> {
+                Ok(ListedKey(0))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<ListedKey, E> {
+                Ok(ListedKey(0))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<ListedKey, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ListedKey(0))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ListedKey, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ListedKey(0))
+            }
+        }
+        deserializer.deserialize_any(V)
     }
 }
 
@@ -155,30 +368,45 @@ impl RawL10n {
     pub(crate) fn flags(&self) -> (bool, bool) {
         match self {
             Self::Text(_) => (false, false),
-            Self::Pair { generic, machine, .. } => (*generic, *machine),
+            Self::Map(m) => (m.generic, m.machine != 0),
         }
     }
 
-    /// True when no language carries any text.
+    /// True when no display language carries any text.
     pub(crate) fn is_blank(&self) -> bool {
         match self {
             Self::Text(text) => text.is_empty(),
-            Self::Pair { ja, en, .. } => ja.as_deref().unwrap_or("").is_empty() && en.as_deref().unwrap_or("").is_empty(),
+            Self::Map(m) => m.slots[..5].iter().all(|s| s.as_deref().unwrap_or("").is_empty()),
         }
     }
 
     /// Same fallback chain as the web loader: `ja ← en ← fallback`, `en ← ja`.
     pub(crate) fn resolve(raw: Option<Self>, fallback: &str) -> L10n {
-        let non_empty = |s: Option<String>| s.filter(|s| !s.is_empty());
-        match raw {
-            Some(Self::Text(text)) if !text.is_empty() => L10n::same(text),
-            Some(Self::Pair { ja, en, .. }) => {
-                let en = non_empty(en);
-                let ja = non_empty(ja).or_else(|| en.clone()).unwrap_or_else(|| fallback.to_owned());
-                L10n { en: en.unwrap_or_else(|| ja.clone()), ja }
-            }
-            _ => L10n::same(fallback),
+        let compact = Self::compact(raw, fallback);
+        L10n::new(compact.ja(), compact.en())
+    }
+
+    /// Every language, packed: `ja ← en ← fallback`. A `ja` taken from
+    /// another language is flagged as not the Japanese name.
+    pub(crate) fn compact(raw: Option<Self>, fallback: &str) -> CompactL10n {
+        let mut m = match raw {
+            Some(Self::Text(text)) if !text.is_empty() => return CompactL10n::same(&text),
+            Some(Self::Map(m)) => *m,
+            _ => return CompactL10n::same(fallback),
+        };
+        fn text(s: &Option<String>) -> Option<&str> {
+            s.as_deref().filter(|s| !s.is_empty())
         }
+        let mut flags = u8::from(m.generic) | u8::from(m.ja_fallback) << 1 | m.machine;
+        if text(&m.slots[0]).is_none() {
+            let stand_in = text(&m.slots[1]).or_else(|| m.slots[2..5].iter().find_map(text)).unwrap_or(fallback).to_owned();
+            m.slots[0] = Some(stand_in);
+            if !m.generic {
+                flags |= 1 << 1;
+            }
+        }
+        let slot = |i: usize| m.slots[i].as_deref().unwrap_or("");
+        CompactL10n::from_slots([slot(0), slot(1), slot(2), slot(3), slot(4), slot(5)], flags)
     }
 }
 
@@ -212,7 +440,9 @@ pub struct Floor {
     pub level_id: String,
     pub ordinal: i32,
     pub short_name: String,
-    pub name: L10n,
+    pub name: CompactL10n,
+    /// Schema 1.4: the [`Building`] this level belongs to.
+    pub building_id: Option<String>,
     pub z_m: f64,
     pub display_order: Option<i32>,
     /// Operator namespace → that operator's wire/display codes for this level.
@@ -277,14 +507,21 @@ pub struct Portal {
     pub lat: f64,
     pub z_m: f64,
     pub target_station_id: Option<String>,
-    pub name: Option<L10n>,
+    pub name: Option<CompactL10n>,
+}
+
+/// Schema 1.4 `manifest.buildings`: one named building.
+#[derive(Debug, Clone, Serialize)]
+pub struct Building {
+    pub building_id: String,
+    pub name: CompactL10n,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Manifest {
     pub schema_version: SchemaVersion,
     pub station_id: String,
-    pub name: L10n,
+    pub name: CompactL10n,
     pub generated_at: Option<String>,
     pub generated_at_unix_ms: Option<UnixMillis>,
     /// `sha256:<64 hex>`; optional in 1.0, required in 1.1+.
@@ -307,13 +544,15 @@ pub struct Manifest {
     pub portals: Vec<Portal>,
     pub credits: Vec<String>,
     pub conventions: Conventions,
+    /// Schema 1.4 named buildings; empty before 1.4.
+    pub buildings: Vec<Building>,
 }
 
 #[derive(Deserialize)]
 struct RawManifest {
     schema_version: String,
     station_id: String,
-    name: RawName,
+    name: Option<RawL10n>,
     generated_at: Option<String>,
     content_hash: Option<String>,
     frame: Option<String>,
@@ -331,6 +570,14 @@ struct RawManifest {
     credits: Vec<String>,
     #[serde(default, deserialize_with = "de_conventions")]
     conventions: Conventions,
+    #[serde(default)]
+    buildings: Vec<RawBuilding>,
+}
+
+#[derive(Deserialize)]
+struct RawBuilding {
+    building_id: String,
+    name: Option<RawL10n>,
 }
 
 /// `manifest.conventions`: a map, or `null` for none. Unknown members and
@@ -368,12 +615,6 @@ fn de_conventions<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<C
 }
 
 #[derive(Deserialize)]
-struct RawName {
-    ja: String,
-    en: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct RawAnchor {
     lon: f64,
     lat: f64,
@@ -386,6 +627,7 @@ struct RawFloor {
     ordinal: i32,
     short_name: String,
     name: Option<RawL10n>,
+    building_id: Option<String>,
     z_m: f64,
     display_order: Option<i32>,
     #[serde(default)]
@@ -475,7 +717,8 @@ impl Manifest {
                 return Err(PackageError::schema(MANIFEST_ENTRY, format!("floors.{i}.z_m: must be finite")));
             }
             floors.push(Floor {
-                name: RawL10n::resolve(f.name, &f.short_name),
+                name: RawL10n::compact(f.name, &f.short_name),
+                building_id: f.building_id.filter(|b| !b.is_empty()),
                 level_id: f.level_id,
                 ordinal: f.ordinal,
                 short_name: f.short_name,
@@ -529,7 +772,7 @@ impl Manifest {
                 return Err(PackageError::schema(MANIFEST_ENTRY, format!("portals.{i}.z_m: must be finite")));
             }
             portals.push(Portal {
-                name: p.name.map(|n| RawL10n::resolve(Some(n), &p.id)),
+                name: p.name.map(|n| RawL10n::compact(Some(n), &p.id)),
                 id: p.id,
                 level_id: p.level_id,
                 lon: p.lon,
@@ -539,10 +782,15 @@ impl Manifest {
             });
         }
 
-        let en = raw.name.en.filter(|s| !s.is_empty()).unwrap_or_else(|| raw.name.ja.clone());
+        let buildings = raw
+            .buildings
+            .into_iter()
+            .filter(|b| !b.building_id.is_empty())
+            .map(|b| Building { name: RawL10n::compact(b.name, &b.building_id), building_id: b.building_id })
+            .collect();
         Ok(Self {
             schema_version,
-            name: L10n { ja: raw.name.ja, en },
+            name: RawL10n::compact(raw.name, &raw.station_id),
             station_id: raw.station_id,
             generated_at_unix_ms: raw.generated_at.as_deref().and_then(parse_rfc3339),
             generated_at: raw.generated_at,
@@ -571,11 +819,17 @@ impl Manifest {
             portals,
             credits: raw.credits,
             conventions: raw.conventions,
+            buildings,
         })
     }
 }
 
 impl Manifest {
+    /// The building `building_id` names, if the manifest lists it.
+    pub fn building(&self, building_id: &str) -> Option<&Building> {
+        self.buildings.iter().find(|b| b.building_id == building_id)
+    }
+
     /// Every archive member this manifest points at: the graph, the POI
     /// index, each floor mesh and every optional entry. A floor mesh shared
     /// by several levels appears once per level.
@@ -637,7 +891,12 @@ mod tests {
 
     #[test]
     fn l10n_fallback_chain() {
-        let pair = |ja: Option<&str>, en: Option<&str>| RawL10n::Pair { ja: ja.map(Into::into), en: en.map(Into::into), generic: false, machine: false };
+        let pair = |ja: Option<&str>, en: Option<&str>| {
+            let mut m = RawMap::default();
+            m.slots[0] = ja.map(Into::into);
+            m.slots[1] = en.map(Into::into);
+            RawL10n::Map(Box::new(m))
+        };
         assert_eq!(RawL10n::resolve(Some(pair(Some("改札"), None)), "x"), L10n::new("改札", "改札"));
         assert_eq!(RawL10n::resolve(Some(pair(None, Some("Gate"))), "x"), L10n::new("Gate", "Gate"));
         assert_eq!(RawL10n::resolve(Some(pair(None, None)), "x"), L10n::same("x"));
@@ -659,5 +918,39 @@ mod tests {
         assert!(parse(r#"{"ja":"","en":null}"#).is_blank());
         assert!(parse("\"\"").is_blank());
         assert!(!parse(r#"{"en":"A"}"#).is_blank());
+    }
+
+    #[test]
+    fn l10n_v1_4_five_languages_and_provenance() {
+        use super::super::l10n::Lang;
+        let parse = |s: &str| RawL10n::compact(Some(serde_json::from_str::<RawL10n>(s).unwrap()), "x");
+        let gate = parse(
+            r#"{"ja":"中央改札","en":"Central Gate","zh-Hant":"中央剪票口","zh-Hans":"中央检票口","ko":"중앙 개찰구","ja-Hira":"ちゅうおうかいさつ","_machine":["ko","zh-Hans"]}"#,
+        );
+        assert_eq!(gate.get(Lang::ZhHant), "中央剪票口");
+        assert_eq!(gate.get(Lang::ZhHans), "中央检票口");
+        assert_eq!(gate.get(Lang::Ko), "중앙 개찰구");
+        assert_eq!(gate.reading(), Some("ちゅうおうかいさつ"));
+        assert!(gate.is_machine(Lang::Ko) && gate.is_machine(Lang::ZhHans) && !gate.is_machine(Lang::ZhHant) && !gate.is_machine(Lang::En));
+        assert_eq!(gate.secondary_ja(Lang::Ko), Some("中央改札"));
+
+        let fallback = parse(r#"{"ja":"Main Hall","en":"Main Hall","_fallback":["ja"]}"#);
+        assert!(fallback.is_ja_fallback());
+        assert_eq!(fallback.secondary_ja(Lang::En), None);
+        let other_keys = parse(r#"{"ja":"中央改札","en":"Central Gate","_fallback":["en"]}"#);
+        assert!(!other_keys.is_ja_fallback(), "a fallback list without ja keeps the sign");
+        assert_eq!(other_keys.secondary_ja(Lang::Ko), Some("中央改札"));
+        assert!(super::super::l10n::is_kanji_signage_ja(other_keys.ja()));
+        assert_eq!(other_keys.get(Lang::ZhHant), "中央改札", "a Kanji sign still stands in for zh-Hant");
+        assert!(parse(r#"{"ja":"Main Hall","_fallback":true}"#).is_ja_fallback());
+        assert!(!parse(r#"{"ja":"北口","_fallback":[true]}"#).is_ja_fallback());
+        let english_only = parse(r#"{"en":"Gate"}"#);
+        assert_eq!((english_only.ja(), english_only.is_ja_fallback()), ("Gate", true));
+        let legacy = parse(r#"{"ja":"北口","_machine":true}"#);
+        assert!(
+            !legacy.is_machine(Lang::Ja) && !legacy.is_machine(Lang::En) && legacy.ja() == "北口",
+            "a missing translation falls back to the sign, which no machine wrote"
+        );
+        assert_eq!(parse(r#""東口""#).get(Lang::Ko), "東口");
     }
 }

@@ -175,10 +175,9 @@ private struct TransitionCueRow: View {
     var body: some View {
         let wrongStopText: String? = {
             guard transition.stage == "wrong_stop", let observed = transition.observedStop else { return nil }
-            switch lang {
-            case .ja: return "ここは \(observed.shortName) · \(transition.to.shortName) まで乗ったまま"
-            case .en: return "This is \(observed.shortName) · stay on for \(transition.to.shortName)"
-            }
+            return lang == .ja
+                ? "ここは \(observed.shortName) · \(transition.to.shortName) まで乗ったまま"
+                : "This is \(observed.shortName) · stay on for \(transition.to.shortName)"
         }()
         let doorText: String? = {
             guard let exit = transition.door?.exit else { return nil }

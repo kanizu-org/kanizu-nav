@@ -293,7 +293,7 @@ class StationController(
         _state.update { it.copy(lang = lang) }
         val navPhase = state.value.phase as? Phase.Navigating ?: return
         val res = navCall("nav.set_options", buildJsonObject {
-            put("locale", lang.code)
+            put("locale", lang.ui.code)
             put("now_ms", timestamp())
         })
         res?.nav?.let { nextNav ->
@@ -411,7 +411,7 @@ class StationController(
     ): Found {
         val s = state.value
         val payload = buildJsonObject {
-            put("locale", s.lang.code)
+            put("lang", s.lang.bcp47)
             put("limit", 200)
             walkingRank(s)
             categoryId?.let { put("category", it) }
@@ -448,7 +448,7 @@ class StationController(
         } else {
             val payload = buildJsonObject {
                 put("text", query)
-                put("locale", s.lang.code)
+                put("lang", s.lang.bcp47)
                 put("limit", 40)
                 walkingRank(s)
             }
@@ -921,7 +921,7 @@ class StationController(
 
         val started = navCall("nav.start", buildJsonObject {
             put("mode", "live")
-            put("locale", s.lang.code)
+            put("locale", s.lang.ui.code)
             put("profile", phase.profile.wire)
             put("prefer_indoor", phase.preferIndoor)
             put("demo_speed", s.walkSpeed.toDouble())
@@ -1003,7 +1003,7 @@ class StationController(
             val s = state.value
             val started = navCall("nav.start", buildJsonObject {
                 put("mode", "live")
-                put("locale", s.lang.code)
+                put("locale", s.lang.ui.code)
                 put("profile", phase.profile.wire)
                 put("prefer_indoor", phase.preferIndoor)
                 put("demo_speed", s.walkSpeed.toDouble())

@@ -10,7 +10,8 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use super::manifest::{Floor, L10n, MANIFEST_ENTRY};
+use super::l10n::CompactL10n;
+use super::manifest::{Floor, MANIFEST_ENTRY};
 use crate::error::PackageError;
 
 pub type LevelIdx = u16;
@@ -32,7 +33,9 @@ fn next_index(len: usize) -> Result<u16, PackageError> {
 pub struct Level {
     pub level_id: String,
     pub short_name: String,
-    pub name: L10n,
+    pub name: CompactL10n,
+    /// Schema 1.4: the manifest building this level belongs to.
+    pub building_id: Option<String>,
     pub ordinal: i32,
     /// Datum-relative elevation, as authored.
     pub z_m: f64,
@@ -96,6 +99,7 @@ impl Levels {
                 level_id: floor.level_id.clone(),
                 short_name: floor.short_name.clone(),
                 name: floor.name.clone(),
+                building_id: floor.building_id.clone(),
                 ordinal: floor.ordinal,
                 z_m: floor.z_m,
                 group,
@@ -115,7 +119,16 @@ impl Levels {
         let group = next_index(self.groups.len())?;
         let short_name: String = level_id.chars().take(8).collect();
         self.groups.push(FloorGroup { glb_path: String::new(), canonical_level: level, members: vec![level], short_name: short_name.clone(), z_m });
-        self.levels.push(Level { level_id: level_id.to_owned(), name: L10n::same(short_name.clone()), short_name, ordinal: 0, z_m, group, in_manifest: false });
+        self.levels.push(Level {
+            level_id: level_id.to_owned(),
+            name: CompactL10n::same(&short_name),
+            building_id: None,
+            short_name,
+            ordinal: 0,
+            z_m,
+            group,
+            in_manifest: false,
+        });
         self.by_id.insert(level_id.to_owned(), level);
         Ok(level)
     }
@@ -179,7 +192,8 @@ mod tests {
             level_id: format!("l{i}"),
             ordinal: i as i32,
             short_name: format!("{i}F"),
-            name: L10n::same(format!("{i}F")),
+            name: CompactL10n::same(&format!("{i}F")),
+            building_id: None,
             z_m: i as f64,
             display_order: None,
             external_codes: Default::default(),

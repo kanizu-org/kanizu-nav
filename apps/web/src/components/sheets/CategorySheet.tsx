@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import type { CategoryId } from '../../domain/types.ts';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
-import { countLabel, useT } from '../../i18n/index.ts';
+import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { effectiveSort, sortsFor, useCategoryResults, useCostOf, useHasPosition, useWalkOf } from '../../state/derived.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
@@ -103,7 +103,7 @@ export function CategoryHeader() {
 }
 
 export function CategoryBody() {
-  const { t, locale } = useT();
+  const { t, lang } = useT();
   const category = useApp((s) => s.category);
   const savedNames = useApp((s) => s.savedNames);
   const filters = useApp((s) => s.filters);
@@ -200,14 +200,14 @@ export function CategoryBody() {
                       type="button"
                       className="sn-saved-route"
                       disabled={routeDisabled}
-                      aria-label={`${t('routeAction')}: ${savedNames[p.id] ?? p.name[locale]}`}
+                      aria-label={`${t('routeAction')}: ${savedNames[p.id] ?? pickL10n(p.name, lang)}`}
                       onClick={() => planRoute(p.id)}
                     >
                       <CornerUpRight size={15} strokeWidth={2.6} aria-hidden />
                       <span>{t('routeAction')}</span>
                     </button>
                     <RowMenu
-                      label={`${t('moreActions')}: ${savedNames[p.id] ?? p.name[locale]}`}
+                      label={`${t('moreActions')}: ${savedNames[p.id] ?? pickL10n(p.name, lang)}`}
                       items={[
                         {
                           label: t('rename'),
@@ -215,7 +215,7 @@ export function CategoryBody() {
                           takesFocus: true, // the rename field focuses itself
                           onSelect: () => {
                             setEditingId(p.id);
-                            setDraft(savedNames[p.id] ?? p.name[locale]);
+                            setDraft(savedNames[p.id] ?? pickL10n(p.name, lang));
                           },
                         },
                         { label: t('remove'), icon: <Trash2 size={17} strokeWidth={2.2} aria-hidden />, tone: 'danger', onSelect: remove },
@@ -241,7 +241,7 @@ export function CategoryBody() {
   const reachable = results.some((p) => Number.isFinite(costOf(p)));
   const staff =
     hasPosition && profile === 'stepfree' && !reachable && category && category !== 'saved'
-      ? knzRuntime.nearest([category], locale, hereNodeId, profile)?.groups[0]
+      ? knzRuntime.nearest([category], lang, hereNodeId, profile)?.groups[0]
       : undefined;
   const route = (x: { id: string }) => planRoute(x.id);
   return (
@@ -252,7 +252,7 @@ export function CategoryBody() {
           <p className="sn-sub mt-1 mb-2">{t('askStaff')}</p>
           {staff.staff_assistance_pois.slice(0, 2).map((d) => (
             <Chip key={d.poi_id} onClick={() => selectPoi(d.poi_id)}>
-              {d.name[locale]}
+              {pickL10n(d.name, lang)}
             </Chip>
           ))}
         </div>

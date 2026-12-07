@@ -15,8 +15,24 @@ struct MenuView: View {
         NavigationStack {
             Form {
                 Section(Str.language.get(lang)) {
-                    Button(Str.switchLang.get(lang)) { store.setLang(lang.other) }
-                        .accessibilityIdentifier("menu.language")
+                    // Each language named in itself, shaped with its own Han glyphs.
+                    ForEach(Lang.allCases, id: \.self) { option in
+                        Button {
+                            store.setLang(option)
+                        } label: {
+                            HStack {
+                                Text(option.autonym)
+                                    .environment(\.locale, option.locale)
+                                    .foregroundStyle(option == lang ? SnColor.brandInk : SnColor.ink)
+                                Spacer()
+                                if option == lang {
+                                    Image(systemName: "checkmark").foregroundStyle(SnColor.brand)
+                                }
+                            }
+                        }
+                        .accessibilityAddTraits(option == lang ? [.isSelected] : [])
+                        .accessibilityIdentifier("menu.language.\(option.bcp47)")
+                    }
                 }
 
                 Section {

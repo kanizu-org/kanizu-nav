@@ -73,13 +73,17 @@ private fun SheetContent(spacing: Dp, content: @Composable ColumnScope.() -> Uni
     )
 }
 
-/** Name in the reading language, with the other language under it (bilingual type). */
+/** Name in the reading language; under it English (for Japanese) or the Japanese sign (for every other language). */
 @Composable
-private fun BilingualTitle(name: L10n, lang: Lang, closeLabel: String? = null, onClose: (() -> Unit)? = null) {
+internal fun BilingualTitle(name: L10n, lang: Lang, closeLabel: String? = null, onClose: (() -> Unit)? = null) {
     Row(Modifier.padding(horizontal = SnSpace.s4), verticalAlignment = Alignment.Top) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(name.get(lang), style = SnText.title, color = SnColor.ink, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-            name.other(lang)?.let { Text(it, style = SnText.callout, color = SnColor.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            Text(name.get(lang), style = SnText.title.inLang(lang), color = SnColor.ink, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+            if (lang == Lang.Ja) {
+                name.other(lang)?.let { Text(it, style = SnText.callout, color = SnColor.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            } else {
+                name.secondaryJa(lang)?.let { SignageJa(it, SnText.callout, SnColor.ink3) }
+            }
         }
         if (onClose != null && closeLabel != null) {
             Spacer(Modifier.width(SnSpace.s2))
@@ -288,14 +292,15 @@ fun ResultsContent(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     poi.name.get(lang),
-                                    style = SnText.body.copy(fontWeight = FontWeight.Medium),
+                                    style = SnText.body.copy(fontWeight = FontWeight.Medium).inLang(lang),
                                     color = SnColor.ink,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     listOfNotNull(categoryLabel(poi.category).get(lang), poi.name.other(lang)).joinToString(" · "),
-                                    style = SnText.caption,
+                                    // Outside Japanese, the line ends with the Japanese sign: Japanese glyphs.
+                                    style = if (lang == Lang.Ja) SnText.caption else SnText.caption.copy(localeList = JapaneseSignage),
                                     color = SnColor.ink3,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -341,7 +346,7 @@ private fun HeroCard(poi: Poi, floor: String, hasZones: Boolean, lang: Lang, onP
         ) {
             StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 34.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(poi.name.get(lang), style = SnText.headline, color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(poi.name.get(lang), style = SnText.headline.inLang(lang), color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     listOfNotNull(poi.walkMinutes?.let { Str.walkMinutes(it).get(lang) }, floor, Str.sameSideOfGates.get(lang).takeIf { hasZones }).joinToString(" · "),
                     style = SnText.caption,

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use knz_core::guidance::Labels;
-use knz_core::package::manifest::Locale;
+use knz_core::package::l10n::Lang;
 use knz_core::package::{LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::{ConnectorKind, NodeIdx, NO_ASSET};
 use knz_core::routing::overlay::Freshness;
@@ -313,9 +313,9 @@ fn bench_routing(pkg: &Arc<LoadedPackage>, pairs: &[(NodeIdx, NodeIdx)], report:
 
 fn bench_search(pkg: &Arc<LoadedPackage>, report: &mut Report) {
     let (index, pois, levels) = (pkg.search_index(), pkg.pois(), pkg.levels());
-    let run = |text: &str, locale: Locale| {
+    let run = |text: &str, lang: Lang| {
         let started = Instant::now();
-        let hits = index.search(pois, levels, &SearchQuery { locale, limit: 20, ..SearchQuery::new(text) });
+        let hits = index.search(pois, levels, &SearchQuery { lang, limit: 20, ..SearchQuery::new(text) });
         (micros(started), hits)
     };
 
@@ -325,9 +325,9 @@ fn bench_search(pkg: &Arc<LoadedPackage>, report: &mut Report) {
         if poi.hidden {
             continue;
         }
-        let mut names = vec![(poi.name.ja.as_str(), Locale::Ja)];
-        if poi.name.en != poi.name.ja {
-            names.push((poi.name.en.as_str(), Locale::En));
+        let mut names = vec![(poi.name.ja(), Lang::Ja)];
+        if poi.name.en() != poi.name.ja() {
+            names.push((poi.name.en(), Lang::En));
         }
         for (name, locale) in names {
             let (elapsed, hits) = run(name, locale);
@@ -341,7 +341,7 @@ fn bench_search(pkg: &Arc<LoadedPackage>, report: &mut Report) {
     }
     for _ in 0..20 {
         for query in GENERIC_QUERIES {
-            report.search_generic.push(run(query, Locale::Ja).0);
+            report.search_generic.push(run(query, Lang::Ja).0);
         }
     }
     report.search_recall = format!("{answered}/{asked} name queries return the POI in the top 20");

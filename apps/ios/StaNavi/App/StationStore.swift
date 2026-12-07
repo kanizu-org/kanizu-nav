@@ -20,7 +20,7 @@ final class StationStore {
     private(set) var loading = false
 
     let abiVersion = Int(Knz.abiVersion)
-    @ObservationIgnored private var lang: Lang = Locale.preferredLanguages.first?.hasPrefix("ja") == true ? .ja : .en
+    @ObservationIgnored private var lang: Lang = Lang.parse(Locale.preferredLanguages.first)
     @ObservationIgnored private var reducedMotion = false
     @ObservationIgnored private var themeScheme = "light"
     @ObservationIgnored private var loaded: Loaded?

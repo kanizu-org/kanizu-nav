@@ -116,11 +116,15 @@ pub fn out_of_service(pkg: &LoadedPackage, mask: &GraphOverlayMask, poi: &Poi) -
         return false;
     }
     let graph = pkg.graph();
-    let blocked = |edge: EdgeIdx| {
+    let own_asset = |edge: EdgeIdx| {
         let e = graph.edge(edge);
-        (e.connector.is_some() || e.fare_gate) && e.asset != NO_ASSET && mask.is_blocked(e.asset)
+        ((e.connector.is_some() || e.fare_gate) && e.asset != NO_ASSET).then_some(e.asset)
     };
-    poi.edge.is_some_and(blocked) || graph.forward.out(poi.node).iter().any(|arc| blocked(arc.edge))
+    // The POI's own connector decides; another lift on the same landing does not.
+    if let Some(asset) = poi.edge.and_then(own_asset).or_else(|| poi.asset_id.as_deref().and_then(|id| graph.resolve_asset(id))) {
+        return mask.is_blocked(asset);
+    }
+    graph.forward.out(poi.node).iter().any(|arc| own_asset(arc.edge).is_some_and(|a| mask.is_blocked(a)))
 }
 
 fn poi_walks_with(

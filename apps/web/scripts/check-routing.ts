@@ -29,6 +29,7 @@ import {
   resolveHeroImageUrl,
   SYNTHETIC_STORE_PROFILES,
 } from '../src/data/storePages.ts';
+import { parseLang, pickL10n, secondaryJa, uiLocale } from '../src/i18n/lang.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
 import {
   DEMO_SPEED_MULTIPLIERS,
@@ -56,6 +57,7 @@ import type {
   RustNearestResponse,
   RustRouteOutcome,
   RustSearchResponse,
+  RustStationInfo,
 } from '../src/wasm/types.ts';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -324,6 +326,10 @@ await check('7. nav helpers, comparators, and store endpoint/load guards', () =>
   assert.equal(compareCost(Infinity, Infinity), 0);
   assert.ok(compareCost(10, Infinity) < 0);
   assert.equal(sortPois(station.pois.slice(0, 5), 'near', () => Infinity, 'en').length, 5);
+  // Nearest first never puts a broken lift ahead of a working one, however close.
+  const [broken, working] = station.pois.slice(0, 2);
+  const sorted = sortPois([broken, working], 'near', (p) => (p === broken ? 1 : 100), 'en', () => 0, (p) => p === broken);
+  assert.deepEqual(sorted.map((p) => p.id), [working.id, broken.id]);
 
   useApp.getState().usePackage(station, null);
   useApp.getState().startMapPick('from');
@@ -550,6 +556,32 @@ await check('11. active navigation Rust nav.* lifecycle (start, scrub, pause/res
   assert.equal(ended.nav.phase.kind, 'ended');
   const undone = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.undo_end', { now_ms: 6_000 });
   assert.notEqual(undone.nav.phase.kind, 'ended');
+});
+
+await check('12. five languages: BCP-47 tags, Rust-resolved names and the Japanese signage second line', () => {
+  for (const [tag, lang] of [['ja-JP', 'ja'], ['en-GB', 'en'], ['zh-TW', 'zh-Hant'], ['zh-HK', 'zh-Hant'], ['zh-CN', 'zh-Hans'], ['zh', 'zh-Hans'], ['ko-KR', 'ko'], ['fr', 'en'], ['', 'ja']] as const) {
+    assert.equal(parseLang(tag), lang, tag);
+  }
+  assert.equal(uiLocale('ko'), 'en');
+  const gate = { ja: '中央改札', en: 'Central Gate', 'zh-Hant': '中央改札', 'zh-Hans': '中央改札', ko: 'Central Gate' };
+  assert.equal(pickL10n(gate, 'zh-Hant'), '中央改札');
+  assert.equal(secondaryJa(gate, 'ko'), '中央改札');
+  assert.equal(secondaryJa(gate, 'zh-Hans'), undefined, 'already the sign');
+  assert.equal(secondaryJa({ ...gate, _generic: true }, 'en'), undefined, 'a label is not a sign');
+  assert.equal(pickL10n({ ja: '戻る', en: 'Back' }, 'ko'), 'Back', 'UI copy falls back to English');
+
+  // The Rust core resolves every name for every language; the adapter keeps them.
+  const poi = station.pois.find((p) => p.name['zh-Hant'] !== undefined);
+  assert.ok(poi, 'POI names carry the five languages from Rust');
+  const hits = callSession<RustSearchResponse>('search.query', { text: poi.name.ja, lang: 'zh-TW', limit: 5 });
+  const hit = hits.hits.find((h) => h.poi_id === poi.id);
+  assert.ok(hit?.display, 'a lang call carries display names');
+  assert.equal(hit.display.lang, 'zh-Hant');
+  assert.equal(hit.display.name, poi.name['zh-Hant']);
+  assert.equal(hit.display.secondary_ja ?? undefined, secondaryJa(poi.name, 'zh-Hant'), 'Rust and the web agree on the second line');
+  const info = callSession<RustStationInfo>('station.info', { lang: 'ko' });
+  assert.equal(info.lang, 'ko');
+  assert.equal(info.levels.length > 0, true);
 });
 
 session.free();

@@ -83,6 +83,9 @@ pub struct RouteScratch {
     gate: Vec<EdgeIdx>,
     /// Tiered floods only: per node, the tier it was first settled in.
     node_tier: Vec<u8>,
+    /// Legacy-island floods only: nodes of the origin's own island, reached
+    /// inside the origin zone through no gate with every outage lifted.
+    origin_island: Vec<bool>,
 }
 
 /// Un-penalised travel along a settled state's best path.
@@ -263,12 +266,28 @@ pub(crate) struct TierRules {
 /// and `zone` whose first gate so far is `gate`; `None` when the
 /// [`flood_tiers`] rules forbid the crossing.
 #[inline(always)]
-fn tier_step(node_zone: &[ZoneIdx], rules: TierRules, arc: &HalfEdge, tier: u8, zone: ZoneIdx, gate: EdgeIdx) -> Option<(u8, ZoneIdx, EdgeIdx)> {
+fn tier_step(
+    node_zone: &[ZoneIdx],
+    rules: TierRules,
+    origin_island: &[bool],
+    arc: &HalfEdge,
+    tier: u8,
+    zone: ZoneIdx,
+    gate: EdgeIdx,
+) -> Option<(u8, ZoneIdx, EdgeIdx)> {
     if arc.flags & arc_flag::FARE_GATE != 0 {
         let beyond = node_zone[arc.node as usize];
         match tier {
             0 => Some((1, beyond, arc.edge)),
-            1 if rules.legacy_islands && zone == UNPAID_ZONE && beyond == rules.origin_zone => Some((2, beyond, gate)),
+            // Only into a genuinely disconnected island: an outage inside the
+            // origin's own island is never routed around through the concourse.
+            1 if rules.legacy_islands
+                && zone == UNPAID_ZONE
+                && beyond == rules.origin_zone
+                && !origin_island.get(arc.node as usize).copied().unwrap_or(false) =>
+            {
+                Some((2, beyond, gate))
+            }
             _ => None,
         }
     } else {
@@ -313,7 +332,7 @@ pub(crate) fn approach(
         .filter(|&state| scratch.stamp[state as usize] == closed)
         .filter_map(|state| {
             let i = state as usize;
-            let (tier, _, gate) = tier_step(node_zone, rules, arc, scratch.tier[i], scratch.entry_zone[i], scratch.gate[i])?;
+            let (tier, _, gate) = tier_step(node_zone, rules, &scratch.origin_island, arc, scratch.tier[i], scratch.entry_zone[i], scratch.gate[i])?;
             let board = if state & RIDING != 0 { 0.0 } else { arc.board_s };
             let seconds = ((arc.time_s - arc.board_s) * share + board) * multiplier;
             let mut weight = if spec.time_weighted { seconds } else { arc.len_m * share };
@@ -331,6 +350,34 @@ pub(crate) fn approach(
             })
         })
         .min_by(|a, b| a.tier.cmp(&b.tier).then(a.g.total_cmp(&b.g)))
+}
+
+/// Marks the origin's island of a legacy paid zone: what it reaches inside
+/// the zone through no gate, as if nothing were out of service (the
+/// unblocked-island check `route.plan` makes).
+fn mark_origin_island(csr: &Csr, mask: &GraphOverlayMask, spec: &SearchSpec, rules: TierRules, island: &mut Vec<bool>, nodes: usize, start: NodeIdx) {
+    island.clear();
+    if !rules.legacy_islands {
+        return;
+    }
+    island.resize(nodes, false);
+    let unblocked = SearchSpec { block_bits: 0, ..*spec };
+    island[start as usize] = true;
+    let mut stack = vec![start];
+    while let Some(node) = stack.pop() {
+        for arc in csr.out(node) {
+            let next = arc.node as usize;
+            if island[next]
+                || arc.flags & arc_flag::FARE_GATE != 0
+                || arc.zone != rules.origin_zone
+                || !passable(&unblocked, mask.edge_flags[arc.edge as usize], arc)
+            {
+                continue;
+            }
+            island[next] = true;
+            stack.push(arc.node);
+        }
+    }
 }
 
 /// One-to-all flood that never cuts through a fare zone.
@@ -365,6 +412,7 @@ pub(crate) fn flood_tiers(
     }
     scratch.node_tier.clear();
     scratch.node_tier.resize(node_zone.len(), UNSETTLED_TIER);
+    mark_origin_island(csr, mask, spec, rules, &mut scratch.origin_island, node_zone.len(), start);
     let (open, closed) = (scratch.epoch, scratch.epoch + 1);
 
     let origin = (start << 1) as usize;
@@ -401,7 +449,7 @@ pub(crate) fn flood_tiers(
             if !passable(spec, mask.edge_flags[arc.edge as usize], arc) {
                 continue;
             }
-            let Some((next_tier, next_zone, gate)) = tier_step(node_zone, rules, arc, tier, zone, scratch.gate[at]) else {
+            let Some((next_tier, next_zone, gate)) = tier_step(node_zone, rules, &scratch.origin_island, arc, tier, zone, scratch.gate[at]) else {
                 continue;
             };
             let next = (arc.node << 1 | State::from(arc.flags & ride_bit != 0)) as usize;

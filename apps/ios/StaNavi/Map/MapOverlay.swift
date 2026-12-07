@@ -31,6 +31,8 @@ struct MapOverlay: View {
                 drawPosition(position, in: &context, size: size)
             }
         }
+        // Label Han glyphs in the reading language's regional forms.
+        .environment(\.locale, lang.locale)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

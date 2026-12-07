@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -111,8 +112,10 @@ fun MenuSheet(
             )
         }
         Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = SnSpace.s4).padding(bottom = SnSpace.s6)) {
-            MenuSection(Str.language.get(lang)) {
-                row { ButtonRow(Str.switchLang.get(lang)) { onLang(if (lang == Lang.Ja) Lang.En else Lang.Ja) } }
+            MenuSection(Str.language.get(lang), choice = true) {
+                for (option in Lang.entries) {
+                    row { LangRow(option, option == lang) { onLang(option) } }
+                }
             }
 
             val nav = state.phase as? Phase.Navigating
@@ -243,6 +246,27 @@ private fun SpeedRow(speed: Float, lang: Lang, onSpeed: (Float) -> Unit) {
                 }
             },
         )
+    }
+}
+
+/** Test tag of the language picker row for [lang]. */
+fun langRowTag(lang: Lang) = "lang-${lang.bcp47}"
+
+/** One UI language, named in itself and set in its own Han glyphs; the one in use is ticked. */
+@Composable
+internal fun LangRow(option: Lang, active: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .selectable(selected = active, role = Role.RadioButton, onClick = onClick)
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2)
+            .testTag(langRowTag(option)),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Text(option.autonym, style = SnText.row.inLang(option), color = if (active) SnColor.brandInk else SnColor.ink, modifier = Modifier.weight(1f))
+        if (active) SnIcon(SnIcons.check, SnColor.brand)
     }
 }
 
