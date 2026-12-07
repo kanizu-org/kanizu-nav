@@ -29,7 +29,7 @@ const F1: usize = 2;
 fn obs(pkg: &LoadedPackage, t: i64, xy: [f32; 2], accuracy_m: f32, source: RadioSource) -> RadioObservation {
     let [lon, lat] = to_lon_lat(pkg, xy[0], xy[1]);
     let level_id = (source != RadioSource::GnssOutdoor).then(|| LEVEL_1F.0.to_owned());
-    RadioObservation { timestamp_ms: t, lon, lat, level_id, heading_deg: None, accuracy_m, source }
+    RadioObservation { timestamp_ms: t, lon, lat, level_id, floor_level: None, heading_deg: None, accuracy_m, source }
 }
 
 fn engine_at(fixture: &knz_core::testkit::Fixture, node_id: u32) -> (Arc<LoadedPackage>, GraphOverlayMask, PositionEngine) {
@@ -307,18 +307,21 @@ fn g_calib_straight_corridor_40_m_cap_and_calibrated_drift() {
 /// offline from the first step; a v1.1 package without it leaves them be.
 #[test]
 fn g_calib_magnetic_declination_seeds_the_heading_offline() {
-    let mut fixture = sim::synthetic_station();
-    fixture.manifest["magnetic_declination_deg"] = serde_json::json!(-7.5);
-    let pkg = sim::load(&fixture);
-    assert_eq!(pkg.manifest().magnetic_declination_deg, Some(-7.5));
-    let mask = GraphOverlayMask::new(pkg.graph());
-    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
-    assert_eq!(engine.config().declination_deg, -7.5);
-    engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 2)), 0);
-    let out = engine.on_step(&mask, PdrStep::simple(500, 0.7, 97.5, 10.0)).unwrap();
-    assert!((out.heading_deg.unwrap() - 90.0).abs() < 1.0, "true heading {:?}", out.heading_deg);
+    for key in ["magnetic_declination_deg", "declination_deg"] {
+        let mut fixture = sim::synthetic_station();
+        fixture.manifest[key] = serde_json::json!(-7.5);
+        let pkg = sim::load(&fixture);
+        assert_eq!(pkg.manifest().magnetic_declination_deg, Some(-7.5), "{key}");
+        let mask = GraphOverlayMask::new(pkg.graph());
+        let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+        assert_eq!(engine.config().declination_deg, -7.5, "{key}");
+        engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 2)), 0);
+        let out = engine.on_step(&mask, PdrStep::simple(500, 0.7, 97.5, 10.0)).unwrap();
+        assert!((out.heading_deg.unwrap() - 90.0).abs() < 1.0, "{key}: true heading {:?}", out.heading_deg);
+    }
 
     let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
     let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
     engine.pin_node(&mask, sim::node(&pkg, corridor_a(F1, 2)), 0);
     let out = engine.on_step(&mask, PdrStep::simple(500, 0.7, 97.5, 10.0)).unwrap();
@@ -326,7 +329,7 @@ fn g_calib_magnetic_declination_seeds_the_heading_offline() {
 
     // An explicit config value wins over the package.
     let mut fixture = sim::synthetic_station();
-    fixture.manifest["magnetic_declination_deg"] = serde_json::json!(-7.5);
+    fixture.manifest["declination_deg"] = serde_json::json!(-7.5);
     let engine = PositionEngine::new(sim::load(&fixture), EngineConfig { declination_deg: 3.0, ..EngineConfig::default() });
     assert_eq!(engine.config().declination_deg, 3.0);
 }

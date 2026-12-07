@@ -677,4 +677,50 @@ mod tests {
             assert_eq!(err.code, "invalid_request", "expected invalid_request for {bad}");
         }
     }
+
+    #[test]
+    fn sensors_batch_accepts_mag_field_ut_and_apple_indoor_floor_level() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let graph = package.core().graph();
+        let target_node = (0..graph.node_count() as u32)
+            .find(|&n| package.core().levels().get(graph.node_level(n)).ordinal == 1)
+            .expect("demo station has 2F (ordinal 1) node");
+        let xyz = graph.node_xyz(target_node);
+        let [lon, lat] = knz_position::radio::to_lon_lat(package.core(), xyz[0], xyz[1]);
+        let mut session = Session::new(&package);
+
+        // Cold-start on 2F using apple_indoor with floor_level = 1 (no explicit level_id).
+        let indoor = call(
+            &mut session,
+            "position.sensors",
+            json!({
+                "radio": [{
+                    "timestamp_ms": 1_000,
+                    "lon": lon,
+                    "lat": lat,
+                    "floor_level": 1,
+                    "heading_deg": 90.0,
+                    "accuracy_m": 4.0,
+                    "source": "apple_indoor"
+                }]
+            }),
+        );
+        assert_eq!(indoor["estimate"]["tier"], "radio");
+        assert_eq!(indoor["estimate"]["level_id"], "level-2f");
+        assert_eq!(indoor["estimate"]["radio"]["source"], "apple_indoor");
+        assert_eq!(indoor["estimate"]["radio"]["verdict"], "accepted");
+
+        // Steps carrying mag_field_ut round-trip cleanly (including out-of-band steel anomaly).
+        let after = call(
+            &mut session,
+            "position.sensors",
+            json!({
+                "steps": [
+                    { "timestamp_ms": 1_500, "step_length_m": 0.7, "heading_deg": 90.0, "yaw_rel_deg": 0.0, "mag_field_ut": 48.0 },
+                    { "timestamp_ms": 2_000, "step_length_m": 0.7, "heading_deg": 240.0, "yaw_rel_deg": 0.0, "mag_field_ut": 110.0 }
+                ]
+            }),
+        );
+        assert!(after["estimate"]["seq"].as_u64().unwrap() > indoor["estimate"]["seq"].as_u64().unwrap());
+    }
 }

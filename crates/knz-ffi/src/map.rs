@@ -100,6 +100,8 @@ pub struct FramePosition {
     pub seq: u64,
     pub tier: Tier,
     pub floor_locked: bool,
+    /// True when the estimate is stale or degraded (`KNZ_POSITION_STALE`).
+    pub stale: bool,
     /// 1-sigma horizontal uncertainty, metres.
     pub accuracy_m: f32,
 }
@@ -435,6 +437,10 @@ pub struct Map {
     /// Whether the most recent presented frame hit the PiP Pass 1 cache.
     last_pip_cached_hit: bool,
     estimate: Option<BridgeEstimate>,
+    /// Elapsed render-clock seconds since the current `estimate.seq` arrived.
+    estimate_age_s: f32,
+    /// Hysteresis latch for the GPU dashed off-route tether (`>= 2.0 m` on / `< 1.5 m` off).
+    tether_shown: bool,
     /// The trip under way, as the session last published it (`PR-G4`).
     nav: Option<NavView>,
     /// Shapes the followed view during a trip: look-ahead lead, exit-axis-up, one axis at a time.
@@ -517,6 +523,8 @@ impl Map {
             pip_plan_key: None,
             last_pip_cached_hit: false,
             estimate: None,
+            estimate_age_s: 0.0,
+            tether_shown: false,
             nav: None,
             director: NavCamera::new(),
             glide: DisplayGlide::new(),
@@ -1608,6 +1616,14 @@ impl Map {
         if self.route.is_some() {
             self.scene.set_route_progress(progress_m);
         }
+        let estimate_changed = match (self.estimate, estimate) {
+            (Some(prev), Some(next)) => prev.seq != next.seq,
+            (None, None) => false,
+            _ => true,
+        };
+        if estimate_changed {
+            self.estimate_age_s = 0.0;
+        }
         self.apply_nav(estimate, nav, progress_m);
         self.estimate = estimate;
         self.nav = nav;
@@ -1630,6 +1646,9 @@ impl Map {
         }
         self.scene.set_riding_elevator(nav::is_riding_elevator(nav.as_ref(), self.package.graph()));
         self.scene.set_position_halo(nav::halo(estimate.as_ref(), nav.as_ref()));
+        let tether = nav::tether(estimate.as_ref(), nav.as_ref(), self.tether_shown);
+        self.tether_shown = tether.is_some();
+        self.scene.set_off_route_tether(tether);
         self.scene.set_pip_traveller_enu(estimate.as_ref().map(|e| nav::dot_enu(e, nav.as_ref())));
         self.scene.set_trip_active(nav.is_some());
         let cue = if self.route.is_some() { nav::maneuver_along(nav.as_ref(), progress_m) } else { None };
@@ -1655,6 +1674,7 @@ impl Map {
             seq: e.seq,
             tier: e.tier,
             floor_locked: e.floor_locked,
+            stale: nav::is_stale(&e, self.nav.as_ref(), self.estimate_age_s),
             accuracy_m: if e.accuracy_m.is_finite() { e.accuracy_m } else { 0.0 },
         })
     }
@@ -1664,7 +1684,13 @@ impl Map {
     /// [`frame_labels`](Self::frame_labels) until the next call.
     pub fn render_frame(&mut self, dt_s: f32) -> Frame {
         self.sync_bridge();
+        if self.unrendered {
+            self.scene.settle_halo();
+        }
         self.unrendered = false;
+        if self.estimate.is_some() && dt_s.is_finite() && dt_s > 0.0 {
+            self.estimate_age_s = (self.estimate_age_s + dt_s.min(60.0)).min(3600.0);
+        }
         let worker_running = self.drain_worker();
         let cue = nav::cue(self.nav.as_ref());
         let active_floor = self.scene.active_floor();

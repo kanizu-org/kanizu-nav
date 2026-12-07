@@ -9,9 +9,10 @@ use knz_nav::types::{nav_stage, nav_view_flag};
 use knz_nav::NavView;
 use knz_position::Tier;
 use knz_scene::labels::{LabelKind, PinnedSet, MAX_PINNED};
+use knz_scene::mesh::LEVEL_EPS;
 use knz_scene::nav_camera::{halo_alpha, NavCue};
 use knz_scene::route::RoutePath;
-use knz_scene::{PositionHalo, SceneAssets};
+use knz_scene::{OffRouteTether, PositionHalo, SceneAssets};
 
 use crate::bridge::BridgeEstimate;
 
@@ -21,6 +22,14 @@ const MODE_DEMO: u8 = 2;
 const PIN_RADIUS_M: f32 = 12.0;
 /// The connector or destination POI nearest its route point, within this many metres.
 const END_RADIUS_M: f32 = 8.0;
+/// Age in seconds after which a sensor/radio estimate without a fresh fix is stale.
+pub(super) const STALE_AGE_S: f32 = 10.0;
+/// Horizontal uncertainty (metres) at or above which a sensor/radio fix is degraded/stale.
+pub(super) const STALE_ACCURACY_M: f32 = 50.0;
+/// Distance off the matched route point at which the dashed off-route tether appears.
+pub(super) const TETHER_SHOW_M: f32 = 2.0;
+/// Distance below which an active off-route tether hides cleanly (hysteresis).
+pub(super) const TETHER_HIDE_M: f32 = 1.5;
 
 /// The director's cue from the trip in progress.
 pub(super) fn cue(nav: Option<&NavView>) -> NavCue {
@@ -54,12 +63,66 @@ pub(super) fn dot_enu(estimate: &BridgeEstimate, nav: Option<&NavView>) -> [f32;
     }
 }
 
-/// The halo of the raw estimate while a trip is under way, which may sit off
-/// the snapped dot; none otherwise.
+/// True when the estimate should be presented as stale/degraded (`KNZ_POSITION_STALE`).
+/// Fresh `Manual` / `Anchor` pins and synthetic Demo Walks are never marked stale.
+pub(super) fn is_stale(estimate: &BridgeEstimate, nav: Option<&NavView>, estimate_age_s: f32) -> bool {
+    if nav.is_some_and(|n| n.active && n.mode == MODE_DEMO) {
+        return false;
+    }
+    if matches!(estimate.tier, Tier::Manual | Tier::Anchor) {
+        return false;
+    }
+    if !estimate.accuracy_m.is_finite() || estimate.accuracy_m >= STALE_ACCURACY_M {
+        return true;
+    }
+    if estimate_age_s > STALE_AGE_S {
+        return true;
+    }
+    nav.is_some_and(|n| n.active && ((n.flags & nav_view_flag::STALE) != 0 || n.confidence == 0))
+}
+
+/// The halo of the raw estimate in both active navigation and Explore mode,
+/// except for exact manual pins (`accuracy_m <= 1.0`).
 pub(super) fn halo(estimate: Option<&BridgeEstimate>, nav: Option<&NavView>) -> Option<PositionHalo> {
+    let estimate = estimate?;
+    if !estimate.accuracy_m.is_finite() || estimate.accuracy_m <= 0.0 {
+        return None;
+    }
+    let accuracy_m = estimate.accuracy_m;
+    let active_nav = nav.filter(|n| n.active);
+    if active_nav.is_none() && estimate.tier == Tier::Manual && accuracy_m <= 1.0 {
+        return None;
+    }
+    let confidence = match active_nav {
+        Some(n) => n.confidence,
+        None => match estimate.tier {
+            Tier::Manual | Tier::Anchor => 3,
+            Tier::Sensor | Tier::Radio if accuracy_m <= 2.5 => 3,
+            Tier::Sensor | Tier::Radio if accuracy_m <= 8.0 => 2,
+            Tier::Sensor | Tier::Radio => 1,
+        },
+    };
+    let level = estimate.level.or_else(|| active_nav.and_then(|n| n.level));
+    Some(PositionHalo { enu: estimate.xyz, level, radius_m: accuracy_m, alpha: halo_alpha(accuracy_m, confidence) })
+}
+
+/// Subtle dashed off-route tether connecting raw estimate to matched route point when
+/// off the route by `>= 2.0 m` (with `< 1.5 m` hide hysteresis). Hidden on different
+/// storeys and in Exact (`Manual` / `Anchor` / Demo Walk) mode.
+pub(super) fn tether(estimate: Option<&BridgeEstimate>, nav: Option<&NavView>, was_shown: bool) -> Option<OffRouteTether> {
     let (estimate, nav) = (estimate?, nav.filter(|n| n.active)?);
-    let accuracy_m = if estimate.accuracy_m.is_finite() { estimate.accuracy_m.max(0.0) } else { return None };
-    Some(PositionHalo { enu: estimate.xyz, level: estimate.level.or(nav.level), radius_m: accuracy_m, alpha: halo_alpha(accuracy_m, nav.confidence) })
+    if is_exact(estimate, Some(nav)) || nav.stage == nav_stage::WRONG_FLOOR {
+        return None;
+    }
+    if !estimate.xyz.iter().all(|v| v.is_finite()) || !nav.matched_xyz.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if (estimate.xyz[2] - nav.matched_xyz[2]).abs() > LEVEL_EPS {
+        return None;
+    }
+    let dist = (estimate.xyz[0] - nav.matched_xyz[0]).hypot(estimate.xyz[1] - nav.matched_xyz[1]);
+    let show = dist >= TETHER_SHOW_M || (nav.stage == nav_stage::OFF_ROUTE && dist >= 0.5) || (was_shown && dist >= TETHER_HIDE_M);
+    show.then_some(OffRouteTether { raw_enu: estimate.xyz, matched_enu: nav.matched_xyz, level: estimate.level.or(nav.level) })
 }
 
 /// True while the trip is actively transitioning through an elevator shaft.
@@ -181,7 +244,52 @@ mod tests {
         // The halo stays on the raw estimate, off the snapped dot, and fades with confidence.
         let h = halo(Some(&estimate), Some(&snapped)).expect("a trip draws a halo");
         assert_eq!((h.enu, h.radius_m, h.alpha), ([1.0, 2.0, 0.0], 3.0, halo_alpha(3.0, snapped.confidence)));
-        assert!(halo(Some(&estimate), None).is_none() && halo(None, Some(&snapped)).is_none());
+        // Explore mode also draws a halo for finite accuracy > 0 (except Manual exact pin <= 1.0 m).
+        let explore_h = halo(Some(&estimate), None).expect("Explore mode draws a halo for sensor fix");
+        assert_eq!((explore_h.enu, explore_h.radius_m, explore_h.alpha), ([1.0, 2.0, 0.0], 3.0, halo_alpha(3.0, 2)));
+        let exact_pin = BridgeEstimate { tier: Tier::Manual, accuracy_m: 1.0, ..estimate };
+        assert!(halo(Some(&exact_pin), None).is_none(), "exact Manual pin <= 1 m hides Explore halo");
+        assert!(halo(None, Some(&snapped)).is_none());
+    }
+
+    #[test]
+    fn stale_flag_distinguishes_aged_sensor_fixes_from_manual_anchor_and_demo() {
+        let sensor =
+            BridgeEstimate { seq: 1, xyz: [1.0, 2.0, 0.0], level: Some(0), accuracy_m: 3.0, heading_deg: None, tier: Tier::Sensor, floor_locked: true };
+        assert!(!is_stale(&sensor, None, 0.0));
+        assert!(!is_stale(&sensor, None, STALE_AGE_S));
+        assert!(is_stale(&sensor, None, STALE_AGE_S + 0.1));
+        assert!(is_stale(&BridgeEstimate { accuracy_m: STALE_ACCURACY_M, ..sensor }, None, 0.0));
+        assert!(is_stale(&sensor, Some(&NavView { flags: nav_view_flag::STALE, confidence: 2, ..nav() }), 0.0));
+        assert!(is_stale(&sensor, Some(&NavView { confidence: 0, ..nav() }), 0.0));
+
+        // Demo Walk, Manual, and Anchor fixes are never marked stale.
+        assert!(!is_stale(&sensor, Some(&NavView { mode: MODE_DEMO, flags: nav_view_flag::STALE, confidence: 0, ..nav() }), 99.0));
+        for tier in [Tier::Manual, Tier::Anchor] {
+            let fixed = BridgeEstimate { tier, ..sensor };
+            assert!(!is_stale(&fixed, None, 99.0));
+        }
+    }
+
+    #[test]
+    fn off_route_tether_hysteresis_floor_and_exact_guards() {
+        let base = BridgeEstimate { seq: 1, xyz: [0.0, 0.0, 0.0], level: Some(0), accuracy_m: 4.0, heading_deg: None, tier: Tier::Sensor, floor_locked: true };
+        let at_route = |dx: f32, dz: f32| NavView { matched_xyz: [dx, 0.0, dz], level: Some(0), ..nav() };
+
+        // Below 2.0 m when hidden -> no tether.
+        assert!(tether(Some(&base), Some(&at_route(1.8, 0.0)), false).is_none());
+        // At/above 2.0 m -> tether shown.
+        let shown = tether(Some(&base), Some(&at_route(2.2, 0.0)), false).expect("tether shown >= 2.0 m");
+        assert_eq!(shown.raw_enu, [0.0, 0.0, 0.0]);
+        assert_eq!(shown.matched_enu, [2.2, 0.0, 0.0]);
+        // Hysteresis: stays shown at 1.6 m, hides below 1.5 m.
+        assert!(tether(Some(&base), Some(&at_route(1.6, 0.0)), true).is_some());
+        assert!(tether(Some(&base), Some(&at_route(1.4, 0.0)), true).is_none());
+        // Hidden on different floor, inactive nav, or Exact (Manual / Anchor / Demo).
+        assert!(tether(Some(&base), Some(&at_route(3.0, 4.5)), true).is_none());
+        assert!(tether(Some(&base), None, true).is_none());
+        assert!(tether(Some(&BridgeEstimate { tier: Tier::Manual, ..base }), Some(&at_route(3.0, 0.0)), true).is_none());
+        assert!(tether(Some(&base), Some(&NavView { mode: MODE_DEMO, ..at_route(3.0, 0.0) }), true).is_none());
     }
 
     #[test]

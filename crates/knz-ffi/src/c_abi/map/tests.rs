@@ -2232,3 +2232,63 @@ fn pr_f19_set_pip_and_abi_5_frame_out_fields() {
     assert_eq!(f2.pip_flags, 0);
     assert_eq!(f2.pip_transition_index, KNZ_PIP_NONE);
 }
+
+#[test]
+fn position_stale_flag_tracks_sensor_age_and_keeps_abi_5_layout() {
+    assert_eq!(super::super::knz_abi_version(), 5);
+    assert_eq!(size_of::<KnzFrameOut>(), 96);
+    assert_eq!(size_of::<KnzPositionAnchor>(), 40);
+    assert_eq!(size_of::<KnzLabelAnchor>(), 20);
+    assert_eq!(KNZ_POSITION_STALE, 1 << 5);
+
+    let host = Host::open();
+    host.set_viewport(&viewport(390, 844, 1.0));
+
+    // Manual pin is never marked stale even after > 10 s without updates.
+    let _ = host.session("position.pin", json!({ "at": { "node_id": nodes::ENTRANCE }, "timestamp_ms": 1_000 }));
+    let (f_pin0, _) = host.frame(0.0);
+    assert_ne!(f_pin0.position.flags & KNZ_POSITION_PRESENT, 0);
+    assert_eq!(f_pin0.position.flags & KNZ_POSITION_STALE, 0);
+    for _ in 0..12 {
+        let (f_pin, _) = host.frame(1.0);
+        assert_eq!(f_pin.position.flags & KNZ_POSITION_STALE, 0, "manual pin must never turn stale");
+    }
+
+    // Live sensor fix starts fresh, becomes stale after > 10 s without a new estimate, and recovers on a new fix.
+    let _ = host.session(
+        "position.sensors",
+        json!({
+            "steps": [{
+                "timestamp_ms": 2_000,
+                "step_length_m": 0.7,
+                "heading_deg": 90.0,
+                "heading_accuracy_deg": 15.0,
+                "mag_field_ut": 46.0
+            }]
+        }),
+    );
+    let (f_fresh, _) = host.frame(0.0);
+    assert_ne!(f_fresh.position.flags & KNZ_POSITION_PRESENT, 0);
+    assert_eq!(f_fresh.position.flags & KNZ_POSITION_STALE, 0);
+
+    for _ in 0..11 {
+        let _ = host.frame(1.0);
+    }
+    let (f_stale, _) = host.frame(0.5);
+    assert_ne!(f_stale.position.flags & KNZ_POSITION_STALE, 0, "sensor fix >10s old should set KNZ_POSITION_STALE");
+
+    let _ = host.session(
+        "position.sensors",
+        json!({
+            "steps": [{
+                "timestamp_ms": 14_000,
+                "step_length_m": 0.7,
+                "heading_deg": 90.0,
+                "heading_accuracy_deg": 15.0,
+                "mag_field_ut": 46.0
+            }]
+        }),
+    );
+    let (f_recovered, _) = host.frame(0.0);
+    assert_eq!(f_recovered.position.flags & KNZ_POSITION_STALE, 0, "fresh sensor fix should clear KNZ_POSITION_STALE");
+}

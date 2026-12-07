@@ -156,6 +156,58 @@ final class LiveSensorCollectorTests: XCTestCase {
         XCTAssertFalse(magH.isTrue)
     }
 
+    func testMagneticFieldMagnitudeUt() {
+        let normal = LiveSensorCollector.magneticFieldMagnitudeUt(x: 30.0, y: 0.0, z: 40.0)
+        XCTAssertNotNil(normal)
+        XCTAssertEqual(normal ?? 0.0, 50.0, accuracy: 0.001)
+
+        let spike = LiveSensorCollector.magneticFieldMagnitudeUt(x: 80.0, y: -60.0, z: 0.0)
+        XCTAssertNotNil(spike)
+        XCTAssertEqual(spike ?? 0.0, 100.0, accuracy: 0.001)
+
+        XCTAssertNil(LiveSensorCollector.magneticFieldMagnitudeUt(x: 0.0, y: 0.0, z: 0.0))
+        XCTAssertNil(LiveSensorCollector.magneticFieldMagnitudeUt(x: .nan, y: 10.0, z: 20.0))
+    }
+
+    func testRadioEntryClassifiesAppleIndoorAndForwardsFloorAndCourse() {
+        let indoor = LiveSensorCollector.radioEntry(
+            timestampMs: 4000,
+            lon: 139.7,
+            lat: 35.6,
+            horizontalAccuracy: 5.0,
+            floorLevel: 1,
+            course: 135.0,
+            courseAccuracy: 12.0
+        )
+        XCTAssertEqual(indoor?["source"] as? String, "apple_indoor")
+        XCTAssertEqual(indoor?["floor_level"] as? Int, 1)
+        XCTAssertEqual(indoor?["heading_deg"] as? Double ?? -1.0, 135.0, accuracy: 0.001)
+
+        let outdoor = LiveSensorCollector.radioEntry(
+            timestampMs: 4500,
+            lon: 139.7,
+            lat: 35.6,
+            horizontalAccuracy: 12.0,
+            floorLevel: nil,
+            course: -1.0,
+            courseAccuracy: -1.0
+        )
+        XCTAssertEqual(outdoor?["source"] as? String, "gnss_outdoor")
+        XCTAssertNil(outdoor?["floor_level"])
+        XCTAssertNil(outdoor?["heading_deg"])
+
+        let poorAccuracy = LiveSensorCollector.radioEntry(
+            timestampMs: 5000,
+            lon: 139.7,
+            lat: 35.6,
+            horizontalAccuracy: 45.0,
+            floorLevel: 0,
+            course: 90.0,
+            courseAccuracy: 10.0
+        )
+        XCTAssertNil(poorAccuracy)
+    }
+
     func testBarometerFallbackGraceful() {
         let collector = FakeSensorCollector()
         let receiver = FlushReceiver()

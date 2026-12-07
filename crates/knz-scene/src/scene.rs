@@ -230,6 +230,20 @@ pub struct PositionHalo {
     pub alpha: f32,
 }
 
+/// Dashed off-route tether connecting the raw position estimate to the matched route point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OffRouteTether {
+    /// Raw estimate `(east, north, up)` in real metres.
+    pub raw_enu: [f32; 3],
+    /// Matched route point `(east, north, up)` in real metres.
+    pub matched_enu: [f32; 3],
+    /// Storey level of the estimate.
+    pub level: Option<LevelIdx>,
+}
+
+/// Minimum endpoint movement (metres) required to rebuild the off-route tether vertex slice.
+const TETHER_REBUILD_EPS_M: f32 = 0.25;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Highlight {
     pub floor: usize,
@@ -447,8 +461,15 @@ pub struct Scene {
     route_progress_m: f32,
     /// True during active turn-by-turn Trip mode (enables 60 m ahead route-ribbon keep-clear).
     trip_active: bool,
-    ribbon: Option<(RibbonKey, Arc<RibbonMesh>)>,
+    /// Cached base route ribbon (without tether), rebuilt only when view/floor/explode changes.
+    ribbon_base: Option<(RibbonKey, Arc<RibbonMesh>)>,
+    /// Cached route ribbon handed to the renderer (equals `ribbon_base` when no tether is drawn).
+    ribbon: Option<(RibbonKey, u64, Arc<RibbonMesh>)>,
     ribbon_generation: u64,
+    /// Optional dashed off-route tether connecting raw estimate to matched route point.
+    tether: Option<OffRouteTether>,
+    /// Bumped only when `tether` toggles or either endpoint moves by `>= 0.25 m`.
+    tether_version: u64,
     time_s: f64,
     /// Monotonic clock in seconds that advances on every `tick`, even under reduced motion:
     /// paces label fades and the PiP's 30 Hz redraw cap.
@@ -528,8 +549,11 @@ impl Scene {
             route: None,
             route_progress_m: -1.0,
             trip_active: false,
+            ribbon_base: None,
             ribbon: None,
             ribbon_generation: 0,
+            tether: None,
+            tether_version: 0,
             time_s: 0.0,
             label_clock_s: 0.0,
             reduced_motion: false,
@@ -893,9 +917,11 @@ impl Scene {
             self.trip_active = false;
         }
         self.route = route;
+        self.ribbon_base = None;
         self.ribbon = None;
         self.pip_ribbon = None;
         if self.route.is_none() {
+            self.tether = None;
             self.pip_plan = None;
             self.pip_traveller_enu = None;
         }
@@ -948,6 +974,38 @@ impl Scene {
     /// The halo's opacity as drawn now.
     pub fn halo_opacity(&self) -> f32 {
         self.halo_alpha.cur
+    }
+
+    /// Snaps the accuracy halo opacity immediately to its goal (used on first unrendered frame).
+    pub fn settle_halo(&mut self) {
+        self.halo_alpha.cur = self.halo_alpha.goal;
+    }
+
+    /// Sets or clears the dashed off-route tether connecting raw estimate to matched route point.
+    /// Rebuilds the tiny tether vertex slice only when visibility toggles or either endpoint
+    /// moves by at least `0.25 m` (zero steady-state allocations).
+    pub fn set_off_route_tether(&mut self, tether: Option<OffRouteTether>) {
+        let next = tether.filter(|t| t.raw_enu.iter().all(|v| v.is_finite()) && t.matched_enu.iter().all(|v| v.is_finite()));
+        match (self.tether, next) {
+            (None, None) => return,
+            (Some(prev), Some(n)) => {
+                let raw_moved = (prev.raw_enu[0] - n.raw_enu[0]).hypot(prev.raw_enu[1] - n.raw_enu[1]) >= TETHER_REBUILD_EPS_M
+                    || (prev.raw_enu[2] - n.raw_enu[2]).abs() >= 0.05;
+                let matched_moved = (prev.matched_enu[0] - n.matched_enu[0]).hypot(prev.matched_enu[1] - n.matched_enu[1]) >= TETHER_REBUILD_EPS_M
+                    || (prev.matched_enu[2] - n.matched_enu[2]).abs() >= 0.05;
+                if prev.level == n.level && !raw_moved && !matched_moved {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.tether = next;
+        self.tether_version = self.tether_version.wrapping_add(1).max(1);
+    }
+
+    /// Active off-route tether endpoints, if any.
+    pub fn off_route_tether(&self) -> Option<OffRouteTether> {
+        self.tether
     }
 
     pub fn set_route_progress(&mut self, metres: f32) {
@@ -1238,8 +1296,8 @@ impl Scene {
             max_visible_y: params.max_visible_y.to_bits(),
             visible_hash,
         };
-        match &self.ribbon {
-            Some((cached, mesh)) if *cached == key => Some(mesh.clone()),
+        let base_mesh = match &self.ribbon_base {
+            Some((cached, mesh)) if *cached == key => mesh.clone(),
             _ => {
                 let assets = &*self.assets;
                 let fades = &self.fades;
@@ -1247,11 +1305,31 @@ impl Scene {
                     Some(f) => fades.get(f).is_some_and(|fade| fade.goal > 0.5),
                     None => y <= max_visible_y + crate::mesh::LEVEL_EPS,
                 }));
-                self.ribbon = Some((key, mesh.clone()));
-                self.ribbon_generation += 1;
-                Some(mesh)
+                self.ribbon_base = Some((key, mesh.clone()));
+                mesh
+            }
+        };
+        let visible_tether = self.tether.filter(|t| {
+            let floor = t.level.and_then(|l| self.assets.floor_of_level(l)).or_else(|| self.assets.floor_at(t.raw_enu[2]));
+            floor.is_some_and(|f| self.is_floor_shown(f))
+        });
+        let tether_ver = if visible_tether.is_some() { self.tether_version } else { 0 };
+        if let Some((cached_key, cached_ver, mesh)) = &self.ribbon {
+            if *cached_key == key && *cached_ver == tether_ver {
+                return Some(mesh.clone());
             }
         }
+        let mesh = match visible_tether {
+            Some(t) => {
+                let a = vec3(t.raw_enu[0], t.raw_enu[2] * params.explode + params.lift_m, -t.raw_enu[1]);
+                let b = vec3(t.matched_enu[0], t.matched_enu[2] * params.explode + params.lift_m, -t.matched_enu[1]);
+                Arc::new(base_mesh.with_tether(a, b))
+            }
+            None => base_mesh,
+        };
+        self.ribbon = Some((key, tether_ver, mesh.clone()));
+        self.ribbon_generation += 1;
+        Some(mesh)
     }
 
     /// Opacity and recession of a circulation group: it fades and recedes
@@ -2492,5 +2570,62 @@ mod tests {
         scene.settle();
         let ghost_top = scene.snapshot().halo.expect("ghost top clamped");
         assert!((ghost_top.center.y - (10.0 * k_ghost + HALO_LIFT_M)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn off_route_tether_rebuilds_only_on_quarter_metre_move() {
+        let bounds = Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 4.0, 30.0) };
+        let floor = FloorAsset {
+            group: 0,
+            level: 0,
+            levels: vec![0],
+            short_name: "1F".into(),
+            ordinal: 0,
+            y: 0.0,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds,
+            slab_bounds: bounds,
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        let mut scene = Scene::new(Arc::new(SceneAssets { floors: vec![floor], bounds, ..SceneAssets::default() }), 390, 844);
+        let route = RoutePath {
+            points: vec![
+                crate::route::RoutePoint { enu: [0.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                crate::route::RoutePoint { enu: [20.0, 0.0, 0.0], dist_m: 20.0, hop_floor_y: [0.0, 0.0] },
+            ],
+            length_m: 20.0,
+            legs: Vec::new(),
+        };
+        scene.set_route(Some(route));
+        let snap0 = scene.snapshot();
+        let gen0 = snap0.route.as_ref().unwrap().generation;
+        assert_eq!(snap0.route.as_ref().unwrap().mesh.vertices.iter().filter(|v| v.is_tether()).count(), 0);
+
+        // Setting a tether rebuilds the ribbon once and appends 4 tether vertices.
+        scene.set_off_route_tether(Some(OffRouteTether { raw_enu: [5.0, 3.0, 0.0], matched_enu: [5.0, 0.0, 0.0], level: Some(0) }));
+        let snap1 = scene.snapshot();
+        let gen1 = snap1.route.as_ref().unwrap().generation;
+        assert!(gen1 > gen0);
+        assert_eq!(snap1.route.as_ref().unwrap().mesh.vertices.iter().filter(|v| v.is_tether()).count(), 4);
+
+        // Moving < 0.25 m must NOT rebuild or bump generation.
+        scene.set_off_route_tether(Some(OffRouteTether { raw_enu: [5.15, 3.0, 0.0], matched_enu: [5.10, 0.0, 0.0], level: Some(0) }));
+        let snap2 = scene.snapshot();
+        assert_eq!(snap2.route.as_ref().unwrap().generation, gen1);
+        assert!(Arc::ptr_eq(&snap1.route.as_ref().unwrap().mesh, &snap2.route.as_ref().unwrap().mesh));
+
+        // Moving >= 0.25 m rebuilds cleanly.
+        scene.set_off_route_tether(Some(OffRouteTether { raw_enu: [5.40, 3.0, 0.0], matched_enu: [5.0, 0.0, 0.0], level: Some(0) }));
+        let snap3 = scene.snapshot();
+        assert!(snap3.route.as_ref().unwrap().generation > gen1);
+        assert_eq!(snap3.route.as_ref().unwrap().mesh.vertices.iter().filter(|v| v.is_tether()).count(), 4);
+
+        // Clearing the tether restores the base ribbon with 0 tether vertices.
+        scene.set_off_route_tether(None);
+        let snap4 = scene.snapshot();
+        assert_eq!(snap4.route.as_ref().unwrap().mesh.vertices.iter().filter(|v| v.is_tether()).count(), 0);
     }
 }

@@ -52,6 +52,11 @@ class LiveSensorCollector(
     private var rotationVector: FloatArray? = null
     private var currentGravity: FloatArray? = null
     private var prevStepGravity: FloatArray? = null
+    private var latestMagFieldUt: Double? = null
+    private var rotationVectorAccuracy: Int = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+    private var magneticFieldAccuracy: Int = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+    private var hasRotationVectorAccuracy = false
+    private var hasMagneticFieldAccuracy = false
     private var stepDetectorRegistered = false
     private var locationRegistered = false
     private val rotationMatrix = FloatArray(9)
@@ -72,6 +77,11 @@ class LiveSensorCollector(
         rotationVector = null
         currentGravity = null
         prevStepGravity = null
+        latestMagFieldUt = null
+        rotationVectorAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+        magneticFieldAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+        hasRotationVectorAccuracy = false
+        hasMagneticFieldAccuracy = false
         stepDetectorRegistered = false
         locationRegistered = false
 
@@ -83,6 +93,9 @@ class LiveSensorCollector(
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
+        }
+        sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, handler)
@@ -110,6 +123,11 @@ class LiveSensorCollector(
         rotationVector = null
         currentGravity = null
         prevStepGravity = null
+        latestMagFieldUt = null
+        rotationVectorAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+        magneticFieldAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+        hasRotationVectorAccuracy = false
+        hasMagneticFieldAccuracy = false
     }
 
     override fun refreshPermissions() {
@@ -156,7 +174,7 @@ class LiveSensorCollector(
             Sensor.TYPE_STEP_DETECTOR -> {
                 val hasCompass = rotationVector != null
                 val headingDeg = if (hasCompass) computeClockwiseDeg(rotationVector!!) else 0.0
-                val headingAccDeg = if (hasCompass) 25.0 else 180.0
+                val headingAccDeg = if (hasCompass) headingAccuracyDegForStatus(effectiveCompassStatus()) else 180.0
                 val yawSource = gameRotationVector ?: rotationVector
                 val yawRelDeg = yawSource?.let { computeClockwiseDeg(it) }
 
@@ -176,6 +194,7 @@ class LiveSensorCollector(
                     put("heading_accuracy_deg", headingAccDeg)
                     put("heading_true", false)
                     yawRelDeg?.let { put("yaw_rel_deg", it) }
+                    latestMagFieldUt?.let { put("mag_field_ut", it) }
                     put("pose_changed", poseChanged)
                 }
                 pendingSteps.add(step)
@@ -185,6 +204,13 @@ class LiveSensorCollector(
             }
             Sensor.TYPE_ROTATION_VECTOR -> {
                 rotationVector = event.values.copyOf()
+                rotationVectorAccuracy = event.accuracy
+                hasRotationVectorAccuracy = true
+            }
+            Sensor.TYPE_MAGNETIC_FIELD -> {
+                magneticFieldMagnitudeUt(event.values)?.let { latestMagFieldUt = it }
+                magneticFieldAccuracy = event.accuracy
+                hasMagneticFieldAccuracy = true
             }
             Sensor.TYPE_PRESSURE -> {
                 val entry = buildJsonObject {
@@ -201,7 +227,26 @@ class LiveSensorCollector(
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        if (!isActive || sensor == null) return
+        when (sensor.type) {
+            Sensor.TYPE_ROTATION_VECTOR -> {
+                rotationVectorAccuracy = accuracy
+                hasRotationVectorAccuracy = true
+            }
+            Sensor.TYPE_MAGNETIC_FIELD -> {
+                magneticFieldAccuracy = accuracy
+                hasMagneticFieldAccuracy = true
+            }
+        }
+    }
+
+    private fun effectiveCompassStatus(): Int = when {
+        hasRotationVectorAccuracy && hasMagneticFieldAccuracy -> minOf(rotationVectorAccuracy, magneticFieldAccuracy)
+        hasRotationVectorAccuracy -> rotationVectorAccuracy
+        hasMagneticFieldAccuracy -> magneticFieldAccuracy
+        else -> SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
+    }
 
     // MARK: - LocationListener
 
@@ -268,6 +313,25 @@ class LiveSensorCollector(
             if (magPrev <= 1e-6 || magCurr <= 1e-6) return false
             val dot = ((prev[0] * curr[0] + prev[1] * curr[1] + prev[2] * curr[2]).toDouble()) / (magPrev * magCurr)
             return acos(dot.coerceIn(-1.0, 1.0)) > thresholdRad
+        }
+
+        /** Maps Android `SensorManager.SENSOR_STATUS_*` accuracy levels to 1-sigma heading uncertainty in degrees. */
+        fun headingAccuracyDegForStatus(status: Int): Double = when (status) {
+            SensorManager.SENSOR_STATUS_ACCURACY_HIGH -> 10.0
+            SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM -> 20.0
+            SensorManager.SENSOR_STATUS_ACCURACY_LOW -> 40.0
+            else -> 90.0
+        }
+
+        /** Computes total magnetic field magnitude `|B|` in microteslas (µT) from calibrated `TYPE_MAGNETIC_FIELD` `(x, y, z)`. */
+        fun magneticFieldMagnitudeUt(values: FloatArray): Double? {
+            if (values.size < 3) return null
+            val x = values[0].toDouble()
+            val y = values[1].toDouble()
+            val z = values[2].toDouble()
+            if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return null
+            val mag = sqrt(x * x + y * y + z * z)
+            return if (mag.isFinite() && mag > 1e-6) mag else null
         }
     }
 }

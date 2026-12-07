@@ -58,6 +58,14 @@ export const LABEL_SIDE_MASK = 0xC0;
 export const LABEL_SIDE_SHIFT = 6;
 export const SIDE = { RIGHT: 0, LEFT: 1, TOP: 2, BOTTOM: 3 };
 
+/** `KnzPositionAnchor.flags` bits (`KNZ_POSITION_*` in `include/knz_ffi.h`). */
+export const POS_PRESENT = 1 << 0;
+export const POS_FLOOR_SHOWN = 1 << 1;
+export const POS_HAS_HEADING = 1 << 2;
+export const POS_FLOOR_LOCKED = 1 << 3;
+export const POS_ON_SCREEN = 1 << 4;
+export const POS_STALE = 1 << 5;
+
 /** `KNZ_MARKER_*`: the class a marker record carries in its `tier` byte. */
 export const MARKER = { DESIGNATED_POINT: 0, TRANSITION_NEXT: 1, TRANSITION_BACK: 2, RESULT_PIN: 3, SAVED_SPOT: 4 };
 /** The ABI these offsets and flags are for; compare with the module's `knz_abi_version()`. */

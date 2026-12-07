@@ -369,17 +369,18 @@ struct MapOverlay: View {
     /// Opacity multiplier applied when a label carries `KNZ_LABEL_LEAVING`.
     private static let leavingAlphaScale: CGFloat = 0.45
 
-    /// The you-are-here puck: accuracy disc, white ring, route-blue dot, and a heading cone when there is one.
+    /// The you-are-here puck: accuracy disc, white ring, route-blue (or muted slate when stale) dot, and a heading cone when fresh.
     private func drawPosition(_ p: MapFrame.PositionAnchor, fadeScale: Double = 1.0, in context: inout GraphicsContext, size: CGSize) {
         let c = CGPoint(x: p.x, y: p.y)
         let alpha = (p.floorShown ? 1.0 : 0.4) * min(max(fadeScale, 0.0), 1.0)
+        let tint = p.stale ? SnColor.ink3 : SnColor.route
         let accuracy = min(p.accuracyRadius, max(size.width, size.height))
         if accuracy > 14 {
             let halo = circle(c, accuracy)
-            context.fill(halo, with: .color(SnColor.route.opacity(0.14 * alpha)))
-            context.stroke(halo, with: .color(SnColor.route.opacity(0.28 * alpha)), lineWidth: 1)
+            context.fill(halo, with: .color(tint.opacity(0.14 * alpha)))
+            context.stroke(halo, with: .color(tint.opacity(0.28 * alpha)), lineWidth: 1)
         }
-        if let heading = p.headingScreenRad {
+        if !p.stale, let heading = p.headingScreenRad {
             var cone = Path()
             cone.move(to: c)
             cone.addLine(to: CGPoint(x: c.x - 14, y: c.y - 30))
@@ -390,7 +391,7 @@ struct MapOverlay: View {
         }
         context.fill(circle(CGPoint(x: c.x, y: c.y + 1), 11.5), with: .color(SnColor.ink.opacity(0.18 * alpha)))
         context.fill(circle(c, 10), with: .color(SnColor.surface.opacity(alpha)))
-        context.fill(circle(c, 7), with: .color(SnColor.route.opacity(alpha)))
+        context.fill(circle(c, 7), with: .color(tint.opacity(alpha)))
     }
 
     private func circle(_ centre: CGPoint, _ radius: CGFloat) -> Path {

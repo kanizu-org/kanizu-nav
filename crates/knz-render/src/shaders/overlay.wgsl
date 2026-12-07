@@ -43,7 +43,8 @@ struct RouteIn {
     @location(2) along: f32,
     // -1 .. 1 across the ribbon. On an endpoint pin: 2 (centre) .. 3 (rim),
     // positive for the origin and negative for the destination. On an upright
-    // flight (a lift ride): 4 .. 6, its middle at 5.
+    // flight (a lift ride): 4 .. 6, its middle at 5. On an off-route tether:
+    // 7 .. 8, its middle at 7.5.
     @location(3) across: f32,
 };
 
@@ -76,6 +77,8 @@ fn pin_tint(across: f32) -> vec3<f32> {
 }
 
 const FLIGHT_CENTER: f32 = 5.0;
+const TETHER_CENTER: f32 = 7.5;
+const TETHER_DASH_CYCLE_M: f32 = 0.90;
 // X-ray opacity of a flight hidden in its shaft: one continuous line, not dashes.
 const FLIGHT_GLOW_ALPHA: f32 = 0.85;
 // Opacity of the stretches on other storeys in a single-floor view.
@@ -84,8 +87,13 @@ const OFF_FLOOR_ALPHA: f32 = 0.26;
 // quads stay sleek inside the hoistway instead of harsh translucent X-fins.
 const OFF_FLOOR_FLIGHT_ALPHA: f32 = 0.16;
 
+fn is_tether(across: f32) -> bool {
+    return abs(across) > 6.5;
+}
+
 fn is_flight(across: f32) -> bool {
-    return abs(across) > 3.5;
+    let a = abs(across);
+    return a > 3.5 && a <= 6.5;
 }
 
 // -1 .. 1 across the ribbon, a flight's included; a pin's `across` as it is.
@@ -94,7 +102,8 @@ fn ribbon_across(across: f32) -> f32 {
 }
 
 fn is_pin(across: f32) -> bool {
-    return !is_flight(across) && abs(across) > 1.5;
+    let a = abs(across);
+    return a > 1.5 && a <= 3.5;
 }
 
 // Pass 2: the ribbon where it is in view (opaque, depth-writing).
@@ -109,6 +118,10 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     let across = ribbon_across(in.across);
     let edge = abs(across);
     let aa = clamp(fwidth(in.across) * 1.25, 0.0001, 0.25);
+    let tether = is_tether(in.across);
+    let tether_edge = abs(abs(in.across) - TETHER_CENTER) * 2.0;
+    let tether_aa = clamp(fwidth(in.across) * 2.5, 0.0001, 0.25);
+    let tether_phase = fract(in.along / TETHER_DASH_CYCLE_M);
     let ahead = step(globals.route_done.w, in.along);
     var core_col = mix(globals.route_done.rgb, globals.route_color.rgb, ahead);
     let rim_col = mix(globals.route_done.rgb, globals.route_rim.rgb, ahead);
@@ -157,26 +170,39 @@ fn fs_route_visible(in: RouteVaryings) -> @location(0) vec4<f32> {
     let disc = 1.0 - smoothstep(0.78 - aa, 0.78 + aa, radius);
     let dot = 1.0 - smoothstep(0.26 - aa, 0.26 + aa, radius);
     let pin = mix(globals.route_casing.rgb, mix(pin_tint(in.across), globals.route_casing.rgb, dot), disc);
-    return vec4<f32>(display(select(color, pin, is_pin(in.across))), 1.0);
+
+    // Subtle dashed off-route tether (`|across| ∈ 7..=8`): discard gaps in the opaque pass
+    // after all derivatives (`fwidth`) have been computed uniformly above.
+    if (tether && (tether_phase > 0.52 || tether_edge > 0.92)) {
+        discard;
+    }
+    let tether_in_core = 1.0 - smoothstep(0.62 - tether_aa, 0.62 + tether_aa, tether_edge);
+    let tether_col = mix(globals.route_casing.rgb, mix(globals.route_done.rgb, globals.route_color.rgb, 0.55), tether_in_core);
+    let base = select(color, pin, is_pin(in.across));
+    return vec4<f32>(display(select(base, tether_col, tether)), 1.0);
 }
 
 // Pass 1: the ribbon where a slab or wall hides it, as a dashed faint tint.
 // A flight inside its opaque shaft glows through it as one continuous line.
 @fragment
 fn fs_route_xray(in: RouteVaryings) -> @location(0) vec4<f32> {
+    let tether = is_tether(in.across);
     let across = ribbon_across(in.across);
-    let edge = abs(across);
-    let aa = clamp(fwidth(in.across) * 1.25, 0.0001, 0.25);
+    let edge = select(abs(across), abs(abs(in.across) - TETHER_CENTER) * 2.0, tether);
+    let aa = clamp(fwidth(in.across) * select(1.25, 2.5, tether), 0.0001, 0.25);
     let pin = is_pin(in.across);
     let flight = is_flight(in.across);
     let body = select(1.0 - smoothstep(0.86 - aa, 0.86 + aa, edge), 1.0, pin);
-    let spacing = max(globals.route_casing.w, 0.5);
+    let spacing = select(max(globals.route_casing.w, 0.5), TETHER_DASH_CYCLE_M, tether);
     let dash_phase = fract(in.along / spacing);
     let da = clamp(fwidth(in.along) / spacing * 1.5, 0.0001, 0.25);
-    let dash = select(smoothstep(0.0, da, dash_phase) * (1.0 - smoothstep(0.60 - da, 0.60, dash_phase)), 1.0, pin || flight);
+    let duty = select(0.60, 0.52, tether);
+    let dash = select(smoothstep(0.0, da, dash_phase) * (1.0 - smoothstep(duty - da, duty, dash_phase)), 1.0, pin || flight);
     let ahead = step(globals.route_done.w, in.along);
-    let color = select(mix(globals.route_done.rgb, globals.route_color.rgb, ahead), pin_tint(in.across), pin);
-    let alpha = select(globals.route_color.w, FLIGHT_GLOW_ALPHA, flight);
+    let ribbon_col = select(mix(globals.route_done.rgb, globals.route_color.rgb, ahead), pin_tint(in.across), pin);
+    let tether_col = mix(globals.route_done.rgb, globals.route_color.rgb, 0.55);
+    let color = select(ribbon_col, tether_col, tether);
+    let alpha = select(select(globals.route_color.w, FLIGHT_GLOW_ALPHA, flight), globals.route_color.w * 0.75, tether);
     return vec4<f32>(display(color), alpha * body * dash);
 }
 

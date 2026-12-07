@@ -1833,7 +1833,16 @@ impl PositionEngine {
         // Gate on the accuracy the source claims; an inflated sigma would
         // widen the gate exactly for the source least worth trusting.
         let sigma_gate = obs.accuracy_m.max(obs.source.min_sigma_m());
-        let level = if gnss { None } else { obs.level_id.as_deref().and_then(|id| self.pkg.levels().index_of(id)) };
+        let level = if gnss {
+            None
+        } else {
+            obs.level_id.as_deref().and_then(|id| self.pkg.levels().index_of(id)).or_else(|| {
+                obs.floor_level.and_then(|ordinal| {
+                    let levels = self.pkg.levels();
+                    levels.all().iter().enumerate().find(|(_, l)| l.in_manifest && l.ordinal == ordinal).map(|(i, _)| levels.canonical(i as LevelIdx))
+                })
+            })
+        };
         let mut obs_group = level.map(|l| self.pkg.levels().get(l).group);
         let here = self.summary(self.locked);
 
@@ -1946,8 +1955,8 @@ impl PositionEngine {
                 self.streaks[src_idx] = None;
                 self.calibrate_stride(xy, here, sigma);
                 if gnss {
-                    if let Some(course) = obs.heading_deg {
-                        self.heading_filter.observe_gnss_course(course);
+                    if let Some(course) = obs.heading_deg.filter(|c| c.is_finite() && *c >= 0.0) {
+                        self.heading_filter.observe_gnss_course(course.rem_euclid(360.0));
                     }
                 } else if self.baro_ref_provisional {
                     if let Some(g) = obs_group {

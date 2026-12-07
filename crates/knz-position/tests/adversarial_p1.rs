@@ -329,6 +329,7 @@ fn per_source_radio_streaks_survive_interleaved_gnss_outliers() {
                 lon: gnss_lon,
                 lat: gnss_lat,
                 level_id: None,
+                floor_level: None,
                 heading_deg: None,
                 accuracy_m: 12.0,
                 source: RadioSource::GnssOutdoor,
@@ -342,6 +343,7 @@ fn per_source_radio_streaks_survive_interleaved_gnss_outliers() {
                 lon: reloc_lon,
                 lat: reloc_lat,
                 level_id: Some(LEVEL_1F.0.into()),
+                floor_level: None,
                 heading_deg: None,
                 accuracy_m: 2.0,
                 source,
@@ -385,6 +387,7 @@ fn tier2_radio_cold_start_calibrates_baro_ref() {
         lon,
         lat,
         level_id: Some(LEVEL_B1F.0.into()),
+        floor_level: None,
         heading_deg: None,
         accuracy_m: 2.5,
         source: RadioSource::BleBeacon,
@@ -427,6 +430,7 @@ fn radio_floor_claim_vetoed_during_baro_quarantine() {
         lon,
         lat,
         level_id: Some(LEVEL_B1F.0.into()),
+        floor_level: None,
         heading_deg: None,
         accuracy_m: 2.0,
         source: RadioSource::BleBeacon,
@@ -581,6 +585,7 @@ fn g_wrong_floor_radio_cold_start() {
         lon,
         lat,
         level_id: Some(LEVEL_2F.0.into()),
+        floor_level: None,
         heading_deg: None,
         accuracy_m: 2.5,
         source: RadioSource::BleBeacon,
@@ -599,6 +604,7 @@ fn g_wrong_floor_radio_cold_start() {
             lon,
             lat,
             level_id: Some(LEVEL_1F.0.into()),
+            floor_level: None,
             heading_deg: None,
             accuracy_m: 2.5,
             source: RadioSource::BleBeacon,
@@ -621,6 +627,7 @@ fn g_wrong_floor_radio_cold_start() {
             lon,
             lat,
             level_id: Some(LEVEL_1F.0.into()),
+            floor_level: None,
             heading_deg: None,
             accuracy_m: 2.5,
             source: RadioSource::BleBeacon,
@@ -629,8 +636,16 @@ fn g_wrong_floor_radio_cold_start() {
     }
     t += 500;
     engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
-    let bleed =
-        RadioObservation { timestamp_ms: t, lon, lat, level_id: Some(LEVEL_2F.0.into()), heading_deg: None, accuracy_m: 2.5, source: RadioSource::BleBeacon };
+    let bleed = RadioObservation {
+        timestamp_ms: t,
+        lon,
+        lat,
+        level_id: Some(LEVEL_2F.0.into()),
+        floor_level: None,
+        heading_deg: None,
+        accuracy_m: 2.5,
+        source: RadioSource::BleBeacon,
+    };
     let vetoed = engine.on_radio(&mask, &bleed).unwrap();
     assert_eq!(vetoed.radio.unwrap().verdict, RadioVerdict::WrongFloor, "confirmed baro_ref must veto wrong-floor bleed");
     assert_eq!(vetoed.level_id, LEVEL_1F.0);
@@ -647,6 +662,7 @@ fn g_wrong_floor_radio_cold_start() {
         lon: bad_lon,
         lat: bad_lat,
         level_id: Some(LEVEL_2F.0.into()),
+        floor_level: None,
         heading_deg: None,
         accuracy_m: 2.0,
         source: RadioSource::BleBeacon,
@@ -664,6 +680,7 @@ fn g_wrong_floor_radio_cold_start() {
             lon,
             lat,
             level_id: Some(LEVEL_1F.0.into()),
+            floor_level: None,
             heading_deg: None,
             accuracy_m: 2.0,
             source: RadioSource::BleBeacon,
@@ -877,6 +894,7 @@ fn rejected_inputs_clear_stale_relocated_flag() {
             lon,
             lat,
             level_id: Some(LEVEL_1F.0.into()),
+            floor_level: None,
             heading_deg: None,
             accuracy_m: 2.0,
             source: RadioSource::WifiRtt,
@@ -900,6 +918,7 @@ fn rejected_inputs_clear_stale_relocated_flag() {
                 lon,
                 lat,
                 level_id: Some(LEVEL_1F.0.into()),
+                floor_level: None,
                 heading_deg: None,
                 accuracy_m: -1.0,
                 source: RadioSource::WifiRtt,

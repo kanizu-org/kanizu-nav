@@ -68,6 +68,26 @@ pub enum Area {
 impl Area {
     pub const ALL: [Area; 8] = [Area::Free, Area::Paid, Area::ExpressPaid, Area::Facilities, Area::Restricted, Area::StairsEscalators, Area::Road, Area::Other];
 
+    /// Explicit Kanizu `properties.kanizu_area` wire value → [`Area`].
+    /// Accepts both the `.knznav` unit-area wire names (`free`, `paid`,
+    /// `paid_shinkansen`, `facilities`, `restricted`, `circulation`, `other`)
+    /// and theme-key spellings (`free_area`, `paid_area`, `express_paid`,
+    /// `stairs_escalators`, `road`), ignoring ASCII case.
+    pub fn from_kanizu_area(value: &str) -> Option<Area> {
+        let lower = value.trim().to_ascii_lowercase();
+        Some(match lower.as_str() {
+            "free" | "free_area" => Area::Free,
+            "paid" | "paid_area" => Area::Paid,
+            "express_paid" | "paid_express" | "paid_shinkansen" | "paid_area_shinkansen" => Area::ExpressPaid,
+            "facilities" => Area::Facilities,
+            "restricted" => Area::Restricted,
+            "circulation" | "stairs_escalators" => Area::StairsEscalators,
+            "road" => Area::Road,
+            "other" => Area::Other,
+            _ => return None,
+        })
+    }
+
     /// The area of a unit category, by the part before its first `.` (so
     /// every `restroom.*` is a restroom), ignoring ASCII case. Kanizu's
     /// `Area::of`, `crates/kanizu/src/map/style.rs`.
@@ -717,6 +737,15 @@ impl UnitZones {
         }
     }
 
+    /// The area a unit is drawn as, preferring an explicit `kanizu_area`
+    /// classification before falling back to [`area`](Self::area).
+    pub fn area_with_override(&self, unit_id: Option<&str>, category: &str, kanizu_area: Option<&str>) -> Area {
+        if let Some(explicit) = kanizu_area.and_then(Area::from_kanizu_area) {
+            return explicit;
+        }
+        self.area(unit_id, category)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.paid.is_empty()
     }
@@ -956,7 +985,7 @@ impl<'p> Scan<'p> {
         }
         let unit = |f: &FeatureRef<'_>, zones: &UnitZones| Paint {
             order: ORDER_UNIT,
-            fill: Some(Ink::of_area(zones.area(f.id.as_deref(), f.category.as_deref().unwrap_or("")))),
+            fill: Some(Ink::of_area(zones.area_with_override(f.id.as_deref(), f.category.as_deref().unwrap_or(""), f.kanizu_area.as_deref()))),
             line: Ink::AreaLine,
         };
         self.level_file("unit", LevelKey::LevelId, unit, slot, builders)?;
@@ -1096,5 +1125,19 @@ mod tests {
         assert_eq!(zones.area(Some("nowhere"), "walkway"), Area::Free);
         assert_eq!(zones.area(None, "platform"), Area::Paid);
         assert!(UnitZones::from_nodes(std::iter::empty()).is_empty());
+
+        // Explicit `kanizu_area` takes precedence over category and graph-zone heuristics.
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("paid")), Area::Paid);
+        assert_eq!(zones.area_with_override(Some("inside"), "walkway", Some("free")), Area::Free);
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("express_paid")), Area::ExpressPaid);
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("paid_shinkansen")), Area::ExpressPaid);
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("circulation")), Area::StairsEscalators);
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("facilities")), Area::Facilities);
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("restricted")), Area::Restricted);
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("road")), Area::Road);
+        assert_eq!(zones.area_with_override(Some("concourse"), "walkway", Some("other")), Area::Other);
+        // Unknown or absent `kanizu_area` preserves exact category + zone fallback.
+        assert_eq!(zones.area_with_override(Some("inside"), "walkway", Some("unknown_future_area")), Area::Paid);
+        assert_eq!(zones.area_with_override(Some("inside"), "walkway", None), Area::Paid);
     }
 }

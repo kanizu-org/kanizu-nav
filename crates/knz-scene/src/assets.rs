@@ -724,7 +724,7 @@ impl SceneAssets {
             let Some(floor) = floor_of_level(poi.level) else { continue };
             labels.push(LabelSource {
                 kind: LabelKind::Poi(i as u32),
-                position: Vec3::from_enu(poi.xyz),
+                position: Vec3::from_enu(poi.label_xyz()),
                 floor,
                 tier: tier_of(poi.category),
                 priority: poi.priority,
@@ -1222,7 +1222,7 @@ impl SceneAssets {
             let Some(floor) = floor_of_level(poi.level) else { continue };
             labels.push(LabelSource {
                 kind: LabelKind::Poi(i as u32),
-                position: Vec3::from_enu(poi.xyz),
+                position: Vec3::from_enu(poi.label_xyz()),
                 floor,
                 tier: tier_of(poi.category),
                 priority: poi.priority,

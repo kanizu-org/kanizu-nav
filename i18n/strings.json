@@ -173,6 +173,15 @@
       "ko": "현재 위치",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "youAreHereStale": {
+      "targets": ["web"],
+      "ja": "最後に確認された現在地",
+      "en": "Last known location",
+      "zh-Hant": "最後已知位置",
+      "zh-Hans": "最后已知位置",
+      "ko": "마지막으로 확인된 위치",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "paid": {
       "targets": ["web", "android", "ios"],
       "symbols": { "android": "filterPaid", "ios": "filterPaid" },
