@@ -524,6 +524,17 @@ final class StationController: SensorCollectorDelegate {
         }
     }
 
+    func onLiveSensorBatch(_ payload: [String: Any]) {
+        guard state.phase.navigation != nil, state.liveSensorsEnabled else { return }
+        if state.tripRecordingEnabled {
+            tripRecorder?.recordSensors(payload)
+        }
+        guard let raw = try? mirrored("position.sensors", payload),
+              let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
+        requestRender()
+        applyPositionResult(result, forcePublish: true)
+    }
+
     // MARK: Browse, search, detail
 
     /// Leaving a route preview for search drops the previewed route, as the web app does, and the preview's 3D overview with it.
@@ -1758,7 +1769,14 @@ final class StationController: SensorCollectorDelegate {
         } else {
             return
         }
-        let heading = followHeadingDeg(guidance, at: walkProgressM) ?? here?.headingDeg
+        let effectiveProgressM = progress?.progressM ?? walkProgressM
+        let liveSensorsDriving = s.liveSensorsEnabled && !((liveWalk ?? navigation.walk).playing)
+        let heading: Double?
+        if liveSensorsDriving {
+            heading = here?.headingDeg ?? followHeadingDeg(guidance, at: effectiveProgressM)
+        } else {
+            heading = followHeadingDeg(guidance, at: effectiveProgressM) ?? here?.headingDeg
+        }
         if let level = here?.levelId, level != followedLevel {
             mapCall("map.set_floor", ["level_id": level])
             followedLevel = level

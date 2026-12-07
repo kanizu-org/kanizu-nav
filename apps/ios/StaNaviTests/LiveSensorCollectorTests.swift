@@ -355,6 +355,30 @@ final class TripRecorderTests: XCTestCase {
         XCTAssertNil(recorder.stop())
         XCTAssertFalse(recorder.isRecording)
     }
+
+    func testCoalescedStepsDistributedEvenlyWithin2sInterval() {
+        let endMs: Int64 = 10_000
+        let lastPedometerEndMs: Int64 = 8_000
+        let maxEmittedTs: Int64 = 8_500
+
+        let timestamps = LiveSensorCollector.distributeStepTimestamps(
+            deltaSteps: 4,
+            endMs: endMs,
+            lastPedometerEndMs: lastPedometerEndMs,
+            maxEmittedTimestampMs: maxEmittedTs
+        )
+
+        XCTAssertEqual(timestamps.count, 4)
+        for i in 1..<timestamps.count {
+            XCTAssertGreaterThan(timestamps[i], timestamps[i - 1], "Timestamps must be monotonically increasing")
+            XCTAssertGreaterThan(timestamps[i] - timestamps[i - 1], 1, "Spacing must be > 1 ms")
+        }
+        for ts in timestamps {
+            XCTAssertGreaterThanOrEqual(ts, maxEmittedTs - 900, "Timestamps must respect reorder_tolerance_ms")
+            XCTAssertLessThanOrEqual(ts, endMs)
+        }
+        XCTAssertEqual(timestamps.last, endMs)
+    }
 }
 
 private final class FlushReceiver: SensorCollectorDelegate {

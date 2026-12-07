@@ -296,6 +296,7 @@ class StationController(
     var map: JsonCaller? = null
 
     private val cueDispatcher = CueDispatcher()
+    private var sensorsStartedBySelf = false
 
     private var clock = 0L
     private var toastId = 0
@@ -437,6 +438,7 @@ class StationController(
     }
 
     fun shutdownSensors() {
+        sensorsStartedBySelf = true
         stopLiveSensorsAndRecording()
     }
 
@@ -476,6 +478,7 @@ class StationController(
         if (shouldRun) {
             if (sensorCollector?.isActive != true) {
                 sensorCollector?.start()
+                sensorsStartedBySelf = true
             }
             if (s.tripRecordingEnabled && tripRecorder?.isRecording != true) {
                 val stationId = s.station?.stationId ?: "unknown"
@@ -490,12 +493,14 @@ class StationController(
     }
 
     private fun stopLiveSensorsAndRecording() {
+        if (!sensorsStartedBySelf) return
         if (sensorCollector?.isActive == true) {
             sensorCollector.stop()
         }
         if (tripRecorder?.isRecording == true) {
             tripRecorder.stop()
         }
+        sensorsStartedBySelf = false
     }
 
     // ── Browse, search, detail ───────────────────────────────────────────
@@ -1786,7 +1791,13 @@ class StationController(
         val progress = liveProgress ?: phase.progress
         val walkProgressM = (liveWalk ?: phase.walk).progressM
         val at = progress?.matchedXyz?.takeIf { it.size >= 2 } ?: here?.xyz?.takeIf { it.size >= 2 } ?: return
-        val heading = followHeadingDeg(guidance, walkProgressM) ?: here?.headingDeg
+        val effectiveProgressM = progress?.progressM ?: walkProgressM
+        val liveSensorsDriving = s.liveSensorsEnabled && !(liveWalk ?: phase.walk).playing
+        val heading = if (liveSensorsDriving) {
+            here?.headingDeg ?: followHeadingDeg(guidance, effectiveProgressM)
+        } else {
+            followHeadingDeg(guidance, effectiveProgressM) ?: here?.headingDeg
+        }
         here?.levelId?.takeIf { it != followedLevel }?.let { level ->
             mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
             followedLevel = level

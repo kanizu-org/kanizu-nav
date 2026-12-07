@@ -9,8 +9,12 @@ import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.QuickPick
 import dev.kanizu.nav.ui.SnSheet
 import androidx.compose.ui.unit.dp
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -492,5 +496,45 @@ class ActiveNavStateTest {
         assertEquals(session.pinProgressM, afterPin.walk.progressM, 1e-9)
         controller.tick(1.0 / 60.0)
         assertEquals(scrubsBeforePin, session.count("position.scrub"))
+    }
+
+    @Test
+    fun follow_heading_uses_live_progress_not_frozen_walk_progress_m() {
+        val session = FakeSession()
+        val map = FakeMap()
+        var clock = 10_000L
+        val controller = StationController(session, requestRender = {}, now = { clock += 100; clock }).also {
+            it.map = map
+            it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.En)
+        }
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+        controller.directions(cafe)
+        controller.startNav()
+        controller.setPlaying(false)
+        assertEquals(0.0, (controller.state.value.phase as Phase.Navigating).walk.progressM, 1e-9)
+
+        val liveHeading = 123.0
+        session.estimateHeadingDeg = liveHeading
+        controller.setLiveSensorsEnabled(true)
+        val sensorPayload = buildJsonObject {
+            putJsonArray("steps") {
+                addJsonObject {
+                    put("timestamp_ms", 2000L)
+                    put("step_length_m", 0.7)
+                    put("heading_deg", 90.0)
+                    put("heading_accuracy_deg", 15.0)
+                    put("heading_true", false)
+                    put("pose_changed", false)
+                }
+            }
+        }
+        controller.onLiveSensorBatch(sensorPayload)
+        controller.tick(0.016)
+
+        val flyTo = map.last("map.fly_to")
+        assertNotNull("follow must emit fly_to after live sensor batch", flyTo)
+        val azimuthRad = flyTo!!["azimuth_rad"]!!.jsonPrimitive.double
+        val resolvedHeadingDeg = -Math.toDegrees(azimuthRad)
+        assertEquals(liveHeading, resolvedHeadingDeg, 0.5)
     }
 }

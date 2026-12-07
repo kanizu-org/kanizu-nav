@@ -35,6 +35,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     private var lastDistanceM: Double?
     private var lastGravity: (x: Double, y: Double, z: Double)?
     private var latestHeading: CLHeading?
+    private var lastPedometerEndMs: Int64?
+    private var maxEmittedTimestampMs: Int64 = 0
     private let flushIntervalS: TimeInterval = 0.25
 
     override init() {
@@ -50,6 +52,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         lastDistanceM = nil
         lastGravity = nil
         latestHeading = nil
+        lastPedometerEndMs = nil
+        maxEmittedTimestampMs = 0
 
         if motionManager.isDeviceMotionAvailable {
             motionManager.deviceMotionUpdateInterval = 1.0 / 50.0
@@ -81,6 +85,8 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         lastDistanceM = nil
         lastGravity = nil
         latestHeading = nil
+        lastPedometerEndMs = nil
+        maxEmittedTimestampMs = 0
     }
 
     // MARK: - Pure sensor physics helpers (unit-tested)
@@ -132,6 +138,27 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
             }
         }
         return (deltaSteps, 0.7)
+    }
+
+    /// Distributes `deltaSteps` evenly across `(intervalStart ... endMs]`, keeping timestamps
+    /// strictly inside `PositionEngine::admit`'s 1 000 ms `reorder_tolerance_ms` window.
+    static func distributeStepTimestamps(
+        deltaSteps: Int,
+        endMs: Int64,
+        lastPedometerEndMs: Int64?,
+        maxEmittedTimestampMs: Int64
+    ) -> [Int64] {
+        guard deltaSteps > 0 else { return [] }
+        let raw = max(lastPedometerEndMs ?? (endMs - Int64(deltaSteps) * 500), maxEmittedTimestampMs - 900, endMs - 900)
+        let intervalStart = min(raw, endMs - 1)
+        let span = endMs - intervalStart
+        var timestamps: [Int64] = []
+        timestamps.reserveCapacity(deltaSteps)
+        for i in 0..<deltaSteps {
+            let t = intervalStart + (span * Int64(i + 1)) / Int64(deltaSteps)
+            timestamps.append(t)
+        }
+        return timestamps
     }
 
     /// Resolves compass heading from `CLHeading` values; falls back to 180° uncertainty when unavailable.
@@ -199,8 +226,17 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                     self.lastGravity = currGravity
                 }
 
-                for i in 0..<deltaSteps {
-                    let stepTs = endMs - Int64(deltaSteps - 1 - i)
+                let stepTimestamps = Self.distributeStepTimestamps(
+                    deltaSteps: deltaSteps,
+                    endMs: endMs,
+                    lastPedometerEndMs: self.lastPedometerEndMs,
+                    maxEmittedTimestampMs: self.maxEmittedTimestampMs
+                )
+                self.lastPedometerEndMs = endMs
+                if let last = stepTimestamps.last {
+                    self.maxEmittedTimestampMs = max(self.maxEmittedTimestampMs, last)
+                }
+                for (i, stepTs) in stepTimestamps.enumerated() {
                     var step: [String: Any] = [
                         "timestamp_ms": stepTs,
                         "step_length_m": stepLengthM,
@@ -237,6 +273,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 "pressure_hpa": data.pressure.doubleValue * 10.0,
             ]
             self.pendingBaro.append(entry)
+            self.maxEmittedTimestampMs = max(self.maxEmittedTimestampMs, ts)
         }
     }
 
@@ -285,6 +322,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 "source": "gnss_outdoor",
             ]
             pendingRadio.append(entry)
+            maxEmittedTimestampMs = max(maxEmittedTimestampMs, ts)
         }
     }
 

@@ -211,6 +211,13 @@ class FakeSession(
                 }
             }
             "asset.block" -> """{"asset_id":"${body?.get("asset_id")?.jsonPrimitive?.content.orEmpty()}","blocked":true,"fence":{"package_generation":1,"overlay_revision":1}}"""
+            "position.sensors" -> {
+                val s = ++seq
+                val p = navProgressM
+                val (x, y) = if (p <= 30.0) 0.0 to p else (p - 30.0) to 30.0
+                val estimate = estimateJson(x, y, s, headingDeg = estimateHeadingDeg)
+                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
+            }
             "search.categories" -> categoriesJson
             "search.query" -> searchHitsJson ?: """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"""
             "route.clear" -> """{"fence":{"package_generation":1,"overlay_revision":0}}"""

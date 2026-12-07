@@ -208,6 +208,13 @@ final class FakeSession: JSONCaller {
             return #"{"outcome":"route","distance_m":90.0,"duration_s":75.0,"profile":"\#(profile)","step_free":\#(stepFree),"guidance":\#(detour)}"#
         case "asset.block":
             return #"{"fence":{"package_generation":1,"overlay_revision":1}}"#
+        case "position.sensors":
+            seq += 1
+            let p = navProgressM
+            let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
+            let estimate = estimateJSON(x, y, seq: seq, headingDeg: estimateHeadingDeg)
+            let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
+            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(max(0, 70 - p)),"remaining_s":\#(max(0, 70 - p) / 1.2),"step_index":\#(navStepIndex),"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)}"#
         case "search.categories":
             return categoriesJSON
         case "search.query":

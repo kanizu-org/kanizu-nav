@@ -1329,4 +1329,29 @@ final class StationControllerTests: XCTestCase {
         controller.tick(1.0 / 60.0)
         XCTAssertEqual(session.count("position.scrub"), scrubsBeforePin)
     }
+
+    func testFollowHeadingUsesLiveProgressNotFrozenWalkProgressM() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        controller.setPlaying(false)
+        XCTAssertEqual(navigation?.walk.progressM, 0, accuracy: 1e-9)
+
+        let liveHeading = 123.0
+        session.estimateHeadingDeg = liveHeading
+        controller.setLiveSensorsEnabled(true)
+        let sensorPayload: [String: Any] = [
+            "steps": [
+                ["timestamp_ms": Int64(2000), "step_length_m": 0.7, "heading_deg": 90.0, "heading_accuracy_deg": 15.0, "heading_true": false, "pose_changed": false] as [String: Any],
+            ],
+        ]
+        controller.onLiveSensorBatch(sensorPayload)
+        controller.tick(0.016)
+
+        let flyTo = map.last("map.fly_to")
+        XCTAssertNotNil(flyTo)
+        let azimuthRad = flyTo?.double("azimuth_rad")
+        XCTAssertNotNil(azimuthRad, "follow must emit azimuth when live sensors provide heading")
+        let resolvedHeadingDeg = -(azimuthRad ?? 0) * 180 / .pi
+        XCTAssertEqual(resolvedHeadingDeg, liveHeading, accuracy: 0.5)
+    }
 }
