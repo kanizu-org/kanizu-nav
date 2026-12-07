@@ -309,6 +309,8 @@ final class StationController: SensorCollectorDelegate {
     @ObservationIgnored private var sentResultSet: [String] = []
     /// One-level back stack: the result set a `.detail` sheet was opened from.
     @ObservationIgnored private var returnToResults: ResultSetState?
+    /// One-level back stack: true when `.detail` or `.designated` was opened from `.mySpots`.
+    @ObservationIgnored private var returnToMySpots = false
     /// High-frequency Demo Walk state kept outside `@Observable state` so 60 Hz display-link ticks
     /// drive `position.scrub` + `map.fly_to` smoothly without invalidating SwiftUI 120x/sec.
     /// `state` is published atomically at ~5 Hz or immediately on step/banner/floor/phase changes.
@@ -420,6 +422,7 @@ final class StationController: SensorCollectorDelegate {
         sentMarkers = []
         sentResultSet = []
         returnToResults = nil
+        returnToMySpots = false
         if let home { pin(at: ["poi_id": home.poiId]) }
         syncMarkers()
     }
@@ -563,6 +566,7 @@ final class StationController: SensorCollectorDelegate {
         }
         if case .detail = state.phase { clearSelection() }
         returnToResults = nil
+        returnToMySpots = false
         let s = state
         let sorted = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         state.phase = .search(query: "", results: sorted, purpose: .browse)
@@ -578,6 +582,7 @@ final class StationController: SensorCollectorDelegate {
         }
         if case .detail = state.phase { clearSelection() }
         returnToResults = nil
+        returnToMySpots = false
         let filter = ResultFilter()
         let found = queryResults(categoryId: chip.id, query: nil, filter: filter, activeLevelId: nil)
         state.phase = .results(
@@ -599,6 +604,7 @@ final class StationController: SensorCollectorDelegate {
     func submitSearch() {
         guard case .search(let query, _, .browse) = state.phase, !query.isBlank else { return }
         returnToResults = nil
+        returnToMySpots = false
         let filter = ResultFilter()
         let found = queryResults(categoryId: nil, query: query, filter: filter, activeLevelId: nil)
         state.phase = .results(
@@ -690,8 +696,18 @@ final class StationController: SensorCollectorDelegate {
             applyEndpoint(returnTo, slot: slot, endpoint: .place(poi))
             return
         }
-        if case .results(let current) = state.phase {
+        switch state.phase {
+        case .results(let current):
             returnToResults = current
+            returnToMySpots = false
+        case .mySpots:
+            returnToResults = nil
+            returnToMySpots = true
+        case .detail, .designated:
+            break
+        default:
+            returnToResults = nil
+            returnToMySpots = false
         }
         mapCall("map.focus_poi", ["poi_id": poiId, "select": true])
         state.phase = .detail(poi)
@@ -817,29 +833,61 @@ final class StationController: SensorCollectorDelegate {
         let poi = hit?.poiId.flatMap { id in s.pois.first { $0.poiId == id } }
         let spot = poi == nil ? hit.flatMap { pickedPoint($0, s) } : nil
         if let poi {
-            if case .results(let current) = s.phase {
+            switch s.phase {
+            case .results(let current):
                 returnToResults = current
+                returnToMySpots = false
+            case .mySpots:
+                returnToResults = nil
+                returnToMySpots = true
+            case .detail, .designated:
+                break
+            default:
+                returnToResults = nil
+                returnToMySpots = false
             }
             state.phase = .detail(poi)
         } else if let spot {
             // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
             returnToResults = nil
+            switch s.phase {
+            case .mySpots:
+                returnToMySpots = true
+            case .detail, .designated:
+                break
+            default:
+                returnToMySpots = false
+            }
             clearSelection()
             state.phase = .designated(spot)
         } else {
             switch s.phase {
-            case .results:
+            case .results, .mySpots:
                 break
             case .detail:
                 if let saved = returnToResults {
                     clearSelection()
                     returnToResults = nil
+                    returnToMySpots = false
                     state.phase = .results(saved)
+                } else if returnToMySpots {
+                    clearSelection()
+                    returnToMySpots = false
+                    state.phase = .mySpots
                 } else {
+                    state.phase = .browse
+                }
+            case .designated:
+                if returnToMySpots {
+                    returnToMySpots = false
+                    state.phase = .mySpots
+                } else {
+                    returnToResults = nil
                     state.phase = .browse
                 }
             default:
                 returnToResults = nil
+                returnToMySpots = false
                 state.phase = .browse
             }
         }
@@ -881,23 +929,34 @@ final class StationController: SensorCollectorDelegate {
             state.phase = .preview(returnTo)
         case .results:
             returnToResults = nil
+            returnToMySpots = false
             state.phase = .browse
         case .mySpots:
             returnToResults = nil
+            returnToMySpots = false
             state.phase = .browse
         case .detail:
             // The place is closed: its label and its room are no longer picked out.
             clearSelection()
             if let saved = returnToResults {
                 returnToResults = nil
+                returnToMySpots = false
                 state.phase = .results(saved)
+            } else if returnToMySpots {
+                returnToMySpots = false
+                state.phase = .mySpots
             } else {
                 state.phase = .browse
             }
         case .designated:
             // The pin goes with its sheet (syncMarkers below).
             returnToResults = nil
-            state.phase = .browse
+            if returnToMySpots {
+                returnToMySpots = false
+                state.phase = .mySpots
+            } else {
+                state.phase = .browse
+            }
         case .preview(let preview):
             clearRoute()
             showStationPlan()
@@ -961,6 +1020,7 @@ final class StationController: SensorCollectorDelegate {
 
     private func replanPreview(_ preview: RoutePreview) {
         returnToResults = nil
+        returnToMySpots = false
         if preview.sameEndpoints {
             clearRoute()
             var empty = preview
@@ -1038,12 +1098,19 @@ final class StationController: SensorCollectorDelegate {
     // MARK: My Spots (PR-F11)
 
     func openMySpots() {
-        if state.phase.preview != nil {
+        switch state.phase {
+        case .navigating:
+            endNav()
+        case .preview, .pickOnMap, .search(_, _, .pickEndpoint):
             clearRoute()
             showStationPlan()
+        case .detail:
+            clearSelection()
+        default:
+            break
         }
-        if case .detail = state.phase { clearSelection() }
         returnToResults = nil
+        returnToMySpots = false
         refreshMySpots()
         state.phase = .mySpots
         syncMarkers()
@@ -1153,16 +1220,52 @@ final class StationController: SensorCollectorDelegate {
     }
 
     func openSavedSpot(id: String) {
-        guard let resolved = state.mySpots.first(where: { $0.spot.id == id }) else { return }
-        if case .search(_, _, .pickEndpoint(let slot, let returnTo)) = state.phase {
+        let s = state
+        guard let resolved = s.mySpots.first(where: { $0.spot.id == id }) else { return }
+        if s.teleportArmed {
+            var at: [String: Any]
+            if let poi = resolved.poi {
+                at = ["poi_id": poi.poiId]
+            } else {
+                at = ["x": resolved.eastM, "y": resolved.northM]
+                if !resolved.resolvedLevelId.isBlank {
+                    at["level_id"] = resolved.resolvedLevelId
+                }
+            }
+            if pin(at: at) {
+                state.teleportArmed = false
+                toast(Str.teleportedToast)
+            }
+            return
+        }
+        if case .navigating = s.phase {
+            return
+        }
+        if case .pickOnMap(let slot, let returnTo) = s.phase {
             applyEndpoint(returnTo, slot: slot, endpoint: resolved.toRouteEndpoint())
             return
+        }
+        if case .search(_, _, .pickEndpoint(let slot, let returnTo)) = s.phase {
+            applyEndpoint(returnTo, slot: slot, endpoint: resolved.toRouteEndpoint())
+            return
+        }
+        if case .preview = s.phase {
+            clearRoute()
+            showStationPlan()
         }
         if let poi = resolved.poi {
             selectPoi(poi.poiId)
             return
         }
         returnToResults = nil
+        switch s.phase {
+        case .mySpots:
+            returnToMySpots = true
+        case .detail, .designated:
+            break
+        default:
+            returnToMySpots = false
+        }
         clearSelection()
         focusLevel(resolved.resolvedLevelId)
         state.phase = .designated(resolved.toPickedPoint())
@@ -1203,9 +1306,8 @@ final class StationController: SensorCollectorDelegate {
     }
 
     private func focusLevel(_ levelId: String) {
-        let floors = state.station?.floors ?? []
-        if let idx = floors.firstIndex(where: { $0.canonicalLevelId == levelId || $0.levelIds.contains(levelId) }) {
-            mapCall("map.set_floor", ["floor": idx])
+        if !levelId.isBlank {
+            mapCall("map.set_floor", ["level_id": levelId])
         }
     }
 
@@ -1765,6 +1867,7 @@ final class StationController: SensorCollectorDelegate {
             hudPublishAccumS = 0
             navTickAccumS = 0
             returnToResults = nil
+            returnToMySpots = false
             previewMoved = false
             clearRoute()
             var nextState = state
@@ -1879,6 +1982,7 @@ final class StationController: SensorCollectorDelegate {
         hudPublishAccumS = 0
         navTickAccumS = 0
         returnToResults = nil
+        returnToMySpots = false
         clearRoute()
         var s = state
         if let finalHere { s.here = finalHere }

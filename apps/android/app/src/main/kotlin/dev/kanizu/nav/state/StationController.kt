@@ -324,6 +324,8 @@ class StationController(
     private var sentResultSet: List<String> = emptyList()
     /** One-level back stack: the result set a [Phase.Detail] sheet was opened from. */
     private var returnToResults: Phase.Results? = null
+    /** One-level back stack: true when [Phase.Detail] or [Phase.Designated] was opened from [Phase.MySpots]. */
+    private var returnToMySpots = false
     /**
      * High-frequency Demo Walk state kept outside [_state] so 60 Hz frame ticks drive
      * `position.scrub` + `map.fly_to` smoothly without triggering 120 Hz Compose recompositions.
@@ -375,6 +377,7 @@ class StationController(
         sentMarkers = emptyList()
         sentResultSet = emptyList()
         returnToResults = null
+        returnToMySpots = false
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
         syncMarkers()
     }
@@ -530,6 +533,7 @@ class StationController(
         }
         if (state.value.phase is Phase.Detail) clearSelection()
         returnToResults = null
+        returnToMySpots = false
         val s = state.value
         _state.update { it.copy(phase = Phase.Search("", s.pois.sortedBy { p -> p.name.get(s.lang) }, SearchPurpose.Browse)) }
         syncMarkers()
@@ -544,6 +548,7 @@ class StationController(
         }
         if (state.value.phase is Phase.Detail) clearSelection()
         returnToResults = null
+        returnToMySpots = false
         val filter = ResultFilter()
         val found = queryResults(categoryId = chip.id, query = null, filter = filter, activeLevelId = null)
         _state.update {
@@ -568,6 +573,7 @@ class StationController(
         val current = state.value.phase as? Phase.Search ?: return
         if (current.purpose !is SearchPurpose.Browse || current.query.isBlank()) return
         returnToResults = null
+        returnToMySpots = false
         val filter = ResultFilter()
         val found = queryResults(categoryId = null, query = current.query, filter = filter, activeLevelId = null)
         _state.update {
@@ -680,7 +686,21 @@ class StationController(
             applyEndpoint(pickPurpose.returnTo, pickPurpose.slot, RouteEndpoint.Place(poi))
             return
         }
-        (s.phase as? Phase.Results)?.let { returnToResults = it }
+        when (s.phase) {
+            is Phase.Results -> {
+                returnToResults = s.phase
+                returnToMySpots = false
+            }
+            Phase.MySpots -> {
+                returnToResults = null
+                returnToMySpots = true
+            }
+            is Phase.Detail, is Phase.Designated -> Unit
+            else -> {
+                returnToResults = null
+                returnToMySpots = false
+            }
+        }
         mapCall("map.focus_poi", buildJsonObject {
             put("poi_id", poiId)
             put("select", true)
@@ -804,22 +824,44 @@ class StationController(
         val spot = if (poi == null && hit != null) pickedPoint(hit, s) else null
         val nextPhase: Phase = when {
             poi != null -> {
-                (s.phase as? Phase.Results)?.let { returnToResults = it }
+                when (s.phase) {
+                    is Phase.Results -> {
+                        returnToResults = s.phase
+                        returnToMySpots = false
+                    }
+                    Phase.MySpots -> {
+                        returnToResults = null
+                        returnToMySpots = true
+                    }
+                    is Phase.Detail, is Phase.Designated -> Unit
+                    else -> {
+                        returnToResults = null
+                        returnToMySpots = false
+                    }
+                }
                 Phase.Detail(poi)
             }
             spot != null -> {
                 // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
                 returnToResults = null
+                returnToMySpots = s.phase is Phase.MySpots || ((s.phase is Phase.Detail || s.phase is Phase.Designated) && returnToMySpots)
                 clearSelection()
                 Phase.Designated(spot)
             }
             s.phase is Phase.Results -> s.phase
+            s.phase is Phase.MySpots -> s.phase
             s.phase is Phase.Detail && returnToResults != null -> {
                 clearSelection()
                 returnToResults!!.also { returnToResults = null }
             }
+            (s.phase is Phase.Detail || s.phase is Phase.Designated) && returnToMySpots -> {
+                if (s.phase is Phase.Detail) clearSelection()
+                returnToMySpots = false
+                Phase.MySpots
+            }
             else -> {
                 returnToResults = null
+                returnToMySpots = false
                 Phase.Browse
             }
         }
@@ -856,27 +898,40 @@ class StationController(
             is Phase.PickOnMap -> _state.update { it.copy(phase = phase.returnTo) }
             is Phase.Results -> {
                 returnToResults = null
+                returnToMySpots = false
                 _state.update { it.copy(phase = Phase.Browse) }
             }
             Phase.MySpots -> {
                 returnToResults = null
+                returnToMySpots = false
                 _state.update { it.copy(phase = Phase.Browse) }
             }
             is Phase.Detail -> {
                 // The place is closed: its label and its room are no longer picked out.
                 clearSelection()
                 val saved = returnToResults
-                if (saved != null) {
-                    returnToResults = null
-                    _state.update { it.copy(phase = saved) }
-                } else {
-                    _state.update { it.copy(phase = Phase.Browse) }
+                when {
+                    saved != null -> {
+                        returnToResults = null
+                        returnToMySpots = false
+                        _state.update { it.copy(phase = saved) }
+                    }
+                    returnToMySpots -> {
+                        returnToMySpots = false
+                        _state.update { it.copy(phase = Phase.MySpots) }
+                    }
+                    else -> _state.update { it.copy(phase = Phase.Browse) }
                 }
             }
             // The pin goes with its sheet (syncMarkers below).
             is Phase.Designated -> {
                 returnToResults = null
-                _state.update { it.copy(phase = Phase.Browse) }
+                if (returnToMySpots) {
+                    returnToMySpots = false
+                    _state.update { it.copy(phase = Phase.MySpots) }
+                } else {
+                    _state.update { it.copy(phase = Phase.Browse) }
+                }
             }
             is Phase.Preview -> {
                 clearRoute()
@@ -940,6 +995,7 @@ class StationController(
 
     private fun replanPreview(preview: Phase.Preview) {
         returnToResults = null
+        returnToMySpots = false
         if (preview.sameEndpoints) {
             clearRoute()
             _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null)) }
@@ -1005,12 +1061,21 @@ class StationController(
     // ── My Spots (PR-F11) ────────────────────────────────────────────────
 
     fun openMySpots() {
-        if (state.value.phase is Phase.Preview) {
-            clearRoute()
-            showStationPlan()
+        when (val phase = state.value.phase) {
+            is Phase.Navigating -> endNav()
+            is Phase.Preview, is Phase.PickOnMap -> {
+                clearRoute()
+                showStationPlan()
+            }
+            is Phase.Search -> if (phase.purpose is SearchPurpose.PickEndpoint) {
+                clearRoute()
+                showStationPlan()
+            }
+            is Phase.Detail -> clearSelection()
+            else -> Unit
         }
-        if (state.value.phase is Phase.Detail) clearSelection()
         returnToResults = null
+        returnToMySpots = false
         refreshMySpots()
         _state.update { it.copy(phase = Phase.MySpots) }
         syncMarkers()
@@ -1109,16 +1174,43 @@ class StationController(
     fun openSavedSpot(spotId: String) {
         val s = state.value
         val resolved = s.mySpots.firstOrNull { it.spot.id == spotId } ?: return
+        if (s.teleportArmed) {
+            val at = if (resolved.poi != null) {
+                buildJsonObject { put("poi_id", resolved.poi.poiId) }
+            } else {
+                buildJsonObject {
+                    put("x", resolved.eastM)
+                    put("y", resolved.northM)
+                    if (resolved.resolvedLevelId.isNotBlank()) put("level_id", resolved.resolvedLevelId)
+                }
+            }
+            if (pinAt(at)) {
+                _state.update { it.copy(teleportArmed = false) }
+                toast(Str.teleportedToast)
+            }
+            return
+        }
+        if (s.phase is Phase.Navigating) return
+        val pickOnMap = s.phase as? Phase.PickOnMap
+        if (pickOnMap != null) {
+            applyEndpoint(pickOnMap.returnTo, pickOnMap.slot, resolved.toRouteEndpoint())
+            return
+        }
         val pickPurpose = (s.phase as? Phase.Search)?.purpose as? SearchPurpose.PickEndpoint
         if (pickPurpose != null) {
             applyEndpoint(pickPurpose.returnTo, pickPurpose.slot, resolved.toRouteEndpoint())
             return
+        }
+        if (s.phase is Phase.Preview) {
+            clearRoute()
+            showStationPlan()
         }
         if (resolved.poi != null) {
             selectPoi(resolved.poi.poiId)
             return
         }
         returnToResults = null
+        returnToMySpots = s.phase is Phase.MySpots || ((s.phase is Phase.Detail || s.phase is Phase.Designated) && returnToMySpots)
         clearSelection()
         focusLevel(resolved.resolvedLevelId)
         _state.update { it.copy(phase = Phase.Designated(resolved.toPickedPoint())) }
@@ -1163,10 +1255,8 @@ class StationController(
     }
 
     private fun focusLevel(levelId: String) {
-        val floors = state.value.station?.floors.orEmpty()
-        val floorIdx = floors.indexOfFirst { it.canonicalLevelId == levelId || levelId in it.levelIds }
-        if (floorIdx >= 0) {
-            mapCall("map.set_floor", buildJsonObject { put("floor", floorIdx) })
+        if (levelId.isNotBlank()) {
+            mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
         }
     }
 
@@ -1775,6 +1865,7 @@ class StationController(
                 hudPublishAccumS = 0.0
                 navTickAccumS = 0.0
                 returnToResults = null
+                returnToMySpots = false
                 previewMoved = false
                 clearRoute()
                 val nextPhase: Phase = if (phase.destination.isSamePlaceAs(RouteEndpoint.CurrentLocation)) {
@@ -1899,6 +1990,7 @@ class StationController(
         hudPublishAccumS = 0.0
         navTickAccumS = 0.0
         returnToResults = null
+        returnToMySpots = false
         clearRoute()
         _state.update { it.copy(here = finalHere ?: it.here, phase = Phase.Browse, fixSheetOpen = false, teleportArmed = false) }
         liveHere = null

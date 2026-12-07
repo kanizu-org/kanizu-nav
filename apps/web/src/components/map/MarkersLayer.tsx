@@ -625,8 +625,8 @@ export function MarkersLayer() {
           aria-label={r.spot.name}
           onClick={() => {
             const pickTarget = useApp.getState().mapPick;
-            openSavedSpot(r.spot.id);
-            if (pickTarget) {
+            const applied = openSavedSpot(r.spot.id);
+            if (pickTarget && applied) {
               toast(STR[pickTarget === 'teleport' ? 'teleportedToast' : pickTarget === 'from' ? 'originSetToast' : 'destSetToast'][lang]);
             }
           }}

@@ -274,4 +274,317 @@ final class MySpotStoreTests: XCTestCase {
             XCTFail("Expected .detail phase after tapping star marker")
         }
     }
+
+    private final class MockSensors: SensorCollecting {
+        weak var delegate: SensorCollectorDelegate?
+        private(set) var isActive = false
+        func start() { isActive = true }
+        func stop() { isActive = false }
+    }
+
+    private final class MockRecorder: TripRecording {
+        private(set) var isRecording = false
+        func start(stationId: String, packageGeneration: Int) { isRecording = true }
+        func stop() -> URL? {
+            isRecording = false
+            return nil
+        }
+        func recordSensors(_ payload: [String: Any]) {}
+        func recordPin(levelId: String, timestamp: Int64) {}
+        func recordConfirmFloor(levelId: String, timestamp: Int64) {}
+    }
+
+    func testOpenMySpotsDuringNavigatingEndsNavTearsDownSensorsAndClearsRoute() throws {
+        let suiteName = "MySpotStoreTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sensors = MockSensors()
+        let recorder = MockRecorder()
+        let session = FakeSession()
+        let map = FakeMap()
+        let controller = StationController(
+            session: session,
+            defaults: defaults,
+            sensorCollector: sensors,
+            tripRecorder: recorder
+        )
+        controller.map = map
+
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        controller.load(info: info, pois: pois, lang: .en)
+        controller.setLiveSensorsEnabled(true)
+        controller.setTripRecordingEnabled(true)
+
+        let cafe = try XCTUnwrap(pois.first { $0.poiId == "poi-cafe" })
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertNotNil(controller.state.phase.navigation)
+        XCTAssertTrue(sensors.isActive)
+        XCTAssertTrue(recorder.isRecording)
+
+        controller.openMySpots()
+
+        XCTAssertEqual(controller.state.phase, .mySpots)
+        XCTAssertEqual(session.count("nav.end"), 1)
+        XCTAssertEqual(session.count("route.clear"), 1)
+        XCTAssertFalse(sensors.isActive)
+        XCTAssertFalse(recorder.isRecording)
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
+    }
+
+    func testStarPinTapDuringNavigatingIsIgnoredUnlessTeleportArmed() throws {
+        var seq = 0
+        let store = MySpotStore(
+            persistence: InMemoryMySpotPersistence(),
+            now: { 4000 + Int64(seq) },
+            idGenerator: {
+                seq += 1
+                return "spot-\(seq)"
+            }
+        )
+        let session = FakeSession()
+        let map = FakeMap()
+        let controller = StationController(session: session, mySpotsStore: store)
+        controller.map = map
+
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        controller.load(info: info, pois: pois, lang: .en)
+
+        let cafe = try XCTUnwrap(pois.first { $0.poiId == "poi-cafe" })
+        controller.toggleSavePoint(PickedPoint(x: 12.0, y: 18.0, levelId: "level-b1f", floorShortName: "B1F", label: "Locker Corner"))
+        let coordMarkerId = try XCTUnwrap(controller.state.markers.first { $0.kind == .savedSpot }?.id)
+
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertNotNil(controller.state.phase.navigation)
+        let pinsBefore = session.count("position.pin")
+
+        // Accidental star tap during Navigating (teleportArmed == false) is ignored.
+        controller.onMarkerTap(coordMarkerId)
+        XCTAssertNotNil(controller.state.phase.navigation)
+        XCTAssertEqual(session.count("nav.end"), 0)
+        XCTAssertEqual(session.count("route.clear"), 0)
+        XCTAssertEqual(session.count("position.pin"), pinsBefore)
+
+        // Fix Sheet teleport armed during Navigating pins at the star's coordinates, disarms, and keeps Navigating.
+        controller.startMapTeleportFromFixSheet()
+        XCTAssertTrue(controller.state.teleportArmed)
+        controller.onMarkerTap(coordMarkerId)
+
+        XCTAssertNotNil(controller.state.phase.navigation)
+        XCTAssertFalse(controller.state.teleportArmed)
+        XCTAssertEqual(session.count("position.pin"), pinsBefore + 1)
+        let pinAt = try XCTUnwrap(session.last("position.pin")?.object("at"))
+        XCTAssertEqual(pinAt.double("x") ?? -1, 12.0, accuracy: 1e-6)
+        XCTAssertEqual(pinAt.double("y") ?? -1, 18.0, accuracy: 1e-6)
+        XCTAssertEqual(pinAt.string("level_id"), "level-b1f")
+        XCTAssertEqual(controller.state.toast?.text, Str.teleportedToast)
+    }
+
+    func testStarPinTapDuringPreviewClearsRouteBeforeOpeningDetailOrDesignated() throws {
+        var seq = 0
+        let store = MySpotStore(
+            persistence: InMemoryMySpotPersistence(),
+            now: { 5000 + Int64(seq) },
+            idGenerator: {
+                seq += 1
+                return "spot-\(seq)"
+            }
+        )
+        let session = FakeSession()
+        let map = FakeMap()
+        let controller = StationController(session: session, mySpotsStore: store)
+        controller.map = map
+
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        controller.load(info: info, pois: pois, lang: .en)
+
+        let cafe = try XCTUnwrap(pois.first { $0.poiId == "poi-cafe" })
+        controller.toggleSavePoi(cafe)
+        controller.toggleSavePoint(PickedPoint(x: 12.0, y: 18.0, levelId: "level-b1f", floorShortName: "B1F", label: "Bench"))
+        let poiMarkerId = try XCTUnwrap(controller.state.markers.first { $0.spotId == "spot-1" }?.id)
+        let coordMarkerId = try XCTUnwrap(controller.state.markers.first { $0.spotId == "spot-2" }?.id)
+
+        // Tapping a coordinate star during Preview clears the preview route and focuses level by level_id (N3).
+        controller.directions(to: cafe)
+        XCTAssertNotNil(controller.state.phase.preview)
+        controller.onMarkerTap(coordMarkerId)
+
+        XCTAssertEqual(session.count("route.clear"), 1)
+        XCTAssertEqual(map.last("map.set_mode")?.string("mode"), "plan_2d")
+        if case .designated(let point) = controller.state.phase {
+            XCTAssertEqual(point.levelId, "level-b1f")
+        } else {
+            XCTFail("Expected .designated phase after tapping coordinate star in Preview")
+        }
+        let lastFloorCall = try XCTUnwrap(map.last("map.set_floor"))
+        XCTAssertEqual(lastFloorCall.string("level_id"), "level-b1f")
+        XCTAssertNil(lastFloorCall["floor"])
+
+        // Tapping a live POI star during Preview also clears the preview route before opening Detail.
+        controller.directions(to: cafe)
+        XCTAssertNotNil(controller.state.phase.preview)
+        controller.onMarkerTap(poiMarkerId)
+
+        XCTAssertEqual(session.count("route.clear"), 2)
+        if case .detail(let poi) = controller.state.phase {
+            XCTAssertEqual(poi.poiId, "poi-cafe")
+        } else {
+            XCTFail("Expected .detail phase after tapping POI star in Preview")
+        }
+    }
+
+    func testStarPinTapDuringPickOnMapAppliesEndpointWithoutDestroyingPreviewFlow() throws {
+        var seq = 0
+        let store = MySpotStore(
+            persistence: InMemoryMySpotPersistence(),
+            now: { 6000 + Int64(seq) },
+            idGenerator: {
+                seq += 1
+                return "spot-\(seq)"
+            }
+        )
+        let session = FakeSession()
+        let map = FakeMap()
+        let controller = StationController(session: session, mySpotsStore: store)
+        controller.map = map
+
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        controller.load(info: info, pois: pois, lang: .en)
+
+        let cafe = try XCTUnwrap(pois.first { $0.poiId == "poi-cafe" })
+        controller.toggleSavePoint(PickedPoint(x: 12.0, y: 18.0, levelId: "level-b1f", floorShortName: "B1F", label: "Meeting Bench"))
+        let coordMarkerId = try XCTUnwrap(controller.state.markers.first { $0.kind == .savedSpot }?.id)
+
+        controller.directions(to: cafe)
+        controller.editEndpoint(.origin)
+        controller.beginMapPick()
+        XCTAssertNotNil(controller.state.phase.mapPick)
+
+        controller.onMarkerTap(coordMarkerId)
+
+        let preview = try XCTUnwrap(controller.state.phase.preview, "Star tap in PickOnMap should apply endpoint and return to Preview")
+        if case .picked(let originPoint) = preview.origin {
+            XCTAssertEqual(originPoint.x, 12.0, accuracy: 1e-6)
+            XCTAssertEqual(originPoint.y, 18.0, accuracy: 1e-6)
+            XCTAssertEqual(originPoint.levelId, "level-b1f")
+        } else {
+            XCTFail("Expected .picked origin endpoint")
+        }
+        XCTAssertEqual(preview.destination, .place(cafe))
+        let planFrom = try XCTUnwrap(session.last("route.plan")?.object("from"))
+        XCTAssertEqual(planFrom.double("x") ?? -1, 12.0, accuracy: 1e-6)
+        XCTAssertEqual(planFrom.double("y") ?? -1, 18.0, accuracy: 1e-6)
+        XCTAssertEqual(planFrom.string("level_id"), "level-b1f")
+    }
+
+    func testStarPinTapWhileTeleportArmedPinsPositionAndKeepsActivePhase() throws {
+        var seq = 0
+        let store = MySpotStore(
+            persistence: InMemoryMySpotPersistence(),
+            now: { 7000 + Int64(seq) },
+            idGenerator: {
+                seq += 1
+                return "spot-\(seq)"
+            }
+        )
+        let session = FakeSession()
+        let map = FakeMap()
+        let controller = StationController(session: session, mySpotsStore: store)
+        controller.map = map
+
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        controller.load(info: info, pois: pois, lang: .en)
+
+        let cafe = try XCTUnwrap(pois.first { $0.poiId == "poi-cafe" })
+        controller.toggleSavePoi(cafe)
+        controller.toggleSavePoint(PickedPoint(x: 12.0, y: 18.0, levelId: "level-b1f", floorShortName: "B1F", label: "Stairs Landing"))
+        let poiMarkerId = try XCTUnwrap(controller.state.markers.first { $0.spotId == "spot-1" }?.id)
+        let coordMarkerId = try XCTUnwrap(controller.state.markers.first { $0.spotId == "spot-2" }?.id)
+
+        // Coordinate-only star tap while teleportArmed in Browse pins coordinates and stays in Browse.
+        controller.armTeleport(true)
+        controller.onMarkerTap(coordMarkerId)
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertFalse(controller.state.teleportArmed)
+        let coordPin = try XCTUnwrap(session.last("position.pin")?.object("at"))
+        XCTAssertEqual(coordPin.double("x") ?? -1, 12.0, accuracy: 1e-6)
+        XCTAssertEqual(coordPin.double("y") ?? -1, 18.0, accuracy: 1e-6)
+        XCTAssertEqual(coordPin.string("level_id"), "level-b1f")
+
+        // Live POI star tap while teleportArmed in Browse pins poi_id and stays in Browse.
+        controller.armTeleport(true)
+        controller.onMarkerTap(poiMarkerId)
+        XCTAssertEqual(controller.state.phase, .browse)
+        XCTAssertFalse(controller.state.teleportArmed)
+        let poiPin = try XCTUnwrap(session.last("position.pin")?.object("at"))
+        XCTAssertEqual(poiPin.string("poi_id"), "poi-cafe")
+    }
+
+    func testBackFromDetailAndDesignatedOpenedFromMySpotsReturnsToMySpots() throws {
+        var seq = 0
+        let store = MySpotStore(
+            persistence: InMemoryMySpotPersistence(),
+            now: { 8000 + Int64(seq) },
+            idGenerator: {
+                seq += 1
+                return "spot-\(seq)"
+            }
+        )
+        let session = FakeSession()
+        let map = FakeMap()
+        let controller = StationController(session: session, mySpotsStore: store)
+        controller.map = map
+
+        let info = try KnzJSON.decode(PackageInfo.self, packageInfoJSON)
+        let pois = try KnzJSON.decode([Poi].self, poisJSON)
+        controller.load(info: info, pois: pois, lang: .en)
+
+        let cafe = try XCTUnwrap(pois.first { $0.poiId == "poi-cafe" })
+        controller.toggleSavePoi(cafe)
+        controller.toggleSavePoint(PickedPoint(x: 12.0, y: 18.0, levelId: "level-b1f", floorShortName: "B1F", label: "Bench"))
+
+        controller.openMySpots()
+        XCTAssertEqual(controller.state.phase, .mySpots)
+
+        // POI spot opened from MySpots -> back returns to MySpots.
+        controller.openSavedSpot(id: "spot-1")
+        if case .detail = controller.state.phase {
+            // ok
+        } else {
+            XCTFail("Expected .detail phase")
+        }
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .mySpots)
+
+        // Coordinate spot opened from MySpots -> back returns to MySpots.
+        controller.openSavedSpot(id: "spot-2")
+        if case .designated = controller.state.phase {
+            // ok
+        } else {
+            XCTFail("Expected .designated phase")
+        }
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .mySpots)
+
+        // Back from MySpots returns to Browse.
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .browse)
+
+        // Opened from Browse -> back returns to Browse (not MySpots).
+        controller.openSavedSpot(id: "spot-1")
+        if case .detail = controller.state.phase {
+            // ok
+        } else {
+            XCTFail("Expected .detail phase")
+        }
+        XCTAssertTrue(controller.back())
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
 }

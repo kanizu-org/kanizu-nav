@@ -235,10 +235,10 @@ export interface AppState {
   setSort(s: SortKey): void;
   selectPoi(id: PoiId, opts?: { keepLevel?: boolean }): void;
   selectMapPoint(pin: MapPin): void;
-  openSavedSpot(spotId: string): void;
+  openSavedSpot(spotId: string): boolean;
   routeToSavedSpot(spotId: string, profile?: RouteProfile): void;
   startFromSavedSpot(spotId: string): void;
-  pickSavedSpotEndpoint(spotId: string): void;
+  pickSavedSpotEndpoint(spotId: string): boolean;
   back(): void;
 
   planRoute(to: RouteEndpoint, from?: RouteEndpoint): void;
@@ -794,15 +794,14 @@ export const useApp = create<AppState>((set, get) => ({
   openSavedSpot(spotId) {
     const s = get();
     const spot = mySpotStore.findById(spotId);
-    if (!spot) return;
+    if (!spot) return false;
     const resolved = resolveMySpot(spot, s.station);
     if (s.mapPick || s.pick) {
-      s.pickSavedSpotEndpoint(spotId);
-      return;
+      return s.pickSavedSpotEndpoint(spotId);
     }
     if (resolved.poi) {
       s.selectPoi(resolved.poi.id);
-      return;
+      return true;
     }
     s.selectMapPoint({
       levelId: resolved.resolvedLevelId,
@@ -812,6 +811,7 @@ export const useApp = create<AppState>((set, get) => ({
       name: resolved.spot.name,
       savedSpotId: resolved.spot.id,
     });
+    return true;
   },
 
   routeToSavedSpot(spotId, profile) {
@@ -865,7 +865,7 @@ export const useApp = create<AppState>((set, get) => ({
   pickSavedSpotEndpoint(spotId) {
     const s = get();
     const spot = mySpotStore.findById(spotId);
-    if (!spot) return;
+    if (!spot) return false;
     const resolved = resolveMySpot(spot, s.station);
     if (s.mapPick === 'teleport') {
       if (resolved.poi) {
@@ -876,7 +876,9 @@ export const useApp = create<AppState>((set, get) => ({
           z: resolved.poi.z,
           levelId: resolved.poi.levelId,
         });
-      } else if (knzRuntime.hasSession()) {
+        return true;
+      }
+      if (knzRuntime.hasSession()) {
         const pinned = knzRuntime.pinPosition({ x: resolved.eastM, y: resolved.northM, level_id: resolved.resolvedLevelId });
         const est = pinned?.estimate;
         if (est?.node_id != null) {
@@ -887,16 +889,17 @@ export const useApp = create<AppState>((set, get) => ({
             z: est.xyz[2],
             levelId: s.station.levelAlias[est.level_id] ?? est.level_id,
           });
+          return true;
         }
       }
-      return;
+      return false;
     }
     if (resolved.poi) {
       s.selectPoi(resolved.poi.id);
-      return;
+      return true;
     }
     const target = s.mapPick ?? s.pick;
-    if (!target) return;
+    if (!target) return false;
     const pin: MapPin = {
       levelId: resolved.resolvedLevelId,
       x: resolved.eastM,
@@ -921,6 +924,7 @@ export const useApp = create<AppState>((set, get) => ({
       allowStairsPreview: false,
       endpointsOpen: false,
     });
+    return true;
   },
 
   back() {
@@ -1286,7 +1290,7 @@ export const useApp = create<AppState>((set, get) => ({
     });
     const nextSelected =
       s.selectedMapPoint &&
-      (s.selectedMapPoint.savedSpotId === pin.savedSpotId ||
+      ((Boolean(pin.savedSpotId) && s.selectedMapPoint.savedSpotId === pin.savedSpotId) ||
         (s.selectedMapPoint.levelId === canonLevel &&
           Math.hypot(s.selectedMapPoint.x - pin.x, s.selectedMapPoint.y - pin.y) < 0.5))
         ? res.status === 'saved' || res.status === 'updated'
