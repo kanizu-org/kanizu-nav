@@ -2,6 +2,7 @@ import { MotionConfig } from 'motion/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { Toaster } from 'sonner';
 import { DropOverlay } from './components/chrome/DropOverlay.tsx';
+import { LoadingOverlay } from './components/chrome/LoadingOverlay.tsx';
 import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
 import { OnboardingModals } from './components/chrome/OnboardingModals.tsx';
 import { TopBar } from './components/chrome/TopBar.tsx';
@@ -18,6 +19,8 @@ import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
 import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
+import { FixLocationDialog, SnChoiceDialog } from './components/ui/Dialog.tsx';
+import { ToastPill } from './components/ui/ToastPill.tsx';
 import { isDevBuild } from './data/aboutContent.ts';
 import { useT } from './i18n/index.ts';
 import { listDemoBundles, openDemoBundle, openSyntheticStation } from './knznav/open.ts';
@@ -76,6 +79,9 @@ export function App() {
   const sceneVersion = useApp((s) => s.sceneVersion);
   const endpointsOpen = useApp((s) => s.endpointsOpen);
   const stylePreset = useApp((s) => s.stylePreset);
+  const noPositionDialogOpen = useApp((s) => s.noPositionDialogOpen);
+  const zoneDialogOpen = useApp((s) => s.zoneDialogOpen);
+  const { closeNoPositionDialog, closeZoneDialog, openFixModal, confirmFixZone, showToast } = useApp.getState();
   const selectedStore = useSelectedStoreProfile();
   const isStoreDetail = mode === 'detail' && Boolean(selectedStore);
   const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
@@ -263,6 +269,54 @@ export function App() {
         )}
         <MenuDrawer />
         <OnboardingModals />
+        <FixLocationDialog />
+        <SnChoiceDialog
+          open={noPositionDialogOpen}
+          title={t('noPosition')}
+          body={t('noPositionBody')}
+          testId="no-position-dialog"
+          onCancel={closeNoPositionDialog}
+          choices={[
+            {
+              id: 'no-position-pick',
+              label: t('pickWhereIAm'),
+              variant: 'primary',
+              onSelect: () => {
+                closeNoPositionDialog();
+                openFixModal();
+              },
+            },
+          ]}
+        />
+        <SnChoiceDialog
+          open={zoneDialogOpen}
+          title={t('zoneAmbiguousPrompt')}
+          body={t('zoneAmbiguousBody')}
+          testId="zone-disambiguation-dialog"
+          onCancel={closeZoneDialog}
+          choices={[
+            {
+              id: 'zone-choice-inside',
+              label: t('paidZone'),
+              variant: 'primary',
+              onSelect: () => {
+                confirmFixZone(true);
+                showToast(t('zoneConfirmedToast'));
+              },
+            },
+            {
+              id: 'zone-choice-outside',
+              label: t('freeZone'),
+              variant: 'tinted',
+              onSelect: () => {
+                confirmFixZone(false);
+                showToast(t('zoneConfirmedToast'));
+              },
+            },
+          ]}
+        />
+        <ToastPill />
+        <LoadingOverlay />
         {isDevBuild() && <DropOverlay />}
         <Toaster
           position="top-center"

@@ -74,6 +74,7 @@ final class StationStore {
         }
         mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
         mapHost.onPointerDownChanged = { [weak self] down in self?.guidanceHaptics.fingerDown = down }
+        mapHost.onAzimuthDelta = { [weak self] dAz in self?.controller?.onGestureAzimuthDelta(Double(dAz)) }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let entries = await Self.listPackages(removingStaleTemporaries: true)

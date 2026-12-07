@@ -11,10 +11,13 @@ struct MapOverlay: View {
     let frames: FrameStore
     let catalog: [LabelInfo]
     let lang: Lang
+    var relocatedSeq: Int = 0
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var bitmapCache = LabelBitmapCache()
+    @State private var relocateAlpha: Double = 1.0
 
     private struct PreparedLabel {
         let label: MapFrame.LabelAnchor
@@ -33,40 +36,56 @@ struct MapOverlay: View {
         let frame = frames.frame
         let scale = labelScale
         let prepared = prepareLabels(frame: frame, scale: scale)
-        Canvas { context, size in
-            guard let frame else { return }
-            // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
-            let dot: CGPoint? = frame.position.flatMap { p in p.onScreen && p.floorShown ? CGPoint(x: p.x, y: p.y) : nil }
-            for item in prepared {
-                if let dot, !item.label.selected,
-                   boxNearPoint(
-                       center: item.center,
-                       halfWidth: item.halfWidth,
-                       halfHeight: item.halfHeight,
-                       point: dot,
-                       radius: MapOverlay.dotClearance
-                   ) {
-                    continue
-                }
-                var faded = context
-                faded.opacity = item.alpha
-                if !item.label.floorTag && item.degrade == MapFrame.degradeDot {
-                    let dotR: CGFloat = 4
-                    faded.fill(circle(item.center, dotR + 1.5), with: .color(SnColor.surface))
-                    faded.fill(circle(item.center, dotR), with: .color(item.dotColor))
-                } else if let image = item.image {
-                    let resolved = faded.resolve(Image(uiImage: image))
-                    faded.draw(resolved, at: item.center)
+        ZStack {
+            Canvas { context, _ in
+                guard let frame else { return }
+                // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
+                let dot: CGPoint? = frame.position.flatMap { p in p.onScreen && p.floorShown ? CGPoint(x: p.x, y: p.y) : nil }
+                for item in prepared {
+                    if let dot, !item.label.selected,
+                       boxNearPoint(
+                           center: item.center,
+                           halfWidth: item.halfWidth,
+                           halfHeight: item.halfHeight,
+                           point: dot,
+                           radius: MapOverlay.dotClearance
+                       ) {
+                        continue
+                    }
+                    var faded = context
+                    faded.opacity = item.alpha
+                    if !item.label.floorTag && item.degrade == MapFrame.degradeDot {
+                        let dotR: CGFloat = 4
+                        faded.fill(circle(item.center, dotR + 1.5), with: .color(SnColor.surface))
+                        faded.fill(circle(item.center, dotR), with: .color(item.dotColor))
+                    } else if let image = item.image {
+                        let resolved = faded.resolve(Image(uiImage: image))
+                        faded.draw(resolved, at: item.center)
+                    }
                 }
             }
-            if let position = frame.position {
-                drawPosition(position, in: &context, size: size)
+            if let position = frame?.position {
+                Canvas { context, size in
+                    drawPosition(position, in: &context, size: size)
+                }
+                .opacity(relocateAlpha)
             }
         }
         // Label Han glyphs in the reading language's regional forms.
         .environment(\.locale, lang.locale)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        .onChange(of: relocatedSeq) { _, next in
+            guard next > 0 else { return }
+            if reduceMotion {
+                relocateAlpha = 1.0
+            } else {
+                relocateAlpha = 0.15
+                withAnimation(.easeOut(duration: 0.32)) {
+                    relocateAlpha = 1.0
+                }
+            }
+        }
     }
 
     /// Map labels follow Dynamic Type, but no further than half again their size: the map stays legible.
@@ -343,12 +362,14 @@ struct MapOverlay: View {
     private static let leavingAlphaScale: CGFloat = 0.45
 
     /// The you-are-here puck: accuracy disc, white ring, route-blue dot, and a heading cone when there is one.
-    private func drawPosition(_ p: MapFrame.PositionAnchor, in context: inout GraphicsContext, size: CGSize) {
+    private func drawPosition(_ p: MapFrame.PositionAnchor, fadeScale: Double = 1.0, in context: inout GraphicsContext, size: CGSize) {
         let c = CGPoint(x: p.x, y: p.y)
-        let alpha = p.floorShown ? 1.0 : 0.4
+        let alpha = (p.floorShown ? 1.0 : 0.4) * min(max(fadeScale, 0.0), 1.0)
         let accuracy = min(p.accuracyRadius, max(size.width, size.height))
         if accuracy > 14 {
-            context.fill(circle(c, accuracy), with: .color(SnColor.route.opacity(0.14 * alpha)))
+            let halo = circle(c, accuracy)
+            context.fill(halo, with: .color(SnColor.route.opacity(0.14 * alpha)))
+            context.stroke(halo, with: .color(SnColor.route.opacity(0.28 * alpha)), lineWidth: 1)
         }
         if let heading = p.headingScreenRad {
             var cone = Path()

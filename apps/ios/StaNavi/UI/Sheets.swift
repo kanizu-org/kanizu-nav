@@ -24,6 +24,7 @@ struct StationSheet: View {
     @Binding var menuOpen: Bool
     @Binding var detent: PresentationDetent
     @State private var pendingTutorial = false
+    @State private var pendingFixSheet = false
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
     @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 132
@@ -78,27 +79,106 @@ struct StationSheet: View {
                     .presentationDragIndicator(.visible)
             }
             .background(
-                Color.clear
-                    .sheet(isPresented: Binding(
-                        get: { store.controller?.state.fixSheetOpen ?? false },
-                        set: { open in if !open { store.controller?.closeFixSheet() } }
-                    )) {
-                        FixLocationSheet(
-                            quickPicks: state.quickPicks,
-                            hasZones: state.hasZones,
-                            zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
-                            floorName: { levelId in
-                                state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
-                            },
-                            lang: state.lang,
-                            onPick: { store.controller?.applyQuickPick($0) },
-                            onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
-                            onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
-                            onClose: { store.controller?.closeFixSheet() }
-                        )
-                        .presentationDetents([.medium, .large])
-                        .presentationDragIndicator(.visible)
-                    }
+                ZStack {
+                    Color.clear
+                        .sheet(isPresented: Binding(
+                            get: { store.controller?.state.fixSheetOpen ?? false },
+                            set: { open in if !open { store.controller?.closeFixSheet() } }
+                        )) {
+                            FixLocationSheet(
+                                quickPicks: state.quickPicks,
+                                hasZones: state.hasZones,
+                                zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                                floorName: { levelId in
+                                    state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+                                },
+                                lang: state.lang,
+                                onPick: { store.controller?.applyQuickPick($0) },
+                                onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
+                                onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
+                                onClose: { store.controller?.closeFixSheet() }
+                            )
+                            .presentationDetents([.medium, .large])
+                            .presentationDragIndicator(.visible)
+                        }
+                    Color.clear
+                        .sheet(
+                            isPresented: Binding(
+                                get: { store.controller?.state.noPositionDialogOpen ?? false },
+                                set: { open in if !open { store.controller?.dismissNoPositionDialog() } }
+                            ),
+                            onDismiss: {
+                                if pendingFixSheet {
+                                    pendingFixSheet = false
+                                    store.controller?.openFixSheet()
+                                }
+                            }
+                        ) {
+                            VStack(alignment: .leading, spacing: SnSpace.s3) {
+                                Text(Str.noPosition.get(state.lang))
+                                    .font(SnText.headline)
+                                    .foregroundStyle(SnColor.ink)
+                                    .accessibilityAddTraits(.isHeader)
+                                Text(Str.noPositionBody.get(state.lang))
+                                    .font(SnText.callout)
+                                    .foregroundStyle(SnColor.ink2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                VStack(spacing: SnSpace.s2) {
+                                    SnButton(Str.pickWhereIAm.get(state.lang), .primary) {
+                                        pendingFixSheet = true
+                                        store.controller?.dismissNoPositionDialog()
+                                    }
+                                    .accessibilityIdentifier("dialog.noPosition.pick")
+                                    SnButton(Str.cancel.get(state.lang), .soft) {
+                                        store.controller?.dismissNoPositionDialog()
+                                    }
+                                }
+                            }
+                            .padding(SnSpace.s4)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .background(SnColor.paper)
+                            .accessibilityIdentifier("dialog.noPosition")
+                            .presentationDetents([.height(250)])
+                            .presentationDragIndicator(.visible)
+                        }
+                    Color.clear
+                        .sheet(
+                            isPresented: Binding(
+                                get: { store.controller?.state.zoneDialogOpen ?? false },
+                                set: { open in if !open { store.controller?.dismissZoneDialog() } }
+                            )
+                        ) {
+                            VStack(alignment: .leading, spacing: SnSpace.s3) {
+                                Text(Str.zoneAmbiguousPrompt.get(state.lang))
+                                    .font(SnText.headline)
+                                    .foregroundStyle(SnColor.ink)
+                                    .accessibilityAddTraits(.isHeader)
+                                Text(Str.zoneAmbiguousBody.get(state.lang))
+                                    .font(SnText.callout)
+                                    .foregroundStyle(SnColor.ink2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                VStack(spacing: SnSpace.s2) {
+                                    SnButton(Str.paidZone.get(state.lang), .primary) {
+                                        store.controller?.confirmZone(paid: true)
+                                    }
+                                    .accessibilityIdentifier("dialog.zone.inside")
+                                    SnButton(Str.freeZone.get(state.lang), .tinted) {
+                                        store.controller?.confirmZone(paid: false)
+                                    }
+                                    .accessibilityIdentifier("dialog.zone.outside")
+                                    SnButton(Str.cancel.get(state.lang), .soft) {
+                                        store.controller?.dismissZoneDialog()
+                                    }
+                                }
+                            }
+                            .padding(SnSpace.s4)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .background(SnColor.paper)
+                            .accessibilityIdentifier("dialog.zone")
+                            .presentationDetents([.height(300)])
+                            .presentationDragIndicator(.visible)
+                        }
+                }
             )
     }
 
@@ -145,7 +225,13 @@ struct StationSheet: View {
                     categories: state.categories,
                     allCategories: state.allCategories,
                     lang: lang,
-                    onCategory: { controller?.openCategory($0) }
+                    onCategory: { controller?.openCategory($0) },
+                    positionStatus: state.positionStatus,
+                    zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                    suggestedLevelId: state.here?.suggestedLevelId,
+                    floorName: floorName,
+                    onZonePrompt: { controller?.openZoneDialog() },
+                    onConfirmArrivedFloor: { controller?.confirmArrivedFloor($0) }
                 )
             }
         case .search(let query, let results, let purpose):
@@ -169,6 +255,7 @@ struct StationSheet: View {
                 ResultsContent(
                     resultSet: resultSet,
                     hasZones: state.hasZones,
+                    hasPosition: state.canUseCurrentLocation,
                     floorName: floorName,
                     lang: lang,
                     onFilter: { controller?.setResultFilter($0, activeLevelId: activeLevelId) },
@@ -209,7 +296,8 @@ struct StationSheet: View {
                     onSwap: { controller?.swapEndpoints() },
                     onProfile: { controller?.setProfile($0) },
                     onPreferIndoor: { controller?.setPreferIndoor($0) },
-                    onStart: { controller?.startNav() }
+                    onStart: { controller?.startNav() },
+                    onPickWhereIAm: { controller?.openFixSheet() }
                 )
             }
         case .pickOnMap:
@@ -248,7 +336,10 @@ struct StationSheet: View {
                     isHeadphones: controller?.isHeadphonesConnectedNow ?? false,
                     onVoicePref: { controller?.setVoicePref($0) },
                     onHapticsEnabled: { controller?.setHapticsEnabled($0) },
-                    onPrepareHaptics: { controller?.setPrepareHaptics($0) }
+                    onPrepareHaptics: { controller?.setPrepareHaptics($0) },
+                    positionStatus: state.positionStatus,
+                    zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                    onZonePrompt: { controller?.openZoneDialog() }
                 )
             }
         }
@@ -314,6 +405,12 @@ private struct BrowseContent: View {
     let allCategories: [CategoryChip]
     let lang: Lang
     let onCategory: (CategoryChip) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var suggestedLevelId: String? = nil
+    var floorName: (String?) -> String = { _ in "—" }
+    var onZonePrompt: () -> Void = {}
+    var onConfirmArrivedFloor: (String) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
@@ -349,8 +446,28 @@ private struct BrowseContent: View {
                 HStack(spacing: SnSpace.s2) {
                     if let station { Tag(text: "\(station.floors.count) \(Str.floorCountUnit.get(lang))") }
                     if let here { Tag(text: "\(Str.youAreHere.get(lang)) · \(here)", background: SnColor.routeSoft, foreground: SnColor.route) }
+                    if positionStatus == .ambiguous {
+                        Tag(
+                            text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
+                            background: SnColor.warnSoft,
+                            foreground: SnColor.warn
+                        )
+                        .accessibilityIdentifier("browse.positionAmbiguous")
+                    }
                 }
                 .padding(.horizontal, SnSpace.s4)
+                if zoneAmbiguous {
+                    SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityIdentifier("browse.zoneAmbiguous")
+                }
+                if let suggested = suggestedLevelId, !suggested.isBlank {
+                    SnButton(Str.arrivedOnFloor(floorName(suggested)).get(lang), .tinted, small: true) {
+                        onConfirmArrivedFloor(suggested)
+                    }
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityIdentifier("browse.arrivedFloor")
+                }
                 Text(Str.prototypeNote.get(lang))
                     .font(SnText.caption)
                     .foregroundStyle(SnColor.ink3)
@@ -406,6 +523,7 @@ private struct BrowseContent: View {
 private struct ResultsContent: View {
     let resultSet: ResultSetState
     let hasZones: Bool
+    var hasPosition: Bool = true
     let floorName: (String?) -> String
     let lang: Lang
     let onFilter: (ResultFilter) -> Void
@@ -413,7 +531,7 @@ private struct ResultsContent: View {
     let onRoute: (Poi) -> Void
     let onClose: () -> Void
 
-    private var hero: Poi? { Poi.hero(of: resultSet.results) }
+    private var hero: Poi? { hasPosition ? Poi.hero(of: resultSet.results) : nil }
 
     var body: some View {
         let filter = resultSet.filter
@@ -553,7 +671,7 @@ private struct ResultsContent: View {
                                         .environment(\.locale, lang == .ja ? lang.locale : japaneseSignageLocale)
                                 }
                                 Spacer(minLength: SnSpace.s2)
-                                if let minutes = poi.walkMinutes {
+                                if hasPosition, let minutes = poi.walkMinutes {
                                     Text(Str.walkMinutes(minutes).get(lang))
                                         .font(SnText.caption.weight(.semibold))
                                         .foregroundStyle(poi.isViaGate ? SnColor.ink3 : SnColor.ink)
@@ -734,6 +852,7 @@ private struct PreviewContent: View {
     let onProfile: (RouteProfile) -> Void
     let onPreferIndoor: (Bool) -> Void
     let onStart: () -> Void
+    var onPickWhereIAm: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
@@ -803,7 +922,13 @@ private struct PreviewContent: View {
             .padding(.horizontal, SnSpace.s4)
             .accessibilityIdentifier("preview.preferIndoor")
 
-            if preview.sameEndpoints {
+            if preview.needsOrigin {
+                OriginNeededNotice(
+                    lang: lang,
+                    onPickWhereIAm: onPickWhereIAm,
+                    onChooseStart: { onEditEndpoint(.origin) }
+                )
+            } else if preview.sameEndpoints {
                 SameEndpointsNotice(lang: lang)
             } else if let selected = preview.selected {
                 if !selected.isRoute {
@@ -873,6 +998,30 @@ private struct EndpointRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(primary ? [.isButton, .isHeader] : .isButton)
         .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct OriginNeededNotice: View {
+    let lang: Lang
+    let onPickWhereIAm: () -> Void
+    let onChooseStart: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            Text(Str.originPrompt.get(lang))
+                .font(SnText.callout.weight(.semibold))
+                .foregroundStyle(SnColor.warn)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: SnSpace.s2) {
+                SnButton(Str.pickWhereIAm.get(lang), .primary, small: true, action: onPickWhereIAm)
+                SnButton(Str.chooseStart.get(lang), .soft, small: true, action: onChooseStart)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(SnSpace.s3)
+        .background(SnColor.warnSoft, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .padding(.horizontal, SnSpace.s4)
+        .accessibilityIdentifier("preview.originNeeded")
     }
 }
 
@@ -1028,6 +1177,9 @@ private struct NavHud: View {
     let onVoicePref: (VoicePreference) -> Void
     let onHapticsEnabled: (Bool) -> Void
     let onPrepareHaptics: (Bool) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var onZonePrompt: () -> Void = {}
 
     var body: some View {
         let nav = navigation.nav
@@ -1070,8 +1222,22 @@ private struct NavHud: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
+                if !arrived && positionStatus == .ambiguous {
+                    Tag(
+                        text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
+                        background: SnColor.warnSoft,
+                        foreground: SnColor.warn
+                    )
+                    .accessibilityIdentifier("nav.hud.positionAmbiguous")
+                }
             }
             .padding(.horizontal, SnSpace.s4)
+
+            if !arrived && zoneAmbiguous {
+                SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityIdentifier("nav.hud.zoneAmbiguous")
+            }
 
             if !strip.isEmpty {
                 NavTripStrip(segments: strip, stripAt: stripAt, lang: lang, onPeekFloor: onPeekFloor)
@@ -1345,6 +1511,9 @@ private struct NavOptionsPanel: View {
     let onVoicePref: (VoicePreference) -> Void
     let onHapticsEnabled: (Bool) -> Void
     let onPrepareHaptics: (Bool) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var onZonePrompt: () -> Void = {}
 
     var body: some View {
         let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing

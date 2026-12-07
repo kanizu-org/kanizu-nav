@@ -9,7 +9,6 @@ import {
   Play,
   SlidersHorizontal,
   TriangleAlert,
-  X,
 } from 'lucide-react';
 import { useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
@@ -19,6 +18,7 @@ import type { RouteProfile } from '../../domain/types.ts';
 import { formatStr, useT } from '../../i18n/index.ts';
 import { PROFILE_SHORT } from '../../i18n/strings.ts';
 import { ROUTE_COLOR, useActiveRoute } from '../../state/derived.ts';
+import { derivePositionStatus } from '../../state/positionState.ts';
 import {
   cancelPendingOffRoute,
   emitNavProgress,
@@ -28,8 +28,9 @@ import {
 } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
-import type { QuickPickItem, RustConnectorKind, RustNavPrompt, RustStripSegment } from '../../wasm/types.ts';
+import type { RustConnectorKind, RustNavPrompt, RustStripSegment } from '../../wasm/types.ts';
 import { Button } from '../ui/Button.tsx';
+import { Pill } from '../ui/Pill.tsx';
 import { RerouteNotice } from './RerouteNotice.tsx';
 import { StepList } from './StepList.tsx';
 
@@ -250,10 +251,12 @@ export function NavHeader() {
   const playing = useApp((s) => s.playing);
   const profile = useApp((s) => s.profile);
   const voicePref = useApp((s) => s.voicePref);
-  const fixModalOpen = useApp((s) => s.fixModalOpen);
-  const quickPicks = useApp((s) => s.quickPicks);
   const suggestedLevelId = useApp((s) => s.suggestedLevelId);
   const zoneAmbiguous = useApp((s) => s.zoneAmbiguous);
+  const positionAvailable = useApp((s) => s.positionAvailable);
+  const positionAccuracyM = useApp((s) => s.positionAccuracyM);
+  const floorLocked = useApp((s) => s.floorLocked);
+  const floorConfidence = useApp((s) => s.floorConfidence);
   const {
     setNavOverview,
     setNavOptionsOpen,
@@ -265,13 +268,16 @@ export function NavHeader() {
     setMidTripProfile,
     confirmNavFloor,
     openFixModal,
-    closeFixModal,
-    applyFixQuickPick,
-    confirmFixZone,
-    startMapPick,
+    openZoneDialog,
     endNav,
     clearRoute,
   } = useApp.getState();
+  const positionStatus = derivePositionStatus(positionAvailable, {
+    zoneAmbiguous,
+    accuracyM: positionAccuracyM,
+    floorLocked,
+    floorConfidence,
+  });
   const rustNav = useRustNav();
 
   if (!active) return null;
@@ -312,11 +318,6 @@ export function NavHeader() {
     return null;
   })();
 
-  const quickPickLabel = (item: QuickPickItem): string => {
-    if (lang === 'ja') return item.label_ja || item.name?.ja || item.label_en || item.name?.en || item.kind;
-    return item.label_en || item.name?.en || item.label_ja || item.name?.ja || item.kind;
-  };
-
   const onPeekFloor = (idx: number, levelId: string) => {
     setFollow(false);
     const canon = station.levelAlias[levelId] ?? levelId;
@@ -335,7 +336,7 @@ export function NavHeader() {
 
   return (
     <div className="px-4 pb-2.5">
-      <div className="flex items-baseline gap-2.5">
+      <div className="flex items-baseline gap-2.5 flex-wrap">
         <span className="sn-bigtime sn-sign" style={{ color: arrived ? 'var(--sn-color-ok)' : undefined }}>
           {remainingLabel}
         </span>
@@ -344,9 +345,22 @@ export function NavHeader() {
             {formatMetres(remainingM)} · {formatStr('formatArrival', lang, { hhmm: etaText })}
           </span>
         )}
+        {!arrived && positionStatus === 'ambiguous' && (
+          <Pill tone="warn" data-testid="nav-position-ambiguous">
+            {zoneAmbiguous ? t('positionAmbiguous') : t('positionApproximate')}
+          </Pill>
+        )}
       </div>
 
       <TripStrip segments={strip} stripAt={stripAt} toneCss={toneCss} onPeekFloor={onPeekFloor} />
+
+      {!arrived && zoneAmbiguous && (
+        <div className="mt-2" data-sheet-ignore>
+          <Button size="sm" variant="tinted" block data-testid="nav-zone-ambiguous-chip" onClick={openZoneDialog}>
+            {t('zoneAmbiguousPrompt')}
+          </Button>
+        </div>
+      )}
 
       {arrivedFloorTarget && (
         <div className="mt-2" data-sheet-ignore>
@@ -362,68 +376,6 @@ export function NavHeader() {
       )}
 
       {rustNav?.prompt && <NavPromptCard prompt={rustNav.prompt} />}
-
-      {fixModalOpen && (
-        <div className="sn-nav-prompt mt-2" data-tone="route" role="dialog" aria-label={t('fixSheetTitle')} data-sheet-ignore>
-          <div className="sn-nav-prompt__head">
-            <span className="sn-nav-prompt__title">{t('fixSheetTitle')}</span>
-            <button type="button" className="sn-link text-xs" onClick={closeFixModal} aria-label={t('close')}>
-              <X size={15} strokeWidth={2.4} aria-hidden />
-            </button>
-          </div>
-          <p className="sn-sub text-xs mb-2">{t('fixSheetHint')}</p>
-          {(station.hasZones || zoneAmbiguous) && (
-            <div className="flex gap-1.5 mb-2">
-              <Button
-                size="sm"
-                variant={zoneAmbiguous ? 'primary' : 'soft'}
-                className="flex-1"
-                onClick={() => confirmFixZone(true)}
-              >
-                {t('paidZone')}
-              </Button>
-              <Button
-                size="sm"
-                variant={zoneAmbiguous ? 'tinted' : 'soft'}
-                className="flex-1"
-                onClick={() => confirmFixZone(false)}
-              >
-                {t('freeZone')}
-              </Button>
-            </div>
-          )}
-          {quickPicks.length > 0 && (
-            <div className="grid gap-1 mb-2 max-h-44 overflow-y-auto">
-              {quickPicks.map((item) => (
-                <button
-                  key={item.poi_id ?? `node-${item.node_id}`}
-                  type="button"
-                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--sn-color-surface)] text-left text-xs hover:opacity-90"
-                  onClick={() => {
-                    applyFixQuickPick(item);
-                    toast(t('teleportedToast'));
-                  }}
-                >
-                  <span className="truncate font-medium">{quickPickLabel(item)}</span>
-                  <span className="sn-sign text-[11px] opacity-75 shrink-0">{floorShortOf(item.level_id)}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          <Button
-            size="sm"
-            variant="tinted"
-            block
-            onClick={() => {
-              closeFixModal();
-              startMapPick('teleport');
-            }}
-          >
-            <Crosshair size={14} strokeWidth={2.2} aria-hidden />
-            {t('pickOnMap')}
-          </Button>
-        </div>
-      )}
 
       {navOptionsOpen && !arrived && (
         <div className="sn-nav-options mt-2" data-sheet-ignore>

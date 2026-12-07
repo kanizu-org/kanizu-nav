@@ -266,4 +266,6 @@ declare module '*knz-web.js' {
       visit: (labelId: number, x: number, y: number, tier: number, flags: number, depth: number) => void,
     ): void;
   }
+
+  export function resetNorth(map: KnzMap): Record<string, never>;
 }

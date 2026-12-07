@@ -4,13 +4,15 @@ import { formatWalk } from '../../domain/format.ts';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PoiTile } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
-import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
+import { countLabel, formatStr, pickL10n, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
+import { derivePositionStatus } from '../../state/positionState.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
+import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
-import { FloorTag } from '../ui/Pill.tsx';
+import { FloorTag, Pill } from '../ui/Pill.tsx';
 import { PoiRow } from './PoiRow.tsx';
 
 /** "青葉線 1番線（星見ヶ原方面）" or "１番線" → the part a hurrying person reads: the direction. */
@@ -30,10 +32,24 @@ export function platformParts(p: Poi, locale: 'ja' | 'en') {
  * "Nearest now" and the full category list live one detent up.
  */
 export function HomeHeader() {
-  const { t } = useT();
+  const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const saved = useApp((s) => s.saved);
   const openCategory = useApp((s) => s.openCategory);
+  const positionAvailable = useApp((s) => s.positionAvailable);
+  const zoneAmbiguous = useApp((s) => s.zoneAmbiguous);
+  const positionAccuracyM = useApp((s) => s.positionAccuracyM);
+  const floorLocked = useApp((s) => s.floorLocked);
+  const floorConfidence = useApp((s) => s.floorConfidence);
+  const suggestedLevelId = useApp((s) => s.suggestedLevelId);
+  const { openZoneDialog, confirmFloor, showToast } = useApp.getState();
+  const positionStatus = derivePositionStatus(positionAvailable, {
+    zoneAmbiguous,
+    accuracyM: positionAccuracyM,
+    floorLocked,
+    floorConfidence,
+  });
+  const suggestedFloor = suggestedLevelId ? floorShort(station, suggestedLevelId) || suggestedLevelId : null;
   const available = useMemo(() => new Set(station.pois.map((p) => p.category)), [station]);
   const savedCount = useMemo(() => {
     const ids = new Set(station.pois.map((p) => p.id));
@@ -72,6 +88,33 @@ export function HomeHeader() {
             ))}
       </div>
 
+      {(positionStatus === 'ambiguous' || zoneAmbiguous || suggestedFloor) && (
+        <div className="px-4 pt-2 flex flex-wrap items-center gap-2" data-sheet-ignore>
+          {positionStatus === 'ambiguous' && (
+            <Pill tone="warn" data-testid="position-status-badge">
+              {zoneAmbiguous ? t('positionAmbiguous') : t('positionApproximate')}
+            </Pill>
+          )}
+          {zoneAmbiguous && (
+            <Button size="sm" variant="tinted" data-testid="zone-ambiguous-chip" onClick={openZoneDialog}>
+              {t('zoneAmbiguousPrompt')}
+            </Button>
+          )}
+          {suggestedLevelId && suggestedFloor && (
+            <Button
+              size="sm"
+              variant="tinted"
+              data-testid="browse-arrived-floor-chip"
+              onClick={() => {
+                confirmFloor(suggestedLevelId);
+                showToast(t('positionUpdatedToast'));
+              }}
+            >
+              {formatStr('arrivedOnFloor', lang, { floor: suggestedFloor })}
+            </Button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

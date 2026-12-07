@@ -79,6 +79,15 @@ object SnIcons {
         }.build()
     }
 
+    /** North compass needle arrow rotated to current camera bearing. */
+    val compassNeedle: ImageVector by lazy {
+        ImageVector.Builder("compassNeedle", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black), stroke = SolidColor(Color.Black), strokeLineWidth = 1.4f, strokeLineJoin = StrokeJoin.Round, pathFillType = PathFillType.NonZero) {
+                moveTo(12f, 3.5f); lineTo(17.5f, 19.5f); lineTo(12f, 16f); lineTo(6.5f, 19.5f); close()
+            }
+        }.build()
+    }
+
     /** `arrow.up.arrow.down`: swap origin and destination. */
     val swap: ImageVector by lazy {
         stroked("swap", MEDIUM) {

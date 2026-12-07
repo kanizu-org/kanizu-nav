@@ -3,7 +3,7 @@ import { useMemo } from 'react';
 import type { CategoryId, Poi } from '../../domain/types.ts';
 import { CATEGORY_ORDER, CategoryIcon, PictoTile, WayMark } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
-import { countLabel, useT } from '../../i18n/index.ts';
+import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
 import { useCostOf, useHasPosition } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
@@ -31,15 +31,19 @@ function useSearchHits() {
   const lang = useApp((s) => s.lang);
   const hereNodeId = useApp((s) => s.hereNodeId);
   const profile = useApp((s) => s.profile);
+  const hasPosition = useHasPosition();
   const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
-  return useMemo(
-    () => knzRuntime.searchPois(query, lang, poiById, hereNodeId, profile),
-    [sceneVersion, query, lang, poiById, hereNodeId, profile],
-  );
+  return useMemo(() => {
+    const hits = knzRuntime.searchPois(query, lang, poiById, hasPosition ? hereNodeId : undefined, profile);
+    if (!hasPosition) {
+      return [...hits].sort((a, b) => pickL10n(a.poi.name, lang).localeCompare(pickL10n(b.poi.name, lang), lang));
+    }
+    return hits;
+  }, [sceneVersion, query, lang, poiById, hasPosition, hereNodeId, profile]);
 }
 
 export function SearchBody() {
-  const { t } = useT();
+  const { t, lang } = useT();
   const station = useApp((s) => s.station);
   const query = useApp((s) => s.query);
   const pick = useApp((s) => s.pick);
@@ -55,11 +59,16 @@ export function SearchBody() {
   const available = useMemo(() => new Set(station.pois.map((p) => p.category)), [station]);
   const suggested = useMemo(
     () =>
-      // one nearest place per kind — a spread of what people usually come here to find
+      // one place per kind: nearest when positioned, alphabetical name order when no position fix
       (['restroom', 'platform', 'locker', 'gate', 'food', 'exit'] as CategoryId[])
-        .map((c) => station.pois.filter((p) => p.category === c && Number.isFinite(costOf(p))).sort((a, b) => costOf(a) - costOf(b))[0])
+        .map((c) => {
+          const candidates = station.pois.filter((p) => p.category === c && (!hasPosition || Number.isFinite(costOf(p))));
+          return hasPosition
+            ? candidates.sort((a, b) => costOf(a) - costOf(b))[0]
+            : candidates.sort((a, b) => pickL10n(a.name, lang).localeCompare(pickL10n(b.name, lang), lang))[0];
+        })
         .filter((p): p is Poi => !!p),
-    [station, costOf],
+    [station, costOf, hasPosition, lang],
   );
   const savedPois = saved.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);
   const recentPois = recent.map((id) => station.pois.find((p) => p.id === id)).filter((p): p is Poi => !!p);

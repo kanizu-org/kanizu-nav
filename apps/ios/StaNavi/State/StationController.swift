@@ -1,6 +1,30 @@
 import Foundation
 import Observation
 
+/// Three explicit positioning honesty states:
+/// - `.none`: no position fix; hide walking times, sort by name, ask for start point.
+/// - `.ambiguous`: approximate / low confidence / unconfirmed floor or `zone_ambiguous`.
+/// - `.locked`: confident, floor-locked position.
+enum PositionStatus: Equatable {
+    case none
+    case ambiguous
+    case locked
+
+    static let approximateAccuracyM = 8.0
+    static let lowFloorConfidence = 0.65
+
+    static func of(_ here: Estimate?) -> PositionStatus {
+        guard let here else { return .none }
+        if here.zoneAmbiguous
+            || !here.floorLocked
+            || here.accuracyM > approximateAccuracyM
+            || here.floorConfidence < lowFloorConfidence {
+            return .ambiguous
+        }
+        return .locked
+    }
+}
+
 enum RouteProfile: String, CaseIterable, Hashable {
     case fastest = "fastest"
     case shortest = "shortest"
@@ -121,9 +145,11 @@ struct RoutePreview: Equatable {
     var floors: [RouteFloor] = []
     /// The leg the 2D plan is paged to; nil for the whole route.
     var leg: Int?
+    /// True when the preview needs an explicit starting point because no position fix exists.
+    var needsOrigin = false
 
-    var sameEndpoints: Bool { origin.isSamePlace(as: destination) }
-    var selected: RoutePlan? { sameEndpoints ? nil : options[profile] }
+    var sameEndpoints: Bool { !needsOrigin && origin.isSamePlace(as: destination) }
+    var selected: RoutePlan? { (sameEndpoints || needsOrigin) ? nil : options[profile] }
 }
 
 struct Navigation: Equatable {
@@ -245,8 +271,17 @@ struct UiState: Equatable {
     var fixSheetOpen = false
     /// Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet.
     var quickPicks: [QuickPick] = []
+    /// Bumps every time Rust emits `estimate.relocated == true` so the map puck fades in cleanly.
+    var relocatedSeq = 0
+    /// Latest camera azimuth in radians (0 = north-up in 2D, -0.42 in 3D).
+    var cameraAzimuthRad = 0.0
+    /// Action-choice dialog opened when Locate is tapped with no position fix.
+    var noPositionDialogOpen = false
+    /// Action-choice dialog for Inside / Outside fare-gate disambiguation.
+    var zoneDialogOpen = false
 
-    var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
+    var canUseCurrentLocation: Bool { here != nil }
+    var positionStatus: PositionStatus { PositionStatus.of(here) }
 }
 
 /// The app's state machine over one session and one map. Everything it does
@@ -307,6 +342,24 @@ final class StationController: SensorCollectorDelegate {
     @ObservationIgnored private var navTickAccumS: Double = 0
 
     /// The ids of the shell's markers.
+    /// Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`.
+    static let restAzimuth3D = -0.42
+    /// Minimum bearing offset (rad) before the Compass reset button appears.
+    static let compassThresholdRad = 0.05
+
+    static func wrapAngleRad(_ angle: Double) -> Double {
+        var a = angle
+        while a > .pi { a -= 2.0 * .pi }
+        while a < -.pi { a += 2.0 * .pi }
+        return a
+    }
+
+    static func isCompassVisible(azimuthRad: Double, is3D: Bool) -> Bool {
+        guard azimuthRad.isFinite else { return false }
+        let rest = is3D ? restAzimuth3D : 0.0
+        return abs(wrapAngleRad(azimuthRad - rest)) > compassThresholdRad
+    }
+
     static let markerDesignated = 1
     static let markerNext = 2
     static let markerBack = 3
@@ -639,7 +692,20 @@ final class StationController: SensorCollectorDelegate {
         if state.hasZones && filter.paid != .all { payload["paid"] = filter.paid.rawValue }
         if filter.accessibleOnly { payload["accessible_only"] = true }
         let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
-        return (found?.hits.filter { !$0.hidden } ?? [], found?.recovery)
+        let rawHits = found?.hits.filter { !$0.hidden } ?? []
+        let hits: [Poi]
+        if state.canUseCurrentLocation {
+            hits = rawHits
+        } else {
+            let lang = state.lang
+            hits = rawHits.map { poi -> Poi in
+                var stripped = poi
+                stripped.walkS = nil
+                stripped.walkM = nil
+                return stripped
+            }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+        }
+        return (hits, found?.recovery)
     }
 
     /// Opens search to replace the origin or destination of the active route preview without dropping it.
@@ -661,7 +727,18 @@ final class StationController: SensorCollectorDelegate {
             var payload: [String: Any] = ["text": query, "lang": s.lang.bcp47, "limit": 40]
             if let rank = walkingRank(s) { payload["rank_by_walking"] = rank }
             let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
-            results = found?.hits.filter { !$0.hidden } ?? []
+            let rawHits = found?.hits.filter { !$0.hidden } ?? []
+            if s.canUseCurrentLocation {
+                results = rawHits
+            } else {
+                let lang = s.lang
+                results = rawHits.map { poi -> Poi in
+                    var stripped = poi
+                    stripped.walkS = nil
+                    stripped.walkM = nil
+                    return stripped
+                }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+            }
         }
         state.phase = .search(query: query, results: results, purpose: purpose)
     }
@@ -930,12 +1007,26 @@ final class StationController: SensorCollectorDelegate {
 
     private func replanPreview(_ preview: RoutePreview) {
         returnToResults = nil
+        let needsOrigin = preview.origin == .currentLocation && !state.canUseCurrentLocation
+        if needsOrigin {
+            clearRoute()
+            var empty = preview
+            empty.options = [:]
+            empty.floors = []
+            empty.leg = nil
+            empty.needsOrigin = true
+            state.phase = .preview(empty)
+            syncMarkers()
+            syncResultSet()
+            return
+        }
         if preview.sameEndpoints {
             clearRoute()
             var empty = preview
             empty.options = [:]
             empty.floors = []
             empty.leg = nil
+            empty.needsOrigin = false
             state.phase = .preview(empty)
             syncMarkers()
             syncResultSet()
@@ -950,6 +1041,7 @@ final class StationController: SensorCollectorDelegate {
         }
         var updated = preview
         updated.options = options
+        updated.needsOrigin = false
         state.phase = .preview(updated)
         showProfile(preview.profile)
         syncResultSet()
@@ -1332,10 +1424,9 @@ final class StationController: SensorCollectorDelegate {
         followedLevel = levelId
     }
 
-    /// 1-tap `"Arrived on {floor}"` confirmation during vertical transitions or `suggested_level_id`:
-    /// locks the floor via `position.confirm_floor`, records the confirmation, and advances nav state.
+    /// 1-tap `"Arrived on {floor}"` confirmation during vertical transitions or browse-mode `suggested_level_id`:
+    /// locks the floor via `position.confirm_floor`, records the confirmation, and advances nav state if navigating.
     func confirmArrivedFloor(_ levelId: String) {
-        guard state.phase.navigation != nil else { return }
         let ts = timestamp()
         if state.tripRecordingEnabled {
             tripRecorder?.recordConfirmFloor(levelId: levelId, timestamp: ts)
@@ -1344,24 +1435,111 @@ final class StationController: SensorCollectorDelegate {
            let posResult = try? KnzJSON.decode(PositionResult.self, raw) {
             applyPositionResult(posResult, forcePublish: true)
         }
-        if let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) {
-            applyNavReplanResponse(res)
+        if state.phase.navigation != nil {
+            if let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) {
+                applyNavReplanResponse(res)
+            }
+            mapCall("map.set_floor", ["level_id": levelId])
+            followedLevel = levelId
+            follow()
+        } else {
+            mapCall("map.set_floor", ["level_id": levelId])
+            toast(Str.positionUpdatedToast)
         }
-        mapCall("map.set_floor", ["level_id": levelId])
-        followedLevel = levelId
-        follow()
     }
 
-    // MARK: Fix Sheet (Tier 0 Quick Picks & Fare Zone Confirmation)
+    // MARK: Fix Sheet, Dialogs, Locate & Compass
 
     func openFixSheet() {
         let picks = (try? KnzJSON.decode(QuickPicksResult.self, session.call("position.quick_picks", "")))?.picks ?? []
         state.quickPicks = picks
+        state.noPositionDialogOpen = false
         state.fixSheetOpen = true
     }
 
     func closeFixSheet() {
         state.fixSheetOpen = false
+    }
+
+    func dismissNoPositionDialog() {
+        state.noPositionDialogOpen = false
+    }
+
+    func openZoneDialog() {
+        state.zoneDialogOpen = true
+    }
+
+    func dismissZoneDialog() {
+        state.zoneDialogOpen = false
+    }
+
+    /// Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly.
+    func clearPosition() {
+        _ = try? mirrored("position.reset", [:])
+        liveHere = nil
+        followedLevel = nil
+        var s = state
+        s.here = nil
+        s.zoneDialogOpen = false
+        let lang = s.lang
+        switch s.phase {
+        case .results(var res):
+            res.results = res.results.map { poi -> Poi in
+                var stripped = poi
+                stripped.walkS = nil
+                stripped.walkM = nil
+                return stripped
+            }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+            s.phase = .results(res)
+        case .search(let q, let items, let purpose):
+            let stripped = items.map { poi -> Poi in
+                var copy = poi
+                copy.walkS = nil
+                copy.walkM = nil
+                return copy
+            }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+            s.phase = .search(query: q, results: stripped, purpose: purpose)
+        default:
+            break
+        }
+        state = s
+        if let preview = state.phase.preview, preview.origin == .currentLocation {
+            replanPreview(preview)
+        }
+    }
+
+    /// Locate button (`Str.locate`):
+    /// - During navigation: resumes following the traveller.
+    /// - With a position fix: switches to the traveller's floor and flies the camera there.
+    /// - Without a position fix: opens the No-position action-choice dialog ("Pick where I am").
+    func locate() {
+        if state.phase.navigation != nil {
+            setFollowing(true)
+            return
+        }
+        guard let here = liveHere ?? state.here else {
+            state.noPositionDialogOpen = true
+            return
+        }
+        if let level = here.levelId {
+            mapCall("map.set_floor", ["level_id": level])
+        }
+        if here.xyz.count >= 2 {
+            mapCall("map.fly_to", ["east": here.xyz[0], "north": here.xyz[1], "span_m": 60.0])
+        }
+    }
+
+    /// Compass button (`Str.northUp`): calls `map.reset_north` and shows subtle feedback.
+    func resetNorth() {
+        mapCall("map.reset_north", [:])
+        state.cameraAzimuthRad = threeD ? Self.restAzimuth3D : 0.0
+        toast(Str.northUpShort)
+    }
+
+    /// Tracks incremental azimuth deltas from two-finger twist gestures.
+    func onGestureAzimuthDelta(_ dAzimuthRad: Double) {
+        guard dAzimuthRad.isFinite && dAzimuthRad != 0 else { return }
+        state.cameraAzimuthRad = Self.wrapAngleRad(state.cameraAzimuthRad + dAzimuthRad)
     }
 
     func applyQuickPick(_ pick: QuickPick) {
@@ -1379,10 +1557,14 @@ final class StationController: SensorCollectorDelegate {
         }
         pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
         state.fixSheetOpen = false
+        state.noPositionDialogOpen = false
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        if let preview = state.phase.preview, preview.needsOrigin {
+            replanPreview(preview)
+        }
         syncSensorsForNavigation()
-        toast(Str.teleportedToast)
+        toast(Str.positionUpdatedToast)
     }
 
     func confirmZone(paid: Bool) {
@@ -1390,8 +1572,10 @@ final class StationController: SensorCollectorDelegate {
         guard let raw = try? mirrored("position.confirm_zone", ["paid": paid, "timestamp_ms": ts]),
               let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
         state.fixSheetOpen = false
+        state.zoneDialogOpen = false
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        toast(Str.zoneConfirmedToast)
     }
 
     func startMapTeleportFromFixSheet() {
@@ -1698,15 +1882,20 @@ final class StationController: SensorCollectorDelegate {
         let stepChanged = nextProgress?.stepIndex != prevProgress?.stepIndex
         let navChanged = nextNav.map { navChangedSignificantly(prevNav, $0) } ?? false
         let arrivedNow = nextNav?.phase.isArrived == true && prevNav?.phase.isArrived != true
+        let relocatedNow = result.estimate?.relocated == true
+        let honestyChanged = nextHere?.zoneAmbiguous != prevHere?.zoneAmbiguous
+            || nextHere?.suggestedLevelId != prevHere?.suggestedLevelId
+            || nextHere?.floorLocked != prevHere?.floorLocked
 
         if arrivedNow {
             liveWalk?.playing = false
         }
 
-        if forcePublish || floorChanged || stepChanged || navChanged || arrivedNow {
+        if forcePublish || floorChanged || stepChanged || navChanged || arrivedNow || relocatedNow || honestyChanged {
             hudPublishAccumS = 0
             var s = state
             if let nextHere { s.here = nextHere }
+            if relocatedNow { s.relocatedSeq += 1 }
             if var navigation = s.phase.navigation {
                 if let w = liveWalk { navigation.walk = w }
                 if let nextProgress { navigation.progress = nextProgress }
@@ -1922,7 +2111,13 @@ final class StationController: SensorCollectorDelegate {
                 applyPositionResult(result, forcePublish: true)
                 syncSensorsForNavigation()
             } else {
-                state.here = estimate
+                var s = state
+                s.here = estimate
+                if estimate.relocated { s.relocatedSeq += 1 }
+                state = s
+                if let preview = state.phase.preview, preview.needsOrigin {
+                    replanPreview(preview)
+                }
             }
         }
         return result.estimate != nil
@@ -1958,6 +2153,12 @@ final class StationController: SensorCollectorDelegate {
         guard let map else { return nil }
         let result = try? map.call(method, KnzJSON.encode(payload))
         requestRender()
+        if let raw = result,
+           raw.contains("\"azimuth_rad\""),
+           let az = (try? KnzJSON.decode(MapViewState.self, raw))?.azimuthRad,
+           az.isFinite {
+            state.cameraAzimuthRad = Self.wrapAngleRad(az)
+        }
         return result
     }
 }
