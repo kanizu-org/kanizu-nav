@@ -262,7 +262,7 @@ JNIEXPORT void JNICALL FN(mapGesture)(JNIEnv *env, jclass cls, jlong handle, jfl
 }
 
 /*
- * `buffer` is a direct ByteBuffer laid out as one KnzFrameOut (88 bytes)
+ * `buffer` is a direct ByteBuffer laid out as one KnzFrameOut (96 bytes)
  * followed by `labels_max` KnzLabelAnchor records (20 bytes each), in native
  * (little-endian) byte order. Nothing is allocated on the way: the frame loop
  * stays allocation-free on both sides.

@@ -6,6 +6,7 @@ import { MenuDrawer } from './components/chrome/MenuDrawer.tsx';
 import { OnboardingModals } from './components/chrome/OnboardingModals.tsx';
 import { TopBar } from './components/chrome/TopBar.tsx';
 import { Sidebar } from './components/layout/Sidebar.tsx';
+import { CutawayPipOverlay } from './components/map/CutawayPipOverlay.tsx';
 import { FloorRail } from './components/map/FloorRail.tsx';
 import { MapCluster, MapControls } from './components/map/MapControls.tsx';
 import { MarkersLayer } from './components/map/MarkersLayer.tsx';
@@ -222,6 +223,7 @@ export function App() {
       <div className="sn-app" data-mode={mode} data-mappick={Boolean(mapPick)} data-layout={wide ? 'wide' : 'narrow'} style={{ '--sn-top-pad': `${topPad}px` } as CSSProperties}>
         <StationCanvas />
         <MarkersLayer />
+        <CutawayPipOverlay wide={wide} sidebarCollapsed={collapsed} />
         {wide ? (
           <>
             <Sidebar header={sheet.header} body={sheet.body} contentKey={contentKey} />

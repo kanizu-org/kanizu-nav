@@ -54,6 +54,8 @@ class CoreModelsTest {
         b.putInt(76, 0x05)
         b.putInt(80, 0x0f)
         b.putFloat(84, 0.75f)
+        b.putInt(88, MapFrame.PIP_ACTIVE or MapFrame.PIP_READY or MapFrame.PIP_ELEVATOR)
+        b.putInt(92, 2)
         for (i in 0 until 2) {
             val at = MapFrame.FRAME_BYTES + i * 20
             b.putShort(at, 20)
@@ -74,6 +76,10 @@ class CoreModelsTest {
         assertEquals(0x05, frame.floors3dMask)
         assertEquals(0x0f, frame.floorsPlanMask)
         assertEquals(0.75f, frame.loadI, 1e-6f)
+        assertTrue(frame.pipActive)
+        assertTrue(frame.pipReady)
+        assertTrue(frame.pipElevator)
+        assertEquals(2, frame.pipTransitionIndex)
         val p = frame.position!!
         assertEquals(255, p.floor)
         assertEquals(120.5f, p.xPt)

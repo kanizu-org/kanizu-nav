@@ -1236,3 +1236,72 @@ struct RouteAnchor: Decodable, Equatable {
         connector = try c.decodeIfPresent(String.self, forKey: .connector)
     }
 }
+
+/// One served or pass-through floor in a `map.set_pip` response (PR-F19).
+struct PipStop: Decodable, Equatable {
+    var levelId: String
+    var shortName: String
+    var floor: Int
+    var isStop: Bool
+
+    enum CodingKeys: String, CodingKey { case levelId, shortName, floor, isStop }
+
+    init(levelId: String = "", shortName: String = "", floor: Int = 0, isStop: Bool = true) {
+        self.levelId = levelId
+        self.shortName = shortName
+        self.floor = floor
+        self.isStop = isStop
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        levelId = try c.value(.levelId, or: "")
+        shortName = try c.value(.shortName, or: "")
+        floor = try c.value(.floor, or: 0)
+        isStop = try c.value(.isStop, or: true)
+    }
+}
+
+/// Result of `map.set_pip` (PR-F19).
+struct PipResponse: Decodable, Equatable {
+    var active: Bool
+    var ready: Bool
+    var kind: String?
+    var transitionIndex: Int?
+    var stops: [PipStop]
+    var boardDoorDeg: Double?
+    var exitDoorDeg: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case active, ready, kind, transitionIndex, stops, boardDoorDeg, exitDoorDeg
+    }
+
+    init(
+        active: Bool = false,
+        ready: Bool = false,
+        kind: String? = nil,
+        transitionIndex: Int? = nil,
+        stops: [PipStop] = [],
+        boardDoorDeg: Double? = nil,
+        exitDoorDeg: Double? = nil
+    ) {
+        self.active = active
+        self.ready = ready
+        self.kind = kind
+        self.transitionIndex = transitionIndex
+        self.stops = stops
+        self.boardDoorDeg = boardDoorDeg
+        self.exitDoorDeg = exitDoorDeg
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.value(.active, or: false)
+        ready = try c.value(.ready, or: false)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        transitionIndex = try c.decodeIfPresent(Int.self, forKey: .transitionIndex)
+        stops = try c.value(.stops, or: [])
+        boardDoorDeg = try c.decodeIfPresent(Double.self, forKey: .boardDoorDeg)
+        exitDoorDeg = try c.decodeIfPresent(Double.self, forKey: .exitDoorDeg)
+    }
+}

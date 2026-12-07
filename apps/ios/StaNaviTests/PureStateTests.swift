@@ -256,4 +256,43 @@ final class CoreModelsTests: XCTestCase {
         XCTAssertEqual(StaNaviIcon.assetName(iconId: nil, category: "locker"), "stanavi_locker")
         XCTAssertEqual(StaNaviIcon.assetName(iconId: "unknown_icon", category: nil), "stanavi_other")
     }
+
+    func testAbi5PipFrameFlagsAndPipResponseDecoding() throws {
+        let frame = MapFrame(
+            pacing: .slow,
+            activeFloor: 1,
+            viewMode: MapFrame.viewPlan2D,
+            surfaceStatus: .presented,
+            packageGeneration: 1,
+            position: nil,
+            labels: [],
+            pipFlags: MapFrame.pipFlagActive | MapFrame.pipFlagReady | MapFrame.pipFlagElevator,
+            pipTransitionIndex: 2
+        )
+        XCTAssertTrue(frame.pipActive)
+        XCTAssertTrue(frame.pipReady)
+        XCTAssertTrue(frame.pipElevator)
+        XCTAssertFalse(frame.pipCachedHit)
+        XCTAssertEqual(frame.pipTransitionIndex, 2)
+
+        let json = #"{"active":true,"ready":true,"kind":"elevator","transition_index":2,"stops":[{"level_id":"L1","short_name":"1F","floor":0,"is_stop":true},{"level_id":"L3","short_name":"3F","floor":2,"is_stop":true}],"board_door_deg":0.0,"exit_door_deg":180.0}"#
+        let response = try KnzJSON.decode(PipResponse.self, json)
+        XCTAssertTrue(response.active)
+        XCTAssertTrue(response.ready)
+        XCTAssertEqual(response.kind, "elevator")
+        XCTAssertEqual(response.transitionIndex, 2)
+        XCTAssertEqual(response.stops.count, 2)
+        XCTAssertEqual(
+            CutawayPipHelpers.resolveCabExitSide(
+                doorExit: nil,
+                boardDoorDeg: response.boardDoorDeg,
+                exitDoorDeg: response.exitDoorDeg
+            ),
+            "rear"
+        )
+        XCTAssertEqual(
+            CutawayPipHelpers.resolveCabExitSide(doorExit: "left", boardDoorDeg: 0, exitDoorDeg: 180),
+            "left"
+        )
+    }
 }

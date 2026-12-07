@@ -337,6 +337,18 @@ pub fn plan_transition(
     assets: &SceneAssets,
     is_floor_3d_ready: impl Fn(usize) -> bool,
 ) -> Option<TransitionPlan> {
+    plan_transition_inner(pkg, route, transition_index, views, assets, &is_floor_3d_ready)
+}
+
+#[inline(never)]
+fn plan_transition_inner(
+    pkg: &LoadedPackage,
+    route: &GuidedRoute,
+    transition_index: usize,
+    views: &ConnectorViews,
+    assets: &SceneAssets,
+    is_floor_3d_ready: &dyn Fn(usize) -> bool,
+) -> Option<TransitionPlan> {
     let tr = route.transitions.get(transition_index)?;
     let kind = ConnectorViewKind::from_core(tr.kind)?;
     let levels = pkg.levels();
@@ -731,6 +743,14 @@ pub fn plan_all_transitions(
     (0..route.transitions.len()).filter_map(|i| plan_transition(pkg, route, i, views, assets, &is_floor_3d_ready)).collect()
 }
 
+/// Returns the index of the active or approaching vertical transition at route
+/// distance `progress_m` within `lookahead_m`.
+pub fn active_transition_index(route: &GuidedRoute, progress_m: f64, lookahead_m: f64) -> Option<usize> {
+    let progress = if progress_m.is_finite() { progress_m.max(0.0) } else { 0.0 };
+    let lookahead = if lookahead_m.is_finite() { lookahead_m.max(0.0) } else { f64::INFINITY };
+    route.transitions.iter().position(|tr| tr.end_m >= progress - 1.0 && tr.start_m <= progress + lookahead)
+}
+
 /// Selects and plans the active or approaching vertical transition at route
 /// distance `progress_m` within `lookahead_m`.
 pub fn active_transition_plan(
@@ -742,8 +762,6 @@ pub fn active_transition_plan(
     assets: &SceneAssets,
     is_floor_3d_ready: impl Fn(usize) -> bool,
 ) -> Option<TransitionPlan> {
-    let progress = if progress_m.is_finite() { progress_m.max(0.0) } else { 0.0 };
-    let lookahead = if lookahead_m.is_finite() { lookahead_m.max(0.0) } else { f64::INFINITY };
-    let idx = route.transitions.iter().position(|tr| tr.end_m >= progress - 1.0 && tr.start_m <= progress + lookahead)?;
-    plan_transition(pkg, route, idx, views, assets, is_floor_3d_ready)
+    let idx = active_transition_index(route, progress_m, lookahead_m)?;
+    plan_transition_inner(pkg, route, idx, views, assets, &is_floor_3d_ready)
 }

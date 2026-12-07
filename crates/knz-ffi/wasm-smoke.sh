@@ -53,7 +53,7 @@ const codeOf = (run) => {
 const connectorsOn = (route) => route.guidance.steps.map((step) => step.asset_id).filter(Boolean);
 const request = (profile) => ({ from: { node_id: 100 }, to: { node_id: 201 }, profile, now_unix_ms: NOW_MS });
 
-assert.equal(knzAbiVersion(), 4);
+assert.equal(knzAbiVersion(), 5);
 
 // info
 const info = JSON.parse(pkg.infoJson());
@@ -209,7 +209,7 @@ const codeOf = (run) => {
 
 (async () => {
   const { FrameReader, FRAME_BYTES, LABEL_BYTES, SURFACE, LOAD_STAGE, LABEL_FLOOR_TAG, LABEL_MARKER, MARKER, ABI_VERSION } = await import(pathToFileURL(webGlue));
-  assert.equal(knzAbiVersion(), 4);
+  assert.equal(knzAbiVersion(), 5);
   assert.equal(ABI_VERSION, knzAbiVersion(), "the glue reads the records of the module's ABI");
   const archive = fs.readFileSync(archivePath);
   const memory = knzMemory();

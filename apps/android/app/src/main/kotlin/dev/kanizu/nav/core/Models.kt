@@ -472,6 +472,27 @@ data class MapView(
 )
 
 @Serializable
+data class PipStop(
+    @SerialName("level_id") val levelId: String = "",
+    @SerialName("short_name") val shortName: String = "",
+    val ordinal: Int = 0,
+    @SerialName("is_stop") val isStop: Boolean = true,
+    @SerialName("door_bearing_deg") val doorBearingDeg: Float? = null,
+)
+
+@Serializable
+data class PipResponse(
+    val active: Boolean = false,
+    val ready: Boolean = false,
+    val kind: String? = null,
+    @SerialName("from_level") val fromLevel: String? = null,
+    @SerialName("to_level") val toLevel: String? = null,
+    val stops: List<PipStop> = emptyList(),
+    @SerialName("board_door_deg") val boardDoorDeg: Float? = null,
+    @SerialName("exit_door_deg") val exitDoorDeg: Float? = null,
+)
+
+@Serializable
 data class LabelInfo(
     @SerialName("label_id") val labelId: Int,
     val kind: String = "poi",

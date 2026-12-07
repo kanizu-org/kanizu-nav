@@ -39,7 +39,7 @@ class KnzJniSmokeTest {
 
     @Test
     fun opens_the_fixture_plans_routes_and_renders_without_a_surface() {
-        assertEquals(4, KnzPackage.abiVersion)
+        assertEquals(5, KnzPackage.abiVersion)
         KnzPackage.open(fixture()).use { pkg ->
             val info = KnzJson.decodeFromString<PackageInfo>(pkg.describe("info"))
             assertEquals(4, info.floors.size)

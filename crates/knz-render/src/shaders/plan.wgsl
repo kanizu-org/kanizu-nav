@@ -28,6 +28,10 @@ struct Globals {
     halo: vec4<f32>,
     // rgb = accuracy halo tint, w = its opacity.
     halo_tint: vec4<f32>,
+    // xyz = camera-side cutback normal [nx, 0, nz], w = cut_y_min for `fs_lit_pip`.
+    pip_cut_plane: vec4<f32>,
+    // xyz = cutback plane origin in world space, w = section-cut edge highlight width.
+    pip_cut_origin: vec4<f32>,
 };
 
 struct Draw {

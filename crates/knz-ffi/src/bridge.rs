@@ -11,6 +11,7 @@
 
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
+use knz_core::guidance::GuidedRoute;
 use knz_core::package::levels::LevelIdx;
 use knz_core::routing::{Fence, Route};
 pub use knz_nav::NavView;
@@ -48,6 +49,8 @@ pub struct MapBridgeState {
     pub fence: Fence,
     /// The route under guidance.
     pub route: Option<Arc<Route>>,
+    /// Active guided route metadata (transitions, anchors, steps) shared lock-free with maps (`PR-F19`).
+    pub guided: Option<Arc<GuidedRoute>>,
     /// Metres walked along `route`.
     pub route_progress_m: f32,
     pub estimate: Option<BridgeEstimate>,
@@ -68,6 +71,7 @@ impl MapBridge {
             revision: 0,
             fence,
             route: None,
+            guided: None,
             route_progress_m: 0.0,
             estimate: None,
             nav: None,
@@ -94,7 +98,13 @@ impl MapBridge {
             (None, None) => true,
             _ => false,
         };
+        let same_guided = match (&state.guided, &next.guided) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         let unchanged = same_route
+            && same_guided
             && state.fence == next.fence
             && state.route_progress_m == next.route_progress_m
             && state.estimate == next.estimate

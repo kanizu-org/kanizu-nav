@@ -17,14 +17,20 @@
 //   // or, for a bundler: webgpu: () => import("./pkg-webgpu/knz_ffi.js").then(initialised)
 //   const opened = await openMapWithFallback({ modules, blob: file, makeCanvas, create });
 
-/** `KnzFrameOut`: 88 bytes, little-endian. Offsets as in `include/knz_ffi.h`. */
-export const FRAME_BYTES = 88;
+/** `KnzFrameOut`: 96 bytes, little-endian. Offsets as in `include/knz_ffi.h`. */
+export const FRAME_BYTES = 96;
 /** `KnzLabelAnchor`: 20 bytes, little-endian. */
 export const LABEL_BYTES = 20;
 
 export const SURFACE = { PRESENTED: 0, SKIPPED: 1, LOST: 2 };
 export const PACING = { IDLE: 0, SLOW: 1, FULL: 2 };
 export const LOAD_STAGE = { STAGE_0_ACTIVE_2D: 0, STAGE_1_PLANS: 1, STAGE_2_MESHES: 2, COMPLETE: 3 };
+/** `KnzFrameOut.pip_flags` (ABI 5). */
+export const PIP_ACTIVE = 1 << 0;
+export const PIP_READY = 1 << 1;
+export const PIP_ELEVATOR = 1 << 2;
+export const PIP_CACHED_HIT = 1 << 3;
+export const PIP_NONE = 0xffffffff;
 export const LABEL_SELECTED = 1 << 0;
 export const LABEL_FLOOR_TAG = 1 << 1;
 /** A host marker (`map.set_markers`): `id` is the marker's id, `tier` its class (`MARKER`). ABI 3+. */
@@ -55,7 +61,7 @@ export const SIDE = { RIGHT: 0, LEFT: 1, TOP: 2, BOTTOM: 3 };
 /** `KNZ_MARKER_*`: the class a marker record carries in its `tier` byte. */
 export const MARKER = { DESIGNATED_POINT: 0, TRANSITION_NEXT: 1, TRANSITION_BACK: 2, RESULT_PIN: 3, SAVED_SPOT: 4 };
 /** The ABI these offsets and flags are for; compare with the module's `knz_abi_version()`. */
-export const ABI_VERSION = 4;
+export const ABI_VERSION = 5;
 
 /** The backends, in the order they are tried. */
 export const BACKENDS = ["webgpu", "webgl2"];
@@ -329,6 +335,8 @@ export class FrameReader {
       floors3dMask: f.getUint32(76, true),
       floorsPlanMask: f.getUint32(80, true),
       loadI: f.getFloat32(84, true),
+      pipFlags: f.getUint32(88, true),
+      pipTransitionIndex: f.getUint32(92, true),
     };
   }
 

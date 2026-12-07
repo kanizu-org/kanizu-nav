@@ -270,6 +270,21 @@ fun StaNaviApp(vm: StationViewModel) {
             }
 
             if (pickOnMap == null) {
+                val activeTransition = nav?.nav?.transition
+                val pipBottomPadDp = ((sheet.height / density).coerceAtLeast(0f) + 12f).dp
+                CutawayPipOverlay(
+                    transition = activeTransition,
+                    pipReady = frame?.pipReady == true,
+                    lang = lang,
+                    onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
+                    onSetPip = { payload -> vm.mapHost.setPip(payload) },
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = SnSpace.s3, bottom = pipBottomPadDp),
+                )
+            }
+
+            if (pickOnMap == null) {
                 val activeLevelId = info?.floors?.getOrNull(frame?.activeFloor ?: 0)?.canonicalLevelId ?: state.here?.levelId
                 StationSheet(SheetKind.of(phase), sheet, lang) {
                     when (phase) {

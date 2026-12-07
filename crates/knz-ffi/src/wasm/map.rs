@@ -19,14 +19,14 @@
 //! // Each frame: the records are in wasm memory, in their C layout.
 //! const shown = map.renderFrame(dtSeconds);
 //! const memory = knzMemory();
-//! const frame = new DataView(memory.buffer, map.framePtr(), 88);
+//! const frame = new DataView(memory.buffer, map.framePtr(), 96);
 //! const labels = new DataView(memory.buffer, map.labelsPtr(), shown * 20);
 //! // Re-create both views whenever `memory.buffer` is a new object: memory grew.
 //! // Both are invalid after `map.free()`: the memory behind them is reused.
 //! ```
 //!
 //! The frame loop and the JSON calls are those of the C ABI: `renderFrame`
-//! writes a `KnzFrameOut` (88 bytes) and up to `labelCapacity()`
+//! writes a `KnzFrameOut` (96 bytes) and up to `labelCapacity()`
 //! `KnzLabelAnchor` records (20 bytes each, most important first), and
 //! `call` takes the `map.*` methods of [`Map::call`].
 //!

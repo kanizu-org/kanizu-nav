@@ -24,7 +24,13 @@ data class MapFrame(
     val floors3dMask: Int = 0,
     val floorsPlanMask: Int = 0,
     val loadI: Float = 1f,
+    val pipFlags: Int = 0,
+    val pipTransitionIndex: Int = PIP_NONE,
 ) {
+    val pipActive: Boolean get() = pipFlags and PIP_ACTIVE != 0
+    val pipReady: Boolean get() = pipFlags and PIP_READY != 0
+    val pipElevator: Boolean get() = pipFlags and PIP_ELEVATOR != 0
+    val pipCachedHit: Boolean get() = pipFlags and PIP_CACHED_HIT != 0
     /** A marker set with `map.set_markers` or `map.set_result_set`, on show this frame: [id] is the shell's own (or catalog `labelId` for result pins), [markerClass] a `MARKER_*`. */
     data class MarkerAnchor(
         val id: Int,
@@ -64,8 +70,14 @@ data class MapFrame(
     }
 
     companion object {
-        const val FRAME_BYTES = 88
+        const val FRAME_BYTES = 96
         const val LABEL_BYTES = 20
+
+        const val PIP_ACTIVE = 0x01
+        const val PIP_READY = 0x02
+        const val PIP_ELEVATOR = 0x04
+        const val PIP_CACHED_HIT = 0x08
+        const val PIP_NONE = -1
 
         const val PACING_IDLE = 0
         const val PACING_SLOW = 1
@@ -183,6 +195,8 @@ data class MapFrame(
                 floors3dMask = b.getInt(76),
                 floorsPlanMask = b.getInt(80),
                 loadI = b.getFloat(84),
+                pipFlags = b.getInt(88),
+                pipTransitionIndex = b.getInt(92),
             )
         }
     }

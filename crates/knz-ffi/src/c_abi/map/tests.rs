@@ -194,7 +194,7 @@ fn struct_layouts_are_the_ones_the_header_declares() {
     assert_eq!(size_of::<KnzPositionAnchor>(), 40);
     assert_eq!((offset_of!(KnzPositionAnchor, flags), offset_of!(KnzPositionAnchor, x_pt), offset_of!(KnzPositionAnchor, seq)), (4, 8, 32));
 
-    assert_eq!(size_of::<KnzFrameOut>(), 88);
+    assert_eq!(size_of::<KnzFrameOut>(), 96);
     assert_eq!((offset_of!(KnzFrameOut, pacing), offset_of!(KnzFrameOut, surface_status), offset_of!(KnzFrameOut, visible_labels)), (4, 7, 8));
     assert_eq!((offset_of!(KnzFrameOut, labels_total), offset_of!(KnzFrameOut, package_generation), offset_of!(KnzFrameOut, position)), (12, 16, 32));
     assert_eq!(
@@ -206,8 +206,10 @@ fn struct_layouts_are_the_ones_the_header_declares() {
             offset_of!(KnzFrameOut, floors_3d_mask),
             offset_of!(KnzFrameOut, floors_plan_mask),
             offset_of!(KnzFrameOut, load_i),
+            offset_of!(KnzFrameOut, pip_flags),
+            offset_of!(KnzFrameOut, pip_transition_index),
         ),
-        (72, 73, 74, 75, 76, 80, 84)
+        (72, 73, 74, 75, 76, 80, 84, 88, 92)
     );
     // Every struct leads with its size.
     assert_eq!((offset_of!(KnzFrameOut, struct_size), offset_of!(KnzPositionAnchor, struct_size)), (0, 0));
@@ -1710,11 +1712,11 @@ fn a_route_preview_beside_the_floor_rail_draws_the_names_that_clear_it() {
 }
 
 #[test]
-fn abi_4_preserves_markers_and_adds_progressive_load_fields() {
-    assert_eq!(crate::ABI_VERSION, 4);
-    assert_eq!(super::super::knz_abi_version(), 4);
+fn abi_5_preserves_markers_progressive_load_and_adds_pip_fields() {
+    assert_eq!(crate::ABI_VERSION, 5);
+    assert_eq!(super::super::knz_abi_version(), 5);
     assert_eq!(size_of::<KnzLabelAnchor>(), 20);
-    assert_eq!(size_of::<KnzFrameOut>(), 88);
+    assert_eq!(size_of::<KnzFrameOut>(), 96);
     let header = include_str!("../../../include/knz_ffi.h");
     assert!(header.contains("#define KNZ_LABEL_MARKER 0x04") && KNZ_LABEL_MARKER == 0x04);
     for (name, value) in [
@@ -2120,8 +2122,8 @@ fn the_maneuver_arrowhead_rides_ahead_and_the_trips_landmarks_are_pinned() {
 }
 
 #[test]
-fn pr_f16_route_stack_gesture_end_and_mid_tilt_pick_preserve_abi_4() {
-    assert_eq!(super::super::knz_abi_version(), 4);
+fn pr_f16_route_stack_gesture_end_and_mid_tilt_pick_work_on_abi_5() {
+    assert_eq!(super::super::knz_abi_version(), 5);
     assert_eq!(size_of::<KnzLabelAnchor>(), 20);
     let host = Host::open();
     // Additive RouteStack mode via map.set_cutaway_mode (falls back to SingleFloor explode_max=1 without route).
@@ -2164,4 +2166,55 @@ fn pr_f16_route_stack_gesture_end_and_mid_tilt_pick_preserve_abi_4() {
         let dy = enu[1].as_f64().unwrap() as f32;
         assert!(dx.hypot(dy) < 0.25, "tau={tau}: pick enu ({dx}, {dy}) drifted from (0, 0)");
     }
+}
+
+#[test]
+fn pr_f19_set_pip_and_abi_5_frame_out_fields() {
+    let host = Host::open();
+    host.set_viewport(&viewport(390, 844, 1.0));
+    let planned = host.session(
+        "route.plan",
+        json!({
+            "from": { "node_id": nodes::ENTRANCE },
+            "to": { "node_id": nodes::PLATFORM_3F },
+            "profile": "step_free",
+            "now_unix_ms": NOW_MS
+        }),
+    );
+    assert_eq!(planned["outcome"], "route", "{planned}");
+
+    // Disabled initially -> frame reports inactive PiP and KNZ_PIP_NONE.
+    let (f0, _) = host.frame(0.0);
+    assert_eq!(f0.pip_flags, 0);
+    assert_eq!(f0.pip_transition_index, KNZ_PIP_NONE);
+
+    // Enable PiP on transition 0 (elevator on step_free route) -> returns metadata + stops + sets KNZ_PIP_ACTIVE | KNZ_PIP_ELEVATOR.
+    let res = host.ok(
+        "map.set_pip",
+        json!({
+            "enabled": true,
+            "rect_pt": [12.0, 500.0, 160.0, 612.0],
+            "corner_radius_pt": 14.0,
+            "expanded": false,
+            "transition_index": 0
+        }),
+    );
+    assert_eq!(res["active"], true);
+    assert_eq!(res["kind"], "elevator");
+    assert!(res["from_level"].is_string());
+    assert!(res["to_level"].is_string());
+    assert!(res["stops"].as_array().is_some_and(|s| s.len() >= 2));
+
+    let (f1, _) = host.frame(0.0);
+    assert_ne!(f1.pip_flags & KNZ_PIP_ACTIVE, 0);
+    assert_ne!(f1.pip_flags & KNZ_PIP_ELEVATOR, 0);
+    assert_eq!(f1.pip_transition_index, 0);
+
+    // Disable with minimal payload `{ "enabled": false }`.
+    let off = host.ok("map.set_pip", json!({ "enabled": false }));
+    assert_eq!(off["active"], false);
+    assert!(off["kind"].is_null());
+    let (f2, _) = host.frame(0.0);
+    assert_eq!(f2.pip_flags, 0);
+    assert_eq!(f2.pip_transition_index, KNZ_PIP_NONE);
 }

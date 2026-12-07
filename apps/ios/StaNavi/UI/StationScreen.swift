@@ -138,6 +138,26 @@ struct StationScreen: View {
                         .accessibilityIdentifier("map.diagnostics")
                 }
                 Spacer(minLength: 0)
+                if pickOnMap == nil {
+                    HStack {
+                        CutawayPipOverlay(
+                            transition: navigation?.nav?.transition,
+                            pipReady: store.mapHost.frames.pipReady,
+                            lang: lang,
+                            onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) },
+                            onSetPip: { frame, radius, expanded, trIndex in
+                                store.mapHost.setPip(
+                                    windowRect: frame,
+                                    cornerRadiusPt: radius,
+                                    expanded: expanded,
+                                    transitionIndex: trIndex
+                                )
+                            }
+                        )
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.bottom, max(store.mapHost.frames.bottomInsetPt, 0) + SnSpace.s2)
+                }
             }
             .padding(.horizontal, SnSpace.s3)
             .padding(.top, SnSpace.s2)

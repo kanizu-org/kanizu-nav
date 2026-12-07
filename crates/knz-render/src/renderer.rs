@@ -6,10 +6,11 @@ use std::ops::Range;
 
 use knz_scene::math::Mat4;
 use knz_scene::mesh::{index_bytes, MeshChunk, Vertex, VERTEX_OFFSETS, VERTEX_STRIDE};
+use knz_scene::pip::{PipCacheKey, PIP_MIN_REDRAW_INTERVAL_S};
 use knz_scene::plan::{FloorPlan, PlanSegment, PlanVertex, INK_SLOTS, PLAN_SEGMENT_STRIDE, PLAN_VERTEX_STRIDE};
 use knz_scene::props::{PropCatalog, PropInstances, INSTANCE_STRIDE};
 use knz_scene::route::{screen_clamped_width_m, RibbonVertex, RIBBON_CHEVRON_RATIO, RIBBON_VERTEX_STRIDE};
-use knz_scene::scene::{DrawItem, FrameSnapshot, NO_HIGHLIGHT, NO_SLAB, SLAB_THICKNESS_M};
+use knz_scene::scene::{DrawItem, FrameSnapshot, RouteFrame, NO_HIGHLIGHT, NO_SLAB, SLAB_THICKNESS_M};
 use knz_scene::SceneAssets;
 
 use crate::gpu::{Gpu, RenderError};
@@ -17,15 +18,17 @@ use crate::gpu::{Gpu, RenderError};
 pub const MESH_WGSL: &str = include_str!("shaders/mesh.wgsl");
 pub const OVERLAY_WGSL: &str = include_str!("shaders/overlay.wgsl");
 pub const PLAN_WGSL: &str = include_str!("shaders/plan.wgsl");
+pub const PIP_WGSL: &str = include_str!("shaders/pip.wgsl");
 
 /// Every shader module, as `(name, source)`.
-pub const SHADERS: [(&str, &str); 3] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl", OVERLAY_WGSL), ("plan.wgsl", PLAN_WGSL)];
+pub const SHADERS: [(&str, &str); 4] = [("mesh.wgsl", MESH_WGSL), ("overlay.wgsl", OVERLAY_WGSL), ("plan.wgsl", PLAN_WGSL), ("pip.wgsl", PIP_WGSL)];
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Uniform block sizes, in bytes (multiples of 16).
-const GLOBALS_BYTES: u64 = 320;
+const GLOBALS_BYTES: u64 = 352;
 const DRAW_BYTES: u64 = 144;
+const PIP_QUAD_BYTES: u64 = 64;
 /// Length of the maneuver arrowhead along the ribbon, in ribbon widths.
 const ARROWHEAD_WIDTHS: f32 = 3.2;
 /// One per-draw slot: `DRAW_BYTES` rounded up to the 256-byte offset alignment
@@ -113,11 +116,15 @@ impl UploadStats {
 /// What one frame cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameStats {
-    /// Draw calls of the frame (massing, props, ribbon).
+    /// Draw calls of the frame (massing, props, ribbon, PiP).
     pub draw_calls: u32,
-    /// Triangles submitted to the main pass, instances included.
+    /// Triangles submitted to the frame, instances included.
     pub triangles: u64,
     pub instances: u32,
+    /// True when the offscreen PiP Pass 1 ran this frame.
+    pub pip_rendered: bool,
+    /// True when the PiP was active & ready and reused the cached resolve texture without re-rendering Pass 1.
+    pub pip_cached_hit: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -168,8 +175,10 @@ impl SampleBuffers {
         let view = |t: wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         // Both attachments are strictly cleared on load and discarded on store, so
         // `TRANSIENT` keeps them memoryless/lazily-allocated on mobile TBDR GPUs
-        // (and is stripped cleanly by wgpu's WebGPU backend).
-        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT;
+        // while falling back cleanly without `TRANSIENT` on GLES/WebGL2 and CPU adapters.
+        let use_transient = !matches!(gpu.info.backend, wgpu::Backend::Gl) && gpu.info.device_type != wgpu::DeviceType::Cpu;
+        let attachment =
+            if use_transient { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT } else { wgpu::TextureUsages::RENDER_ATTACHMENT };
         let msaa_view = (sample_count > 1).then(|| view(texture(gpu, "knz msaa", size, format, sample_count, attachment)));
         let depth_view = view(texture(gpu, "knz depth", size, DEPTH_FORMAT, sample_count, attachment));
         Self { width: size.0, height: size.1, format, sample_count, msaa_view, depth_view }
@@ -209,6 +218,7 @@ struct Pipelines {
     plan_segment_blend: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
     opaque_clipped: wgpu::RenderPipeline,
+    opaque_pip: wgpu::RenderPipeline,
     props: wgpu::RenderPipeline,
     ghost_prepass: wgpu::RenderPipeline,
     ghost_color: wgpu::RenderPipeline,
@@ -217,6 +227,51 @@ struct Pipelines {
     route_xray: wgpu::RenderPipeline,
     route_visible: wgpu::RenderPipeline,
     halo: wgpu::RenderPipeline,
+    pip_quad: wgpu::RenderPipeline,
+}
+
+/// Offscreen render target + transient MSAA/depth attachments for Pass 1 cutaway PiP.
+struct PipTarget {
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+    _color: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    samples: SampleBuffers,
+    quad_bind: wgpu::BindGroup,
+}
+
+impl PipTarget {
+    #[inline(never)]
+    fn new(
+        gpu: &Gpu,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        quad_layout: &wgpu::BindGroupLayout,
+        quad_buf: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+    ) -> Self {
+        let samples = SampleBuffers::new(gpu, size.0, size.1, format, sample_count);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let color = texture(gpu, "knz pip resolve", (samples.width, samples.height), format, 1, usage);
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let quad_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("knz pip quad"),
+            layout: quad_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: whole(quad_buf, PIP_QUAD_BYTES) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&color_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        });
+        Self { width: samples.width, height: samples.height, format, sample_count: samples.sample_count, _color: color, color_view, samples, quad_bind }
+    }
+
+    fn fits(&self, width: u32, height: u32, format: wgpu::TextureFormat, sample_count: u32) -> bool {
+        (self.width, self.height, self.format, self.sample_count) == (width.max(1), height.max(1), format, sample_count.max(1))
+    }
 }
 
 /// `Draw.params.y` of a massing draw: its recession, `+ 2` for railway context.
@@ -449,14 +504,24 @@ pub struct Renderer {
     format: wgpu::TextureFormat,
     pipelines: Pipelines,
     draw_layout: wgpu::BindGroupLayout,
+    /// Stride in bytes between slot 0 (main pass) and slot 1 (PiP pass) in `self.globals`.
+    globals_stride: u64,
     globals: wgpu::Buffer,
-    globals_bind: wgpu::BindGroup,
+    globals_bind_main: wgpu::BindGroup,
+    globals_bind_pip: wgpu::BindGroup,
     inks: wgpu::Buffer,
     inks_bind: wgpu::BindGroup,
     last_inks: Option<[[f32; 4]; INK_SLOTS]>,
     draws: wgpu::Buffer,
     draws_bind: wgpu::BindGroup,
     draw_capacity: u64,
+    pip_quad_layout: wgpu::BindGroupLayout,
+    pip_quad_buf: wgpu::Buffer,
+    pip_sampler: wgpu::Sampler,
+    pip_target: Option<PipTarget>,
+    last_pip_key: Option<PipCacheKey>,
+    last_pip_render_time_s: f64,
+    pip_has_rendered: bool,
     vertex_pages: Vec<Option<wgpu::Buffer>>,
     index_pages: Vec<Option<wgpu::Buffer>>,
     meshes: Vec<Option<MeshSlot>>,
@@ -467,8 +532,11 @@ pub struct Renderer {
     /// Parallel to `SceneAssets::plans.floors`.
     plans: Vec<Option<PlanBuffers>>,
     plan_shell: Option<PlanBuffers>,
-    route: Option<RouteBuffers>,
-    /// The frame being drawn has an accuracy halo.
+    /// Main-pass route ribbon GPU buffers (never overwritten by Pass 1 PiP).
+    route_main: Option<RouteBuffers>,
+    /// Dedicated PiP-pass 3D cutaway route ribbon GPU buffers.
+    route_pip: Option<RouteBuffers>,
+    /// The main frame being drawn has an accuracy halo.
     halo: bool,
     upload: UploadStats,
     scratch: Vec<u8>,
@@ -721,6 +789,10 @@ impl Renderer {
     pub fn new(gpu: &Gpu, format: wgpu::TextureFormat, options: RendererOptions) -> Self {
         let device = &gpu.device;
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+        let align = u64::from(gpu.limits.min_uniform_buffer_offset_alignment).max(256);
+        let globals_stride = GLOBALS_BYTES.next_multiple_of(align);
+        // 2-slot aligned Globals uniform buffer: slot 0 = main pass, slot 1 = PiP pass
+        // (separate static bind groups avoid wgpu-core's per-call dynamic-offset Vec alloc).
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("knz globals"),
             entries: &[uniform_entry(0, both, false, GLOBALS_BYTES)],
@@ -731,6 +803,28 @@ impl Renderer {
             label: Some("knz plan inks"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX, false, INKS_BYTES)],
         });
+        let pip_quad_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("knz pip quad"),
+            entries: &[
+                uniform_entry(0, both, false, PIP_QUAD_BYTES),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
 
         let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: groups, immediate_size: 0 })
@@ -738,11 +832,13 @@ impl Renderer {
         let mesh_layout = layout("knz mesh", &[Some(&globals_layout), Some(&draw_layout)]);
         let overlay_layout = layout("knz overlay", &[Some(&globals_layout)]);
         let plan_layout = layout("knz plan", &[Some(&globals_layout), Some(&draw_layout), Some(&inks_layout)]);
+        let pip_quad_pipe_layout = layout("knz pip quad", &[Some(&pip_quad_layout)]);
 
         let module = |label, source: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
         };
-        let (mesh, overlay, plan) = (module("mesh.wgsl", MESH_WGSL), module("overlay.wgsl", OVERLAY_WGSL), module("plan.wgsl", PLAN_WGSL));
+        let (mesh, overlay, plan, pip_mod) =
+            (module("mesh.wgsl", MESH_WGSL), module("overlay.wgsl", OVERLAY_WGSL), module("plan.wgsl", PLAN_WGSL), module("pip.wgsl", PIP_WGSL));
 
         use wgpu::CompareFunction::{Always, Equal, Greater, Less, LessEqual};
         let samples = options.sample_count.max(1);
@@ -784,6 +880,8 @@ impl Renderer {
             opaque: lit("knz opaque", "vs_mesh", ("fs_lit", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
             // 1b. Upward-leaving cutaway connectors clipped at head height (`+1.8 m`) via `fs_lit_clip`.
             opaque_clipped: lit("knz opaque clipped", "vs_mesh", ("fs_lit_clip", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
+            // 1c. Pre-warmed PiP cutaway massing (`fs_lit_pip` camera-side upper-slab cutback).
+            opaque_pip: lit("knz opaque pip", "vs_mesh", ("fs_lit_pip", None, all), &mesh_buffers, (Less, true, 0, 0.0)),
             // 4. Instanced props: one draw per catalog id.
             props: lit("knz props", "vs_prop", ("fs_lit", None, all), &prop_buffers, (Less, true, 0, 0.0)),
             // 2. Ghost: depth prepass, then equal-depth blend, so a ghosted
@@ -799,6 +897,21 @@ impl Renderer {
             route_visible: over("knz route", "vs_route", ("fs_route_visible", None, all), &[ROUTE_LAYOUT], (LessEqual, true, -2, -1.0)),
             // 3b. The traveller's accuracy halo: a soft disc on the floor, under the ribbon, from no vertex buffer.
             halo: over("knz halo", "vs_halo", ("fs_halo", alpha, all), &[], (LessEqual, false, -2, -1.0)),
+            // 5. Pre-warmed Pass 2 SDF rounded-rect PiP composite quad.
+            pip_quad: pipeline(
+                device,
+                &PipelineSpec {
+                    label: "knz pip quad",
+                    layout: &pip_quad_pipe_layout,
+                    module: &pip_mod,
+                    vertex: "vs_pip_quad",
+                    fragment: ("fs_pip_quad", alpha, all),
+                    buffers: &[],
+                    depth: (Always, false, 0, 0.0),
+                    samples,
+                    format,
+                },
+            ),
         };
 
         let uniform = |label, size| {
@@ -809,17 +922,36 @@ impl Renderer {
                 mapped_at_creation: false,
             })
         };
-        let globals = uniform("knz globals", GLOBALS_BYTES);
-        let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("knz globals"),
+        let globals = uniform("knz globals", globals_stride * 2);
+        let globals_bind_main = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("knz globals main"),
             layout: &globals_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: whole(&globals, GLOBALS_BYTES) }],
+        });
+        let globals_bind_pip = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("knz globals pip"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &globals, offset: globals_stride, size: NonZeroU64::new(GLOBALS_BYTES) }),
+            }],
         });
         let inks = uniform("knz plan inks", INKS_BYTES);
         let inks_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("knz plan inks"),
             layout: &inks_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: whole(&inks, INKS_BYTES) }],
+        });
+        let pip_quad_buf = uniform("knz pip quad", PIP_QUAD_BYTES);
+        let pip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("knz pip sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
         });
         let draw_capacity = 256;
         let (draws, draws_bind) = Self::draw_buffer(device, &draw_layout, draw_capacity);
@@ -829,14 +961,23 @@ impl Renderer {
             format,
             pipelines,
             draw_layout,
+            globals_stride,
             globals,
-            globals_bind,
+            globals_bind_main,
+            globals_bind_pip,
             inks,
             inks_bind,
             last_inks: None,
             draws,
             draws_bind,
             draw_capacity,
+            pip_quad_layout,
+            pip_quad_buf,
+            pip_sampler,
+            pip_target: None,
+            last_pip_key: None,
+            last_pip_render_time_s: -1.0,
+            pip_has_rendered: false,
             vertex_pages: Vec::new(),
             index_pages: Vec::new(),
             meshes: Vec::new(),
@@ -844,7 +985,8 @@ impl Renderer {
             prop_instances: Vec::new(),
             plans: Vec::new(),
             plan_shell: None,
-            route: None,
+            route_main: None,
+            route_pip: None,
             halo: false,
             upload: UploadStats::default(),
             scratch: Vec::with_capacity(64 * DRAW_SLOT as usize),
@@ -926,7 +1068,10 @@ impl Renderer {
             (self.plans, self.plan_shell) = (plans, plan_shell);
         }
         self.upload = stats;
-        self.route = None;
+        self.route_main = None;
+        self.route_pip = None;
+        self.last_pip_key = None;
+        self.pip_has_rendered = false;
         stats
     }
 
@@ -1026,6 +1171,7 @@ impl Renderer {
         self.upload.vertex_bytes += batch.vertex_bytes;
         self.upload.index_bytes += batch.index_bytes;
         self.upload.buffers += buf_added;
+        self.last_pip_key = None;
         InstalledPages {
             vertex_pages: v_start..self.vertex_pages.len(),
             index_pages: i_start..self.index_pages.len(),
@@ -1060,6 +1206,7 @@ impl Renderer {
         self.upload.vertex_bytes = self.upload.vertex_bytes.saturating_sub(installed.vertex_bytes);
         self.upload.index_bytes = self.upload.index_bytes.saturating_sub(installed.index_bytes);
         self.upload.buffers = self.upload.buffers.saturating_sub(freed_bufs);
+        self.last_pip_key = None;
     }
 
     /// Installs Stage 2 instanced props independently of floor mesh uploads.
@@ -1086,15 +1233,31 @@ impl Renderer {
         self.upload.buffers += buf_added;
     }
 
-    fn write_globals(&mut self, gpu: &Gpu, frame: &FrameSnapshot) {
-        let light = &frame.light;
+    #[allow(clippy::too_many_arguments)]
+    fn encode_globals(
+        out: &mut Vec<u8>,
+        format: wgpu::TextureFormat,
+        camera: &knz_scene::CameraSnapshot,
+        light: &knz_scene::theme::LightRig,
+        clear_color: [f32; 4],
+        dark_remap: f32,
+        explode: f32,
+        time_s: f32,
+        plan_ink: f32,
+        clip_y: f32,
+        highlight: Option<knz_scene::scene::Highlight>,
+        route_frame: Option<&RouteFrame>,
+        halo_frame: Option<knz_scene::HaloFrame>,
+        cut_plane: [f32; 4],
+        cut_origin: [f32; 4],
+    ) -> bool {
         let sun = light.sun_direction();
-        let eye = frame.camera.eye;
+        let eye = camera.eye;
         let v3 = |v: [f32; 3], w: f32| [v[0], v[1], v[2], w];
-        let scheme = frame.dark_remap.clamp(0.0, 1.0);
-        let (route, done, casing, chevron_speed, pins, rim) = match &frame.route {
+        let scheme = dark_remap.clamp(0.0, 1.0);
+        let (route, done, casing, chevron_speed, pins, rim) = match route_frame {
             Some(r) => {
-                let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
+                let width_m = screen_clamped_width_m(r.mesh.width_m, camera.metres_per_point());
                 let half_width_m = width_m * 0.5;
                 let chevron_spacing_m = (width_m * RIBBON_CHEVRON_RATIO).max(0.5);
                 (
@@ -1109,64 +1272,128 @@ impl Renderer {
             // The slab thickness is the massing's, route or not.
             None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, 1.0], 0.0, [[0.0; 4], [0.0, 0.0, 0.0, scheme]], [0.0, 0.0, 0.0, SLAB_THICKNESS_M]),
         };
-        let cue = frame.route.as_ref().filter(|r| r.cue_along_m >= 0.0).map_or([-1.0, 0.0], |r| {
-            let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
+        let cue = route_frame.filter(|r| r.cue_along_m >= 0.0).map_or([-1.0, 0.0], |r| {
+            let width_m = screen_clamped_width_m(r.mesh.width_m, camera.metres_per_point());
             [r.cue_along_m, width_m * ARROWHEAD_WIDTHS]
         });
-        let cut_cue = frame.route.as_ref().filter(|r| r.upward_cut_along_m >= 0.0).map_or([-1.0, 0.0], |r| {
-            let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
+        let cut_cue = route_frame.filter(|r| r.upward_cut_along_m >= 0.0).map_or([-1.0, 0.0], |r| {
+            let width_m = screen_clamped_width_m(r.mesh.width_m, camera.metres_per_point());
             let len = (width_m * ARROWHEAD_WIDTHS).min(r.upward_cut_along_m);
             [(r.upward_cut_along_m - len).max(0.0), len]
         });
-        let clip_y = if frame.clip_y.is_finite() { frame.clip_y } else { 1.0e6 };
-        let halo = frame.halo.filter(|h| h.alpha > 0.0 && h.radius_m > 0.0);
-        self.halo = halo.is_some();
+        let clip_y = if clip_y.is_finite() { clip_y } else { 1.0e6 };
+        let halo = halo_frame.filter(|h| h.alpha > 0.0 && h.radius_m > 0.0);
+        let has_halo = halo.is_some();
         let (halo_at, halo_tint) = halo.map_or(([0.0; 4], [0.0; 4]), |h| ([h.center.x, h.center.y, h.center.z, h.radius_m], v3(h.color, h.alpha.min(1.0))));
-        let highlight = frame.highlight.map_or([0.0; 4], |h| v3(h.color, h.strength));
-        let backdrop = frame.clear_color;
-        let shader_encodes = if self.format.is_srgb() { 0.0 } else { 1.0 };
+        let highlight = highlight.map_or([0.0; 4], |h| v3(h.color, h.strength));
+        let backdrop = clear_color;
+        let shader_encodes = if format.is_srgb() { 0.0 } else { 1.0 };
 
-        self.scratch.clear();
-        floats(&mut self.scratch, &frame.camera.view_proj.0);
+        let start = out.len();
+        floats(out, &camera.view_proj.0);
         for block in [
             [sun.x, sun.y, sun.z, light.ambient],
             v3(light.sky_color, light.sun),
             v3(light.ground_color, light.back),
-            [eye.x, eye.y, eye.z, frame.explode],
+            [eye.x, eye.y, eye.z, explode],
             highlight,
             [backdrop[0], backdrop[1], backdrop[2], shader_encodes],
             route,
             done,
             casing,
-            [chevron_speed, frame.time_s, frame.plan_ink, clip_y],
+            [chevron_speed, time_s, plan_ink, clip_y],
             pins[0],
             pins[1],
             rim,
             [cue[0], cue[1], cut_cue[0], cut_cue[1]],
             halo_at,
             halo_tint,
+            cut_plane,
+            cut_origin,
         ] {
-            floats(&mut self.scratch, &block);
+            floats(out, &block);
         }
-        debug_assert_eq!(self.scratch.len() as u64, GLOBALS_BYTES);
-        gpu.queue.write_buffer(&self.globals, 0, &self.scratch);
+        debug_assert_eq!((out.len() - start) as u64, GLOBALS_BYTES);
+        has_halo
     }
 
-    fn sync_route(&mut self, gpu: &Gpu, frame: &FrameSnapshot) {
-        let Some(route) = &frame.route else {
-            self.route = None;
+    fn write_globals(&mut self, gpu: &Gpu, frame: &FrameSnapshot, include_pip: bool) -> bool {
+        self.scratch.clear();
+        self.halo = Self::encode_globals(
+            &mut self.scratch,
+            self.format,
+            &frame.camera,
+            &frame.light,
+            frame.clear_color,
+            frame.dark_remap,
+            frame.explode,
+            frame.time_s,
+            frame.plan_ink,
+            frame.clip_y,
+            frame.highlight,
+            frame.route.as_ref(),
+            frame.halo,
+            [0.0, 0.0, 0.0, 1.0e6],
+            [0.0; 4],
+        );
+        let mut pip_halo = false;
+        if include_pip {
+            self.scratch.resize(self.globals_stride as usize, 0);
+            pip_halo = Self::encode_globals(
+                &mut self.scratch,
+                self.format,
+                &frame.pip.camera,
+                &frame.light,
+                frame.clear_color,
+                frame.dark_remap,
+                1.0,
+                0.0, // Frozen chevrons inside the cutaway PiP.
+                0.0,
+                1.0e6,
+                None,
+                frame.pip.route.as_ref(),
+                frame.pip.halo,
+                frame.pip.cut_plane,
+                frame.pip.cut_origin,
+            );
+        }
+        gpu.queue.write_buffer(&self.globals, 0, &self.scratch);
+        pip_halo
+    }
+
+    #[inline(never)]
+    fn write_pip_quad(&self, gpu: &Gpu, frame: &FrameSnapshot) {
+        let [x0, y0, x1, y1] = frame.pip.rect_pt;
+        let w = (x1 - x0).max(1.0);
+        let h = (y1 - y0).max(1.0);
+        let [vp_w, vp_h] = frame.pip.viewport_pt;
+        let scheme = frame.dark_remap.clamp(0.0, 1.0);
+        let shader_encodes = if self.format.is_srgb() { 0.0 } else { 1.0 };
+        let border = if scheme > 0.5 { [0.85, 0.89, 0.94, 0.24] } else { [0.08, 0.10, 0.14, 0.22] };
+        let mut bytes = [0u8; PIP_QUAD_BYTES as usize];
+        write_floats(&mut bytes[0..16], &[x0, y0, w, h]);
+        write_floats(&mut bytes[16..32], &[vp_w.max(1.0), vp_h.max(1.0), frame.pip.corner_radius_pt.max(0.0), scheme]);
+        write_floats(&mut bytes[32..48], &[10.0, 1.0, shader_encodes, 3.0]);
+        write_floats(&mut bytes[48..64], &border);
+        gpu.queue.write_buffer(&self.pip_quad_buf, 0, &bytes);
+    }
+
+    #[inline(never)]
+    fn sync_route_slot(gpu: &Gpu, slot: &mut Option<RouteBuffers>, route: Option<&RouteFrame>, vlabel: &str, ilabel: &str) {
+        let Some(route) = route else {
+            *slot = None;
             return;
         };
         if route.mesh.indices.is_empty() {
-            self.route = None;
+            *slot = None;
             return;
         }
-        if self.route.as_ref().and_then(|r| r.mesh.as_ref()).is_some_and(|mesh| std::sync::Arc::ptr_eq(mesh, &route.mesh)) {
+        if slot.as_ref().and_then(|r| r.mesh.as_ref()).is_some_and(|mesh| std::sync::Arc::ptr_eq(mesh, &route.mesh)) {
             return;
         }
         let (vertices, indices) = (RibbonVertex::as_bytes(&route.mesh.vertices), route.mesh.index_bytes());
         // Reuse the buffers while the new ribbon fits: it is rebuilt on every explode step.
-        let fits = self.route.as_ref().is_some_and(|r| r.vertices.size() >= vertices.len() as u64 && r.indices.size() >= indices.len() as u64);
+        let fits = slot.as_ref().is_some_and(|r| r.vertices.size() >= vertices.len() as u64 && r.indices.size() >= indices.len() as u64);
         if !fits {
             let buffer = |label, bytes: usize, usage| {
                 gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1176,15 +1403,15 @@ impl Renderer {
                     mapped_at_creation: false,
                 })
             };
-            self.route = Some(RouteBuffers {
+            *slot = Some(RouteBuffers {
                 mesh: None,
-                vertices: buffer("knz route vertices", vertices.len(), wgpu::BufferUsages::VERTEX),
-                indices: buffer("knz route indices", indices.len(), wgpu::BufferUsages::INDEX),
+                vertices: buffer(vlabel, vertices.len(), wgpu::BufferUsages::VERTEX),
+                indices: buffer(ilabel, indices.len(), wgpu::BufferUsages::INDEX),
                 index_count: 0,
                 on_floor_end: 0,
             });
         }
-        let buffers = self.route.as_mut().expect("route buffers");
+        let buffers = slot.as_mut().expect("route buffers");
         gpu.queue.write_buffer(&buffers.vertices, 0, vertices);
         gpu.queue.write_buffer(&buffers.indices, 0, indices);
         buffers.mesh = Some(route.mesh.clone());
@@ -1199,14 +1426,113 @@ impl Renderer {
         self.render_into(gpu, frame, &FrameTarget { color: &target.color_view, samples: &target.samples })
     }
 
-    pub(crate) fn render_into(&mut self, gpu: &Gpu, frame: &FrameSnapshot, target: &FrameTarget<'_>) -> FrameStats {
-        self.write_globals(gpu, frame);
-        self.sync_route(gpu, frame);
+    #[inline(never)]
+    fn draw_items(&self, pass: &mut wgpu::RenderPass<'_>, items: &[DrawItem], base: usize) -> (u32, u64) {
+        let mut bound = usize::MAX;
+        let mut draws = 0u32;
+        let mut triangles = 0u64;
+        for (i, item) in items.iter().enumerate() {
+            let Some(mesh) = self.meshes.get(item.mesh as usize).and_then(Option::as_ref) else { continue };
+            let (Some(vbuf), Some(ibuf)) =
+                (self.vertex_pages.get(mesh.vertex_page).and_then(Option::as_ref), self.index_pages.get(mesh.index_page).and_then(Option::as_ref))
+            else {
+                continue;
+            };
+            if bound != item.mesh as usize {
+                pass.set_vertex_buffer(0, vbuf.slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
+                pass.set_index_buffer(ibuf.slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes), wgpu::IndexFormat::Uint16);
+                bound = item.mesh as usize;
+            }
+            let off = [((base + i) as u64 * DRAW_SLOT) as u32];
+            pass.set_bind_group(1, &self.draws_bind, &off);
+            draw_indexed(pass, item.first_index..item.first_index + item.index_count, 1);
+            draws += 1;
+            triangles += u64::from(item.index_count / 3);
+        }
+        (draws, triangles)
+    }
 
-        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][one per prop draw][plan shell][one per plan].
+    #[inline(never)]
+    fn begin_color_depth_pass<'a>(
+        encoder: &'a mut wgpu::CommandEncoder,
+        label: &'static str,
+        color: &'a wgpu::TextureView,
+        samples: &'a SampleBuffers,
+        clear: wgpu::Color,
+    ) -> wgpu::RenderPass<'a> {
+        // Resolved samples are never read again: on a tile-based mobile GPU,
+        // storing them would copy the whole multisample buffer out of tile memory.
+        let (view, resolve_target, store) = match &samples.msaa_view {
+            Some(msaa) => (msaa, Some(color), wgpu::StoreOp::Discard),
+            None => (color, None, wgpu::StoreOp::Store),
+        };
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &samples.depth_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+    }
+
+    #[inline(never)]
+    fn draw_route_on_floor(&self, pass: &mut wgpu::RenderPass<'_>, route: &RouteBuffers) -> (u32, u64) {
+        let on_floor = route.on_floor_end;
+        if on_floor == 0 {
+            return (0, 0);
+        }
+        let triangles = u64::from(on_floor / 3);
+        pass.set_pipeline(&self.pipelines.route_xray);
+        draw_indexed(pass, 0..on_floor, 1);
+        pass.set_pipeline(&self.pipelines.route_visible);
+        draw_indexed(pass, 0..on_floor, 1);
+        (2, triangles * 2)
+    }
+
+    pub(crate) fn render_into(&mut self, gpu: &Gpu, frame: &FrameSnapshot, target: &FrameTarget<'_>) -> FrameStats {
+        // Decide whether the offscreen PiP pass (Pass 1) should run and whether Pass 2 composites it.
+        let pip_active = frame.pip.active && frame.pip.ready && frame.pip.target_px[0] > 0 && frame.pip.target_px[1] > 0;
+        let should_render_pip = if pip_active {
+            let [pw, ph] = frame.pip.target_px;
+            let sample_count = self.options.sample_count.max(1);
+            if !self.pip_target.as_ref().is_some_and(|t| t.fits(pw, ph, self.format, sample_count)) {
+                self.pip_target = Some(PipTarget::new(gpu, (pw, ph), self.format, sample_count, &self.pip_quad_layout, &self.pip_quad_buf, &self.pip_sampler));
+                self.pip_has_rendered = false;
+                self.last_pip_key = None;
+            }
+            let key_changed = self.last_pip_key != Some(frame.pip.cache_key);
+            let now_s = f64::from(frame.time_s);
+            let elapsed_s =
+                if self.last_pip_render_time_s < 0.0 || now_s < self.last_pip_render_time_s { f64::INFINITY } else { now_s - self.last_pip_render_time_s };
+            !self.pip_has_rendered || (key_changed && elapsed_s >= f64::from(PIP_MIN_REDRAW_INTERVAL_S))
+        } else {
+            false
+        };
+
+        let pip_halo = self.write_globals(gpu, frame, should_render_pip);
+        Self::sync_route_slot(gpu, &mut self.route_main, frame.route.as_ref(), "knz route vertices", "knz route indices");
+        if should_render_pip {
+            Self::sync_route_slot(gpu, &mut self.route_pip, frame.pip.route.as_ref(), "knz pip route vertices", "knz pip route indices");
+        }
+        if pip_active {
+            self.write_pip_quad(gpu, frame);
+        }
+
+        // Per-draw uniforms: [opaque][opaque_clipped][ghost][glass][props][plan][pip opaque][pip cutback][pip glass].
         let props_drawable = !self.prop_meshes.is_empty();
         let prop_draws = if props_drawable { frame.props.len() } else { 0 };
         let lists: [&[DrawItem]; 4] = [&frame.opaque, &frame.opaque_clipped, &frame.ghost, &frame.glass];
+        let pip_lists: [&[DrawItem]; 3] = if should_render_pip { [&frame.pip.opaque, &frame.pip.opaque_cutback, &frame.pip.glass] } else { [&[], &[], &[]] };
         // The plans this frame draws that are on the GPU, shell first.
         self.plan_draws.clear();
         if let Some(plan) = &frame.plan {
@@ -1220,7 +1546,9 @@ impl Renderer {
                 }
             }
         }
-        let slot_count = lists.iter().map(|l| l.len()).sum::<usize>() + prop_draws + self.plan_draws.len();
+        let main_slots = lists.iter().map(|l| l.len()).sum::<usize>() + prop_draws + self.plan_draws.len();
+        let pip_slots = pip_lists.iter().map(|l| l.len()).sum::<usize>();
+        let slot_count = main_slots + pip_slots;
         self.scratch.clear();
         self.scratch.resize(slot_count.max(1) * DRAW_SLOT as usize, 0);
         let mut slot = 0usize;
@@ -1247,13 +1575,18 @@ impl Renderer {
         for &entry in &self.plan_draws {
             write(&mut self.scratch, &Mat4::explode_y(1.0, entry.y), &Mat4::IDENTITY, [plan_alpha, 2.0 * outline / w, entry.highlight, 2.0 * outline / h]);
         }
+        for item in pip_lists.iter().flat_map(|l| l.iter()) {
+            let highlight = if item.highlight_feature == NO_HIGHLIGHT { -8.0 } else { item.highlight_feature as f32 };
+            write(&mut self.scratch, &item.model, &item.normal_matrix, [item.opacity, recede_param(item.recede, item.rail), highlight, item.slab_y]);
+        }
         if slot_count as u64 > self.draw_capacity {
             self.draw_capacity = (slot_count as u64).next_power_of_two();
             (self.draws, self.draws_bind) = Self::draw_buffer(&gpu.device, &self.draw_layout, self.draw_capacity);
         }
         gpu.queue.write_buffer(&self.draws, 0, &self.scratch);
 
-        let mut stats = FrameStats::default();
+        let mut stats =
+            FrameStats { pip_rendered: should_render_pip, pip_cached_hit: pip_active && !should_render_pip && self.pip_has_rendered, ..FrameStats::default() };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("knz frame") });
         let offset = |slot: usize| [(slot as u64 * DRAW_SLOT) as u32];
         let (opaque, opaque_clipped, ghost, glass) = (lists[0].len(), lists[1].len(), lists[2].len(), lists[3].len());
@@ -1263,6 +1596,9 @@ impl Renderer {
         let glass_base = ghost_base + ghost;
         let prop_base = glass_base + glass;
         let plan_base = prop_base + prop_draws;
+        let pip_opaque_base = plan_base + self.plan_draws.len();
+        let pip_cutback_base = pip_opaque_base + pip_lists[0].len();
+        let pip_glass_base = pip_cutback_base + pip_lists[1].len();
         if let Some(plan) = &frame.plan {
             if self.last_inks.as_ref() != Some(&plan.inks) {
                 self.scratch.clear();
@@ -1272,29 +1608,6 @@ impl Renderer {
             }
         }
 
-        let draw_items = |pass: &mut wgpu::RenderPass<'_>, items: &[DrawItem], base: usize| -> (u32, u64) {
-            let mut bound = usize::MAX;
-            let mut draws = 0u32;
-            let mut triangles = 0u64;
-            for (i, item) in items.iter().enumerate() {
-                let Some(mesh) = self.meshes.get(item.mesh as usize).and_then(Option::as_ref) else { continue };
-                let (Some(vbuf), Some(ibuf)) =
-                    (self.vertex_pages.get(mesh.vertex_page).and_then(Option::as_ref), self.index_pages.get(mesh.index_page).and_then(Option::as_ref))
-                else {
-                    continue;
-                };
-                if bound != item.mesh as usize {
-                    pass.set_vertex_buffer(0, vbuf.slice(mesh.vertex_offset..mesh.vertex_offset + mesh.vertex_bytes));
-                    pass.set_index_buffer(ibuf.slice(mesh.index_offset..mesh.index_offset + mesh.index_bytes), wgpu::IndexFormat::Uint16);
-                    bound = item.mesh as usize;
-                }
-                pass.set_bind_group(1, &self.draws_bind, &offset(base + i));
-                draw_indexed(pass, item.first_index..item.first_index + item.index_count, 1);
-                draws += 1;
-                triangles += u64::from(item.index_count / 3);
-            }
-            (draws, triangles)
-        };
         let draw_props = |pass: &mut wgpu::RenderPass<'_>| -> (u32, u64, u32) {
             let (mut draws, mut triangles, mut instances) = (0u32, 0u64, 0u32);
             for (i, draw) in frame.props.iter().take(prop_draws).enumerate() {
@@ -1320,35 +1633,51 @@ impl Renderer {
             (draws, triangles, instances)
         };
 
+        let c = frame.clear_color;
+        let level = |linear: f32| f64::from(if self.format.is_srgb() { linear } else { srgb_encode(linear) });
+        let clear = wgpu::Color { r: level(c[0]), g: level(c[1]), b: level(c[2]), a: f64::from(c[3]) };
+
+        // ── Render Pass 1 (optional, dirty & <= 30 Hz): offscreen 3D cutaway PiP ──
+        if should_render_pip {
+            if let Some(pip_target) = &self.pip_target {
+                let mut pass = Self::begin_color_depth_pass(&mut encoder, "knz pip", &pip_target.color_view, &pip_target.samples, clear);
+                pass.set_bind_group(0, &self.globals_bind_pip, &[]);
+                let mut count = |(draws, triangles): (u32, u64)| {
+                    stats.draw_calls += draws;
+                    stats.triangles += triangles;
+                };
+                if !pip_lists[0].is_empty() {
+                    pass.set_pipeline(&self.pipelines.opaque);
+                    count(self.draw_items(&mut pass, pip_lists[0], pip_opaque_base));
+                }
+                if !pip_lists[1].is_empty() {
+                    pass.set_pipeline(&self.pipelines.opaque_pip);
+                    count(self.draw_items(&mut pass, pip_lists[1], pip_cutback_base));
+                }
+                if pip_halo {
+                    pass.set_pipeline(&self.pipelines.halo);
+                    pass.draw(0..6, 0..1);
+                    count((1, 2));
+                }
+                if let Some(route) = &self.route_pip {
+                    pass.set_vertex_buffer(0, route.vertices.slice(..));
+                    pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    count(self.draw_route_on_floor(&mut pass, route));
+                }
+                if !pip_lists[2].is_empty() {
+                    pass.set_pipeline(&self.pipelines.glass);
+                    count(self.draw_items(&mut pass, pip_lists[2], pip_glass_base));
+                }
+            }
+            self.last_pip_key = Some(frame.pip.cache_key);
+            self.last_pip_render_time_s = f64::from(frame.time_s);
+            self.pip_has_rendered = true;
+        }
+
+        // ── Render Pass 2: main scene + SDF rounded-rect PiP composite (same encoder, single submit) ──
         {
-            let c = frame.clear_color;
-            // A clear value is stored as given: encode it by hand where the target will not.
-            let level = |linear: f32| f64::from(if self.format.is_srgb() { linear } else { srgb_encode(linear) });
-            let clear = wgpu::Color { r: level(c[0]), g: level(c[1]), b: level(c[2]), a: f64::from(c[3]) };
-            // Resolved samples are never read again: on a tile-based mobile GPU,
-            // storing them would copy the whole multisample buffer out of tile memory.
-            let (view, resolve_target, store) = match &target.samples.msaa_view {
-                Some(msaa) => (msaa, Some(target.color), wgpu::StoreOp::Discard),
-                None => (target.color, None, wgpu::StoreOp::Store),
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("knz main"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.samples.depth_view,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.globals_bind, &[]);
+            let mut pass = Self::begin_color_depth_pass(&mut encoder, "knz main", target.color, target.samples, clear);
+            pass.set_bind_group(0, &self.globals_bind_main, &[]);
             let mut count = |(draws, triangles): (u32, u64)| {
                 stats.draw_calls += draws;
                 stats.triangles += triangles;
@@ -1396,11 +1725,11 @@ impl Renderer {
 
             if opaque > 0 {
                 pass.set_pipeline(&self.pipelines.opaque);
-                count(draw_items(&mut pass, lists[0], opaque_base));
+                count(self.draw_items(&mut pass, lists[0], opaque_base));
             }
             if opaque_clipped > 0 {
                 pass.set_pipeline(&self.pipelines.opaque_clipped);
-                count(draw_items(&mut pass, lists[1], opaque_clipped_base));
+                count(self.draw_items(&mut pass, lists[1], opaque_clipped_base));
             }
             if prop_draws > 0 {
                 pass.set_pipeline(&self.pipelines.props);
@@ -1420,7 +1749,7 @@ impl Renderer {
                 pass.draw(0..6, 0..1);
                 count((1, 2));
             }
-            if let Some(route) = &self.route {
+            if let Some(route) = &self.route_main {
                 let on_floor = route.on_floor_end;
                 pass.set_vertex_buffer(0, route.vertices.slice(..));
                 pass.set_index_buffer(route.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -1429,24 +1758,25 @@ impl Renderer {
                     draw_indexed(&mut pass, on_floor..route.index_count, 1);
                     count((1, u64::from((route.index_count - on_floor) / 3)));
                 }
-                if on_floor > 0 {
-                    let triangles = u64::from(on_floor / 3);
-                    pass.set_pipeline(&self.pipelines.route_xray);
-                    draw_indexed(&mut pass, 0..on_floor, 1);
-                    pass.set_pipeline(&self.pipelines.route_visible);
-                    draw_indexed(&mut pass, 0..on_floor, 1);
-                    count((2, triangles * 2));
-                }
+                count(self.draw_route_on_floor(&mut pass, route));
             }
             if ghost > 0 {
                 pass.set_pipeline(&self.pipelines.ghost_prepass);
-                count(draw_items(&mut pass, lists[2], ghost_base));
+                count(self.draw_items(&mut pass, lists[2], ghost_base));
                 pass.set_pipeline(&self.pipelines.ghost_color);
-                count(draw_items(&mut pass, lists[2], ghost_base));
+                count(self.draw_items(&mut pass, lists[2], ghost_base));
             }
             if glass > 0 {
                 pass.set_pipeline(&self.pipelines.glass);
-                count(draw_items(&mut pass, lists[3], glass_base));
+                count(self.draw_items(&mut pass, lists[3], glass_base));
+            }
+            if pip_active && self.pip_has_rendered {
+                if let Some(pip_target) = &self.pip_target {
+                    pass.set_pipeline(&self.pipelines.pip_quad);
+                    pass.set_bind_group(0, &pip_target.quad_bind, &[]);
+                    pass.draw(0..6, 0..1);
+                    count((1, 2));
+                }
             }
         }
         gpu.queue.submit([encoder.finish()]);

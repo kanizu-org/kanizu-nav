@@ -603,6 +603,38 @@ export const LABEL_SIDE_SHIFT = 6;
 export const SIDE = { RIGHT: 0, LEFT: 1, TOP: 2, BOTTOM: 3 } as const;
 export type LabelSide = (typeof SIDE)[keyof typeof SIDE];
 
+/** Cutaway PiP flags matching `KNZ_PIP_*` in `crates/knz-ffi/include/knz_ffi.h` (ABI 5). */
+export const PIP_ACTIVE = 1 << 0;
+export const PIP_READY = 1 << 1;
+export const PIP_ELEVATOR = 1 << 2;
+export const PIP_CACHED_HIT = 1 << 3;
+export const PIP_NONE = 0xffffffff;
+
+export interface RustPipStop {
+  level_id: string;
+  short_name: string;
+  floor: number;
+  is_stop: boolean;
+}
+
+export interface RustPipResponse {
+  active: boolean;
+  ready: boolean;
+  kind?: string | null;
+  transition_index?: number | null;
+  stops?: RustPipStop[];
+  board_door_deg?: number | null;
+  exit_door_deg?: number | null;
+}
+
+export interface RustPipParams {
+  enabled: boolean;
+  rect_pt?: [number, number, number, number];
+  corner_radius_pt?: number;
+  expanded?: boolean;
+  transition_index?: number;
+}
+
 /** Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`. */
 export const REST_AZIMUTH_3D = -0.42;
 

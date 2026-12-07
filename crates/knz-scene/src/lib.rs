@@ -55,6 +55,7 @@ pub mod meshopt;
 pub mod nav_camera;
 pub mod palette;
 pub mod pick;
+pub mod pip;
 pub mod plan;
 pub mod props;
 pub mod recede;
@@ -72,6 +73,10 @@ pub use connector_views::{ConnectorEndpoint, ConnectorStop, ConnectorView, Conne
 pub use error::SceneError;
 pub use palette::{Palette, PlanPalette};
 pub use pick::PlanPick2d;
+pub use pip::{
+    PipCacheKey, PipConfig, PipFrame, PIP_DEFAULT_CORNER_RADIUS_PT, PIP_LOOKAHEAD_M, PIP_MAX_FPS, PIP_MAX_HEIGHT_PX, PIP_MAX_WIDTH_PX,
+    PIP_MIN_REDRAW_INTERVAL_S, PIP_MIN_SIDE_PX, PIP_PROGRESS_STEP_M,
+};
 pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanSet, PlanStore};
 pub use scene::{CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition};
 pub use theme::{ColorScheme, Theme};

@@ -12,6 +12,10 @@ final class FrameStore {
     private(set) var frame: MapFrame?
     private(set) var activeFloor = 0
     private(set) var is3D = false
+    private(set) var pipReady = false
+    private(set) var pipActive = false
+    /// Bottom inset covered by the persistent sheet, in points, for floating bottom-edge overlays.
+    private(set) var bottomInsetPt: CGFloat = 0
     /// For the UI test (launch argument `-KNZDiagnostics YES`): what the surface has done so far.
     private(set) var diagnostics = "no frame yet"
 
@@ -30,12 +34,23 @@ final class FrameStore {
         if next != frame { frame = next }
         if next.activeFloor != activeFloor { activeFloor = next.activeFloor }
         if next.is3D != is3D { is3D = next.is3D }
+        if next.pipReady != pipReady { pipReady = next.pipReady }
+        if next.pipActive != pipActive { pipActive = next.pipActive }
         // The frame the map comes to rest on is reported too: the UI test reads where things settled.
         if time - lastDiagnostics > 0.5 || presented == 1 || next.pacing == .idle { refreshDiagnostics(time) }
     }
 
     func reset() {
         if frame != nil { frame = nil }
+        if pipReady { pipReady = false }
+        if pipActive { pipActive = false }
+    }
+
+    func setBottomInset(_ pt: CGFloat) {
+        let clamped = max(0, pt)
+        if abs(clamped - bottomInsetPt) > 0.5 {
+            bottomInsetPt = clamped
+        }
     }
 
     func refreshDiagnostics(_ time: CFTimeInterval = CACurrentMediaTime()) {
@@ -93,6 +108,10 @@ final class MapHost {
     private var obstacles: [String: CGRect] = [:]
     /// The `map.set_obstacles` payload the map has, or nil before it has any.
     private var sentObstacles: String?
+    /// The `map.set_pip` payload the map has, or nil before it has any.
+    private var sentPip: String?
+    /// Last `map.set_pip` reply JSON for deduplicated calls.
+    private var lastPipReply: String?
     /// The sheet's top edge goes to the map once the sheet rests (see `SheetSettle`).
     private var sheetSettle = SheetSettle()
     private var sheetSettleWork: DispatchWorkItem?
@@ -134,6 +153,8 @@ final class MapHost {
         // knz_map_free detaches first and waits for the GPU: the layer is free for the new map after this.
         old?.close()
         sentObstacles = nil
+        sentPip = nil
+        lastPipReply = nil
         frames.reset()
         labelFader.reset()
         attachIfReady()
@@ -213,6 +234,51 @@ final class MapHost {
             if attached { onViewportChanged() }
         } catch {
             log.error("set_obstacles: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Configures or disables the GPU live cutaway PiP (`map.set_pip`), converting `windowRect`
+    /// from window coordinates into map-view logical points.
+    @discardableResult
+    func setPip(
+        windowRect: CGRect?,
+        cornerRadiusPt: CGFloat = 14,
+        expanded: Bool = false,
+        transitionIndex: Int? = nil
+    ) -> String? {
+        guard let map else { return nil }
+        let payload: String
+        if let frame = windowRect,
+           let view,
+           view.window != nil,
+           !frame.isEmpty,
+           frame.minX.isFinite,
+           frame.minY.isFinite {
+            let origin = view.convert(view.bounds, to: nil).origin
+            let scale = max(view.traitCollection.displayScale, 1)
+            let snap = { (value: CGFloat) in (value * scale).rounded() / scale }
+            let x0 = Double(snap(frame.minX - origin.x))
+            let y0 = Double(snap(frame.minY - origin.y))
+            let x1 = Double(snap(frame.maxX - origin.x))
+            let y1 = Double(snap(frame.maxY - origin.y))
+            let radius = Double((cornerRadiusPt * 10).rounded() / 10)
+            let tr = transitionIndex.map { ",\"transition_index\":\($0)" } ?? ""
+            payload = "{\"enabled\":true,\"rect_pt\":[\(x0),\(y0),\(x1),\(y1)],\"corner_radius_pt\":\(radius),\"expanded\":\(expanded ? "true" : "false")\(tr)}"
+        } else {
+            payload = "{\"enabled\":false}"
+        }
+        if payload == sentPip {
+            return lastPipReply
+        }
+        do {
+            let reply = try map.call("map.set_pip", payload)
+            sentPip = payload
+            lastPipReply = reply
+            requestRender()
+            return reply
+        } catch {
+            log.error("set_pip: \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 
@@ -300,6 +366,7 @@ final class MapHost {
         // The sheet's real height (a route preview covers about half the view and more), but at most
         // `maxBottom` of the view, and never so much with the chrome that no map is left to frame into.
         let bottom = min(max(0, frame.maxY - sheetTop), size.height * MapHost.maxBottom)
+        frames.setBottomInset(bottom)
         let top = min(max(0, chromeBottom - frame.minY), size.height / 2, size.height * (1 - MapHost.minFramed) - bottom)
         // The floor rail and the buttons under it are obstacles (`setObstacle`), not a strip down the right edge.
         return Knz.Viewport(

@@ -49,8 +49,11 @@ extern "C" {
  * 4: 2D-first progressive open: KnzFrameOut grows from 72 to 88 bytes with
  *    progressive load state (load_stage, active_floor_3d, ready_floors_count,
  *    total_floors_count, floors_3d_mask, floors_plan_mask, load_i).
+ *    KnzLabelAnchor stays 20 bytes.
+ * 5: live 3D cutaway PiP: KnzFrameOut grows from 88 to 96 bytes with PiP
+ *    status (pip_flags, pip_transition_index) and `map.set_pip`.
  *    KnzLabelAnchor stays 20 bytes. */
-#define KNZ_ABI_VERSION 4u
+#define KNZ_ABI_VERSION 5u
 
 typedef int32_t KnzStatus;
 #define KNZ_OK 0
@@ -306,6 +309,13 @@ typedef struct KnzMap KnzMap;
 #define KNZ_LOAD_STAGE_2_3D_MESHES 2 /* Stage 2: priority-queued 3D floor GLBs decoding */
 #define KNZ_LOAD_STAGE_3_COMPLETE 3  /* Stage 3: all 2D plans and 3D floors resident */
 
+/* KnzFrameOut.pip_flags: live 3D cutaway Picture-in-Picture status (ABI 5). */
+#define KNZ_PIP_ACTIVE     0x01u       /* PiP enabled with an active vertical transition */
+#define KNZ_PIP_READY      0x02u       /* required storeys & circulation are GPU-resident */
+#define KNZ_PIP_ELEVATOR   0x04u       /* active transition is an elevator */
+#define KNZ_PIP_CACHED_HIT 0x08u       /* Pass 1 skipped; cached resolve texture reused */
+#define KNZ_PIP_NONE       0xffffffffu /* pip_transition_index when no transition is active */
+
 /* KnzLabelAnchor.flags */
 #define KNZ_LABEL_SELECTED 0x01  /* the POI last selected by "map.pick" / "map.focus_poi", until "map.clear_selection" */
 #define KNZ_LABEL_FLOOR_TAG 0x02 /* a storey's name tag, not a POI */
@@ -388,7 +398,7 @@ typedef struct KnzPositionAnchor {
   uint64_t seq; /* of the estimate: unchanged means only the camera moved */
 } KnzPositionAnchor;
 
-/* What a frame did and found: 88 bytes (ABI 4). */
+/* What a frame did and found: 96 bytes (ABI 5). */
 typedef struct KnzFrameOut {
   uint32_t struct_size; /* in: sizeof(KnzFrameOut); out: bytes written */
   uint8_t pacing;       /* KNZ_PACING_* */
@@ -408,6 +418,9 @@ typedef struct KnzFrameOut {
   uint32_t floors_3d_mask;    /* bit i set when floor i (i < 32) has 3D geometry resident */
   uint32_t floors_plan_mask;  /* bit i set when floor i (i < 32) has its 2D plan resident */
   float load_i;               /* 0.0..=1.0 progressive 3D load ease for active_floor */
+  /* ABI 5: live 3D cutaway Picture-in-Picture status. */
+  uint32_t pip_flags;            /* KNZ_PIP_* */
+  uint32_t pip_transition_index; /* index into GuidedRoute.transitions, or KNZ_PIP_NONE */
 } KnzFrameOut;
 
 /* Creates a map of `package`. `session` may be NULL: the map then shows no
@@ -607,6 +620,9 @@ KnzStatus knz_map_render_frame(KnzMap *map, float dt_s, KnzLabelAnchor *labels, 
  *                            area, keeping clear of the padding and the obstacles; in 3D frames the whole route
  *                            as "map.frame_route" does. shown is false, changing nothing, without a route or
  *                            for a leg it does not have.
+ *   "map.set_pip"            {enabled, rect_pt?: [x0, y0, x1, y1], corner_radius_pt?, expanded?, transition_index?}
+ *                            → {active, ready, kind, from_level, to_level, stops, board_door_deg, exit_door_deg}
+ *                            Configures the live 3D cutaway Picture-in-Picture pass composited at rect_pt (ABI 5).
  *   "map.gesture_end"        —                                     → view   finalises a tilt gesture: snaps pitch < 8 deg
  *                            cleanly back to exact 0.0 2D ortho ("plan_2d") while preserving the current bearing.
  *                            Added without an ABI bump.

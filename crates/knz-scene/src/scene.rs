@@ -21,13 +21,14 @@ use knz_core::package::LoadedPackage;
 use crate::assets::SceneAssets;
 use crate::blend::TiltBlend;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
-use crate::connector_views::ConnectorViews;
+use crate::connector_views::{ConnectorViewKind, ConnectorViews};
 use crate::labels::{
     project_labels_where, project_visible_labels_with_hulls, LabelAnchor, LabelKind, LabelOptions, LabelScratch, LabelSource, Marker, Occluder, ResultSet,
     VisibleLabel, MAX_MARKERS,
 };
 use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
+use crate::pip::{compute_cutback_plane, quantize_progress_m, PipCacheKey, PipConfig, PipFrame, PIP_BEACON_RADIUS_M, PIP_PROGRESS_STEP_M};
 use crate::plan::PlanFrame;
 use crate::props::CatalogId;
 use crate::route::{build_ribbon_where, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
@@ -276,6 +277,8 @@ pub struct FrameSnapshot {
     pub plan: Option<PlanFrame>,
     /// The traveller's accuracy halo, while a trip draws one.
     pub halo: Option<HaloFrame>,
+    /// Live 3D cutaway Picture-in-Picture pass & composite state (`PR-F19`).
+    pub pip: PipFrame,
 }
 
 impl Default for FrameSnapshot {
@@ -302,6 +305,7 @@ impl Default for FrameSnapshot {
             highlight: None,
             plan: None,
             halo: None,
+            pip: PipFrame::default(),
         }
     }
 }
@@ -414,6 +418,12 @@ struct RibbonKey {
     visible_hash: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PipRibbonKey {
+    lower_y: u32,
+    upper_y: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Scene {
     assets: Arc<SceneAssets>,
@@ -452,6 +462,15 @@ pub struct Scene {
     route_cue_m: f32,
     /// True while active navigation reports the traveller inside an elevator transition.
     riding_elevator: bool,
+    /// Host configuration for the live 3D cutaway PiP (`map.set_pip`).
+    pip_config: PipConfig,
+    /// Planned vertical transition currently shown in the PiP (recomputed on route/transition change).
+    pip_plan: Option<TransitionPlan>,
+    /// Cached 3D cutaway ribbon dedicated to the PiP pass (separate from main `self.ribbon`).
+    pip_ribbon: Option<(PipRibbonKey, Arc<RibbonMesh>)>,
+    pip_ribbon_generation: u64,
+    /// Optional explicit traveller ENU position for the PiP 3D beacon.
+    pip_traveller_enu: Option<[f32; 3]>,
 }
 
 /// Why [`Scene::set_markers`] turned a set of markers down.
@@ -519,6 +538,11 @@ impl Scene {
             halo_alpha: Fade { cur: 0.0, goal: 0.0 },
             route_cue_m: -1.0,
             riding_elevator: false,
+            pip_config: PipConfig::default(),
+            pip_plan: None,
+            pip_ribbon: None,
+            pip_ribbon_generation: 0,
+            pip_traveller_enu: None,
         };
         scene.apply_visibility_goals();
         scene.camera.set_focus_elevation(scene.active_y());
@@ -618,6 +642,13 @@ impl Scene {
         transition::plan_all_transitions(pkg, route, &self.assets.connector_views, &self.assets, |floor| self.is_floor_3d_ready(floor))
     }
 
+    /// Returns the index of the active or approaching vertical transition on `route`
+    /// for the scene's current `route_progress_m` within `lookahead_m`.
+    pub fn active_transition_index(&self, route: &GuidedRoute, lookahead_m: f64) -> Option<usize> {
+        let progress = f64::from(self.route_progress_m.max(0.0));
+        transition::active_transition_index(route, progress, lookahead_m)
+    }
+
     /// Plans the active or approaching vertical transition on `route` for the
     /// scene's current `route_progress_m` (clamped to `>= 0`) within `lookahead_m`.
     pub fn active_transition_plan(&self, pkg: &LoadedPackage, route: &GuidedRoute, lookahead_m: f64) -> Option<TransitionPlan> {
@@ -631,6 +662,40 @@ impl Scene {
         transition::active_transition_plan(pkg, route, progress_m, lookahead_m, &self.assets.connector_views, &self.assets, |floor| {
             self.is_floor_3d_ready(floor)
         })
+    }
+
+    /// Configures the live 3D cutaway PiP (`map.set_pip`).
+    pub fn set_pip_config(&mut self, config: PipConfig) {
+        self.pip_config = config;
+    }
+
+    /// Current live 3D cutaway PiP configuration.
+    pub fn pip_config(&self) -> PipConfig {
+        self.pip_config
+    }
+
+    /// Sets the planned vertical transition rendered in the live 3D cutaway PiP.
+    pub fn set_pip_plan(&mut self, plan: Option<TransitionPlan>) {
+        self.pip_plan = plan;
+    }
+
+    /// Currently active cutaway PiP transition plan, if any.
+    pub fn pip_plan(&self) -> Option<&TransitionPlan> {
+        self.pip_plan.as_ref()
+    }
+
+    /// Updates the traveller's ENU position for the PiP 3D beacon.
+    pub fn set_pip_traveller_enu(&mut self, enu: Option<[f32; 3]>) {
+        self.pip_traveller_enu = enu.filter(|p| p.iter().all(|v| v.is_finite()));
+    }
+
+    /// Live readiness check for `plan`: true once every required floor and station
+    /// circulation 3D geometry are resident on the GPU.
+    pub fn is_pip_plan_ready(&self, plan: &TransitionPlan) -> bool {
+        plan.readiness.from_floor.is_some()
+            && plan.readiness.to_floor.is_some()
+            && self.assets.circulation_3d_ready
+            && plan.readiness.required_floors.iter().all(|&f| self.is_floor_3d_ready(f))
     }
 
     /// The colours and light the frame is drawn with.
@@ -828,6 +893,11 @@ impl Scene {
         }
         self.route = route;
         self.ribbon = None;
+        self.pip_ribbon = None;
+        if self.route.is_none() {
+            self.pip_plan = None;
+            self.pip_traveller_enu = None;
+        }
         self.route_progress_m = -1.0;
         if self.cutaway == CutawayMode::RouteStack {
             self.apply_visibility_goals();
@@ -1550,6 +1620,210 @@ impl Scene {
             })
         });
         out.highlight = self.selected.map(|(floor, feature)| Highlight { floor, feature, color: theme.selection.linear(), strength: theme.selection_strength });
+        self.fill_pip_into(&mut out.pip);
+    }
+
+    fn pip_ribbon(&mut self, lower_y_m: f32, upper_y_m: f32) -> Option<Arc<RibbonMesh>> {
+        let route = self.route.as_ref()?;
+        let key = PipRibbonKey { lower_y: lower_y_m.to_bits(), upper_y: upper_y_m.to_bits() };
+        match &self.pip_ribbon {
+            Some((cached, mesh)) if *cached == key => Some(mesh.clone()),
+            _ => {
+                let params = RibbonParams::new(ViewMode::Oblique3d, 1.0, lower_y_m, upper_y_m).single_floor(false).upward_clip(0.0);
+                let mut mesh = build_ribbon_where(route, &params, |y| y >= lower_y_m - crate::mesh::LEVEL_EPS && y <= upper_y_m + crate::mesh::LEVEL_EPS);
+                // Frozen chevrons inside the cutaway PiP (no 60 Hz chevron animation).
+                mesh.chevron_speed_mps = 0.0;
+                let mesh = Arc::new(mesh);
+                self.pip_ribbon = Some((key, mesh.clone()));
+                self.pip_ribbon_generation += 1;
+                Some(mesh)
+            }
+        }
+    }
+
+    fn pip_traveller_world(&self, plan: &TransitionPlan, progress_q_m: f32) -> Option<Vec3> {
+        // Interpolate along the route at quantized progress when approaching/on/exiting the transition.
+        if let Some(route) = &self.route {
+            if progress_q_m >= 0.0 && progress_q_m >= (plan.start_m as f32) - 8.0 && progress_q_m <= (plan.end_m as f32) + 8.0 {
+                for pair in route.points.windows(2) {
+                    let (a, b) = (&pair[0], &pair[1]);
+                    if progress_q_m >= a.dist_m && progress_q_m <= b.dist_m {
+                        let span = (b.dist_m - a.dist_m).max(1e-5);
+                        let t = ((progress_q_m - a.dist_m) / span).clamp(0.0, 1.0);
+                        let e = a.enu[0] + (b.enu[0] - a.enu[0]) * t;
+                        let n = a.enu[1] + (b.enu[1] - a.enu[1]) * t;
+                        let u = a.enu[2] + (b.enu[2] - a.enu[2]) * t;
+                        return Some(vec3(e, u + HALO_LIFT_M + 0.18, -n));
+                    }
+                }
+            }
+        }
+        if let Some([e, n, u]) = self.pip_traveller_enu {
+            let p = vec3(e, u, -n);
+            if p.y >= plan.anchors.lower_y_m - 1.0 && p.y <= plan.anchors.upper_y_m + 3.0 {
+                return Some(vec3(p.x, p.y + HALO_LIFT_M + 0.18, p.z));
+            }
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn push_pip_chunk(
+        chunk: &crate::mesh::MeshChunk,
+        mesh: u32,
+        recede: f32,
+        slab_y: f32,
+        band_range: Option<(f32, f32)>,
+        opaque_out: &mut Vec<DrawItem>,
+        glass_out: &mut Vec<DrawItem>,
+    ) {
+        let model = chunk.model;
+        let normal_matrix = model.normal_matrix();
+        let eps = crate::mesh::LEVEL_EPS;
+        let mut run: Option<(Layer, u32, u32)> = None;
+        let mut flush = |r: Option<(Layer, u32, u32)>| {
+            let Some((layer, first_index, index_count)) = r else { return };
+            let item =
+                DrawItem { mesh, first_index, index_count, model, normal_matrix, opacity: 1.0, highlight_feature: NO_HIGHLIGHT, recede, rail: false, slab_y };
+            match layer {
+                Layer::Opaque => opaque_out.push(item),
+                Layer::Glass => glass_out.push(item),
+            }
+        };
+        for group in &chunk.groups {
+            if let Some((lo, hi)) = band_range {
+                let visible = match group.band {
+                    None => true,
+                    Some(band) if band.hi_y == f32::NEG_INFINITY => true,
+                    Some(band) if band.is_storey() => band.lo_y >= lo - eps && band.lo_y <= hi + eps,
+                    Some(band) => band.lo_y <= hi + eps && band.hi_y >= lo - eps,
+                };
+                if !visible {
+                    flush(run.take());
+                    continue;
+                }
+            }
+            match &mut run {
+                Some((layer, start, count)) if *layer == group.layer && *start + *count == group.start => *count += group.count,
+                _ => {
+                    flush(run.take());
+                    run = Some((group.layer, group.start, group.count));
+                }
+            }
+        }
+        flush(run.take());
+    }
+
+    /// Populates `out` for the live 3D cutaway PiP pass with zero steady-state heap allocations.
+    #[inline(never)]
+    fn fill_pip_into(&mut self, out: &mut PipFrame) {
+        if !self.pip_config.is_valid_active() {
+            out.reset_inactive();
+            return;
+        }
+        let Some(plan_ref) = self.pip_plan.as_ref() else {
+            out.reset_inactive();
+            return;
+        };
+        let target_px = self.pip_config.target_px(self.viewport.scale_factor);
+        let ready = self.is_pip_plan_ready(plan_ref);
+        let lower_y_m = plan_ref.anchors.lower_y_m;
+        let upper_y_m = plan_ref.anchors.upper_y_m;
+        let from_floor = plan_ref.readiness.from_floor;
+        let to_floor = plan_ref.readiness.to_floor;
+        let is_elevator = plan_ref.key.kind == ConnectorViewKind::Elevator;
+        let transition_index = plan_ref.key.transition_index as u32;
+
+        out.active = true;
+        out.ready = ready;
+        out.is_elevator = is_elevator;
+        out.transition_index = transition_index;
+        out.rect_pt = self.pip_config.rect_pt;
+        out.target_px = target_px;
+        out.corner_radius_pt = self.pip_config.corner_radius_pt;
+        out.viewport_pt = self.viewport.size_pt();
+        out.opaque.clear();
+        out.opaque_cutback.clear();
+        out.glass.clear();
+        out.route = None;
+        out.halo = None;
+
+        if !ready {
+            return;
+        }
+
+        let camera = plan_ref.inset_snapshot(target_px[0], target_px[1]);
+        let (cut_plane, cut_origin) = compute_cutback_plane(plan_ref);
+        let cache_key = PipCacheKey::build(
+            target_px,
+            plan_ref,
+            self.active,
+            self.route_progress_m,
+            self.theme.dark_remap,
+            self.ready_3d_floors_mask(),
+            self.assets.circulation_3d_ready,
+        );
+        let progress_q = quantize_progress_m(self.route_progress_m);
+        let progress_q_m = if progress_q >= 0 { progress_q as f32 * PIP_PROGRESS_STEP_M } else { -1.0 };
+        let traveller_world = self.pip_traveller_world(plan_ref, progress_q_m);
+
+        let pip_ribbon = self.pip_ribbon(lower_y_m, upper_y_m);
+
+        let assets = &*self.assets;
+        let frustum = Frustum::from_view_proj(&camera.view_proj);
+        let theme = &self.theme;
+        let eps = crate::mesh::LEVEL_EPS;
+
+        // Emit storeys spanning `[lower_y_m, upper_y_m]` (top-down, true 1:1 scale) into
+        // `out.opaque_cutback` so `fs_lit_pip` slices camera-side overhang while keeping
+        // the lower slab and far-side upper landing intact.
+        for i in (0..assets.floors.len()).rev() {
+            let floor = &assets.floors[i];
+            if floor.y < lower_y_m - eps || floor.y > upper_y_m + eps {
+                continue;
+            }
+            if !self.is_floor_3d_ready(i) {
+                continue;
+            }
+            let is_endpoint = Some(i) == from_floor || Some(i) == to_floor || (floor.y - lower_y_m).abs() <= eps || (floor.y - upper_y_m).abs() <= eps;
+            let recede = if is_endpoint { 0.0 } else { 0.35 };
+            let slab_y = floor.y;
+            for mesh in floor.meshes.clone() {
+                let chunk = &assets.meshes[mesh as usize];
+                if frustum.intersects(&chunk.bounds) {
+                    Self::push_pip_chunk(chunk, mesh, recede, slab_y, None, &mut out.opaque_cutback, &mut out.glass);
+                }
+            }
+        }
+
+        // Emit circulation touching `[lower_y_m, upper_y_m]` at true scale into `out.opaque` / `out.glass`
+        // (never cut back by `fs_lit_pip` so treads, handrails, landings, and cabs stay 100% solid).
+        for mesh in assets.circulation.clone() {
+            let chunk = &assets.meshes[mesh as usize];
+            if frustum.intersects(&chunk.bounds) {
+                Self::push_pip_chunk(chunk, mesh, 0.0, NO_SLAB, Some((lower_y_m, upper_y_m)), &mut out.opaque, &mut out.glass);
+            }
+        }
+
+        out.camera = camera;
+        out.cut_plane = cut_plane;
+        out.cut_origin = cut_origin;
+        out.cache_key = cache_key;
+        out.route = pip_ribbon.map(|mesh| RouteFrame {
+            mesh,
+            generation: self.pip_ribbon_generation,
+            progress_m: progress_q_m,
+            color: theme.route.linear(),
+            rim_color: theme.route_rim.linear(),
+            done_color: theme.route_done.linear(),
+            casing_color: theme.route_casing.linear(),
+            origin_color: theme.route_origin.linear(),
+            destination_color: theme.route_destination.linear(),
+            xray_alpha: theme.route_xray_alpha,
+            cue_along_m: -1.0,
+            upward_cut_along_m: -1.0,
+        });
+        out.halo = traveller_world.map(|center| HaloFrame { center, radius_m: PIP_BEACON_RADIUS_M, alpha: 0.92, color: theme.route.linear() });
     }
 
     /// Resolves a tap at `(px, py)`, in logical points, with the default
