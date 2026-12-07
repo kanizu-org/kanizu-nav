@@ -11,6 +11,7 @@
  *  5. bilingual search (`トイレ`, `といれ`, `toilet`, `locker`, `かいさつ`) via Rust `search.query`
  *  6. headless `KnzMap.withSession` + `FrameReader` labels, `map.pick`, and `position.scrub`
  *  7. UI helpers (`nav.ts`, `derived.ts` comparators, `store.ts` endpoints/swap/package-load guard)
+ *  9. walking-time rows equal the route preview (±1 s) and `search.nearest` groups
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -52,6 +53,7 @@ import type {
   PkgPoi,
   QuickPickItem,
   RustCategoriesResponse,
+  RustNearestResponse,
   RustRouteOutcome,
   RustSearchResponse,
 } from '../src/wasm/types.ts';
@@ -422,7 +424,36 @@ await check('8. search.categories, map.set_result_set pins/quiet mode, and one-l
   useApp.getState().goHome();
 });
 
-await check('9. active navigation Rust nav.* lifecycle (start, scrub, pause/resume, step, set_options, end)', () => {
+await check('9. walking-time rows match the route preview and search.nearest groups by zone', () => {
+  const from = { node_id: station.hereNodeId };
+  const res = callSession<RustSearchResponse>('search.query', {
+    category: 'restroom',
+    locale: 'en',
+    limit: 20,
+    rank_by_walking: { from, profile: 'fastest' },
+  });
+  const rows = res.hits.filter((h) => h.walk_s != null && h.zone_relation === 'same_zone');
+  assert.ok(rows.length > 0, 'no same-zone restroom ranked by walking');
+  for (const hit of rows) {
+    const out = callSession<RustRouteOutcome>('route.plan', { from, to: { poi_id: hit.poi_id }, profile: 'fastest', now_unix_ms: 0, guidance: false });
+    assert.equal(out.outcome, 'route');
+    if (out.outcome !== 'route') continue;
+    assert.ok(Math.abs(out.duration_s - (hit.walk_s ?? NaN)) <= 1, `${hit.poi_id}: row ${hit.walk_s} s vs preview ${out.duration_s} s`);
+  }
+  const near = callSession<RustNearestResponse>('search.nearest', {
+    categories: ['restroom', 'locker'],
+    locale: 'en',
+    rank_by_walking: { from, profile: 'fastest' },
+  });
+  assert.equal(near.position_known, true);
+  assert.equal(near.groups.length, 2);
+  for (const group of near.groups) {
+    assert.ok(group.hits.length <= Math.min(group.count, 5), `${group.id}: ${group.hits.length} rows of ${group.count}`);
+    if (group.hero) assert.equal(group.hero.zone_relation, 'same_zone', `${group.id} hero must be on the traveller's side of the gates`);
+  }
+});
+
+await check('10. active navigation Rust nav.* lifecycle (start, scrub, pause/resume, step, set_options, end)', () => {
   const planned = callSession<RustRouteOutcome>('route.plan', {
     from: { node_id: station.hereNodeId },
     to: { poi_id: platform1.id },

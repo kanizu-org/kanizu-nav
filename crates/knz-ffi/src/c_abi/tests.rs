@@ -29,7 +29,10 @@ struct Handles {
 
 impl Handles {
     fn open() -> Self {
-        let bytes = demo_station(&DemoOptions::v1_1()).build();
+        Self::open_bytes(demo_station(&DemoOptions::v1_1()).build())
+    }
+
+    fn open_bytes(bytes: Vec<u8>) -> Self {
         let (mut package, mut out) = (ptr::null_mut(), empty());
         let status = unsafe { knz_package_open_bytes(bytes.as_ptr(), bytes.len(), KNZ_VERIFY_FULL, &mut package, &mut out) };
         assert_eq!(status, KNZ_OK);
@@ -257,6 +260,125 @@ fn locations_search_and_tracking() {
     assert_eq!(ids(&h.ok("search.query", json!({ "paid": "paid" }))), ["poi-platform-1", "poi-gate"]);
     assert_eq!(ids(&h.ok("search.query", json!({ "paid": true }))), ["poi-platform-1", "poi-gate"]);
     assert!(!ids(&h.ok("search.query", json!({ "paid": "free" }))).contains(&"poi-platform-1".to_owned()));
+
+    // Walking time: rows carry the route preview's seconds and the zone relation.
+    let from = json!({ "node_id": 100 });
+    let ranked = h.ok("search.query", json!({ "category": "restroom", "rank_by_walking": { "from": from, "profile": "fastest" } }));
+    for hit in ranked["hits"].as_array().unwrap().iter().filter(|hit| hit["zone_relation"] == "same_zone") {
+        let plan = h.ok("route.plan", json!({ "from": from, "to": { "poi_id": hit["poi_id"] }, "profile": "fastest", "now_unix_ms": 0, "guidance": false }));
+        assert!((plan["duration_s"].as_f64().unwrap() - hit["walk_s"].as_f64().unwrap()).abs() <= 1.0, "{hit}");
+        assert_eq!(hit["gate_crossings"], 0);
+    }
+
+    // Completion: categories above places.
+    let complete = h.ok("search.complete", json!({ "text": "トイレ" }));
+    assert_eq!(complete["completions"][0]["id"], "restroom");
+    assert!(!complete["places"].as_array().unwrap().is_empty());
+
+    // Nearest: one group per category, a same-zone hero, and recovery that keeps step-free.
+    let nearest = h.ok("search.nearest", json!({ "categories": ["restroom", "locker"], "rank_by_walking": { "from": from } }));
+    assert_eq!(nearest["position_known"], true);
+    let groups = nearest["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["hero"]["zone_relation"], "same_zone");
+    assert!(groups[0]["hits"].as_array().unwrap().len() as u64 <= groups[0]["count"].as_u64().unwrap());
+    assert_eq!(h.ok("search.nearest", json!({ "categories": ["restroom"] }))["position_known"], false);
+    assert_eq!(h.err("search.nearest", json!({ "categories": ["teleporter"] })), "unknown_category");
+    let dead_end = h.ok("search.query", json!({ "category": "restroom", "accessible_only": true, "paid": "paid" }));
+    if ids(&dead_end).is_empty() {
+        let other = &dead_end["recovery"]["other_zone"];
+        assert_eq!(other["paid"], "free");
+        let outside = h.ok("search.query", json!({ "category": "restroom", "accessible_only": true, "paid": "free" }));
+        assert_eq!(other["count"].as_u64(), Some(ids(&outside).len() as u64), "recovery keeps accessible_only");
+    }
+}
+
+/// The demo station plus a restroom on B1 that only a short stair from
+/// the first-aid room reaches.
+fn demo_with_stairs_only_restroom() -> Vec<u8> {
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    let nodes = fixture.graph["nodes"].as_array_mut().unwrap();
+    let mut landing = nodes.iter().find(|n| n["id"] == 302).unwrap().clone();
+    landing["id"] = json!(999);
+    nodes.push(landing);
+    fixture.graph["edges"].as_array_mut().unwrap().push(json!({
+        "id": 9_001, "from": 302, "to": 999, "cost_m": 5.0, "step_free": false, "one_way": false,
+        "fare_gate": false, "paid_zone": false, "connector": "stairs", "asset_id": "stairs-b1-wc",
+    }));
+    let pois = fixture.pois["pois"].as_array_mut().unwrap();
+    let mut restroom = pois.iter().find(|p| p["poi_id"] == "poi-firstaid").unwrap().clone();
+    restroom["poi_id"] = json!("poi-restroom-stairs");
+    restroom["name"] = json!({ "ja": "トイレ", "en": "Restroom" });
+    restroom["category"] = json!("restroom");
+    restroom["nearest_node_id"] = json!(999);
+    pois.push(restroom);
+    fixture.build()
+}
+
+fn poi_ids(result: &Value) -> Vec<String> {
+    result["hits"].as_array().unwrap().iter().map(|hit| hit["poi_id"].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn a_step_free_walking_rank_implies_step_free_results() {
+    let h = Handles::open_bytes(demo_with_stairs_only_restroom());
+    h.overlay(&[]);
+    let rank = |profile: &str| json!({ "from": { "node_id": 100 }, "profile": profile });
+    let stairs = "poi-restroom-stairs".to_owned();
+
+    // Fastest finds the stairs-only restroom; a step-free rank never does, without `step_free_only`.
+    assert!(poi_ids(&h.ok("search.query", json!({ "category": "restroom", "rank_by_walking": rank("fastest") }))).contains(&stairs));
+    let step_free = h.ok("search.query", json!({ "category": "restroom", "rank_by_walking": rank("step_free") }));
+    assert!(!poi_ids(&step_free).contains(&stairs));
+    assert_eq!(poi_ids(&step_free).len(), 3);
+    let completed = h.ok("search.complete", json!({ "text": "トイレ", "rank_by_walking": rank("step_free") }));
+    assert_eq!(completed["completions"][0]["count"], 3);
+    let nearest = h.ok("search.nearest", json!({ "categories": ["restroom"], "rank_by_walking": rank("step_free") }));
+    assert_eq!(nearest["groups"][0]["count"], 3);
+
+    // B1 has only the stairs restroom: a step-free rank finds nothing there, and the
+    // other floors it offers count only step-free restrooms.
+    let b1 = json!({ "category": "restroom", "level_id": "level-b1f", "exact_level": true });
+    let with = |rank: Value| {
+        let mut call = b1.clone();
+        call["rank_by_walking"] = rank;
+        call
+    };
+    assert_eq!(poi_ids(&h.ok("search.query", with(rank("fastest")))), std::slice::from_ref(&stairs));
+    let dead_end = h.ok("search.query", with(rank("step_free")));
+    assert!(poi_ids(&dead_end).is_empty());
+    assert_eq!(dead_end["recovery"]["other_floors"]["count"], 3, "{dead_end}");
+    let nearest =
+        h.ok("search.nearest", json!({ "categories": ["restroom"], "level_id": "level-b1f", "exact_level": true, "rank_by_walking": rank("step_free") }));
+    assert_eq!(nearest["groups"][0]["count"], 0);
+    assert_eq!(nearest["groups"][0]["recovery"]["other_floors"]["count"], 3);
+
+    // An elevator outage still reads as an outage, not as "never step-free".
+    h.ok("asset.block", json!({ "asset_id": "ev-a" }));
+    let aid = h.ok("search.nearest", json!({ "categories": ["firstaid"], "rank_by_walking": rank("step_free") }));
+    assert_eq!(aid["groups"][0]["step_free_blocked_by_outage"], true, "{aid}");
+    assert!(aid["groups"][0]["hero"].is_null());
+}
+
+#[test]
+fn out_of_service_connectors_never_rank_first() {
+    let h = Handles::open();
+    h.overlay(&["ev-a"]);
+    // From the lift's own landing it would be nearest of all.
+    let from = json!({ "node_id": 110 });
+    let all = h.ok("search.query", json!({ "text": "エ", "rank_by_walking": { "from": from, "profile": "fastest" } }));
+    let hits = all["hits"].as_array().unwrap();
+    let down = hits.iter().position(|hit| hit["out_of_service"] == true).expect("the lift is listed");
+    assert!(hits[down..].iter().all(|hit| hit["out_of_service"] == true), "out of service sorts last");
+    assert_eq!(hits[down]["poi_id"], "poi-elevator-a");
+    assert_ne!(hits[0]["poi_id"], "poi-elevator-a");
+
+    // Every lift down: no hero, and step-free reads it as an outage.
+    let lifts = h.ok("search.nearest", json!({ "categories": ["elevator"], "rank_by_walking": { "from": { "node_id": 100 }, "profile": "step_free" } }));
+    let group = &lifts["groups"][0];
+    assert!(group["hero"].is_null());
+    assert_eq!(group["hits"][0]["out_of_service"], true);
+    assert_eq!(group["step_free_blocked_by_outage"], true, "{group}");
 }
 
 #[test]

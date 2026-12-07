@@ -23,7 +23,7 @@ struct StationSheet: View {
     let store: StationStore
     @Binding var menuOpen: Bool
     @Binding var detent: PresentationDetent
-    @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 196
+    @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
     @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 132
 
@@ -137,6 +137,7 @@ struct StationSheet: View {
                     lang: lang,
                     onFilter: { controller?.setResultFilter($0, activeLevelId: activeLevelId) },
                     onPick: { controller?.selectPoi($0.poiId) },
+                    onRoute: { controller?.directions(to: $0) },
                     onClose: { controller?.back() }
                 )
             }
@@ -344,7 +345,10 @@ private struct ResultsContent: View {
     let lang: Lang
     let onFilter: (ResultFilter) -> Void
     let onPick: (Poi) -> Void
+    let onRoute: (Poi) -> Void
     let onClose: () -> Void
+
+    private var hero: Poi? { Poi.hero(of: resultSet.results) }
 
     var body: some View {
         let filter = resultSet.filter
@@ -424,6 +428,23 @@ private struct ResultsContent: View {
                     Text(filter.isActive ? Str.noMatchFilters.get(lang) : Str.noResults.get(lang))
                         .font(SnText.headline)
                         .foregroundStyle(SnColor.ink)
+                    if let other = resultSet.recovery?.otherZone, other.count > 0 {
+                        let label = other.paid == "paid" ? Str.showInsideGates(other.count) : Str.showOutsideGates(other.count)
+                        SnButton(label.get(lang), .soft, small: true, expand: false) {
+                            var next = filter
+                            next.paid = other.paid == "paid" ? .paid : .free
+                            onFilter(next)
+                        }
+                        .accessibilityIdentifier("results.recovery.zone")
+                    }
+                    if let floors = resultSet.recovery?.otherFloors, floors.count > 0, filter.thisFloor {
+                        SnButton(Str.showOtherFloors(floors.count).get(lang), .soft, small: true, expand: false) {
+                            var next = filter
+                            next.thisFloor = false
+                            onFilter(next)
+                        }
+                        .accessibilityIdentifier("results.recovery.floors")
+                    }
                     if filter.isActive {
                         SnButton(Str.resetFilters.get(lang), .soft, small: true, expand: false) {
                             onFilter(ResultFilter())
@@ -440,8 +461,15 @@ private struct ResultsContent: View {
                 .padding(.vertical, SnSpace.s3)
                 .accessibilityIdentifier("results.empty")
             } else {
+                if let hero {
+                    HeroCard(poi: hero, floor: floorName(hero.levelId), hasZones: hasZones, lang: lang, onPick: { onPick(hero) }, onRoute: { onRoute(hero) })
+                        .padding(.horizontal, SnSpace.s4)
+                }
+                // The hero is not listed again below its card.
+                let rows = hero == nil ? resultSet.results : Array(resultSet.results.dropFirst())
                 VStack(spacing: 0) {
-                    ForEach(Array(resultSet.results.enumerated()), id: \.element.id) { index, poi in
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, poi in
+                        HStack(spacing: 0) {
                         Button { onPick(poi) } label: {
                             HStack(spacing: SnSpace.s3) {
                                 StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 28)
@@ -457,9 +485,14 @@ private struct ResultsContent: View {
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: SnSpace.s2)
+                                if let minutes = poi.walkMinutes {
+                                    Text(Str.walkMinutes(minutes).get(lang))
+                                        .font(SnText.caption.weight(.semibold))
+                                        .foregroundStyle(poi.isViaGate ? SnColor.ink3 : SnColor.ink)
+                                }
                                 Tag(text: floorName(poi.levelId), background: SnColor.ink, foreground: SnColor.onAccent)
                             }
-                            .padding(.horizontal, SnSpace.s4)
+                            .padding(.leading, SnSpace.s4)
                             .padding(.vertical, SnSpace.s2)
                             .frame(minHeight: SnSpace.hit)
                             .contentShape(Rectangle())
@@ -468,7 +501,11 @@ private struct ResultsContent: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityIdentifier("results.item.\(poi.poiId)")
-                        if index + 1 < resultSet.results.count {
+                        GoPill(lang: lang) { onRoute(poi) }
+                            .padding(.horizontal, SnSpace.s3)
+                            .accessibilityIdentifier("results.route.\(poi.poiId)")
+                        }
+                        if index + 1 < rows.count {
                             Divider().padding(.leading, 28 + SnSpace.s3 + SnSpace.s4)
                         }
                     }
@@ -476,6 +513,64 @@ private struct ResultsContent: View {
             }
         }
         .padding(.bottom, SnSpace.s4)
+    }
+}
+
+/// Full-width card for the nearest same-zone result: minutes, floor, and a Route button.
+private struct HeroCard: View {
+    let poi: Poi
+    let floor: String
+    let hasZones: Bool
+    let lang: Lang
+    let onPick: () -> Void
+    let onRoute: () -> Void
+
+    var body: some View {
+        HStack(spacing: SnSpace.s3) {
+            Button(action: onPick) {
+                HStack(spacing: SnSpace.s3) {
+                    StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 34)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(poi.name.get(lang))
+                            .font(SnText.headline)
+                            .foregroundStyle(SnColor.ink)
+                            .lineLimit(1)
+                        Text([poi.walkMinutes.map { Str.walkMinutes($0).get(lang) }, floor, hasZones ? Str.sameSideOfGates.get(lang) : nil].compactMap { $0 }.joined(separator: " · "))
+                            .font(SnText.caption)
+                            .foregroundStyle(SnColor.ink3)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: SnSpace.s2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("results.hero.\(poi.poiId)")
+            SnButton(Str.route.get(lang), .primary, small: true, expand: false, action: onRoute)
+                .accessibilityIdentifier("results.hero.route")
+        }
+        .padding(SnSpace.s3)
+        .background(SnColor.routeSoft, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+    }
+}
+
+/// Trailing pill on a result row: straight to the route preview, skipping the detail sheet.
+private struct GoPill: View {
+    let lang: Lang
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(Str.go.get(lang))
+                .font(SnText.caption.weight(.semibold))
+                .foregroundStyle(SnColor.onAccent)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 32)
+                .background(SnColor.route, in: Capsule())
+                .frame(minWidth: SnSpace.hit, minHeight: SnSpace.hit)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

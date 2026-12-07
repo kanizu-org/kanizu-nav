@@ -147,11 +147,30 @@ struct Poi: Decodable, Hashable, Identifiable {
     var accessible: Bool
     var stepFreeReachable: Bool
     var hidden: Bool
+    /// Walking seconds and metres from where the traveller is, when the search ranked by walking (`rank_by_walking`).
+    var walkS: Double?
+    var walkM: Double?
+    /// `same_zone`, `via_gate` or `unreachable` relative to the traveller's fare zone.
+    var zoneRelation: String?
+    /// The lift, escalator or gate itself is out of service right now (ranked walking searches only).
+    var outOfService: Bool = false
 
     var id: String { poiId }
 
+    /// Whole minutes for a row, rounded the way the route preview rounds its ETA.
+    var walkMinutes: Int? { walkS.map { max(1, Int(($0 / 60).rounded())) } }
+    var isViaGate: Bool { zoneRelation == "via_gate" }
+
+    /// The #1 result earns the full-width card only when it was ranked by walking,
+    /// is on the traveller's side of the gates, and is in service.
+    static func hero(of results: [Poi]) -> Poi? {
+        guard let first = results.first, first.walkS != nil, !first.isViaGate, !first.outOfService else { return nil }
+        return first
+    }
+
     enum CodingKeys: String, CodingKey {
         case poiId, name, category, stanaviIcon, levelId, nodeId, fareZoneId, xyz, accessible, stepFreeReachable, hidden
+        case walkS, walkM, zoneRelation, outOfService
     }
 
     init(from decoder: Decoder) throws {
@@ -167,6 +186,10 @@ struct Poi: Decodable, Hashable, Identifiable {
         accessible = try c.value(.accessible, or: false)
         stepFreeReachable = try c.value(.stepFreeReachable, or: false)
         hidden = try c.value(.hidden, or: false)
+        walkS = try c.decodeIfPresent(Double.self, forKey: .walkS)
+        walkM = try c.decodeIfPresent(Double.self, forKey: .walkM)
+        zoneRelation = try c.decodeIfPresent(String.self, forKey: .zoneRelation)
+        outOfService = try c.value(.outOfService, or: false)
     }
 }
 
@@ -214,13 +237,28 @@ struct CategoriesResult: Decodable {
 
 struct SearchResult: Decodable {
     var hits: [Poi]
+    var recovery: SearchRecovery?
 
-    enum CodingKeys: String, CodingKey { case hits }
+    enum CodingKeys: String, CodingKey { case hits, recovery }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         hits = try c.value(.hits, or: [])
+        recovery = try c.decodeIfPresent(SearchRecovery.self, forKey: .recovery)
     }
+}
+
+/// Counterfactuals for an empty result set (ADR-05: never relaxes step-free or accessible filters).
+struct SearchRecovery: Decodable, Equatable {
+    struct OtherZone: Decodable, Equatable {
+        var paid: String
+        var count: Int
+    }
+    struct OtherFloors: Decodable, Equatable {
+        var count: Int
+    }
+    var otherZone: OtherZone?
+    var otherFloors: OtherFloors?
 }
 
 // MARK: - Routing and guidance

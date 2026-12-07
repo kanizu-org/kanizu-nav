@@ -206,6 +206,14 @@ impl PoiCategory {
     pub fn is_staff_desk(self) -> bool {
         matches!(self, Self::Ticketing | Self::Information | Self::FirstAid)
     }
+
+    /// Places a traveller crosses fare gates to reach by nature (platforms,
+    /// exits, the gates themselves, ticketing, onward transport): "Nearest"
+    /// ranks them by walking time alone. Every other category is an in-zone
+    /// amenity, and a same-zone one always ranks first.
+    pub fn is_gate_boundary(self) -> bool {
+        matches!(self, Self::Platform | Self::Exit | Self::Gate | Self::Ticketing | Self::Bus | Self::Taxi)
+    }
 }
 
 /// Extra vocabulary for any POI that asserts wheelchair access.
@@ -313,10 +321,36 @@ impl QuickChip {
         }
     }
 
+    /// The single category this chip stands for, when it is one.
+    pub fn category(self) -> Option<PoiCategory> {
+        match self {
+            Self::Restroom => Some(PoiCategory::Restroom),
+            Self::Locker => Some(PoiCategory::Locker),
+            Self::TicketOffice => Some(PoiCategory::Ticketing),
+            Self::Atm => Some(PoiCategory::Atm),
+            _ => None,
+        }
+    }
+
+    /// This chip's bit in [`Poi::chip_mask`].
+    pub const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
     /// True when `poi` belongs to this quick-chip. Used both to count chips in
     /// `search.categories` and to filter results in `search.query`, so counts
-    /// and query hits always agree.
+    /// and query hits always agree. Reads the load-time [`Poi::chip_mask`].
     pub fn matches(self, poi: &Poi) -> bool {
+        poi.chip_mask & self.bit() != 0
+    }
+
+    /// Every chip `poi` belongs to, as a [`Poi::chip_mask`]. Runs once per
+    /// POI at load: the keyword-gated chips normalise text.
+    pub fn mask_of(poi: &Poi) -> u16 {
+        Self::ALL.into_iter().filter(|chip| chip.classify(poi)).fold(0, |mask, chip| mask | chip.bit())
+    }
+
+    fn classify(self, poi: &Poi) -> bool {
         match self {
             Self::Restroom => poi.category == PoiCategory::Restroom,
             Self::Locker => poi.category == PoiCategory::Locker,
@@ -577,32 +611,37 @@ mod tests {
 
     #[test]
     fn quick_chip_katakana_and_false_positive_guards() {
-        let make_poi = |ja: &str, en: &str| Poi {
-            id: "poi-test".to_owned(),
-            name: L10n::new(ja, en),
-            category: PoiCategory::Shop,
-            category_raw: "shop".to_owned(),
-            kind: None,
-            icon_id: None,
-            keywords: Vec::new(),
-            level: 0,
-            xyz: [0.0; 3],
-            lon_lat: None,
-            node: 0,
-            unit_id: None,
-            edge: None,
-            offset_t: None,
-            zone: 0,
-            accessible: false,
-            step_free_reachable: true,
-            hidden: false,
-            priority: 1.0,
-            frontage_xy: None,
-            salience: None,
-            signage_code: None,
-            entrances: Vec::new(),
-            name_generic: false,
-            name_machine: false,
+        let make_poi = |ja: &str, en: &str| {
+            let mut poi = Poi {
+                id: "poi-test".to_owned(),
+                name: L10n::new(ja, en),
+                category: PoiCategory::Shop,
+                category_raw: "shop".to_owned(),
+                kind: None,
+                icon_id: None,
+                keywords: Vec::new(),
+                level: 0,
+                xyz: [0.0; 3],
+                lon_lat: None,
+                node: 0,
+                unit_id: None,
+                edge: None,
+                offset_t: None,
+                zone: 0,
+                accessible: false,
+                step_free_reachable: true,
+                hidden: false,
+                priority: 1.0,
+                chip_mask: 0,
+                frontage_xy: None,
+                salience: None,
+                signage_code: None,
+                entrances: Vec::new(),
+                name_generic: false,
+                name_machine: false,
+            };
+            poi.chip_mask = QuickChip::mask_of(&poi);
+            poi
         };
 
         let coffee_stand = make_poi("コーヒースタンド", "コーヒースタンド");
@@ -616,6 +655,56 @@ mod tests {
 
         let japan_shop = make_poi("ジャパンショップ", "Japan Shop");
         assert!(!QuickChip::Takeout.matches(&japan_shop), "ジャパンショップ must NOT false-match Takeout");
+    }
+
+    #[test]
+    fn chip_mask_is_computed_once_and_agrees_with_classification() {
+        let poi = |category: PoiCategory, raw: &str, ja: &str| {
+            let mut poi = Poi {
+                id: "p".to_owned(),
+                name: L10n::new(ja, ja),
+                category,
+                category_raw: raw.to_owned(),
+                kind: None,
+                icon_id: None,
+                keywords: Vec::new(),
+                level: 0,
+                xyz: [0.0; 3],
+                lon_lat: None,
+                node: 0,
+                unit_id: None,
+                edge: None,
+                offset_t: None,
+                zone: 0,
+                accessible: false,
+                step_free_reachable: true,
+                hidden: false,
+                priority: 1.0,
+                chip_mask: 0,
+                frontage_xy: None,
+                salience: None,
+                signage_code: None,
+                entrances: Vec::new(),
+                name_generic: false,
+                name_machine: false,
+            };
+            poi.chip_mask = QuickChip::mask_of(&poi);
+            poi
+        };
+        let restroom = poi(PoiCategory::Restroom, "restroom", "トイレ");
+        assert_eq!(restroom.chip_mask, QuickChip::Restroom.bit());
+        let cafe_bakery = poi(PoiCategory::Food, "food", "カフェ ベーカリー");
+        assert_eq!(cafe_bakery.chip_mask, QuickChip::Cafe.bit() | QuickChip::Takeout.bit());
+        assert!(QuickChip::Cafe.matches(&cafe_bakery) && QuickChip::Takeout.matches(&cafe_bakery));
+        // `matches` reads the stored mask only: clearing it un-matches.
+        let cleared = Poi { chip_mask: 0, ..cafe_bakery };
+        assert!(QuickChip::ALL.iter().all(|chip| !chip.matches(&cleared)));
+        // Every chip has its own bit inside a u16.
+        let all = QuickChip::ALL.iter().fold(0u16, |m, c| {
+            assert_eq!(m & c.bit(), 0);
+            m | c.bit()
+        });
+        assert_eq!(all.count_ones() as usize, QuickChip::ALL.len());
     }
 
     #[test]

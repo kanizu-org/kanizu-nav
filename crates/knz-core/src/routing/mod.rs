@@ -11,6 +11,7 @@
 pub mod graph;
 pub mod overlay;
 pub mod spatial;
+pub mod walk;
 
 mod astar;
 
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub use astar::RouteScratch;
 use astar::{admits, search, SearchSpec};
-use graph::{arc_flag, AssetIdx, ConnectorKind, EdgeIdx, Graph, NodeIdx, UNPAID_ZONE};
+use graph::{arc_flag, AssetIdx, ConnectorKind, EdgeIdx, Graph, NodeIdx, ZoneIdx, LEGACY_PAID_ZONE, UNPAID_ZONE};
 use overlay::{edge_flag, GraphOverlayMask, OverlayStatus};
 
 use crate::package::manifest::L10n;
@@ -49,6 +50,9 @@ pub enum Profile {
 #[serde(rename_all = "snake_case")]
 pub enum FarePolicy {
     /// Never cut through a fare zone the trip neither starts nor ends in.
+    /// A trip that starts and ends in the same zone stays inside it and
+    /// crosses no fare gate; only disconnected islands of the legacy
+    /// `"paid"` zone are joined through the unpaid concourse.
     #[default]
     AvoidUnrelatedZones,
     Ignore,
@@ -266,15 +270,30 @@ fn spec_for(graph: &Graph, mask: &GraphOverlayMask, req: &RouteRequest) -> Searc
         outdoor_factor: if req.prefer_indoor { OUTDOOR_PENALTY } else { 1.0 },
         block_bits: edge_flag::ANY_BLOCK,
         h_scale: if time_weighted { graph.h_scale_time * f64::from(mask.min_multiplier.min(1.0)) } else { graph.h_scale_len },
+        forbid_gates: false,
     }
 }
 
-fn set_allowed_zones(graph: &Graph, scratch: &mut RouteScratch, req: &RouteRequest, policy: FarePolicy) {
+/// The zone a same-zone trip must stay in, when `req` is one.
+fn same_zone(graph: &Graph, req: &RouteRequest, policy: FarePolicy) -> Option<ZoneIdx> {
+    let zone = graph.node_zone(req.from);
+    (policy == FarePolicy::AvoidUnrelatedZones && graph.zones().len() > 1 && graph.node_zone(req.to) == zone).then_some(zone)
+}
+
+/// True for the legacy catch-all paid zone, whose islands may be joined through the concourse.
+fn is_legacy_paid(graph: &Graph, zone: ZoneIdx) -> bool {
+    &*graph.zones()[zone as usize] == LEGACY_PAID_ZONE
+}
+
+/// Sets the zones `req` may walk in. `strict` keeps a same-zone trip inside its zone.
+fn set_allowed_zones(graph: &Graph, scratch: &mut RouteScratch, req: &RouteRequest, policy: FarePolicy, strict: bool) {
     let zones = graph.zones().len();
     scratch.zone_allowed.clear();
     scratch.zone_allowed.resize(zones, policy == FarePolicy::Ignore);
     if policy == FarePolicy::AvoidUnrelatedZones {
-        for zone in [UNPAID_ZONE, graph.node_zone(req.from), graph.node_zone(req.to)] {
+        let strict_zone = same_zone(graph, req, policy).filter(|_| strict);
+        let unpaid = strict_zone.is_none().then_some(UNPAID_ZONE);
+        for zone in [unpaid, Some(graph.node_zone(req.from)), Some(graph.node_zone(req.to))].into_iter().flatten() {
             scratch.zone_allowed[zone as usize] = true;
         }
     }
@@ -321,9 +340,25 @@ pub fn plan(
     }
     let fence = Fence { package_generation: pkg.generation(), overlay_revision: mask.revision() };
     let overlay = mask.status(now_unix_ms);
-    let spec = spec_for(graph, mask, req);
+    let mut spec = spec_for(graph, mask, req);
 
-    set_allowed_zones(graph, scratch, req, req.fare_policy);
+    // A same-zone trip never leaves through one gate and re-enters through
+    // another. Only islands of the legacy "paid" zone, disconnected inside
+    // it, are joined through the concourse.
+    let mut strict = same_zone(graph, req, req.fare_policy).is_some();
+    if strict {
+        spec.forbid_gates = true;
+        set_allowed_zones(graph, scratch, req, req.fare_policy, true);
+        let zone = graph.node_zone(req.from);
+        if zone != UNPAID_ZONE && is_legacy_paid(graph, zone) {
+            let unblocked = SearchSpec { block_bits: 0, h_scale: 0.0, ..spec };
+            if !search(&graph.forward, &graph.node_xyz, mask, &unblocked, scratch, req.from, Some(req.to)) {
+                strict = false;
+                spec.forbid_gates = false;
+            }
+        }
+    }
+    set_allowed_zones(graph, scratch, req, req.fare_policy, strict);
     if search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, Some(req.to)) {
         let (hops, summary, outdoor_m, step_free, width_unverified) = collect_route(graph, mask, scratch, req);
         return Ok(RouteOutcome::Route(Route {
@@ -410,13 +445,13 @@ pub fn plan(
 
     // Outages are not the cause. Find out which constraint is.
     let reachable = |spec: SearchSpec, policy: FarePolicy, scratch: &mut RouteScratch| {
-        set_allowed_zones(graph, scratch, req, policy);
+        set_allowed_zones(graph, scratch, req, policy, strict);
         search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, Some(req.to))
     };
     let with_steps = SearchSpec { require_step_free: false, min_width_m: 0.0, block_bits: 0, ..spec };
     let reason = if req.profile == Profile::StepFree && reachable(with_steps, req.fare_policy, scratch) {
         NoRouteReason::StepFreeUnavailable
-    } else if reachable(with_steps, FarePolicy::Ignore, scratch) {
+    } else if reachable(SearchSpec { forbid_gates: false, ..with_steps }, FarePolicy::Ignore, scratch) {
         NoRouteReason::ConstraintsUnsatisfiable
     } else {
         NoRouteReason::Disconnected
@@ -499,7 +534,7 @@ pub fn costs_from(pkg: &LoadedPackage, mask: &GraphOverlayMask, scratch: &mut Ro
     }
     let spec = SearchSpec { h_scale: 0.0, ..spec_for(graph, mask, req) };
     let flood = RouteRequest { to: req.from, ..*req };
-    set_allowed_zones(graph, scratch, &flood, req.fare_policy);
+    set_allowed_zones(graph, scratch, &flood, req.fare_policy, false);
     search(&graph.forward, &graph.node_xyz, mask, &spec, scratch, req.from, None);
     let mut costs = vec![f32::INFINITY; graph.node_count()];
     for node in scratch.settled() {

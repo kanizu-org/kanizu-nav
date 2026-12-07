@@ -274,6 +274,7 @@ fun StaNaviApp(vm: StationViewModel) {
                             lang = lang,
                             onFilter = { controller?.setResultFilter(it, activeLevelId = activeLevelId) },
                             onPick = { controller?.selectPoi(it.poiId) },
+                            onRoute = { controller?.directions(it) },
                             onClose = { controller?.back() },
                         )
                         is Phase.Detail -> DetailContent(

@@ -128,6 +128,14 @@ enum Str {
     static let filterFree = L10n("改札外", "Outside gates")
     static let noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters")
     static let resetFilters = L10n("条件をリセット", "Reset filters")
+    static let sameSideOfGates = L10n("改札を出ずに行けます", "Same side of the gates")
+    static let route = L10n("経路", "Route")
+    static let go = L10n("案内", "Go")
+
+    static func walkMinutes(_ minutes: Int) -> L10n { L10n("徒歩\(minutes)分", "\(minutes) min") }
+    static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates") }
+    static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates") }
+    static func showOtherFloors(_ count: Int) -> L10n { L10n("ほかの階の\(count)件を表示", "Show \(count) on other floors") }
 
     static func resultCount(_ count: Int, _ lang: Lang) -> String {
         switch lang {

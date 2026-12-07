@@ -157,6 +157,7 @@ struct ResultSetState: Equatable {
     var query: String?
     var results: [Poi]
     var filter: ResultFilter = ResultFilter()
+    var recovery: SearchRecovery?
 }
 
 /// Where the traveller is in the app's flow; each phase owns the bottom sheet.
@@ -353,15 +354,16 @@ final class StationController {
         if case .detail = state.phase { clearSelection() }
         returnToResults = nil
         let filter = ResultFilter()
-        let hits = queryResultSet(categoryId: chip.id, query: nil, filter: filter, activeLevelId: nil)
+        let found = queryResults(categoryId: chip.id, query: nil, filter: filter, activeLevelId: nil)
         state.phase = .results(
             ResultSetState(
                 title: chip.label,
                 categoryId: chip.id,
                 iconId: chip.iconId,
                 query: nil,
-                results: hits,
-                filter: filter
+                results: found.hits,
+                filter: filter,
+                recovery: found.recovery
             )
         )
         syncMarkers()
@@ -373,15 +375,16 @@ final class StationController {
         guard case .search(let query, _, .browse) = state.phase, !query.isBlank else { return }
         returnToResults = nil
         let filter = ResultFilter()
-        let hits = queryResultSet(categoryId: nil, query: query, filter: filter, activeLevelId: nil)
+        let found = queryResults(categoryId: nil, query: query, filter: filter, activeLevelId: nil)
         state.phase = .results(
             ResultSetState(
                 title: L10n(query, query),
                 categoryId: nil,
                 iconId: nil,
                 query: query,
-                results: hits,
-                filter: filter
+                results: found.hits,
+                filter: filter,
+                recovery: found.recovery
             )
         )
         syncMarkers()
@@ -396,27 +399,40 @@ final class StationController {
             effective.paid = .all
         }
         let levelId = effective.thisFloor ? (activeLevelId ?? state.here?.levelId) : nil
-        let hits = queryResultSet(
+        let found = queryResults(
             categoryId: current.categoryId,
             query: current.query,
             filter: effective,
             activeLevelId: levelId
         )
         current.filter = effective
-        current.results = hits
+        current.results = found.hits
+        current.recovery = found.recovery
         state.phase = .results(current)
         syncResultSet()
     }
 
-    private func queryResultSet(categoryId: String?, query: String?, filter: ResultFilter, activeLevelId: String?) -> [Poi] {
+    /// Ranks by walking time from where the traveller is (the route preview's profile and indoor
+    /// preference, so a row's minutes match the preview); nil when the app does not know where that is.
+    private func walkingRank(_ s: UiState) -> [String: Any]? {
+        guard s.canUseCurrentLocation else { return nil }
+        return [
+            "from": endpointPayload(.currentLocation, s),
+            "profile": RouteProfile.fastest.rawValue,
+            "prefer_indoor": s.preferIndoor,
+        ]
+    }
+
+    private func queryResults(categoryId: String?, query: String?, filter: ResultFilter, activeLevelId: String?) -> (hits: [Poi], recovery: SearchRecovery?) {
         var payload: [String: Any] = ["locale": state.lang.code, "limit": 200]
+        if let rank = walkingRank(state) { payload["rank_by_walking"] = rank }
         if let categoryId { payload["category"] = categoryId }
         if let query, !query.isBlank { payload["text"] = query }
         if let activeLevelId, !activeLevelId.isBlank { payload["level_id"] = activeLevelId }
         if state.hasZones && filter.paid != .all { payload["paid"] = filter.paid.rawValue }
         if filter.accessibleOnly { payload["accessible_only"] = true }
         let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
-        return found?.hits.filter { !$0.hidden } ?? []
+        return (found?.hits.filter { !$0.hidden } ?? [], found?.recovery)
     }
 
     /// Opens search to replace the origin or destination of the active route preview without dropping it.
@@ -435,7 +451,8 @@ final class StationController {
         if query.isBlank {
             results = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         } else {
-            let payload: [String: Any] = ["text": query, "locale": s.lang.code, "limit": 40]
+            var payload: [String: Any] = ["text": query, "locale": s.lang.code, "limit": 40]
+            if let rank = walkingRank(s) { payload["rank_by_walking"] = rank }
             let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
             results = found?.hits.filter { !$0.hidden } ?? []
         }

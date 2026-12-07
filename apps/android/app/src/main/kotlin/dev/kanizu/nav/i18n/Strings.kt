@@ -140,6 +140,14 @@ object Str {
     val filterFree = L10n("改札外", "Outside gates")
     val noMatchFilters = L10n("条件に合う施設がありません", "No places match these filters")
     val resetFilters = L10n("条件をリセット", "Reset filters")
+    val sameSideOfGates = L10n("改札を出ずに行けます", "Same side of the gates")
+    val route = L10n("経路", "Route")
+    val go = L10n("案内", "Go")
+
+    fun walkMinutes(minutes: Int) = L10n("徒歩${minutes}分", "$minutes min")
+    fun showInsideGates(count: Int) = L10n("改札内の${count}件を表示", "Show $count inside the gates")
+    fun showOutsideGates(count: Int) = L10n("改札外の${count}件を表示", "Show $count outside the gates")
+    fun showOtherFloors(count: Int) = L10n("ほかの階の${count}件を表示", "Show $count on other floors")
 
     fun resultCount(count: Int, lang: Lang): String = when (lang) {
         Lang.Ja -> "${count}件"

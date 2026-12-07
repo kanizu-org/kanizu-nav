@@ -20,6 +20,7 @@ import dev.kanizu.nav.core.RouteFloor
 import dev.kanizu.nav.core.RouteFloors
 import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.RouteProgress
+import dev.kanizu.nav.core.SearchRecovery
 import dev.kanizu.nav.core.SearchResult
 import dev.kanizu.nav.i18n.Str
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -142,6 +143,7 @@ sealed interface Phase {
         val query: String? = null,
         val results: List<Poi> = emptyList(),
         val filter: ResultFilter = ResultFilter(),
+        val recovery: SearchRecovery? = null,
     ) : Phase
 
     data class Detail(val poi: Poi) : Phase
@@ -328,7 +330,7 @@ class StationController(
         if (state.value.phase is Phase.Detail) clearSelection()
         returnToResults = null
         val filter = ResultFilter()
-        val hits = queryResultSet(categoryId = chip.id, query = null, filter = filter, activeLevelId = null)
+        val found = queryResults(categoryId = chip.id, query = null, filter = filter, activeLevelId = null)
         _state.update {
             it.copy(
                 phase = Phase.Results(
@@ -336,8 +338,9 @@ class StationController(
                     categoryId = chip.id,
                     iconId = chip.iconId,
                     query = null,
-                    results = hits,
+                    results = found.hits,
                     filter = filter,
+                    recovery = found.recovery,
                 ),
             )
         }
@@ -351,7 +354,7 @@ class StationController(
         if (current.purpose !is SearchPurpose.Browse || current.query.isBlank()) return
         returnToResults = null
         val filter = ResultFilter()
-        val hits = queryResultSet(categoryId = null, query = current.query, filter = filter, activeLevelId = null)
+        val found = queryResults(categoryId = null, query = current.query, filter = filter, activeLevelId = null)
         _state.update {
             it.copy(
                 phase = Phase.Results(
@@ -359,8 +362,9 @@ class StationController(
                     categoryId = null,
                     iconId = null,
                     query = current.query,
-                    results = hits,
+                    results = found.hits,
                     filter = filter,
+                    recovery = found.recovery,
                 ),
             )
         }
@@ -374,34 +378,50 @@ class StationController(
         val current = s.phase as? Phase.Results ?: return
         val effective = if (s.hasZones) filter else filter.copy(paid = PaidFilter.All)
         val levelId = if (effective.thisFloor) activeLevelId ?: s.here?.levelId else null
-        val hits = queryResultSet(
+        val found = queryResults(
             categoryId = current.categoryId,
             query = current.query,
             filter = effective,
             activeLevelId = levelId,
         )
-        _state.update { it.copy(phase = current.copy(results = hits, filter = effective)) }
+        _state.update { it.copy(phase = current.copy(results = found.hits, filter = effective, recovery = found.recovery)) }
         syncResultSet()
     }
 
-    private fun queryResultSet(
+    /**
+     * Ranks by walking time from where the traveller is (fastest, with the indoor preference, so a
+     * row's minutes match the route preview); omitted when the app does not know where that is.
+     */
+    private fun JsonObjectBuilder.walkingRank(s: UiState) {
+        if (!s.canUseCurrentLocation) return
+        putJsonObject("rank_by_walking") {
+            putJsonObject("from") { endpoint(RouteEndpoint.CurrentLocation, s) }
+            put("profile", RouteProfile.Fastest.wire)
+            put("prefer_indoor", s.preferIndoor)
+        }
+    }
+
+    private class Found(val hits: List<Poi>, val recovery: SearchRecovery?)
+
+    private fun queryResults(
         categoryId: String?,
         query: String?,
         filter: ResultFilter,
         activeLevelId: String?,
-    ): List<Poi> {
+    ): Found {
         val s = state.value
         val payload = buildJsonObject {
             put("locale", s.lang.code)
             put("limit", 200)
+            walkingRank(s)
             categoryId?.let { put("category", it) }
             query?.takeIf { it.isNotBlank() }?.let { put("text", it) }
             activeLevelId?.takeIf { it.isNotBlank() }?.let { put("level_id", it) }
             if (s.hasZones && filter.paid != PaidFilter.All) put("paid", filter.paid.wire)
             if (filter.accessibleOnly) put("accessible_only", true)
         }
-        return runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }
-            .getOrDefault(emptyList())
+        val found = runCatching { decode<SearchResult>(session.call("search.query", payload.toString())) }.getOrNull()
+        return Found(found?.hits?.filter { !it.hidden }.orEmpty(), found?.recovery)
     }
 
     /** Opens search to replace the origin or destination of the active route preview without dropping it. */
@@ -430,6 +450,7 @@ class StationController(
                 put("text", query)
                 put("locale", s.lang.code)
                 put("limit", 40)
+                walkingRank(s)
             }
             runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }.getOrDefault(emptyList())
         }
