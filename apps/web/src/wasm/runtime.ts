@@ -50,6 +50,7 @@ export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') 
 import { WALK_SPEED_MPS, type L10n, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
 import {
+  adaptRustGuidance,
   adaptRustRoute,
   adaptSearchHits,
   buildStationFromPackage,
@@ -64,15 +65,19 @@ import {
   type QuickPickItem,
   type RustCategoriesResponse,
   type RustEmptyRecovery,
+  type RustGuidedRoute,
   type RustNearestResponse,
   type RustZoneRelation,
   type RustLabelCatalogEntry,
   type RustMapView,
   type RustMarkerInput,
+  type RustNavMode,
+  type RustNavResponse,
   type RustPickHit,
   type RustPositionResponse,
   type RustRouteOutcome,
   type RustSearchResponse,
+  type RustVoiceMode,
   type ViewMode,
 } from './types.ts';
 
@@ -1186,6 +1191,118 @@ class KnzWebRuntime {
 
   public resetPosition(): void {
     this.sessionCall('position.reset');
+  }
+
+  public setFloorPosition(levelId: string, nowMs = Date.now()): RustPositionResponse | null {
+    return this.sessionCall<RustPositionResponse>('position.set_floor', {
+      level_id: levelId,
+      timestamp_ms: Math.round(nowMs),
+    });
+  }
+
+  /* ─────────────────────────── active nav (`nav.*`) ─────────────────────────── */
+
+  public adaptGuidance(g: RustGuidedRoute | undefined): GuidedRoute | null {
+    return adaptRustGuidance(g, this.levelIdsByIndex, this.levelAlias);
+  }
+
+  public navStart(opts: {
+    mode?: RustNavMode;
+    locale?: 'ja' | 'en';
+    voice?: RustVoiceMode;
+    profile?: RouteProfile;
+    preferIndoor?: boolean;
+    demoSpeed?: number;
+    nowMs?: number;
+  }): RustNavResponse | null {
+    const rustProfile = opts.profile ? (opts.profile === 'stepfree' ? 'step_free' : 'fastest') : undefined;
+    const preferIndoor = opts.preferIndoor ?? (opts.profile !== undefined ? opts.profile === 'indoor' : undefined);
+    return this.sessionCall<RustNavResponse>('nav.start', {
+      ...(opts.mode ? { mode: opts.mode } : {}),
+      ...(opts.locale ? { locale: opts.locale } : {}),
+      ...(opts.voice ? { voice: opts.voice } : {}),
+      ...(rustProfile ? { profile: rustProfile } : {}),
+      ...(preferIndoor !== undefined ? { prefer_indoor: preferIndoor } : {}),
+      ...(opts.demoSpeed != null ? { demo_speed: opts.demoSpeed } : {}),
+      now_ms: Math.round(opts.nowMs ?? Date.now()),
+    });
+  }
+
+  public navState(): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.state');
+  }
+
+  public navTick(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.tick', { now_ms: Math.round(nowMs) });
+  }
+
+  public navPause(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.pause', { now_ms: Math.round(nowMs) });
+  }
+
+  public navResume(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.resume', { now_ms: Math.round(nowMs) });
+  }
+
+  public navEnd(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.end', { now_ms: Math.round(nowMs) });
+  }
+
+  public navUndoEnd(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.undo_end', { now_ms: Math.round(nowMs) });
+  }
+
+  public navStepNext(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.step_through.next', { now_ms: Math.round(nowMs) });
+  }
+
+  public navStepPrev(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.step_through.prev', { now_ms: Math.round(nowMs) });
+  }
+
+  public navConfirmFloor(levelId: string, nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.confirm_floor', {
+      level_id: levelId,
+      now_ms: Math.round(nowMs),
+    });
+  }
+
+  public navConfirmArrival(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.confirm_arrival', { now_ms: Math.round(nowMs) });
+  }
+
+  public navAcceptReroute(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.reroute.accept', { now_ms: Math.round(nowMs) });
+  }
+
+  public navDeclineReroute(nowMs = Date.now()): RustNavResponse | null {
+    return this.sessionCall<RustNavResponse>('nav.reroute.decline', { now_ms: Math.round(nowMs) });
+  }
+
+  public navSetOptions(opts: {
+    mode?: RustNavMode;
+    locale?: 'ja' | 'en';
+    voice?: RustVoiceMode;
+    profile?: RouteProfile;
+    preferIndoor?: boolean;
+    demoSpeed?: number;
+    nowMs?: number;
+  }): RustNavResponse | null {
+    const rustProfile = opts.profile ? (opts.profile === 'stepfree' ? 'step_free' : 'fastest') : undefined;
+    const preferIndoor = opts.preferIndoor ?? (opts.profile !== undefined ? opts.profile === 'indoor' : undefined);
+    return this.sessionCall<RustNavResponse>('nav.set_options', {
+      ...(opts.mode ? { mode: opts.mode } : {}),
+      ...(opts.locale ? { locale: opts.locale } : {}),
+      ...(opts.voice ? { voice: opts.voice } : {}),
+      ...(rustProfile ? { profile: rustProfile } : {}),
+      ...(preferIndoor !== undefined ? { prefer_indoor: preferIndoor } : {}),
+      ...(opts.demoSpeed != null ? { demo_speed: opts.demoSpeed } : {}),
+      now_ms: Math.round(opts.nowMs ?? Date.now()),
+    });
+  }
+
+  public showRouteFloor(legIndex: number): void {
+    this.mapCall('map.show_route_floor', { leg_index: legIndex });
   }
 }
 

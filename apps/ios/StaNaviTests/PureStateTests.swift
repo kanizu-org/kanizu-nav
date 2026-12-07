@@ -32,29 +32,118 @@ final class DemoWalkTests: XCTestCase {
     }
 }
 
-final class RouteGeometryTests: XCTestCase {
-    private var guidance: Guidance!
-
-    override func setUpWithError() throws {
-        guidance = try KnzJSON.decode(Guidance.self, guidanceJSON)
+final class NavStateDecodingTests: XCTestCase {
+    func testDecodesBannerAnchorJaLookaheadAndTransitionWrongStop() throws {
+        let json = """
+        {
+          "seq": 12,
+          "fence": {"package_generation": 2, "overlay_revision": 3},
+          "mode": "live",
+          "phase": {"kind": "transition", "transition": 0, "stage": "wrong_stop"},
+          "confidence": "medium",
+          "banner": {
+            "glyph": "elevator_down",
+            "chained": "turn_right",
+            "countdown_m": 15,
+            "approximate": true,
+            "primary": {"text": "Take Elevator A down to B1", "lang": "en"},
+            "lookahead": {"glyph": "turn_right", "text": {"text": "Then turn right at Central Gate", "lang": "en"}},
+            "tone": "attention",
+            "anchors": ["Elevator A", "B1"],
+            "anchor_ja": "エレベーターA · B1"
+          },
+          "hud": {
+            "remaining_m": 85.5,
+            "remaining_s": 72.0,
+            "progress": 0.4,
+            "floor_changes_left": 1,
+            "strip": [
+              {"level_id": "level-2f", "short_name": "2F", "share": 0.4, "connector": "elevator"},
+              {"level_id": "level-b1f", "short_name": "B1", "share": 0.6}
+            ],
+            "strip_at": 0.45
+          },
+          "transition": {
+            "transition_index": 0,
+            "asset_id": "elev-a",
+            "kind": "elevator",
+            "direction": "down",
+            "from": {"level_id": "level-2f", "short_name": "2F"},
+            "to": {"level_id": "level-b1f", "short_name": "B1"},
+            "stage": "wrong_stop",
+            "ride_fraction": 0.5,
+            "flight_count": 2,
+            "observed_stop": {"level_id": "level-1f", "short_name": "1F"},
+            "door": {"entry": "front", "exit": "rear"},
+            "stops": ["2F", "1F", "B1"]
+          },
+          "prompt": {
+            "kind": "reroute_offer",
+            "delta_s": -30.0,
+            "delta_m": -25.0,
+            "new_duration_s": 42.0,
+            "new_distance_m": 60.5,
+            "fare_gate_change": true
+          },
+          "cues": [
+            {
+              "cue_seq": 5,
+              "kind": "transition_stage",
+              "step_index": 2,
+              "haptic": "warning",
+              "spoken": {"text": "This is 1F, stay on for B1", "lang": "en"},
+              "voice_level": "alerts",
+              "timestamp_ms": 12345
+            }
+          ],
+          "step_index": 2,
+          "step_count": 5,
+          "progress_m": 42.0,
+          "locale": "en",
+          "voice": "alerts"
+        }
+        """
+        let nav = try KnzJSON.decode(NavState.self, json)
+        XCTAssertEqual(nav.seq, 12)
+        XCTAssertTrue(nav.phase.isTransition)
+        XCTAssertEqual(nav.phase.stage, "wrong_stop")
+        XCTAssertEqual(nav.banner.glyph, "elevator_down")
+        XCTAssertEqual(nav.banner.chained, "turn_right")
+        XCTAssertEqual(nav.banner.countdownM, 15)
+        XCTAssertTrue(nav.banner.approximate)
+        XCTAssertEqual(nav.banner.anchorJa, "エレベーターA · B1")
+        XCTAssertEqual(nav.banner.lookahead?.glyph, "turn_right")
+        XCTAssertEqual(nav.hud.strip.map(\.shortName), ["2F", "B1"])
+        XCTAssertEqual(nav.transition?.observedStop?.shortName, "1F")
+        XCTAssertEqual(nav.transition?.door?.exit, "rear")
+        XCTAssertEqual(nav.transition?.stops, ["2F", "1F", "B1"])
+        XCTAssertEqual(nav.prompt?.kind, "reroute_offer")
+        XCTAssertEqual(nav.prompt?.fareGateChange, true)
+        XCTAssertEqual(nav.cues.first?.cueSeq, 5)
     }
 
-    func testHeadingFollowsTheSegmentUnderfoot() throws {
-        XCTAssertEqual(try XCTUnwrap(RouteGeometry.headingDeg(guidance, at: 10)), 0, accuracy: 1e-9)
-        // At the corner the zero-length segment has no direction: the next one decides.
-        XCTAssertEqual(try XCTUnwrap(RouteGeometry.headingDeg(guidance, at: 30)), 90, accuracy: 1e-9)
-        XCTAssertEqual(try XCTUnwrap(RouteGeometry.headingDeg(guidance, at: 69)), 90, accuracy: 1e-9)
-    }
+    func testDecodesAllPromptKindsAndArrival() throws {
+        let wrongFloor = try KnzJSON.decode(
+            NavPrompt.self,
+            #"{"kind":"wrong_floor","observed":{"level_id":"level-b1f","short_name":"B1F"},"expected":{"level_id":"level-1f","short_name":"1F"}}"#
+        )
+        XCTAssertEqual(wrongFloor.kind, "wrong_floor")
+        XCTAssertEqual(wrongFloor.observed?.shortName, "B1F")
+        XCTAssertEqual(wrongFloor.expected?.shortName, "1F")
 
-    func testARouteThatOnlyGoesUpHasNoHeading() throws {
-        let lift = try KnzJSON.decode(Guidance.self, #"{"cumulative_m":[0,6],"points":[{"level":0,"xyz":[1,1,0]},{"level":1,"xyz":[1,1,6]}]}"#)
-        XCTAssertNil(RouteGeometry.headingDeg(lift, at: 0))
-    }
+        let waitAlt = try KnzJSON.decode(NavPrompt.self, #"{"kind":"elevator_wait_alternative","waited_s":45}"#)
+        XCTAssertEqual(waitAlt.kind, "elevator_wait_alternative")
+        XCTAssertEqual(waitAlt.waitedS, 45)
 
-    func testStepsAdvanceAsTheirEndsArePassed() {
-        XCTAssertEqual(RouteGeometry.step(guidance, at: 0), 1)
-        XCTAssertEqual(RouteGeometry.step(guidance, at: 30), 2)
-        XCTAssertEqual(RouteGeometry.step(guidance, at: 70), 3)
+        let blocked = try KnzJSON.decode(NavPrompt.self, #"{"kind":"step_free_blocked"}"#)
+        XCTAssertEqual(blocked.kind, "step_free_blocked")
+
+        let arrival = try KnzJSON.decode(
+            NavArrival.self,
+            #"{"arrived":true,"level":{"level_id":"level-1f","short_name":"1F"},"distance_m":70.0,"floor_changes":1,"side":"right"}"#
+        )
+        XCTAssertTrue(arrival.arrived)
+        XCTAssertEqual(arrival.side, "right")
     }
 }
 

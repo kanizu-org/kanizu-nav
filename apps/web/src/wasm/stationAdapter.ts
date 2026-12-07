@@ -374,12 +374,12 @@ function mapManeuver(m: RustStep['maneuver']): { kind: StepKind; turn?: Turn } {
   }
 }
 
-export function adaptRustRoute(
-  res: RustRouteSuccess,
+export function adaptRustGuidance(
+  g: import('./types.ts').RustGuidedRoute | undefined,
   levelIdsByIndex: readonly string[],
   levelAlias: Record<string, LevelId>,
+  metrics?: { distanceM: number; durationS: number; edgeIds?: number[] },
 ): GuidedRoute | null {
-  const g = res.guidance;
   if (!g || g.points.length === 0) return null;
   const canon = (id: string) => levelAlias[id] ?? id;
 
@@ -428,12 +428,15 @@ export function adaptRustRoute(
       to: canon(c.to_level_id),
     }));
 
+  const distanceM = metrics?.distanceM ?? g.summary.distance_m;
+  const durationS = metrics?.durationS ?? g.summary.duration_s;
+
   return {
     path: {
-      costM: res.duration_s * WALK_SPEED_MPS,
-      lengthM: res.distance_m,
-      seconds: res.duration_s,
-      edgeIds: res.hops.map((h) => h.edge),
+      costM: durationS * WALK_SPEED_MPS,
+      lengthM: distanceM,
+      seconds: durationS,
+      edgeIds: metrics?.edgeIds ?? [],
     },
     points,
     steps,
@@ -446,6 +449,18 @@ export function adaptRustRoute(
     },
     cumulative: g.cumulative_m,
   };
+}
+
+export function adaptRustRoute(
+  res: RustRouteSuccess,
+  levelIdsByIndex: readonly string[],
+  levelAlias: Record<string, LevelId>,
+): GuidedRoute | null {
+  return adaptRustGuidance(res.guidance, levelIdsByIndex, levelAlias, {
+    distanceM: res.distance_m,
+    durationS: res.duration_s,
+    edgeIds: res.hops.map((h) => h.edge),
+  });
 }
 
 /* ─────────────────────────── search adaptation ─────────────────────────── */

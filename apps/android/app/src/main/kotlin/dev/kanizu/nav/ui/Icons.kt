@@ -117,6 +117,126 @@ object SnIcons {
         }
     }
 
+    val arrowUp: ImageVector by lazy {
+        stroked("arrowUp", SEMIBOLD) {
+            moveTo(12f, 19.5f); verticalLineTo(4.5f)
+            moveTo(6.5f, 10f); lineTo(12f, 4.5f); lineTo(17.5f, 10f)
+        }
+    }
+
+    val arrowDown: ImageVector by lazy {
+        stroked("arrowDown", SEMIBOLD) {
+            moveTo(12f, 4.5f); verticalLineTo(19.5f)
+            moveTo(6.5f, 14f); lineTo(12f, 19.5f); lineTo(17.5f, 14f)
+        }
+    }
+
+    val turnLeft: ImageVector by lazy {
+        stroked("turnLeft", SEMIBOLD) {
+            moveTo(17f, 19.5f); verticalLineTo(10.5f); horizontalLineTo(5.5f)
+            moveTo(10f, 6f); lineTo(5.5f, 10.5f); lineTo(10f, 15f)
+        }
+    }
+
+    val turnRight: ImageVector by lazy {
+        stroked("turnRight", SEMIBOLD) {
+            moveTo(7f, 19.5f); verticalLineTo(10.5f); horizontalLineTo(18.5f)
+            moveTo(14f, 6f); lineTo(18.5f, 10.5f); lineTo(14f, 15f)
+        }
+    }
+
+    val slightLeft: ImageVector by lazy {
+        stroked("slightLeft", SEMIBOLD) {
+            moveTo(15f, 19.5f); verticalLineTo(13f); lineTo(7.5f, 5.5f)
+            moveTo(7.5f, 11.5f); verticalLineTo(5.5f); horizontalLineTo(13.5f)
+        }
+    }
+
+    val slightRight: ImageVector by lazy {
+        stroked("slightRight", SEMIBOLD) {
+            moveTo(9f, 19.5f); verticalLineTo(13f); lineTo(16.5f, 5.5f)
+            moveTo(10.5f, 5.5f); horizontalLineTo(16.5f); verticalLineTo(11.5f)
+        }
+    }
+
+    val uTurn: ImageVector by lazy {
+        stroked("uTurn", SEMIBOLD) {
+            moveTo(17f, 19.5f); verticalLineTo(10f)
+            arcToRelative(5f, 5f, 0f, false, false, -10f, 0f)
+            verticalLineTo(17.5f)
+            moveTo(3.5f, 14f); lineTo(7f, 17.5f); lineTo(10.5f, 14f)
+        }
+    }
+
+    val gate: ImageVector by lazy {
+        stroked("gate", MEDIUM) {
+            moveTo(5f, 4.5f); verticalLineTo(19.5f)
+            moveTo(19f, 4.5f); verticalLineTo(19.5f)
+            moveTo(5f, 12f); horizontalLineTo(10f)
+            moveTo(14f, 12f); horizontalLineTo(19f)
+        }
+    }
+
+    val arrive: ImageVector by lazy {
+        stroked("arrive", MEDIUM) {
+            moveTo(6f, 20f); verticalLineTo(4.5f)
+            moveTo(6f, 5f); horizontalLineTo(18f); lineTo(15.2f, 9.5f); lineTo(18f, 14f); horizontalLineTo(6f)
+        }
+    }
+
+    val warning: ImageVector by lazy {
+        stroked("warning", MEDIUM) {
+            moveTo(12f, 4f); lineTo(20.5f, 19f); horizontalLineTo(3.5f); close()
+            moveTo(12f, 10f); verticalLineTo(14f)
+            moveTo(12f, 16.8f); verticalLineTo(17f)
+        }
+    }
+
+    val sliders: ImageVector by lazy {
+        stroked("sliders", MEDIUM) {
+            moveTo(4f, 7f); horizontalLineTo(20f)
+            moveTo(4f, 12f); horizontalLineTo(20f)
+            moveTo(4f, 17f); horizontalLineTo(20f)
+            moveTo(9f, 5f); verticalLineTo(9f)
+            moveTo(15f, 10f); verticalLineTo(14f)
+            moveTo(11f, 15f); verticalLineTo(19f)
+        }
+    }
+
+    val chevronLeft: ImageVector by lazy {
+        stroked("chevronLeft", MEDIUM) {
+            moveTo(14.5f, 6f); lineTo(8.5f, 12f); lineTo(14.5f, 18f)
+        }
+    }
+
+    val pause: ImageVector by lazy {
+        stroked("pause", SEMIBOLD) {
+            moveTo(8.5f, 6f); verticalLineTo(18f)
+            moveTo(15.5f, 6f); verticalLineTo(18f)
+        }
+    }
+
+    val play: ImageVector by lazy {
+        ImageVector.Builder("play", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black), stroke = SolidColor(Color.Black), strokeLineWidth = 1.4f, strokeLineJoin = StrokeJoin.Round, pathFillType = PathFillType.NonZero) {
+                moveTo(7.5f, 5.5f); lineTo(18.5f, 12f); lineTo(7.5f, 18.5f); close()
+            }
+        }.build()
+    }
+
+    fun navGlyph(glyph: String): ImageVector = when (glyph) {
+        "turn_left" -> turnLeft
+        "turn_right" -> turnRight
+        "slight_left" -> slightLeft
+        "slight_right" -> slightRight
+        "u_turn" -> uTurn
+        "elevator_down", "escalator_down", "stairs_down", "ramp_down" -> arrowDown
+        "gate" -> gate
+        "arrive" -> arrive
+        "warning" -> warning
+        else -> arrowUp
+    }
+
     private const val REGULAR = 1.7f
     private const val MEDIUM = 1.9f
     private const val SEMIBOLD = 2.2f

@@ -147,7 +147,7 @@ map or draw it forgets the file, so its next open verifies every byte again. Rea
 | `map/MapHost.kt` | Surface lifecycle and the render thread (its own `Choreographer`, paced by `KNZ_PACING_*`) |
 | `map/MapSurfaceView.kt` | Touch input converted to `knz_map_gesture` steps; tap to pick |
 | `map/MapOverlay.kt` | Labels and the position dot, drawn by Compose |
-| `state/` | `StationController` (phases: browse, search, detail, preview, navigating), `DemoWalk`, `RouteGeometry`, `Format`. Pure Kotlin behind `JsonCaller`, unit-tested with fakes |
+| `state/` | `StationController` (phases: browse, search, detail, preview, navigating), `DemoWalk`, `Format`. Pure Kotlin behind `JsonCaller`, unit-tested with fakes |
 | `ui/` | Tokens, icons, components, chrome (top bar, floor rail, nav banner), the station sheet and its contents, search, the menu sheet |
 
 ### Surface lifecycle

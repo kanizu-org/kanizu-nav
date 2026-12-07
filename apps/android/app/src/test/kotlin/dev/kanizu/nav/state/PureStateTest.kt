@@ -1,12 +1,10 @@
 package dev.kanizu.nav.state
 
-import dev.kanizu.nav.core.Guidance
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.RoutePlan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,31 +38,6 @@ class DemoWalkTest {
         assertEquals(DemoWalk.WALK_MPS * DemoWalk.MAX_STEP_S, playing.advance(30.0).progressM, 1e-9)
         assertEquals(playing, playing.advance(Double.NaN))
         assertEquals(DemoWalk.MAX_SPEED, playing.withSpeed(100f).speed)
-    }
-}
-
-class RouteGeometryTest {
-    private val guidance = KnzJson.decodeFromString<Guidance>(GUIDANCE_JSON)
-
-    @Test
-    fun heading_follows_the_segment_underfoot() {
-        assertEquals(0.0, RouteGeometry.headingDegAt(guidance, 10.0)!!, 1e-9)
-        // At the corner the zero-length segment has no direction: the next one decides.
-        assertEquals(90.0, RouteGeometry.headingDegAt(guidance, 30.0)!!, 1e-9)
-        assertEquals(90.0, RouteGeometry.headingDegAt(guidance, 69.0)!!, 1e-9)
-    }
-
-    @Test
-    fun a_route_that_only_goes_up_has_no_heading() {
-        val lift = KnzJson.decodeFromString<Guidance>("""{"cumulative_m":[0,6],"points":[{"level":0,"xyz":[1,1,0]},{"level":1,"xyz":[1,1,6]}]}""")
-        assertNull(RouteGeometry.headingDegAt(lift, 0.0))
-    }
-
-    @Test
-    fun steps_advance_as_their_ends_are_passed() {
-        assertEquals(1, RouteGeometry.stepAt(guidance, 0.0))
-        assertEquals(2, RouteGeometry.stepAt(guidance, 30.0))
-        assertEquals(3, RouteGeometry.stepAt(guidance, 70.0))
     }
 }
 

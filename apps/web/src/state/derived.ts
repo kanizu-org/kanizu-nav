@@ -211,12 +211,17 @@ export function useRouteSet(): RouteSet | null {
   const blocked = useApp((s) => s.blocked);
   const profile = useApp((s) => s.profile);
   const allowStairsPreview = useApp((s) => s.allowStairsPreview);
-  const showing = useApp((s) => s.mode === 'route' || s.mode === 'nav');
+  const mode = useApp((s) => s.mode);
+  const hasActiveNavRoute = useApp((s) => s.activeNavRoute !== null);
+  const showing = mode === 'route' || mode === 'nav';
   const hasPosition = useHasPosition();
   const routeEpoch = knzRuntime.getRouteEpoch();
 
   return useMemo(() => {
     if (!knzRuntime.hasSession() || !showing) return null;
+    // During active nav with a mid-trip Rust `nav.*` replan override (`nav.set_options`,
+    // `nav.reroute.accept`, `nav.confirm_floor`), never invalidate or re-run `route.plan` from origin.
+    if (mode === 'nav' && hasActiveNavRoute) return routeMemo?.value ?? null;
     if (unresolved(routeTo, hasPosition, toMapPin) || unresolved(routeFrom, hasPosition, fromMapPin)) return null;
 
     const resolve = (ep: RouteEndpoint, pin: MapPin | null) => {
@@ -263,6 +268,8 @@ export function useRouteSet(): RouteSet | null {
     blocked,
     profile,
     allowStairsPreview,
+    mode,
+    hasActiveNavRoute,
     showing,
     hasPosition,
   ]);
@@ -280,11 +287,14 @@ export interface ActiveRoute {
 
 /** The route currently on the map, or null — never a silent substitute for a failed profile. */
 export function useActiveRoute(): ActiveRoute | null {
+  const mode = useApp((s) => s.mode);
+  const activeNavRoute = useApp((s) => s.activeNavRoute);
   const set = useRouteSet();
   const profile = useApp((s) => s.profile);
   const allowStairsPreview = useApp((s) => s.allowStairsPreview);
-  const showing = useApp((s) => s.mode === 'route' || s.mode === 'nav');
+  const showing = mode === 'route' || mode === 'nav';
   return useMemo(() => {
+    if (mode === 'nav' && activeNavRoute) return activeNavRoute;
     if (!set || !showing) return null;
     const entry = set.routes[profile];
     if (entry?.guided) {
@@ -294,7 +304,7 @@ export function useActiveRoute(): ActiveRoute | null {
       return { route: set.routes.fastest.guided, profile: 'fastest', stairsPreview: true, tone: 'stairs' };
     }
     return null;
-  }, [set, profile, allowStairsPreview, showing]);
+  }, [mode, activeNavRoute, set, profile, allowStairsPreview, showing]);
 }
 
 export const ROUTE_COLOR: Record<RouteTone, { main: number; done: number; css: string }> = {

@@ -485,7 +485,80 @@ await check('10. zoom gesture keeps cameraSpanM synchronized so locate preserves
   map.free();
 });
 
-await check('11. five languages: BCP-47 tags, Rust-resolved names and the Japanese signage second line', () => {
+await check('11. active navigation Rust nav.* lifecycle (start, scrub, pause/resume, step, set_options, end)', () => {
+  const planned = callSession<RustRouteOutcome>('route.plan', {
+    from: { node_id: station.hereNodeId },
+    to: { poi_id: platform1.id },
+    profile: 'fastest',
+    now_unix_ms: 1_000,
+    guidance: true,
+  });
+  assert.equal(planned.outcome, 'route');
+
+  const started = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.start', {
+    mode: 'live',
+    locale: 'en',
+    now_ms: 1_000,
+  });
+  assert.ok(started.nav, 'nav.start must return NavState');
+  assert.equal(started.nav.phase.kind, 'guiding');
+  assert.ok(started.nav.banner.primary.text.length > 0, 'banner.primary.text must be populated');
+  assert.ok(started.nav.hud.strip.length >= 1, 'hud.strip must carry floor segments');
+
+  // Scrub feeds Trip and returns fresh NavState alongside estimate
+  const scrubbed = callSession<{ estimate: unknown; nav?: import('../src/wasm/types.ts').RustNavState }>(
+    'position.scrub',
+    { progress_m: 15.0, timestamp_ms: 2_000 },
+  );
+  assert.ok(scrubbed.estimate && scrubbed.nav, 'position.scrub must return estimate + nav');
+  assert.ok(scrubbed.nav.progress_m >= 14.0);
+
+  // Pause -> Resume
+  const paused = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.pause', { now_ms: 2_500 });
+  assert.equal(paused.nav.phase.kind, 'paused');
+  const resumed = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.resume', { now_ms: 3_000 });
+  assert.notEqual(resumed.nav.phase.kind, 'paused');
+
+  // Step-through next & prev
+  const nextStep = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.step_through.next', {
+    now_ms: 3_500,
+  });
+  const prevStep = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.step_through.prev', {
+    now_ms: 4_000,
+  });
+  assert.ok(prevStep.nav.step_index <= nextStep.nav.step_index);
+
+  // Mid-trip profile switch via nav.set_options (including indoor -> fastest explicit prefer_indoor: false)
+  const switched = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'step_free', prefer_indoor: false, locale: 'ja', now_ms: 4_500 },
+  );
+  assert.equal(switched.outcome, 'route');
+  assert.equal(switched.nav.locale, 'ja');
+  assert.ok(switched.guidance, 'nav.set_options must return current-position guidance');
+
+  const toIndoor = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'fastest', prefer_indoor: true, now_ms: 4_700 },
+  );
+  assert.equal(toIndoor.outcome, 'route');
+  assert.ok(toIndoor.guidance, 'switching to indoor must return guidance');
+
+  const backToFastest = callSession<{ nav: import('../src/wasm/types.ts').RustNavState; outcome?: string; guidance?: unknown }>(
+    'nav.set_options',
+    { profile: 'fastest', prefer_indoor: false, now_ms: 4_850 },
+  );
+  assert.equal(backToFastest.outcome, 'route');
+  assert.ok(backToFastest.guidance, 'switching indoor -> fastest with prefer_indoor: false must replan');
+
+  // End + undo_end
+  const ended = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.end', { now_ms: 5_000 });
+  assert.equal(ended.nav.phase.kind, 'ended');
+  const undone = callSession<{ nav: import('../src/wasm/types.ts').RustNavState }>('nav.undo_end', { now_ms: 6_000 });
+  assert.notEqual(undone.nav.phase.kind, 'ended');
+});
+
+await check('12. five languages: BCP-47 tags, Rust-resolved names and the Japanese signage second line', () => {
   for (const [tag, lang] of [['ja-JP', 'ja'], ['en-GB', 'en'], ['zh-TW', 'zh-Hant'], ['zh-HK', 'zh-Hant'], ['zh-CN', 'zh-Hans'], ['zh', 'zh-Hans'], ['ko-KR', 'ko'], ['fr', 'en'], ['', 'ja']] as const) {
     assert.equal(parseLang(tag), lang, tag);
   }
