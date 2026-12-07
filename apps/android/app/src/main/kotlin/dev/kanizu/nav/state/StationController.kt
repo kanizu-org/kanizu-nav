@@ -476,14 +476,15 @@ class StationController(
         val demoPlaying = (liveWalk ?: nav?.walk)?.playing == true
         val shouldRun = nav != null && s.liveSensorsEnabled && !demoPlaying
         if (shouldRun) {
-            if (sensorCollector?.isActive != true) {
-                sensorCollector?.start()
+            if (sensorCollector != null && !sensorCollector.isActive) {
+                sensorCollector.start()
                 sensorsStartedBySelf = true
             }
-            if (s.tripRecordingEnabled && tripRecorder?.isRecording != true) {
+            if (s.tripRecordingEnabled && tripRecorder != null && !tripRecorder.isRecording) {
                 val stationId = s.station?.stationId ?: "unknown"
                 val gen = (s.station?.generation ?: 0L).toInt()
-                tripRecorder?.start(stationId, gen)
+                tripRecorder.start(stationId, gen)
+                sensorsStartedBySelf = true
             } else if (!s.tripRecordingEnabled && tripRecorder?.isRecording == true) {
                 tripRecorder.stop()
             }

@@ -6,6 +6,7 @@ import android.provider.Settings
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.kanizu.nav.core.JsonCaller
 import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.KnzMap
 import dev.kanizu.nav.core.KnzPackage
@@ -20,9 +21,11 @@ import dev.kanizu.nav.guidance.GuidanceSpeaker
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.map.MapHost
 import dev.kanizu.nav.sensors.LiveSensorCollector
+import dev.kanizu.nav.sensors.SensorCollecting
 import dev.kanizu.nav.sensors.SensorCollectorListener
 import dev.kanizu.nav.sensors.SessionDispatcher
 import dev.kanizu.nav.sensors.TripRecorder
+import dev.kanizu.nav.sensors.TripRecording
 import dev.kanizu.nav.state.GuidancePrefsStore
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.ui.PackageEntry
@@ -36,6 +39,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Owns the native handles of the station on show — package, session, map —
@@ -107,7 +111,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     val abiVersion: Int by lazy { KnzPackage.abiVersion }
 
-    private var lang = Lang.of(Locale.getDefault())
+    @Volatile private var lang = Lang.of(Locale.getDefault())
     @Volatile private var themeScheme = "light"
 
     init {
@@ -201,7 +205,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")
             val scheme = themeScheme
             if (scheme != "light") map.call("map.set_theme", """{"scheme":"$scheme"}""")
-            val controller = StationController(
+            val controller = buildGatedController(
+                activeController = { _controller.value },
                 session = dispatcher,
                 requestRender = mapHost::requestRender,
                 prefs = guidancePrefs,
@@ -291,6 +296,74 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val TAG = "StationViewModel"
+
+        /**
+         * Builds a [StationController] whose shared host side-effects (render requests, speech,
+         * haptics, live sensors, trip recorder) are gated on this controller being the currently
+         * installed instance ([activeController] === self). Background or superseded `load()` calls
+         * therefore cannot cancel active speech, trigger renders, or write to shared sensor/recorder
+         * state before [install] swaps the controller in.
+         */
+        internal fun buildGatedController(
+            activeController: () -> StationController?,
+            session: JsonCaller,
+            requestRender: () -> Unit,
+            prefs: GuidancePrefsStore,
+            onSpeak: (text: String, lang: String) -> Unit,
+            onCancelSpeech: () -> Unit,
+            onHaptic: (kind: String) -> Unit,
+            isHeadphonesConnected: () -> Boolean,
+            sensorCollector: SensorCollecting,
+            tripRecorder: TripRecording,
+        ): StationController {
+            val selfRef = AtomicReference<StationController?>(null)
+            fun isInstalled(): Boolean {
+                val self = selfRef.get()
+                return self != null && activeController() === self
+            }
+            val gatedSensors = object : SensorCollecting {
+                override val isActive: Boolean
+                    get() = isInstalled() && sensorCollector.isActive
+                override fun start() {
+                    if (isInstalled()) sensorCollector.start()
+                }
+                override fun stop() {
+                    if (isInstalled()) sensorCollector.stop()
+                }
+                override fun refreshPermissions() {
+                    if (isInstalled()) sensorCollector.refreshPermissions()
+                }
+            }
+            val gatedRecorder = object : TripRecording {
+                override val isRecording: Boolean
+                    get() = isInstalled() && tripRecorder.isRecording
+                override fun start(stationId: String, packageGeneration: Int) {
+                    if (isInstalled()) tripRecorder.start(stationId, packageGeneration)
+                }
+                override fun stop(): File? =
+                    if (isInstalled()) tripRecorder.stop() else null
+                override fun recordSensors(payload: JsonObject) {
+                    if (isInstalled()) tripRecorder.recordSensors(payload)
+                }
+                override fun recordPin(levelId: String, timestampMs: Long) {
+                    if (isInstalled()) tripRecorder.recordPin(levelId, timestampMs)
+                }
+                override fun recordConfirmFloor(levelId: String, timestampMs: Long) {
+                    if (isInstalled()) tripRecorder.recordConfirmFloor(levelId, timestampMs)
+                }
+            }
+            return StationController(
+                session = session,
+                requestRender = { if (isInstalled()) requestRender() },
+                prefs = prefs,
+                onSpeak = { text, lang -> if (isInstalled()) onSpeak(text, lang) },
+                onCancelSpeech = { if (isInstalled()) onCancelSpeech() },
+                onHaptic = { kind -> if (isInstalled()) onHaptic(kind) },
+                isHeadphonesConnected = isHeadphonesConnected,
+                sensorCollector = gatedSensors,
+                tripRecorder = gatedRecorder,
+            ).also { selfRef.set(it) }
+        }
     }
 }
 
