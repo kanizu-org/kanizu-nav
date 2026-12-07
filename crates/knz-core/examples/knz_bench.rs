@@ -21,10 +21,12 @@ use knz_core::package::manifest::Locale;
 use knz_core::package::{LoadedPackage, OpenOptions, Verify};
 use knz_core::routing::graph::{ConnectorKind, NodeIdx, NO_ASSET};
 use knz_core::routing::overlay::Freshness;
+use knz_core::routing::walk::WalkTier;
 use knz_core::routing::{Profile, Route, RouteOutcome, RouteRequest};
+use knz_core::search::category::QuickChip;
 use knz_core::search::SearchQuery;
 use knz_core::session::NavSession;
-use knz_core::testkit::{demo_station, random_station, rfc3339, DemoOptions, Rng};
+use knz_core::testkit::{demo_station, gated_station, random_station, rfc3339, DemoOptions, Rng};
 
 /// ADR gates.
 const ROUTE_GATE_US: f64 = 5_000.0;
@@ -147,6 +149,9 @@ struct Report {
     search_names: Stats,
     search_generic: Stats,
     search_recall: String,
+    nearest_cold: Stats,
+    nearest_warm: Stats,
+    nearest_hits: String,
     reroute_us: Stats,
     safety: String,
     failures: Vec<String>,
@@ -350,6 +355,49 @@ fn bench_search(pkg: &Arc<LoadedPackage>, report: &mut Report) {
     }
 }
 
+/// "Nearest X" from where the traveller stands: the gate-frontier flood
+/// plus a walking-ranked chip query. Cold moves the origin every call (a
+/// fresh flood); warm repeats the last origin (the per-POI cost cache).
+fn bench_nearest(pkg: &Arc<LoadedPackage>, origins: &[NodeIdx], report: &mut Report) {
+    let mut session = NavSession::new(pkg.clone());
+    let chips: Vec<QuickChip> = QuickChip::ALL.iter().copied().filter(|chip| pkg.pois().all().iter().any(|p| !p.hidden && chip.matches(p))).collect();
+    let (mut queries, mut empty, mut same_zone_first) = (0usize, 0usize, 0usize);
+    for (round, &origin) in origins.iter().enumerate() {
+        let request = RouteRequest::new(origin, origin, Profile::Fastest);
+        for warm in [false, true] {
+            let chip = chips[round % chips.len().max(1)];
+            let started = Instant::now();
+            let at = session.node_origin(origin);
+            let walks = match session.poi_walks(at, &request) {
+                Ok(walks) => walks.to_vec(),
+                Err(error) => {
+                    report.failures.push(format!("nearest: walks failed: {error:?}"));
+                    return;
+                }
+            };
+            let hits = session.search(&SearchQuery { chip: Some(chip), walks: Some(&walks), limit: 20, ..SearchQuery::new("") });
+            let elapsed = micros(started);
+            if warm { &mut report.nearest_warm } else { &mut report.nearest_cold }.push(elapsed);
+            queries += 1;
+            let reachable: Vec<_> = hits.iter().filter(|h| h.walk.is_some_and(|w| w.reachable())).collect();
+            if reachable.is_empty() {
+                empty += 1;
+            } else if reachable[0].walk.is_some_and(|w| w.tier == WalkTier::SameZone) {
+                same_zone_first += 1;
+            }
+        }
+    }
+    report.nearest_hits = format!("{} of {queries} chip queries reach a place, {same_zone_first} with a same-zone #1", queries - empty);
+    if chips.is_empty() || empty * 4 > queries {
+        report.failures.push(format!("nearest: too many empty answers ({empty}/{queries}, {} chips)", chips.len()));
+    }
+    for (name, stats) in [("cold", &report.nearest_cold), ("warm", &report.nearest_warm)] {
+        if stats.percentile(0.95) > SEARCH_GATE_US {
+            report.failures.push(format!("nearest ({name}) p95 {:.0} µs exceeds the {SEARCH_GATE_US:.0} µs gate", stats.percentile(0.95)));
+        }
+    }
+}
+
 /// ADR-05 on real topology: block the elevators a step-free route uses, one
 /// tap at a time, until none is left. Every answer on the way must be a
 /// step-free route or a typed refusal.
@@ -516,11 +564,13 @@ fn bench(source: &Source) -> Report {
     verify_meshes(&pkg, source, &mut report);
     let mut rng = Rng::new(0x5EED ^ graph.node_count() as u64);
     let pairs = multi_floor_pairs(&pkg, &mut rng);
-    if pairs.len() < 50 {
+    if pairs.len() < 50 && pkg.levels().len() > 1 {
         report.failures.push(format!("only {} multi-floor pairs found; need at least 50", pairs.len()));
     }
     bench_routing(&pkg, &pairs, &mut report);
     bench_search(&pkg, &mut report);
+    let origins: Vec<NodeIdx> = (0..PAIRS).map(|_| rng.below(graph.node_count() as u64) as NodeIdx).collect();
+    bench_nearest(&pkg, &origins, &mut report);
     verify_step_free_safety(&pkg, &pairs, &mut report);
     report
 }
@@ -534,6 +584,7 @@ fn sources() -> Vec<Source> {
         return vec![
             Source { label: "Synthetic demo".into(), path: None, synthetic: Some(demo_station(&DemoOptions::v1_1()).build()) },
             Source { label: "Synthetic grid (6 storeys)".into(), path: None, synthetic: Some(random_station(42, 6, 40, 30).build()) },
+            Source { label: "Synthetic fare gates".into(), path: None, synthetic: Some(gated_station(42).build()) },
         ];
     }
     specs
@@ -571,6 +622,12 @@ fn main() {
         );
         println!("- search generic vocabulary: p50/p95/max {} µs over {} queries", report.search_generic.summary(), report.search_generic.samples.len());
         println!("- search recall: {}", report.search_recall);
+        println!(
+            "- nearest (flood + walking-ranked chip): cold p50/p95/max {} µs, warm {} µs; {}",
+            report.nearest_cold.summary(),
+            report.nearest_warm.summary(),
+            report.nearest_hits
+        );
         println!("- one-tap block + reroute: p50/p95/max {} µs over {} taps", report.reroute_us.summary(), report.reroute_us.samples.len());
         println!("- StepFree safety: {}", report.safety);
         for failure in &report.failures {

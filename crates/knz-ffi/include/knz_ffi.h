@@ -144,12 +144,25 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *                                                                    leaves every map of the session
  *   "search.query"             {text?, locale?, level_id?, category?, step_free_only?,
  *                               accessible_only?, fare_zone_id?, paid?, near?, rank_by_walking?, limit?}
- *                              → {fence, hits: [...]}
+ *                              → {fence, hits: [...], recovery?}
+ *                              With rank_by_walking {from, profile?, prefer_indoor?, min_width_m?} each hit
+ *                              carries walk_s, walk_m, outdoor_m, zone_relation ("same_zone" | "via_gate" |
+ *                              "unreachable"), gate_crossings and via_gate; same-zone places rank first.
+ *                              `recovery` (empty results only) never relaxes step_free_only/accessible_only.
  *                              `category` accepts a quick-chip id, canonical category or raw alias
  *                              (note: "cafe" maps to the keyword-gated Cafe quick-chip, not the broader "food" category).
  *                              `paid` is "all" | "paid" | "free" (or bool); no-op when has_zones is false.
  *   "search.categories"        —                                   → {fence, has_zones, chips: [...], categories: [...]}
  *                              Ordered station quick-chips and full categories with {id, label: {ja, en}, icon_id, count}.
+ *   "search.complete"          {text, locale?, level_id?, paid?, step_free_only?, accessible_only?,
+ *                               rank_by_walking?, limit?, places?}
+ *                              → {fence, completions: [{kind, id, label, icon_id, count, nearest_walk_s}], places}
+ *                              Category completions above place hits.
+ *   "search.nearest"           {categories, rank_by_walking?, locale?, level_id?, exact_level?, paid?,
+ *                               step_free_only?, accessible_only?, limit?}
+ *                              → {fence, position_known, groups: [{id, hero, count, same_zone_count,
+ *                                 via_gate_count, step_free_blocked_by_outage, staff_assistance_pois, recovery?, hits}]}
+ *                              Walking time from rank_by_walking.from, zone-aware; the hero is on the traveller's side of the gates.
  *   "track.update"             {x, y | lon, lat, level_id?, accuracy_m?} → progress on the active guidance
  *   "track.reset"              —                                   → {}
  *

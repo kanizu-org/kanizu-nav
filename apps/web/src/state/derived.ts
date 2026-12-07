@@ -2,22 +2,36 @@ import { useMemo } from 'react';
 import { lockerFree, openState } from '../domain/format.ts';
 import type { GuidedRoute, RouteMetrics } from '../domain/guidance.ts';
 import { WALK_SPEED_MPS, type L10n, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
-import { knzRuntime } from '../wasm/runtime.ts';
+import { knzRuntime, type WalkInfo } from '../wasm/runtime.ts';
 import type { LocationInput, RustRouteSuccess } from '../wasm/types.ts';
 import { useApp, type CategoryKey, type Filters, type MapPin, type RouteEndpoint, type SortKey } from './store.ts';
 
 /* ───────────────────────────── walk costs ───────────────────────────── */
 
-let costMemo: { sceneVersion: number; from: number; key: string; costs: Map<string, number> } | null = null;
+let costMemo: { sceneVersion: number; from: number; key: string; costs: Map<string, WalkInfo> } | null = null;
 
-function getCosts(sceneVersion: number, from: number, blocked: string[]): Map<string, number> {
-  const key = blocked.join('|');
+function getCosts(sceneVersion: number, from: number, blocked: string[], profile: RouteProfile): Map<string, WalkInfo> {
+  const key = `${blocked.join('|')}#${profile}`;
   if (costMemo && costMemo.sceneVersion === sceneVersion && costMemo.from === from && costMemo.key === key) {
     return costMemo.costs;
   }
-  const costs = knzRuntime.walkCostsFrom(from);
+  const costs = knzRuntime.walkCostsFrom(from, profile);
   costMemo = { sceneVersion, from, key, costs };
   return costs;
+}
+
+function useWalkMap(): Map<string, WalkInfo> {
+  const sceneVersion = useApp((s) => s.sceneVersion);
+  const from = useApp((s) => s.hereNodeId);
+  const blocked = useApp((s) => s.blocked);
+  const profile = useApp((s) => s.profile);
+  return useMemo(() => getCosts(sceneVersion, from, blocked, profile), [sceneVersion, from, blocked, profile]);
+}
+
+/** Rust's walk to a POI under the active profile: real seconds and metres, zone relation, gate. */
+export function useWalkOf(): (poi: Poi) => WalkInfo | undefined {
+  const walks = useWalkMap();
+  return useMemo(() => (poi: Poi) => walks.get(poi.id), [walks]);
 }
 
 /** Whether the app knows where the traveller is. When it does not, no walking time is shown. */
@@ -43,17 +57,13 @@ export function useRouteNeeds(): { origin: boolean; destination: boolean } {
 }
 
 /**
- * Walking cost in metres from "you are here" to a POI (Infinity when unreachable),
+ * Walking cost from "you are here" to a POI in the app's cost-metre convention
+ * (real seconds × WALK_SPEED_MPS, exactly like route previews; Infinity when unreachable),
  * computed by Rust `KnzSession` (`search.query` with `rank_by_walking`).
  */
 export function useCostOf(): (poi: Poi) => number {
-  const sceneVersion = useApp((s) => s.sceneVersion);
-  const from = useApp((s) => s.hereNodeId);
-  const blocked = useApp((s) => s.blocked);
-  return useMemo(() => {
-    const costs = getCosts(sceneVersion, from, blocked);
-    return (poi: Poi) => costs.get(poi.id) ?? Infinity;
-  }, [sceneVersion, from, blocked]);
+  const walks = useWalkMap();
+  return useMemo(() => (poi: Poi) => walks.get(poi.id)?.costM ?? Infinity, [walks]);
 }
 
 /* ─────────────────────────────── routes ─────────────────────────────── */
@@ -312,13 +322,20 @@ export function compareCost(a: number, b: number): number {
   return a - b;
 }
 
-export function sortPois(pois: Poi[], sort: SortKey, costOf: (p: Poi) => number, locale: 'ja' | 'en'): Poi[] {
+export function sortPois(
+  pois: Poi[],
+  sort: SortKey,
+  costOf: (p: Poi) => number,
+  locale: 'ja' | 'en',
+  rankOf: (p: Poi) => number = () => 0,
+): Poi[] {
   const list = [...pois];
   if (sort === 'name') list.sort((a, b) => a.name[locale].localeCompare(b.name[locale], locale));
   else if (sort === 'vacancy') {
     list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || compareCost(costOf(a), costOf(b)));
   } else {
-    list.sort((a, b) => compareCost(costOf(a), costOf(b)));
+    // Same side of the fare gates first, however close the other side looks.
+    list.sort((a, b) => rankOf(a) - rankOf(b) || compareCost(costOf(a), costOf(b)));
   }
   return list;
 }
@@ -352,7 +369,10 @@ export function useCategoryResults(): Poi[] {
   const activeLevel = useApp((s) => s.activeLevel);
   const locale = useApp((s) => s.locale);
   const hereNodeId = useApp((s) => s.hereNodeId);
+  const profile = useApp((s) => s.profile);
   const costOf = useCostOf();
+  const walkOf = useWalkOf();
+  const rankOf = useMemo(() => (p: Poi) => walkOf(p)?.rankClass ?? 2, [walkOf]);
   const hasPosition = useHasPosition();
   const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
   return useMemo(() => {
@@ -374,6 +394,7 @@ export function useCategoryResults(): Poi[] {
           paid,
           accessibleOnly: effectiveFilters.accessible,
           fromNodeId: hasPosition ? hereNodeId : undefined,
+          profile,
         },
         poiById,
       );
@@ -384,11 +405,11 @@ export function useCategoryResults(): Poi[] {
           if (effectiveFilters.vacant && (lockerFree(p.locker) ?? 1) <= 0) return false;
           return true;
         });
-      return sortPois(clientFiltered, by, costOf, locale);
+      return sortPois(clientFiltered, by, costOf, locale, rankOf);
     }
     if (!category) return [];
-    return sortPois(applyFilters(poisOfCategory(station, category, saved), effectiveFilters, activeLevel), by, costOf, locale);
-  }, [station, sceneVersion, category, resultQuery, filters, sort, saved, locale, costOf, activeLevel, hasPosition, hereNodeId, poiById]);
+    return sortPois(applyFilters(poisOfCategory(station, category, saved), effectiveFilters, activeLevel), by, costOf, locale, rankOf);
+  }, [station, sceneVersion, category, resultQuery, filters, sort, saved, locale, costOf, rankOf, activeLevel, hasPosition, hereNodeId, poiById, profile]);
 }
 
 export function floorOf(station: Station, levelId: string) {

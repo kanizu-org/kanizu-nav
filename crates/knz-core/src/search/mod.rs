@@ -19,6 +19,7 @@ use crate::package::manifest::Locale;
 use crate::package::poi::{Poi, PoiIdx, PoiTable};
 use crate::routing::graph::{ZoneIdx, UNPAID_ZONE};
 use crate::routing::spatial::LevelScope;
+use crate::routing::walk::{PoiWalk, WalkTier};
 use category::{PoiCategory, QuickChip, ACCESSIBLE_RESTROOM_SYNONYMS, WHEELCHAIR_SYNONYMS};
 use normalize::{has_kana, kana_to_romaji, normalize, romaji_fold};
 
@@ -184,6 +185,10 @@ pub struct SearchQuery<'a> {
     /// Network travel cost per graph node (see [`crate::routing::costs_from`]).
     /// Ranks by walking cost instead of straight-line distance.
     pub node_costs: Option<&'a [f32]>,
+    /// Walk to every POI (see [`crate::routing::walk::poi_walks`]). Takes
+    /// precedence over `node_costs`: ranks same-zone POIs ahead of those
+    /// behind a fare gate, then by real walking seconds.
+    pub walks: Option<&'a [PoiWalk]>,
     pub include_hidden: bool,
     pub limit: usize,
 }
@@ -203,13 +208,14 @@ impl<'a> SearchQuery<'a> {
             paid: PaidFilter::All,
             near: None,
             node_costs: None,
+            walks: None,
             include_hidden: false,
             limit: 50,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchHit {
     pub poi: PoiIdx,
     pub score: f32,
@@ -218,8 +224,54 @@ pub struct SearchHit {
     /// and Kotlin index by).
     pub match_range_utf16: Option<(u32, u32)>,
     /// Walking cost when `node_costs` is given, else straight-line metres
-    /// from `near`.
+    /// from `near`. With `walks`, real walking seconds.
     pub distance: Option<f32>,
+    /// The POI's walk, when the query carried `walks`.
+    pub walk: Option<PoiWalk>,
+    /// Matched by its own name or keywords, not only by its category.
+    pub name_match: bool,
+}
+
+/// Rank class of a walk: in-zone amenities behind a fare gate sort after
+/// every same-zone one; places travellers cross gates for do not.
+fn walk_class(poi: &Poi, walk: &PoiWalk) -> u8 {
+    match walk.tier {
+        WalkTier::Unreachable => 2,
+        WalkTier::SameZone => 0,
+        _ if poi.category.is_gate_boundary() => 0,
+        _ => 1,
+    }
+}
+
+/// A zero-result search, and what one tap would show instead.
+///
+/// ADR-05: never suggests dropping `step_free_only` or `accessible_only`.
+/// Every counterfactual keeps both, so a wheelchair user is never offered
+/// a place they cannot reach or use.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EmptyRecovery {
+    /// The other side of the fare gates has `count` matches.
+    pub other_zone: Option<(PaidFilter, usize, Option<f32>)>,
+    /// Other floors have `count` matches; the best one's level.
+    pub other_floors: Option<(usize, LevelIdx, Option<f32>)>,
+    /// Chips with matches, when the text itself found nothing.
+    pub suggested_chips: Vec<QuickChip>,
+}
+
+impl EmptyRecovery {
+    pub fn is_empty(&self) -> bool {
+        self.other_zone.is_none() && self.other_floors.is_none() && self.suggested_chips.is_empty()
+    }
+}
+
+/// A category or quick-chip completion for `search.complete`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Completion {
+    pub chip: Option<QuickChip>,
+    pub category: Option<PoiCategory>,
+    pub score: f32,
+    /// Visible POIs it selects.
+    pub count: usize,
 }
 
 fn utf16_len(text: &str) -> u32 {
@@ -308,6 +360,8 @@ impl SearchIndex {
         }
 
         let mut best = vec![0.0f32; pois.len()];
+        let mut named: Vec<bool> = Vec::new();
+        let mut category_only: Vec<bool> = Vec::new();
         if !browsing {
             // Latin input is also compared in folded-romaji space against
             // romanised kana; kana input is romanised first.
@@ -321,6 +375,7 @@ impl SearchIndex {
             if let Some(romaji) = &romaji {
                 self.romaji.scan(romaji, 1.0, &mut best);
             }
+            named.extend(best.iter().map(|&score| score > 0.0));
 
             let mut by_category = [0.0f32; PoiCategory::ALL.len()];
             let mut accessible_by_category = [0.0f32; PoiCategory::ALL.len()];
@@ -348,6 +403,7 @@ impl SearchIndex {
                     *slot = boost;
                 }
             }
+            category_only.extend(best.iter().zip(&named).map(|(&score, &named)| score > 0.0 && !named));
 
             if plain.is_ascii() && plain.len() >= FUZZY_MIN_LEN {
                 self.plain.scan_fuzzy(plain.as_bytes(), 1.0, &mut best);
@@ -371,22 +427,29 @@ impl SearchIndex {
                     continue;
                 }
             }
-            let distance = match query.node_costs {
-                Some(costs) => costs.get(poi.node as usize).copied(),
-                None => straight,
+            let walk = query.walks.and_then(|walks| walks.get(i).copied());
+            let distance = match (walk, query.node_costs) {
+                (Some(walk), _) => Some(walk.walk_s),
+                (None, Some(costs)) => costs.get(poi.node as usize).copied(),
+                (None, None) => straight,
             };
             hits.push(SearchHit {
                 poi: i as PoiIdx,
                 score: best[i] + poi.priority * PRIORITY_BONUS,
                 match_range_utf16: literal_range(poi.name.get(query.locale), query.text),
                 distance,
+                walk,
+                name_match: !browsing && !category_only.get(i).copied().unwrap_or(false),
             });
         }
 
+        let class = |hit: &SearchHit| hit.walk.map_or(0, |walk| walk_class(pois.get(hit.poi), &walk));
         hits.sort_by(|a, b| {
             let tier = |hit: &SearchHit| (hit.score / TIER_WIDTH).round() as i32;
             tier(b)
                 .cmp(&tier(a))
+                // Same-zone before behind a gate, whatever the seconds say.
+                .then_with(|| class(a).cmp(&class(b)))
                 // Within a relevance tier the closer POI wins; unknown distances go last.
                 .then_with(|| a.distance.unwrap_or(f32::INFINITY).total_cmp(&b.distance.unwrap_or(f32::INFINITY)))
                 .then_with(|| b.score.total_cmp(&a.score))
@@ -394,6 +457,95 @@ impl SearchIndex {
         });
         hits.truncate(query.limit);
         hits
+    }
+
+    /// What one tap would find when `query` found nothing. Relaxes the fare
+    /// zone, the floor and the text — never `step_free_only` or
+    /// `accessible_only` (ADR-05).
+    pub fn recover(&self, pois: &PoiTable, levels: &Levels, query: &SearchQuery) -> EmptyRecovery {
+        let mut out = EmptyRecovery::default();
+        let all = SearchQuery { limit: usize::MAX, ..query.clone() };
+        let nearest = |hits: &[SearchHit]| hits.iter().filter_map(|h| h.walk.filter(PoiWalk::reachable).map(|w| w.walk_s)).reduce(f32::min);
+        if pois.has_zones() && query.paid != PaidFilter::All {
+            let flipped = if query.paid == PaidFilter::Paid { PaidFilter::Free } else { PaidFilter::Paid };
+            let hits = self.search(pois, levels, &SearchQuery { paid: flipped, ..all.clone() });
+            if !hits.is_empty() {
+                out.other_zone = Some((flipped, hits.len(), nearest(&hits)));
+            }
+        }
+        if query.level.is_some() {
+            let hits = self.search(pois, levels, &SearchQuery { level: None, ..all.clone() });
+            if let Some(first) = hits.first() {
+                out.other_floors = Some((hits.len(), pois.get(first.poi).level, nearest(&hits)));
+            }
+        }
+        if !normalize(query.text).is_empty() && out.is_empty() {
+            out.suggested_chips = QuickChip::ALL
+                .into_iter()
+                .filter(|&chip| {
+                    let probe = SearchQuery { text: "", chip: Some(chip), category: None, limit: 1, ..query.clone() };
+                    !self.search(pois, levels, &probe).is_empty()
+                })
+                .take(4)
+                .collect();
+        }
+        out
+    }
+
+    /// Category and quick-chip completions for `text`, best first, only
+    /// those with visible POIs.
+    pub fn complete(&self, pois: &PoiTable, text: &str, limit: usize) -> Vec<Completion> {
+        let plain = normalize(text);
+        if plain.is_empty() {
+            return Vec::new();
+        }
+        let romaji = if has_kana(&plain) { kana_to_romaji(&plain).map(|r| romaji_fold(&r)) } else { Some(romaji_fold(&plain)).filter(|f| f.is_ascii()) };
+        let quality = |term_plain: &str, term_romaji: Option<&str>| {
+            term_quality(&plain, term_plain).max(match (&romaji, term_romaji) {
+                (Some(q), Some(t)) => term_quality(q, t) * WEIGHT_ROMAJI,
+                _ => 0.0,
+            })
+        };
+        let mut by_category = [0.0f32; PoiCategory::ALL.len()];
+        for term in self.category_terms.iter().filter(|t| !t.accessible_only) {
+            if let Some(category) = term.category {
+                let slot = &mut by_category[category as usize];
+                *slot = slot.max(quality(&term.plain, term.romaji.as_deref()));
+            }
+        }
+        let mut out: Vec<Completion> = Vec::new();
+        for chip in QuickChip::ALL {
+            let (ja, en) = chip.label();
+            let mut score = chip.needles().iter().chain([&ja, &en, &chip.id()]).map(|t| quality(&normalize(t), None)).fold(0.0, f32::max);
+            if let Some(category) = chip.category() {
+                score = score.max(by_category[category as usize]);
+                by_category[category as usize] = 0.0;
+            }
+            if score > 0.0 {
+                let count = pois.all().iter().filter(|p| !p.hidden && chip.matches(p)).count();
+                out.push(Completion { chip: Some(chip), category: None, score, count });
+            }
+        }
+        for category in PoiCategory::ALL {
+            let score = by_category[category as usize];
+            if score > 0.0 {
+                let count = pois.all().iter().filter(|p| !p.hidden && p.category == category).count();
+                out.push(Completion { chip: None, category: Some(category), score, count });
+            }
+        }
+        out.retain(|c| c.count > 0);
+        // Best score, then most places; chips before categories on a tie. A
+        // few dozen candidates at most: an insertion sort keeps the Wasm small.
+        let before = |a: &Completion, b: &Completion| (a.score, a.count, a.chip.is_some()) > (b.score, b.count, b.chip.is_some());
+        for i in 1..out.len() {
+            let mut j = i;
+            while j > 0 && before(&out[j], &out[j - 1]) {
+                out.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        out.truncate(limit);
+        out
     }
 }
 
@@ -436,7 +588,7 @@ fn passes(poi: &Poi, levels: &Levels, has_zones: bool, query: &SearchQuery) -> b
         }
     };
     query.category.is_none_or(|c| poi.category == c)
-        && query.chip.is_none_or(|chip| chip.matches(poi))
+        && query.chip.is_none_or(|chip| poi.chip_mask & chip.bit() != 0)
         && (!query.step_free_only || poi.step_free_reachable)
         && (!query.accessible_only || poi.accessible)
         && query.zone.is_none_or(|z| poi.zone == z)

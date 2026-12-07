@@ -5,13 +5,14 @@ import type { CategoryId } from '../../domain/types.ts';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, useT } from '../../i18n/index.ts';
 import { CATEGORY_LABEL } from '../../i18n/strings.ts';
-import { effectiveSort, sortsFor, useCategoryResults, useCostOf, useHasPosition } from '../../state/derived.ts';
+import { effectiveSort, sortsFor, useCategoryResults, useCostOf, useHasPosition, useWalkOf } from '../../state/derived.ts';
+import { knzRuntime } from '../../wasm/runtime.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { Chip } from '../ui/Chip.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
 import { RowMenu } from '../ui/RowMenu.tsx';
-import { PoiRow } from './PoiRow.tsx';
+import { HeroCard, PoiRow } from './PoiRow.tsx';
 
 export function CategoryHeader() {
   const { t, locale } = useT();
@@ -105,17 +106,35 @@ export function CategoryBody() {
   const { t, locale } = useT();
   const category = useApp((s) => s.category);
   const savedNames = useApp((s) => s.savedNames);
-  const { selectPoi, planRoute, resetFilters, renameSaved, toggleSaved, restoreSaved, setDetent } = useApp.getState();
+  const filters = useApp((s) => s.filters);
+  const profile = useApp((s) => s.profile);
+  const hereNodeId = useApp((s) => s.hereNodeId);
+  const { selectPoi, planRoute, resetFilters, renameSaved, toggleSaved, restoreSaved, setDetent, setFilter } = useApp.getState();
   const results = useCategoryResults();
   const costOf = useCostOf();
+  const walkOf = useWalkOf();
   const hasPosition = useHasPosition();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
 
-  if (!results.length)
+  if (!results.length) {
+    // ADR-05: recovery relaxes the fare zone or the floor, never the accessible / step-free filters.
+    const recovery = category !== 'saved' ? knzRuntime.lastRecovery : null;
     return (
       <div className="px-6 pt-8 text-center">
         <p className="sn-row__title mb-3">{category === 'saved' ? t('mySpotsEmpty') : t('noMatchFilters')}</p>
+        {recovery && (recovery.other_zone || recovery.other_floors) && (
+          <div className="sn-recovery" data-sheet-ignore>
+            {recovery.other_zone && (
+              <Chip onClick={() => setFilter('zone', recovery.other_zone!.paid === 'paid' ? 'paid' : 'unpaid')}>
+                {`${t('noneHere')} · ${t(recovery.other_zone.paid === 'paid' ? 'showInsideGates' : 'showOutsideGates')} (${recovery.other_zone.count})`}
+              </Chip>
+            )}
+            {recovery.other_floors && filters.thisFloor && (
+              <Chip onClick={() => setFilter('thisFloor', false)}>{`${t('showOtherFloors')} (${recovery.other_floors.count})`}</Chip>
+            )}
+          </div>
+        )}
         {category !== 'saved' && (
           <Button variant="soft" size="sm" onClick={resetFilters}>
             {t('resetFilters')}
@@ -123,6 +142,7 @@ export function CategoryBody() {
         )}
       </div>
     );
+  }
 
   if (category === 'saved') {
     return (
@@ -213,11 +233,36 @@ export function CategoryBody() {
     );
   }
 
+  // The #1 pick: reachable, on this side of the gates (or a place one crosses gates for), not out of service.
+  const hero = hasPosition ? results.find((p) => {
+    const w = walkOf(p);
+    return !!w && w.rankClass === 0 && !w.outOfService && Number.isFinite(w.costM);
+  }) : undefined;
+  const reachable = results.some((p) => Number.isFinite(costOf(p)));
+  const staff =
+    hasPosition && profile === 'stepfree' && !reachable && category && category !== 'saved'
+      ? knzRuntime.nearest([category], locale, hereNodeId, profile)?.groups[0]
+      : undefined;
+  const route = (x: { id: string }) => planRoute(x.id);
   return (
     <div role="list">
-      {results.map((p) => (
-        <PoiRow key={p.id} poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} />
-      ))}
+      {staff?.step_free_blocked_by_outage && (
+        <div className="sn-staff-card" role="status">
+          <p className="sn-row__title m-0">{t('stepFreeBlockedTitle')}</p>
+          <p className="sn-sub mt-1 mb-2">{t('askStaff')}</p>
+          {staff.staff_assistance_pois.slice(0, 2).map((d) => (
+            <Chip key={d.poi_id} onClick={() => selectPoi(d.poi_id)}>
+              {d.name[locale]}
+            </Chip>
+          ))}
+        </div>
+      )}
+      {hero && <HeroCard poi={hero} cost={costOf(hero)} onSelect={(x) => selectPoi(x.id)} onRoute={route} />}
+      {results
+        .filter((p) => p !== hero)
+        .map((p) => (
+          <PoiRow key={p.id} poi={p} alias={savedNames[p.id]} cost={costOf(p)} onSelect={(x) => selectPoi(x.id)} onRoute={route} />
+        ))}
     </div>
   );
 }

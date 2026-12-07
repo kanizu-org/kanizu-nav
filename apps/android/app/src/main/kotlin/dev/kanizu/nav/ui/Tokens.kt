@@ -106,7 +106,7 @@ object SnShadow {
 
 /** Sheet heights: the detents of the iOS shell's `StationSheet`. The fixed ones grow with the font scale. */
 object SnSheet {
-    val browse = 196.dp
+    val browse = 164.dp
     val detail = 230.dp
     val navigating = 200.dp
     /** The system's medium detent, as a fraction of the screen's height. */
