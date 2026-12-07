@@ -30,10 +30,11 @@ function useSearchHits() {
   const query = useApp((s) => s.query);
   const locale = useApp((s) => s.locale);
   const hereNodeId = useApp((s) => s.hereNodeId);
+  const profile = useApp((s) => s.profile);
   const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
   return useMemo(
-    () => knzRuntime.searchPois(query, locale, poiById, hereNodeId),
-    [sceneVersion, query, locale, poiById, hereNodeId],
+    () => knzRuntime.searchPois(query, locale, poiById, hereNodeId, profile),
+    [sceneVersion, query, locale, poiById, hereNodeId, profile],
   );
 }
 

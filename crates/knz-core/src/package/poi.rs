@@ -12,7 +12,7 @@ use super::manifest::{json_error, L10n, RawL10n};
 use crate::error::PackageError;
 use crate::geo::EnuProjector;
 use crate::routing::graph::{EdgeIdx, Graph, NodeIdx, ZoneIdx};
-use crate::search::category::{classify, PoiCategory};
+use crate::search::category::{classify, PoiCategory, QuickChip};
 
 pub type PoiIdx = u32;
 
@@ -50,6 +50,9 @@ pub struct Poi {
     pub hidden: bool,
     /// Extra search-only terms: readings, synonyms.
     pub keywords: Vec<String>,
+    /// Quick-chips this POI belongs to, one bit per [`QuickChip`]; computed
+    /// once at load so chip filters and counts never re-normalise text.
+    pub chip_mask: u16,
     /// Schema 1.4 `frontage`: the shopfront or doorway a traveller sees,
     /// projected to `(east, north)` metres. See [`Poi::anchor_xy`].
     pub frontage_xy: Option<[f32; 2]>,
@@ -215,6 +218,7 @@ impl PoiTable {
                 hidden: class.hidden,
                 keywords,
                 category_raw,
+                chip_mask: 0,
                 frontage_xy,
                 salience: p.salience.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0) as f32),
                 signage_code: non_empty(p.signage_code),
@@ -222,6 +226,8 @@ impl PoiTable {
                 name_generic,
                 name_machine,
             });
+            let poi = table.pois.last_mut().expect("just pushed");
+            poi.chip_mask = QuickChip::mask_of(poi);
         }
         if skipped > 0 {
             warnings.push(format!("{skipped} POI(s) skipped: no id or no reachable graph node"));

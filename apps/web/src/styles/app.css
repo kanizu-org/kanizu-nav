@@ -2641,3 +2641,69 @@ button.sn-step:active { background: var(--sn-color-fill); }
   .sn-station-opt:active,
   .sn-saved-route:active { transform: none; }
 }
+
+/* Result rows with a trailing [Route] pill: the row opens the detail, the pill goes straight to the preview. */
+.sn-row-route {
+  display: flex;
+  align-items: center;
+  padding-right: 12px;
+}
+.sn-row-route .sn-row {
+  padding-right: 8px;
+}
+.sn-row-route__go {
+  flex: none;
+}
+
+/* #1 same-zone hero card pinned above results */
+.sn-hero {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin: 4px 16px 10px;
+  padding: 10px 10px 10px 12px;
+  border-radius: var(--sn-radius-md);
+  background: var(--sn-color-brand-soft);
+}
+.sn-hero__main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+}
+.sn-hero__eyebrow {
+  display: block;
+  font: var(--sn-text-micro);
+  color: var(--sn-color-brand);
+}
+.sn-hero__go {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 56px;
+  min-height: 44px;
+  border-radius: var(--sn-radius-sm);
+  background: var(--sn-color-brand);
+  color: var(--sn-color-on-accent);
+  font: var(--sn-text-micro);
+}
+.sn-hero__go:active {
+  transform: scale(0.96);
+}
+.sn-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.sn-staff-card {
+  margin: 4px 16px 10px;
+  padding: 12px;
+  border-radius: var(--sn-radius-md);
+  background: var(--sn-color-warn-soft);
+}

@@ -28,6 +28,7 @@ use crate::guidance::{self, GuidedRoute, Labels};
 use crate::package::LoadedPackage;
 use crate::routing::graph::NodeIdx;
 use crate::routing::overlay::{GraphOverlayMask, Overlay, OverlayError, OverlayReport, OverlayStatus};
+use crate::routing::walk::{self, PoiCostCache, PoiWalk, WalkKey, WalkOrigin};
 use crate::routing::{self, Fence, Route, RouteError, RouteOutcome, RouteRequest, RouteScratch};
 use crate::search::category::{summarize_categories, CategoriesSummary};
 use crate::search::{SearchHit, SearchQuery};
@@ -37,6 +38,8 @@ pub struct NavSession {
     pkg: Arc<LoadedPackage>,
     mask: GraphOverlayMask,
     scratch: RouteScratch,
+    /// Per-POI walks from recent origins (`search.nearest`, ranked search).
+    walks: PoiCostCache,
     /// A newer package waiting for the next session boundary.
     staged: Option<Arc<LoadedPackage>>,
 }
@@ -72,7 +75,7 @@ impl std::error::Error for DetourError {}
 impl NavSession {
     pub fn new(pkg: Arc<LoadedPackage>) -> Self {
         let mask = GraphOverlayMask::new(pkg.graph());
-        Self { pkg, mask, scratch: RouteScratch::new(), staged: None }
+        Self { pkg, mask, scratch: RouteScratch::new(), walks: PoiCostCache::new(), staged: None }
     }
 
     /// Stages a package update that arrived while this session is in use.
@@ -124,6 +127,7 @@ impl NavSession {
         self.pkg = next;
         self.mask = mask;
         self.scratch = RouteScratch::new();
+        self.walks.clear();
         Some(self.fence())
     }
 
@@ -193,6 +197,32 @@ impl NavSession {
     /// Travel cost from `request.from` to every node; see [`routing::costs_from`].
     pub fn costs_from(&mut self, request: &RouteRequest) -> Result<Vec<f32>, RouteError> {
         routing::costs_from(&self.pkg, &self.mask, &mut self.scratch, request)
+    }
+
+    /// Walk from `origin` to every POI under `request`'s profile, indexed
+    /// like [`LoadedPackage::pois`]; see [`walk::poi_walks`]. Cached per
+    /// fence, profile and origin, with a [`walk::ORIGIN_JITTER_M`] guard.
+    pub fn poi_walks(&mut self, origin: WalkOrigin, request: &RouteRequest) -> Result<&[PoiWalk], RouteError> {
+        let key = WalkKey::new(self.fence(), request);
+        let (pkg, mask, scratch) = (&self.pkg, &self.mask, &mut self.scratch);
+        let request = RouteRequest { from: origin.node, ..*request };
+        self.walks.get_or_compute(key, origin, || walk::poi_walks(pkg, mask, scratch, &request))
+    }
+
+    /// Uncached [`walk::poi_walks_ignoring_outages`] from `request.from`.
+    pub fn poi_walks_ignoring_outages(&mut self, request: &RouteRequest) -> Result<Vec<PoiWalk>, RouteError> {
+        walk::poi_walks_ignoring_outages(&self.pkg, &self.mask, &mut self.scratch, request)
+    }
+
+    /// [`WalkOrigin`] of a graph node, with its own position as the raw point.
+    pub fn node_origin(&self, node: NodeIdx) -> WalkOrigin {
+        let graph = self.pkg.graph();
+        WalkOrigin { node, xyz: graph.node_xyz(node), level: graph.node_level(node), zone: graph.node_zone(node) }
+    }
+
+    /// The walk cache, for footprint checks.
+    pub fn walk_cache(&self) -> &PoiCostCache {
+        &self.walks
     }
 
     pub fn search(&self, query: &SearchQuery) -> Vec<SearchHit> {

@@ -1,3 +1,4 @@
+import { CornerUpRight } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
 import { matchStoreProfile, resolveHeroImageUrl } from '../../data/storePages.ts';
 import { formatMetres, formatWalk, lockerFree, openState, yen } from '../../domain/format.ts';
@@ -6,7 +7,7 @@ import { PoiTile } from '../../icons/index.tsx';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { useT } from '../../i18n/index.ts';
 import { CROWD_LABEL } from '../../i18n/strings.ts';
-import { floorShort, useHasPosition } from '../../state/derived.ts';
+import { floorShort, useHasPosition, useWalkOf } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { AmenityStrip, LockerStrip } from './Facility.tsx';
@@ -69,6 +70,7 @@ export function PoiRow({
   range,
   inlineTime = false,
   onSelect,
+  onRoute,
 }: {
   poi: Poi;
   alias?: string;
@@ -76,17 +78,20 @@ export function PoiRow({
   range?: [number, number] | null;
   inlineTime?: boolean;
   onSelect(poi: Poi): void;
+  /** Trailing [Go →]: straight to the route preview, while a tap on the row still opens its detail. */
+  onRoute?(poi: Poi): void;
 }) {
   const { t, locale } = useT();
   const station = useApp((s) => s.station);
   const storeProfiles = useApp((s) => s.storeProfiles);
   const store = useMemo(() => matchStoreProfile(poi, storeProfiles), [poi, storeProfiles]);
   const hasPosition = useHasPosition();
+  const walk = useWalkOf()(poi);
   const official = poi.name[locale];
   const heroSrc = resolveHeroImageUrl(store?.hero_image);
   const storeBadge = store ? (locale === 'ja' ? (store.category_badge_ja ?? store.category_badge) : store.category_badge) : null;
 
-  return (
+  const row = (
     <button type="button" className="sn-row" onClick={() => onSelect(poi)}>
       {heroSrc ? <StoreThumb key={heroSrc} poi={poi} src={heroSrc} /> : <PoiBadge poi={poi} />}
       <span className="sn-row__main">
@@ -105,9 +110,65 @@ export function PoiRow({
       {!inlineTime && hasPosition && (
         <span className="sn-row__time sn-sign">
           {formatWalk(cost, locale)}
-          {Number.isFinite(cost) && <small>{formatMetres(cost)}</small>}
+          {/* real walked metres from Rust — never seconds reinterpreted as metres */}
+          {Number.isFinite(cost) && walk && <small>{formatMetres(walk.walkM)}</small>}
         </span>
       )}
     </button>
+  );
+  if (!onRoute) return row;
+  const unreachable = hasPosition && !Number.isFinite(cost);
+  return (
+    <div className="sn-row-route">
+      <div className="flex-1 min-w-0">{row}</div>
+      <button
+        type="button"
+        className="sn-saved-route sn-row-route__go"
+        disabled={unreachable}
+        aria-label={`${t('routeAction')}: ${alias ?? official}`}
+        onClick={() => onRoute(poi)}
+      >
+        <CornerUpRight size={15} strokeWidth={2.6} aria-hidden />
+        <span>{t('routeAction')}</span>
+      </button>
+    </div>
+  );
+}
+
+/** Full-width #1 same-zone pick above a result list: minutes, floor, gate note, one-tap route. */
+export function HeroCard({ poi, cost, onSelect, onRoute }: { poi: Poi; cost: number; onSelect(poi: Poi): void; onRoute(poi: Poi): void }) {
+  const { t, locale } = useT();
+  const station = useApp((s) => s.station);
+  const walk = useWalkOf()(poi);
+  const zoneNote =
+    walk?.zone === 'via_gate'
+      ? walk.viaGate
+        ? `${t('throughGate')} ${walk.viaGate[locale]}`
+        : t('viaGate')
+      : station.hasZones
+        ? t('sameSideOfGates')
+        : null;
+  return (
+    <div className="sn-hero" data-sheet-ignore>
+      <button type="button" className="sn-hero__main" onClick={() => onSelect(poi)}>
+        <PoiBadge poi={poi} size={40} />
+        <span className="min-w-0 flex-1">
+          <span className="sn-hero__eyebrow">{t('nearestPick')}</span>
+          <span className="block sn-row__title sn-clamp-2">{poi.name[locale]}</span>
+          <span className="sn-row__meta">
+            <FloorTag>{floorShort(station, poi.levelId)}</FloorTag>
+            {zoneNote && <span>{zoneNote}</span>}
+          </span>
+        </span>
+        <span className="sn-row__time sn-sign">
+          {formatWalk(cost, locale)}
+          {walk && <small>{formatMetres(walk.walkM)}</small>}
+        </span>
+      </button>
+      <button type="button" className="sn-hero__go" aria-label={`${t('routeAction')}: ${poi.name[locale]}`} onClick={() => onRoute(poi)}>
+        <CornerUpRight size={17} strokeWidth={2.6} aria-hidden />
+        <span>{t('routeAction')}</span>
+      </button>
+    </div>
   );
 }

@@ -164,7 +164,8 @@ export interface RustStaffPoi {
   node_id: number;
   reachable_step_free: boolean;
   eta_s: number | null;
-  straight_line_m: number;
+  /** Route refusals only; `search.nearest` groups leave it out. */
+  straight_line_m?: number;
 }
 
 export interface RustRouteSuccess {
@@ -206,15 +207,50 @@ export interface RustNoRoute {
 
 export type RustRouteOutcome = RustRouteSuccess | RustStepFreeBlocked | RustNoRoute;
 
+export type RustZoneRelation = 'same_zone' | 'via_gate' | 'unreachable';
+
 export interface RustSearchHit extends PkgPoi {
   score: number;
   match_range_utf16: [number, number] | null;
   distance: number | null;
+  /** Present when the query carried `rank_by_walking`: real seconds / metres, never `prefer_indoor`-weighted. */
+  walk_s?: number | null;
+  walk_m?: number | null;
+  zone_relation?: RustZoneRelation;
+  gate_crossings?: number | null;
+  via_gate?: { asset_id: string | null; name: L10n | null } | null;
+  out_of_service?: boolean;
+}
+
+/** Counterfactual for an empty result (ADR-05: never relaxes step-free or accessible filters). */
+export interface RustEmptyRecovery {
+  other_zone?: { paid: 'paid' | 'free'; count: number; nearest_walk_s: number | null };
+  other_floors?: { count: number; level_id: string; nearest_walk_s: number | null };
+  suggested_chips: string[];
 }
 
 export interface RustSearchResponse {
   fence: RustFence;
   hits: RustSearchHit[];
+  recovery?: RustEmptyRecovery;
+}
+
+export interface RustNearestGroup {
+  id: string;
+  hero: RustSearchHit | null;
+  hits: RustSearchHit[];
+  count: number;
+  same_zone_count: number;
+  via_gate_count: number;
+  step_free_blocked_by_outage: boolean;
+  staff_assistance_pois: RustStaffPoi[];
+  recovery?: RustEmptyRecovery;
+}
+
+export interface RustNearestResponse {
+  fence: RustFence;
+  position_known: boolean;
+  groups: RustNearestGroup[];
 }
 
 export interface RustCategoryChip {

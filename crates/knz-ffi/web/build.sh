@@ -16,6 +16,10 @@ cd "$(dirname "$0")/../../.."
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 [ -x "$cargo_bin/cargo" ] && PATH=$cargo_bin:$PATH
 
+# The browser builds knz-core for size (`s`); native iOS / Android keep the
+# `opt-level = 3` from Cargo.toml.
+# (Cargo reads no environment override for a hyphenated package name.)
+core_opt="profile.release.package.knz-core.opt-level=\"${KNZ_WASM_CORE_OPT_LEVEL:-s}\""
 backends=
 while [ $# -gt 0 ] && [ "$1" != -- ]; do
     case $1 in
@@ -32,5 +36,5 @@ for backend in $backends; do
         webgpu) features=web-gpu ;;
         webgl2) features=web-gl ;;
     esac
-    wasm-pack build crates/knz-ffi --release --target web --out-dir "web/pkg-$backend" --no-pack "$@" -- --no-default-features --features "$features"
+    wasm-pack build crates/knz-ffi --release --target web --out-dir "web/pkg-$backend" --no-pack "$@" -- --config "$core_opt" --no-default-features --features "$features"
 done

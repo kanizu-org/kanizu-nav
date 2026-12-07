@@ -20,7 +20,33 @@ import {
 } from '../../../../crates/knz-ffi/web/knz-web.js';
 
 export { LABEL_FLOOR_TAG, LABEL_MARKER, LABEL_SELECTED, MARKER };
-import type { L10n, RouteProfile, Station } from '../domain/types.ts';
+
+/** Walk from the traveller to one POI, as Rust measured it. */
+export interface WalkInfo {
+  /** Real walking seconds × WALK_SPEED_MPS — the app's "cost metres" convention, same as route previews. */
+  costM: number;
+  /** Real walked metres. */
+  walkM: number;
+  seconds: number;
+  zone: RustZoneRelation;
+  viaGate: L10n | null;
+  outOfService: boolean;
+  /** Same zone, or a place travellers cross gates for: ranks ahead of in-zone amenities behind a gate. */
+  rankClass: 0 | 1 | 2;
+}
+
+/** Categories travellers cross fare gates for by nature; "nearest" ranks them by time alone. */
+const GATE_BOUNDARY = new Set(['platform', 'exit', 'gate', 'ticketing', 'bus', 'taxi']);
+
+/** `rank_by_walking` for the active route profile, so row times match the route preview. */
+export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') {
+  return {
+    from: { node_id: fromNodeId },
+    profile: profile === 'stepfree' ? 'step_free' : 'fastest',
+    prefer_indoor: profile === 'indoor',
+  };
+}
+import { WALK_SPEED_MPS, type L10n, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
 import {
   adaptRustRoute,
@@ -36,6 +62,9 @@ import {
   type PkgPoi,
   type QuickPickItem,
   type RustCategoriesResponse,
+  type RustEmptyRecovery,
+  type RustNearestResponse,
+  type RustZoneRelation,
   type RustLabelCatalogEntry,
   type RustMapView,
   type RustMarkerInput,
@@ -912,11 +941,12 @@ class KnzWebRuntime {
     locale: 'ja' | 'en',
     poiById: ReadonlyMap<string, import('../domain/types.ts').Poi>,
     fromNodeId?: number,
+    profile: RouteProfile = 'fastest',
   ): AdaptedSearchHit[] {
     if (!this.session) return [];
     const trimmed = query.trim();
     if (!trimmed) return [];
-    const rank = fromNodeId ? { from: { node_id: fromNodeId }, profile: 'fastest' } : undefined;
+    const rank = fromNodeId ? walkRank(fromNodeId, profile) : undefined;
     const res = this.sessionCall<RustSearchResponse>('search.query', {
       text: trimmed,
       locale,
@@ -951,9 +981,11 @@ class KnzWebRuntime {
       paid?: 'paid' | 'free' | null;
       accessibleOnly?: boolean;
       fromNodeId?: number;
+      profile?: RouteProfile;
     },
     poiById: ReadonlyMap<string, import('../domain/types.ts').Poi>,
   ): AdaptedSearchHit[] {
+    this.lastRecovery = null;
     if (!this.session) return [];
     const payload: Record<string, unknown> = {
       locale: opts.locale,
@@ -966,12 +998,13 @@ class KnzWebRuntime {
     if (opts.paid) payload.paid = opts.paid;
     if (opts.accessibleOnly) payload.accessible_only = true;
     if (opts.fromNodeId) {
-      payload.rank_by_walking = { from: { node_id: opts.fromNodeId }, profile: 'fastest' };
+      payload.rank_by_walking = walkRank(opts.fromNodeId, opts.profile);
     }
     const res = this.sessionCall<RustSearchResponse>('search.query', payload);
     if (res && res.hits.length > 0) {
       return adaptSearchHits(res.hits, poiById);
     }
+    this.lastRecovery = res?.recovery ?? null;
     if (!opts.category && trimmed) {
       const fallbackCat = kanaFallbackCategory(trimmed);
       if (fallbackCat) {
@@ -988,26 +1021,52 @@ class KnzWebRuntime {
     return [];
   }
 
+  /** What one tap would show when the last `queryResultSet` came back empty. */
+  public lastRecovery: RustEmptyRecovery | null = null;
+
   /**
-   * Computes walking distances (metres) from `fromNodeId` to all POIs in a single Rust Dijkstra pass.
+   * Walks from `fromNodeId` to every POI in one cached Rust gate-frontier flood. Rust reports real
+   * seconds (`walk_s`) and metres (`walk_m`); `costM` converts seconds into the app's cost-metre
+   * convention exactly as route previews do, so a row and its preview always agree.
    */
-  public walkCostsFrom(fromNodeId: number): Map<string, number> {
-    const costs = new Map<string, number>();
+  public walkCostsFrom(fromNodeId: number, profile: RouteProfile = 'fastest'): Map<string, WalkInfo> {
+    const costs = new Map<string, WalkInfo>();
     if (!this.session || !fromNodeId) return costs;
     const res = this.sessionCall<RustSearchResponse>('search.query', {
       text: '',
       near: { at: { node_id: fromNodeId } },
-      rank_by_walking: { from: { node_id: fromNodeId }, profile: 'fastest' },
+      rank_by_walking: walkRank(fromNodeId, profile),
       include_hidden: true,
       limit: 5000,
     });
     if (!res) return costs;
     for (const hit of res.hits) {
-      if (hit.distance != null && Number.isFinite(hit.distance)) {
-        costs.set(hit.poi_id, hit.distance);
-      }
+      const seconds = hit.walk_s;
+      if (seconds == null || !Number.isFinite(seconds)) continue;
+      const zone = hit.zone_relation ?? 'same_zone';
+      costs.set(hit.poi_id, {
+        costM: seconds * WALK_SPEED_MPS,
+        walkM: hit.walk_m ?? seconds * WALK_SPEED_MPS,
+        seconds,
+        zone,
+        viaGate: hit.via_gate?.name ?? null,
+        outOfService: !!hit.out_of_service,
+        rankClass: zone === 'unreachable' ? 2 : zone === 'same_zone' || GATE_BOUNDARY.has(hit.category) ? 0 : 1,
+      });
     }
     return costs;
+  }
+
+  /** `search.nearest`: per category, a same-zone hero and step-free outage fallbacks. */
+  public nearest(categories: string[], locale: 'ja' | 'en', fromNodeId: number | undefined, profile: RouteProfile = 'fastest'): RustNearestResponse | null {
+    if (!this.session || categories.length === 0) return null;
+    const rank = fromNodeId ? walkRank(fromNodeId, profile) : null;
+    return this.sessionCall<RustNearestResponse>('search.nearest', {
+      categories,
+      locale,
+      ...(rank ? { rank_by_walking: rank } : {}),
+      limit: 1,
+    });
   }
 
   public pinPosition(at: LocationInput): RustPositionResponse | null {
