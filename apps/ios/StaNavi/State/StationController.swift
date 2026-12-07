@@ -159,8 +159,10 @@ struct ResultFilter: Equatable, Hashable {
     var thisFloor = false
     var paid: PaidFilter = .all
     var accessibleOnly = false
+    /// Only places whose sideloaded content carries this service badge.
+    var badge: ContentBadge?
 
-    var isActive: Bool { thisFloor || paid != .all || accessibleOnly }
+    var isActive: Bool { thisFloor || paid != .all || accessibleOnly || badge != nil }
 }
 
 /// Active category or submitted keyword results shown on the map and in the results sheet.
@@ -257,6 +259,8 @@ struct UiState: Equatable {
     var quickPicks: [QuickPick] = []
     /// Resolved device-local saved places for the active station (PR-F11).
     var mySpots: [ResolvedMySpot] = []
+    /// Rich place content from the station's sidecar, joined by `poi_id`; empty without one.
+    var placeContent = PlaceContent()
 
     var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
 }
@@ -387,6 +391,64 @@ final class StationController: SensorCollectorDelegate {
         return clock
     }
 
+    // MARK: Place content (sidecar)
+
+    /// Loads the sidecar at `path` beside the open package (`content.load_sidecar`); a bad one
+    /// leaves whatever was loaded before. With `announce`, a toast says how it went.
+    @discardableResult
+    func loadSidecar(path: String, announce: Bool = true) -> Bool {
+        let payload: [String: Any] = ["path": path, "lang": state.lang.code]
+        guard let summary = try? KnzJSON.decode(ContentSummary.self, session.call("content.load_sidecar", KnzJSON.encode(payload))) else {
+            if announce { toast(PlaceContentStrings.failed) }
+            return false
+        }
+        state.placeContent = PlaceContent.of(summary)
+        refreshResults()
+        if announce { toast(PlaceContentStrings.loaded(summary.matched)) }
+        return true
+    }
+
+    /// Says a sidecar could not be read before it reached the core (a file the picker could not copy).
+    func loadSidecarFailed() {
+        toast(PlaceContentStrings.failed)
+    }
+
+    /// Drops the sidecar: every place goes back to what the package says of it.
+    func clearSidecar() {
+        _ = try? session.call("content.clear_sidecar", "")
+        state.placeContent = PlaceContent()
+        refreshResults()
+    }
+
+    /// The hero photo of `poiId` as stored in the sidecar (encoded), or nil when it has none.
+    /// Safe off the main thread: it reads only the session, which serialises its own calls.
+    func contentImage(_ poiId: String, of content: PlaceContent) -> Data? {
+        guard content[poiId]?.heroImage != nil,
+              let result = try? KnzJSON.decode(ContentImageResult.self, session.call("content.image", KnzJSON.encode(["poi_id": poiId]))),
+              let image = result.image else { return nil }
+        return Data(base64Encoded: image.base64)
+    }
+
+    private func contentSummary(_ lang: Lang) -> ContentSummary? {
+        try? KnzJSON.decode(ContentSummary.self, session.call("content.summary", KnzJSON.encode(["lang": lang.code])))
+    }
+
+    /// A badge filter on a result set means nothing once its sidecar is gone or swapped: queried again.
+    private func refreshResults() {
+        guard let results = state.phase.results else { return }
+        var filter = results.filter
+        if let badge = filter.badge, !state.placeContent.badges.contains(badge) { filter.badge = nil }
+        setResultFilter(filter)
+    }
+
+    private struct ContentImage: Decodable {
+        var base64: String
+    }
+
+    private struct ContentImageResult: Decodable {
+        var image: ContentImage?
+    }
+
     // MARK: Loading
 
     func load(info: PackageInfo, pois: [Poi], lang: Lang) {
@@ -429,6 +491,10 @@ final class StationController: SensorCollectorDelegate {
 
     func setLang(_ lang: Lang) {
         state.lang = lang
+        // Sidecar text is resolved per language by the core: the same records, read again.
+        if state.placeContent.loaded, let summary = contentSummary(lang) {
+            state.placeContent.records = PlaceContent.of(summary).records
+        }
         guard state.phase.navigation != nil else { return }
         if let res = navCall("nav.set_options", ["locale": lang.code, "now_ms": timestamp()]),
            let nextNav = res.nav {
@@ -663,7 +729,13 @@ final class StationController: SensorCollectorDelegate {
         if state.hasZones && filter.paid != .all { payload["paid"] = filter.paid.rawValue }
         if filter.accessibleOnly { payload["accessible_only"] = true }
         let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
-        return (found?.hits.filter { !$0.hidden } ?? [], found?.recovery)
+        let content = state.placeContent
+        let hits = found?.hits.filter { poi in
+            guard !poi.hidden else { return false }
+            guard let badge = filter.badge else { return true }
+            return content.has(poi.poiId, badge)
+        }
+        return (hits ?? [], found?.recovery)
     }
 
     /// Opens search to replace the origin or destination of the active route preview without dropping it.

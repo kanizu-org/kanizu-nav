@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The menu (`MenuDrawer.tsx` + `DemoWalkPanel.tsx`): language, voice & haptics
 /// guidance, About & Legal information, and (in debug builds only) Developer tools.
@@ -8,6 +9,7 @@ struct MenuView: View {
     let onClose: () -> Void
     var onRequestTutorial: () -> Void = {}
     var isDebugBuild: Bool = AboutContent.isCurrentBuildDebug
+    @State private var pickingSidecar = false
 
     var body: some View {
         let controller = store.controller
@@ -63,6 +65,24 @@ struct MenuView: View {
                         }
                     }
                     .accessibilityIdentifier("menu.mySpots")
+                }
+
+                if state.station != nil {
+                    Section {
+                        Button(PlaceContentStrings.load.get(lang)) { pickingSidecar = true }
+                            .foregroundStyle(SnColor.brand)
+                            .accessibilityIdentifier("menu.placeContent.load")
+                        if state.placeContent.loaded {
+                            Button(PlaceContentStrings.clear.get(lang), role: .destructive) { store.clearSidecar() }
+                                .accessibilityIdentifier("menu.placeContent.clear")
+                        }
+                    } header: {
+                        Text(PlaceContentStrings.section.get(lang))
+                    } footer: {
+                        if state.placeContent.loaded {
+                            Text(PlaceContentStrings.loaded(state.placeContent.records.count).get(lang))
+                        }
+                    }
                 }
 
                 Section {
@@ -185,6 +205,10 @@ struct MenuView: View {
             }
             .navigationTitle(Str.appName.get(lang))
             .navigationBarTitleDisplayMode(.inline)
+            // A sidecar `.zip` of place content for the station on show, from Files.
+            .fileImporter(isPresented: $pickingSidecar, allowedContentTypes: [.zip]) { result in
+                if case .success(let url) = result { store.importSidecar(url) }
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(Str.done.get(lang), action: onClose)
