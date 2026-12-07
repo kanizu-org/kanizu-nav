@@ -325,6 +325,64 @@ impl FeatureTable {
         self.ids.iter().position(|s| &**s == id).map(|i| i as u32)
     }
 
+    /// Seeds a floor's feature table in Stage 0 from its 2D plan's unit ids.
+    pub fn from_units(units: &[Box<str>]) -> Self {
+        let count = units.len().min(MAX_FEATURES);
+        Self { ids: units[..count].to_vec(), kinds: vec![FeatureKind::Unit; count] }
+    }
+
+    /// Merges `incoming` (decoded from a Stage 2 floor GLB) into `prefix`
+    /// (seeded in Stage 0/1 from 2D plan units) while keeping every index in
+    /// `0..prefix.len()` at its exact original id. Remaps vertex `_FEATURE_ID_0`
+    /// values in `chunks` and feature ids in `pick_soups` to the merged indices.
+    pub fn intern_preserving_prefix(prefix: &FeatureTable, incoming: FeatureTable, chunks: &mut [MeshChunk], pick_soups: &mut [PickSoup]) -> FeatureTable {
+        if prefix.is_empty() {
+            return incoming;
+        }
+        let mut merged = prefix.clone();
+        merged.kinds.resize(merged.ids.len(), FeatureKind::Unit);
+        let mut index: HashMap<Box<str>, u16> = HashMap::with_capacity(merged.ids.len() + incoming.ids.len());
+        for (i, id) in merged.ids.iter().enumerate() {
+            if i < MAX_FEATURES {
+                index.entry(id.clone()).or_insert(i as u16);
+            }
+        }
+        let mut remap = Vec::with_capacity(incoming.ids.len());
+        for (old, id) in incoming.ids.into_iter().enumerate() {
+            let kind = incoming.kinds.get(old).copied().unwrap_or_default();
+            let mapped = if let Some(&existing) = index.get(&id) {
+                if merged.kinds[usize::from(existing)] == FeatureKind::Other && kind != FeatureKind::Other {
+                    merged.kinds[usize::from(existing)] = kind;
+                }
+                existing
+            } else if merged.ids.len() < MAX_FEATURES {
+                let next = merged.ids.len() as u16;
+                index.insert(id.clone(), next);
+                merged.ids.push(id);
+                merged.kinds.push(kind);
+                next
+            } else {
+                NO_FEATURE
+            };
+            remap.push(mapped);
+        }
+        for chunk in chunks.iter_mut() {
+            for v in &mut chunk.vertices {
+                let f = v.feature[0];
+                if f != NO_FEATURE {
+                    v.feature[0] = remap.get(usize::from(f)).copied().unwrap_or(NO_FEATURE);
+                }
+            }
+        }
+        for soup in pick_soups.iter_mut() {
+            for f in &mut soup.features {
+                let mapped = remap.get(*f as usize).copied().unwrap_or(NO_FEATURE);
+                *f = u32::from(mapped);
+            }
+        }
+        merged
+    }
+
     /// The feature `id`, added with `kind` if the table lacks it. `index`
     /// maps every id of the table to its feature and grows with it.
     fn intern(&mut self, index: &mut HashMap<Box<str>, u32>, id: &str, kind: FeatureKind) -> u32 {
@@ -1481,5 +1539,23 @@ mod tests {
         let hull = convex_hull(&pts);
         assert_eq!(hull.len(), 4);
         assert!(!hull.contains(&2) && !hull.contains(&5));
+    }
+
+    #[test]
+    fn intern_preserving_prefix_maps_missing_and_overflow_pick_features_to_no_feature() {
+        // Prefix fills MAX_FEATURES - 1 slots so only one new incoming id fits; the second overflows to NO_FEATURE.
+        let prefix_ids: Vec<Box<str>> = (0..MAX_FEATURES - 1).map(|i| format!("p{i}").into_boxed_str()).collect();
+        let prefix = FeatureTable { ids: prefix_ids, kinds: vec![FeatureKind::Unit; MAX_FEATURES - 1] };
+        let incoming = FeatureTable { ids: vec!["p0".into(), "new-fits".into(), "new-overflow".into()], kinds: vec![FeatureKind::Unit; 3] };
+        let mut chunks = Vec::new();
+        let mut soups = vec![PickSoup {
+            model: Mat4::IDENTITY,
+            triangles: vec![[[0; 3]; 3]; 4],
+            // 0 -> p0 (0), 1 -> new-fits (MAX_FEATURES - 1), 2 -> overflow (NO_FEATURE), 99 -> missing (NO_FEATURE)
+            features: vec![0, 1, 2, 99],
+        }];
+        let merged = FeatureTable::intern_preserving_prefix(&prefix, incoming, &mut chunks, &mut soups);
+        assert_eq!(merged.len(), MAX_FEATURES);
+        assert_eq!(soups[0].features, vec![0, (MAX_FEATURES - 1) as u32, u32::from(NO_FEATURE), u32::from(NO_FEATURE)]);
     }
 }

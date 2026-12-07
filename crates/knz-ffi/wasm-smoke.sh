@@ -53,7 +53,7 @@ const codeOf = (run) => {
 const connectorsOn = (route) => route.guidance.steps.map((step) => step.asset_id).filter(Boolean);
 const request = (profile) => ({ from: { node_id: 100 }, to: { node_id: 201 }, profile, now_unix_ms: NOW_MS });
 
-assert.equal(knzAbiVersion(), 3);
+assert.equal(knzAbiVersion(), 4);
 
 // info
 const info = JSON.parse(pkg.infoJson());
@@ -208,8 +208,8 @@ const codeOf = (run) => {
 };
 
 (async () => {
-  const { FrameReader, FRAME_BYTES, LABEL_BYTES, SURFACE, LABEL_FLOOR_TAG, LABEL_MARKER, MARKER, ABI_VERSION } = await import(pathToFileURL(webGlue));
-  assert.equal(knzAbiVersion(), 3);
+  const { FrameReader, FRAME_BYTES, LABEL_BYTES, SURFACE, LOAD_STAGE, LABEL_FLOOR_TAG, LABEL_MARKER, MARKER, ABI_VERSION } = await import(pathToFileURL(webGlue));
+  assert.equal(knzAbiVersion(), 4);
   assert.equal(ABI_VERSION, knzAbiVersion(), "the glue reads the records of the module's ABI");
   const archive = fs.readFileSync(archivePath);
   const memory = knzMemory();
@@ -264,6 +264,15 @@ const codeOf = (run) => {
   assert.equal(frame.surfaceStatus, SURFACE.SKIPPED, "no surface, nothing drawn");
   assert.ok(shown > 0 && frame.visibleLabels === shown && frame.labelsTotal >= shown);
   assert.equal(frame.packageGeneration, BigInt(pkg.generation()));
+  assert.equal(frame.loadStage, LOAD_STAGE.STAGE_0_ACTIVE_2D, "Stage 0 before surface attach");
+  assert.equal(frame.activeFloor3d, false);
+  assert.equal(frame.readyFloorsCount, 0);
+  assert.ok(frame.totalFloorsCount >= 3);
+  assert.equal(typeof map.cameraAzimuthRad(), "number");
+  assert.ok(Number.isFinite(map.cameraAzimuthRad()));
+  assert.equal(map.stepLoad(4.0), LOAD_STAGE.STAGE_0_ACTIVE_2D);
+  map.setMaxResident3dFloors(2);
+  map.setMaxResident3dFloors(0);
   const catalog = JSON.parse(map.call("map.labels_catalog", "")).labels;
   assert.equal(catalog.length, described.label_count);
   const labels = [];
@@ -310,7 +319,9 @@ const codeOf = (run) => {
   const flown = call("map.fly_to", { azimuth_rad: 0.7, tilt_rad: 0.9, span_m: 120 });
   assert.ok(Math.abs(flown.azimuth_rad - 0.7) < 1e-4 && Math.abs(flown.span_m - 120) < 1e-3, JSON.stringify(flown));
   map.renderFrame(0.016); // reduced motion: the camera is there on the next frame
+  assert.ok(Math.abs(map.cameraAzimuthRad() - 0.7) < 1e-4, "cameraAzimuthRad matches fly_to without JSON");
   map.gesture(195, 422, 0, 0, 1, 0.25, 0);
+  assert.ok(Math.abs(map.cameraAzimuthRad() - 0.95) < 1e-4, "cameraAzimuthRad updates after gesture");
   assert.ok(Math.abs(call("map.set_explode", { factor: 1 }).azimuth_rad - 0.95) < 1e-4, "a twist turns the camera");
   assert.equal(call("map.set_floor", { level_id: "level-2f" }).level_id, "level-2f");
   assert.equal(codeOf(() => map.call("map.set_floor", JSON.stringify({ level_id: "level-9f" }))), "unknown_level");

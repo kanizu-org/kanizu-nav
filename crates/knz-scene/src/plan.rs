@@ -39,10 +39,11 @@ pub use earcut::triangulate;
 
 use crate::assets::{FloorAsset, SceneAssets};
 use crate::error::SceneError;
+use crate::labels::SlabMask;
 use crate::math::{vec3, Aabb};
 use crate::palette::{PlanPalette, Srgb};
 use crate::theme::Theme;
-use json::{parse_geometry, scan_features, FeatureRef, JsonError, Shape, ShapeKind};
+use json::{parse_geometry, FeatureRef, FeatureStreamScanner, JsonError, Shape, ShapeKind};
 
 /// What a unit is drawn as: the area-colour table's areas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -260,24 +261,104 @@ pub struct FloorPlan {
     pub indices: Vec<u32>,
     /// Outlines, in paint order, all after every fill.
     pub segments: Vec<PlanSegment>,
+    /// Index in `segments` where fine detail (`ORDER_DETAIL` & `ORDER_OPENING`)
+    /// segments begin. Zero-buffer 2D overview LOD: when `mpp > 0.35`, the
+    /// renderer draws only `0..detail_segment_start`.
+    pub detail_segment_start: u32,
     /// Ids of the units drawn, indexed by [`PlanVertex::unit`].
     pub units: Vec<Box<str>>,
     /// World bounds, `y = 0`.
     pub bounds: Aabb,
+    /// `(vertices, indices, segments)` counts preserved when CPU vectors have
+    /// been dropped via [`release_geometry`](Self::release_geometry).
+    released: Option<(u32, u32, u32)>,
 }
 
 impl FloorPlan {
     pub fn is_empty(&self) -> bool {
-        self.indices.is_empty() && self.segments.is_empty()
+        match self.released {
+            Some((_, i, s)) => i == 0 && s == 0,
+            None => self.indices.is_empty() && self.segments.is_empty(),
+        }
+    }
+
+    /// True while the CPU vertex/index/segment buffers are still resident.
+    pub fn has_geometry(&self) -> bool {
+        self.released.is_none()
     }
 
     pub fn triangle_count(&self) -> usize {
-        self.indices.len() / 3 + 2 * self.segments.len()
+        let (i, s) = match self.released {
+            Some((_, i, s)) => (i as usize, s as usize),
+            None => (self.indices.len(), self.segments.len()),
+        };
+        i / 3 + 2 * s
     }
 
     /// Bytes a renderer uploads: fill vertices, fill indices and segments.
     pub fn gpu_bytes(&self) -> usize {
-        self.vertices.len() * PLAN_VERTEX_STRIDE + self.indices.len() * 4 + self.segments.len() * PLAN_SEGMENT_STRIDE
+        let (v, i, s) = match self.released {
+            Some((v, i, s)) => (v as usize, i as usize, s as usize),
+            None => (self.vertices.len(), self.indices.len(), self.segments.len()),
+        };
+        v * PLAN_VERTEX_STRIDE + i * 4 + s * PLAN_SEGMENT_STRIDE
+    }
+
+    /// Drops the CPU fill/outline vectors while keeping `units`, `bounds`,
+    /// `detail_segment_start`, and buffer counts so metadata queries still work.
+    pub fn release_geometry(&mut self) {
+        if self.released.is_some() {
+            return;
+        }
+        self.released = Some((self.vertices.len() as u32, self.indices.len() as u32, self.segments.len() as u32));
+        self.vertices = Vec::new();
+        self.indices = Vec::new();
+        self.segments = Vec::new();
+    }
+
+    /// Lightweight metadata-only copy with empty CPU geometry vectors (for
+    /// keeping inside `SceneAssets` while a per-map [`PlanStore`] consumes the
+    /// live geometry buffers on GPU upload).
+    pub fn meta_only(&self) -> Self {
+        let counts = self.released.unwrap_or((self.vertices.len() as u32, self.indices.len() as u32, self.segments.len() as u32));
+        Self {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            segments: Vec::new(),
+            detail_segment_start: self.detail_segment_start,
+            units: self.units.clone(),
+            bounds: self.bounds,
+            released: Some(counts),
+        }
+    }
+
+    /// Rasterises this plan's unit fill triangles (excluding the building
+    /// footprint / shell polygons with `NO_UNIT`) into a [`SlabMask`] so Stage 0
+    /// label occlusion works before 3D GLBs arrive.
+    pub fn slab_mask(&self) -> SlabMask {
+        if self.indices.is_empty() || self.vertices.is_empty() {
+            return SlabMask::default();
+        }
+        let mut bounds = Aabb::EMPTY;
+        for v in &self.vertices {
+            if v.unit != NO_UNIT {
+                bounds.grow(vec3(v.position[0], 0.0, v.position[1]));
+            }
+        }
+        if bounds.is_empty() {
+            return SlabMask::default();
+        }
+        let mut mask = SlabMask::new(&bounds);
+        for t in self.indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (self.vertices.get(t[0] as usize), self.vertices.get(t[1] as usize), self.vertices.get(t[2] as usize)) else {
+                continue;
+            };
+            if a.unit == NO_UNIT || b.unit == NO_UNIT || c.unit == NO_UNIT {
+                continue;
+            }
+            mask.add_triangle(vec3(a.position[0], 0.0, a.position[1]), vec3(b.position[0], 0.0, b.position[1]), vec3(c.position[0], 0.0, c.position[1]));
+        }
+        mask
     }
 
     pub fn index_bytes(&self) -> &[u8] {
@@ -317,11 +398,15 @@ impl FloorPlan {
     }
 }
 
-/// What one frame draws of the plans: the storeys drawn flat, in plan view.
+/// What one frame draws of the plans: the storeys drawn flat, in plan view
+/// (or pending storeys falling back to their 2D plan in early 3D).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlanFrame {
     /// World `y` the [shell](PlanSet::shell) is drawn at: the active storey's.
     pub shell_y: f32,
+    /// Whether to draw the plan shell (`true` in 2D plan view; `false` for
+    /// 3D early-fallback pending floors).
+    pub draw_shell: bool,
     /// The storeys drawn from their plans, bottom-up. Their meshes, the
     /// circulation and the props are not drawn.
     pub floors: Vec<PlanDraw>,
@@ -342,9 +427,10 @@ pub struct PlanDraw {
 }
 
 impl PlanFrame {
-    /// Populates `self` for a scene in plan view, reusing `self.floors`
-    /// capacity so steady-state 2D frames do not allocate. Returns `false`
-    /// when no storey on show has a plan.
+    /// Populates `self` for a scene, reusing `self.floors` capacity so
+    /// steady-state 2D frames do not allocate. Returns `false` when no storey
+    /// matched `shown` with a plan.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fill(
         &mut self,
         assets: &SceneAssets,
@@ -353,6 +439,7 @@ impl PlanFrame {
         y_of: impl Fn(usize) -> f32,
         selected: Option<(usize, u32)>,
         active: usize,
+        draw_shell: bool,
     ) -> bool {
         self.floors.clear();
         for floor in 0..assets.floors.len() {
@@ -371,9 +458,33 @@ impl PlanFrame {
             return false;
         }
         self.shell_y = y_of(active);
+        self.draw_shell = draw_shell;
         self.inks = ink_table(&theme.plan);
         self.outline_pt = theme.plan_outline_pt;
         true
+    }
+}
+
+/// Per-map CPU plan buffer store consumed on GPU upload so CPU plan vectors are
+/// never retained inside shared `Arc<SceneAssets>`, while preserving clean
+/// rebuild from the package after device loss.
+#[derive(Debug, Clone, Default)]
+pub struct PlanStore {
+    pub floors: Vec<Option<FloorPlan>>,
+    pub shell: Option<FloorPlan>,
+}
+
+impl PlanStore {
+    pub fn new(floor_count: usize) -> Self {
+        Self { floors: vec![None; floor_count], shell: None }
+    }
+
+    pub fn take_floor(&mut self, floor: usize) -> Option<FloorPlan> {
+        self.floors.get_mut(floor).and_then(Option::take)
+    }
+
+    pub fn take_shell(&mut self) -> Option<FloorPlan> {
+        self.shell.take()
     }
 }
 
@@ -442,6 +553,76 @@ pub fn build_level_plan(pkg: &LoadedPackage, level_id: &str) -> Result<FloorPlan
     Scan::new(pkg).levels(&mut |id| (id == level_id).then_some((0, z)), &mut builders)?;
     let [builder] = builders;
     Ok(builder.finish())
+}
+
+/// Builds the complete 2D plan of one multi-level storey (`floor.levels`, plus
+/// any footprints carrying `floor.ordinal`), and optionally the station shell
+/// (`venue`, `building`, non-ordinal `footprint`) in one streaming IMDF pass.
+pub fn build_storey_plan(pkg: &LoadedPackage, floor: &FloorAsset, include_shell: bool) -> Result<(FloorPlan, Option<FloorPlan>), SceneError> {
+    let levels = pkg.levels();
+    let mut slots = HashMap::with_capacity(floor.levels.len());
+    for &level in &floor.levels {
+        let level = levels.get(level);
+        slots.insert(level.level_id.as_str(), (0usize, level.z_m));
+    }
+    let mut builders = [Builder::default()];
+    let mut shell = Builder::default();
+    let mut scan = Scan::new(pkg);
+    scan.levels(&mut |id| slots.get(id).copied(), &mut builders)?;
+    let floor_slice = [0usize];
+    let target_ordinal = floor.ordinal;
+    if include_shell {
+        scan.shell(&mut shell, |ordinal| if ordinal == Some(f64::from(target_ordinal)) { &floor_slice[..] } else { &[] }, &mut builders)?;
+    } else {
+        // Still attach footprints matching this storey's ordinal without keeping shell geometry.
+        let mut discard = Builder::default();
+        scan.shell_footprints_only(|ordinal| if ordinal == Some(f64::from(target_ordinal)) { &floor_slice[..] } else { &[] }, &mut builders, &mut discard)?;
+    }
+    let [builder] = builders;
+    let plan = builder.finish();
+    let plan = if plan.indices.is_empty() { FloorPlan::default() } else { plan };
+    Ok((plan, include_shell.then(|| shell.finish())))
+}
+
+/// Builds the 2D plans of every storey in `floors` except `skip_floor` in a
+/// single streaming IMDF pass (Stage 1).
+pub fn build_remaining_plans(pkg: &LoadedPackage, floors: &[FloorAsset], skip_floor: Option<usize>) -> Result<Vec<(usize, FloorPlan)>, SceneError> {
+    let target_floors: Vec<usize> = (0..floors.len()).filter(|&f| Some(f) != skip_floor).collect();
+    if target_floors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let levels = pkg.levels();
+    let mut slots = HashMap::new();
+    let mut ordinals: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (local, &f) in target_floors.iter().enumerate() {
+        let floor = &floors[f];
+        for &level in &floor.levels {
+            let level = levels.get(level);
+            slots.insert(level.level_id.as_str(), (local, level.z_m));
+        }
+        ordinals.entry(floor.ordinal).or_default().push(local);
+    }
+    let mut builders: Vec<Builder> = target_floors.iter().map(|_| Builder::default()).collect();
+    let mut scan = Scan::new(pkg);
+    scan.levels(&mut |id| slots.get(id).copied(), &mut builders)?;
+    let mut discard = Builder::default();
+    scan.shell_footprints_only(
+        |ordinal| match ordinal {
+            Some(o) => ordinals.get(&(o as i32)).map_or(&[][..], |v| &v[..]),
+            None => &[],
+        },
+        &mut builders,
+        &mut discard,
+    )?;
+    let out = target_floors
+        .into_iter()
+        .zip(builders)
+        .map(|(f, b)| {
+            let plan = b.finish();
+            (f, if plan.indices.is_empty() { FloorPlan::default() } else { plan })
+        })
+        .collect();
+    Ok(out)
 }
 
 /// The fare-zone area of every unit the routing graph walks through.
@@ -622,6 +803,10 @@ impl Builder {
             plan.indices.extend(indices.into_iter().map(|i| base + i));
             plan.vertices.extend(vertices);
         }
+        // `self.lines` is bucketed in paint order `0..ORDERS`; orders 0..ORDER_DETAIL
+        // are structural/area outlines, while ORDER_DETAIL (7) and ORDER_OPENING (8)
+        // form the contiguous fine-detail tail skipped at zoomed-out overview LOD.
+        plan.detail_segment_start = self.lines[..ORDER_DETAIL].iter().map(Vec::len).sum::<usize>() as u32;
         plan.segments = self.lines.into_iter().flatten().collect();
         let corners = plan.vertices.iter().map(|v| v.position).chain(plan.segments.iter().flat_map(|s| [s.a, s.b]));
         for [x, z] in corners {
@@ -679,13 +864,18 @@ impl<'p> Scan<'p> {
         Self { pkg, projector: *pkg.projector(), dir, shape: Shape::default() }
     }
 
-    /// The bytes of `imdf/<name>.geojson`, or `None` when the package has no such file.
-    fn file(&self, name: &str) -> Result<Option<std::borrow::Cow<'p, [u8]>>, SceneError> {
+    /// Streams `imdf/<name>.geojson` through [`FeatureStreamScanner`] using the
+    /// package's bounded 64 KiB DEFLATE reader, returning `Ok(false)` when the
+    /// file is absent.
+    fn stream_file(&self, name: &str, mut on_feature: impl FnMut(FeatureRef<'_>) -> Result<(), SceneError>) -> Result<bool, SceneError> {
         let path = format!("{}/{name}.geojson", self.dir);
         if self.pkg.archive().get(&path).is_none() {
-            return Ok(None);
+            return Ok(false);
         }
-        Ok(Some(self.pkg.read_text_entry(&path)?))
+        let mut scanner = FeatureStreamScanner::new();
+        self.pkg.stream_text_entry(&path, |chunk| scanner.feed(chunk, &mut on_feature)).map_err(|e| e.in_entry(&path))?;
+        scanner.finish().map_err(|e| SceneError::from(e).in_entry(&path))?;
+        Ok(true)
     }
 
     /// Projects `[lon, lat]` at elevation `z` to world `(x, z)`.
@@ -705,24 +895,31 @@ impl<'p> Scan<'p> {
         slot: &mut LevelSlot<'_>,
         builders: &mut [Builder],
     ) -> Result<(), SceneError> {
-        let Some(bytes) = self.file(name)? else { return Ok(()) };
+        let path = format!("{}/{name}.geojson", self.dir);
+        if self.pkg.archive().get(&path).is_none() {
+            return Ok(());
+        }
         let units = name == "unit";
         let zones = if units { UnitZones::from_graph(self.pkg.graph()) } else { UnitZones::default() };
         let (projector, shape) = (self.projector, &mut self.shape);
-        let entry = format!("{}/{name}.geojson", self.dir);
-        scan_features(&bytes, |feature| -> Result<(), SceneError> {
-            let level = match key {
-                LevelKey::Id => feature.id.as_deref(),
-                LevelKey::LevelId => feature.level_id.as_deref(),
-            };
-            let (Some((target, z)), Some(geometry)) = (level.and_then(&mut *slot), feature.geometry) else { return Ok(()) };
-            parse_geometry(geometry, shape)?;
-            let builder = &mut builders[target];
-            let unit = if units { builder.unit(feature.id.as_deref()) } else { NO_UNIT };
-            builder.add(shape, paint(&feature, &zones), unit, &Self::projection(projector, z));
-            Ok(())
-        })
-        .map_err(|e| e.in_entry(&entry))
+        let mut scanner = FeatureStreamScanner::new();
+        self.pkg
+            .stream_text_entry(&path, |chunk| {
+                scanner.feed(chunk, |feature| -> Result<(), SceneError> {
+                    let level = match key {
+                        LevelKey::Id => feature.id.as_deref(),
+                        LevelKey::LevelId => feature.level_id.as_deref(),
+                    };
+                    let (Some((target, z)), Some(geometry)) = (level.and_then(&mut *slot), feature.geometry) else { return Ok(()) };
+                    parse_geometry(geometry, shape)?;
+                    let builder = &mut builders[target];
+                    let unit = if units { builder.unit(feature.id.as_deref()) } else { NO_UNIT };
+                    builder.add(shape, paint(&feature, &zones), unit, &Self::projection(projector, z));
+                    Ok(())
+                })
+            })
+            .map_err(|e| e.in_entry(&path))?;
+        scanner.finish().map_err(|e| SceneError::from(e).in_entry(&path))
     }
 
     /// Every per-level layer, into the builders `slot` names.
@@ -755,23 +952,52 @@ impl<'p> Scan<'p> {
             ("building", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine }),
             ("footprint", Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine }),
         ] {
-            let Some(bytes) = self.file(name)? else { continue };
-            let entry = format!("{}/{name}.geojson", self.dir);
-            let (project, shape) = (Self::projection(self.projector, z), &mut self.shape);
-            scan_features(&bytes, |feature| -> Result<(), SceneError> {
+            let project = Self::projection(self.projector, z);
+            let mut shape = std::mem::take(&mut self.shape);
+            let result = self.stream_file(name, |feature| -> Result<(), SceneError> {
                 let Some(geometry) = feature.geometry else { return Ok(()) };
-                parse_geometry(geometry, shape)?;
+                parse_geometry(geometry, &mut shape)?;
                 let targets = if name == "footprint" { storeys(feature.ordinal) } else { &[] };
                 if targets.is_empty() && (name != "footprint" || feature.ordinal.is_none()) {
-                    shell.add(shape, paint, NO_UNIT, &project);
+                    shell.add(&shape, paint, NO_UNIT, &project);
                 }
                 for &f in targets {
-                    floors[f].add(shape, paint, NO_UNIT, &project);
+                    floors[f].add(&shape, paint, NO_UNIT, &project);
                 }
                 Ok(())
-            })
-            .map_err(|e| e.in_entry(&entry))?;
+            });
+            self.shape = shape;
+            result?;
         }
+        Ok(())
+    }
+
+    /// Scans only `footprint.geojson` to attach ordinal-specific footprints to
+    /// `floors` without re-scanning `venue` / `building` (Stage 1).
+    fn shell_footprints_only<'o>(
+        &mut self,
+        storeys: impl Fn(Option<f64>) -> &'o [usize],
+        floors: &mut [Builder],
+        _discard: &mut Builder,
+    ) -> Result<(), SceneError> {
+        let z = self.pkg.manifest().anchor.elev_m;
+        let paint = Paint { order: ORDER_BUILDING, fill: Some(Ink::Building), line: Ink::ShellLine };
+        let project = Self::projection(self.projector, z);
+        let mut shape = std::mem::take(&mut self.shape);
+        let result = self.stream_file("footprint", |feature| -> Result<(), SceneError> {
+            let targets = storeys(feature.ordinal);
+            if targets.is_empty() {
+                return Ok(());
+            }
+            let Some(geometry) = feature.geometry else { return Ok(()) };
+            parse_geometry(geometry, &mut shape)?;
+            for &f in targets {
+                floors[f].add(&shape, paint, NO_UNIT, &project);
+            }
+            Ok(())
+        });
+        self.shape = shape;
+        result?;
         Ok(())
     }
 }

@@ -74,11 +74,26 @@ struct MapFrame: Equatable {
     var position: PositionAnchor?
     var labels: [LabelAnchor]
     var markers: [MarkerAnchor] = []
+    /// `KNZ_LOAD_STAGE_*` progressive 2D-first load stage (ABI 4).
+    var loadStage: UInt8 = MapFrame.loadStageComplete
+    /// True once `activeFloor`'s 3D mesh is resident on the GPU (ABI 4).
+    var activeFloor3D: Bool = true
+    var readyFloorsCount: Int = 0
+    var totalFloorsCount: Int = 0
+    var floors3dMask: UInt32 = 0
+    var floorsPlanMask: UInt32 = 0
+    /// `0.0...1.0` progressive 3D ease for `activeFloor` (ABI 4).
+    var loadI: Float = 1.0
 
     var is3D: Bool { viewMode == MapFrame.viewOblique3D }
 
     static let viewPlan2D: UInt8 = 0
     static let viewOblique3D: UInt8 = 1
+
+    static let loadStage0Active2D: UInt8 = 0
+    static let loadStage1Plans: UInt8 = 1
+    static let loadStage2Meshes: UInt8 = 2
+    static let loadStageComplete: UInt8 = 3
 
     static let labelSelected: UInt8 = 0x01
     static let labelFloorTag: UInt8 = 0x02

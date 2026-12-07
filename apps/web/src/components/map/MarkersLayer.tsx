@@ -89,6 +89,8 @@ export function MarkersLayer() {
 
   const markerEls = useRef(new Map<string, HTMLButtonElement>());
   const slabEls = useRef(new Map<string, HTMLButtonElement>());
+  const slabWidthsRef = useRef(new Map<string, number>());
+  const hostWidthRef = useRef(typeof window !== 'undefined' ? window.innerWidth : 390);
   const pinRef = useRef<HTMLDivElement>(null);
   const pinLabelRef = useRef<HTMLSpanElement>(null);
   const puckRef = useRef<HTMLDivElement>(null);
@@ -123,7 +125,7 @@ export function MarkersLayer() {
     const host = hostRef.current;
     if (!host) return;
     const s = stateRef.current;
-    const w = host.clientWidth || window.innerWidth;
+    const w = hostWidthRef.current || 390;
     const narrow = w < 768;
 
     const nextVisibleIds: string[] = [];
@@ -193,7 +195,8 @@ export function MarkersLayer() {
         const levelId = rawLevel ? (s.station.levelAlias[rawLevel] ?? rawLevel) : '';
         const el = slabEls.current.get(levelId);
         if (!el) continue;
-        el.style.transform = `translate3d(${(rec.x - (el.offsetWidth || 64) * 0.5).toFixed(1)}px, ${(rec.y - 13).toFixed(1)}px, 0)`;
+        const slabW = slabWidthsRef.current.get(levelId) ?? 64;
+        el.style.transform = `translate3d(${(rec.x - slabW * 0.5).toFixed(1)}px, ${(rec.y - 13).toFixed(1)}px, 0)`;
         if (el.dataset.hidden !== 'false') el.dataset.hidden = 'false';
         shownSlabs.add(levelId);
         continue;
@@ -281,6 +284,46 @@ export function MarkersLayer() {
   }, []);
 
   useEffect(() => knzRuntime.subscribeFrame(applyFrame), [applyFrame]);
+
+  // Cache host width and floating floor-tag widths via ResizeObserver so
+  // `applyFrame` performs zero synchronous DOM layout reads per frame.
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const elToLevel = new Map<Element, string>();
+    const measureInitial = () => {
+      if (host.clientWidth > 0) hostWidthRef.current = host.clientWidth;
+      for (const [levelId, el] of slabEls.current) {
+        elToLevel.set(el, levelId);
+        if (el.offsetWidth > 0) slabWidthsRef.current.set(levelId, el.offsetWidth);
+      }
+    };
+    measureInitial();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        const boxW = entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
+        if (boxW <= 0) continue;
+        if (entry.target === host) {
+          if (hostWidthRef.current !== boxW) {
+            hostWidthRef.current = boxW;
+            changed = true;
+          }
+        } else {
+          const levelId = elToLevel.get(entry.target);
+          if (levelId && slabWidthsRef.current.get(levelId) !== boxW) {
+            slabWidthsRef.current.set(levelId, boxW);
+            changed = true;
+          }
+        }
+      }
+      if (changed && lastSnapRef.current) applyFrame(lastSnapRef.current);
+    });
+    ro.observe(host);
+    for (const el of slabEls.current.values()) ro.observe(el);
+    return () => ro.disconnect();
+  }, [floorsDesc, locale, applyFrame]);
 
   // Immediately position newly mounted marker buttons from the latest frame before paint.
   useLayoutEffect(() => {

@@ -50,4 +50,8 @@ pub mod wasm;
 ///   (`KNZ_LABEL_MARKER`, set with `map.set_markers`): they lead the buffer,
 ///   `label_id` is the marker's id and `tier` its class (`KNZ_MARKER_*`). A
 ///   host built for 2 would read them as catalog labels.
-pub const ABI_VERSION: u32 = 3;
+/// * 4 — 2D-first progressive open: `KnzFrameOut` grows from 72 to 88 bytes
+///   with progressive load state (`load_stage`, `active_floor_3d`,
+///   `ready_floors_count`, `total_floors_count`, `floors_3d_mask`,
+///   `floors_plan_mask`, `load_i`). `KnzLabelAnchor` stays 20 bytes.
+pub const ABI_VERSION: u32 = 4;

@@ -1,9 +1,6 @@
-//! Renderer builds on a real adapter, headless: the scene keeps no vertices
-//! or indices, so every renderer a map builds decodes them again from the
-//! package, and draws what a renderer of a fully decoded scene draws.
-//!
-//! Natively the meshes are decoded and uploaded on a thread of their own;
-//! the tests wait for it with `finish_build`.
+//! Renderer builds on a real adapter, headless: Stage 0 opens with zero GLB
+//! bytes read (active storey 2D plan + shell immediately), and Stage 1 → Stage 2
+//! stream remaining 2D plans and priority-queued 3D floor GLBs on `"knz-meshes"`.
 //!
 //! Without any adapter the tests skip (and say so); set `KNZ_REQUIRE_GPU=1`
 //! to turn a missing adapter into a failure.
@@ -11,11 +8,11 @@
 use std::sync::Arc;
 
 use knz_core::Verify;
-use knz_render::{render_to_rgba, Gpu, GpuOptions, MeshUpload, Offscreen, Renderer, RendererOptions};
+use knz_render::{render_to_rgba, Gpu, GpuOptions, Offscreen, Renderer, RendererOptions};
 use knz_scene::testkit::{synthetic_station, StationOptions};
-use knz_scene::{SceneAssets, SceneOptions, ViewMode, Viewport};
+use knz_scene::{Scene, SceneAssets, SceneOptions, ViewMode, Viewport};
 
-use super::Map;
+use super::{LoadStage, Map, Pacing};
 use crate::api::Package;
 
 const W: u32 = 320;
@@ -51,7 +48,8 @@ fn map_of(package: &Package) -> Map {
     let mut map = Map::new(package, None).expect("map");
     map.set_viewport(Viewport::new(W, H)).expect("viewport");
     map.call("map.set_mode", br#"{"mode":"oblique_3d"}"#).expect("mode");
-    map.call("map.set_floor", format!(r#"{{"floor":{}}}"#, map.assets.floors.len() - 1).as_bytes()).expect("floor");
+    let top = map.scene.assets().floors.len() - 1;
+    map.call("map.set_floor", format!(r#"{{"floor":{top}}}"#).as_bytes()).expect("floor");
     map.scene.settle();
     assert_eq!(map.scene.mode(), ViewMode::Oblique3d);
     map
@@ -68,12 +66,24 @@ fn shoot(map: &mut Map, format: wgpu::TextureFormat) -> Vec<u8> {
 }
 
 /// What a renderer of the same scene, fully decoded and uploaded at once, draws.
-fn reference(package: &Package, map: &mut Map, gpu: &Gpu) -> Vec<u8> {
+fn reference(package: &Package, map: &Map, gpu: &Gpu) -> Vec<u8> {
     let full = Arc::new(SceneAssets::from_package(package.core(), &SceneOptions::default()).expect("decode"));
+    let mut ref_scene = Scene::new(full.clone(), W, H);
+    ref_scene.set_viewport(map.scene.viewport());
+    ref_scene.set_mode(map.scene.mode());
+    ref_scene.set_active_floor(map.scene.active_floor());
+    ref_scene.frame_station();
+    ref_scene.settle();
     let mut renderer = Renderer::new(gpu, RGBA, RendererOptions::default());
     renderer.upload(gpu, &full);
     let target = Offscreen::new(gpu, W, H, RGBA, renderer.options().sample_count);
-    render_to_rgba(gpu, &mut renderer, &map.scene.snapshot(), &target).expect("readback").0
+    render_to_rgba(gpu, &mut renderer, &ref_scene.snapshot(), &target).expect("readback").0
+}
+
+fn finish_and_settle(map: &mut Map) {
+    map.finish_build().expect("progressive build");
+    map.scene.frame_station();
+    map.scene.settle();
 }
 
 #[test]
@@ -82,15 +92,18 @@ fn every_renderer_a_map_builds_decodes_the_meshes_again_and_draws_the_same_frame
     let Some(device) = gpu(&GpuOptions::default()) else { return };
     let package = package(&StationOptions::v1_2());
     let mut map = map_of(&package);
-    assert!(map.assets.meshes.iter().all(|m| !m.has_geometry()), "the scene keeps no geometry");
-    let expected = reference(&package, &mut map, &device);
+    assert!(map.scene.assets().meshes.is_empty(), "Stage 0 opens with zero 3D GLBs decoded");
+    let expected = reference(&package, &map, &device);
 
     // The first attach.
     map.gpu = Some(device);
     map.build_renderer(RGBA).expect("first build");
-    map.finish_build().expect("first build: meshes");
+    finish_and_settle(&mut map);
+    assert_eq!(map.load_stage(), LoadStage::Complete);
+    assert!(map.scene.assets().meshes.iter().all(|m| !m.has_geometry()), "the scene keeps no geometry");
     assert_eq!(map.geometry_decodes, 1);
     assert!(shoot(&mut map, RGBA) == expected, "the first renderer draws what a fully decoded scene draws");
+
     // A second attach to a surface of the same format keeps the renderer.
     map.build_renderer(RGBA).expect("same format");
     map.finish_build().expect("same format: meshes");
@@ -98,7 +111,7 @@ fn every_renderer_a_map_builds_decodes_the_meshes_again_and_draws_the_same_frame
 
     // A surface of another format: new pipelines, the meshes decoded and uploaded again.
     map.build_renderer(BGRA).expect("other format");
-    map.finish_build().expect("other format: meshes");
+    finish_and_settle(&mut map);
     assert_eq!(map.geometry_decodes, 2);
     assert!(shoot(&mut map, BGRA) == expected, "the same frame, read back in RGBA order");
 
@@ -107,7 +120,7 @@ fn every_renderer_a_map_builds_decodes_the_meshes_again_and_draws_the_same_frame
     assert!(map.renderer.is_none() && map.gpu.is_none());
     map.gpu = gpu(&GpuOptions::default());
     map.build_renderer(RGBA).expect("after the loss");
-    map.finish_build().expect("after the loss: meshes");
+    finish_and_settle(&mut map);
     assert_eq!(map.geometry_decodes, 3);
     assert!(shoot(&mut map, RGBA) == expected, "after a device loss the station is whole again");
 }
@@ -119,14 +132,13 @@ fn a_second_map_of_a_package_decodes_for_its_own_renderer() {
     let package = package(&StationOptions::v1_2());
     let mut first = map_of(&package);
     let mut second = map_of(&package);
-    assert!(Arc::ptr_eq(&first.assets, &second.assets), "one decode of the scene for both maps");
-    let expected = reference(&package, &mut first, &device);
+    let expected = reference(&package, &first, &device);
     first.gpu = Some(device);
     first.build_renderer(RGBA).expect("first map");
-    first.finish_build().expect("first map: meshes");
+    finish_and_settle(&mut first);
     second.gpu = gpu(&GpuOptions::default());
     second.build_renderer(RGBA).expect("second map");
-    second.finish_build().expect("second map: meshes");
+    finish_and_settle(&mut second);
     assert_eq!((first.geometry_decodes, second.geometry_decodes), (1, 1));
     assert!(shoot(&mut first, RGBA) == expected);
     assert!(shoot(&mut second, RGBA) == expected, "the second map's renderer has the whole station too");
@@ -138,10 +150,10 @@ fn a_legacy_package_and_the_gles_backend_rebuild_from_the_package_too() {
     let package = package(&StationOptions::legacy());
     let mut map = map_of(&package);
     let Some(device) = gpu(&GpuOptions::default()) else { return };
-    let expected = reference(&package, &mut map, &device);
+    let expected = reference(&package, &map, &device);
     map.gpu = Some(device);
     map.build_renderer(RGBA).expect("legacy package");
-    map.finish_build().expect("legacy package: meshes");
+    finish_and_settle(&mut map);
     assert!(shoot(&mut map, RGBA) == expected);
     // The GLES / WebGL2 fallback: a device of another backend after the first one is dropped.
     map.drop_gpu();
@@ -151,7 +163,7 @@ fn a_legacy_package_and_the_gles_backend_rebuild_from_the_package_too() {
     };
     map.gpu = Some(gles);
     map.build_renderer(RGBA).expect("GLES");
-    map.finish_build().expect("GLES: meshes");
+    finish_and_settle(&mut map);
     assert_eq!(map.geometry_decodes, 2);
     let gles = shoot(&mut map, RGBA);
     // Another backend rasterises a little differently: the station is there, nearly to the pixel.
@@ -160,39 +172,45 @@ fn a_legacy_package_and_the_gles_backend_rebuild_from_the_package_too() {
 }
 
 #[test]
-fn an_attach_returns_before_the_meshes_are_in_and_frames_show_no_labels_meanwhile() {
+fn stage0_renders_2d_plan_and_labels_immediately_before_stage2_finishes() {
     let _serial = serial();
     let Some(device) = gpu(&GpuOptions::default()) else { return };
     let package = package(&StationOptions::v1_2());
-    let mut map = map_of(&package);
-    let expected = reference(&package, &mut map, &device);
+    let mut map = Map::new(&package, None).expect("map");
+    map.set_viewport(Viewport::new(W, H)).expect("viewport");
+    map.scene.settle();
+    assert_eq!(map.scene.mode(), ViewMode::Plan2d);
+    assert_eq!(map.scene.ready_3d_floors_count(), 0, "Stage 0 has zero 3D floors loaded");
+
+    // Stage 0 opens with the active 2D plan uploaded synchronously on build_renderer,
+    // while Stage 1 + Stage 2 run on `"knz-meshes"`.
     map.gpu = Some(device);
     map.build_renderer(RGBA).expect("first build");
-    assert!(map.meshes.is_some(), "the decode and the upload run on another thread");
-    assert!(map.renderer.is_some(), "the pipelines are made on the calling thread");
-    map.finish_build().expect("meshes");
-    map.render_frame(0.0);
-    let labels = map.frame_labels().len();
-    assert!(labels > 0);
+    assert!(map.worker.is_some(), "Stage 1 and Stage 2 run on another thread");
+    assert!(map.renderer.as_ref().expect("renderer").has_plan(map.scene.active_floor()), "Stage 0 active 2D plan is on the GPU before Stage 2");
 
-    // A build still running: no labels over a station not drawn yet, and a frame is still owed.
-    let (done, running) = std::sync::mpsc::channel();
-    map.meshes = Some(super::MeshBuild { built: running, gate: Arc::default() });
-    map.render_frame(0.0);
-    assert_eq!(map.frame_labels().len(), 0);
-    assert!(map.dirty);
-    let gpu = map.gpu.clone().expect("device");
-    let meshes = MeshUpload::stream(&gpu, &map.assets, |sink| {
-        map.assets.decode_geometry(&map.package, true, |first, chunks| {
-            sink(first, &chunks);
-            std::ops::ControlFlow::Continue(())
-        })
-    });
-    done.send(meshes.map_err(crate::api::ApiError::from)).expect("send");
-    map.render_frame(0.0);
-    assert!(map.meshes.is_none(), "taken in by the next frame");
-    assert_eq!(map.frame_labels().len(), labels);
-    assert!(shoot(&mut map, RGBA) == expected);
+    // Labels and Stage 0 2D plan draw immediately on frame 1 (no blank gate).
+    let frame = map.render_frame(0.0);
+    assert!(map.frame_labels().len() > 0, "Stage 0 shows labels immediately");
+    assert_eq!(frame.total_floors_count, map.scene.assets().floors.len());
+    assert!(frame.floors_plan_mask & (1u32 << map.scene.active_floor()) != 0);
+
+    let snap = map.scene.snapshot();
+    let (gpu, renderer) = (map.gpu.as_ref().unwrap(), map.renderer.as_mut().unwrap());
+    let target = Offscreen::new(gpu, W, H, RGBA, renderer.options().sample_count);
+    let (_rgba, stats) = gpu.validated(|| render_to_rgba(gpu, renderer, &snap, &target)).expect("no validation error").expect("readback");
+    assert!(stats.triangles > 0, "Stage 0 renders 2D plan triangles on frame 1: {stats:?}");
+
+    // Complete Stage 1 + Stage 2 and verify all 3D floors become ready.
+    map.finish_build().expect("progressive build");
+    let mut done = map.render_frame(0.1);
+    for _ in 0..10 {
+        done = map.render_frame(0.1);
+    }
+    assert_eq!(done.load_stage, LoadStage::Complete);
+    assert!(done.active_floor_3d);
+    assert_eq!(done.ready_floors_count, done.total_floors_count);
+    assert!(done.load_i > 0.9, "load_i eased towards 1.0: {}", done.load_i);
 }
 
 #[test]
@@ -201,23 +219,26 @@ fn a_mesh_build_that_fails_is_reported_once_and_drops_the_renderer() {
     let Some(device) = gpu(&GpuOptions::default()) else { return };
     let package = package(&StationOptions::v1_2());
     let mut map = map_of(&package);
-    // The archive under the map is not the one its scene was built from: its meshes do not decode to the recorded layout.
-    map.package = package_of_other_layout().core().clone();
+    // Corrupt the package underneath by swapping to a package whose prop_instances JSON is invalid.
+    let prop_entry = map.package.manifest().entries.prop_instances.clone().expect("v1.2 has prop_instances");
+    let corrupt = synthetic_station(&StationOptions::v1_2()).build_with(|name, bytes| {
+        if name == prop_entry {
+            *bytes = b"{not valid json".to_vec();
+        }
+    });
+    let bad = Package::from_vec(corrupt, Verify::Index).expect("archive valid, prop json bad");
+    map.package = bad.core().clone();
     map.gpu = Some(device);
     map.build_renderer(RGBA).expect("the pipelines");
-    let error = map.finish_build().expect_err("the meshes do not match");
+    let error = map.finish_build().expect_err("corrupt prop instances fails Stage 2");
     assert_eq!(error.code, "map_build_failed", "{error:?}");
     assert!(map.renderer.is_none(), "nothing to draw with");
     assert!(map.take_build_error().is_none(), "reported once");
     let frame = map.render_frame(0.0);
-    assert_eq!(frame.pacing, super::Pacing::Idle, "no frame is owed by a map that cannot draw");
+    assert_eq!(frame.pacing, Pacing::Idle, "no frame is owed by a map that cannot draw");
     // The next attach builds again.
     map.build_renderer(RGBA).expect("the pipelines again");
     assert_eq!(map.geometry_decodes, 2);
-}
-
-fn package_of_other_layout() -> Package {
-    package(&StationOptions::legacy())
 }
 
 /// Long enough for an unchecked worker to submit the whole station.
@@ -225,7 +246,7 @@ const UNCHECKED: std::time::Duration = std::time::Duration::from_millis(300);
 const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn build_gate(map: &Map) -> Arc<super::gate::Gate> {
-    map.meshes.as_ref().expect("a build on its own thread").gate.clone()
+    map.worker.as_ref().expect("a build on its own thread").gate.clone()
 }
 
 #[test]
@@ -234,7 +255,7 @@ fn a_suspended_map_submits_no_mesh_batch_until_it_resumes() {
     let Some(device) = gpu(&GpuOptions::default()) else { return };
     let package = package(&StationOptions::v1_2());
     let mut map = map_of(&package);
-    let expected = reference(&package, &mut map, &device);
+    let expected = reference(&package, &map, &device);
     map.gpu = Some(device);
 
     // Attached in the background: the worker parks before its first batch.
@@ -243,9 +264,9 @@ fn a_suspended_map_submits_no_mesh_batch_until_it_resumes() {
     let gate = build_gate(&map);
     std::thread::sleep(UNCHECKED);
     assert_eq!(gate.batches(), 0, "nothing reaches the GPU while suspended");
-    assert!(!gate.is_done() && map.meshes_pending(), "the build waits");
+    assert!(!gate.is_done() && map.drain_worker(), "the build waits");
     map.set_suspended(false);
-    map.finish_build().expect("the build resumes");
+    finish_and_settle(&mut map);
     assert!(gate.batches() > 0);
     assert!(shoot(&mut map, RGBA) == expected);
 
@@ -257,10 +278,10 @@ fn a_suspended_map_submits_no_mesh_batch_until_it_resumes() {
     std::thread::sleep(UNCHECKED);
     assert_eq!(gate.batches(), parked, "nothing reaches the GPU while suspended");
     if !gate.is_done() {
-        assert!(map.meshes_pending());
+        assert!(map.drain_worker());
     }
     map.set_suspended(false);
-    map.finish_build().expect("the build resumes");
+    finish_and_settle(&mut map);
     assert!(shoot(&mut map, BGRA) == expected, "the station is whole after a suspension");
 }
 
@@ -279,7 +300,7 @@ fn a_detach_or_a_drop_stops_a_mesh_build_for_good() {
     map.detach_surface();
     assert!(gate.wait_done(PROMPTLY), "the worker returns");
     assert_eq!(gate.batches(), 0);
-    assert!(map.meshes.is_none() && map.renderer.is_none(), "the next attach builds again");
+    assert!(map.worker.is_none() && map.renderer.is_none(), "the next attach builds again");
     assert!(map.take_build_error().is_none(), "a stopped build is no failure");
 
     // A running build: nothing is submitted after the detach returns.
@@ -299,4 +320,124 @@ fn a_detach_or_a_drop_stops_a_mesh_build_for_good() {
     drop(map);
     assert!(gate.wait_done(PROMPTLY), "the worker returns");
     assert_eq!(gate.batches(), 0);
+}
+
+fn drive_stepper_to_complete(map: &mut Map) {
+    let t = std::cell::Cell::new(0.0f64);
+    for _ in 0..64 {
+        let stage = map.step_load(16.0, || {
+            let next = t.get() + 1.0;
+            t.set(next);
+            next
+        });
+        if stage == LoadStage::Complete {
+            return;
+        }
+    }
+    panic!("stepper did not reach Complete; stuck at {:?}", map.load_stage());
+}
+
+#[test]
+fn reset_gpu_reattach_and_step_load_reuploads_every_floor_plan() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = Map::new(&package, None).expect("map");
+    map.set_viewport(Viewport::new(W, H)).expect("viewport");
+
+    // Initial Web stepper attach + Stage 1/2 completion.
+    map.gpu = Some(device);
+    map.build_renderer_with_stepper(RGBA).expect("first stepper build");
+    drive_stepper_to_complete(&mut map);
+    let expected_plan_mask = map.plan_meta_mask();
+    assert!(expected_plan_mask.count_ones() >= 2, "fixture must have multi-floor 2D plans: {expected_plan_mask:#b}");
+    let renderer = map.renderer.as_ref().expect("renderer");
+    assert_eq!(renderer.plans_gpu_mask(), expected_plan_mask, "initial stepper load uploads every floor plan");
+    assert!(renderer.has_plan_shell(), "initial stepper load uploads shell plan");
+
+    // Simulate WebGPU device loss / WebGL context recovery (`resetGpu` -> re-attach -> `stepLoad`).
+    // Metadata persists in SceneAssets while PlanStore buffers and GPU buffers are gone.
+    map.drop_gpu();
+    assert!(map.renderer.is_none() && map.gpu.is_none());
+    assert_eq!(map.plan_meta_mask(), expected_plan_mask, "plan metadata survives resetGpu");
+
+    map.gpu = gpu(&GpuOptions::default());
+    map.build_renderer_with_stepper(RGBA).expect("re-attach after resetGpu");
+    drive_stepper_to_complete(&mut map);
+    let recovered = map.renderer.as_ref().expect("recovered renderer");
+    assert_eq!(recovered.plans_gpu_mask(), expected_plan_mask, "after resetGpu + stepLoad, every floor with a plan must be re-uploaded to the GPU");
+    assert!(recovered.has_plan_shell(), "after resetGpu + stepLoad, shell plan must be re-uploaded");
+}
+
+#[test]
+fn wasm_stepper_suspended_attach_uploads_shell_and_plans_after_resume() {
+    let _serial = serial();
+    let Some(device) = gpu(&GpuOptions::default()) else { return };
+    let package = package(&StationOptions::v1_2());
+    let mut map = Map::new(&package, None).expect("map");
+    map.set_viewport(Viewport::new(W, H)).expect("viewport");
+
+    // First attach while suspended: Stage 0 upload is skipped.
+    map.set_suspended(true);
+    map.gpu = Some(device);
+    map.build_renderer_with_stepper(RGBA).expect("suspended attach");
+    assert!(!map.renderer.as_ref().expect("renderer").has_plan_shell(), "no GPU shell upload while suspended");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), 0, "no GPU plan upload while suspended");
+    assert_eq!(map.step_load(16.0, || 0.0), LoadStage::Stage1Plans, "step_load is a no-op while suspended");
+
+    // Resume and drive stepper: shell and all floor plans upload cleanly.
+    map.set_suspended(false);
+    drive_stepper_to_complete(&mut map);
+    let expected_mask = map.plan_meta_mask();
+    assert!(map.renderer.as_ref().expect("renderer").has_plan_shell(), "shell plan uploaded after resume");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), expected_mask, "every floor plan uploaded after resume");
+
+    // Same check after resetGpu when PlanStore was already consumed.
+    map.drop_gpu();
+    map.set_suspended(true);
+    map.gpu = gpu(&GpuOptions::default());
+    map.build_renderer_with_stepper(RGBA).expect("suspended re-attach after resetGpu");
+    assert!(!map.renderer.as_ref().expect("renderer").has_plan_shell());
+    map.set_suspended(false);
+    drive_stepper_to_complete(&mut map);
+    assert!(map.renderer.as_ref().expect("renderer").has_plan_shell(), "shell rebuilt and uploaded after suspended recovery");
+    assert_eq!(map.renderer.as_ref().expect("renderer").plans_gpu_mask(), expected_mask);
+}
+
+#[test]
+fn empty_floor_is_not_rescanned_on_repeated_set_floor() {
+    let base = package(&StationOptions::v1_2());
+    let base_map = Map::new(&base, None).expect("base map");
+    let active = base_map.scene.active_floor();
+    let empty_floor = (0..base_map.scene.assets().floors.len()).find(|&f| f != active).expect("non-active floor");
+    let empty_level_id = base_map.level_id(empty_floor).expect("level_id").to_owned();
+
+    let package_bytes = synthetic_station(&StationOptions::v1_2()).build_with(|name, bytes| {
+        if name.starts_with("imdf/") && name.ends_with(".geojson") && name != "imdf/level.geojson" {
+            if let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                if let Some(features) = doc.get_mut("features").and_then(serde_json::Value::as_array_mut) {
+                    features.retain(|f| f.pointer("/properties/level_id").and_then(serde_json::Value::as_str) != Some(empty_level_id.as_str()));
+                }
+                *bytes = serde_json::to_vec(&doc).expect("serialize");
+            }
+        }
+    });
+    let pkg = Package::from_vec(package_bytes, Verify::Index).expect("package");
+    let mut map = Map::new(&pkg, None).expect("map");
+    let empty_floor = map.floor_of_level_id(&empty_level_id).expect("empty floor");
+    let other_floor = active;
+    assert!(map.scene.assets().plans.floor(empty_floor).is_none());
+
+    // First switch to the empty floor scans it once.
+    map.call("map.set_floor", format!(r#"{{"floor":{empty_floor}}}"#).as_bytes()).expect("set empty floor");
+    let scans_after_first = map.plan_scans;
+    assert_eq!(scans_after_first, 1, "first visit to empty floor scans IMDF once");
+
+    // Switching away and back repeatedly must not trigger additional scans of the empty floor.
+    map.call("map.set_floor", format!(r#"{{"floor":{other_floor}}}"#).as_bytes()).expect("set other floor");
+    let scans_after_other = map.plan_scans;
+    map.call("map.set_floor", format!(r#"{{"floor":{empty_floor}}}"#).as_bytes()).expect("set empty floor again");
+    assert_eq!(map.plan_scans, scans_after_other, "revisiting empty floor must not re-scan IMDF");
+    map.call("map.set_floor", format!(r#"{{"floor":{empty_floor}}}"#).as_bytes()).expect("set empty floor third time");
+    assert_eq!(map.plan_scans, scans_after_other, "repeated set_floor on empty floor must not re-scan IMDF");
 }

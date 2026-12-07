@@ -301,11 +301,265 @@ pub fn scan_features<'a, E: From<JsonError>>(json: &'a [u8], mut each: impl FnMu
     scanned.map_err(E::from)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamState {
+    /// Before the root `{`.
+    Start,
+    /// Inside root object, expecting a key or `}`.
+    RootKey,
+    /// Reading a root key string (captures key bytes up to 16 bytes to match `"features"`).
+    RootKeyStr,
+    /// After root key string, expecting `:`.
+    RootColon,
+    /// After `:`, deciding whether to enter `"features": [` or skip the member value.
+    RootValue { is_features: bool },
+    /// Skipping a non-`features` member value (or non-array `features` value).
+    SkipValue { depth: usize, in_str: bool, esc: bool },
+    /// Inside `"features": [ ... ]`, between elements.
+    InArray,
+    /// Accumulating one feature object `{ ... }` in `buf`.
+    InElement { depth: usize, in_str: bool, esc: bool },
+    /// After the root object closed.
+    Done,
+}
+
+/// Chunk-fed streaming scanner for an IMDF GeoJSON `FeatureCollection`.
+///
+/// Holds at most one feature object in memory at a time, so scanning a 40 MiB
+/// `unit.geojson` fed from a 64 KiB streaming DEFLATE reader uses a few dozen
+/// kilobytes instead of inflating the whole file.
+pub struct FeatureStreamScanner {
+    state: StreamState,
+    offset: usize,
+    key_buf: [u8; 16],
+    key_len: usize,
+    key_esc: bool,
+    buf: Vec<u8>,
+}
+
+impl Default for FeatureStreamScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeatureStreamScanner {
+    pub fn new() -> Self {
+        Self { state: StreamState::Start, offset: 0, key_buf: [0; 16], key_len: 0, key_esc: false, buf: Vec::with_capacity(4096) }
+    }
+
+    /// Feeds the next chunk of UTF-8 JSON bytes, invoking `each` for every
+    /// complete feature discovered in this chunk.
+    pub fn feed<E: From<JsonError>>(&mut self, chunk: &[u8], mut each: impl FnMut(FeatureRef<'_>) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let mut i = 0usize;
+        while i < chunk.len() {
+            let b = chunk[i];
+            let pos = self.offset + i;
+            match self.state {
+                StreamState::Start => {
+                    if b.is_ascii_whitespace() {
+                        i += 1;
+                    } else if b == b'{' {
+                        self.state = StreamState::RootKey;
+                        i += 1;
+                    } else {
+                        return Err(JsonError { at: pos, reason: "unexpected character" }.into());
+                    }
+                }
+                StreamState::RootKey => {
+                    if b.is_ascii_whitespace() || b == b',' {
+                        i += 1;
+                    } else if b == b'}' {
+                        self.state = StreamState::Done;
+                        i += 1;
+                    } else if b == b'"' {
+                        self.key_len = 0;
+                        self.key_esc = false;
+                        self.state = StreamState::RootKeyStr;
+                        i += 1;
+                    } else {
+                        return Err(JsonError { at: pos, reason: "unexpected character" }.into());
+                    }
+                }
+                StreamState::RootKeyStr => {
+                    if self.key_esc {
+                        self.key_esc = false;
+                        self.key_len = self.key_buf.len() + 1; // escaped key cannot be "features"
+                        i += 1;
+                    } else if b == b'\\' {
+                        self.key_esc = true;
+                        i += 1;
+                    } else if b == b'"' {
+                        self.state = StreamState::RootColon;
+                        i += 1;
+                    } else {
+                        if self.key_len < self.key_buf.len() {
+                            self.key_buf[self.key_len] = b;
+                        }
+                        self.key_len = self.key_len.saturating_add(1);
+                        i += 1;
+                    }
+                }
+                StreamState::RootColon => {
+                    if b.is_ascii_whitespace() {
+                        i += 1;
+                    } else if b == b':' {
+                        let is_features = self.key_len == 8 && &self.key_buf[..8] == b"features";
+                        self.state = StreamState::RootValue { is_features };
+                        i += 1;
+                    } else {
+                        return Err(JsonError { at: pos, reason: "unexpected character" }.into());
+                    }
+                }
+                StreamState::RootValue { is_features } => {
+                    if b.is_ascii_whitespace() {
+                        i += 1;
+                    } else if is_features && b == b'[' {
+                        self.state = StreamState::InArray;
+                        i += 1;
+                    } else if b == b'{' || b == b'[' {
+                        self.state = StreamState::SkipValue { depth: 1, in_str: false, esc: false };
+                        i += 1;
+                    } else if b == b'"' {
+                        self.state = StreamState::SkipValue { depth: 0, in_str: true, esc: false };
+                        i += 1;
+                    } else {
+                        self.state = StreamState::SkipValue { depth: 0, in_str: false, esc: false };
+                        i += 1;
+                    }
+                }
+                StreamState::SkipValue { mut depth, mut in_str, mut esc } => {
+                    while i < chunk.len() {
+                        let c = chunk[i];
+                        if in_str {
+                            i += 1;
+                            if esc {
+                                esc = false;
+                            } else if c == b'\\' {
+                                esc = true;
+                            } else if c == b'"' {
+                                in_str = false;
+                                if depth == 0 {
+                                    self.state = StreamState::RootKey;
+                                    break;
+                                }
+                            }
+                        } else if depth > 0 {
+                            i += 1;
+                            match c {
+                                b'"' => in_str = true,
+                                b'{' | b'[' => {
+                                    depth += 1;
+                                    if depth > MAX_DEPTH {
+                                        return Err(JsonError { at: self.offset + i - 1, reason: "nested too deeply" }.into());
+                                    }
+                                }
+                                b'}' | b']' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        self.state = StreamState::RootKey;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if c == b',' || c == b'}' {
+                            self.state = StreamState::RootKey;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if matches!(self.state, StreamState::SkipValue { .. }) {
+                        self.state = StreamState::SkipValue { depth, in_str, esc };
+                    }
+                }
+                StreamState::InArray => {
+                    if b.is_ascii_whitespace() || b == b',' {
+                        i += 1;
+                    } else if b == b']' {
+                        self.state = StreamState::RootKey;
+                        i += 1;
+                    } else if b == b'{' {
+                        self.buf.clear();
+                        self.buf.push(b'{');
+                        self.state = StreamState::InElement { depth: 1, in_str: false, esc: false };
+                        i += 1;
+                    } else {
+                        return Err(JsonError { at: pos, reason: "expected feature object" }.into());
+                    }
+                }
+                StreamState::InElement { mut depth, mut in_str, mut esc } => {
+                    let start_i = i;
+                    let mut finished = false;
+                    while i < chunk.len() {
+                        let c = chunk[i];
+                        i += 1;
+                        if in_str {
+                            if esc {
+                                esc = false;
+                            } else if c == b'\\' {
+                                esc = true;
+                            } else if c == b'"' {
+                                in_str = false;
+                            }
+                        } else {
+                            match c {
+                                b'"' => in_str = true,
+                                b'{' | b'[' => {
+                                    depth += 1;
+                                    if depth > MAX_DEPTH {
+                                        return Err(JsonError { at: self.offset + i - 1, reason: "nested too deeply" }.into());
+                                    }
+                                }
+                                b'}' | b']' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        finished = true;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.buf.extend_from_slice(&chunk[start_i..i]);
+                    if finished {
+                        self.state = StreamState::InArray;
+                        let mut c = Cursor { s: &self.buf, i: 0 };
+                        let parsed = feature(&mut c).map_err(E::from)?;
+                        each(parsed)?;
+                        self.buf.clear();
+                    } else {
+                        self.state = StreamState::InElement { depth, in_str, esc };
+                    }
+                }
+                StreamState::Done => {
+                    if b.is_ascii_whitespace() {
+                        i += 1;
+                    } else {
+                        return Err(JsonError { at: pos, reason: "unexpected character" }.into());
+                    }
+                }
+            }
+        }
+        self.offset += chunk.len();
+        Ok(())
+    }
+
+    /// Verifies that the JSON document ended cleanly at EOF.
+    pub fn finish(&self) -> Result<()> {
+        match self.state {
+            StreamState::Done => Ok(()),
+            _ => Err(JsonError { at: self.offset, reason: "unterminated object or array" }),
+        }
+    }
+}
+
 fn feature<'a>(c: &mut Cursor<'a>) -> Result<FeatureRef<'a>> {
     let mut out = FeatureRef::default();
     if c.peek() != Some(b'{') {
-        c.skip()?;
-        return Ok(out);
+        return c.fail("expected feature object");
     }
     c.object(|c, key| match key {
         b"id" => {
@@ -502,5 +756,61 @@ mod tests {
         });
         assert_eq!(result.unwrap_err().reason, "stop");
         assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn stream_scanner_matches_slice_scanner_at_every_chunk_size() {
+        let json = br#"{"type":"FeatureCollection","name":{"a":[1,{"b":"]"}]},"features":[
+            {"type":"Feature","id":"u1","feature_type":"unit",
+             "geometry":{"type":"Polygon","coordinates":[[[1,2],[3,4],[5,6.5e-1,7],[1,2]]]},
+             "properties":{"category":"walkway","name":{"en":"A \"quoted\" }"},"level_id":"l-1","display_point":{"type":"Point","coordinates":[0,0]}}},
+            {"properties":{"level_id":"l-2","category":null,"ordinal":-2},"geometry":null,"id":"u2"},
+            {"id":"u3","properties":null}
+        ]}"#;
+        let mut expected = Vec::new();
+        scan_features(json, |f| -> Result<()> {
+            expected.push((
+                f.id.map(|s| s.into_owned()),
+                f.level_id.map(|s| s.into_owned()),
+                f.category.map(|s| s.into_owned()),
+                f.ordinal,
+                f.geometry.map(|g| g.to_vec()),
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        for chunk_size in [1, 3, 7, 19, 64, json.len()] {
+            let mut scanner = FeatureStreamScanner::new();
+            let mut got = Vec::new();
+            for chunk in json.chunks(chunk_size) {
+                scanner
+                    .feed(chunk, |f| -> Result<()> {
+                        got.push((
+                            f.id.map(|s| s.into_owned()),
+                            f.level_id.map(|s| s.into_owned()),
+                            f.category.map(|s| s.into_owned()),
+                            f.ordinal,
+                            f.geometry.map(|g| g.to_vec()),
+                        ));
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            scanner.finish().unwrap();
+            assert_eq!(got, expected, "chunk_size={chunk_size}");
+        }
+        // Truncated JSON fails finish().
+        let mut bad = FeatureStreamScanner::new();
+        let _ = bad.feed(br#"{"features":[{"id":"x""#, |_| -> Result<()> { Ok(()) });
+        assert!(bad.finish().is_err());
+
+        // Non-object elements inside `features` return an error in both scanners.
+        for non_obj in [r#"{"features":[123]}"#, r#"{"features":["str"]}"#, r#"{"features":[null]}"#, r#"{"features":[[1]]}"#, r#"{"features":[garbage]}"#] {
+            assert!(scan(non_obj).is_err(), "slice scanner should reject {non_obj}");
+            let mut stream = FeatureStreamScanner::new();
+            let res = stream.feed(non_obj.as_bytes(), |_| -> Result<()> { Ok(()) });
+            assert!(res.is_err(), "stream scanner should reject {non_obj}");
+        }
     }
 }
