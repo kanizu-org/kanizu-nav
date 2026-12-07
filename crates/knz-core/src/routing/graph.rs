@@ -537,6 +537,8 @@ impl Graph {
         let mut via_lon_lat = Vec::new();
         let mut dangling = 0usize;
         let mut mislabelled_steps = 0usize;
+        let mut dropped_elevator_via = 0usize;
+        let mut sanitized_via_z = 0usize;
         for (i, e) in raw.edges.iter().enumerate() {
             let id = u32::try_from(e.id).map_err(|_| PackageError::schema(entry, format!("edges.{i}.id: exceeds u32")))?;
             if !e.cost_m.is_finite() || e.cost_m < 0.0 {
@@ -568,24 +570,66 @@ impl Graph {
                 },
             };
 
+            let connector = e.connector.as_deref().map(ConnectorKind::parse);
+            let from_xyz = node_xyz[from as usize];
+            let to_xyz = node_xyz[to as usize];
             let via_start = via_xyz.len() as u32;
             let mut geom_len = 0.0f32;
-            let mut prev = node_xyz[from as usize];
-            for (v, point) in e.via.iter().flatten().enumerate() {
-                let [lon, lat, z_m] = *point;
-                if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) || !z_m.is_finite() {
-                    return Err(PackageError::schema(entry, format!("edges.{i}.via.{v}: lon/lat out of range or z_m not finite")));
+            if let Some(via) = e.via.as_deref().filter(|v| !v.is_empty()) {
+                for (v, &[lon, lat, z_m]) in via.iter().enumerate() {
+                    if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) || !z_m.is_finite() {
+                        return Err(PackageError::schema(entry, format!("edges.{i}.via.{v}: lon/lat out of range or z_m not finite")));
+                    }
                 }
-                let [x, y, z] = projector.to_enu(lon, lat, z_m);
-                let p = [x as f32, y as f32, z as f32];
-                geom_len += dist3(prev, p);
-                prev = p;
-                via_xyz.push(p);
-                via_lon_lat.push([lon, lat]);
+                if connector == Some(ConnectorKind::Elevator) && (to_xyz[2] - from_xyz[2]).abs() > 0.5 {
+                    dropped_elevator_via += 1;
+                } else {
+                    let z_lo = from_xyz[2].min(to_xyz[2]) - 0.5;
+                    let z_hi = from_xyz[2].max(to_xyz[2]) + 0.5;
+                    let mut any_oob = false;
+                    for &[lon, lat, z_m] in via {
+                        let [x, y, z] = projector.to_enu(lon, lat, z_m);
+                        let p = [x as f32, y as f32, z as f32];
+                        if p[2] < z_lo || p[2] > z_hi {
+                            any_oob = true;
+                        }
+                        via_xyz.push(p);
+                        via_lon_lat.push([lon, lat]);
+                    }
+                    let slice = &mut via_xyz[via_start as usize..];
+                    if any_oob {
+                        sanitized_via_z += 1;
+                        let mut total_xy = 0.0f32;
+                        let mut prev_xy = from_xyz;
+                        for p in slice.iter() {
+                            total_xy += (p[0] - prev_xy[0]).hypot(p[1] - prev_xy[1]);
+                            prev_xy = *p;
+                        }
+                        total_xy += (to_xyz[0] - prev_xy[0]).hypot(to_xyz[1] - prev_xy[1]);
+                        let mut cum_xy = 0.0f32;
+                        prev_xy = from_xyz;
+                        let count = slice.len();
+                        for (idx, p) in slice.iter_mut().enumerate() {
+                            cum_xy += (p[0] - prev_xy[0]).hypot(p[1] - prev_xy[1]);
+                            prev_xy = *p;
+                            if p[2] < z_lo || p[2] > z_hi {
+                                let t = if total_xy >= 1e-3 { (cum_xy / total_xy).clamp(0.0, 1.0) } else { (idx + 1) as f32 / (count + 1) as f32 };
+                                p[2] = from_xyz[2] + (to_xyz[2] - from_xyz[2]) * t;
+                            }
+                        }
+                    }
+                    let mut prev = from_xyz;
+                    for &p in slice.iter() {
+                        geom_len += dist3(prev, p);
+                        prev = p;
+                    }
+                    geom_len += dist3(prev, to_xyz);
+                }
             }
-            geom_len += dist3(prev, node_xyz[to as usize]);
+            if via_xyz.len() as u32 == via_start {
+                geom_len = dist3(from_xyz, to_xyz);
+            }
 
-            let connector = e.connector.as_deref().map(ConnectorKind::parse);
             // ADR-05 defence in depth: a mislabelled staircase must not become
             // a wheelchair route. Every step-free decision downstream — the
             // search flag, reachability, POI accessibility — reads this value.
@@ -633,6 +677,12 @@ impl Graph {
         }
         if mislabelled_steps > 0 {
             warnings.push(format!("{mislabelled_steps} stairs/escalator edge(s) are flagged step_free; routed as stepped"));
+        }
+        if dropped_elevator_via > 0 {
+            warnings.push(format!("{dropped_elevator_via} vertical elevator edge(s) had intermediate via waypoints dropped"));
+        }
+        if sanitized_via_z > 0 {
+            warnings.push(format!("{sanitized_via_z} edge(s) had out-of-range via Z coordinates interpolated"));
         }
 
         let mut edge_lookup: Vec<(u32, EdgeIdx)> = edges.iter().enumerate().map(|(i, e)| (e.id, i as EdgeIdx)).collect();

@@ -1575,6 +1575,7 @@ impl Map {
             }
             None => self.glide.clear(),
         }
+        self.scene.set_riding_elevator(nav::is_riding_elevator(nav.as_ref(), self.package.graph()));
         self.scene.set_position_halo(nav::halo(estimate.as_ref(), nav.as_ref()));
         let cue = if self.route.is_some() { nav::maneuver_along(nav.as_ref(), progress_m) } else { None };
         self.scene.set_route_cue(cue);

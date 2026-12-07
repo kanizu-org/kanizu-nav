@@ -577,6 +577,11 @@ fn fillet(points: &[RunPoint]) -> Vec<RunPoint> {
 
 /// Steeper than this (rise over run) is drawn as an upright flight.
 const STEEP_SLOPE: f32 = 1.6;
+/// Slender cross-section scale for upright elevator flights so the vertical
+/// beam centres cleanly inside the glass hoistway cab.
+const FLIGHT_WIDTH_SCALE: f32 = 0.45;
+/// Maximum horizontal drift per steep segment to merge consecutive shaft hops.
+const SHAFT_MERGE_HORIZ_M: f32 = 0.5;
 
 pub(crate) fn is_steep(a: Vec3, b: Vec3) -> bool {
     let d = b - a;
@@ -628,8 +633,8 @@ impl Builder {
     /// by [`FLIGHT_ACROSS_CENTER`] so a backend can glow them through a shaft.
     fn flight(&mut self, a: RunPoint, b: RunPoint, heading: Vec3) {
         let axis = (b.position - a.position).normalize_or(Vec3::UP);
-        let side = axis.cross(heading).normalize_or(vec3(1.0, 0.0, 0.0));
-        let other = axis.cross(side).normalize_or(vec3(0.0, 0.0, 1.0));
+        let side = axis.cross(heading).normalize_or(vec3(1.0, 0.0, 0.0)) * FLIGHT_WIDTH_SCALE;
+        let other = axis.cross(side).normalize_or(vec3(0.0, 0.0, 1.0)) * FLIGHT_WIDTH_SCALE;
         let (left, right) = (FLIGHT_ACROSS_CENTER + 1.0, FLIGHT_ACROSS_CENTER - 1.0);
         for s in [side, other] {
             let i = [
@@ -643,22 +648,46 @@ impl Builder {
     }
 
     fn run(&mut self, points: &[RunPoint]) {
-        let points = fillet(points);
-        let mut start = 0usize;
+        if points.len() < 2 {
+            return;
+        }
         // The last horizontal heading, so a flight's ribbons line up with the walk into it.
         let mut heading = vec3(1.0, 0.0, 0.0);
-        for i in 0..points.len().saturating_sub(1) {
-            let (a, b) = (points[i], points[i + 1]);
-            if is_steep(a.position, b.position) {
-                self.flat(&points[start..=i]);
-                self.flight(a, b, heading);
-                start = i + 1;
+        let mut i = 0usize;
+        while i + 1 < points.len() {
+            if is_steep(points[i].position, points[i + 1].position) {
+                let start_a = points[i];
+                let first_d = points[i + 1].position - points[i].position;
+                let first_horiz = first_d.x.hypot(first_d.z);
+                let mut end = i + 1;
+                // Collapse consecutive monotonic steep segments along the same shaft
+                // into one continuous upright flight.
+                if first_horiz < SHAFT_MERGE_HORIZ_M && first_d.y.abs() > 1e-3 {
+                    let dir = first_d.y.signum();
+                    while end + 1 < points.len() && is_steep(points[end].position, points[end + 1].position) {
+                        let d = points[end + 1].position - points[end].position;
+                        if d.x.hypot(d.z) < SHAFT_MERGE_HORIZ_M && d.y * dir > 1e-3 {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.flight(start_a, points[end], heading);
+                i = end;
             } else {
-                let d = b.position - a.position;
-                heading = vec3(d.x, 0.0, d.z).normalize_or(heading);
+                let start = i;
+                while i + 1 < points.len() && !is_steep(points[i].position, points[i + 1].position) {
+                    let d = points[i + 1].position - points[i].position;
+                    heading = vec3(d.x, 0.0, d.z).normalize_or(heading);
+                    i += 1;
+                }
+                // Fillet only non-steep walked runs so 90° horizontal-to-vertical
+                // elevator corners keep exact shaft endpoints without crooked sub-flights.
+                let smooth = fillet(&points[start..=i]);
+                self.flat(&smooth);
             }
         }
-        self.flat(&points[start..]);
     }
 
     /// A puck: an up-facing disc at `pin.position` and a skirt down to `foot_y`.
@@ -1016,11 +1045,13 @@ mod tests {
         let p = params(ViewMode::Oblique3d, 5.0, 5.0);
         let mesh = build_ribbon(&path, &p);
         let half = p.width_m * 0.5;
-        // Upright ribbons have horizontal extent in both x and z around the shaft.
-        let shaft: Vec<Vec3> = mesh.vertices.iter().filter(|v| !is_pin(v)).map(|v| v.expanded_position(half)).filter(|p| p.y > 1.5).collect();
+        // Upright ribbons have slender horizontal extent in both x and z around the shaft.
+        let expected_w = p.width_m * FLIGHT_WIDTH_SCALE;
+        let shaft: Vec<Vec3> = mesh.vertices.iter().filter(|v| v.is_flight()).map(|v| v.expanded_position(half)).collect();
+        assert_eq!(shaft.len(), 8, "one clean flight (no filleted sub-segments)");
         let mut b = Aabb::EMPTY;
-        shaft.iter().for_each(|p| b.grow(*p));
-        assert!(b.extent().x > 0.9 && b.extent().z > 0.9 && b.max.y > 5.0, "{b:?}");
+        shaft.iter().for_each(|pt| b.grow(*pt));
+        assert!((b.extent().x - expected_w).abs() < 1e-3 && (b.extent().z - expected_w).abs() < 1e-3 && b.max.y > 5.0, "{b:?}");
     }
 
     #[test]
@@ -1057,8 +1088,8 @@ mod tests {
     fn lift_rides_are_flights_a_shader_tells_from_ribbon_and_pins() {
         let mesh = build_ribbon(&path(), &params(ViewMode::Oblique3d, 10.0, 10.0));
         let flights: Vec<&RibbonVertex> = mesh.vertices.iter().filter(|v| v.is_flight()).collect();
-        // The lift ride (its filleted corners included): two crossed upright quads per steep segment.
-        assert!(!flights.is_empty() && flights.len() % 8 == 0, "{}", flights.len());
+        // Single clean upright flight (no filleted 90° corner sub-segments): exactly 8 vertices.
+        assert_eq!(flights.len(), 8, "{}", flights.len());
         assert!(flights.iter().all(|v| (FLIGHT_ACROSS_CENTER - 1.0..=FLIGHT_ACROSS_CENTER + 1.0).contains(&v.across) && !v.is_pin()));
         assert!(flights.iter().all(|v| v.across_ribbon().abs() == 1.0));
         // They stand where the ride is: between 2F and 3F.
@@ -1066,6 +1097,55 @@ mod tests {
         // Flat ribbon and pins keep their bands.
         assert!(mesh.vertices.iter().filter(|v| !v.is_flight() && !v.is_pin()).all(|v| v.across.abs() == 1.0));
         assert_eq!(mesh.vertices.iter().filter(|v| v.is_pin()).count(), 2 * (1 + 2 * PIN_SEGMENTS as usize));
+    }
+
+    #[test]
+    fn ninety_degree_elevator_corner_emits_one_clean_flight_without_fillet_subsegments() {
+        // 1F walk -> 90° corner -> 1F→2F elevator -> 90° corner -> 2F walk.
+        let route = RoutePath {
+            points: vec![
+                RoutePoint { enu: [0.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [8.0, 0.0, 0.0], dist_m: 8.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [8.0, 0.0, 4.5], dist_m: 12.5, hop_floor_y: [0.0, 4.5] },
+                RoutePoint { enu: [16.0, 0.0, 4.5], dist_m: 20.5, hop_floor_y: [4.5, 4.5] },
+            ],
+            length_m: 20.5,
+            legs: Vec::new(),
+        };
+        let p = params(ViewMode::Oblique3d, 4.5, 4.5);
+        let mesh = build_ribbon(&route, &p);
+        let flights: Vec<&RibbonVertex> = mesh.vertices.iter().filter(|v| v.is_flight()).collect();
+        // Exactly ONE upright flight (2 crossed quads = 8 vertices), never 24–40 filleted sub-blades.
+        assert_eq!(flights.len(), 8, "expected 1 flight (8 vertices), got {}", flights.len());
+        let min_y = flights.iter().map(|v| v.position[1]).fold(f32::INFINITY, f32::min);
+        let max_y = flights.iter().map(|v| v.position[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y - p.lift_m).abs() < 1e-4, "flight starts cleanly at 1F + lift: {min_y}");
+        assert!((max_y - (4.5 + p.lift_m)).abs() < 1e-4, "flight ends cleanly at 2F + lift: {max_y}");
+        // All flight vertices stay centered on the shaft centerline x = 8.0, z = 0.0.
+        assert!(flights.iter().all(|v| (v.position[0] - 8.0).abs() < 1e-4 && v.position[2].abs() < 1e-4));
+    }
+
+    #[test]
+    fn consecutive_monotonic_elevator_shaft_hops_collapse_into_one_flight() {
+        // 1F (0m) -> 2F (4.5m) -> 3F (9.0m) continuous elevator ride on the same shaft.
+        let route = RoutePath {
+            points: vec![
+                RoutePoint { enu: [0.0, 0.0, 0.0], dist_m: 0.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [10.0, 0.0, 0.0], dist_m: 10.0, hop_floor_y: [0.0, 0.0] },
+                RoutePoint { enu: [10.0, 0.0, 4.5], dist_m: 14.5, hop_floor_y: [0.0, 4.5] },
+                RoutePoint { enu: [10.0, 0.0, 9.0], dist_m: 19.0, hop_floor_y: [4.5, 9.0] },
+                RoutePoint { enu: [20.0, 0.0, 9.0], dist_m: 29.0, hop_floor_y: [9.0, 9.0] },
+            ],
+            length_m: 29.0,
+            legs: Vec::new(),
+        };
+        let p = params(ViewMode::Oblique3d, 9.0, 9.0);
+        let mesh = build_ribbon(&route, &p);
+        let flights: Vec<&RibbonVertex> = mesh.vertices.iter().filter(|v| v.is_flight()).collect();
+        assert_eq!(flights.len(), 8, "consecutive monotonic shaft hops must collapse into 1 flight (8 vertices), got {}", flights.len());
+        let min_y = flights.iter().map(|v| v.position[1]).fold(f32::INFINITY, f32::min);
+        let max_y = flights.iter().map(|v| v.position[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y - p.lift_m).abs() < 1e-4 && (max_y - (9.0 + p.lift_m)).abs() < 1e-4, "collapsed flight spans 1F..3F: {min_y}..{max_y}");
     }
 
     #[test]

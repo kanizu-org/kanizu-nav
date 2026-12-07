@@ -887,3 +887,118 @@ fn snapping_by_frame_coordinates_and_by_wgs84() {
         assert!(snap.distance_m < 1e-3);
     }
 }
+
+#[test]
+fn via_z_sanitization_drops_elevator_via_and_interpolates_out_of_range_non_elevator_via() {
+    // 1. Valid mid-landing stairs & valid curved horizontal walkway stay untouched with no warnings.
+    let mut clean = demo_station(&DemoOptions::v1_1());
+    let anchor_lon = clean.manifest["anchor"]["lon"].as_f64().unwrap();
+    let anchor_lat = clean.manifest["anchor"]["lat"].as_f64().unwrap();
+    let mut stair_id = None;
+    let mut walk_2f_id = None;
+    let clean_nodes = clean.graph["nodes"].clone();
+    let find_clean_node = |id: u64| clean_nodes.as_array().unwrap().iter().find(|n| n["id"] == json!(id)).unwrap();
+    for edge in clean.graph["edges"].as_array_mut().unwrap() {
+        if edge["connector"] == json!("stairs") && stair_id.is_none() {
+            let from = edge["from"].as_u64().unwrap();
+            let to = edge["to"].as_u64().unwrap();
+            let nf = find_clean_node(from);
+            let nt = find_clean_node(to);
+            let mid_lon = 0.5 * (nf["lon"].as_f64().unwrap() + nt["lon"].as_f64().unwrap());
+            let mid_lat = 0.5 * (nf["lat"].as_f64().unwrap() + nt["lat"].as_f64().unwrap());
+            let mid_z = 0.5 * (nf["z_m"].as_f64().unwrap() + nt["z_m"].as_f64().unwrap());
+            edge["via"] = json!([[mid_lon, mid_lat, mid_z]]);
+            stair_id = Some((from as u32, to as u32, mid_z as f32));
+        } else if edge["connector"].is_null() && walk_2f_id.is_none() {
+            let from = edge["from"].as_u64().unwrap();
+            let to = edge["to"].as_u64().unwrap();
+            let nf = find_clean_node(from);
+            let nt = find_clean_node(to);
+            if nf["level_id"] == json!("level-2f") && nt["level_id"] == json!("level-2f") {
+                let mid_lon = 0.5 * (nf["lon"].as_f64().unwrap() + nt["lon"].as_f64().unwrap()) + 1e-5;
+                let mid_lat = 0.5 * (nf["lat"].as_f64().unwrap() + nt["lat"].as_f64().unwrap());
+                let z = nf["z_m"].as_f64().unwrap();
+                edge["via"] = json!([[mid_lon, mid_lat, z]]);
+                walk_2f_id = Some((from as u32, to as u32, z as f32));
+            }
+        }
+    }
+    let clean_pkg = open(&clean);
+    assert!(!clean_pkg.warnings().iter().any(|w| w.contains("via")), "{:?}", clean_pkg.warnings());
+    let (sf, st, sz) = stair_id.expect("stair edge");
+    let stair_e = common::edge_between(&clean_pkg, sf, st);
+    let stair_via = clean_pkg.graph().edge_via_xyz(stair_e);
+    assert_eq!(stair_via.len(), 1);
+    assert!((stair_via[0][2] - sz).abs() < 1e-3, "valid mid-landing stair untouched: {:?}", stair_via);
+    let (wf, wt, wz) = walk_2f_id.expect("2f walk edge");
+    let walk_via = clean_pkg.graph().edge_via_xyz(common::edge_between(&clean_pkg, wf, wt));
+    assert_eq!(walk_via.len(), 1);
+    assert!((walk_via[0][2] - wz).abs() < 1e-3, "valid curved walkway untouched: {:?}", walk_via);
+
+    // 2. Bogus via on vertical elevator is dropped; bogus out-of-range Z on stair & 2F walkway is interpolated.
+    let mut dirty = demo_station(&DemoOptions::v1_1());
+    let mut elev_pair = None;
+    let mut stair_pair = None;
+    let mut walk_pair = None;
+    let nodes = dirty.graph["nodes"].clone();
+    let find_node = |id: u64| nodes.as_array().unwrap().iter().find(|n| n["id"] == json!(id)).unwrap();
+    for edge in dirty.graph["edges"].as_array_mut().unwrap() {
+        let from = edge["from"].as_u64().unwrap();
+        let to = edge["to"].as_u64().unwrap();
+        let nf = find_node(from);
+        let nt = find_node(to);
+        let (fl, fa, fz) = (nf["lon"].as_f64().unwrap(), nf["lat"].as_f64().unwrap(), nf["z_m"].as_f64().unwrap());
+        let (tl, ta, tz) = (nt["lon"].as_f64().unwrap(), nt["lat"].as_f64().unwrap(), nt["z_m"].as_f64().unwrap());
+        if edge["connector"] == json!("elevator") && (tz - fz).abs() > 0.5 && elev_pair.is_none() {
+            // Bogus placeholder via at z = 0.0 (or well outside endpoints).
+            edge["via"] = json!([[fl, fa, 25.0]]);
+            elev_pair = Some((from as u32, to as u32));
+        } else if edge["connector"] == json!("stairs") && (tz - fz).abs() > 0.5 && stair_pair.is_none() {
+            // Quarter-way horizontally, but with bogus Z way above both endpoints.
+            let q_lon = fl + (tl - fl) * 0.25;
+            let q_lat = fa + (ta - fa) * 0.25;
+            edge["via"] = json!([[q_lon, q_lat, fz.max(tz) + 12.0]]);
+            stair_pair = Some((from as u32, to as u32, fz as f32, tz as f32));
+        } else if edge["connector"].is_null() && nf["level_id"] == json!("level-2f") && nt["level_id"] == json!("level-2f") && walk_pair.is_none() {
+            // Curved 2F walkway with unauthored z = 0.0 placeholder.
+            let mid_lon = 0.5 * (fl + tl) + 2e-5;
+            let mid_lat = 0.5 * (fa + ta);
+            edge["via"] = json!([[mid_lon, mid_lat, 0.0]]);
+            walk_pair = Some((from as u32, to as u32, fz as f32));
+        }
+    }
+    let dirty_pkg = open(&dirty);
+    let g = dirty_pkg.graph();
+    assert!(dirty_pkg.warnings().iter().any(|w| w.contains("vertical elevator edge(s) had intermediate via waypoints dropped")), "{:?}", dirty_pkg.warnings());
+    assert!(dirty_pkg.warnings().iter().any(|w| w.contains("edge(s) had out-of-range via Z coordinates interpolated")), "{:?}", dirty_pkg.warnings());
+
+    let (ef, et) = elev_pair.expect("elevator edge");
+    let elev_e = common::edge_between(&dirty_pkg, ef, et);
+    assert!(g.edge_via_xyz(elev_e).is_empty(), "vertical elevator via must be dropped");
+    let a = g.node_xyz(node(&dirty_pkg, ef));
+    let b = g.node_xyz(node(&dirty_pkg, et));
+    let straight = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+    assert!((g.edge(elev_e).geom_len_m - straight).abs() < 1e-3, "elevator geom_len_m must match straight shaft");
+
+    let (sf, st, fz, tz) = stair_pair.expect("stair edge");
+    let stair_e = common::edge_between(&dirty_pkg, sf, st);
+    let svia = g.edge_via_xyz(stair_e);
+    assert_eq!(svia.len(), 1);
+    let expected_z = fz + (tz - fz) * 0.25;
+    assert!((svia[0][2] - expected_z).abs() < 0.05, "stair via Z should interpolate by 2D distance: got {}, want {expected_z}", svia[0][2]);
+
+    let (wf, wt, wz) = walk_pair.expect("walk edge");
+    let wvia = g.edge_via_xyz(common::edge_between(&dirty_pkg, wf, wt));
+    assert_eq!(wvia.len(), 1);
+    assert!((wvia[0][2] - wz).abs() < 1e-3, "2F curved walkway via Z should snap to floor z={wz}, got {}", wvia[0][2]);
+
+    // 3. Invalid non-finite/out-of-range elevator via coordinates still fail schema validation.
+    let mut bad = demo_station(&DemoOptions::v1_1());
+    for edge in bad.graph["edges"].as_array_mut().unwrap() {
+        if edge["connector"] == json!("elevator") {
+            edge["via"] = json!([[anchor_lon + 400.0, anchor_lat, 0.0]]);
+            break;
+        }
+    }
+    assert_eq!(error_code(try_open(&bad, &OpenOptions { verify: Verify::None, ..OpenOptions::default() })), "schema_violation");
+}
