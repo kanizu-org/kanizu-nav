@@ -10,12 +10,13 @@
 //! builds deterministic fallback views directly from the package's routing
 //! graph and level elevations.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use knz_core::package::levels::LevelIdx;
 use knz_core::package::LoadedPackage;
 use knz_core::routing::graph::{AssetIdx, ConnectorKind};
-use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::circulation::CAB_HEIGHT_M;
 use crate::error::SceneError;
@@ -32,8 +33,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_PITCH_DEG: f32 = 34.0;
 
 /// Vertical connector class carried by `3d/connector_views.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectorViewKind {
     Elevator,
     Escalator,
@@ -42,6 +42,16 @@ pub enum ConnectorViewKind {
 }
 
 impl ConnectorViewKind {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "elevator" => Some(Self::Elevator),
+            "escalator" => Some(Self::Escalator),
+            "stairs" => Some(Self::Stairs),
+            "ramp" => Some(Self::Ramp),
+            _ => None,
+        }
+    }
+
     pub fn from_core(kind: ConnectorKind) -> Option<Self> {
         match kind {
             ConnectorKind::Elevator => Some(Self::Elevator),
@@ -62,127 +72,10 @@ impl ConnectorViewKind {
     }
 }
 
-/// Optional `frame` descriptor at the top level of `3d/connector_views.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-pub struct FrameSpec {
-    #[serde(default)]
-    pub same_as: Option<String>,
-    #[serde(default)]
-    pub origin: Option<String>,
-    #[serde(default)]
-    pub x: Option<String>,
-    #[serde(default)]
-    pub y: Option<String>,
-    #[serde(default)]
-    pub z: Option<String>,
-}
-
-impl FrameSpec {
-    /// True when `frame.z` explicitly declares datum-absolute elevations (e.g.
-    /// vertical-datum `tp_m`) rather than `up_m_above_anchor_elev_m`.
-    ///
-    /// Kanizu PR #826 exports `z: "up_m_above_anchor_elev_m"` and
-    /// `same_as: "3d/circulation_spec.json"`, which is already relative to
-    /// `manifest.anchor.elev_m` (returns `false`).
-    pub fn z_is_datum_absolute(&self) -> bool {
-        matches!(self.z.as_deref(), Some("tp_m" | "up_m_tp" | "z_m_tp" | "elevation_m" | "datum_m" | "absolute_m"))
-    }
-}
-
-fn default_pitch_deg() -> f32 {
-    DEFAULT_PITCH_DEG
-}
-
-/// Accepts either `[east, north]` (v1.4 export) or `[east, north, z]` (3-element form).
-fn de_at_xy_or_xyz<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[f32; 2], D::Error> {
-    struct V;
-    impl<'de> serde::de::Visitor<'de> for V {
-        type Value = [f32; 2];
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a 2- or 3-element coordinate array [east, north(, up)]")
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<[f32; 2], A::Error> {
-            let x: f32 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-            let y: f32 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-            if let Some(z) = seq.next_element::<f32>()? {
-                if !z.is_finite() {
-                    return Err(serde::de::Error::custom("endpoint at[2] must be finite"));
-                }
-                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                    return Err(serde::de::Error::invalid_length(4, &self));
-                }
-            }
-            Ok([x, y])
-        }
-    }
-    deserializer.deserialize_seq(V)
-}
-
-/// Raw endpoint entry (`lower` / `upper`) in `3d/connector_views.json`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ConnectorEndpointSpec {
-    pub level_id: String,
-    pub ordinal: i32,
-    pub z_m: f32,
-    #[serde(deserialize_with = "de_at_xy_or_xyz")]
-    pub at: [f32; 2],
-}
-
-/// Raw axis-aligned bounding box in `local_z_up_m` (`[east, north, up]`).
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-pub struct ConnectorBoundsSpec {
-    pub min: [f32; 3],
-    pub max: [f32; 3],
-}
-
-/// Raw stop entry in `stops[]` (elevators).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ConnectorStopSpec {
-    pub level_id: String,
-    pub ordinal: i32,
-    pub z_m: f32,
-    #[serde(default)]
-    pub door_bearing_deg: Option<f32>,
-}
-
-/// Raw view entry in `3d/connector_views.json`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ConnectorViewSpec {
-    pub asset_id: String,
-    pub kind: ConnectorViewKind,
-    #[serde(default)]
-    pub edge_keys: Vec<String>,
-    pub lower: ConnectorEndpointSpec,
-    pub upper: ConnectorEndpointSpec,
-    pub bounds: ConnectorBoundsSpec,
-    pub target: [f32; 3],
-    pub fit_radius_m: f32,
-    #[serde(default = "default_pitch_deg")]
-    pub pitch_deg: f32,
-    #[serde(default)]
-    pub view_bearing_deg: Option<f32>,
-    #[serde(default)]
-    pub travel_bearing_deg: Option<f32>,
-    #[serde(default)]
-    pub view_basis: Option<String>,
-    #[serde(default)]
-    pub ends_from: Option<String>,
-    #[serde(default)]
-    pub stops: Vec<ConnectorStopSpec>,
-}
-
-/// Raw top-level `3d/connector_views.json` document.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct ConnectorViewsFile {
-    pub schema_version: u32,
-    #[serde(default)]
-    pub coordinate_frame: Option<String>,
-    #[serde(default)]
-    pub frame: Option<FrameSpec>,
-    #[serde(default)]
-    pub views: Vec<ConnectorViewSpec>,
+/// True when `frame.z` explicitly declares datum-absolute elevations (e.g.
+/// vertical-datum `tp_m`) rather than `up_m_above_anchor_elev_m`.
+fn z_is_datum_absolute(z: Option<&str>) -> bool {
+    matches!(z, Some("tp_m" | "up_m_tp" | "z_m_tp" | "elevation_m" | "datum_m" | "absolute_m"))
 }
 
 /// Provenance of a [`ConnectorView`].
@@ -258,12 +151,82 @@ pub struct ConnectorViews {
     authored: bool,
 }
 
-fn finite2(v: [f32; 2]) -> bool {
-    v[0].is_finite() && v[1].is_finite()
+/// Small-list stable insertion sort (typically 2–10 stops/rings/floors) to avoid
+/// monomorphizing `slice::sort_by`'s driftsort into Wasm/native binaries.
+pub(crate) fn insertion_sort_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    for i in 1..slice.len() {
+        let mut j = i;
+        while j > 0 && cmp(&slice[j], &slice[j - 1]).is_lt() {
+            slice.swap(j - 1, j);
+            j -= 1;
+        }
+    }
 }
 
-fn finite3(v: [f32; 3]) -> bool {
-    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+    obj.get(key).and_then(Value::as_str).ok_or_else(|| format!("{key}: expected string"))
+}
+
+fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| format!("{key}: expected string")),
+    }
+}
+
+fn req_i32(obj: &Map<String, Value>, key: &str) -> Result<i32, String> {
+    obj.get(key).and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or_else(|| format!("{key}: expected integer"))
+}
+
+fn val_f32(v: &Value, key: &str) -> Result<f32, String> {
+    let x = v.as_f64().map(|n| n as f32).ok_or_else(|| format!("{key}: expected number"))?;
+    if !x.is_finite() {
+        return Err(format!("{key}: must be finite"));
+    }
+    Ok(x)
+}
+
+fn req_f32(obj: &Map<String, Value>, key: &str) -> Result<f32, String> {
+    val_f32(obj.get(key).ok_or_else(|| format!("{key}: missing"))?, key)
+}
+
+fn opt_f32(obj: &Map<String, Value>, key: &str) -> Result<Option<f32>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => val_f32(v, key).map(Some),
+    }
+}
+
+fn req_obj<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Map<String, Value>, String> {
+    obj.get(key).and_then(Value::as_object).ok_or_else(|| format!("{key}: expected object"))
+}
+
+fn req_vec3(obj: &Map<String, Value>, key: &str) -> Result<[f32; 3], String> {
+    let arr = obj.get(key).and_then(Value::as_array).ok_or_else(|| format!("{key}: expected [x, y, z]"))?;
+    if arr.len() != 3 {
+        return Err(format!("{key}: expected 3 elements"));
+    }
+    Ok([val_f32(&arr[0], key)?, val_f32(&arr[1], key)?, val_f32(&arr[2], key)?])
+}
+
+fn parse_endpoint(obj: &Map<String, Value>, key: &str, z_shift: f32) -> Result<ConnectorEndpoint, String> {
+    let ep = req_obj(obj, key)?;
+    let level_id = req_str(ep, "level_id")?;
+    if level_id.is_empty() {
+        return Err(format!("{key}.level_id: must not be empty"));
+    }
+    let ordinal = req_i32(ep, "ordinal")?;
+    let z_m = req_f32(ep, "z_m")?;
+    let at = ep.get("at").and_then(Value::as_array).ok_or_else(|| format!("{key}.at: expected [east, north(, up)]"))?;
+    if at.len() != 2 && at.len() != 3 {
+        return Err(format!("{key}.at: expected 2 or 3 elements"));
+    }
+    let east = val_f32(&at[0], "at[0]")?;
+    let north = val_f32(&at[1], "at[1]")?;
+    if at.len() == 3 {
+        let _ = val_f32(&at[2], "at[2]")?;
+    }
+    Ok(ConnectorEndpoint { level_id: level_id.to_owned(), ordinal, y_m: z_m + z_shift, world: local_to_world(east, north, z_m, z_shift) })
 }
 
 /// Normalizes a compass bearing into `[0, 360)`.
@@ -301,115 +264,120 @@ impl ConnectorViews {
     /// `same_as: "3d/circulation_spec.json"`), elevations are already relative
     /// to `anchor.elev_m`.
     pub fn parse(entry: &str, bytes: &[u8], anchor_elev_m: f64) -> Result<Self, SceneError> {
-        let file: ConnectorViewsFile = serde_json::from_slice(bytes).map_err(|e| SceneError::schema(entry, e.to_string()))?;
-        let fail = |message: String| Err(SceneError::schema(entry, message));
-        if file.schema_version != SCHEMA_VERSION {
-            return fail(format!("schema_version: expected {SCHEMA_VERSION}, found {}", file.schema_version));
+        Self::parse_inner(bytes, anchor_elev_m).map_err(|msg| SceneError::schema(entry, msg))
+    }
+
+    fn parse_inner(bytes: &[u8], anchor_elev_m: f64) -> Result<Self, String> {
+        let root: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let obj = root.as_object().ok_or_else(|| "expected JSON object".to_owned())?;
+
+        let schema_version = obj
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "schema_version: expected integer".to_owned())?;
+        if schema_version != SCHEMA_VERSION {
+            return Err(format!("schema_version: expected {SCHEMA_VERSION}, found {schema_version}"));
         }
-        if let Some(cf) = file.coordinate_frame.as_deref() {
+        if let Some(cf) = opt_str(obj, "coordinate_frame")? {
             if cf != COORDINATE_FRAME {
-                return fail(format!("coordinate_frame: expected \"{COORDINATE_FRAME}\", found {cf:?}"));
+                return Err(format!("coordinate_frame: expected \"{COORDINATE_FRAME}\", found {cf:?}"));
             }
         }
+        let frame_z = match obj.get("frame") {
+            None | Some(Value::Null) => None,
+            Some(v) => opt_str(v.as_object().ok_or_else(|| "frame: expected object".to_owned())?, "z")?,
+        };
         if !anchor_elev_m.is_finite() {
-            return fail("anchor.elev_m must be finite".into());
+            return Err("anchor.elev_m must be finite".to_owned());
         }
-        let z_shift = if file.frame.as_ref().is_some_and(FrameSpec::z_is_datum_absolute) { -(anchor_elev_m as f32) } else { 0.0 };
+        let z_shift = if z_is_datum_absolute(frame_z) { -(anchor_elev_m as f32) } else { 0.0 };
 
-        let mut views = Vec::with_capacity(file.views.len());
-        for (i, raw) in file.views.into_iter().enumerate() {
-            if raw.asset_id.is_empty() {
-                return fail(format!("views[{i}]: asset_id must not be empty"));
-            }
-            if raw.lower.level_id.is_empty() || raw.upper.level_id.is_empty() {
-                return fail(format!("views[{i}] ({:?}): lower/upper level_id must not be empty", raw.asset_id));
-            }
-            if !finite2(raw.lower.at) || !raw.lower.z_m.is_finite() || !finite2(raw.upper.at) || !raw.upper.z_m.is_finite() {
-                return fail(format!("views[{i}] ({:?}): lower/upper coordinates must be finite", raw.asset_id));
-            }
-            if !finite3(raw.bounds.min) || !finite3(raw.bounds.max) {
-                return fail(format!("views[{i}] ({:?}): bounds must be finite", raw.asset_id));
-            }
-            if raw.bounds.min[0] > raw.bounds.max[0] || raw.bounds.min[1] > raw.bounds.max[1] || raw.bounds.min[2] > raw.bounds.max[2] {
-                return fail(format!("views[{i}] ({:?}): bounds.min must be <= bounds.max", raw.asset_id));
-            }
-            if !finite3(raw.target) {
-                return fail(format!("views[{i}] ({:?}): target must be finite", raw.asset_id));
-            }
-            if !(raw.fit_radius_m.is_finite() && raw.fit_radius_m > 0.0) {
-                return fail(format!("views[{i}] ({:?}): fit_radius_m must be positive and finite", raw.asset_id));
-            }
-            if !raw.pitch_deg.is_finite() {
-                return fail(format!("views[{i}] ({:?}): pitch_deg must be finite", raw.asset_id));
-            }
-            if let Some(b) = raw.view_bearing_deg {
-                if !b.is_finite() {
-                    return fail(format!("views[{i}] ({:?}): view_bearing_deg must be finite", raw.asset_id));
-                }
-            }
-            if let Some(b) = raw.travel_bearing_deg {
-                if !b.is_finite() {
-                    return fail(format!("views[{i}] ({:?}): travel_bearing_deg must be finite", raw.asset_id));
-                }
-            }
+        let raw_views: &[Value] = match obj.get("views") {
+            None => &[],
+            Some(v) => v.as_array().ok_or_else(|| "views: expected array".to_owned())?.as_slice(),
+        };
 
-            let mut stops = Vec::with_capacity(raw.stops.len());
-            for (si, s) in raw.stops.into_iter().enumerate() {
-                if s.level_id.is_empty() {
-                    return fail(format!("views[{i}] ({:?}): stops[{si}].level_id must not be empty", raw.asset_id));
-                }
-                if !s.z_m.is_finite() {
-                    return fail(format!("views[{i}] ({:?}): stops[{si}].z_m must be finite", raw.asset_id));
-                }
-                if let Some(db) = s.door_bearing_deg {
-                    if !db.is_finite() {
-                        return fail(format!("views[{i}] ({:?}): stops[{si}].door_bearing_deg must be finite", raw.asset_id));
-                    }
-                }
-                stops.push(ConnectorStop {
-                    level_id: s.level_id,
-                    ordinal: s.ordinal,
-                    y_m: s.z_m + z_shift,
-                    door_bearing_deg: s.door_bearing_deg.map(normalize_bearing_deg),
-                });
+        let mut views = Vec::with_capacity(raw_views.len());
+        for (i, item) in raw_views.iter().enumerate() {
+            let v = item.as_object().ok_or_else(|| format!("views[{i}]: expected object"))?;
+            let asset_id = req_str(v, "asset_id")?;
+            if asset_id.is_empty() {
+                return Err(format!("views[{i}]: asset_id must not be empty"));
             }
-            stops.sort_by(|a, b| a.y_m.total_cmp(&b.y_m).then_with(|| a.ordinal.cmp(&b.ordinal)));
+            let kind_str = req_str(v, "kind")?;
+            let kind = ConnectorViewKind::parse(kind_str).ok_or_else(|| format!("views[{i}]: unknown kind {kind_str:?}"))?;
 
-            let lower_y = raw.lower.z_m + z_shift;
-            let upper_y = raw.upper.z_m + z_shift;
-            let lower = ConnectorEndpoint {
-                level_id: raw.lower.level_id,
-                ordinal: raw.lower.ordinal,
-                y_m: lower_y,
-                world: local_to_world(raw.lower.at[0], raw.lower.at[1], raw.lower.z_m, z_shift),
+            let edge_keys = match v.get("edge_keys") {
+                None => Vec::new(),
+                Some(ek) => ek
+                    .as_array()
+                    .ok_or_else(|| format!("views[{i}]: edge_keys must be array"))?
+                    .iter()
+                    .map(|k| k.as_str().map(str::to_owned).ok_or_else(|| format!("views[{i}]: edge_keys entry must be string")))
+                    .collect::<Result<Vec<_>, _>>()?,
             };
-            let upper = ConnectorEndpoint {
-                level_id: raw.upper.level_id,
-                ordinal: raw.upper.ordinal,
-                y_m: upper_y,
-                world: local_to_world(raw.upper.at[0], raw.upper.at[1], raw.upper.z_m, z_shift),
-            };
+
+            let lower = parse_endpoint(v, "lower", z_shift)?;
+            let upper = parse_endpoint(v, "upper", z_shift)?;
+
+            let b = req_obj(v, "bounds")?;
+            let bmin = req_vec3(b, "min")?;
+            let bmax = req_vec3(b, "max")?;
+            if bmin[0] > bmax[0] || bmin[1] > bmax[1] || bmin[2] > bmax[2] {
+                return Err(format!("views[{i}] ({asset_id:?}): bounds.min must be <= bounds.max"));
+            }
             // North maps to -Z, so world min.z = -bounds.max[1] and max.z = -bounds.min[1].
-            let bounds = Aabb {
-                min: vec3(raw.bounds.min[0], raw.bounds.min[2] + z_shift, -raw.bounds.max[1]),
-                max: vec3(raw.bounds.max[0], raw.bounds.max[2] + z_shift, -raw.bounds.min[1]),
+            let bounds = Aabb { min: vec3(bmin[0], bmin[2] + z_shift, -bmax[1]), max: vec3(bmax[0], bmax[2] + z_shift, -bmin[1]) };
+
+            let target_raw = req_vec3(v, "target")?;
+            let target = local_to_world(target_raw[0], target_raw[1], target_raw[2], z_shift);
+
+            let fit_radius_m = req_f32(v, "fit_radius_m")?;
+            if fit_radius_m <= 0.0 {
+                return Err(format!("views[{i}] ({asset_id:?}): fit_radius_m must be positive"));
+            }
+            let pitch_deg = match v.get("pitch_deg") {
+                None => DEFAULT_PITCH_DEG,
+                Some(pv) => val_f32(pv, "pitch_deg")?,
             };
-            let target = local_to_world(raw.target[0], raw.target[1], raw.target[2], z_shift);
+            let view_bearing_deg = opt_f32(v, "view_bearing_deg")?.map(normalize_bearing_deg);
+            let travel_bearing_deg = opt_f32(v, "travel_bearing_deg")?.map(normalize_bearing_deg);
+            let view_basis = opt_str(v, "view_basis")?.map(str::to_owned);
+            let ends_from = opt_str(v, "ends_from")?.map(str::to_owned);
+
+            let raw_stops: &[Value] = match v.get("stops") {
+                None => &[],
+                Some(sv) => sv.as_array().ok_or_else(|| format!("views[{i}]: stops must be array"))?.as_slice(),
+            };
+            let mut stops = Vec::with_capacity(raw_stops.len());
+            for (si, s_val) in raw_stops.iter().enumerate() {
+                let s = s_val.as_object().ok_or_else(|| format!("views[{i}]: stops[{si}] must be object"))?;
+                let level_id = req_str(s, "level_id")?;
+                if level_id.is_empty() {
+                    return Err(format!("views[{i}]: stops[{si}].level_id must not be empty"));
+                }
+                let ordinal = req_i32(s, "ordinal")?;
+                let z_m = req_f32(s, "z_m")?;
+                let door_bearing_deg = opt_f32(s, "door_bearing_deg")?.map(normalize_bearing_deg);
+                stops.push(ConnectorStop { level_id: level_id.to_owned(), ordinal, y_m: z_m + z_shift, door_bearing_deg });
+            }
+            insertion_sort_by(&mut stops, |a, b| a.y_m.total_cmp(&b.y_m).then_with(|| a.ordinal.cmp(&b.ordinal)));
 
             views.push(ConnectorView {
-                asset_id: raw.asset_id,
-                kind: raw.kind,
-                edge_keys: raw.edge_keys,
+                asset_id: asset_id.to_owned(),
+                kind,
+                edge_keys,
                 lower,
                 upper,
                 bounds,
                 target,
-                fit_radius_m: raw.fit_radius_m,
-                pitch_deg: raw.pitch_deg,
-                view_bearing_deg: raw.view_bearing_deg.map(normalize_bearing_deg),
-                travel_bearing_deg: raw.travel_bearing_deg.map(normalize_bearing_deg),
-                view_basis: raw.view_basis,
-                ends_from: raw.ends_from,
+                fit_radius_m,
+                pitch_deg,
+                view_bearing_deg,
+                travel_bearing_deg,
+                view_basis,
+                ends_from,
                 stops,
                 source: ConnectorViewSource::Authored,
             });
@@ -531,7 +499,7 @@ impl ConnectorViews {
             let target = bounds.center();
             let fit_radius_m = (bounds.extent().length() * 0.5).max(3.5);
 
-            stop_map.sort_by(|a, b| a.1.total_cmp(&b.1));
+            insertion_sort_by(&mut stop_map, |a, b| a.1.total_cmp(&b.1));
             let stops: Vec<ConnectorStop> = stop_map
                 .into_iter()
                 .map(|(lvl, y_m, door_bearing_deg)| {
@@ -647,7 +615,9 @@ impl ConnectorViews {
         }
         for key in edge_keys {
             if let Some(view) = self.by_edge_key(key) {
-                return Some(view);
+                if kind.is_none_or(|k| view.kind == k) {
+                    return Some(view);
+                }
             }
         }
         self.by_level_pair(from_level_id, to_level_id, kind)
@@ -791,5 +761,15 @@ mod tests {
         assert!((ev.target.y - (-1.0)).abs() < 1e-4);
         assert!((ev.stops[0].y_m - (-9.0)).abs() < 1e-4);
         assert!((ev.stops[1].y_m - 4.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resolve_filters_edge_key_lookup_by_kind() {
+        let bytes = serde_json::to_vec(&sample_json()).unwrap();
+        let views = ConnectorViews::parse(CONNECTOR_VIEWS_ENTRY, &bytes, 0.0).unwrap();
+        // `ek-ev-1` belongs to an elevator; requesting `Stairs` must skip it and resolve stairs via level pair.
+        let resolved = views.resolve(&[], &["ek-ev-1"], "lvl-1f", "lvl-2f", Some(ConnectorViewKind::Stairs)).unwrap();
+        assert_eq!(resolved.asset_id, "stair:b1:st-1");
+        assert_eq!(resolved.kind, ConnectorViewKind::Stairs);
     }
 }

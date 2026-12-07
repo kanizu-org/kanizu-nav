@@ -22,11 +22,11 @@ use knz_core::guidance::{GuidedRoute, RouteTransition, VerticalDirection};
 use knz_core::package::LoadedPackage;
 use knz_core::routing::graph::DoorSide;
 
-use crate::assets::{CirculationSource, SceneAssets};
+use crate::assets::SceneAssets;
 use crate::camera::{CameraSnapshot, Obstacles, Rig};
 use crate::circulation::CAB_HEIGHT_M;
 use crate::connector_views::{
-    horizontal_bearing_deg, normalize_bearing_deg, ConnectorView, ConnectorViewKind, ConnectorViewSource, ConnectorViews, DEFAULT_PITCH_DEG,
+    horizontal_bearing_deg, insertion_sort_by, normalize_bearing_deg, ConnectorView, ConnectorViewKind, ConnectorViewSource, ConnectorViews, DEFAULT_PITCH_DEG,
 };
 use crate::math::{vec3, Aabb, Mat4, Vec3};
 use crate::mesh::LEVEL_EPS;
@@ -353,10 +353,12 @@ pub fn plan_transition(
     let to_info = levels.get(to_canon);
 
     // Collect edge keys along this transition's hops in O(hops) for O(1) lookup fallback.
+    // Skip `route.points[p_start]` when `p_start < p_end`: the shared entry vertex belongs to
+    // the preceding hop, which can be an immediately prior connector.
     let (p_start, p_end) = (tr.point_range.0 as usize, (tr.point_range.1 as usize).min(route.points.len().saturating_sub(1)));
     let mut edge_keys: Vec<&str> = Vec::new();
     if p_start <= p_end && !route.points.is_empty() {
-        for pt in &route.points[p_start..=p_end] {
+        for pt in &route.points[(p_start + usize::from(p_start < p_end))..=p_end] {
             if let Some(&edge_idx) = route.hop_edges.get(pt.hop as usize) {
                 if let Some(key) = graph.edge(edge_idx).key.as_deref() {
                     if !edge_keys.contains(&key) {
@@ -439,7 +441,9 @@ pub fn plan_transition(
             if kind == ConnectorViewKind::Elevator {
                 return None;
             }
-            primary_view
+            matched_views
+                .last()
+                .copied()
                 .and_then(|v| v.travel_bearing_deg)
                 .map(|tb| match tr.direction {
                     VerticalDirection::Up => normalize_bearing_deg(tb),
@@ -536,13 +540,13 @@ pub fn plan_transition(
             required_floors.push(f);
         }
     }
-    required_floors.sort_by(|&a, &b| {
+    insertion_sort_by(&mut required_floors, |&a, &b| {
         let ya = assets.floors.get(a).map_or(0.0, |f| f.y);
         let yb = assets.floors.get(b).map_or(0.0, |f| f.y);
         ya.total_cmp(&yb).then_with(|| a.cmp(&b))
     });
     let missing_3d_floors: Vec<usize> = required_floors.iter().copied().filter(|&f| !is_floor_3d_ready(f)).collect();
-    let circulation_3d_ready = !assets.circulation.is_empty() || assets.circulation_source == CirculationSource::None;
+    let circulation_3d_ready = assets.circulation_3d_ready;
     let ready_for_3d_pip = from_floor.is_some() && to_floor.is_some() && missing_3d_floors.is_empty() && circulation_3d_ready;
 
     let asset_id = primary_view
@@ -712,7 +716,7 @@ fn build_pass_through_rings(
         }
     }
 
-    rings.sort_by(|a, b| a.y_m.total_cmp(&b.y_m).then_with(|| a.ordinal.cmp(&b.ordinal)));
+    insertion_sort_by(&mut rings, |a, b| a.y_m.total_cmp(&b.y_m).then_with(|| a.ordinal.cmp(&b.ordinal)));
     rings
 }
 

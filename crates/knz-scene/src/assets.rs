@@ -156,6 +156,8 @@ pub struct SceneAssets {
     pub circulation: Range<u32>,
     pub circulation_features: FeatureTable,
     pub circulation_source: CirculationSource,
+    /// True once station circulation 3D geometry is resident (or the package declares none).
+    pub circulation_3d_ready: bool,
     /// Parsed `3d/circulation_spec.json` read in Stage 0 so Stage 2 synthesises
     /// without re-reading the archive (and metadata is available immediately).
     pub circulation_spec: Option<CirculationSpec>,
@@ -612,6 +614,7 @@ impl SceneAssets {
             }
             None => (None, CirculationSource::None),
         };
+        let circulation_3d_ready = manifest.entries.circulation_spec.is_none() && manifest.entries.circulation_glb.is_none();
         let connector_views = ConnectorViews::from_package(pkg, &mut warnings)?;
 
         let mut plan_metas = vec![FloorPlan::default(); floors.len()];
@@ -756,6 +759,7 @@ impl SceneAssets {
             circulation: 0..0,
             circulation_features: FeatureTable::default(),
             circulation_source,
+            circulation_3d_ready,
             circulation_spec,
             connector_views,
             prop_catalog: None,
@@ -1042,6 +1046,7 @@ impl SceneAssets {
         self.circulation = range.clone();
         self.circulation_features = decoded.features;
         self.circulation_source = decoded.source;
+        self.circulation_3d_ready = true;
         self.recompute_bounds();
         range
     }
@@ -1256,6 +1261,7 @@ impl SceneAssets {
             circulation,
             circulation_features,
             circulation_source,
+            circulation_3d_ready: true,
             circulation_spec: None,
             connector_views,
             prop_catalog,

@@ -18,7 +18,7 @@ use knz_core::package::levels::LevelIdx;
 use knz_core::package::poi::PoiIdx;
 use knz_core::package::LoadedPackage;
 
-use crate::assets::{CirculationSource, SceneAssets};
+use crate::assets::SceneAssets;
 use crate::blend::TiltBlend;
 use crate::camera::{Camera, CameraSnapshot, FrameOptions, ViewMode, Viewport};
 use crate::connector_views::ConnectorViews;
@@ -590,7 +590,7 @@ impl Scene {
 
     /// True once station circulation 3D meshes are resident (or the package has none).
     pub fn is_circulation_3d_ready(&self) -> bool {
-        !self.assets.circulation.is_empty() || self.assets.circulation_source == CirculationSource::None
+        self.assets.circulation_3d_ready
     }
 
     /// Indexed cutaway connector views loaded with this scene's assets.

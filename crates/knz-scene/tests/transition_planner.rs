@@ -469,4 +469,164 @@ fn escalator_travel_bearing_multi_flight_stairs_and_door_hint_fallback() {
     let snap = st_plan.inset_snapshot(PIP_EXPANDED_SIZE[0], PIP_EXPANDED_SIZE[1]);
     assert_point_in_ndc(&snap.view_proj, st_plan.anchors.entry, "multi-flight entry");
     assert_point_in_ndc(&snap.view_proj, st_plan.anchors.exit, "multi-flight exit");
+
+    // Multi-flight arrival `travel_bearing_deg`: flight 1 (500->510) runs due East (90°),
+    // flight 2 (510->520) runs due North (0°). Using zero-schema synthesized views gives both
+    // flights in `matched_views`, and the arrival door bearing must follow the arrival flight (0°).
+    let synth_pkg = build_four_storey_package(0.0, None, false);
+    let synth_assets = Arc::new(SceneAssets::from_package(&synth_pkg, &SceneOptions::default()).expect("synth assets"));
+    let synth_scene = Scene::new(synth_assets, 1280, 800);
+    let synth_st_guided = route_between(&synth_pkg, 500, 520);
+    let synth_st_plan = synth_scene.plan_transition(&synth_pkg, &synth_st_guided, 0).expect("synth multi-flight plan");
+    let arrival_bearing = synth_st_plan.anchors.door_bearing_deg.expect("arrival flight bearing");
+    assert!(arrival_bearing.abs() < 0.1 || (arrival_bearing - 360.0).abs() < 0.1, "expected arrival flight bearing 0°, got {arrival_bearing}");
+}
+
+#[test]
+fn adjacent_transitions_do_not_leak_preceding_hop_edge_key() {
+    let b2 = ("level-b2f", -9.0);
+    let b1 = ("level-b1f", -4.5);
+    let f1 = ("level-1f", 0.0);
+
+    let mut g = GraphAuthor::new();
+    // Back-to-back connectors sharing node 20: escalator B2F->B1F immediately into stairs B1F->1F.
+    g.node(10, 0.0, 0.0, b2, "landing");
+    g.node(20, 10.0, 0.0, b1, "landing");
+    g.node(30, 10.0, 10.0, f1, "landing");
+    g.edge(10, 20, json!({ "connector": "escalator", "asset_id": "esc:prev", "key": "ek-prev", "step_free": false }));
+    // Omit `asset_id` on stairs so lookup falls back to `edge_keys`.
+    g.edge(20, 30, json!({ "connector": "stairs", "key": "ek-next", "step_free": false }));
+
+    let cv = json!({
+        "schema_version": 1,
+        "coordinate_frame": "local_z_up_m",
+        "views": [
+            {
+                "asset_id": "esc:prev",
+                "kind": "escalator",
+                "edge_keys": ["ek-prev"],
+                "lower": { "level_id": "level-b2f", "ordinal": -2, "z_m": -9.0, "at": [0.0, 0.0] },
+                "upper": { "level_id": "level-b1f", "ordinal": -1, "z_m": -4.5, "at": [10.0, 0.0] },
+                "bounds": { "min": [-1.0, -1.0, -9.0], "max": [11.0, 1.0, -3.5] },
+                "target": [5.0, 0.0, -6.75],
+                "fit_radius_m": 6.0
+            },
+            {
+                "asset_id": "stair:next",
+                "kind": "stairs",
+                "edge_keys": ["ek-next"],
+                "lower": { "level_id": "level-b1f", "ordinal": -1, "z_m": -4.5, "at": [10.0, 0.0] },
+                "upper": { "level_id": "level-1f", "ordinal": 0, "z_m": 0.0, "at": [10.0, 10.0] },
+                "bounds": { "min": [9.0, -1.0, -4.5], "max": [11.0, 11.0, 1.0] },
+                "target": [10.0, 5.0, -2.25],
+                "fit_radius_m": 6.0
+            }
+        ]
+    });
+
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.4",
+            "station_id": "test-adjacent",
+            "name": { "ja": "隣接", "en": "Adjacent" },
+            "frame": "station-local-tp",
+            "vertical_datum": "TP",
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": 0.0 },
+            "floors": [
+                { "level_id": b2.0, "ordinal": -2, "short_name": "B2F", "z_m": b2.1, "glb_path": "3d/b2f.glb" },
+                { "level_id": b1.0, "ordinal": -1, "short_name": "B1F", "z_m": b1.1, "glb_path": "3d/b1f.glb" },
+                { "level_id": f1.0, "ordinal": 0,  "short_name": "1F",  "z_m": f1.1, "glb_path": "3d/1f.glb" }
+            ],
+            "entries": {
+                "network_graph": "network/graph.json",
+                "poi_index": "network/poi_index.json",
+                "connector_views": CONNECTOR_VIEWS_ENTRY
+            }
+        }),
+        graph: g.graph("1.4"),
+        pois: json!({ "schema_version": "1.4", "pois": [] }),
+        blobs: vec![("3d/b2f.glb".to_owned(), slab_glb(-9.0)), ("3d/b1f.glb".to_owned(), slab_glb(-4.5)), ("3d/1f.glb".to_owned(), slab_glb(0.0))],
+        texts: vec![(CONNECTOR_VIEWS_ENTRY.to_owned(), serde_json::to_vec(&cv).unwrap())],
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let pkg = Arc::new(LoadedPackage::from_vec(fixture.build(), &OpenOptions::default()).expect("pkg"));
+    let assets = Arc::new(SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets"));
+    let scene = Scene::new(assets, 1280, 800);
+
+    let guided = route_between(&pkg, 10, 30);
+    assert_eq!(guided.transitions.len(), 2);
+    let plan0 = scene.plan_transition(&pkg, &guided, 0).expect("plan0");
+    let plan1 = scene.plan_transition(&pkg, &guided, 1).expect("plan1");
+    assert_eq!(plan0.key.asset_id, "esc:prev");
+    assert_eq!(plan1.key.asset_id, "stair:next");
+}
+
+#[test]
+fn stage0_circulation_3d_ready_tracks_legacy_glb_and_empty_spec() {
+    // Legacy v1.1 package with `circulation_glb` (no `circulation_spec`): Stage 0 must report
+    // `circulation_3d_ready == false` until `apply_circulation_3d` runs.
+    let mut legacy_opts = StationOptions::v1_2();
+    legacy_opts.v1_2 = false;
+    let legacy_pkg = Arc::new(LoadedPackage::from_vec(synthetic_station(&legacy_opts).build(), &OpenOptions::default()).expect("legacy pkg"));
+    let (mut assets_legacy, _store, _active) = SceneAssets::stage0_from_package(&legacy_pkg, None, &SceneOptions::default()).expect("stage0 legacy");
+    assert!(!assets_legacy.circulation_3d_ready, "pending legacy circulation_glb must not be ready in Stage 0");
+
+    let decoded = SceneAssets::decode_circulation_3d(&legacy_pkg, &assets_legacy.floors, assets_legacy.circulation_spec.as_ref(), &Palette::STA_NAVI)
+        .expect("decode circ")
+        .expect("has circ");
+    assets_legacy.apply_circulation_3d(decoded);
+    assert!(assets_legacy.circulation_3d_ready, "ready after apply_circulation_3d");
+
+    // Empty `circulation_spec.json` produces 0 chunks, yet `apply_circulation_3d` must flip `circulation_3d_ready` to `true`.
+    let b1 = ("level-b1f", -4.5);
+    let f1 = ("level-1f", 0.0);
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, b1, "landing");
+    g.node(2, 5.0, 0.0, f1, "landing");
+    g.edge(1, 2, json!({ "connector": "stairs", "key": "ek-1", "step_free": false }));
+    let empty_spec = json!({
+        "schema_version": 1,
+        "coordinate_frame": "local_z_up_m",
+        "stairs": [],
+        "escalators": [],
+        "elevators": [],
+        "ramps": []
+    });
+    let fixture = Fixture {
+        manifest: json!({
+            "schema_version": "1.2",
+            "station_id": "test-empty-circ",
+            "name": { "ja": "空", "en": "Empty" },
+            "frame": "station-local-tp",
+            "vertical_datum": "TP",
+            "anchor": { "lon": ANCHOR.0, "lat": ANCHOR.1, "elev_m": 0.0 },
+            "floors": [
+                { "level_id": b1.0, "ordinal": -1, "short_name": "B1F", "z_m": b1.1, "glb_path": "3d/b1f.glb" },
+                { "level_id": f1.0, "ordinal": 0,  "short_name": "1F",  "z_m": f1.1, "glb_path": "3d/1f.glb" }
+            ],
+            "entries": {
+                "network_graph": "network/graph.json",
+                "poi_index": "network/poi_index.json",
+                "circulation_spec": "3d/circulation_spec.json"
+            }
+        }),
+        graph: g.graph("1.2"),
+        pois: json!({ "schema_version": "1.2", "pois": [] }),
+        blobs: vec![("3d/b1f.glb".to_owned(), slab_glb(-4.5)), ("3d/1f.glb".to_owned(), slab_glb(0.0))],
+        texts: vec![("3d/circulation_spec.json".to_owned(), serde_json::to_vec(&empty_spec).unwrap())],
+        align_store: true,
+        write_checksums: true,
+        write_content_hash: true,
+    };
+    let empty_pkg = Arc::new(LoadedPackage::from_vec(fixture.build(), &OpenOptions::default()).expect("empty spec pkg"));
+    let (mut assets_empty, _store, _active) = SceneAssets::stage0_from_package(&empty_pkg, None, &SceneOptions::default()).expect("stage0 empty");
+    assert!(!assets_empty.circulation_3d_ready);
+    let dec_empty = SceneAssets::decode_circulation_3d(&empty_pkg, &assets_empty.floors, assets_empty.circulation_spec.as_ref(), &Palette::STA_NAVI)
+        .expect("decode empty")
+        .expect("has empty spec");
+    assert!(dec_empty.chunks.is_empty());
+    assets_empty.apply_circulation_3d(dec_empty);
+    assert!(assets_empty.circulation_3d_ready, "empty spec is ready after apply_circulation_3d even with 0 chunks");
 }
