@@ -6,7 +6,7 @@ import type { DemoBundleEntry } from '../knznav/open.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import { emptyStation } from '../wasm/stationAdapter.ts';
 import type { ViewMode } from '../wasm/types.ts';
-import { cancelPendingOffRoute, type DemoWalkSpeed } from './nav.ts';
+import { cancelPendingOffRoute, emitNavProgress, getRustNavState, navState, nextNavNowMs, setRustNavState, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
@@ -150,6 +150,8 @@ export interface AppState {
   sidebarCollapsed: boolean;
   /** Phone only: the route endpoint editor is unfolded over the one-line summary. */
   endpointsOpen: boolean;
+  /** Active nav: mid-trip options card open inside the nav sheet. */
+  navOptionsOpen: boolean;
 
   setLocale(l: Locale): void;
   setStylePreset(s: StylePreset): void;
@@ -162,6 +164,7 @@ export interface AppState {
   setOpsOpen(o: boolean): void;
   setSidebarCollapsed(c: boolean): void;
   setEndpointsOpen(o: boolean): void;
+  setNavOptionsOpen(o: boolean): void;
   setPositionAvailable(v: boolean): void;
 
   goHome(): void;
@@ -194,6 +197,12 @@ export interface AppState {
   setFollow(f: boolean): void;
   setHeadingUp(h: boolean): void;
   setNavOverview(v: boolean): void;
+  stepNav(delta: 1 | -1): void;
+  confirmNavFloor(levelId: string): void;
+  acceptNavReroute(): void;
+  declineNavReroute(): void;
+  confirmNavArrival(): void;
+  setMidTripProfile(p: RouteProfile): 'route' | 'step_free_blocked_by_outage' | 'no_route' | null;
   rerouteAround(connectorId: string, fromNodeId: number, prevElevators?: string[]): void;
   rerouteFromNode(fromNodeId: number, coord?: NodeCoord): void;
 
@@ -283,11 +292,16 @@ export const useApp = create<AppState>((set, get) => ({
   opsOpen: false,
   sidebarCollapsed: false,
   endpointsOpen: false,
+  navOptionsOpen: false,
 
   setLocale(locale) {
     persist('locale', locale);
     if (typeof document !== 'undefined') document.documentElement.lang = locale;
     set({ locale });
+    if (get().mode === 'nav' && knzRuntime.hasSession()) {
+      const res = knzRuntime.navSetOptions({ locale, nowMs: nextNavNowMs() });
+      if (res?.nav) setRustNavState(res.nav);
+    }
   },
   setStylePreset(stylePreset) {
     persist('stylePreset', stylePreset);
@@ -307,6 +321,7 @@ export const useApp = create<AppState>((set, get) => ({
   setOpsOpen: (opsOpen) => set({ opsOpen }),
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),
+  setNavOptionsOpen: (navOptionsOpen) => set({ navOptionsOpen }),
   setPositionAvailable: (positionAvailable) => set({ positionAvailable, rerouteNote: null }),
 
   goHome: () => {
@@ -632,6 +647,7 @@ export const useApp = create<AppState>((set, get) => ({
       follow: true,
       headingUp: true,
       navOverview: false,
+      navOptionsOpen: false,
       playing: s.autoDemoWalk,
       mapPick: null,
       opsOpen: false,
@@ -646,6 +662,10 @@ export const useApp = create<AppState>((set, get) => ({
   endNav: () => {
     cancelPendingOffRoute();
     const s = get();
+    if (knzRuntime.hasSession() && getRustNavState() != null) {
+      knzRuntime.navEnd(nextNavNowMs());
+    }
+    setRustNavState(null);
     set({
       ...(s.preNavEndpoints ?? {}),
       preNavEndpoints: null,
@@ -653,6 +673,7 @@ export const useApp = create<AppState>((set, get) => ({
       detent: 'half',
       playing: false,
       navOverview: false,
+      navOptionsOpen: false,
       mapPick: null,
       stepIndex: 0,
       hereNodeId: s.baseHereNodeId,
@@ -660,13 +681,103 @@ export const useApp = create<AppState>((set, get) => ({
     });
   },
   setStep: (stepIndex) => set({ stepIndex, follow: true, navOverview: false }),
-  setPlaying: (playing) => set((s) => ({ playing, follow: playing && !s.navOverview ? true : s.follow })),
+  setPlaying: (playing) => {
+    const s = get();
+    set({ playing, follow: playing && !s.navOverview ? true : s.follow });
+    if (s.mode === 'nav' && knzRuntime.hasSession()) {
+      const cur = getRustNavState();
+      if (cur && cur.phase.kind !== 'arrived' && cur.phase.kind !== 'ended') {
+        if (!playing && cur.phase.kind !== 'paused') {
+          const res = knzRuntime.navPause(nextNavNowMs());
+          if (res?.nav) setRustNavState(res.nav);
+        } else if (playing && cur.phase.kind === 'paused') {
+          const res = knzRuntime.navResume(nextNavNowMs());
+          if (res?.nav) setRustNavState(res.nav);
+        }
+      }
+    }
+  },
   setAutoDemoWalk: (autoDemoWalk) => set({ autoDemoWalk }),
-  setDemoSpeed: (demoSpeed) => set({ demoSpeed }),
+  setDemoSpeed: (demoSpeed) => {
+    set({ demoSpeed });
+    if (get().mode === 'nav' && knzRuntime.hasSession()) {
+      const res = knzRuntime.navSetOptions({ demoSpeed, nowMs: nextNavNowMs() });
+      if (res?.nav) setRustNavState(res.nav);
+    }
+  },
   setFollow: (follow) => set((s) => ({ follow, navOverview: follow ? false : s.navOverview })),
   setHeadingUp: (headingUp) => set((s) => ({ headingUp, navOverview: headingUp ? false : s.navOverview })),
   setNavOverview: (navOverview) =>
     set(navOverview ? { navOverview: true, follow: false, headingUp: false } : { navOverview: false, follow: true, headingUp: true }),
+  stepNav(delta) {
+    if (!knzRuntime.hasSession()) return;
+    const nowMs = nextNavNowMs();
+    const res = delta > 0 ? knzRuntime.navStepNext(nowMs) : knzRuntime.navStepPrev(nowMs);
+    if (!res?.nav) return;
+    navState.easeTarget = null;
+    navState.progress = res.nav.progress_m;
+    const scrubbed = knzRuntime.scrubPosition({ progress_m: res.nav.progress_m });
+    const latestNav = scrubbed?.nav ?? res.nav;
+    setRustNavState(latestNav);
+    const estLevel = scrubbed?.estimate?.level_id;
+    const s = get();
+    const canonLevel = estLevel ? (s.station.levelAlias[estLevel] ?? estLevel) : s.activeLevel;
+    set({
+      playing: false,
+      stepIndex: latestNav.step_index,
+      activeLevel: canonLevel,
+      follow: true,
+      navOverview: false,
+    });
+    emitNavProgress();
+  },
+  confirmNavFloor(levelId) {
+    if (!knzRuntime.hasSession()) return;
+    const res = knzRuntime.navConfirmFloor(levelId, nextNavNowMs());
+    if (res?.nav) {
+      setRustNavState(res.nav);
+      const s = get();
+      const canon = s.station.levelAlias[levelId] ?? levelId;
+      set({ activeLevel: canon, stepIndex: res.nav.step_index });
+    }
+  },
+  acceptNavReroute() {
+    if (!knzRuntime.hasSession()) return;
+    const res = knzRuntime.navAcceptReroute(nextNavNowMs());
+    if (res?.nav) {
+      setRustNavState(res.nav);
+      set({ stepIndex: res.nav.step_index });
+    }
+  },
+  declineNavReroute() {
+    if (!knzRuntime.hasSession()) return;
+    const res = knzRuntime.navDeclineReroute(nextNavNowMs());
+    if (res?.nav) {
+      setRustNavState(res.nav);
+    }
+  },
+  confirmNavArrival() {
+    if (!knzRuntime.hasSession()) return;
+    const res = knzRuntime.navConfirmArrival(nextNavNowMs());
+    if (res?.nav) {
+      setRustNavState(res.nav);
+      set({ playing: false, stepIndex: res.nav.step_index });
+    }
+  },
+  setMidTripProfile(profile) {
+    if (!knzRuntime.hasSession()) {
+      set({ profile });
+      return null;
+    }
+    const res = knzRuntime.navSetOptions({ profile, nowMs: nextNavNowMs() });
+    if (res?.nav) setRustNavState(res.nav);
+    if (res?.outcome === 'step_free_blocked_by_outage' || res?.outcome === 'no_route') {
+      // ADR-05: keep active trip and current profile intact; Rust emits StepFreeBlocked prompt.
+      return res.outcome;
+    }
+    set({ profile, rerouteNote: null, allowStairsPreview: false });
+    return res?.outcome ?? 'route';
+  },
 
   rerouteAround(connectorId, fromNodeId, prevElevators) {
     cancelPendingOffRoute();

@@ -58,10 +58,32 @@ class FakeSession(
     var turnToB1f: Boolean = false,
     var routePlanErrorCode: String? = null,
     var searchHitsJson: String? = null,
+    var navStateOverrideJson: String? = null,
     var categoriesJson: String = """{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}""",
 ) : JsonCaller {
     val calls = mutableListOf<Pair<String, JsonObject?>>()
     private var seq = 0L
+    private var navSeq = 0L
+    private var navStep = 1
+    private var navProgressM = 0.0
+    private var navPaused = false
+    private var navLocale = "ja"
+
+    private fun navJson(
+        phaseJson: String = if (navPaused) """{"kind":"paused","resume":"manual_or_auto"}"""
+        else if (navProgressM >= 69.9) """{"kind":"arrived"}"""
+        else """{"kind":"guiding","maneuver":$navStep,"stage":"cruise"}""",
+        promptJson: String? = null,
+    ): String {
+        navStateOverrideJson?.let { return it }
+        val remM = (70.0 - navProgressM).coerceAtLeast(0.0)
+        val remS = remM / 1.3
+        val pct = (navProgressM / 70.0).coerceIn(0.0, 1.0)
+        val tone = if (navProgressM >= 69.9) "success" else "route"
+        val primary = if (navLocale == "en") "Turn right at Cafe Sora" else "カフェ・ソラで右折"
+        val promptPart = if (promptJson != null) ""","prompt":$promptJson""" else ""
+        return """{"seq":${++navSeq},"fence":{"package_generation":1,"overlay_revision":0},"mode":"live","phase":$phaseJson,"confidence":"high","banner":{"glyph":"turn_right","countdown_m":${remM.toInt()},"approximate":false,"primary":{"text":"$primary","lang":"$navLocale"},"tone":"$tone","anchors":["poi-cafe",null],"anchor_ja":"カフェ・ソラ"},"hud":{"remaining_m":$remM,"remaining_s":$remS,"progress":$pct,"floor_changes_left":0,"strip":[{"level_id":"level-1f","short_name":"1F","share":1.0}],"strip_at":$pct}$promptPart,"cues":[],"step_index":$navStep,"step_count":4,"progress_m":$navProgressM,"locale":"$navLocale","voice":"mute"}"""
+    }
 
     override fun call(method: String, payload: String): String {
         val body = payload.takeIf { it.isNotBlank() }?.let { KnzJson.parseToJsonElement(it).jsonObject }
@@ -89,10 +111,56 @@ class FakeSession(
             }
             "position.scrub" -> {
                 val p = body!!["progress_m"]!!.jsonPrimitive.content.toDouble()
+                navProgressM = p
+                navStep = if (p < 30.0) 1 else if (p < 70.0) 2 else 3
                 val (x, y) = if (p <= 30) 0.0 to p else (p - 30) to 30.0
                 val estimate = if (turnToB1f && p > 30) estimateJson(x, y, ++seq, "level-b1f", "B1F") else estimateJson(x, y, ++seq)
-                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":1,"state":"on_route","matched_xyz":[$x,$y,0.0]}}"""
+                """{"estimate":$estimate,"route_progress":{"progress_m":$p,"remaining_m":${70 - p},"remaining_s":${(70 - p) / 1.2},"step_index":$navStep,"state":"on_route","matched_xyz":[$x,$y,0.0]},"nav":${navJson()}}"""
             }
+            "nav.start" -> {
+                navPaused = false
+                navProgressM = 0.0
+                navStep = 1
+                body?.get("locale")?.jsonPrimitive?.content?.let { navLocale = it }
+                """{"nav":${navJson()}}"""
+            }
+            "nav.state", "nav.tick" -> """{"nav":${navJson()}}"""
+            "nav.pause" -> {
+                navPaused = true
+                """{"nav":${navJson()}}"""
+            }
+            "nav.resume" -> {
+                navPaused = false
+                """{"nav":${navJson()}}"""
+            }
+            "nav.end" -> """{"nav":${navJson(phaseJson = """{"kind":"ended"}""")}}"""
+            "nav.step_through.next" -> {
+                navStep = (navStep + 1).coerceAtMost(3)
+                navProgressM = if (navStep == 2) 30.0 else 70.0
+                """{"nav":${navJson()}}"""
+            }
+            "nav.step_through.prev" -> {
+                navStep = (navStep - 1).coerceAtLeast(1)
+                navProgressM = if (navStep == 1) 0.0 else 30.0
+                """{"nav":${navJson()}}"""
+            }
+            "nav.confirm_floor" -> """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
+            "nav.reroute.accept" -> """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
+            "nav.reroute.decline" -> """{"nav":${navJson()}}"""
+            "nav.confirm_arrival" -> {
+                navProgressM = 70.0
+                """{"nav":${navJson(phaseJson = """{"kind":"arrived"}""")}}"""
+            }
+            "nav.set_options" -> {
+                body?.get("locale")?.jsonPrimitive?.content?.let { navLocale = it }
+                val profile = body?.get("profile")?.jsonPrimitive?.content
+                if (profile == "step_free" && stepFreeRefused) {
+                    """{"outcome":"step_free_blocked_by_outage","nav":${navJson(promptJson = """{"kind":"step_free_blocked"}""")}}"""
+                } else {
+                    """{"outcome":"route","nav":${navJson()},"guidance":$GUIDANCE_JSON}"""
+                }
+            }
+            "asset.block" -> """{"asset_id":"${body?.get("asset_id")?.jsonPrimitive?.content.orEmpty()}","blocked":true,"fence":{"package_generation":1,"overlay_revision":1}}"""
             "search.categories" -> categoriesJson
             "search.query" -> searchHitsJson ?: """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"""
             "route.clear" -> """{"fence":{"package_generation":1,"overlay_revision":0}}"""

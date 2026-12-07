@@ -1,0 +1,310 @@
+package dev.kanizu.nav.state
+
+import dev.kanizu.nav.core.KnzJson
+import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.NavResponse
+import dev.kanizu.nav.core.NavState
+import dev.kanizu.nav.core.PackageInfo
+import dev.kanizu.nav.core.Poi
+import dev.kanizu.nav.ui.SnSheet
+import androidx.compose.ui.unit.dp
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ActiveNavStateTest {
+
+    // ── NavState JSON decoding ──────────────────────────────────────────────
+
+    @Test
+    fun decodes_guiding_banner_with_anchor_ja_chained_glyph_lookahead_and_strip() {
+        val json = """
+            {
+              "seq": 7,
+              "fence": { "package_generation": 2, "overlay_revision": 4 },
+              "mode": "live",
+              "phase": { "kind": "guiding", "maneuver": 2, "stage": "prepare" },
+              "confidence": "fair",
+              "banner": {
+                "glyph": "turn_left",
+                "chained": "turn_right",
+                "countdown_m": 20,
+                "approximate": true,
+                "primary": { "text": "Turn left at Cafe Sora", "lang": "en" },
+                "lookahead": {
+                  "glyph": "escalator_up",
+                  "text": { "text": "Then escalator up to 2F", "lang": "en" }
+                },
+                "tone": "route",
+                "anchors": ["poi-cafe", "poi-esc-1"],
+                "anchor_ja": "カフェ・ソラ"
+              },
+              "hud": {
+                "remaining_m": 182.5,
+                "remaining_s": 145.0,
+                "progress": 0.35,
+                "floor_changes_left": 1,
+                "strip": [
+                  { "level_id": "level-1f", "short_name": "1F", "share": 0.4, "connector": "escalator" },
+                  { "level_id": "level-2f", "short_name": "2F", "share": 0.6 }
+                ],
+                "strip_at": 0.35
+              },
+              "cues": [
+                {
+                  "cue_seq": 3,
+                  "kind": "prepare",
+                  "step_index": 2,
+                  "haptic": "tick",
+                  "spoken": { "text": "In 20 metres, turn left at Cafe Sora", "lang": "en" },
+                  "voice_level": "full",
+                  "expires_at_m": 45.0,
+                  "timestamp_ms": 12000
+                }
+              ],
+              "step_index": 2,
+              "step_count": 6,
+              "progress_m": 25.0,
+              "locale": "en",
+              "voice": "alerts",
+              "future_unknown_field": { "ignored": true }
+            }
+        """.trimIndent()
+
+        val nav = KnzJson.decodeFromString<NavState>(json)
+        assertEquals(7L, nav.seq)
+        assertEquals(2L, nav.fence.packageGeneration)
+        assertEquals("live", nav.mode)
+        assertTrue(nav.phase.isGuiding)
+        assertEquals(2, nav.phase.maneuver)
+        assertEquals("prepare", nav.phase.stage)
+        assertEquals("fair", nav.confidence)
+
+        assertEquals("turn_left", nav.banner.glyph)
+        assertEquals("turn_right", nav.banner.chained)
+        assertEquals(20, nav.banner.countdownM)
+        assertTrue(nav.banner.approximate)
+        assertEquals("Turn left at Cafe Sora", nav.banner.primary.text)
+        assertEquals("カフェ・ソラ", nav.banner.anchorJa)
+        assertEquals("escalator_up", nav.banner.lookahead?.glyph)
+        assertEquals("Then escalator up to 2F", nav.banner.lookahead?.text?.text)
+        assertEquals("route", nav.banner.tone)
+
+        assertEquals(182.5, nav.hud.remainingM, 1e-6)
+        assertEquals(145.0, nav.hud.remainingS, 1e-6)
+        assertEquals(1, nav.hud.floorChangesLeft)
+        assertEquals(2, nav.hud.strip.size)
+        assertEquals("escalator", nav.hud.strip[0].connector)
+        assertNull(nav.hud.strip[1].connector)
+        assertEquals(1, nav.cues.size)
+        assertEquals("tick", nav.cues[0].haptic)
+    }
+
+    @Test
+    fun decodes_transition_wrong_stop_with_stops_door_hint_and_bank() {
+        val json = """
+            {
+              "seq": 12,
+              "fence": { "package_generation": 1, "overlay_revision": 0 },
+              "mode": "live",
+              "phase": { "kind": "transition", "transition": 0, "stage": "wrong_stop" },
+              "confidence": "high",
+              "banner": {
+                "glyph": "warning",
+                "approximate": false,
+                "primary": { "text": "Stay on for B1", "lang": "en" },
+                "tone": "attention",
+                "anchors": [null, null]
+              },
+              "hud": {
+                "remaining_m": 65.0,
+                "remaining_s": 55.0,
+                "progress": 0.5,
+                "floor_changes_left": 1,
+                "strip": [],
+                "strip_at": 0.5
+              },
+              "transition": {
+                "transition_index": 0,
+                "asset_id": "ev-a",
+                "kind": "elevator",
+                "direction": "down",
+                "from": { "level_id": "level-2f", "short_name": "2F" },
+                "to": { "level_id": "level-b1", "short_name": "B1" },
+                "stage": "wrong_stop",
+                "ride_fraction": 0.5,
+                "flight_count": 1,
+                "observed_stop": { "level_id": "level-1f", "short_name": "1F" },
+                "exit_turn_deg": -90.0,
+                "door": { "entry": "front", "exit": "rear" },
+                "stops": ["2F", "1F", "B1"],
+                "bank": { "index": 0, "count": 2 },
+                "stand_side": "left"
+              },
+              "cues": [],
+              "step_index": 3,
+              "step_count": 5,
+              "progress_m": 40.0,
+              "locale": "en",
+              "voice": "mute"
+            }
+        """.trimIndent()
+
+        val nav = KnzJson.decodeFromString<NavState>(json)
+        assertTrue(nav.phase.isTransition)
+        assertEquals("wrong_stop", nav.phase.stage)
+        assertEquals("attention", nav.banner.tone)
+        val tr = nav.transition!!
+        assertEquals("ev-a", tr.assetId)
+        assertEquals("elevator", tr.kind)
+        assertEquals("down", tr.direction)
+        assertEquals("1F", tr.observedStop?.shortName)
+        assertEquals("B1", tr.to.shortName)
+        assertEquals("rear", tr.door?.exit)
+        assertEquals(listOf("2F", "1F", "B1"), tr.stops)
+        assertEquals(0, tr.bank?.index)
+        assertEquals(2, tr.bank?.count)
+        assertEquals("left", tr.standSide)
+    }
+
+    @Test
+    fun decodes_all_prompt_variants_and_phases() {
+        val prompts = listOf(
+            """{"kind":"reroute_offer","delta_s":75.0,"delta_m":52.0,"new_duration_s":180.0,"new_distance_m":220.0,"fare_gate_change":true}""",
+            """{"kind":"wrong_floor","observed":{"level_id":"level-1f","short_name":"1F"},"expected":{"level_id":"level-2f","short_name":"2F"}}""",
+            """{"kind":"elevator_wait_alternative","waited_s":95}""",
+            """{"kind":"step_free_blocked"}""",
+            """{"kind":"fix_position"}""",
+            """{"kind":"confirm_arrival"}""",
+        )
+        for (promptJson in prompts) {
+            val wrapped = """{"nav":{"seq":1,"phase":{"kind":"guiding","maneuver":1,"stage":"cruise"},"banner":{"glyph":"continue","primary":{"text":"Walk","lang":"en"},"tone":"route"},"hud":{"remaining_m":10.0,"remaining_s":8.0,"progress":0.5,"strip":[],"strip_at":0.5},"prompt":$promptJson}}"""
+            val parsed = KnzJson.decodeFromString<NavResponse>(wrapped).nav!!
+            assertNotNull(parsed.prompt)
+        }
+
+        val reroute = KnzJson.decodeFromString<NavResponse>(
+            """{"nav":{"phase":{"kind":"off_route","offer":{"delta_s":65.0,"delta_m":40.0,"new_duration_s":120.0,"new_distance_m":140.0,"fare_gate_change":true}},"prompt":{"kind":"reroute_offer","delta_s":65.0,"delta_m":40.0,"new_duration_s":120.0,"new_distance_m":140.0,"fare_gate_change":true}}}""",
+        ).nav!!
+        assertTrue(reroute.phase.isOffRoute)
+        assertEquals(true, reroute.phase.offer?.fareGateChange)
+        assertEquals("reroute_offer", reroute.prompt?.kind)
+        val reroutePrompt = requireNotNull(reroute.prompt)
+        assertEquals(65.0, reroutePrompt.deltaS, 1e-6)
+        assertTrue(reroutePrompt.fareGateChange)
+
+        val arrived = KnzJson.decodeFromString<NavState>(
+            """{"phase":{"kind":"arrived"},"banner":{"glyph":"arrive","primary":{"text":"Arrived","lang":"en"},"tone":"success"},"arrival":{"arrived":true,"level":{"level_id":"level-2f","short_name":"2F"},"distance_m":140.0,"floor_changes":1,"side":"right"}}""",
+        )
+        assertTrue(arrived.phase.isArrived)
+        assertEquals("success", arrived.banner.tone)
+        assertEquals("right", arrived.arrival?.side)
+        assertEquals(1, arrived.arrival?.floorChanges)
+    }
+
+    // ── StationController active-nav lifecycle & 60 Hz Demo Walk smoothness ──
+
+    private fun newController(session: FakeSession = FakeSession(), map: FakeMap = FakeMap()): Triple<StationController, FakeSession, FakeMap> {
+        var clock = 10_000L
+        val controller = StationController(session, requestRender = {}) { clock += 100; clock }.also {
+            it.map = map
+            it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.En)
+        }
+        return Triple(controller, session, map)
+    }
+
+    @Test
+    fun active_nav_lifecycle_wires_all_rust_nav_commands_and_3_control_hud_state() {
+        val (controller, session, map) = newController()
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+
+        // Collapsed nav sheet matches Fable 5.2's 132 dp spec.
+        assertEquals(132.dp, SnSheet.navigating)
+
+        controller.directions(cafe)
+        controller.startNav()
+        assertEquals(1, session.count("nav.start"))
+        val started = controller.state.value.phase as Phase.Navigating
+        val startedNav = requireNotNull(started.nav) { "NavState must populate on startNav" }
+        assertEquals("Turn right at Cafe Sora", startedNav.banner.primary.text)
+        assertEquals("カフェ・ソラ", startedNav.banner.anchorJa)
+        assertFalse(started.optionsOpen)
+
+        // Toggle mid-trip Options control in the 3-control HUD.
+        controller.toggleNavOptions()
+        assertTrue((controller.state.value.phase as Phase.Navigating).optionsOpen)
+
+        // Pause & Resume dispatch nav.pause / nav.resume.
+        controller.navPause()
+        assertEquals(1, session.count("nav.pause"))
+        assertTrue((controller.state.value.phase as Phase.Navigating).nav!!.phase.isPaused)
+        controller.navResume()
+        assertEquals(1, session.count("nav.resume"))
+        assertFalse((controller.state.value.phase as Phase.Navigating).nav!!.phase.isPaused)
+
+        // Step-through Next & Prev.
+        controller.navStepNext()
+        assertEquals(1, session.count("nav.step_through.next"))
+        assertEquals(2, (controller.state.value.phase as Phase.Navigating).nav!!.stepIndex)
+        controller.navStepPrev()
+        assertEquals(1, session.count("nav.step_through.prev"))
+        assertEquals(1, (controller.state.value.phase as Phase.Navigating).nav!!.stepIndex)
+
+        // Confirm floor, accept reroute, dismiss reroute.
+        controller.confirmFloor("level-1f")
+        assertEquals(1, session.count("nav.confirm_floor"))
+        assertEquals("level-1f", map.last("map.set_floor")!!["level_id"]!!.jsonPrimitive.content)
+
+        controller.acceptReroute()
+        assertEquals(1, session.count("nav.reroute.accept"))
+        controller.dismissReroute()
+        assertEquals(1, session.count("nav.reroute.decline"))
+
+        // Mid-trip step-free refusal preserves active trip & ADR-05 (no silent stairs switch).
+        session.stepFreeRefused = true
+        controller.setNavOptions(profile = RouteProfile.StepFree)
+        val afterRefusal = controller.state.value.phase as Phase.Navigating
+        assertEquals("profile stays intact when step-free is refused", RouteProfile.Fastest, afterRefusal.profile)
+        assertEquals("step_free_blocked", afterRefusal.nav!!.prompt?.kind)
+        assertNotNull(controller.state.value.toast)
+
+        // End trip sends nav.end and clears route.
+        controller.endNav()
+        assertEquals(1, session.count("nav.end"))
+        assertEquals(Phase.Browse, controller.state.value.phase)
+    }
+
+    @Test
+    fun demo_walk_scrubs_smoothly_at_60hz_without_redundant_per_frame_state_emissions() {
+        val session = FakeSession()
+        // Keep NavState banner countdown constant across 1 second so only the 5 Hz timer drives HUD publishes.
+        session.navStateOverrideJson = """{"seq":1,"fence":{"package_generation":1,"overlay_revision":0},"mode":"live","phase":{"kind":"guiding","maneuver":1,"stage":"cruise"},"confidence":"high","banner":{"glyph":"continue","countdown_m":30,"approximate":false,"primary":{"text":"Walk straight","lang":"en"},"tone":"route","anchors":[null,null]},"hud":{"remaining_m":65.0,"remaining_s":50.0,"progress":0.1,"floor_changes_left":0,"strip":[{"level_id":"level-1f","short_name":"1F","share":1.0}],"strip_at":0.1},"cues":[],"step_index":1,"step_count":4,"progress_m":5.0,"locale":"en","voice":"mute"}"""
+        val (controller, _, map) = newController(session)
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+        controller.directions(cafe)
+        controller.startNav()
+
+        val scrubsBefore = session.count("position.scrub")
+        val flightsBefore = map.count("map.fly_to")
+        var stateChanges = 0
+        var lastSnapshot = controller.state.value
+
+        // Simulate 1.0 s of 60 Hz frame ticks (60 frames at 16.67 ms each).
+        repeat(60) {
+            controller.tick(1.0 / 60.0)
+            val current = controller.state.value
+            if (current !== lastSnapshot) {
+                stateChanges++
+                lastSnapshot = current
+            }
+        }
+
+        assertEquals("position.scrub runs smoothly on every 60 Hz frame", 60, session.count("position.scrub") - scrubsBefore)
+        assertEquals("map.fly_to follows smoothly on every 60 Hz frame", 60, map.count("map.fly_to") - flightsBefore)
+        assertTrue("UI state publishes at ~5 Hz (got $stateChanges, expected 4..8)", stateChanges in 4..8)
+    }
+}

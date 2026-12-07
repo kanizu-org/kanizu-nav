@@ -7,11 +7,13 @@ import { floorOf, useActiveRoute, useCategoryResults } from '../../state/derived
 import {
   demoWalkSpeedMps,
   emitNavProgress,
+  getRustNavState,
   headingToCameraAzimuth,
   levelAtProgress,
   navState,
+  nextNavNowMs,
   pointAt,
-  stepIndexAtProgress,
+  setRustNavState,
 } from '../../state/nav.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime, type ObstacleRect } from '../../wasm/runtime.ts';
@@ -455,15 +457,16 @@ export function StationCanvas() {
     }
   }, [mode, sceneVersion]);
 
-  // Guidance runtime: drives Demo Walk at 1×/2×/4× through Rust `position.scrub`,
-  // auto-switches floors, steers 3D Heading-Up camera via `map.fly_to({ follow: true })`,
-  // and emits ~4 Hz progress updates for the live HUD progress bar.
+  // Guidance runtime: drives active navigation via Rust `nav.start` + smooth 60 Hz `position.scrub`
+  // + 4 Hz `nav.tick` heartbeat, keeping Rust `NavState` as the single source of truth for banner,
+  // HUD, phases, transitions, prompts, and step tracking.
   useEffect(() => {
     if (mode !== 'nav' || !active || !knzRuntime.hasSession()) {
       navState.active = false;
       navState.easeTarget = null;
       navState.nudgeX = 0;
       navState.nudgeY = 0;
+      setRustNavState(null);
       emitNavProgress();
       return;
     }
@@ -483,10 +486,32 @@ export function StationCanvas() {
     pointAt(route, 0, navState);
     navState.placed = true;
 
-    knzRuntime.scrubPosition({ progress_m: 0 });
     const zOf = (id: string) => floorOf(station, id)?.zM ?? 0;
     const initState = useApp.getState();
-    const startLevel = levelAtProgress(route, 0, initState.viewMode, zOf);
+    const started = knzRuntime.navStart({
+      mode: 'live',
+      locale: initState.locale,
+      profile: initState.profile,
+      demoSpeed: initState.demoSpeed,
+      nowMs: nextNavNowMs(),
+    });
+    const scrubbed0 = knzRuntime.scrubPosition({ progress_m: 0 });
+    let initialNav = scrubbed0?.nav ?? started?.nav ?? null;
+    if (!initState.playing && initialNav && initialNav.phase.kind !== 'arrived') {
+      const paused = knzRuntime.navPause(nextNavNowMs());
+      if (paused?.nav) initialNav = paused.nav;
+    }
+    if (initialNav) {
+      setRustNavState(initialNav);
+      if (initialNav.step_index !== initState.stepIndex) {
+        useApp.setState({ stepIndex: initialNav.step_index });
+      }
+    }
+
+    const estLevel0 = scrubbed0?.estimate?.level_id;
+    const startLevel =
+      (estLevel0 ? station.levelAlias[estLevel0] ?? estLevel0 : null) ??
+      levelAtProgress(route, 0, initState.viewMode, zOf);
     if (startLevel && startLevel !== initState.activeLevel) {
       initState.setActiveLevel(startLevel);
     }
@@ -506,7 +531,22 @@ export function StationCanvas() {
     let raf = 0;
     let last = performance.now();
     let lastEmit = last;
-    let lastScrub = last;
+    let lastNavTick = last;
+
+    const navChangedSignificantly = (
+      prev: import('../../wasm/types.ts').RustNavState | null,
+      next: import('../../wasm/types.ts').RustNavState,
+    ) =>
+      !prev ||
+      prev.step_index !== next.step_index ||
+      prev.phase.kind !== next.phase.kind ||
+      prev.banner.primary.text !== next.banner.primary.text ||
+      prev.banner.countdown_m !== next.banner.countdown_m ||
+      prev.banner.tone !== next.banner.tone ||
+      prev.banner.glyph !== next.banner.glyph ||
+      prev.prompt?.kind !== next.prompt?.kind ||
+      prev.transition?.stage !== next.transition?.stage;
+
     const tick = (now: number) => {
       raf = requestAnimationFrame(tick);
       const dt = Math.min(0.05, (now - last) / 1000);
@@ -520,17 +560,8 @@ export function StationCanvas() {
         navState.easeTarget = null;
         const speedMps = demoWalkSpeedMps(s.demoSpeed);
         navState.progress = Math.min(total, navState.progress + speedMps * dt);
-        const nextStep = stepIndexAtProgress(route, navState.progress);
-        if (nextStep !== s.stepIndex) {
-          useApp.setState({ stepIndex: nextStep });
-          forceEmit = true;
-        }
-        if (s.follow && !s.navOverview) {
-          const nextLevel = levelAtProgress(route, navState.progress, s.viewMode, zOf);
-          if (nextLevel && nextLevel !== s.activeLevel) s.setActiveLevel(nextLevel);
-        }
         if (navState.progress >= total) {
-          useApp.setState({ playing: false, stepIndex: route.steps.length - 1 });
+          useApp.setState({ playing: false });
           forceEmit = true;
         }
       } else if (navState.easeTarget != null) {
@@ -545,14 +576,51 @@ export function StationCanvas() {
         }
       }
 
-      if (navState.progress === before && navState.placed && !forceEmit) return;
+      const moved = navState.progress !== before || !navState.placed || forceEmit;
+      if (!moved) {
+        // 4 Hz heartbeat for time-driven Rust Trip stages (Orient timeout, elevator wait, etc.).
+        if (now - lastNavTick >= 250) {
+          lastNavTick = now;
+          const ticked = knzRuntime.navTick(nextNavNowMs());
+          if (ticked?.nav && navChangedSignificantly(getRustNavState(), ticked.nav)) {
+            setRustNavState(ticked.nav);
+          }
+        }
+        return;
+      }
+
       pointAt(route, navState.progress, navState);
       navState.placed = true;
 
-      // Feed progress into Rust KnzSession (throttled to ~20 Hz or on step boundary).
-      if (forceEmit || now - lastScrub >= 50) {
-        lastScrub = now;
-        knzRuntime.scrubPosition({ progress_m: navState.progress });
+      // Smooth 60 Hz position update into Rust KnzSession (no 50 ms throttle!) — updates both
+      // the live map dot (MapBridge.estimate) and Rust Trip NavState in a single call.
+      const scrubbed = knzRuntime.scrubPosition({ progress_m: navState.progress });
+      lastNavTick = now;
+
+      if (scrubbed?.nav) {
+        const nextNav = scrubbed.nav;
+        const prevNav = getRustNavState();
+        if (nextNav.step_index !== s.stepIndex) {
+          useApp.setState({ stepIndex: nextNav.step_index });
+          forceEmit = true;
+        }
+        if (nextNav.phase.kind === 'arrived' && s.playing) {
+          useApp.setState({ playing: false });
+          forceEmit = true;
+        }
+        if (forceEmit || navChangedSignificantly(prevNav, nextNav) || now - lastEmit >= 200) {
+          setRustNavState(nextNav);
+        }
+      }
+
+      if (s.follow && !s.navOverview) {
+        const estLevel = scrubbed?.estimate?.level_id;
+        const nextLevel =
+          s.viewMode === '3d'
+            ? levelAtProgress(route, navState.progress, '3d', zOf)
+            : (estLevel ? station.levelAlias[estLevel] ?? estLevel : null) ??
+              levelAtProgress(route, navState.progress, '2d', zOf);
+        if (nextLevel && nextLevel !== s.activeLevel) s.setActiveLevel(nextLevel);
       }
 
       if (forceEmit || now - lastEmit >= 200) {

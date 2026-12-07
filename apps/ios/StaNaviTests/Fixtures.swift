@@ -55,10 +55,40 @@ final class FakeSession: JSONCaller {
     var stepFreeRefused = false
     var turnToB1f = false
     var routePlanErrorCode: String? = nil
+    var navStateOverrideJSON: String? = nil
     var categoriesJSON = #"{"has_zones":false,"chips":[{"id":"restroom","label":{"ja":"トイレ","en":"Restrooms"},"icon_id":"poi_default_toilet","count":0,"is_quick":true},{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true}],"categories":[{"id":"cafe","label":{"ja":"カフェ","en":"Cafe"},"icon_id":"poi_default_shop","count":1,"is_quick":true},{"id":"exit","label":{"ja":"出口","en":"Exits"},"icon_id":"poi_default_gate","count":1,"is_quick":false}]}"#
     var searchHitsJSON: String? = nil
     private(set) var calls: [Call] = []
     private var seq = 0
+    private var navSeq = 0
+    private var navActive = false
+    private var navPaused = false
+    private var navStepIndex = 1
+    private var navProgressM = 0.0
+    private var navLocale = "ja"
+
+    private func navStateJSON(
+        phaseKind: String? = nil,
+        progressM: Double? = nil,
+        stepIndex: Int? = nil,
+        promptJSON: String? = nil
+    ) -> String {
+        if let override = navStateOverrideJSON { return override }
+        navSeq += 1
+        let p = progressM ?? navProgressM
+        let step = stepIndex ?? navStepIndex
+        let phase = phaseKind ?? (navPaused ? "paused" : (p >= 69.5 ? "arrived" : "guiding"))
+        let remainingM = max(0.0, 70.0 - p)
+        let remainingS = remainingM / 1.3
+        let progress = min(max(p / 70.0, 0.0), 1.0)
+        // Quantize countdown_m in 5 m steps like Rust knz-nav so routine frames don't churn the banner.
+        let countdownM = Int((remainingM / 5.0).rounded()) * 5
+        let tone = phase == "arrived" ? "success" : (phase == "paused" || phase == "off_route" || phase == "wrong_floor" ? "attention" : "route")
+        let glyph = phase == "arrived" ? "arrive" : (phase == "paused" ? "paused" : "continue")
+        let primaryText = navLocale == "en" ? "Continue toward Cafe" : "カフェ方面へ直進"
+        let promptPart = promptJSON.map { #","prompt":\#($0)"# } ?? ""
+        return #"{"seq":\#(navSeq),"fence":{"package_generation":1,"overlay_revision":0},"mode":"live","phase":{"kind":"\#(phase)"},"confidence":"high","banner":{"glyph":"\#(glyph)","countdown_m":\#(countdownM),"approximate":false,"primary":{"text":"\#(primaryText)","lang":"\#(navLocale)"},"tone":"\#(tone)","anchors":["カフェ"],"anchor_ja":"カフェ"},"hud":{"remaining_m":\#(remainingM),"remaining_s":\#(remainingS),"progress":\#(progress),"floor_changes_left":0,"strip":[{"level_id":"level-1f","short_name":"1F","share":1.0}],"strip_at":\#(progress)}\#(promptPart),"cues":[],"step_index":\#(step),"step_count":4,"progress_m":\#(p),"locale":"\#(navLocale)","voice":"mute"}"#
+    }
 
     func call(_ method: String, _ payload: String) throws -> String {
         let body = parse(payload)
@@ -86,12 +116,59 @@ final class FakeSession: JSONCaller {
             return #"{"outcome":"route","distance_m":\#(distance),"duration_s":60.0,"profile":"\#(profile)","step_free":\#(stepFree)\#(guidancePart)}"#
         case "position.scrub":
             let p = (body?["progress_m"] as? NSNumber)?.doubleValue ?? 0
+            navProgressM = p
             let (x, y) = p <= 30 ? (0.0, p) : (p - 30, 30.0)
             seq += 1
             let estimate = turnToB1f && p > 30
                 ? estimateJSON(x, y, seq: seq, level: "level-b1f", floor: "B1F")
                 : estimateJSON(x, y, seq: seq)
-            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}}"#
+            let navPart = navActive ? #","nav":\#(navStateJSON(progressM: p))"# : ""
+            return #"{"estimate":\#(estimate),"route_progress":{"progress_m":\#(p),"remaining_m":\#(70 - p),"remaining_s":\#((70 - p) / 1.2),"step_index":1,"state":"on_route","matched_xyz":[\#(x),\#(y),0.0]}\#(navPart)}"#
+        case "nav.start":
+            navActive = true
+            navPaused = false
+            navStepIndex = 1
+            navProgressM = 0
+            if let locale = body?.string("locale") { navLocale = locale }
+            return #"{"nav":\#(navStateJSON(phaseKind: "guiding", progressM: 0, stepIndex: 1))}"#
+        case "nav.state", "nav.tick":
+            return #"{"nav":\#(navStateJSON())}"#
+        case "nav.pause":
+            navPaused = true
+            return #"{"nav":\#(navStateJSON(phaseKind: "paused"))}"#
+        case "nav.resume":
+            navPaused = false
+            return #"{"nav":\#(navStateJSON(phaseKind: "guiding"))}"#
+        case "nav.end":
+            navActive = false
+            navPaused = false
+            return #"{"nav":\#(navStateJSON(phaseKind: "ended"))}"#
+        case "nav.undo_end":
+            navActive = true
+            return #"{"nav":\#(navStateJSON(phaseKind: "guiding"))}"#
+        case "nav.step_through.next":
+            navStepIndex = min(navStepIndex + 1, 3)
+            navProgressM = navStepIndex >= 2 ? 30.0 : 0.0
+            return #"{"nav":\#(navStateJSON(progressM: navProgressM, stepIndex: navStepIndex))}"#
+        case "nav.step_through.prev":
+            navStepIndex = max(navStepIndex - 1, 0)
+            navProgressM = navStepIndex >= 2 ? 30.0 : 0.0
+            return #"{"nav":\#(navStateJSON(progressM: navProgressM, stepIndex: navStepIndex))}"#
+        case "nav.confirm_floor", "nav.reroute.accept":
+            return #"{"outcome":"route","nav":\#(navStateJSON(phaseKind: "guiding")),"guidance":\#(guidanceJSON)}"#
+        case "nav.reroute.decline":
+            return #"{"nav":\#(navStateJSON(phaseKind: "guiding"))}"#
+        case "nav.confirm_arrival":
+            navProgressM = 70.0
+            return #"{"nav":\#(navStateJSON(phaseKind: "arrived", progressM: 70.0, stepIndex: 3))}"#
+        case "nav.set_options":
+            if let locale = body?.string("locale") { navLocale = locale }
+            if body?.string("profile") == "step_free" && stepFreeRefused {
+                return #"{"outcome":"step_free_blocked_by_outage","nav":\#(navStateJSON(promptJSON: #"{"kind":"step_free_blocked"}"#))}"#
+            }
+            return #"{"outcome":"route","nav":\#(navStateJSON()),"guidance":\#(guidanceJSON)}"#
+        case "asset.block":
+            return #"{"fence":{"package_generation":1,"overlay_revision":1}}"#
         case "search.categories":
             return categoriesJSON
         case "search.query":

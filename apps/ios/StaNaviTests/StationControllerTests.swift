@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @testable import StaNavi
 
@@ -944,5 +945,96 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(session.last("search.query")?.string("level_id"), "level-1f")
         XCTAssertEqual(controller.state.phase.results?.results.map(\.poiId), ["poi-cafe"])
         XCTAssertEqual(sentResultSet(), ["poi-cafe"])
+    }
+
+    // MARK: Active Nav HUD (`nav.*`) and 60 Hz Demo Walk Smoothness
+
+    func testActiveNavLifecycleWiresRustNavMethodsAndPreservesStepFreeRefusal() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertEqual(session.count("nav.start"), 1)
+        XCTAssertEqual(navigation?.nav?.phase.kind, "guiding")
+
+        controller.navPause()
+        XCTAssertEqual(session.count("nav.pause"), 1)
+        XCTAssertEqual(navigation?.nav?.phase.kind, "paused")
+        XCTAssertEqual(navigation?.walk.playing, false)
+
+        controller.navResume()
+        XCTAssertEqual(session.count("nav.resume"), 1)
+        XCTAssertEqual(navigation?.nav?.phase.kind, "guiding")
+        XCTAssertEqual(navigation?.walk.playing, true)
+
+        controller.navStepNext()
+        XCTAssertEqual(session.count("nav.step_through.next"), 1)
+        XCTAssertEqual(navigation?.nav?.stepIndex, 2)
+
+        controller.navStepPrev()
+        XCTAssertEqual(session.count("nav.step_through.prev"), 1)
+        XCTAssertEqual(navigation?.nav?.stepIndex, 1)
+
+        controller.confirmFloor("level-b1f")
+        XCTAssertEqual(session.last("nav.confirm_floor")?.string("level_id"), "level-b1f")
+        XCTAssertEqual(map.last("map.set_floor")?.string("level_id"), "level-b1f")
+
+        controller.acceptReroute()
+        XCTAssertEqual(session.count("nav.reroute.accept"), 1)
+
+        controller.dismissReroute()
+        XCTAssertEqual(session.count("nav.reroute.decline"), 1)
+
+        // ADR-05: refused step-free option switch mid-trip keeps active profile and shows toast.
+        session.stepFreeRefused = true
+        controller.setNavOptions(profile: .stepFree)
+        XCTAssertEqual(navigation?.profile, .fastest)
+        XCTAssertEqual(navigation?.nav?.prompt?.kind, "step_free_blocked")
+        XCTAssertNotNil(controller.state.toast)
+
+        // Valid option switch updates profile & preferIndoor.
+        session.stepFreeRefused = false
+        controller.setNavOptions(profile: .shortest, preferIndoor: true)
+        XCTAssertEqual(navigation?.profile, .shortest)
+        XCTAssertEqual(navigation?.preferIndoor, true)
+
+        controller.peekRouteFloor(legIndex: 0, levelId: "level-1f")
+        XCTAssertEqual(navigation?.following, false)
+        XCTAssertEqual((map.last("map.show_route_floor")?["leg_index"] as? NSNumber)?.intValue, 0)
+
+        controller.confirmArrival()
+        XCTAssertEqual(session.count("nav.confirm_arrival"), 1)
+        XCTAssertEqual(navigation?.arrived, true)
+
+        controller.endNav()
+        XCTAssertEqual(session.count("nav.end"), 1)
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    func testDemoWalkRunsAt60HzWithoutRedundantPerFrameStatePublishes() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        let scrubsBefore = session.count("position.scrub")
+        let flightsBefore = map.count("map.fly_to")
+
+        var statePublishes = 0
+        for _ in 0..<60 {
+            var mutated = false
+            withObservationTracking {
+                _ = controller.state
+            } onChange: {
+                mutated = true
+            }
+            controller.tick(1.0 / 60.0)
+            if mutated { statePublishes += 1 }
+        }
+
+        // Smooth 60 Hz blue-dot scrub + camera follow lockstep.
+        XCTAssertEqual(session.count("position.scrub") - scrubsBefore, 60)
+        XCTAssertEqual(map.count("map.fly_to") - flightsBefore, 60)
+        // Throttled ~5 Hz @Observable UI publishes (never 60 or 120 invalidations/sec).
+        XCTAssertGreaterThanOrEqual(statePublishes, 4)
+        XCTAssertLessThanOrEqual(statePublishes, 7)
+        // Final scrub progress advanced by ~1.3 m over 1 second.
+        let lastProgress = try XCTUnwrap(session.last("position.scrub")?.double("progress_m"))
+        XCTAssertEqual(lastProgress, DemoWalk.walkMps, accuracy: 0.05)
     }
 }

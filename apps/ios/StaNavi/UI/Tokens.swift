@@ -6,6 +6,7 @@ enum SnColor {
     static let paper = Color(hex: 0xF4F4F0)
     static let paperDeep = Color(hex: 0xE8E7E1)
     static let surface = Color(hex: 0xFFFFFF)
+    static let surfaceSunken = Color(hex: 0xF3F3EF)
     static let fill = Color(hex: 0x767680, alpha: 0x1F)
     static let fillPress = Color(hex: 0x767680, alpha: 0x38)
 
@@ -24,6 +25,8 @@ enum SnColor {
     static let stepfreeSoft = Color(hex: 0xE2F3E8)
     static let stepfreeInk = Color(hex: 0x126B34)
     static let ok = Color(hex: 0x17803F)
+    static let warn = Color(hex: 0x8F4B00)
+    static let warnSoft = Color(hex: 0xFFF2D3)
     static let danger = Color(hex: 0xC8321F)
     static let dangerSoft = Color(hex: 0xFCE9E6)
     static let dangerInk = Color(hex: 0x7C1D12)

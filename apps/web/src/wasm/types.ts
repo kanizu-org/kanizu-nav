@@ -268,6 +268,181 @@ export interface RustRouteProgress {
 export interface RustPositionResponse {
   estimate: RustPositionEstimate | null;
   route_progress?: RustRouteProgress;
+  nav?: RustNavState;
+}
+
+/* ─────────────────────────── Active Navigation (`nav.*`) ─────────────────────────── */
+
+export type RustNavMode = 'live' | 'step_through' | 'demo';
+export type RustNavConfidence = 'none' | 'poor' | 'fair' | 'high';
+export type RustManeuverStage = 'cruise' | 'prepare' | 'imminent';
+export type RustRideStage = 'approach' | 'board' | 'waiting' | 'riding' | 'wrong_stop' | 'alight' | 'orient';
+export type RustNavTone = 'route' | 'attention' | 'success';
+export type RustVoiceMode = 'mute' | 'alerts' | 'full';
+export type RustDoorSide = 'front' | 'rear' | 'left' | 'right';
+export type RustConnectorKind = 'stairs' | 'escalator' | 'elevator' | 'ramp' | 'moving_walkway' | 'other';
+
+export type RustNavGlyph =
+  | 'start'
+  | 'continue'
+  | 'turn_left'
+  | 'turn_right'
+  | 'slight_left'
+  | 'slight_right'
+  | 'u_turn'
+  | 'elevator_up'
+  | 'elevator_down'
+  | 'escalator_up'
+  | 'escalator_down'
+  | 'stairs_up'
+  | 'stairs_down'
+  | 'ramp_up'
+  | 'ramp_down'
+  | 'moving_walkway'
+  | 'gate'
+  | 'arrive'
+  | 'warning';
+
+export interface RustLevelRef {
+  level_id: string;
+  short_name: string;
+}
+
+export interface RustRerouteOffer {
+  delta_s: number;
+  delta_m: number;
+  new_duration_s: number;
+  new_distance_m: number;
+  fare_gate_change: boolean;
+}
+
+export type RustTripPhase =
+  | { kind: 'guiding'; maneuver: number; stage: RustManeuverStage }
+  | { kind: 'transition'; transition: number; stage: RustRideStage }
+  | { kind: 'off_route'; offer: RustRerouteOffer | null }
+  | { kind: 'wrong_floor'; observed: RustLevelRef; expected: RustLevelRef }
+  | { kind: 'arriving' }
+  | { kind: 'arrived' }
+  | { kind: 'paused'; resume: 'manual_or_auto' | 'manual_only' }
+  | { kind: 'ended' };
+
+export interface RustBannerText {
+  text: string;
+  lang: string;
+}
+
+export interface RustLookahead {
+  glyph: RustNavGlyph;
+  text: RustBannerText;
+}
+
+export interface RustNavBanner {
+  glyph: RustNavGlyph;
+  chained?: RustNavGlyph;
+  countdown_m?: number;
+  approximate: boolean;
+  primary: RustBannerText;
+  lookahead?: RustLookahead;
+  tone: RustNavTone;
+  anchors: [string | null, string | null];
+  anchor_ja?: string;
+}
+
+export interface RustStripSegment {
+  level_id: string;
+  short_name: string;
+  share: number;
+  connector?: RustConnectorKind;
+}
+
+export interface RustNavHud {
+  remaining_m: number;
+  remaining_s: number;
+  progress: number;
+  floor_changes_left: number;
+  strip: RustStripSegment[];
+  strip_at: number;
+}
+
+export interface RustDoorHint {
+  entry?: RustDoorSide | null;
+  exit?: RustDoorSide | null;
+}
+
+export interface RustEscalatorBank {
+  index: number;
+  count: number;
+}
+
+export interface RustTransitionState {
+  transition_index: number;
+  asset_id?: string;
+  kind: RustConnectorKind;
+  direction: 'up' | 'down';
+  from: RustLevelRef;
+  to: RustLevelRef;
+  stage: RustRideStage;
+  ride_fraction: number;
+  flight_count: number;
+  observed_stop?: RustLevelRef;
+  exit_turn_deg?: number;
+  door?: RustDoorHint;
+  stops: string[];
+  bank?: RustEscalatorBank;
+  stand_side?: 'left' | 'right';
+}
+
+export type RustNavPrompt =
+  | ({ kind: 'reroute_offer' } & RustRerouteOffer)
+  | { kind: 'wrong_floor'; observed: RustLevelRef; expected: RustLevelRef }
+  | { kind: 'fix_position' }
+  | { kind: 'confirm_arrival' }
+  | { kind: 'elevator_wait_alternative'; waited_s: number }
+  | { kind: 'step_free_blocked' };
+
+export interface RustNavArrival {
+  arrived: boolean;
+  level: RustLevelRef;
+  distance_m: number;
+  floor_changes: number;
+  side?: string;
+}
+
+export interface RustNavCue {
+  cue_seq: number;
+  kind: string;
+  step_index?: number;
+  haptic?: 'tick' | 'double' | 'warning' | 'success' | 'step_free_blocked';
+  spoken?: RustBannerText;
+  voice_level: 'alerts' | 'full';
+  expires_at_m?: number;
+  timestamp_ms: number;
+}
+
+export interface RustNavState {
+  seq: number;
+  fence: RustFence;
+  mode: RustNavMode;
+  phase: RustTripPhase;
+  confidence: RustNavConfidence;
+  banner: RustNavBanner;
+  hud: RustNavHud;
+  transition?: RustTransitionState;
+  prompt?: RustNavPrompt;
+  arrival?: RustNavArrival;
+  cues: RustNavCue[];
+  undo_end_until_ms?: number;
+  step_index: number;
+  step_count: number;
+  progress_m: number;
+  locale: 'ja' | 'en';
+  voice: RustVoiceMode;
+}
+
+export interface RustNavResponse {
+  nav: RustNavState | null;
+  outcome?: 'route' | 'step_free_blocked_by_outage' | 'no_route';
+  guidance?: RustGuidedRoute;
 }
 
 export interface RustLabelCatalogEntry {

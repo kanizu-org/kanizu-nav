@@ -1,11 +1,32 @@
-import { ArrowRight, ArrowUpDown, ChevronDown, ChevronLeft, MapPin, Menu, X } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  ArrowUpDown,
+  ArrowUpLeft,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronLeft,
+  CornerUpLeft,
+  CornerUpRight,
+  DoorOpen,
+  Flag,
+  MapPin,
+  Menu,
+  MoveRight,
+  TriangleAlert,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { formatMetres } from '../../domain/format.ts';
 import { markerLabel } from '../../domain/labels.ts';
 import { StepIcon } from '../../icons/index.tsx';
 import { useT } from '../../i18n/index.ts';
 import { HERE_NAME, mapPinName, useActiveRoute, useHasPosition } from '../../state/derived.ts';
+import { getRustNavState, subscribeRustNavState } from '../../state/nav.ts';
 import { useApp, type MapPin as MapPinData, type RouteEndpoint } from '../../state/store.ts';
+import type { RustNavGlyph, RustTransitionState } from '../../wasm/types.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Pill } from '../ui/Pill.tsx';
 import { DemoWalkPanel } from './DemoWalkPanel.tsx';
@@ -245,32 +266,167 @@ export function Endpoints({ foldable = false }: { foldable?: boolean }) {
   );
 }
 
-/** The maneuver you are on right now — the only thing that should need reading while walking. */
+export function NavGlyphIcon({ glyph, size = 32 }: { glyph: RustNavGlyph; size?: number }) {
+  const sw = size >= 24 ? 2.5 : 2.3;
+  switch (glyph) {
+    case 'turn_left':
+      return <CornerUpLeft size={size} strokeWidth={sw} aria-hidden />;
+    case 'turn_right':
+      return <CornerUpRight size={size} strokeWidth={sw} aria-hidden />;
+    case 'slight_left':
+      return <ArrowUpLeft size={size} strokeWidth={sw} aria-hidden />;
+    case 'slight_right':
+      return <ArrowUpRight size={size} strokeWidth={sw} aria-hidden />;
+    case 'u_turn':
+      return <Undo2 size={size} strokeWidth={sw} aria-hidden />;
+    case 'elevator_up':
+    case 'escalator_up':
+    case 'stairs_up':
+    case 'ramp_up':
+      return <ArrowUp size={size} strokeWidth={sw} aria-hidden />;
+    case 'elevator_down':
+    case 'escalator_down':
+    case 'stairs_down':
+    case 'ramp_down':
+      return <ArrowDown size={size} strokeWidth={sw} aria-hidden />;
+    case 'moving_walkway':
+      return <MoveRight size={size} strokeWidth={sw} aria-hidden />;
+    case 'gate':
+      return <DoorOpen size={size} strokeWidth={sw} aria-hidden />;
+    case 'arrive':
+      return <Flag size={size} strokeWidth={sw} aria-hidden />;
+    case 'warning':
+      return <TriangleAlert size={size} strokeWidth={sw} aria-hidden />;
+    case 'start':
+    case 'continue':
+    default:
+      return <ArrowUp size={size} strokeWidth={sw} aria-hidden />;
+  }
+}
+
+function TransitionCueStrip({ transition }: { transition: RustTransitionState }) {
+  const { t, locale } = useT();
+  const doorExit = transition.door?.exit;
+  const doorHint =
+    doorExit === 'rear'
+      ? t('navDoorRear')
+      : doorExit === 'front'
+        ? t('navDoorFront')
+        : doorExit === 'left'
+          ? t('navDoorLeft')
+          : doorExit === 'right'
+            ? t('navDoorRight')
+            : null;
+  const isWrongStop = transition.stage === 'wrong_stop';
+  const stageBadge =
+    isWrongStop && transition.observed_stop
+      ? locale === 'ja'
+        ? `${transition.observed_stop.short_name}（途中階）· ${transition.to.short_name}まで乗ったまま`
+        : `This is ${transition.observed_stop.short_name} · stay on for ${transition.to.short_name}`
+      : `${transition.from.short_name} → ${transition.to.short_name}`;
+
+  return (
+    <div className="sn-banner__transition" data-stage={transition.stage}>
+      <span className="sn-banner__tr-floors sn-sign">{stageBadge}</span>
+      {transition.stops.length > 0 && (
+        <span className="sn-banner__stops" aria-hidden="true">
+          {transition.stops.map((stop) => {
+            const isTarget = stop === transition.to.short_name;
+            const isObserved = stop === transition.observed_stop?.short_name;
+            return (
+              <span
+                key={stop}
+                className="sn-banner__stop"
+                data-target={isTarget || undefined}
+                data-observed={isObserved || undefined}
+              >
+                {stop}
+              </span>
+            );
+          })}
+        </span>
+      )}
+      {doorHint && <span className="sn-banner__door">{doorHint}</span>}
+    </div>
+  );
+}
+
+/**
+ * Landmark-first active navigation banner driven solely by Rust `NavState.banner`:
+ * glyph (+ chained secondary glyph), crisp numeric countdown, landmark primary line,
+ * Japanese physical-signage second line (`anchor_ja`) under non-Japanese locales,
+ * lookahead cue, and transition stage / stop strip / door hint.
+ */
 export function NavBanner() {
-  const { t } = useT();
+  const { t, locale } = useT();
   const active = useActiveRoute();
   const stepIndex = useApp((s) => s.stepIndex);
+  const rustNav = useSyncExternalStore(subscribeRustNavState, getRustNavState, () => null);
   if (!active) return null;
+
+  if (rustNav) {
+    const { banner, transition } = rustNav;
+    const tone = banner.tone;
+    const countdownLabel =
+      banner.countdown_m != null
+        ? banner.countdown_m === 0
+          ? t('navNow')
+          : `${banner.approximate ? '~' : ''}${formatMetres(banner.countdown_m)}`
+        : null;
+    const showAnchorJa =
+      Boolean(banner.anchor_ja) &&
+      locale !== 'ja' &&
+      banner.anchor_ja !== banner.primary.text;
+
+    return (
+      <div className="sn-banner" data-tone={tone} role="status" aria-live="polite">
+        <div className="sn-banner__glyph" aria-hidden="true">
+          <NavGlyphIcon glyph={banner.glyph} size={34} />
+          {banner.chained && (
+            <span className="sn-banner__chained">
+              <NavGlyphIcon glyph={banner.chained} size={18} />
+            </span>
+          )}
+        </div>
+        <div key={`${banner.primary.text}:${banner.glyph}`} className="sn-swap min-w-0 flex-1">
+          {countdownLabel && (
+            <div className="sn-banner__countdown sn-sign">{countdownLabel}</div>
+          )}
+          <div className="sn-banner__title sn-clamp-2" lang={banner.primary.lang}>
+            {banner.primary.text}
+          </div>
+          {showAnchorJa && (
+            <div className="sn-banner__anchor-ja sn-clamp-1" lang="ja">
+              {banner.anchor_ja}
+            </div>
+          )}
+          {banner.lookahead && (
+            <div className="sn-banner__lookahead" lang={banner.lookahead.text.lang}>
+              <NavGlyphIcon glyph={banner.lookahead.glyph} size={14} />
+              <span className="sn-clamp-1">{banner.lookahead.text.text}</span>
+            </div>
+          )}
+          {transition && <TransitionCueStrip transition={transition} />}
+        </div>
+      </div>
+    );
+  }
+
+  // Brief fallback on the very first frame before `nav.start` resolves.
   const { steps } = active.route;
   const step = steps[Math.min(stepIndex, steps.length - 1)];
   const next = steps[stepIndex + 1];
-  const tone = step.kind === 'arrive' ? 'arrive' : active.tone;
+  const tone = step.kind === 'arrive' ? 'success' : active.tone;
   return (
     <div className="sn-banner" data-tone={tone} role="status" aria-live="polite">
       <StepIcon step={step} size={34} />
-      {/* keyed: each new maneuver slides in instead of the text snapping */}
-      <div key={stepIndex} className="sn-swap min-w-0">
+      <div key={stepIndex} className="sn-swap min-w-0 flex-1">
         <div className="sn-banner__title sn-clamp-2">{t(step.title)}</div>
         <div className="sn-banner__detail">
           {step.icOnly && <Pill tone="ic">{t('icOnly')}</Pill>}
           {step.kind === 'arrive' ? t('arrived') : step.detail ? t(step.detail) : next ? `${t('then')}: ${t(next.title)}` : ''}
         </div>
       </div>
-      {step.distanceM > 0 && step.kind !== 'elevator' && (
-        <div key={`d${stepIndex}`} className="sn-banner__dist sn-sign sn-swap">
-          {formatMetres(step.distanceM)}
-        </div>
-      )}
     </div>
   );
 }
