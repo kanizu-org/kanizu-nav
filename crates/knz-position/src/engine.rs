@@ -77,9 +77,12 @@ const FAST_BARO_HMM_MS: i64 = 250;
 const CONNECTOR_CORROBORATE_RADIUS_M: f32 = 8.0;
 /// Log-penalty applied to contradicting-zone states on `confirm_zone`.
 const CONFIRM_ZONE_PENALTY: f32 = 8.0;
-/// Caps how long `baro_ref_provisional` may stay stuck when radio goes silent after cold start.
+/// Caps how long `baro_drift_suppressed` may stay stuck when radio goes silent after cold start.
 const PROVISIONAL_BARO_TIMEOUT_MS: i64 = 120_000;
 const PROVISIONAL_BARO_MAX_WALK_M: f32 = 80.0;
+/// Sustained barometer plateau (`|vz| < 0.10 m/s`) while `in_cab` at an intermediate
+/// elevator stop after which a zero-step / wheelchair rider is treated as alighted.
+const CAB_INTERMEDIATE_ALIGHT_MS: i64 = 12_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -302,12 +305,17 @@ pub struct PositionEngine {
     baro_ref: Option<(f32, f32)>,
     /// True while `baro_ref` was seeded solely from an uncorroborated Tier 2 radio cold start.
     baro_ref_provisional: bool,
+    /// True while `adapt_drift` is suppressed for an uncorroborated radio cold start
+    /// (expires after `120 s` or `80 m` without expiring `baro_ref_provisional`).
+    baro_drift_suppressed: bool,
     /// Count of agreeing radio fixes on `locked` while `baro_ref_provisional` is true.
     baro_ref_confirm_count: u8,
-    /// Timestamp when `baro_ref_provisional` became active (for silent-radio timeout cap).
+    /// Timestamp when `baro_drift_suppressed` became active (for silent-radio timeout cap).
     baro_ref_provisional_since_ms: Option<i64>,
-    /// PDR distance walked while `baro_ref_provisional` is active (for silent-radio distance cap).
+    /// PDR distance walked while `baro_drift_suppressed` is active (for silent-radio distance cap).
     baro_ref_provisional_walked_m: f32,
+    /// Start of sustained barometer plateau (`|vz| < 0.10 m/s`) while `in_cab` at an intermediate landing.
+    in_cab_plateau_since_ms: Option<i64>,
     /// A Tier 0 fix arrived before any barometer sample: calibrate on the first.
     pending_calibration_z: Option<f32>,
     last_baro: Option<BaroOutput>,
@@ -368,9 +376,11 @@ impl PositionEngine {
             rtt: None,
             baro_ref: None,
             baro_ref_provisional: false,
+            baro_drift_suppressed: false,
             baro_ref_confirm_count: 0,
             baro_ref_provisional_since_ms: None,
             baro_ref_provisional_walked_m: 0.0,
+            in_cab_plateau_since_ms: None,
             pending_calibration_z: None,
             last_baro: None,
             last_baro_sample_ms: None,
@@ -487,6 +497,11 @@ impl PositionEngine {
         self.baro_ref_provisional
     }
 
+    /// True while `adapt_drift` is suppressed for an uncorroborated Tier 2 radio cold start.
+    pub fn is_baro_drift_suppressed(&self) -> bool {
+        self.baro_drift_suppressed
+    }
+
     /// Count of rejected pressure events observed by the vertical classifier.
     pub fn vertical_pressure_events(&self) -> u32 {
         self.vertical.pressure_events()
@@ -510,9 +525,11 @@ impl PositionEngine {
         self.baro.reset();
         self.baro_ref = None;
         self.baro_ref_provisional = false;
+        self.baro_drift_suppressed = false;
         self.baro_ref_confirm_count = 0;
         self.baro_ref_provisional_since_ms = None;
         self.baro_ref_provisional_walked_m = 0.0;
+        self.in_cab_plateau_since_ms = None;
         self.pending_calibration_z = None;
         self.last_baro = None;
         self.last_baro_sample_ms = None;
@@ -629,21 +646,35 @@ impl PositionEngine {
 
     /// Hard reset to `node`: position, floor lock and barometer reference.
     fn fix_at(&mut self, mask: &GraphOverlayMask, node: NodeIdx, timestamp_ms: i64, tier: Tier, pressure_hpa: Option<f32>) -> PositionEstimate {
-        self.fix_at_spot(mask, Spot::Node(node), timestamp_ms, tier, pressure_hpa)
+        self.fix_at_spot(mask, Spot::Node(node), timestamp_ms, tier, pressure_hpa, false)
     }
 
-    fn fix_at_spot(&mut self, mask: &GraphOverlayMask, spot: Spot, timestamp_ms: i64, tier: Tier, pressure_hpa: Option<f32>) -> PositionEstimate {
+    fn fix_at_spot(&mut self, mask: &GraphOverlayMask, spot: Spot, timestamp_ms: i64, tier: Tier, pressure_hpa: Option<f32>, exact: bool) -> PositionEstimate {
         self.sync(mask);
         let timestamp_ms = self.admit_fix(timestamp_ms);
-        let sigma = if tier == Tier::Anchor { self.config.anchor_sigma_m } else { self.config.manual_sigma_m };
+        let sigma = if exact {
+            0.0
+        } else if tier == Tier::Anchor {
+            self.config.anchor_sigma_m
+        } else {
+            self.config.manual_sigma_m
+        };
         let c = ctx(&self.pkg, &self.topo, &self.gate);
         let (group, z) = match spot {
             Spot::Node(node) => {
-                self.hmm.reset_spread(c, node, sigma);
+                if exact {
+                    self.hmm.reset_exact_at_node(c, node);
+                } else {
+                    self.hmm.reset_spread(c, node, sigma);
+                }
                 (self.topo.node_group[node as usize], self.pkg.graph().node_xyz(node)[2])
             }
             Spot::Edge(edge, t) => {
-                self.hmm.reset_on_edge(c, edge, t, sigma);
+                if exact {
+                    self.hmm.reset_exact_on_edge(c, edge, t);
+                } else {
+                    self.hmm.reset_on_edge(c, edge, t, sigma);
+                }
                 (c.group(edge, t), c.pos(edge, t)[2])
             }
         };
@@ -668,9 +699,11 @@ impl PositionEngine {
         self.corridor_run = CorridorRun::default();
         self.exit_axis_steps_left = 0;
         self.baro_ref_provisional = false;
+        self.baro_drift_suppressed = false;
         self.baro_ref_confirm_count = 0;
         self.baro_ref_provisional_since_ms = None;
         self.baro_ref_provisional_walked_m = 0.0;
+        self.in_cab_plateau_since_ms = None;
         self.calibrate_baro(timestamp_ms, z, pressure_hpa, true);
         self.emit(mask, timestamp_ms, tier, None)
     }
@@ -899,10 +932,14 @@ impl PositionEngine {
     pub fn confirm_zone(&mut self, mask: &GraphOverlayMask, paid: bool, zone_id: Option<&str>, timestamp_ms: i64) -> Result<PositionEstimate, PositionError> {
         self.sync(mask);
         let here = self.summary(self.locked).ok_or(PositionError::PositionUnknown)?;
-        let timestamp_ms = self.admit_fix(timestamp_ms);
         let graph = self.pkg.graph();
         let exact_zone: Option<ZoneIdx> = match zone_id.filter(|s| !s.is_empty()) {
-            Some(name) => Some(graph.zone_index(name).ok_or_else(|| PositionError::InvalidInput("unknown zone".into()))?),
+            Some(name) => {
+                if !paid {
+                    return Err(PositionError::InvalidInput("zone_id conflicts with unpaid".into()));
+                }
+                Some(graph.zone_index(name).ok_or_else(|| PositionError::InvalidInput("unknown zone".into()))?)
+            }
             None => None,
         };
         let c = ctx(&self.pkg, &self.topo, &self.gate);
@@ -926,10 +963,13 @@ impl PositionEngine {
                     best_node = Some(n);
                 }
             }
-            if let Some(node) = best_node {
-                self.hmm.reset_spread(c, node, self.config.manual_sigma_m);
-            }
+            let node = best_node.ok_or(PositionError::NoNodeNearby)?;
+            self.hmm.reset_spread(c, node, self.config.manual_sigma_m);
+            self.force_relocated = true;
+            self.reported_mode = None;
+            self.challenger_ticks = 0;
         }
+        let timestamp_ms = self.admit_fix(timestamp_ms);
         self.hmm_version = self.hmm_version.wrapping_add(1);
         self.zone_ambiguous = false;
         Ok(self.emit(mask, timestamp_ms, Tier::Manual, None))
@@ -947,7 +987,7 @@ impl PositionEngine {
             ScrubTarget::Step(i) => Spot::Node(guided.steps.get(i).ok_or(PositionError::StepOutOfRange(i))?.from_node),
             ScrubTarget::ProgressM(m) => self.route_spot(guided, m)?,
         };
-        Ok(self.fix_at_spot(mask, spot, timestamp_ms, Tier::Manual, None))
+        Ok(self.fix_at_spot(mask, spot, timestamp_ms, Tier::Manual, None, true))
     }
 
     /// The point `m` metres along `guided`, on the graph edge the route
@@ -1055,8 +1095,14 @@ impl PositionEngine {
         let e = graph.edge(edge);
         let mut len = 0usize;
         if self.topo.motion(edge).vertical() {
-            push(e.from, 0.0, out, &mut len);
-            push(e.to, 0.0, out, &mut len);
+            if t <= 1e-4 {
+                push(e.from, 0.0, out, &mut len);
+            } else if t >= 1.0 - 1e-4 {
+                push(e.to, 0.0, out, &mut len);
+            } else {
+                push(e.from, 0.0, out, &mut len);
+                push(e.to, 0.0, out, &mut len);
+            }
         } else {
             let hlen = self.topo.hlen[edge as usize];
             push(e.from, t * hlen, out, &mut len);
@@ -1182,17 +1228,17 @@ impl PositionEngine {
         best.map(|(_, m)| m)
     }
 
-    /// Residual #2: caps how long `baro_ref_provisional` may stay stuck when
-    /// radio goes silent after a cold start so `adapt_drift` is never disabled forever.
+    /// Residual #2: caps how long `adapt_drift` stays suppressed when radio goes
+    /// silent after a cold start, without clearing `baro_ref_provisional` (so a
+    /// wrong-floor cold start still never hard-vetoes a true-floor radio fix).
     fn maybe_expire_provisional_baro(&mut self, now_ms: i64) {
-        if !self.baro_ref_provisional {
+        if !self.baro_drift_suppressed {
             return;
         }
         let timed_out = self.baro_ref_provisional_since_ms.is_some_and(|t| now_ms.saturating_sub(t) >= PROVISIONAL_BARO_TIMEOUT_MS);
         let walked_out = self.baro_ref_provisional_walked_m >= PROVISIONAL_BARO_MAX_WALK_M;
         if timed_out || walked_out {
-            self.baro_ref_provisional = false;
-            self.baro_ref_confirm_count = 0;
+            self.baro_drift_suppressed = false;
             self.baro_ref_provisional_since_ms = None;
             self.baro_ref_provisional_walked_m = 0.0;
         }
@@ -1337,6 +1383,9 @@ impl PositionEngine {
                 self.last_fast_baro_hmm_ms = Some(sample.timestamp_ms);
                 self.update_floor_lock(sample.timestamp_ms, out.transition_confirmed, false);
                 self.adapt_drift(sample.timestamp_ms, z, out.raw_hpa, out.filtered_hpa);
+            } else if !self.baro_drift_suppressed {
+                self.last_baro_hmm_ms = Some(sample.timestamp_ms);
+                self.adapt_drift(sample.timestamp_ms, z, out.raw_hpa, out.filtered_hpa);
             }
         } else if !baro_violent
             && self.vertical.is_active_motion()
@@ -1347,6 +1396,27 @@ impl PositionEngine {
                 self.hmm.altitude_fast_on_connectors(ctx(&self.pkg, &self.topo, &self.gate), zf, climb_budget_m);
                 self.last_fast_baro_hmm_ms = Some(sample.timestamp_ms);
                 hmm_updated = true;
+            }
+        }
+        // Zero-step / wheelchair rider alighting at an intermediate elevator stop:
+        // once the barometer stays flat longer than any door dwell, release `in_cab`
+        // onto the landing so `update_floor_lock` commits the storey cleanly.
+        let at_inter_cab = z_fast.is_some()
+            && !baro_violent
+            && !out.quarantined
+            && self.hmm.hypotheses().first().is_some_and(|h| h.in_cab && ctx(&self.pkg, &self.topo, &self.gate).is_intermediate_elevator_stop(h.edge, h.t));
+        if !at_inter_cab || vz_hint.abs() >= 0.20 {
+            self.in_cab_plateau_since_ms = None;
+        } else if vz_hint.abs() < 0.10 {
+            let since = *self.in_cab_plateau_since_ms.get_or_insert(sample.timestamp_ms);
+            if sample.timestamp_ms.saturating_sub(since) >= CAB_INTERMEDIATE_ALIGHT_MS {
+                self.in_cab_plateau_since_ms = None;
+                let c = ctx(&self.pkg, &self.topo, &self.gate);
+                if self.hmm.release_cab_at_intermediate(c) {
+                    self.hmm_version = self.hmm_version.wrapping_add(1);
+                    self.update_floor_lock(sample.timestamp_ms, true, false);
+                    hmm_updated = true;
+                }
             }
         }
         if hmm_updated {
@@ -1379,8 +1449,11 @@ impl PositionEngine {
         let step_walked = length.clamp(0.0, 2.5);
         self.walked_since_fix_m += step_walked;
         self.walked_since_emit_m += step_walked;
-        if self.baro_ref_provisional {
+        if self.baro_drift_suppressed {
             self.baro_ref_provisional_walked_m += step_walked;
+        }
+        if !self.hmm.hypotheses().first().is_some_and(|h| h.in_cab) {
+            self.in_cab_plateau_since_ms = None;
         }
         self.steps_since_altitude = self.steps_since_altitude.saturating_add(1);
         self.last_step_ms = Some(step.timestamp_ms);
@@ -1535,12 +1608,14 @@ impl PositionEngine {
                         // agreed with the locked floor (`confirm_count >= 2`).
                         if self.baro_ref_confirm_count >= 2 {
                             self.baro_ref_provisional = false;
+                            self.baro_drift_suppressed = false;
                             self.baro_ref_confirm_count = 0;
                             self.baro_ref_provisional_since_ms = None;
                             self.baro_ref_provisional_walked_m = 0.0;
                         }
                     } else if !baro_agrees {
                         self.calibrate_baro(now_ms, cand_z, None, false);
+                        self.baro_drift_suppressed = true;
                         self.baro_ref_confirm_count = 1;
                         self.baro_ref_provisional_since_ms = Some(now_ms);
                         self.baro_ref_provisional_walked_m = 0.0;
@@ -1625,7 +1700,7 @@ impl PositionEngine {
     fn adapt_drift(&mut self, timestamp_ms: i64, z_baro: f32, raw_hpa: f32, filtered_hpa: f32) {
         let previous = self.last_drift_ms.replace(timestamp_ms);
         let (Some(locked), Some((p_ref, z_ref)), Some(previous)) = (self.locked, self.baro_ref, previous) else { return };
-        if self.baro_ref_provisional || self.last_baro.is_some_and(|b| b.quarantined) || self.mode_ambiguous {
+        if self.baro_drift_suppressed || self.last_baro.is_some_and(|b| b.quarantined) || self.mode_ambiguous {
             return;
         }
         // Suspend during slow vertical starts (raw pressure already diverging from median).
@@ -1696,6 +1771,7 @@ impl PositionEngine {
             let z = self.summary(obs_group).map_or_else(|| self.pkg.levels().get(level).z_m as f32, |s| s.settled_z.unwrap_or(s.xyz[2]));
             self.calibrate_baro(obs.timestamp_ms, z, None, false);
             self.baro_ref_provisional = true;
+            self.baro_drift_suppressed = true;
             self.baro_ref_confirm_count = 1;
             self.baro_ref_provisional_since_ms = Some(obs.timestamp_ms);
             self.baro_ref_provisional_walked_m = 0.0;
@@ -1757,11 +1833,13 @@ impl PositionEngine {
                             self.baro_ref_confirm_count = self.baro_ref_confirm_count.saturating_add(1);
                             if self.baro_ref_confirm_count >= 3 {
                                 self.baro_ref_provisional = false;
+                                self.baro_drift_suppressed = false;
                                 self.baro_ref_confirm_count = 0;
                                 self.baro_ref_provisional_since_ms = None;
                                 self.baro_ref_provisional_walked_m = 0.0;
                             }
                         } else {
+                            self.baro_drift_suppressed = true;
                             self.baro_ref_confirm_count = 0;
                             self.baro_ref_provisional_since_ms = Some(obs.timestamp_ms);
                             self.baro_ref_provisional_walked_m = 0.0;
@@ -1808,6 +1886,7 @@ impl PositionEngine {
                             }
                             if self.baro_ref_provisional {
                                 self.baro_ref_provisional = false;
+                                self.baro_drift_suppressed = false;
                                 self.baro_ref_confirm_count = 0;
                                 self.baro_ref_provisional_since_ms = None;
                                 self.baro_ref_provisional_walked_m = 0.0;

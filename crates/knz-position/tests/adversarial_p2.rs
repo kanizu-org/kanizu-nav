@@ -19,8 +19,8 @@ use knz_nav::{CueKind, NavMode, RideStage, Trip, TripOptions, TripPhase};
 use knz_position::baro::pressure_at_height;
 use knz_position::radio::{to_lon_lat, RadioSource};
 use knz_position::sim::{
-    self, corridor_a, corridor_b, landing, replay, ScenarioBuilder, SimConfig, SimEvent, ESC_1F_2F_UP, EV_MAIN, LEVEL_1F, LEVEL_2F, LEVEL_B1F, LEVEL_B2F,
-    STAIRS_B1_1F, STAIRS_B2_B1,
+    self, corridor_a, corridor_b, landing, replay, replay_with_update_timer, ScenarioBuilder, SimConfig, SimEvent, ESC_1F_2F_UP, EV_MAIN, LEVEL_1F, LEVEL_2F,
+    LEVEL_B1F, LEVEL_B2F, STAIRS_B1_1F, STAIRS_B2_B1,
 };
 use knz_position::types::RadioVerdict;
 use knz_position::{BaroSample, EngineConfig, PdrStep, PositionEngine, RadioObservation, VerticalDirection, VerticalMode};
@@ -73,6 +73,8 @@ fn g_elev_multi() {
         let mut max_walked_before_ride = 0.0f32;
         let mut walked_at_f2_commit: Option<f32> = None;
         let mut prev_ride_z: Option<f32> = None;
+        let mut saw_leg_progress_reset = false;
+        let mut saw_stopped_once = false;
 
         let m = replay(
             &mut engine,
@@ -87,8 +89,14 @@ fn g_elev_multi() {
                 if modes.last().copied() != Some(est.vertical.mode) {
                     modes.push(est.vertical.mode);
                 }
+                if est.vertical.mode == VerticalMode::Stopped {
+                    saw_stopped_once = true;
+                }
                 if est.vertical.mode == VerticalMode::Elevator {
                     assert_eq!(est.vertical.direction, VerticalDirection::Up, "seed {seed}");
+                    if saw_stopped_once && est.vertical.progress < 0.9 {
+                        saw_leg_progress_reset = true;
+                    }
                     if let Some(prev) = prev_ride_z {
                         assert!(
                             est.vertical.z_m >= prev - 1e-3,
@@ -125,6 +133,7 @@ fn g_elev_multi() {
         assert!(modes.contains(&VerticalMode::Elevator), "seed {seed}: missing Elevator in {modes:?}");
         assert!(modes.contains(&VerticalMode::Stopped), "seed {seed}: missing Stopped in {modes:?}");
         assert!(modes.contains(&VerticalMode::Arrived), "seed {seed}: missing Arrived in {modes:?}");
+        assert!(saw_leg_progress_reset, "seed {seed}: subsequent elevator legs must reset vertical.progress below 1.0");
         assert_eq!(engine.locked_floor(), Some(f2), "seed {seed}: must lock 2F");
         let commit_latency = f2_commit_ms.expect("2F must commit") - f2_arrived_ms;
         assert!(commit_latency <= 3_000, "seed {seed}: 2F commit latency {commit_latency} ms > 3000 ms");
@@ -285,18 +294,28 @@ fn g_hvac_sub_025() {
 
         let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
         let mut confirmed = 0u32;
-        let m = replay(
+        let mut baro_samples = 0u32;
+        let m = replay_with_update_timer(
             &mut engine,
             &mask,
             &scenario,
             500,
             |w| w(),
-            |_, est| {
-                if est.baro.is_some_and(|b| b.transition_confirmed) {
-                    confirmed += 1;
+            |one| {
+                let out = one();
+                if let Some(est) = &out {
+                    if let Some(b) = est.baro {
+                        baro_samples += 1;
+                        if b.transition_confirmed {
+                            confirmed += 1;
+                        }
+                    }
                 }
+                out
             },
+            |_, _| {},
         );
+        assert!(baro_samples > 200, "offset={offset_hpa} ramp={ramp_ms}: expected per-sample inspection, saw {baro_samples}");
         assert_eq!(confirmed, 0, "offset={offset_hpa} ramp={ramp_ms}: HVAC fired transition_confirmed");
         assert!(m.floor_trace.is_empty(), "offset={offset_hpa} ramp={ramp_ms}: {:?}", m.floor_trace);
     }
@@ -455,16 +474,30 @@ fn g_confirm_floor_and_zone() {
     let unpaid_node = zpkg.graph().node_index(zengine.estimate().unwrap().node_id).unwrap();
     assert_eq!(zpkg.graph().node_zone(unpaid_node), UNPAID_ZONE);
 
-    // User taps "Inside gates" (`paid = true`) — rescues onto the paid corridor (`y = 4`).
+    // User taps "Inside gates" (`paid = true`) — filters/moves onto the paid corridor (`y = 4`).
     let inside = zengine.confirm_zone(&zmask, true, None, 2_000).expect("confirm_zone inside");
     let inside_node = zpkg.graph().node_index(inside.node_id).unwrap();
     assert_ne!(zpkg.graph().node_zone(inside_node), UNPAID_ZONE, "confirm_zone(paid=true) must move beam into paid zone");
     assert!(!inside.zone_ambiguous);
 
+    // Rejected unknown `zone_id` must NOT advance the engine's input clock (`newest_ms`).
+    let bad_err = zengine.confirm_zone(&zmask, true, Some("no-such-zone"), 50_000).unwrap_err();
+    assert_eq!(bad_err.code(), "invalid_request");
+    let step_after_bad = zengine.on_step(&zmask, PdrStep::simple(2_500, 0.7, 90.0, 15.0)).expect("step at 2_500 must still be admitted");
+    assert_eq!(step_after_bad.timestamp_ms, 2_500);
+
     // User taps "Outside gates" (`paid = false`) — moves back to unpaid corridor (`y = 0`).
     let outside = zengine.confirm_zone(&zmask, false, None, 3_000).expect("confirm_zone outside");
     let outside_node = zpkg.graph().node_index(outside.node_id).unwrap();
     assert_eq!(zpkg.graph().node_zone(outside_node), UNPAID_ZONE, "confirm_zone(paid=false) must move beam to unpaid zone");
+
+    // Pin 10 m from the gate (`x=10, y=0`, zero paid hypotheses in beam, within 20 m rescue radius):
+    // `confirm_zone(paid=true)` must take the `reset_spread` fallback and set `relocated=true`.
+    zengine.pin_node(&zmask, sim::node(&zpkg, corridor_a(F1, 1)), 4_000);
+    let rescued = zengine.confirm_zone(&zmask, true, None, 4_500).expect("confirm_zone fallback rescue");
+    let rescued_node = zpkg.graph().node_index(rescued.node_id).unwrap();
+    assert_ne!(zpkg.graph().node_zone(rescued_node), UNPAID_ZONE);
+    assert!(rescued.relocated, "fallback reset_spread in confirm_zone must set relocated=true");
 }
 
 /// Both Opus 5.5 PR #41 non-blocking residuals:
@@ -546,7 +579,7 @@ fn g_provisional_baro_residuals() {
         .unwrap();
     assert_ne!(b1_fix.radio.unwrap().verdict, RadioVerdict::WrongFloor, "provisional baro_ref must not veto true-floor B1F fix");
 
-    // --- Residual #2 (time cap) ---
+    // --- Residual #2 (time cap: expires ONLY adapt_drift suppression, keeps no-WrongFloor-veto) ---
     let mut engine2 = PositionEngine::new(pkg.clone(), EngineConfig::default());
     for k in 0..10 {
         engine2.on_barometer(&mask, BaroSample { timestamp_ms: k * 100, pressure_hpa: p_1f });
@@ -566,6 +599,7 @@ fn g_provisional_baro_residuals() {
         },
     );
     assert!(engine2.is_baro_ref_provisional());
+    assert!(engine2.is_baro_drift_suppressed());
 
     // Radio goes silent for 130 s while barometer ticks at 1 Hz with slight ambient drift (+0.04 hPa).
     for s in 1..=130i64 {
@@ -573,9 +607,25 @@ fn g_provisional_baro_residuals() {
         let drift_p = p_1f + 0.04 * (s as f32 / 130.0);
         engine2.on_barometer(&mask, BaroSample { timestamp_ms: ts, pressure_hpa: drift_p });
     }
-    assert!(!engine2.is_baro_ref_provisional(), "Residual #2: silent-radio timeout must clear baro_ref_provisional");
+    assert!(!engine2.is_baro_drift_suppressed(), "Residual #2: silent-radio timeout must lift adapt_drift suppression");
+    assert!(engine2.is_baro_ref_provisional(), "Residual #2: must keep baro_ref_provisional until radio corroborates");
+    let late_radio = engine2
+        .on_radio(
+            &mask,
+            &RadioObservation {
+                timestamp_ms: 132_000,
+                lon: clon,
+                lat: clat,
+                level_id: Some(LEVEL_2F.0.into()),
+                heading_deg: None,
+                accuracy_m: 2.0,
+                source: RadioSource::BleBeacon,
+            },
+        )
+        .unwrap();
+    assert_ne!(late_radio.radio.unwrap().verdict, RadioVerdict::WrongFloor, "expired drift suppression must still not hard-veto a correcting radio fix");
 
-    // --- Residual #2 (distance cap) ---
+    // --- Residual #2 (distance cap: expires ONLY adapt_drift suppression) ---
     let mut engine3 = PositionEngine::new(pkg.clone(), EngineConfig::default());
     for k in 0..10 {
         engine3.on_barometer(&mask, BaroSample { timestamp_ms: k * 100, pressure_hpa: p_2f });
@@ -595,10 +645,52 @@ fn g_provisional_baro_residuals() {
         },
     );
     assert!(engine3.is_baro_ref_provisional());
+    assert!(engine3.is_baro_drift_suppressed());
     let mut t3 = 1_000i64;
     for _ in 0..120 {
         t3 += 500;
         engine3.on_step(&mask, PdrStep::simple(t3, 0.7, 90.0, 15.0));
     }
-    assert!(!engine3.is_baro_ref_provisional(), "Residual #2: walking >= 80 m with silent radio must clear baro_ref_provisional");
+    assert!(!engine3.is_baro_drift_suppressed(), "Residual #2: walking >= 80 m with silent radio must lift adapt_drift suppression");
+    assert!(engine3.is_baro_ref_provisional(), "Residual #2: distance cap must keep baro_ref_provisional until radio corroborates");
+}
+
+/// Polish #1 regression: entering `Elevator` via the barometric `elev` path
+/// (`saw_in_cab == false`) and landing in `Stopped` must exit cleanly to `Level`
+/// when walking (or after 2.5 s) instead of staying stuck in `Stopped` forever.
+#[test]
+fn g_stopped_exits_cleanly_without_in_cab() {
+    let pkg = sim::load(&sim::synthetic_station());
+    let mask = GraphOverlayMask::new(pkg.graph());
+    let z_b2f = pkg.graph().node_xyz(sim::node(&pkg, corridor_a(B2F, 6)))[2];
+    let z_1f = pkg.graph().node_xyz(sim::node(&pkg, landing(F1, EV_MAIN)))[2];
+    let p_b2f = pressure_at_height(1_008.0, z_b2f);
+    let p_1f = pressure_at_height(1_008.0, z_1f);
+
+    // Pin 5 m away from EV_MAIN (inside 8 m `near_elevator` radius) on B2F and feed a
+    // clean barometric climb while blocking the elevator edge in the HMM overlay?
+    // Even simpler: walk away on flat corridor once `Stopped` is entered via fast baro.
+    let mut engine = PositionEngine::new(pkg.clone(), EngineConfig::default());
+    let start = sim::node(&pkg, corridor_a(B2F, 6));
+    let mut t = 0i64;
+    engine.scan_anchor(&mask, &format!("node:{}", corridor_a(B2F, 6)), t, Some(p_b2f)).unwrap();
+    // Smooth climb from B2F to 1F (`11 m` in `6 s`) with zero steps while standing near EV_MAIN.
+    let _ = start;
+    for k in 1..=60 {
+        t += 100;
+        let u = k as f32 / 60.0;
+        let p = p_b2f + (p_1f - p_b2f) * u;
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p });
+    }
+    // Plateau 2 s at 1F so classifier reaches `Stopped`, then step south off EV_MAIN onto 1F corridor.
+    for _ in 0..20 {
+        t += 100;
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+    }
+    for _ in 0..12 {
+        t += 500;
+        engine.on_step(&mask, PdrStep::simple(t, 0.7, 180.0, 15.0));
+        engine.on_barometer(&mask, BaroSample { timestamp_ms: t, pressure_hpa: p_1f });
+    }
+    assert_eq!(engine.estimate().unwrap().vertical.mode, VerticalMode::Level, "classifier must exit Stopped/Arrived back to Level while walking");
 }

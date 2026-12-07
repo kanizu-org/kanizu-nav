@@ -105,6 +105,7 @@ pub(crate) struct VerticalClassifier {
     confidence: f32,
     stop_group: Option<GroupIdx>,
     stop_level: Option<LevelIdx>,
+    dismissed_stop_group: Option<GroupIdx>,
     vz_mps: f32,
     in_cab: bool,
     saw_in_cab: bool,
@@ -140,6 +141,7 @@ impl Default for VerticalClassifier {
             confidence: 0.0,
             stop_group: None,
             stop_level: None,
+            dismissed_stop_group: None,
             vz_mps: 0.0,
             in_cab: false,
             saw_in_cab: false,
@@ -186,6 +188,7 @@ impl VerticalClassifier {
         self.last_z_ms = None;
         self.vz_mps = 0.0;
         self.in_cab = false;
+        self.dismissed_stop_group = None;
         self.pressure_events = 0;
         self.enter_level(0, 0.0);
         self.confidence = 0.0;
@@ -313,10 +316,12 @@ impl VerticalClassifier {
         self.stopped_since_ms = None;
         self.stop_group = None;
         self.stop_level = None;
+        self.dismissed_stop_group = None;
         self.board_z_m = board_z;
         self.clamped_z_m = z_now;
         self.active_edge_id = near.map(|n| n.edge_id);
         self.target_z_m = near.map(|n| n.target_z_m);
+        self.progress = 0.0;
         self.confidence = conf;
     }
 
@@ -386,10 +391,12 @@ impl VerticalClassifier {
                 }
             }
             VerticalMode::Stopped => {
+                let age = now_ms.saturating_sub(self.mode_since_ms);
                 if !baro_violent && !suppressed && (0.35..=3.2).contains(&abs_vz) && mono_s >= 0.5 && mono_dz >= 0.7 {
                     let new_dir = dir_from_vz(vz);
-                    let board_z = if new_dir != self.direction && new_dir != VerticalDirection::None { self.clamped_z_m } else { self.board_z_m };
-                    self.enter_ride(VerticalMode::Elevator, new_dir, now_ms, board_z, self.clamped_z_m, info.near_elevator, 0.9);
+                    self.enter_ride(VerticalMode::Elevator, new_dir, now_ms, self.clamped_z_m, self.clamped_z_m, info.near_elevator, 0.9);
+                } else if !info.in_cab && ((info.top_connector.is_none() && cadence >= 0.4 && age >= 1_000) || age >= 2_500) {
+                    self.enter_level(now_ms, z_now);
                 } else if !baro_violent && !suppressed {
                     if let Some(stop) = info.cab_stop {
                         if self.stop_group.is_none() || self.stop_group == Some(stop.group) {
@@ -402,7 +409,9 @@ impl VerticalClassifier {
                 self.progress = 1.0;
                 let age = now_ms.saturating_sub(self.mode_since_ms);
                 if (!info.in_cab && info.top_connector.is_none() && cadence >= 0.4 && age >= 1_000) || age >= 2_500 {
+                    let done_stop = self.stop_group;
                     self.enter_level(now_ms, z_now);
+                    self.dismissed_stop_group = done_stop;
                 }
             }
             VerticalMode::Escalator | VerticalMode::Stairs | VerticalMode::Ramp => {
@@ -433,56 +442,64 @@ impl VerticalClassifier {
                     && info.top_t < 0.88
                     && cadence >= 0.5;
                 if info.in_cab {
-                    self.saw_in_cab = true;
                     if abs_vz < 0.14 {
                         if let Some(stop) = info.cab_stop {
-                            self.apply_stop(now_ms, stop, false);
-                        } else {
+                            if self.dismissed_stop_group != Some(stop.group) {
+                                self.saw_in_cab = true;
+                                self.apply_stop(now_ms, stop, false);
+                            }
+                        } else if self.dismissed_stop_group.is_none() {
+                            self.saw_in_cab = true;
                             let dir = if abs_vz >= 0.15 { dir_from_vz(vz) } else { fallback_dir };
                             self.enter_ride(VerticalMode::Elevator, dir, now_ms, z_now, z_now, info.near_elevator, 0.85);
                         }
                     } else {
+                        self.dismissed_stop_group = None;
+                        self.saw_in_cab = true;
                         let dir = dir_from_vz(vz);
                         let board_z = if self.mono_sign != 0 { self.mono_start_z } else { z_now };
                         self.enter_ride(VerticalMode::Elevator, dir, now_ms, board_z, z_now, info.near_elevator, 0.85);
                     }
-                    if self.active_edge_id.is_none() {
+                    if self.mode != VerticalMode::Level && self.active_edge_id.is_none() {
                         self.active_edge_id = info.top_edge_id;
                     }
-                } else if on_stairs_walking {
-                    let dir = if abs_vz >= 0.10 { dir_from_vz(vz) } else { fallback_dir };
-                    let bz = if self.mono_sign != 0 { self.mono_start_z } else { info.top_z_m };
-                    self.enter_ride(VerticalMode::Stairs, dir, now_ms, bz, z_now, info.near_stairs, 0.85);
-                    if self.active_edge_id.is_none() {
-                        self.active_edge_id = info.top_edge_id;
-                    }
-                } else if !pressure_event {
-                    let elev = cadence < 0.3 && (0.40..=3.0).contains(&abs_vz) && mono_s >= 1.5 && mono_dz >= 2.6 && info.near_elevator.is_some();
-                    let esc = info.near_escalator.is_some()
-                        && ((cadence < 0.4 && (0.15..=0.50).contains(&abs_vz) && mono_s >= 1.8 && mono_dz >= 1.3)
-                            || (cadence >= 0.7 && (0.30..=1.0).contains(&abs_vz) && mono_s >= 1.2 && mono_dz >= 1.0));
-                    let stairs = cadence >= 0.8 && (0.12..=0.75).contains(&abs_vz) && mono_s >= 1.2 && mono_dz >= 0.7 && info.near_stairs.is_some();
-                    let board_z = if self.mono_sign != 0 { self.mono_start_z } else { z_now };
+                } else {
+                    self.dismissed_stop_group = None;
+                    if on_stairs_walking {
+                        let dir = if abs_vz >= 0.10 { dir_from_vz(vz) } else { fallback_dir };
+                        let bz = if self.mono_sign != 0 { self.mono_start_z } else { info.top_z_m };
+                        self.enter_ride(VerticalMode::Stairs, dir, now_ms, bz, z_now, info.near_stairs, 0.85);
+                        if self.active_edge_id.is_none() {
+                            self.active_edge_id = info.top_edge_id;
+                        }
+                    } else if !pressure_event {
+                        let elev = cadence < 0.3 && (0.40..=3.0).contains(&abs_vz) && mono_s >= 1.5 && mono_dz >= 2.6 && info.near_elevator.is_some();
+                        let esc = info.near_escalator.is_some()
+                            && ((cadence < 0.4 && (0.15..=0.50).contains(&abs_vz) && mono_s >= 1.8 && mono_dz >= 1.3)
+                                || (cadence >= 0.7 && (0.30..=1.0).contains(&abs_vz) && mono_s >= 1.2 && mono_dz >= 1.0));
+                        let stairs = cadence >= 0.8 && (0.12..=0.75).contains(&abs_vz) && mono_s >= 1.2 && mono_dz >= 0.7 && info.near_stairs.is_some();
+                        let board_z = if self.mono_sign != 0 { self.mono_start_z } else { z_now };
 
-                    if elev {
-                        self.enter_ride(VerticalMode::Elevator, dir_from_vz(vz), now_ms, board_z, z_now, info.near_elevator, 0.85);
-                    } else if esc {
-                        self.enter_ride(VerticalMode::Escalator, dir_from_vz(vz), now_ms, self.mono_start_z, z_now, info.near_escalator, 0.85);
-                    } else if stairs {
-                        self.enter_ride(VerticalMode::Stairs, dir_from_vz(vz), now_ms, self.mono_start_z, z_now, info.near_stairs, 0.8);
-                    } else if info.on_ramp && cadence >= 0.5 {
-                        self.enter_ride(VerticalMode::Ramp, fallback_dir, now_ms, info.top_z_m, z_now, None, 0.75);
-                        self.active_edge_id = info.top_edge_id;
-                    } else if info.near_elevator.is_some_and(|n| n.dist_m <= 5.0) && abs_vz < 0.15 && still >= 2_000 {
-                        self.mode = VerticalMode::Waiting;
-                        self.direction = VerticalDirection::None;
-                        self.active_edge_id = info.near_elevator.map(|n| n.edge_id);
-                        self.confidence = 0.8;
-                    } else {
+                        if elev {
+                            self.enter_ride(VerticalMode::Elevator, dir_from_vz(vz), now_ms, board_z, z_now, info.near_elevator, 0.85);
+                        } else if esc {
+                            self.enter_ride(VerticalMode::Escalator, dir_from_vz(vz), now_ms, self.mono_start_z, z_now, info.near_escalator, 0.85);
+                        } else if stairs {
+                            self.enter_ride(VerticalMode::Stairs, dir_from_vz(vz), now_ms, self.mono_start_z, z_now, info.near_stairs, 0.8);
+                        } else if info.on_ramp && cadence >= 0.5 {
+                            self.enter_ride(VerticalMode::Ramp, fallback_dir, now_ms, info.top_z_m, z_now, None, 0.75);
+                            self.active_edge_id = info.top_edge_id;
+                        } else if info.near_elevator.is_some_and(|n| n.dist_m <= 5.0) && abs_vz < 0.15 && still >= 2_000 {
+                            self.mode = VerticalMode::Waiting;
+                            self.direction = VerticalDirection::None;
+                            self.active_edge_id = info.near_elevator.map(|n| n.edge_id);
+                            self.confidence = 0.8;
+                        } else {
+                            self.enter_level(now_ms, z_now);
+                        }
+                    } else if self.mode == VerticalMode::Waiting && info.near_elevator.is_none_or(|n| n.dist_m > 5.0) {
                         self.enter_level(now_ms, z_now);
                     }
-                } else if self.mode == VerticalMode::Waiting && info.near_elevator.is_none_or(|n| n.dist_m > 5.0) {
-                    self.enter_level(now_ms, z_now);
                 }
             }
         }
@@ -507,8 +524,10 @@ impl VerticalClassifier {
         if stop.is_terminal || force_arrived {
             self.enter_arrived(now_ms, Some(stop), stop.z_m);
         } else {
+            if self.mode != VerticalMode::Stopped || self.stop_group != Some(stop.group) {
+                self.mode_since_ms = now_ms;
+            }
             self.mode = VerticalMode::Stopped;
-            self.mode_since_ms = now_ms;
             self.stop_group = Some(stop.group);
             self.stop_level = Some(stop.level);
             self.active_edge_id = Some(stop.edge_id);
@@ -564,5 +583,111 @@ impl VerticalClassifier {
             stop_group: self.stop_group,
             stop_level: self.stop_level,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_line(vc: &mut VerticalClassifier, t0: i64, dt: i64, n: usize, z0: f32, dz_per_step: f32) {
+        for k in 0..n {
+            vc.push_fast_z(t0 + dt * k as i64, z0 + dz_per_step * k as f32);
+        }
+    }
+
+    #[test]
+    fn baro_only_stopped_exits_to_level_on_cadence_and_age() {
+        let mut vc = VerticalClassifier::default();
+        let near = Some(NearConnector { dist_m: 3.0, edge_id: 7, target_z_m: 5.5 });
+        let inter_stop = Some(StopMatch { group: 1, level: 1, z_m: 5.5, is_terminal: false, edge_id: 7 });
+        let info_ride = BeamVerticalInfo { near_elevator: near, ..BeamVerticalInfo::default() };
+        // Climb 0 -> 5.5 m over 3 s via baro-only path (`in_cab = false`).
+        for k in 0..=30 {
+            let t = k * 100;
+            let z = 5.5 * (k as f32 / 30.0);
+            vc.push_fast_z(t, z);
+            vc.update(t, Some(z), false, false, &info_ride);
+        }
+        assert_eq!(vc.view(3_000).mode, VerticalMode::Elevator);
+        // Plateau at intermediate stop (`in_cab = false`) so classifier enters `Stopped`.
+        let info_stop = BeamVerticalInfo { near_elevator: near, cab_stop: inter_stop, ..BeamVerticalInfo::default() };
+        for k in 1..=25 {
+            let t = 3_000 + k * 100;
+            vc.push_fast_z(t, 5.5);
+            vc.update(t, Some(5.5), false, false, &info_stop);
+        }
+        assert_eq!(vc.view(5_500).mode, VerticalMode::Stopped);
+        // Walking away (cadence >= 0.4 Hz, age >= 1 s) must exit `Stopped` back to `Level`.
+        let mut t = 5_500;
+        for _ in 0..6 {
+            t += 500;
+            vc.on_step(t);
+            vc.push_fast_z(t, 5.5);
+            vc.update(t, Some(5.5), false, false, &info_stop);
+        }
+        assert_eq!(vc.view(t).mode, VerticalMode::Level, "baro-only Stopped must exit to Level while walking");
+    }
+
+    #[test]
+    fn terminal_arrived_does_not_flap_back_after_timeout() {
+        let mut vc = VerticalClassifier::default();
+        let term = Some(StopMatch { group: 2, level: 2, z_m: 11.0, is_terminal: true, edge_id: 9 });
+        let info_term = BeamVerticalInfo { in_cab: true, top_z_m: 11.0, cab_stop: term, ..BeamVerticalInfo::default() };
+        push_line(&mut vc, 0, 100, 10, 11.0, 0.0);
+        vc.update(1_000, Some(11.0), false, false, &info_term);
+        assert_eq!(vc.view(1_000).mode, VerticalMode::Arrived);
+        let mut entries = 1u32;
+        let mut prev = VerticalMode::Arrived;
+        for k in 1..=80 {
+            let t = 1_000 + k * 100;
+            vc.push_fast_z(t, 11.0);
+            vc.update(t, Some(11.0), false, false, &info_term);
+            let m = vc.view(t).mode;
+            if m == VerticalMode::Arrived && prev != VerticalMode::Arrived {
+                entries += 1;
+            }
+            prev = m;
+        }
+        assert_eq!(prev, VerticalMode::Level, "Arrived must settle to Level after 2.5 s");
+        assert_eq!(entries, 1, "Arrived must not flap back while standing at the same terminal stop");
+    }
+
+    #[test]
+    fn multistop_departure_resets_progress_from_one() {
+        let mut vc = VerticalClassifier::default();
+        let leg1 = Some(NearConnector { dist_m: 0.0, edge_id: 1, target_z_m: 5.5 });
+        let stop1 = Some(StopMatch { group: 1, level: 1, z_m: 5.5, is_terminal: false, edge_id: 1 });
+        let info1 = BeamVerticalInfo { in_cab: true, top_edge_up: true, near_elevator: leg1, top_z_m: 0.0, ..BeamVerticalInfo::default() };
+        for k in 0..=25 {
+            let t = k * 100;
+            let z = 5.5 * (k as f32 / 25.0);
+            vc.push_fast_z(t, z);
+            vc.update(t, Some(z), false, false, &info1);
+        }
+        let info_s1 = BeamVerticalInfo { in_cab: true, cab_stop: stop1, top_z_m: 5.5, ..BeamVerticalInfo::default() };
+        for k in 1..=30 {
+            let t = 2_500 + k * 100;
+            vc.push_fast_z(t, 5.5);
+            vc.update(t, Some(5.5), false, false, &info_s1);
+        }
+        assert_eq!(vc.view(5_500).mode, VerticalMode::Stopped);
+        assert!(vc.view(5_500).progress >= 0.99);
+
+        // Depart on leg 2 toward 11.0 m: progress must reset below 1.0 instead of sticking at 1.0.
+        let leg2 = Some(NearConnector { dist_m: 0.0, edge_id: 2, target_z_m: 11.0 });
+        let info2 = BeamVerticalInfo { in_cab: true, near_elevator: leg2, top_z_m: 5.5, ..BeamVerticalInfo::default() };
+        let mut saw_reset = false;
+        for k in 1..=25 {
+            let t = 5_500 + k * 100;
+            let z = 5.5 + 5.5 * (k as f32 / 25.0);
+            vc.push_fast_z(t, z);
+            vc.update(t, Some(z), false, false, &info2);
+            let v = vc.view(t);
+            if v.mode == VerticalMode::Elevator && v.progress < 0.85 {
+                saw_reset = true;
+            }
+        }
+        assert!(saw_reset, "subsequent elevator leg must reset progress below 1.0");
     }
 }

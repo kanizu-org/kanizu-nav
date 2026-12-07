@@ -195,13 +195,30 @@ pub(crate) fn call(engine: &mut PositionEngine, nav: &NavSession, mut guidance: 
             let obj = parse_obj(payload, &["zone", "paid", "zone_id", "timestamp_ms"])?;
             let timestamp_ms = req_i64(&obj, "timestamp_ms")?;
             let zone_id = opt_str(&obj, "zone_id")?;
-            let paid = match (obj.get("zone"), obj.get("paid")) {
-                (Some(Value::String(s)), _) if s == "inside" => true,
-                (Some(Value::String(s)), _) if s == "outside" => false,
-                (Some(Value::Null) | None, Some(Value::Bool(b))) => *b,
-                (Some(Value::Null) | None, Some(Value::Null) | None) if zone_id.is_some() => !zone_id.unwrap().is_empty(),
-                _ => return Err(invalid("zone")),
+            let zone_paid = match opt_str(&obj, "zone")? {
+                None => None,
+                Some("inside") => Some(true),
+                Some("outside") => Some(false),
+                Some(_) => return Err(invalid("zone")),
             };
+            let paid_field = match obj.get("paid") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err(invalid("paid")),
+            };
+            let zone_id_paid = zone_id.map(|id| !id.is_empty());
+            if let (Some(z), Some(p)) = (zone_paid, paid_field) {
+                if z != p {
+                    return Err(invalid("conflicting zone and paid"));
+                }
+            }
+            let explicit_paid = zone_paid.or(paid_field);
+            if let (Some(p), Some(zp)) = (explicit_paid, zone_id_paid) {
+                if p != zp {
+                    return Err(invalid("conflicting zone_id and paid"));
+                }
+            }
+            let paid = explicit_paid.or(zone_id_paid).ok_or_else(|| invalid("zone"))?;
             let estimate = engine.confirm_zone(mask, paid, zone_id, timestamp_ms)?;
             estimate_json(nav, &mut guidance, Some(estimate), prev_seq)
         }
@@ -543,16 +560,32 @@ mod tests {
         assert_eq!(confirmed["estimate"]["level_id"], "level-2f");
         assert_eq!(confirmed["estimate"]["floor_locked"], true);
 
+        // Far from any paid node (> 20 m): `confirm_zone` must fail with `no_node_nearby`.
+        let far_err = session.call("position.confirm_zone", json!({ "zone": "inside", "timestamp_ms": 2_500 }).to_string().as_bytes()).unwrap_err();
+        assert_eq!(far_err.code, "no_node_nearby");
+
+        // Pin beside the Central Gate (node 202, 8 m from paid node 240) so zone confirmation can snap across.
+        call(&mut session, "position.pin", json!({ "at": { "node_id": 202 }, "timestamp_ms": 2_600 }));
         let inside = call(&mut session, "position.confirm_zone", json!({ "zone": "inside", "timestamp_ms": 3_000 }));
         assert!(inside["estimate"].is_object());
+        assert_eq!(inside["estimate"]["relocated"], true);
         let outside = call(&mut session, "position.confirm_zone", json!({ "zone": "outside", "timestamp_ms": 4_000 }));
         assert!(outside["estimate"].is_object());
+        assert_eq!(outside["estimate"]["relocated"], true);
         let paid_bool = call(&mut session, "position.confirm_zone", json!({ "paid": false, "timestamp_ms": 5_000 }));
         assert!(paid_bool["estimate"].is_object());
 
-        let err = session.call("position.confirm_zone", json!({ "zone": "bogus", "timestamp_ms": 6_000 }).to_string().as_bytes()).unwrap_err();
-        assert_eq!(err.code, "invalid_request");
-        let err = session.call("position.confirm_zone", json!({ "paid": true, "extra": 1, "timestamp_ms": 6_000 }).to_string().as_bytes()).unwrap_err();
-        assert_eq!(err.code, "invalid_request");
+        for bad in [
+            json!({ "zone": "bogus", "timestamp_ms": 6_000 }),
+            json!({ "paid": true, "extra": 1, "timestamp_ms": 6_000 }),
+            json!({ "zone": "inside", "paid": false, "timestamp_ms": 6_000 }),
+            json!({ "zone": "outside", "paid": true, "timestamp_ms": 6_000 }),
+            json!({ "paid": false, "zone_id": "zone-a", "timestamp_ms": 6_000 }),
+            json!({ "zone": "outside", "zone_id": "zone-a", "timestamp_ms": 6_000 }),
+            json!({ "paid": true, "zone_id": "", "timestamp_ms": 6_000 }),
+        ] {
+            let err = session.call("position.confirm_zone", bad.to_string().as_bytes()).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "expected invalid_request for {bad}");
+        }
     }
 }

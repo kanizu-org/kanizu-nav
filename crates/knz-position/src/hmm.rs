@@ -463,47 +463,63 @@ impl Hmm {
 
     /// Replaces the beam with a fix at `node` known to `sigma_m`: the node
     /// plus states along its walkable edges, Gaussian in walking distance.
+    /// When `sigma_m <= 0.0`, places a single exact point-mass hypothesis.
     pub fn reset_spread(&mut self, ctx: Ctx, node: NodeIdx, sigma_m: f32) -> bool {
         self.hyps.clear();
         let Some((edge, t)) = ctx.at_node(node) else { return false };
         self.hyps.push(Hyp { edge, t, logw: 0.0, in_cab: false });
-        let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
-        let spacing = self.config.merge_m * 1.5;
-        for &(edge, _) in ctx.topo.incident(node) {
-            if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) {
-                continue;
-            }
-            let len = ctx.topo.hlen[edge as usize];
-            let forward = ctx.graph.edge(edge).from == node;
-            let mut d = spacing;
-            while d < len && d <= 2.0 * sigma_m {
-                let f = d / len;
-                self.hyps.push(Hyp { edge, t: if forward { f } else { 1.0 - f }, logw: -d * d * inv, in_cab: false });
-                d += spacing;
+        if sigma_m > 0.0 {
+            let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
+            let spacing = self.config.merge_m * 1.5;
+            for &(edge, _) in ctx.topo.incident(node) {
+                if ctx.topo.motion(edge) != Motion::Flat || ctx.gate.is_blocked(edge) {
+                    continue;
+                }
+                let len = ctx.topo.hlen[edge as usize];
+                let forward = ctx.graph.edge(edge).from == node;
+                let mut d = spacing;
+                while d < len && d <= 2.0 * sigma_m {
+                    let f = d / len;
+                    self.hyps.push(Hyp { edge, t: if forward { f } else { 1.0 - f }, logw: -d * d * inv, in_cab: false });
+                    d += spacing;
+                }
             }
         }
         self.normalize(ctx);
         true
     }
 
+    /// Replaces the beam with a single exact point-mass hypothesis at `node`.
+    pub fn reset_exact_at_node(&mut self, ctx: Ctx, node: NodeIdx) -> bool {
+        self.reset_spread(ctx, node, 0.0)
+    }
+
     /// Replaces the beam with a fix `t` of the way along `edge`, known to
     /// `sigma_m`: the point plus states either side of it along the edge.
+    /// When `sigma_m <= 0.0`, places a single exact point-mass hypothesis.
     pub fn reset_on_edge(&mut self, ctx: Ctx, edge: EdgeIdx, t: f32, sigma_m: f32) {
         self.hyps.clear();
         self.hyps.push(Hyp { edge, t: t.clamp(0.0, 1.0), logw: 0.0, in_cab: false });
-        let len = ctx.topo.hlen[edge as usize].max(1e-3);
-        let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
-        let spacing = self.config.merge_m * 1.5;
-        let mut d = spacing;
-        while d <= 2.0 * sigma_m {
-            for side in [t - d / len, t + d / len] {
-                if (0.0..=1.0).contains(&side) {
-                    self.hyps.push(Hyp { edge, t: side, logw: -d * d * inv, in_cab: false });
+        if sigma_m > 0.0 {
+            let len = ctx.topo.hlen[edge as usize].max(1e-3);
+            let inv = 0.5 / (sigma_m * sigma_m).max(1e-3);
+            let spacing = self.config.merge_m * 1.5;
+            let mut d = spacing;
+            while d <= 2.0 * sigma_m {
+                for side in [t - d / len, t + d / len] {
+                    if (0.0..=1.0).contains(&side) {
+                        self.hyps.push(Hyp { edge, t: side, logw: -d * d * inv, in_cab: false });
+                    }
                 }
+                d += spacing;
             }
-            d += spacing;
         }
         self.normalize(ctx);
+    }
+
+    /// Replaces the beam with a single exact point-mass hypothesis at `(edge, t)`.
+    pub fn reset_exact_on_edge(&mut self, ctx: Ctx, edge: EdgeIdx, t: f32) {
+        self.reset_on_edge(ctx, edge, t, 0.0);
     }
 
     /// Adds states at the projection of `xy` onto the walkable edges around
@@ -997,29 +1013,49 @@ impl Hmm {
         self.normalize(ctx)
     }
 
+    /// Releases `in_cab` hypotheses paused at an intermediate elevator landing
+    /// onto the landing's flat edge (used when a zero-step / wheelchair rider
+    /// stays plateaued longer than any door dwell).
+    #[inline(never)]
+    pub fn release_cab_at_intermediate(&mut self, ctx: Ctx) -> bool {
+        let mut released = false;
+        for h in &mut self.hyps {
+            if h.in_cab && ctx.is_intermediate_elevator_stop(h.edge, h.t) {
+                h.t = if h.t < 0.5 { 0.0 } else { 1.0 };
+                h.in_cab = false;
+                released = true;
+            }
+        }
+        if released {
+            self.normalize(ctx);
+        }
+        released
+    }
+
     /// Applies `-penalty` to every hypothesis whose fare zone fails to match
     /// `(paid, exact_zone)`, normalises when any state survives in the confirmed
-    /// zone, and returns how many states matched.
+    /// zone, and returns how many states matched (leaving the beam untouched if 0).
     #[inline(never)]
     pub fn penalize_zone(&mut self, ctx: Ctx, paid: bool, exact_zone: Option<ZoneIdx>, penalty: f32) -> usize {
-        let mut kept = 0usize;
-        for h in &mut self.hyps {
+        let matches = |h: &Hyp| {
             let e = ctx.graph.edge(h.edge);
             let z = if e.fare_gate { ctx.graph.node_zone(ctx.near_node(h.edge, h.t)) } else { e.zone };
-            let ok = match exact_zone {
+            match exact_zone {
                 Some(target) => z == target,
                 None if paid => z != UNPAID_ZONE,
                 None => z == UNPAID_ZONE,
-            };
-            if ok {
-                kept += 1;
-            } else {
+            }
+        };
+        let kept = self.hyps.iter().filter(|h| matches(h)).count();
+        if kept == 0 {
+            return 0;
+        }
+        for h in &mut self.hyps {
+            if !matches(h) {
                 h.logw -= penalty;
             }
         }
-        if kept > 0 {
-            self.normalize(ctx);
-        }
+        self.normalize(ctx);
         kept
     }
 
