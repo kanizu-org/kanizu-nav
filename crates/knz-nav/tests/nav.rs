@@ -818,3 +818,131 @@ fn trip_on_estimate_stays_under_150_us_p99_on_large_synthetic_station() {
     let limit_us = if cfg!(debug_assertions) { 1_500.0 } else { 150.0 };
     assert!(p99 <= limit_us, "Trip::on_estimate p99 {p99:.1} us exceeds {limit_us:.0} us (hops={})", route.hops.len());
 }
+
+#[test]
+fn arrival_guard_blocks_adjacent_corridor_behind_wall_2m_from_destination() {
+    // U-shaped concourse around a wall: start at (0, 0) -> (25, 0) -> (25, 2) -> dest at (0, 2).
+    // Node 1 is only 2 m horizontally from destination node 4 across the wall.
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 25.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 25.0, 2.0, LEVEL_1F, "walk");
+    g.node(4, 0.0, 2.0, LEVEL_1F, "walk");
+    let e_start = g.edge(1, 2, json!({})) as u32;
+    g.edge(2, 3, json!({}));
+    let e_dest = g.edge(3, 4, json!({})) as u32;
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let f1 = pkg.levels().index_of(LEVEL_1F.0).unwrap();
+    let guided = guide(&pkg, 1, 4, Profile::Fastest);
+    let mut trip = Trip::start(&pkg, guided, TripOptions::default(), 0);
+
+    // 2 m south of destination on the start corridor edge: must NOT declare Arrived.
+    let behind_wall = make_fix(1, 1_000, [0.5, 0.0, 0.0], f1, 3.0, 1, Some(e_start));
+    let st = trip.on_estimate(&pkg, &behind_wall);
+    assert!(!matches!(st.phase, TripPhase::Arrived), "2 m behind wall on start edge must not arrive: {:?}", st.phase);
+
+    // Even if noisy XY drifts closer to the destination edge while still snapped to the non-final edge,
+    // the destination-edge guard blocks premature arrival.
+    let noisy_behind_wall = make_fix(2, 2_000, [0.5, 1.3, 0.0], f1, 3.0, 1, Some(e_start));
+    let st = trip.on_estimate(&pkg, &noisy_behind_wall);
+    assert!(!matches!(st.phase, TripPhase::Arrived), "noisy XY on non-final edge must not arrive: {:?}", st.phase);
+
+    // Reaching the actual destination on the destination edge arrives cleanly.
+    let on_dest = make_fix(3, 15_000, [1.0, 2.0, 0.0], f1, 2.0, 4, Some(e_dest));
+    let st = trip.on_estimate(&pkg, &on_dest);
+    assert!(matches!(st.phase, TripPhase::Arrived), "must arrive on destination edge: {:?}", st.phase);
+}
+
+#[test]
+fn arrival_guard_blocks_wrong_floor_and_wrong_fare_zone_across_ticket_gate() {
+    use knz_core::nav::estimate_flag;
+
+    // Unpaid concourse (1 -> 2), ticket gate (2 -> 3), paid corridor (3 -> 4), plus 2F node directly above dest.
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 20.0, 0.0, LEVEL_1F, "walk");
+    g.node(3, 21.5, 0.0, LEVEL_1F, "walk");
+    g.node(4, 23.0, 0.0, LEVEL_1F, "walk");
+    g.node(5, 23.0, 0.0, LEVEL_2F, "walk");
+    let e_unpaid = g.edge(1, 2, json!({ "fare_zone_id": "" })) as u32;
+    let e_gate = g.edge(2, 3, json!({ "fare_gate": true, "asset_id": "gate-1" })) as u32;
+    let e_paid = g.edge(3, 4, json!({ "fare_zone_id": "paid" })) as u32;
+    g.edge(4, 5, json!({ "connector": "stairs", "asset_id": "st-1" }));
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let f1 = pkg.levels().index_of(LEVEL_1F.0).unwrap();
+    let f2 = pkg.levels().index_of(LEVEL_2F.0).unwrap();
+    let guided = guide(&pkg, 1, 4, Profile::Fastest);
+    let mut trip = Trip::start(&pkg, guided, TripOptions::default(), 0);
+
+    // 1. Wrong floor directly above destination (unlocked floor so hysteresis does not mask arrival check).
+    let mut wrong_floor = make_fix(1, 1_000, [23.0, 0.0, 5.0], f2, 2.0, 5, None);
+    wrong_floor.floor_locked = false;
+    let st = trip.on_estimate(&pkg, &wrong_floor);
+    assert!(!matches!(st.phase, TripPhase::Arrived), "wrong floor must never trigger arrival: {:?}", st.phase);
+
+    // 2. Wrong fare zone: 3 m away on the unpaid side before the ticket gate.
+    let unpaid_side = make_fix(2, 2_000, [20.0, 0.0, 0.0], f1, 4.0, 2, Some(e_unpaid));
+    let st = trip.on_estimate(&pkg, &unpaid_side);
+    assert!(!matches!(st.phase, TripPhase::Arrived), "unpaid side before ticket gate must not arrive: {:?}", st.phase);
+
+    // 3. Standing inside the gate on the unpaid node must not arrive.
+    let mid_gate = make_fix(3, 3_000, [21.0, 0.0, 0.0], f1, 3.0, 2, Some(e_gate));
+    let st = trip.on_estimate(&pkg, &mid_gate);
+    assert!(!matches!(st.phase, TripPhase::Arrived), "unpaid node on fare gate must not arrive: {:?}", st.phase);
+
+    // 4. Ambiguous fare zone flag on destination edge must not auto-arrive.
+    let mut ambiguous = make_fix(4, 4_000, [22.8, 0.0, 0.0], f1, 2.0, 4, Some(e_paid));
+    ambiguous.flags |= estimate_flag::ZONE_AMBIGUOUS;
+    let st = trip.on_estimate(&pkg, &ambiguous);
+    assert!(!matches!(st.phase, TripPhase::Arrived), "ZONE_AMBIGUOUS must not auto-arrive: {:?}", st.phase);
+
+    // 5. Cleared zone on destination paid edge arrives cleanly.
+    let paid_dest = make_fix(5, 5_000, [22.8, 0.0, 0.0], f1, 2.0, 4, Some(e_paid));
+    let st = trip.on_estimate(&pkg, &paid_dest);
+    assert!(matches!(st.phase, TripPhase::Arrived), "paid destination edge must arrive: {:?}", st.phase);
+}
+
+#[test]
+fn final_approach_enters_arriving_then_transitions_to_arrived_on_destination_edge() {
+    use knz_nav::camera_intent;
+
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, 50.0, 0.0, LEVEL_1F, "walk");
+    let e_dest = g.edge(1, 2, json!({})) as u32;
+
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!({ "pois": [] });
+    fixture.manifest.as_object_mut().unwrap().remove("portals");
+    let pkg = open(&fixture);
+    let f1 = pkg.levels().index_of(LEVEL_1F.0).unwrap();
+    let guided = guide(&pkg, 1, 2, Profile::Fastest);
+    let mut trip = Trip::start(&pkg, guided, TripOptions::default(), 0);
+
+    // Far from destination (45 m left): still Guiding.
+    let st = trip.on_estimate(&pkg, &make_fix(1, 1_000, [5.0, 0.0, 0.0], f1, 2.0, 1, Some(e_dest)));
+    assert!(matches!(st.phase, TripPhase::Guiding { .. }), "expected Guiding at 45 m: {:?}", st.phase);
+
+    // Inside final stretch (15 m left on destination floor): cleanly enters Arriving (Final Approach).
+    let st = trip.on_estimate(&pkg, &make_fix(2, 10_000, [35.0, 0.0, 0.0], f1, 2.0, 2, Some(e_dest)));
+    assert!(matches!(st.phase, TripPhase::Arriving), "expected Arriving at 15 m: {:?}", st.phase);
+    assert_eq!(st.arrival.as_ref().map(|a| a.arrived), Some(false));
+    assert_eq!(trip.nav_view().camera_intent, camera_intent::FINAL_APPROACH);
+
+    // Reach destination on destination edge: transitions to Arrived with a single Arrived cue.
+    let st = trip.on_estimate(&pkg, &make_fix(3, 20_000, [48.5, 0.0, 0.0], f1, 2.0, 2, Some(e_dest)));
+    assert!(matches!(st.phase, TripPhase::Arrived), "expected Arrived at destination: {:?}", st.phase);
+    assert_eq!(st.arrival.as_ref().map(|a| a.arrived), Some(true));
+    assert!(st.cues.iter().any(|c| c.kind == CueKind::Arrived));
+}

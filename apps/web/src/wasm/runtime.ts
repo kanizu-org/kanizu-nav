@@ -1013,6 +1013,7 @@ class KnzWebRuntime {
     azimuth_rad?: number;
     tilt_rad?: number;
     follow?: boolean;
+    duration_ms?: number;
   }): void {
     this.mapCall('map.fly_to', opts);
   }

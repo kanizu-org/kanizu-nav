@@ -58,6 +58,7 @@ import dev.kanizu.nav.map.MarkerLayer
 import dev.kanizu.nav.map.MapSurfaceView
 import dev.kanizu.nav.map.obstaclesJson
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteEndpointSlot
 import dev.kanizu.nav.state.UiState
 import dev.kanizu.nav.state.WalkPacer
@@ -384,43 +385,67 @@ fun StaNaviApp(vm: StationViewModel) {
                             onStart = { controller?.startNav() },
                             onPickWhereIAm = { controller?.openFixSheet() },
                         )
-                        is Phase.Navigating -> NavHud(
-                            phase = phase,
-                            nowMs = System.currentTimeMillis(),
-                            lang = lang,
-                            onOverview = { following -> controller?.setFollowing(following) },
-                            onEnd = { controller?.endNav() },
-                            floorNames = floorName,
-                            onToggleOptions = {
-                                val opening = !phase.optionsOpen
-                                controller?.toggleNavOptions()
-                                if (opening && !sheet.expanded) sheet.expand()
-                            },
-                            onSelectProfile = { controller?.setNavOptions(profile = it) },
-                            onPreferIndoor = { controller?.setNavOptions(preferIndoor = it) },
-                            onTogglePlaying = { controller?.setPlaying(!phase.walk.playing) },
-                            onStepPrev = { controller?.navStepPrev() },
-                            onStepNext = { controller?.navStepNext() },
-                            onConfirmFloor = { controller?.confirmFloor(it) },
-                            onConfirmArrivedFloor = { controller?.confirmArrivedFloor(it) },
-                            suggestedLevelId = state.here?.suggestedLevelId,
-                            positionStatus = state.positionStatus,
-                            zoneAmbiguous = state.here?.zoneAmbiguous == true,
-                            onZonePrompt = { controller?.openZoneDialog() },
-                            onAcceptReroute = { controller?.acceptReroute() },
-                            onDismissReroute = { controller?.dismissReroute() },
-                            onConfirmArrival = { controller?.confirmArrival() },
-                            onFixPosition = { controller?.openFixSheet() },
-                            onBlockConnector = { controller?.blockCurrentConnector() },
-                            onPeekFloor = { idx, levelId -> controller?.peekRouteFloor(idx, levelId) },
-                            voicePref = state.voicePref,
-                            hapticsEnabled = state.hapticsEnabled,
-                            prepareHaptics = state.prepareHaptics,
-                            isHeadphones = vm.isHeadphonesConnected(),
-                            onVoicePref = { controller?.setVoicePref(it) },
-                            onHapticsEnabled = { controller?.setHapticsEnabled(it) },
-                            onPrepareHaptics = { controller?.setPrepareHaptics(it) },
-                        )
+                        is Phase.Navigating -> {
+                            val destPoi = (phase.destination as? RouteEndpoint.Place)?.poi
+                            val destPoint = (phase.destination as? RouteEndpoint.Picked)?.point
+                            val destSavedSpot = when {
+                                destPoi != null -> state.mySpots.firstOrNull { it.poi?.poiId == destPoi.poiId }?.spot
+                                destPoint != null -> state.mySpots.firstOrNull {
+                                    (destPoint.savedSpotId != null && it.spot.id == destPoint.savedSpotId) ||
+                                        (it.spot.poiId == null && it.resolvedLevelId == destPoint.levelId && kotlin.math.hypot(it.eastM - destPoint.x, it.northM - destPoint.y) < 0.5)
+                                }?.spot
+                                else -> null
+                            }
+                            val destContent = destPoi?.let { state.placeContent[it.poiId] }
+                            val destHero = destPoi?.let { rememberHeroPhoto(vm.heroPhotos, state.placeContent, it.poiId, readHero) }
+                            val onToggleSaveDest: (() -> Unit)? = when {
+                                destPoi != null -> ({ controller?.toggleSavePoi(destPoi) })
+                                destPoint != null -> ({ controller?.toggleSavePoint(destPoint) })
+                                else -> null
+                            }
+                            NavHud(
+                                phase = phase,
+                                nowMs = System.currentTimeMillis(),
+                                lang = lang,
+                                onOverview = { following -> controller?.setFollowing(following) },
+                                onEnd = { controller?.endNav() },
+                                floorNames = floorName,
+                                onToggleOptions = {
+                                    val opening = !phase.optionsOpen
+                                    controller?.toggleNavOptions()
+                                    if (opening && !sheet.expanded) sheet.expand()
+                                },
+                                onSelectProfile = { controller?.setNavOptions(profile = it) },
+                                onPreferIndoor = { controller?.setNavOptions(preferIndoor = it) },
+                                onTogglePlaying = { controller?.setPlaying(!phase.walk.playing) },
+                                onStepPrev = { controller?.navStepPrev() },
+                                onStepNext = { controller?.navStepNext() },
+                                onConfirmFloor = { controller?.confirmFloor(it) },
+                                onConfirmArrivedFloor = { controller?.confirmArrivedFloor(it) },
+                                suggestedLevelId = state.here?.suggestedLevelId,
+                                positionStatus = state.positionStatus,
+                                zoneAmbiguous = state.here?.zoneAmbiguous == true,
+                                onZonePrompt = { controller?.openZoneDialog() },
+                                onAcceptReroute = { controller?.acceptReroute() },
+                                onDismissReroute = { controller?.dismissReroute() },
+                                onConfirmArrival = { controller?.confirmArrival() },
+                                onFixPosition = { controller?.openFixSheet() },
+                                onBlockConnector = { controller?.blockCurrentConnector() },
+                                onPeekFloor = { idx, levelId -> controller?.peekRouteFloor(idx, levelId) },
+                                voicePref = state.voicePref,
+                                hapticsEnabled = state.hapticsEnabled,
+                                prepareHaptics = state.prepareHaptics,
+                                isHeadphones = vm.isHeadphonesConnected(),
+                                onVoicePref = { controller?.setVoicePref(it) },
+                                onHapticsEnabled = { controller?.setHapticsEnabled(it) },
+                                onPrepareHaptics = { controller?.setPrepareHaptics(it) },
+                                savedSpot = destSavedSpot,
+                                destinationContent = destContent,
+                                destinationHero = destHero,
+                                onToggleSaveDestination = onToggleSaveDest,
+                                onViewDetails = destPoi?.let { ({ controller?.openArrivedDetails() }) },
+                            )
+                        }
                         is Phase.PickOnMap -> Unit
                     }
                 }

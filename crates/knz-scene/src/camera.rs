@@ -126,20 +126,21 @@ struct Tween {
     /// The goal this move was started for; a different goal starts a new one.
     aim: Rig,
     elapsed: f32,
+    duration: f32,
 }
 
 impl Tween {
     fn at_rest(rig: Rig) -> Self {
-        Self { from: rig, to: rig, aim: rig, elapsed: FLY_DURATION_S }
+        Self { from: rig, to: rig, aim: rig, elapsed: FLY_DURATION_S, duration: FLY_DURATION_S }
     }
 
     /// How fast the move is carrying one rig value, per second.
     fn velocity(&self, field: usize) -> f32 {
-        let u = self.elapsed / FLY_DURATION_S;
+        let u = self.elapsed / self.duration;
         if u >= 1.0 {
             return 0.0;
         }
-        (self.to.values()[field] - self.from.values()[field]) * 4.0 * (1.0 - u.max(0.0)).powi(3) / FLY_DURATION_S
+        (self.to.values()[field] - self.from.values()[field]) * 4.0 * (1.0 - u.max(0.0)).powi(3) / self.duration
     }
 }
 
@@ -429,6 +430,8 @@ pub struct Camera {
     /// the sightline ahead (up the screen) open. Set by the nav camera
     /// director ([`crate::nav_camera`]); `0` elsewhere.
     lead: f32,
+    /// Duration for the next programmatic tween, seconds (resets to [`FLY_DURATION_S`] once consumed).
+    next_duration: f32,
 }
 
 impl Camera {
@@ -453,6 +456,7 @@ impl Camera {
             scene_center: Vec3::ZERO,
             scene_half: vec3(140.0, 20.0, 140.0),
             lead: 0.0,
+            next_duration: FLY_DURATION_S,
         }
     }
 
@@ -634,6 +638,13 @@ impl Camera {
         let m = ((x1 - x0).max(n1 - n0) * 0.1).max(20.0);
         self.goal.x = self.goal.x.clamp(x0 - m, x1 + m);
         self.goal.n = self.goal.n.clamp(n0 - m, n1 + m);
+    }
+
+    /// Overrides the ease duration of the next programmatic move, seconds.
+    pub fn set_next_fly_duration_s(&mut self, duration_s: f32) {
+        if duration_s.is_finite() {
+            self.next_duration = duration_s.clamp(0.05, 5.0);
+        }
     }
 
     /// Animates towards any subset of the rig. A non-finite value is ignored.
@@ -1016,6 +1027,7 @@ impl Camera {
         self.spring = self.goal;
         self.vel = Rig::ZERO;
         self.catch_up = false;
+        self.next_duration = FLY_DURATION_S;
         self.tween = Tween::at_rest(self.goal);
     }
 
@@ -1066,7 +1078,8 @@ impl Camera {
         }
         let mut to = self.goal;
         to.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
-        self.tween = Tween { from: self.cur, to, aim: self.goal, elapsed: 0.0 };
+        self.next_duration = FLY_DURATION_S;
+        self.tween = Tween { from: self.cur, to, aim: self.goal, elapsed: 0.0, duration: FLY_DURATION_S };
         self.catch_up = true;
     }
 
@@ -1096,15 +1109,18 @@ impl Camera {
             // A new goal: ease from wherever the view is now, the short way round.
             let mut to = self.goal;
             to.azimuth = self.cur.azimuth + wrap_angle(self.goal.azimuth - self.cur.azimuth);
-            self.tween = Tween { from: self.cur, to, aim: self.goal, elapsed: 0.0 };
+            let duration = self.next_duration;
+            self.next_duration = FLY_DURATION_S;
+            self.tween = Tween { from: self.cur, to, aim: self.goal, elapsed: 0.0, duration };
         }
         let mut moving = false;
         // Where the move under way is: `e` of the way, and whether this step ends it.
         let (mut e, mut done) = (1.0, true);
-        if self.tween.elapsed < FLY_DURATION_S {
+        let dur = self.tween.duration;
+        if self.tween.elapsed < dur {
             self.tween.elapsed += dt;
-            done = self.tween.elapsed >= FLY_DURATION_S;
-            e = ease_out_quart(self.tween.elapsed / FLY_DURATION_S);
+            done = self.tween.elapsed >= dur;
+            e = ease_out_quart(self.tween.elapsed / dur);
             let (from, to) = (self.tween.from.values(), self.tween.to.values());
             for (i, value) in self.cur.fields().into_iter().enumerate().filter(|(i, _)| !chase[*i]) {
                 // The goal itself, not `from + (to - from) * 1`: rounding must not leave the view a hair short.
@@ -2606,5 +2622,36 @@ mod tests {
         assert_eq!(camera.mode(), ViewMode::Plan2d);
         assert_eq!(camera.goal().tilt, 0.0);
         assert_eq!(camera.goal().lens, 0.0);
+    }
+
+    #[test]
+    fn custom_fly_duration_eases_over_800ms_and_resets_after_one_move() {
+        let mut camera = Camera::new(1280, 800);
+        camera.fly_to(Some(0.0), Some(0.0), None, Some(40.0), Some(0.75), Some(0.9));
+        camera.snap();
+
+        // 800 ms arrival exit: ease span to 64 m while preserving tilt, mode, and azimuth.
+        camera.set_next_fly_duration_s(0.8);
+        camera.fly_to(Some(5.0), Some(3.0), None, Some(64.0), None, None);
+        for _ in 0..42 {
+            // 0.70 s: still moving (longer than default 0.65 s FLY_DURATION_S).
+            assert!(camera.tick(1.0 / 60.0));
+        }
+        assert!(camera.rig().span < 64.0, "must still be easing at 0.70 s: {}", camera.rig().span);
+        assert_eq!(camera.mode(), ViewMode::Oblique3d);
+        assert!((camera.rig().azimuth - 0.75).abs() < 1e-6);
+        assert!((camera.rig().tilt - 0.9).abs() < 1e-6);
+
+        for _ in 0..10 {
+            camera.tick(1.0 / 60.0);
+        }
+        assert!((camera.rig().span - 64.0).abs() < 1e-3);
+
+        // Next fly_to reverts to default FLY_DURATION_S (0.65 s).
+        camera.fly_to(Some(20.0), Some(0.0), None, None, None, None);
+        for _ in 0..40 {
+            camera.tick(1.0 / 60.0);
+        }
+        assert!((camera.rig().x - 20.0).abs() < 1e-3, "default 650 ms move should finish by 0.67 s");
     }
 }
