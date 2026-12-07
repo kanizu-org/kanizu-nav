@@ -1,5 +1,6 @@
 package dev.kanizu.nav.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -40,6 +41,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
@@ -64,12 +67,14 @@ import dev.kanizu.nav.core.StripSegment
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.i18n.categoryLabel
+import dev.kanizu.nav.state.ContentRecord
 import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.MAX_SPOT_NAME_LEN
 import dev.kanizu.nav.state.MySpot
 import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.state.PaidFilter
 import dev.kanizu.nav.state.Phase
+import dev.kanizu.nav.state.PlaceContent
 import dev.kanizu.nav.state.ResolvedMySpot
 import dev.kanizu.nav.state.ResultFilter
 import dev.kanizu.nav.state.RouteEndpointSlot
@@ -302,6 +307,8 @@ fun ResultsContent(
     onPick: (Poi) -> Unit,
     onRoute: (Poi) -> Unit,
     onClose: () -> Unit,
+    content: PlaceContent? = null,
+    heroFor: @Composable (Poi) -> ImageBitmap? = { null },
 ) {
     val filter = phase.filter
     val hero = Poi.heroOf(phase.results)
@@ -355,6 +362,14 @@ fun ResultsContent(
                     onClick = { onFilter(filter.copy(paid = if (filter.paid == PaidFilter.Paid) PaidFilter.All else PaidFilter.Paid)) },
                 )
             }
+            // Service chips light up only for badges the station's sidecar actually carries.
+            for (badge in content?.badges.orEmpty()) {
+                FilterChipPill(
+                    title = badge.label.get(lang),
+                    active = filter.badge == badge,
+                    onClick = { onFilter(filter.copy(badge = if (filter.badge == badge) null else badge)) },
+                )
+            }
         }
         if (phase.results.isEmpty()) {
             Column(
@@ -385,7 +400,7 @@ fun ResultsContent(
                 }
             }
         } else {
-            hero?.let { HeroCard(it, floorName(it.levelId), hasZones, lang, onPick = { onPick(it) }, onRoute = { onRoute(it) }) }
+            hero?.let { HeroCard(it, floorName(it.levelId), hasZones, lang, onPick = { onPick(it) }, onRoute = { onRoute(it) }, record = content?.get(it.poiId), photo = heroFor(it)) }
             // The hero is not listed again below its card.
             val rows = if (hero == null) phase.results else phase.results.drop(1)
             Column(Modifier.fillMaxWidth()) {
@@ -401,7 +416,12 @@ fun ResultsContent(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
                         ) {
-                            StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 28.dp)
+                            val photo = heroFor(poi)
+                            if (photo != null) {
+                                Thumbnail(photo)
+                            } else {
+                                StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 28.dp)
+                            }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
                                     poi.name.get(lang),
@@ -418,6 +438,7 @@ fun ResultsContent(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                ContentLine(content?.get(poi.poiId), lang)
                             }
                             poi.walkMinutes?.let { minutes ->
                                 Text(
@@ -441,7 +462,16 @@ fun ResultsContent(
 
 /** Full-width card for the nearest same-zone result: minutes, floor, and a Route button. */
 @Composable
-private fun HeroCard(poi: Poi, floor: String, hasZones: Boolean, lang: Lang, onPick: () -> Unit, onRoute: () -> Unit) {
+private fun HeroCard(
+    poi: Poi,
+    floor: String,
+    hasZones: Boolean,
+    lang: Lang,
+    onPick: () -> Unit,
+    onRoute: () -> Unit,
+    record: ContentRecord? = null,
+    photo: ImageBitmap? = null,
+) {
     Row(
         Modifier
             .padding(horizontal = SnSpace.s4)
@@ -457,9 +487,14 @@ private fun HeroCard(poi: Poi, floor: String, hasZones: Boolean, lang: Lang, onP
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(SnSpace.s3),
         ) {
-            StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 34.dp)
+            if (photo != null) {
+                Thumbnail(photo, size = 48.dp)
+            } else {
+                StaNaviIcon(iconId = poi.stanaviIcon, category = poi.category, size = 34.dp)
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(poi.name.get(lang), style = SnText.headline.inLang(lang), color = SnColor.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                ContentLine(record, lang)
                 Text(
                     listOfNotNull(poi.walkMinutes?.let { Str.walkMinutes(it).get(lang) }, floor, Str.sameSideOfGates.get(lang).takeIf { hasZones }).joinToString(" · "),
                     style = SnText.caption,
@@ -471,6 +506,17 @@ private fun HeroCard(poi: Poi, floor: String, hasZones: Boolean, lang: Lang, onP
         }
         SnButton(Str.route.get(lang), ButtonKind.Primary, small = true, onClick = onRoute)
     }
+}
+
+/** A sidecar hero photo as a result card's square thumbnail, in place of the category icon. */
+@Composable
+private fun Thumbnail(photo: ImageBitmap, size: Dp = 40.dp) {
+    Image(
+        bitmap = photo,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.size(size).clip(RoundedCornerShape(SnRadius.xs)).testTag("content.thumbnail"),
+    )
 }
 
 /** Trailing pill on a result row: straight to the route preview, skipping the detail sheet. */
@@ -515,6 +561,8 @@ fun DetailContent(
     savedSpot: MySpot? = null,
     onToggleSave: () -> Unit = {},
     onRenameSpot: (String, String) -> Unit = { _, _ -> },
+    content: ContentRecord? = null,
+    hero: ImageBitmap? = null,
 ) {
     var renaming by remember(poi.poiId, savedSpot?.id) { mutableStateOf(false) }
     val isSaved = savedSpot != null
@@ -565,6 +613,7 @@ fun DetailContent(
                 )
             }
         }
+        content?.let { PlaceContentSections(it, hero, displayTitle.get(lang), lang) }
     }
     if (renaming && savedSpot != null) {
         RenameSpotDialog(
