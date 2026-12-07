@@ -1,5 +1,5 @@
-import CoreMotion
 import CoreLocation
+import CoreMotion
 import Foundation
 
 protocol SensorCollectorDelegate: AnyObject {
@@ -13,6 +13,11 @@ protocol SensorCollecting: AnyObject {
     func stop()
 }
 
+/// Collects live PDR steps, magnetometer-free gyro yaw, 3D gravity pose shifts,
+/// compass heading, barometer pressure, and outdoor GNSS fixes, flushing batched
+/// payloads at 4 Hz for `position.sensors`.
+///
+/// All mutable collector state is confined to the main queue.
 final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDelegate {
     weak var delegate: SensorCollectorDelegate?
     private(set) var isActive = false
@@ -26,8 +31,10 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     private var pendingSteps: [[String: Any]] = []
     private var pendingBaro: [[String: Any]] = []
     private var pendingRadio: [[String: Any]] = []
-    private var lastYawDeg: Double?
-    private var lastGravityZ: Double?
+    private var lastStepCount = 0
+    private var lastDistanceM: Double?
+    private var lastGravity: (x: Double, y: Double, z: Double)?
+    private var latestHeading: CLHeading?
     private let flushIntervalS: TimeInterval = 0.25
 
     override init() {
@@ -39,16 +46,18 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     func start() {
         guard !isActive else { return }
         isActive = true
-        lastYawDeg = nil
-        lastGravityZ = nil
+        lastStepCount = 0
+        lastDistanceM = nil
+        lastGravity = nil
+        latestHeading = nil
 
-        if CMMotionManager.isDeviceMotionAvailable {
+        if motionManager.isDeviceMotionAvailable {
             motionManager.deviceMotionUpdateInterval = 1.0 / 50.0
         }
         startPedometer()
         startDeviceMotion()
         startAltimeter()
-        startLocationIfAuthorized()
+        startLocationAndHeading()
 
         flushTimer = Timer.scheduledTimer(withTimeInterval: flushIntervalS, repeats: true) { [weak self] _ in
             self?.flush()
@@ -64,9 +73,84 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         motionManager.stopDeviceMotionUpdates()
         altimeter?.stopRelativeAltitudeUpdates()
         locationManager.stopUpdatingLocation()
+        locationManager.stopUpdatingHeading()
         pendingSteps.removeAll()
         pendingBaro.removeAll()
         pendingRadio.removeAll()
+        lastStepCount = 0
+        lastDistanceM = nil
+        lastGravity = nil
+        latestHeading = nil
+    }
+
+    // MARK: - Pure sensor physics helpers (unit-tested)
+
+    /// Converts CoreMotion `CMAttitude.yaw` (CCW radians around +Z) to clockwise degrees in `[0, 360)`.
+    static func clockwiseYawDeg(fromAttitudeYawRad yawRad: Double) -> Double {
+        guard yawRad.isFinite else { return 0.0 }
+        let deg = (-yawRad * 180.0 / .pi).truncatingRemainder(dividingBy: 360.0)
+        return deg < 0 ? deg + 360.0 : deg
+    }
+
+    /// True when the 3D angular shift between two gravity vectors exceeds 40° (0.7 rad).
+    static func didPoseChange(
+        prev: (x: Double, y: Double, z: Double),
+        curr: (x: Double, y: Double, z: Double),
+        thresholdRad: Double = 0.7
+    ) -> Bool {
+        let magPrev = sqrt(prev.x * prev.x + prev.y * prev.y + prev.z * prev.z)
+        let magCurr = sqrt(curr.x * curr.x + curr.y * curr.y + curr.z * curr.z)
+        guard magPrev > 1e-6, magCurr > 1e-6 else { return false }
+        let dot = (prev.x * curr.x + prev.y * curr.y + prev.z * curr.z) / (magPrev * magCurr)
+        let clamped = min(max(dot, -1.0), 1.0)
+        return acos(clamped) > thresholdRad
+    }
+
+    /// Converts a boot-uptime timestamp (`CMAltitudeData.timestamp`) into Unix epoch milliseconds.
+    static func bootTimeToEpochMs(
+        _ bootTimeS: TimeInterval,
+        nowEpochS: TimeInterval = Date().timeIntervalSince1970,
+        systemUptimeS: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Int64 {
+        Int64((nowEpochS - systemUptimeS + bootTimeS) * 1000.0)
+    }
+
+    /// Computes step count delta and clamped per-step stride length from cumulative `CMPedometerData`.
+    static func pedometerStepDelta(
+        cumulativeSteps: Int,
+        lastCumulativeSteps: Int,
+        cumulativeDistanceM: Double?,
+        lastCumulativeDistanceM: Double?
+    ) -> (deltaSteps: Int, stepLengthM: Double) {
+        let deltaSteps = max(0, cumulativeSteps - lastCumulativeSteps)
+        guard deltaSteps > 0 else { return (0, 0.7) }
+        if let dist = cumulativeDistanceM, let prevDist = lastCumulativeDistanceM {
+            let deltaDist = dist - prevDist
+            if deltaDist > 0 {
+                let raw = deltaDist / Double(deltaSteps)
+                return (deltaSteps, min(max(raw, 0.35), 1.2))
+            }
+        }
+        return (deltaSteps, 0.7)
+    }
+
+    /// Resolves compass heading from `CLHeading` values; falls back to 180° uncertainty when unavailable.
+    static func compassHeading(
+        trueHeading: Double,
+        magneticHeading: Double,
+        headingAccuracy: Double
+    ) -> (headingDeg: Double, accuracyDeg: Double, isTrue: Bool) {
+        guard headingAccuracy >= 0 else {
+            return (0.0, 180.0, false)
+        }
+        let acc = min(max(headingAccuracy, 5.0), 180.0)
+        if trueHeading >= 0 {
+            return (trueHeading, acc, true)
+        }
+        if magneticHeading >= 0 {
+            return (magneticHeading, acc, false)
+        }
+        return (0.0, 180.0, false)
     }
 
     // MARK: - Pedometer
@@ -74,39 +158,62 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     private func startPedometer() {
         guard CMPedometer.isStepCountingAvailable() else { return }
         pedometer.startUpdates(from: Date()) { [weak self] data, _ in
-            guard let self, self.isActive, let data else { return }
-            let ts = Int64(data.endDate.timeIntervalSince1970 * 1000)
-            let heading = self.motionManager.deviceMotion?.heading ?? 0
-            let headingAccuracy = self.motionManager.deviceMotion.map { max($0.magneticField.accuracy == .high ? 10.0 : 25.0, 10.0) } ?? 180.0
-
-            var step: [String: Any] = [
-                "timestamp_ms": ts,
-                "step_length_m": 0.7,
-                "heading_deg": heading,
-                "heading_accuracy_deg": headingAccuracy,
-            ]
-
-            if let dm = self.motionManager.deviceMotion {
-                let yaw = dm.attitude.yaw * 180.0 / .pi
-                if let prev = self.lastYawDeg {
-                    step["yaw_rel_deg"] = yaw - prev
-                }
-                self.lastYawDeg = yaw
-
-                let gz = dm.gravity.z
-                if let prevGz = self.lastGravityZ {
-                    let angle = acos(min(max(gz * prevGz + dm.gravity.x * dm.gravity.x + dm.gravity.y * dm.gravity.y, -1), 1))
-                    step["pose_changed"] = angle > 0.7
-                }
-                self.lastGravityZ = gz
-
-                if dm.magneticField.accuracy != .uncalibrated {
-                    step["heading_true"] = true
-                }
-            }
+            guard let data else { return }
+            let endMs = Int64(data.endDate.timeIntervalSince1970 * 1000.0)
+            let cumulativeSteps = data.numberOfSteps.intValue
+            let cumulativeDistance = data.distance?.doubleValue
 
             DispatchQueue.main.async { [weak self] in
-                self?.pendingSteps.append(step)
+                guard let self, self.isActive else { return }
+                let (deltaSteps, stepLengthM) = Self.pedometerStepDelta(
+                    cumulativeSteps: cumulativeSteps,
+                    lastCumulativeSteps: self.lastStepCount,
+                    cumulativeDistanceM: cumulativeDistance,
+                    lastCumulativeDistanceM: self.lastDistanceM
+                )
+                self.lastStepCount = max(self.lastStepCount, cumulativeSteps)
+                if let dist = cumulativeDistance {
+                    self.lastDistanceM = dist
+                }
+                guard deltaSteps > 0 else { return }
+
+                let compass: (headingDeg: Double, accuracyDeg: Double, isTrue: Bool)
+                if let h = self.latestHeading {
+                    compass = Self.compassHeading(
+                        trueHeading: h.trueHeading,
+                        magneticHeading: h.magneticHeading,
+                        headingAccuracy: h.headingAccuracy
+                    )
+                } else {
+                    compass = (0.0, 180.0, false)
+                }
+
+                var yawRelDeg: Double?
+                var poseChanged = false
+                if let dm = self.motionManager.deviceMotion {
+                    yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
+                    let currGravity = (x: dm.gravity.x, y: dm.gravity.y, z: dm.gravity.z)
+                    if let prevGravity = self.lastGravity {
+                        poseChanged = Self.didPoseChange(prev: prevGravity, curr: currGravity)
+                    }
+                    self.lastGravity = currGravity
+                }
+
+                for i in 0..<deltaSteps {
+                    let stepTs = endMs - Int64(deltaSteps - 1 - i)
+                    var step: [String: Any] = [
+                        "timestamp_ms": stepTs,
+                        "step_length_m": stepLengthM,
+                        "heading_deg": compass.headingDeg,
+                        "heading_accuracy_deg": compass.accuracyDeg,
+                        "heading_true": compass.isTrue,
+                        "pose_changed": i == 0 && poseChanged,
+                    ]
+                    if let yawRelDeg {
+                        step["yaw_rel_deg"] = yawRelDeg
+                    }
+                    self.pendingSteps.append(step)
+                }
             }
         }
     }
@@ -115,6 +222,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
     private func startDeviceMotion() {
         guard motionManager.isDeviceMotionAvailable else { return }
+        // Magnetometer-free attitude reference frame for steel-immune gyro yaw.
         motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical)
     }
 
@@ -123,7 +231,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     private func startAltimeter() {
         altimeter?.startRelativeAltitudeUpdates(to: .main) { [weak self] data, _ in
             guard let self, self.isActive, let data else { return }
-            let ts = Int64(data.timestamp * 1000)
+            let ts = Self.bootTimeToEpochMs(data.timestamp)
             let entry: [String: Any] = [
                 "timestamp_ms": ts,
                 "pressure_hpa": data.pressure.doubleValue * 10.0,
@@ -132,12 +240,20 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         }
     }
 
-    // MARK: - Location
+    // MARK: - Location & Heading
 
-    private func startLocationIfAuthorized() {
+    private func startLocationAndHeading() {
+        if CLLocationManager.headingAvailable() {
+            locationManager.startUpdatingHeading()
+        }
         let status = locationManager.authorizationStatus
-        if status == .authorizedWhenInUse || status == .authorizedAlways {
+        switch status {
+        case .authorizedWhenInUse, .authorizedAlways:
             locationManager.startUpdatingLocation()
+        case .notDetermined:
+            locationManager.requestWhenInUseAuthorization()
+        default:
+            break
         }
     }
 
@@ -151,10 +267,16 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         }
     }
 
+    func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
+        guard isActive else { return }
+        latestHeading = newHeading
+    }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard isActive else { return }
         for location in locations {
             guard location.horizontalAccuracy > 0, location.horizontalAccuracy <= 30 else { continue }
-            let ts = Int64(location.timestamp.timeIntervalSince1970 * 1000)
+            let ts = Int64(location.timestamp.timeIntervalSince1970 * 1000.0)
             let entry: [String: Any] = [
                 "timestamp_ms": ts,
                 "lon": location.coordinate.longitude,

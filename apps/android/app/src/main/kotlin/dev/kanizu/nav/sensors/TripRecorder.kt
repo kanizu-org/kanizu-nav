@@ -3,7 +3,6 @@ package dev.kanizu.nav.sensors
 import android.content.Context
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.BufferedWriter
@@ -22,7 +21,9 @@ interface TripRecording {
     fun recordConfirmFloor(levelId: String, timestampMs: Long)
 }
 
-class TripRecorder(private val context: Context) : TripRecording {
+class TripRecorder(private val tripsDir: File) : TripRecording {
+    constructor(context: Context) : this(File(context.cacheDir, "trips"))
+
     override var isRecording: Boolean = false
         private set
 
@@ -31,7 +32,7 @@ class TripRecorder(private val context: Context) : TripRecording {
 
     override fun start(stationId: String, packageGeneration: Int) {
         if (isRecording) return
-        val dir = File(context.cacheDir, "trips").apply { mkdirs() }
+        val dir = tripsDir.apply { mkdirs() }
         val fmt = SimpleDateFormat("yyyy-MM-dd'T'HHmmss", Locale.US)
         val name = "${stationId}_${fmt.format(Date())}.knztrip"
         val file = File(dir, name)
@@ -62,7 +63,7 @@ class TripRecorder(private val context: Context) : TripRecording {
             put("kind", "sensors")
             payload["steps"]?.let { steps ->
                 if (steps is JsonArray) {
-                    put("steps", JsonArray(steps.map { redactStep(it as JsonObject) }))
+                    put("steps", JsonArray(steps.mapNotNull { (it as? JsonObject)?.let(::redactStep) }))
                 }
             }
             payload["baro"]?.let { put("baro", it) }

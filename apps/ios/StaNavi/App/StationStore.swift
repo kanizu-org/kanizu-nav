@@ -27,6 +27,8 @@ final class StationStore {
     private let loads = LatestLoad<Loaded>()
     private let guidanceHaptics = GuidanceHaptics()
     private let guidanceSpeaker = GuidanceSpeaker()
+    private let sensorCollector = LiveSensorCollector()
+    private let tripRecorder = TripRecorder()
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
 
     /// One package's native set, before and after it is installed.
@@ -129,6 +131,7 @@ final class StationStore {
     }
 
     private func install(_ next: Loaded) {
+        self.controller?.shutdownSensors()
         guidanceSpeaker.cancel()
         let old = loaded
         loaded = next
@@ -136,8 +139,9 @@ final class StationStore {
         mapHost.setMap(next.map)
         old?.session.close()
         old?.package.close()
+        let sessionQueue = SessionQueue(session: next.session)
         let controller = StationController(
-            session: next.session,
+            session: sessionQueue,
             requestRender: { [weak host = self.mapHost] in host?.requestRender() },
             onSpeak: { [weak speaker = self.guidanceSpeaker] text, lang in
                 MainActor.assumeIsolated { speaker?.speak(text, lang: lang) }
@@ -150,7 +154,10 @@ final class StationStore {
             },
             isHeadphonesConnected: {
                 GuidanceSpeaker.isHeadphonesConnected()
-            }
+            },
+            sessionQueue: sessionQueue,
+            sensorCollector: sensorCollector,
+            tripRecorder: tripRecorder
         )
         controller.map = next.map
         controller.load(info: next.info, pois: next.pois, lang: lang)

@@ -37,7 +37,7 @@ final class LiveSensorCollectorTests: XCTestCase {
                     "step_length_m": 0.7,
                     "heading_deg": 45.0,
                     "heading_accuracy_deg": 15.0,
-                    "yaw_rel_deg": 3.5,
+                    "yaw_rel_deg": 90.0,
                     "pose_changed": false,
                 ] as [String: Any]
             ],
@@ -51,11 +51,108 @@ final class LiveSensorCollectorTests: XCTestCase {
         let received = receiver.payloads[0]
         let steps = received["steps"] as? [[String: Any]]
         XCTAssertEqual(steps?.count, 1)
-        XCTAssertEqual(steps?.first?["yaw_rel_deg"] as? Double, 3.5)
+        XCTAssertEqual(steps?.first?["yaw_rel_deg"] as? Double, 90.0)
         XCTAssertEqual(steps?.first?["pose_changed"] as? Bool, false)
 
         let baro = received["baro"] as? [[String: Any]]
         XCTAssertEqual(baro?.count, 1)
+    }
+
+    func testClockwiseYawOrientationFromAttitudeRad() {
+        // CMAttitude.yaw is CCW around +Z: -pi/2 rad CCW = +90 deg CW.
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: 0.0), 0.0, accuracy: 0.001)
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: -.pi / 2.0), 90.0, accuracy: 0.001)
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: .pi / 2.0), 270.0, accuracy: 0.001)
+        XCTAssertEqual(LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: .pi), 180.0, accuracy: 0.001)
+    }
+
+    func testPoseChangeDetects3DGravityFlips() {
+        // Small jitter (< 40 deg) does not trigger pose change.
+        XCTAssertFalse(LiveSensorCollector.didPoseChange(
+            prev: (x: 0.0, y: 0.0, z: -1.0),
+            curr: (x: 0.2, y: 0.0, z: -0.98)
+        ))
+        // 180 deg flip in X/Y plane (z unchanged at 0) MUST trigger pose change.
+        XCTAssertTrue(LiveSensorCollector.didPoseChange(
+            prev: (x: 1.0, y: 0.0, z: 0.0),
+            curr: (x: -1.0, y: 0.0, z: 0.0)
+        ))
+        // 90 deg portrait -> flat shift triggers pose change.
+        XCTAssertTrue(LiveSensorCollector.didPoseChange(
+            prev: (x: 0.0, y: -1.0, z: 0.0),
+            curr: (x: 0.0, y: 0.0, z: -1.0)
+        ))
+    }
+
+    func testBootTimeToEpochMsConversion() {
+        let nowEpochS: TimeInterval = 1_700_000_000.0
+        let uptimeS: TimeInterval = 12_345.0
+        let sampleBootS: TimeInterval = 12_344.5
+        let epochMs = LiveSensorCollector.bootTimeToEpochMs(
+            sampleBootS,
+            nowEpochS: nowEpochS,
+            systemUptimeS: uptimeS
+        )
+        XCTAssertEqual(epochMs, Int64(1_699_999_999_500))
+    }
+
+    func testPedometerCumulativeStepDeltaAndClampedStride() {
+        let first = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 3,
+            lastCumulativeSteps: 0,
+            cumulativeDistanceM: 2.1,
+            lastCumulativeDistanceM: 0.0
+        )
+        XCTAssertEqual(first.deltaSteps, 3)
+        XCTAssertEqual(first.stepLengthM, 0.7, accuracy: 0.001)
+
+        // Coalesced callback with no new steps emits 0 steps.
+        let zero = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 3,
+            lastCumulativeSteps: 3,
+            cumulativeDistanceM: 2.1,
+            lastCumulativeDistanceM: 2.1
+        )
+        XCTAssertEqual(zero.deltaSteps, 0)
+
+        // Extreme distance clamps stride length to [0.35, 1.2].
+        let longStride = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 5,
+            lastCumulativeSteps: 3,
+            cumulativeDistanceM: 12.1,
+            lastCumulativeDistanceM: 2.1
+        )
+        XCTAssertEqual(longStride.deltaSteps, 2)
+        XCTAssertEqual(longStride.stepLengthM, 1.2, accuracy: 0.001)
+
+        let shortStride = LiveSensorCollector.pedometerStepDelta(
+            cumulativeSteps: 7,
+            lastCumulativeSteps: 5,
+            cumulativeDistanceM: 12.3,
+            lastCumulativeDistanceM: 12.1
+        )
+        XCTAssertEqual(shortStride.deltaSteps, 2)
+        XCTAssertEqual(shortStride.stepLengthM, 0.35, accuracy: 0.001)
+    }
+
+    func testCompassHeadingHandling() {
+        // Negative accuracy -> invalid heading -> 180 deg uncertainty, heading_true = false.
+        let invalid = LiveSensorCollector.compassHeading(trueHeading: -1, magneticHeading: 90, headingAccuracy: -1)
+        XCTAssertEqual(invalid.headingDeg, 0.0)
+        XCTAssertEqual(invalid.accuracyDeg, 180.0)
+        XCTAssertFalse(invalid.isTrue)
+
+        // Valid true heading sets heading_true = true.
+        let trueH = LiveSensorCollector.compassHeading(trueHeading: 123.5, magneticHeading: 130.0, headingAccuracy: 12.0)
+        XCTAssertEqual(trueH.headingDeg, 123.5)
+        XCTAssertEqual(trueH.accuracyDeg, 12.0)
+        XCTAssertTrue(trueH.isTrue)
+
+        // Magnetic-only heading (trueHeading < 0) sets heading_true = false.
+        let magH = LiveSensorCollector.compassHeading(trueHeading: -1.0, magneticHeading: 215.0, headingAccuracy: 20.0)
+        XCTAssertEqual(magH.headingDeg, 215.0)
+        XCTAssertEqual(magH.accuracyDeg, 20.0)
+        XCTAssertFalse(magH.isTrue)
     }
 
     func testBarometerFallbackGraceful() {
@@ -94,7 +191,7 @@ final class LiveSensorCollectorTests: XCTestCase {
 
     func testArrivedOnFloorChipString() {
         let floorName = "2F"
-        let result = Str.arrivedOnFloor(floor: floorName)
+        let result = Str.arrivedOnFloor(floorName)
         XCTAssertEqual(result.en, "Arrived on 2F")
         XCTAssertEqual(result.ja, "2Fに到着")
     }
@@ -104,6 +201,29 @@ final class LiveSensorCollectorTests: XCTestCase {
         XCTAssertEqual(Str.fixMyLocation.ja, "現在地を修正する")
         XCTAssertEqual(Str.fixSheetTitle.en, "Fix location")
         XCTAssertEqual(Str.fixSheetHint.en, "Tap a nearby exit, gate, or landmark")
+    }
+
+    func testSessionQueueSerializesAndCompletesOnMainThread() {
+        final class EchoCaller: JSONCaller {
+            func call(_ method: String, _ payload: String) throws -> String {
+                "{\"method\":\"\(method)\"}"
+            }
+        }
+        let queue = SessionQueue(session: EchoCaller())
+        let syncOut = try? queue.callSync("position.estimate", "")
+        XCTAssertEqual(syncOut, "{\"method\":\"position.estimate\"}")
+
+        let exp = expectation(description: "async completion on main thread")
+        queue.callAsync("position.sensors", "{}") { result in
+            XCTAssertTrue(Thread.isMainThread)
+            if case .success(let value) = result {
+                XCTAssertEqual(value, "{\"method\":\"position.sensors\"}")
+            } else {
+                XCTFail("Expected success")
+            }
+            exp.fulfill()
+        }
+        waitForExpectations(timeout: 2.0)
     }
 }
 

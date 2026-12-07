@@ -1,12 +1,5 @@
 import Foundation
 
-struct TripEvent: Codable {
-    var kind: String
-    var timestamp_ms: Int64
-    var data: [String: Double]?
-    var level_id: String?
-}
-
 protocol TripRecording: AnyObject {
     var isRecording: Bool { get }
     func start(stationId: String, packageGeneration: Int)
@@ -22,7 +15,6 @@ final class TripRecorder: TripRecording {
     private var fileURL: URL?
     private var stationId: String?
     private var packageGeneration: Int?
-    private let encoder = JSONEncoder()
 
     func start(stationId: String, packageGeneration: Int) {
         guard !isRecording else { return }
@@ -55,7 +47,7 @@ final class TripRecorder: TripRecording {
     func stop() -> URL? {
         guard isRecording else { return nil }
         isRecording = false
-        fileHandle?.closeFile()
+        try? fileHandle?.close()
         fileHandle = nil
         return fileURL
     }
@@ -97,6 +89,6 @@ final class TripRecorder: TripRecording {
               let handle = fileHandle else { return }
         var line = data
         line.append(0x0A)
-        handle.write(line)
+        try? handle.write(contentsOf: line)
     }
 }

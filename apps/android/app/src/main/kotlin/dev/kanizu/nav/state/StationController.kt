@@ -16,6 +16,8 @@ import dev.kanizu.nav.core.PickResult
 import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.PickHit
 import dev.kanizu.nav.core.PositionResult
+import dev.kanizu.nav.core.QuickPick
+import dev.kanizu.nav.core.QuickPicksResult
 import dev.kanizu.nav.core.RouteFloor
 import dev.kanizu.nav.core.RouteFloors
 import dev.kanizu.nav.core.RoutePlan
@@ -25,6 +27,8 @@ import dev.kanizu.nav.core.SearchResult
 import dev.kanizu.nav.guidance.CueDispatcher
 import dev.kanizu.nav.guidance.VoicePreference
 import dev.kanizu.nav.i18n.Str
+import dev.kanizu.nav.sensors.SensorCollecting
+import dev.kanizu.nav.sensors.TripRecording
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -227,6 +231,14 @@ data class UiState(
     val hapticsEnabled: Boolean = true,
     /** Optional light tick on Prepare cues persisted across sessions. */
     val prepareHaptics: Boolean = false,
+    /** Live hardware sensor collection toggle persisted across sessions (default false for deterministic demo walk). */
+    val liveSensorsEnabled: Boolean = false,
+    /** Opt-in debug `.knztrip` recording toggle persisted across sessions. */
+    val tripRecordingEnabled: Boolean = false,
+    /** True while the Fix Location modal sheet is open. */
+    val fixSheetOpen: Boolean = false,
+    /** Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet. */
+    val quickPicks: List<QuickPick> = emptyList(),
 ) {
     val canUseCurrentLocation: Boolean get() = here != null || homePoiId != null
 }
@@ -241,6 +253,10 @@ interface GuidancePrefsStore {
     fun setHapticsEnabled(enabled: Boolean) {}
     fun getPrepareHaptics(): Boolean = false
     fun setPrepareHaptics(enabled: Boolean) {}
+    fun getLiveSensorsEnabled(): Boolean = false
+    fun setLiveSensorsEnabled(enabled: Boolean) {}
+    fun getTripRecordingEnabled(): Boolean = false
+    fun setTripRecordingEnabled(enabled: Boolean) {}
 }
 
 /**
@@ -261,6 +277,8 @@ class StationController(
     private val onCancelSpeech: () -> Unit = {},
     private val onHaptic: (kind: String) -> Unit = {},
     private val isHeadphonesConnected: () -> Boolean = { false },
+    private val sensorCollector: SensorCollecting? = null,
+    private val tripRecorder: TripRecording? = null,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val _state = MutableStateFlow(
@@ -268,6 +286,8 @@ class StationController(
             voicePref = prefs.getVoicePref(),
             hapticsEnabled = prefs.getHapticsEnabled(),
             prepareHaptics = prefs.getPrepareHaptics(),
+            liveSensorsEnabled = prefs.getLiveSensorsEnabled(),
+            tripRecordingEnabled = prefs.getTripRecordingEnabled(),
         ),
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -308,6 +328,7 @@ class StationController(
     // ── Loading ──────────────────────────────────────────────────────────
 
     fun load(info: PackageInfo, pois: List<Poi>, lang: Lang) {
+        stopLiveSensorsAndRecording()
         resetGuidance()
         val visible = pois.filter { !it.hidden }
         val home = visible.firstOrNull { it.category == "exit" } ?: visible.firstOrNull()
@@ -328,6 +349,8 @@ class StationController(
             voicePref = state.value.voicePref,
             hapticsEnabled = state.value.hapticsEnabled,
             prepareHaptics = state.value.prepareHaptics,
+            liveSensorsEnabled = state.value.liveSensorsEnabled,
+            tripRecordingEnabled = state.value.tripRecordingEnabled,
         )
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if (state.value.cutawayMode != CutawayMode.SingleFloor) mapCall("map.set_cutaway_mode", buildJsonObject { put("mode", state.value.cutawayMode.wire) })
@@ -385,6 +408,94 @@ class StationController(
     fun setPrepareHaptics(enabled: Boolean) {
         prefs.setPrepareHaptics(enabled)
         _state.update { it.copy(prepareHaptics = enabled) }
+    }
+
+    fun setLiveSensorsEnabled(enabled: Boolean) {
+        prefs.setLiveSensorsEnabled(enabled)
+        if (enabled) {
+            val nav = state.value.phase as? Phase.Navigating
+            if (nav != null && (liveWalk ?: nav.walk).playing) {
+                val pausedWalk = (liveWalk ?: nav.walk).copy(playing = false)
+                liveWalk = pausedWalk
+                _state.update { s ->
+                    val cur = s.phase as? Phase.Navigating ?: return@update s.copy(liveSensorsEnabled = true)
+                    s.copy(liveSensorsEnabled = true, phase = cur.copy(walk = pausedWalk))
+                }
+            } else {
+                _state.update { it.copy(liveSensorsEnabled = true) }
+            }
+        } else {
+            _state.update { it.copy(liveSensorsEnabled = false) }
+        }
+        syncSensorsForNavigation()
+    }
+
+    fun setTripRecordingEnabled(enabled: Boolean) {
+        prefs.setTripRecordingEnabled(enabled)
+        _state.update { it.copy(tripRecordingEnabled = enabled) }
+        syncSensorsForNavigation()
+    }
+
+    fun shutdownSensors() {
+        stopLiveSensorsAndRecording()
+    }
+
+    fun shouldAcceptLiveSensors(): Boolean {
+        val s = state.value
+        val nav = s.phase as? Phase.Navigating ?: return false
+        val demoPlaying = (liveWalk ?: nav.walk).playing
+        return s.liveSensorsEnabled && !demoPlaying
+    }
+
+    fun recordLiveSensorBatch(payload: JsonObject) {
+        if (state.value.tripRecordingEnabled) {
+            tripRecorder?.recordSensors(payload)
+        }
+    }
+
+    fun applyLiveSensorResponse(rawJson: String) {
+        if (!shouldAcceptLiveSensors()) return
+        val result = runCatching { decode<PositionResult>(rawJson) }.getOrNull() ?: return
+        requestRender()
+        applyPositionResult(result, forcePublish = true)
+    }
+
+    /** Synchronous helper for unit tests driving live sensor batches directly. */
+    fun onLiveSensorBatch(payload: JsonObject) {
+        if (!shouldAcceptLiveSensors()) return
+        recordLiveSensorBatch(payload)
+        val raw = runCatching { mirrored("position.sensors", payload) }.getOrNull() ?: return
+        applyLiveSensorResponse(raw)
+    }
+
+    private fun syncSensorsForNavigation() {
+        val s = state.value
+        val nav = s.phase as? Phase.Navigating
+        val demoPlaying = (liveWalk ?: nav?.walk)?.playing == true
+        val shouldRun = nav != null && s.liveSensorsEnabled && !demoPlaying
+        if (shouldRun) {
+            if (sensorCollector?.isActive != true) {
+                sensorCollector?.start()
+            }
+            if (s.tripRecordingEnabled && tripRecorder?.isRecording != true) {
+                val stationId = s.station?.stationId ?: "unknown"
+                val gen = (s.station?.generation ?: 0L).toInt()
+                tripRecorder?.start(stationId, gen)
+            } else if (!s.tripRecordingEnabled && tripRecorder?.isRecording == true) {
+                tripRecorder.stop()
+            }
+        } else {
+            stopLiveSensorsAndRecording()
+        }
+    }
+
+    private fun stopLiveSensorsAndRecording() {
+        if (sensorCollector?.isActive == true) {
+            sensorCollector.stop()
+        }
+        if (tripRecorder?.isRecording == true) {
+            tripRecorder.stop()
+        }
     }
 
     // ── Browse, search, detail ───────────────────────────────────────────
@@ -630,8 +741,9 @@ class StationController(
      */
     fun onMapTap(xPt: Float, yPt: Float) {
         val s = state.value
-        if (s.phase is Phase.Navigating || s.phase is Phase.Preview || s.phase is Phase.PickOnMap ||
-            (s.phase as? Phase.Search)?.purpose is SearchPurpose.PickEndpoint
+        if (s.phase is Phase.Preview || s.phase is Phase.PickOnMap ||
+            (s.phase as? Phase.Search)?.purpose is SearchPurpose.PickEndpoint ||
+            (s.phase is Phase.Navigating && !s.teleportArmed)
         ) return
         val pick = mapCall("map.pick", buildJsonObject {
             put("x_pt", xPt)
@@ -997,7 +1109,8 @@ class StationController(
         if (phase.sameEndpoints) return
         val plan = phase.selected?.takeIf { it.isRoute && it.guidance != null } ?: return
         resetGuidance()
-        val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = s.autoWalk, speed = s.walkSpeed)
+        val demoPlaying = s.autoWalk && !s.liveSensorsEnabled
+        val walk = DemoWalk(totalM = plan.guidance!!.totalM, playing = demoPlaying, speed = s.walkSpeed)
         followedLevel = null
         hudPublishAccumS = 0.0
         navTickAccumS = 0.0
@@ -1032,7 +1145,7 @@ class StationController(
         setMode(threeD = true)
         syncMarkers()
         scrub(0.0, forcePublish = true)
-        if (!walk.playing && liveNav?.phase?.isArrived != true) {
+        if (!walk.playing && !s.liveSensorsEnabled && liveNav?.phase?.isArrived != true) {
             navCall("nav.pause", buildJsonObject { put("now_ms", timestamp()) })?.nav?.let { paused ->
                 liveNav = paused
                 _state.update { st ->
@@ -1042,6 +1155,7 @@ class StationController(
                 dispatchCues(paused)
             }
         }
+        syncSensorsForNavigation()
     }
 
     /**
@@ -1132,6 +1246,7 @@ class StationController(
             }
             dispatchCues(res?.nav)
         }
+        syncSensorsForNavigation()
     }
 
     fun navPause() = setPlaying(false)
@@ -1189,13 +1304,90 @@ class StationController(
 
     fun confirmFloor(levelId: String) {
         if (state.value.phase !is Phase.Navigating) return
+        val ts = timestamp()
+        if (state.value.tripRecordingEnabled) {
+            tripRecorder?.recordConfirmFloor(levelId, ts)
+        }
         val res = navCall("nav.confirm_floor", buildJsonObject {
             put("level_id", levelId)
-            put("now_ms", timestamp())
+            put("now_ms", ts)
         }) ?: return
         applyNavReplanResponse(res)
         mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
         followedLevel = levelId
+    }
+
+    /**
+     * 1-tap `"Arrived on {floor}"` confirmation during active vertical transitions or `suggested_level_id`:
+     * locks the floor via `position.confirm_floor`, records the event, and advances nav state.
+     */
+    fun confirmArrivedFloor(levelId: String) {
+        if (state.value.phase !is Phase.Navigating) return
+        val ts = timestamp()
+        if (state.value.tripRecordingEnabled) {
+            tripRecorder?.recordConfirmFloor(levelId, ts)
+        }
+        runCatching {
+            decode<PositionResult>(mirrored("position.confirm_floor", buildJsonObject {
+                put("level_id", levelId)
+                put("timestamp_ms", ts)
+            }))
+        }.getOrNull()?.let { posResult ->
+            applyPositionResult(posResult, forcePublish = true)
+        }
+        navCall("nav.confirm_floor", buildJsonObject {
+            put("level_id", levelId)
+            put("now_ms", timestamp())
+        })?.let { res ->
+            applyNavReplanResponse(res)
+        }
+        mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+        followedLevel = levelId
+        follow()
+    }
+
+    // ── Fix Sheet (Tier 0 Quick Picks & Fare Zone Confirmation) ──────────
+
+    fun openFixSheet() {
+        val picks = runCatching { decode<QuickPicksResult>(session.call("position.quick_picks", "")).picks }.getOrDefault(emptyList())
+        _state.update { it.copy(quickPicks = picks, fixSheetOpen = true) }
+    }
+
+    fun closeFixSheet() {
+        _state.update { it.copy(fixSheetOpen = false) }
+    }
+
+    fun applyQuickPick(pick: QuickPick) {
+        val ts = timestamp()
+        val payload = buildJsonObject {
+            put("timestamp_ms", ts)
+            if (!pick.poiId.isNullOrBlank()) put("poi_id", pick.poiId) else put("node_id", pick.nodeId)
+        }
+        val result = runCatching { decode<PositionResult>(mirrored("position.quick_pick", payload)) }.getOrNull() ?: return
+        if (state.value.tripRecordingEnabled) {
+            tripRecorder?.recordPin(result.estimate?.levelId ?: pick.levelId, ts)
+        }
+        _state.update { it.copy(fixSheetOpen = false) }
+        followedLevel = null
+        applyPositionResult(result, forcePublish = true)
+        toast(Str.teleportedToast)
+    }
+
+    fun confirmZone(paid: Boolean) {
+        val ts = timestamp()
+        val result = runCatching {
+            decode<PositionResult>(mirrored("position.confirm_zone", buildJsonObject {
+                put("paid", paid)
+                put("timestamp_ms", ts)
+            }))
+        }.getOrNull() ?: return
+        _state.update { it.copy(fixSheetOpen = false) }
+        followedLevel = null
+        applyPositionResult(result, forcePublish = true)
+    }
+
+    fun startMapTeleportFromFixSheet() {
+        _state.update { it.copy(fixSheetOpen = false, teleportArmed = true) }
     }
 
     fun acceptReroute() {
@@ -1313,6 +1505,7 @@ class StationController(
 
         when {
             plan.outcome == "step_free_blocked_by_outage" || plan.outcome == "no_route" -> {
+                stopLiveSensorsAndRecording()
                 resetGuidance()
                 if (plan.outcome == "step_free_blocked_by_outage") {
                     pulseStepFreeBlocked()
@@ -1440,6 +1633,7 @@ class StationController(
 
     fun endNav() {
         if (state.value.phase !is Phase.Navigating) return
+        stopLiveSensorsAndRecording()
         resetGuidance()
         val finalHere = liveHere ?: state.value.here
         if (liveNav != null) {
@@ -1452,7 +1646,7 @@ class StationController(
         navTickAccumS = 0.0
         returnToResults = null
         clearRoute()
-        _state.update { it.copy(here = finalHere ?: it.here, phase = Phase.Browse) }
+        _state.update { it.copy(here = finalHere ?: it.here, phase = Phase.Browse, fixSheetOpen = false, teleportArmed = false) }
         liveHere = null
         showStationPlan()
         syncMarkers()
@@ -1481,12 +1675,19 @@ class StationController(
                 put("timestamp_ms", timestamp())
             }))
         }.getOrNull() ?: return
+        applyPositionResult(result, forcePublish)
+    }
 
+    private fun applyPositionResult(result: PositionResult, forcePublish: Boolean) {
         val prevHere = liveHere ?: state.value.here
+        val incoming = result.estimate
+        if (incoming != null && prevHere != null && incoming.seq < prevHere.seq) {
+            return
+        }
         val prevProgress = liveProgress
         val prevNav = liveNav
 
-        val nextHere = result.estimate ?: prevHere
+        val nextHere = incoming ?: prevHere
         val nextProgress = result.routeProgress ?: prevProgress
         val nextNav = result.nav ?: prevNav
 
@@ -1700,14 +1901,24 @@ class StationController(
 
     /** Fixes the traveller at a location (`position.pin`), as the manual Tier 0 input does. */
     private fun pinAt(at: JsonObject): Boolean {
+        val ts = timestamp()
         val result = runCatching {
             decode<PositionResult>(mirrored("position.pin", buildJsonObject {
                 put("at", at)
-                put("timestamp_ms", timestamp())
+                put("timestamp_ms", ts)
             }))
         }.getOrNull() ?: return false
-        _state.update { it.copy(here = result.estimate ?: it.here) }
-        return result.estimate != null
+        val estimate = result.estimate ?: return false
+        if (state.value.tripRecordingEnabled) {
+            estimate.levelId?.let { tripRecorder?.recordPin(it, ts) }
+        }
+        if (state.value.phase is Phase.Navigating) {
+            followedLevel = null
+            applyPositionResult(result, forcePublish = true)
+        } else {
+            _state.update { it.copy(here = estimate) }
+        }
+        return true
     }
 
     fun startFromHere(poi: Poi) {

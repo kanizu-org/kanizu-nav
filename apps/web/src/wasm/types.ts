@@ -103,6 +103,8 @@ export interface QuickPickItem {
   poi_id: string | null;
   node_id: number;
   level_id: string;
+  label_ja?: string;
+  label_en?: string;
   name?: L10n;
 }
 

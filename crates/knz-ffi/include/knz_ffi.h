@@ -198,7 +198,8 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  *   "position.scrub"             {step_index | progress_m, timestamp_ms}
  *                                → {estimate}  Tier 0, along the active guidance ("no_active_route" without one)
  *   "position.sensors"           {baro?: [{timestamp_ms, pressure_hpa}],
- *                                 steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?}],
+ *                                 steps?: [{timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg?,
+ *                                           yaw_rel_deg?, pose_changed?, heading_true?}],
  *                                 radio?: [{timestamp_ms, lon, lat, level_id?, heading_deg?, accuracy_m,
  *                                           source: "ble_beacon" | "wifi_rtt" | "apple_indoor" | "gnss_outdoor"}]}
  *                                → {estimate}  after the whole batch, applied in timestamp order

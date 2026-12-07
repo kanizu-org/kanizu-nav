@@ -1,8 +1,8 @@
 package dev.kanizu.nav.sensors
 
+import dev.kanizu.nav.core.JsonCaller
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonArray
@@ -11,7 +11,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -41,7 +40,7 @@ class LiveSensorCollectorTest {
     }
 
     @Test
-    fun `flush delivers steps with yaw and pose`() {
+    fun `flush delivers steps with yaw orientation and pose`() {
         val received = mutableListOf<JsonObject>()
         val collector = FakeSensorCollector(object : SensorCollectorListener {
             override fun onSensorFlush(payload: JsonObject) { received.add(payload) }
@@ -54,7 +53,7 @@ class LiveSensorCollectorTest {
                 put("step_length_m", 0.7)
                 put("heading_deg", 45.0)
                 put("heading_accuracy_deg", 15.0)
-                put("yaw_rel_deg", 3.5)
+                put("yaw_rel_deg", 90.0)
                 put("pose_changed", false)
             })))
             put("baro", JsonArray(listOf(buildJsonObject {
@@ -67,11 +66,58 @@ class LiveSensorCollectorTest {
 
         val steps = received[0]["steps"]!!.jsonArray
         assertEquals(1, steps.size)
-        assertEquals(3.5, steps[0].jsonObject["yaw_rel_deg"]!!.jsonPrimitive.double, 0.001)
+        assertEquals(90.0, steps[0].jsonObject["yaw_rel_deg"]!!.jsonPrimitive.double, 0.001)
         assertEquals(false, steps[0].jsonObject["pose_changed"]!!.jsonPrimitive.content.toBoolean())
 
         val baro = received[0]["baro"]!!.jsonArray
         assertEquals(1, baro.size)
+    }
+
+    @Test
+    fun `yaw_rel_deg is clockwise orientation angle not delta`() {
+        assertEquals(0.0, LiveSensorCollector.clockwiseDegFromAzimuthRad(0f), 0.001)
+        assertEquals(90.0, LiveSensorCollector.clockwiseDegFromAzimuthRad((Math.PI / 2.0).toFloat()), 0.001)
+        assertEquals(180.0, LiveSensorCollector.clockwiseDegFromAzimuthRad(Math.PI.toFloat()), 0.001)
+        assertEquals(270.0, LiveSensorCollector.clockwiseDegFromAzimuthRad((-Math.PI / 2.0).toFloat()), 0.001)
+    }
+
+    @Test
+    fun `pose_changed detects 3D gravity vector shifts over 40 degrees`() {
+        // Small jitter (< 40 deg) does not trigger pose change.
+        assertFalse(
+            LiveSensorCollector.didPoseChange(
+                prev = floatArrayOf(0f, 0f, 9.81f),
+                curr = floatArrayOf(1.5f, 0f, 9.69f),
+            ),
+        )
+        // 180 deg flip in X/Y plane (z unchanged at 0) MUST trigger pose change.
+        assertTrue(
+            LiveSensorCollector.didPoseChange(
+                prev = floatArrayOf(9.81f, 0f, 0f),
+                curr = floatArrayOf(-9.81f, 0f, 0f),
+            ),
+        )
+        // 90 deg portrait -> flat shift triggers pose change.
+        assertTrue(
+            LiveSensorCollector.didPoseChange(
+                prev = floatArrayOf(0f, 9.81f, 0f),
+                curr = floatArrayOf(0f, 0f, 9.81f),
+            ),
+        )
+    }
+
+    @Test
+    fun `session dispatcher executes callBlocking on serial executor thread`() {
+        var callThreadName = ""
+        val caller = JsonCaller { method, _ ->
+            callThreadName = Thread.currentThread().name
+            """{"method":"$method"}"""
+        }
+        SessionDispatcher(caller).use { dispatcher ->
+            val result = dispatcher.callBlocking("position.estimate", "")
+            assertEquals("""{"method":"position.estimate"}""", result)
+            assertEquals("knz-session-serial", callThreadName)
+        }
     }
 
     @Test

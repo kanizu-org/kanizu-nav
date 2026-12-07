@@ -1,6 +1,12 @@
 package dev.kanizu.nav.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.IntOffset
@@ -79,6 +86,12 @@ fun StaNaviApp(vm: StationViewModel) {
 
     var menuOpen by rememberSaveable { mutableStateOf(false) }
     val sheet = rememberSheetState()
+    val context = LocalContext.current
+    val sensorPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        vm.refreshSensorPermissions()
+    }
     val localDensity = LocalDensity.current
     val density = localDensity.density
     val insets = remember { MapInsets() }
@@ -334,10 +347,12 @@ fun StaNaviApp(vm: StationViewModel) {
                             onStepPrev = { controller?.navStepPrev() },
                             onStepNext = { controller?.navStepNext() },
                             onConfirmFloor = { controller?.confirmFloor(it) },
+                            onConfirmArrivedFloor = { controller?.confirmArrivedFloor(it) },
+                            suggestedLevelId = state.here?.suggestedLevelId,
                             onAcceptReroute = { controller?.acceptReroute() },
                             onDismissReroute = { controller?.dismissReroute() },
                             onConfirmArrival = { controller?.confirmArrival() },
-                            onFixPosition = { controller?.armTeleport(true) },
+                            onFixPosition = { controller?.openFixSheet() },
                             onBlockConnector = { controller?.blockCurrentConnector() },
                             onPeekFloor = { idx, levelId -> controller?.peekRouteFloor(idx, levelId) },
                             voicePref = state.voicePref,
@@ -371,6 +386,42 @@ fun StaNaviApp(vm: StationViewModel) {
                     onVoicePref = { controller?.setVoicePref(it) },
                     onHapticsEnabled = { controller?.setHapticsEnabled(it) },
                     onPrepareHaptics = { controller?.setPrepareHaptics(it) },
+                    onLiveSensorsEnabled = { enabled ->
+                        if (enabled) {
+                            val needed = buildList {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    add(Manifest.permission.ACTIVITY_RECOGNITION)
+                                }
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+                                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    add(Manifest.permission.ACCESS_FINE_LOCATION)
+                                    add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                }
+                            }
+                            if (needed.isNotEmpty()) {
+                                sensorPermissionLauncher.launch(needed.toTypedArray())
+                            }
+                        }
+                        controller?.setLiveSensorsEnabled(enabled)
+                    },
+                    onTripRecordingEnabled = { controller?.setTripRecordingEnabled(it) },
+                )
+            }
+
+            if (state.fixSheetOpen) {
+                FixLocationSheet(
+                    quickPicks = state.quickPicks,
+                    hasZones = state.hasZones,
+                    zoneAmbiguous = state.here?.zoneAmbiguous == true,
+                    floorNames = floorName,
+                    lang = lang,
+                    onPick = { controller?.applyQuickPick(it) },
+                    onConfirmZone = { controller?.confirmZone(it) },
+                    onTapOnMap = { controller?.startMapTeleportFromFixSheet() },
+                    onClose = { controller?.closeFixSheet() },
                 )
             }
         }
