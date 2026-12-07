@@ -421,4 +421,31 @@ class ActiveNavStateTest {
         // Route starts due north (0 deg) -> camera azimuth must stay 0.0, not -225 deg from estimate.heading_deg.
         assertEquals(0.0, map.last("map.fly_to")!!["azimuth_rad"]!!.jsonPrimitive.double, 1e-9)
     }
+
+    @Test
+    fun nav_start_and_set_options_forward_five_language_locales() {
+        val (controller, session, _) = newController()
+        val cafe = controller.state.value.pois.first { it.poiId == "poi-cafe" }
+
+        controller.setLang(Lang.ZhHant)
+        controller.directions(cafe)
+        controller.startNav()
+        assertEquals("zh-Hant", session.last("nav.start")!!["locale"]!!.jsonPrimitive.content)
+        assertEquals("zh-Hant", (controller.state.value.phase as Phase.Navigating).nav?.locale)
+
+        controller.setLang(Lang.Ko)
+        assertEquals("ko", session.last("nav.set_options")!!["locale"]!!.jsonPrimitive.content)
+        assertEquals("ko", (controller.state.value.phase as Phase.Navigating).nav?.locale)
+
+        controller.setLang(Lang.ZhHans)
+        assertEquals("zh-Hans", session.last("nav.set_options")!!["locale"]!!.jsonPrimitive.content)
+        assertEquals("zh-Hans", (controller.state.value.phase as Phase.Navigating).nav?.locale)
+
+        // Replaying after arrival also forwards the active 5-language locale in nav.start.
+        repeat(400) { controller.tick(0.25) }
+        assertTrue((controller.state.value.phase as Phase.Navigating).arrived)
+        controller.setLang(Lang.Ko)
+        controller.setPlaying(true)
+        assertEquals("ko", session.last("nav.start")!!["locale"]!!.jsonPrimitive.content)
+    }
 }

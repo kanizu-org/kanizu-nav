@@ -669,3 +669,29 @@ fn five_language_demo_walk_ja_hira_spoken_category_name_and_honest_anchor_ja() {
     assert_eq!(zh_turn.banner.primary.text, "过了洗手间左转");
     assert_eq!(zh_turn.banner.anchor_ja.as_deref(), Some("トイレ"));
 }
+
+#[test]
+fn generic_poi_with_sign_code_shows_code_not_category_name_across_all_locales() {
+    let g = corner();
+    let mut shop = g.poi("poi-shop-s4", json!({ "ja": "店舗", "en": "Shop", "_generic": true }), "shop", LEVEL_1F, (31.0, -2.0), 2);
+    shop["signage_code"] = json!("S4");
+    shop["category_name"] = json!({
+        "ja": "店舗",
+        "en": "Shop",
+        "zh-Hant": "商店",
+        "zh-Hans": "商店",
+        "ko": "매장",
+    });
+    let pkg = open(&station(&g, vec![shop]));
+    let guided = guide(&pkg, 1, 3, Profile::Fastest);
+
+    for (locale, expected) in
+        [(Locale::Ja, "S4で左へ"), (Locale::En, "Turn left at S4"), (Locale::ZhHant, "在S4左轉"), (Locale::ZhHans, "在S4左转"), (Locale::Ko, "S4에서 좌회전")]
+    {
+        let trip = start(&pkg, guided.clone(), locale, NavMode::Live);
+        let banner = &trip.state().banner;
+        assert_eq!(banner.primary.text, expected, "locale {locale:?} must show sign code S4, not category_name");
+        assert_eq!(banner.anchor_ja, None, "locale {locale:?} shows S4 directly so anchor_ja is omitted");
+        assert_banner_rules(banner);
+    }
+}

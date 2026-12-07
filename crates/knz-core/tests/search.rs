@@ -467,6 +467,8 @@ fn five_language_han_fold_dual_romaji_hangul_osa_facets_designators_and_natural_
     let plat3 = set(&pkg, "#plat:3");
     assert!(plat3.contains("poi-plat-34-pair"), "#plat:3 must find 3・4番線");
     assert!(!plat3.contains("poi-plat-34-single"), "#plat:3 must NOT match 34番線");
+    assert_eq!(set(&pkg, "#PLAT:3"), plat3, "explicit #PLAT: designator is case-insensitive");
+    assert!(find(&pkg, "#PLAT:999").is_empty(), "unknown #PLAT: must not leak into plain-text scans");
     let plat4 = set(&pkg, "#plat:4");
     assert!(plat4.contains("poi-plat-34-pair"), "#plat:4 must find 3・4番線");
     let plat34 = set(&pkg, "#plat:34");
@@ -475,6 +477,7 @@ fn five_language_han_fold_dual_romaji_hangul_osa_facets_designators_and_natural_
     assert!(!set(&pkg, "34番線").contains("poi-plat-34-pair"), "34番線 must NOT match 3・4番線");
     assert!(set(&pkg, "3番線").contains("poi-plat-34-pair"), "3番線 matches 3・4番線 via #plat:3");
     assert_eq!(top(&pkg, "#exit:a1"), "poi-exit-a1");
+    assert_eq!(set(&pkg, "#EXIT:A1"), set(&pkg, "#exit:a1"), "explicit #EXIT: designator is case-insensitive");
     assert_eq!(top(&pkg, "#exit:b1"), "poi-exit-b1");
 
     // Korean Hangul Jamo + Choseong

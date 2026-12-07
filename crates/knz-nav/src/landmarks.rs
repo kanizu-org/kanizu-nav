@@ -77,6 +77,9 @@ impl Landmark {
         if let Some(authored) = self.name.authored(lang) {
             return authored;
         }
+        if let Some(code) = self.code.as_deref().filter(|&c| c == self.name.ja()) {
+            return code;
+        }
         if let Some(cat) = &self.category_name {
             if let Some(cat_text) = cat.authored(lang) {
                 let is_zh_kanji = matches!(lang, Lang::ZhHant | Lang::ZhHans) && self.name.ja_is_signage() && is_kanji_signage_ja(self.name.ja());

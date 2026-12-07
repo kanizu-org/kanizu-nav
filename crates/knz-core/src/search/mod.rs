@@ -151,7 +151,11 @@ impl VocabIndex {
                 items.push((clen as u8, tok, Src::Cat(cat, acc)));
             }
         }
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let src_key = |src: &Src| match *src {
+            Src::Poi(poi, _) => (0u8, poi),
+            Src::Cat(_, _) => (1u8, 0),
+        };
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| src_key(&a.2).cmp(&src_key(&b.2))));
 
         let mut entries: Vec<VocabEntry> = Vec::new();
         let mut postings: Vec<(PoiIdx, f32)> = Vec::new();
@@ -164,7 +168,7 @@ impl VocabIndex {
             while i < items.len() && items[i].0 == clen && items[i].1 == token {
                 match items[i].2 {
                     Src::Poi(poi, weight) => {
-                        if let Some(last) = postings[posting_start as usize..].iter_mut().find(|p| p.0 == poi) {
+                        if let Some(last) = postings[posting_start as usize..].last_mut().filter(|p| p.0 == poi) {
                             if weight > last.1 {
                                 last.1 = weight;
                             }
@@ -981,7 +985,8 @@ impl SearchIndex {
         let jamo = (!choseong_only).then(|| hangul_to_jamo(&plain)).flatten();
 
         // Explicit `#plat:...` / `#exit:...` queries rely strictly on designators.
-        let explicit_desig = raw.trim().starts_with("#plat:") || raw.trim().starts_with("#exit:");
+        let trimmed = raw.trim();
+        let explicit_desig = trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("#plat:") || p.eq_ignore_ascii_case("#exit:"));
         if !explicit_desig {
             self.plain.scan(&plain, 1.0, best);
             if let Some(r) = &romaji {
@@ -1409,6 +1414,26 @@ mod tests {
         assert!(!ok("zzzz", "toilet"));
         assert!(!ok("tloiet", "toilet"));
         assert!(!ok("abc", "abcde"));
+    }
+
+    #[test]
+    fn vocab_build_deduplicates_postings_keeping_max_weight() {
+        let vocab = VocabIndex::build(
+            vec![
+                ("cafe".into(), 5, 0.7),
+                ("cafe".into(), 2, 0.5),
+                ("cafe".into(), 5, 1.0),
+                ("cafe".into(), 2, 0.4),
+                ("cafe".into(), 5, 0.85),
+                ("gate".into(), 1, 1.0),
+            ],
+            vec![("cafe".into(), Some(PoiCategory::Food), false)],
+        );
+        let cafe = vocab.entries.iter().find(|e| e.token.as_ref() == "cafe").expect("cafe entry");
+        let start = cafe.posting_start as usize;
+        let slice = &vocab.postings[start..start + cafe.posting_len as usize];
+        assert_eq!(slice, &[(2, 0.5), (5, 1.0)]);
+        assert_eq!(cafe.category, Some(PoiCategory::Food));
     }
 
     #[test]

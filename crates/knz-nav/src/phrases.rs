@@ -64,8 +64,24 @@ pub fn ko_josa(noun: &str, kind: Josa) -> &'static str {
 
 /// `(has_batchim, is_rieul)` for the final spoken sound of `noun`.
 fn ko_final_coda(noun: &str) -> (bool, bool) {
-    let last = noun.chars().rev().find(|c| {
-        !c.is_whitespace() && !matches!(c, ')' | ']' | '」' | '』' | '】' | '}' | '.' | ',' | '…' | '·' | '・' | '-' | '~' | '!' | '?' | '/' | '\'' | '"')
+    // Strip trailing parenthetical qualifiers like `" (2F)"` / `"（2F）"` so
+    // `"서점 (2F)"` decides batchim from `"서점"`, unless the whole noun is parenthetical.
+    let mut s = noun.trim_end();
+    loop {
+        if let Some(inner) = s.strip_suffix(')').or_else(|| s.strip_suffix('）')) {
+            if let Some(open) = inner.rfind(['(', '（']) {
+                let before = inner[..open].trim_end();
+                if !before.is_empty() {
+                    s = before;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    let last = s.chars().rev().find(|c| {
+        !c.is_whitespace()
+            && !matches!(c, ')' | '）' | ']' | '」' | '』' | '】' | '}' | '.' | ',' | '…' | '·' | '・' | '-' | '~' | '!' | '?' | '/' | '\'' | '"')
     });
     let Some(c) = last else {
         return (false, false);
@@ -87,9 +103,9 @@ fn ko_final_coda(noun: &str) -> (bool, bool) {
         '1' | '7' | '8' => (true, true),
         '0' | '3' | '6' => (true, false),
         '2' | '4' | '5' | '9' => (false, false),
-        // Letter/loanword codas: L/R (`엘`/`알`/`홀`), M/N (`엠`/`엔`/`메인`), lowercase `p`/`b` (`숍`/`펍`).
+        // Letter/loanword codas: L/R (`엘`/`알`/`홀`), M/N (`엠`/`엔`/`메인`), lowercase `p`/`b`/`g`/`k` (`숍`/`펍`/`파킹`/`북`).
         'l' | 'L' | 'r' | 'R' => (true, true),
-        'm' | 'M' | 'n' | 'N' | 'p' | 'b' => (true, false),
+        'm' | 'M' | 'n' | 'N' | 'p' | 'b' | 'g' | 'k' => (true, false),
         _ => (false, false),
     }
 }
@@ -586,6 +602,18 @@ mod tests {
         assert_eq!(ko_josa("ATM", Josa::Euro), "으로"); // M = 엠 (ㅁ)
         assert_eq!(ko_josa("Hall", Josa::Euro), "로"); // L = 엘 (ㄹ)
         assert_eq!(ko_josa("화장실 (2F)", Josa::Euro), "로");
+        assert_eq!(ko_josa("화장실 (2F)", Josa::Eul), "을");
+        assert_eq!(ko_josa("서점 (2F)", Josa::Euro), "으로");
+        assert_eq!(ko_josa("서점（2F）", Josa::Euro), "으로");
+        assert_eq!(ko_josa("서점（2F）", Josa::Eul), "을");
+        assert_eq!(ko_josa("（서점）", Josa::Euro), "으로");
+        assert_eq!(ko_josa("서점）", Josa::Eul), "을");
+        assert_eq!(ko_josa("Parking", Josa::Euro), "으로");
+        assert_eq!(ko_josa("Parking", Josa::Eul), "을");
+        assert_eq!(ko_josa("Book", Josa::Euro), "으로");
+        assert_eq!(ko_josa("Book", Josa::I), "이");
+        assert_eq!(ko_josa("5G", Josa::Euro), "로");
+        assert_eq!(ko_josa("OK", Josa::Euro), "로");
         assert_eq!(ko_josa("서점…", Josa::Eul), "을");
 
         // Rendered Korean phrases apply josa dynamically
