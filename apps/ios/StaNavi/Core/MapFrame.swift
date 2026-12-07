@@ -69,6 +69,7 @@ struct MapFrame: Equatable {
 
         var floorShown: Bool { flags & MapFrame.positionFloorShown != 0 }
         var onScreen: Bool { flags & MapFrame.positionOnScreen != 0 }
+        var stale: Bool { flags & MapFrame.positionStale != 0 }
     }
 
     var pacing: Pacing
@@ -178,4 +179,5 @@ struct MapFrame: Equatable {
     static let positionHasHeading: UInt8 = 0x04
     static let positionFloorLocked: UInt8 = 0x08
     static let positionOnScreen: UInt8 = 0x10
+    static let positionStale: UInt8 = 0x20
 }

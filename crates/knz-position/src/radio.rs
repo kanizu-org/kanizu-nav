@@ -75,7 +75,11 @@ pub struct RadioObservation {
     pub lat: f64,
     #[serde(default)]
     pub level_id: Option<String>,
-    #[serde(default)]
+    /// Optional logical floor ordinal (e.g. `CLFloor.level`: 0 ground, negative below),
+    /// resolved to a manifest level when `level_id` is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_level: Option<i32>,
+    #[serde(default, alias = "course_deg")]
     pub heading_deg: Option<f32>,
     /// Reported 1-sigma horizontal accuracy.
     pub accuracy_m: f32,
@@ -403,6 +407,7 @@ impl BleBeaconProvider {
             lon,
             lat,
             level_id: Some(pkg.levels().get(level).level_id.clone()),
+            floor_level: None,
             heading_deg: None,
             accuracy_m: accuracy,
             source: RadioSource::BleBeacon,
@@ -478,6 +483,7 @@ impl PositioningProvider for WifiRttProvider {
             lon,
             lat,
             level_id: Some(pkg.levels().get(level).level_id.clone()),
+            floor_level: None,
             heading_deg: None,
             accuracy_m: accuracy,
             source: RadioSource::WifiRtt,
@@ -529,6 +535,7 @@ impl PositioningProvider for AppleIndoorProvider {
             lon: fix.lon,
             lat: fix.lat,
             level_id: level.map(|l| pkg.levels().get(l).level_id.clone()),
+            floor_level: fix.floor_level,
             heading_deg: valid_course(fix.course_deg),
             accuracy_m: fix.horizontal_accuracy_m,
             source: RadioSource::AppleIndoor,
@@ -566,6 +573,7 @@ impl PositioningProvider for GnssProvider {
             lon: fix.lon,
             lat: fix.lat,
             level_id: None,
+            floor_level: None,
             heading_deg: valid_course(fix.course_deg),
             accuracy_m: fix.horizontal_accuracy_m,
             source: RadioSource::GnssOutdoor,

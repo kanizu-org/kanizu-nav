@@ -1355,7 +1355,7 @@ fn the_accuracy_halo_centres_on_the_raw_estimate_fades_and_stays_on_its_storey()
     scene.settle();
     let level = scene.assets().floors[0].level;
     // The dot is snapped onto the route elsewhere; the halo stays on the raw estimate, 3 m off it.
-    let halo = PositionHalo { enu: [4.0, -3.0, 0.0], level: Some(level), radius_m: 6.0, alpha: halo_alpha(6.0, 1) };
+    let halo = PositionHalo { enu: [4.0, -3.0, 0.0], level: Some(level), radius_m: 6.0, alpha: halo_alpha(6.0, 1), stale: false };
     scene.set_position_halo(Some(halo));
     assert!(scene.snapshot().halo.is_none(), "it eases in from nothing");
     scene.tick(0.05);

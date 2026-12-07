@@ -583,6 +583,7 @@ export const POS_FLOOR_SHOWN = 1 << 1;
 export const POS_HAS_HEADING = 1 << 2;
 export const POS_FLOOR_LOCKED = 1 << 3;
 export const POS_ON_SCREEN = 1 << 4;
+export const POS_STALE = 1 << 5;
 
 /**
  * Label flags and bit masks matching `KnzLabelAnchor` in `crates/knz-ffi/src/map/records.rs`.

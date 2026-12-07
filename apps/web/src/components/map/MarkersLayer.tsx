@@ -28,7 +28,7 @@ import {
   type FrameSnapshot,
 } from '../../wasm/runtime.ts';
 import { dotColor, LabelBitmapCache, renderHaloLabelBitmap } from './labelCache.ts';
-import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT } from '../../wasm/types.ts';
+import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT, POS_STALE } from '../../wasm/types.ts';
 
 /** Short architectural floor title for the floating 3D slab labels. */
 function slabSubtitle(f: Floor, lang: Lang): string {
@@ -462,14 +462,19 @@ export function MarkersLayer() {
       const present = Boolean(pos.flags & POS_PRESENT);
       const onScreen = Boolean(pos.flags & POS_ON_SCREEN);
       const floorShown = Boolean(pos.flags & POS_FLOOR_SHOWN);
+      const stale = Boolean(pos.flags & POS_STALE);
       const showPuck = present && onScreen && (s.hasPosition || s.mode === 'nav') && (s.viewMode === '3d' || floorShown);
       if (showPuck) {
         puck.style.transform = `translate3d(${pos.x.toFixed(1)}px, ${pos.y.toFixed(1)}px, 0)`;
         puck.style.opacity = floorShown ? '' : '0.45';
         if (puck.dataset.hidden !== 'false') puck.dataset.hidden = 'false';
+        const staleAttr = stale ? 'true' : 'false';
+        if (puck.dataset.stale !== staleAttr) puck.dataset.stale = staleAttr;
+        const puckAria = stale ? STR.youAreHereStale[s.lang] : STR.youAreHere[s.lang];
+        if (puck.getAttribute('aria-label') !== puckAria) puck.setAttribute('aria-label', puckAria);
         const cone = coneRef.current;
         if (cone) {
-          const hasHeading = s.mode === 'nav' && Boolean(pos.flags & POS_HAS_HEADING);
+          const hasHeading = !stale && s.mode === 'nav' && Boolean(pos.flags & POS_HAS_HEADING);
           if (hasHeading) {
             cone.style.transform = `rotate(${pos.heading.toFixed(3)}rad)`;
           }

@@ -67,6 +67,7 @@ data class MapFrame(
     ) {
         val floorShown: Boolean get() = flags and POSITION_FLOOR_SHOWN != 0
         val onScreen: Boolean get() = flags and POSITION_ON_SCREEN != 0
+        val stale: Boolean get() = flags and POSITION_STALE != 0
     }
 
     companion object {
@@ -138,7 +139,9 @@ data class MapFrame(
         const val POSITION_PRESENT = 0x01
         const val POSITION_FLOOR_SHOWN = 0x02
         const val POSITION_HAS_HEADING = 0x04
+        const val POSITION_FLOOR_LOCKED = 0x08
         const val POSITION_ON_SCREEN = 0x10
+        const val POSITION_STALE = 0x20
 
         /** Reads a frame laid out as in `knz_ffi.h` (native byte order). Offsets are pinned by the header's static sizes. */
         fun read(b: ByteBuffer): MapFrame {

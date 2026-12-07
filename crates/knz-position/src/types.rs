@@ -45,12 +45,16 @@ pub struct PdrStep {
     /// true north rather than magnetic north.
     #[serde(default)]
     pub heading_true: bool,
+    /// Optional total magnetic field magnitude `|B| = sqrt(Bx² + By² + Bz²)` in
+    /// microteslas (µT) for `MAG-VETO` ferromagnetic anomaly rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mag_field_ut: Option<f32>,
 }
 
 impl PdrStep {
     /// Convenience constructor for magnetic-only steps without gyro or pose flags.
     pub fn simple(timestamp_ms: i64, step_length_m: f32, heading_deg: f32, heading_accuracy_deg: f32) -> Self {
-        Self { timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg, yaw_rel_deg: None, pose_changed: false, heading_true: false }
+        Self { timestamp_ms, step_length_m, heading_deg, heading_accuracy_deg, yaw_rel_deg: None, pose_changed: false, heading_true: false, mag_field_ut: None }
     }
 }
 

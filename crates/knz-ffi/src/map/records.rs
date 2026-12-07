@@ -98,6 +98,8 @@ pub const KNZ_POSITION_HAS_HEADING: u8 = 1 << 2;
 pub const KNZ_POSITION_FLOOR_LOCKED: u8 = 1 << 3;
 /// The anchor is inside the viewport.
 pub const KNZ_POSITION_ON_SCREEN: u8 = 1 << 4;
+/// The position estimate is stale or degraded (age exceeded or low-confidence blackout): draw muted.
+pub const KNZ_POSITION_STALE: u8 = 1 << 5;
 /// [`KnzPositionAnchor::floor`] when the position's storey has no mesh.
 pub const KNZ_FLOOR_NONE: u8 = 0xff;
 
@@ -288,7 +290,8 @@ impl KnzFrameOut {
                     | bit(a.floor_shown, KNZ_POSITION_FLOOR_SHOWN)
                     | bit(a.heading_screen_rad.is_some(), KNZ_POSITION_HAS_HEADING)
                     | bit(p.floor_locked, KNZ_POSITION_FLOOR_LOCKED)
-                    | bit(a.on_screen, KNZ_POSITION_ON_SCREEN),
+                    | bit(a.on_screen, KNZ_POSITION_ON_SCREEN)
+                    | bit(p.stale, KNZ_POSITION_STALE),
                 tier: match p.tier {
                     Tier::Manual => 0,
                     Tier::Anchor => 1,

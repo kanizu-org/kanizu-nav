@@ -1,5 +1,6 @@
 package dev.kanizu.nav.sensors
 
+import android.hardware.SensorManager
 import dev.kanizu.nav.core.JsonCaller
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -221,5 +222,77 @@ class LiveSensorCollectorTest {
         dispatcher.closeSession(target)
         assertEquals(1, closeCount.get())
         assertTrue(runCatching { dispatcher.callBlocking("position.estimate", "") }.isFailure)
+    }
+
+    @Test
+    fun `sensor accuracy status maps to realistic heading uncertainty degrees`() {
+        assertEquals(10.0, LiveSensorCollector.headingAccuracyDegForStatus(SensorManager.SENSOR_STATUS_ACCURACY_HIGH), 0.001)
+        assertEquals(20.0, LiveSensorCollector.headingAccuracyDegForStatus(SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM), 0.001)
+        assertEquals(40.0, LiveSensorCollector.headingAccuracyDegForStatus(SensorManager.SENSOR_STATUS_ACCURACY_LOW), 0.001)
+        assertEquals(90.0, LiveSensorCollector.headingAccuracyDegForStatus(SensorManager.SENSOR_STATUS_UNRELIABLE), 0.001)
+        assertEquals(90.0, LiveSensorCollector.headingAccuracyDegForStatus(SensorManager.SENSOR_STATUS_NO_CONTACT), 0.001)
+    }
+
+    @Test
+    fun `heading accuracy prefers rotation vector values 4 over unreliable fallback status`() {
+        val accurateRv = floatArrayOf(0f, 0f, 0f, 1f, Math.toRadians(14.0).toFloat())
+        assertEquals(
+            14.0,
+            LiveSensorCollector.headingAccuracyDeg(accurateRv, SensorManager.SENSOR_STATUS_UNRELIABLE),
+            0.05,
+        )
+
+        val tinyRv = floatArrayOf(0f, 0f, 0f, 1f, 0.0f)
+        assertEquals(
+            5.0,
+            LiveSensorCollector.headingAccuracyDeg(tinyRv, SensorManager.SENSOR_STATUS_UNRELIABLE),
+            0.001,
+        )
+
+        // Unavailable sentinel (-1f) or short array falls back cleanly to onAccuracyChanged status.
+        val unavailableRv = floatArrayOf(0f, 0f, 0f, 1f, -1f)
+        assertEquals(
+            40.0,
+            LiveSensorCollector.headingAccuracyDeg(unavailableRv, SensorManager.SENSOR_STATUS_ACCURACY_LOW),
+            0.001,
+        )
+        val shortRv = floatArrayOf(0f, 0f, 0f, 1f)
+        assertEquals(
+            20.0,
+            LiveSensorCollector.headingAccuracyDeg(shortRv, SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM),
+            0.001,
+        )
+    }
+
+    @Test
+    fun `magnetic field magnitude computes microtesla norm and rejects invalid inputs`() {
+        assertEquals(50.0, LiveSensorCollector.magneticFieldMagnitudeUt(floatArrayOf(30f, 0f, 40f))!!, 0.001)
+        assertEquals(100.0, LiveSensorCollector.magneticFieldMagnitudeUt(floatArrayOf(80f, -60f, 0f))!!, 0.001)
+        assertNull(LiveSensorCollector.magneticFieldMagnitudeUt(floatArrayOf(0f, 0f, 0f)))
+        assertNull(LiveSensorCollector.magneticFieldMagnitudeUt(floatArrayOf(10f, 20f)))
+        assertNull(LiveSensorCollector.magneticFieldMagnitudeUt(floatArrayOf(Float.NaN, 10f, 20f)))
+    }
+
+    @Test
+    fun `flush forwards mag_field_ut on steps`() {
+        val received = mutableListOf<JsonObject>()
+        val collector = FakeSensorCollector(object : SensorCollectorListener {
+            override fun onSensorFlush(payload: JsonObject) { received.add(payload) }
+        })
+        collector.start()
+        val payload = buildJsonObject {
+            put("steps", JsonArray(listOf(buildJsonObject {
+                put("timestamp_ms", 4000L)
+                put("step_length_m", 0.7)
+                put("heading_deg", 120.0)
+                put("heading_accuracy_deg", 10.0)
+                put("mag_field_ut", 48.5)
+            })))
+        }
+        collector.simulateFlush(payload)
+        assertEquals(1, received.size)
+        val step = received[0]["steps"]!!.jsonArray[0].jsonObject
+        assertEquals(48.5, step["mag_field_ut"]!!.jsonPrimitive.double, 0.001)
+        assertEquals(10.0, step["heading_accuracy_deg"]!!.jsonPrimitive.double, 0.001)
     }
 }

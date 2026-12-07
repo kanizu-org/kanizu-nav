@@ -27,6 +27,16 @@ const MAG_Q_RAD_PER_M: f32 = 3.0 * DEG;
 const STEEL_RMS_RAD: f32 = 25.0 * DEG;
 /// Minimum interval between magnetometer updates once corridor-locked on gyro.
 const LOCKED_MAG_INTERVAL_MS: i64 = 5_000;
+/// Lower bound of Earth's clean indoor magnetic field band (µT).
+const MAG_BAND_MIN_UT: f32 = 20.0;
+/// Upper bound of Earth's clean indoor magnetic field band (µT).
+const MAG_BAND_MAX_UT: f32 = 75.0;
+/// Rapid `|Δ|B||` spike threshold (µT) indicating ferromagnetic distortion (steel/trains/gates).
+const MAG_SPIKE_DELTA_UT: f32 = 12.0;
+/// Consecutive stable in-band `|B|` samples required to clear a magnetometer veto.
+const MAG_RECOVER_CLEAN_STEPS: u8 = 3;
+/// Extra gyro variance added per vetoed step so heading uncertainty widens honestly.
+const MAG_VETO_GYRO_VAR_RAD2: f32 = (1.5 * DEG) * (1.5 * DEG);
 
 /// Wraps an angle in radians into `[-π, π)` in constant time.
 #[inline]
@@ -109,6 +119,12 @@ pub struct HeadingFilter {
     mag_innovs: [f32; 10],
     mag_innov_len: u8,
     mag_innov_idx: u8,
+    /// Previous finite `|B|` magnitude (µT) for `MAG-VETO` spike detection.
+    prev_mag_ut: Option<f32>,
+    /// True while `MAG-VETO` is actively rejecting corrupted magnetometer readings.
+    mag_vetoed: bool,
+    /// Consecutive stable in-band `|B|` samples observed while recovering from veto.
+    mag_clean_streak: u8,
 }
 
 impl Default for HeadingFilter {
@@ -142,11 +158,19 @@ impl HeadingFilter {
             mag_innovs: [0.0; 10],
             mag_innov_len: 0,
             mag_innov_idx: 0,
+            prev_mag_ut: None,
+            mag_vetoed: false,
+            mag_clean_streak: 0,
         }
     }
 
     pub fn reset(&mut self) {
         *self = Self::new(self.declination_rad / DEG);
+    }
+
+    /// True while `MAG-VETO` is rejecting anomalous magnetometer observations.
+    pub fn is_mag_vetoed(&self) -> bool {
+        self.mag_vetoed
     }
 
     /// Current learned offset in degrees (wrapped into `[-180, 180)`).
@@ -162,7 +186,10 @@ impl HeadingFilter {
         let yaw_rel = step.yaw_rel_deg.filter(|y| y.is_finite()).map(|y| wrap_rad(deg_to_rad(y)));
         let dt_s = self.last_step_ms.map_or(0.5, |prev| (step.timestamp_ms.saturating_sub(prev) as f32 / 1_000.0).clamp(0.0, 60.0));
         self.last_step_ms = Some(step.timestamp_ms);
-        self.last_mag_rad = Some(mag_rad);
+        let mag_vetoed = self.update_mag_veto(step.mag_field_ut);
+        if !mag_vetoed {
+            self.last_mag_rad = Some(mag_rad);
+        }
 
         // Pose-switch / pocket-swing handling (3-step settling filter).
         if step.pose_changed {
@@ -180,7 +207,13 @@ impl HeadingFilter {
                 // Switch into gyro-yaw mode; seed offset from previous map heading or magnetometer.
                 let ref_theta = self.last_theta_rad.unwrap_or(mag_rad);
                 self.bias_rad = wrap_rad(ref_theta - yaw);
-                self.var_rad2 = if self.initialized { self.var_rad2.max((25.0 * DEG).powi(2)) } else { (35.0 * DEG).powi(2) };
+                self.var_rad2 = if mag_vetoed {
+                    MAX_VAR_RAD2
+                } else if self.initialized {
+                    self.var_rad2.max((25.0 * DEG).powi(2))
+                } else {
+                    (35.0 * DEG).powi(2)
+                };
                 self.has_gyro = true;
                 self.initialized = true;
                 self.last_mag_update_ms = Some(step.timestamp_ms);
@@ -212,10 +245,13 @@ impl HeadingFilter {
             // Apply any pending sign anchor facing angle.
             self.apply_pending_anchor(step.timestamp_ms);
 
-            // Magnetometer innovation tracking + steel-zone detection.
-            let z_mag = wrap_rad(mag_rad - yaw);
-            let innov = wrap_rad(z_mag - self.bias_rad);
-            if !in_elevator && self.mag_suppress_steps == 0 {
+            // Magnetometer innovation tracking + steel-zone detection + MAG-VETO gate.
+            if mag_vetoed {
+                self.var_rad2 = (self.var_rad2 + MAG_VETO_GYRO_VAR_RAD2).min(MAX_VAR_RAD2);
+                self.mag_suppress_steps = self.mag_suppress_steps.saturating_sub(1);
+            } else if !in_elevator && self.mag_suppress_steps == 0 {
+                let z_mag = wrap_rad(mag_rad - yaw);
+                let innov = wrap_rad(z_mag - self.bias_rad);
                 self.push_mag_innov(innov);
                 let due = self.last_mag_update_ms.is_none_or(|t| step.timestamp_ms.saturating_sub(t) >= LOCKED_MAG_INTERVAL_MS);
                 if due {
@@ -255,6 +291,14 @@ impl HeadingFilter {
                 self.pose_settle_steps -= 1;
                 let theta = self.last_theta_rad.unwrap_or(mag_rad);
                 return (rad_to_deg_360(theta), 60.0);
+            }
+            if mag_vetoed {
+                self.var_rad2 = (self.var_rad2 + (8.0 * DEG).powi(2)).min(MAX_VAR_RAD2);
+                self.apply_pending_anchor(step.timestamp_ms);
+                let theta = self.last_theta_rad.unwrap_or_else(|| wrap_rad(mag_rad - self.bias_rad));
+                self.last_theta_rad = Some(theta);
+                let sigma_deg = (self.var_rad2.sqrt() / DEG).clamp(60.0, 90.0);
+                return (rad_to_deg_360(theta), sigma_deg);
             }
             self.var_rad2 = (self.var_rad2 + (MAG_Q_RAD_PER_M * step_length_m.clamp(0.1, 2.0)).powi(2)).min((45.0 * DEG).powi(2));
             self.push_yaw(mag_rad);
@@ -390,6 +434,60 @@ impl HeadingFilter {
         let mean_sq = self.mag_innovs[..n].iter().map(|v| v * v).sum::<f32>() / n as f32;
         mean_sq.sqrt() > STEEL_RMS_RAD
     }
+
+    /// `MAG-VETO`: rejects magnetometer observations when `|B|` falls outside Earth's
+    /// clean indoor band (`20..=75 µT`) or jumps by `> 12 µT` in one step, recovering
+    /// only after `MAG_RECOVER_CLEAN_STEPS` consecutive stable in-band samples (or
+    /// consecutive absent `|B|` readings so missing telemetry cannot wedge the filter).
+    fn update_mag_veto(&mut self, mag_field_ut: Option<f32>) -> bool {
+        let Some(b) = mag_field_ut else {
+            self.prev_mag_ut = None;
+            if self.mag_vetoed {
+                self.mag_clean_streak = self.mag_clean_streak.saturating_add(1);
+                if self.mag_clean_streak >= MAG_RECOVER_CLEAN_STEPS {
+                    self.mag_vetoed = false;
+                    self.mag_clean_streak = 0;
+                    return false;
+                }
+            }
+            return self.mag_vetoed;
+        };
+        let in_band = b.is_finite() && (MAG_BAND_MIN_UT..=MAG_BAND_MAX_UT).contains(&b);
+        if !in_band {
+            self.mag_vetoed = true;
+            self.mag_clean_streak = 0;
+            if b.is_finite() {
+                self.prev_mag_ut = Some(b);
+            }
+            return true;
+        }
+        let prev = self.prev_mag_ut;
+        self.prev_mag_ut = Some(b);
+        if !self.mag_vetoed {
+            if prev.is_some_and(|p| (b - p).abs() > MAG_SPIKE_DELTA_UT) {
+                self.mag_vetoed = true;
+                self.mag_clean_streak = 0;
+                return true;
+            }
+            false
+        } else {
+            let prev_in_band = prev.is_some_and(|p| (MAG_BAND_MIN_UT..=MAG_BAND_MAX_UT).contains(&p));
+            if !prev_in_band {
+                self.mag_clean_streak = 1;
+            } else if prev.is_some_and(|p| (b - p).abs() > MAG_SPIKE_DELTA_UT) {
+                self.mag_clean_streak = 0;
+            } else {
+                self.mag_clean_streak = self.mag_clean_streak.saturating_add(1);
+            }
+            if self.mag_clean_streak >= MAG_RECOVER_CLEAN_STEPS {
+                self.mag_vetoed = false;
+                self.mag_clean_streak = 0;
+                false
+            } else {
+                true
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +512,7 @@ mod tests {
                 yaw_rel_deg: Some(yaw_rel),
                 pose_changed: false,
                 heading_true: false,
+                mag_field_ut: None,
             };
             let (h, _) = f.on_step(&step, 0.7, false);
             if k >= 4 {
@@ -435,6 +534,7 @@ mod tests {
                 yaw_rel_deg: Some(yaw_rel),
                 pose_changed: k == 0,
                 heading_true: false,
+                mag_field_ut: None,
             };
             let (h, _) = f.on_step(&step, 0.7, false);
             if k >= 6 {
@@ -464,6 +564,7 @@ mod tests {
                 yaw_rel_deg: yaw,
                 pose_changed: false,
                 heading_true: false,
+                mag_field_ut: None,
             };
             let (h, s) = f.on_step(&step, 0.7, false);
             assert!(h.is_finite() && (0.0..360.0).contains(&h), "step {k}: heading {h}");
@@ -479,6 +580,7 @@ mod tests {
             yaw_rel_deg: Some(1e9),
             pose_changed: false,
             heading_true: true,
+            mag_field_ut: None,
         };
         let (h, s) = f.on_step(&step, 0.7, false);
         assert!(h.is_finite() && s.is_finite());
@@ -497,6 +599,7 @@ mod tests {
                 yaw_rel_deg: Some(50.0),
                 pose_changed: false,
                 heading_true: true,
+                mag_field_ut: None,
             };
             f.on_step(&step, 0.7, false);
         }
@@ -506,5 +609,112 @@ mod tests {
         // A corridor within 45° (e.g. 20° offset) is accepted.
         assert!(f.observe_corridor(70.0, Some(3.0), 0.95));
         assert!(f.corridor_locked);
+    }
+
+    #[test]
+    fn mag_veto_rejects_out_of_band_and_spike_anomalies_and_recovers_after_clean_streak() {
+        let mut f = HeadingFilter::new(0.0);
+        let step_with = |t: i64, hdg: f32, yaw: Option<f32>, mag_ut: Option<f32>| PdrStep {
+            timestamp_ms: t,
+            step_length_m: 0.7,
+            heading_deg: hdg,
+            heading_accuracy_deg: 15.0,
+            yaw_rel_deg: yaw,
+            pose_changed: false,
+            heading_true: true,
+            mag_field_ut: mag_ut,
+        };
+        // Seed clean heading at 90° with clean 48 µT Earth field.
+        let (h0, s0) = f.on_step(&step_with(1_000, 90.0, Some(0.0), Some(48.0)), 0.7, false);
+        assert!(!f.is_mag_vetoed());
+        assert!(angle_diff_deg(h0, 90.0).abs() < 1.0);
+        let bias_before = f.offset_deg();
+
+        // Walk past steel beam / train: |B| jumps to 95 µT (> 75 µT) with +110° corrupted azimuth.
+        let mut last_sigma = s0;
+        for k in 0..5i64 {
+            let (h, s) = f.on_step(&step_with(7_000 + k * 1_000, 200.0, Some(0.0), Some(95.0)), 0.7, false);
+            assert!(f.is_mag_vetoed(), "high |B| must trigger MAG-VETO");
+            assert!(angle_diff_deg(h, 90.0).abs() < 1.0, "gyro heading must stay uncorrupted: {h}");
+            assert!((f.offset_deg() - bias_before).abs() < 1e-3, "bias must not fuse corrupted mag");
+            assert!(s >= last_sigma - 1e-4, "uncertainty must widen during veto: {s} vs {last_sigma}");
+            last_sigma = s;
+        }
+        assert!(last_sigma > s0, "uncertainty should be wider after vetoed steps: {last_sigma} vs {s0}");
+
+        // Recovery requires 3 consecutive clean in-band samples (48 µT).
+        f.on_step(&step_with(13_000, 200.0, Some(0.0), Some(48.0)), 0.7, false);
+        assert!(f.is_mag_vetoed(), "1 clean sample is not enough to clear veto");
+        f.on_step(&step_with(14_000, 200.0, Some(0.0), Some(48.0)), 0.7, false);
+        assert!(f.is_mag_vetoed(), "2 clean samples are not enough to clear veto");
+        f.on_step(&step_with(15_000, 100.0, Some(0.0), Some(48.0)), 0.7, false);
+        assert!(!f.is_mag_vetoed(), "3rd consecutive clean sample must clear veto");
+
+        // Low |B| (< 20 µT) also vetoes.
+        f.on_step(&step_with(21_000, 250.0, Some(0.0), Some(12.0)), 0.7, false);
+        assert!(f.is_mag_vetoed(), "low |B| (< 20 µT) must trigger MAG-VETO");
+
+        // Recover again with 3 clean samples.
+        for k in 0..3i64 {
+            f.on_step(&step_with(22_000 + k * 500, 90.0, Some(0.0), Some(47.0)), 0.7, false);
+        }
+        assert!(!f.is_mag_vetoed());
+
+        // Rapid in-band spike |Δ|B|| > 12 µT (47 -> 63 µT) must also veto!
+        let bias_pre_spike = f.offset_deg();
+        f.on_step(&step_with(30_000, 220.0, Some(0.0), Some(63.0)), 0.7, false);
+        assert!(f.is_mag_vetoed(), "rapid |Δ|B|| = 16 µT spike must trigger MAG-VETO");
+        assert!((f.offset_deg() - bias_pre_spike).abs() < 1e-3, "spike azimuth must not fuse");
+    }
+
+    #[test]
+    fn mag_veto_in_mag_only_mode_holds_last_heading_and_widens_sigma() {
+        let mut f = HeadingFilter::new(0.0);
+        let mk = |t: i64, hdg: f32, mag_ut: Option<f32>| PdrStep {
+            timestamp_ms: t,
+            step_length_m: 0.7,
+            heading_deg: hdg,
+            heading_accuracy_deg: 20.0,
+            yaw_rel_deg: None,
+            pose_changed: false,
+            heading_true: true,
+            mag_field_ut: mag_ut,
+        };
+        let (h0, s0) = f.on_step(&mk(1_000, 90.0, Some(48.0)), 0.7, false);
+        assert!(!f.is_mag_vetoed());
+        assert!(angle_diff_deg(h0, 90.0).abs() < 1.0 && s0 <= 25.0);
+
+        // Corrupted steel reading (110 µT, heading spun to 250°) must be vetoed.
+        let (h1, s1) = f.on_step(&mk(1_500, 250.0, Some(110.0)), 0.7, false);
+        assert!(f.is_mag_vetoed());
+        assert!(angle_diff_deg(h1, 90.0).abs() < 1.0, "mag-only veto must hold prior heading, got {h1}");
+        assert!(s1 >= 60.0, "mag-only veto must report wide sigma, got {s1}");
+    }
+
+    #[test]
+    fn mag_veto_clears_when_mag_field_ut_is_absent_for_consecutive_steps() {
+        let mut f = HeadingFilter::new(0.0);
+        let mk = |t: i64, hdg: f32, mag_ut: Option<f32>| PdrStep {
+            timestamp_ms: t,
+            step_length_m: 0.7,
+            heading_deg: hdg,
+            heading_accuracy_deg: 20.0,
+            yaw_rel_deg: None,
+            pose_changed: false,
+            heading_true: true,
+            mag_field_ut: mag_ut,
+        };
+        f.on_step(&mk(1_000, 90.0, Some(48.0)), 0.7, false);
+        f.on_step(&mk(1_500, 250.0, Some(110.0)), 0.7, false);
+        assert!(f.is_mag_vetoed());
+
+        // 1st and 2nd None steps keep veto latched, 3rd clears it so sigma is never permanently wedged.
+        f.on_step(&mk(2_000, 100.0, None), 0.7, false);
+        assert!(f.is_mag_vetoed());
+        f.on_step(&mk(2_500, 100.0, None), 0.7, false);
+        assert!(f.is_mag_vetoed());
+        let (h3, s3) = f.on_step(&mk(3_000, 100.0, None), 0.7, false);
+        assert!(!f.is_mag_vetoed(), "consecutive None |B| steps must release MAG-VETO");
+        assert!(angle_diff_deg(h3, 100.0).abs() < 1.0 && s3 <= 25.0, "heading should resume normally, got ({h3}, {s3})");
     }
 }

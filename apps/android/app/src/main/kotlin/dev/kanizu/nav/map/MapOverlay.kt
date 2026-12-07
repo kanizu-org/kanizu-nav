@@ -316,29 +316,32 @@ internal fun boxNearPoint(cx: Float, cy: Float, halfW: Float, halfH: Float, px: 
 
 private const val MAX_LABEL_SCALE = 1.5f
 
-/** The you-are-here puck: accuracy disc, white ring, route-blue dot, and a heading cone when there is one. */
+/** The you-are-here puck: accuracy disc, white ring, route-blue (or muted slate when stale) dot, and a heading cone when fresh. */
 private fun DrawScope.drawPosition(p: MapFrame.PositionAnchor, fadeScale: Float = 1f) {
     val c = Offset(pt(p.xPt), pt(p.yPt))
     val alpha = (if (p.floorShown) 1f else 0.4f) * fadeScale.coerceIn(0f, 1f)
+    val tint = if (p.stale) SnColor.ink3 else SnColor.route
     val accuracy = min(pt(p.accuracyRadiusPt), size.maxDimension)
     if (accuracy > 14.dp.toPx()) {
-        drawCircle(SnColor.route.copy(alpha = 0.14f * alpha), accuracy, c)
-        drawCircle(SnColor.route.copy(alpha = 0.28f * alpha), accuracy, c, style = Stroke(width = 1.dp.toPx()))
+        drawCircle(tint.copy(alpha = 0.14f * alpha), accuracy, c)
+        drawCircle(tint.copy(alpha = 0.28f * alpha), accuracy, c, style = Stroke(width = 1.dp.toPx()))
     }
-    p.headingScreenRad?.let { heading ->
-        rotate(Math.toDegrees(heading.toDouble()).toFloat(), c) {
-            val cone = Path().apply {
-                moveTo(c.x, c.y)
-                lineTo(c.x - 14.dp.toPx(), c.y - 30.dp.toPx())
-                lineTo(c.x + 14.dp.toPx(), c.y - 30.dp.toPx())
-                close()
+    if (!p.stale) {
+        p.headingScreenRad?.let { heading ->
+            rotate(Math.toDegrees(heading.toDouble()).toFloat(), c) {
+                val cone = Path().apply {
+                    moveTo(c.x, c.y)
+                    lineTo(c.x - 14.dp.toPx(), c.y - 30.dp.toPx())
+                    lineTo(c.x + 14.dp.toPx(), c.y - 30.dp.toPx())
+                    close()
+                }
+                drawPath(cone, SnColor.route.copy(alpha = 0.28f * alpha))
             }
-            drawPath(cone, SnColor.route.copy(alpha = 0.28f * alpha))
         }
     }
     drawCircle(SnColor.ink.copy(alpha = 0.18f * alpha), 11.5.dp.toPx(), c + Offset(0f, 1.dp.toPx()))
     drawCircle(SnColor.surface.copy(alpha = alpha), 10.dp.toPx(), c)
-    drawCircle(SnColor.route.copy(alpha = alpha), 7.dp.toPx(), c)
+    drawCircle(tint.copy(alpha = alpha), 7.dp.toPx(), c)
 }
 
 /** Points to pixels: the map's logical points are Android's dp (the viewport's scale_factor is the density). */

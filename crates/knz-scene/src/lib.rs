@@ -78,6 +78,8 @@ pub use pip::{
     PIP_MIN_REDRAW_INTERVAL_S, PIP_MIN_SIDE_PX, PIP_PROGRESS_STEP_M,
 };
 pub use plan::{build_level_plan, build_remaining_plans, build_storey_plan, FloorPlan, PlanSet, PlanStore};
-pub use scene::{CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition};
+pub use scene::{
+    CutawayMode, DrawItem, FrameSnapshot, HaloFrame, MarkerError, OffRouteTether, PickOptions, PickResult, PositionAnchor, PositionHalo, Scene, UserPosition,
+};
 pub use theme::{ColorScheme, Theme};
 pub use transition::{InsetAnchors, InsetCamera, PassThroughRing, PipSpec, TransitionDirection, TransitionFloorReadiness, TransitionKey, TransitionPlan};

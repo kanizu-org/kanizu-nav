@@ -180,6 +180,54 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         return (0.0, 180.0, false)
     }
 
+    /// Computes total magnetic field magnitude `|B|` in microteslas (µT) from calibrated 3-axis vector.
+    static func magneticFieldMagnitudeUt(x: Double, y: Double, z: Double) -> Double? {
+        guard x.isFinite, y.isFinite, z.isFinite else { return nil }
+        let mag = sqrt(x * x + y * y + z * z)
+        guard mag.isFinite, mag > 1e-6 else { return nil }
+        return mag
+    }
+
+    /// Validates `CLLocation.course` + `courseAccuracy` (`>= 0` and `<= 45°`), normalising into `[0, 360)`.
+    static func validCourseDeg(course: Double, courseAccuracy: Double) -> Double? {
+        guard course.isFinite, course >= 0, courseAccuracy.isFinite, courseAccuracy >= 0, courseAccuracy <= 45.0 else {
+            return nil
+        }
+        let deg = course.truncatingRemainder(dividingBy: 360.0)
+        return deg < 0 ? deg + 360.0 : deg
+    }
+
+    /// Builds a `position.sensors` radio entry, classifying `CLLocation.floor != nil` as `"apple_indoor"`
+    /// with `floor_level` and forwarding valid `course` as `heading_deg`.
+    static func radioEntry(
+        timestampMs: Int64,
+        lon: Double,
+        lat: Double,
+        horizontalAccuracy: Double,
+        floorLevel: Int?,
+        course: Double,
+        courseAccuracy: Double
+    ) -> [String: Any]? {
+        guard horizontalAccuracy.isFinite, horizontalAccuracy > 0, horizontalAccuracy <= 30,
+              lon.isFinite, lat.isFinite else {
+            return nil
+        }
+        var entry: [String: Any] = [
+            "timestamp_ms": timestampMs,
+            "lon": lon,
+            "lat": lat,
+            "accuracy_m": horizontalAccuracy,
+            "source": floorLevel != nil ? "apple_indoor" : "gnss_outdoor",
+        ]
+        if let floorLevel = floorLevel {
+            entry["floor_level"] = floorLevel
+        }
+        if let headingDeg = validCourseDeg(course: course, courseAccuracy: courseAccuracy) {
+            entry["heading_deg"] = headingDeg
+        }
+        return entry
+    }
+
     // MARK: - Pedometer
 
     private func startPedometer() {
@@ -205,12 +253,14 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 guard deltaSteps > 0 else { return }
 
                 let compass: (headingDeg: Double, accuracyDeg: Double, isTrue: Bool)
+                var magFieldUt: Double?
                 if let h = self.latestHeading {
                     compass = Self.compassHeading(
                         trueHeading: h.trueHeading,
                         magneticHeading: h.magneticHeading,
                         headingAccuracy: h.headingAccuracy
                     )
+                    magFieldUt = Self.magneticFieldMagnitudeUt(x: h.x, y: h.y, z: h.z)
                 } else {
                     compass = (0.0, 180.0, false)
                 }
@@ -245,8 +295,11 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                         "heading_true": compass.isTrue,
                         "pose_changed": i == 0 && poseChanged,
                     ]
-                    if let yawRelDeg {
+                    if let yawRelDeg = yawRelDeg {
                         step["yaw_rel_deg"] = yawRelDeg
+                    }
+                    if let magFieldUt = magFieldUt {
+                        step["mag_field_ut"] = magFieldUt
                     }
                     self.pendingSteps.append(step)
                 }
@@ -312,15 +365,16 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard isActive else { return }
         for location in locations {
-            guard location.horizontalAccuracy > 0, location.horizontalAccuracy <= 30 else { continue }
             let ts = Int64(location.timestamp.timeIntervalSince1970 * 1000.0)
-            let entry: [String: Any] = [
-                "timestamp_ms": ts,
-                "lon": location.coordinate.longitude,
-                "lat": location.coordinate.latitude,
-                "accuracy_m": location.horizontalAccuracy,
-                "source": "gnss_outdoor",
-            ]
+            guard let entry = Self.radioEntry(
+                timestampMs: ts,
+                lon: location.coordinate.longitude,
+                lat: location.coordinate.latitude,
+                horizontalAccuracy: location.horizontalAccuracy,
+                floorLevel: location.floor?.level,
+                course: location.course,
+                courseAccuracy: location.courseAccuracy
+            ) else { continue }
             pendingRadio.append(entry)
             maxEmittedTimestampMs = max(maxEmittedTimestampMs, ts)
         }

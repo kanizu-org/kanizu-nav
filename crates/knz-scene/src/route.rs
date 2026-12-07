@@ -253,6 +253,12 @@ pub const PIN_ACROSS_CENTER: f32 = 2.0;
 pub const PIN_ACROSS_RIM: f32 = 3.0;
 /// `|across|` down the middle of an upright flight; its edges are one either side.
 pub const FLIGHT_ACROSS_CENTER: f32 = 5.0;
+/// `|across|` down the middle of a dashed off-route tether (`|across| ∈ 7..=8`).
+pub const TETHER_ACROSS_CENTER: f32 = 7.5;
+/// Half-span of the tether's `across` band (`7.0..=8.0`).
+pub const TETHER_ACROSS_HALF: f32 = 0.5;
+/// Half-width scale of the off-route tether relative to the route ribbon's half-width.
+const TETHER_WIDTH_SCALE: f32 = 0.32;
 
 /// A pin that is part of the current ribbon mesh.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -314,14 +320,21 @@ impl RibbonVertex {
         (PIN_ACROSS_CENTER..=PIN_ACROSS_RIM).contains(&self.across.abs())
     }
 
-    /// On an upright flight.
+    /// On an upright flight (`|across| ∈ 4..=6`).
     pub fn is_flight(&self) -> bool {
-        self.across.abs() >= FLIGHT_ACROSS_CENTER - 1.0
+        (FLIGHT_ACROSS_CENTER - 1.0..=FLIGHT_ACROSS_CENTER + 1.0).contains(&self.across.abs())
+    }
+
+    /// On a dashed off-route tether (`|across| ∈ 7..=8`).
+    pub fn is_tether(&self) -> bool {
+        (TETHER_ACROSS_CENTER - TETHER_ACROSS_HALF..=TETHER_ACROSS_CENTER + TETHER_ACROSS_HALF).contains(&self.across.abs())
     }
 
     /// `-1..1` across the ribbon, wherever the vertex is on it (`across` itself for a pin).
     pub fn across_ribbon(&self) -> f32 {
-        if self.is_flight() {
+        if self.is_tether() {
+            (self.across.abs() - TETHER_ACROSS_CENTER) / TETHER_ACROSS_HALF
+        } else if self.is_flight() {
             self.across - FLIGHT_ACROSS_CENTER * self.across.signum()
         } else {
             self.across
@@ -373,6 +386,45 @@ impl RibbonMesh {
         let mut b = Aabb::EMPTY;
         self.vertices.iter().for_each(|v| b.grow(v.expanded_position(half)));
         b
+    }
+
+    /// Appends a subtle dashed off-route tether quad (`|across| ∈ 7..=8`) connecting
+    /// exploded world endpoints `a` (raw estimate) and `b` (matched route point)
+    /// into the on-floor index range without disturbing off-floor indices.
+    pub fn append_tether(&mut self, a: Vec3, b: Vec3) {
+        let d = b - a;
+        let len = d.x.hypot(d.z);
+        if !len.is_finite()
+            || len < 1e-3
+            || !a.x.is_finite()
+            || !a.y.is_finite()
+            || !a.z.is_finite()
+            || !b.x.is_finite()
+            || !b.y.is_finite()
+            || !b.z.is_finite()
+        {
+            return;
+        }
+        let side = vec3(d.z / len, 0.0, -d.x / len) * TETHER_WIDTH_SCALE;
+        let (left, right) = (TETHER_ACROSS_CENTER + TETHER_ACROSS_HALF, TETHER_ACROSS_CENTER - TETHER_ACROSS_HALF);
+        let base_v = self.vertices.len() as u32;
+        self.vertices.extend([
+            RibbonVertex { position: a.to_array(), offset: side.to_array(), along_m: 0.0, across: left },
+            RibbonVertex { position: a.to_array(), offset: (-side).to_array(), along_m: 0.0, across: right },
+            RibbonVertex { position: b.to_array(), offset: (-side).to_array(), along_m: len, across: right },
+            RibbonVertex { position: b.to_array(), offset: side.to_array(), along_m: len, across: left },
+        ]);
+        let tether_idx = [base_v, base_v + 1, base_v + 2, base_v, base_v + 2, base_v + 3];
+        let split = (self.on_floor_end as usize).min(self.indices.len());
+        self.indices.splice(split..split, tether_idx);
+        self.on_floor_end = (split + tether_idx.len()) as u32;
+    }
+
+    /// Clones this base ribbon and appends a dashed off-route tether between `a` and `b`.
+    pub fn with_tether(&self, a: Vec3, b: Vec3) -> Self {
+        let mut out = self.clone();
+        out.append_tether(a, b);
+        out
     }
 }
 
@@ -1188,6 +1240,23 @@ mod tests {
         for v in mesh.vertices.iter().filter(|v| !v.is_pin()) {
             let y = v.position[1];
             assert!(y <= UPWARD_CLIP_HEIGHT_M + 0.05 || y >= 10.0, "unclipped stair ribbon floated through hidden 2F at y={y}");
+        }
+    }
+
+    #[test]
+    fn off_route_tether_encodes_band_7_to_8_inside_on_floor_range() {
+        let base = build_ribbon(&path(), &RibbonParams::new(ViewMode::Oblique3d, 1.0, 0.0, 10.0).single_floor(true));
+        let base_on_floor = base.on_floor_end;
+        let base_off_floor = base.indices[base.on_floor_end as usize..].to_vec();
+        let tethered = base.with_tether(vec3(0.0, 0.35, 0.0), vec3(4.0, 0.35, 0.0));
+        assert_eq!(tethered.vertices.len(), base.vertices.len() + 4);
+        assert_eq!(tethered.on_floor_end, base_on_floor + 6);
+        assert_eq!(tethered.indices[tethered.on_floor_end as usize..], base_off_floor);
+        let tether_verts: Vec<&RibbonVertex> = tethered.vertices.iter().filter(|v| v.is_tether()).collect();
+        assert_eq!(tether_verts.len(), 4);
+        for v in tether_verts {
+            assert!((7.0..=8.0).contains(&v.across.abs()), "tether across {} out of 7..=8", v.across);
+            assert!(!v.is_pin() && !v.is_flight());
         }
     }
 }
