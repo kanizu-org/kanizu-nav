@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -76,6 +77,7 @@ fun StaNaviApp(vm: StationViewModel) {
     val packages by vm.packages.collectAsState()
     val current by vm.current.collectAsState()
     val error by vm.error.collectAsState()
+    val loading by vm.loading.collectAsState()
     val frame by vm.mapHost.frames.collectAsState()
     val onboarding by vm.onboarding.state.collectAsState()
     val state = controller?.state?.collectAsState()?.value ?: UiState()
@@ -169,7 +171,7 @@ fun StaNaviApp(vm: StationViewModel) {
                 },
                 modifier = Modifier.fillMaxSize(),
             )
-            MapOverlay(frame, catalog, lang, Modifier.fillMaxSize())
+            MapOverlay(frame, catalog, lang, Modifier.fillMaxSize(), relocatedSeq = state.relocatedSeq)
             MarkerLayer(
                 frame = frame,
                 markers = state.markers,
@@ -226,20 +228,21 @@ fun StaNaviApp(vm: StationViewModel) {
                         if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
                     }
                     val failure = error
-                    if (failure != null) {
+                    // With no station on show the failure is all there is: it stays as a banner. A failed
+                    // switch over a working station is reported once in an alert instead.
+                    if (failure != null && info == null) {
                         ErrorBanner("${Str.loadFailed.get(lang)}: $failure")
                     } else if (info == null) {
                         LoadingPill(Str.loading.get(lang))
                     }
                 }
                 Row(verticalAlignment = Alignment.Top) {
-                    Box(Modifier.weight(1f).padding(end = SnSpace.s2)) {
-                        state.toast?.let { ToastPill(it, lang, onDone = { id -> controller?.consumeToast(id) }) }
-                    }
+                    Spacer(Modifier.weight(1f))
                     if (info != null && phase !is Phase.Search) {
                         val in3d = frame?.viewMode == MapFrame.VIEW_OBLIQUE_3D
                         val rail = remember(info) { FloorRailModel.railFloors(info) }
                         val floorOfLevel = remember(info) { info.levels.mapNotNull { l -> l.floor?.let { l.levelId to it } }.toMap() }
+                        val hereFloor = state.here?.levelId?.let { floorOfLevel[it] }
                         // A category's results, per storey: badged on the rail and on the steppers past it.
                         val counts = (phase as? Phase.Results)?.takeIf { it.categoryId != null }?.results
                             ?.mapNotNull { floorOfLevel[it.levelId] }?.groupingBy { it }?.eachCount().orEmpty()
@@ -264,6 +267,10 @@ fun StaNaviApp(vm: StationViewModel) {
                             // Labels stay out from under the controls, and framing keeps clear of them.
                             onObstacle = { name, rect -> if (rect != null) insets.obstacles[name] = rect else insets.obstacles.remove(name) },
                             navigating = nav != null,
+                            hereFloor = hereFloor,
+                            cameraAzimuthRad = state.cameraAzimuthRad,
+                            onLocate = { controller?.locate() },
+                            onResetNorth = { controller?.resetNorth(is3D = in3d) },
                         )
                     }
                 }
@@ -280,6 +287,12 @@ fun StaNaviApp(vm: StationViewModel) {
                             allCategories = state.allCategories,
                             lang = lang,
                             onCategory = { controller?.openCategory(it) },
+                            positionStatus = state.positionStatus,
+                            zoneAmbiguous = state.here?.zoneAmbiguous == true,
+                            suggestedLevelId = state.here?.suggestedLevelId,
+                            floorName = floorName,
+                            onZonePrompt = { controller?.openZoneDialog() },
+                            onConfirmArrivedFloor = { controller?.confirmArrivedFloor(it) },
                             mySpots = state.mySpots,
                             onOpenMySpots = { controller?.openMySpots() },
                             onOpenSavedSpot = { controller?.openSavedSpot(it) },
@@ -308,6 +321,7 @@ fun StaNaviApp(vm: StationViewModel) {
                             onPick = { controller?.selectPoi(it.poiId) },
                             onRoute = { controller?.directions(it) },
                             onClose = { controller?.back() },
+                            hasPosition = state.canUseCurrentLocation,
                         )
                         Phase.MySpots -> MySpotsContent(
                             spots = state.mySpots,
@@ -359,6 +373,7 @@ fun StaNaviApp(vm: StationViewModel) {
                             onProfile = { controller?.setProfile(it) },
                             onPreferIndoor = { controller?.setPreferIndoor(it) },
                             onStart = { controller?.startNav() },
+                            onPickWhereIAm = { controller?.openFixSheet() },
                         )
                         is Phase.Navigating -> NavHud(
                             phase = phase,
@@ -380,6 +395,9 @@ fun StaNaviApp(vm: StationViewModel) {
                             onConfirmFloor = { controller?.confirmFloor(it) },
                             onConfirmArrivedFloor = { controller?.confirmArrivedFloor(it) },
                             suggestedLevelId = state.here?.suggestedLevelId,
+                            positionStatus = state.positionStatus,
+                            zoneAmbiguous = state.here?.zoneAmbiguous == true,
+                            onZonePrompt = { controller?.openZoneDialog() },
                             onAcceptReroute = { controller?.acceptReroute() },
                             onDismissReroute = { controller?.dismissReroute() },
                             onConfirmArrival = { controller?.confirmArrival() },
@@ -455,7 +473,90 @@ fun StaNaviApp(vm: StationViewModel) {
                     onConfirmZone = { controller?.confirmZone(it) },
                     onTapOnMap = { controller?.startMapTeleportFromFixSheet() },
                     onClose = { controller?.closeFixSheet() },
+                    onClearPosition = if (state.here != null) ({ controller?.requestClearPosition() }) else null,
                 )
+            }
+
+            state.toast?.let { toast ->
+                val toastOffsetPx = if (pickOnMap == null) (sheet.height + with(localDensity) { 12.dp.toPx() }).roundToInt() else with(localDensity) { 24.dp.toPx() }.roundToInt()
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .offset { IntOffset(0, -toastOffsetPx) }
+                        .padding(horizontal = SnSpace.s4),
+                ) {
+                    ToastPill(toast, lang, onDone = { id -> controller?.consumeToast(id) })
+                }
+            }
+
+            if (state.noPositionDialogOpen) {
+                SnChoiceDialog(
+                    title = Str.noPosition.get(lang),
+                    body = Str.noPositionBody.get(lang),
+                    choices = listOf(
+                        DialogChoice(
+                            id = "dialog.noPosition.pick",
+                            label = Str.pickWhereIAm.get(lang),
+                            kind = ButtonKind.Primary,
+                            onSelect = { controller?.openFixSheet() },
+                        ),
+                    ),
+                    lang = lang,
+                    onCancel = { controller?.dismissNoPositionDialog() },
+                    tag = "dialog.noPosition",
+                )
+            }
+
+            if (state.zoneDialogOpen) {
+                SnChoiceDialog(
+                    title = Str.zoneAmbiguousPrompt.get(lang),
+                    body = Str.zoneAmbiguousBody.get(lang),
+                    choices = listOf(
+                        DialogChoice(
+                            id = "dialog.zone.inside",
+                            label = Str.paidZone.get(lang),
+                            kind = ButtonKind.Primary,
+                            onSelect = { controller?.confirmZone(paid = true) },
+                        ),
+                        DialogChoice(
+                            id = "dialog.zone.outside",
+                            label = Str.freeZone.get(lang),
+                            kind = ButtonKind.Tinted,
+                            onSelect = { controller?.confirmZone(paid = false) },
+                        ),
+                    ),
+                    lang = lang,
+                    onCancel = { controller?.dismissZoneDialog() },
+                    tag = "dialog.zone",
+                )
+            }
+
+            if (state.clearPositionConfirmOpen) {
+                SnConfirmDialog(
+                    title = Str.clearPosition.get(lang),
+                    body = Str.clearPositionConfirm.get(lang),
+                    confirmLabel = Str.clearPosition.get(lang),
+                    lang = lang,
+                    destructive = true,
+                    onConfirm = { controller?.confirmClearPosition() },
+                    onCancel = { controller?.dismissClearPositionConfirm() },
+                    tag = "dialog.clearPosition",
+                )
+            }
+
+            val alertFailure = error
+            if (alertFailure != null && info != null) {
+                SnAlertDialog(
+                    title = Str.loadFailed.get(lang),
+                    body = alertFailure,
+                    lang = lang,
+                    onDismiss = vm::dismissError,
+                    tag = "dialog.loadFailed",
+                )
+            }
+
+            if (loading) {
+                LoadingOverlay(Str.loadingStation.get(lang))
             }
 
             if (!onboarding.termsAccepted) {

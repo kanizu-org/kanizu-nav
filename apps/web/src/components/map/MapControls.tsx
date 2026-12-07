@@ -1,26 +1,23 @@
 import { Layers, Navigation, Navigation2 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useEffect, useMemo, useRef, useState, type Ref } from 'react';
-import { toast } from 'sonner';
 import { useT } from '../../i18n/index.ts';
-import { wrapAngleRad } from '../../state/nav.ts';
 import { effectiveExplode, EXPLODE_MAX_SHORT, explodeMax, stackStoreys, type CutawayMode } from '../../state/floorRail.ts';
+import { isCompassVisible } from '../../state/positionState.ts';
 import { useApp } from '../../state/store.ts';
 import { knzRuntime } from '../../wasm/runtime.ts';
-import { REST_AZIMUTH_3D } from '../../wasm/types.ts';
 import { IconButton } from '../ui/IconButton.tsx';
 import { Slider } from '../ui/Slider.tsx';
 import { FloorRail, RAIL_SPRING } from './FloorRail.tsx';
 
 function useLocate() {
-  const { t } = useT();
   return () => {
     const s = useApp.getState();
     if (s.mode === 'nav') return s.setFollow(true);
-    // No fix: say so rather than fly to a position we do not have.
-    if (!s.positionAvailable) return void toast(t('noPosition'));
+    // No position fix: open the No-position action-choice dialog offering Fix Sheet / quick picks.
+    if (!s.positionAvailable) return s.openNoPositionDialog();
     const node = s.station.nodeCoords[s.hereNodeId];
-    if (!node) return;
+    if (!node) return s.openNoPositionDialog();
     s.setActiveLevel(node.levelId);
     const curSpan = knzRuntime.getView()?.span_m ?? 80;
     knzRuntime.flyTo({ east: node.x, north: node.y, span_m: Math.min(curSpan, 80) });
@@ -30,8 +27,7 @@ function useLocate() {
 function useNorthUp() {
   const viewMode = useApp((s) => s.viewMode);
   const bearing = useApp((s) => s.bearing);
-  const rest = viewMode === '3d' ? REST_AZIMUTH_3D : 0;
-  return { bearing, northUp: Math.abs(wrapAngleRad(bearing - rest)) < 0.03 };
+  return { bearing, northUp: !isCompassVisible(bearing, viewMode) };
 }
 
 /**
@@ -142,10 +138,12 @@ function ViewControl({ vertical = false }: { vertical?: boolean }) {
 }
 
 function useResetNorth() {
+  const { t } = useT();
   return () => {
     const s = useApp.getState();
     s.setHeadingUp(false);
     knzRuntime.resetNorth(s.viewMode);
+    s.showToast(t('northUpShort'));
   };
 }
 

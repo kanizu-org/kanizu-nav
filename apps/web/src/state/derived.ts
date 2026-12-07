@@ -23,12 +23,19 @@ function getCosts(sceneVersion: number, from: number, blocked: string[], profile
   return costs;
 }
 
+const NO_WALKS: Map<string, WalkInfo> = new Map();
+
+/** With no position fix there is no "here" to walk from, so no costs are computed at all. */
 function useWalkMap(): Map<string, WalkInfo> {
   const sceneVersion = useApp((s) => s.sceneVersion);
   const from = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
   const profile = useApp((s) => s.profile);
-  return useMemo(() => getCosts(sceneVersion, from, blocked, profile), [sceneVersion, from, blocked, profile]);
+  const hasPosition = useApp((s) => s.positionAvailable);
+  return useMemo(
+    () => (hasPosition ? getCosts(sceneVersion, from, blocked, profile) : NO_WALKS),
+    [hasPosition, sceneVersion, from, blocked, profile],
+  );
 }
 
 /** Rust's walk to a POI under the active profile: real seconds and metres, zone relation, gate. */
@@ -362,7 +369,12 @@ export function sortPois(
   const list = [...pois];
   if (sort === 'name') list.sort((a, b) => pickL10n(a.name, lang).localeCompare(pickL10n(b.name, lang), lang));
   else if (sort === 'vacancy') {
-    list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || compareCost(costOf(a), costOf(b)));
+    list.sort(
+      (a, b) =>
+        (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) ||
+        compareCost(costOf(a), costOf(b)) ||
+        pickL10n(a.name, lang).localeCompare(pickL10n(b.name, lang), lang),
+    );
   } else {
     // A broken lift never sorts ahead of a working one; then the same side of the fare gates
     // first, however close the other side looks.

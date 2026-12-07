@@ -18,6 +18,15 @@ private enum SheetKind: Hashable {
     }
 }
 
+/// A centred dialog shown over the bottom sheet, one at a time.
+private enum SheetDialog: Hashable, Identifiable {
+    case noPosition
+    case zone
+    case clearPosition
+
+    var id: Self { self }
+}
+
 /// The persistent bottom sheet (a native sheet with detents, like Maps).
 /// It never dismisses; the map behind stays live up to the medium detent.
 struct StationSheet: View {
@@ -25,6 +34,10 @@ struct StationSheet: View {
     @Binding var menuOpen: Bool
     @Binding var detent: PresentationDetent
     @State private var pendingTutorial = false
+    @State private var pendingFixSheet = false
+    @State private var pendingClearPosition = false
+    /// The centred dialog on show; follows `requestedDialog` without a presentation slide.
+    @State private var shownDialog: SheetDialog?
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
     @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 132
@@ -56,6 +69,11 @@ struct StationSheet: View {
             .onChange(of: kind) { _, next in
                 if let next { detent = defaultDetent(for: next) }
             }
+            .onChange(of: requestedDialog(state), initial: true) { _, next in
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { shownDialog = next }
+            }
             .onChange(of: state.phase.navigation?.nav?.prompt?.kind) { prev, next in
                 if prev == nil && next != nil && detent == .height(navHeight) {
                     detent = .medium
@@ -79,28 +97,105 @@ struct StationSheet: View {
                     .presentationDragIndicator(.visible)
             }
             .background(
-                Color.clear
-                    .sheet(isPresented: Binding(
-                        get: { store.controller?.state.fixSheetOpen ?? false },
-                        set: { open in if !open { store.controller?.closeFixSheet() } }
-                    )) {
-                        FixLocationSheet(
-                            quickPicks: state.quickPicks,
-                            hasZones: state.hasZones,
-                            zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
-                            floorName: { levelId in
-                                state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
-                            },
-                            lang: state.lang,
-                            onPick: { store.controller?.applyQuickPick($0) },
-                            onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
-                            onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
-                            onClose: { store.controller?.closeFixSheet() }
-                        )
-                        .presentationDetents([.medium, .large])
-                        .presentationDragIndicator(.visible)
-                    }
+                ZStack {
+                    Color.clear
+                        .sheet(isPresented: Binding(
+                            get: { store.controller?.state.fixSheetOpen ?? false },
+                            set: { open in if !open { store.controller?.closeFixSheet() } }
+                        ), onDismiss: {
+                            // The confirmation is presented once the sheet is gone, never over it.
+                            if pendingClearPosition {
+                                pendingClearPosition = false
+                                store.controller?.requestClearPosition()
+                            }
+                        }) {
+                            FixLocationSheet(
+                                quickPicks: state.quickPicks,
+                                hasZones: state.hasZones,
+                                zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                                floorName: { levelId in
+                                    state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+                                },
+                                lang: state.lang,
+                                onPick: { store.controller?.applyQuickPick($0) },
+                                onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
+                                onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
+                                onClose: { store.controller?.closeFixSheet() },
+                                onClearPosition: state.here == nil ? nil : { () -> Void in
+                                    pendingClearPosition = true
+                                    store.controller?.closeFixSheet()
+                                }
+                            )
+                            .presentationDetents([.medium, .large])
+                            .presentationDragIndicator(.visible)
+                        }
+                    Color.clear
+                        .fullScreenCover(item: $shownDialog, onDismiss: {
+                            if pendingFixSheet {
+                                pendingFixSheet = false
+                                store.controller?.openFixSheet()
+                            }
+                        }) { dialog in
+                            dialogView(dialog, lang: state.lang)
+                                .presentationBackground(.clear)
+                        }
+                }
             )
+    }
+
+    /// At most one dialog at a time; a confirmation the user asked for wins over a prompt the app raised.
+    private func requestedDialog(_ state: UiState) -> SheetDialog? {
+        if state.clearPositionConfirmOpen { return .clearPosition }
+        if state.zoneDialogOpen { return .zone }
+        if state.noPositionDialogOpen { return .noPosition }
+        return nil
+    }
+
+    @ViewBuilder
+    private func dialogView(_ dialog: SheetDialog, lang: Lang) -> some View {
+        switch dialog {
+        case .noPosition:
+            SnChoiceDialog(
+                title: Str.noPosition.get(lang),
+                bodyText: Str.noPositionBody.get(lang),
+                choices: [
+                    DialogChoice(id: "dialog.noPosition.pick", label: Str.pickWhereIAm.get(lang), kind: .primary) {
+                        pendingFixSheet = true
+                        store.controller?.dismissNoPositionDialog()
+                    },
+                ],
+                lang: lang,
+                onCancel: { store.controller?.dismissNoPositionDialog() },
+                identifier: "dialog.noPosition"
+            )
+        case .zone:
+            SnChoiceDialog(
+                title: Str.zoneAmbiguousPrompt.get(lang),
+                bodyText: Str.zoneAmbiguousBody.get(lang),
+                choices: [
+                    DialogChoice(id: "dialog.zone.inside", label: Str.paidZone.get(lang), kind: .primary) {
+                        store.controller?.confirmZone(paid: true)
+                    },
+                    DialogChoice(id: "dialog.zone.outside", label: Str.freeZone.get(lang), kind: .tinted) {
+                        store.controller?.confirmZone(paid: false)
+                    },
+                ],
+                lang: lang,
+                onCancel: { store.controller?.dismissZoneDialog() },
+                identifier: "dialog.zone"
+            )
+        case .clearPosition:
+            SnConfirmDialog(
+                title: Str.clearPosition.get(lang),
+                bodyText: Str.clearPositionConfirm.get(lang),
+                confirmLabel: Str.clearPosition.get(lang),
+                lang: lang,
+                destructive: true,
+                onConfirm: { store.controller?.confirmClearPosition() },
+                onCancel: { store.controller?.dismissClearPositionConfirm() },
+                identifier: "dialog.clearPosition"
+            )
+        }
     }
 
     private func detents(for kind: SheetKind) -> Set<PresentationDetent> {
@@ -148,6 +243,12 @@ struct StationSheet: View {
                     mySpots: state.mySpots,
                     lang: lang,
                     onCategory: { controller?.openCategory($0) },
+                    positionStatus: state.positionStatus,
+                    zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                    suggestedLevelId: state.here?.suggestedLevelId,
+                    floorName: floorName,
+                    onZonePrompt: { controller?.openZoneDialog() },
+                    onConfirmArrivedFloor: { controller?.confirmArrivedFloor($0) },
                     onOpenMySpots: { controller?.openMySpots() },
                     onOpenSavedSpot: { controller?.openSavedSpot(id: $0) }
                 )
@@ -175,6 +276,7 @@ struct StationSheet: View {
                 ResultsContent(
                     resultSet: resultSet,
                     hasZones: state.hasZones,
+                    hasPosition: state.canUseCurrentLocation,
                     floorName: floorName,
                     lang: lang,
                     onFilter: { controller?.setResultFilter($0, activeLevelId: activeLevelId) },
@@ -241,7 +343,8 @@ struct StationSheet: View {
                     onSwap: { controller?.swapEndpoints() },
                     onProfile: { controller?.setProfile($0) },
                     onPreferIndoor: { controller?.setPreferIndoor($0) },
-                    onStart: { controller?.startNav() }
+                    onStart: { controller?.startNav() },
+                    onPickWhereIAm: { controller?.openFixSheet() }
                 )
             }
         case .pickOnMap:
@@ -280,7 +383,10 @@ struct StationSheet: View {
                     isHeadphones: controller?.isHeadphonesConnectedNow ?? false,
                     onVoicePref: { controller?.setVoicePref($0) },
                     onHapticsEnabled: { controller?.setHapticsEnabled($0) },
-                    onPrepareHaptics: { controller?.setPrepareHaptics($0) }
+                    onPrepareHaptics: { controller?.setPrepareHaptics($0) },
+                    positionStatus: state.positionStatus,
+                    zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                    onZonePrompt: { controller?.openZoneDialog() }
                 )
             }
         }
@@ -347,6 +453,12 @@ private struct BrowseContent: View {
     let mySpots: [ResolvedMySpot]
     let lang: Lang
     let onCategory: (CategoryChip) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var suggestedLevelId: String? = nil
+    var floorName: (String?) -> String = { _ in "—" }
+    var onZonePrompt: () -> Void = {}
+    var onConfirmArrivedFloor: (String) -> Void = { _ in }
     let onOpenMySpots: () -> Void
     let onOpenSavedSpot: (String) -> Void
 
@@ -407,8 +519,28 @@ private struct BrowseContent: View {
                 HStack(spacing: SnSpace.s2) {
                     if let station { Tag(text: "\(station.floors.count) \(Str.floorCountUnit.get(lang))") }
                     if let here { Tag(text: "\(Str.youAreHere.get(lang)) · \(here)", background: SnColor.routeSoft, foreground: SnColor.route) }
+                    if positionStatus == .ambiguous {
+                        Tag(
+                            text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
+                            background: SnColor.warnSoft,
+                            foreground: SnColor.warn
+                        )
+                        .accessibilityIdentifier("browse.positionAmbiguous")
+                    }
                 }
                 .padding(.horizontal, SnSpace.s4)
+                if zoneAmbiguous {
+                    SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityIdentifier("browse.zoneAmbiguous")
+                }
+                if let suggested = suggestedLevelId, !suggested.isBlank {
+                    SnButton(Str.arrivedOnFloor(floorName(suggested)).get(lang), .tinted, small: true) {
+                        onConfirmArrivedFloor(suggested)
+                    }
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityIdentifier("browse.arrivedFloor")
+                }
                 Text(Str.prototypeNote.get(lang))
                     .font(SnText.caption)
                     .foregroundStyle(SnColor.ink3)
@@ -527,6 +659,7 @@ private struct BrowseContent: View {
 private struct ResultsContent: View {
     let resultSet: ResultSetState
     let hasZones: Bool
+    var hasPosition: Bool = true
     let floorName: (String?) -> String
     let lang: Lang
     let onFilter: (ResultFilter) -> Void
@@ -534,7 +667,7 @@ private struct ResultsContent: View {
     let onRoute: (Poi) -> Void
     let onClose: () -> Void
 
-    private var hero: Poi? { Poi.hero(of: resultSet.results) }
+    private var hero: Poi? { hasPosition ? Poi.hero(of: resultSet.results) : nil }
 
     var body: some View {
         let filter = resultSet.filter
@@ -674,7 +807,7 @@ private struct ResultsContent: View {
                                         .environment(\.locale, lang == .ja ? lang.locale : japaneseSignageLocale)
                                 }
                                 Spacer(minLength: SnSpace.s2)
-                                if let minutes = poi.walkMinutes {
+                                if hasPosition, let minutes = poi.walkMinutes {
                                     Text(Str.walkMinutes(minutes).get(lang))
                                         .font(SnText.caption.weight(.semibold))
                                         .foregroundStyle(poi.isViaGate ? SnColor.ink3 : SnColor.ink)
@@ -1100,6 +1233,7 @@ private struct PreviewContent: View {
     let onProfile: (RouteProfile) -> Void
     let onPreferIndoor: (Bool) -> Void
     let onStart: () -> Void
+    var onPickWhereIAm: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
@@ -1169,7 +1303,13 @@ private struct PreviewContent: View {
             .padding(.horizontal, SnSpace.s4)
             .accessibilityIdentifier("preview.preferIndoor")
 
-            if preview.sameEndpoints {
+            if preview.needsOrigin {
+                OriginNeededNotice(
+                    lang: lang,
+                    onPickWhereIAm: onPickWhereIAm,
+                    onChooseStart: { onEditEndpoint(.origin) }
+                )
+            } else if preview.sameEndpoints {
                 SameEndpointsNotice(lang: lang)
             } else if let selected = preview.selected {
                 if !selected.isRoute {
@@ -1239,6 +1379,30 @@ private struct EndpointRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(primary ? [.isButton, .isHeader] : .isButton)
         .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct OriginNeededNotice: View {
+    let lang: Lang
+    let onPickWhereIAm: () -> Void
+    let onChooseStart: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            Text(Str.originPrompt.get(lang))
+                .font(SnText.callout.weight(.semibold))
+                .foregroundStyle(SnColor.warn)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: SnSpace.s2) {
+                SnButton(Str.pickWhereIAm.get(lang), .primary, small: true, action: onPickWhereIAm)
+                SnButton(Str.chooseStart.get(lang), .soft, small: true, action: onChooseStart)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(SnSpace.s3)
+        .background(SnColor.warnSoft, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .padding(.horizontal, SnSpace.s4)
+        .accessibilityIdentifier("preview.originNeeded")
     }
 }
 
@@ -1394,6 +1558,9 @@ private struct NavHud: View {
     let onVoicePref: (VoicePreference) -> Void
     let onHapticsEnabled: (Bool) -> Void
     let onPrepareHaptics: (Bool) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var onZonePrompt: () -> Void = {}
 
     var body: some View {
         let nav = navigation.nav
@@ -1436,8 +1603,22 @@ private struct NavHud: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
+                if !arrived && positionStatus == .ambiguous {
+                    Tag(
+                        text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
+                        background: SnColor.warnSoft,
+                        foreground: SnColor.warn
+                    )
+                    .accessibilityIdentifier("nav.hud.positionAmbiguous")
+                }
             }
             .padding(.horizontal, SnSpace.s4)
+
+            if !arrived && zoneAmbiguous {
+                SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityIdentifier("nav.hud.zoneAmbiguous")
+            }
 
             if !strip.isEmpty {
                 NavTripStrip(segments: strip, stripAt: stripAt, lang: lang, onPeekFloor: onPeekFloor)
@@ -1711,6 +1892,9 @@ private struct NavOptionsPanel: View {
     let onVoicePref: (VoicePreference) -> Void
     let onHapticsEnabled: (Bool) -> Void
     let onPrepareHaptics: (Bool) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var onZonePrompt: () -> Void = {}
 
     var body: some View {
         let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing
@@ -1827,6 +2011,8 @@ private struct FixLocationSheet: View {
     let onConfirmZone: (Bool) -> Void
     let onTapOnMap: () -> Void
     let onClose: () -> Void
+    /// Offered only while there is a fix to clear; opens a confirmation first.
+    let onClearPosition: (() -> Void)?
 
     var body: some View {
         NavigationStack {
@@ -1893,6 +2079,12 @@ private struct FixLocationSheet: View {
                     SnButton(Str.pickOnMap.get(lang), .tinted, action: onTapOnMap)
                         .padding(.horizontal, SnSpace.s4)
                         .accessibilityIdentifier("fix.tapOnMap")
+
+                    if let onClearPosition {
+                        SnButton(Str.clearPosition.get(lang), .soft, action: onClearPosition)
+                            .padding(.horizontal, SnSpace.s4)
+                            .accessibilityIdentifier("fix.clearPosition")
+                    }
                 }
                 .padding(.top, SnSpace.s2)
                 .padding(.bottom, SnSpace.s4)

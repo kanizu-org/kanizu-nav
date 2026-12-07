@@ -63,6 +63,7 @@ export function MarkersLayer() {
   const mapPick = useApp((s) => s.mapPick);
   const toMapPin = useApp((s) => s.toMapPin);
   const blocked = useApp((s) => s.blocked);
+  const relocatedSeq = useApp((s) => s.relocatedSeq);
   const hasPosition = useHasPosition();
   const { selectPoi, openSavedSpot, setActiveLevel, setFollow } = useApp.getState();
   const results = useCategoryResults();
@@ -120,8 +121,17 @@ export function MarkersLayer() {
   const pinRef = useRef<HTMLDivElement>(null);
   const pinLabelRef = useRef<HTMLSpanElement>(null);
   const puckRef = useRef<HTMLDivElement>(null);
+  const haloRef = useRef<HTMLDivElement>(null);
   const coneRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
+  const [relocating, setRelocating] = useState(false);
+
+  useEffect(() => {
+    if (relocatedSeq === 0) return;
+    setRelocating(true);
+    const timer = window.setTimeout(() => setRelocating(false), 380);
+    return () => window.clearTimeout(timer);
+  }, [relocatedSeq]);
 
   const stateRef = useRef({
     station,
@@ -466,6 +476,18 @@ export function MarkersLayer() {
           }
           if (cone.dataset.on !== String(hasHeading)) cone.dataset.on = String(hasHeading);
         }
+        const halo = haloRef.current;
+        if (halo) {
+          const r = Math.min(pos.accuracyRadius, Math.max(w, h));
+          if (r > 14) {
+            const d = (r * 2).toFixed(1);
+            halo.style.width = `${d}px`;
+            halo.style.height = `${d}px`;
+            if (halo.dataset.on !== 'true') halo.dataset.on = 'true';
+          } else if (halo.dataset.on !== 'false') {
+            halo.dataset.on = 'false';
+          }
+        }
       } else if (puck.dataset.hidden !== 'true') {
         puck.dataset.hidden = 'true';
       }
@@ -637,7 +659,15 @@ export function MarkersLayer() {
         </button>
       ))}
 
-      <div ref={puckRef} className="sn-puck" data-hidden="true" role="img" aria-label={t('youAreHere')}>
+      <div
+        ref={puckRef}
+        className="sn-puck"
+        data-hidden="true"
+        data-relocated={relocating ? 'true' : undefined}
+        role="img"
+        aria-label={t('youAreHere')}
+      >
+        <div ref={haloRef} className="sn-puck__halo" data-on="false" />
         <div ref={coneRef} className="sn-puck__cone" data-on="false" />
         <div className="sn-puck__pulse" />
         <div className="sn-puck__dot" />

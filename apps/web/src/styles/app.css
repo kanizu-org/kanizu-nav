@@ -915,6 +915,23 @@ button {
   background: var(--sn-color-route);
 }
 .sn-rail__cell[data-active='true'] .sn-rail__route { background: var(--sn-color-surface); }
+/* user's current floor: crisp subtle blue location dot, distinct from active ink pill & trailing route bar */
+.sn-rail__here {
+  position: absolute;
+  z-index: 2;
+  left: 5px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 50%;
+  background: var(--sn-color-route);
+  box-shadow: 0 0 0 1.5px var(--sn-color-surface);
+}
+.sn-rail__cell[data-active='true'] .sn-rail__here,
+.sn-floorgrid__cell[aria-current='true'] .sn-rail__here {
+  box-shadow: 0 0 0 1.5px var(--sn-color-ink);
+}
 /* rides the cell's corner, clear of the floor code (and inside the rail's 4 px padding, so it is never clipped) */
 .sn-rail__count {
   position: absolute;
@@ -1588,6 +1605,25 @@ button {
 }
 
 .sn-puck { position: absolute; left: 0; top: 0; z-index: 2; pointer-events: none; will-change: transform; }
+.sn-puck__halo {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: rgb(26 115 232 / 0.14);
+  border: 1px solid rgb(26 115 232 / 0.28);
+  opacity: 0;
+  transition: width 200ms var(--sn-ease-out), height 200ms var(--sn-ease-out), opacity var(--sn-dur-fast) ease;
+}
+.sn-puck__halo[data-on='true'] { opacity: 1; }
+.sn-puck[data-relocated='true'] {
+  animation: sn-puck-relocate 340ms var(--sn-ease-out);
+}
+@keyframes sn-puck-relocate {
+  0% { opacity: 0.15; }
+  100% { opacity: 1; }
+}
 .sn-puck__cone {
   position: absolute;
   left: -30px;
@@ -3035,6 +3071,9 @@ button.sn-step:active { background: var(--sn-color-fill); }
     }
   }
   .sn-puck__pulse { animation: none; opacity: 0.35; transform: scale(1.8); }
+  .sn-puck[data-relocated='true'] { animation: none; }
+  .sn-puck__halo { transition: none; }
+  .sn-loading-spinner { animation: none; }
   .sn-switch__thumb,
   .sn-sidebar { transition-duration: 1ms; }
   /* the menu sheet and row menus cross-fade instead of travelling */
@@ -3220,6 +3259,78 @@ button.sn-step:active { background: var(--sn-color-fill); }
 .sn-modal-card--tutorial {
   display: grid;
   gap: 16px;
+}
+.sn-modal-card--compact {
+  width: min(100%, 360px);
+}
+.sn-modal-card--compact .sn-modal-head {
+  padding: 0;
+  border-bottom: 0;
+}
+
+/* Floating status toast pill above the bottom sheet */
+.sn-toast-host {
+  position: fixed;
+  left: 50%;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 188px);
+  transform: translateX(-50%);
+  z-index: 45;
+  pointer-events: none;
+  display: flex;
+  justify-content: center;
+  max-width: calc(100vw - 32px);
+}
+.sn-app[data-layout='wide'] .sn-toast-host {
+  bottom: 24px;
+}
+.sn-toast-pill {
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: rgb(21 24 28 / 0.88);
+  color: var(--sn-color-on-accent);
+  font: var(--sn-text-callout);
+  box-shadow: var(--sn-shadow-float);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Blocking translucent overlay while loading or switching station packages.
+   Above the menu drawer (modal tier) so a station switch started there blocks its controls,
+   below onboarding and toasts. */
+.sn-loading-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--sn-z-modal) + 5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(21 24 28 / 0.24);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  pointer-events: auto;
+}
+.sn-loading-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 20px;
+  border-radius: var(--sn-radius-md);
+}
+.sn-loading-spinner {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2.5px solid var(--sn-color-line);
+  border-top-color: var(--sn-color-brand);
+  animation: sn-spin 0.8s linear infinite;
+}
+.sn-loading-text {
+  font: var(--sn-text-callout);
+  color: var(--sn-color-ink);
+}
+@keyframes sn-spin {
+  to { transform: rotate(360deg); }
 }
 .sn-modal-head {
   display: flex;

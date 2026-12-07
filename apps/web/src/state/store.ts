@@ -6,7 +6,7 @@ import type { CategoryId, Lang, Locale, LockerSize, NodeCoord, PoiId, RouteProfi
 import type { DemoBundleEntry } from '../knznav/open.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import { emptyStation } from '../wasm/stationAdapter.ts';
-import type { QuickPickItem, RustNavResponse, ViewMode } from '../wasm/types.ts';
+import type { QuickPickItem, RustNavResponse, RustPositionEstimate, ViewMode } from '../wasm/types.ts';
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
 import { cancelSpeech, resolveVoiceMode, type VoicePreference } from './cueDispatcher.ts';
@@ -191,6 +191,22 @@ export interface AppState {
   quickPicks: QuickPickItem[];
   suggestedLevelId: string | null;
   zoneAmbiguous: boolean;
+  positionAccuracyM: number;
+  positionTier: RustPositionEstimate['tier'] | null;
+  floorLocked: boolean;
+  floorConfidence: number;
+  /** Bumps every time Rust emits `estimate.relocated === true` so the map puck fades in cleanly. */
+  relocatedSeq: number;
+  /** Action-choice dialog when Locate is tapped with no position fix. */
+  noPositionDialogOpen: boolean;
+  /** Action-choice dialog for Inside / Outside fare-gate disambiguation. */
+  zoneDialogOpen: boolean;
+  /** Confirmation dialog before deliberately dropping the position fix ("Clear location"). */
+  clearPositionConfirmOpen: boolean;
+  /** Informational alert (e.g. a package that failed to open); null when nothing to report. */
+  alertDialog: { title: string; body: string } | null;
+  /** Floating bottom toast pill (auto-dismissing, aria-live="polite"). */
+  toastMessage: { id: number; text: string } | null;
   voicePref: VoicePreference;
   termsAccepted: boolean;
   tutorialSeen: boolean;
@@ -212,6 +228,20 @@ export interface AppState {
   setNavOptionsOpen(o: boolean): void;
   openFixModal(): void;
   closeFixModal(): void;
+  openNoPositionDialog(): void;
+  closeNoPositionDialog(): void;
+  openZoneDialog(): void;
+  closeZoneDialog(): void;
+  openClearPositionConfirm(): void;
+  closeClearPositionConfirm(): void;
+  /** Confirmed "Clear location": drop the fix so nothing claims a walking time from here. */
+  clearPosition(): void;
+  showAlert(title: string, body: string): void;
+  dismissAlert(): void;
+  showToast(text: string): void;
+  clearToast(id: number): void;
+  applyPositionEstimate(est: RustPositionEstimate | null): void;
+  confirmFloor(levelId: string): void;
   applyFixQuickPick(item: QuickPickItem): void;
   confirmFixZone(paid: boolean): void;
   setVoicePref(v: VoicePreference): void;
@@ -407,6 +437,16 @@ export const useApp = create<AppState>((set, get) => ({
   quickPicks: [],
   suggestedLevelId: null,
   zoneAmbiguous: false,
+  positionAccuracyM: 0,
+  positionTier: urlParams?.get('gps') !== 'off' ? 'manual' : null,
+  floorLocked: true,
+  floorConfidence: 1,
+  relocatedSeq: 0,
+  noPositionDialogOpen: false,
+  zoneDialogOpen: false,
+  clearPositionConfirmOpen: false,
+  alertDialog: null,
+  toastMessage: null,
   voicePref: persisted<VoicePreference>('voicePref', 'off'),
   termsAccepted: initialOnboarding.termsAccepted,
   tutorialSeen: initialOnboarding.tutorialSeen,
@@ -451,9 +491,59 @@ export const useApp = create<AppState>((set, get) => ({
   setNavOptionsOpen: (navOptionsOpen) => set({ navOptionsOpen }),
   openFixModal: () => {
     const picks = knzRuntime.hasSession() ? knzRuntime.getQuickPicks() : [];
-    set({ quickPicks: picks, fixModalOpen: true });
+    set({ quickPicks: picks, fixModalOpen: true, noPositionDialogOpen: false });
   },
   closeFixModal: () => set({ fixModalOpen: false }),
+  openNoPositionDialog: () => set({ noPositionDialogOpen: true }),
+  closeNoPositionDialog: () => set({ noPositionDialogOpen: false }),
+  openZoneDialog: () => set({ zoneDialogOpen: true }),
+  closeZoneDialog: () => set({ zoneDialogOpen: false }),
+  openClearPositionConfirm: () => set({ clearPositionConfirmOpen: true, fixModalOpen: false }),
+  closeClearPositionConfirm: () => set({ clearPositionConfirmOpen: false }),
+  clearPosition: () => {
+    get().setPositionAvailable(false);
+    set({ clearPositionConfirmOpen: false, fixModalOpen: false });
+  },
+  showAlert: (title, body) => set({ alertDialog: { title, body } }),
+  dismissAlert: () => set({ alertDialog: null }),
+  showToast: (text) =>
+    set((s) => ({
+      toastMessage: { id: (s.toastMessage?.id ?? 0) + 1, text },
+    })),
+  clearToast: (id) =>
+    set((s) => (s.toastMessage?.id === id ? { toastMessage: null } : {})),
+  applyPositionEstimate: (est) => {
+    if (!est) return;
+    set((s) => ({
+      positionAvailable: true,
+      positionAccuracyM: Number.isFinite(est.accuracy_m) ? est.accuracy_m : 0,
+      positionTier: est.tier,
+      floorLocked: est.floor_locked,
+      floorConfidence: typeof est.floor_confidence === 'number' && Number.isFinite(est.floor_confidence) ? est.floor_confidence : 1,
+      suggestedLevelId: est.suggested_level_id ?? null,
+      zoneAmbiguous: Boolean(est.zone_ambiguous),
+      relocatedSeq: est.relocated ? s.relocatedSeq + 1 : s.relocatedSeq,
+    }));
+  },
+  confirmFloor: (levelId) => {
+    const s = get();
+    if (s.mode === 'nav') {
+      s.confirmNavFloor(levelId);
+      return;
+    }
+    if (!knzRuntime.hasSession()) return;
+    const posRes = knzRuntime.confirmFloorPosition(levelId, nextNavNowMs());
+    const canon = s.station.levelAlias[levelId] ?? levelId;
+    const est = posRes?.estimate;
+    set((cur) => ({
+      activeLevel: canon,
+      suggestedLevelId: est?.suggested_level_id ?? null,
+      zoneAmbiguous: Boolean(est?.zone_ambiguous),
+      floorLocked: est?.floor_locked ?? true,
+      floorConfidence: typeof est?.floor_confidence === 'number' ? est.floor_confidence : 1,
+      relocatedSeq: est?.relocated ? cur.relocatedSeq + 1 : cur.relocatedSeq,
+    }));
+  },
   applyFixQuickPick: (item) => {
     if (!knzRuntime.hasSession()) return;
     const res = knzRuntime.applyQuickPick(item, nextNavNowMs());
@@ -462,16 +552,25 @@ export const useApp = create<AppState>((set, get) => ({
     const est = res.estimate;
     const levelId = est?.level_id ?? item.level_id;
     const canon = levelId ? (s.station.levelAlias[levelId] ?? levelId) : s.activeLevel;
+    const nextNodeId = est?.node_id ?? item.node_id;
     if (res.nav) {
       setRustNavState(res.nav);
     }
     set({
       fixModalOpen: false,
+      noPositionDialogOpen: false,
       playing: false,
-      hereNodeId: est?.node_id ?? item.node_id,
+      positionAvailable: true,
+      hereNodeId: nextNodeId,
+      baseHereNodeId: s.mode === 'nav' ? s.baseHereNodeId : nextNodeId,
       activeLevel: canon,
+      positionAccuracyM: typeof est?.accuracy_m === 'number' ? est.accuracy_m : 0,
+      positionTier: est?.tier ?? 'manual',
+      floorLocked: est?.floor_locked ?? true,
+      floorConfidence: typeof est?.floor_confidence === 'number' ? est.floor_confidence : 1,
       suggestedLevelId: est?.suggested_level_id ?? null,
       zoneAmbiguous: Boolean(est?.zone_ambiguous),
+      relocatedSeq: est?.relocated ? s.relocatedSeq + 1 : s.relocatedSeq,
       ...(res.nav ? { stepIndex: res.nav.step_index } : {}),
     });
     navState.easeTarget = null;
@@ -493,12 +592,18 @@ export const useApp = create<AppState>((set, get) => ({
     if (res.nav) {
       setRustNavState(res.nav);
     }
-    set({
+    set((s) => ({
       fixModalOpen: false,
+      zoneDialogOpen: false,
+      positionAccuracyM: typeof est?.accuracy_m === 'number' ? est.accuracy_m : s.positionAccuracyM,
+      positionTier: est?.tier ?? s.positionTier,
+      floorLocked: est?.floor_locked ?? s.floorLocked,
+      floorConfidence: typeof est?.floor_confidence === 'number' ? est.floor_confidence : s.floorConfidence,
       suggestedLevelId: est?.suggested_level_id ?? null,
       zoneAmbiguous: Boolean(est?.zone_ambiguous),
+      relocatedSeq: est?.relocated ? s.relocatedSeq + 1 : s.relocatedSeq,
       ...(res.nav ? { stepIndex: res.nav.step_index } : {}),
-    });
+    }));
   },
   setVoicePref: (v) => {
     persist('voicePref', v);
@@ -509,7 +614,22 @@ export const useApp = create<AppState>((set, get) => ({
       if (res?.nav) setRustNavState(res.nav);
     }
   },
-  setPositionAvailable: (positionAvailable) => set({ positionAvailable, rerouteNote: null }),
+  setPositionAvailable: (positionAvailable) =>
+    set((s) => ({
+      positionAvailable,
+      rerouteNote: null,
+      ...(positionAvailable
+        ? { positionTier: s.positionTier ?? 'manual', floorLocked: true, floorConfidence: 1 }
+        : {
+            positionTier: null,
+            positionAccuracyM: 0,
+            floorLocked: false,
+            floorConfidence: 0,
+            suggestedLevelId: null,
+            zoneAmbiguous: false,
+            zoneDialogOpen: false,
+          }),
+    })),
 
   goHome: () => {
     cancelPendingOffRoute();

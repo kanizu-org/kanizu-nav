@@ -52,7 +52,7 @@ export function JourneyStrip({ active }: { active: ActiveRoute }) {
  */
 function OriginPrompt() {
   const { t } = useT();
-  const { setPositionAvailable, startMapPick, openSearch } = useApp.getState();
+  const { openFixModal, startMapPick, openSearch } = useApp.getState();
   return (
     <div className="sn-originask sn-swap">
       <p className="sn-notice sn-notice--warn m-0" role="status">
@@ -62,13 +62,9 @@ function OriginPrompt() {
       <div className="sn-originask__chips" role="group" aria-label={t('chooseOrigin')}>
         <Chip
           icon={<LocateFixed size={16} strokeWidth={2.3} aria-hidden />}
-          onClick={() => {
-            setPositionAvailable(true);
-            useApp.setState({ routeFrom: 'here' });
-            toast(t('positionFound'));
-          }}
+          onClick={openFixModal}
         >
-          {t('originHere')}
+          {t('pickWhereIAm')}
         </Chip>
         <Chip icon={<MapPin size={16} strokeWidth={2.3} aria-hidden />} onClick={() => startMapPick('from')}>
           {t('originMap')}
