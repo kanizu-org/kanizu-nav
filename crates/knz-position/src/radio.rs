@@ -351,6 +351,20 @@ impl PositioningProvider for BleBeaconProvider {
     }
 
     fn decode(&self, pkg: &LoadedPackage, scan: &BleScan) -> Option<RadioObservation> {
+        self.decode_on(pkg, scan, None)
+    }
+}
+
+impl BleBeaconProvider {
+    /// Same-floor atrium rescue: decodes `scan` from the beacons on `level`'s
+    /// storey alone (at least two heard), ignoring beacons bleeding through a
+    /// void from other storeys. Ranges stay horizontal: no cross-storey
+    /// multilateration.
+    pub fn decode_for_floor(&self, pkg: &LoadedPackage, scan: &BleScan, level: LevelIdx) -> Option<RadioObservation> {
+        self.decode_on(pkg, scan, Some(level))
+    }
+
+    fn decode_on(&self, pkg: &LoadedPackage, scan: &BleScan, floor: Option<LevelIdx>) -> Option<RadioObservation> {
         let mut heard: Vec<(&Placed, f32)> = scan
             .readings
             .iter()
@@ -358,12 +372,18 @@ impl PositioningProvider for BleBeaconProvider {
             .filter_map(|r| {
                 let at = self.beacons.binary_search_by(|b| b.0.id.as_str().cmp(&r.id)).ok()?;
                 let (placed, tx, n) = &self.beacons[at];
-                Some((placed, ble_range_m(r.rssi_dbm, *tx, *n)))
+                floor.is_none_or(|f| pkg.levels().same_floor(placed.level, f)).then(|| (placed, ble_range_m(r.rssi_dbm, *tx, *n)))
             })
             .collect();
+        if floor.is_some() && heard.len() < 2 {
+            return None;
+        }
         shell_sort_by(&mut heard, |a, b| a.1.total_cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)).is_lt());
         heard.truncate(6);
-        let level = vote_level(&heard.iter().map(|(b, r)| (b.level, 1.0 / (r * r))).collect::<Vec<_>>())?;
+        let level = match floor {
+            Some(f) => f,
+            None => vote_level(&heard.iter().map(|(b, r)| (b.level, 1.0 / (r * r))).collect::<Vec<_>>())?,
+        };
         // RSSI ranging is coarse: half the range, 1-sigma.
         let same: Vec<Range> = heard
             .iter()

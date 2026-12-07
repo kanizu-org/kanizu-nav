@@ -234,7 +234,10 @@ KnzStatus knz_session_stage_package(const KnzSession *session, const KnzPackage 
  * An estimate is null until a position is fixed, else
  *   {fence, seq, timestamp_ms, tier: "manual" | "anchor" | "sensor" | "radio", xyz: [east, north, up],
  *    lon_lat, level_id, floor_short_name, floor_locked, floor_confidence, node_id, edge_id, accuracy_m,
- *    heading_deg, hypotheses, baro, radio}.
+ *    heading_deg, hypotheses, zone_ambiguous, baro, radio}.
+ * `zone_ambiguous` (bool, additive): the posterior straddles a fare-gate line,
+ * so the host should ask "Inside / Outside gates?" and answer with
+ * "position.confirm_zone". Hosts that predate it may ignore it.
  * `seq` rises strictly for the life of the session, across package swaps: drop
  * any estimate older than one already shown. An input the engine drops (out of
  * order, faulty) hands back the previous estimate with its old `seq`.

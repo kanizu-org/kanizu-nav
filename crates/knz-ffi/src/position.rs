@@ -555,6 +555,7 @@ mod tests {
         let pinned = call(&mut session, "position.pin", json!({ "at": { "node_id": node_id }, "timestamp_ms": 1_000 }));
         assert_eq!(pinned["estimate"]["vertical"]["mode"], "level");
         assert_eq!(pinned["estimate"]["vertical"]["in_cab"], false);
+        assert_eq!(pinned["estimate"]["zone_ambiguous"], false, "zone_ambiguous is always present");
 
         let confirmed = call(&mut session, "position.confirm_floor", json!({ "level_id": "level-2f", "timestamp_ms": 2_000, "pressure_hpa": 1_006.0 }));
         assert_eq!(confirmed["estimate"]["level_id"], "level-2f");
