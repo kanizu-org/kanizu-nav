@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @testable import StaNavi
 
@@ -983,5 +984,196 @@ final class StationControllerTests: XCTestCase {
         XCTAssertEqual(session.last("search.query")?.string("level_id"), "level-1f")
         XCTAssertEqual(controller.state.phase.results?.results.map(\.poiId), ["poi-cafe"])
         XCTAssertEqual(sentResultSet(), ["poi-cafe"])
+    }
+
+    // MARK: Active Nav HUD (`nav.*`) and 60 Hz Demo Walk Smoothness
+
+    func testActiveNavLifecycleWiresRustNavMethodsAndPreservesStepFreeRefusal() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        XCTAssertEqual(session.count("nav.start"), 1)
+        XCTAssertEqual(navigation?.nav?.phase.kind, "guiding")
+
+        controller.navPause()
+        XCTAssertEqual(session.count("nav.pause"), 1)
+        XCTAssertEqual(navigation?.nav?.phase.kind, "paused")
+        XCTAssertEqual(navigation?.walk.playing, false)
+
+        controller.navResume()
+        XCTAssertEqual(session.count("nav.resume"), 1)
+        XCTAssertEqual(navigation?.nav?.phase.kind, "guiding")
+        XCTAssertEqual(navigation?.walk.playing, true)
+
+        controller.navStepNext()
+        XCTAssertEqual(session.count("nav.step_through.next"), 1)
+        XCTAssertEqual(navigation?.nav?.stepIndex, 2)
+
+        controller.navStepPrev()
+        XCTAssertEqual(session.count("nav.step_through.prev"), 1)
+        XCTAssertEqual(navigation?.nav?.stepIndex, 1)
+
+        controller.confirmFloor("level-b1f")
+        XCTAssertEqual(session.last("nav.confirm_floor")?.string("level_id"), "level-b1f")
+        XCTAssertEqual(map.last("map.set_floor")?.string("level_id"), "level-b1f")
+
+        controller.acceptReroute()
+        XCTAssertEqual(session.count("nav.reroute.accept"), 1)
+
+        controller.dismissReroute()
+        XCTAssertEqual(session.count("nav.reroute.decline"), 1)
+
+        // ADR-05: refused step-free option switch mid-trip keeps active profile and shows toast.
+        session.stepFreeRefused = true
+        controller.setNavOptions(profile: .stepFree)
+        XCTAssertEqual(navigation?.profile, .fastest)
+        XCTAssertEqual(navigation?.nav?.prompt?.kind, "step_free_blocked")
+        XCTAssertNotNil(controller.state.toast)
+
+        // Valid option switch updates profile & preferIndoor.
+        session.stepFreeRefused = false
+        controller.setNavOptions(profile: .shortest, preferIndoor: true)
+        XCTAssertEqual(navigation?.profile, .shortest)
+        XCTAssertEqual(navigation?.preferIndoor, true)
+
+        controller.peekRouteFloor(legIndex: 0, levelId: "level-1f")
+        XCTAssertEqual(navigation?.following, false)
+        XCTAssertEqual((map.last("map.show_route_floor")?["leg_index"] as? NSNumber)?.intValue, 0)
+
+        controller.confirmArrival()
+        XCTAssertEqual(session.count("nav.confirm_arrival"), 1)
+        XCTAssertEqual(navigation?.arrived, true)
+
+        controller.endNav()
+        XCTAssertEqual(session.count("nav.end"), 1)
+        XCTAssertEqual(controller.state.phase, .browse)
+    }
+
+    func testDemoWalkRunsAt60HzWithoutRedundantPerFrameStatePublishes() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        let scrubsBefore = session.count("position.scrub")
+        let flightsBefore = map.count("map.fly_to")
+
+        var statePublishes = 0
+        for _ in 0..<60 {
+            var mutated = false
+            withObservationTracking {
+                _ = controller.state
+            } onChange: {
+                mutated = true
+            }
+            controller.tick(1.0 / 60.0)
+            if mutated { statePublishes += 1 }
+        }
+
+        // Smooth 60 Hz blue-dot scrub + camera follow lockstep.
+        XCTAssertEqual(session.count("position.scrub") - scrubsBefore, 60)
+        XCTAssertEqual(map.count("map.fly_to") - flightsBefore, 60)
+        // Throttled ~5 Hz @Observable UI publishes (never 60 or 120 invalidations/sec).
+        XCTAssertGreaterThanOrEqual(statePublishes, 4)
+        XCTAssertLessThanOrEqual(statePublishes, 7)
+        // Final scrub progress advanced by ~1.3 m over 1 second.
+        let lastProgress = try XCTUnwrap(session.last("position.scrub")?.double("progress_m"))
+        XCTAssertEqual(lastProgress, DemoWalk.walkMps, accuracy: 0.05)
+    }
+
+    func testBlockCurrentConnectorCallsRerouteAvoidingForDetourAndStepFreeRefusal() throws {
+        session.guidanceOverrideJSON = """
+        {"cumulative_m":[0.0,30.0,70.0],
+         "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[0.0,30.0,0.0]},{"level":1,"xyz":[40.0,30.0,0.0]}],
+         "steps":[
+          {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+          {"instruction":{"ja":"エレベーターA","en":"Take Elevator A"},"maneuver":"take_elevator","distance_m":30.0,"cumulative_m":30.0,"level_id":"level-1f","asset_id":"elev-a"},
+          {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":40.0,"cumulative_m":70.0,"level_id":"level-1f"}],
+         "summary":{"distance_m":70.0,"duration_s":60.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":true}}
+        """
+        session.detourGuidanceJSON = """
+        {"cumulative_m":[0.0,40.0,90.0],
+         "points":[{"level":1,"xyz":[0.0,0.0,0.0]},{"level":1,"xyz":[0.0,40.0,0.0]},{"level":1,"xyz":[50.0,40.0,0.0]}],
+         "steps":[
+          {"instruction":{"ja":"出発","en":"Start"},"maneuver":"start","distance_m":0.0,"cumulative_m":0.0,"level_id":"level-1f"},
+          {"instruction":{"ja":"エレベーターB","en":"Take Elevator B"},"maneuver":"take_elevator","distance_m":40.0,"cumulative_m":40.0,"level_id":"level-1f","asset_id":"elev-b"},
+          {"instruction":{"ja":"到着","en":"Arrive"},"maneuver":"arrive","distance_m":50.0,"cumulative_m":90.0,"level_id":"level-1f"}],
+         "summary":{"distance_m":90.0,"duration_s":75.0,"level_ids":["level-1f"],"gates":0,"outdoor_m":0.0,"step_free":true}}
+        """
+        controller.directions(to: cafe)
+        controller.setProfile(.stepFree)
+        controller.startNav()
+
+        let setOptionsBefore = session.count("nav.set_options")
+        controller.blockCurrentConnector()
+
+        XCTAssertEqual(session.count("route.reroute_avoiding"), 1)
+        XCTAssertEqual(session.count("nav.set_options"), setOptionsBefore, "blockCurrentConnector must call route.reroute_avoiding, not nav.set_options")
+        XCTAssertEqual(session.last("route.reroute_avoiding")?.string("asset_id"), "elev-a")
+        XCTAssertGreaterThanOrEqual(session.count("nav.state"), 1)
+        XCTAssertEqual(try XCTUnwrap(navigation?.plan.guidance?.totalM), 90.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.totalM), 90.0, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(navigation?.walk.progressM), 0.0, accuracy: 1e-9)
+
+        // When no step-free detour remains, Rust finish() ends the active trip.
+        // Controller must exit `.navigating` cleanly to `.preview` carrying the ADR-05 refusal (never dead `nav.*` state or silent stairs).
+        let navCallsBeforeRefusal = session.calls.filter { $0.method.hasPrefix("nav.") }.count
+        session.stepFreeRefused = true
+        controller.blockCurrentConnector()
+
+        XCTAssertEqual(session.count("route.reroute_avoiding"), 2)
+        XCTAssertEqual(session.last("route.reroute_avoiding")?.string("asset_id"), "elev-b")
+        XCTAssertEqual(session.count("nav.set_options"), setOptionsBefore)
+        XCTAssertNil(navigation, "must exit .navigating when route.reroute_avoiding refuses and Rust ends the trip")
+        let refusedPreview = try XCTUnwrap(preview)
+        XCTAssertEqual(refusedPreview.destination, .place(cafe))
+        XCTAssertEqual(refusedPreview.profile, .stepFree)
+        XCTAssertEqual(refusedPreview.selected?.outcome, "step_free_blocked_by_outage")
+        XCTAssertEqual(refusedPreview.selected?.isRoute, false)
+        XCTAssertEqual(session.count("nav.end"), 0)
+        XCTAssertNotNil(controller.state.toast)
+
+        // Subsequent nav interactions must emit zero dead `nav.*` calls.
+        controller.tick(0.5)
+        controller.navPause()
+        controller.navStepNext()
+        XCTAssertEqual(session.calls.filter { $0.method.hasPrefix("nav.") }.count, navCallsBeforeRefusal)
+
+        // Same clean exit to `.preview` when `route.reroute_avoiding` returns `no_route`.
+        session.stepFreeRefused = false
+        controller.directions(to: cafe)
+        controller.startNav()
+        let navCallsBeforeNoRoute = session.calls.filter { $0.method.hasPrefix("nav.") }.count
+        session.noRouteRefused = true
+        controller.blockCurrentConnector()
+
+        XCTAssertNil(navigation)
+        let noRoutePreview = try XCTUnwrap(preview)
+        XCTAssertEqual(noRoutePreview.destination, .place(cafe))
+        XCTAssertEqual(noRoutePreview.profile, .fastest)
+        XCTAssertEqual(noRoutePreview.selected?.outcome, "no_route")
+        XCTAssertEqual(noRoutePreview.selected?.isRoute, false)
+        XCTAssertNotNil(controller.state.toast)
+        controller.tick(0.5)
+        controller.navPause()
+        XCTAssertEqual(session.calls.filter { $0.method.hasPrefix("nav.") }.count, navCallsBeforeNoRoute)
+    }
+
+    func testSetNavOptionsNoRouteKeepsActiveProfileAndGuidanceIntact() throws {
+        controller.directions(to: cafe)
+        controller.startNav()
+        let originalGuidance = try XCTUnwrap(navigation?.plan.guidance)
+
+        session.noRouteRefused = true
+        controller.setNavOptions(profile: .stepFree)
+
+        let nav = try XCTUnwrap(navigation)
+        XCTAssertEqual(nav.profile, .fastest, "ADR-05: no_route must leave active profile unchanged")
+        XCTAssertEqual(nav.plan.guidance, originalGuidance)
+        XCTAssertNotNil(controller.state.toast)
+    }
+
+    func testDemoWalkFollowPrefersRouteTangentOverEstimateHeading() throws {
+        session.estimateHeadingDeg = 225.0
+        controller.directions(to: cafe)
+        controller.startNav()
+        // Route begins heading due north (0 deg) -> camera azimuth must be 0, not -225 deg from estimate.heading_deg.
+        XCTAssertEqual(try XCTUnwrap(map.last("map.fly_to")?.double("azimuth_rad")), 0.0, accuracy: 1e-9)
     }
 }

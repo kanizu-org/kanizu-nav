@@ -175,6 +175,7 @@ data class GuideStep(
     @SerialName("duration_s") val durationS: Double = 0.0,
     @SerialName("cumulative_m") val cumulativeM: Double = 0.0,
     @SerialName("level_id") val levelId: String? = null,
+    @SerialName("asset_id") val assetId: String? = null,
     @SerialName("step_free") val stepFree: Boolean = true,
 )
 
@@ -197,6 +198,7 @@ data class Estimate(
     @SerialName("floor_short_name") val floorShortName: String? = null,
     val seq: Long = 0,
     @SerialName("accuracy_m") val accuracyM: Double = 0.0,
+    @SerialName("heading_deg") val headingDeg: Double? = null,
     val tier: String = "",
 )
 
@@ -204,6 +206,181 @@ data class Estimate(
 data class PositionResult(
     val estimate: Estimate? = null,
     @SerialName("route_progress") val routeProgress: RouteProgress? = null,
+    val nav: NavState? = null,
+)
+
+// ── Active Navigation (`nav.*`) ────────────────────────────────────────────
+
+@Serializable
+data class LevelRef(
+    @SerialName("level_id") val levelId: String = "",
+    @SerialName("short_name") val shortName: String = "",
+)
+
+@Serializable
+data class RerouteOffer(
+    @SerialName("delta_s") val deltaS: Double = 0.0,
+    @SerialName("delta_m") val deltaM: Double = 0.0,
+    @SerialName("new_duration_s") val newDurationS: Double = 0.0,
+    @SerialName("new_distance_m") val newDistanceM: Double = 0.0,
+    @SerialName("fare_gate_change") val fareGateChange: Boolean = false,
+)
+
+@Serializable
+data class TripPhase(
+    val kind: String = "guiding",
+    val maneuver: Int = 0,
+    val stage: String? = null,
+    val transition: Int = 0,
+    val offer: RerouteOffer? = null,
+    val observed: LevelRef? = null,
+    val expected: LevelRef? = null,
+    val resume: String? = null,
+) {
+    val isGuiding: Boolean get() = kind == "guiding"
+    val isTransition: Boolean get() = kind == "transition"
+    val isOffRoute: Boolean get() = kind == "off_route"
+    val isWrongFloor: Boolean get() = kind == "wrong_floor"
+    val isArriving: Boolean get() = kind == "arriving"
+    val isArrived: Boolean get() = kind == "arrived"
+    val isPaused: Boolean get() = kind == "paused"
+    val isEnded: Boolean get() = kind == "ended"
+}
+
+@Serializable
+data class BannerText(
+    val text: String = "",
+    val lang: String = "ja",
+)
+
+@Serializable
+data class NavLookahead(
+    val glyph: String = "continue",
+    val text: BannerText = BannerText(),
+)
+
+@Serializable
+data class NavBannerState(
+    val glyph: String = "continue",
+    val chained: String? = null,
+    @SerialName("countdown_m") val countdownM: Int? = null,
+    val approximate: Boolean = false,
+    val primary: BannerText = BannerText(),
+    val lookahead: NavLookahead? = null,
+    val tone: String = "route",
+    val anchors: List<String?> = emptyList(),
+    @SerialName("anchor_ja") val anchorJa: String? = null,
+)
+
+@Serializable
+data class StripSegment(
+    @SerialName("level_id") val levelId: String = "",
+    @SerialName("short_name") val shortName: String = "",
+    val share: Float = 1f,
+    val connector: String? = null,
+)
+
+@Serializable
+data class NavHudState(
+    @SerialName("remaining_m") val remainingM: Double = 0.0,
+    @SerialName("remaining_s") val remainingS: Double = 0.0,
+    val progress: Float = 0f,
+    @SerialName("floor_changes_left") val floorChangesLeft: Int = 0,
+    val strip: List<StripSegment> = emptyList(),
+    @SerialName("strip_at") val stripAt: Float = 0f,
+)
+
+@Serializable
+data class DoorHint(
+    val entry: String? = null,
+    val exit: String? = null,
+)
+
+@Serializable
+data class EscalatorBank(
+    val index: Int = 0,
+    val count: Int = 0,
+)
+
+@Serializable
+data class TransitionState(
+    @SerialName("transition_index") val transitionIndex: Int = 0,
+    @SerialName("asset_id") val assetId: String? = null,
+    val kind: String = "other",
+    val direction: String = "up",
+    val from: LevelRef = LevelRef(),
+    val to: LevelRef = LevelRef(),
+    val stage: String = "approach",
+    @SerialName("ride_fraction") val rideFraction: Float = 0f,
+    @SerialName("flight_count") val flightCount: Int = 1,
+    @SerialName("observed_stop") val observedStop: LevelRef? = null,
+    @SerialName("exit_turn_deg") val exitTurnDeg: Float? = null,
+    val door: DoorHint? = null,
+    val stops: List<String> = emptyList(),
+    val bank: EscalatorBank? = null,
+    @SerialName("stand_side") val standSide: String? = null,
+)
+
+@Serializable
+data class NavPrompt(
+    val kind: String = "",
+    @SerialName("delta_s") val deltaS: Double = 0.0,
+    @SerialName("delta_m") val deltaM: Double = 0.0,
+    @SerialName("new_duration_s") val newDurationS: Double = 0.0,
+    @SerialName("new_distance_m") val newDistanceM: Double = 0.0,
+    @SerialName("fare_gate_change") val fareGateChange: Boolean = false,
+    val observed: LevelRef? = null,
+    val expected: LevelRef? = null,
+    @SerialName("waited_s") val waitedS: Int = 0,
+)
+
+@Serializable
+data class NavArrival(
+    val arrived: Boolean = false,
+    val level: LevelRef = LevelRef(),
+    @SerialName("distance_m") val distanceM: Double = 0.0,
+    @SerialName("floor_changes") val floorChanges: Int = 0,
+    val side: String? = null,
+)
+
+@Serializable
+data class NavCue(
+    @SerialName("cue_seq") val cueSeq: Long = 0,
+    val kind: String = "",
+    @SerialName("step_index") val stepIndex: Int? = null,
+    val haptic: String? = null,
+    val spoken: BannerText? = null,
+    @SerialName("voice_level") val voiceLevel: String = "alerts",
+    @SerialName("expires_at_m") val expiresAtM: Double? = null,
+    @SerialName("timestamp_ms") val timestampMs: Long = 0,
+)
+
+@Serializable
+data class NavState(
+    val seq: Long = 0,
+    val fence: Fence = Fence(),
+    val mode: String = "live",
+    val phase: TripPhase = TripPhase(),
+    val confidence: String = "high",
+    val banner: NavBannerState = NavBannerState(),
+    val hud: NavHudState = NavHudState(),
+    val transition: TransitionState? = null,
+    val prompt: NavPrompt? = null,
+    val arrival: NavArrival? = null,
+    val cues: List<NavCue> = emptyList(),
+    @SerialName("undo_end_until_ms") val undoEndUntilMs: Long? = null,
+    @SerialName("step_index") val stepIndex: Int = 0,
+    @SerialName("step_count") val stepCount: Int = 0,
+    @SerialName("progress_m") val progressM: Double = 0.0,
+    val locale: String = "ja",
+    val voice: String = "mute",
+)
+
+@Serializable
+data class NavResponse(
+    val nav: NavState? = null,
+    val outcome: String? = null,
+    val guidance: Guidance? = null,
 )
 
 // ── Map ────────────────────────────────────────────────────────────────────

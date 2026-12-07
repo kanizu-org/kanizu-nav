@@ -25,7 +25,7 @@ struct StationSheet: View {
     @Binding var detent: PresentationDetent
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
-    @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 200
+    @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 132
 
     var body: some View {
         let state = store.controller?.state ?? UiState()
@@ -53,6 +53,11 @@ struct StationSheet: View {
             }
             .onChange(of: kind) { _, next in
                 if let next { detent = defaultDetent(for: next) }
+            }
+            .onChange(of: state.phase.navigation?.nav?.prompt?.kind) { prev, next in
+                if prev == nil && next != nil && detent == .height(navHeight) {
+                    detent = .medium
+                }
             }
             .sheet(isPresented: $menuOpen) {
                 MenuView(store: store, onClose: { menuOpen = false })
@@ -177,9 +182,28 @@ struct StationSheet: View {
             ScrollView {
                 NavHud(
                     navigation: navigation,
+                    floorName: floorName,
                     lang: lang,
                     onOverview: { controller?.setFollowing($0) },
-                    onEnd: { controller?.endNav() }
+                    onToggleOptions: {
+                        let opening = !navigation.optionsOpen
+                        controller?.toggleNavOptions()
+                        if opening { detent = .medium }
+                    },
+                    onEnd: { controller?.endNav() },
+                    onPeekFloor: { legIndex, levelId in controller?.peekRouteFloor(legIndex: legIndex, levelId: levelId) },
+                    onAcceptReroute: { controller?.acceptReroute() },
+                    onDismissReroute: { controller?.dismissReroute() },
+                    onConfirmFloor: { controller?.confirmFloor($0) },
+                    onConfirmArrival: { controller?.confirmArrival() },
+                    onFixPosition: { controller?.armTeleport(true) },
+                    onTakeStairsAlt: { controller?.setNavOptions(profile: .fastest) },
+                    onProfile: { controller?.setNavOptions(profile: $0) },
+                    onPreferIndoor: { controller?.setNavOptions(preferIndoor: $0) },
+                    onTogglePlay: { controller?.setPlaying(!navigation.walk.playing) },
+                    onPrevStep: { controller?.navStepPrev() },
+                    onNextStep: { controller?.navStepNext() },
+                    onBlockConnector: { controller?.blockCurrentConnector() }
                 )
             }
         }
@@ -904,39 +928,77 @@ private struct StepList: View {
     }
 }
 
-/// The navigation HUD (`NavHeader` in `NavSheet.tsx`): 残り / m / 着, progress, 全体 and 終了.
+/// The navigation HUD (`NavHeader` in `NavSheet.tsx`): compact 132 pt collapsed card
+/// (ETA + metres + compact floor trip strip + 3 compact controls: Overview, Options, End)
+/// with actionable prompt cards, mid-trip options, and step list in the expanded detent.
 private struct NavHud: View {
     let navigation: Navigation
+    let floorName: (String?) -> String
     let lang: Lang
     let onOverview: (Bool) -> Void
+    let onToggleOptions: () -> Void
     let onEnd: () -> Void
+    let onPeekFloor: (Int, String) -> Void
+    let onAcceptReroute: () -> Void
+    let onDismissReroute: () -> Void
+    let onConfirmFloor: (String) -> Void
+    let onConfirmArrival: () -> Void
+    let onFixPosition: () -> Void
+    let onTakeStairsAlt: () -> Void
+    let onProfile: (RouteProfile) -> Void
+    let onPreferIndoor: (Bool) -> Void
+    let onTogglePlay: () -> Void
+    let onPrevStep: () -> Void
+    let onNextStep: () -> Void
+    let onBlockConnector: () -> Void
 
     var body: some View {
+        let nav = navigation.nav
         let total = max(navigation.walk.totalM, 0.1)
-        let progressM = navigation.walk.progressM
-        let remainingM = navigation.progress?.remainingM ?? (total - progressM)
-        let remainingS = navigation.progress?.remainingS ?? (remainingM / DemoWalk.walkMps)
+        let progressM = nav?.progressM ?? navigation.walk.progressM
+        let remainingM = nav?.hud.remainingM ?? navigation.progress?.remainingM ?? max(total - progressM, 0)
+        let remainingS = nav?.hud.remainingS ?? navigation.progress?.remainingS ?? (remainingM / DemoWalk.walkMps)
         let arrived = navigation.arrived
-        let fraction = arrived ? 1 : min(max(progressM / total, 0), 1)
-        VStack(alignment: .leading, spacing: SnSpace.s3) {
-            HStack(alignment: .lastTextBaseline, spacing: 10) {
+        let fraction = arrived ? 1.0 : min(max(nav?.hud.progress ?? (progressM / total), 0), 1)
+        let strip = nav?.hud.strip ?? []
+        let stripAt = nav?.hud.stripAt ?? fraction
+        let steps = navigation.plan.guidance?.steps ?? []
+        let startIdx = min(max(nav?.stepIndex ?? 0, 0), steps.count)
+        let canBlockConnector = nav?.transition?.assetId != nil
+            || steps.dropFirst(startIdx).contains { ($0.assetId?.isBlank == false) }
+
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            HStack(alignment: .lastTextBaseline, spacing: 8) {
                 Text(arrived ? Str.arrivedShort.get(lang) : Format.remaining(remainingS, lang))
-                    .font(SnText.display)
+                    .font(SnText.title.monospacedDigit())
                     .foregroundStyle(arrived ? SnColor.ok : SnColor.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                     .accessibilityIdentifier("nav.remaining")
                 if !arrived {
                     Text("\(Format.metres(remainingM)) · \(Format.arrival(nowMs: Int64(Date().timeIntervalSince1970 * 1000), remainingS: remainingS, lang))")
-                        .font(SnText.sign.weight(.medium))
+                        .font(SnText.caption.monospacedDigit())
                         .foregroundStyle(SnColor.ink2)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
             }
-            ProgressView(value: fraction)
-                .tint(SnColor.route)
-                .accessibilityLabel(Str.routeProgress.get(lang))
-                .accessibilityIdentifier("nav.progress")
-            HStack(spacing: 10) {
+            .padding(.horizontal, SnSpace.s4)
+
+            if !strip.isEmpty {
+                NavTripStrip(segments: strip, stripAt: stripAt, lang: lang, onPeekFloor: onPeekFloor)
+                    .padding(.horizontal, SnSpace.s4)
+            } else {
+                ProgressView(value: fraction)
+                    .tint(SnColor.route)
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityLabel(Str.routeProgress.get(lang))
+                    .accessibilityIdentifier("nav.progress")
+            }
+
+            HStack(spacing: 8) {
                 if arrived {
-                    SnButton(Str.done.get(lang), .primary, action: onEnd)
+                    SnButton(Str.done.get(lang), .primary, small: true, action: onEnd)
                         .accessibilityIdentifier("nav.done")
                 } else {
                     let following = navigation.following
@@ -945,17 +1007,287 @@ private struct NavHud: View {
                             following ? Str.overview.get(lang) : Str.headingUp.get(lang),
                             systemImage: following ? "map" : "location.north.line.fill"
                         )
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(SnButtonStyle(kind: following ? .soft : .tinted))
+                    .buttonStyle(SnButtonStyle(kind: following ? .soft : .tinted, small: true))
                     .accessibilityIdentifier("nav.overview")
-                    SnButton(Str.end.get(lang), .danger, expand: false, action: onEnd)
-                        .frame(minWidth: 96)
-                        .accessibilityIdentifier("nav.end")
+
+                    Button(action: onToggleOptions) {
+                        Label(Str.options.get(lang), systemImage: "slider.horizontal.3")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(SnButtonStyle(kind: navigation.optionsOpen ? .tinted : .soft, small: true))
+                    .accessibilityIdentifier("nav.options")
+
+                    Button(action: onEnd) {
+                        Text(Str.end.get(lang))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .buttonStyle(SnButtonStyle(kind: .danger, small: true))
+                    .accessibilityIdentifier("nav.end")
                 }
             }
+            .padding(.horizontal, SnSpace.s4)
+
+            if let prompt = nav?.prompt {
+                NavPromptCard(
+                    prompt: prompt,
+                    lang: lang,
+                    onAcceptReroute: onAcceptReroute,
+                    onDismissReroute: onDismissReroute,
+                    onConfirmFloor: onConfirmFloor,
+                    onConfirmArrival: onConfirmArrival,
+                    onFixPosition: onFixPosition,
+                    onTakeStairsAlt: onTakeStairsAlt
+                )
+                .padding(.horizontal, SnSpace.s4)
+                .padding(.top, SnSpace.s1)
+            }
+
+            if navigation.optionsOpen && !arrived {
+                NavOptionsPanel(
+                    navigation: navigation,
+                    canBlockConnector: canBlockConnector,
+                    lang: lang,
+                    onProfile: onProfile,
+                    onPreferIndoor: onPreferIndoor,
+                    onTogglePlay: onTogglePlay,
+                    onPrevStep: onPrevStep,
+                    onNextStep: onNextStep,
+                    onBlockConnector: onBlockConnector
+                )
+                .padding(.horizontal, SnSpace.s4)
+                .padding(.top, SnSpace.s1)
+            }
+
+            StepList(plan: navigation.plan, floorName: floorName, lang: lang)
+                .padding(.top, SnSpace.s2)
         }
-        .padding(.horizontal, SnSpace.s4)
-        .padding(.top, SnSpace.s4)
+        .padding(.top, SnSpace.s3)
+        .padding(.bottom, SnSpace.s4)
+    }
+}
+
+private struct NavTripStrip: View {
+    let segments: [StripSegment]
+    let stripAt: Double
+    let lang: Lang
+    let onPeekFloor: (Int, String) -> Void
+
+    var body: some View {
+        let clamped = min(max(stripAt, 0), 1)
+        VStack(alignment: .leading, spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { index, seg in
+                        Button { onPeekFloor(index, seg.levelId) } label: {
+                            HStack(spacing: 3) {
+                                Text(seg.shortName)
+                                    .font(SnText.micro.monospacedDigit())
+                                    .foregroundStyle(SnColor.ink)
+                                if let connector = seg.connector, !connector.isBlank {
+                                    Text("→")
+                                        .font(SnText.micro)
+                                        .foregroundStyle(SnColor.ink3)
+                                }
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(SnColor.surfaceSunken, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nav.strip.\(index)")
+                    }
+                }
+            }
+            ProgressView(value: clamped)
+                .tint(SnColor.route)
+                .accessibilityLabel(Str.routeProgress.get(lang))
+                .accessibilityIdentifier("nav.progress")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nav.strip")
+    }
+}
+
+private struct NavPromptCard: View {
+    let prompt: NavPrompt
+    let lang: Lang
+    let onAcceptReroute: () -> Void
+    let onDismissReroute: () -> Void
+    let onConfirmFloor: (String) -> Void
+    let onConfirmArrival: () -> Void
+    let onFixPosition: () -> Void
+    let onTakeStairsAlt: () -> Void
+
+    var body: some View {
+        let isDanger = prompt.kind == "step_free_blocked"
+        let bg = isDanger ? SnColor.dangerSoft : SnColor.warnSoft
+        let fg = isDanger ? SnColor.dangerInk : SnColor.warn
+
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            switch prompt.kind {
+            case "reroute_offer":
+                let deltaMin = Int((abs(prompt.deltaS) / 60.0).rounded())
+                let sign = prompt.deltaS >= 0 ? "+" : "-"
+                let summary: String = {
+                    if deltaMin > 0 {
+                        return lang == .ja ? "新しい経路（\(sign)\(deltaMin)分）" : "New route available (\(sign)\(deltaMin) min)"
+                    }
+                    return lang == .ja ? "新しい経路が利用できます" : "New route available"
+                }()
+                Text(summary)
+                    .font(SnText.callout)
+                    .foregroundStyle(fg)
+                if prompt.fareGateChange {
+                    Tag(text: Str.fareGateChange.get(lang), background: SnColor.surface, foreground: fg)
+                }
+                HStack(spacing: SnSpace.s2) {
+                    SnButton(Str.acceptReroute.get(lang), .primary, small: true, action: onAcceptReroute)
+                        .accessibilityIdentifier("nav.prompt.acceptReroute")
+                    SnButton(Str.keepRoute.get(lang), .soft, small: true, action: onDismissReroute)
+                        .accessibilityIdentifier("nav.prompt.dismissReroute")
+                }
+
+            case "wrong_floor":
+                let obs = prompt.observed
+                let exp = prompt.expected
+                let headline: String = {
+                    let o = obs?.shortName ?? "—"
+                    let e = exp?.shortName ?? "—"
+                    return lang == .ja
+                        ? "\(o) にいるようです（案内は \(e)）"
+                        : "Looks like you're on \(o) (route is on \(e))"
+                }()
+                Text(headline)
+                    .font(SnText.callout)
+                    .foregroundStyle(fg)
+                HStack(spacing: SnSpace.s2) {
+                    if let obs {
+                        let label = lang == .ja
+                            ? "\(obs.shortName)\(Str.rerouteFromFloor.get(lang))"
+                            : "\(Str.rerouteFromFloor.get(lang)) \(obs.shortName)"
+                        SnButton(label, .primary, small: true) { onConfirmFloor(obs.levelId) }
+                            .accessibilityIdentifier("nav.prompt.confirmObserved")
+                    }
+                    if let exp {
+                        let label = lang == .ja
+                            ? "\(exp.shortName)\(Str.switchToFloor.get(lang))"
+                            : "\(Str.switchToFloor.get(lang)) \(exp.shortName)"
+                        SnButton(label, .soft, small: true) { onConfirmFloor(exp.levelId) }
+                            .accessibilityIdentifier("nav.prompt.confirmExpected")
+                    }
+                }
+
+            case "elevator_wait_alternative":
+                let title = lang == .ja
+                    ? "エレベーター待ちが長くなっています（\(prompt.waitedS)秒）"
+                    : "Long elevator wait (\(prompt.waitedS)s)"
+                Text(title)
+                    .font(SnText.callout)
+                    .foregroundStyle(fg)
+                SnButton(Str.takeStairsAlt.get(lang), .soft, small: true, action: onTakeStairsAlt)
+                    .accessibilityIdentifier("nav.prompt.takeStairsAlt")
+
+            case "step_free_blocked":
+                Text(Str.noRouteTitle.get(lang))
+                    .font(SnText.headline)
+                    .foregroundStyle(fg)
+                Text(Str.noRouteBody.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(fg)
+                Text(Str.noRouteHelp.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(fg)
+
+            case "fix_position":
+                Text(Str.fixPosition.get(lang))
+                    .font(SnText.callout)
+                    .foregroundStyle(fg)
+                SnButton(Str.fixPosition.get(lang), .primary, small: true, action: onFixPosition)
+                    .accessibilityIdentifier("nav.prompt.fixPosition")
+
+            case "confirm_arrival":
+                Text(Str.arrived.get(lang))
+                    .font(SnText.callout)
+                    .foregroundStyle(fg)
+                SnButton(Str.confirmArrival.get(lang), .primary, small: true, action: onConfirmArrival)
+                    .accessibilityIdentifier("nav.prompt.confirmArrival")
+
+            default:
+                EmptyView()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(SnSpace.s3)
+        .background(bg, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nav.prompt.\(prompt.kind)")
+    }
+}
+
+private struct NavOptionsPanel: View {
+    let navigation: Navigation
+    let canBlockConnector: Bool
+    let lang: Lang
+    let onProfile: (RouteProfile) -> Void
+    let onPreferIndoor: (Bool) -> Void
+    let onTogglePlay: () -> Void
+    let onPrevStep: () -> Void
+    let onNextStep: () -> Void
+    let onBlockConnector: () -> Void
+
+    var body: some View {
+        let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            Segmented(
+                options: RouteProfile.allCases,
+                selected: navigation.profile,
+                onSelect: onProfile,
+                identifier: { "nav.profile.\($0.rawValue)" }
+            ) { profile, active in
+                Text(profile.label.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(active ? SnColor.ink : (profile == .stepFree ? SnColor.stepfreeInk : SnColor.ink2))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .accessibilityLabel(Str.profile.get(lang))
+
+            Toggle(isOn: Binding(get: { navigation.preferIndoor }, set: onPreferIndoor)) {
+                Text(Str.preferIndoor.get(lang))
+                    .font(SnText.callout)
+                    .foregroundStyle(SnColor.ink)
+            }
+            .tint(SnColor.brand)
+            .padding(.horizontal, SnSpace.s3)
+            .padding(.vertical, 6)
+            .background(SnColor.surface, in: RoundedRectangle(cornerRadius: SnRadius.sm, style: .continuous))
+            .accessibilityIdentifier("nav.preferIndoor")
+
+            HStack(spacing: SnSpace.s2) {
+                SnButton(Str.prevStep.get(lang), .soft, small: true, action: onPrevStep)
+                    .accessibilityIdentifier("nav.step.prev")
+                SnButton((paused ? Str.resume : Str.pause).get(lang), .tinted, small: true, action: onTogglePlay)
+                    .accessibilityIdentifier("nav.playPause")
+                SnButton(Str.nextStep.get(lang), .soft, small: true, action: onNextStep)
+                    .accessibilityIdentifier("nav.step.next")
+            }
+
+            if canBlockConnector {
+                SnButton(Str.blockCurrentConnector.get(lang), .danger, small: true, action: onBlockConnector)
+                    .accessibilityIdentifier("nav.blockConnector")
+            }
+        }
+        .padding(SnSpace.s3)
+        .background(SnColor.surfaceSunken, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("nav.optionsPanel")
     }
 }
