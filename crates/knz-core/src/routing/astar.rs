@@ -259,6 +259,80 @@ pub(crate) struct TierRules {
     pub legacy_islands: bool,
 }
 
+/// `(tier, zone, first gate)` after crossing `arc` from a state in `tier`
+/// and `zone` whose first gate so far is `gate`; `None` when the
+/// [`flood_tiers`] rules forbid the crossing.
+#[inline(always)]
+fn tier_step(node_zone: &[ZoneIdx], rules: TierRules, arc: &HalfEdge, tier: u8, zone: ZoneIdx, gate: EdgeIdx) -> Option<(u8, ZoneIdx, EdgeIdx)> {
+    if arc.flags & arc_flag::FARE_GATE != 0 {
+        let beyond = node_zone[arc.node as usize];
+        match tier {
+            0 => Some((1, beyond, arc.edge)),
+            1 if rules.legacy_islands && zone == UNPAID_ZONE && beyond == rules.origin_zone => Some((2, beyond, gate)),
+            _ => None,
+        }
+    } else {
+        (arc.zone == zone).then_some((tier, zone, gate))
+    }
+}
+
+/// After a [`flood_tiers`] search: arrive `share` of the way along `edge`,
+/// entering it at the settled node `end` and heading for `other`.
+///
+/// `share == 0.0` crosses nothing and reads `end` as settled. Otherwise
+/// the partial crossing obeys exactly what the flood would: the arc must be
+/// [`passable`] (outages, step-free, width, one-way direction) and allowed
+/// by the fare-zone rules from `end`'s state, an elevator ride pays its
+/// boarding time unless already riding, and `prefer_indoor` weights the
+/// outdoor objective.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approach(
+    csr: &Csr,
+    node_zone: &[ZoneIdx],
+    mask: &GraphOverlayMask,
+    spec: &SearchSpec,
+    rules: TierRules,
+    scratch: &RouteScratch,
+    end: NodeIdx,
+    other: NodeIdx,
+    edge: EdgeIdx,
+    share: f32,
+) -> Option<RealCost> {
+    if share <= 0.0 {
+        return scratch.real(end);
+    }
+    let arc = csr.out(end).iter().find(|arc| arc.edge == edge && arc.node == other)?;
+    if !passable(spec, mask.edge_flags[edge as usize], arc) {
+        return None;
+    }
+    let closed = scratch.epoch + 1;
+    let multiplier = mask.edge_multiplier[edge as usize];
+    let outdoor = arc.flags & arc_flag::OUTDOOR != 0;
+    [end << 1, end << 1 | RIDING]
+        .into_iter()
+        .filter(|&state| scratch.stamp[state as usize] == closed)
+        .filter_map(|state| {
+            let i = state as usize;
+            let (tier, _, gate) = tier_step(node_zone, rules, arc, scratch.tier[i], scratch.entry_zone[i], scratch.gate[i])?;
+            let board = if state & RIDING != 0 { 0.0 } else { arc.board_s };
+            let seconds = ((arc.time_s - arc.board_s) * share + board) * multiplier;
+            let mut weight = if spec.time_weighted { seconds } else { arc.len_m * share };
+            if outdoor {
+                weight *= spec.outdoor_factor;
+            }
+            let metres = arc.len_m * share;
+            Some(RealCost {
+                g: scratch.g[i] + f64::from(weight),
+                seconds: scratch.real_s[i] + seconds,
+                metres: scratch.real_m[i] + metres,
+                outdoor_m: scratch.outdoor_m[i] + if outdoor { metres } else { 0.0 },
+                tier,
+                gate,
+            })
+        })
+        .min_by(|a, b| a.tier.cmp(&b.tier).then(a.g.total_cmp(&b.g)))
+}
+
 /// One-to-all flood that never cuts through a fare zone.
 ///
 /// Settles nodes lexicographically by `(gates crossed, cost)`, each node at
@@ -327,16 +401,7 @@ pub(crate) fn flood_tiers(
             if !passable(spec, mask.edge_flags[arc.edge as usize], arc) {
                 continue;
             }
-            let (next_tier, next_zone, gate) = if arc.flags & arc_flag::FARE_GATE != 0 {
-                let beyond = node_zone[arc.node as usize];
-                match tier {
-                    0 => (1, beyond, arc.edge),
-                    1 if rules.legacy_islands && zone == UNPAID_ZONE && beyond == rules.origin_zone => (2, beyond, scratch.gate[at]),
-                    _ => continue,
-                }
-            } else if arc.zone == zone {
-                (tier, zone, scratch.gate[at])
-            } else {
+            let Some((next_tier, next_zone, gate)) = tier_step(node_zone, rules, arc, tier, zone, scratch.gate[at]) else {
                 continue;
             };
             let next = (arc.node << 1 | State::from(arc.flags & ride_bit != 0)) as usize;

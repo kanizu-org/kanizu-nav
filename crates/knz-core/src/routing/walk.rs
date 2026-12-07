@@ -8,7 +8,7 @@
 //! [`PoiCostCache`] keeps the last few per-POI tables so a burst of
 //! keystrokes, chip taps and filter toggles floods the graph once.
 
-use super::astar::{flood_tiers, RealCost, SearchSpec, TierRules, NO_GATE};
+use super::astar::{approach, flood_tiers, RealCost, SearchSpec, TierRules, NO_GATE};
 use super::graph::{EdgeIdx, NodeIdx, ZoneIdx, LEGACY_PAID_ZONE, NO_ASSET};
 use super::overlay::GraphOverlayMask;
 use super::{spec_for, Fence, Profile, RouteError, RouteRequest, RouteScratch};
@@ -79,12 +79,12 @@ impl PoiWalk {
         (self.gate != NO_GATE).then_some(self.gate)
     }
 
-    fn from_real(real: RealCost, extra_s: f32, extra_m: f32, extra_outdoor_m: f32) -> Self {
+    fn from_real(real: RealCost) -> Self {
         Self {
-            walk_s: real.seconds + extra_s,
-            walk_m: real.metres + extra_m,
+            walk_s: real.seconds,
+            walk_m: real.metres,
             gate: real.gate,
-            outdoor_m: (real.outdoor_m + extra_outdoor_m).round().clamp(0.0, f32::from(u16::MAX)) as u16,
+            outdoor_m: real.outdoor_m.round().clamp(0.0, f32::from(u16::MAX)) as u16,
             tier: WalkTier::from_gates(real.tier),
         }
     }
@@ -140,33 +140,26 @@ fn poi_walks_with(
     let rules = TierRules { origin_zone, legacy_islands: origin_zone != 0 && &*graph.zones()[origin_zone as usize] == LEGACY_PAID_ZONE };
     flood_tiers(&graph.forward, graph.node_zones(), mask, &spec, rules, scratch, req.from);
 
-    let rank = |c: &RealCost| (c.tier, c.g);
+    let (csr, zones) = (&graph.forward, graph.node_zones());
     Ok(pkg
         .pois()
         .all()
         .iter()
         .map(|poi| {
-            let at_node = scratch.real(poi.node).map(|real| (rank(&real), PoiWalk::from_real(real, 0.0, 0.0, 0.0)));
-            // Arrive where the POI sits along its edge, from whichever end is cheaper.
-            let along = poi.edge.zip(poi.offset_t).and_then(|(edge, t)| {
-                let e = graph.edge(edge);
-                let multiplier = mask.edge_multiplier[edge as usize];
-                let seconds = (e.time_s - e.boarding_s) * multiplier;
-                [(e.from, t), (e.to, 1.0 - t)]
-                    .into_iter()
-                    .filter_map(|(end, share)| {
-                        let real = scratch.real(end)?;
-                        let outdoor = if e.outdoor { e.cost_m * share } else { 0.0 };
-                        let g = real.g + f64::from(share * if spec.time_weighted { seconds } else { e.cost_m });
-                        Some(((real.tier, g), PoiWalk::from_real(real, share * seconds, share * e.cost_m, outdoor)))
-                    })
-                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-            });
-            match (at_node, along) {
-                (_, Some((_, walk))) => walk,
-                (Some((_, walk)), None) => walk,
-                (None, None) => PoiWalk::UNREACHABLE,
-            }
+            let real = match poi.edge.zip(poi.offset_t) {
+                // Arrive where the POI sits along its edge, from whichever
+                // end is cheaper, crossing the part of the edge the flood
+                // would: never `poi.node` when the edge itself is closed.
+                Some((edge, t)) => {
+                    let e = graph.edge(edge);
+                    [(e.from, e.to, t), (e.to, e.from, 1.0 - t)]
+                        .into_iter()
+                        .filter_map(|(end, other, share)| approach(csr, zones, mask, &spec, rules, scratch, end, other, edge, share))
+                        .min_by(|a, b| a.tier.cmp(&b.tier).then(a.g.total_cmp(&b.g)))
+                }
+                None => scratch.real(poi.node),
+            };
+            real.map_or(PoiWalk::UNREACHABLE, PoiWalk::from_real)
         })
         .collect())
 }

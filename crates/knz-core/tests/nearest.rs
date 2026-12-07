@@ -147,6 +147,9 @@ fn route_plan_keeps_same_zone_trips_inside_and_joins_only_legacy_islands() {
 }
 
 /// Two nodes 20 m apart and a third 20 m on; the POI sits 75 % of the way along the first edge.
+///
+/// Only "Nearest X" walks interpolate along the edge: `route.plan` to the
+/// POI still ends at its snapped `poi.node`.
 fn interpolation_fixture() -> std::sync::Arc<LoadedPackage> {
     let mut g = GraphAuthor::new();
     for (id, x) in [(1, 0.0), (2, 20.0), (3, 40.0)] {
@@ -172,6 +175,67 @@ fn walks_end_where_the_poi_sits_along_its_edge() {
     assert!((shortest(&mut session, 1).walk_m - 15.0).abs() < 0.05);
     // From the far side: 20 m + 5 m back along the edge, not 40 m to the snapped node.
     assert!((shortest(&mut session, 3).walk_m - 25.0).abs() < 0.05);
+}
+
+/// A POI halfway along edge `1 → 2` (shaped by `extra`), snapped to node
+/// 2, which a plain 1 → 3 → 2 detour also reaches.
+fn interior_fixture(to: (f64, f64, (&str, f64)), extra: serde_json::Value) -> std::sync::Arc<LoadedPackage> {
+    let mut g = GraphAuthor::new();
+    g.node(1, 0.0, 0.0, LEVEL_1F, "walk");
+    g.node(2, to.0, to.1, to.2, "walk");
+    g.node(3, 10.0, 10.0, LEVEL_1F, "walk");
+    let poi_edge = g.edge(1, 2, extra);
+    g.edge(1, 3, json!({ "width_m": 3.0 }));
+    g.edge(3, 2, json!({ "width_m": 3.0 }));
+    let mut poi = g.poi("poi-kiosk", json!({ "ja": "売店", "en": "Kiosk" }), "shop", to.2, (to.0 / 2.0, to.1 / 2.0), 2);
+    poi["edge_id"] = json!(poi_edge);
+    poi["offset_t"] = json!(0.5);
+    let mut fixture = gated_station(1);
+    fixture.graph = g.graph("1.1");
+    fixture.pois = json!([poi]);
+    open(&fixture)
+}
+
+#[test]
+fn interior_edge_pois_obey_what_the_edge_allows() {
+    let flat = (20.0, 0.0, LEVEL_1F);
+    let detour_m = 2.0 * 200f32.sqrt();
+
+    // Stairs under StepFree: the snapped node is reachable by the detour,
+    // but the POI sits on the stairs and step-free never gets there.
+    let pkg = interior_fixture(flat, json!({ "connector": "stairs", "step_free": false }));
+    let mut session = NavSession::new(pkg.clone());
+    let origin = node(&pkg, 1);
+    assert!(!walks(&mut session, origin, RouteRequest::new(0, 0, Profile::StepFree))[0].reachable());
+    assert!(walks(&mut session, origin, RouteRequest::new(0, 0, Profile::Shortest))[0].reachable());
+
+    // One-way 1 → 2: from node 2 the walk goes round to node 1 and enters
+    // the edge the allowed way, never backwards from node 2.
+    let pkg = interior_fixture(flat, json!({ "one_way": true }));
+    let mut session = NavSession::new(pkg.clone());
+    let shortest = RouteRequest::new(0, 0, Profile::Shortest);
+    assert!((walks(&mut session, node(&pkg, 1), shortest)[0].walk_m - 10.0).abs() < 0.05);
+    let wrong_way = walks(&mut session, node(&pkg, 2), shortest)[0];
+    assert!((wrong_way.walk_m - (detour_m + 10.0)).abs() < 0.05, "{}", wrong_way.walk_m);
+
+    // Out of service: the edge is closed, so is the POI, whatever reaches its node.
+    let pkg = interior_fixture(flat, json!({ "connector": "escalator", "asset_id": "esc-x" }));
+    let mut session = NavSession::new(pkg.clone());
+    let origin = node(&pkg, 1);
+    let req = RouteRequest::new(origin, origin, Profile::Fastest);
+    assert!(walks(&mut session, origin, req)[0].reachable());
+    session.block_asset("esc-x").unwrap();
+    assert!(!walks(&mut session, origin, req)[0].reachable(), "never falls back to the snapped node");
+    assert!(session.poi_walks_ignoring_outages(&req).unwrap()[0].reachable());
+
+    // Elevator: half the ride and the whole boarding wait.
+    let pkg = interior_fixture((0.0, 0.0, LEVEL_2F), json!({ "connector": "elevator", "asset_id": "ev-x" }));
+    let mut session = NavSession::new(pkg.clone());
+    let edge = pkg.graph().edge(pkg.pois().get(0).edge.unwrap());
+    let walk = walks(&mut session, node(&pkg, 1), RouteRequest::new(0, 0, Profile::Fastest))[0];
+    let expected = (edge.time_s - edge.boarding_s) * 0.5 + edge.boarding_s;
+    assert!(edge.boarding_s > 0.0);
+    assert!((walk.walk_s - expected).abs() < 0.05, "{} vs {expected}", walk.walk_s);
 }
 
 #[test]
