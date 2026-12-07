@@ -1002,3 +1002,59 @@ fn via_z_sanitization_drops_elevator_via_and_interpolates_out_of_range_non_eleva
     }
     assert_eq!(error_code(try_open(&bad, &OpenOptions { verify: Verify::None, ..OpenOptions::default() })), "schema_violation");
 }
+
+#[test]
+fn locker_bays_are_counted_per_unit_from_prop_instances() {
+    let bay = |catalog: &str, unit: Option<&str>| {
+        let mut instance = json!({ "catalog_id": catalog, "floor_ordinal": 0, "level_id": "L1", "position": [0.0, 0.0, 0.0], "yaw_rad": 0.0 });
+        if let Some(unit) = unit {
+            instance["unit_id"] = json!(unit);
+        }
+        instance
+    };
+    let instances = json!({
+        "schema_version": 1,
+        "asset_catalog_version": "stanavi-props-v1",
+        "coordinate_frame": "gltf_y_up_m",
+        "instances": [
+            bay("coin_locker_bay_s", Some("unit-lockers")),
+            bay("coin_locker_bay_s", Some("unit-lockers")),
+            bay("coin_locker_bay_s", Some("unit-lockers")),
+            bay("coin_locker_bay_l", Some("unit-lockers")),
+            // Not bays, or not in the locker's unit: never counted for it.
+            bay("coin_locker_kiosk", Some("unit-lockers")),
+            bay("bench", Some("unit-lockers")),
+            bay("coin_locker_bay_m", Some("unit-elsewhere")),
+            bay("coin_locker_bay_m", None),
+            // Bays in the ATM's unit: an ATM is not a locker.
+            bay("coin_locker_bay_s", Some("unit-atm")),
+        ],
+    });
+    let mut fixture = demo_station(&DemoOptions::v1_1());
+    fixture.manifest["schema_version"] = json!("1.2");
+    fixture.manifest["entries"]["prop_instances"] = json!("3d/instances.json");
+    fixture.manifest["asset_catalog_version"] = json!("stanavi-props-v1");
+    fixture.texts.push(("3d/instances.json".to_owned(), serde_json::to_vec(&instances).unwrap()));
+    for poi in fixture.pois["pois"].as_array_mut().unwrap() {
+        match poi["poi_id"].as_str() {
+            Some("poi-locker") => poi["unit_id"] = json!("unit-lockers"),
+            Some("poi-atm") => poi["unit_id"] = json!("unit-atm"),
+            _ => {}
+        }
+    }
+
+    let pkg = try_open(&fixture, &OpenOptions::default()).expect("opens verified");
+    let pois = pkg.pois();
+    let bays = |id: &str| pois.get(pois.index_of(id).expect(id)).locker_bays;
+    let locker = bays("poi-locker").expect("locker bays");
+    assert_eq!((locker.small, locker.medium, locker.large, locker.total()), (3, 0, 1, 4));
+    assert_eq!(bays("poi-atm"), None);
+    assert!(pois.all().iter().filter(|p| p.id != "poi-locker").all(|p| p.locker_bays.is_none()));
+    assert!(pkg.warnings().iter().all(|w| !w.contains("locker")), "{:?}", pkg.warnings());
+
+    // An unreadable placement file costs the counts, not the package.
+    fixture.texts.last_mut().unwrap().1 = b"{\"instances\": 3}".to_vec();
+    let pkg = try_open(&fixture, &OpenOptions::default()).expect("opens without counts");
+    assert!(pkg.pois().all().iter().all(|p| p.locker_bays.is_none()));
+    assert!(pkg.warnings().iter().any(|w| w.contains("no locker bay counts")), "{:?}", pkg.warnings());
+}

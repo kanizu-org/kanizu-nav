@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { toast } from 'sonner';
-import { lockerFree } from '../../domain/format.ts';
 import { capLabel, markerLabel } from '../../domain/labels.ts';
 import type { Floor, Lang, Poi } from '../../domain/types.ts';
 import { PoiTile, poiTileStyle } from '../../icons/index.tsx';
@@ -539,7 +538,6 @@ export function MarkersLayer() {
       })}
 
       {visiblePois.map((p) => {
-        const free = lockerFree(p.locker);
         const out = p.connectorId ? blockedSet.has(p.connectorId) : false;
         const line = p.lineId ? station.lines.find((l) => l.id === p.lineId) : null;
         const style = poiTileStyle(p, { line, blocked: out, surface: 'map' });
@@ -565,11 +563,6 @@ export function MarkersLayer() {
                 <StaNaviIcon iconId={p.stanaviIcon} category={p.category} size={28} />
               ) : (
                 <PoiTile poi={p} line={line} blocked={out} surface="map" size={26} />
-              )}
-              {free != null && (
-                <span className="sn-marker__badge sn-sign" data-tone={free === 0 ? 'danger' : undefined}>
-                  {free === 0 ? t('fullShort') : free}
-                </span>
               )}
             </span>
             <span className="sn-marker__label">{capLabel(markerLabel(p, lang))}</span>

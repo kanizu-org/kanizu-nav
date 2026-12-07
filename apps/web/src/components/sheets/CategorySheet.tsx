@@ -1,6 +1,7 @@
 import { ArrowUpDown, Check, CornerUpRight, Ellipsis, Pencil, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
+import { isDevBuild } from '../../data/aboutContent.ts';
 import type { CategoryId } from '../../domain/types.ts';
 import { StaNaviIcon } from '../../icons/stanavi.tsx';
 import { countLabel, pickL10n, useT } from '../../i18n/index.ts';
@@ -72,7 +73,8 @@ export function CategoryHeader() {
         <Chip active={filters.thisFloor} onClick={() => setFilter('thisFloor', !filters.thisFloor)}>
           {t('onThisFloor')}
         </Chip>
-        {category === 'locker' && (
+        {/* Vacancy is simulated: a dev-build filter only. */}
+        {category === 'locker' && isDevBuild() && (
           <Chip active={filters.vacant} onClick={() => setFilter('vacant', !filters.vacant)}>
             {t('filterVacant')}
           </Chip>
