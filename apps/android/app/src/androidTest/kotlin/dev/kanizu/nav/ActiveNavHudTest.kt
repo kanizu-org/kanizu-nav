@@ -9,18 +9,23 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.kanizu.nav.core.BannerText
 import dev.kanizu.nav.core.DoorHint
 import dev.kanizu.nav.core.FloorGroup
+import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.LevelRef
+import dev.kanizu.nav.core.NavArrival
 import dev.kanizu.nav.core.NavBannerState
 import dev.kanizu.nav.core.NavHudState
 import dev.kanizu.nav.core.NavLookahead
 import dev.kanizu.nav.core.NavPrompt
 import dev.kanizu.nav.core.NavState
+import dev.kanizu.nav.core.Poi
 import dev.kanizu.nav.core.RoutePlan
 import dev.kanizu.nav.core.StripSegment
 import dev.kanizu.nav.core.TransitionState
 import dev.kanizu.nav.core.TripPhase
+import dev.kanizu.nav.state.ContentRecord
 import dev.kanizu.nav.state.DemoWalk
+import dev.kanizu.nav.state.MySpot
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteProfile
@@ -197,5 +202,108 @@ class ActiveNavHudTest {
         // Expanding reveals all floors; tapping 2F notifies onFloor(2).
         rule.onNodeWithText("2F").assertIsDisplayed().performClick()
         assertEquals(2, selectedFloor)
+    }
+
+    @Test
+    fun arrival_card_renders_my_spot_toggle_conditional_sidecar_and_actions() {
+        val cafe = Poi(
+            poiId = "poi-cafe",
+            name = L10n(ja = "カフェ・ソラ", en = "Cafe Sora"),
+            category = "cafe",
+            levelId = "level-2f",
+        )
+        val arrivedNav = NavState(
+            phase = TripPhase(kind = "arrived"),
+            arrival = NavArrival(arrived = true, level = LevelRef("level-2f", "2F"), distanceM = 120.0, floorChanges = 1),
+        )
+        val arrivedPhase = Phase.Navigating(
+            destination = RouteEndpoint.Place(cafe),
+            profile = RouteProfile.Fastest,
+            plan = RoutePlan(outcome = "route", distanceM = 120.0, durationS = 90.0),
+            walk = DemoWalk(progressM = 120.0, totalM = 120.0, playing = false),
+            nav = arrivedNav,
+        )
+        val sidecar = ContentRecord(
+            poiId = "poi-cafe",
+            hours = "07:00-21:00",
+            badges = listOf("wifi", "tax_free"),
+        )
+        var saveToggled = false
+        var detailsTapped = false
+        var doneTapped = false
+
+        rule.setContent {
+            NavHud(
+                phase = arrivedPhase,
+                nowMs = 0L,
+                lang = Lang.En,
+                onOverview = {},
+                onEnd = { doneTapped = true },
+                floorNames = { "2F" },
+                savedSpot = null,
+                destinationContent = sidecar,
+                onToggleSaveDestination = { saveToggled = true },
+                onViewDetails = { detailsTapped = true },
+            )
+        }
+
+        rule.onNodeWithTag("nav.arrival.card").assertIsDisplayed()
+        rule.onNodeWithText("You have arrived").assertIsDisplayed()
+        rule.onNodeWithText("Cafe Sora").assertIsDisplayed()
+        rule.onNodeWithText("カフェ・ソラ").assertIsDisplayed()
+        rule.onNodeWithTag("nav.arrival.sidecar").assertIsDisplayed()
+        rule.onNodeWithText("07:00-21:00").assertIsDisplayed()
+        rule.onNodeWithText("Wi-Fi").assertIsDisplayed()
+        rule.onNodeWithText("Tax-free").assertIsDisplayed()
+        // Zero placeholder hero box when no hero bitmap is decoded.
+        rule.onNodeWithTag("nav.arrival.hero").assertDoesNotExist()
+
+        rule.onNodeWithTag("nav.arrival.save").performClick()
+        assertTrue(saveToggled)
+        rule.onNodeWithTag("nav.arrival.details").performClick()
+        assertTrue(detailsTapped)
+        rule.onNodeWithTag("nav.hud.done").performClick()
+        assertTrue(doneTapped)
+    }
+
+    @Test
+    fun arrival_card_hides_sidecar_container_when_no_sidecar_is_loaded() {
+        val cafe = Poi(
+            poiId = "poi-cafe",
+            name = L10n(ja = "カフェ・ソラ", en = "Cafe Sora"),
+            category = "cafe",
+            levelId = "level-1f",
+        )
+        val arrivedNav = NavState(
+            phase = TripPhase(kind = "arrived"),
+            arrival = NavArrival(arrived = true, level = LevelRef("level-1f", "1F"), distanceM = 60.0, floorChanges = 0),
+        )
+        val arrivedPhase = Phase.Navigating(
+            destination = RouteEndpoint.Place(cafe),
+            profile = RouteProfile.Fastest,
+            plan = RoutePlan(outcome = "route", distanceM = 60.0, durationS = 45.0),
+            walk = DemoWalk(progressM = 60.0, totalM = 60.0, playing = false),
+            nav = arrivedNav,
+        )
+        val saved = MySpot(id = "spot-1", stationId = "demo", poiId = "poi-cafe", levelId = "level-1f", eastM = 1.0, northM = 2.0, upM = 0.0, name = "Cafe Sora", createdAtMs = 0L)
+
+        rule.setContent {
+            NavHud(
+                phase = arrivedPhase,
+                nowMs = 0L,
+                lang = Lang.En,
+                onOverview = {},
+                onEnd = {},
+                floorNames = { "1F" },
+                savedSpot = saved,
+                destinationContent = null,
+                onToggleSaveDestination = {},
+            )
+        }
+
+        rule.onNodeWithTag("nav.arrival.card").assertIsDisplayed()
+        rule.onNodeWithTag("nav.arrival.sidecar").assertDoesNotExist()
+        rule.onNodeWithTag("nav.arrival.hero").assertDoesNotExist()
+        rule.onNodeWithText("Saved").assertIsDisplayed()
     }
 }
