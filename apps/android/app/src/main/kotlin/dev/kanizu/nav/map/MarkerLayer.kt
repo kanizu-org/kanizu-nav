@@ -32,13 +32,17 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.MapFrame
 import dev.kanizu.nav.i18n.Str
 import dev.kanizu.nav.state.MapMarker
 import dev.kanizu.nav.state.MarkerKind
+import dev.kanizu.nav.state.MySpotStrings
 import dev.kanizu.nav.ui.SnColor
+import dev.kanizu.nav.ui.SnIcon
+import dev.kanizu.nav.ui.SnIcons
 import dev.kanizu.nav.ui.SnText
 import dev.kanizu.nav.ui.StaNaviIcon
 
@@ -85,6 +89,7 @@ fun MarkerLayer(
                 when (marker.kind) {
                     MarkerKind.DesignatedPoint -> DesignatedPin(standOn.semantics { contentDescription = Str.selectedPoint.get(lang) })
                     MarkerKind.TransitionNext, MarkerKind.TransitionBack -> FloorBubble(marker, lang, standOn) { onTap(marker.id) }
+                    MarkerKind.SavedSpot -> SavedSpotPin(marker, lang, standOn) { onTap(marker.id) }
                 }
             }
         }
@@ -193,6 +198,34 @@ private fun FloorBubble(marker: MapMarker, lang: Lang, modifier: Modifier, onCli
                 close()
             }
             drawPath(tail, SnColor.brand)
+        }
+    }
+}
+
+/** A golden star pin standing on its anchor (`KNZ_MARKER_SAVED_SPOT`, `[y-32, y]` box). */
+@Composable
+private fun SavedSpotPin(marker: MapMarker, lang: Lang, modifier: Modifier, onClick: () -> Unit) {
+    val label = marker.label?.takeIf { it.isNotBlank() } ?: MySpotStrings.mySpots.get(lang)
+    Box(
+        modifier
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
+            .clearAndSetSemantics {
+                contentDescription = label
+                role = Role.Button
+            },
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Box(
+            Modifier
+                .size(28.dp)
+                .shadow(3.dp, CircleShape)
+                .clip(CircleShape)
+                .background(SnColor.star)
+                .border(2.dp, SnColor.surface, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            SnIcon(SnIcons.starFilled, SnColor.onAccent, size = 15.sp)
         }
     }
 }

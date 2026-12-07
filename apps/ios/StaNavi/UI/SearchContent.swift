@@ -9,9 +9,11 @@ struct SearchContent: View {
     let floorName: (String?) -> String
     let canUseCurrentLocation: Bool
     let hereFloor: String?
+    var mySpots: [ResolvedMySpot] = []
     let onQuery: (String) -> Void
     let onSubmit: () -> Void
     let onPick: (Poi) -> Void
+    var onPickSavedSpot: (String) -> Void = { _ in }
     let onCurrentLocation: () -> Void
     let onPickOnMap: () -> Void
     let onCancel: () -> Void
@@ -24,6 +26,7 @@ struct SearchContent: View {
 
     var body: some View {
         let showShortcuts = endpointSlot != nil && query.isBlank
+        let showMySpots = query.isBlank && !mySpots.isEmpty
         VStack(alignment: .leading, spacing: 0) {
             if let slot = endpointSlot {
                 let title = (slot == .origin ? Str.chooseStart : Str.chooseDestination).get(lang)
@@ -97,7 +100,7 @@ struct SearchContent: View {
                 Divider()
             }
 
-            if results.isEmpty && !showShortcuts {
+            if results.isEmpty && !showShortcuts && !showMySpots {
                 VStack(alignment: .leading, spacing: SnSpace.s1) {
                     Text(Str.noResults.get(lang)).font(SnText.headline).foregroundStyle(SnColor.ink)
                     Text(Str.noResultsHint.get(lang)).font(SnText.callout).foregroundStyle(SnColor.ink3)
@@ -108,6 +111,24 @@ struct SearchContent: View {
                 .accessibilityIdentifier("search.empty")
             }
             List {
+                if showMySpots {
+                    Section(MySpotStrings.mySpots.get(lang)) {
+                        ForEach(mySpots) { resolved in
+                            ShortcutRow(
+                                systemName: "star.fill",
+                                iconBackground: SnColor.starSoft,
+                                iconForeground: SnColor.star,
+                                title: resolved.spot.name,
+                                subtitle: resolved.floorShortName ?? MySpotStrings.mapPoint.get(lang),
+                                identifier: "search.mySpot.\(resolved.spot.id)",
+                                action: {
+                                    focused = false
+                                    onPickSavedSpot(resolved.spot.id)
+                                }
+                            )
+                        }
+                    }
+                }
                 ForEach(results) { poi in
                     Button { onPick(poi) } label: {
                         HStack(spacing: SnSpace.s3) {
