@@ -24,6 +24,24 @@ declare module '*knz-web.js' {
   export const LABEL_SELECTED: number;
   export const LABEL_FLOOR_TAG: number;
   export const LABEL_MARKER: number;
+  export const LABEL_DEGRADE_MASK: number;
+  export const LABEL_DEGRADE_SHIFT: number;
+  export const DEGRADE: {
+    readonly FULL: 0;
+    readonly NAME: 1;
+    readonly ICON: 2;
+    readonly DOT: 3;
+  };
+  export const LABEL_LEAVING: number;
+  export const LABEL_ROUTE_FLOOR: number;
+  export const LABEL_SIDE_MASK: number;
+  export const LABEL_SIDE_SHIFT: number;
+  export const SIDE: {
+    readonly RIGHT: 0;
+    readonly LEFT: 1;
+    readonly TOP: 2;
+    readonly BOTTOM: 3;
+  };
   export const MARKER: {
     readonly DESIGNATED_POINT: 0;
     readonly TRANSITION_NEXT: 1;

@@ -11,12 +11,16 @@ import { floorShort, mapPinName, useCategoryResults, useHasPosition } from '../.
 import { useApp } from '../../state/store.ts';
 import {
   knzRuntime,
+  LABEL_DEGRADE_MASK,
+  LABEL_DEGRADE_SHIFT,
   LABEL_FLOOR_TAG,
   LABEL_MARKER,
+  LABEL_ROUTE_FLOOR,
   LABEL_SELECTED,
   MARKER,
   type FrameSnapshot,
 } from '../../wasm/runtime.ts';
+import { dotColor } from './labelCache.ts';
 import { POS_FLOOR_SHOWN, POS_HAS_HEADING, POS_ON_SCREEN, POS_PRESENT } from '../../wasm/types.ts';
 
 /** Short architectural floor title for the floating 3D slab labels. */
@@ -229,10 +233,17 @@ export function MarkersLayer() {
       const el = markerEls.current.get(poiId);
       if (el) {
         el.style.transform = `translate3d(${rec.x.toFixed(1)}px, ${rec.y.toFixed(1)}px, 0)`;
-        const tier = rec.tier <= 1 || (rec.flags & LABEL_SELECTED) || !narrow ? 'label' : 'icon';
+        const degrade = (rec.flags & LABEL_DEGRADE_MASK) >> LABEL_DEGRADE_SHIFT;
+        const tier = degrade >= 3 ? 'dot' : degrade >= 2 ? 'icon' : (rec.tier <= 1 || (rec.flags & LABEL_SELECTED) || !narrow ? 'label' : 'icon');
         const side = rec.x > w - 130 ? 'left' : 'right';
         if (el.dataset.tier !== tier) el.dataset.tier = tier;
         if (el.dataset.side !== side) el.dataset.side = side;
+        if (tier === 'dot') {
+          const color = dotColor(entry.category ?? undefined);
+          if (el.style.getPropertyValue('--dot-color') !== color) el.style.setProperty('--dot-color', color);
+        }
+        if (rec.flags & LABEL_ROUTE_FLOOR) { if (el.dataset.routefloor !== 'true') el.dataset.routefloor = 'true'; }
+        else if (el.dataset.routefloor) delete el.dataset.routefloor;
         shownMarkers.add(poiId);
       }
     }

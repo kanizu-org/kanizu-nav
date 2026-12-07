@@ -29,6 +29,20 @@ export const LABEL_SELECTED = 1 << 0;
 export const LABEL_FLOOR_TAG = 1 << 1;
 /** A host marker (`map.set_markers`): `id` is the marker's id, `tier` its class (`MARKER`). ABI 3+. */
 export const LABEL_MARKER = 1 << 2;
+
+/** 4-level degradation cascade (flags bits 3-4). */
+export const LABEL_DEGRADE_MASK = 0x18;
+export const LABEL_DEGRADE_SHIFT = 3;
+export const DEGRADE = { FULL: 0, NAME: 1, ICON: 2, DOT: 3 };
+/** Smooth fade-out when leaving viewport/zoom band. */
+export const LABEL_LEAVING = 1 << 5;
+/** Floor-tag ring on route floors. */
+export const LABEL_ROUTE_FLOOR = 1 << 6;
+/** 4 sticky sides (tier bits 6-7). */
+export const LABEL_SIDE_MASK = 0xC0;
+export const LABEL_SIDE_SHIFT = 6;
+export const SIDE = { RIGHT: 0, LEFT: 1, TOP: 2, BOTTOM: 3 };
+
 /** `KNZ_MARKER_*`: the class a marker record carries in its `tier` byte. */
 export const MARKER = { DESIGNATED_POINT: 0, TRANSITION_NEXT: 1, TRANSITION_BACK: 2, RESULT_PIN: 3, SAVED_SPOT: 4 };
 /** The ABI these offsets and flags are for; compare with the module's `knz_abi_version()`. */

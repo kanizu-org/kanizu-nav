@@ -640,6 +640,13 @@ impl Scene {
         route_touches_floor_in(&self.assets, self.route.as_ref(), floor)
     }
 
+    /// True when the label source at `source_idx` is a floor tag on a storey
+    /// the active route passes through.
+    pub fn is_route_floor(&self, source_idx: usize) -> bool {
+        use crate::labels::LabelKind;
+        self.route.is_some() && self.assets.labels.get(source_idx).is_some_and(|s| matches!(s.kind, LabelKind::Floor(f) if self.route_touches_floor(f)))
+    }
+
     fn has_route_floors(&self) -> bool {
         (0..self.assets.floors.len()).any(|i| self.route_touches_floor(i))
     }

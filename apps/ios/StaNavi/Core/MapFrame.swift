@@ -36,6 +36,11 @@ struct MapFrame: Equatable {
 
         var selected: Bool { flags & MapFrame.labelSelected != 0 }
         var floorTag: Bool { flags & MapFrame.labelFloorTag != 0 }
+        var degradeLevel: UInt8 { (flags & MapFrame.labelDegradeMask) >> MapFrame.labelDegradeShift }
+        var leaving: Bool { flags & MapFrame.labelLeaving != 0 }
+        var routeFloor: Bool { flags & MapFrame.labelRouteFloor != 0 }
+        var stickyTier: UInt8 { tier & 0x3F }
+        var stickySide: UInt8 { (tier & MapFrame.labelSideMask) >> MapFrame.labelSideShift }
     }
 
     /// A marker set with `map.set_markers` or `map.set_result_set`, on show this frame: `id` is the shell's own (or catalog `labelId` for result pins), `markerClass` a `marker*`.
@@ -98,6 +103,25 @@ struct MapFrame: Equatable {
     static let labelSelected: UInt8 = 0x01
     static let labelFloorTag: UInt8 = 0x02
     static let labelMarker: UInt8 = 0x04
+
+    /// 4-level degradation cascade (flags bits 3-4).
+    static let labelDegradeMask: UInt8 = 0x18
+    static let labelDegradeShift: UInt8 = 3
+    static let degradeFull: UInt8 = 0
+    static let degradeName: UInt8 = 1
+    static let degradeIcon: UInt8 = 2
+    static let degradeDot: UInt8 = 3
+
+    static let labelLeaving: UInt8 = 0x20
+    static let labelRouteFloor: UInt8 = 0x40
+
+    /// 4 sticky sides (tier bits 6-7).
+    static let labelSideMask: UInt8 = 0xC0
+    static let labelSideShift: UInt8 = 6
+    static let sideRight: UInt8 = 0
+    static let sideLeft: UInt8 = 1
+    static let sideTop: UInt8 = 2
+    static let sideBottom: UInt8 = 3
 
     /// `KNZ_MARKER_*`: a marker record's class, carried where a label's tier goes.
     static let markerDesignatedPoint: UInt8 = 0

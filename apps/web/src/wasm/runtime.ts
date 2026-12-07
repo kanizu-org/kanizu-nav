@@ -1,14 +1,22 @@
 import {
   attachFresh,
+  DEGRADE,
   FrameReader,
   initialised,
+  LABEL_DEGRADE_MASK,
+  LABEL_DEGRADE_SHIFT,
   LABEL_FLOOR_TAG,
+  LABEL_LEAVING,
   LABEL_MARKER,
+  LABEL_ROUTE_FLOOR,
   LABEL_SELECTED,
+  LABEL_SIDE_MASK,
+  LABEL_SIDE_SHIFT,
   LOAD_STAGE,
   MARKER,
   openMapWithFallback,
   PACING,
+  SIDE,
   SURFACE,
   type FrameOut,
   type KnzMap,
@@ -20,7 +28,7 @@ import {
   type WasmModules,
 } from '../../../../crates/knz-ffi/web/knz-web.js';
 
-export { LABEL_FLOOR_TAG, LABEL_MARKER, LABEL_SELECTED, MARKER };
+export { DEGRADE, LABEL_DEGRADE_MASK, LABEL_DEGRADE_SHIFT, LABEL_FLOOR_TAG, LABEL_LEAVING, LABEL_MARKER, LABEL_ROUTE_FLOOR, LABEL_SELECTED, LABEL_SIDE_MASK, LABEL_SIDE_SHIFT, MARKER, SIDE };
 
 /** Walk from the traveller to one POI, as Rust measured it. */
 export interface WalkInfo {

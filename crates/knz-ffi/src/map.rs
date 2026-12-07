@@ -140,6 +140,14 @@ pub struct FrameLabel {
     pub floor_tag: bool,
     /// One of the markers `map.set_markers` set, not a catalog label.
     pub marker: bool,
+    /// 4-level degradation: 0=Full, 1=Name, 2=Icon, 3=Dot.
+    pub degrade: u8,
+    /// Sticky placement side: 0=Right, 1=Left, 2=Top, 3=Bottom.
+    pub side: u8,
+    /// Smooth fade-out when leaving the viewport or zoom band.
+    pub leaving: bool,
+    /// Floor-tag ring on a route floor in 3D.
+    pub route_floor: bool,
 }
 
 impl From<RenderError> for ApiError {
@@ -1681,11 +1689,26 @@ impl Map {
                     && m.class == MarkerClass::ResultPin
                     && result_set.contains_label(m.id)
                     && assets.labels.get(m.id as usize).is_some_and(|s| matches!(s.kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi));
-                FrameLabel { label_id: m.id, x_pt: m.x, y_pt: m.y, depth: m.depth, tier: m.class as u8, selected, floor_tag: false, marker: true }
+                FrameLabel {
+                    label_id: m.id,
+                    x_pt: m.x,
+                    y_pt: m.y,
+                    depth: m.depth,
+                    tier: m.class as u8,
+                    selected,
+                    floor_tag: false,
+                    marker: true,
+                    degrade: 0,
+                    side: 0,
+                    leaving: false,
+                    route_floor: false,
+                }
             }
             None => {
                 let label = &self.visible[i - markers.len()];
                 let kind = assets.labels[label.source as usize].kind;
+                let is_floor = matches!(kind, LabelKind::Floor(_));
+                let route_floor = is_floor && self.scene.is_route_floor(label.source as usize);
                 FrameLabel {
                     label_id: label.source,
                     x_pt: label.x,
@@ -1693,8 +1716,12 @@ impl Map {
                     depth: label.depth,
                     tier: label.tier,
                     selected: matches!(kind, LabelKind::Poi(poi) if Some(poi) == self.selected_poi),
-                    floor_tag: matches!(kind, LabelKind::Floor(_)),
+                    floor_tag: is_floor,
                     marker: false,
+                    degrade: label.degrade as u8,
+                    side: 0,
+                    leaving: false,
+                    route_floor,
                 }
             }
         })

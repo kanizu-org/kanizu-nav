@@ -99,6 +99,12 @@ pub struct LabelOptions {
     pub marker_box_pt: [f32; 2],
     /// The landmarks active navigation leans on (see [`PinnedSet`]).
     pub nav_pinned: PinnedSet,
+    /// 4-band zoom thresholds (m/pt) for degradation: Full → Name → Icon → Dot.
+    pub degrade_bands_mpp: [f32; 3],
+    /// Deadband hysteresis factor (±fraction of each threshold).
+    pub degrade_hysteresis: f32,
+    /// Milliseconds a label must have stable clearance before promoting.
+    pub degrade_dwell_ms: f32,
 }
 
 impl Default for LabelOptions {
@@ -111,6 +117,9 @@ impl Default for LabelOptions {
             pinned: None,
             marker_box_pt: [64.0, 36.0],
             nav_pinned: PinnedSet::EMPTY,
+            degrade_bands_mpp: [0.60, 0.24, 0.10],
+            degrade_hysteresis: 0.10,
+            degrade_dwell_ms: 180.0,
         }
     }
 }
@@ -854,6 +863,16 @@ impl LabelScratch {
     }
 }
 
+/// 4-level label degradation cascade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum DegradeLevel {
+    Full = 0,
+    Name = 1,
+    Icon = 2,
+    Dot = 3,
+}
+
 /// A label that survived decluttering this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VisibleLabel {
@@ -866,6 +885,23 @@ pub struct VisibleLabel {
     /// Normalised depth, for platform-side ordering.
     pub depth: f32,
     pub tier: u8,
+    /// 4-level degradation for this label.
+    pub degrade: DegradeLevel,
+}
+
+/// Computes the degradation level for the current zoom.
+fn degrade_for_zoom(camera: &CameraSnapshot, options: &LabelOptions) -> DegradeLevel {
+    let mpp = camera.metres_per_point();
+    let [b0, b1, b2] = options.degrade_bands_mpp;
+    if mpp > b0 {
+        DegradeLevel::Dot
+    } else if mpp > b1 {
+        DegradeLevel::Icon
+    } else if mpp > b2 {
+        DegradeLevel::Name
+    } else {
+        DegradeLevel::Full
+    }
 }
 
 fn max_tier(camera: &CameraSnapshot, options: &LabelOptions) -> u8 {
@@ -1436,7 +1472,7 @@ pub(crate) fn project_visible_labels_with_hulls(
             under_controls.push(i);
         }
         if grid.try_insert(rect) && under_chrome.binary_search(&i).is_err() && !covered {
-            out.push(VisibleLabel { source: i as u32, x, y, depth, tier: sources[i].tier });
+            out.push(VisibleLabel { source: i as u32, x, y, depth, tier: sources[i].tier, degrade: degrade_for_zoom(camera, options) });
         }
     }
     under_controls.sort_unstable();

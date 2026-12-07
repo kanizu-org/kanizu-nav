@@ -47,6 +47,28 @@ pub const KNZ_LABEL_FLOOR_TAG: u8 = 1 << 1;
 /// `label_id` is the marker's id and `tier` its class (`KNZ_MARKER_*`).
 pub const KNZ_LABEL_MARKER: u8 = 1 << 2;
 
+/// 4-level degradation cascade packed into flags bits 3-4.
+pub const KNZ_LABEL_DEGRADE_MASK: u8 = 0x03 << 3;
+pub const KNZ_LABEL_DEGRADE_SHIFT: u32 = 3;
+pub const KNZ_LABEL_DEGRADE_FULL: u8 = 0 << 3;
+pub const KNZ_LABEL_DEGRADE_NAME: u8 = 1 << 3;
+pub const KNZ_LABEL_DEGRADE_ICON: u8 = 2 << 3;
+pub const KNZ_LABEL_DEGRADE_DOT: u8 = 3 << 3;
+
+/// Smooth fade-out when a label leaves the viewport or zoom band.
+pub const KNZ_LABEL_LEAVING: u8 = 1 << 5;
+/// Floor-tag ring on 3D floor tags touched by the active route.
+pub const KNZ_LABEL_ROUTE_FLOOR: u8 = 1 << 6;
+
+/// 4 sticky sides packed into `tier` bits 6-7 (lower bits hold tier 0-2
+/// or marker class 0-4).
+pub const KNZ_LABEL_SIDE_MASK: u8 = 0xC0;
+pub const KNZ_LABEL_SIDE_SHIFT: u32 = 6;
+pub const KNZ_LABEL_SIDE_RIGHT: u8 = 0 << 6;
+pub const KNZ_LABEL_SIDE_LEFT: u8 = 1 << 6;
+pub const KNZ_LABEL_SIDE_TOP: u8 = 2 << 6;
+pub const KNZ_LABEL_SIDE_BOTTOM: u8 = 3 << 6;
+
 /// [`KnzLabelAnchor::tier`] of a [`KNZ_LABEL_MARKER`] record: the marker's
 /// class, as `knz_scene::labels::MarkerClass` numbers it.
 pub const KNZ_MARKER_DESIGNATED_POINT: u8 = MarkerClass::DesignatedPoint as u8;
@@ -160,15 +182,14 @@ const _: () = {
 impl KnzLabelAnchor {
     pub fn new(label: &FrameLabel) -> Self {
         let bit = |on: bool, flag: u8| if on { flag } else { 0 };
-        Self {
-            struct_size: size_of::<Self>() as u16,
-            tier: label.tier,
-            flags: bit(label.selected, KNZ_LABEL_SELECTED) | bit(label.floor_tag, KNZ_LABEL_FLOOR_TAG) | bit(label.marker, KNZ_LABEL_MARKER),
-            label_id: label.label_id,
-            x_pt: label.x_pt,
-            y_pt: label.y_pt,
-            depth: label.depth,
-        }
+        let flags = bit(label.selected, KNZ_LABEL_SELECTED)
+            | bit(label.floor_tag, KNZ_LABEL_FLOOR_TAG)
+            | bit(label.marker, KNZ_LABEL_MARKER)
+            | ((label.degrade & 0x03) << KNZ_LABEL_DEGRADE_SHIFT)
+            | bit(label.leaving, KNZ_LABEL_LEAVING)
+            | bit(label.route_floor, KNZ_LABEL_ROUTE_FLOOR);
+        let tier = (label.tier & 0x3F) | ((label.side & 0x03) << KNZ_LABEL_SIDE_SHIFT);
+        Self { struct_size: size_of::<Self>() as u16, tier, flags, label_id: label.label_id, x_pt: label.x_pt, y_pt: label.y_pt, depth: label.depth }
     }
 }
 
