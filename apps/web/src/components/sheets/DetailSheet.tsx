@@ -10,7 +10,8 @@ import type { Lang, LockerInfo, Poi } from '../../domain/types.ts';
 import { Picto } from '../../icons/index.tsx';
 import { pickL10n, secondaryJa, useT } from '../../i18n/index.ts';
 import { CROWD_LABEL, type StrKey } from '../../i18n/strings.ts';
-import { floorShort, useCostOf, useHasPosition } from '../../state/derived.ts';
+import { floorShort, mapPinName, useCostOf, useHasPosition, useSavedSpots } from '../../state/derived.ts';
+import { MAX_SPOT_NAME_LEN, MY_SPOTS_LIMIT_MESSAGE, sanitizeSpotName } from '../../state/mySpots.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
 import { IconButton } from '../ui/IconButton.tsx';
@@ -108,13 +109,28 @@ function storeDisplayName(store: StoreProfile, poi: Poi, lang: Lang): string {
 export function DetailHeader() {
   const { t, locale, lang } = useT();
   const poi = useSelected();
+  const selectedMapPoint = useApp((s) => s.selectedMapPoint);
   const store = useMatchedStore(poi);
   const station = useApp((s) => s.station);
-  const isSaved = useApp((s) => (poi ? s.saved.includes(poi.id) : false));
-  const alias = useApp((s) => (poi ? s.savedNames[poi.id] : undefined));
+  const savedSpots = useSavedSpots();
+  const savedSpot = useMemo(() => {
+    if (poi) return savedSpots.find((r) => r.poi?.id === poi.id)?.spot;
+    if (selectedMapPoint) {
+      return savedSpots.find(
+        (r) =>
+          (selectedMapPoint.savedSpotId && r.spot.id === selectedMapPoint.savedSpotId) ||
+          (r.spot.poiId === null &&
+            r.resolvedLevelId === selectedMapPoint.levelId &&
+            Math.hypot(r.eastM - selectedMapPoint.x, r.northM - selectedMapPoint.y) < 0.5),
+      )?.spot;
+    }
+    return undefined;
+  }, [poi, selectedMapPoint, savedSpots]);
+  const isSaved = Boolean(savedSpot);
+  const alias = savedSpot?.name;
   const reservation = useApp((s) => (poi ? s.reservations[poi.id] : undefined));
   const blocked = useApp((s) => (poi?.connectorId ? s.blocked.includes(poi.connectorId) : false));
-  const { back, planRoute, setProfile, toggleSaved, renameSaved, setDetent } = useApp.getState();
+  const { back, planRoute, setProfile, toggleSavePoi, toggleSavePoint, renameMySpot, openSearch, setDetent } = useApp.getState();
   const costOf = useCostOf();
   const hasPosition = useHasPosition();
   const [renaming, setRenaming] = useState(false);
@@ -122,7 +138,141 @@ export function DetailHeader() {
 
   useEffect(() => {
     setRenaming(false);
-  }, [poi?.id]);
+  }, [poi?.id, selectedMapPoint?.savedSpotId, selectedMapPoint?.x, selectedMapPoint?.y]);
+
+  if (!poi && selectedMapPoint) {
+    const title = savedSpot?.name ?? pickL10n(mapPinName(station, selectedMapPoint.levelId, selectedMapPoint.name), lang);
+    const floorLabel = floorShort(station, selectedMapPoint.levelId);
+    const commitPointRename = () => {
+      if (!savedSpot) return;
+      const clean = sanitizeSpotName(draft);
+      if (clean) {
+        renameMySpot(savedSpot.id, clean);
+        toast(t('renamedToast'));
+      }
+      setRenaming(false);
+    };
+    return (
+      <div className="sn-detail-header px-4 pb-3.5 sn-swap">
+        <div className="sn-detail-head">
+          <span
+            className="flex items-center justify-center rounded-xl"
+            style={{ width: 44, height: 44, background: isSaved ? 'color-mix(in srgb, var(--sn-color-star) 18%, transparent)' : 'var(--sn-color-brand-soft)' }}
+            aria-hidden="true"
+          >
+            {isSaved ? (
+              <Star size={22} strokeWidth={2.2} fill="var(--sn-color-star)" color="var(--sn-color-star)" />
+            ) : (
+              <MapPin size={22} strokeWidth={2.2} color="var(--sn-color-brand)" />
+            )}
+          </span>
+          <div className="min-w-0">
+            <h1 className="sn-h1 sn-clamp-2">{title}</h1>
+            <p className="sn-sub m-0 mt-0.5">{t('mapPoint')}</p>
+          </div>
+          <IconButton label={t('close')} variant="soft" className="sn-icon-btn--sm" onClick={back}>
+            <X size={18} strokeWidth={2.4} aria-hidden />
+          </IconButton>
+
+          <div className="sn-meta">
+            {floorLabel && <FloorTag>{floorLabel}</FloorTag>}
+          </div>
+          {isSaved && !renaming && (
+            <div className="sn-detail-head__extra">
+              <button
+                type="button"
+                className="sn-link"
+                onClick={() => {
+                  setDraft(savedSpot?.name ?? title);
+                  setRenaming(true);
+                }}
+              >
+                <Pencil size={12} strokeWidth={2.4} aria-hidden />
+                {t('rename')}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {isSaved && renaming && (
+          <div className="flex items-center gap-1.5 mt-2.5" data-sheet-ignore>
+            <input
+              className="sn-rename-input flex-1"
+              type="text"
+              value={draft}
+              maxLength={MAX_SPOT_NAME_LEN}
+              autoFocus
+              placeholder={t('renamePlaceholder')}
+              aria-label={t('rename')}
+              enterKeyHint="done"
+              autoCapitalize="off"
+              autoCorrect="off"
+              onFocus={() => setDetent('full')}
+              onChange={(e) => setDraft(Array.from(e.target.value).slice(0, MAX_SPOT_NAME_LEN).join(''))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitPointRename();
+                if (e.key === 'Escape') setRenaming(false);
+              }}
+            />
+            <IconButton label={t('done')} variant="soft" className="sn-icon-btn--sm" onClick={commitPointRename}>
+              <Check size={17} strokeWidth={2.5} color="var(--sn-color-brand)" aria-hidden />
+            </IconButton>
+            <IconButton label={t('cancel')} variant="soft" className="sn-icon-btn--sm" onClick={() => setRenaming(false)}>
+              <X size={17} strokeWidth={2.3} aria-hidden />
+            </IconButton>
+          </div>
+        )}
+
+        <div className="grid gap-2 mt-3.5">
+          <div className="flex items-center gap-2">
+            <Button
+              className="flex-1"
+              onClick={() => {
+                useApp.setState({ toMapPin: { ...selectedMapPoint, name: title } });
+                planRoute('map');
+              }}
+            >
+              <CornerUpRight size={19} strokeWidth={2.6} aria-hidden />
+              {t('routeHere')}
+            </Button>
+            <IconButton
+              label={isSaved ? t('saved') : t('save')}
+              variant="soft"
+              className="sn-icon-btn--lg"
+              aria-pressed={isSaved}
+              data-on={isSaved}
+              onClick={() => {
+                const res = toggleSavePoint({ ...selectedMapPoint, name: title });
+                if (res.status === 'limit_reached') {
+                  toast(pickL10n(MY_SPOTS_LIMIT_MESSAGE, lang));
+                  return;
+                }
+                if (res.status === 'removed') setRenaming(false);
+                toast(res.status === 'removed' ? t('removedToast') : t('savedToast'));
+              }}
+            >
+              <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />
+            </IconButton>
+          </div>
+          <Button
+            variant="soft"
+            block
+            onClick={() => {
+              useApp.setState({
+                routeFrom: 'map',
+                fromMapPin: { ...selectedMapPoint, name: title },
+                routeTo: null,
+                toMapPin: null,
+              });
+              openSearch('to');
+            }}
+          >
+            {t('startHere')}
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   if (!poi) return null;
   const cost = costOf(poi);
@@ -152,9 +302,13 @@ export function DetailHeader() {
   };
 
   const commitRename = () => {
-    renameSaved(poi.id, draft);
+    if (!savedSpot) return;
+    const clean = sanitizeSpotName(draft);
+    if (clean) {
+      renameMySpot(savedSpot.id, clean);
+      toast(t('renamedToast'));
+    }
     setRenaming(false);
-    toast(t('renamedToast'));
   };
 
   if (store) {
@@ -184,6 +338,7 @@ export function DetailHeader() {
                 className="sn-rename-input flex-1"
                 type="text"
                 value={draft}
+                maxLength={MAX_SPOT_NAME_LEN}
                 autoFocus
                 placeholder={t('renamePlaceholder')}
                 aria-label={t('rename')}
@@ -191,7 +346,7 @@ export function DetailHeader() {
                 autoCapitalize="off"
                 autoCorrect="off"
                 onFocus={() => setDetent('full')}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => setDraft(Array.from(e.target.value).slice(0, MAX_SPOT_NAME_LEN).join(''))}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') commitRename();
                   if (e.key === 'Escape') setRenaming(false);
@@ -268,9 +423,13 @@ export function DetailHeader() {
                 aria-pressed={isSaved}
                 data-on={isSaved}
                 onClick={() => {
-                  const on = toggleSaved(poi.id);
-                  if (!on) setRenaming(false);
-                  toast(on ? t('savedToast') : t('removedToast'));
+                  const res = toggleSavePoi(poi.id);
+                  if (res.status === 'limit_reached') {
+                    toast(pickL10n(MY_SPOTS_LIMIT_MESSAGE, lang));
+                    return;
+                  }
+                  if (res.status === 'removed') setRenaming(false);
+                  toast(res.status === 'removed' ? t('removedToast') : t('savedToast'));
                 }}
               >
                 <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />
@@ -370,6 +529,7 @@ export function DetailHeader() {
             className="sn-rename-input flex-1"
             type="text"
             value={draft}
+            maxLength={MAX_SPOT_NAME_LEN}
             autoFocus
             placeholder={t('renamePlaceholder')}
             aria-label={t('rename')}
@@ -377,7 +537,7 @@ export function DetailHeader() {
             autoCapitalize="off"
             autoCorrect="off"
             onFocus={() => setDetent('full')}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => setDraft(Array.from(e.target.value).slice(0, MAX_SPOT_NAME_LEN).join(''))}
             onKeyDown={(e) => {
               if (e.key === 'Enter') commitRename();
               if (e.key === 'Escape') setRenaming(false);
@@ -414,9 +574,13 @@ export function DetailHeader() {
             aria-pressed={isSaved}
             data-on={isSaved}
             onClick={() => {
-              const on = toggleSaved(poi.id);
-              if (!on) setRenaming(false);
-              toast(on ? t('savedToast') : t('removedToast'));
+              const res = toggleSavePoi(poi.id);
+              if (res.status === 'limit_reached') {
+                toast(pickL10n(MY_SPOTS_LIMIT_MESSAGE, lang));
+                return;
+              }
+              if (res.status === 'removed') setRenaming(false);
+              toast(res.status === 'removed' ? t('removedToast') : t('savedToast'));
             }}
           >
             <Star size={20} strokeWidth={2.2} fill={isSaved ? 'currentColor' : 'none'} aria-hidden />

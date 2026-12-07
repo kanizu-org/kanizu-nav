@@ -325,9 +325,11 @@ export interface RustPositionEstimate {
   level_id: string;
   node_id: number | null;
   floor_locked: boolean;
+  floor_confidence?: number;
   accuracy_m: number;
   heading_deg: number | null;
   fence: RustFence;
+  relocated?: boolean;
   suggested_level_id?: string;
   zone_ambiguous?: boolean;
   floor_short_name?: string;

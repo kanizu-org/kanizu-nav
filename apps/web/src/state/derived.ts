@@ -8,6 +8,7 @@ import { formatStr, STR } from '../i18n/strings.ts';
 import { knzRuntime, type WalkInfo } from '../wasm/runtime.ts';
 import type { LocationInput, RustRouteSuccess } from '../wasm/types.ts';
 import { useApp, type CategoryKey, type Filters, type MapPin, type RouteEndpoint, type SortKey } from './store.ts';
+import { resolveSpotsForStation, type ResolvedMySpot } from './mySpots.ts';
 
 /* ───────────────────────────── walk costs ───────────────────────────── */
 
@@ -23,12 +24,19 @@ function getCosts(sceneVersion: number, from: number, blocked: string[], profile
   return costs;
 }
 
+const NO_WALKS: Map<string, WalkInfo> = new Map();
+
+/** With no position fix there is no "here" to walk from, so no costs are computed at all. */
 function useWalkMap(): Map<string, WalkInfo> {
   const sceneVersion = useApp((s) => s.sceneVersion);
   const from = useApp((s) => s.hereNodeId);
   const blocked = useApp((s) => s.blocked);
   const profile = useApp((s) => s.profile);
-  return useMemo(() => getCosts(sceneVersion, from, blocked, profile), [sceneVersion, from, blocked, profile]);
+  const hasPosition = useApp((s) => s.positionAvailable);
+  return useMemo(
+    () => (hasPosition ? getCosts(sceneVersion, from, blocked, profile) : NO_WALKS),
+    [hasPosition, sceneVersion, from, blocked, profile],
+  );
 }
 
 /** Rust's walk to a POI under the active profile: real seconds and metres, zone relation, gate. */
@@ -73,7 +81,17 @@ export function useCostOf(): (poi: Poi) => number {
 
 export const HERE_NAME: L10n = STR.here;
 
-export function mapPinName(station: Station, levelId: string): L10n {
+export function useSavedSpots(): ResolvedMySpot[] {
+  const station = useApp((s) => s.station);
+  const mySpots = useApp((s) => s.mySpots);
+  return useMemo(() => resolveSpotsForStation(mySpots, station), [mySpots, station]);
+}
+
+export function mapPinName(station: Station, levelId: string, customName?: string): L10n {
+  const clean = customName?.trim();
+  if (clean) {
+    return { ja: clean, en: clean, 'zh-Hant': clean, 'zh-Hans': clean, ko: clean };
+  }
   const floor = floorShort(station, levelId);
   return {
     ja: formatStr('mapPinOnFloor', 'ja', { floor }),
@@ -240,7 +258,7 @@ export function useRouteSet(): RouteSet | null {
           pin.nodeId != null
             ? { node_id: pin.nodeId }
             : { x: pin.x, y: pin.y, level_id: pin.levelId };
-        return { loc, poi: null, name: mapPinName(station, pin.levelId) };
+        return { loc, poi: null, name: mapPinName(station, pin.levelId, pin.name) };
       }
       const poi = station.pois.find((p) => p.id === ep) ?? null;
       return poi ? { loc: { poi_id: poi.id } as LocationInput, poi, name: poi.name } : null;
@@ -352,7 +370,12 @@ export function sortPois(
   const list = [...pois];
   if (sort === 'name') list.sort((a, b) => pickL10n(a.name, lang).localeCompare(pickL10n(b.name, lang), lang));
   else if (sort === 'vacancy') {
-    list.sort((a, b) => (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) || compareCost(costOf(a), costOf(b)));
+    list.sort(
+      (a, b) =>
+        (lockerFree(b.locker) ?? -1) - (lockerFree(a.locker) ?? -1) ||
+        compareCost(costOf(a), costOf(b)) ||
+        pickL10n(a.name, lang).localeCompare(pickL10n(b.name, lang), lang),
+    );
   } else {
     // A broken lift never sorts ahead of a working one; then the same side of the fare gates
     // first, however close the other side looks.
@@ -389,7 +412,8 @@ export function useCategoryResults(): Poi[] {
   const resultQuery = useApp((s) => (active ? s.resultQuery : null));
   const filters = useApp((s) => s.filters);
   const sort = useApp((s) => s.sort);
-  const saved = useApp((s) => s.saved);
+  const savedSpots = useSavedSpots();
+  const saved = useMemo(() => savedSpots.map((r) => r.poi?.id).filter((id): id is string => Boolean(id)), [savedSpots]);
   const activeLevel = useApp((s) => s.activeLevel);
   const lang = useApp((s) => s.lang);
   const hereNodeId = useApp((s) => s.hereNodeId);

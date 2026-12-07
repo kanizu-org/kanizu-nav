@@ -834,7 +834,7 @@
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "outsideStationNote": {
-      "targets": ["web"],
+      "targets": ["web", "android", "ios"],
       "ja": "駅構外エリア・周辺案内",
       "en": "Outside station area",
       "zh-Hant": "車站站外區域與周邊導覽",
@@ -1501,7 +1501,7 @@
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "originPrompt": {
-      "targets": ["web"],
+      "targets": ["web", "android", "ios"],
       "ja": "現在地を取得できません。出発地を選んでください。",
       "en": "Your location is unavailable. Choose where you start.",
       "zh-Hant": "無法取得目前位置，請選擇出發地。",
@@ -1546,7 +1546,7 @@
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "noPosition": {
-      "targets": ["web"],
+      "targets": ["web", "android", "ios"],
       "ja": "現在地を取得できません",
       "en": "Location unavailable",
       "zh-Hant": "無法取得目前位置",
@@ -2214,7 +2214,7 @@
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "northUpShort": {
-      "targets": ["web"],
+      "targets": ["web", "android", "ios"],
       "ja": "北を上",
       "en": "North-up",
       "zh-Hant": "北方朝上",
@@ -2590,7 +2590,7 @@
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "northUp": {
-      "targets": ["web"],
+      "targets": ["web", "android", "ios"],
       "ja": "北を上に戻す",
       "en": "Reset to north",
       "zh-Hant": "恢復北方朝上",
@@ -2599,7 +2599,7 @@
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "locate": {
-      "targets": ["web"],
+      "targets": ["web", "android", "ios"],
       "ja": "現在地を表示",
       "en": "Show my location",
       "zh-Hant": "顯示目前位置",
@@ -4040,6 +4040,114 @@
       "zh-Hant": "此語言沒有未審核的鍵值",
       "zh-Hans": "此语言没有未审核的键值",
       "ko": "이 언어에는 미검토 키가 없습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "dialogOk": {
+      "targets": ["web", "android", "ios"],
+      "ja": "OK",
+      "en": "OK",
+      "zh-Hant": "確定",
+      "zh-Hans": "确定",
+      "ko": "확인",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "noPositionBody": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地が設定されていません。近くの改札や目印から位置を設定できます。",
+      "en": "Your current location is not set yet. Pick a nearby gate or landmark to set where you are.",
+      "zh-Hant": "尚未設定目前位置，請從附近的閘門或地標選擇您所在的位置。",
+      "zh-Hans": "尚未设置当前位置，请从附近的闸机或地标选择您所在的位置。",
+      "ko": "현재 위치가 아직 설정되지 않았습니다. 가까운 개찰구나 랜드마크에서 위치를 지정할 수 있습니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "pickWhereIAm": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地を選ぶ",
+      "en": "Pick where I am",
+      "zh-Hant": "選擇目前位置",
+      "zh-Hans": "选择当前位置",
+      "ko": "현재 위치 선택",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "positionUpdatedToast": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地を更新しました",
+      "en": "Position updated",
+      "zh-Hant": "已更新目前位置",
+      "zh-Hans": "已更新当前位置",
+      "ko": "현재 위치가 업데이트되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "zoneConfirmedToast": {
+      "targets": ["web", "android", "ios"],
+      "ja": "改札エリアを確認しました",
+      "en": "Zone confirmed",
+      "zh-Hant": "已確認閘門區域",
+      "zh-Hans": "已确认闸机区域",
+      "ko": "개찰구 구역이 확인되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "zoneAmbiguousPrompt": {
+      "targets": ["web", "android", "ios"],
+      "ja": "改札内・改札外のどちらにいますか？",
+      "en": "Inside or outside the gates?",
+      "zh-Hant": "您在閘門內還是閘門外？",
+      "zh-Hans": "您在闸机内还是闸机外？",
+      "ko": "개찰구 안과 밖 중 어디에 계신가요?",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "zoneAmbiguousBody": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地が改札付近のため、エリアを選択すると経路案内が正確になります。",
+      "en": "Your position is near the fare gates. Confirm which side you are on for accurate routing.",
+      "zh-Hant": "目前位置靠近閘門，確認所在區域可提供更準確的路線導引。",
+      "zh-Hans": "当前位置靠近闸机，确认所在区域可提供更准确的路线引导。",
+      "ko": "현재 위치가 개찰구 부근입니다. 정확한 길안내를 위해 구역을 선택해 주세요.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "positionApproximate": {
+      "targets": ["web", "android", "ios"],
+      "ja": "おおよその位置",
+      "en": "Approximate",
+      "zh-Hant": "大約位置",
+      "zh-Hans": "大约位置",
+      "ko": "대략적 위치",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "positionAmbiguous": {
+      "targets": ["web", "android", "ios"],
+      "ja": "要確認",
+      "en": "Ambiguous",
+      "zh-Hant": "待確認",
+      "zh-Hans": "待确认",
+      "ko": "확인 필요",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "loadingStation": {
+      "targets": ["web", "android", "ios"],
+      "ja": "駅データを読み込み中…",
+      "en": "Loading station…",
+      "zh-Hant": "正在載入車站資料…",
+      "zh-Hans": "正在加载车站数据…",
+      "ko": "역 데이터를 불러오는 중…",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "clearPosition": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地をクリア（未測位）",
+      "en": "Clear location (no position)",
+      "zh-Hant": "清除目前位置（無定位）",
+      "zh-Hans": "清除当前位置（无定位）",
+      "ko": "현재 위치 지우기 (위치 없음)",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "clearPositionConfirm": {
+      "targets": ["web", "android", "ios"],
+      "ja": "現在地をクリアしますか？徒歩時間の表示が非表示になり、出発地の選択が必要になります。",
+      "en": "Clear your current location? Walking times will be hidden and routes will ask for a starting point.",
+      "zh-Hant": "確定要清除目前位置嗎？清除後將隱藏步行時間，規劃路線時需手動選擇出發地。",
+      "zh-Hans": "确定要清除当前位置吗？清除后将隐藏步行时间，规划路线时需手动选择出发地。",
+      "ko": "현재 위치를 지우시겠습니까? 도보 시간이 숨겨지며 경로 탐색 시 출발지를 직접 선택해야 합니다.",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     }
   },

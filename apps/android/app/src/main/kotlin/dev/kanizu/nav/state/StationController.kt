@@ -9,6 +9,7 @@ import dev.kanizu.nav.core.KnzJson
 import dev.kanizu.nav.core.L10n
 import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
+import dev.kanizu.nav.core.MapViewState
 import dev.kanizu.nav.core.NavResponse
 import dev.kanizu.nav.core.NavState
 import dev.kanizu.nav.core.PackageInfo
@@ -41,8 +42,36 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
+
+/**
+ * Three explicit positioning honesty states:
+ * - [None]: no position fix; hide walking times, sort by name, ask for start point.
+ * - [Ambiguous]: approximate / low confidence / unconfirmed floor or `zone_ambiguous`.
+ * - [Locked]: confident, floor-locked position.
+ */
+enum class PositionStatus {
+    None,
+    Ambiguous,
+    Locked,
+    ;
+
+    companion object {
+        const val APPROXIMATE_ACCURACY_M = 8.0
+        const val LOW_FLOOR_CONFIDENCE = 0.65
+
+        fun of(here: Estimate?): PositionStatus {
+            if (here == null) return None
+            if (here.zoneAmbiguous || !here.floorLocked || here.accuracyM > APPROXIMATE_ACCURACY_M || here.floorConfidence < LOW_FLOOR_CONFIDENCE) {
+                return Ambiguous
+            }
+            return Locked
+        }
+    }
+}
 
 enum class RouteProfile(val wire: String, val label: L10n) {
     Fastest("fastest", Str.fastest),
@@ -56,6 +85,8 @@ data class PickedPoint(
     val y: Double,
     val levelId: String,
     val floorShortName: String? = null,
+    val label: String? = null,
+    val savedSpotId: String? = null,
 )
 
 /** One end of a route: the traveller's current location, a station POI, or a map-picked point. */
@@ -68,9 +99,11 @@ sealed interface RouteEndpoint {
         CurrentLocation -> Str.here.get(lang)
         is Place -> poi.name.get(lang)
         is Picked -> {
-            val floor = point.floorShortName?.takeIf { it.isNotBlank() }
-                ?: floorName(point.levelId).takeIf { it.isNotBlank() && it != "—" }
-            if (floor != null) "${Str.pickedPoint.get(lang)} · $floor" else Str.pickedPoint.get(lang)
+            point.label?.takeIf { it.isNotBlank() } ?: run {
+                val floor = point.floorShortName?.takeIf { it.isNotBlank() }
+                    ?: floorName(point.levelId).takeIf { it.isNotBlank() && it != "—" }
+                if (floor != null) "${Str.pickedPoint.get(lang)} · $floor" else Str.pickedPoint.get(lang)
+            }
         }
     }
 
@@ -102,6 +135,7 @@ enum class MarkerKind(val wire: String) {
     DesignatedPoint("designated_point"),
     TransitionNext("transition_next"),
     TransitionBack("transition_back"),
+    SavedSpot("saved_spot"),
 }
 
 /**
@@ -116,6 +150,8 @@ data class MapMarker(
     val eastM: Double,
     val northM: Double,
     val floorName: String? = null,
+    val spotId: String? = null,
+    val label: String? = null,
 )
 
 sealed interface SearchPurpose {
@@ -158,6 +194,9 @@ sealed interface Phase {
         val recovery: SearchRecovery? = null,
     ) : Phase
 
+    /** Device-local saved places for the active station (PR-F11). */
+    data object MySpots : Phase
+
     data class Detail(val poi: Poi) : Phase
 
     /** A spot tapped on an empty stretch of floor (指定した場所): a pin, with directions to or from it. */
@@ -174,9 +213,11 @@ sealed interface Phase {
         val floors: List<RouteFloor> = emptyList(),
         /** The leg the 2D plan is paged to; null for the whole route. */
         val leg: Int? = null,
+        /** True when the preview needs an explicit starting point because no position fix exists. */
+        val needsOrigin: Boolean = false,
     ) : Phase {
-        val sameEndpoints: Boolean get() = origin.isSamePlaceAs(destination)
-        val selected: RoutePlan? get() = if (sameEndpoints) null else options[profile]
+        val sameEndpoints: Boolean get() = !needsOrigin && origin.isSamePlaceAs(destination)
+        val selected: RoutePlan? get() = if (sameEndpoints || needsOrigin) null else options[profile]
     }
 
     /** Choosing an origin or destination by positioning the map under a fixed centre pin. */
@@ -193,6 +234,8 @@ sealed interface Phase {
         val optionsOpen: Boolean = false,
         /** Heading-up camera on the traveller; false while the whole route is shown or the user moved the map. */
         val following: Boolean = true,
+        /** The followed camera turns with the walking direction; the Compass keeps following but holds north up. */
+        val headingUp: Boolean = true,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -239,8 +282,21 @@ data class UiState(
     val fixSheetOpen: Boolean = false,
     /** Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet. */
     val quickPicks: List<QuickPick> = emptyList(),
+    /** Bumps every time Rust emits `estimate.relocated == true` so the map puck fades in cleanly. */
+    val relocatedSeq: Int = 0,
+    /** Latest camera azimuth in radians (0 = north-up in 2D, -0.42 in 3D). */
+    val cameraAzimuthRad: Double = 0.0,
+    /** Action-choice dialog opened when Locate is tapped with no position fix. */
+    val noPositionDialogOpen: Boolean = false,
+    /** Action-choice dialog for Inside / Outside fare-gate disambiguation. */
+    val zoneDialogOpen: Boolean = false,
+    /** Confirmation dialog before deliberately dropping the position fix ("Clear location"). */
+    val clearPositionConfirmOpen: Boolean = false,
+    /** Resolved device-local saved places for the active station (PR-F11). */
+    val mySpots: List<ResolvedMySpot> = emptyList(),
 ) {
-    val canUseCurrentLocation: Boolean get() = here != null || homePoiId != null
+    val canUseCurrentLocation: Boolean get() = here != null
+    val positionStatus: PositionStatus get() = PositionStatus.of(here)
 }
 
 data class Toast(val id: Int, val text: L10n)
@@ -279,6 +335,7 @@ class StationController(
     private val isHeadphonesConnected: () -> Boolean = { false },
     private val sensorCollector: SensorCollecting? = null,
     private val tripRecorder: TripRecording? = null,
+    private val mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val _state = MutableStateFlow(
@@ -311,6 +368,8 @@ class StationController(
     private var sentResultSet: List<String> = emptyList()
     /** One-level back stack: the result set a [Phase.Detail] sheet was opened from. */
     private var returnToResults: Phase.Results? = null
+    /** One-level back stack: true when [Phase.Detail] or [Phase.Designated] was opened from [Phase.MySpots]. */
+    private var returnToMySpots = false
     /**
      * High-frequency Demo Walk state kept outside [_state] so 60 Hz frame ticks drive
      * `position.scrub` + `map.fly_to` smoothly without triggering 120 Hz Compose recompositions.
@@ -334,6 +393,7 @@ class StationController(
         val visible = pois.filter { !it.hidden }
         val home = visible.firstOrNull { it.category == "exit" } ?: visible.firstOrNull()
         val summary = runCatching { decode<CategoriesResult>(session.call("search.categories", "")) }.getOrNull()
+        val resolvedSpots = mySpotsStore.resolveAll(info, visible)
         _state.value = UiState(
             lang = lang,
             station = info,
@@ -352,6 +412,7 @@ class StationController(
             prepareHaptics = state.value.prepareHaptics,
             liveSensorsEnabled = state.value.liveSensorsEnabled,
             tripRecordingEnabled = state.value.tripRecordingEnabled,
+            mySpots = resolvedSpots,
         )
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if (state.value.cutawayMode != CutawayMode.SingleFloor) mapCall("map.set_cutaway_mode", buildJsonObject { put("mode", state.value.cutawayMode.wire) })
@@ -360,7 +421,9 @@ class StationController(
         sentMarkers = emptyList()
         sentResultSet = emptyList()
         returnToResults = null
+        returnToMySpots = false
         home?.let { pinAt(buildJsonObject { put("poi_id", it.poiId) }) }
+        syncMarkers()
     }
 
     fun setLang(lang: Lang) {
@@ -514,6 +577,7 @@ class StationController(
         }
         if (state.value.phase is Phase.Detail) clearSelection()
         returnToResults = null
+        returnToMySpots = false
         val s = state.value
         _state.update { it.copy(phase = Phase.Search("", s.pois.sortedBy { p -> p.name.get(s.lang) }, SearchPurpose.Browse)) }
         syncMarkers()
@@ -528,6 +592,7 @@ class StationController(
         }
         if (state.value.phase is Phase.Detail) clearSelection()
         returnToResults = null
+        returnToMySpots = false
         val filter = ResultFilter()
         val found = queryResults(categoryId = chip.id, query = null, filter = filter, activeLevelId = null)
         _state.update {
@@ -552,6 +617,7 @@ class StationController(
         val current = state.value.phase as? Phase.Search ?: return
         if (current.purpose !is SearchPurpose.Browse || current.query.isBlank()) return
         returnToResults = null
+        returnToMySpots = false
         val filter = ResultFilter()
         val found = queryResults(categoryId = null, query = current.query, filter = filter, activeLevelId = null)
         _state.update {
@@ -620,7 +686,15 @@ class StationController(
             if (filter.accessibleOnly) put("accessible_only", true)
         }
         val found = runCatching { decode<SearchResult>(session.call("search.query", payload.toString())) }.getOrNull()
-        return Found(found?.hits?.filter { !it.hidden }.orEmpty(), found?.recovery)
+        val rawHits = found?.hits?.filter { !it.hidden }.orEmpty()
+        val hits = if (s.canUseCurrentLocation) {
+            rawHits
+        } else {
+            rawHits
+                .map { it.copy(walkS = null, walkM = null) }
+                .sortedBy { it.name.get(s.lang) }
+        }
+        return Found(hits, found?.recovery)
     }
 
     /** Opens search to replace the origin or destination of the active route preview without dropping it. */
@@ -651,7 +725,8 @@ class StationController(
                 put("limit", 40)
                 walkingRank(s)
             }
-            runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }.getOrDefault(emptyList())
+            val raw = runCatching { decode<SearchResult>(session.call("search.query", payload.toString())).hits.filter { !it.hidden } }.getOrDefault(emptyList())
+            if (s.canUseCurrentLocation) raw else raw.map { it.copy(walkS = null, walkM = null) }.sortedBy { it.name.get(s.lang) }
         }
         _state.update { it.copy(phase = Phase.Search(query, results, current.purpose)) }
     }
@@ -664,7 +739,21 @@ class StationController(
             applyEndpoint(pickPurpose.returnTo, pickPurpose.slot, RouteEndpoint.Place(poi))
             return
         }
-        (s.phase as? Phase.Results)?.let { returnToResults = it }
+        when (s.phase) {
+            is Phase.Results -> {
+                returnToResults = s.phase
+                returnToMySpots = false
+            }
+            Phase.MySpots -> {
+                returnToResults = null
+                returnToMySpots = true
+            }
+            is Phase.Detail, is Phase.Designated -> Unit
+            else -> {
+                returnToResults = null
+                returnToMySpots = false
+            }
+        }
         mapCall("map.focus_poi", buildJsonObject {
             put("poi_id", poiId)
             put("select", true)
@@ -736,9 +825,19 @@ class StationController(
     private fun pickedPoint(hit: PickHit, s: UiState): PickedPoint? {
         if (hit.enu.size < 2) return null
         val levelId = hit.levelId ?: s.station?.floors?.getOrNull(hit.floor)?.canonicalLevelId ?: return null
-        val floorShort = s.station?.levels?.firstOrNull { it.levelId == levelId }?.shortName?.takeIf { it.isNotBlank() }
-            ?: s.station?.floors?.getOrNull(hit.floor)?.shortName?.takeIf { it.isNotBlank() }
-        return PickedPoint(hit.enu[0], hit.enu[1], levelId, floorShort)
+        val levelInfo = s.station?.levels?.firstOrNull { it.levelId == levelId }
+        val floorInfo = s.station?.floors?.getOrNull(hit.floor)
+        val floorShort = levelInfo?.shortName?.takeIf { it.isNotBlank() }
+            ?: floorInfo?.shortName?.takeIf { it.isNotBlank() }
+        val existing = s.station?.stationId?.let { sid -> mySpotsStore.findByPoint(sid, levelId, hit.enu[0], hit.enu[1]) }
+        return PickedPoint(
+            x = hit.enu[0],
+            y = hit.enu[1],
+            levelId = levelId,
+            floorShortName = floorShort,
+            label = existing?.name,
+            savedSpotId = existing?.id,
+        )
     }
 
     /**
@@ -778,22 +877,44 @@ class StationController(
         val spot = if (poi == null && hit != null) pickedPoint(hit, s) else null
         val nextPhase: Phase = when {
             poi != null -> {
-                (s.phase as? Phase.Results)?.let { returnToResults = it }
+                when (s.phase) {
+                    is Phase.Results -> {
+                        returnToResults = s.phase
+                        returnToMySpots = false
+                    }
+                    Phase.MySpots -> {
+                        returnToResults = null
+                        returnToMySpots = true
+                    }
+                    is Phase.Detail, is Phase.Designated -> Unit
+                    else -> {
+                        returnToResults = null
+                        returnToMySpots = false
+                    }
+                }
                 Phase.Detail(poi)
             }
             spot != null -> {
                 // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
                 returnToResults = null
+                returnToMySpots = s.phase is Phase.MySpots || ((s.phase is Phase.Detail || s.phase is Phase.Designated) && returnToMySpots)
                 clearSelection()
                 Phase.Designated(spot)
             }
             s.phase is Phase.Results -> s.phase
+            s.phase is Phase.MySpots -> s.phase
             s.phase is Phase.Detail && returnToResults != null -> {
                 clearSelection()
                 returnToResults!!.also { returnToResults = null }
             }
+            (s.phase is Phase.Detail || s.phase is Phase.Designated) && returnToMySpots -> {
+                if (s.phase is Phase.Detail) clearSelection()
+                returnToMySpots = false
+                Phase.MySpots
+            }
             else -> {
                 returnToResults = null
+                returnToMySpots = false
                 Phase.Browse
             }
         }
@@ -830,23 +951,40 @@ class StationController(
             is Phase.PickOnMap -> _state.update { it.copy(phase = phase.returnTo) }
             is Phase.Results -> {
                 returnToResults = null
+                returnToMySpots = false
+                _state.update { it.copy(phase = Phase.Browse) }
+            }
+            Phase.MySpots -> {
+                returnToResults = null
+                returnToMySpots = false
                 _state.update { it.copy(phase = Phase.Browse) }
             }
             is Phase.Detail -> {
                 // The place is closed: its label and its room are no longer picked out.
                 clearSelection()
                 val saved = returnToResults
-                if (saved != null) {
-                    returnToResults = null
-                    _state.update { it.copy(phase = saved) }
-                } else {
-                    _state.update { it.copy(phase = Phase.Browse) }
+                when {
+                    saved != null -> {
+                        returnToResults = null
+                        returnToMySpots = false
+                        _state.update { it.copy(phase = saved) }
+                    }
+                    returnToMySpots -> {
+                        returnToMySpots = false
+                        _state.update { it.copy(phase = Phase.MySpots) }
+                    }
+                    else -> _state.update { it.copy(phase = Phase.Browse) }
                 }
             }
             // The pin goes with its sheet (syncMarkers below).
             is Phase.Designated -> {
                 returnToResults = null
-                _state.update { it.copy(phase = Phase.Browse) }
+                if (returnToMySpots) {
+                    returnToMySpots = false
+                    _state.update { it.copy(phase = Phase.MySpots) }
+                } else {
+                    _state.update { it.copy(phase = Phase.Browse) }
+                }
             }
             is Phase.Preview -> {
                 clearRoute()
@@ -910,9 +1048,19 @@ class StationController(
 
     private fun replanPreview(preview: Phase.Preview) {
         returnToResults = null
+        returnToMySpots = false
+        val s = state.value
+        val needsOrigin = preview.origin is RouteEndpoint.CurrentLocation && !s.canUseCurrentLocation
+        if (needsOrigin) {
+            clearRoute()
+            _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null, needsOrigin = true)) }
+            syncMarkers()
+            syncResultSet()
+            return
+        }
         if (preview.sameEndpoints) {
             clearRoute()
-            _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null)) }
+            _state.update { it.copy(phase = preview.copy(options = emptyMap(), floors = emptyList(), leg = null, needsOrigin = false)) }
             syncMarkers()
             syncResultSet()
             return
@@ -922,7 +1070,7 @@ class StationController(
             .associateWith { plan(preview.origin, preview.destination, it, preview.preferIndoor, guidance = false) }
             .filterValues { it != null }
             .mapValues { it.value!! }
-        _state.update { it.copy(phase = preview.copy(options = options)) }
+        _state.update { it.copy(phase = preview.copy(options = options, needsOrigin = false)) }
         showProfile(preview.profile)
         syncResultSet()
     }
@@ -972,8 +1120,222 @@ class StationController(
         syncMarkers()
     }
 
-    /** A tap on a marker the shell drew: a floor-change bubble pages the route to the storey it names. */
+    // ── My Spots (PR-F11) ────────────────────────────────────────────────
+
+    fun openMySpots() {
+        when (val phase = state.value.phase) {
+            is Phase.Navigating -> endNav()
+            is Phase.Preview, is Phase.PickOnMap -> {
+                clearRoute()
+                showStationPlan()
+            }
+            is Phase.Search -> if (phase.purpose is SearchPurpose.PickEndpoint) {
+                clearRoute()
+                showStationPlan()
+            }
+            is Phase.Detail -> clearSelection()
+            else -> Unit
+        }
+        returnToResults = null
+        returnToMySpots = false
+        refreshMySpots()
+        _state.update { it.copy(phase = Phase.MySpots) }
+        syncMarkers()
+        syncResultSet()
+    }
+
+    fun toggleSavePoi(poi: Poi): SaveSpotResult {
+        val s = state.value
+        val stationId = s.station?.stationId?.takeIf { it.isNotBlank() } ?: return SaveSpotResult.LimitReached()
+        val level = s.station.levels.firstOrNull { it.levelId == poi.levelId }
+        val res = mySpotsStore.togglePoi(
+            stationId = stationId,
+            poiId = poi.poiId,
+            levelId = poi.levelId,
+            eastM = poi.xyz.getOrNull(0)?.takeIf { it.isFinite() } ?: 0.0,
+            northM = poi.xyz.getOrNull(1)?.takeIf { it.isFinite() } ?: 0.0,
+            upM = poi.xyz.getOrNull(2)?.takeIf { it.isFinite() } ?: level?.zM ?: 0.0,
+            name = poi.name.get(s.lang),
+        )
+        refreshMySpots()
+        when (res) {
+            is SaveSpotResult.Saved, is SaveSpotResult.Updated -> toast(MySpotStrings.savedToast)
+            is SaveSpotResult.Removed -> toast(MySpotStrings.removedToast)
+            is SaveSpotResult.LimitReached -> toast(MySpotStrings.limitReached)
+        }
+        return res
+    }
+
+    fun toggleSavePoint(point: PickedPoint): SaveSpotResult {
+        val s = state.value
+        val stationId = s.station?.stationId?.takeIf { it.isNotBlank() } ?: return SaveSpotResult.LimitReached()
+        val defaultName = point.label?.takeIf { it.isNotBlank() }
+            ?: point.floorShortName?.takeIf { it.isNotBlank() }?.let { "${Str.selectedPoint.get(s.lang)} · $it" }
+            ?: Str.selectedPoint.get(s.lang)
+        val upM = s.station.levels.firstOrNull { it.levelId == point.levelId }?.zM
+            ?: s.station.floors.firstOrNull { point.levelId in it.levelIds || it.canonicalLevelId == point.levelId }?.zM
+            ?: 0.0
+        val res = mySpotsStore.togglePoint(
+            stationId = stationId,
+            levelId = point.levelId,
+            eastM = point.x,
+            northM = point.y,
+            upM = upM,
+            name = defaultName,
+            savedSpotId = point.savedSpotId,
+        )
+        _state.update { cur ->
+            val nextPhase = when (val p = cur.phase) {
+                is Phase.Designated -> when (res) {
+                    is SaveSpotResult.Saved -> Phase.Designated(p.point.copy(savedSpotId = res.spot.id, label = res.spot.name))
+                    is SaveSpotResult.Updated -> Phase.Designated(p.point.copy(savedSpotId = res.spot.id, label = res.spot.name))
+                    is SaveSpotResult.Removed -> Phase.Designated(p.point.copy(savedSpotId = null, label = null))
+                    is SaveSpotResult.LimitReached -> p
+                }
+                else -> p
+            }
+            cur.copy(phase = nextPhase)
+        }
+        refreshMySpots()
+        when (res) {
+            is SaveSpotResult.Saved, is SaveSpotResult.Updated -> toast(MySpotStrings.savedToast)
+            is SaveSpotResult.Removed -> toast(MySpotStrings.removedToast)
+            is SaveSpotResult.LimitReached -> toast(MySpotStrings.limitReached)
+        }
+        return res
+    }
+
+    fun renameMySpot(spotId: String, newName: String): MySpot? {
+        val updated = mySpotsStore.rename(spotId, newName) ?: return null
+        _state.update { cur ->
+            val nextPhase = when (val p = cur.phase) {
+                is Phase.Designated -> if (p.point.savedSpotId == spotId) Phase.Designated(p.point.copy(label = updated.name)) else p
+                else -> p
+            }
+            cur.copy(phase = nextPhase)
+        }
+        refreshMySpots()
+        toast(MySpotStrings.renamedToast)
+        return updated
+    }
+
+    fun removeMySpot(spotId: String): MySpot? {
+        val removed = mySpotsStore.remove(spotId) ?: return null
+        _state.update { cur ->
+            val nextPhase = when (val p = cur.phase) {
+                is Phase.Designated -> if (p.point.savedSpotId == spotId) Phase.Designated(p.point.copy(savedSpotId = null, label = null)) else p
+                else -> p
+            }
+            cur.copy(phase = nextPhase)
+        }
+        refreshMySpots()
+        toast(MySpotStrings.removedToast)
+        return removed
+    }
+
+    fun openSavedSpot(spotId: String) {
+        val s = state.value
+        val resolved = s.mySpots.firstOrNull { it.spot.id == spotId } ?: return
+        if (s.teleportArmed) {
+            val at = if (resolved.poi != null) {
+                buildJsonObject { put("poi_id", resolved.poi.poiId) }
+            } else {
+                buildJsonObject {
+                    put("x", resolved.eastM)
+                    put("y", resolved.northM)
+                    if (resolved.resolvedLevelId.isNotBlank()) put("level_id", resolved.resolvedLevelId)
+                }
+            }
+            if (pinAt(at)) {
+                _state.update { it.copy(teleportArmed = false) }
+                toast(Str.teleportedToast)
+            }
+            return
+        }
+        if (s.phase is Phase.Navigating) return
+        val pickOnMap = s.phase as? Phase.PickOnMap
+        if (pickOnMap != null) {
+            applyEndpoint(pickOnMap.returnTo, pickOnMap.slot, resolved.toRouteEndpoint())
+            return
+        }
+        val pickPurpose = (s.phase as? Phase.Search)?.purpose as? SearchPurpose.PickEndpoint
+        if (pickPurpose != null) {
+            applyEndpoint(pickPurpose.returnTo, pickPurpose.slot, resolved.toRouteEndpoint())
+            return
+        }
+        if (s.phase is Phase.Preview) {
+            clearRoute()
+            showStationPlan()
+        }
+        if (resolved.poi != null) {
+            selectPoi(resolved.poi.poiId)
+            return
+        }
+        returnToResults = null
+        returnToMySpots = s.phase is Phase.MySpots || ((s.phase is Phase.Detail || s.phase is Phase.Designated) && returnToMySpots)
+        clearSelection()
+        focusLevel(resolved.resolvedLevelId)
+        _state.update { it.copy(phase = Phase.Designated(resolved.toPickedPoint())) }
+        syncMarkers()
+        syncResultSet()
+        mapCall("map.fly_to", buildJsonObject {
+            put("east", resolved.eastM)
+            put("north", resolved.northM)
+        })
+    }
+
+    fun routeToSavedSpot(spotId: String, profile: RouteProfile = RouteProfile.Fastest) {
+        val resolved = state.value.mySpots.firstOrNull { it.spot.id == spotId } ?: return
+        replanPreview(
+            Phase.Preview(
+                origin = RouteEndpoint.CurrentLocation,
+                destination = resolved.toRouteEndpoint(),
+                profile = profile,
+                preferIndoor = state.value.preferIndoor,
+            ),
+        )
+    }
+
+    fun startFromSavedSpot(spotId: String) {
+        val resolved = state.value.mySpots.firstOrNull { it.spot.id == spotId } ?: return
+        replanPreview(
+            Phase.Preview(
+                origin = resolved.toRouteEndpoint(),
+                destination = RouteEndpoint.CurrentLocation,
+                profile = RouteProfile.Fastest,
+                preferIndoor = state.value.preferIndoor,
+            ),
+        )
+        editEndpoint(RouteEndpointSlot.Destination)
+    }
+
+    fun selectSavedSpotForEndpoint(spotId: String) {
+        val s = state.value
+        val purpose = (s.phase as? Phase.Search)?.purpose as? SearchPurpose.PickEndpoint ?: return
+        val resolved = s.mySpots.firstOrNull { it.spot.id == spotId } ?: return
+        applyEndpoint(purpose.returnTo, purpose.slot, resolved.toRouteEndpoint())
+    }
+
+    private fun focusLevel(levelId: String) {
+        if (levelId.isNotBlank()) {
+            mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+        }
+    }
+
+    private fun refreshMySpots() {
+        val s = state.value
+        val resolved = mySpotsStore.resolveAll(s.station, s.pois)
+        _state.update { it.copy(mySpots = resolved) }
+        syncMarkers()
+    }
+
+    /** A tap on a marker the shell drew: a floor-change bubble pages the route, or a saved star opens that spot. */
     fun onMarkerTap(id: Int) {
+        if (id >= MARKER_SAVED_SPOT_BASE) {
+            val spotId = state.value.markers.firstOrNull { it.id == id }?.spotId ?: return
+            openSavedSpot(spotId)
+            return
+        }
         val preview = state.value.phase as? Phase.Preview ?: return
         val leg = preview.leg ?: return
         when (id) {
@@ -982,21 +1344,40 @@ class StationController(
         }
     }
 
-    /** The markers the phase calls for: the selected point's pin, or the landings of the route leg in view. */
-    private fun wantedMarkers(): List<MapMarker> = when (val phase = state.value.phase) {
-        is Phase.Designated -> listOf(MapMarker(MARKER_DESIGNATED, MarkerKind.DesignatedPoint, phase.point.levelId, phase.point.x, phase.point.y))
-        is Phase.Preview -> {
-            val floor = phase.leg?.takeIf { !threeD }?.let { phase.floors.getOrNull(it) }
-            listOfNotNull(
-                floor?.nextAnchor?.let { a ->
-                    MapMarker(MARKER_NEXT, MarkerKind.TransitionNext, floor.levelId, a.eastM, a.northM, phase.floors.getOrNull(floor.legIndex + 1)?.shortName)
-                },
-                floor?.prevAnchor?.let { a ->
-                    MapMarker(MARKER_BACK, MarkerKind.TransitionBack, floor.levelId, a.eastM, a.northM, phase.floors.getOrNull(floor.legIndex - 1)?.shortName)
-                },
+    /** The markers the phase calls for, plus star markers for all saved spots on the active station. */
+    private fun wantedMarkers(): List<MapMarker> {
+        val s = state.value
+        val phaseMarkers = when (val phase = s.phase) {
+            is Phase.Designated -> listOf(
+                MapMarker(MARKER_DESIGNATED, MarkerKind.DesignatedPoint, phase.point.levelId, phase.point.x, phase.point.y),
+            )
+            is Phase.Preview -> {
+                val floor = phase.leg?.takeIf { !threeD }?.let { phase.floors.getOrNull(it) }
+                listOfNotNull(
+                    floor?.nextAnchor?.let { a ->
+                        MapMarker(MARKER_NEXT, MarkerKind.TransitionNext, floor.levelId, a.eastM, a.northM, phase.floors.getOrNull(floor.legIndex + 1)?.shortName)
+                    },
+                    floor?.prevAnchor?.let { a ->
+                        MapMarker(MARKER_BACK, MarkerKind.TransitionBack, floor.levelId, a.eastM, a.northM, phase.floors.getOrNull(floor.legIndex - 1)?.shortName)
+                    },
+                )
+            }
+            else -> emptyList()
+        }
+        val savedMarkers = s.mySpots.mapIndexedNotNull { idx, r ->
+            if (r.resolvedLevelId.isBlank() || !r.eastM.isFinite() || !r.northM.isFinite()) return@mapIndexedNotNull null
+            MapMarker(
+                id = MARKER_SAVED_SPOT_BASE + idx,
+                kind = MarkerKind.SavedSpot,
+                levelId = r.resolvedLevelId,
+                eastM = r.eastM,
+                northM = r.northM,
+                floorName = r.floorShortName,
+                spotId = r.spot.id,
+                label = r.spot.name,
             )
         }
-        else -> emptyList()
+        return phaseMarkers + savedMarkers
     }
 
     /** Hands the map the markers the phase calls for, when they changed. */
@@ -1324,11 +1705,10 @@ class StationController(
     }
 
     /**
-     * 1-tap `"Arrived on {floor}"` confirmation during active vertical transitions or `suggested_level_id`:
-     * locks the floor via `position.confirm_floor`, records the event, and advances nav state.
+     * 1-tap `"Arrived on {floor}"` confirmation during active vertical transitions or browse-mode `suggested_level_id`:
+     * locks the floor via `position.confirm_floor`, records the event, and advances nav state if navigating.
      */
     fun confirmArrivedFloor(levelId: String) {
-        if (state.value.phase !is Phase.Navigating) return
         val ts = timestamp()
         if (state.value.tripRecordingEnabled) {
             tripRecorder?.recordConfirmFloor(levelId, ts)
@@ -1341,26 +1721,140 @@ class StationController(
         }.getOrNull()?.let { posResult ->
             applyPositionResult(posResult, forcePublish = true)
         }
-        navCall("nav.confirm_floor", buildJsonObject {
-            put("level_id", levelId)
-            put("now_ms", timestamp())
-        })?.let { res ->
-            applyNavReplanResponse(res)
+        if (state.value.phase is Phase.Navigating) {
+            navCall("nav.confirm_floor", buildJsonObject {
+                put("level_id", levelId)
+                put("now_ms", timestamp())
+            })?.let { res ->
+                applyNavReplanResponse(res)
+            }
+            mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+            followedLevel = levelId
+            follow()
+        } else {
+            mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
+            toast(Str.positionUpdatedToast)
         }
-        mapCall("map.set_floor", buildJsonObject { put("level_id", levelId) })
-        followedLevel = levelId
-        follow()
     }
 
-    // ── Fix Sheet (Tier 0 Quick Picks & Fare Zone Confirmation) ──────────
+    // ── Fix Sheet, Dialogs, Locate & Compass ─────────────────────────────
 
     fun openFixSheet() {
         val picks = runCatching { decode<QuickPicksResult>(session.call("position.quick_picks", "")).picks }.getOrDefault(emptyList())
-        _state.update { it.copy(quickPicks = picks, fixSheetOpen = true) }
+        _state.update { it.copy(quickPicks = picks, fixSheetOpen = true, noPositionDialogOpen = false) }
     }
 
     fun closeFixSheet() {
         _state.update { it.copy(fixSheetOpen = false) }
+    }
+
+    fun dismissNoPositionDialog() {
+        _state.update { it.copy(noPositionDialogOpen = false) }
+    }
+
+    fun openZoneDialog() {
+        _state.update { it.copy(zoneDialogOpen = true) }
+    }
+
+    fun dismissZoneDialog() {
+        _state.update { it.copy(zoneDialogOpen = false) }
+    }
+
+    /** "Clear location" in the Fix Location sheet: asks before the fix is dropped. */
+    fun requestClearPosition() {
+        _state.update { it.copy(fixSheetOpen = false, clearPositionConfirmOpen = true) }
+    }
+
+    fun dismissClearPositionConfirm() {
+        _state.update { it.copy(clearPositionConfirmOpen = false) }
+    }
+
+    fun confirmClearPosition() {
+        _state.update { it.copy(clearPositionConfirmOpen = false) }
+        clearPosition()
+    }
+
+    /** Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly. */
+    fun clearPosition() {
+        runCatching { mirrored("position.reset", buildJsonObject {}) }
+        liveHere = null
+        followedLevel = null
+        _state.update { s ->
+            val phase = s.phase
+            val updatedPhase = when (phase) {
+                is Phase.Results -> phase.copy(
+                    results = phase.results.map { it.copy(walkS = null, walkM = null) }.sortedBy { it.name.get(s.lang) },
+                )
+                is Phase.Search -> phase.copy(
+                    results = phase.results.map { it.copy(walkS = null, walkM = null) }.sortedBy { it.name.get(s.lang) },
+                )
+                else -> phase
+            }
+            s.copy(
+                here = null,
+                phase = updatedPhase,
+                zoneDialogOpen = false,
+            )
+        }
+        val preview = state.value.phase as? Phase.Preview
+        if (preview != null && preview.origin is RouteEndpoint.CurrentLocation) {
+            replanPreview(preview)
+        }
+    }
+
+    /**
+     * Locate button (`Str.locate`):
+     * - During navigation: resumes following the traveller.
+     * - With a position fix: switches to the traveller's floor and flies the camera there.
+     * - Without a position fix: opens the No-position action-choice dialog ("Pick where I am").
+     */
+    fun locate() {
+        val s = state.value
+        if (s.phase is Phase.Navigating) {
+            setFollowing(true)
+            return
+        }
+        val here = liveHere ?: s.here
+        if (here == null) {
+            _state.update { it.copy(noPositionDialogOpen = true) }
+            return
+        }
+        here.levelId?.let { level ->
+            mapCall("map.set_floor", buildJsonObject { put("level_id", level) })
+        }
+        if (here.xyz.size >= 2) {
+            mapCall("map.fly_to", buildJsonObject {
+                put("east", here.xyz[0])
+                put("north", here.xyz[1])
+                put("span_m", 60.0)
+            })
+        }
+    }
+
+    /**
+     * Compass button (`Str.northUp`): calls `map.reset_north` and shows subtle feedback.
+     *
+     * [is3D] is the mode the map shows now: a two-finger tilt can enter 3D without the 2D/3D button.
+     * While navigating the camera keeps following the traveller, but north up: [follow] stops sending a
+     * bearing until Locate or Recenter asks for heading-up again.
+     */
+    fun resetNorth(is3D: Boolean = threeD) {
+        threeD = is3D
+        mapCall("map.reset_north", buildJsonObject {})
+        val target = if (is3D) REST_AZIMUTH_3D else 0.0
+        _state.update { s ->
+            val nav = s.phase as? Phase.Navigating
+            s.copy(cameraAzimuthRad = target, phase = nav?.copy(headingUp = false) ?: s.phase)
+        }
+        toast(Str.northUpShort)
+    }
+
+    /** Tracks incremental azimuth deltas from two-finger twist gestures. */
+    fun onGestureAzimuthDelta(dAzimuthRad: Float) {
+        if (!dAzimuthRad.isFinite() || dAzimuthRad == 0f) return
+        _state.update { s ->
+            s.copy(cameraAzimuthRad = wrapAngleRad(s.cameraAzimuthRad + dAzimuthRad.toDouble()))
+        }
     }
 
     fun applyQuickPick(pick: QuickPick) {
@@ -1374,11 +1868,15 @@ class StationController(
             tripRecorder?.recordPin(result.estimate?.levelId ?: pick.levelId, ts)
         }
         pauseLiveWalkForManualFix(result.routeProgress?.progressM)
-        _state.update { it.copy(fixSheetOpen = false) }
+        _state.update { it.copy(fixSheetOpen = false, noPositionDialogOpen = false) }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        val preview = state.value.phase as? Phase.Preview
+        if (preview != null && preview.needsOrigin) {
+            replanPreview(preview)
+        }
         syncSensorsForNavigation()
-        toast(Str.teleportedToast)
+        toast(Str.positionUpdatedToast)
     }
 
     fun confirmZone(paid: Boolean) {
@@ -1389,9 +1887,10 @@ class StationController(
                 put("timestamp_ms", ts)
             }))
         }.getOrNull() ?: return
-        _state.update { it.copy(fixSheetOpen = false) }
+        _state.update { it.copy(fixSheetOpen = false, zoneDialogOpen = false) }
         followedLevel = null
         applyPositionResult(result, forcePublish = true)
+        toast(Str.zoneConfirmedToast)
     }
 
     fun startMapTeleportFromFixSheet() {
@@ -1546,6 +2045,7 @@ class StationController(
                 hudPublishAccumS = 0.0
                 navTickAccumS = 0.0
                 returnToResults = null
+                returnToMySpots = false
                 previewMoved = false
                 clearRoute()
                 val nextPhase: Phase = if (phase.destination.isSamePlaceAs(RouteEndpoint.CurrentLocation)) {
@@ -1634,7 +2134,7 @@ class StationController(
         val phase = state.value.phase as? Phase.Navigating ?: return
         _state.update { s ->
             val cur = s.phase as? Phase.Navigating ?: return@update s
-            s.copy(phase = cur.copy(following = following))
+            s.copy(phase = cur.copy(following = following, headingUp = following || cur.headingUp))
         }
         if (following) {
             followedLevel = null
@@ -1670,6 +2170,7 @@ class StationController(
         hudPublishAccumS = 0.0
         navTickAccumS = 0.0
         returnToResults = null
+        returnToMySpots = false
         clearRoute()
         _state.update { it.copy(here = finalHere ?: it.here, phase = Phase.Browse, fixSheetOpen = false, teleportArmed = false) }
         liveHere = null
@@ -1724,18 +2225,23 @@ class StationController(
         val stepChanged = nextProgress?.stepIndex != prevProgress?.stepIndex
         val navChanged = nextNav != null && navChangedSignificantly(prevNav, nextNav)
         val arrivedNow = nextNav?.phase?.isArrived == true && prevNav?.phase?.isArrived != true
+        val relocatedNow = incoming?.relocated == true
+        val honestyChanged = nextHere?.zoneAmbiguous != prevHere?.zoneAmbiguous ||
+            nextHere?.suggestedLevelId != prevHere?.suggestedLevelId ||
+            nextHere?.floorLocked != prevHere?.floorLocked
 
         if (arrivedNow) {
             liveWalk = liveWalk?.copy(playing = false)
         }
 
-        if (forcePublish || floorChanged || stepChanged || navChanged || arrivedNow) {
+        if (forcePublish || floorChanged || stepChanged || navChanged || arrivedNow || relocatedNow || honestyChanged) {
             hudPublishAccumS = 0.0
             val walkSnapshot = liveWalk
             _state.update { s ->
                 val phase = s.phase as? Phase.Navigating
                 s.copy(
                     here = nextHere ?: s.here,
+                    relocatedSeq = if (relocatedNow) s.relocatedSeq + 1 else s.relocatedSeq,
                     phase = phase?.copy(
                         walk = walkSnapshot ?: phase.walk,
                         progress = nextProgress ?: phase.progress,
@@ -1807,7 +2313,7 @@ class StationController(
             put("east", at[0])
             put("north", at[1])
             put("span_m", FOLLOW_SPAN_M)
-            heading?.let { put("azimuth_rad", -Math.toRadians(it)) }
+            if (phase.headingUp) heading?.let { put("azimuth_rad", -Math.toRadians(it)) }
             put("follow", true)
         })
     }
@@ -1949,7 +2455,16 @@ class StationController(
             applyPositionResult(result, forcePublish = true)
             syncSensorsForNavigation()
         } else {
-            _state.update { it.copy(here = estimate) }
+            _state.update { s ->
+                s.copy(
+                    here = estimate,
+                    relocatedSeq = if (estimate.relocated) s.relocatedSeq + 1 else s.relocatedSeq,
+                )
+            }
+            val preview = state.value.phase as? Phase.Preview
+            if (preview != null && preview.needsOrigin) {
+                replanPreview(preview)
+            }
         }
         return true
     }
@@ -1977,7 +2492,14 @@ class StationController(
     /** Best-effort: returns null when there is no map or the call failed. */
     private fun mapCall(method: String, payload: JsonObject?): String? {
         val m = map ?: return null
-        return runCatching { m.call(method, payload?.toString() ?: "") }.getOrNull().also { requestRender() }
+        val raw = runCatching { m.call(method, payload?.toString() ?: "") }.getOrNull().also { requestRender() }
+        if (raw != null && raw.contains("\"azimuth_rad\"")) {
+            val az = runCatching { decode<MapViewState>(raw).azimuthRad }.getOrNull()
+            if (az != null && az.isFinite()) {
+                _state.update { it.copy(cameraAzimuthRad = wrapAngleRad(az)) }
+            }
+        }
+        return raw
     }
 
     private inline fun <reified T> decode(json: String): T = KnzJson.decodeFromString(json)
@@ -1989,10 +2511,28 @@ class StationController(
         const val HUD_PUBLISH_INTERVAL_S = 0.2
         /** Heartbeat interval (seconds) for time-driven `nav.tick` updates while stationary/paused. */
         const val NAV_TICK_INTERVAL_S = 0.25
+        /** Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`. */
+        const val REST_AZIMUTH_3D = -0.42
+        /** Minimum bearing offset (rad) before the Compass reset button appears. */
+        const val COMPASS_THRESHOLD_RAD = 0.05
 
         /** The ids of the shell's markers. */
         const val MARKER_DESIGNATED = 1
         const val MARKER_NEXT = 2
         const val MARKER_BACK = 3
+        const val MARKER_SAVED_SPOT_BASE = 100
+
+        fun wrapAngleRad(angle: Double): Double {
+            var a = angle
+            while (a > PI) a -= 2.0 * PI
+            while (a < -PI) a += 2.0 * PI
+            return a
+        }
+
+        fun isCompassVisible(azimuthRad: Double, is3D: Boolean): Boolean {
+            if (!azimuthRad.isFinite()) return false
+            val rest = if (is3D) REST_AZIMUTH_3D else 0.0
+            return abs(wrapAngleRad(azimuthRad - rest)) > COMPASS_THRESHOLD_RAD
+        }
     }
 }

@@ -150,6 +150,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
 
   if (collapsedChip && activeFloor) {
     const onRoute = routeLevels.has(activeFloor.levelId);
+    const isHere = hasPosition && activeFloor.levelId === hereLevel;
     return (
       <nav
         className={embedded ? 'sn-rail sn-rail--embedded sn-rail--chip' : 'sn-rail sn-rail--chip sn-material'}
@@ -164,11 +165,13 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
           type="button"
           className="sn-rail__cell sn-sign"
           data-active="true"
+          data-here={isHere || undefined}
           aria-expanded={false}
-          aria-label={`${t(activeFloor.name)} — ${t('navExpandFloors')}`}
+          aria-label={`${t(activeFloor.name)}${isHere ? ` — ${t('youAreHere')}` : ''} — ${t('navExpandFloors')}`}
           onClick={() => setNavExpanded(true)}
         >
           <span className="sn-rail__active-bg" aria-hidden="true" />
+          {isHere && <span className="sn-rail__here" aria-hidden="true" />}
           <span className="sn-rail__label">{activeFloor.shortName}</span>
           {onRoute && <span className="sn-rail__route" aria-hidden="true" />}
         </button>
@@ -195,6 +198,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
         type="button"
         className="sn-rail__cell sn-sign"
         data-active={isActive}
+        data-here={isHere || undefined}
         data-dim={mode === 'category' ? !count : routeLevels.size > 0 && !onRoute}
         data-stacked={scrollable && stacked.has(f.levelId) ? true : undefined}
         aria-pressed={isActive}
@@ -202,6 +206,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
         onClick={() => pick(f.levelId)}
       >
         {isActive && <motion.span layoutId="floor-rail-active" className="sn-rail__active-bg" transition={RAIL_SPRING} aria-hidden="true" />}
+        {isHere && <span className="sn-rail__here" aria-hidden="true" />}
         <span className="sn-rail__label">{f.shortName}</span>
         {onRoute && <span className="sn-rail__route" aria-hidden="true" />}
         {mode === 'category' && !!count && (
@@ -274,6 +279,7 @@ export function FloorRail({ embedded = false }: { embedded?: boolean }) {
         <AllFloorsPopover
           floors={floors}
           activeLevel={activeLevel}
+          hereLevel={hasPosition ? hereLevel : undefined}
           routeLevels={routeLevels}
           counts={mode === 'category' ? counts : new Map()}
           stacked={stacked}
@@ -295,6 +301,7 @@ const GROUP_LABEL: Record<FloorGroupKey, 'floorsGroupAbove' | 'floorsGroupGround
 function AllFloorsPopover({
   floors,
   activeLevel,
+  hereLevel,
   routeLevels,
   counts,
   stacked,
@@ -303,6 +310,7 @@ function AllFloorsPopover({
 }: {
   floors: Floor[];
   activeLevel: string;
+  hereLevel?: string;
   routeLevels: ReadonlySet<string>;
   counts: ReadonlyMap<string, number>;
   stacked: ReadonlySet<string>;
@@ -336,16 +344,19 @@ function AllFloorsPopover({
             {group.floors.map((f) => {
               const count = counts.get(f.levelId);
               const onRoute = routeLevels.has(f.levelId);
+              const isHere = f.levelId === hereLevel;
               return (
                 <button
                   key={f.levelId}
                   type="button"
                   className="sn-floorgrid__cell sn-sign"
                   aria-current={f.levelId === activeLevel}
+                  data-here={isHere || undefined}
                   data-stacked={stacked.has(f.levelId) || undefined}
-                  aria-label={`${t(f.name)}${onRoute ? ` — ${t('onRoute')}` : ''}${count ? ` — ${countLabel(count, lang)}` : ''}${stacked.has(f.levelId) ? ` — ${t('stackedFloors')}` : ''}`}
+                  aria-label={`${t(f.name)}${isHere ? ` — ${t('youAreHere')}` : ''}${onRoute ? ` — ${t('onRoute')}` : ''}${count ? ` — ${countLabel(count, lang)}` : ''}${stacked.has(f.levelId) ? ` — ${t('stackedFloors')}` : ''}`}
                   onClick={() => onPick(f.levelId)}
                 >
+                  {isHere && <span className="sn-rail__here" aria-hidden="true" />}
                   {f.shortName}
                   {onRoute && <span className="sn-rail__route" aria-hidden="true" />}
                   {!!count && (

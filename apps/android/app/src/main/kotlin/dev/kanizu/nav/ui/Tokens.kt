@@ -52,6 +52,8 @@ object SnColor {
     val danger = Color(0xFFC8321F)
     val dangerSoft = Color(0xFFFCE9E6)
     val dangerInk = Color(0xFF7C1D12)
+    val star = Color(0xFFE2A400)
+    val starSoft = Color(0xFFFFF5D6)
 }
 
 /**

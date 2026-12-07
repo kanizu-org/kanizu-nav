@@ -6,18 +6,24 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.LocaleList
+import android.provider.Settings
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -37,14 +43,37 @@ import kotlin.math.roundToInt
  * rasterized once into [LabelBitmapCache] (<= 4 MiB) and blitted per frame.
  */
 @Composable
-fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier: Modifier = Modifier) {
+fun MapOverlay(
+    frame: MapFrame?,
+    catalog: List<LabelInfo>,
+    lang: Lang,
+    modifier: Modifier = Modifier,
+    relocatedSeq: Int = 0,
+) {
     val densityObj = LocalDensity.current
+    val context = LocalContext.current
     // Map labels follow the font scale, but no further than half again their size: the map stays legible.
     val scale = densityObj.fontScale.coerceAtMost(MAX_LABEL_SCALE)
     val darkTheme = isSystemInDarkTheme()
     val themeKey = if (darkTheme) 1 else 0
     val dprKey = (densityObj.density * 100f).roundToInt()
     val bitmapCache = remember { LabelBitmapCache() }
+    val reducedMotion = remember(context) {
+        try {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        } catch (_: Throwable) {
+            false
+        }
+    }
+    val relocateAlpha = remember { Animatable(1f) }
+    LaunchedEffect(relocatedSeq) {
+        if (relocatedSeq > 0 && !reducedMotion) {
+            relocateAlpha.snapTo(0.15f)
+            relocateAlpha.animateTo(1f, animationSpec = tween(durationMillis = 320))
+        } else {
+            relocateAlpha.snapTo(1f)
+        }
+    }
 
     DisposableEffect(bitmapCache) {
         onDispose { bitmapCache.clear() }
@@ -108,7 +137,7 @@ fun MapOverlay(frame: MapFrame?, catalog: List<LabelInfo>, lang: Lang, modifier:
             val topLeft = IntOffset((center.x - halfW).roundToInt(), (center.y - halfH).roundToInt())
             drawImage(image = img, dstOffset = topLeft, alpha = effectiveAlpha)
         }
-        frame.position?.let { drawPosition(it) }
+        frame.position?.let { drawPosition(it, relocateAlpha.value) }
     }
 }
 
@@ -288,11 +317,14 @@ internal fun boxNearPoint(cx: Float, cy: Float, halfW: Float, halfH: Float, px: 
 private const val MAX_LABEL_SCALE = 1.5f
 
 /** The you-are-here puck: accuracy disc, white ring, route-blue dot, and a heading cone when there is one. */
-private fun DrawScope.drawPosition(p: MapFrame.PositionAnchor) {
+private fun DrawScope.drawPosition(p: MapFrame.PositionAnchor, fadeScale: Float = 1f) {
     val c = Offset(pt(p.xPt), pt(p.yPt))
-    val alpha = if (p.floorShown) 1f else 0.4f
+    val alpha = (if (p.floorShown) 1f else 0.4f) * fadeScale.coerceIn(0f, 1f)
     val accuracy = min(pt(p.accuracyRadiusPt), size.maxDimension)
-    if (accuracy > 14.dp.toPx()) drawCircle(SnColor.route.copy(alpha = 0.14f * alpha), accuracy, c)
+    if (accuracy > 14.dp.toPx()) {
+        drawCircle(SnColor.route.copy(alpha = 0.14f * alpha), accuracy, c)
+        drawCircle(SnColor.route.copy(alpha = 0.28f * alpha), accuracy, c, style = Stroke(width = 1.dp.toPx()))
+    }
     p.headingScreenRad?.let { heading ->
         rotate(Math.toDegrees(heading.toDouble()).toFloat(), c) {
             val cone = Path().apply {

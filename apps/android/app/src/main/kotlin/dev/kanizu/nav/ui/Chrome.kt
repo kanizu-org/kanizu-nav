@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -77,6 +78,7 @@ import dev.kanizu.nav.state.Format
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RailFloor
 import dev.kanizu.nav.state.RouteEndpointSlot
+import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.state.Toast
 import dev.kanizu.nav.state.UiState
 import kotlinx.coroutines.delay
@@ -341,12 +343,39 @@ fun MapControls(
     onExplode: (Float) -> Unit = {},
     /** Actively navigating: the rail collapses to a single current-floor chip until tapped. */
     navigating: Boolean = false,
+    /** Floor index where the user is currently located, or null when no position exists. */
+    hereFloor: Int? = null,
+    /** Camera azimuth in radians; drives Compass button visibility (> 0.05 rad) and needle rotation. */
+    cameraAzimuthRad: Double = 0.0,
+    /** Locate button action (flies to user position or opens No-position dialog). */
+    onLocate: () -> Unit = {},
+    /** Compass button action (`map.reset_north`). */
+    onResetNorth: () -> Unit = {},
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(SnSpace.s2), horizontalAlignment = Alignment.End) {
         val shown = if (railFloors == null) rail else rail.filter { it.index in railFloors }
         val stacked = if (is3D && cutawayMode == CutawayMode.Stack) FloorRailModel.stackedFloors(rail, activeFloor) else emptySet()
-        FloorRail(floors, shown, activeFloor, routeFloors, counts, stacked, lang, onFloor, Modifier.obstacle("rail", onObstacle), navigating)
         val control = RoundedCornerShape(SnRadius.md)
+        if (StationController.isCompassVisible(cameraAzimuthRad, is3D)) {
+            Box(
+                Modifier
+                    .testTag("map.compass")
+                    .obstacle("compass", onObstacle)
+                    .size(SnSpace.hit + SnSpace.s1)
+                    .material(control)
+                    .clickable(role = Role.Button, onClick = onResetNorth)
+                    .semantics { contentDescription = Str.northUp.get(lang) },
+                contentAlignment = Alignment.Center,
+            ) {
+                SnIcon(
+                    SnIcons.compassNeedle,
+                    SnColor.dest,
+                    modifier = Modifier.graphicsLayer { rotationZ = Math.toDegrees(cameraAzimuthRad).toFloat() },
+                    size = 20.sp,
+                )
+            }
+        }
+        FloorRail(floors, shown, activeFloor, routeFloors, counts, stacked, lang, onFloor, Modifier.obstacle("rail", onObstacle), navigating, hereFloor)
         val modeLabel = (if (is3D) Str.view2d else Str.view3d).get(lang)
         Box(
             Modifier
@@ -365,7 +394,15 @@ fun MapControls(
             LayersControl(rail, activeFloor, cutawayMode, explode, lang, onCutawayMode, onExplode, Modifier.obstacle("layers", onObstacle))
         }
         if (showRecenter) {
-            SnIconButton(SnIcons.headingUp, Str.recenter.get(lang), Modifier.obstacle("recenter", onObstacle).material(control), onRecenter)
+            SnIconButton(SnIcons.headingUp, Str.recenter.get(lang), Modifier.testTag("map.recenter").obstacle("recenter", onObstacle).material(control), onRecenter)
+        } else {
+            SnIconButton(
+                SnIcons.location,
+                Str.locate.get(lang),
+                Modifier.testTag("map.locate").obstacle("locate", onObstacle).material(control),
+                onLocate,
+                tint = if (hereFloor != null) SnColor.route else SnColor.ink2,
+            )
         }
     }
 }
@@ -526,6 +563,7 @@ fun FloorRail(
     onFloor: (Int) -> Unit,
     modifier: Modifier = Modifier,
     navigating: Boolean = false,
+    hereFloor: Int? = null,
 ) {
     val activePosition = rail.indexOfFirst { it.index == activeFloor }.coerceAtLeast(0)
     // Entering or leaving active navigation collapses the rail to its chip and closes the grid.
@@ -563,6 +601,7 @@ fun FloorRail(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(name, style = SnText.sign, color = SnColor.onAccent, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 8.dp))
+                if (idx == hereFloor) HereDot(onInk = true, modifier = Modifier.align(Alignment.CenterStart))
                 if (onRoute) {
                     Box(
                         Modifier
@@ -660,6 +699,7 @@ fun FloorRail(
                                 name = floors[index].shortName,
                                 active = index == activeFloor,
                                 onRoute = index in routeFloors,
+                                isHere = index == hereFloor,
                                 count = counts[index] ?: 0,
                                 stacked = index in stacked,
                                 lang = lang,
@@ -730,6 +770,7 @@ fun FloorRail(
                         name = floors[index].shortName,
                         active = index == activeFloor,
                         onRoute = index in routeFloors,
+                        isHere = index == hereFloor,
                         count = counts[index] ?: 0,
                         stacked = false,
                         lang = lang,
@@ -743,7 +784,7 @@ fun FloorRail(
         }
     }
     if (gridOpen) {
-        AllFloorsSheet(floors, rail, activeFloor, routeFloors, counts, stacked, lang, onDismiss = { gridOpen = false }) {
+        AllFloorsSheet(floors, rail, activeFloor, routeFloors, hereFloor, counts, stacked, lang, onDismiss = { gridOpen = false }) {
             expanded = false
             gridOpen = false
             onFloor(it)
@@ -816,9 +857,19 @@ private fun OffscreenEdgeCue(
 }
 
 @Composable
-private fun RailCell(name: String, active: Boolean, onRoute: Boolean, count: Int, stacked: Boolean, lang: Lang, onClick: () -> Unit) {
+private fun RailCell(
+    name: String,
+    active: Boolean,
+    onRoute: Boolean,
+    isHere: Boolean,
+    count: Int,
+    stacked: Boolean,
+    lang: Lang,
+    onClick: () -> Unit,
+) {
     val label = listOfNotNull(
         "${Str.floor.get(lang)} $name",
+        Str.youAreHere.get(lang).takeIf { isHere },
         Str.onRoute.get(lang).takeIf { onRoute },
         Str.stackedFloors.get(lang).takeIf { stacked },
         count.takeIf { it > 0 }?.toString(),
@@ -837,10 +888,26 @@ private fun RailCell(name: String, active: Boolean, onRoute: Boolean, count: Int
             // "All floors" stacks this storey: a bracket down the rail's leading edge.
             Box(Modifier.align(Alignment.CenterStart).padding(start = 1.dp).size(width = 2.5.dp, height = SnSpace.hit).background(SnColor.ink2.copy(alpha = 0.55f)))
         }
+        if (isHere) HereDot(onInk = active, modifier = Modifier.align(Alignment.CenterStart))
         Text(name, style = SnText.sign, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1, autoSize = signAutoSize, modifier = Modifier.padding(horizontal = 8.dp))
         if (onRoute) RouteBar(active, Modifier.align(Alignment.CenterEnd))
         if (count > 0) CountBadge(count, Modifier.align(Alignment.TopEnd))
     }
+}
+
+/** Crisp subtle blue location dot marking the user's current floor on the floor rail. */
+@Composable
+private fun HereDot(onInk: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .padding(start = 4.dp)
+            .size(8.dp)
+            .clip(CircleShape)
+            .background(if (onInk) SnColor.ink else SnColor.surface)
+            .padding(1.dp)
+            .clip(CircleShape)
+            .background(SnColor.route),
+    )
 }
 
 @Composable
@@ -874,6 +941,7 @@ private fun AllFloorsSheet(
     rail: List<RailFloor>,
     activeFloor: Int,
     routeFloors: Set<Int>,
+    hereFloor: Int?,
     counts: Map<Int, Int>,
     stacked: Set<Int>,
     lang: Lang,
@@ -925,6 +993,7 @@ private fun AllFloorsSheet(
                                     .semantics {
                                         contentDescription = listOfNotNull(
                                             "${Str.floor.get(lang)} $name",
+                                            Str.youAreHere.get(lang).takeIf { index == hereFloor },
                                             Str.onRoute.get(lang).takeIf { index in routeFloors },
                                             Str.stackedFloors.get(lang).takeIf { index in stacked },
                                             count.takeIf { it > 0 }?.toString(),
@@ -932,6 +1001,7 @@ private fun AllFloorsSheet(
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
+                                if (index == hereFloor) HereDot(onInk = active, modifier = Modifier.align(Alignment.CenterStart))
                                 Text(name, style = SnText.sign, color = if (active) SnColor.onAccent else SnColor.ink, maxLines = 1, autoSize = signAutoSize)
                                 if (index in routeFloors) RouteBar(active, Modifier.align(Alignment.CenterEnd))
                                 if (count > 0) CountBadge(count, Modifier.align(Alignment.TopEnd))

@@ -4,7 +4,8 @@ import { useT } from '../../i18n/index.ts';
 import { STR } from '../../i18n/strings.ts';
 import { useReducedMotion } from '../../lib/useReducedMotion.ts';
 import { resolveVoiceMode } from '../../state/cueDispatcher.ts';
-import { floorOf, useActiveRoute, useCategoryResults } from '../../state/derived.ts';
+import { floorOf, useActiveRoute, useCategoryResults, useSavedSpots } from '../../state/derived.ts';
+import { buildMapMarkers } from '../../state/mySpots.ts';
 import {
   demoWalkSpeedMps,
   emitNavProgress,
@@ -70,6 +71,7 @@ function handlePick(hit: RustPickHit | null) {
         const nodeId = pinned?.estimate?.node_id;
         if (nodeId != null) {
           const est = pinned!.estimate!;
+          s.applyPositionEstimate(est);
           s.teleportHere(nodeId, {
             id: nodeId,
             x: est.xyz[0],
@@ -77,7 +79,7 @@ function handlePick(hit: RustPickHit | null) {
             z: est.xyz[2],
             levelId: station.levelAlias[est.level_id] ?? est.level_id,
           });
-          toast(msg);
+          s.showToast(msg);
           return;
         }
       }
@@ -110,7 +112,15 @@ function handlePick(hit: RustPickHit | null) {
     }
   }
 
-  // Tapping empty floor steps back out of whatever was open.
+  // Tapping an empty stretch of floor in browse mode drops a map pin so the user can inspect, route, or save it.
+  if (hit?.level_id && hit.enu && s.mode === 'home' && !s.opsOpen) {
+    const canonLevel = station.levelAlias[hit.level_id] ?? hit.level_id;
+    const [x, y, z] = hit.enu;
+    s.selectMapPoint({ levelId: canonLevel, x, y, z });
+    return;
+  }
+
+  // Tapping off-station or while another sheet is open steps back cleanly.
   if (s.opsOpen) s.setOpsOpen(false);
   else if (s.mode === 'detail' || s.mode === 'search') s.back();
   else if (s.mode === 'home' && s.detent !== 'peek') s.setDetent('peek');
@@ -130,6 +140,7 @@ export function StationCanvas() {
   const mode = useApp((s) => s.mode);
   const returnMode = useApp((s) => s.returnMode);
   const selectedPoiId = useApp((s) => s.selectedPoiId);
+  const selectedMapPoint = useApp((s) => s.selectedMapPoint);
   const stepIndex = useApp((s) => s.stepIndex);
   const playing = useApp((s) => s.playing);
   const follow = useApp((s) => s.follow);
@@ -151,6 +162,7 @@ export function StationCanvas() {
   const reducedRef = useRef(reduced);
   reducedRef.current = reduced;
   const results = useCategoryResults();
+  const savedSpots = useSavedSpots();
   const prevNavCam = useRef({ follow: false, navOverview: false, viewMode: '2d' as '2d' | '3d', headingUp: false });
 
   // Attach host container, gestures, resize / DPR observer, and visibility lifecycle.
@@ -380,7 +392,8 @@ export function StationCanvas() {
     if (!positionAvailable) {
       knzRuntime.resetPosition();
     } else if (hereNodeId) {
-      knzRuntime.pinPosition({ node_id: hereNodeId });
+      const pinned = knzRuntime.pinPosition({ node_id: hereNodeId });
+      if (pinned?.estimate) useApp.getState().applyPositionEstimate(pinned.estimate);
     }
   }, [positionAvailable, hereNodeId, mode, sceneVersion]);
 
@@ -389,6 +402,9 @@ export function StationCanvas() {
     if (!knzRuntime.hasSession()) return;
     if (mode === 'detail' && selectedPoiId) {
       knzRuntime.focusPoi(selectedPoiId, true);
+    } else if (mode === 'detail' && selectedMapPoint) {
+      knzRuntime.clearSelection();
+      knzRuntime.flyTo({ east: selectedMapPoint.x, north: selectedMapPoint.y });
     } else if (mode === 'route' && selectedPoiId) {
       // Keep destination highlighted without overriding route framing.
       const poi = station.pois.find((p) => p.id === selectedPoiId);
@@ -396,7 +412,7 @@ export function StationCanvas() {
     } else {
       knzRuntime.clearSelection();
     }
-  }, [selectedPoiId, mode, station, sceneVersion]);
+  }, [selectedPoiId, selectedMapPoint, mode, station, sceneVersion]);
 
   // Result-set pins on the map (`map.set_result_set`): stay active while inspecting a detail opened from results.
   useEffect(() => {
@@ -405,32 +421,20 @@ export function StationCanvas() {
     knzRuntime.setResultSet(showingResults ? results.map((p) => p.id) : []);
   }, [mode, returnMode, results, sceneVersion]);
 
-  // Web map-picked pins (`fromMapPin` / `toMapPin`) projected via `map.set_markers`.
+  // Map-picked pins + saved spot star pins (`saved_spot`) projected via `map.set_markers`.
   useEffect(() => {
     if (!knzRuntime.hasSession()) return;
-    const markers: import('../../wasm/types.ts').RustMarkerInput[] = [];
-    if (mode === 'route' || mode === 'nav') {
-      if (routeFrom === 'map' && fromMapPin) {
-        markers.push({
-          id: 1,
-          class: 'designated_point',
-          level_id: fromMapPin.levelId,
-          east_m: fromMapPin.x,
-          north_m: fromMapPin.y,
-        });
-      }
-      if (routeTo === 'map' && toMapPin) {
-        markers.push({
-          id: 2,
-          class: 'designated_point',
-          level_id: toMapPin.levelId,
-          east_m: toMapPin.x,
-          north_m: toMapPin.y,
-        });
-      }
-    }
+    const markers = buildMapMarkers({
+      mode,
+      routeFrom,
+      routeTo,
+      fromMapPin,
+      toMapPin,
+      selectedMapPoint,
+      savedSpots,
+    });
     knzRuntime.setMarkers(markers);
-  }, [mode, routeFrom, routeTo, fromMapPin, toMapPin, sceneVersion]);
+  }, [mode, routeFrom, routeTo, fromMapPin, toMapPin, selectedMapPoint, savedSpots, sceneVersion]);
 
   // Category: jump to a floor that has results and frame the station so results are visible.
   useEffect(() => {
@@ -637,6 +641,17 @@ export function StationCanvas() {
       // the live map dot (MapBridge.estimate) and Rust Trip NavState in a single call.
       const scrubbed = knzRuntime.scrubPosition({ progress_m: navState.progress });
       lastNavTick = now;
+
+      const est = scrubbed?.estimate;
+      if (
+        est &&
+        (est.relocated ||
+          Boolean(est.zone_ambiguous) !== s.zoneAmbiguous ||
+          (est.suggested_level_id ?? null) !== s.suggestedLevelId ||
+          est.floor_locked !== s.floorLocked)
+      ) {
+        s.applyPositionEstimate(est);
+      }
 
       if (scrubbed?.nav) {
         const nextNav = scrubbed.nav;

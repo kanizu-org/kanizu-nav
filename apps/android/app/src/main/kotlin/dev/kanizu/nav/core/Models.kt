@@ -265,8 +265,16 @@ data class Estimate(
     @SerialName("accuracy_m") val accuracyM: Double = 0.0,
     @SerialName("heading_deg") val headingDeg: Double? = null,
     val tier: String = "",
+    @SerialName("floor_locked") val floorLocked: Boolean = true,
+    @SerialName("floor_confidence") val floorConfidence: Double = 1.0,
+    val relocated: Boolean = false,
     @SerialName("suggested_level_id") val suggestedLevelId: String? = null,
     @SerialName("zone_ambiguous") val zoneAmbiguous: Boolean = false,
+)
+
+@Serializable
+data class MapViewState(
+    @SerialName("azimuth_rad") val azimuthRad: Double? = null,
 )
 
 @Serializable

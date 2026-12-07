@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 /// Which sheet the phase shows; the detents follow it.
@@ -8,13 +9,22 @@ private enum SheetKind: Hashable {
         switch phase {
         case .browse: self = .browse
         case .search: self = .search
-        case .results: self = .results
+        case .results, .mySpots: self = .results
         case .detail, .designated: self = .detail
         case .preview: self = .preview
         case .pickOnMap: return nil
         case .navigating: self = .navigating
         }
     }
+}
+
+/// A centred dialog shown over the bottom sheet, one at a time.
+private enum SheetDialog: Hashable, Identifiable {
+    case noPosition
+    case zone
+    case clearPosition
+
+    var id: Self { self }
 }
 
 /// The persistent bottom sheet (a native sheet with detents, like Maps).
@@ -24,6 +34,10 @@ struct StationSheet: View {
     @Binding var menuOpen: Bool
     @Binding var detent: PresentationDetent
     @State private var pendingTutorial = false
+    @State private var pendingFixSheet = false
+    @State private var pendingClearPosition = false
+    /// The centred dialog on show; follows `requestedDialog` without a presentation slide.
+    @State private var shownDialog: SheetDialog?
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
     @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 132
@@ -55,6 +69,11 @@ struct StationSheet: View {
             .onChange(of: kind) { _, next in
                 if let next { detent = defaultDetent(for: next) }
             }
+            .onChange(of: requestedDialog(state), initial: true) { _, next in
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { shownDialog = next }
+            }
             .onChange(of: state.phase.navigation?.nav?.prompt?.kind) { prev, next in
                 if prev == nil && next != nil && detent == .height(navHeight) {
                     detent = .medium
@@ -78,28 +97,105 @@ struct StationSheet: View {
                     .presentationDragIndicator(.visible)
             }
             .background(
-                Color.clear
-                    .sheet(isPresented: Binding(
-                        get: { store.controller?.state.fixSheetOpen ?? false },
-                        set: { open in if !open { store.controller?.closeFixSheet() } }
-                    )) {
-                        FixLocationSheet(
-                            quickPicks: state.quickPicks,
-                            hasZones: state.hasZones,
-                            zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
-                            floorName: { levelId in
-                                state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
-                            },
-                            lang: state.lang,
-                            onPick: { store.controller?.applyQuickPick($0) },
-                            onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
-                            onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
-                            onClose: { store.controller?.closeFixSheet() }
-                        )
-                        .presentationDetents([.medium, .large])
-                        .presentationDragIndicator(.visible)
-                    }
+                ZStack {
+                    Color.clear
+                        .sheet(isPresented: Binding(
+                            get: { store.controller?.state.fixSheetOpen ?? false },
+                            set: { open in if !open { store.controller?.closeFixSheet() } }
+                        ), onDismiss: {
+                            // The confirmation is presented once the sheet is gone, never over it.
+                            if pendingClearPosition {
+                                pendingClearPosition = false
+                                store.controller?.requestClearPosition()
+                            }
+                        }) {
+                            FixLocationSheet(
+                                quickPicks: state.quickPicks,
+                                hasZones: state.hasZones,
+                                zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                                floorName: { levelId in
+                                    state.station?.levels.first { $0.levelId == levelId }?.shortName ?? "—"
+                                },
+                                lang: state.lang,
+                                onPick: { store.controller?.applyQuickPick($0) },
+                                onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
+                                onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
+                                onClose: { store.controller?.closeFixSheet() },
+                                onClearPosition: state.here == nil ? nil : { () -> Void in
+                                    pendingClearPosition = true
+                                    store.controller?.closeFixSheet()
+                                }
+                            )
+                            .presentationDetents([.medium, .large])
+                            .presentationDragIndicator(.visible)
+                        }
+                    Color.clear
+                        .fullScreenCover(item: $shownDialog, onDismiss: {
+                            if pendingFixSheet {
+                                pendingFixSheet = false
+                                store.controller?.openFixSheet()
+                            }
+                        }) { dialog in
+                            dialogView(dialog, lang: state.lang)
+                                .presentationBackground(.clear)
+                        }
+                }
             )
+    }
+
+    /// At most one dialog at a time; a confirmation the user asked for wins over a prompt the app raised.
+    private func requestedDialog(_ state: UiState) -> SheetDialog? {
+        if state.clearPositionConfirmOpen { return .clearPosition }
+        if state.zoneDialogOpen { return .zone }
+        if state.noPositionDialogOpen { return .noPosition }
+        return nil
+    }
+
+    @ViewBuilder
+    private func dialogView(_ dialog: SheetDialog, lang: Lang) -> some View {
+        switch dialog {
+        case .noPosition:
+            SnChoiceDialog(
+                title: Str.noPosition.get(lang),
+                bodyText: Str.noPositionBody.get(lang),
+                choices: [
+                    DialogChoice(id: "dialog.noPosition.pick", label: Str.pickWhereIAm.get(lang), kind: .primary) {
+                        pendingFixSheet = true
+                        store.controller?.dismissNoPositionDialog()
+                    },
+                ],
+                lang: lang,
+                onCancel: { store.controller?.dismissNoPositionDialog() },
+                identifier: "dialog.noPosition"
+            )
+        case .zone:
+            SnChoiceDialog(
+                title: Str.zoneAmbiguousPrompt.get(lang),
+                bodyText: Str.zoneAmbiguousBody.get(lang),
+                choices: [
+                    DialogChoice(id: "dialog.zone.inside", label: Str.paidZone.get(lang), kind: .primary) {
+                        store.controller?.confirmZone(paid: true)
+                    },
+                    DialogChoice(id: "dialog.zone.outside", label: Str.freeZone.get(lang), kind: .tinted) {
+                        store.controller?.confirmZone(paid: false)
+                    },
+                ],
+                lang: lang,
+                onCancel: { store.controller?.dismissZoneDialog() },
+                identifier: "dialog.zone"
+            )
+        case .clearPosition:
+            SnConfirmDialog(
+                title: Str.clearPosition.get(lang),
+                bodyText: Str.clearPositionConfirm.get(lang),
+                confirmLabel: Str.clearPosition.get(lang),
+                lang: lang,
+                destructive: true,
+                onConfirm: { store.controller?.confirmClearPosition() },
+                onCancel: { store.controller?.dismissClearPositionConfirm() },
+                identifier: "dialog.clearPosition"
+            )
+        }
     }
 
     private func detents(for kind: SheetKind) -> Set<PresentationDetent> {
@@ -144,8 +240,17 @@ struct StationSheet: View {
                     here: state.here?.floorShortName,
                     categories: state.categories,
                     allCategories: state.allCategories,
+                    mySpots: state.mySpots,
                     lang: lang,
-                    onCategory: { controller?.openCategory($0) }
+                    onCategory: { controller?.openCategory($0) },
+                    positionStatus: state.positionStatus,
+                    zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                    suggestedLevelId: state.here?.suggestedLevelId,
+                    floorName: floorName,
+                    onZonePrompt: { controller?.openZoneDialog() },
+                    onConfirmArrivedFloor: { controller?.confirmArrivedFloor($0) },
+                    onOpenMySpots: { controller?.openMySpots() },
+                    onOpenSavedSpot: { controller?.openSavedSpot(id: $0) }
                 )
             }
         case .search(let query, let results, let purpose):
@@ -157,9 +262,11 @@ struct StationSheet: View {
                 floorName: floorName,
                 canUseCurrentLocation: state.canUseCurrentLocation,
                 hereFloor: state.here?.floorShortName,
+                mySpots: state.mySpots,
                 onQuery: { controller?.setQuery($0) },
                 onSubmit: { controller?.submitSearch() },
                 onPick: { controller?.selectPoi($0.poiId) },
+                onPickSavedSpot: { controller?.openSavedSpot(id: $0) },
                 onCurrentLocation: { controller?.selectCurrentLocationForEndpoint() },
                 onPickOnMap: { controller?.beginMapPick() },
                 onCancel: { controller?.back() }
@@ -169,6 +276,7 @@ struct StationSheet: View {
                 ResultsContent(
                     resultSet: resultSet,
                     hasZones: state.hasZones,
+                    hasPosition: state.canUseCurrentLocation,
                     floorName: floorName,
                     lang: lang,
                     onFilter: { controller?.setResultFilter($0, activeLevelId: activeLevelId) },
@@ -177,25 +285,51 @@ struct StationSheet: View {
                     onClose: { controller?.back() }
                 )
             }
+        case .mySpots:
+            ScrollView {
+                MySpotsContent(
+                    spots: state.mySpots,
+                    lang: lang,
+                    onOpen: { controller?.openSavedSpot(id: $0) },
+                    onRouteTo: { controller?.routeToSavedSpot(id: $0) },
+                    onStartFrom: { controller?.startFromSavedSpot(id: $0) },
+                    onRename: { id, name in controller?.renameMySpot(id: id, newName: name) },
+                    onRemove: { controller?.removeMySpot(id: $0) },
+                    onClose: { controller?.back() }
+                )
+            }
         case .detail(let poi):
+            let savedSpot = state.mySpots.first { $0.poi?.poiId == poi.poiId }?.spot
             ScrollView {
                 DetailContent(
                     poi: poi,
                     floorName: floorName(poi.levelId),
+                    savedSpot: savedSpot,
                     lang: lang,
                     onClose: { controller?.back() },
                     onDirections: { controller?.directions(to: poi) },
-                    onStartHere: { controller?.startFromHere(poi) }
+                    onStartHere: { controller?.startFromHere(poi) },
+                    onToggleSave: { controller?.toggleSavePoi(poi) },
+                    onRenameSpot: { id, name in controller?.renameMySpot(id: id, newName: name) }
                 )
             }
         case .designated(let point):
+            let savedSpot = state.mySpots.first { resolved in
+                if let savedId = point.savedSpotId, resolved.spot.id == savedId { return true }
+                return resolved.spot.poiId == nil &&
+                    resolved.resolvedLevelId == point.levelId &&
+                    hypot(resolved.eastM - point.x, resolved.northM - point.y) < 0.5
+            }?.spot
             ScrollView {
                 DesignatedContent(
                     floorName: point.floorShortName ?? { let name = floorName(point.levelId); return name == "—" ? nil : name }(),
+                    savedSpot: savedSpot,
                     lang: lang,
                     onClose: { controller?.back() },
                     onDirections: { controller?.directionsToPoint() },
-                    onStartHere: { controller?.startFromPoint() }
+                    onStartHere: { controller?.startFromPoint() },
+                    onToggleSave: { controller?.toggleSavePoint(point) },
+                    onRenameSpot: { id, name in controller?.renameMySpot(id: id, newName: name) }
                 )
             }
         case .preview(let preview):
@@ -209,7 +343,8 @@ struct StationSheet: View {
                     onSwap: { controller?.swapEndpoints() },
                     onProfile: { controller?.setProfile($0) },
                     onPreferIndoor: { controller?.setPreferIndoor($0) },
-                    onStart: { controller?.startNav() }
+                    onStart: { controller?.startNav() },
+                    onPickWhereIAm: { controller?.openFixSheet() }
                 )
             }
         case .pickOnMap:
@@ -248,7 +383,10 @@ struct StationSheet: View {
                     isHeadphones: controller?.isHeadphonesConnectedNow ?? false,
                     onVoicePref: { controller?.setVoicePref($0) },
                     onHapticsEnabled: { controller?.setHapticsEnabled($0) },
-                    onPrepareHaptics: { controller?.setPrepareHaptics($0) }
+                    onPrepareHaptics: { controller?.setPrepareHaptics($0) },
+                    positionStatus: state.positionStatus,
+                    zoneAmbiguous: state.here?.zoneAmbiguous ?? false,
+                    onZonePrompt: { controller?.openZoneDialog() }
                 )
             }
         }
@@ -312,49 +450,164 @@ private struct BrowseContent: View {
     let here: String?
     let categories: [CategoryChip]
     let allCategories: [CategoryChip]
+    let mySpots: [ResolvedMySpot]
     let lang: Lang
     let onCategory: (CategoryChip) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var suggestedLevelId: String? = nil
+    var floorName: (String?) -> String = { _ in "—" }
+    var onZonePrompt: () -> Void = {}
+    var onConfirmArrivedFloor: (String) -> Void = { _ in }
+    let onOpenMySpots: () -> Void
+    let onOpenSavedSpot: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
             HomeBannerSlot()
-            if !categories.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: SnSpace.s2) {
-                        ForEach(categories) { chip in
-                            Button { onCategory(chip) } label: {
-                                HStack(spacing: 6) {
-                                    StaNaviIcon(iconId: chip.iconId, size: 22)
-                                    Text(chip.label.get(lang))
-                                        .font(SnText.callout)
-                                        .foregroundStyle(SnColor.ink)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .frame(minHeight: 38)
-                                .background(SnColor.fill, in: Capsule())
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: SnSpace.s2) {
+                    Button(action: onOpenMySpots) {
+                        HStack(spacing: 6) {
+                            Image(systemName: mySpots.isEmpty ? "star" : "star.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(mySpots.isEmpty ? SnColor.ink : SnColor.star)
+                                .accessibilityHidden(true)
+                            Text(MySpotStrings.mySpots.get(lang))
+                                .font(SnText.callout)
+                                .foregroundStyle(SnColor.ink)
+                                .lineLimit(1)
+                            if !mySpots.isEmpty {
+                                Text("\(mySpots.count)")
+                                    .font(SnText.sign)
+                                    .foregroundStyle(SnColor.warn)
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("browse.chip.\(chip.id)")
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: 38)
+                        .background(mySpots.isEmpty ? SnColor.fill : SnColor.starSoft, in: Capsule())
                     }
-                    .padding(.horizontal, SnSpace.s4)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("browse.chip.mySpots")
+
+                    ForEach(categories) { chip in
+                        Button { onCategory(chip) } label: {
+                            HStack(spacing: 6) {
+                                StaNaviIcon(iconId: chip.iconId, size: 22)
+                                Text(chip.label.get(lang))
+                                    .font(SnText.callout)
+                                    .foregroundStyle(SnColor.ink)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 38)
+                            .background(SnColor.fill, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("browse.chip.\(chip.id)")
+                    }
                 }
-                .padding(.top, SnSpace.s3)
+                .padding(.horizontal, SnSpace.s4)
             }
+            .padding(.top, SnSpace.s3)
 
             VStack(alignment: .leading, spacing: SnSpace.s2) {
                 BilingualTitle(name: station?.name ?? Str.appName, lang: lang, identifier: "browse.title")
                 HStack(spacing: SnSpace.s2) {
                     if let station { Tag(text: "\(station.floors.count) \(Str.floorCountUnit.get(lang))") }
                     if let here { Tag(text: "\(Str.youAreHere.get(lang)) · \(here)", background: SnColor.routeSoft, foreground: SnColor.route) }
+                    if positionStatus == .ambiguous {
+                        Tag(
+                            text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
+                            background: SnColor.warnSoft,
+                            foreground: SnColor.warn
+                        )
+                        .accessibilityIdentifier("browse.positionAmbiguous")
+                    }
                 }
                 .padding(.horizontal, SnSpace.s4)
+                if zoneAmbiguous {
+                    SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
+                        .padding(.horizontal, SnSpace.s4)
+                        .accessibilityIdentifier("browse.zoneAmbiguous")
+                }
+                if let suggested = suggestedLevelId, !suggested.isBlank {
+                    SnButton(Str.arrivedOnFloor(floorName(suggested)).get(lang), .tinted, small: true) {
+                        onConfirmArrivedFloor(suggested)
+                    }
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityIdentifier("browse.arrivedFloor")
+                }
                 Text(Str.prototypeNote.get(lang))
                     .font(SnText.caption)
                     .foregroundStyle(SnColor.ink3)
                     .padding(.horizontal, SnSpace.s4)
+            }
+
+            VStack(alignment: .leading, spacing: SnSpace.s2) {
+                HStack {
+                    Text(MySpotStrings.mySpots.get(lang))
+                        .font(SnText.micro)
+                        .foregroundStyle(SnColor.ink3)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    if !mySpots.isEmpty {
+                        Button(action: onOpenMySpots) {
+                            Text("\(mySpots.count)")
+                                .font(SnText.caption.weight(.semibold))
+                                .foregroundStyle(SnColor.brand)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, SnSpace.s4)
+
+                if mySpots.isEmpty {
+                    Text(MySpotStrings.mySpotsEmpty.get(lang))
+                        .font(SnText.caption)
+                        .foregroundStyle(SnColor.ink3)
+                        .padding(.horizontal, SnSpace.s4)
+                } else {
+                    let preview = Array(mySpots.prefix(3))
+                    VStack(spacing: 0) {
+                        ForEach(Array(preview.enumerated()), id: \.element.id) { index, resolved in
+                            Button { onOpenSavedSpot(resolved.spot.id) } label: {
+                                HStack(spacing: SnSpace.s3) {
+                                    Image(systemName: "star.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(SnColor.star)
+                                        .accessibilityHidden(true)
+                                    Text(resolved.spot.name)
+                                        .font(SnText.body.weight(.medium))
+                                        .foregroundStyle(SnColor.ink)
+                                        .lineLimit(1)
+                                    Spacer(minLength: SnSpace.s2)
+                                    if let floor = resolved.floorShortName {
+                                        Tag(text: floor, background: SnColor.ink, foreground: SnColor.onAccent)
+                                    }
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(SnColor.ink4)
+                                        .accessibilityHidden(true)
+                                }
+                                .padding(.horizontal, SnSpace.s3)
+                                .padding(.vertical, SnSpace.s2)
+                                .frame(minHeight: SnSpace.hit)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("browse.mySpot.\(resolved.spot.id)")
+                            if index + 1 < preview.count {
+                                Divider().padding(.leading, 20 + SnSpace.s3 * 2)
+                            }
+                        }
+                    }
+                    .background(SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                    .padding(.horizontal, SnSpace.s4)
+                }
             }
 
             if !allCategories.isEmpty {
@@ -406,6 +659,7 @@ private struct BrowseContent: View {
 private struct ResultsContent: View {
     let resultSet: ResultSetState
     let hasZones: Bool
+    var hasPosition: Bool = true
     let floorName: (String?) -> String
     let lang: Lang
     let onFilter: (ResultFilter) -> Void
@@ -413,7 +667,7 @@ private struct ResultsContent: View {
     let onRoute: (Poi) -> Void
     let onClose: () -> Void
 
-    private var hero: Poi? { Poi.hero(of: resultSet.results) }
+    private var hero: Poi? { hasPosition ? Poi.hero(of: resultSet.results) : nil }
 
     var body: some View {
         let filter = resultSet.filter
@@ -553,7 +807,7 @@ private struct ResultsContent: View {
                                         .environment(\.locale, lang == .ja ? lang.locale : japaneseSignageLocale)
                                 }
                                 Spacer(minLength: SnSpace.s2)
-                                if let minutes = poi.walkMinutes {
+                                if hasPosition, let minutes = poi.walkMinutes {
                                     Text(Str.walkMinutes(minutes).get(lang))
                                         .font(SnText.caption.weight(.semibold))
                                         .foregroundStyle(poi.isViaGate ? SnColor.ink3 : SnColor.ink)
@@ -666,14 +920,29 @@ private struct FilterChipButton: View {
 private struct DetailContent: View {
     let poi: Poi
     let floorName: String
+    let savedSpot: MySpot?
     let lang: Lang
     let onClose: () -> Void
     let onDirections: () -> Void
     let onStartHere: () -> Void
+    let onToggleSave: () -> Void
+    let onRenameSpot: (String, String) -> Void
+
+    @State private var renaming = false
+    @State private var renameDraft = ""
 
     var body: some View {
+        let isSaved = savedSpot != nil
+        let title: L10n = savedSpot.map { L10n($0.name, $0.name, zhHant: $0.name, zhHans: $0.name, ko: $0.name) } ?? poi.name
         VStack(alignment: .leading, spacing: SnSpace.s3) {
-            BilingualTitle(name: poi.name, lang: lang, closeLabel: Str.close.get(lang), onClose: onClose, identifier: "detail.title")
+            BilingualTitle(name: title, lang: lang, closeLabel: Str.close.get(lang), onClose: onClose, identifier: "detail.title")
+            if let savedSpot, savedSpot.name != poi.name.get(lang) {
+                Text(poi.name.get(lang))
+                    .font(SnText.caption)
+                    .foregroundStyle(SnColor.ink3)
+                    .lineLimit(1)
+                    .padding(.horizontal, SnSpace.s4)
+            }
             HStack(spacing: SnSpace.s2) {
                 StaNaviIcon(iconId: poi.stanaviIcon, category: poi.category, size: 22)
                 Tag(text: floorName, background: SnColor.ink, foreground: SnColor.onAccent)
@@ -688,10 +957,42 @@ private struct DetailContent: View {
                     .accessibilityIdentifier("detail.directions")
                 SnButton(Str.startHere.get(lang), .soft, action: onStartHere)
                     .accessibilityIdentifier("detail.startHere")
+                Button(action: onToggleSave) {
+                    Image(systemName: isSaved ? "star.fill" : "star")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(isSaved ? SnColor.star : SnColor.ink2)
+                        .frame(width: SnSpace.hit, height: SnSpace.hit)
+                        .background(isSaved ? SnColor.starSoft : SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel((isSaved ? MySpotStrings.saved : MySpotStrings.save).get(lang))
+                .accessibilityIdentifier("detail.saveSpot")
             }
             .padding(.horizontal, SnSpace.s4)
             if let block = LockerBaysContent.block(for: poi) {
                 LockerBaysSection(block: block, lang: lang)
+            }
+            if let savedSpot {
+                SnButton(MySpotStrings.rename.get(lang), .soft, small: true, expand: false) {
+                    renameDraft = sanitizeSpotName(savedSpot.name)
+                    renaming = true
+                }
+                .padding(.horizontal, SnSpace.s4)
+                .accessibilityIdentifier("detail.renameSpot")
+            }
+        }
+        .alert(MySpotStrings.rename.get(lang), isPresented: $renaming) {
+            TextField(MySpotStrings.renamePlaceholder.get(lang), text: $renameDraft)
+            Button(Str.cancel.get(lang), role: .cancel) {}
+            Button(Str.done.get(lang)) {
+                if let savedSpot, !renameDraft.isBlank {
+                    onRenameSpot(savedSpot.id, renameDraft)
+                }
+            }
+        }
+        .onChange(of: renameDraft) { _, next in
+            if next.count > maxSpotNameLen {
+                renameDraft = String(next.prefix(maxSpotNameLen))
             }
         }
     }
@@ -773,17 +1074,25 @@ private struct DemoAvailabilityTag: View {
 }
 #endif
 
-/// 指定した場所: a spot tapped on the floor, with the two ways a route can use it.
+/// 指定した場所: a spot tapped on the floor, with the two ways a route can use it and Save to My Spots.
 private struct DesignatedContent: View {
     let floorName: String?
+    let savedSpot: MySpot?
     let lang: Lang
     let onClose: () -> Void
     let onDirections: () -> Void
     let onStartHere: () -> Void
+    let onToggleSave: () -> Void
+    let onRenameSpot: (String, String) -> Void
+
+    @State private var renaming = false
+    @State private var renameDraft = ""
 
     var body: some View {
+        let isSaved = savedSpot != nil
+        let title: L10n = savedSpot.map { L10n($0.name, $0.name, zhHant: $0.name, zhHans: $0.name, ko: $0.name) } ?? Str.selectedPoint
         VStack(alignment: .leading, spacing: SnSpace.s3) {
-            BilingualTitle(name: Str.selectedPoint, lang: lang, closeLabel: Str.close.get(lang), onClose: onClose, identifier: "designated.title")
+            BilingualTitle(name: title, lang: lang, closeLabel: Str.close.get(lang), onClose: onClose, identifier: "designated.title")
             HStack(spacing: SnSpace.s2) {
                 if let floorName { Tag(text: floorName, background: SnColor.ink, foreground: SnColor.onAccent) }
                 Text(Str.selectedPointHint.get(lang))
@@ -797,8 +1106,198 @@ private struct DesignatedContent: View {
                     .accessibilityIdentifier("designated.directions")
                 SnButton(Str.startHere.get(lang), .soft, action: onStartHere)
                     .accessibilityIdentifier("designated.startHere")
+                Button(action: onToggleSave) {
+                    Image(systemName: isSaved ? "star.fill" : "star")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(isSaved ? SnColor.star : SnColor.ink2)
+                        .frame(width: SnSpace.hit, height: SnSpace.hit)
+                        .background(isSaved ? SnColor.starSoft : SnColor.fill, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel((isSaved ? MySpotStrings.saved : MySpotStrings.save).get(lang))
+                .accessibilityIdentifier("designated.saveSpot")
             }
             .padding(.horizontal, SnSpace.s4)
+            if let savedSpot {
+                SnButton(MySpotStrings.rename.get(lang), .soft, small: true, expand: false) {
+                    renameDraft = sanitizeSpotName(savedSpot.name)
+                    renaming = true
+                }
+                .padding(.horizontal, SnSpace.s4)
+                .accessibilityIdentifier("designated.renameSpot")
+            }
+        }
+        .alert(MySpotStrings.rename.get(lang), isPresented: $renaming) {
+            TextField(MySpotStrings.renamePlaceholder.get(lang), text: $renameDraft)
+            Button(Str.cancel.get(lang), role: .cancel) {}
+            Button(Str.done.get(lang)) {
+                if let savedSpot, !renameDraft.isBlank {
+                    onRenameSpot(savedSpot.id, renameDraft)
+                }
+            }
+        }
+        .onChange(of: renameDraft) { _, next in
+            if next.count > maxSpotNameLen {
+                renameDraft = String(next.prefix(maxSpotNameLen))
+            }
+        }
+    }
+}
+
+/// Device-local My Spots list for the active station: open, route to/from, rename (<= 40 chars), or remove.
+private struct MySpotsContent: View {
+    let spots: [ResolvedMySpot]
+    let lang: Lang
+    let onOpen: (String) -> Void
+    let onRouteTo: (String) -> Void
+    let onStartFrom: (String) -> Void
+    let onRename: (String, String) -> Void
+    let onRemove: (String) -> Void
+    let onClose: () -> Void
+
+    @State private var editingSpot: MySpot?
+    @State private var renameDraft = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s3) {
+            HStack(alignment: .center, spacing: SnSpace.s2) {
+                Image(systemName: "star.fill")
+                    .font(.title3)
+                    .foregroundStyle(SnColor.star)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(MySpotStrings.mySpots.get(lang))
+                        .font(SnText.title)
+                        .foregroundStyle(SnColor.ink)
+                        .lineLimit(1)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(Str.resultCount(spots.count, lang))
+                        .font(SnText.caption)
+                        .foregroundStyle(SnColor.ink3)
+                }
+                Spacer(minLength: SnSpace.s2)
+                IconButton(systemName: "xmark", label: Str.close.get(lang), action: onClose)
+                    .background(SnColor.fill, in: Circle())
+                    .accessibilityIdentifier("mySpots.close")
+            }
+            .padding(.horizontal, SnSpace.s4)
+            .padding(.top, SnSpace.s4)
+
+            if spots.isEmpty {
+                Text(MySpotStrings.mySpotsEmpty.get(lang))
+                    .font(SnText.body)
+                    .foregroundStyle(SnColor.ink3)
+                    .padding(.horizontal, SnSpace.s4)
+                    .padding(.vertical, SnSpace.s3)
+                    .accessibilityIdentifier("mySpots.empty")
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(spots.enumerated()), id: \.element.id) { index, resolved in
+                        let spot = resolved.spot
+                        VStack(alignment: .leading, spacing: SnSpace.s2) {
+                            Button { onOpen(spot.id) } label: {
+                                HStack(spacing: SnSpace.s3) {
+                                    Image(systemName: "star.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(SnColor.star)
+                                        .frame(width: 34, height: 34)
+                                        .background(SnColor.starSoft, in: Circle())
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(spot.name)
+                                            .font(SnText.body.weight(.medium))
+                                            .foregroundStyle(SnColor.ink)
+                                            .lineLimit(1)
+                                        if let poi = resolved.poi, poi.name.get(lang) != spot.name {
+                                            Text(poi.name.get(lang))
+                                                .font(SnText.caption)
+                                                .foregroundStyle(SnColor.ink3)
+                                                .lineLimit(1)
+                                        } else if resolved.poi == nil {
+                                            Text(MySpotStrings.mapPoint.get(lang))
+                                                .font(SnText.caption)
+                                                .foregroundStyle(SnColor.ink3)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: SnSpace.s2)
+                                    if let floor = resolved.floorShortName {
+                                        Tag(text: floor, background: SnColor.ink, foreground: SnColor.onAccent)
+                                    }
+                                }
+                                .frame(minHeight: SnSpace.hit)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("mySpots.row.\(spot.id)")
+
+                            HStack(spacing: SnSpace.s2) {
+                                SnButton(Str.route.get(lang), .primary, small: true, expand: false) {
+                                    onRouteTo(spot.id)
+                                }
+                                .accessibilityIdentifier("mySpots.route.\(spot.id)")
+                                SnButton(Str.startHere.get(lang), .soft, small: true, expand: false) {
+                                    onStartFrom(spot.id)
+                                }
+                                .accessibilityIdentifier("mySpots.startFrom.\(spot.id)")
+                                Spacer(minLength: 0)
+                                Button {
+                                    renameDraft = sanitizeSpotName(spot.name)
+                                    editingSpot = spot
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(SnColor.ink2)
+                                        .frame(width: 36, height: 36)
+                                        .background(SnColor.fill, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(MySpotStrings.rename.get(lang))
+                                .accessibilityIdentifier("mySpots.rename.\(spot.id)")
+                                Button {
+                                    onRemove(spot.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(SnColor.danger)
+                                        .frame(width: 36, height: 36)
+                                        .background(SnColor.dangerSoft, in: Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(MySpotStrings.remove.get(lang))
+                                .accessibilityIdentifier("mySpots.remove.\(spot.id)")
+                            }
+                        }
+                        .padding(.horizontal, SnSpace.s4)
+                        .padding(.vertical, SnSpace.s2)
+                        if index + 1 < spots.count {
+                            Divider().padding(.leading, SnSpace.s4)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.bottom, SnSpace.s4)
+        .alert(
+            MySpotStrings.rename.get(lang),
+            isPresented: Binding(
+                get: { editingSpot != nil },
+                set: { if !$0 { editingSpot = nil } }
+            )
+        ) {
+            TextField(MySpotStrings.renamePlaceholder.get(lang), text: $renameDraft)
+            Button(Str.cancel.get(lang), role: .cancel) { editingSpot = nil }
+            Button(Str.done.get(lang)) {
+                if let target = editingSpot, !renameDraft.isBlank {
+                    onRename(target.id, renameDraft)
+                }
+                editingSpot = nil
+            }
+        }
+        .onChange(of: renameDraft) { _, next in
+            if next.count > maxSpotNameLen {
+                renameDraft = String(next.prefix(maxSpotNameLen))
+            }
         }
     }
 }
@@ -813,6 +1312,7 @@ private struct PreviewContent: View {
     let onProfile: (RouteProfile) -> Void
     let onPreferIndoor: (Bool) -> Void
     let onStart: () -> Void
+    var onPickWhereIAm: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: SnSpace.s3) {
@@ -882,7 +1382,13 @@ private struct PreviewContent: View {
             .padding(.horizontal, SnSpace.s4)
             .accessibilityIdentifier("preview.preferIndoor")
 
-            if preview.sameEndpoints {
+            if preview.needsOrigin {
+                OriginNeededNotice(
+                    lang: lang,
+                    onPickWhereIAm: onPickWhereIAm,
+                    onChooseStart: { onEditEndpoint(.origin) }
+                )
+            } else if preview.sameEndpoints {
                 SameEndpointsNotice(lang: lang)
             } else if let selected = preview.selected {
                 if !selected.isRoute {
@@ -952,6 +1458,30 @@ private struct EndpointRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(primary ? [.isButton, .isHeader] : .isButton)
         .accessibilityIdentifier(identifier)
+    }
+}
+
+private struct OriginNeededNotice: View {
+    let lang: Lang
+    let onPickWhereIAm: () -> Void
+    let onChooseStart: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SnSpace.s2) {
+            Text(Str.originPrompt.get(lang))
+                .font(SnText.callout.weight(.semibold))
+                .foregroundStyle(SnColor.warn)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: SnSpace.s2) {
+                SnButton(Str.pickWhereIAm.get(lang), .primary, small: true, action: onPickWhereIAm)
+                SnButton(Str.chooseStart.get(lang), .soft, small: true, action: onChooseStart)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(SnSpace.s3)
+        .background(SnColor.warnSoft, in: RoundedRectangle(cornerRadius: SnRadius.md, style: .continuous))
+        .padding(.horizontal, SnSpace.s4)
+        .accessibilityIdentifier("preview.originNeeded")
     }
 }
 
@@ -1107,6 +1637,9 @@ private struct NavHud: View {
     let onVoicePref: (VoicePreference) -> Void
     let onHapticsEnabled: (Bool) -> Void
     let onPrepareHaptics: (Bool) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var onZonePrompt: () -> Void = {}
 
     var body: some View {
         let nav = navigation.nav
@@ -1149,8 +1682,22 @@ private struct NavHud: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
+                if !arrived && positionStatus == .ambiguous {
+                    Tag(
+                        text: (zoneAmbiguous ? Str.positionAmbiguous : Str.positionApproximate).get(lang),
+                        background: SnColor.warnSoft,
+                        foreground: SnColor.warn
+                    )
+                    .accessibilityIdentifier("nav.hud.positionAmbiguous")
+                }
             }
             .padding(.horizontal, SnSpace.s4)
+
+            if !arrived && zoneAmbiguous {
+                SnButton(Str.zoneAmbiguousPrompt.get(lang), .tinted, small: true, action: onZonePrompt)
+                    .padding(.horizontal, SnSpace.s4)
+                    .accessibilityIdentifier("nav.hud.zoneAmbiguous")
+            }
 
             if !strip.isEmpty {
                 NavTripStrip(segments: strip, stripAt: stripAt, lang: lang, onPeekFloor: onPeekFloor)
@@ -1424,6 +1971,9 @@ private struct NavOptionsPanel: View {
     let onVoicePref: (VoicePreference) -> Void
     let onHapticsEnabled: (Bool) -> Void
     let onPrepareHaptics: (Bool) -> Void
+    var positionStatus: PositionStatus = .locked
+    var zoneAmbiguous: Bool = false
+    var onZonePrompt: () -> Void = {}
 
     var body: some View {
         let paused = navigation.nav?.phase.isPaused == true || !navigation.walk.playing
@@ -1540,6 +2090,8 @@ private struct FixLocationSheet: View {
     let onConfirmZone: (Bool) -> Void
     let onTapOnMap: () -> Void
     let onClose: () -> Void
+    /// Offered only while there is a fix to clear; opens a confirmation first.
+    let onClearPosition: (() -> Void)?
 
     var body: some View {
         NavigationStack {
@@ -1606,6 +2158,12 @@ private struct FixLocationSheet: View {
                     SnButton(Str.pickOnMap.get(lang), .tinted, action: onTapOnMap)
                         .padding(.horizontal, SnSpace.s4)
                         .accessibilityIdentifier("fix.tapOnMap")
+
+                    if let onClearPosition {
+                        SnButton(Str.clearPosition.get(lang), .soft, action: onClearPosition)
+                            .padding(.horizontal, SnSpace.s4)
+                            .accessibilityIdentifier("fix.clearPosition")
+                    }
                 }
                 .padding(.top, SnSpace.s2)
                 .padding(.bottom, SnSpace.s4)

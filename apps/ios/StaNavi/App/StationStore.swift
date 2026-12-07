@@ -30,6 +30,7 @@ final class StationStore {
     private let guidanceSpeaker = GuidanceSpeaker()
     private let sensorCollector = LiveSensorCollector()
     private let tripRecorder = TripRecorder()
+    private let mySpotsStore: MySpotStore
     private let log = Logger(subsystem: "dev.kanizu.nav", category: "store")
 
     /// One package's native set, before and after it is installed.
@@ -65,8 +66,12 @@ final class StationStore {
         }
     }
 
-    init(onboardingPrefs: OnboardingPrefsStore = UserDefaultsOnboardingStore()) {
+    init(
+        onboardingPrefs: OnboardingPrefsStore = UserDefaultsOnboardingStore(),
+        mySpotsStore: MySpotStore = MySpotStore(persistence: FileMySpotPersistence())
+    ) {
         self.onboarding = OnboardingCoordinator(prefs: onboardingPrefs)
+        self.mySpotsStore = mySpotsStore
         mapHost.onError = { [weak self] error, failed in
             self?.error = error.localizedDescription
             // The map could not draw the package: verify every byte of it on its next open, if that map is still the one on show.
@@ -74,6 +79,7 @@ final class StationStore {
         }
         mapHost.onViewportChanged = { [weak self] in self?.controller?.onViewportChanged() }
         mapHost.onPointerDownChanged = { [weak self] down in self?.guidanceHaptics.fingerDown = down }
+        mapHost.onAzimuthDelta = { [weak self] dAz in self?.controller?.onGestureAzimuthDelta(Double(dAz)) }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let entries = await Self.listPackages(removingStaleTemporaries: true)
@@ -83,6 +89,11 @@ final class StationStore {
     }
 
     /// Picks up packages copied into Documents while the app was away.
+    /// The user read the load failure; a station still on show carries on.
+    func dismissError() {
+        error = nil
+    }
+
     func refreshPackages() {
         Task { @MainActor [weak self] in
             let entries = await Self.listPackages()
@@ -161,7 +172,8 @@ final class StationStore {
             },
             sessionQueue: sessionQueue,
             sensorCollector: sensorCollector,
-            tripRecorder: tripRecorder
+            tripRecorder: tripRecorder,
+            mySpotsStore: mySpotsStore
         )
         controller.map = next.map
         controller.load(info: next.info, pois: next.pois, lang: lang)

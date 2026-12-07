@@ -26,7 +26,10 @@ import dev.kanizu.nav.sensors.SensorCollectorListener
 import dev.kanizu.nav.sensors.SessionDispatcher
 import dev.kanizu.nav.sensors.TripRecorder
 import dev.kanizu.nav.sensors.TripRecording
+import dev.kanizu.nav.state.FileMySpotPersistence
 import dev.kanizu.nav.state.GuidancePrefsStore
+import dev.kanizu.nav.state.InMemoryMySpotPersistence
+import dev.kanizu.nav.state.MySpotStore
 import dev.kanizu.nav.state.OnboardingCoordinator
 import dev.kanizu.nav.state.SharedPrefsOnboardingStore
 import dev.kanizu.nav.state.StationController
@@ -76,6 +79,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private val verified = VerifiedPackages.of(app)
     private val loads = LatestLoad<Loaded>(viewModelScope, Dispatchers.Default)
     private val guidancePrefs = SharedPrefsGuidanceStore(app)
+    private val mySpotsStore = MySpotStore(FileMySpotPersistence(File(app.filesDir, "my_spots.json")))
     private val guidanceHaptics = GuidanceHaptics(app)
     private val guidanceSpeaker = GuidanceSpeaker(app)
     private val tripRecorder = TripRecorder(app)
@@ -112,6 +116,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
 
+    private val _loading = MutableStateFlow(false)
+    val loading: StateFlow<Boolean> = _loading
+
     val abiVersion: Int by lazy { KnzPackage.abiVersion }
 
     @Volatile private var lang = Lang.of(Locale.getDefault())
@@ -125,11 +132,17 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             loaded?.takeIf { it.map === failed }?.let { verified.forget(it.file) }
         }
         mapHost.onViewportChanged = { _controller.value?.onViewportChanged() }
+        mapHost.onAzimuthDelta = { dAz -> _controller.value?.onGestureAzimuthDelta(dAz) }
         viewModelScope.launch {
             val entries = withContext(Dispatchers.IO) { Packages.list(getApplication()) }
             _packages.value = entries
             entries.firstOrNull()?.let { open(it) }
         }
+    }
+
+    /** The user read the load failure; a station still on show carries on. */
+    fun dismissError() {
+        _error.value = null
     }
 
     fun refreshPackages() {
@@ -160,11 +173,13 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun open(entry: PackageEntry) {
+        _loading.value = true
         loads.start(
             build = { build(entry) },
             install = ::install,
             failed = {
                 Log.e(TAG, "cannot open ${entry.title}", it)
+                _loading.value = false
                 _error.value = it.message
             },
         )
@@ -184,6 +199,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         _catalog.value = next.catalog
         _current.value = next.entry
         _error.value = null
+        _loading.value = false
         _controller.value = next.controller
     }
 
@@ -219,6 +235,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 isHeadphonesConnected = ::isHeadphonesConnected,
                 sensorCollector = sensorCollector,
                 tripRecorder = tripRecorder,
+                mySpotsStore = mySpotsStore,
             ).also {
                 it.map = map
                 it.load(info, pois, lang)
@@ -318,6 +335,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             isHeadphonesConnected: () -> Boolean,
             sensorCollector: SensorCollecting,
             tripRecorder: TripRecording,
+            mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
         ): StationController {
             val selfRef = AtomicReference<StationController?>(null)
             fun isInstalled(): Boolean {
@@ -365,6 +383,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 isHeadphonesConnected = isHeadphonesConnected,
                 sensorCollector = gatedSensors,
                 tripRecorder = gatedRecorder,
+                mySpotsStore = mySpotsStore,
             ).also { selfRef.set(it) }
         }
     }

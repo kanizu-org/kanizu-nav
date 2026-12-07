@@ -108,13 +108,14 @@ struct Tag: View {
 struct IconButton: View {
     let systemName: String
     let label: String
+    var tint: Color = SnColor.ink
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.body.weight(.semibold))
-                .foregroundStyle(SnColor.ink)
+                .foregroundStyle(tint)
                 .frame(minWidth: SnSpace.hit, minHeight: SnSpace.hit)
                 .contentShape(Circle())
         }

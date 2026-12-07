@@ -520,11 +520,42 @@ struct Estimate: Decodable, Equatable {
     var accuracyM: Double
     var headingDeg: Double?
     var tier: String
+    var floorLocked: Bool
+    var floorConfidence: Double
+    var relocated: Bool
     var suggestedLevelId: String?
     var zoneAmbiguous: Bool
 
     enum CodingKeys: String, CodingKey {
-        case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier, suggestedLevelId, zoneAmbiguous
+        case xyz, levelId, floorShortName, seq, accuracyM, headingDeg, tier, floorLocked, floorConfidence, relocated, suggestedLevelId, zoneAmbiguous
+    }
+
+    init(
+        xyz: [Double] = [],
+        levelId: String? = nil,
+        floorShortName: String? = nil,
+        seq: Int64 = 0,
+        accuracyM: Double = 0,
+        headingDeg: Double? = nil,
+        tier: String = "",
+        floorLocked: Bool = true,
+        floorConfidence: Double = 1.0,
+        relocated: Bool = false,
+        suggestedLevelId: String? = nil,
+        zoneAmbiguous: Bool = false
+    ) {
+        self.xyz = xyz
+        self.levelId = levelId
+        self.floorShortName = floorShortName
+        self.seq = seq
+        self.accuracyM = accuracyM
+        self.headingDeg = headingDeg
+        self.tier = tier
+        self.floorLocked = floorLocked
+        self.floorConfidence = floorConfidence
+        self.relocated = relocated
+        self.suggestedLevelId = suggestedLevelId
+        self.zoneAmbiguous = zoneAmbiguous
     }
 
     init(from decoder: Decoder) throws {
@@ -536,9 +567,16 @@ struct Estimate: Decodable, Equatable {
         accuracyM = try c.value(.accuracyM, or: 0)
         headingDeg = try c.decodeIfPresent(Double.self, forKey: .headingDeg)
         tier = try c.value(.tier, or: "")
+        floorLocked = try c.value(.floorLocked, or: true)
+        floorConfidence = try c.value(.floorConfidence, or: 1.0)
+        relocated = try c.value(.relocated, or: false)
         suggestedLevelId = try c.decodeIfPresent(String.self, forKey: .suggestedLevelId)
         zoneAmbiguous = try c.value(.zoneAmbiguous, or: false)
     }
+}
+
+struct MapViewState: Decodable, Equatable {
+    var azimuthRad: Double?
 }
 
 struct QuickPick: Decodable, Equatable, Identifiable {

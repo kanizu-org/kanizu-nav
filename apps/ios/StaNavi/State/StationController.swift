@@ -1,6 +1,30 @@
 import Foundation
 import Observation
 
+/// Three explicit positioning honesty states:
+/// - `.none`: no position fix; hide walking times, sort by name, ask for start point.
+/// - `.ambiguous`: approximate / low confidence / unconfirmed floor or `zone_ambiguous`.
+/// - `.locked`: confident, floor-locked position.
+enum PositionStatus: Equatable {
+    case none
+    case ambiguous
+    case locked
+
+    static let approximateAccuracyM = 8.0
+    static let lowFloorConfidence = 0.65
+
+    static func of(_ here: Estimate?) -> PositionStatus {
+        guard let here else { return .none }
+        if here.zoneAmbiguous
+            || !here.floorLocked
+            || here.accuracyM > approximateAccuracyM
+            || here.floorConfidence < lowFloorConfidence {
+            return .ambiguous
+        }
+        return .locked
+    }
+}
+
 enum RouteProfile: String, CaseIterable, Hashable {
     case fastest = "fastest"
     case shortest = "shortest"
@@ -21,6 +45,8 @@ struct PickedPoint: Equatable, Hashable {
     var y: Double
     var levelId: String
     var floorShortName: String? = nil
+    var label: String? = nil
+    var savedSpotId: String? = nil
 }
 
 /// One end of a route: the traveller's current location, a station POI, or a map-picked point.
@@ -36,6 +62,9 @@ enum RouteEndpoint: Equatable, Hashable {
         case .place(let poi):
             return poi.name.get(lang)
         case .picked(let point):
+            if let custom = point.label, !custom.isBlank {
+                return custom
+            }
             let resolved: String?
             if let short = point.floorShortName, !short.isBlank {
                 resolved = short
@@ -91,6 +120,7 @@ enum MarkerKind: String, Equatable {
     case designatedPoint = "designated_point"
     case transitionNext = "transition_next"
     case transitionBack = "transition_back"
+    case savedSpot = "saved_spot"
 }
 
 /// A marker the shell draws over the map: the core projects it each frame (`KNZ_LABEL_MARKER`
@@ -102,7 +132,9 @@ struct MapMarker: Equatable {
     var levelId: String
     var eastM: Double
     var northM: Double
-    var floorName: String?
+    var floorName: String? = nil
+    var spotId: String? = nil
+    var label: String? = nil
 }
 
 enum SearchPurpose: Equatable {
@@ -121,9 +153,11 @@ struct RoutePreview: Equatable {
     var floors: [RouteFloor] = []
     /// The leg the 2D plan is paged to; nil for the whole route.
     var leg: Int?
+    /// True when the preview needs an explicit starting point because no position fix exists.
+    var needsOrigin = false
 
-    var sameEndpoints: Bool { origin.isSamePlace(as: destination) }
-    var selected: RoutePlan? { sameEndpoints ? nil : options[profile] }
+    var sameEndpoints: Bool { !needsOrigin && origin.isSamePlace(as: destination) }
+    var selected: RoutePlan? { (sameEndpoints || needsOrigin) ? nil : options[profile] }
 }
 
 struct Navigation: Equatable {
@@ -137,6 +171,8 @@ struct Navigation: Equatable {
     var optionsOpen = false
     /// Heading-up camera on the traveller; false while the whole route is shown or the user moved the map.
     var following = true
+    /// The followed camera turns with the walking direction; the Compass keeps following but holds north up.
+    var headingUp = true
 
     var arrived: Bool { nav?.phase.isArrived == true || walk.arrived }
 }
@@ -171,6 +207,8 @@ enum Phase: Equatable {
     case browse
     case search(query: String, results: [Poi], purpose: SearchPurpose)
     case results(ResultSetState)
+    /// Device-local saved places for the active station (PR-F11).
+    case mySpots
     case detail(Poi)
     /// A spot tapped on an empty stretch of floor (指定した場所): a pin, with directions to or from it.
     case designated(PickedPoint)
@@ -245,8 +283,21 @@ struct UiState: Equatable {
     var fixSheetOpen = false
     /// Effort-ordered quick picks (`position.quick_picks`) shown in the Fix Sheet.
     var quickPicks: [QuickPick] = []
+    /// Bumps every time Rust emits `estimate.relocated == true` so the map puck fades in cleanly.
+    var relocatedSeq = 0
+    /// Latest camera azimuth in radians (0 = north-up in 2D, -0.42 in 3D).
+    var cameraAzimuthRad = 0.0
+    /// Action-choice dialog opened when Locate is tapped with no position fix.
+    var noPositionDialogOpen = false
+    /// Action-choice dialog for Inside / Outside fare-gate disambiguation.
+    var zoneDialogOpen = false
+    /// Confirmation dialog before deliberately dropping the position fix ("Clear location").
+    var clearPositionConfirmOpen = false
+    /// Resolved device-local saved places for the active station (PR-F11).
+    var mySpots: [ResolvedMySpot] = []
 
-    var canUseCurrentLocation: Bool { here != nil || homePoiId != nil }
+    var canUseCurrentLocation: Bool { here != nil }
+    var positionStatus: PositionStatus { PositionStatus.of(here) }
 }
 
 /// The app's state machine over one session and one map. Everything it does
@@ -282,6 +333,7 @@ final class StationController: SensorCollectorDelegate {
     private let sessionQueue: SessionQueue?
     private let sensorCollector: (any SensorCollecting)?
     private let tripRecorder: (any TripRecording)?
+    private let mySpotsStore: MySpotStore
     private let cueDispatcher = CueDispatcher()
     @ObservationIgnored private var clock: Int64 = 0
     @ObservationIgnored private var toastId = 0
@@ -296,6 +348,8 @@ final class StationController: SensorCollectorDelegate {
     @ObservationIgnored private var sentResultSet: [String] = []
     /// One-level back stack: the result set a `.detail` sheet was opened from.
     @ObservationIgnored private var returnToResults: ResultSetState?
+    /// One-level back stack: true when `.detail` or `.designated` was opened from `.mySpots`.
+    @ObservationIgnored private var returnToMySpots = false
     /// High-frequency Demo Walk state kept outside `@Observable state` so 60 Hz display-link ticks
     /// drive `position.scrub` + `map.fly_to` smoothly without invalidating SwiftUI 120x/sec.
     /// `state` is published atomically at ~5 Hz or immediately on step/banner/floor/phase changes.
@@ -307,9 +361,28 @@ final class StationController: SensorCollectorDelegate {
     @ObservationIgnored private var navTickAccumS: Double = 0
 
     /// The ids of the shell's markers.
+    /// Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`.
+    static let restAzimuth3D = -0.42
+    /// Minimum bearing offset (rad) before the Compass reset button appears.
+    static let compassThresholdRad = 0.05
+
+    static func wrapAngleRad(_ angle: Double) -> Double {
+        var a = angle
+        while a > .pi { a -= 2.0 * .pi }
+        while a < -.pi { a += 2.0 * .pi }
+        return a
+    }
+
+    static func isCompassVisible(azimuthRad: Double, is3D: Bool) -> Bool {
+        guard azimuthRad.isFinite else { return false }
+        let rest = is3D ? restAzimuth3D : 0.0
+        return abs(wrapAngleRad(azimuthRad - rest)) > compassThresholdRad
+    }
+
     static let markerDesignated = 1
     static let markerNext = 2
     static let markerBack = 3
+    static let markerSavedSpotBase = 100
 
     private static let keyVoicePref = "knz.voicePref"
     private static let keyHapticsEnabled = "knz.hapticsEnabled"
@@ -328,7 +401,8 @@ final class StationController: SensorCollectorDelegate {
         isHeadphonesConnected: @escaping () -> Bool = { false },
         sessionQueue: SessionQueue? = nil,
         sensorCollector: (any SensorCollecting)? = nil,
-        tripRecorder: (any TripRecording)? = nil
+        tripRecorder: (any TripRecording)? = nil,
+        mySpotsStore: MySpotStore = MySpotStore(persistence: InMemoryMySpotPersistence())
     ) {
         self.session = session
         self.requestRender = requestRender
@@ -341,6 +415,7 @@ final class StationController: SensorCollectorDelegate {
         self.sessionQueue = sessionQueue
         self.sensorCollector = sensorCollector
         self.tripRecorder = tripRecorder
+        self.mySpotsStore = mySpotsStore
 
         if let raw = defaults.string(forKey: Self.keyVoicePref),
            let saved = VoicePreference(rawValue: raw) {
@@ -395,6 +470,7 @@ final class StationController: SensorCollectorDelegate {
         next.prepareHaptics = state.prepareHaptics
         next.liveSensorsEnabled = state.liveSensorsEnabled
         next.tripRecordingEnabled = state.tripRecordingEnabled
+        next.mySpots = mySpotsStore.resolveAll(station: info, pois: visible)
         state = next
         // A new map opens on a single floor at the default spread: carry the user's choice over.
         if next.cutawayMode != .singleFloor { mapCall("map.set_cutaway_mode", ["mode": next.cutawayMode.rawValue]) }
@@ -403,7 +479,9 @@ final class StationController: SensorCollectorDelegate {
         sentMarkers = []
         sentResultSet = []
         returnToResults = nil
+        returnToMySpots = false
         if let home { pin(at: ["poi_id": home.poiId]) }
+        syncMarkers()
     }
 
     func setLang(_ lang: Lang) {
@@ -545,6 +623,7 @@ final class StationController: SensorCollectorDelegate {
         }
         if case .detail = state.phase { clearSelection() }
         returnToResults = nil
+        returnToMySpots = false
         let s = state
         let sorted = s.pois.sorted { $0.name.get(s.lang) < $1.name.get(s.lang) }
         state.phase = .search(query: "", results: sorted, purpose: .browse)
@@ -560,6 +639,7 @@ final class StationController: SensorCollectorDelegate {
         }
         if case .detail = state.phase { clearSelection() }
         returnToResults = nil
+        returnToMySpots = false
         let filter = ResultFilter()
         let found = queryResults(categoryId: chip.id, query: nil, filter: filter, activeLevelId: nil)
         state.phase = .results(
@@ -581,6 +661,7 @@ final class StationController: SensorCollectorDelegate {
     func submitSearch() {
         guard case .search(let query, _, .browse) = state.phase, !query.isBlank else { return }
         returnToResults = nil
+        returnToMySpots = false
         let filter = ResultFilter()
         let found = queryResults(categoryId: nil, query: query, filter: filter, activeLevelId: nil)
         state.phase = .results(
@@ -639,7 +720,20 @@ final class StationController: SensorCollectorDelegate {
         if state.hasZones && filter.paid != .all { payload["paid"] = filter.paid.rawValue }
         if filter.accessibleOnly { payload["accessible_only"] = true }
         let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
-        return (found?.hits.filter { !$0.hidden } ?? [], found?.recovery)
+        let rawHits = found?.hits.filter { !$0.hidden } ?? []
+        let hits: [Poi]
+        if state.canUseCurrentLocation {
+            hits = rawHits
+        } else {
+            let lang = state.lang
+            hits = rawHits.map { poi -> Poi in
+                var stripped = poi
+                stripped.walkS = nil
+                stripped.walkM = nil
+                return stripped
+            }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+        }
+        return (hits, found?.recovery)
     }
 
     /// Opens search to replace the origin or destination of the active route preview without dropping it.
@@ -661,7 +755,18 @@ final class StationController: SensorCollectorDelegate {
             var payload: [String: Any] = ["text": query, "lang": s.lang.bcp47, "limit": 40]
             if let rank = walkingRank(s) { payload["rank_by_walking"] = rank }
             let found = try? KnzJSON.decode(SearchResult.self, session.call("search.query", KnzJSON.encode(payload)))
-            results = found?.hits.filter { !$0.hidden } ?? []
+            let rawHits = found?.hits.filter { !$0.hidden } ?? []
+            if s.canUseCurrentLocation {
+                results = rawHits
+            } else {
+                let lang = s.lang
+                results = rawHits.map { poi -> Poi in
+                    var stripped = poi
+                    stripped.walkS = nil
+                    stripped.walkM = nil
+                    return stripped
+                }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+            }
         }
         state.phase = .search(query: query, results: results, purpose: purpose)
     }
@@ -672,8 +777,18 @@ final class StationController: SensorCollectorDelegate {
             applyEndpoint(returnTo, slot: slot, endpoint: .place(poi))
             return
         }
-        if case .results(let current) = state.phase {
+        switch state.phase {
+        case .results(let current):
             returnToResults = current
+            returnToMySpots = false
+        case .mySpots:
+            returnToResults = nil
+            returnToMySpots = true
+        case .detail, .designated:
+            break
+        default:
+            returnToResults = nil
+            returnToMySpots = false
         }
         mapCall("map.focus_poi", ["poi_id": poiId, "select": true])
         state.phase = .detail(poi)
@@ -756,7 +871,17 @@ final class StationController: SensorCollectorDelegate {
         } else {
             resolvedFloor = nil
         }
-        return PickedPoint(x: hit.enu[0], y: hit.enu[1], levelId: levelId, floorShortName: resolvedFloor)
+        let existing = s.station.flatMap { station in
+            mySpotsStore.findByPoint(stationId: station.stationId, levelId: levelId, eastM: hit.enu[0], northM: hit.enu[1])
+        }
+        return PickedPoint(
+            x: hit.enu[0],
+            y: hit.enu[1],
+            levelId: levelId,
+            floorShortName: resolvedFloor,
+            label: existing?.name,
+            savedSpotId: existing?.id
+        )
     }
 
     /// A tap on the map, in points. A place's label or room opens the place; an empty stretch of
@@ -789,29 +914,61 @@ final class StationController: SensorCollectorDelegate {
         let poi = hit?.poiId.flatMap { id in s.pois.first { $0.poiId == id } }
         let spot = poi == nil ? hit.flatMap { pickedPoint($0, s) } : nil
         if let poi {
-            if case .results(let current) = s.phase {
+            switch s.phase {
+            case .results(let current):
                 returnToResults = current
+                returnToMySpots = false
+            case .mySpots:
+                returnToResults = nil
+                returnToMySpots = true
+            case .detail, .designated:
+                break
+            default:
+                returnToResults = nil
+                returnToMySpots = false
             }
             state.phase = .detail(poi)
         } else if let spot {
             // A bare spot is no room: the unit the pick highlighted under it is not what was chosen.
             returnToResults = nil
+            switch s.phase {
+            case .mySpots:
+                returnToMySpots = true
+            case .detail, .designated:
+                break
+            default:
+                returnToMySpots = false
+            }
             clearSelection()
             state.phase = .designated(spot)
         } else {
             switch s.phase {
-            case .results:
+            case .results, .mySpots:
                 break
             case .detail:
                 if let saved = returnToResults {
                     clearSelection()
                     returnToResults = nil
+                    returnToMySpots = false
                     state.phase = .results(saved)
+                } else if returnToMySpots {
+                    clearSelection()
+                    returnToMySpots = false
+                    state.phase = .mySpots
                 } else {
+                    state.phase = .browse
+                }
+            case .designated:
+                if returnToMySpots {
+                    returnToMySpots = false
+                    state.phase = .mySpots
+                } else {
+                    returnToResults = nil
                     state.phase = .browse
                 }
             default:
                 returnToResults = nil
+                returnToMySpots = false
                 state.phase = .browse
             }
         }
@@ -853,20 +1010,34 @@ final class StationController: SensorCollectorDelegate {
             state.phase = .preview(returnTo)
         case .results:
             returnToResults = nil
+            returnToMySpots = false
+            state.phase = .browse
+        case .mySpots:
+            returnToResults = nil
+            returnToMySpots = false
             state.phase = .browse
         case .detail:
             // The place is closed: its label and its room are no longer picked out.
             clearSelection()
             if let saved = returnToResults {
                 returnToResults = nil
+                returnToMySpots = false
                 state.phase = .results(saved)
+            } else if returnToMySpots {
+                returnToMySpots = false
+                state.phase = .mySpots
             } else {
                 state.phase = .browse
             }
         case .designated:
             // The pin goes with its sheet (syncMarkers below).
             returnToResults = nil
-            state.phase = .browse
+            if returnToMySpots {
+                returnToMySpots = false
+                state.phase = .mySpots
+            } else {
+                state.phase = .browse
+            }
         case .preview(let preview):
             clearRoute()
             showStationPlan()
@@ -930,12 +1101,27 @@ final class StationController: SensorCollectorDelegate {
 
     private func replanPreview(_ preview: RoutePreview) {
         returnToResults = nil
+        returnToMySpots = false
+        let needsOrigin = preview.origin == .currentLocation && !state.canUseCurrentLocation
+        if needsOrigin {
+            clearRoute()
+            var empty = preview
+            empty.options = [:]
+            empty.floors = []
+            empty.leg = nil
+            empty.needsOrigin = true
+            state.phase = .preview(empty)
+            syncMarkers()
+            syncResultSet()
+            return
+        }
         if preview.sameEndpoints {
             clearRoute()
             var empty = preview
             empty.options = [:]
             empty.floors = []
             empty.leg = nil
+            empty.needsOrigin = false
             state.phase = .preview(empty)
             syncMarkers()
             syncResultSet()
@@ -950,6 +1136,7 @@ final class StationController: SensorCollectorDelegate {
         }
         var updated = preview
         updated.options = options
+        updated.needsOrigin = false
         state.phase = .preview(updated)
         showProfile(preview.profile)
         syncResultSet()
@@ -1004,8 +1191,235 @@ final class StationController: SensorCollectorDelegate {
         syncMarkers()
     }
 
-    /// A tap on a marker the shell drew: a floor-change bubble pages the route to the storey it names.
+    // MARK: My Spots (PR-F11)
+
+    func openMySpots() {
+        switch state.phase {
+        case .navigating:
+            endNav()
+        case .preview, .pickOnMap, .search(_, _, .pickEndpoint):
+            clearRoute()
+            showStationPlan()
+        case .detail:
+            clearSelection()
+        default:
+            break
+        }
+        returnToResults = nil
+        returnToMySpots = false
+        refreshMySpots()
+        state.phase = .mySpots
+        syncMarkers()
+        syncResultSet()
+    }
+
+    @discardableResult
+    func toggleSavePoi(_ poi: Poi) -> SaveSpotResult {
+        let s = state
+        guard let station = s.station, !station.stationId.isBlank else {
+            return .limitReached(limit: maxSpotsPerStation)
+        }
+        let level = station.levels.first { $0.levelId == poi.levelId }
+        let east = (poi.xyz.count > 0 && poi.xyz[0].isFinite) ? poi.xyz[0] : 0.0
+        let north = (poi.xyz.count > 1 && poi.xyz[1].isFinite) ? poi.xyz[1] : 0.0
+        let up = (poi.xyz.count > 2 && poi.xyz[2].isFinite) ? poi.xyz[2] : (level?.zM ?? 0.0)
+        let res = mySpotsStore.togglePoi(
+            stationId: station.stationId,
+            poiId: poi.poiId,
+            levelId: poi.levelId,
+            eastM: east,
+            northM: north,
+            upM: up,
+            name: poi.name.get(s.lang)
+        )
+        refreshMySpots()
+        switch res {
+        case .saved, .updated: toast(MySpotStrings.savedToast)
+        case .removed: toast(MySpotStrings.removedToast)
+        case .limitReached: toast(MySpotStrings.limitReached)
+        }
+        return res
+    }
+
+    @discardableResult
+    func toggleSavePoint(_ point: PickedPoint) -> SaveSpotResult {
+        let s = state
+        guard let station = s.station, !station.stationId.isBlank else {
+            return .limitReached(limit: maxSpotsPerStation)
+        }
+        let defaultName: String
+        if let custom = point.label, !custom.isBlank {
+            defaultName = custom
+        } else if let short = point.floorShortName, !short.isBlank {
+            defaultName = "\(Str.selectedPoint.get(s.lang)) · \(short)"
+        } else {
+            defaultName = Str.selectedPoint.get(s.lang)
+        }
+        let upM = station.levels.first(where: { $0.levelId == point.levelId })?.zM
+            ?? station.floors.first(where: { $0.canonicalLevelId == point.levelId || $0.levelIds.contains(point.levelId) })?.zM
+            ?? 0.0
+        let res = mySpotsStore.togglePoint(
+            stationId: station.stationId,
+            levelId: point.levelId,
+            eastM: point.x,
+            northM: point.y,
+            upM: upM,
+            name: defaultName,
+            savedSpotId: point.savedSpotId
+        )
+        if case .designated(var currentPoint) = state.phase {
+            switch res {
+            case .saved(let spot), .updated(let spot):
+                currentPoint.savedSpotId = spot.id
+                currentPoint.label = spot.name
+                state.phase = .designated(currentPoint)
+            case .removed:
+                currentPoint.savedSpotId = nil
+                currentPoint.label = nil
+                state.phase = .designated(currentPoint)
+            case .limitReached:
+                break
+            }
+        }
+        refreshMySpots()
+        switch res {
+        case .saved, .updated: toast(MySpotStrings.savedToast)
+        case .removed: toast(MySpotStrings.removedToast)
+        case .limitReached: toast(MySpotStrings.limitReached)
+        }
+        return res
+    }
+
+    @discardableResult
+    func renameMySpot(id: String, newName: String) -> MySpot? {
+        guard let updated = mySpotsStore.rename(id: id, newName: newName) else { return nil }
+        if case .designated(var currentPoint) = state.phase, currentPoint.savedSpotId == id {
+            currentPoint.label = updated.name
+            state.phase = .designated(currentPoint)
+        }
+        refreshMySpots()
+        toast(MySpotStrings.renamedToast)
+        return updated
+    }
+
+    @discardableResult
+    func removeMySpot(id: String) -> MySpot? {
+        guard let removed = mySpotsStore.remove(id: id) else { return nil }
+        if case .designated(var currentPoint) = state.phase, currentPoint.savedSpotId == id {
+            currentPoint.savedSpotId = nil
+            currentPoint.label = nil
+            state.phase = .designated(currentPoint)
+        }
+        refreshMySpots()
+        toast(MySpotStrings.removedToast)
+        return removed
+    }
+
+    func openSavedSpot(id: String) {
+        let s = state
+        guard let resolved = s.mySpots.first(where: { $0.spot.id == id }) else { return }
+        if s.teleportArmed {
+            var at: [String: Any]
+            if let poi = resolved.poi {
+                at = ["poi_id": poi.poiId]
+            } else {
+                at = ["x": resolved.eastM, "y": resolved.northM]
+                if !resolved.resolvedLevelId.isBlank {
+                    at["level_id"] = resolved.resolvedLevelId
+                }
+            }
+            if pin(at: at) {
+                state.teleportArmed = false
+                toast(Str.teleportedToast)
+            }
+            return
+        }
+        if case .navigating = s.phase {
+            return
+        }
+        if case .pickOnMap(let slot, let returnTo) = s.phase {
+            applyEndpoint(returnTo, slot: slot, endpoint: resolved.toRouteEndpoint())
+            return
+        }
+        if case .search(_, _, .pickEndpoint(let slot, let returnTo)) = s.phase {
+            applyEndpoint(returnTo, slot: slot, endpoint: resolved.toRouteEndpoint())
+            return
+        }
+        if case .preview = s.phase {
+            clearRoute()
+            showStationPlan()
+        }
+        if let poi = resolved.poi {
+            selectPoi(poi.poiId)
+            return
+        }
+        returnToResults = nil
+        switch s.phase {
+        case .mySpots:
+            returnToMySpots = true
+        case .detail, .designated:
+            break
+        default:
+            returnToMySpots = false
+        }
+        clearSelection()
+        focusLevel(resolved.resolvedLevelId)
+        state.phase = .designated(resolved.toPickedPoint())
+        syncMarkers()
+        syncResultSet()
+        mapCall("map.fly_to", ["east": resolved.eastM, "north": resolved.northM])
+    }
+
+    func routeToSavedSpot(id: String, profile: RouteProfile = .fastest) {
+        guard let resolved = state.mySpots.first(where: { $0.spot.id == id }) else { return }
+        replanPreview(
+            RoutePreview(
+                origin: .currentLocation,
+                destination: resolved.toRouteEndpoint(),
+                profile: profile,
+                preferIndoor: state.preferIndoor
+            )
+        )
+    }
+
+    func startFromSavedSpot(id: String) {
+        guard let resolved = state.mySpots.first(where: { $0.spot.id == id }) else { return }
+        replanPreview(
+            RoutePreview(
+                origin: resolved.toRouteEndpoint(),
+                destination: .currentLocation,
+                profile: .fastest,
+                preferIndoor: state.preferIndoor
+            )
+        )
+        editEndpoint(.destination)
+    }
+
+    func selectSavedSpotForEndpoint(id: String) {
+        guard case .search(_, _, .pickEndpoint(let slot, let returnTo)) = state.phase,
+              let resolved = state.mySpots.first(where: { $0.spot.id == id }) else { return }
+        applyEndpoint(returnTo, slot: slot, endpoint: resolved.toRouteEndpoint())
+    }
+
+    private func focusLevel(_ levelId: String) {
+        if !levelId.isBlank {
+            mapCall("map.set_floor", ["level_id": levelId])
+        }
+    }
+
+    private func refreshMySpots() {
+        state.mySpots = mySpotsStore.resolveAll(station: state.station, pois: state.pois)
+        syncMarkers()
+    }
+
+    /// A tap on a marker the shell drew: a floor-change bubble pages the route, or a saved star opens that spot.
     func onMarkerTap(_ id: Int) {
+        if id >= StationController.markerSavedSpotBase {
+            if let spotId = state.markers.first(where: { $0.id == id })?.spotId {
+                openSavedSpot(id: spotId)
+            }
+            return
+        }
         guard let leg = state.phase.preview?.leg else { return }
         switch id {
         case StationController.markerNext: showRouteLeg(leg + 1)
@@ -1014,26 +1428,43 @@ final class StationController: SensorCollectorDelegate {
         }
     }
 
-    /// The markers the phase calls for: the selected point's pin, or the landings of the route leg in view.
+    /// The markers the phase calls for, plus star markers for all saved spots on the active station.
     private func wantedMarkers() -> [MapMarker] {
+        var phaseMarkers: [MapMarker] = []
         switch state.phase {
         case .designated(let point):
-            return [MapMarker(id: StationController.markerDesignated, kind: .designatedPoint, levelId: point.levelId, eastM: point.x, northM: point.y)]
+            phaseMarkers = [MapMarker(id: StationController.markerDesignated, kind: .designatedPoint, levelId: point.levelId, eastM: point.x, northM: point.y)]
         case .preview(let preview):
-            guard !threeD, let leg = preview.leg, preview.floors.indices.contains(leg) else { return [] }
-            let floor = preview.floors[leg]
-            let name = { (i: Int) in preview.floors.indices.contains(i) ? preview.floors[i].shortName : nil }
-            var markers: [MapMarker] = []
-            if let a = floor.nextAnchor {
-                markers.append(MapMarker(id: StationController.markerNext, kind: .transitionNext, levelId: floor.levelId, eastM: a.eastM, northM: a.northM, floorName: name(leg + 1)))
+            if !threeD, let leg = preview.leg, preview.floors.indices.contains(leg) {
+                let floor = preview.floors[leg]
+                let name = { (i: Int) in preview.floors.indices.contains(i) ? preview.floors[i].shortName : nil }
+                if let a = floor.nextAnchor {
+                    phaseMarkers.append(MapMarker(id: StationController.markerNext, kind: .transitionNext, levelId: floor.levelId, eastM: a.eastM, northM: a.northM, floorName: name(leg + 1)))
+                }
+                if let a = floor.prevAnchor {
+                    phaseMarkers.append(MapMarker(id: StationController.markerBack, kind: .transitionBack, levelId: floor.levelId, eastM: a.eastM, northM: a.northM, floorName: name(leg - 1)))
+                }
             }
-            if let a = floor.prevAnchor {
-                markers.append(MapMarker(id: StationController.markerBack, kind: .transitionBack, levelId: floor.levelId, eastM: a.eastM, northM: a.northM, floorName: name(leg - 1)))
-            }
-            return markers
         default:
-            return []
+            break
         }
+        var savedMarkers: [MapMarker] = []
+        for (idx, resolved) in state.mySpots.enumerated() {
+            if resolved.resolvedLevelId.isBlank || !resolved.eastM.isFinite || !resolved.northM.isFinite { continue }
+            savedMarkers.append(
+                MapMarker(
+                    id: StationController.markerSavedSpotBase + idx,
+                    kind: .savedSpot,
+                    levelId: resolved.resolvedLevelId,
+                    eastM: resolved.eastM,
+                    northM: resolved.northM,
+                    floorName: resolved.floorShortName,
+                    spotId: resolved.spot.id,
+                    label: resolved.spot.name
+                )
+            )
+        }
+        return phaseMarkers + savedMarkers
     }
 
     /// Hands the map the markers the phase calls for, when they changed.
@@ -1332,10 +1763,9 @@ final class StationController: SensorCollectorDelegate {
         followedLevel = levelId
     }
 
-    /// 1-tap `"Arrived on {floor}"` confirmation during vertical transitions or `suggested_level_id`:
-    /// locks the floor via `position.confirm_floor`, records the confirmation, and advances nav state.
+    /// 1-tap `"Arrived on {floor}"` confirmation during vertical transitions or browse-mode `suggested_level_id`:
+    /// locks the floor via `position.confirm_floor`, records the confirmation, and advances nav state if navigating.
     func confirmArrivedFloor(_ levelId: String) {
-        guard state.phase.navigation != nil else { return }
         let ts = timestamp()
         if state.tripRecordingEnabled {
             tripRecorder?.recordConfirmFloor(levelId: levelId, timestamp: ts)
@@ -1344,24 +1774,137 @@ final class StationController: SensorCollectorDelegate {
            let posResult = try? KnzJSON.decode(PositionResult.self, raw) {
             applyPositionResult(posResult, forcePublish: true)
         }
-        if let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) {
-            applyNavReplanResponse(res)
+        if state.phase.navigation != nil {
+            if let res = navCall("nav.confirm_floor", ["level_id": levelId, "now_ms": timestamp()]) {
+                applyNavReplanResponse(res)
+            }
+            mapCall("map.set_floor", ["level_id": levelId])
+            followedLevel = levelId
+            follow()
+        } else {
+            mapCall("map.set_floor", ["level_id": levelId])
+            toast(Str.positionUpdatedToast)
         }
-        mapCall("map.set_floor", ["level_id": levelId])
-        followedLevel = levelId
-        follow()
     }
 
-    // MARK: Fix Sheet (Tier 0 Quick Picks & Fare Zone Confirmation)
+    // MARK: Fix Sheet, Dialogs, Locate & Compass
 
     func openFixSheet() {
         let picks = (try? KnzJSON.decode(QuickPicksResult.self, session.call("position.quick_picks", "")))?.picks ?? []
         state.quickPicks = picks
+        state.noPositionDialogOpen = false
         state.fixSheetOpen = true
     }
 
     func closeFixSheet() {
         state.fixSheetOpen = false
+    }
+
+    func dismissNoPositionDialog() {
+        state.noPositionDialogOpen = false
+    }
+
+    func openZoneDialog() {
+        state.zoneDialogOpen = true
+    }
+
+    func dismissZoneDialog() {
+        state.zoneDialogOpen = false
+    }
+
+    /// "Clear location" in the Fix Location sheet: asks before the fix is dropped.
+    func requestClearPosition() {
+        state.fixSheetOpen = false
+        state.clearPositionConfirmOpen = true
+    }
+
+    func dismissClearPositionConfirm() {
+        state.clearPositionConfirmOpen = false
+    }
+
+    func confirmClearPosition() {
+        state.clearPositionConfirmOpen = false
+        clearPosition()
+    }
+
+    /// Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly.
+    func clearPosition() {
+        _ = try? mirrored("position.reset", [:])
+        liveHere = nil
+        followedLevel = nil
+        var s = state
+        s.here = nil
+        s.zoneDialogOpen = false
+        let lang = s.lang
+        switch s.phase {
+        case .results(var res):
+            res.results = res.results.map { poi -> Poi in
+                var stripped = poi
+                stripped.walkS = nil
+                stripped.walkM = nil
+                return stripped
+            }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+            s.phase = .results(res)
+        case .search(let q, let items, let purpose):
+            let stripped = items.map { poi -> Poi in
+                var copy = poi
+                copy.walkS = nil
+                copy.walkM = nil
+                return copy
+            }.sorted { $0.name.get(lang) < $1.name.get(lang) }
+            s.phase = .search(query: q, results: stripped, purpose: purpose)
+        default:
+            break
+        }
+        state = s
+        if let preview = state.phase.preview, preview.origin == .currentLocation {
+            replanPreview(preview)
+        }
+    }
+
+    /// Locate button (`Str.locate`):
+    /// - During navigation: resumes following the traveller.
+    /// - With a position fix: switches to the traveller's floor and flies the camera there.
+    /// - Without a position fix: opens the No-position action-choice dialog ("Pick where I am").
+    func locate() {
+        if state.phase.navigation != nil {
+            setFollowing(true)
+            return
+        }
+        guard let here = liveHere ?? state.here else {
+            state.noPositionDialogOpen = true
+            return
+        }
+        if let level = here.levelId {
+            mapCall("map.set_floor", ["level_id": level])
+        }
+        if here.xyz.count >= 2 {
+            mapCall("map.fly_to", ["east": here.xyz[0], "north": here.xyz[1], "span_m": 60.0])
+        }
+    }
+
+    /// Compass button (`Str.northUp`): calls `map.reset_north` and shows subtle feedback.
+    ///
+    /// `is3D` is the mode the map shows now: a two-finger tilt can enter 3D without the 2D/3D button.
+    /// While navigating the camera keeps following the traveller, but north up: `follow()` stops sending
+    /// a bearing until Locate or Recenter asks for heading-up again.
+    func resetNorth(is3D: Bool? = nil) {
+        if let is3D { threeD = is3D }
+        mapCall("map.reset_north", [:])
+        var s = state
+        s.cameraAzimuthRad = threeD ? Self.restAzimuth3D : 0.0
+        if case .navigating(var navigation) = s.phase {
+            navigation.headingUp = false
+            s.phase = .navigating(navigation)
+        }
+        state = s
+        toast(Str.northUpShort)
+    }
+
+    /// Tracks incremental azimuth deltas from two-finger twist gestures.
+    func onGestureAzimuthDelta(_ dAzimuthRad: Double) {
+        guard dAzimuthRad.isFinite && dAzimuthRad != 0 else { return }
+        state.cameraAzimuthRad = Self.wrapAngleRad(state.cameraAzimuthRad + dAzimuthRad)
     }
 
     func applyQuickPick(_ pick: QuickPick) {
@@ -1379,10 +1922,14 @@ final class StationController: SensorCollectorDelegate {
         }
         pauseLiveWalkForManualFix(rebasedProgressM: result.routeProgress?.progressM)
         state.fixSheetOpen = false
+        state.noPositionDialogOpen = false
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        if let preview = state.phase.preview, preview.needsOrigin {
+            replanPreview(preview)
+        }
         syncSensorsForNavigation()
-        toast(Str.teleportedToast)
+        toast(Str.positionUpdatedToast)
     }
 
     func confirmZone(paid: Bool) {
@@ -1390,8 +1937,10 @@ final class StationController: SensorCollectorDelegate {
         guard let raw = try? mirrored("position.confirm_zone", ["paid": paid, "timestamp_ms": ts]),
               let result = try? KnzJSON.decode(PositionResult.self, raw) else { return }
         state.fixSheetOpen = false
+        state.zoneDialogOpen = false
         followedLevel = nil
         applyPositionResult(result, forcePublish: true)
+        toast(Str.zoneConfirmedToast)
     }
 
     func startMapTeleportFromFixSheet() {
@@ -1532,6 +2081,7 @@ final class StationController: SensorCollectorDelegate {
             hudPublishAccumS = 0
             navTickAccumS = 0
             returnToResults = nil
+            returnToMySpots = false
             previewMoved = false
             clearRoute()
             var nextState = state
@@ -1614,6 +2164,7 @@ final class StationController: SensorCollectorDelegate {
     func setFollowing(_ following: Bool) {
         guard var navigation = state.phase.navigation else { return }
         navigation.following = following
+        if following { navigation.headingUp = true }
         state.phase = .navigating(navigation)
         if following {
             followedLevel = nil
@@ -1646,6 +2197,7 @@ final class StationController: SensorCollectorDelegate {
         hudPublishAccumS = 0
         navTickAccumS = 0
         returnToResults = nil
+        returnToMySpots = false
         clearRoute()
         var s = state
         if let finalHere { s.here = finalHere }
@@ -1698,15 +2250,20 @@ final class StationController: SensorCollectorDelegate {
         let stepChanged = nextProgress?.stepIndex != prevProgress?.stepIndex
         let navChanged = nextNav.map { navChangedSignificantly(prevNav, $0) } ?? false
         let arrivedNow = nextNav?.phase.isArrived == true && prevNav?.phase.isArrived != true
+        let relocatedNow = result.estimate?.relocated == true
+        let honestyChanged = nextHere?.zoneAmbiguous != prevHere?.zoneAmbiguous
+            || nextHere?.suggestedLevelId != prevHere?.suggestedLevelId
+            || nextHere?.floorLocked != prevHere?.floorLocked
 
         if arrivedNow {
             liveWalk?.playing = false
         }
 
-        if forcePublish || floorChanged || stepChanged || navChanged || arrivedNow {
+        if forcePublish || floorChanged || stepChanged || navChanged || arrivedNow || relocatedNow || honestyChanged {
             hudPublishAccumS = 0
             var s = state
             if let nextHere { s.here = nextHere }
+            if relocatedNow { s.relocatedSeq += 1 }
             if var navigation = s.phase.navigation {
                 if let w = liveWalk { navigation.walk = w }
                 if let nextProgress { navigation.progress = nextProgress }
@@ -1782,7 +2339,7 @@ final class StationController: SensorCollectorDelegate {
             followedLevel = level
         }
         var payload: [String: Any] = ["east": at[0], "north": at[1], "span_m": StationController.followSpanM, "follow": true]
-        if let heading { payload["azimuth_rad"] = -heading * .pi / 180 }
+        if navigation.headingUp, let heading { payload["azimuth_rad"] = -heading * .pi / 180 }
         mapCall("map.fly_to", payload)
     }
 
@@ -1922,7 +2479,13 @@ final class StationController: SensorCollectorDelegate {
                 applyPositionResult(result, forcePublish: true)
                 syncSensorsForNavigation()
             } else {
-                state.here = estimate
+                var s = state
+                s.here = estimate
+                if estimate.relocated { s.relocatedSeq += 1 }
+                state = s
+                if let preview = state.phase.preview, preview.needsOrigin {
+                    replanPreview(preview)
+                }
             }
         }
         return result.estimate != nil
@@ -1958,6 +2521,12 @@ final class StationController: SensorCollectorDelegate {
         guard let map else { return nil }
         let result = try? map.call(method, KnzJSON.encode(payload))
         requestRender()
+        if let raw = result,
+           raw.contains("\"azimuth_rad\""),
+           let az = (try? KnzJSON.decode(MapViewState.self, raw))?.azimuthRad,
+           az.isFinite {
+            state.cameraAzimuthRad = Self.wrapAngleRad(az)
+        }
         return result
     }
 }
