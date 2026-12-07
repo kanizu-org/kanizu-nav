@@ -1115,7 +1115,7 @@ impl Renderer {
         });
         let cut_cue = frame.route.as_ref().filter(|r| r.upward_cut_along_m >= 0.0).map_or([-1.0, 0.0], |r| {
             let width_m = screen_clamped_width_m(r.mesh.width_m, frame.camera.metres_per_point());
-            let len = width_m * ARROWHEAD_WIDTHS;
+            let len = (width_m * ARROWHEAD_WIDTHS).min(r.upward_cut_along_m);
             [(r.upward_cut_along_m - len).max(0.0), len]
         });
         let clip_y = if frame.clip_y.is_finite() { frame.clip_y } else { 1.0e6 };

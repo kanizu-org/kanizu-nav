@@ -1421,13 +1421,27 @@ fn tilt_gesture_below_eight_degrees_snaps_to_exact_2d_ortho_and_keeps_bearing() 
     assert_eq!(snap.camera.proj.0[11], 0.0, "exact orthographic matrix");
     assert!((snap.camera.rig.azimuth - bearing).abs() < 1e-3, "bearing preserved across 8° snap");
 
-    // Idle-release fallback in tick(dt) also snaps < 8° automatically when shell does not call end_tilt_gesture.
-    scene.gesture(640.0, 400.0, 0.0, 0.0, 1.0, 0.0, 4.0_f32.to_radians());
+    // Holding tilt at 5° over > 200 ms of ticks must NOT prematurely snap to 2D
+    // and must NOT freeze concurrent camera channels (e.g. floor elevation y_m).
+    scene.gesture(640.0, 400.0, 0.0, 0.0, 1.0, 0.0, 5.0_f32.to_radians());
     assert_eq!(scene.mode(), ViewMode::Oblique3d);
-    for _ in 0..30 {
+    let y_before = scene.camera().rig().y_m;
+    scene.set_active_floor(F2);
+    for _ in 0..15 {
         scene.tick(1.0 / 60.0);
     }
-    assert_eq!(scene.mode(), ViewMode::Plan2d, "idle tick auto-snaps < 8° to 2D ortho");
+    assert_eq!(scene.mode(), ViewMode::Oblique3d, "holding tilt at 5° for 250 ms must not auto-snap");
+    assert!(scene.camera().rig().y_m > y_before + 0.5, "concurrent y_m move must keep advancing");
+
+    // Under reduced_motion, explicit end_tilt_gesture() snaps to exact 0.0 2D ortho immediately.
+    scene.set_reduced_motion(true);
+    assert!(scene.end_tilt_gesture(), "pitch < 8° snaps immediately under reduced_motion");
+    assert_eq!(scene.mode(), ViewMode::Plan2d);
+    let reduced_snap = scene.snapshot();
+    assert_eq!(reduced_snap.camera.rig.tilt, 0.0);
+    assert_eq!(reduced_snap.camera.rig.lens, 0.0);
+    assert_eq!(reduced_snap.camera.proj.0[11], 0.0, "exact orthographic matrix under reduced_motion");
+    scene.set_reduced_motion(false);
 
     // Pitch >= 8° stays in 3D on release.
     scene.gesture(640.0, 400.0, 0.0, 0.0, 1.0, 0.0, 12.0_f32.to_radians());

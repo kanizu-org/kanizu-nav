@@ -27,7 +27,7 @@ use crate::math::{vec3, Aabb, Frustum, Mat4, Vec3};
 use crate::mesh::{IndexGroup, Layer, MeshChunk};
 use crate::plan::PlanFrame;
 use crate::props::CatalogId;
-use crate::route::{build_ribbon, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
+use crate::route::{build_ribbon_where, RibbonMesh, RibbonParams, RoutePath, UPWARD_CLIP_HEIGHT_M};
 use crate::theme::{LightRig, Theme};
 
 /// Which storeys the 3D view shows around the active one.
@@ -407,6 +407,7 @@ struct RibbonKey {
     explode: u32,
     active_y: u32,
     max_visible_y: u32,
+    visible_hash: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1073,8 +1074,16 @@ impl Scene {
         let route = self.route.as_ref()?;
         let single_floor = self.single_floor_3d();
         let upward_clip = if self.camera.mode() == ViewMode::Oblique3d && self.cutaway != CutawayMode::StackGhost { UPWARD_CLIP_HEIGHT_M } else { 0.0 };
+        let max_visible_y = self.max_visible_y();
         let params =
-            RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), self.max_visible_y()).single_floor(single_floor).upward_clip(upward_clip);
+            RibbonParams::new(self.camera.mode(), self.explode.cur, self.active_y(), max_visible_y).single_floor(single_floor).upward_clip(upward_clip);
+        let mut visible_hash = 0xcbf2_9ce4_8422_2325u64;
+        for (i, fade) in self.fades.iter().enumerate() {
+            if fade.goal > 0.5 {
+                visible_hash ^= (i as u64).wrapping_add(1);
+                visible_hash = visible_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
         let key = RibbonKey {
             mode: params.mode,
             cutaway_mode: self.cutaway,
@@ -1082,11 +1091,17 @@ impl Scene {
             explode: params.explode.to_bits(),
             active_y: params.active_y.to_bits(),
             max_visible_y: params.max_visible_y.to_bits(),
+            visible_hash,
         };
         match &self.ribbon {
             Some((cached, mesh)) if *cached == key => Some(mesh.clone()),
             _ => {
-                let mesh = Arc::new(build_ribbon(route, &params));
+                let assets = &*self.assets;
+                let fades = &self.fades;
+                let mesh = Arc::new(build_ribbon_where(route, &params, |y| match assets.floor_at(y) {
+                    Some(f) => fades.get(f).is_some_and(|fade| fade.goal > 0.5),
+                    None => y <= max_visible_y + crate::mesh::LEVEL_EPS,
+                }));
                 self.ribbon = Some((key, mesh.clone()));
                 self.ribbon_generation += 1;
                 Some(mesh)
@@ -1650,14 +1665,27 @@ impl Scene {
     }
 }
 
-/// True when `route` walks on `floor` (checked via legs, or hop elevations when legs are empty).
+/// True when `route` walks on `floor` or uses a non-steep connector
+/// (stairs/escalator/ramp) landing on `floor`. Steep express-elevator
+/// pass-through storeys with no walked leg stay hidden.
 fn route_touches_floor_in(assets: &SceneAssets, route: Option<&RoutePath>, floor: usize) -> bool {
     let Some(route) = route else { return false };
-    if !route.legs.is_empty() {
-        return route.legs.iter().any(|leg| assets.floor_of_level(leg.level) == Some(floor));
+    if route.legs.iter().any(|leg| assets.floor_of_level(leg.level) == Some(floor)) {
+        return true;
     }
     let Some(y) = assets.floors.get(floor).map(|f| f.y) else { return false };
-    route.points.iter().any(|p| (p.hop_floor_y[0] - y).abs() <= crate::mesh::LEVEL_EPS || (p.hop_floor_y[1] - y).abs() <= crate::mesh::LEVEL_EPS)
+    let near_floor = |fy: f32| (fy - y).abs() <= crate::mesh::LEVEL_EPS;
+    if route.legs.is_empty() {
+        if let (Some(first), Some(last)) = (route.points.first(), route.points.last()) {
+            if near_floor(first.hop_floor_y[0]) || near_floor(last.hop_floor_y[1]) {
+                return true;
+            }
+        }
+    }
+    route.points.windows(2).any(|pair| {
+        let (prev, p) = (&pair[0], &pair[1]);
+        !crate::route::is_steep(Vec3::from_enu(prev.enu), Vec3::from_enu(p.enu)) && (near_floor(p.hop_floor_y[0]) || near_floor(p.hop_floor_y[1]))
+    })
 }
 
 #[cfg(test)]
@@ -1828,5 +1856,104 @@ mod tests {
         scene.settle();
         let anchors = scene.labels(&LabelOptions::default());
         assert!(anchors[1].visible && !anchors[0].visible, "{anchors:?}");
+    }
+
+    #[test]
+    fn route_stack_keeps_intermediate_stair_landing_storey_and_hides_express_elevator_passthrough() {
+        use crate::mesh::{Band, IndexGroup, Layer, MeshChunk};
+        use crate::route::{RouteLeg, RoutePoint};
+
+        let bounds = Aabb { min: vec3(-40.0, 0.0, -30.0), max: vec3(40.0, 14.0, 30.0) };
+        let make_floor = |idx: u16, y: f32| FloorAsset {
+            group: 0,
+            level: idx,
+            levels: vec![idx],
+            short_name: format!("{}F", idx + 1),
+            ordinal: i32::from(idx),
+            y,
+            meshes: 0..0,
+            context: Vec::new(),
+            features: FeatureTable::default(),
+            bounds: Aabb { min: vec3(-40.0, y, -30.0), max: vec3(40.0, y + 3.0, 30.0) },
+            slab_bounds: Aabb { min: vec3(-40.0, y, -30.0), max: vec3(40.0, y + 3.0, 30.0) },
+            slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
+        };
+        // Two stair circulation flights: 1F->2F and 2F->3F.
+        let mut circ_chunk = MeshChunk::default();
+        circ_chunk.model = Mat4::IDENTITY;
+        circ_chunk.bounds = bounds;
+        circ_chunk.groups = vec![
+            IndexGroup { layer: Layer::Opaque, start: 0, count: 6, band: Some(Band { lo_y: 0.0, hi_y: 5.0 }) },
+            IndexGroup { layer: Layer::Opaque, start: 6, count: 6, band: Some(Band { lo_y: 5.0, hi_y: 10.0 }) },
+        ];
+        let assets = Arc::new(SceneAssets {
+            floors: vec![make_floor(0, 0.0), make_floor(1, 5.0), make_floor(2, 10.0)],
+            meshes: vec![circ_chunk],
+            circulation: 0..1,
+            bounds,
+            ..SceneAssets::default()
+        });
+        let mut scene = Scene::new(assets, 1280, 800);
+        scene.set_mode(ViewMode::Oblique3d);
+        scene.set_cutaway_mode(CutawayMode::RouteStack);
+        scene.set_active_floor(0);
+
+        // Multi-flight stair route: 1F -> stair1 -> 2F (walked == false, so 2F omitted from legs) -> stair2 -> 3F.
+        let build_path = |pts: &[([f32; 3], [f32; 2])]| -> RoutePath {
+            let mut dist = 0.0f32;
+            let mut points = Vec::new();
+            for (i, (enu, hop)) in pts.iter().enumerate() {
+                if i > 0 {
+                    let p = pts[i - 1].0;
+                    dist += ((enu[0] - p[0]).powi(2) + (enu[1] - p[1]).powi(2) + (enu[2] - p[2]).powi(2)).sqrt();
+                }
+                points.push(RoutePoint { enu: *enu, dist_m: dist, hop_floor_y: *hop });
+            }
+            RoutePath {
+                points,
+                length_m: dist,
+                // Walked legs only on 1F and 3F (2F landing has walked == false).
+                legs: vec![RouteLeg { level: 0, points: 0..2, entry: None, exit: None }, RouteLeg { level: 2, points: 4..6, entry: None, exit: None }],
+            }
+        };
+
+        let multi_stair = build_path(&[
+            ([0.0, 0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 0.0, 0.0], [0.0, 0.0]),
+            ([18.0, 0.0, 5.0], [0.0, 5.0]),
+            ([26.0, 0.0, 10.0], [5.0, 10.0]),
+            ([36.0, 0.0, 10.0], [10.0, 10.0]),
+            ([40.0, 0.0, 10.0], [10.0, 10.0]),
+        ]);
+        scene.set_route(Some(multi_stair));
+        scene.set_explode(1.6);
+        scene.settle();
+        assert!(scene.is_floor_shown(0), "1F origin must be shown");
+        assert!(scene.is_floor_shown(1), "2F intermediate stair-landing storey must be shown in RouteStack");
+        assert!(scene.is_floor_shown(2), "3F destination must be shown");
+        let frame = scene.snapshot();
+        // Both stair flights (1F->2F and 2F->3F) are emitted cleanly as opaque circulation (not clipped/floating).
+        assert!(frame.opaque_clipped.is_empty(), "neither stair flight should clip when 2F is shown");
+        let circ_indices: u32 = frame.opaque.iter().filter(|d| d.mesh == 0).map(|d| d.index_count).sum();
+        assert_eq!(circ_indices, 12, "both stair flights (1F->2F and 2F->3F) must be drawn anchored");
+        let route = frame.route.as_ref().expect("route frame");
+        assert_eq!(route.mesh.runs, 1, "continuous multi-flight stair ribbon across 1F -> 2F -> 3F");
+        assert!(route.upward_cut_along_m < 0.0, "no cutaway slice when all stair storeys are shown");
+
+        // Express elevator with steep pass-through node at 2F (walked == false): 2F stays hidden!
+        let express_elevator = build_path(&[
+            ([0.0, 0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 0.0, 0.0], [0.0, 0.0]),
+            ([10.0, 0.0, 5.0], [0.0, 5.0]),
+            ([10.0, 0.0, 10.0], [5.0, 10.0]),
+            ([20.0, 0.0, 10.0], [10.0, 10.0]),
+            ([24.0, 0.0, 10.0], [10.0, 10.0]),
+        ]);
+        scene.set_route(Some(express_elevator));
+        scene.settle();
+        assert!(scene.is_floor_shown(0), "1F shown");
+        assert!(!scene.is_floor_shown(1), "express-elevator pass-through 2F must remain hidden");
+        assert!(scene.is_floor_shown(2), "3F shown");
     }
 }

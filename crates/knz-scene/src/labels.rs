@@ -280,20 +280,79 @@ impl SlabHull {
             return Some((preferred.x, preferred.y, preferred.depth));
         }
 
+        // Transform the 8 hull vertices into homogeneous clip space and run a
+        // stack-only 4D Sutherland-Hodgman clip against the near/far planes
+        // before perspective divide so zoomed-in views over large station slabs
+        // never drop edges whose endpoints lie behind the camera.
+        let mut clip_a = [[0.0f32; 4]; 12];
+        let mut clip_b = [[0.0f32; 4]; 12];
+        let mut clip_len = 0usize;
+        for &[x, z] in &self.points {
+            let c = camera.view_proj.project(Vec3 { x, y: y_world, z });
+            if c.iter().all(|v| v.is_finite()) {
+                clip_a[clip_len] = c;
+                clip_len += 1;
+            }
+        }
+        if clip_len == 0 {
+            return None;
+        }
+        let clip_4d = |src: &[[f32; 4]], src_len: usize, dst: &mut [[f32; 4]; 12], eval: &dyn Fn(&[f32; 4]) -> f32| -> usize {
+            if src_len == 0 {
+                return 0;
+            }
+            let mut out = 0usize;
+            let mut prev = src[src_len - 1];
+            let mut prev_d = eval(&prev);
+            for &cur in &src[..src_len] {
+                let cur_d = eval(&cur);
+                if (cur_d >= 0.0) != (prev_d >= 0.0) {
+                    let denom = prev_d - cur_d;
+                    let t = if denom.abs() > 1e-12 { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
+                    if out < dst.len() {
+                        dst[out] = [
+                            prev[0] + (cur[0] - prev[0]) * t,
+                            prev[1] + (cur[1] - prev[1]) * t,
+                            prev[2] + (cur[2] - prev[2]) * t,
+                            prev[3] + (cur[3] - prev[3]) * t,
+                        ];
+                        out += 1;
+                    }
+                }
+                if cur_d >= 0.0 && out < dst.len() {
+                    dst[out] = cur;
+                    out += 1;
+                }
+                prev = cur;
+                prev_d = cur_d;
+            }
+            out
+        };
+        clip_len = clip_4d(&clip_a, clip_len, &mut clip_b, &|v| v[2]);
+        clip_len = clip_4d(&clip_b, clip_len, &mut clip_a, &|v| v[3] - 1e-4);
+        clip_len = clip_4d(&clip_a, clip_len, &mut clip_b, &|v| v[3] - v[2]);
+        if clip_len == 0 {
+            return None;
+        }
+
         let mut buf_a = [[0.0f32; 3]; 16];
         let mut buf_b = [[0.0f32; 3]; 16];
         let mut len = 0usize;
-        for &[x, z] in &self.points {
-            let p = camera.project(Vec3 { x, y: y_world, z });
-            if p.in_depth_range
-                && p.x.is_finite()
-                && p.y.is_finite()
-                && p.depth.is_finite()
-                && (len == 0 || (buf_a[len - 1][0] - p.x).hypot(buf_a[len - 1][1] - p.y) > 0.25)
-            {
-                buf_a[len] = [p.x, p.y, p.depth];
+        for c in &clip_b[..clip_len] {
+            if c[3] <= 1e-6 {
+                continue;
+            }
+            let inv = 1.0 / c[3];
+            let x = (c[0] * inv * 0.5 + 0.5) * camera.viewport[0];
+            let y = (0.5 - c[1] * inv * 0.5) * camera.viewport[1];
+            let depth = (c[2] * inv).clamp(0.0, 1.0);
+            if x.is_finite() && y.is_finite() && depth.is_finite() && (len == 0 || (buf_a[len - 1][0] - x).hypot(buf_a[len - 1][1] - y) > 0.25) {
+                buf_a[len] = [x, y, depth];
                 len += 1;
             }
+        }
+        if len > 1 && (buf_a[len - 1][0] - buf_a[0][0]).hypot(buf_a[len - 1][1] - buf_a[0][1]) <= 0.25 {
+            len -= 1;
         }
         if len == 0 {
             return None;
@@ -350,7 +409,7 @@ impl SlabHull {
         // Project `target` onto the boundary of the clipped convex slab polygon `buf_a[0..len]`.
         let target = if preferred.in_depth_range && preferred.x.is_finite() && preferred.y.is_finite() { [preferred.x, preferred.y] } else { [rx0, ry1] };
         let mut best = buf_a[0];
-        let mut best_d2 = f32::INFINITY;
+        let mut best_dist = f32::INFINITY;
         for i in 0..len {
             let a = buf_a[i];
             let b = buf_a[(i + 1) % len];
@@ -360,9 +419,9 @@ impl SlabHull {
             let t = if l2 > 1e-6 { (((target[0] - a[0]) * dx + (target[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
             let cx = a[0] + dx * t;
             let cy = a[1] + dy * t;
-            let d2 = (cx - target[0]).powi(2) + (cy - target[1]).powi(2);
-            if d2 < best_d2 {
-                best_d2 = d2;
+            let dist = (cx - target[0]).hypot(cy - target[1]);
+            if dist < best_dist {
+                best_dist = dist;
                 best = [cx, cy, a[2] + (b[2] - a[2]) * t];
             }
         }
@@ -2085,5 +2144,30 @@ mod tests {
             shown.push(!visible.is_empty());
         }
         assert_eq!(shown, [true, false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn slab_hull_near_plane_clips_large_slab_when_zoomed_in_close() {
+        // 400 m × 400 m station slab viewed closely (span = 16 m, tilt = 50°) near its northern edge (0, 160):
+        // most hull vertices lie behind the camera's near plane, so 4D clip-space clipping is required.
+        let bounds = Aabb { min: vec3(-200.0, 0.0, -200.0), max: vec3(200.0, 3.0, 200.0) };
+        let hull = SlabHull::from_aabb(&bounds);
+        let mut rig = Camera::new(1280, 800);
+        rig.set_scene_bounds(&bounds);
+        rig.set_mode(crate::camera::ViewMode::Oblique3d);
+        rig.fly_to(Some(0.0), Some(160.0), Some(0.0), Some(16.0), Some(0.0), Some(50.0_f32.to_radians()));
+        rig.snap();
+        let cam = rig.snapshot(1.0);
+        // Confirm the test exercises the near-plane bug: several hull vertices are indeed behind the near plane.
+        let behind_count = hull.points().iter().filter(|&&[x, z]| !cam.project(vec3(x, 0.0, z)).in_depth_range).count();
+        assert!(behind_count >= 4, "expected most hull vertices behind near plane, got {behind_count}");
+
+        let preferred = cam.project(vec3(-200.0, 0.0, 200.0));
+        let anchor = hull.screen_anchor(0.0, preferred, &cam).expect("400x400 slab anchor must remain visible when zoomed closely");
+        let [fx0, fy0, fx1, fy1] = cam.free_area();
+        assert!(
+            anchor.0 >= fx0 && anchor.0 <= fx1 && anchor.1 >= fy0 && anchor.1 <= fy1 && (0.0..=1.0).contains(&anchor.2),
+            "anchor {anchor:?} outside free_area {fx0}..{fx1}, {fy0}..{fy1}"
+        );
     }
 }
