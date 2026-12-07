@@ -1,8 +1,9 @@
-import { Check, Clock, CornerUpRight, ExternalLink, MapPin, Pencil, Share, Star, X } from 'lucide-react';
+import { Check, Clock, CornerUpRight, ExternalLink, Globe, MapPin, Pencil, Phone, Share, Star, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
-import { formatStoreTag, isStepFreeTag, matchStoreProfile, resolveHeroImageUrl, type StoreProfile } from '../../data/storePages.ts';
+import { BADGE_LABEL, PLACE_CONTENT_COPY, storeSections } from '../../data/placeContent.ts';
+import { formatStoreTag, isStepFreeTag, matchStoreProfile, type StoreProfile } from '../../data/storePages.ts';
 import { clock, formatWalk, lockerFree, lockerMark, openState, yen } from '../../domain/format.ts';
 import type { Lang, Poi } from '../../domain/types.ts';
 import { Picto } from '../../icons/index.tsx';
@@ -17,6 +18,7 @@ import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { Switch } from '../ui/Switch.tsx';
 import { AmenityRow, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
 import { PoiBadge } from './PoiRow.tsx';
+import { useStoreHeroSrc } from './useStoreHero.ts';
 
 function useSelected(): Poi | undefined {
   return useApp((s) => (s.selectedPoiId ? s.station.pois.find((p) => p.id === s.selectedPoiId) : undefined));
@@ -49,11 +51,11 @@ function StoreHero({
 }: {
   poi: Poi;
   store: StoreProfile;
-  badge: string;
+  badge: string | undefined;
   closeLabel: string;
   onClose(): void;
 }) {
-  const src = resolveHeroImageUrl(store.hero_image);
+  const src = useStoreHeroSrc(store);
   const imgRef = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
@@ -84,7 +86,7 @@ function StoreHero({
         </div>
       )}
       <div className="sn-store-hero__scrim" aria-hidden="true" />
-      <span className="sn-store-hero__badge">{badge}</span>
+      {badge && <span className="sn-store-hero__badge">{badge}</span>}
       <IconButton label={closeLabel} className="sn-icon-btn--sm sn-store-hero__close" onClick={onClose}>
         <X size={18} strokeWidth={2.4} aria-hidden />
       </IconButton>
@@ -98,10 +100,11 @@ function StoreHero({
  * (a name that is not just the English stand-in).
  */
 function storeDisplayName(store: StoreProfile, poi: Poi, lang: Lang): string {
-  if (lang === 'ja') return store.display_name_ja;
-  if (lang === 'en') return store.display_name_en;
+  if (lang === 'ja' && store.display_name_ja) return store.display_name_ja;
+  if (lang === 'en' && store.display_name_en) return store.display_name_en;
   const localized = poi.name[lang];
-  return localized && localized !== poi.name.en ? localized : store.display_name_en;
+  if (lang !== 'ja' && lang !== 'en' && localized && localized !== poi.name.en) return localized;
+  return store.display_name_en ?? pickL10n(poi.name, lang);
 }
 
 export function DetailHeader() {
@@ -307,7 +310,8 @@ export function DetailHeader() {
     setRenaming(false);
   };
 
-  if (store) {
+  // The photo-led header only when there is a photo; otherwise the plain one below.
+  if (store && storeSections(store).hero) {
     const badge = locale === 'ja' ? (store.category_badge_ja ?? store.category_badge) : store.category_badge;
     const building = locale === 'ja' ? (store.building_label_ja ?? store.building_label) : store.building_label;
     const floorLabel = store.floor_label || floorShort(station, poi.levelId);
@@ -687,24 +691,32 @@ export function DetailBody() {
   const open = openState(poi.hours);
 
   if (store) {
-    const desc = locale === 'ja' ? store.description_ja : store.description_en;
+    const sections = storeSections(store);
+    const desc = store.description ?? (locale === 'ja' ? store.description_ja : store.description_en);
     const building = locale === 'ja' ? (store.building_label_ja ?? store.building_label) : store.building_label;
     const floorName = t(station.floors.find((f) => f.levelId === poi.levelId)?.name ?? { ja: '', en: '' });
 
     return (
       <div className="grid gap-5 pt-1">
-        {desc && (
+        {(sections.summary || sections.description) && (
           <section className="px-4">
             <h2 className="sn-sec__title">{t('about')}</h2>
-            <p className="sn-store-desc m-0">{desc}</p>
+            {store.summary && <p className="sn-store-desc m-0 font-semibold">{store.summary}</p>}
+            {desc && <p className={`sn-store-desc m-0${store.summary ? ' mt-1.5' : ''}`}>{desc}</p>}
           </section>
         )}
 
-        {store.tags && store.tags.length > 0 && (
+        {sections.badges && (
           <section className="px-4">
             <h2 className="sn-sec__title">{t('features')}</h2>
-            <ul className="sn-store-tags">
-              {store.tags.map((tag) => {
+            <ul className="sn-store-tags" data-testid="content-badges">
+              {store.badges?.map((badge) => (
+                <li key={badge} className="sn-store-tag" data-tone={badge === 'wheelchair' ? 'stepfree' : undefined}>
+                  {badge === 'wheelchair' && <Picto name="toilet-accessible" size={13} />}
+                  <span>{BADGE_LABEL[badge][lang]}</span>
+                </li>
+              ))}
+              {store.tags?.map((tag) => {
                 const sf = isStepFreeTag(tag);
                 return (
                   <li key={tag} className="sn-store-tag" data-tone={sf ? 'stepfree' : undefined}>
@@ -756,6 +768,28 @@ export function DetailBody() {
                       ? t('firstToLast')
                       : `${clock(poi.hours!.open, lang)} – ${clock(poi.hours!.close, lang)}`}
                   {poi.hours?.note && <span className="sn-sub"> · {t(poi.hours.note)}</span>}
+                </dd>
+              </>
+            )}
+            {store.phone && (
+              <>
+                <dt>{PLACE_CONTENT_COPY.call[lang]}</dt>
+                <dd>
+                  <a className="sn-link" href={`tel:${store.phone.replace(/[^\d+]/g, '')}`}>
+                    <Phone size={12} strokeWidth={2.4} aria-hidden />
+                    {store.phone}
+                  </a>
+                </dd>
+              </>
+            )}
+            {store.url && (
+              <>
+                <dt>{PLACE_CONTENT_COPY.website[lang]}</dt>
+                <dd>
+                  <a className="sn-link" href={store.url} target="_blank" rel="noopener noreferrer">
+                    <Globe size={12} strokeWidth={2.4} aria-hidden />
+                    {new URL(store.url).host}
+                  </a>
                 </dd>
               </>
             )}

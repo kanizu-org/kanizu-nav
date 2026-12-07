@@ -1,4 +1,5 @@
 import { toast } from 'sonner';
+import { isSidecarFile, PLACE_CONTENT_COPY } from '../data/placeContent.ts';
 import { pickL10n } from '../i18n/lang.ts';
 import { STR } from '../i18n/strings.ts';
 import {
@@ -93,6 +94,38 @@ export async function openPackage(file: File): Promise<boolean> {
     return false;
   } finally {
     finishPackageLoad(ticket.gen);
+  }
+}
+
+/**
+ * Join a sideloaded place-content `.zip` (`stores.json` + `images/…`) to the open station.
+ * The Rust core reads it in this tab and matches records by exact `poi_id`; nothing leaves the device.
+ */
+export async function openPlaceContent(file: File): Promise<boolean> {
+  const lang = useApp.getState().lang;
+  try {
+    const summary = useApp.getState().loadPlaceContent(new Uint8Array(await file.arrayBuffer()));
+    toast(`${summary.matched}${PLACE_CONTENT_COPY.loaded[lang]}`);
+    return true;
+  } catch (err) {
+    console.error(err);
+    toast.error(`${PLACE_CONTENT_COPY.failed[lang]}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+/** A dropped file: a sidecar `.zip` joins the open station, anything else opens as a package. */
+export async function openDroppedFile(file: File): Promise<boolean> {
+  if (!isSidecarFile(file)) return openPackage(file);
+  try {
+    const summary = useApp.getState().loadPlaceContent(new Uint8Array(await file.arrayBuffer()));
+    toast(`${summary.matched}${PLACE_CONTENT_COPY.loaded[useApp.getState().lang]}`);
+    return true;
+  } catch (err) {
+    // No `stores.json`: a package that happens to be named `.zip`.
+    if (err instanceof Error && err.message.startsWith('missing_entry')) return openPackage(file);
+    toast.error(`${PLACE_CONTENT_COPY.failed[useApp.getState().lang]}: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
   }
 }
 

@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import { defaultLockerTelemetryProvider, hydrateStationLockers } from '../data/lockerTelemetry.ts';
+import { heroPhotos } from '../data/heroPhotoCache.ts';
+import { recordToStoreProfile, type ContentBadge, type ContentSummary } from '../data/placeContent.ts';
 import { fetchStoreSidecar, resolveHeroImageUrl, SYNTHETIC_STORE_PROFILES, type StoreProfile } from '../data/storePages.ts';
 import { parseLang, uiLocale } from '../i18n/lang.ts';
 import type { CategoryId, Lang, Locale, LockerSize, NodeCoord, PoiId, RouteProfile, Station } from '../domain/types.ts';
@@ -34,9 +36,11 @@ export interface Filters {
   open: boolean;
   vacant: boolean;
   accessible: boolean;
+  /** A sidecar service badge results must carry. */
+  badge: ContentBadge | null;
 }
 
-const NO_FILTERS: Filters = { thisFloor: false, zone: null, open: false, vacant: false, accessible: false };
+const NO_FILTERS: Filters = { thisFloor: false, zone: null, open: false, vacant: false, accessible: false, badge: null };
 
 const persisted = <T,>(key: string, fallback: T): T => {
   try {
@@ -102,6 +106,10 @@ export interface AppState {
   stylePreset: StylePreset;
   station: Station;
   storeProfiles: StoreProfile[];
+  /** A sideloaded place-content `.zip` is joined to the open station. */
+  placeContentLoaded: boolean;
+  /** Bumped whenever the station or its sidecar changes: hero photos re-resolve. */
+  contentVersion: number;
   sceneVersion: number;
   loadingPackage: boolean;
   /** Dev/preview local `.knznav` bundles discovered dynamically at runtime (empty in production). */
@@ -276,6 +284,9 @@ export interface AppState {
   setLoadingPackage(v: boolean): void;
   setDemoBundles(bundles: DemoBundleEntry[]): void;
   setStoreProfiles(profiles: StoreProfile[]): void;
+  /** Joins a sidecar `.zip` to the open station; returns the core's summary. Throws on a broken archive. */
+  loadPlaceContent(bytes: Uint8Array): ContentSummary;
+  clearPlaceContent(): void;
   usePackage(station: Station, bundleSlug?: string | null): void;
 }
 
@@ -347,6 +358,8 @@ export const useApp = create<AppState>((set, get) => ({
   stylePreset: initialStylePreset(),
   station: initialStation,
   storeProfiles: [],
+  placeContentLoaded: false,
+  contentVersion: 0,
   sceneVersion: 0,
   loadingPackage: false,
   demoBundles: [],
@@ -421,6 +434,11 @@ export const useApp = create<AppState>((set, get) => ({
     persist('locale', locale);
     if (typeof document !== 'undefined') document.documentElement.lang = lang;
     set({ lang, locale });
+    if (get().placeContentLoaded) {
+      // The core resolves sidecar text for one language at a time.
+      const summary = knzRuntime.contentSummary(lang);
+      if (summary) set({ storeProfiles: summary.records.map(recordToStoreProfile) });
+    }
     if (get().mode === 'nav' && knzRuntime.hasSession()) {
       const res = knzRuntime.navSetOptions({ locale: lang, nowMs: nextNavNowMs() });
       if (res?.nav) setRustNavState(res.nav);
@@ -1351,8 +1369,34 @@ export const useApp = create<AppState>((set, get) => ({
         hero_image: resolveHeroImageUrl(p.hero_image),
       })),
     }),
+  loadPlaceContent(bytes) {
+    knzRuntime.loadSidecar(bytes);
+    const summary = knzRuntime.contentSummary(get().lang);
+    if (!summary) throw new Error('content.summary failed');
+    heroPhotos.clear();
+    set((s) => ({
+      storeProfiles: summary.records.map(recordToStoreProfile),
+      placeContentLoaded: true,
+      contentVersion: s.contentVersion + 1,
+      filters: { ...s.filters, badge: null },
+    }));
+    return summary;
+  },
+  clearPlaceContent() {
+    knzRuntime.clearSidecar();
+    heroPhotos.clear();
+    const station = get().station;
+    set((s) => ({
+      storeProfiles: station.meta.source === 'synthetic' ? SYNTHETIC_STORE_PROFILES : [],
+      placeContentLoaded: false,
+      contentVersion: s.contentVersion + 1,
+      filters: { ...s.filters, badge: null },
+    }));
+  },
   usePackage(station, bundleSlug = null) {
     cancelPendingOffRoute();
+    // A new station opens a new core session, which starts without a sidecar.
+    heroPhotos.clear();
     const s = get();
     if (s.mode === 'nav') resetCueDispatcher();
     const hydratedStation = hydrateStationLockers(station);
@@ -1362,6 +1406,8 @@ export const useApp = create<AppState>((set, get) => ({
       ...exitRouteView(s),
       station: hydratedStation,
       storeProfiles: fallbackProfiles,
+      placeContentLoaded: false,
+      contentVersion: s.contentVersion + 1,
       sceneVersion: nextSceneVersion,
       activeBundleSlug: bundleSlug,
       activeLevel: hydratedStation.defaultLevelId,
@@ -1397,7 +1443,7 @@ export const useApp = create<AppState>((set, get) => ({
     });
     if (typeof window !== 'undefined') {
       void fetchStoreSidecar(hydratedStation.meta.id).then((profiles) => {
-        if (get().sceneVersion !== nextSceneVersion) return;
+        if (get().sceneVersion !== nextSceneVersion || get().placeContentLoaded) return;
         if (profiles.length > 0) get().setStoreProfiles(profiles);
       });
       void defaultLockerTelemetryProvider.fetchStationLockers(hydratedStation.meta.id).then((overrides) => {

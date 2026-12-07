@@ -1,4 +1,4 @@
-import { Check, ChevronRight, Download, FileUp, Package, Star, Undo2 } from 'lucide-react';
+import { Check, ChevronRight, Download, FileUp, ImagePlus, Package, Star, Undo2, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   APP_VERSION,
@@ -10,7 +10,8 @@ import {
   type LegalDocumentKind,
 } from '../../data/aboutContent.ts';
 import { AUTONYM, LANGS, countLabel, pickL10n, useT } from '../../i18n/index.ts';
-import { downloadCurrentPackage, listDemoBundles, openDemoBundle, openPackage, openSyntheticStation } from '../../knznav/open.ts';
+import { PLACE_CONTENT_COPY } from '../../data/placeContent.ts';
+import { downloadCurrentPackage, listDemoBundles, openDemoBundle, openPackage, openPlaceContent, openSyntheticStation } from '../../knznav/open.ts';
 import { useSavedSpots } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { Button } from '../ui/Button.tsx';
@@ -38,6 +39,8 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
   const activeBundleSlug = useApp((s) => s.activeBundleSlug);
   const { setMenuOpen, setLang, setStylePreset, openCategory, setDemoBundles, openTutorial } = useApp.getState();
   const fileRef = useRef<HTMLInputElement>(null);
+  const sidecarRef = useRef<HTMLInputElement>(null);
+  const placeContentLoaded = useApp((s) => s.placeContentLoaded);
   const [activeLegalDoc, setActiveLegalDoc] = useState<LegalDocumentKind | null>(null);
   const [licencesOpen, setLicencesOpen] = useState(false);
   const [q8Open, setQ8Open] = useState(false);
@@ -237,6 +240,29 @@ export function MenuDrawer({ isDev = isDevBuild() }: { isDev?: boolean } = {}) {
                       <FileUp size={18} strokeWidth={2.3} aria-hidden />
                       {loading ? t('loading') : t('loadPackage')}
                     </Button>
+                    <input
+                      ref={sidecarRef}
+                      type="file"
+                      accept=".zip,application/zip"
+                      className="sn-sr"
+                      tabIndex={-1}
+                      aria-hidden="true"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (f) void openPlaceContent(f);
+                      }}
+                    />
+                    <Button variant="soft" block disabled={loading} onClick={() => sidecarRef.current?.click()}>
+                      <ImagePlus size={18} strokeWidth={2.3} aria-hidden />
+                      {PLACE_CONTENT_COPY.load[lang]}
+                    </Button>
+                    {placeContentLoaded && (
+                      <Button variant="soft" block onClick={() => useApp.getState().clearPlaceContent()}>
+                        <X size={18} strokeWidth={2.3} aria-hidden />
+                        {PLACE_CONTENT_COPY.clear[lang]}
+                      </Button>
+                    )}
                     {synthetic ? (
                       <Button
                         variant="soft"

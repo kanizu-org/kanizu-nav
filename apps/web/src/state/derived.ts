@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { badgeIndex, type ContentBadge } from '../data/placeContent.ts';
 import { lockerFree, openState } from '../domain/format.ts';
 import type { GuidedRoute, RouteMetrics } from '../domain/guidance.ts';
 import { WALK_SPEED_MPS, type L10n, type Lang, type Poi, type RouteProfile, type Station } from '../domain/types.ts';
@@ -333,8 +334,15 @@ export const ROUTE_COLOR: Record<RouteTone, { main: number; done: number; css: s
 
 /* ───────────────────────── category / list results ──────────────────── */
 
-export function applyFilters(pois: Poi[], f: Filters, activeLevel: string, now = new Date()): Poi[] {
+export function applyFilters(
+  pois: Poi[],
+  f: Filters,
+  activeLevel: string,
+  now = new Date(),
+  badges: ReadonlyMap<string, readonly ContentBadge[]> = new Map(),
+): Poi[] {
   return pois.filter((p) => {
+    if (f.badge && !badges.get(p.id)?.includes(f.badge)) return false;
     if (f.thisFloor && p.levelId !== activeLevel) return false;
     if (f.zone && p.zone !== f.zone) return false;
     if (f.open && openState(p.hours, now)?.open === false) return false;
@@ -408,12 +416,14 @@ export function useCategoryResults(): Poi[] {
   const outOfServiceOf = useMemo(() => (p: Poi) => walkOf(p)?.outOfService ?? false, [walkOf]);
   const hasPosition = useHasPosition();
   const poiById = useMemo(() => new Map(station.pois.map((p) => [p.id, p])), [station]);
+  const storeProfiles = useApp((s) => s.storeProfiles);
+  const badges = useMemo(() => badgeIndex(storeProfiles), [storeProfiles]);
   return useMemo(() => {
     if (!category && !resultQuery) return [];
     const by = effectiveSort(sort, category, hasPosition);
     const effectiveFilters: Filters = station.hasZones ? filters : { ...filters, zone: null };
     if (category === 'saved') {
-      return sortPois(applyFilters(poisOfCategory(station, 'saved', saved), effectiveFilters, activeLevel), by, costOf, lang);
+      return sortPois(applyFilters(poisOfCategory(station, 'saved', saved), effectiveFilters, activeLevel, undefined, badges), by, costOf, lang);
     }
     if (knzRuntime.hasSession()) {
       const paid: 'paid' | 'free' | null =
@@ -436,13 +446,14 @@ export function useCategoryResults(): Poi[] {
         .filter((p) => {
           if (effectiveFilters.open && openState(p.hours)?.open === false) return false;
           if (effectiveFilters.vacant && (lockerFree(p.locker) ?? 1) <= 0) return false;
+          if (effectiveFilters.badge && !badges.get(p.id)?.includes(effectiveFilters.badge)) return false;
           return true;
         });
       return sortPois(clientFiltered, by, costOf, lang, rankOf, outOfServiceOf);
     }
     if (!category) return [];
-    return sortPois(applyFilters(poisOfCategory(station, category, saved), effectiveFilters, activeLevel), by, costOf, lang, rankOf, outOfServiceOf);
-  }, [station, sceneVersion, category, resultQuery, filters, sort, saved, lang, costOf, rankOf, outOfServiceOf, activeLevel, hasPosition, hereNodeId, poiById, profile]);
+    return sortPois(applyFilters(poisOfCategory(station, category, saved), effectiveFilters, activeLevel, undefined, badges), by, costOf, lang, rankOf, outOfServiceOf);
+  }, [station, sceneVersion, category, resultQuery, filters, sort, saved, lang, costOf, rankOf, outOfServiceOf, activeLevel, hasPosition, hereNodeId, poiById, profile, badges]);
 }
 
 export function floorOf(station: Station, levelId: string) {

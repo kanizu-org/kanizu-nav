@@ -1,9 +1,9 @@
 import { PackageOpen } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useT } from '../../i18n/index.ts';
-import { isPackageFile, openPackage } from '../../knznav/open.ts';
+import { isPackageFile, openDroppedFile } from '../../knznav/open.ts';
 
-/** Drop a `.knznav` anywhere on the app to load it. */
+/** Drop a `.knznav` anywhere on the app to load it, or a place-content `.zip` to join it to the open station. */
 export function DropOverlay() {
   const { t } = useT();
   const [active, setActive] = useState(false);
@@ -30,7 +30,7 @@ export function DropOverlay() {
       depth = 0;
       setActive(false);
       const file = Array.from(e.dataTransfer?.files ?? []).find(isPackageFile) ?? e.dataTransfer?.files[0];
-      if (file) void openPackage(file);
+      if (file) void openDroppedFile(file);
     };
     window.addEventListener('dragenter', enter);
     window.addEventListener('dragover', over);

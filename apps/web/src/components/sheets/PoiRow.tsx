@@ -1,6 +1,7 @@
 import { CornerUpRight } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
-import { matchStoreProfile, resolveHeroImageUrl } from '../../data/storePages.ts';
+import { BADGE_LABEL } from '../../data/placeContent.ts';
+import { matchStoreProfile } from '../../data/storePages.ts';
 import { formatMetres, formatWalk, lockerFree, openState, yen } from '../../domain/format.ts';
 import type { Poi } from '../../domain/types.ts';
 import { PoiTile } from '../../icons/index.tsx';
@@ -11,6 +12,7 @@ import { floorShort, useHasPosition, useWalkOf } from '../../state/derived.ts';
 import { useApp } from '../../state/store.ts';
 import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { AmenityStrip, LockerStrip } from './Facility.tsx';
+import { useStoreHeroSrc } from './useStoreHero.ts';
 
 /** A place as its canonical Sta.Navi pictogram, falling back to boxed picto for line badges or outages. */
 export function PoiBadge({ poi, size = 36, surface = 'list' }: { poi: Poi; size?: number; surface?: 'map' | 'list' }) {
@@ -89,7 +91,8 @@ export function PoiRow({
   const walk = useWalkOf()(poi);
   const official = pickL10n(poi.name, lang);
   const signage = secondaryJa(poi.name, lang);
-  const heroSrc = resolveHeroImageUrl(store?.hero_image);
+  const heroSrc = useStoreHeroSrc(store);
+  const contentLine = [store?.summary, ...(store?.badges ?? []).slice(0, 3).map((b) => BADGE_LABEL[b][lang])].filter(Boolean).join(' · ');
   const storeBadge = store ? (locale === 'ja' ? (store.category_badge_ja ?? store.category_badge) : store.category_badge) : null;
 
   const row = (
@@ -109,6 +112,7 @@ export function PoiRow({
           {inlineTime && hasPosition && Number.isFinite(cost) && <span className="sn-sign">{formatWalk(cost, lang)}</span>}
           {storeBadge ? <span className="sn-row__store-badge">{storeBadge}</span> : <PoiStatus poi={poi} />}
         </span>
+        {contentLine && <span className="sn-sub sn-clamp-1 block">{contentLine}</span>}
         {poi.restroom && <AmenityStrip amenities={poi.restroom} />}
         {poi.locker && <LockerStrip rows={poi.locker.rows} />}
       </span>
