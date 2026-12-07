@@ -163,6 +163,8 @@ struct Navigation: Equatable {
     var optionsOpen = false
     /// Heading-up camera on the traveller; false while the whole route is shown or the user moved the map.
     var following = true
+    /// The followed camera turns with the walking direction; the Compass keeps following but holds north up.
+    var headingUp = true
 
     var arrived: Bool { nav?.phase.isArrived == true || walk.arrived }
 }
@@ -279,6 +281,8 @@ struct UiState: Equatable {
     var noPositionDialogOpen = false
     /// Action-choice dialog for Inside / Outside fare-gate disambiguation.
     var zoneDialogOpen = false
+    /// Confirmation dialog before deliberately dropping the position fix ("Clear location").
+    var clearPositionConfirmOpen = false
 
     var canUseCurrentLocation: Bool { here != nil }
     var positionStatus: PositionStatus { PositionStatus.of(here) }
@@ -1473,6 +1477,21 @@ final class StationController: SensorCollectorDelegate {
         state.zoneDialogOpen = false
     }
 
+    /// "Clear location" in the Fix Location sheet: asks before the fix is dropped.
+    func requestClearPosition() {
+        state.fixSheetOpen = false
+        state.clearPositionConfirmOpen = true
+    }
+
+    func dismissClearPositionConfirm() {
+        state.clearPositionConfirmOpen = false
+    }
+
+    func confirmClearPosition() {
+        state.clearPositionConfirmOpen = false
+        clearPosition()
+    }
+
     /// Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly.
     func clearPosition() {
         _ = try? mirrored("position.reset", [:])
@@ -1530,9 +1549,20 @@ final class StationController: SensorCollectorDelegate {
     }
 
     /// Compass button (`Str.northUp`): calls `map.reset_north` and shows subtle feedback.
-    func resetNorth() {
+    ///
+    /// `is3D` is the mode the map shows now: a two-finger tilt can enter 3D without the 2D/3D button.
+    /// While navigating the camera keeps following the traveller, but north up: `follow()` stops sending
+    /// a bearing until Locate or Recenter asks for heading-up again.
+    func resetNorth(is3D: Bool? = nil) {
+        if let is3D { threeD = is3D }
         mapCall("map.reset_north", [:])
-        state.cameraAzimuthRad = threeD ? Self.restAzimuth3D : 0.0
+        var s = state
+        s.cameraAzimuthRad = threeD ? Self.restAzimuth3D : 0.0
+        if case .navigating(var navigation) = s.phase {
+            navigation.headingUp = false
+            s.phase = .navigating(navigation)
+        }
+        state = s
         toast(Str.northUpShort)
     }
 
@@ -1798,6 +1828,7 @@ final class StationController: SensorCollectorDelegate {
     func setFollowing(_ following: Bool) {
         guard var navigation = state.phase.navigation else { return }
         navigation.following = following
+        if following { navigation.headingUp = true }
         state.phase = .navigating(navigation)
         if following {
             followedLevel = nil
@@ -1971,7 +2002,7 @@ final class StationController: SensorCollectorDelegate {
             followedLevel = level
         }
         var payload: [String: Any] = ["east": at[0], "north": at[1], "span_m": StationController.followSpanM, "follow": true]
-        if let heading { payload["azimuth_rad"] = -heading * .pi / 180 }
+        if navigation.headingUp, let heading { payload["azimuth_rad"] = -heading * .pi / 180 }
         mapCall("map.fly_to", payload)
     }
 

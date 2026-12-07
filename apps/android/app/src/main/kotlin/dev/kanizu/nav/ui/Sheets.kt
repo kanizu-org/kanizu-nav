@@ -1266,6 +1266,8 @@ fun FixLocationSheet(
     onConfirmZone: (Boolean) -> Unit,
     onTapOnMap: () -> Unit,
     onClose: () -> Unit,
+    /** Offered only while there is a fix to clear; opens a confirmation first. */
+    onClearPosition: (() -> Unit)? = null,
 ) {
     val sheetState = androidx.compose.material3.rememberModalBottomSheetState()
     androidx.compose.material3.ModalBottomSheet(
@@ -1371,6 +1373,15 @@ fun FixLocationSheet(
                 Modifier.fillMaxWidth().testTag("fix.tapOnMap"),
                 onClick = onTapOnMap,
             )
+
+            if (onClearPosition != null) {
+                SnButton(
+                    Str.clearPosition.get(lang),
+                    ButtonKind.Soft,
+                    Modifier.fillMaxWidth().testTag("fix.clearPosition"),
+                    onClick = onClearPosition,
+                )
+            }
         }
     }
 }

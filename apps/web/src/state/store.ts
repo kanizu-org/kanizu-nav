@@ -185,6 +185,10 @@ export interface AppState {
   noPositionDialogOpen: boolean;
   /** Action-choice dialog for Inside / Outside fare-gate disambiguation. */
   zoneDialogOpen: boolean;
+  /** Confirmation dialog before deliberately dropping the position fix ("Clear location"). */
+  clearPositionConfirmOpen: boolean;
+  /** Informational alert (e.g. a package that failed to open); null when nothing to report. */
+  alertDialog: { title: string; body: string } | null;
   /** Floating bottom toast pill (auto-dismissing, aria-live="polite"). */
   toastMessage: { id: number; text: string } | null;
   voicePref: VoicePreference;
@@ -212,6 +216,12 @@ export interface AppState {
   closeNoPositionDialog(): void;
   openZoneDialog(): void;
   closeZoneDialog(): void;
+  openClearPositionConfirm(): void;
+  closeClearPositionConfirm(): void;
+  /** Confirmed "Clear location": drop the fix so nothing claims a walking time from here. */
+  clearPosition(): void;
+  showAlert(title: string, body: string): void;
+  dismissAlert(): void;
   showToast(text: string): void;
   clearToast(id: number): void;
   applyPositionEstimate(est: RustPositionEstimate | null): void;
@@ -412,6 +422,8 @@ export const useApp = create<AppState>((set, get) => ({
   relocatedSeq: 0,
   noPositionDialogOpen: false,
   zoneDialogOpen: false,
+  clearPositionConfirmOpen: false,
+  alertDialog: null,
   toastMessage: null,
   voicePref: persisted<VoicePreference>('voicePref', 'off'),
   termsAccepted: initialOnboarding.termsAccepted,
@@ -464,6 +476,14 @@ export const useApp = create<AppState>((set, get) => ({
   closeNoPositionDialog: () => set({ noPositionDialogOpen: false }),
   openZoneDialog: () => set({ zoneDialogOpen: true }),
   closeZoneDialog: () => set({ zoneDialogOpen: false }),
+  openClearPositionConfirm: () => set({ clearPositionConfirmOpen: true, fixModalOpen: false }),
+  closeClearPositionConfirm: () => set({ clearPositionConfirmOpen: false }),
+  clearPosition: () => {
+    get().setPositionAvailable(false);
+    set({ clearPositionConfirmOpen: false, fixModalOpen: false });
+  },
+  showAlert: (title, body) => set({ alertDialog: { title, body } }),
+  dismissAlert: () => set({ alertDialog: null }),
   showToast: (text) =>
     set((s) => ({
       toastMessage: { id: (s.toastMessage?.id ?? 0) + 1, text },

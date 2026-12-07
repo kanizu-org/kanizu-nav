@@ -1,6 +1,7 @@
 import { Dialog } from '@base-ui/react/dialog';
 import { X } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { pickL10n } from '../../i18n/lang.ts';
 import { useT } from '../../i18n/index.ts';
 import { useApp } from '../../state/store.ts';
 import type { QuickPickItem } from '../../wasm/types.ts';
@@ -189,7 +190,8 @@ export function FixLocationDialog() {
   const station = useApp((s) => s.station);
   const quickPicks = useApp((s) => s.quickPicks);
   const zoneAmbiguous = useApp((s) => s.zoneAmbiguous);
-  const { closeFixModal, applyFixQuickPick, confirmFixZone, startMapPick, showToast } = useApp.getState();
+  const positionAvailable = useApp((s) => s.positionAvailable);
+  const { closeFixModal, applyFixQuickPick, confirmFixZone, startMapPick, showToast, openClearPositionConfirm } = useApp.getState();
 
   const floorShortOf = (levelId: string): string => {
     const canon = station.levelAlias[levelId] ?? levelId;
@@ -197,8 +199,9 @@ export function FixLocationDialog() {
   };
 
   const quickPickLabel = (item: QuickPickItem): string => {
-    if (lang === 'ja') return item.label_ja || item.name?.ja || item.label_en || item.name?.en || item.kind;
-    return item.label_en || item.name?.en || item.label_ja || item.name?.ja || item.kind;
+    if (item.name) return pickL10n(item.name, lang);
+    if (lang === 'ja') return item.label_ja || item.label_en || item.kind;
+    return item.label_en || item.label_ja || item.kind;
   };
 
   return (
@@ -276,6 +279,12 @@ export function FixLocationDialog() {
               >
                 {t('pickOnMap')}
               </Button>
+
+              {positionAvailable && (
+                <Button variant="soft" block data-testid="clear-position" onClick={openClearPositionConfirm}>
+                  {t('clearPosition')}
+                </Button>
+              )}
             </div>
           </Dialog.Popup>
         </Dialog.Viewport>

@@ -224,6 +224,8 @@ sealed interface Phase {
         val optionsOpen: Boolean = false,
         /** Heading-up camera on the traveller; false while the whole route is shown or the user moved the map. */
         val following: Boolean = true,
+        /** The followed camera turns with the walking direction; the Compass keeps following but holds north up. */
+        val headingUp: Boolean = true,
     ) : Phase {
         val arrived: Boolean get() = nav?.phase?.isArrived == true || walk.arrived
     }
@@ -278,6 +280,8 @@ data class UiState(
     val noPositionDialogOpen: Boolean = false,
     /** Action-choice dialog for Inside / Outside fare-gate disambiguation. */
     val zoneDialogOpen: Boolean = false,
+    /** Confirmation dialog before deliberately dropping the position fix ("Clear location"). */
+    val clearPositionConfirmOpen: Boolean = false,
 ) {
     val canUseCurrentLocation: Boolean get() = here != null
     val positionStatus: PositionStatus get() = PositionStatus.of(here)
@@ -1437,6 +1441,20 @@ class StationController(
         _state.update { it.copy(zoneDialogOpen = false) }
     }
 
+    /** "Clear location" in the Fix Location sheet: asks before the fix is dropped. */
+    fun requestClearPosition() {
+        _state.update { it.copy(fixSheetOpen = false, clearPositionConfirmOpen = true) }
+    }
+
+    fun dismissClearPositionConfirm() {
+        _state.update { it.copy(clearPositionConfirmOpen = false) }
+    }
+
+    fun confirmClearPosition() {
+        _state.update { it.copy(clearPositionConfirmOpen = false) }
+        clearPosition()
+    }
+
     /** Clears the current position (`position.reset`) so no-position honesty UX takes over cleanly. */
     fun clearPosition() {
         runCatching { mirrored("position.reset", buildJsonObject {}) }
@@ -1494,11 +1512,21 @@ class StationController(
         }
     }
 
-    /** Compass button (`Str.northUp`): calls `map.reset_north` and shows subtle feedback. */
-    fun resetNorth() {
+    /**
+     * Compass button (`Str.northUp`): calls `map.reset_north` and shows subtle feedback.
+     *
+     * [is3D] is the mode the map shows now: a two-finger tilt can enter 3D without the 2D/3D button.
+     * While navigating the camera keeps following the traveller, but north up: [follow] stops sending a
+     * bearing until Locate or Recenter asks for heading-up again.
+     */
+    fun resetNorth(is3D: Boolean = threeD) {
+        threeD = is3D
         mapCall("map.reset_north", buildJsonObject {})
-        val target = if (threeD) REST_AZIMUTH_3D else 0.0
-        _state.update { it.copy(cameraAzimuthRad = target) }
+        val target = if (is3D) REST_AZIMUTH_3D else 0.0
+        _state.update { s ->
+            val nav = s.phase as? Phase.Navigating
+            s.copy(cameraAzimuthRad = target, phase = nav?.copy(headingUp = false) ?: s.phase)
+        }
         toast(Str.northUpShort)
     }
 
@@ -1786,7 +1814,7 @@ class StationController(
         val phase = state.value.phase as? Phase.Navigating ?: return
         _state.update { s ->
             val cur = s.phase as? Phase.Navigating ?: return@update s
-            s.copy(phase = cur.copy(following = following))
+            s.copy(phase = cur.copy(following = following, headingUp = following || cur.headingUp))
         }
         if (following) {
             followedLevel = null
@@ -1964,7 +1992,7 @@ class StationController(
             put("east", at[0])
             put("north", at[1])
             put("span_m", FOLLOW_SPAN_M)
-            heading?.let { put("azimuth_rad", -Math.toRadians(it)) }
+            if (phase.headingUp) heading?.let { put("azimuth_rad", -Math.toRadians(it)) }
             put("follow", true)
         })
     }

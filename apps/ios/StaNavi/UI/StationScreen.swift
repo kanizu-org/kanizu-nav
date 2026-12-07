@@ -23,7 +23,11 @@ struct StationScreen: View {
         let navigation = state.phase.navigation
         let pickOnMap = state.phase.mapPick
         let onboardingActive = store.onboarding.isActive
-        let shouldShowSheet = pickOnMap == nil && !onboardingActive && !store.loading
+        // A failed switch over a working station is reported once in an alert; with no station the banner stays.
+        let loadFailure = state.station == nil ? nil : store.error
+        // The sheet is already down while loading; it stays down while the failure is read, so the alert
+        // can sit in this ZStack instead of fighting a presented sheet.
+        let shouldShowSheet = pickOnMap == nil && !onboardingActive && !store.loading && loadFailure == nil
         let freeTop = min(max(chromeBottom, safeFrame.minY), safeFrame.maxY)
         let freeBottom = max(safeFrame.maxY, freeTop)
         let pickCenterX = safeFrame.midX
@@ -85,7 +89,7 @@ struct StationScreen: View {
                             PromptBar(text: Str.pickTeleportPrompt.get(lang), cancel: Str.cancel.get(lang), onCancel: { controller?.armTeleport(false) })
                         }
                     }
-                    if let error = store.error {
+                    if let error = store.error, state.station == nil {
                         ErrorBanner(text: "\(Str.loadFailed.get(lang)): \(error)")
                     } else if store.loading && state.station == nil {
                         ProgressView(Str.loading.get(lang))
@@ -125,7 +129,7 @@ struct StationScreen: View {
                             onExplode: { controller?.setExplode($0) },
                             onRecenter: { controller?.setFollowing(true) },
                             onLocate: { controller?.locate() },
-                            onResetNorth: { controller?.resetNorth() },
+                            onResetNorth: { controller?.resetNorth(is3D: store.mapHost.frames.is3D) },
                             // Labels stay out from under the controls, and framing keeps clear of them.
                             onObstacle: { name, frame in store.mapHost.setObstacle(name, frame) }
                         )
@@ -153,6 +157,16 @@ struct StationScreen: View {
 
             if store.loading {
                 LoadingOverlay(text: Str.loadingStation.get(lang))
+            }
+
+            if let loadFailure, !store.loading {
+                SnAlertDialog(
+                    title: Str.loadFailed.get(lang),
+                    bodyText: loadFailure,
+                    lang: lang,
+                    onDismiss: { store.dismissError() },
+                    identifier: "dialog.loadFailed"
+                )
             }
 
             if !store.onboarding.termsAccepted {

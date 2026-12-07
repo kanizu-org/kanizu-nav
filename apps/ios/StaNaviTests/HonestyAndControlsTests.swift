@@ -205,4 +205,80 @@ final class HonestyAndControlsTests: XCTestCase {
         XCTAssertEqual(map.count("map.reset_north"), 2)
         XCTAssertEqual(controller.state.cameraAzimuthRad, StationController.restAzimuth3D, accuracy: 1e-6)
     }
+
+    func testResetNorthAfterATiltGestureInto3DRestsAtThe3DAzimuthAndHidesTheCompass() throws {
+        let session = HonestyFakeSession()
+        let map = FakeMap()
+        let controller = try makeController(session: session, map: map)
+
+        // Plan view by the button; a two-finger tilt then took the map into 3D and a twist turned it.
+        controller.onGestureAzimuthDelta(0.6)
+        controller.resetNorth(is3D: true)
+        XCTAssertEqual(controller.state.cameraAzimuthRad, StationController.restAzimuth3D, accuracy: 1e-6)
+        XCTAssertFalse(StationController.isCompassVisible(azimuthRad: controller.state.cameraAzimuthRad, is3D: true))
+
+        // The controller now knows the map is in 3D: a later reset rests there too.
+        controller.onGestureAzimuthDelta(0.6)
+        controller.resetNorth()
+        XCTAssertEqual(controller.state.cameraAzimuthRad, StationController.restAzimuth3D, accuracy: 1e-6)
+        XCTAssertEqual(map.count("map.reset_north"), 2)
+    }
+
+    func testResetNorthWhileNavigatingKeepsFollowingNorthUpUntilRecentred() throws {
+        let session = FakeSession()
+        let map = FakeMap()
+        let controller = StationController(session: session, now: { 1_000 })
+        controller.map = map
+        controller.load(
+            info: try KnzJSON.decode(PackageInfo.self, packageInfoJSON),
+            pois: try KnzJSON.decode([Poi].self, poisJSON),
+            lang: .ja
+        )
+        let cafe = try XCTUnwrap(controller.state.pois.first { $0.poiId == "poi-cafe" })
+        controller.directions(to: cafe)
+        controller.startNav()
+        for _ in 0..<200 { controller.tick(0.2) } // round the corner, heading east
+        XCTAssertNotNil(map.last("map.fly_to")?.double("azimuth_rad"), "heading-up follow sends a bearing")
+
+        controller.resetNorth(is3D: true)
+        let northUp = try XCTUnwrap(controller.state.phase.navigation)
+        XCTAssertTrue(northUp.following, "the camera still follows the traveller")
+        XCTAssertFalse(northUp.headingUp)
+        XCTAssertEqual(controller.state.cameraAzimuthRad, StationController.restAzimuth3D, accuracy: 1e-6)
+
+        let flights = map.count("map.fly_to")
+        for _ in 0..<3 { controller.tick(0.2) }
+        XCTAssertGreaterThan(map.count("map.fly_to"), flights, "following carries on")
+        let follow = try XCTUnwrap(map.last("map.fly_to"))
+        XCTAssertNil(follow.double("azimuth_rad"), "no snap back to the walking direction")
+        XCTAssertEqual(follow.bool("follow"), true)
+
+        controller.setFollowing(true)
+        XCTAssertEqual(controller.state.phase.navigation?.headingUp, true)
+        XCTAssertNotNil(map.last("map.fly_to")?.double("azimuth_rad"), "recentre restores heading-up")
+    }
+
+    func testClearLocationAsksForConfirmationBeforeDroppingTheFix() throws {
+        let session = HonestyFakeSession()
+        let map = FakeMap()
+        let controller = try makeController(session: session, map: map)
+        controller.openFixSheet()
+
+        controller.requestClearPosition()
+        XCTAssertTrue(controller.state.clearPositionConfirmOpen)
+        XCTAssertFalse(controller.state.fixSheetOpen, "the confirmation replaces the fix sheet")
+        XCTAssertNotNil(controller.state.here, "nothing is cleared before confirming")
+
+        controller.dismissClearPositionConfirm()
+        XCTAssertFalse(controller.state.clearPositionConfirmOpen)
+        XCTAssertNotNil(controller.state.here)
+        XCTAssertFalse(session.calls.contains(where: { $0.method == "position.reset" }))
+
+        controller.requestClearPosition()
+        controller.confirmClearPosition()
+        XCTAssertFalse(controller.state.clearPositionConfirmOpen)
+        XCTAssertNil(controller.state.here)
+        XCTAssertEqual(controller.state.positionStatus, .none)
+        XCTAssertTrue(session.calls.contains(where: { $0.method == "position.reset" }))
+    }
 }

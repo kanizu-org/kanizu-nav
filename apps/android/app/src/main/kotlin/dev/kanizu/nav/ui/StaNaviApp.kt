@@ -228,7 +228,9 @@ fun StaNaviApp(vm: StationViewModel) {
                         if (state.teleportArmed) PromptBar(Str.pickTeleportPrompt.get(lang), Str.cancel.get(lang), onCancel = { controller?.armTeleport(false) })
                     }
                     val failure = error
-                    if (failure != null) {
+                    // With no station on show the failure is all there is: it stays as a banner. A failed
+                    // switch over a working station is reported once in an alert instead.
+                    if (failure != null && info == null) {
                         ErrorBanner("${Str.loadFailed.get(lang)}: $failure")
                     } else if (info == null) {
                         LoadingPill(Str.loading.get(lang))
@@ -268,7 +270,7 @@ fun StaNaviApp(vm: StationViewModel) {
                             hereFloor = hereFloor,
                             cameraAzimuthRad = state.cameraAzimuthRad,
                             onLocate = { controller?.locate() },
-                            onResetNorth = { controller?.resetNorth() },
+                            onResetNorth = { controller?.resetNorth(is3D = in3d) },
                         )
                     }
                 }
@@ -440,6 +442,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     onConfirmZone = { controller?.confirmZone(it) },
                     onTapOnMap = { controller?.startMapTeleportFromFixSheet() },
                     onClose = { controller?.closeFixSheet() },
+                    onClearPosition = if (state.here != null) ({ controller?.requestClearPosition() }) else null,
                 )
             }
 
@@ -494,6 +497,30 @@ fun StaNaviApp(vm: StationViewModel) {
                     lang = lang,
                     onCancel = { controller?.dismissZoneDialog() },
                     tag = "dialog.zone",
+                )
+            }
+
+            if (state.clearPositionConfirmOpen) {
+                SnConfirmDialog(
+                    title = Str.clearPosition.get(lang),
+                    body = Str.clearPositionConfirm.get(lang),
+                    confirmLabel = Str.clearPosition.get(lang),
+                    lang = lang,
+                    destructive = true,
+                    onConfirm = { controller?.confirmClearPosition() },
+                    onCancel = { controller?.dismissClearPositionConfirm() },
+                    tag = "dialog.clearPosition",
+                )
+            }
+
+            val alertFailure = error
+            if (alertFailure != null && info != null) {
+                SnAlertDialog(
+                    title = Str.loadFailed.get(lang),
+                    body = alertFailure,
+                    lang = lang,
+                    onDismiss = vm::dismissError,
+                    tag = "dialog.loadFailed",
                 )
             }
 

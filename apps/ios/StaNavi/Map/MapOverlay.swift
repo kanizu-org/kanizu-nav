@@ -17,7 +17,8 @@ struct MapOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var bitmapCache = LabelBitmapCache()
-    @State private var relocateAlpha: Double = 1.0
+    /// When the puck last jumped to a corrected place; set only while its fade-in runs.
+    @State private var relocatedAt: Date?
 
     private struct PreparedLabel {
         let label: MapFrame.LabelAnchor
@@ -36,8 +37,10 @@ struct MapOverlay: View {
         let frame = frames.frame
         let scale = labelScale
         let prepared = prepareLabels(frame: frame, scale: scale)
-        ZStack {
-            Canvas { context, _ in
+        // One canvas for names and puck. The timeline ticks only while a relocated puck fades in.
+        TimelineView(.animation(paused: relocatedAt == nil)) { timeline in
+            let fade = relocateFade(at: timeline.date)
+            Canvas { context, size in
                 guard let frame else { return }
                 // Only a puck that is drawn at full strength pushes names aside: not one off screen or on another storey.
                 let dot: CGPoint? = frame.position.flatMap { p in p.onScreen && p.floorShown ? CGPoint(x: p.x, y: p.y) : nil }
@@ -63,12 +66,9 @@ struct MapOverlay: View {
                         faded.draw(resolved, at: item.center)
                     }
                 }
-            }
-            if let position = frame?.position {
-                Canvas { context, size in
-                    drawPosition(position, in: &context, size: size)
+                if let position = frame.position {
+                    drawPosition(position, fadeScale: fade, in: &context, size: size)
                 }
-                .opacity(relocateAlpha)
             }
         }
         // Label Han glyphs in the reading language's regional forms.
@@ -76,16 +76,21 @@ struct MapOverlay: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onChange(of: relocatedSeq) { _, next in
-            guard next > 0 else { return }
-            if reduceMotion {
-                relocateAlpha = 1.0
-            } else {
-                relocateAlpha = 0.15
-                withAnimation(.easeOut(duration: 0.32)) {
-                    relocateAlpha = 1.0
-                }
-            }
+            relocatedAt = next > 0 && !reduceMotion ? Date() : nil
         }
+        .task(id: relocatedSeq) {
+            // Stops the timeline once the fade is over; a newer relocation cancels this and runs its own.
+            guard (try? await Task.sleep(for: .seconds(MapOverlay.relocateFadeS))) != nil else { return }
+            relocatedAt = nil
+        }
+    }
+
+    /// The relocated puck's strength: from a faint 0.15 up to full over `relocateFadeS`, easing out.
+    private func relocateFade(at now: Date) -> Double {
+        guard let relocatedAt else { return 1 }
+        let t = min(max(now.timeIntervalSince(relocatedAt) / MapOverlay.relocateFadeS, 0), 1)
+        let eased = 1 - (1 - t) * (1 - t)
+        return 0.15 + 0.85 * eased
     }
 
     /// Map labels follow Dynamic Type, but no further than half again their size: the map stays legible.
@@ -354,6 +359,9 @@ struct MapOverlay: View {
             fillStr.draw(at: textOrigin)
         }
     }
+
+    /// How long a relocated puck takes to fade back in, in seconds.
+    static let relocateFadeS: Double = 0.32
 
     /// The puck's outer edge (its 11.5 pt shadow) plus a little air, in points.
     static let dotClearance: CGFloat = 15

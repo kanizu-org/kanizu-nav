@@ -15,6 +15,9 @@ struct DialogChoice: Identifiable {
     }
 }
 
+// Each dialog is a full-screen ZStack: a dimmed scrim and a centred card. Over the bottom sheet they are
+// presented in a clear `fullScreenCover`; over the bare map they sit in the screen's own ZStack.
+
 /// Shape 1: Informational alert dialog with a single dismiss/OK action.
 struct SnAlertDialog: View {
     let title: String
@@ -49,6 +52,8 @@ struct SnAlertDialog: View {
             .padding(.horizontal, SnSpace.s4)
             .accessibilityIdentifier(identifier)
         }
+        // VoiceOver stays inside the dialog; nothing behind it can be reached until it closes.
+        .accessibilityAddTraits(.isModal)
     }
 }
 
@@ -92,6 +97,8 @@ struct SnConfirmDialog: View {
             .padding(.horizontal, SnSpace.s4)
             .accessibilityIdentifier(identifier)
         }
+        // VoiceOver stays inside the dialog; nothing behind it can be reached until it closes.
+        .accessibilityAddTraits(.isModal)
     }
 }
 
@@ -138,6 +145,8 @@ struct SnChoiceDialog: View {
             .padding(.horizontal, SnSpace.s4)
             .accessibilityIdentifier(identifier)
         }
+        // VoiceOver stays inside the dialog; nothing behind it can be reached until it closes.
+        .accessibilityAddTraits(.isModal)
     }
 }
 

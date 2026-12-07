@@ -84,6 +84,11 @@ final class StationStore {
     }
 
     /// Picks up packages copied into Documents while the app was away.
+    /// The user read the load failure; a station still on show carries on.
+    func dismissError() {
+        error = nil
+    }
+
     func refreshPackages() {
         Task { @MainActor [weak self] in
             let entries = await Self.listPackages()

@@ -136,6 +136,11 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** The user read the load failure; a station still on show carries on. */
+    fun dismissError() {
+        _error.value = null
+    }
+
     fun refreshPackages() {
         viewModelScope.launch { _packages.value = withContext(Dispatchers.IO) { Packages.list(getApplication()) } }
     }

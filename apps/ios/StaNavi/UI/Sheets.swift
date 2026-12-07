@@ -17,6 +17,15 @@ private enum SheetKind: Hashable {
     }
 }
 
+/// A centred dialog shown over the bottom sheet, one at a time.
+private enum SheetDialog: Hashable, Identifiable {
+    case noPosition
+    case zone
+    case clearPosition
+
+    var id: Self { self }
+}
+
 /// The persistent bottom sheet (a native sheet with detents, like Maps).
 /// It never dismisses; the map behind stays live up to the medium detent.
 struct StationSheet: View {
@@ -25,6 +34,9 @@ struct StationSheet: View {
     @Binding var detent: PresentationDetent
     @State private var pendingTutorial = false
     @State private var pendingFixSheet = false
+    @State private var pendingClearPosition = false
+    /// The centred dialog on show; follows `requestedDialog` without a presentation slide.
+    @State private var shownDialog: SheetDialog?
     @ScaledMetric(relativeTo: .body) private var browseHeight: CGFloat = 164
     @ScaledMetric(relativeTo: .body) private var detailHeight: CGFloat = 230
     @ScaledMetric(relativeTo: .body) private var navHeight: CGFloat = 132
@@ -56,6 +68,11 @@ struct StationSheet: View {
             .onChange(of: kind) { _, next in
                 if let next { detent = defaultDetent(for: next) }
             }
+            .onChange(of: requestedDialog(state), initial: true) { _, next in
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { shownDialog = next }
+            }
             .onChange(of: state.phase.navigation?.nav?.prompt?.kind) { prev, next in
                 if prev == nil && next != nil && detent == .height(navHeight) {
                     detent = .medium
@@ -84,7 +101,13 @@ struct StationSheet: View {
                         .sheet(isPresented: Binding(
                             get: { store.controller?.state.fixSheetOpen ?? false },
                             set: { open in if !open { store.controller?.closeFixSheet() } }
-                        )) {
+                        ), onDismiss: {
+                            // The confirmation is presented once the sheet is gone, never over it.
+                            if pendingClearPosition {
+                                pendingClearPosition = false
+                                store.controller?.requestClearPosition()
+                            }
+                        }) {
                             FixLocationSheet(
                                 quickPicks: state.quickPicks,
                                 hasZones: state.hasZones,
@@ -96,90 +119,82 @@ struct StationSheet: View {
                                 onPick: { store.controller?.applyQuickPick($0) },
                                 onConfirmZone: { paid in store.controller?.confirmZone(paid: paid) },
                                 onTapOnMap: { store.controller?.startMapTeleportFromFixSheet() },
-                                onClose: { store.controller?.closeFixSheet() }
+                                onClose: { store.controller?.closeFixSheet() },
+                                onClearPosition: state.here == nil ? nil : { () -> Void in
+                                    pendingClearPosition = true
+                                    store.controller?.closeFixSheet()
+                                }
                             )
                             .presentationDetents([.medium, .large])
                             .presentationDragIndicator(.visible)
                         }
                     Color.clear
-                        .sheet(
-                            isPresented: Binding(
-                                get: { store.controller?.state.noPositionDialogOpen ?? false },
-                                set: { open in if !open { store.controller?.dismissNoPositionDialog() } }
-                            ),
-                            onDismiss: {
-                                if pendingFixSheet {
-                                    pendingFixSheet = false
-                                    store.controller?.openFixSheet()
-                                }
+                        .fullScreenCover(item: $shownDialog, onDismiss: {
+                            if pendingFixSheet {
+                                pendingFixSheet = false
+                                store.controller?.openFixSheet()
                             }
-                        ) {
-                            VStack(alignment: .leading, spacing: SnSpace.s3) {
-                                Text(Str.noPosition.get(state.lang))
-                                    .font(SnText.headline)
-                                    .foregroundStyle(SnColor.ink)
-                                    .accessibilityAddTraits(.isHeader)
-                                Text(Str.noPositionBody.get(state.lang))
-                                    .font(SnText.callout)
-                                    .foregroundStyle(SnColor.ink2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                VStack(spacing: SnSpace.s2) {
-                                    SnButton(Str.pickWhereIAm.get(state.lang), .primary) {
-                                        pendingFixSheet = true
-                                        store.controller?.dismissNoPositionDialog()
-                                    }
-                                    .accessibilityIdentifier("dialog.noPosition.pick")
-                                    SnButton(Str.cancel.get(state.lang), .soft) {
-                                        store.controller?.dismissNoPositionDialog()
-                                    }
-                                }
-                            }
-                            .padding(SnSpace.s4)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .background(SnColor.paper)
-                            .accessibilityIdentifier("dialog.noPosition")
-                            .presentationDetents([.height(250)])
-                            .presentationDragIndicator(.visible)
-                        }
-                    Color.clear
-                        .sheet(
-                            isPresented: Binding(
-                                get: { store.controller?.state.zoneDialogOpen ?? false },
-                                set: { open in if !open { store.controller?.dismissZoneDialog() } }
-                            )
-                        ) {
-                            VStack(alignment: .leading, spacing: SnSpace.s3) {
-                                Text(Str.zoneAmbiguousPrompt.get(state.lang))
-                                    .font(SnText.headline)
-                                    .foregroundStyle(SnColor.ink)
-                                    .accessibilityAddTraits(.isHeader)
-                                Text(Str.zoneAmbiguousBody.get(state.lang))
-                                    .font(SnText.callout)
-                                    .foregroundStyle(SnColor.ink2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                VStack(spacing: SnSpace.s2) {
-                                    SnButton(Str.paidZone.get(state.lang), .primary) {
-                                        store.controller?.confirmZone(paid: true)
-                                    }
-                                    .accessibilityIdentifier("dialog.zone.inside")
-                                    SnButton(Str.freeZone.get(state.lang), .tinted) {
-                                        store.controller?.confirmZone(paid: false)
-                                    }
-                                    .accessibilityIdentifier("dialog.zone.outside")
-                                    SnButton(Str.cancel.get(state.lang), .soft) {
-                                        store.controller?.dismissZoneDialog()
-                                    }
-                                }
-                            }
-                            .padding(SnSpace.s4)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                            .background(SnColor.paper)
-                            .accessibilityIdentifier("dialog.zone")
-                            .presentationDetents([.height(300)])
-                            .presentationDragIndicator(.visible)
+                        }) { dialog in
+                            dialogView(dialog, lang: state.lang)
+                                .presentationBackground(.clear)
                         }
                 }
             )
+    }
+
+    /// At most one dialog at a time; a confirmation the user asked for wins over a prompt the app raised.
+    private func requestedDialog(_ state: UiState) -> SheetDialog? {
+        if state.clearPositionConfirmOpen { return .clearPosition }
+        if state.zoneDialogOpen { return .zone }
+        if state.noPositionDialogOpen { return .noPosition }
+        return nil
+    }
+
+    @ViewBuilder
+    private func dialogView(_ dialog: SheetDialog, lang: Lang) -> some View {
+        switch dialog {
+        case .noPosition:
+            SnChoiceDialog(
+                title: Str.noPosition.get(lang),
+                bodyText: Str.noPositionBody.get(lang),
+                choices: [
+                    DialogChoice(id: "dialog.noPosition.pick", label: Str.pickWhereIAm.get(lang), kind: .primary) {
+                        pendingFixSheet = true
+                        store.controller?.dismissNoPositionDialog()
+                    },
+                ],
+                lang: lang,
+                onCancel: { store.controller?.dismissNoPositionDialog() },
+                identifier: "dialog.noPosition"
+            )
+        case .zone:
+            SnChoiceDialog(
+                title: Str.zoneAmbiguousPrompt.get(lang),
+                bodyText: Str.zoneAmbiguousBody.get(lang),
+                choices: [
+                    DialogChoice(id: "dialog.zone.inside", label: Str.paidZone.get(lang), kind: .primary) {
+                        store.controller?.confirmZone(paid: true)
+                    },
+                    DialogChoice(id: "dialog.zone.outside", label: Str.freeZone.get(lang), kind: .tinted) {
+                        store.controller?.confirmZone(paid: false)
+                    },
+                ],
+                lang: lang,
+                onCancel: { store.controller?.dismissZoneDialog() },
+                identifier: "dialog.zone"
+            )
+        case .clearPosition:
+            SnConfirmDialog(
+                title: Str.clearPosition.get(lang),
+                bodyText: Str.clearPositionConfirm.get(lang),
+                confirmLabel: Str.clearPosition.get(lang),
+                lang: lang,
+                destructive: true,
+                onConfirm: { store.controller?.confirmClearPosition() },
+                onCancel: { store.controller?.dismissClearPositionConfirm() },
+                identifier: "dialog.clearPosition"
+            )
+        }
     }
 
     private func detents(for kind: SheetKind) -> Set<PresentationDetent> {
@@ -1630,6 +1645,8 @@ private struct FixLocationSheet: View {
     let onConfirmZone: (Bool) -> Void
     let onTapOnMap: () -> Void
     let onClose: () -> Void
+    /// Offered only while there is a fix to clear; opens a confirmation first.
+    let onClearPosition: (() -> Void)?
 
     var body: some View {
         NavigationStack {
@@ -1696,6 +1713,12 @@ private struct FixLocationSheet: View {
                     SnButton(Str.pickOnMap.get(lang), .tinted, action: onTapOnMap)
                         .padding(.horizontal, SnSpace.s4)
                         .accessibilityIdentifier("fix.tapOnMap")
+
+                    if let onClearPosition {
+                        SnButton(Str.clearPosition.get(lang), .soft, action: onClearPosition)
+                            .padding(.horizontal, SnSpace.s4)
+                            .accessibilityIdentifier("fix.clearPosition")
+                    }
                 }
                 .padding(.top, SnSpace.s2)
                 .padding(.bottom, SnSpace.s4)

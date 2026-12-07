@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { Poi } from '../src/domain/types.ts';
-import { effectiveSort, sortsFor } from '../src/state/derived.ts';
+import { effectiveSort, sortPois, sortsFor } from '../src/state/derived.ts';
 import {
   APPROXIMATE_ACCURACY_M,
   COMPASS_THRESHOLD_RAD,
@@ -40,6 +40,15 @@ assert.equal(needsExplicitStart('here', 'locked', false), false);
 assert.equal(needsExplicitStart('poi-gate', 'none', false), false, 'explicit POI start works even with no position');
 assert.equal(needsExplicitStart('map', 'none', false), true, 'map start without pin must ask for start');
 assert.equal(needsExplicitStart('map', 'none', true), false);
+
+// Without a position every walk cost is unknown; vacancy ties fall back to the localized name.
+const lockerPoi = (id: string, en: string, free: number): Poi =>
+  ({ id, name: { ja: en, en, 'zh-Hant': en, 'zh-Hans': en, ko: en }, locker: { rows: [{ free }] } }) as unknown as Poi;
+assert.deepEqual(
+  sortPois([lockerPoi('z', 'Zulu', 3), lockerPoi('a', 'Alpha', 3), lockerPoi('m', 'Mike', 5)], 'vacancy', () => Infinity, 'en').map((p) => p.id),
+  ['m', 'a', 'z'],
+  'vacancy ties must break on name, not on an unknown distance',
+);
 
 const samplePois: Pick<Poi, 'id' | 'name'>[] = [
   { id: 'c', name: { ja: 'カフェ', en: 'Cafe', 'zh-Hant': '咖啡廳', 'zh-Hans': '咖啡厅', ko: '카페' } },
@@ -132,6 +141,26 @@ try {
   assert.equal(useApp.getState().noPositionDialogOpen, true);
   useApp.getState().closeNoPositionDialog();
   assert.equal(useApp.getState().noPositionDialogOpen, false);
+
+  // 7. Clear location goes through a confirm dialog before the fix is dropped.
+  useApp.getState().setPositionAvailable(true);
+  useApp.setState({ fixModalOpen: true });
+  useApp.getState().openClearPositionConfirm();
+  assert.equal(useApp.getState().clearPositionConfirmOpen, true);
+  assert.equal(useApp.getState().fixModalOpen, false, 'confirm replaces the fix dialog');
+  assert.equal(useApp.getState().positionAvailable, true, 'opening the confirm must not clear anything yet');
+  useApp.getState().closeClearPositionConfirm();
+  assert.equal(useApp.getState().positionAvailable, true, 'cancel keeps the position');
+  useApp.getState().openClearPositionConfirm();
+  useApp.getState().clearPosition();
+  assert.equal(useApp.getState().clearPositionConfirmOpen, false);
+  assert.equal(useApp.getState().positionAvailable, false);
+
+  // 8. Alert dialog shows and dismisses.
+  useApp.getState().showAlert('Could not load package', 'bad.knznav');
+  assert.deepEqual(useApp.getState().alertDialog, { title: 'Could not load package', body: 'bad.knznav' });
+  useApp.getState().dismissAlert();
+  assert.equal(useApp.getState().alertDialog, null);
 
   useApp.getState().showToast('North-up');
   const firstToast = useApp.getState().toastMessage;

@@ -150,7 +150,7 @@ export function HomeBody() {
       .map((c, i) => {
         const hero = res?.groups[i]?.hero;
         if (hero) return byId.get(hero.poi_id);
-        const list = station.pois.filter((p) => p.category === c && Number.isFinite(costOf(p)));
+        const list = station.pois.filter((p) => p.category === c && (!hasPosition || Number.isFinite(costOf(p))));
         return hasPosition ? list.sort((a, b) => costOf(a) - costOf(b))[0] : list.sort((a, b) => b.priority - a.priority)[0];
       })
       .filter((p): p is Poi => !!p);

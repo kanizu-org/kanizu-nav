@@ -201,6 +201,81 @@ class HonestyAndControlsTest {
     }
 
     @Test
+    fun reset_north_after_a_tilt_gesture_into_3d_rests_at_the_3d_azimuth_and_hides_the_compass() {
+        val session = HonestyFakeSession()
+        val map = FakeMap()
+        val controller = makeController(session, map)
+
+        // Plan view by the button; a two-finger tilt then took the map into 3D and a twist turned it.
+        controller.onGestureAzimuthDelta(0.6f)
+        controller.resetNorth(is3D = true)
+        assertEquals(StationController.REST_AZIMUTH_3D, controller.state.value.cameraAzimuthRad, 1e-6)
+        assertFalse(StationController.isCompassVisible(controller.state.value.cameraAzimuthRad, is3D = true))
+
+        // The controller now knows the map is in 3D: a later reset rests there too.
+        controller.onGestureAzimuthDelta(0.6f)
+        controller.resetNorth()
+        assertEquals(StationController.REST_AZIMUTH_3D, controller.state.value.cameraAzimuthRad, 1e-6)
+        assertEquals(2, map.count("map.reset_north"))
+    }
+
+    @Test
+    fun reset_north_while_navigating_keeps_following_north_up_until_recentred() {
+        val session = FakeSession()
+        val map = FakeMap()
+        val controller = StationController(session) { 1_000L }.also {
+            it.map = map
+            it.load(KnzJson.decodeFromString<PackageInfo>(PACKAGE_INFO_JSON), KnzJson.decodeFromString<List<Poi>>(POIS_JSON), Lang.Ja)
+        }
+        controller.directions(controller.state.value.pois.first { it.poiId == "poi-cafe" })
+        controller.startNav()
+        repeat(200) { controller.tick(0.2) } // round the corner, heading east
+        assertNotNull("heading-up follow sends a bearing", map.last("map.fly_to")!!["azimuth_rad"])
+
+        controller.resetNorth(is3D = true)
+        val northUp = controller.state.value.phase as Phase.Navigating
+        assertTrue("the camera still follows the traveller", northUp.following)
+        assertFalse(northUp.headingUp)
+        assertEquals(StationController.REST_AZIMUTH_3D, controller.state.value.cameraAzimuthRad, 1e-6)
+
+        val flights = map.count("map.fly_to")
+        repeat(3) { controller.tick(0.2) }
+        assertTrue("following carries on", map.count("map.fly_to") > flights)
+        val follow = map.last("map.fly_to")!!
+        assertNull("no snap back to the walking direction", follow["azimuth_rad"])
+        assertTrue(follow["follow"]!!.jsonPrimitive.boolean)
+
+        controller.setFollowing(true)
+        assertTrue((controller.state.value.phase as Phase.Navigating).headingUp)
+        assertNotNull("recentre restores heading-up", map.last("map.fly_to")!!["azimuth_rad"])
+    }
+
+    @Test
+    fun clear_location_asks_for_confirmation_before_dropping_the_fix() {
+        val session = HonestyFakeSession()
+        val map = FakeMap()
+        val controller = makeController(session, map)
+        controller.openFixSheet()
+
+        controller.requestClearPosition()
+        assertTrue(controller.state.value.clearPositionConfirmOpen)
+        assertFalse("the confirmation replaces the fix sheet", controller.state.value.fixSheetOpen)
+        assertNotNull("nothing is cleared before confirming", controller.state.value.here)
+
+        controller.dismissClearPositionConfirm()
+        assertFalse(controller.state.value.clearPositionConfirmOpen)
+        assertNotNull(controller.state.value.here)
+        assertFalse(session.calls.any { it.first == "position.reset" })
+
+        controller.requestClearPosition()
+        controller.confirmClearPosition()
+        assertFalse(controller.state.value.clearPositionConfirmOpen)
+        assertNull(controller.state.value.here)
+        assertEquals(PositionStatus.None, controller.state.value.positionStatus)
+        assertTrue(session.calls.any { it.first == "position.reset" })
+    }
+
+    @Test
     fun obstacles_json_respects_max_8_budget() {
         val tenRects = (0 until 10).map { i -> floatArrayOf(i * 10f, 0f, i * 10f + 8f, 40f) }
         val json = obstaclesJson(tenRects, density = 1f)

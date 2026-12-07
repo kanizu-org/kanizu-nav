@@ -19,7 +19,7 @@ import { RouteBody, RouteHeader } from './components/sheets/RouteSheet.tsx';
 import { SearchBody, SearchHeader } from './components/sheets/SearchSheet.tsx';
 import { SheetSearchBar } from './components/sheets/SheetSearchBar.tsx';
 import { BottomSheet, type SheetMetrics } from './components/ui/BottomSheet.tsx';
-import { FixLocationDialog, SnChoiceDialog } from './components/ui/Dialog.tsx';
+import { FixLocationDialog, SnAlertDialog, SnChoiceDialog, SnConfirmDialog } from './components/ui/Dialog.tsx';
 import { ToastPill } from './components/ui/ToastPill.tsx';
 import { isDevBuild } from './data/aboutContent.ts';
 import { useT } from './i18n/index.ts';
@@ -81,7 +81,18 @@ export function App() {
   const stylePreset = useApp((s) => s.stylePreset);
   const noPositionDialogOpen = useApp((s) => s.noPositionDialogOpen);
   const zoneDialogOpen = useApp((s) => s.zoneDialogOpen);
-  const { closeNoPositionDialog, closeZoneDialog, openFixModal, confirmFixZone, showToast } = useApp.getState();
+  const clearPositionConfirmOpen = useApp((s) => s.clearPositionConfirmOpen);
+  const alertDialog = useApp((s) => s.alertDialog);
+  const {
+    closeNoPositionDialog,
+    closeZoneDialog,
+    openFixModal,
+    confirmFixZone,
+    showToast,
+    closeClearPositionConfirm,
+    clearPosition,
+    dismissAlert,
+  } = useApp.getState();
   const selectedStore = useSelectedStoreProfile();
   const isStoreDetail = mode === 'detail' && Boolean(selectedStore);
   const topPad = mode === 'route' && !mapPick && active && !endpointsOpen ? TOP_PAD_ROUTE_FOLDED : TOP_PAD[mode];
@@ -148,7 +159,21 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       const s = useApp.getState();
       if (e.key === 'Escape') {
-        if (s.menuOpen || !s.termsAccepted || s.tutorialOpen || isEditable(e.target)) return;
+        // An open dialog handles its own Escape; it must not also pop the sheet underneath.
+        if (
+          e.defaultPrevented ||
+          s.menuOpen ||
+          !s.termsAccepted ||
+          s.tutorialOpen ||
+          s.fixModalOpen ||
+          s.noPositionDialogOpen ||
+          s.zoneDialogOpen ||
+          s.clearPositionConfirmOpen ||
+          s.alertDialog ||
+          isEditable(e.target)
+        ) {
+          return;
+        }
         if (s.opsOpen) return s.setOpsOpen(false);
         if (s.mode === 'home' && !s.mapPick) return;
         s.back();
@@ -314,6 +339,23 @@ export function App() {
               },
             },
           ]}
+        />
+        <SnConfirmDialog
+          open={clearPositionConfirmOpen}
+          title={t('clearPosition')}
+          body={t('clearPositionConfirm')}
+          confirmLabel={t('clearPosition')}
+          destructive
+          testId="clear-position-confirm"
+          onCancel={closeClearPositionConfirm}
+          onConfirm={clearPosition}
+        />
+        <SnAlertDialog
+          open={alertDialog !== null}
+          title={alertDialog?.title ?? ''}
+          body={alertDialog?.body}
+          testId="app-alert-dialog"
+          onClose={dismissAlert}
         />
         <ToastPill />
         <LoadingOverlay />

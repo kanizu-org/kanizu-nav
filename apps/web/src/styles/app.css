@@ -3258,11 +3258,13 @@ button.sn-step:active { background: var(--sn-color-fill); }
   text-overflow: ellipsis;
 }
 
-/* Blocking translucent overlay while loading or switching station packages */
+/* Blocking translucent overlay while loading or switching station packages.
+   Above the menu drawer (modal tier) so a station switch started there blocks its controls,
+   below onboarding and toasts. */
 .sn-loading-overlay {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: calc(var(--sn-z-modal) + 5);
   display: flex;
   align-items: center;
   justify-content: center;
