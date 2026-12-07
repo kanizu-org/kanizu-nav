@@ -147,6 +147,15 @@ object Str {
     val filterAll = L10n(ja = "すべて", en = "All", zhHant = "全部", zhHans = "全部", ko = "전체")
     val formatGateOne = L10n(ja = "改札通過", en = "1 ticket gate", zhHant = "經過 1 個驗票閘門", zhHans = "经过 1 个检票闸机", ko = "개찰구 1곳 통과")
     val rerouteOfferPlain = L10n(ja = "新しい経路が利用できます", en = "New route available", zhHant = "有新的路線可用", zhHans = "有新的路线可用", ko = "새로운 경로를 이용할 수 있습니다")
+    val voiceGuidance = L10n(ja = "音声案内", en = "Voice guidance", zhHant = "語音導航", zhHans = "语音导航", ko = "음성 안내")
+    val voiceOff = L10n(ja = "オフ", en = "Off", zhHant = "關閉", zhHans = "关闭", ko = "끔")
+    val voiceAlerts = L10n(ja = "通知のみ", en = "Alerts", zhHant = "僅提醒", zhHans = "仅提醒", ko = "알림만")
+    val voiceFull = L10n(ja = "すべて", en = "Full", zhHant = "完整", zhHans = "完整", ko = "전체")
+    val voiceAuto = L10n(ja = "自動", en = "Auto", zhHant = "自動", zhHans = "自动", ko = "자동")
+    val speakerMuted = L10n(ja = "スピーカー：消音中", en = "Speaker muted", zhHant = "揚聲器已靜音", zhHans = "扬声器已静音", ko = "스피커 음소거됨")
+    val headphonesAlerts = L10n(ja = "ヘッドホン接続中：通知のみ", en = "Headphones: alerts only", zhHant = "耳機已連接：僅提醒", zhHans = "耳机已连接：仅提醒", ko = "헤드폰 연결됨: 알림만")
+    val haptics = L10n(ja = "振動", en = "Haptics", zhHant = "觸覺回饋", zhHans = "触觉反馈", ko = "햅틱")
+    val prepareHaptics = L10n(ja = "事前通知バイブ", en = "Prepare haptics", zhHant = "預備觸覺回饋", zhHans = "预备触觉反馈", ko = "사전 알림 햅틱")
 
     fun showInsideGates(count: Int): L10n = L10n(ja = "改札内の${count}件を表示", en = "Show ${count} inside the gates", zhHant = "顯示閘門內的 ${count} 個地點", zhHans = "显示闸机内的 ${count} 个地点", ko = "개찰구 안 ${count}곳 표시")
     fun showOutsideGates(count: Int): L10n = L10n(ja = "改札外の${count}件を表示", en = "Show ${count} outside the gates", zhHant = "顯示閘門外的 ${count} 個地點", zhHans = "显示闸机外的 ${count} 个地点", ko = "개찰구 밖 ${count}곳 표시")
@@ -328,6 +337,15 @@ object Str {
         "rerouteFromFloorLabel" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "elevatorWaitPrompt" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "wrongStopBadge" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "voiceGuidance" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "voiceOff" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "voiceAlerts" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "voiceFull" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "voiceAuto" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "speakerMuted" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "headphonesAlerts" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "haptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "prepareHaptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.restroom" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.locker" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.elevator" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),

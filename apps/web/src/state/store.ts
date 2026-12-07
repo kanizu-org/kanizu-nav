@@ -9,7 +9,8 @@ import { emptyStation } from '../wasm/stationAdapter.ts';
 import type { RustNavResponse, ViewMode } from '../wasm/types.ts';
 import type { ActiveRoute } from './derived.ts';
 import { DEFAULT_EXPLODE, type CutawayMode } from './floorRail.ts';
-import { cancelPendingOffRoute, emitNavProgress, getRustNavState, navState, nextNavNowMs, pointAt, setRustNavState, type DemoWalkSpeed } from './nav.ts';
+import type { VoicePreference } from './cueDispatcher.ts';
+import { cancelPendingOffRoute, emitNavProgress, getRustNavState, initVoicePref, navState, nextNavNowMs, pointAt, resetCueDispatcher, setRustNavState, type DemoWalkSpeed } from './nav.ts';
 
 export type SheetMode = 'home' | 'search' | 'category' | 'detail' | 'route' | 'nav';
 export type Detent = 'peek' | 'half' | 'full';
@@ -166,6 +167,7 @@ export interface AppState {
   endpointsOpen: boolean;
   /** Active nav: mid-trip options card open inside the nav sheet. */
   navOptionsOpen: boolean;
+  voicePref: VoicePreference;
 
   setLocale(l: Locale): void;
   setLang(l: Lang): void;
@@ -181,6 +183,7 @@ export interface AppState {
   setSidebarCollapsed(c: boolean): void;
   setEndpointsOpen(o: boolean): void;
   setNavOptionsOpen(o: boolean): void;
+  setVoicePref(v: VoicePreference): void;
   setPositionAvailable(v: boolean): void;
 
   goHome(): void;
@@ -359,6 +362,7 @@ export const useApp = create<AppState>((set, get) => ({
   sidebarCollapsed: false,
   endpointsOpen: false,
   navOptionsOpen: false,
+  voicePref: persisted<VoicePreference>('voicePref', 'off'),
 
   setLocale(locale) {
     get().setLang(locale);
@@ -394,6 +398,7 @@ export const useApp = create<AppState>((set, get) => ({
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setEndpointsOpen: (endpointsOpen) => set({ endpointsOpen }),
   setNavOptionsOpen: (navOptionsOpen) => set({ navOptionsOpen }),
+  setVoicePref: (v) => { persist('voicePref', v); set({ voicePref: v }); },
   setPositionAvailable: (positionAvailable) => set({ positionAvailable, rerouteNote: null }),
 
   goHome: () => {
@@ -714,6 +719,8 @@ export const useApp = create<AppState>((set, get) => ({
   setAllowStairsPreview: (allowStairsPreview) => set({ allowStairsPreview }),
   startNav: () => {
     cancelPendingOffRoute();
+    resetCueDispatcher();
+    initVoicePref(() => get().voicePref);
     const s = get();
     set({
       mode: 'nav',
@@ -738,6 +745,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
   endNav: () => {
     cancelPendingOffRoute();
+    resetCueDispatcher();
     const s = get();
     if (knzRuntime.hasSession() && getRustNavState() != null) {
       knzRuntime.navEnd(nextNavNowMs());

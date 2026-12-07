@@ -74,6 +74,7 @@ class StringsParityTest {
     @Test
     fun parameterized_helpers_render_cleanly_in_all_five_languages() {
         val helpers = listOf(
+            Str.resultCountOne(1),
             Str.explodeLimited(6, "1.5"),
             Str.floorsGap("2F", "B1F"),
             Str.walkMinutes(4),

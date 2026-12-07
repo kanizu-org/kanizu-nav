@@ -2,6 +2,7 @@ import type { GuidedRoute, RouteStep } from '../domain/guidance.ts';
 import type { NodeCoord, RouteProfile, Station } from '../domain/types.ts';
 import { knzRuntime } from '../wasm/runtime.ts';
 import type { RustNavState, ViewMode } from '../wasm/types.ts';
+import { CueDispatcher, cancelSpeech, speakCue, type VoicePreference } from './cueDispatcher.ts';
 
 export type DemoWalkSpeed = 1 | 2 | 4;
 
@@ -22,6 +23,18 @@ const rustNavListeners = new Set<() => void>();
 let currentRustNav: RustNavState | null = null;
 let monotonicNavClockMs = 0;
 
+const cueDispatcher = new CueDispatcher();
+let voicePrefGetter: (() => VoicePreference) | null = null;
+
+export function initVoicePref(getter: () => VoicePreference): void {
+  voicePrefGetter = getter;
+}
+
+export function resetCueDispatcher(): void {
+  cueDispatcher.reset();
+  cancelSpeech();
+}
+
 /** Monotonic millisecond timestamp for `nav.*` and `position.*` calls. */
 export function nextNavNowMs(): number {
   const now = Date.now();
@@ -39,6 +52,14 @@ export function setRustNavState(next: RustNavState | null): void {
   if (next === currentRustNav) return;
   currentRustNav = next;
   rustNavListeners.forEach((fn) => fn());
+
+  if (next && next.cues.length > 0 && voicePrefGetter) {
+    const pref = voicePrefGetter();
+    const actions = cueDispatcher.dispatch(next.cues, next.progress_m, next.voice, pref);
+    for (const action of actions) {
+      if (action.speak) speakCue(action.text, action.lang);
+    }
+  }
 }
 
 /** Subscribe to Rust `NavState` updates. */

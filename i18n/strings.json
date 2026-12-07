@@ -3516,6 +3516,87 @@
       "zh-Hans": "已模拟 {id} 暂停服务",
       "ko": "{id} 운행 중단을 시뮬레이션했습니다",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "voiceGuidance": {
+      "targets": ["web", "android", "ios"],
+      "ja": "音声案内",
+      "en": "Voice guidance",
+      "zh-Hant": "語音導航",
+      "zh-Hans": "语音导航",
+      "ko": "음성 안내",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "voiceOff": {
+      "targets": ["web", "android", "ios"],
+      "ja": "オフ",
+      "en": "Off",
+      "zh-Hant": "關閉",
+      "zh-Hans": "关闭",
+      "ko": "끔",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "voiceAlerts": {
+      "targets": ["web", "android", "ios"],
+      "ja": "通知のみ",
+      "en": "Alerts",
+      "zh-Hant": "僅提醒",
+      "zh-Hans": "仅提醒",
+      "ko": "알림만",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "voiceFull": {
+      "targets": ["web", "android", "ios"],
+      "ja": "すべて",
+      "en": "Full",
+      "zh-Hant": "完整",
+      "zh-Hans": "完整",
+      "ko": "전체",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "voiceAuto": {
+      "targets": ["android", "ios"],
+      "ja": "自動",
+      "en": "Auto",
+      "zh-Hant": "自動",
+      "zh-Hans": "自动",
+      "ko": "자동",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "speakerMuted": {
+      "targets": ["android", "ios"],
+      "ja": "スピーカー：消音中",
+      "en": "Speaker muted",
+      "zh-Hant": "揚聲器已靜音",
+      "zh-Hans": "扬声器已静音",
+      "ko": "스피커 음소거됨",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "headphonesAlerts": {
+      "targets": ["android", "ios"],
+      "ja": "ヘッドホン接続中：通知のみ",
+      "en": "Headphones: alerts only",
+      "zh-Hant": "耳機已連接：僅提醒",
+      "zh-Hans": "耳机已连接：仅提醒",
+      "ko": "헤드폰 연결됨: 알림만",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "haptics": {
+      "targets": ["android", "ios"],
+      "ja": "振動",
+      "en": "Haptics",
+      "zh-Hant": "觸覺回饋",
+      "zh-Hans": "触觉反馈",
+      "ko": "햅틱",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "prepareHaptics": {
+      "targets": ["android", "ios"],
+      "ja": "事前通知バイブ",
+      "en": "Prepare haptics",
+      "zh-Hant": "預備觸覺回饋",
+      "zh-Hans": "预备触觉反馈",
+      "ko": "사전 알림 햅틱",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     }
   },
   "categories": {

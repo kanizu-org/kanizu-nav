@@ -13,6 +13,7 @@
     "check:strings": "node ../../scripts/gen-strings.mjs --check && node --experimental-strip-types scripts/check-strings.ts",
     "test:wheel": "node --experimental-strip-types scripts/check-wheel-target.ts",
     "test:routing": "node scripts/build-wasm.mjs --if-missing && node --experimental-strip-types scripts/check-routing.ts",
+    "test:cue": "node --experimental-strip-types scripts/check-cue-dispatcher.ts",
     "bench:ui": "node scripts/bench-ui.mjs"
   },
   "dependencies": {

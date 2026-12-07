@@ -33,6 +33,9 @@ class MapSurfaceView(
 
     private enum class TwoFinger { Undecided, Transform, Tilt }
 
+    var isPointerDown = false
+        private set
+
     private var downX = 0f
     private var downY = 0f
     private var downTime = 0L
@@ -61,6 +64,7 @@ class MapSurfaceView(
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                isPointerDown = true
                 downX = e.x
                 downY = e.y
                 downTime = e.eventTime
@@ -76,8 +80,9 @@ class MapSurfaceView(
                 beginTwoFinger(e, lifting)
             }
             MotionEvent.ACTION_MOVE -> if (e.pointerCount == 1) drag(e) else twoFinger(e)
-            MotionEvent.ACTION_UP -> {
-                if (!moved && !multi && e.eventTime - downTime < TAP_TIMEOUT_MS) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isPointerDown = false
+                if (e.actionMasked == MotionEvent.ACTION_UP && !moved && !multi && e.eventTime - downTime < TAP_TIMEOUT_MS) {
                     onTap(e.x / density, e.y / density)
                 }
             }

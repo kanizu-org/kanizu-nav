@@ -366,7 +366,7 @@ function generateWeb(data) {
   lines.push(' * not yet reviewed by native speakers. Empty in production builds; never render in release UI.');
   lines.push(' */');
   lines.push('export const UNREVIEWED_STRING_KEYS: Readonly<Record<string, readonly Lang[]>> =');
-  lines.push("  typeof import.meta !== 'undefined' && import.meta.env && !import.meta.env.DEV ? {} : _UNREVIEWED_STRINGS;");
+  lines.push("  (import.meta.env ? !import.meta.env.DEV : false) ? {} : _UNREVIEWED_STRINGS;");
   lines.push('');
 
   return lines.join('\n');

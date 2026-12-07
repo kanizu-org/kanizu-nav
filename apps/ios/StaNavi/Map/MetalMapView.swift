@@ -20,7 +20,8 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
 
     private enum TwoFinger { case undecided, transform, tilt }
 
-    private var touches = 0
+    private(set) var touches = 0
+    var isPointerDown: Bool { touches > 0 }
     private var last = CGPoint.zero
     private var mode = TwoFinger.undecided
     private var start = Pair.zero
