@@ -8,7 +8,7 @@
 // lang=ja|en (label names), motion=reduced (no easing, and the route's chevrons
 // stand still from the first frame, as in the native reference shots).
 
-import { attachFresh, loadMapModule, openMapWithFallback, webModule, FrameReader, SURFACE, PACING, LABEL_FLOOR_TAG, LABEL_SELECTED } from "./knz-web.js";
+import { attachFresh, loadMapModule, openMapWithFallback, webModule, FrameReader, SURFACE, PACING, LABEL_FLOOR_TAG, LABEL_SELECTED, LABEL_TIER_MASK } from "./knz-web.js";
 
 const modules = {
   webgpu: webModule(new URL("./pkg-webgpu/knz_ffi.js", import.meta.url).href),
@@ -129,7 +129,7 @@ function placeLabels(count) {
       el.dataset.id = id;
       el.textContent = entry.text;
     }
-    el.className = `label t${tier}${flags & LABEL_FLOOR_TAG ? " floor" : ""}${flags & LABEL_SELECTED ? " selected" : ""}`;
+    el.className = `label t${tier & LABEL_TIER_MASK}${flags & LABEL_FLOOR_TAG ? " floor" : ""}${flags & LABEL_SELECTED ? " selected" : ""}`;
     el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -50%)`;
     el.hidden = false;
   });

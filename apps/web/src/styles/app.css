@@ -1435,12 +1435,12 @@ button {
 .sn-marker[data-tier='name'][data-side='left'] .sn-marker__label { left: auto; right: 6px; }
 .sn-marker[data-tier='name'][data-side='top'] .sn-marker__label { left: 0; bottom: 8px; }
 .sn-marker[data-tier='name'][data-side='bottom'] .sn-marker__label { left: 0; top: 8px; }
-.sn-marker[data-cached='true'] .sn-marker__label { opacity: 0; }
 .sn-marker[data-leaving='true'] { opacity: 0.45; pointer-events: none; }
 .sn-marker[data-tier='dot'] .sn-marker__dot { opacity: 1; transform: none; }
 .sn-marker[data-tier='icon'] .sn-marker__icon,
 .sn-marker[data-tier='label'] .sn-marker__icon { opacity: 1; transform: none; }
 .sn-marker[data-tier='label'] .sn-marker__label { opacity: 1; }
+.sn-marker[data-cached='true'][data-tier] .sn-marker__label { opacity: 0; }
 
 /* always-on platform-edge mark: where a wheelchair user can board unaided */
 .sn-edgemark {

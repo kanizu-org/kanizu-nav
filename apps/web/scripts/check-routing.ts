@@ -91,7 +91,7 @@ async function loadNodeWasm(backend: 'webgpu' | 'webgl2') {
   return glue;
 }
 
-const { FrameReader, LABEL_FLOOR_TAG, LABEL_MARKER, MARKER, SURFACE } = await import(pathToFileURL(KNZ_WEB_PATH).href);
+const { FrameReader, LABEL_FLOOR_TAG, LABEL_MARKER, LABEL_TIER_MASK, MARKER, SURFACE } = await import(pathToFileURL(KNZ_WEB_PATH).href);
 const archive = fs.readFileSync(SYNTHETIC_PATH);
 
 console.log(`\nRust Wasm Core + Web Verification (${(archive.byteLength / 1024).toFixed(0)} KiB synthetic.knznav)`);
@@ -384,7 +384,7 @@ await check('8. search.categories, map.set_result_set pins/quiet mode, and one-l
   reader.eachLabel(shown, (id: number, _x: number, _y: number, tier: number, flags: number) =>
     recs.push({ id, tier, flags }),
   );
-  const resultPins = recs.filter((r) => (r.flags & LABEL_MARKER) !== 0 && r.tier === MARKER.RESULT_PIN);
+  const resultPins = recs.filter((r) => (r.flags & LABEL_MARKER) !== 0 && (r.tier & LABEL_TIER_MASK) === MARKER.RESULT_PIN);
   const regularPoiLabels = recs.filter((r) => (r.flags & (LABEL_MARKER | LABEL_FLOOR_TAG)) === 0);
   assert.ok(resultPins.length > 0, 'expected visible result pins when result set is active');
   assert.equal(regularPoiLabels.length, 0, 'regular POI labels must go quiet while result set is active');
@@ -397,7 +397,7 @@ await check('8. search.categories, map.set_result_set pins/quiet mode, and one-l
     afterRecs.push({ id, tier, flags }),
   );
   assert.equal(
-    afterRecs.filter((r) => (r.flags & LABEL_MARKER) !== 0 && r.tier === MARKER.RESULT_PIN).length,
+    afterRecs.filter((r) => (r.flags & LABEL_MARKER) !== 0 && (r.tier & LABEL_TIER_MASK) === MARKER.RESULT_PIN).length,
     0,
     'clearing result set must remove result pins',
   );

@@ -22,13 +22,17 @@ export class LabelBitmapCache {
   }
 
   invalidateIfNeeded(generation: bigint, theme: string, locale: string, dpr: number): void {
-    if (this.generation !== generation || this.theme !== theme || this.locale !== locale || this.dpr !== dpr) {
+    if (!this.matchesContext(generation, theme, locale, dpr)) {
       this.clear();
       this.generation = generation;
       this.theme = theme;
       this.locale = locale;
       this.dpr = dpr;
     }
+  }
+
+  matchesContext(generation: bigint, theme: string, locale: string, dpr: number): boolean {
+    return this.generation === generation && this.theme === theme && this.locale === locale && this.dpr === dpr;
   }
 
   get(key: string): ImageBitmap | undefined {

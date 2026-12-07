@@ -28,7 +28,7 @@ final class LabelBitmapCache {
         }
     }
 
-    static let maxBytes = 4 * 1024 * 1024
+    nonisolated static let maxBytes = 4 * 1024 * 1024
 
     let maxBytes: Int
     private var entries: [Key: Node] = [:]

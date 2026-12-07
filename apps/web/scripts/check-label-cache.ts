@@ -80,6 +80,26 @@ cache.invalidateIfNeeded(2n, 'dark', 'ja', 200);
 assert.equal(cache.size(), 0);
 assert.equal(b6.closed, true);
 
+// 3b. Context guard (`matchesContext`) rejects stale async completions without wiping active entries (N2)
+assert.equal(cache.matchesContext(2n, 'dark', 'ja', 200), true);
+assert.equal(cache.matchesContext(1n, 'dark', 'ja', 200), false, 'stale generation must not match');
+assert.equal(cache.matchesContext(2n, 'light', 'ja', 200), false, 'stale theme must not match');
+assert.equal(cache.matchesContext(2n, 'dark', 'en', 200), false, 'stale locale must not match');
+assert.equal(cache.matchesContext(2n, 'dark', 'ja', 100), false, 'stale dpr must not match');
+
+const activeBitmap = new MockBitmap();
+cache.set('active', asBitmap(activeBitmap), 1024);
+const staleBitmap = new MockBitmap();
+if (!cache.matchesContext(1n, 'light', 'ja', 200)) {
+  staleBitmap.close();
+} else {
+  cache.set('stale', asBitmap(staleBitmap), 1024);
+}
+assert.equal(staleBitmap.closed, true, 'stale async bitmap must be closed');
+assert.equal(cache.get('stale'), undefined, 'stale async bitmap must not be inserted');
+assert.equal(cache.get('active'), asBitmap(activeBitmap), 'active cache entries must remain untouched');
+cache.clear();
+
 // 4. Oversized entry rejected & closed
 const huge = new MockBitmap();
 cache.set('huge', asBitmap(huge), MAX_LABEL_CACHE_BYTES + 4);

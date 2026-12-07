@@ -289,9 +289,9 @@ mod tests {
 
     #[test]
     fn em_width_cjk_latin_halfwidth_and_combining() {
-        assert!((em_width("新宿駅") - 3.0).abs() < 0.01);
-        assert!((em_width("Shinjuku") - 4.0).abs() < 0.01);
-        assert!((em_width("新宿Shinjuku") - 6.0).abs() < 0.01);
+        assert!((em_width("桜町駅") - 3.0).abs() < 0.01);
+        assert!((em_width("Sakuramachi") - 5.5).abs() < 0.01);
+        assert!((em_width("桜町Sakuramachi") - 7.5).abs() < 0.01);
         // Half-width katakana counts as 0.5 cells each.
         assert!((em_width("ｶﾀｶﾅ") - 2.0).abs() < 0.01);
         // Combining marks and variation selectors count as 0.0 cells.
@@ -305,24 +305,24 @@ mod tests {
     #[test]
     fn cap_label_reserves_ellipsis_and_preserves_graphemes() {
         // Fits without truncation: returned unchanged.
-        assert_eq!(cap_label("新宿駅", 10.0), "新宿駅");
-        assert_eq!(cap_label("新宿駅", 3.0), "新宿駅");
+        assert_eq!(cap_label("桜町駅", 10.0), "桜町駅");
+        assert_eq!(cap_label("桜町駅", 3.0), "桜町駅");
         // Overflows: reserves 1.0 cell for '…' so prefix + '…' <= max_cells.
-        assert_eq!(cap_label("新宿駅西口", 3.0), "新宿");
-        assert_eq!(cap_label("新宿駅西口", 4.5), "新宿駅");
-        assert_eq!(cap_label("Shinjuku", 3.0), "Shin");
+        assert_eq!(cap_label("桜町駅西口", 3.0), "桜町");
+        assert_eq!(cap_label("桜町駅西口", 4.5), "桜町駅");
+        assert_eq!(cap_label("Sakuramachi", 3.0), "Saku");
         // Never splits combining marks, variation selectors, or ZWJ clusters.
         assert_eq!(cap_label("カ\u{3099}フェテリア", 2.0), "カ\u{3099}");
         assert_eq!(cap_label("e\u{0301}xpress", 2.0), "e\u{0301}x");
-        assert_eq!(cap_label("葛\u{E0100}飾区役所", 2.0), "葛\u{E0100}");
+        assert_eq!(cap_label("葛\u{E0100}葉中央口", 2.0), "葛\u{E0100}");
         assert_eq!(cap_label("👩\u{200D}🦽入口案内所", 2.0), "👩\u{200D}🦽");
     }
 
     #[test]
     fn cap_label_into_never_exceeds_max_cells() {
         let mut buf = String::new();
-        let out = cap_label_into("新宿駅西口バスターミナル", 6.0, &mut buf);
-        assert_eq!(out, "新宿駅西口…");
+        let out = cap_label_into("桜町駅西口バスターミナル", 6.0, &mut buf);
+        assert_eq!(out, "桜町駅西口…");
         assert!(em_width(out) <= 6.0 + 1e-5, "width {} > 6.0", em_width(out));
 
         let out2 = cap_label_into("OK", 10.0, &mut buf);
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(out3, "カ\u{3099}…");
         assert!(em_width(out3) <= 2.0 + 1e-5);
 
-        let out4 = cap_label_into("Shinjuku Station West Exit", 5.0, &mut buf);
+        let out4 = cap_label_into("Sakuramachi Station West Exit", 5.0, &mut buf);
         assert!(out4.ends_with('…'));
         assert!(em_width(out4) <= 5.0 + 1e-5, "{out4} width {}", em_width(out4));
     }
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn kinsoku_never_breaks_before_closing_punctuation() {
-        let text = "「新宿」駅";
+        let text = "「桜町」駅";
         let brk = kinsoku_break(text, 2.0);
         if let Some(pos) = brk {
             let after = &text[pos..];
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn kinsoku_break_korean_station() {
-        let text = "서울역광장출구";
+        let text = "푸른역광장출구";
         let brk = kinsoku_break(text, 4.0);
         assert!(brk.is_some());
         let pos = brk.unwrap();
@@ -398,14 +398,14 @@ mod tests {
 
     #[test]
     fn kinsoku_break_traditional_chinese() {
-        let text = "台北車站東出口";
+        let text = "櫻町車站東出口";
         let brk = kinsoku_break(text, 4.0);
         assert!(brk.is_some());
     }
 
     #[test]
     fn kinsoku_break_simplified_chinese() {
-        let text = "上海虹桥站西广场";
+        let text = "樱町中央站西广场";
         let brk = kinsoku_break(text, 4.0);
         assert!(brk.is_some());
     }
@@ -419,6 +419,6 @@ mod tests {
 
     #[test]
     fn kinsoku_no_break_when_fits() {
-        assert_eq!(kinsoku_break("新宿", 5.0), None);
+        assert_eq!(kinsoku_break("桜町中央", 5.0), None);
     }
 }

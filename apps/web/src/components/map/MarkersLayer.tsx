@@ -373,11 +373,10 @@ export function MarkersLayer() {
               pendingBitmapsRef.current.delete(cacheKey);
               if (!rendered) return;
               const activeCache = labelCacheRef.current;
-              if (!activeCache) {
+              if (!activeCache || !activeCache.matchesContext(gen, themeKey, loc, dprKey)) {
                 rendered.bitmap.close();
                 return;
               }
-              activeCache.invalidateIfNeeded(gen, themeKey, loc, dprKey);
               activeCache.set(cacheKey, rendered.bitmap, rendered.bytes, rendered.widthPt, rendered.heightPt);
               knzRuntime.wake();
             });
