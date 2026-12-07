@@ -84,6 +84,7 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
         } else {
             rawTouches.removeAll()
             touches = 0
+            mode = .undecided
             updatePointerDown()
         }
         host.viewDidMoveToWindow(self)
@@ -131,6 +132,10 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
             onUserGesture()
             begin(recognizer, count)
         case .changed:
+            if mode == .tilt && count < 2 {
+                host.endTiltGesture()
+                mode = .undecided
+            }
             if count != touches {
                 // A finger landed or lifted: carry on from where the fingers are now.
                 begin(recognizer, count)
@@ -140,6 +145,10 @@ final class MetalMapView: UIView, UIGestureRecognizerDelegate {
                 twoFinger(Pair(recognizer.location(ofTouch: 0, in: self), recognizer.location(ofTouch: 1, in: self)))
             }
         default:
+            if mode == .tilt {
+                host.endTiltGesture()
+            }
+            mode = .undecided
             touches = 0
         }
         updatePointerDown()

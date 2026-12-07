@@ -108,6 +108,7 @@ const N: usize = 1;
 const SPAN: usize = 3;
 const AZIMUTH: usize = 4;
 const TILT: usize = 5;
+const LENS: usize = 6;
 const SHIFT_X: usize = 7;
 const SHIFT_Y: usize = 8;
 
@@ -660,7 +661,10 @@ impl Camera {
             self.goal.azimuth = v;
         }
         if let Some(v) = tilt {
-            self.goal.tilt = v.clamp(0.0, MAX_TILT);
+            let next_tilt = v.clamp(0.0, MAX_TILT);
+            self.goal.tilt = next_tilt;
+            self.goal.lens = crate::blend::lens(crate::blend::tau_from_tilt(next_tilt));
+            self.mode = if next_tilt > 0.0 { ViewMode::Oblique3d } else { ViewMode::Plan2d };
         }
     }
 
@@ -809,7 +813,11 @@ impl Camera {
         (self.viewport[0] * 0.06).min(56.0)
     }
 
-    /// Direct manipulation: rotate by `d_azimuth`, tilt by `d_tilt` (3D only).
+    /// Direct manipulation: rotate by `d_azimuth`, tilt by `d_tilt`.
+    /// Tilting up from 2D smoothly enters 3D tilt; tilting down toward `0°`
+    /// keeps the lens coupled to tilt via [`crate::blend::lens`]. Call
+    /// [`end_tilt_gesture`](Self::end_tilt_gesture) on release to snap pitch
+    /// `< 8°` back to exact `0.0` 2D ortho.
     pub fn orbit(&mut self, d_azimuth: f32, d_tilt: f32) {
         if !d_azimuth.is_finite() || !d_tilt.is_finite() {
             return;
@@ -821,11 +829,33 @@ impl Camera {
             self.goal.azimuth = self.cur.azimuth;
             self.hold(AZIMUTH);
         }
-        if self.mode == ViewMode::Oblique3d && d_tilt != 0.0 {
-            self.cur.tilt = (self.cur.tilt + d_tilt).clamp(MIN_TILT_3D, MAX_TILT);
-            self.goal.tilt = self.cur.tilt;
+        if d_tilt != 0.0 && (self.mode == ViewMode::Oblique3d || d_tilt > 0.0) {
+            let next_tilt = (self.cur.tilt + d_tilt).clamp(0.0, MAX_TILT);
+            if next_tilt > 0.0 {
+                self.mode = ViewMode::Oblique3d;
+            }
+            self.cur.tilt = next_tilt;
+            self.goal.tilt = next_tilt;
             self.hold(TILT);
+            let next_lens = crate::blend::lens(crate::blend::tau_from_tilt(next_tilt));
+            self.cur.lens = next_lens;
+            self.goal.lens = next_lens;
+            self.hold(LENS);
         }
+    }
+
+    /// Finalises a tilt gesture. If pitch is below `8°`
+    /// ([`crate::blend::SNAP_TO_2D_RAD`]), smoothly eases back to exact `0.0`
+    /// 2D ortho (`ViewMode::Plan2d`) while keeping the current bearing.
+    /// Returns `true` when the snap to 2D ortho was triggered.
+    pub fn end_tilt_gesture(&mut self) -> bool {
+        if crate::blend::should_snap_to_2d(self.cur.tilt) && (self.mode == ViewMode::Oblique3d || self.cur.tilt > 0.0 || self.cur.lens > 0.0) {
+            self.mode = ViewMode::Plan2d;
+            self.goal.tilt = 0.0;
+            self.goal.lens = 0.0;
+            return true;
+        }
+        false
     }
 
     /// Takes one rig value out of the move under way: it stays where direct
@@ -847,11 +877,11 @@ impl Camera {
     /// overflow on the way (a drag of `3e38` points, times metres per point):
     /// such a step is undone whole, and the view stays where it was.
     fn checked(&mut self, step: impl FnOnce(&mut Self)) {
-        let before = (self.cur, self.goal, self.tween, self.spring, self.vel);
+        let before = (self.cur, self.goal, self.tween, self.spring, self.vel, self.mode);
         step(self);
         let finite = |rig: &Rig| rig.values().iter().all(|v| v.is_finite());
         if ![self.cur, self.goal, self.tween.from, self.tween.to, self.spring, self.vel].iter().all(finite) {
-            (self.cur, self.goal, self.tween, self.spring, self.vel) = before;
+            (self.cur, self.goal, self.tween, self.spring, self.vel, self.mode) = before;
         }
     }
 
@@ -1052,11 +1082,11 @@ impl Camera {
     /// the view is still moving; the step that ends a move lands exactly on
     /// its goal, and the next one returns false.
     pub fn tick(&mut self, dt: f32) -> bool {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         if self.is_settled() && self.vel.values().iter().all(|v| v.abs() < SETTLED) {
             self.snap();
             return false;
         }
-        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         if !self.catch_up && self.subject_is_far() {
             self.start_catch_up();
         }
@@ -1134,7 +1164,8 @@ impl Camera {
         let far = (to_scene + radius).max(near + 60.0);
         let ortho = Mat4::orthographic_rh(c.span * 0.5 * aspect, c.span * 0.5, near, far);
         let persp = Mat4::perspective_rh(FOV_Y_RAD, aspect, near, far);
-        let mut proj = ortho.lerp(persp, c.lens.clamp(0.0, 1.0));
+        let blend_t = crate::blend::lens_matrix_blend(c.lens.clamp(0.0, 1.0), distance);
+        let mut proj = ortho.lerp(persp, blend_t);
         if c.shift_x != 0.0 || c.shift_y != 0.0 {
             // Off-centre, as MapLibre's camera padding: the picture slides on the screen, the focus with it, and
             // every projection, pick ray and frustum taken from these matrices slides alike.
@@ -2530,5 +2561,50 @@ mod tests {
         let extent = [x0, y0, x1, y1];
         assert!(x0 > 0.0 && x1 < 390.0 && y0 > 300.0 && y1 < 400.0, "the station spans {extent:?}, outside the clear band [0, 300, 390, 400]");
         assert!(!overlaps(extent, obstacle), "{extent:?} under the control");
+    }
+
+    #[test]
+    fn holding_low_tilt_does_not_prematurely_snap_or_freeze_other_channels() {
+        let mut camera = Camera::new(1280, 800);
+        camera.set_mode(ViewMode::Oblique3d);
+        camera.snap();
+        // Start concurrent follow (x, n) and elevation (y_m) channels.
+        camera.follow(Some(30.0), Some(15.0), None);
+        camera.set_focus_elevation(5.0);
+        // Tilt down to 5° (< 8°) and hold fingers still for > 200 ms.
+        let five_deg = 5.0_f32.to_radians();
+        camera.orbit(0.0, five_deg - camera.rig().tilt);
+        assert_eq!(camera.mode(), ViewMode::Oblique3d);
+        for _ in 0..15 {
+            camera.tick(1.0 / 60.0);
+        }
+        assert_eq!(camera.mode(), ViewMode::Oblique3d, "holding tilt at 5° for 250 ms must not prematurely snap to 2D");
+        assert!((camera.rig().tilt - five_deg).abs() < 1e-4, "tilt stayed held at 5°");
+        assert!(camera.rig().y_m > 0.5, "concurrent y_m tween must not freeze during tilt drag: y_m={}", camera.rig().y_m);
+        assert!(camera.rig().x > 1.0 && camera.rig().n > 0.5, "concurrent follow spring must not freeze during tilt drag: {:?}", camera.rig());
+
+        // Explicit release snaps cleanly to 0.0 2D ortho.
+        assert!(camera.end_tilt_gesture());
+        assert_eq!(camera.mode(), ViewMode::Plan2d);
+        assert_eq!(camera.goal().tilt, 0.0);
+        assert_eq!(camera.goal().lens, 0.0);
+        settle(&mut camera);
+        assert_eq!(camera.rig().tilt, 0.0);
+        assert_eq!(camera.rig().lens, 0.0);
+    }
+
+    #[test]
+    fn fly_to_couples_lens_and_mode_with_tilt() {
+        let mut camera = Camera::new(1280, 800);
+        assert_eq!(camera.mode(), ViewMode::Plan2d);
+        camera.fly_to(None, None, None, None, None, Some(0.5));
+        assert_eq!(camera.mode(), ViewMode::Oblique3d);
+        let expected_lens = crate::blend::lens(crate::blend::tau_from_tilt(0.5));
+        assert!((camera.goal().lens - expected_lens).abs() < 1e-6);
+
+        camera.fly_to(None, None, None, None, None, Some(0.0));
+        assert_eq!(camera.mode(), ViewMode::Plan2d);
+        assert_eq!(camera.goal().tilt, 0.0);
+        assert_eq!(camera.goal().lens, 0.0);
     }
 }

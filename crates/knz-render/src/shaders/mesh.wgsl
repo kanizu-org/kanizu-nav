@@ -25,7 +25,7 @@ struct Globals {
     // rgb = casing colour, w = chevron spacing in metres.
     route_casing: vec4<f32>,
     // x = chevron speed in m/s, y = time in seconds, z = plan ink (1 in plan,
-    // 0 in 3D), w unused.
+    // 0 in 3D), w = exploded world y clip plane for `fs_lit_clip`.
     params: vec4<f32>,
     // rgb = origin pin colour, w = screen-clamped ribbon half-width in metres.
     pin_origin: vec4<f32>,
@@ -34,7 +34,7 @@ struct Globals {
     // rgb = route outer rim colour, w = slab thickness in metres (set with or without a route).
     route_rim: vec4<f32>,
     // x = walked metres of the next maneuver (< 0 for none), y = arrowhead
-    // length in metres, zw unused.
+    // length in metres, z = upward-cutaway tip start (< 0 for none), w = cutaway arrowhead length.
     nav_cue: vec4<f32>,
     // xyz = accuracy halo centre on the walking surface, w = 1-sigma radius in metres.
     halo: vec4<f32>,
@@ -56,6 +56,7 @@ struct Draw {
 
 const CLASS_PAPER: u32 = 1u;
 const CLASS_GLASS: u32 = 2u;
+const CLASS_METAL: u32 = 3u;
 const CLASS_AO: u32 = 4u;
 const CLASS_EDGE: u32 = 5u;
 
@@ -83,6 +84,8 @@ struct Varyings {
     @location(3) opacity: f32,
     // Height above the storey's walking surface: the slab band is below 0.
     @location(4) h_rel: f32,
+    // Exploded world-space position for metallic specular and `fs_lit_clip`.
+    @location(5) world_pos: vec3<f32>,
 };
 
 fn finish(world: vec3<f32>, normal: vec3<f32>, in: VertexIn, h_rel: f32) -> Varyings {
@@ -98,6 +101,7 @@ fn finish(world: vec3<f32>, normal: vec3<f32>, in: VertexIn, h_rel: f32) -> Vary
     out.feature = in.feature;
     out.opacity = draw.params.x;
     out.h_rel = h_rel;
+    out.world_pos = world;
     return out;
 }
 
@@ -187,18 +191,19 @@ fn veil(color: vec3<f32>, r: f32, keep: f32) -> vec3<f32> {
     return mix(color, slate, r * mix(0.75, 0.35, keep));
 }
 
-// The sides and underside of a storey's slab, `h` below its walking surface:
-// a plinth that darkens towards its foot and a soffit in shade.
+// The sides and underside of a storey's slab, `h` below its walking surface
+// (`h < -0.02` relative to the floor datum): a skirt that darkens towards its
+// foot and a crisp shaded soffit so suspended slabs read cleanly.
 fn slab_shade(h: f32, n: vec3<f32>) -> f32 {
     let t = max(globals.route_rim.w, 0.01);
-    if (h >= -0.01 || h < -t - 0.05) {
+    if (h >= -0.02 || h < -2.0) {
         return 1.0;
     }
     if (n.y < -0.5) {
-        return 0.72;
+        return 0.70;
     }
     if (n.y < 0.5) {
-        return mix(0.80, 0.94, clamp((h + t) / t, 0.0, 1.0));
+        return mix(0.74, 0.92, clamp((h + t) / t, 0.0, 1.0));
     }
     return 1.0;
 }
@@ -217,8 +222,7 @@ fn shade(n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
     return clamp(albedo * (raw * exposure), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-@fragment
-fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
+fn shade_fragment(in: Varyings) -> vec4<f32> {
     let len = length(in.normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / len, len > 1e-5);
     let material = in.feature.y;
@@ -246,6 +250,22 @@ fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
     // A receded storey's relief is compressed: its faces turn towards the sky together.
     let relief = normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.6 * r));
     var color = shade(relief, albedo) * slab_shade(in.h_rel, n);
+    if (material == CLASS_METAL) {
+        // Subtle Blinn-Phong metallic sheen on escalators, comb plates, gates and handrails.
+        let v_raw = globals.eye.xyz - in.world_pos;
+        let v_len = length(v_raw);
+        if (v_len > 1e-5) {
+            let v = v_raw / v_len;
+            let h_raw = globals.sun_dir.xyz + v;
+            let h_len = length(h_raw);
+            if (h_len > 1e-5) {
+                let half_vec = h_raw / h_len;
+                let ndoth = max(dot(relief, half_vec), 0.0);
+                let spec = pow(ndoth, 32.0) * 0.22 * (1.0 - 0.7 * r);
+                color = clamp(color + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+        }
+    }
     color = veil(color, r, keep);
     var alpha = in.opacity;
     if (material == CLASS_GLASS) {
@@ -255,6 +275,23 @@ fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
         color = mix(color, globals.highlight.rgb, 0.10);
     }
     return vec4<f32>(display(color), alpha);
+}
+
+// Main opaque/ghost/glass fragment shader: 100% free of `discard` so mobile
+// TBDR Early-Z hidden surface removal stays active across every floor slab.
+@fragment
+fn fs_lit(in: Varyings) -> @location(0) vec4<f32> {
+    return shade_fragment(in);
+}
+
+// Dedicated cutaway-clip fragment shader used ONLY for upward-leaving connectors
+// clipped at head height (`globals.params.w`).
+@fragment
+fn fs_lit_clip(in: Varyings) -> @location(0) vec4<f32> {
+    if (in.world_pos.y > globals.params.w) {
+        discard;
+    }
+    return shade_fragment(in);
 }
 
 // Depth prepass of the ghost layer: colour writes are masked off.

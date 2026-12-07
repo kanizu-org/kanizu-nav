@@ -90,6 +90,7 @@ fn storeys(pkg: &LoadedPackage) -> Vec<FloorAsset> {
             bounds: Aabb::EMPTY,
             slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
+            slab_hull: knz_scene::labels::SlabHull::EMPTY,
         })
         .collect()
 }

@@ -548,8 +548,8 @@ export interface RustMapView {
   active_floor: number;
   level_id: string | null;
   mode: 'plan_2d' | 'oblique_3d';
-  cutaway: 'single_floor' | 'cutaway' | 'ghost';
-  cutaway_mode: 'single_floor' | 'stack' | 'stack_ghost';
+  cutaway: 'single_floor' | 'cutaway' | 'ghost' | 'route_stack';
+  cutaway_mode: 'single_floor' | 'stack' | 'stack_ghost' | 'route_stack';
   /** The spread drawn; `explode_requested` is the one asked for, `explode_max` the widest the view allows. */
   explode: number;
   explode_requested: number;

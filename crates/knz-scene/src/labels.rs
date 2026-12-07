@@ -184,6 +184,251 @@ impl PinnedSet {
 /// records a frame reports stay bounded.
 pub const MAX_MARKERS: usize = 64;
 
+/// Maximum number of 3D floor tag anchors emitted per frame (Arena 6).
+pub const MAX_3D_FLOOR_TAGS: usize = 6;
+
+/// Number of perimeter support points in a compact [`SlabHull`].
+pub const SLAB_HULL_POINTS: usize = 8;
+
+/// Eight unit directions (45° steps) used to extract the compact 8-point
+/// octagonal convex hull of a floor slab in world `(x, z)`.
+const HULL_DIRS: [[f32; 2]; SLAB_HULL_POINTS] = [
+    [1.0, 0.0],
+    [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+    [0.0, 1.0],
+    [-std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+    [-1.0, 0.0],
+    [-std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2],
+    [0.0, -1.0],
+    [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2],
+];
+
+/// Compact 8-point convex/oriented perimeter hull of a storey's slab in world
+/// `(x, z)`, used to compute zoom-sliding 3D floor tag anchors with zero
+/// per-frame heap allocations (Arena 6).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SlabHull {
+    points: [[f32; 2]; SLAB_HULL_POINTS],
+    valid: bool,
+}
+
+impl SlabHull {
+    pub const EMPTY: Self = Self { points: [[0.0; 2]; SLAB_HULL_POINTS], valid: false };
+
+    /// Extracts the 8 extremal support points along [`HULL_DIRS`] from an
+    /// iterator of world `(x, z)` coordinates.
+    pub fn from_points_xz(points_xz: impl IntoIterator<Item = [f32; 2]>) -> Self {
+        let mut best = [f32::NEG_INFINITY; SLAB_HULL_POINTS];
+        let mut pts = [[0.0f32; 2]; SLAB_HULL_POINTS];
+        let mut any = false;
+        for [x, z] in points_xz {
+            if !(x.is_finite() && z.is_finite()) {
+                continue;
+            }
+            any = true;
+            for (k, &[dx, dz]) in HULL_DIRS.iter().enumerate() {
+                let d = x * dx + z * dz;
+                if d > best[k] {
+                    best[k] = d;
+                    pts[k] = [x, z];
+                }
+            }
+        }
+        Self { points: pts, valid: any }
+    }
+
+    /// Builds an 8-point perimeter hull from an axis-aligned bounding box.
+    pub fn from_aabb(bounds: &Aabb) -> Self {
+        if bounds.is_empty() {
+            return Self::EMPTY;
+        }
+        let (x0, x1) = (bounds.min.x, bounds.max.x);
+        let (z0, z1) = (bounds.min.z, bounds.max.z);
+        let (mx, mz) = ((x0 + x1) * 0.5, (z0 + z1) * 0.5);
+        Self { points: [[x1, mz], [x1, z1], [mx, z1], [x0, z1], [x0, mz], [x0, z0], [mx, z0], [x1, z0]], valid: true }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    pub fn points(&self) -> &[[f32; 2]; SLAB_HULL_POINTS] {
+        &self.points
+    }
+
+    /// Computes the zoom-sliding screen anchor `(x_pt, y_pt, depth)` of this
+    /// floor slab at exploded height `y_world`, clipping the 8-point hull
+    /// polygon against `camera.free_area()` using stack buffers only (zero
+    /// heap allocations). When `preferred` (the slab's projected anchor corner)
+    /// is already inside `free_area`, returns it directly; when zoomed or panned
+    /// so `preferred` leaves `free_area`, slides continuously along the closest
+    /// visible edge of the clipped 8-point hull.
+    pub fn screen_anchor(&self, y_world: f32, preferred: crate::camera::Projected, camera: &CameraSnapshot) -> Option<(f32, f32, f32)> {
+        if !self.valid || !y_world.is_finite() {
+            return None;
+        }
+        let [fx0, fy0, fx1, fy1] = camera.free_area();
+        if preferred.in_depth_range
+            && preferred.x.is_finite()
+            && preferred.y.is_finite()
+            && preferred.depth.is_finite()
+            && preferred.x >= fx0
+            && preferred.x <= fx1
+            && preferred.y >= fy0
+            && preferred.y <= fy1
+        {
+            return Some((preferred.x, preferred.y, preferred.depth));
+        }
+
+        // Transform the 8 hull vertices into homogeneous clip space and run a
+        // stack-only 4D Sutherland-Hodgman clip against the near/far planes
+        // before perspective divide so zoomed-in views over large station slabs
+        // never drop edges whose endpoints lie behind the camera.
+        let mut clip_a = [[0.0f32; 4]; 12];
+        let mut clip_b = [[0.0f32; 4]; 12];
+        let mut clip_len = 0usize;
+        for &[x, z] in &self.points {
+            let c = camera.view_proj.project(Vec3 { x, y: y_world, z });
+            if c.iter().all(|v| v.is_finite()) {
+                clip_a[clip_len] = c;
+                clip_len += 1;
+            }
+        }
+        if clip_len == 0 {
+            return None;
+        }
+        let clip_4d = |src: &[[f32; 4]], src_len: usize, dst: &mut [[f32; 4]; 12], eval: &dyn Fn(&[f32; 4]) -> f32| -> usize {
+            if src_len == 0 {
+                return 0;
+            }
+            let mut out = 0usize;
+            let mut prev = src[src_len - 1];
+            let mut prev_d = eval(&prev);
+            for &cur in &src[..src_len] {
+                let cur_d = eval(&cur);
+                if (cur_d >= 0.0) != (prev_d >= 0.0) {
+                    let denom = prev_d - cur_d;
+                    let t = if denom.abs() > 1e-12 { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
+                    if out < dst.len() {
+                        dst[out] = [
+                            prev[0] + (cur[0] - prev[0]) * t,
+                            prev[1] + (cur[1] - prev[1]) * t,
+                            prev[2] + (cur[2] - prev[2]) * t,
+                            prev[3] + (cur[3] - prev[3]) * t,
+                        ];
+                        out += 1;
+                    }
+                }
+                if cur_d >= 0.0 && out < dst.len() {
+                    dst[out] = cur;
+                    out += 1;
+                }
+                prev = cur;
+                prev_d = cur_d;
+            }
+            out
+        };
+        clip_len = clip_4d(&clip_a, clip_len, &mut clip_b, &|v| v[2]);
+        clip_len = clip_4d(&clip_b, clip_len, &mut clip_a, &|v| v[3] - 1e-4);
+        clip_len = clip_4d(&clip_a, clip_len, &mut clip_b, &|v| v[3] - v[2]);
+        if clip_len == 0 {
+            return None;
+        }
+
+        let mut buf_a = [[0.0f32; 3]; 16];
+        let mut buf_b = [[0.0f32; 3]; 16];
+        let mut len = 0usize;
+        for c in &clip_b[..clip_len] {
+            if c[3] <= 1e-6 {
+                continue;
+            }
+            let inv = 1.0 / c[3];
+            let x = (c[0] * inv * 0.5 + 0.5) * camera.viewport[0];
+            let y = (0.5 - c[1] * inv * 0.5) * camera.viewport[1];
+            let depth = (c[2] * inv).clamp(0.0, 1.0);
+            if x.is_finite() && y.is_finite() && depth.is_finite() && (len == 0 || (buf_a[len - 1][0] - x).hypot(buf_a[len - 1][1] - y) > 0.25) {
+                buf_a[len] = [x, y, depth];
+                len += 1;
+            }
+        }
+        if len > 1 && (buf_a[len - 1][0] - buf_a[0][0]).hypot(buf_a[len - 1][1] - buf_a[0][1]) <= 0.25 {
+            len -= 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        let pad_x = 12.0f32.min((fx1 - fx0) * 0.45).max(0.0);
+        let pad_y = 14.0f32.min((fy1 - fy0) * 0.45).max(0.0);
+        let (rx0, ry0, rx1, ry1) = (fx0 + pad_x, fy0 + pad_y, fx1 - pad_x, fy1 - pad_y);
+
+        if len == 1 {
+            let p = buf_a[0];
+            return (p[0] >= rx0 && p[0] <= rx1 && p[1] >= ry0 && p[1] <= ry1).then_some((p[0], p[1], p[2]));
+        }
+
+        // Clip projected polygon against the 4 half-planes of the inset free area.
+        let clip_edge = |src: &[[f32; 3]], src_len: usize, dst: &mut [[f32; 3]; 16], axis: usize, limit: f32, keep_ge: bool| -> usize {
+            if src_len == 0 {
+                return 0;
+            }
+            let inside = |v: &[f32; 3]| if keep_ge { v[axis] >= limit } else { v[axis] <= limit };
+            let mut out = 0usize;
+            let mut prev = src[src_len - 1];
+            let mut prev_in = inside(&prev);
+            for &cur in &src[..src_len] {
+                let cur_in = inside(&cur);
+                if cur_in != prev_in {
+                    let denom = cur[axis] - prev[axis];
+                    let t = if denom.abs() > 1e-6 { ((limit - prev[axis]) / denom).clamp(0.0, 1.0) } else { 0.0 };
+                    if out < dst.len() {
+                        dst[out] = [prev[0] + (cur[0] - prev[0]) * t, prev[1] + (cur[1] - prev[1]) * t, prev[2] + (cur[2] - prev[2]) * t];
+                        out += 1;
+                    }
+                }
+                if cur_in && out < dst.len() {
+                    dst[out] = cur;
+                    out += 1;
+                }
+                prev = cur;
+                prev_in = cur_in;
+            }
+            out
+        };
+
+        len = clip_edge(&buf_a, len, &mut buf_b, 0, rx0, true);
+        len = clip_edge(&buf_b, len, &mut buf_a, 0, rx1, false);
+        len = clip_edge(&buf_a, len, &mut buf_b, 1, ry0, true);
+        len = clip_edge(&buf_b, len, &mut buf_a, 1, ry1, false);
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            return Some((buf_a[0][0], buf_a[0][1], buf_a[0][2]));
+        }
+
+        // Project `target` onto the boundary of the clipped convex slab polygon `buf_a[0..len]`.
+        let target = if preferred.in_depth_range && preferred.x.is_finite() && preferred.y.is_finite() { [preferred.x, preferred.y] } else { [rx0, ry1] };
+        let mut best = buf_a[0];
+        let mut best_dist = f32::INFINITY;
+        for i in 0..len {
+            let a = buf_a[i];
+            let b = buf_a[(i + 1) % len];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 > 1e-6 { (((target[0] - a[0]) * dx + (target[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let cx = a[0] + dx * t;
+            let cy = a[1] + dy * t;
+            let dist = (cx - target[0]).hypot(cy - target[1]);
+            if dist < best_dist {
+                best_dist = dist;
+                best = [cx, cy, a[2] + (b[2] - a[2]) * t];
+            }
+        }
+        Some((best[0], best[1], best[2]))
+    }
+}
+
 /// Maximum visible result pins emitted per frame from a [`ResultSet`], keeping
 /// dense result sets (500+ POIs) bounded within the marker channel cap.
 pub const MAX_RESULT_PINS: usize = MAX_MARKERS;
@@ -657,6 +902,7 @@ fn place(
     source: &LabelSource,
     camera: &CameraSnapshot,
     floor_state: &impl Fn(usize) -> Option<f32>,
+    floor_hull: &impl Fn(usize) -> Option<SlabHull>,
     occluders: &[Occluder<'_>],
     options: &LabelOptions,
     max_tier: u8,
@@ -667,7 +913,19 @@ fn place(
     let [w, h] = camera.viewport;
     let world = source.position + Vec3 { x: 0.0, y: y_offset + options.lift_m, z: 0.0 };
     let p = camera.project(world);
-    let mut placed = Placed { x: p.x, y: p.y, depth: p.depth, candidate: false, occluded: false, under_chrome: false };
+    let (px, py, pdepth, in_depth_range, hull_used) = if let LabelKind::Floor(f) = source.kind {
+        if let Some(hull) = floor_hull(f).filter(SlabHull::is_valid) {
+            match hull.screen_anchor(world.y, p, camera) {
+                Some((ax, ay, ad)) => (ax, ay, ad, true, true),
+                None => (p.x, p.y, p.depth, false, true),
+            }
+        } else {
+            (p.x, p.y, p.depth, p.in_depth_range, false)
+        }
+    } else {
+        (p.x, p.y, p.depth, p.in_depth_range, false)
+    };
+    let mut placed = Placed { x: px, y: py, depth: pdepth, candidate: false, occluded: false, under_chrome: false };
     // A floor tag under the chrome is out of reach, so it must not push the tags above it either.
     let [x0, y0, x1, y1] = if matches!(source.kind, LabelKind::Floor(_)) { camera.free_area() } else { [0.0, 0.0, w, h] };
     // A POI label reaching under the search bar or the sheet, both as wide as the view, is not drawn,
@@ -677,15 +935,16 @@ fn place(
     let (half, slack) = (options.box_pt[1] * 0.5, if was_under_chrome { CHROME_HYSTERESIS_PT } else { 0.0 });
     placed.under_chrome = matches!(source.kind, LabelKind::Poi(_))
         && options.pinned != Some(source.kind)
-        && ((top > 0.0 && p.y - half < top + slack) || (bottom < h && p.y + half > bottom - slack));
+        && ((top > 0.0 && py - half < top + slack) || (bottom < h && py + half > bottom - slack));
     let tier_ok = source.tier <= max_tier || options.nav_pinned.rank(source.kind).is_some();
-    if wanted(source) && tier_ok && p.in_depth_range && p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
-        // A floor tag names its storey from the slab's corner and stays up while the
+    let in_bounds = hull_used || (px >= x0 && px <= x1 && py >= y0 && py <= y1);
+    if wanted(source) && tier_ok && in_depth_range && in_bounds {
+        // A floor tag names its storey from the slab's perimeter and stays up while the
         // storey is on show; a POI label is only worth drawing if its subject can be seen.
         // The viewer's end of the sight line is the anchor's point on the near plane,
         // which holds for the plan's parallel rays as for a perspective.
         let hideable = matches!(source.kind, LabelKind::Poi(_)) && !occluders.is_empty();
-        placed.occluded = hideable && is_occluded(world, camera.screen_ray(p.x, p.y).origin, occluders);
+        placed.occluded = hideable && is_occluded(world, camera.screen_ray(px, py).origin, occluders);
         placed.candidate = !placed.occluded;
     }
     Some(placed)
@@ -936,6 +1195,31 @@ fn stack_floor_tags(
     std::mem::swap(&mut sides.last, &mut sides.next);
 }
 
+/// Caps 3D floor tag candidates to at most [`MAX_3D_FLOOR_TAGS`], keeping the
+/// storeys closest to `active_floor` (zero heap allocations).
+fn cap_floor_tags(sources: &[LabelSource], candidates: &mut Vec<(usize, f32, f32, f32)>, active_floor: usize) {
+    let tag_count = candidates.iter().filter(|c| matches!(sources[c.0].kind, LabelKind::Floor(_))).count();
+    if tag_count <= MAX_3D_FLOOR_TAGS {
+        return;
+    }
+    // Keep the `MAX_3D_FLOOR_TAGS` floor tags with smallest `(abs_diff(active_floor), floor, source)`.
+    let mut keep = [(usize::MAX, usize::MAX, usize::MAX); MAX_3D_FLOOR_TAGS];
+    for c in candidates.iter() {
+        let LabelKind::Floor(f) = sources[c.0].kind else { continue };
+        let key = (f.abs_diff(active_floor), f, c.0);
+        if key < keep[MAX_3D_FLOOR_TAGS - 1] {
+            keep[MAX_3D_FLOOR_TAGS - 1] = key;
+            // Insertion-sort back into place (6 elements).
+            let mut k = MAX_3D_FLOOR_TAGS - 1;
+            while k > 0 && keep[k] < keep[k - 1] {
+                keep.swap(k, k - 1);
+                k -= 1;
+            }
+        }
+    }
+    candidates.retain(|c| !matches!(sources[c.0].kind, LabelKind::Floor(_)) || keep.iter().any(|&(_, _, src)| src == c.0));
+}
+
 /// Drops the floor tags the stack holds back, and those it pushed out of the
 /// area the padding leaves free: a tag above the top of the screen or under
 /// the chrome cannot be drawn.
@@ -970,16 +1254,19 @@ pub fn project_labels(
     occluders: &[Occluder<'_>],
     options: &LabelOptions,
 ) -> Vec<LabelAnchor> {
-    project_labels_where(sources, camera, floor_state, occluders, options, |_| true)
+    project_labels_where(sources, camera, floor_state, |_| None, 0, occluders, options, |_| true)
 }
 
 /// [`project_labels`] over the sources `wanted` accepts. A source it turns
 /// down still gets its point, but is never `visible` and takes no part in the
 /// collision pass, so it cannot push a wanted label off the screen.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_labels_where(
     sources: &[LabelSource],
     camera: &CameraSnapshot,
     floor_state: impl Fn(usize) -> Option<f32>,
+    floor_hull: impl Fn(usize) -> Option<SlabHull>,
+    active_floor: usize,
     occluders: &[Occluder<'_>],
     options: &LabelOptions,
     wanted: impl Fn(&LabelSource) -> bool,
@@ -989,7 +1276,7 @@ pub(crate) fn project_labels_where(
     let (mut candidates, mut under_chrome) = (Vec::new(), Vec::new());
     for (i, source) in sources.iter().enumerate() {
         let mut anchor = LabelAnchor { kind: source.kind, x: 0.0, y: 0.0, depth: 1.0, tier: source.tier, visible: false, occluded: false };
-        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &wanted, false) {
+        if let Some(placed) = place(source, camera, &floor_state, &floor_hull, occluders, options, max_tier, &wanted, false) {
             (anchor.x, anchor.y, anchor.depth, anchor.occluded) = (placed.x, placed.y, placed.depth, placed.occluded);
             if placed.candidate {
                 candidates.push((i, placed.x, placed.y, placed.depth));
@@ -1000,6 +1287,7 @@ pub(crate) fn project_labels_where(
         }
         anchors.push(anchor);
     }
+    cap_floor_tags(sources, &mut candidates, active_floor);
     let mut held = Vec::new();
     // One frame on its own: as if the view were moving, with nothing held before.
     stack_floor_tags(sources, &mut candidates, &mut Vec::new(), &mut held, options.box_pt, &[], &mut Sides::default());
@@ -1033,6 +1321,7 @@ pub(crate) fn project_labels_where(
 /// together this frame. The `markers` claim their room first (see
 /// `claim_markers`); those on show are left in
 /// [`scratch.visible_markers()`](LabelScratch::visible_markers).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_visible_labels_where(
     sources: &[LabelSource],
@@ -1040,6 +1329,25 @@ pub(crate) fn project_visible_labels_where(
     result_set: &ResultSet,
     camera: &CameraSnapshot,
     floor_state: impl Fn(usize) -> Option<f32>,
+    occluders: &[Occluder<'_>],
+    options: &LabelOptions,
+    wanted: impl Fn(&LabelSource) -> bool,
+    spreading: bool,
+    scratch: &mut LabelScratch,
+    out: &mut Vec<VisibleLabel>,
+) {
+    project_visible_labels_with_hulls(sources, markers, result_set, camera, floor_state, |_| None, 0, occluders, options, wanted, spreading, scratch, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_visible_labels_with_hulls(
+    sources: &[LabelSource],
+    markers: &[Marker],
+    result_set: &ResultSet,
+    camera: &CameraSnapshot,
+    floor_state: impl Fn(usize) -> Option<f32>,
+    floor_hull: impl Fn(usize) -> Option<SlabHull>,
+    active_floor: usize,
     occluders: &[Occluder<'_>],
     options: &LabelOptions,
     wanted: impl Fn(&LabelSource) -> bool,
@@ -1084,13 +1392,14 @@ pub(crate) fn project_visible_labels_where(
     };
     for (i, source) in sources.iter().enumerate() {
         let was_under = was_under_chrome.binary_search(&i).is_ok();
-        if let Some(placed) = place(source, camera, &floor_state, occluders, options, max_tier, &keep, was_under).filter(|p| p.candidate) {
+        if let Some(placed) = place(source, camera, &floor_state, &floor_hull, occluders, options, max_tier, &keep, was_under).filter(|p| p.candidate) {
             candidates.push((i, placed.x, placed.y, placed.depth));
             if placed.under_chrome {
                 under_chrome.push(i);
             }
         }
     }
+    cap_floor_tags(sources, candidates, active_floor);
     let floor_tags = candidates.iter().filter(|c| matches!(sources[c.0].kind, LabelKind::Floor(_))).map(|&(i, x, y, _)| (i, x, y));
     let rig = &camera.rig;
     let view = [rig.azimuth, rig.tilt, rig.span, rig.lens, camera.target.y, camera.viewport[0], camera.viewport[1]];
@@ -1835,5 +2144,30 @@ mod tests {
             shown.push(!visible.is_empty());
         }
         assert_eq!(shown, [true, false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn slab_hull_near_plane_clips_large_slab_when_zoomed_in_close() {
+        // 400 m × 400 m station slab viewed closely (span = 16 m, tilt = 50°) near its northern edge (0, 160):
+        // most hull vertices lie behind the camera's near plane, so 4D clip-space clipping is required.
+        let bounds = Aabb { min: vec3(-200.0, 0.0, -200.0), max: vec3(200.0, 3.0, 200.0) };
+        let hull = SlabHull::from_aabb(&bounds);
+        let mut rig = Camera::new(1280, 800);
+        rig.set_scene_bounds(&bounds);
+        rig.set_mode(crate::camera::ViewMode::Oblique3d);
+        rig.fly_to(Some(0.0), Some(160.0), Some(0.0), Some(16.0), Some(0.0), Some(50.0_f32.to_radians()));
+        rig.snap();
+        let cam = rig.snapshot(1.0);
+        // Confirm the test exercises the near-plane bug: several hull vertices are indeed behind the near plane.
+        let behind_count = hull.points().iter().filter(|&&[x, z]| !cam.project(vec3(x, 0.0, z)).in_depth_range).count();
+        assert!(behind_count >= 4, "expected most hull vertices behind near plane, got {behind_count}");
+
+        let preferred = cam.project(vec3(-200.0, 0.0, 200.0));
+        let anchor = hull.screen_anchor(0.0, preferred, &cam).expect("400x400 slab anchor must remain visible when zoomed closely");
+        let [fx0, fy0, fx1, fy1] = cam.free_area();
+        assert!(
+            anchor.0 >= fx0 && anchor.0 <= fx1 && anchor.1 >= fy0 && anchor.1 <= fy1 && (0.0..=1.0).contains(&anchor.2),
+            "anchor {anchor:?} outside free_area {fx0}..{fx1}, {fy0}..{fy1}"
+        );
     }
 }

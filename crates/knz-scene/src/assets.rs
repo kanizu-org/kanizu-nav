@@ -16,7 +16,7 @@ use knz_core::package::LoadedPackage;
 use crate::circulation::{synthesize, CirculationSpec};
 use crate::error::SceneError;
 use crate::glb::{decode_glb, Banding, DecodeOptions, DecodedGlb, FeatureTable, FloorRef, MeshPart};
-use crate::labels::{tier_of, LabelKind, LabelSource, SlabMask};
+use crate::labels::{tier_of, LabelKind, LabelSource, SlabHull, SlabMask};
 use crate::math::{vec3, Aabb, Vec3};
 use crate::mesh::{Layer, MeshChunk, MeshStats, LEVEL_EPS, NO_FEATURE};
 use crate::palette::Palette;
@@ -73,6 +73,9 @@ pub struct FloorAsset {
     /// Where the floor GLB's opaque geometry is solid in plan: what hides
     /// the labels of the storeys below while this one is on show.
     pub slab: SlabMask,
+    /// Compact 8-point convex/oriented perimeter hull of this storey's slab in
+    /// world `(x, z)` for zoom-sliding 3D floor tags (Arena 6).
+    pub slab_hull: SlabHull,
 }
 
 impl FloorAsset {
@@ -105,6 +108,29 @@ fn slab_mask(chunks: &[MeshChunk]) -> SlabMask {
         }
     }
     mask
+}
+
+/// Compact 8-point `(x, z)` hull of a floor's opaque geometry.
+fn slab_hull(chunks: &[MeshChunk]) -> SlabHull {
+    let mut bounds = Aabb::EMPTY;
+    chunks.iter().for_each(|c| bounds.union(&c.bounds));
+    let hull = SlabHull::from_points_xz(chunks.iter().flat_map(|chunk| {
+        let len = chunk.vertices.len();
+        chunk.groups.iter().filter(|g| g.layer == Layer::Opaque).flat_map(move |g| {
+            chunk.indices.get(g.start as usize..(g.start + g.count) as usize).unwrap_or(&[]).iter().filter_map(move |&idx| {
+                let i = usize::from(idx);
+                (i < len).then(|| {
+                    let p = chunk.world_position(i);
+                    [p.x, p.z]
+                })
+            })
+        })
+    }));
+    if hull.is_valid() {
+        hull
+    } else {
+        SlabHull::from_aabb(&bounds)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -366,6 +392,7 @@ fn plan(pkg: &LoadedPackage) -> (Vec<FloorAsset>, Vec<FloorRef>, Vec<Job<'_>>) {
             bounds: Aabb::EMPTY,
             slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
         })
         .collect();
     floors.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -397,6 +424,7 @@ enum Decoded {
         features: FeatureTable,
         pick: Vec<PickPart>,
         slab: SlabMask,
+        slab_hull: SlabHull,
     },
     Context(Vec<MeshPart>),
     Circulation(Circulation),
@@ -443,9 +471,10 @@ fn decode_job(pkg: &LoadedPackage, job: &Job<'_>, floor_refs: &[FloorRef], palet
             let chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
             // From the floor GLB alone: tracks and trains are not storeys.
             let slab = if derive { slab_mask(&chunks) } else { SlabMask::default() };
+            let hull = if derive { slab_hull(&chunks) } else { SlabHull::EMPTY };
             // Build per-floor PickPart inline so raw PickSoups never accumulate across floors.
             let pick = if derive && pick { glb.pick.into_iter().filter_map(PickPart::build).collect() } else { Vec::new() };
-            Ok(Decoded::Floor { chunks, features: glb.features, pick, slab })
+            Ok(Decoded::Floor { chunks, features: glb.features, pick, slab, slab_hull: hull })
         }
         Job::Context(path) => Ok(decode(path, Banding::None, false)?.map_or_else(|| Decoded::Missing(path.to_owned()), |glb| Decoded::Context(glb.parts))),
         Job::Circulation { spec, glb } => {
@@ -493,6 +522,7 @@ pub struct Floor3dDecoded {
     pub features: FeatureTable,
     pub(crate) pick: Vec<PickPart>,
     pub slab: SlabMask,
+    pub slab_hull: SlabHull,
     pub bounds: Aabb,
 }
 
@@ -591,6 +621,7 @@ impl SceneAssets {
                     if !active_plan.is_empty() {
                         floors[active_floor].features = FeatureTable::from_units(&active_plan.units);
                         floors[active_floor].slab = active_plan.slab_mask();
+                        floors[active_floor].slab_hull = active_plan.slab_hull;
                         floors[active_floor].bounds.union(&active_plan.bounds);
                         if options.pick_index {
                             if let Some(pick2d) = PlanPick2d::build(&active_plan, floors[active_floor].y) {
@@ -669,6 +700,9 @@ impl SceneAssets {
         // No context is attached in Stage 0: the bounds so far are the storeys' own.
         for floor in &mut floors {
             floor.slab_bounds = floor.bounds;
+            if !floor.slab_hull.is_valid() && !floor.bounds.is_empty() {
+                floor.slab_hull = SlabHull::from_aabb(&floor.bounds);
+            }
         }
 
         // Label sources: POIs on storeys that have a mesh, and one tag per storey.
@@ -786,6 +820,9 @@ impl SceneAssets {
                 let y = self.floors[floor].y;
                 self.floors[floor].bounds = Aabb { min: vec3(meta.bounds.min.x, y, meta.bounds.min.z), max: vec3(meta.bounds.max.x, y, meta.bounds.max.z) };
                 self.floors[floor].slab_bounds = self.floors[floor].bounds;
+                if meta.slab_hull.is_valid() {
+                    self.floors[floor].slab_hull = meta.slab_hull;
+                }
             } else {
                 self.floors[floor].bounds.union(&meta.bounds);
                 self.floors[floor].slab_bounds.union(&meta.bounds);
@@ -837,12 +874,13 @@ impl SceneAssets {
         let mut chunks: Vec<MeshChunk> = glb.parts.into_iter().flat_map(|p| p.chunks).collect();
         let features = FeatureTable::intern_preserving_prefix(prefix_features, glb.features, &mut chunks, &mut glb.pick);
         let slab = slab_mask(&chunks);
+        let hull = slab_hull(&chunks);
         let pick = if collect_pick { glb.pick.into_iter().filter_map(PickPart::build).collect() } else { Vec::new() };
         let mut bounds = Aabb::EMPTY;
         for c in &chunks {
             bounds.union(&c.bounds);
         }
-        Ok(Some(Floor3dDecoded { floor, chunks, features, pick, slab, bounds }))
+        Ok(Some(Floor3dDecoded { floor, chunks, features, pick, slab, slab_hull: hull, bounds }))
     }
 
     /// Single-pass Stage 2 decode for station circulation using the cached Stage 0
@@ -971,6 +1009,9 @@ impl SceneAssets {
             f.meshes = range.clone();
             f.features = decoded.features;
             f.slab = decoded.slab;
+            if decoded.slab_hull.is_valid() {
+                f.slab_hull = decoded.slab_hull;
+            }
             if !decoded.bounds.is_empty() {
                 f.bounds = decoded.bounds;
                 f.slab_bounds = decoded.bounds;
@@ -1081,7 +1122,7 @@ impl SceneAssets {
         for (i, done) in decoded.into_iter().enumerate() {
             match done.expect("every job ran") {
                 Decoded::Missing(path) => warnings.push(format!("mesh not available: {path}")),
-                Decoded::Floor { chunks, features, pick, slab } => {
+                Decoded::Floor { chunks, features, pick, slab, slab_hull } => {
                     let floor = &mut floors[i];
                     let start = meshes.len() as u32;
                     for chunk in chunks {
@@ -1093,6 +1134,7 @@ impl SceneAssets {
                     floor.meshes = start..meshes.len() as u32;
                     floor.features = features;
                     floor.slab = slab;
+                    floor.slab_hull = slab_hull;
                     pick_parts[i] = pick;
                 }
                 Decoded::Context(parts) => context_parts = parts,
@@ -1313,6 +1355,7 @@ mod tests {
             bounds: Aabb::EMPTY,
             slab_bounds: Aabb::EMPTY,
             slab: SlabMask::default(),
+            slab_hull: SlabHull::EMPTY,
         }
     }
 

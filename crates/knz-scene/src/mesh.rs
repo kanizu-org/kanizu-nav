@@ -126,6 +126,13 @@ impl Band {
         Self { lo_y: y, hi_y: y }
     }
 
+    /// True when this band belongs to a single storey (`lo_y ≈ hi_y`, e.g. a
+    /// true-scale elevator cab or intermediate pass-through ring) rather than
+    /// spanning between two storeys.
+    pub fn is_storey(&self) -> bool {
+        (self.hi_y - self.lo_y).abs() <= LEVEL_EPS
+    }
+
     /// 3D cutaway rule: visible when nothing of it rises above the active floor.
     pub fn visible_in_cutaway(&self, active_y: f32) -> bool {
         self.hi_y <= active_y + LEVEL_EPS

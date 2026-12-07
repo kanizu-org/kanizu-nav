@@ -159,6 +159,12 @@ final class MapHost {
         onPointerDownChanged(down)
     }
 
+    /// Finalises a tilt gesture, snapping pitch < 8° cleanly back to exact 2D ortho.
+    func endTiltGesture() {
+        _ = try? map?.call("map.gesture_end", "")
+        requestRender()
+    }
+
     /// Where the floating chrome ends and the sheet begins, in window coordinates; framing fits what is
     /// between. The chrome counts at once; the sheet once it rests at a detent.
     func setInsets(chromeBottom: CGFloat? = nil, sheetTop: CGFloat? = nil) {

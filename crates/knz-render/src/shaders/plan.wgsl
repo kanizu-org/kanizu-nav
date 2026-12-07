@@ -34,9 +34,10 @@ struct Draw {
     // Lifts the plan to its storey's slab.
     model: mat4x4<f32>,
     normal: mat4x4<f32>,
-    // x unused, y = outline width as a fraction of half the viewport's
-    // width, z = selected unit (or a value no unit reaches), w = the same
-    // width as a fraction of half the viewport's height.
+    // x = plan opacity (1.0 in pure 2D; mid-tilt cross-fade alpha in `plan_color`),
+    // y = outline width as a fraction of half the viewport's width,
+    // z = selected unit (or a value no unit reaches),
+    // w = the same width as a fraction of half the viewport's height.
     params: vec4<f32>,
 };
 
@@ -59,28 +60,44 @@ struct FillIn {
 struct SegmentIn {
     // World (x, z) of both ends.
     @location(0) ends: vec4<f32>,
-    // x = ink.
+    // x = ink, y = IMDF paint order (0..=8).
     @location(1) ink: vec2<u32>,
 };
 
 struct Varyings {
-    @builtin(position) clip: vec4<f32>,
+    // Mid-tilt plan colour pass tests depth with Equal against `plan_prepass`.
+    @invariant @builtin(position) clip: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
 };
 
-fn on_slab(xz: vec2<f32>) -> vec4<f32> {
-    return globals.view_proj * (draw.model * vec4<f32>(xz.x, 0.0, xz.y, 1.0));
+// Vertical separation per IMDF paint layer (2 mm) so `plan_prepass` resolves
+// overlapping fills and outlines cleanly into the depth buffer without double-blending.
+const PLAN_LAYER_LIFT_M: f32 = 0.002;
+
+// Maps fill `Ink` indices (knz_scene::plan::Ink) to their IMDF paint order (0..=5).
+fn fill_order(ink: u32) -> f32 {
+    if (ink == 8u) { return 0.0; }  // Venue
+    if (ink == 9u) { return 1.0; }  // Building
+    if (ink == 10u) { return 2.0; } // Level
+    if (ink == 11u) { return 3.0; } // Section
+    if (ink == 12u) { return 5.0; } // Fixture
+    return 4.0;                     // Units (0..=7)
+}
+
+fn on_slab(xz: vec2<f32>, lift_m: f32) -> vec4<f32> {
+    return globals.view_proj * (draw.model * vec4<f32>(xz.x, lift_m, xz.y, 1.0));
 }
 
 @vertex
 fn vs_plan_fill(in: FillIn) -> Varyings {
     var out: Varyings;
-    out.clip = on_slab(in.position);
+    let lift_m = (fill_order(in.ink.x) + 1.0) * PLAN_LAYER_LIFT_M;
+    out.clip = on_slab(in.position, lift_m);
     var color = inks.colors[min(in.ink.x, 31u)].rgb;
     if (abs(f32(in.ink.y) - draw.params.z) < 0.5) {
         color = mix(color, globals.highlight.rgb, globals.highlight.w);
     }
-    out.color = vec4<f32>(color, 1.0);
+    out.color = vec4<f32>(color, draw.params.x);
     return out;
 }
 
@@ -89,8 +106,9 @@ fn vs_plan_fill(in: FillIn) -> Varyings {
 @vertex
 fn vs_plan_segment(@builtin(vertex_index) corner: u32, in: SegmentIn) -> Varyings {
     var out: Varyings;
-    var a = on_slab(in.ends.xy);
-    var b = on_slab(in.ends.zw);
+    let lift_m = (7.0 + f32(min(in.ink.y, 8u))) * PLAN_LAYER_LIFT_M;
+    var a = on_slab(in.ends.xy, lift_m);
+    var b = on_slab(in.ends.zw, lift_m);
     // Clip to the near plane before the divide: while the lens eases from
     // perspective to flat, a long segment can run behind the eye, and an end
     // with w <= 0 would flip or twist the quad. Under every blend of the
@@ -121,7 +139,7 @@ fn vs_plan_segment(@builtin(vertex_index) corner: u32, in: SegmentIn) -> Varying
     let offset = (n * side + t * select(-0.5, 0.5, at_b)) * width;
     let p = select(a, b, at_b);
     out.clip = vec4<f32>(p.xy + offset * p.w, p.zw);
-    out.color = vec4<f32>(inks.colors[min(in.ink.x, 31u)].rgb, 1.0);
+    out.color = vec4<f32>(inks.colors[min(in.ink.x, 31u)].rgb, draw.params.x);
     return out;
 }
 
@@ -135,5 +153,13 @@ fn display(color: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_plan(in: Varyings) -> @location(0) vec4<f32> {
-    return vec4<f32>(display(in.color.rgb), 1.0);
+    return vec4<f32>(display(in.color.rgb), in.color.a);
+}
+
+// Depth prepass for mid-tilt plan cross-fade: colour writes are masked off so
+// `plan_color` (`CompareFunction::Equal`) blends only the single topmost IMDF
+// layer at every pixel with zero double-darkening.
+@fragment
+fn fs_plan_depth_only(in: Varyings) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
