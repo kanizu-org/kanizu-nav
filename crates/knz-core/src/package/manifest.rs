@@ -498,6 +498,8 @@ pub struct Entries {
     pub circulation_glb: Option<String>,
     /// v1.2: parametric circulation specification JSON.
     pub circulation_spec: Option<String>,
+    /// v1.4: per-connector 3D cutaway camera & stop specifications JSON.
+    pub connector_views: Option<String>,
     /// v1.2: mesh for the circulation polygons the spec cannot describe.
     pub circulation_fallback_glb: Option<String>,
     /// v1.2: instanced prop placements. Always comes with
@@ -687,6 +689,7 @@ struct RawEntries {
     tileset_3d: Option<String>,
     circulation_glb: Option<String>,
     circulation_spec: Option<String>,
+    connector_views: Option<String>,
     circulation_fallback_glb: Option<String>,
     prop_instances: Option<String>,
     context_glb: Option<String>,
@@ -788,6 +791,7 @@ impl Manifest {
         }
         for (field, path) in [
             ("circulation_spec", &raw.entries.circulation_spec),
+            ("connector_views", &raw.entries.connector_views),
             ("circulation_fallback_glb", &raw.entries.circulation_fallback_glb),
             ("prop_instances", &raw.entries.prop_instances),
         ] {
@@ -850,6 +854,7 @@ impl Manifest {
                 tileset_3d: raw.entries.tileset_3d,
                 circulation_glb: raw.entries.circulation_glb,
                 circulation_spec: raw.entries.circulation_spec,
+                connector_views: raw.entries.connector_views,
                 circulation_fallback_glb: raw.entries.circulation_fallback_glb,
                 prop_instances: raw.entries.prop_instances,
                 context_glb: raw.entries.context_glb,
@@ -889,6 +894,7 @@ impl Manifest {
                 &e.tileset_3d,
                 &e.circulation_glb,
                 &e.circulation_spec,
+                &e.connector_views,
                 &e.circulation_fallback_glb,
                 &e.prop_instances,
                 &e.context_glb,

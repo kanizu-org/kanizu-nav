@@ -619,6 +619,7 @@ fn v1_2_manifest_entries_are_parsed_and_validated() {
         let mut fixture = demo_station(&DemoOptions::v1_1());
         fixture.manifest["schema_version"] = json!("1.2");
         fixture.manifest["entries"]["circulation_spec"] = json!("3d/circulation_spec.json");
+        fixture.manifest["entries"]["connector_views"] = json!("3d/connector_views.json");
         fixture.manifest["entries"]["circulation_fallback_glb"] = json!("3d/circulation_fallback.glb");
         fixture.manifest["entries"]["prop_instances"] = json!("3d/instances.json");
         fixture.manifest["asset_catalog_version"] = json!("stanavi-props-v1");
@@ -630,17 +631,20 @@ fn v1_2_manifest_entries_are_parsed_and_validated() {
     let pkg = v1_2(&|_| {}).expect("v1.2 opens");
     let manifest = pkg.manifest();
     assert_eq!(manifest.entries.circulation_spec.as_deref(), Some("3d/circulation_spec.json"));
+    assert_eq!(manifest.entries.connector_views.as_deref(), Some("3d/connector_views.json"));
     assert_eq!(manifest.entries.circulation_fallback_glb.as_deref(), Some("3d/circulation_fallback.glb"));
     assert_eq!(manifest.entries.prop_instances.as_deref(), Some("3d/instances.json"));
     assert_eq!(manifest.asset_catalog_version.as_deref(), Some("stanavi-props-v1"));
     let encoding = manifest.mesh_encoding.expect("mesh_encoding");
     assert_eq!((encoding.quantized, encoding.vertex_stride_bytes), (Some(true), Some(20)));
     assert!(manifest.referenced_paths().contains(&"3d/instances.json"));
+    assert!(manifest.referenced_paths().contains(&"3d/connector_views.json"));
 
     for (edit, why) in [
         ((|m: &mut serde_json::Value| drop(m.as_object_mut().unwrap().remove("asset_catalog_version"))) as fn(&mut serde_json::Value), "asset_catalog_version"),
         (|m| m["asset_catalog_version"] = json!("Props V1"), "asset_catalog_version"),
         (|m| m["entries"]["circulation_spec"] = json!(""), "circulation_spec"),
+        (|m| m["entries"]["connector_views"] = json!(""), "connector_views"),
         (|m| m["mesh_encoding"]["vertex_stride_bytes"] = json!(18), "vertex_stride_bytes"),
     ] {
         match v1_2(&edit) {
