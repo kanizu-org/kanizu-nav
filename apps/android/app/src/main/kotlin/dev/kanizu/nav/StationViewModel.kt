@@ -2,6 +2,7 @@ package dev.kanizu.nav
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import android.provider.Settings
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -32,7 +33,9 @@ import dev.kanizu.nav.state.InMemoryMySpotPersistence
 import dev.kanizu.nav.state.MySpotStore
 import dev.kanizu.nav.state.OnboardingCoordinator
 import dev.kanizu.nav.state.SharedPrefsOnboardingStore
+import dev.kanizu.nav.state.Sidecars
 import dev.kanizu.nav.state.StationController
+import dev.kanizu.nav.ui.HeroPhotoCache
 import dev.kanizu.nav.ui.PackageEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -56,6 +59,9 @@ import java.util.concurrent.atomic.AtomicReference
 class StationViewModel(app: Application) : AndroidViewModel(app) {
     val mapHost = MapHost()
     val onboarding = OnboardingCoordinator(SharedPrefsOnboardingStore(app))
+
+    /** Downsampled sidecar hero photos of the station on show; emptied on every station or sidecar swap. */
+    val heroPhotos = HeroPhotoCache()
 
     private class Loaded(
         val entry: PackageEntry,
@@ -196,6 +202,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             it.dispatcher.closeSession(it.session)
             it.pkg.close()
         }
+        heroPhotos.clear()
         _catalog.value = next.catalog
         _current.value = next.entry
         _error.value = null
@@ -239,6 +246,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             ).also {
                 it.map = map
                 it.load(info, pois, lang)
+                Sidecars.find(entry.title, sidecarDirs())?.let { sidecar -> it.loadSidecar(sidecar.path, announce = false) }
             }
             return Loaded(entry, file, pkg, session, dispatcher, map, catalog, controller)
         } catch (e: Throwable) {
@@ -249,6 +257,66 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 session?.close()
             }
             pkg.close()
+            throw e
+        }
+    }
+
+    /** Imported sidecars first, then ones pushed beside the packages. */
+    private fun sidecarDirs(): List<File?> {
+        val app = getApplication<Application>()
+        return listOf(File(app.filesDir, Sidecars.DIR), app.getExternalFilesDir(null))
+    }
+
+    /**
+     * Imports the sidecar the file picker returned for the station on show: copied into the
+     * app's files, loaded, and kept as that station's sidecar only once the core took it.
+     */
+    fun importSidecar(uri: Uri) {
+        val active = loaded ?: return
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val target = Sidecars.imported(app.filesDir, active.entry.title)
+            val tmp = withContext(Dispatchers.IO) { runCatching { copyBounded(uri, target.parentFile!!.apply { mkdirs() }) }.getOrNull() }
+            // The controller is driven from the main thread; the core reads only the index and `stores.json` here.
+            val took = tmp != null && loaded === active && active.controller.loadSidecar(tmp.path)
+            if (tmp == null) active.controller.loadSidecarFailed()
+            if (took) heroPhotos.clear()
+            withContext(Dispatchers.IO) {
+                // The core keeps the file open: moving it into place leaves that handle valid.
+                if (took) Files.move(tmp!!.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) else tmp?.delete()
+            }
+        }
+    }
+
+    /** Removes the imported sidecar of the station on show and drops the loaded one. */
+    fun clearSidecar() {
+        val active = loaded ?: return
+        heroPhotos.clear()
+        active.controller.clearSidecar()
+        viewModelScope.launch(Dispatchers.IO) { Sidecars.imported(getApplication<Application>().filesDir, active.entry.title).delete() }
+    }
+
+    /** A private copy of [uri] in [dir], refused past [Sidecars.MAX_BYTES]. */
+    private fun copyBounded(uri: Uri, dir: File): File {
+        val tmp = File.createTempFile("sidecar", ".tmp", dir)
+        try {
+            val input = getApplication<Application>().contentResolver.openInputStream(uri) ?: error("cannot read $uri")
+            input.use { src ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n < 0) break
+                        total += n
+                        check(total <= Sidecars.MAX_BYTES) { "sidecar over ${Sidecars.MAX_BYTES} B" }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            return tmp
+        } catch (e: Throwable) {
+            tmp.delete()
             throw e
         }
     }

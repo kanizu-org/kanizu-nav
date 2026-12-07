@@ -68,12 +68,12 @@ extern "C" {
 /// The largest package the bindings take, as `KNZ_MAX_PACKAGE_BYTES` in the C ABI.
 pub(crate) const MAX_PACKAGE_BYTES: usize = 512 << 20;
 
-/// The length of `bytes`, refused with `invalid_argument` past
-/// [`MAX_PACKAGE_BYTES`] before anything of it is read.
-pub(crate) fn checked_len(bytes: &JsBytes, what: &str) -> Result<usize, ApiError> {
+/// The length of `bytes`, refused with `invalid_argument` past `max`
+/// before anything of it is read.
+pub(crate) fn checked_len(bytes: &JsBytes, what: &str, max: usize) -> Result<usize, ApiError> {
     let len = bytes.length();
-    if !(len >= 0.0 && len <= MAX_PACKAGE_BYTES as f64) {
-        return Err(ApiError::new("invalid_argument", format!("{what} is {len} bytes long; the limit is {MAX_PACKAGE_BYTES}")));
+    if !(len >= 0.0 && len <= max as f64) {
+        return Err(ApiError::new("invalid_argument", format!("{what} is {len} bytes long; the limit is {max}")));
     }
     // Exact: a whole number no larger than 2^29.
     Ok(len as usize)
@@ -107,7 +107,7 @@ impl ArchiveSource for JsArchive {
 /// Opens the archive in `bytes`, keeping it there.
 fn open_js(bytes: JsBytes, verify: &str) -> Result<KnzPackage, JsError> {
     let verify = parse_verify(verify).map_err(js_error)?;
-    checked_len(&bytes, "the package").map_err(js_error)?;
+    checked_len(&bytes, "the package", MAX_PACKAGE_BYTES).map_err(js_error)?;
     Ok(KnzPackage { inner: Package::from_source(JsArchive(bytes), verify).map_err(js_error)? })
 }
 
@@ -192,6 +192,21 @@ impl KnzSession {
     #[wasm_bindgen(js_name = stagePackage)]
     pub fn stage_package(&mut self, package: &KnzPackage) -> bool {
         self.inner.stage_package(&package.inner)
+    }
+
+    /// Replaces the session's rich-content sidecar with the archive in
+    /// `bytes`, kept where it is like a package (`content.*` calls read it).
+    /// On failure the previous sidecar stays; `call("content.summary", …)` reports what loaded.
+    #[wasm_bindgen(js_name = loadSidecar)]
+    pub fn load_sidecar(&mut self, bytes: JsBytes) -> Result<(), JsError> {
+        checked_len(&bytes, "the sidecar", knz_core::content::MAX_SIDECAR_BYTES as usize).map_err(js_error)?;
+        self.inner.load_sidecar(knz_core::content::SidecarArchive::Source(Box::new(JsArchive(bytes)))).map_err(js_error)
+    }
+
+    /// The hero photo of `poi_id` from the sidecar, empty when it has none.
+    #[wasm_bindgen(js_name = contentImage)]
+    pub fn content_image(&self, poi_id: &str) -> Result<Vec<u8>, JsError> {
+        Ok(self.inner.content_image(poi_id).map_err(js_error)?.unwrap_or_default())
     }
 }
 

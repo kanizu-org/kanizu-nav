@@ -95,6 +95,11 @@ fun StaNaviApp(vm: StationViewModel) {
     ) {
         vm.refreshSensorPermissions()
     }
+    // A sidecar `.zip` of place content for the station on show (Storage Access Framework, no permission).
+    val sidecarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(vm::importSidecar)
+    }
+    val readHero: (String) -> ByteArray? = { poiId -> controller?.contentImage(poiId) }
     val localDensity = LocalDensity.current
     val density = localDensity.density
     val insets = remember { MapInsets() }
@@ -336,6 +341,8 @@ fun StaNaviApp(vm: StationViewModel) {
                             onPick = { controller?.selectPoi(it.poiId) },
                             onRoute = { controller?.directions(it) },
                             onClose = { controller?.back() },
+                            content = state.placeContent,
+                            heroFor = { rememberHeroPhoto(vm.heroPhotos, state.placeContent, it.poiId, readHero) },
                             hasPosition = state.canUseCurrentLocation,
                         )
                         Phase.MySpots -> MySpotsContent(
@@ -360,6 +367,8 @@ fun StaNaviApp(vm: StationViewModel) {
                                 savedSpot = saved,
                                 onToggleSave = { controller?.toggleSavePoi(phase.poi) },
                                 onRenameSpot = { id, name -> controller?.renameMySpot(id, name) },
+                                content = state.placeContent[phase.poi.poiId],
+                                hero = rememberHeroPhoto(vm.heroPhotos, state.placeContent, phase.poi.poiId, readHero),
                             )
                         }
                         is Phase.Designated -> {
@@ -474,6 +483,8 @@ fun StaNaviApp(vm: StationViewModel) {
                     onTripRecordingEnabled = { controller?.setTripRecordingEnabled(it) },
                     onOpenTutorial = { vm.onboarding.openTutorial() },
                     onOpenMySpots = { controller?.openMySpots() },
+                    onLoadPlaceContent = { sidecarPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
+                    onClearPlaceContent = vm::clearSidecar,
                 )
             }
 

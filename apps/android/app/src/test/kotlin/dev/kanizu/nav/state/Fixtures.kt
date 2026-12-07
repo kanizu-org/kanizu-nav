@@ -221,14 +221,45 @@ class FakeSession(
             "search.categories" -> categoriesJson
             "search.query" -> searchHitsJson ?: """{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"""
             "route.clear" -> """{"fence":{"package_generation":1,"overlay_revision":0}}"""
+            "content.load_sidecar" -> {
+                if (body?.get("path")?.jsonPrimitive?.content == BROKEN_SIDECAR) {
+                    throw KnzException(KnzException.ERROR, """{"code":"not_a_zip","message":"simulated"}""".toByteArray())
+                }
+                sidecarLoaded = true
+                contentSummaryJson(body?.get("lang")?.jsonPrimitive?.content ?: "en")
+            }
+            "content.summary" -> contentSummaryJson(body?.get("lang")?.jsonPrimitive?.content ?: "en")
+            "content.clear_sidecar" -> {
+                val was = sidecarLoaded
+                sidecarLoaded = false
+                """{"cleared":$was}"""
+            }
+            "content.image" -> if (sidecarLoaded && body?.get("poi_id")?.jsonPrimitive?.content == "poi-cafe") {
+                """{"image":{"path":"images/cafe.jpg","base64":"AQID"}}"""
+            } else {
+                """{"image":null}"""
+            }
             else -> error("unexpected session method $method")
         }
+    }
+
+    /** Whether `content.load_sidecar` took a sidecar that is still loaded. */
+    var sidecarLoaded = false
+
+    /** What `content.summary` answers for the invented sidecar: the cafe only, its text in [lang]. */
+    private fun contentSummaryJson(lang: String): String {
+        if (!sidecarLoaded) return """{"loaded":false,"matched":0,"unmatched":0,"rejected_images":0,"records":[]}"""
+        val summary = if (lang == "ja") "自家焙煎のコーヒー" else "House-roasted coffee"
+        return """{"loaded":true,"matched":1,"unmatched":1,"rejected_images":0,"records":[{"poi_id":"poi-cafe","summary":"$summary","hours":"07:00-21:00","hero_image":"images/cafe.jpg","badges":["wifi","power"]}]}"""
     }
 
     fun count(method: String) = calls.count { it.first == method }
 
     fun last(method: String) = calls.lastOrNull { it.first == method }?.second
 }
+
+/** A sidecar path [FakeSession] refuses as not a zip. */
+const val BROKEN_SIDECAR = "/sidecars/broken.sidecar.zip"
 
 /** What `map.route_floors` reports for a trip that walks 1F, then takes the stairs down to B1F. */
 const val ROUTE_FLOORS_JSON = """

@@ -1,9 +1,10 @@
-import { Check, Clock, CornerUpRight, ExternalLink, MapPin, Pencil, Share, Star, X } from 'lucide-react';
+import { Check, Clock, CornerUpRight, ExternalLink, Globe, MapPin, Pencil, Phone, Share, Star, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { isDevBuild } from '../../data/aboutContent.ts';
 import { extractLockerPaymentMethods, lockerBankStatus, type LockerBankStatus } from '../../data/lockerTelemetry.ts';
-import { formatStoreTag, isStepFreeTag, matchStoreProfile, resolveHeroImageUrl, type StoreProfile } from '../../data/storePages.ts';
+import { BADGE_LABEL, dialablePhone, PLACE_CONTENT_COPY, storeSections } from '../../data/placeContent.ts';
+import { formatStoreTag, isStepFreeTag, matchStoreProfile, safeHttpsUrl, type StoreProfile } from '../../data/storePages.ts';
 import { clock, formatWalk, lockerFree, lockerMark, openState, yen } from '../../domain/format.ts';
 import { baysLabel, lockerDetail, LOCKER_BAYS_TITLE, LOCKER_SIZE_LABEL, totalBaysLabel, type LockerBaysBlock } from '../../domain/lockerBays.ts';
 import type { Lang, LockerInfo, Poi } from '../../domain/types.ts';
@@ -19,6 +20,7 @@ import { CrowdIndicator, FloorTag, Pill } from '../ui/Pill.tsx';
 import { Switch } from '../ui/Switch.tsx';
 import { AmenityRow, DemoBadge, MARK_LABEL, MarkGlyph, MarkLegend } from './Facility.tsx';
 import { PoiBadge } from './PoiRow.tsx';
+import { useStoreHeroSrc } from './useStoreHero.ts';
 
 function useSelected(): Poi | undefined {
   return useApp((s) => (s.selectedPoiId ? s.station.pois.find((p) => p.id === s.selectedPoiId) : undefined));
@@ -51,11 +53,11 @@ function StoreHero({
 }: {
   poi: Poi;
   store: StoreProfile;
-  badge: string;
+  badge: string | undefined;
   closeLabel: string;
   onClose(): void;
 }) {
-  const src = resolveHeroImageUrl(store.hero_image);
+  const src = useStoreHeroSrc(store);
   const imgRef = useRef<HTMLImageElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [errored, setErrored] = useState(false);
@@ -86,7 +88,7 @@ function StoreHero({
         </div>
       )}
       <div className="sn-store-hero__scrim" aria-hidden="true" />
-      <span className="sn-store-hero__badge">{badge}</span>
+      {badge && <span className="sn-store-hero__badge">{badge}</span>}
       <IconButton label={closeLabel} className="sn-icon-btn--sm sn-store-hero__close" onClick={onClose}>
         <X size={18} strokeWidth={2.4} aria-hidden />
       </IconButton>
@@ -100,10 +102,11 @@ function StoreHero({
  * (a name that is not just the English stand-in).
  */
 function storeDisplayName(store: StoreProfile, poi: Poi, lang: Lang): string {
-  if (lang === 'ja') return store.display_name_ja;
-  if (lang === 'en') return store.display_name_en;
+  if (lang === 'ja' && store.display_name_ja) return store.display_name_ja;
+  if (lang === 'en' && store.display_name_en) return store.display_name_en;
   const localized = poi.name[lang];
-  return localized && localized !== poi.name.en ? localized : store.display_name_en;
+  if (lang !== 'ja' && lang !== 'en' && localized && localized !== poi.name.en) return localized;
+  return store.display_name_en ?? pickL10n(poi.name, lang);
 }
 
 export function DetailHeader() {
@@ -311,7 +314,8 @@ export function DetailHeader() {
     setRenaming(false);
   };
 
-  if (store) {
+  // The photo-led header only when there is a photo; otherwise the plain one below.
+  if (store && storeSections(store).hero) {
     const badge = locale === 'ja' ? (store.category_badge_ja ?? store.category_badge) : store.category_badge;
     const building = locale === 'ja' ? (store.building_label_ja ?? store.building_label) : store.building_label;
     const floorLabel = store.floor_label || floorShort(station, poi.levelId);
@@ -717,118 +721,48 @@ export function DetailBody() {
   const locker = lockerDetail(poi, isDevBuild());
   const open = openState(poi.hours);
 
-  if (store) {
-    const desc = locale === 'ja' ? store.description_ja : store.description_en;
-    const building = locale === 'ja' ? (store.building_label_ja ?? store.building_label) : store.building_label;
-    const floorName = t(station.floors.find((f) => f.levelId === poi.levelId)?.name ?? { ja: '', en: '' });
-
-    return (
-      <div className="grid gap-5 pt-1">
-        {desc && (
-          <section className="px-4">
-            <h2 className="sn-sec__title">{t('about')}</h2>
-            <p className="sn-store-desc m-0">{desc}</p>
-          </section>
-        )}
-
-        {store.tags && store.tags.length > 0 && (
-          <section className="px-4">
-            <h2 className="sn-sec__title">{t('features')}</h2>
-            <ul className="sn-store-tags">
-              {store.tags.map((tag) => {
-                const sf = isStepFreeTag(tag);
-                return (
-                  <li key={tag} className="sn-store-tag" data-tone={sf ? 'stepfree' : undefined}>
-                    {sf && <Picto name="toilet-accessible" size={13} />}
-                    <span>{formatStoreTag(tag, locale)}</span>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        )}
-
-        {poi.crowd != null && (
-          <section className="px-4">
-            <h2 className="sn-sec__title">
-              {t('crowd')}
-              <span>{t('crowdUpdated')}</span>
-            </h2>
-            <div className="flex items-baseline gap-3">
-              <CrowdIndicator level={poi.crowd} label={t(CROWD_LABEL[poi.crowd])} className="sn-crowd--lead" />
-              {poi.seats != null && (
-                <span className="sn-sub">
-                  <span className="sn-sign">{poi.seats}</span> {t('seats')}
-                </span>
-              )}
-            </div>
-          </section>
-        )}
-
-        <section className="px-4">
-          <dl className="sn-kv m-0">
-            <dt>{t('floor')}</dt>
-            <dd>
-              {floorName || store.floor_label} · {poi.zone === 'paid' ? t('paid') : t('unpaid')}
-            </dd>
-            {building && (
-              <>
-                <dt>{t('building')}</dt>
-                <dd>{building}</dd>
-              </>
-            )}
-            {(store.hours || (poi.hours && !poi.counter)) && (
-              <>
-                <dt>{t('hours')}</dt>
-                <dd className="sn-sign">
-                  {store.hours
-                    ? store.hours
-                    : open?.allDay
-                      ? t('firstToLast')
-                      : `${clock(poi.hours!.open, lang)} – ${clock(poi.hours!.close, lang)}`}
-                  {poi.hours?.note && <span className="sn-sub"> · {t(poi.hours.note)}</span>}
-                </dd>
-              </>
-            )}
-          </dl>
-          <div className="grid gap-2 mt-4">
-            <div className="flex items-center gap-2">
-              <Button
-                variant="soft"
-                className="flex-1"
-                onClick={() => {
-                  useApp.setState({ routeFrom: poi.id, routeTo: null });
-                  useApp.getState().openSearch('to');
-                }}
-              >
-                {t('startHere')}
-              </Button>
-              <Button
-                variant="soft"
-                className="flex-1"
-                onClick={() => {
-                  useApp.getState().teleportHere(poi.nodeId);
-                  toast(t('teleportedToast'));
-                }}
-              >
-                <MapPin size={15} strokeWidth={2.3} aria-hidden />
-                {t('teleportHere')}
-              </Button>
-            </div>
-            {poi.outsideStation && (
-              <Button variant="soft" block onClick={() => toast(t('externalMapToast'))}>
-                <ExternalLink size={16} strokeWidth={2.3} aria-hidden />
-                {t('openExternalMap')}
-              </Button>
-            )}
-          </div>
-        </section>
-      </div>
-    );
-  }
+  // Sidecar / store content is additive: the package's own facility sections always render.
+  const sections = storeSections(store);
+  const desc = store?.description ?? (locale === 'ja' ? store?.description_ja : store?.description_en);
+  const building = store && (locale === 'ja' ? (store.building_label_ja ?? store.building_label) : store.building_label);
+  const floorName = t(station.floors.find((f) => f.levelId === poi.levelId)?.name ?? { ja: '', en: '' });
+  const phone = dialablePhone(store?.phone);
+  const site = safeHttpsUrl(store?.url);
+  const storeAbout = sections.summary || sections.description;
 
   return (
-    <div className="grid gap-5">
+    <div className={`grid gap-5${store ? ' pt-1' : ''}`}>
+      {store && storeAbout && (
+        <section className="px-4">
+          <h2 className="sn-sec__title">{t('about')}</h2>
+          {store.summary && <p className="sn-store-desc m-0 font-semibold">{store.summary}</p>}
+          {desc && <p className={`sn-store-desc m-0${store.summary ? ' mt-1.5' : ''}`}>{desc}</p>}
+        </section>
+      )}
+
+      {store && sections.badges && (
+        <section className="px-4">
+          <h2 className="sn-sec__title">{t('features')}</h2>
+          <ul className="sn-store-tags" data-testid="content-badges">
+            {store.badges?.map((badge) => (
+              <li key={badge} className="sn-store-tag" data-tone={badge === 'wheelchair' ? 'stepfree' : undefined}>
+                {badge === 'wheelchair' && <Picto name="toilet-accessible" size={13} />}
+                <span>{BADGE_LABEL[badge][lang]}</span>
+              </li>
+            ))}
+            {store.tags?.map((tag) => {
+              const sf = isStepFreeTag(tag);
+              return (
+                <li key={tag} className="sn-store-tag" data-tone={sf ? 'stepfree' : undefined}>
+                  {sf && <Picto name="toilet-accessible" size={13} />}
+                  <span>{formatStoreTag(tag, locale)}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
       {poi.restroom && (
         <section className="px-4">
           <h2 className="sn-sec__title">{t('amenities')}</h2>
@@ -900,7 +834,7 @@ export function DetailBody() {
         </section>
       )}
 
-      {poi.description && (
+      {poi.description && !storeAbout && (
         <section className="px-4">
           <h2 className="sn-sec__title">{t('about')}</h2>
           <p className="m-0" style={{ font: 'var(--sn-text-body)' }}>
@@ -930,14 +864,46 @@ export function DetailBody() {
           )}
           <dt>{t('floor')}</dt>
           <dd>
-            {t(station.floors.find((f) => f.levelId === poi.levelId)?.name ?? { ja: '', en: '' })} · {poi.zone === 'paid' ? t('paid') : t('unpaid')}
+            {floorName || store?.floor_label} · {poi.zone === 'paid' ? t('paid') : t('unpaid')}
           </dd>
-          {poi.hours && !poi.counter && (
+          {building && (
+            <>
+              <dt>{t('building')}</dt>
+              <dd>{building}</dd>
+            </>
+          )}
+          {(store?.hours || (poi.hours && !poi.counter)) && (
             <>
               <dt>{t('hours')}</dt>
               <dd className="sn-sign">
-                {open?.allDay ? t('firstToLast') : `${clock(poi.hours.open, lang)} – ${clock(poi.hours.close, lang)}`}
-                {poi.hours.note && <span className="sn-sub">· {t(poi.hours.note)}</span>}
+                {store?.hours
+                  ? store.hours
+                  : open?.allDay
+                    ? t('firstToLast')
+                    : `${clock(poi.hours!.open, lang)} – ${clock(poi.hours!.close, lang)}`}
+                {poi.hours?.note && <span className="sn-sub"> · {t(poi.hours.note)}</span>}
+              </dd>
+            </>
+          )}
+          {phone && (
+            <>
+              <dt>{PLACE_CONTENT_COPY.call[lang]}</dt>
+              <dd>
+                <a className="sn-link" href={`tel:${phone}`}>
+                  <Phone size={12} strokeWidth={2.4} aria-hidden />
+                  {store!.phone}
+                </a>
+              </dd>
+            </>
+          )}
+          {site && (
+            <>
+              <dt>{PLACE_CONTENT_COPY.website[lang]}</dt>
+              <dd>
+                <a className="sn-link" href={site.href} target="_blank" rel="noopener noreferrer">
+                  <Globe size={12} strokeWidth={2.4} aria-hidden />
+                  {site.host}
+                </a>
               </dd>
             </>
           )}
@@ -967,11 +933,7 @@ export function DetailBody() {
             </Button>
           </div>
           {poi.outsideStation && (
-            <Button
-              variant="soft"
-              block
-              onClick={() => toast(t('externalMapToast'))}
-            >
+            <Button variant="soft" block onClick={() => toast(t('externalMapToast'))}>
               <ExternalLink size={16} strokeWidth={2.3} aria-hidden />
               {t('openExternalMap')}
             </Button>

@@ -12,6 +12,7 @@
 //! | [`routing`] | CSR graph, live overlay mask, multi-profile A*, node snapping |
 //! | [`search`] | Bilingual JP/EN POI search and category normalisation |
 //! | [`guidance`] | Maneuver compression, bilingual instructions, off-route tracking |
+//! | [`content`] | Sideloaded rich place content (`stores.json` + hero images), joined by `poi_id` |
 //! | [`session`] | `Arc`-pinned sessions, `(generation, revision)` fencing, hot-swap |
 //!
 //! ```no_run
@@ -36,6 +37,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod content;
 pub mod error;
 pub mod geo;
 pub mod guidance;

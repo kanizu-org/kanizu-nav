@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use knz_core::content::{Sidecar, SidecarArchive};
 use knz_core::guidance::tracker::{Observation, RouteTracker, TrackerConfig};
 use knz_core::guidance::{GuidedRoute, Labels};
 use knz_core::package::l10n::{CompactL10n, Lang};
@@ -751,6 +752,8 @@ pub struct Session {
     /// a rebuilt engine continues from it, so `seq` never repeats.
     position_seq: u64,
     bridge: MapBridge,
+    /// Rich place content sideloaded beside the package (`content.*`).
+    content: Option<Sidecar>,
 }
 
 impl Session {
@@ -768,6 +771,7 @@ impl Session {
             position: None,
             position_seq: 0,
             bridge,
+            content: None,
         }
     }
 
@@ -840,6 +844,8 @@ impl Session {
         self.trip = None;
         self.pending_reroute = None;
         self.tracker.reset();
+        // The sidecar was joined to the old package's POIs; the host loads it again.
+        self.content = None;
         // Positions and anchors belong to the old graph; the traveller re-fixes.
         if let Some(engine) = self.position.take() {
             self.position_seq = engine.seq();
@@ -1536,6 +1542,49 @@ impl Session {
         }
     }
 
+    /// Replaces the sidecar with `archive`, joined to this session's package.
+    /// On failure the previous sidecar, and the package, stay as they were.
+    pub fn load_sidecar(&mut self, archive: SidecarArchive) -> Result<(), ApiError> {
+        self.content = Some(Sidecar::open(archive, self.nav.package().pois())?);
+        Ok(())
+    }
+
+    /// The hero photo bytes of `poi_id` from the sidecar, if it has one.
+    pub fn content_image(&self, poi_id: &str) -> Result<Option<Vec<u8>>, ApiError> {
+        match (&self.content, self.nav.package().pois().index_of(poi_id)) {
+            (Some(sidecar), Some(poi)) => Ok(sidecar.hero_image(poi)?.map(|(_, bytes)| bytes)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The `content.*` methods; `None` for any other.
+    fn content_call(&mut self, method: &str, payload: &[u8]) -> Result<Option<Value>, ApiError> {
+        let call: Value = if payload.is_empty() { Value::Null } else { serde_json::from_slice(payload).map_err(ApiError::bad_request)? };
+        let arg = |key: &str| call.get(key).and_then(Value::as_str);
+        let lang = arg("lang").unwrap_or("en");
+        let sidecar = self.content.as_ref();
+        Ok(Some(match method {
+            #[cfg(not(target_arch = "wasm32"))]
+            "content.load_sidecar" => {
+                let path = arg("path").ok_or_else(|| ApiError::new("invalid_request", "content.load_sidecar needs path"))?;
+                self.content = Some(Sidecar::open_path(path, self.nav.package().pois())?);
+                knz_core::content::summary(self.content.as_ref(), None, lang)
+            }
+            "content.clear_sidecar" => json!({ "cleared": self.content.take().is_some() }),
+            "content.summary" => knz_core::content::summary(sidecar, arg("badge"), lang),
+            #[cfg(not(target_arch = "wasm32"))]
+            "content.image" => {
+                let poi = arg("poi_id").and_then(|id| self.nav.package().pois().index_of(id));
+                let image = match sidecar.zip(poi) {
+                    Some((sidecar, poi)) => sidecar.hero_image(poi)?.map(|(path, bytes)| json!({ "path": path, "base64": base64(&bytes) })),
+                    None => None,
+                };
+                json!({ "image": image.unwrap_or_default() })
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     /// Dispatches one call. `payload` is the method's JSON request.
     ///
     /// | Method | Payload | Result |
@@ -1558,6 +1607,10 @@ impl Session {
     /// | `track.update` | `{x, y \| lon, lat, level_id?, accuracy_m?}` | progress along the active guidance |
     /// | `track.reset` | — | `{}` |
     /// | `position.*` | see [`crate::position::call`] | `{estimate, …}` |
+    /// | `content.load_sidecar` | `{path, lang?}` (native) | as `content.summary`; a failed load keeps the previous sidecar |
+    /// | `content.clear_sidecar` | — | `{cleared}` |
+    /// | `content.summary` | `{badge?, lang?}` | `{loaded, matched, unmatched, rejected_images, records}`: each record joined by exact `poi_id`, text in `lang`; narrowed to `badge` |
+    /// | `content.image` | `{poi_id}` (native) | `{image}`: `{path, base64}` of the hero photo, or `null` |
     ///
     /// Whatever the outcome, the session's [`bridge`](Self::bridge) is
     /// brought up to date before the call returns.
@@ -1624,10 +1677,27 @@ impl Session {
                 }
                 out
             }
-            other => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
+            other => match self.content_call(other, payload)? {
+                Some(out) => out,
+                None => return Err(ApiError::new("unknown_method", format!("unknown method {other:?}"))),
+            },
         };
         Ok(out.to_string())
     }
+}
+
+/// Standard base64 with padding: image bytes inside a JSON reply.
+#[cfg(not(target_arch = "wasm32"))]
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1888,5 +1958,90 @@ mod nav_tests {
         let via_lang = call(&mut session, "nav.set_options", json!({ "lang": "ko-KR", "now_ms": 2_000 }));
         assert_eq!(via_lang["nav"]["locale"], "ko");
         assert_eq!(via_lang["nav"]["banner"]["primary"]["lang"], "ko");
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use knz_core::content::SidecarArchive;
+    use knz_core::package::Verify;
+    use knz_core::testkit::{demo_station, Compression, DemoOptions, ZipWriter};
+    use serde_json::{json, Value};
+
+    use crate::api::{Package, Session};
+
+    fn call(session: &mut Session, method: &str, payload: Value) -> Value {
+        serde_json::from_str(&session.call(method, payload.to_string().as_bytes()).unwrap_or_else(|e| panic!("{method}: {e}"))).unwrap()
+    }
+
+    fn sidecar_zip(stores: &Value) -> Vec<u8> {
+        let mut zip = ZipWriter::new();
+        zip.add("stores.json", stores.to_string().as_bytes(), Compression::Deflate);
+        zip.add("images/cafe.jpg", b"\xff\xd8\xff synthetic", Compression::Store);
+        zip.finish()
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (raw, encoded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(super::base64(raw.as_bytes()), encoded);
+        }
+    }
+
+    #[test]
+    fn sidecar_round_trip_through_session_calls() {
+        let package = Package::from_vec(demo_station(&DemoOptions::v1_1()).build(), Verify::Full).unwrap();
+        let mut session = Session::new(&package);
+        let empty = call(&mut session, "content.summary", json!({}));
+        assert_eq!((empty["loaded"].as_bool(), empty["records"].as_array().map(Vec::len)), (Some(false), Some(0)));
+
+        let stores = json!({ "stores": [
+            { "poi_id": "poi-cafe", "summary": { "en": "Coffee", "ja": "コーヒー" }, "badges": ["wifi", "power"], "hero_image": "images/cafe.jpg" },
+            { "poi_id": "poi-books", "badges": ["tax_free"], "hero_image": "../secret.jpg" },
+            { "poi_id": "poi-not-here", "badges": ["wifi"] },
+        ] });
+        let dir = std::env::temp_dir().join(format!("knz-sidecar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.sidecar.zip");
+        std::fs::write(&path, sidecar_zip(&stores)).unwrap();
+
+        let loaded = call(&mut session, "content.load_sidecar", json!({ "path": path.to_str().unwrap() }));
+        assert_eq!(
+            (loaded["loaded"].as_bool(), loaded["matched"].as_u64(), loaded["unmatched"].as_u64(), loaded["rejected_images"].as_u64()),
+            (Some(true), Some(2), Some(1), Some(1))
+        );
+
+        let ja = call(&mut session, "content.summary", json!({ "lang": "ja" }));
+        let ids: Vec<&str> = ja["records"].as_array().unwrap().iter().map(|r| r["poi_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["poi-cafe", "poi-books"]);
+        assert_eq!((ja["records"][0]["summary"].as_str(), ja["records"][0]["hero_image"].as_str()), (Some("コーヒー"), Some("images/cafe.jpg")));
+        assert!(ja["records"][1].get("hero_image").is_none());
+
+        let wifi = call(&mut session, "content.summary", json!({ "badge": "wifi", "lang": "en" }));
+        assert_eq!(wifi["records"], json!([{ "poi_id": "poi-cafe", "summary": "Coffee", "hero_image": "images/cafe.jpg", "badges": ["wifi", "power"] }]));
+
+        let image = call(&mut session, "content.image", json!({ "poi_id": "poi-cafe" }));
+        assert_eq!(image["image"]["base64"], super::base64(b"\xff\xd8\xff synthetic"));
+        assert_eq!(call(&mut session, "content.image", json!({ "poi_id": "poi-books" }))["image"], Value::Null);
+
+        // A broken sidecar is a clean error; the loaded sidecar and the package stay.
+        let broken = dir.join("broken.sidecar.zip");
+        std::fs::write(&broken, b"definitely not a zip archive").unwrap();
+        let err = session.call("content.load_sidecar", json!({ "path": broken.to_str().unwrap() }).to_string().as_bytes()).unwrap_err();
+        assert_eq!(err.code, "not_a_zip");
+        assert_eq!(
+            session.call("content.load_sidecar", json!({ "path": dir.join("missing.zip").to_str().unwrap() }).to_string().as_bytes()).unwrap_err().code,
+            "io"
+        );
+        assert_eq!(call(&mut session, "content.summary", json!({}))["matched"], 2);
+        assert_eq!(call(&mut session, "poi.get", json!({ "poi_id": "poi-cafe" }))["poi_id"], "poi-cafe");
+
+        assert_eq!(call(&mut session, "content.clear_sidecar", json!({}))["cleared"], true);
+        assert_eq!(call(&mut session, "content.summary", json!({}))["records"], json!([]));
+
+        // In-memory archives (the browser path) behave the same.
+        session.load_sidecar(SidecarArchive::Bytes(sidecar_zip(&stores))).unwrap();
+        assert_eq!(session.content_image("poi-cafe").unwrap().unwrap(), b"\xff\xd8\xff synthetic");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

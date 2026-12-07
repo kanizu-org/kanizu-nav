@@ -82,6 +82,7 @@ export function walkRank(fromNodeId: number, profile: RouteProfile = 'fastest') 
 }
 import { WALK_SPEED_MPS, type L10n, type Lang, type RouteProfile, type Station } from '../domain/types.ts';
 import type { GuidedRoute } from '../domain/guidance.ts';
+import type { ContentSummary } from '../data/placeContent.ts';
 import type { CutawayMode } from '../state/floorRail.ts';
 import {
   adaptRustGuidance,
@@ -1080,6 +1081,39 @@ class KnzWebRuntime {
     }
   }
 
+  /* ───────────────────── place content (sidecar .zip) ───────────────────── */
+
+  /**
+   * Hands a sidecar archive to the core, which keeps a reference to `bytes` and joins its
+   * `stores.json` to the open package by exact `poi_id`. Throws `code: message` on a broken
+   * archive; the previous sidecar and the package stay as they were. A new station opens a
+   * new session, which starts without one.
+   */
+  public loadSidecar(bytes: Uint8Array): void {
+    if (!this.session) throw new Error('no_session: no station is open');
+    this.session.loadSidecar(bytes);
+  }
+
+  public contentSummary(lang: Lang): ContentSummary | null {
+    return this.sessionCall<ContentSummary>('content.summary', { lang });
+  }
+
+  public clearSidecar(): void {
+    this.sessionCall('content.clear_sidecar');
+  }
+
+  /** The hero photo bytes of `poiId` from the sidecar, or `null`. */
+  public contentImage(poiId: string): Uint8Array | null {
+    if (!this.session) return null;
+    try {
+      const bytes = this.session.contentImage(poiId);
+      return bytes.byteLength > 0 ? bytes : null;
+    } catch (err) {
+      console.warn(`[knz-web] contentImage(${poiId}) failed:`, err);
+      return null;
+    }
+  }
+
   public syncBlockedAssets(blockedIds: readonly string[]): void {
     if (!this.session) return;
     this.sessionCall('asset.clear_user_blocks');
@@ -1171,6 +1205,8 @@ class KnzWebRuntime {
       accessibleOnly?: boolean;
       fromNodeId?: number;
       profile?: RouteProfile;
+      /** Rows to ask for; defaults to 200. */
+      limit?: number;
     },
     poiById: ReadonlyMap<string, import('../domain/types.ts').Poi>,
   ): AdaptedSearchHit[] {
@@ -1178,7 +1214,7 @@ class KnzWebRuntime {
     if (!this.session) return [];
     const payload: Record<string, unknown> = {
       lang: opts.lang,
-      limit: 200,
+      limit: opts.limit ?? 200,
     };
     if (opts.category) payload.category = opts.category;
     const trimmed = opts.text?.trim() ?? '';

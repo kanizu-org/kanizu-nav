@@ -222,14 +222,44 @@ final class FakeSession: JSONCaller {
             return #"{"hits":[{"poi_id":"poi-cafe","name":{"ja":"カフェ","en":"Cafe"},"category":"room","stanavi_icon":"poi_default_shop","level_id":"level-1f","score":80.0}]}"#
         case "route.clear":
             return #"{"fence":{"package_generation":1,"overlay_revision":0}}"#
+        case "content.load_sidecar":
+            if body?["path"] as? String == brokenSidecarPath {
+                throw KnzError(code: "not_a_zip", message: "simulated")
+            }
+            sidecarLoaded = true
+            return contentSummaryJSON(body?["lang"] as? String ?? "en")
+        case "content.summary":
+            return contentSummaryJSON(body?["lang"] as? String ?? "en")
+        case "content.clear_sidecar":
+            let was = sidecarLoaded
+            sidecarLoaded = false
+            return #"{"cleared":\#(was)}"#
+        case "content.image":
+            if sidecarLoaded && body?["poi_id"] as? String == "poi-cafe" {
+                return #"{"image":{"path":"images/cafe.jpg","base64":"AQID"}}"#
+            }
+            return #"{"image":null}"#
         default:
             throw KnzError(code: "unknown_method", message: "unexpected session method \(method)")
         }
     }
 
+    /// Whether `content.load_sidecar` took a sidecar that is still loaded.
+    var sidecarLoaded = false
+
+    /// What `content.summary` answers for the invented sidecar: the cafe only, its text in `lang`.
+    private func contentSummaryJSON(_ lang: String) -> String {
+        guard sidecarLoaded else { return #"{"loaded":false,"matched":0,"unmatched":0,"rejected_images":0,"records":[]}"# }
+        let summary = lang == "ja" ? "自家焙煎のコーヒー" : "House-roasted coffee"
+        return #"{"loaded":true,"matched":1,"unmatched":1,"rejected_images":0,"records":[{"poi_id":"poi-cafe","summary":"\#(summary)","hours":"07:00-21:00","hero_image":"images/cafe.jpg","badges":["wifi","power"]}]}"#
+    }
+
     func count(_ method: String) -> Int { calls.filter { $0.method == method }.count }
     func last(_ method: String) -> [String: Any]? { calls.last { $0.method == method }?.payload }
 }
+
+/// A sidecar path `FakeSession` refuses as not a zip.
+let brokenSidecarPath = "/sidecars/broken.sidecar.zip"
 
 /// What `map.route_floors` reports for a trip that walks 1F, then takes the stairs down to B1F.
 let routeFloorsJSON = """

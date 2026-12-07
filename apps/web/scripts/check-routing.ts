@@ -12,6 +12,7 @@
  *  6. headless `KnzMap.withSession` + `FrameReader` labels, `map.pick`, and `position.scrub`
  *  7. UI helpers (`nav.ts`, `derived.ts` comparators, `store.ts` endpoints/swap/package-load guard)
  *  9. walking-time rows equal the route preview (±1 s) and `search.nearest` groups
+ * 15. a synthetic place-content sidecar `.zip` joins by exact `poi_id` (`loadSidecar`, `content.*`)
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -29,6 +30,7 @@ import {
   resolveHeroImageUrl,
   SYNTHETIC_STORE_PROFILES,
 } from '../src/data/storePages.ts';
+import type { ContentSummary } from '../src/data/placeContent.ts';
 import { parseLang, pickL10n, secondaryJa, uiLocale } from '../src/i18n/lang.ts';
 import { compareCost, sortPois } from '../src/state/derived.ts';
 import { effectiveExplode, explodeMax, floorGroups, offsetRange, offWindow, railEntries, railWindow, stackedLevels, stackStoreys } from '../src/state/floorRail.ts';
@@ -644,7 +646,78 @@ await check('14. map.set_cutaway_mode: single floor by default, stack keeps the 
   map.free();
 });
 
-await check('15. ABI v5 map.set_pip & FrameReader pipFlags/pipTransitionIndex', () => {
+/** A STORE-only zip, enough for a synthetic sidecar. */
+function storeZip(files: [string, Uint8Array][]): Uint8Array {
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc32 = (b: Uint8Array) => {
+    let c = 0xffffffff;
+    for (const x of b) c = crcTable[(c ^ x) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const parts: number[] = [];
+  const central: number[] = [];
+  const u16 = (a: number[], v: number) => a.push(v & 0xff, (v >>> 8) & 0xff);
+  const u32 = (a: number[], v: number) => a.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+  for (const [name, data] of files) {
+    const nameBytes = new TextEncoder().encode(name);
+    const offset = parts.length;
+    const crc = crc32(data);
+    u32(parts, 0x04034b50); u16(parts, 20); u16(parts, 0); u16(parts, 0); u32(parts, 0);
+    u32(parts, crc); u32(parts, data.length); u32(parts, data.length); u16(parts, nameBytes.length); u16(parts, 0);
+    parts.push(...nameBytes, ...data);
+    u32(central, 0x02014b50); u16(central, 20); u16(central, 20); u16(central, 0); u16(central, 0); u32(central, 0);
+    u32(central, crc); u32(central, data.length); u32(central, data.length); u16(central, nameBytes.length);
+    u16(central, 0); u16(central, 0); u16(central, 0); u16(central, 0); u32(central, 0); u32(central, offset);
+    central.push(...nameBytes);
+  }
+  const eocd: number[] = [];
+  u32(eocd, 0x06054b50); u16(eocd, 0); u16(eocd, 0); u16(eocd, files.length); u16(eocd, files.length);
+  u32(eocd, central.length); u32(eocd, parts.length); u16(eocd, 0);
+  return new Uint8Array([...parts, ...central, ...eocd]);
+}
+
+await check('15. place-content sidecar joins by exact poi_id through KnzSession', () => {
+  const cafe = station.pois.find((p) => p.id === 'poi-cafe');
+  assert.ok(cafe, 'synthetic fixture has poi-cafe');
+  const twinName = station.pois.find((p) => p.id !== cafe.id && p.name.en === cafe.name.en);
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const stores = {
+    stores: [
+      { poi_id: 'poi-cafe', summary: { ja: 'コーヒー', en: 'Coffee' }, hours: '07:00-21:00', badges: ['wifi', 'Power'], hero_image: 'images/cafe.jpg' },
+      { poi_id: 'poi-not-in-package', summary: 'never shown', badges: ['wifi'] },
+      { poi_id: 'poi-books', hero_image: '../secret.jpg', badges: ['tax_free'] },
+    ],
+  };
+  const zip = storeZip([
+    ['stores.json', new TextEncoder().encode(JSON.stringify(stores))],
+    ['images/cafe.jpg', jpeg],
+  ]);
+  assert.throws(() => session.loadSidecar(new Uint8Array([1, 2, 3])), /not_a_zip/);
+  session.loadSidecar(zip);
+  const summary = callSession<ContentSummary>('content.summary', { lang: 'en' });
+  assert.equal(summary.loaded, true);
+  assert.equal(summary.unmatched, 1);
+  assert.equal(summary.rejected_images, 1);
+  const byId = new Map(summary.records.map((r) => [r.poi_id, r]));
+  assert.equal(byId.get('poi-cafe')?.summary, 'Coffee');
+  assert.deepEqual(byId.get('poi-cafe')?.badges, ['wifi', 'power']);
+  assert.equal(byId.get('poi-books')?.hero_image, undefined);
+  if (twinName) assert.equal(byId.has(twinName.id), false, 'a same-named POI inherits nothing');
+  assert.equal(callSession<ContentSummary>('content.summary', { lang: 'ja' }).records[0].summary, 'コーヒー');
+  assert.deepEqual(callSession<ContentSummary>('content.summary', { lang: 'en', badge: 'tax_free' }).records.map((r) => r.poi_id), ['poi-books']);
+  assert.deepEqual(Array.from(session.contentImage('poi-cafe')), Array.from(jpeg));
+  assert.equal(session.contentImage('poi-books').byteLength, 0);
+  // The station still routes with a sidecar attached.
+  assert.equal(callSession<RustRouteOutcome>('route.plan', { from: { node_id: station.hereNodeId }, to: { poi_id: 'poi-cafe' }, profile: 'fastest', now_unix_ms: 0, guidance: false }).outcome, 'route');
+  callSession('content.clear_sidecar');
+  assert.equal(callSession<ContentSummary>('content.summary', {}).loaded, false);
+});
+
+await check('16. ABI v5 map.set_pip & FrameReader pipFlags/pipTransitionIndex', () => {
   const stepFree = callSession<{ outcome: string }>('route.plan', {
     from: { poi_id: 'poi-entrance-sw' },
     to: { poi_id: 'poi-platform-3' },
