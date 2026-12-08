@@ -957,7 +957,7 @@ fn context_ground_manifest() -> Value {
 }
 
 /// Surfaces of [`context_plan_geojson`] a reader draws.
-pub const CONTEXT_PLAN_DRAWN: usize = 14;
+pub const CONTEXT_PLAN_DRAWN: usize = 15;
 
 /// `context/plan.geojson`: one surface of every Kanizu `OutdoorSurfaceKind`
 /// around the station (keyed `surface_kind`, one by its alias `kind`), a
@@ -982,8 +982,13 @@ pub fn context_plan_geojson() -> Vec<u8> {
         surface(json!("crosswalk"), poly([-30.0, -70.0, -24.0, -55.0]), 0),
         surface(json!("pedestrian_deck"), poly([82.0, -10.0, 120.0, 10.0]), 1),
         surface(json!("subway_hatch"), poly([90.0, -40.0, 96.0, -34.0]), -1),
-        surface(json!("neighbor_building"), poly([-180.0, -140.0, -130.0, -90.0]), 0),
-        json!({ "type": "Feature", "geometry": poly([130.0, -140.0, 180.0, -90.0]), "properties": { "kind": "neighbor_building" } }),
+        json!({ "type": "Feature", "geometry": poly([-180.0, -140.0, -130.0, -90.0]), "properties": { "surface_kind": "neighbor_building", "ordinal": 0, "base_z_m": 0.0, "height_m": 24.0 } }),
+        json!({ "type": "Feature", "geometry": poly([130.0, -140.0, 180.0, -90.0]), "properties": { "kind": "neighbor_building", "base_z_m": 1.5, "height_m": 36.0 } }),
+        json!({
+            "type": "Feature",
+            "geometry": geo_polygon(&geo, &corners([88.0, 20.0, 126.0, 52.0]), &[[100.0, 30.0, 114.0, 42.0]]),
+            "properties": { "surface_kind": "neighbor_building", "ordinal": 0, "base_z_m": 0.0, "height_m": 28.0 }
+        }),
         surface(json!("lava_field"), poly([0.0, 100.0, 20.0, 120.0]), 0),
         surface(json!(7), poly([30.0, 100.0, 50.0, 120.0]), 0),
         surface(json!("green"), Value::Null, 0),

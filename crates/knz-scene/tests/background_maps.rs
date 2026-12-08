@@ -426,12 +426,212 @@ fn picking_never_lands_on_the_ground() {
 #[test]
 fn a_package_without_background_maps_draws_as_before() {
     let assets = assets(&station(&StationOptions::v1_2()));
-    assert!(assets.ground_meshes.is_empty() && !assets.plans.shell.has_underlay());
+    assert!(assets.ground_meshes.is_empty() && assets.building_meshes.is_empty() && !assets.plans.shell.has_underlay());
     for mode in [ViewMode::Oblique3d, ViewMode::Plan2d] {
         let frame = scene(&assets, mode, F1, CutawayMode::SingleFloor).snapshot();
         assert!(ground_items(&assets, &frame).is_empty());
+        assert!(frame.buildings.is_empty());
+        assert_eq!(frame.haze_outer_half, [0.0, 0.0]);
         if let Some(plan) = frame.plan {
             assert_eq!(plan.inks, ink_table(&PlanPalette::LIGHT));
         }
     }
+}
+
+// ── Rising LOD1 neighbor buildings + radial distance haze (PR-BG1b) ───────
+
+fn strip_building_heights(fixture: &mut Fixture) {
+    let (_, bytes) = fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
+    let mut doc: serde_json::Value = serde_json::from_slice(bytes).expect("json");
+    for feat in doc["features"].as_array_mut().expect("features") {
+        if let Some(props) = feat["properties"].as_object_mut() {
+            props.remove("height_m");
+            props.remove("base_z_m");
+        }
+    }
+    *bytes = serde_json::to_vec(&doc).expect("re-encode");
+}
+
+#[test]
+fn rising_buildings_extrude_apart_from_slab_bounds_pick_and_pip() {
+    let pkg = station(&with_ground());
+    let grounded = assets(&pkg);
+    let plain = assets(&station(&StationOptions::v1_2()));
+    assert!(!grounded.building_meshes.is_empty(), "synthetic context plan carries LOD1 heights");
+    assert!(plain.building_meshes.is_empty());
+    for floor in &grounded.floors {
+        assert!(!floor.meshes.clone().any(|m| grounded.building_meshes.contains(&m)));
+        assert!(!floor.context.iter().any(|m| grounded.building_meshes.contains(m)));
+    }
+    assert!(!grounded.context_meshes.clone().any(|m| grounded.building_meshes.contains(&m)));
+    assert!(!grounded.ground_meshes.clone().any(|m| grounded.building_meshes.contains(&m)));
+    assert_eq!(grounded.bounds, plain.bounds, "buildings never widen station framing bounds");
+    for (g, p) in grounded.floors.iter().zip(&plain.floors) {
+        assert_eq!((g.slab_bounds, g.bounds, g.slab_hull), (p.slab_bounds, p.bounds, p.slab_hull));
+        assert_eq!(g.slab, p.slab);
+    }
+
+    // Active PiP cutaway must never include surrounding buildings.
+    let route = plan_route(&pkg, nodes::PLATFORM_B1, nodes::ENTRANCE);
+    let mut s = scene(&grounded, ViewMode::Oblique3d, F1, CutawayMode::SingleFloor);
+    s.set_route(Some(route));
+    s.set_pip_config(knz_scene::PipConfig { enabled: true, rect_pt: [16.0, 16.0, 260.0, 200.0], corner_radius_pt: 12.0, ..knz_scene::PipConfig::default() });
+    s.settle();
+    let frame = s.snapshot();
+    assert!(!frame.buildings.is_empty());
+    assert!(!frame.pip.opaque.iter().chain(&frame.pip.opaque_cutback).chain(&frame.pip.glass).any(|d| grounded.building_meshes.contains(&d.mesh)));
+}
+
+#[test]
+fn older_bundle_without_building_heights_stays_2d_only_without_errors() {
+    let mut fixture = synthetic_station(&with_ground());
+    strip_building_heights(&mut fixture);
+    let pkg = open(fixture);
+    let loaded = assets(&pkg);
+    assert!(loaded.building_meshes.is_empty(), "missing height_m gracefully skips 3D extrusion");
+    assert!(loaded.plans.shell.has_underlay(), "2D footprints remain intact");
+    assert!(loaded.warnings.is_empty(), "warnings: {:?}", loaded.warnings);
+    let frame = scene(&loaded, ViewMode::Oblique3d, F1, CutawayMode::SingleFloor).snapshot();
+    assert!(frame.buildings.is_empty());
+}
+
+#[test]
+fn building_rise_follows_tilt_and_snaps_under_reduced_motion() {
+    let assets = assets(&station(&with_ground()));
+    let mut s = scene(&assets, ViewMode::Plan2d, F1, CutawayMode::SingleFloor);
+    let flat = s.snapshot();
+    assert_eq!(flat.building_rise, 0.0);
+    assert!(flat.buildings.is_empty());
+
+    s.set_mode(ViewMode::Oblique3d);
+    let mut saw_mid_rise = false;
+    let mut prev_rise = 0.0f32;
+    for _ in 0..240 {
+        s.tick(1.0 / 60.0);
+        let f = s.snapshot();
+        assert!(f.building_rise >= prev_rise - 1e-5, "monotonic rise: {} < {}", f.building_rise, prev_rise);
+        if f.building_rise > 0.05 && f.building_rise < 0.95 {
+            saw_mid_rise = true;
+            assert!(!f.buildings.is_empty(), "mid-tilt must draw rising buildings");
+            assert!(f.buildings.iter().all(|d| d.opacity > 0.0 && d.opacity <= 1.0));
+        }
+        prev_rise = f.building_rise;
+    }
+    assert!(saw_mid_rise, "buildings rose smoothly through mid-tilt");
+    let settled = s.snapshot();
+    assert_eq!(settled.building_rise, 1.0);
+    assert!(!settled.buildings.is_empty());
+
+    // Reduced motion snaps directly between 0.0 and 1.0 with no intermediate motion.
+    let mut reduced = scene(&assets, ViewMode::Plan2d, F1, CutawayMode::SingleFloor);
+    reduced.set_reduced_motion(true);
+    assert_eq!(reduced.snapshot().building_rise, 0.0);
+    assert!(reduced.snapshot().buildings.is_empty());
+    reduced.set_mode(ViewMode::Oblique3d);
+    assert!(!reduced.tick(1.0 / 60.0), "reduced_motion settles in one step with no intermediate animation");
+    let snapped = reduced.snapshot();
+    assert_eq!(snapped.building_rise, 1.0);
+    assert!(!snapped.buildings.is_empty());
+}
+
+#[test]
+fn rising_buildings_respect_basement_exclusion_and_explode_offset() {
+    let pkg = station(&with_ground());
+    let loaded = assets(&pkg);
+    let route = plan_route(&pkg, nodes::PLATFORM_B1, nodes::ENTRANCE);
+    for cutaway in [CutawayMode::SingleFloor, CutawayMode::Stack, CutawayMode::StackGhost, CutawayMode::RouteStack] {
+        let mut s = scene(&loaded, ViewMode::Oblique3d, B1, cutaway);
+        s.set_route(Some(route.clone()));
+        s.settle();
+        let frame = s.snapshot();
+        assert!(frame.buildings.is_empty(), "{cutaway:?} on B1F must hide buildings");
+        assert_eq!(frame.haze_outer_half, [0.0, 0.0], "{cutaway:?} on B1F must disable outdoor haze");
+    }
+
+    // Basement-only station: street_floor() is None -> buildings never draw.
+    let mut sunk = SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("assets");
+    let shift = sunk.floors.iter().map(|f| f.ordinal).max().unwrap() + 1;
+    sunk.floors.iter_mut().for_each(|f| f.ordinal -= shift);
+    let sunk = Arc::new(sunk);
+    assert!(sunk.street_floor().is_none() && !sunk.building_meshes.is_empty());
+    for floor in 0..sunk.floors.len() {
+        let frame = scene(&sunk, ViewMode::Oblique3d, floor, CutawayMode::SingleFloor).snapshot();
+        assert!(frame.buildings.is_empty());
+    }
+
+    // Explode offset matches the street storey's y_offset.
+    let mut fixture = synthetic_station(&with_ground());
+    fixture.manifest["anchor"]["elev_m"] = (-3.0).into();
+    let shifted = assets(&open(fixture));
+    let mut s = scene(&shifted, ViewMode::Oblique3d, F2, CutawayMode::Stack);
+    s.set_explode(2.0);
+    s.settle();
+    let frame = s.snapshot();
+    let offset = frame.floors[F1].y_offset;
+    assert!(offset.abs() > 0.5);
+    assert!(!frame.buildings.is_empty());
+    for item in &frame.buildings {
+        let lift = item.model.0[13] - shifted.meshes[item.mesh as usize].model.0[13];
+        assert!((lift - offset).abs() < 1e-3, "building lift {lift} vs street offset {offset}");
+    }
+}
+
+#[test]
+fn rising_buildings_cull_chunk_by_chunk_and_populate_radial_haze_extents() {
+    let assets = assets(&station(&with_ground()));
+    assert!(assets.building_meshes.len() >= 2, "buildings span multiple spatial chunks");
+    let mut s = scene(&assets, ViewMode::Oblique3d, F1, CutawayMode::SingleFloor);
+    let initial = s.snapshot();
+    // Radial haze covers the indoor slab inside the outdoor ground extent.
+    assert!(initial.haze_outer_half[0] > initial.haze_box[2] + 50.0);
+    assert!(initial.haze_outer_half[1] > initial.haze_box[3] + 50.0);
+
+    let mut culled_any = false;
+    for _ in 0..4 {
+        let frame = s.snapshot();
+        let frustum = Frustum::from_view_proj(&frame.camera.view_proj);
+        let drawn: Vec<u32> = frame.buildings.iter().map(|d| d.mesh).collect();
+        for mesh in assets.building_meshes.clone() {
+            let visible = frustum.intersects(&assets.meshes[mesh as usize].bounds);
+            assert_eq!(drawn.contains(&mesh), visible, "building chunk {mesh}");
+            culled_any |= !visible;
+        }
+        s.gesture(1200.0, 760.0, 0.0, 0.0, 2.5, 0.0, 0.0);
+        s.settle();
+    }
+    assert!(culled_any, "zoomed in, some building chunks fall outside the frustum");
+}
+
+#[test]
+fn staged_loading_and_streamed_decode_geometry_include_rising_buildings() {
+    let pkg = station(&with_ground());
+    let (mut staged, _, _) = SceneAssets::stage0_from_package(&pkg, None, &SceneOptions::default()).expect("stage 0");
+    assert!(staged.meshes.is_empty() && staged.building_meshes.is_empty());
+    let floors = staged.floors.clone();
+    let decoded = SceneAssets::decode_context_3d(&pkg, &floors, &staged.palette).expect("decode").expect("context");
+    assert!(!decoded.buildings.is_empty());
+    let expected_bldg = decoded.buildings.len();
+    let range = staged.apply_context_3d(decoded);
+    assert_eq!(staged.building_meshes.len(), expected_bldg);
+    assert!(staged.building_meshes.start >= range.start && staged.building_meshes.end <= range.end);
+
+    // `keep_geometry: false` + `decode_geometry` roundtrips building chunks byte-for-byte.
+    let full = SceneAssets::from_package(&pkg, &SceneOptions::default()).expect("full");
+    let lean = SceneAssets::from_package(&pkg, &SceneOptions { keep_geometry: false, ..SceneOptions::default() }).expect("lean");
+    assert_eq!(lean.building_meshes, full.building_meshes);
+    let mut refilled = 0usize;
+    lean.decode_geometry(&pkg, true, |first, chunks| {
+        if first == lean.building_meshes.start {
+            assert_eq!(chunks.len(), lean.building_meshes.len());
+            for (k, chunk) in chunks.iter().enumerate() {
+                let orig = &full.meshes[first as usize + k];
+                assert_eq!(chunk.vertices, orig.vertices);
+                assert_eq!(chunk.indices, orig.indices);
+                refilled += 1;
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    })
+    .expect("decode_geometry");
+    assert_eq!(refilled, full.building_meshes.len());
 }

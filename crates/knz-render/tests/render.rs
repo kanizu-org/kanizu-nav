@@ -834,5 +834,89 @@ fn the_streetscape_renders_in_3d_and_never_over_a_lone_basement() {
     let (lone, _, frame) = bench.shoot(&mut bench.scene(ViewMode::Oblique3d, -6.0));
     let (lone_base, _, _) = plain.shoot(&mut plain.scene(ViewMode::Oblique3d, -6.0));
     assert!(!frame.opaque.iter().any(|d| ground.contains(&d.mesh)));
+    assert!(frame.buildings.is_empty());
     assert_eq!(differing(&lone, &lone_base, 0), 0);
+}
+
+#[test]
+fn rising_lod1_buildings_emerge_in_light_and_dark_with_radial_distance_haze() {
+    let Some(mut bench) = Bench::new(&grounded(), &GpuOptions::default()) else { return };
+    // Build a matching grounded package whose context plan has no `height_m` (2D footprints only).
+    let mut no_height_fixture = knz_scene::testkit::synthetic_station(&grounded());
+    {
+        let (_, bytes) = no_height_fixture.texts.iter_mut().find(|(n, _)| n == "context/plan.geojson").expect("context plan");
+        let text = String::from_utf8(bytes.clone()).expect("utf8").replace("\"height_m\"", "\"ignored_height_m\"");
+        *bytes = text.into_bytes();
+    }
+    let no_height_pkg =
+        std::sync::Arc::new(knz_core::LoadedPackage::from_vec(no_height_fixture.build(), &knz_core::OpenOptions::default()).expect("open heightless"));
+    let no_height_assets = std::sync::Arc::new(SceneAssets::from_package(&no_height_pkg, &SceneOptions::default()).expect("assets"));
+    assert!(no_height_assets.building_meshes.is_empty());
+    let mut no_height_renderer = Renderer::new(&bench.gpu, FORMAT, RendererOptions::default());
+    no_height_renderer.upload(&bench.gpu, &no_height_assets);
+    let no_height_target = Offscreen::new(&bench.gpu, W, H, FORMAT, no_height_renderer.options().sample_count);
+
+    let shoot_no_height = |gpu: &Gpu, scene: &mut Scene, renderer: &mut Renderer| {
+        let frame = scene.snapshot();
+        let (rgba, stats) = gpu.validated(|| render_to_rgba(gpu, renderer, &frame, &no_height_target)).expect("no validation error").expect("readback");
+        (rgba, stats, frame)
+    };
+    let make_no_height_scene = |mode: ViewMode, theme: Theme| {
+        let mut s = Scene::new(no_height_assets.clone(), W, H);
+        s.set_theme(theme);
+        s.set_mode(mode);
+        s.set_active_floor(no_height_assets.floor_at(0.0).unwrap());
+        s.frame_station();
+        s.settle();
+        s
+    };
+
+    // 1. Pure 2D: buildings sit flush (building_rise == 0, 0 building draws), matching 2D-only bundle.
+    let (flat_with, _, flat_frame) = bench.shoot(&mut bench.scene(ViewMode::Plan2d, 0.0));
+    let (flat_without, _, _) = shoot_no_height(&bench.gpu, &mut make_no_height_scene(ViewMode::Plan2d, Theme::STA_NAVI), &mut no_height_renderer);
+    assert_eq!(flat_frame.building_rise, 0.0);
+    assert!(flat_frame.buildings.is_empty());
+    assert_eq!(differing(&flat_with, &flat_without, 0), 0, "pure 2D must match 2D-only footprints pixel for pixel");
+
+    // 2. Settled 3D Light & Dark: buildings rise to full height (prepass + color draws) and visibly render.
+    for theme in [Theme::STA_NAVI, Theme::STA_NAVI_DARK] {
+        let mut s_with = bench.scene(ViewMode::Oblique3d, 0.0);
+        s_with.set_theme(theme);
+        let (px_with, stats_with, frame_with) = bench.shoot(&mut s_with);
+        let (px_without, stats_without, _) = shoot_no_height(&bench.gpu, &mut make_no_height_scene(ViewMode::Oblique3d, theme), &mut no_height_renderer);
+        assert_eq!(frame_with.building_rise, 1.0);
+        assert!(!frame_with.buildings.is_empty());
+        assert!(
+            stats_with.draw_calls >= stats_without.draw_calls + (frame_with.buildings.len() as u32) * 2,
+            "expected prepass + color draw per building chunk: with={}, without={}, chunks={}",
+            stats_with.draw_calls,
+            stats_without.draw_calls,
+            frame_with.buildings.len()
+        );
+        let changed = differing(&px_with, &px_without, 4);
+        assert!(changed > 400, "{theme:?}: rising buildings should visibly shade pixels (changed={changed})");
+
+        // Mid-tilt (`building_rise` in (0, 1)): differs from both heightless and full-height 3D.
+        let mut mid_frame = frame_with.clone();
+        mid_frame.building_rise = 0.45;
+        let (px_mid, _) =
+            bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, &mid_frame, &bench.target)).expect("no validation error").expect("readback");
+        assert!(differing(&px_mid, &px_with, 4) > 100, "{theme:?}: mid-rise height should differ from full height");
+        assert!(differing(&px_mid, &px_without, 4) > 100, "{theme:?}: mid-rise height should differ from flat ground");
+    }
+
+    // 3. Soft radial distance haze: fades outer streetscape toward backdrop while leaving indoor station untouched.
+    let mut s_haze = bench.scene(ViewMode::Oblique3d, 0.0);
+    let (hazy, _, hazy_frame) = bench.shoot(&mut s_haze);
+    assert!(hazy_frame.haze_outer_half[0] > 0.0 && hazy_frame.haze_outer_half[1] > 0.0);
+    let mut crisp_frame = hazy_frame.clone();
+    crisp_frame.haze_outer_half = [0.0, 0.0];
+    let (crisp, _) =
+        bench.gpu.validated(|| render_to_rgba(&bench.gpu, &mut bench.renderer, &crisp_frame, &bench.target)).expect("no validation error").expect("readback");
+    // Outer margin changes smoothly toward backdrop...
+    let outer_diff = differing(&hazy, &crisp, 4);
+    assert!(outer_diff > 500, "radial distance haze must dissolve outer streetscape margin (diff={outer_diff})");
+    // ...while the indoor station core stays 100% crisp and untouched.
+    let centre = [W / 2 - 60, H / 2 - 30, W / 2 + 60, H / 2 + 30];
+    assert_eq!(differing_in(&hazy, &crisp, centre, 0), 0, "radial haze must never affect indoor station massing");
 }
