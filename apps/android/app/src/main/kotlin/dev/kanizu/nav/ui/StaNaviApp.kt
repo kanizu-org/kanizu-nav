@@ -1,8 +1,11 @@
 package dev.kanizu.nav.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,14 +18,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,6 +49,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -60,6 +69,7 @@ import dev.kanizu.nav.map.obstaclesJson
 import dev.kanizu.nav.state.Phase
 import dev.kanizu.nav.state.RouteEndpoint
 import dev.kanizu.nav.state.RouteEndpointSlot
+import dev.kanizu.nav.state.ToastAction
 import dev.kanizu.nav.state.UiState
 import dev.kanizu.nav.state.WalkPacer
 import kotlin.math.max
@@ -95,6 +105,9 @@ fun StaNaviApp(vm: StationViewModel) {
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         vm.refreshSensorPermissions()
+        val locationOk = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        controller?.onSensorPermissionResult(granted = locationOk)
     }
     // A sidecar `.zip` of place content for the station on show (Storage Access Framework, no permission).
     val sidecarPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -134,6 +147,21 @@ fun StaNaviApp(vm: StationViewModel) {
     // (MapHost.onPause) and draws nothing, as on iOS, where the display link that clocks the walk stops when the
     // app resigns active. A walk going on unseen would jump when the dialog closes.
     val resumed = LocalLifecycleOwner.current.lifecycle.currentStateAsState().value.isAtLeast(Lifecycle.State.RESUMED)
+    val hostView = LocalView.current
+    val keepAwake = nav != null && !nav.arrived && resumed
+    DisposableEffect(hostView, keepAwake) {
+        hostView.keepScreenOn = keepAwake
+        onDispose { hostView.keepScreenOn = false }
+    }
+
+    LaunchedEffect(state.screenReaderCue?.id) {
+        val cue = state.screenReaderCue ?: return@LaunchedEffect
+        if (cue.text.isNotBlank()) {
+            @Suppress("DEPRECATION")
+            hostView.announceForAccessibility(cue.text)
+        }
+    }
+
     LaunchedEffect(controller, nav?.walk?.playing == true, resumed) {
         val c = controller ?: return@LaunchedEffect
         if (nav?.walk?.playing != true || !resumed) return@LaunchedEffect
@@ -207,6 +235,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     .align(Alignment.TopCenter)
                     .fillMaxWidth()
                     .statusBarsPadding()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                     .padding(horizontal = SnSpace.s3)
                     .padding(top = SnSpace.s2)
                     // Under a sheet pulled over the map nothing here can be reached by touch, so not by TalkBack either.
@@ -298,9 +327,15 @@ fun StaNaviApp(vm: StationViewModel) {
                     onSetPip = { payload -> vm.mapHost.setPip(payload) },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                         .padding(start = SnSpace.s3, bottom = pipBottomPadDp),
                 )
             }
+
+            ScreenReaderCueAnnouncer(
+                cue = state.screenReaderCue,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
 
             if (pickOnMap == null) {
                 val activeLevelId = info?.floors?.getOrNull(frame?.activeFloor ?: 0)?.canonicalLevelId ?: state.here?.levelId
@@ -466,6 +501,9 @@ fun StaNaviApp(vm: StationViewModel) {
                                 heroForPoi = { poiId -> rememberHeroPhoto(vm.heroPhotos, state.placeContent, poiId, readHero) },
                                 onToggleSaveDestination = onToggleSaveDest,
                                 onViewDetails = destPoi?.let { ({ controller?.openArrivedDetails() }) },
+                                showDemoControls = state.showDemoControls,
+                                liveSensorsEnabled = state.liveSensorsEnabled,
+                                onScrub = { controller?.scrubDemoProgress(it) },
                             )
                         }
                         is Phase.PickOnMap -> Unit
@@ -483,6 +521,7 @@ fun StaNaviApp(vm: StationViewModel) {
                     onPackage = vm::open,
                     onLang = vm::setLang,
                     onAutoWalk = { controller?.setAutoWalk(it) },
+                    onShowDemoControls = { controller?.setShowDemoControls(it) },
                     onSpeed = { controller?.setSpeed(it) },
                     onPlaying = { controller?.setPlaying(it) },
                     onTeleport = { controller?.armTeleport() },
@@ -491,32 +530,36 @@ fun StaNaviApp(vm: StationViewModel) {
                     onVoicePref = { controller?.setVoicePref(it) },
                     onHapticsEnabled = { controller?.setHapticsEnabled(it) },
                     onPrepareHaptics = { controller?.setPrepareHaptics(it) },
+                    onTestHaptic = { controller?.previewHaptic(it) },
                     onLiveSensorsEnabled = { enabled ->
                         if (enabled) {
-                            val needed = buildList {
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
-                                ) {
-                                    add(Manifest.permission.ACTIVITY_RECOGNITION)
-                                }
-                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
-                                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
-                                ) {
+                            val locationOk = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                            if (!locationOk) {
+                                val needed = buildList {
                                     add(Manifest.permission.ACCESS_FINE_LOCATION)
                                     add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                        ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        add(Manifest.permission.ACTIVITY_RECOGNITION)
+                                    }
                                 }
-                            }
-                            if (needed.isNotEmpty()) {
                                 sensorPermissionLauncher.launch(needed.toTypedArray())
+                            } else {
+                                controller?.setLiveSensorsEnabled(true)
                             }
+                        } else {
+                            controller?.setLiveSensorsEnabled(false)
                         }
-                        controller?.setLiveSensorsEnabled(enabled)
                     },
                     onTripRecordingEnabled = { controller?.setTripRecordingEnabled(it) },
                     onOpenTutorial = { vm.onboarding.openTutorial() },
                     onOpenMySpots = { controller?.openMySpots() },
                     onLoadPlaceContent = { sidecarPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
                     onClearPlaceContent = vm::clearSidecar,
+                    isUsingGlesFallback = vm.isUsingGlesFallback,
+                    onResetGpuBackend = vm::resetGpuBackendFallback,
                 )
             }
 
@@ -544,7 +587,23 @@ fun StaNaviApp(vm: StationViewModel) {
                         .offset { IntOffset(0, -toastOffsetPx) }
                         .padding(horizontal = SnSpace.s4),
                 ) {
-                    ToastPill(toast, lang, onDone = { id -> controller?.consumeToast(id) })
+                    ToastPill(
+                        toast = toast,
+                        lang = lang,
+                        onDone = { id -> controller?.consumeToast(id) },
+                        onAction = { action ->
+                            when (action) {
+                                ToastAction.UndoEndNav -> controller?.undoEndNav()
+                                ToastAction.OpenSettings -> {
+                                    val intent = Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null),
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    runCatching { context.startActivity(intent) }
+                                }
+                            }
+                        },
+                    )
                 }
             }
 

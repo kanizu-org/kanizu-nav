@@ -28,6 +28,7 @@ enum Str {
     static let sameSideOfGates = L10n("改札を出ずに行けます", "Same side of the gates", zhHant: "免出驗票閘門即可抵達", zhHans: "无需经过检票闸机", ko: "개찰구를 통과하지 않고 이동 가능")
     static let filterAccessible = L10n("多目的", "Accessible", zhHant: "無障礙", zhHans: "无障碍", ko: "배리어프리")
     static let pickOnMap = L10n("地図上で選択", "Pick on map", zhHant: "在地圖上選擇", zhHans: "在地图上选择", ko: "지도에서 선택")
+    static let undo = L10n("元に戻す", "Undo", zhHant: "復原", zhHans: "撤销", ko: "실행 취소")
     static let done = L10n("完了", "Done", zhHant: "完成", zhHans: "完成", ko: "완료")
     static let outsideStationNote = L10n("駅構外エリア・周辺案内", "Outside station area", zhHant: "車站站外區域與周邊導覽", zhHans: "车站站外区域与周边导览", ko: "역 외부 구역·주변 안내")
     static let route = L10n("経路", "Route", zhHant: "路線", zhHans: "路线", ko: "경로")
@@ -152,6 +153,9 @@ enum Str {
     static let headphonesAlerts = L10n("ヘッドホン接続中：通知のみ", "Headphones: alerts only", zhHant: "耳機已連接：僅提醒", zhHans: "耳机已连接：仅提醒", ko: "헤드폰 연결됨: 알림만")
     static let haptics = L10n("振動", "Haptics", zhHant: "觸覺回饋", zhHans: "触觉反馈", ko: "햅틱")
     static let prepareHaptics = L10n("事前通知バイブ", "Prepare haptics", zhHant: "預備觸覺回饋", zhHans: "预备触觉反馈", ko: "사전 알림 햅틱")
+    static let feelTurnPatterns = L10n("曲がる振動を試す", "Feel turn patterns", zhHant: "體驗轉彎震動", zhHans: "体验转弯震动", ko: "방향 진동 체험")
+    static let testTurnLeft = L10n("左折", "Left", zhHant: "左轉", zhHans: "左转", ko: "좌회전")
+    static let testTurnRight = L10n("右折", "Right", zhHant: "右轉", zhHans: "右转", ko: "우회전")
     static let fixMyLocation = L10n("現在地を修正する", "Fix my location", zhHant: "修正我的位置", zhHans: "修正我的位置", ko: "내 위치 수정")
     static let fixSheetTitle = L10n("現在地を修正", "Fix location", zhHant: "修正位置", zhHans: "修正位置", ko: "위치 수정")
     static let fixSheetHint = L10n("近くの出口・改札・目印をタップしてください", "Tap a nearby exit, gate, or landmark", zhHant: "請點選附近的出口、閘門或地標", zhHans: "请点选附近的出口、闸机或地标", ko: "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
@@ -213,6 +217,11 @@ enum Str {
     static let loadingStation = L10n("駅データを読み込み中…", "Loading station…", zhHant: "正在載入車站資料…", zhHans: "正在加载车站数据…", ko: "역 데이터를 불러오는 중…")
     static let clearPosition = L10n("現在地をクリア（未測位）", "Clear location (no position)", zhHant: "清除目前位置（無定位）", zhHans: "清除当前位置（无定位）", ko: "현재 위치 지우기 (위치 없음)")
     static let clearPositionConfirm = L10n("現在地をクリアしますか？徒歩時間の表示が非表示になり、出発地の選択が必要になります。", "Clear your current location? Walking times will be hidden and routes will ask for a starting point.", zhHant: "確定要清除目前位置嗎？清除後將隱藏步行時間，規劃路線時需手動選擇出發地。", zhHans: "确定要清除当前位置吗？清除后将隐藏步行时间，规划路线时需手动选择出发地。", ko: "현재 위치를 지우시겠습니까? 도보 시간이 숨겨지며 경로 탐색 시 출발지를 직접 선택해야 합니다.")
+    static let showDemoControls = L10n("デモ操作を表示", "Show demo controls", zhHant: "顯示模擬控制", zhHans: "显示模拟控制", ko: "데모 컨트롤 표시")
+    static let routeEnded = L10n("案内を終了しました", "Route ended", zhHant: "已結束導航", zhHans: "已结束导航", ko: "안내가 종료되었습니다")
+    static let sensorPermissionDenied = L10n("位置情報または身体活動の許可が必要です", "Location or motion permission is required for live sensors", zhHant: "啟用即時感測器需要位置或活動權限", zhHans: "启用实时传感器需要位置或活动权限", ko: "실시간 센서를 사용하려면 위치 또는 동작 권한이 필요합니다")
+    static let openSettings = L10n("設定を開く", "Open Settings", zhHant: "開啟設定", zhHans: "打开设置", ko: "설정 열기")
+    static let reducedAccuracyHint = L10n("おおよその位置情報のため、出入口付近の現在地補正の精度が低下します。設定で正確な位置情報をオンにしてください。", "Approximate location is active — entrance snapping will be coarse. Enable Precise Location in Settings.", zhHant: "目前為大約位置，出入口附近定位精準度會降低，請在設定中開啟精準位置。", zhHans: "当前为大致位置，出入口附近定位精度会降低，请在设置中开启精确位置。", ko: "대략적인 위치가 활성화되어 출입구 근처 위치 보정이 부정확할 수 있습니다. 설정에서 정확한 위치를 켜세요.")
 
     static func showInsideGates(_ count: Int) -> L10n { L10n("改札内の\(count)件を表示", "Show \(count) inside the gates", zhHant: "顯示閘門內的 \(count) 個地點", zhHans: "显示闸机内的 \(count) 个地点", ko: "개찰구 안 \(count)곳 표시") }
     static func showOutsideGates(_ count: Int) -> L10n { L10n("改札外の\(count)件を表示", "Show \(count) outside the gates", zhHant: "顯示閘門外的 \(count) 個地點", zhHans: "显示闸机外的 \(count) 个地点", ko: "개찰구 밖 \(count)곳 표시") }
@@ -266,6 +275,7 @@ enum Str {
         ("sameSideOfGates", sameSideOfGates),
         ("filterAccessible", filterAccessible),
         ("pickOnMap", pickOnMap),
+        ("undo", undo),
         ("done", done),
         ("outsideStationNote", outsideStationNote),
         ("route", route),
@@ -390,6 +400,9 @@ enum Str {
         ("headphonesAlerts", headphonesAlerts),
         ("haptics", haptics),
         ("prepareHaptics", prepareHaptics),
+        ("feelTurnPatterns", feelTurnPatterns),
+        ("testTurnLeft", testTurnLeft),
+        ("testTurnRight", testTurnRight),
         ("fixMyLocation", fixMyLocation),
         ("fixSheetTitle", fixSheetTitle),
         ("fixSheetHint", fixSheetHint),
@@ -451,6 +464,11 @@ enum Str {
         ("loadingStation", loadingStation),
         ("clearPosition", clearPosition),
         ("clearPositionConfirm", clearPositionConfirm),
+        ("showDemoControls", showDemoControls),
+        ("routeEnded", routeEnded),
+        ("sensorPermissionDenied", sensorPermissionDenied),
+        ("openSettings", openSettings),
+        ("reducedAccuracyHint", reducedAccuracyHint),
     ]
 
     /// Languages carrying machine-assisted translations under review (for About disclosure).
@@ -492,6 +510,7 @@ enum Str {
         "showOtherFloors": [.zhHant, .zhHans, .ko],
         "filterAccessible": [.zhHant, .zhHans, .ko],
         "pickOnMap": [.zhHant, .zhHans, .ko],
+        "undo": [.zhHant, .zhHans, .ko],
         "done": [.zhHant, .zhHans, .ko],
         "outsideStationNote": [.zhHant, .zhHans, .ko],
         "route": [.zhHant, .zhHans, .ko],
@@ -631,6 +650,9 @@ enum Str {
         "headphonesAlerts": [.zhHant, .zhHans, .ko],
         "haptics": [.zhHant, .zhHans, .ko],
         "prepareHaptics": [.zhHant, .zhHans, .ko],
+        "feelTurnPatterns": [.zhHant, .zhHans, .ko],
+        "testTurnLeft": [.zhHant, .zhHans, .ko],
+        "testTurnRight": [.zhHant, .zhHans, .ko],
         "arrivedOnFloor": [.zhHant, .zhHans, .ko],
         "fixMyLocation": [.zhHant, .zhHans, .ko],
         "fixSheetTitle": [.zhHant, .zhHans, .ko],
@@ -695,6 +717,11 @@ enum Str {
         "loadingStation": [.zhHant, .zhHans, .ko],
         "clearPosition": [.zhHant, .zhHans, .ko],
         "clearPositionConfirm": [.zhHant, .zhHans, .ko],
+        "showDemoControls": [.zhHant, .zhHans, .ko],
+        "routeEnded": [.zhHant, .zhHans, .ko],
+        "sensorPermissionDenied": [.zhHant, .zhHans, .ko],
+        "openSettings": [.zhHant, .zhHans, .ko],
+        "reducedAccuracyHint": [.zhHant, .zhHans, .ko],
         "category.restroom": [.zhHant, .zhHans, .ko],
         "category.locker": [.zhHant, .zhHans, .ko],
         "category.elevator": [.zhHant, .zhHans, .ko],

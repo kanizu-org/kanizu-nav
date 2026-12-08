@@ -36,6 +36,7 @@ object Str {
     val sameSideOfGates = L10n(ja = "改札を出ずに行けます", en = "Same side of the gates", zhHant = "免出驗票閘門即可抵達", zhHans = "无需经过检票闸机", ko = "개찰구를 통과하지 않고 이동 가능")
     val filterAccessible = L10n(ja = "多目的", en = "Accessible", zhHant = "無障礙", zhHans = "无障碍", ko = "배리어프리")
     val pickOnMap = L10n(ja = "地図上で選択", en = "Pick on map", zhHant = "在地圖上選擇", zhHans = "在地图上选择", ko = "지도에서 선택")
+    val undo = L10n(ja = "元に戻す", en = "Undo", zhHant = "復原", zhHans = "撤销", ko = "실행 취소")
     val done = L10n(ja = "完了", en = "Done", zhHant = "完成", zhHans = "完成", ko = "완료")
     val outsideStationNote = L10n(ja = "駅構外エリア・周辺案内", en = "Outside station area", zhHant = "車站站外區域與周邊導覽", zhHans = "车站站外区域与周边导览", ko = "역 외부 구역·주변 안내")
     val route = L10n(ja = "経路", en = "Route", zhHant = "路線", zhHans = "路线", ko = "경로")
@@ -163,6 +164,9 @@ object Str {
     val headphonesAlerts = L10n(ja = "ヘッドホン接続中：通知のみ", en = "Headphones: alerts only", zhHant = "耳機已連接：僅提醒", zhHans = "耳机已连接：仅提醒", ko = "헤드폰 연결됨: 알림만")
     val haptics = L10n(ja = "振動", en = "Haptics", zhHant = "觸覺回饋", zhHans = "触觉反馈", ko = "햅틱")
     val prepareHaptics = L10n(ja = "事前通知バイブ", en = "Prepare haptics", zhHant = "預備觸覺回饋", zhHans = "预备触觉反馈", ko = "사전 알림 햅틱")
+    val feelTurnPatterns = L10n(ja = "曲がる振動を試す", en = "Feel turn patterns", zhHant = "體驗轉彎震動", zhHans = "体验转弯震动", ko = "방향 진동 체험")
+    val testTurnLeft = L10n(ja = "左折", en = "Left", zhHant = "左轉", zhHans = "左转", ko = "좌회전")
+    val testTurnRight = L10n(ja = "右折", en = "Right", zhHant = "右轉", zhHans = "右转", ko = "우회전")
     val fixMyLocation = L10n(ja = "現在地を修正する", en = "Fix my location", zhHant = "修正我的位置", zhHans = "修正我的位置", ko = "내 위치 수정")
     val fixSheetTitle = L10n(ja = "現在地を修正", en = "Fix location", zhHant = "修正位置", zhHans = "修正位置", ko = "위치 수정")
     val fixSheetHint = L10n(ja = "近くの出口・改札・目印をタップしてください", en = "Tap a nearby exit, gate, or landmark", zhHant = "請點選附近的出口、閘門或地標", zhHans = "请点选附近的出口、闸机或地标", ko = "근처 출구, 개찰구 또는 랜드마크를 탭하세요")
@@ -223,6 +227,10 @@ object Str {
     val loadingStation = L10n(ja = "駅データを読み込み中…", en = "Loading station…", zhHant = "正在載入車站資料…", zhHans = "正在加载车站数据…", ko = "역 데이터를 불러오는 중…")
     val clearPosition = L10n(ja = "現在地をクリア（未測位）", en = "Clear location (no position)", zhHant = "清除目前位置（無定位）", zhHans = "清除当前位置（无定位）", ko = "현재 위치 지우기 (위치 없음)")
     val clearPositionConfirm = L10n(ja = "現在地をクリアしますか？徒歩時間の表示が非表示になり、出発地の選択が必要になります。", en = "Clear your current location? Walking times will be hidden and routes will ask for a starting point.", zhHant = "確定要清除目前位置嗎？清除後將隱藏步行時間，規劃路線時需手動選擇出發地。", zhHans = "确定要清除当前位置吗？清除后将隐藏步行时间，规划路线时需手动选择出发地。", ko = "현재 위치를 지우시겠습니까? 도보 시간이 숨겨지며 경로 탐색 시 출발지를 직접 선택해야 합니다.")
+    val showDemoControls = L10n(ja = "デモ操作を表示", en = "Show demo controls", zhHant = "顯示模擬控制", zhHans = "显示模拟控制", ko = "데모 컨트롤 표시")
+    val routeEnded = L10n(ja = "案内を終了しました", en = "Route ended", zhHant = "已結束導航", zhHans = "已结束导航", ko = "안내가 종료되었습니다")
+    val sensorPermissionDenied = L10n(ja = "位置情報または身体活動の許可が必要です", en = "Location or motion permission is required for live sensors", zhHant = "啟用即時感測器需要位置或活動權限", zhHans = "启用实时传感器需要位置或活动权限", ko = "실시간 센서를 사용하려면 위치 또는 동작 권한이 필요합니다")
+    val openSettings = L10n(ja = "設定を開く", en = "Open Settings", zhHant = "開啟設定", zhHans = "打开设置", ko = "설정 열기")
 
     fun showInsideGates(count: Int): L10n = L10n(ja = "改札内の${count}件を表示", en = "Show ${count} inside the gates", zhHant = "顯示閘門內的 ${count} 個地點", zhHans = "显示闸机内的 ${count} 个地点", ko = "개찰구 안 ${count}곳 표시")
     fun showOutsideGates(count: Int): L10n = L10n(ja = "改札外の${count}件を表示", en = "Show ${count} outside the gates", zhHant = "顯示閘門外的 ${count} 個地點", zhHans = "显示闸机外的 ${count} 个地点", ko = "개찰구 밖 ${count}곳 표시")
@@ -287,6 +295,7 @@ object Str {
         "showOtherFloors" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "filterAccessible" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "pickOnMap" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "undo" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "done" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "outsideStationNote" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "route" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
@@ -429,6 +438,9 @@ object Str {
         "headphonesAlerts" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "haptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "prepareHaptics" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "feelTurnPatterns" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "testTurnLeft" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "testTurnRight" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "arrivedOnFloor" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "fixMyLocation" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "fixSheetTitle" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
@@ -492,6 +504,10 @@ object Str {
         "loadingStation" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "clearPosition" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "clearPositionConfirm" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "showDemoControls" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "routeEnded" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "sensorPermissionDenied" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
+        "openSettings" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.restroom" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.locker" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),
         "category.elevator" to listOf(Lang.ZhHant, Lang.ZhHans, Lang.Ko),

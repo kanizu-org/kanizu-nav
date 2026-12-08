@@ -109,6 +109,32 @@ struct MenuView: View {
                         Toggle(Str.prepareHaptics.get(lang), isOn: Binding(get: { state.prepareHaptics }, set: { controller?.setPrepareHaptics($0) }))
                             .tint(SnColor.brand)
                             .accessibilityIdentifier("menu.prepareHaptics")
+                        VStack(alignment: .leading, spacing: SnSpace.s2) {
+                            Text(Str.feelTurnPatterns.get(lang))
+                                .font(SnText.caption)
+                                .foregroundStyle(SnColor.ink3)
+                            HStack(spacing: SnSpace.s2) {
+                                Button {
+                                    controller?.previewHaptic("turn_left")
+                                } label: {
+                                    Label(Str.testTurnLeft.get(lang), systemImage: "arrow.turn.up.left")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(SnButtonStyle(kind: .soft))
+                                .accessibilityLabel("\(Str.feelTurnPatterns.get(lang)): \(Str.testTurnLeft.get(lang))")
+                                .accessibilityIdentifier("menu.haptics.testLeft")
+                                Button {
+                                    controller?.previewHaptic("turn_right")
+                                } label: {
+                                    Label(Str.testTurnRight.get(lang), systemImage: "arrow.turn.up.right")
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(SnButtonStyle(kind: .soft))
+                                .accessibilityLabel("\(Str.feelTurnPatterns.get(lang)): \(Str.testTurnRight.get(lang))")
+                                .accessibilityIdentifier("menu.haptics.testRight")
+                            }
+                        }
+                        .padding(.vertical, SnSpace.s1)
                     }
                 } header: {
                     Text(Str.voiceGuidance.get(lang))
@@ -237,6 +263,9 @@ struct MenuView: View {
                 Toggle(Str.autoDemoWalk.get(lang), isOn: Binding(get: { state.autoWalk }, set: { controller?.setAutoWalk($0) }))
                     .tint(SnColor.brand)
                     .accessibilityIdentifier("menu.autowalk")
+                Toggle(Str.showDemoControls.get(lang), isOn: Binding(get: { state.showDemoControls }, set: { controller?.setShowDemoControls($0) }))
+                    .tint(SnColor.brand)
+                    .accessibilityIdentifier("menu.showDemoControls")
                 VStack(alignment: .leading) {
                     Text("\(Str.walkSpeed.get(lang))  ×\(String(format: "%.1f", state.walkSpeed))")
                         .font(SnText.callout)

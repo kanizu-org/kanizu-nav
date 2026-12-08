@@ -175,6 +175,10 @@ struct Navigation: Equatable {
     var manualPeek = false
     /// The followed camera turns with the walking direction; the Compass keeps following but holds north up.
     var headingUp = true
+    /// Route origin captured at start so 5 s Undo can rebuild the trip cleanly.
+    var origin: RouteEndpoint = .currentLocation
+    /// Concrete starting coordinates captured at trip start so Demo Walk Undo re-plans the full route rather than from mid-route `here`.
+    var resolvedOrigin: RouteEndpoint = .currentLocation
 
     var arrived: Bool { nav?.phase.isArrived == true || walk.arrived }
 }
@@ -241,9 +245,17 @@ enum Phase: Equatable {
     }
 }
 
+enum ToastAction: Equatable {
+    case undoEndNav
+    case openSettings
+}
+
 struct Toast: Equatable {
     var id: Int
     var text: L10n
+    var actionLabel: L10n? = nil
+    var action: ToastAction? = nil
+    var durationMs: Int = 2200
 }
 
 struct UiState: Equatable {
@@ -263,6 +275,8 @@ struct UiState: Equatable {
     var homePoiId: String?
     var preferIndoor = false
     var autoWalk = true
+    /// Opt-in developer toggle: show demo playback scrubber & step controls in the nav HUD (OFF by default).
+    var showDemoControls = false
     var walkSpeed = 1.0
     /// The next map tap moves the traveller instead of selecting.
     var teleportArmed = false
@@ -340,6 +354,8 @@ final class StationController: SensorCollectorDelegate {
     private let onCancelSpeech: () -> Void
     private let onHaptic: (String) -> Void
     private let isHeadphonesConnected: () -> Bool
+    private let isScreenReaderActive: () -> Bool
+    private let onAnnounce: (String, String, AnnouncePriority) -> Void
     private let sessionQueue: SessionQueue?
     private let sensorCollector: (any SensorCollecting)?
     private let tripRecorder: (any TripRecording)?
@@ -369,12 +385,26 @@ final class StationController: SensorCollectorDelegate {
     @ObservationIgnored private var liveNav: NavState?
     @ObservationIgnored private var hudPublishAccumS: Double = 0
     @ObservationIgnored private var navTickAccumS: Double = 0
+    @ObservationIgnored private var reducedAccuracyHintShown = false
+
+    private struct EndedNavSnapshot {
+        var navigation: Navigation
+        var walk: DemoWalk
+        var here: Estimate?
+        var progress: RouteProgress?
+        var nav: NavState?
+    }
+    @ObservationIgnored private var endedNavSnapshot: EndedNavSnapshot?
 
     /// The ids of the shell's markers.
     /// Default 3D azimuth in `knz_scene::camera::AZIMUTH_3D`.
     static let restAzimuth3D = -0.42
     /// Minimum bearing offset (rad) before the Compass reset button appears.
     static let compassThresholdRad = 0.05
+    /// Default status toast display duration (ms).
+    static let defaultToastDurationMs = 2200
+    /// Extended toast display duration (ms) for actionable Undo / Settings toasts.
+    static let undoToastDurationMs = 5000
 
     static func wrapAngleRad(_ angle: Double) -> Double {
         var a = angle
@@ -399,6 +429,7 @@ final class StationController: SensorCollectorDelegate {
     private static let keyPrepareHaptics = "knz.prepareHaptics"
     private static let keyLiveSensorsEnabled = "knz.liveSensorsEnabled"
     private static let keyTripRecordingEnabled = "knz.tripRecordingEnabled"
+    private static let keyShowDemoControls = "knz.showDemoControls"
 
     init(
         session: JSONCaller,
@@ -409,6 +440,8 @@ final class StationController: SensorCollectorDelegate {
         onCancelSpeech: @escaping () -> Void = {},
         onHaptic: @escaping (String) -> Void = { _ in },
         isHeadphonesConnected: @escaping () -> Bool = { false },
+        isScreenReaderActive: @escaping () -> Bool = { false },
+        onAnnounce: @escaping (String, String, AnnouncePriority) -> Void = { _, _, _ in },
         sessionQueue: SessionQueue? = nil,
         sensorCollector: (any SensorCollecting)? = nil,
         tripRecorder: (any TripRecording)? = nil,
@@ -422,6 +455,8 @@ final class StationController: SensorCollectorDelegate {
         self.onCancelSpeech = onCancelSpeech
         self.onHaptic = onHaptic
         self.isHeadphonesConnected = isHeadphonesConnected
+        self.isScreenReaderActive = isScreenReaderActive
+        self.onAnnounce = onAnnounce
         self.sessionQueue = sessionQueue
         self.sensorCollector = sensorCollector
         self.tripRecorder = tripRecorder
@@ -442,6 +477,9 @@ final class StationController: SensorCollectorDelegate {
         }
         if defaults.object(forKey: Self.keyTripRecordingEnabled) != nil {
             state.tripRecordingEnabled = defaults.bool(forKey: Self.keyTripRecordingEnabled)
+        }
+        if defaults.object(forKey: Self.keyShowDemoControls) != nil {
+            state.showDemoControls = defaults.bool(forKey: Self.keyShowDemoControls)
         }
         self.sensorCollector?.delegate = self
     }
@@ -530,6 +568,7 @@ final class StationController: SensorCollectorDelegate {
         next.homePoiId = home?.poiId
         next.preferIndoor = state.preferIndoor
         next.autoWalk = state.autoWalk
+        next.showDemoControls = state.showDemoControls
         next.walkSpeed = state.walkSpeed
         next.cutawayMode = state.cutawayMode
         next.explode = state.explode
@@ -548,6 +587,7 @@ final class StationController: SensorCollectorDelegate {
         sentResultSet = []
         returnToResults = nil
         returnToMySpots = false
+        endedNavSnapshot = nil
         if let home { pin(at: ["poi_id": home.poiId]) }
         syncMarkers()
         if let pending = pendingAnchorUrl {
@@ -604,10 +644,39 @@ final class StationController: SensorCollectorDelegate {
         defaults.set(enabled, forKey: Self.keyPrepareHaptics)
     }
 
+    /// Plays a sample directional haptic pattern from Settings so riders can learn left vs right.
+    func previewHaptic(_ kind: String) {
+        guard state.hapticsEnabled else { return }
+        onHaptic(kind)
+    }
+
     func setLiveSensorsEnabled(_ enabled: Bool) {
-        state.liveSensorsEnabled = enabled
-        defaults.set(enabled, forKey: Self.keyLiveSensorsEnabled)
-        if enabled, var nav = state.phase.navigation, (liveWalk ?? nav.walk).playing {
+        if !enabled {
+            reducedAccuracyHintShown = false
+            state.liveSensorsEnabled = false
+            defaults.set(false, forKey: Self.keyLiveSensorsEnabled)
+            syncSensorsForNavigation()
+            return
+        }
+
+        let locStatus = sensorCollector?.locationStatus ?? .authorizedFull
+        if locStatus == .denied {
+            reducedAccuracyHintShown = false
+            state.liveSensorsEnabled = false
+            defaults.set(false, forKey: Self.keyLiveSensorsEnabled)
+            syncSensorsForNavigation()
+            toast(
+                Str.sensorPermissionDenied,
+                actionLabel: Str.openSettings,
+                action: .openSettings,
+                durationMs: Self.undoToastDurationMs
+            )
+            return
+        }
+
+        state.liveSensorsEnabled = true
+        defaults.set(true, forKey: Self.keyLiveSensorsEnabled)
+        if var nav = state.phase.navigation, (liveWalk ?? nav.walk).playing {
             var pausedWalk = liveWalk ?? nav.walk
             pausedWalk.playing = false
             liveWalk = pausedWalk
@@ -615,6 +684,56 @@ final class StationController: SensorCollectorDelegate {
             state.phase = .navigating(nav)
         }
         syncSensorsForNavigation()
+        sensorCollector?.requestPermissionsIfNeeded()
+        if locStatus == .authorizedReducedAccuracy && !reducedAccuracyHintShown {
+            reducedAccuracyHintShown = true
+            toast(
+                Str.reducedAccuracyHint,
+                actionLabel: Str.openSettings,
+                action: .openSettings,
+                durationMs: Self.undoToastDurationMs
+            )
+        }
+    }
+
+    func setShowDemoControls(_ enabled: Bool) {
+        state.showDemoControls = enabled
+        defaults.set(enabled, forKey: Self.keyShowDemoControls)
+    }
+
+    func sensorCollector(_ collector: any SensorCollecting, didUpdateLocationStatus status: SensorLocationStatus) {
+        onLocationStatusChanged(status)
+    }
+
+    func onLocationStatusChanged(_ status: SensorLocationStatus) {
+        guard state.liveSensorsEnabled else { return }
+        switch status {
+        case .denied:
+            reducedAccuracyHintShown = false
+            state.liveSensorsEnabled = false
+            defaults.set(false, forKey: Self.keyLiveSensorsEnabled)
+            syncSensorsForNavigation()
+            toast(
+                Str.sensorPermissionDenied,
+                actionLabel: Str.openSettings,
+                action: .openSettings,
+                durationMs: Self.undoToastDurationMs
+            )
+        case .authorizedReducedAccuracy:
+            if !reducedAccuracyHintShown {
+                reducedAccuracyHintShown = true
+                toast(
+                    Str.reducedAccuracyHint,
+                    actionLabel: Str.openSettings,
+                    action: .openSettings,
+                    durationMs: Self.undoToastDurationMs
+                )
+            }
+        case .authorizedFull:
+            reducedAccuracyHintShown = false
+        case .notDetermined:
+            break
+        }
     }
 
     func setTripRecordingEnabled(_ enabled: Bool) {
@@ -1131,8 +1250,14 @@ final class StationController: SensorCollectorDelegate {
             } else {
                 state.phase = .browse
             }
-        case .navigating:
-            endNav()
+        case .navigating(let nav):
+            if nav.optionsOpen {
+                setNavOptionsOpen(false)
+            } else if !nav.following {
+                setFollowing(true)
+            } else {
+                return false
+            }
         }
         syncMarkers()
         syncResultSet()
@@ -1186,6 +1311,7 @@ final class StationController: SensorCollectorDelegate {
     private func replanPreview(_ preview: RoutePreview) {
         returnToResults = nil
         returnToMySpots = false
+        endedNavSnapshot = nil
         let needsOrigin = preview.origin == .currentLocation && !state.canUseCurrentLocation
         if needsOrigin {
             clearRoute()
@@ -1659,6 +1785,7 @@ final class StationController: SensorCollectorDelegate {
               !preview.sameEndpoints,
               let plan = preview.selected, plan.isRoute,
               let guidance = plan.guidance else { return }
+        endedNavSnapshot = nil
         resetGuidance()
         let demoPlaying = s.autoWalk && !s.liveSensorsEnabled
         let walk = DemoWalk(progressM: 0, totalM: guidance.totalM, playing: demoPlaying, speed: s.walkSpeed)
@@ -1680,6 +1807,7 @@ final class StationController: SensorCollectorDelegate {
         ])
         liveNav = started?.nav
 
+        let resolvedOrigin = resolveNavOrigin(preview.origin, here: s.here)
         state.phase = .navigating(
             Navigation(
                 destination: preview.destination,
@@ -1687,7 +1815,9 @@ final class StationController: SensorCollectorDelegate {
                 plan: plan,
                 walk: walk,
                 nav: liveNav,
-                preferIndoor: preview.preferIndoor
+                preferIndoor: preview.preferIndoor,
+                origin: preview.origin,
+                resolvedOrigin: resolvedOrigin
             )
         )
         dispatchCues(from: liveNav)
@@ -1822,6 +1952,21 @@ final class StationController: SensorCollectorDelegate {
 
     func setAutoWalk(_ auto: Bool) {
         state.autoWalk = auto
+    }
+
+    /// Scrubs the Demo Walk to `progressM` metres when opt-in developer demo controls are shown.
+    func scrubDemoProgress(_ progressM: Double) {
+        guard let navigation = state.phase.navigation else { return }
+        let curWalk = liveWalk ?? navigation.walk
+        let clamped = min(max(progressM, 0), curWalk.totalM)
+        var nextWalk = curWalk
+        nextWalk.progressM = clamped
+        if clamped >= curWalk.totalM {
+            nextWalk.playing = false
+        }
+        liveWalk = nextWalk
+        hudPublishAccumS = 0
+        scrub(to: clamped, forcePublish: true)
     }
 
     func setNavOptionsOpen(_ open: Bool) {
@@ -2322,6 +2467,7 @@ final class StationController: SensorCollectorDelegate {
             )
             liveWalk = updatedWalk
             cur.walk = updatedWalk
+            cur.resolvedOrigin = resolveNavOrigin(.currentLocation, here: liveHere ?? s.here)
         } else if let w = liveWalk {
             cur.walk = w
         }
@@ -2357,20 +2503,155 @@ final class StationController: SensorCollectorDelegate {
     }
 
     /// Ends the trip: on arrival, smoothly eases out to browse over 800 ms preserving
-    /// destination floor, 2D/3D mode, and heading; mid-trip cancel returns to 2D station plan.
+    /// destination floor, 2D/3D mode, and heading; mid-trip cancel returns to 2D station plan
+    /// and offers a 5 s "Route ended · Undo" toast that cleanly restores the session.
     func endNav() {
         guard let nav = state.phase.navigation else { return }
         let wasArrived = nav.arrived || liveNav?.phase.isArrived == true
         let finalHere = liveHere ?? state.here
         let arrivedTarget = wasArrived ? arrivalTarget(of: nav, finalHere: finalHere) : nil
+        let snapshot: EndedNavSnapshot? = wasArrived
+            ? nil
+            : EndedNavSnapshot(
+                navigation: nav,
+                walk: liveWalk ?? nav.walk,
+                here: finalHere,
+                progress: liveProgress ?? nav.progress,
+                nav: liveNav ?? nav.nav
+            )
         teardownNavigation(finalHere: finalHere)
+        endedNavSnapshot = snapshot
         if let target = arrivedTarget {
             exitToBrowseAtArrival(levelId: target.levelId, east: target.east, north: target.north)
         } else {
             showStationPlan()
+            if snapshot != nil {
+                toast(
+                    Str.routeEnded,
+                    actionLabel: Str.undo,
+                    action: .undoEndNav,
+                    durationMs: Self.undoToastDurationMs
+                )
+            }
         }
         syncMarkers()
         syncResultSet()
+    }
+
+    private func resolveNavOrigin(_ origin: RouteEndpoint, here: Estimate?) -> RouteEndpoint {
+        guard case .currentLocation = origin,
+              let here,
+              here.xyz.count >= 2,
+              let levelId = here.levelId else {
+            return origin
+        }
+        return .picked(
+            PickedPoint(
+                x: here.xyz[0],
+                y: here.xyz[1],
+                levelId: levelId,
+                floorShortName: here.floorShortName
+            )
+        )
+    }
+
+    /// Restores the navigation session captured by the most recent mid-trip `endNav()` (5 s Undo window).
+    func undoEndNav() {
+        guard let snap = endedNavSnapshot else { return }
+        endedNavSnapshot = nil
+        resetGuidance()
+        let s = state
+        let replanOrigin: RouteEndpoint = s.liveSensorsEnabled
+            ? .currentLocation
+            : snap.navigation.resolvedOrigin
+        let replanned = plan(
+            from: replanOrigin,
+            to: snap.navigation.destination,
+            profile: snap.navigation.profile,
+            preferIndoor: snap.navigation.preferIndoor,
+            guidance: true
+        )
+        guard let restoredPlan = replanned,
+              restoredPlan.isRoute,
+              let restoredGuidance = restoredPlan.guidance else {
+            // Re-plan failed (e.g. an asset outage now blocks the route): abort Undo cleanly
+            // instead of entering `.navigating` without an active Rust route.
+            toast(replanned?.outcome == "step_free_blocked_by_outage" ? Str.stepFreeBlockedNav : Str.noRouteGeneric)
+            return
+        }
+
+        clearSelection()
+        let restoredTotalM = restoredGuidance.totalM
+        let mustRebase = s.liveSensorsEnabled || restoredTotalM < snap.walk.totalM - 0.5
+        let restoredWalk: DemoWalk
+        if mustRebase {
+            restoredWalk = DemoWalk(
+                progressM: 0,
+                totalM: restoredTotalM,
+                playing: s.liveSensorsEnabled ? false : snap.walk.playing,
+                speed: s.walkSpeed
+            )
+        } else {
+            restoredWalk = DemoWalk(
+                progressM: min(max(snap.walk.progressM, 0), restoredTotalM),
+                totalM: restoredTotalM,
+                playing: snap.walk.playing,
+                speed: s.walkSpeed
+            )
+        }
+        let restoredProgress: RouteProgress? = mustRebase ? nil : snap.progress
+
+        followedLevel = nil
+        hudPublishAccumS = 0
+        navTickAccumS = 0
+        liveWalk = restoredWalk
+        liveHere = snap.here ?? s.here
+        liveProgress = restoredProgress
+
+        let started = navCall("nav.start", [
+            "mode": "live",
+            "locale": s.lang.code,
+            "voice": effectiveVoiceMode(),
+            "profile": snap.navigation.profile.rawValue,
+            "prefer_indoor": snap.navigation.preferIndoor,
+            "demo_speed": s.walkSpeed,
+            "now_ms": timestamp(),
+        ])
+        liveNav = started?.nav ?? (mustRebase ? nil : snap.nav)
+
+        var restored = snap.navigation
+        restored.plan = restoredPlan
+        restored.walk = restoredWalk
+        restored.progress = restoredProgress
+        restored.nav = liveNav
+        if mustRebase {
+            restored.resolvedOrigin = resolveNavOrigin(replanOrigin, here: liveHere)
+        }
+
+        var nextState = state
+        nextState.phase = .navigating(restored)
+        nextState.toast = nil
+        state = nextState
+
+        setMode(threeD: true)
+        syncMarkers()
+        syncResultSet()
+        scrub(to: restoredWalk.progressM, forcePublish: true)
+        if !restoredWalk.playing && !s.liveSensorsEnabled && liveNav?.phase.isArrived != true {
+            if let paused = navCall("nav.pause", ["now_ms": timestamp()])?.nav {
+                liveNav = paused
+                if var curNav = state.phase.navigation {
+                    curNav.nav = paused
+                    state.phase = .navigating(curNav)
+                }
+            }
+        }
+        syncSensorsForNavigation()
+        if restored.following {
+            follow()
+        } else {
+            mapCall("map.frame_route", nil)
+        }
     }
 
     /// Finishes an arrived trip and opens the destination POI's detail sheet without resetting camera mode/heading.
@@ -2378,6 +2659,7 @@ final class StationController: SensorCollectorDelegate {
         guard let nav = state.phase.navigation,
               case .place(let poi) = nav.destination else { return }
         let finalHere = liveHere ?? state.here
+        endedNavSnapshot = nil
         teardownNavigation(finalHere: finalHere)
         selectPoi(poi.poiId)
         syncMarkers()
@@ -2541,13 +2823,16 @@ final class StationController: SensorCollectorDelegate {
             progressM: nav.progressM,
             voicePref: s.voicePref,
             isHeadphones: isHeadphonesConnected(),
-            prepareTick: s.prepareHaptics
+            prepareTick: s.prepareHaptics,
+            screenReaderActive: isScreenReaderActive()
         )
         for action in actions {
             if let haptic = action.haptic, s.hapticsEnabled {
                 onHaptic(haptic)
             }
-            if action.speak {
+            if let priority = action.announce {
+                onAnnounce(action.text, action.lang, priority)
+            } else if action.speak {
                 onSpeak(action.text, action.lang)
             }
         }
@@ -2739,12 +3024,28 @@ final class StationController: SensorCollectorDelegate {
     }
 
     func consumeToast(_ id: Int) {
-        if state.toast?.id == id { state.toast = nil }
+        if state.toast?.id == id {
+            if state.toast?.action == .undoEndNav {
+                endedNavSnapshot = nil
+            }
+            state.toast = nil
+        }
     }
 
-    private func toast(_ text: L10n) {
+    private func toast(
+        _ text: L10n,
+        actionLabel: L10n? = nil,
+        action: ToastAction? = nil,
+        durationMs: Int = StationController.defaultToastDurationMs
+    ) {
         toastId += 1
-        state.toast = Toast(id: toastId, text: text)
+        state.toast = Toast(
+            id: toastId,
+            text: text,
+            actionLabel: actionLabel,
+            action: action,
+            durationMs: durationMs
+        )
     }
 
     private func clearSelection() {

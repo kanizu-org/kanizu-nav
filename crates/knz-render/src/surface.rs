@@ -34,7 +34,10 @@ pub enum FrameStatus {
     /// Not drawn: no surface, a zero-sized one, suspended, occluded, or the
     /// swapchain had no image ready. Nothing is wrong; try again next frame.
     Skipped,
-    /// The surface is gone for good: detach it and attach a new one.
+    /// Not drawn because nothing changed since the last presented frame:
+    /// zero GPU command buffers submitted. Maps to `KNZ_SURFACE_SKIPPED` in ABI v5.
+    Unchanged,
+    /// The surface or GPU device is gone for good: detach/recover and attach a new one.
     SurfaceLost,
 }
 
@@ -187,6 +190,9 @@ impl SurfacePresenter {
 
     /// Draws `frame` to the surface and presents it.
     pub fn render_to_surface(&mut self, gpu: &Gpu, renderer: &mut Renderer, frame: &FrameSnapshot) -> (FrameStatus, FrameStats) {
+        if gpu.is_lost() {
+            return (FrameStatus::SurfaceLost, FrameStats::default());
+        }
         let skipped = (FrameStatus::Skipped, FrameStats::default());
         let Some(format) = self.format().filter(|format| *format == renderer.format()) else { return skipped };
         let (Some(surface), Some(config)) = (&self.surface, &self.config) else { return skipped };

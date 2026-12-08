@@ -1,4 +1,13 @@
-import { CueDispatcher, resolveEffectiveHaptic, resolveVoiceMode, voiceLocale } from '../src/state/cueDispatcher.ts';
+import {
+  CueDispatcher,
+  cueAnnouncePriority,
+  hapticVibrationPattern,
+  resolveEffectiveHaptic,
+  resolveVoiceMode,
+  vibrateCue,
+  voiceLocale,
+  type HapticKind,
+} from '../src/state/cueDispatcher.ts';
 import type { RustNavCue } from '../src/wasm/types.ts';
 import { strict as assert } from 'node:assert';
 
@@ -154,6 +163,98 @@ assert.equal(voiceLocale('fr'), 'fr');
   d.dispatch([c1], 0, 'full');
   const r = d.dispatch([c1, c2, c3], 0, 'full');
   assert.equal(r.length, 2, 'only new cue_seqs should produce actions');
+}
+
+// --- Screen-reader mode: exactly 1 announcement per cue and 0 TTS calls ---
+{
+  const d = new CueDispatcher();
+  const urgentKinds = ['act', 'off_route', 'wrong_floor', 'wrong_way', 'wrong_stop', 'arrived', 'step_free_blocked'] as const;
+  const politeKinds = ['prepare', 'imminent', 'route_updated'] as const;
+
+  let seq = 100;
+  const cues = [
+    ...urgentKinds.map((kind) => makeCue(seq++, { kind, voice_level: 'alerts' })),
+    ...politeKinds.map((kind) => makeCue(seq++, { kind, voice_level: 'full' })),
+  ];
+
+  const actions = d.dispatch(cues, 0, 'full', false, true);
+  assert.equal(actions.length, cues.length, 'every cue should produce 1 action');
+
+  let ttsCalls = 0;
+  let announcements = 0;
+  for (let i = 0; i < actions.length; i++) {
+    const a = actions[i];
+    if (a.speak) ttsCalls++;
+    if (a.announce != null) announcements++;
+    const expected = i < urgentKinds.length ? 'assertive' : 'polite';
+    assert.equal(a.announce, expected, `cue kind ${cues[i].kind} should announce ${expected}`);
+  }
+  assert.equal(ttsCalls, 0, 'screen-reader mode must make 0 TTS calls');
+  assert.equal(announcements, cues.length, 'screen-reader mode must trigger exactly 1 announcement per cue');
+
+  // Re-dispatching same cues must trigger 0 additional announcements.
+  const dup = d.dispatch(cues, 0, 'full', false, true);
+  assert.equal(dup.length, 0);
+}
+
+// --- Muted voice stays silent even under screen-reader mode (no double-speaking when muted) ---
+{
+  const d = new CueDispatcher();
+  const r = d.dispatch([makeCue(200, { kind: 'act' })], 0, 'off', false, true);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, false);
+  assert.equal(r[0].announce, null);
+}
+
+// --- Standard (non-screen-reader) mode uses TTS only and never double-announces ---
+{
+  const d = new CueDispatcher();
+  const r = d.dispatch([makeCue(201, { kind: 'act' })], 0, 'full', false, false);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].speak, true);
+  assert.equal(r[0].announce, null);
+}
+
+assert.equal(cueAnnouncePriority('act'), 'assertive');
+assert.equal(cueAnnouncePriority('off_route'), 'assertive');
+assert.equal(cueAnnouncePriority('wrong_floor'), 'assertive');
+assert.equal(cueAnnouncePriority('wrong_way'), 'assertive');
+assert.equal(cueAnnouncePriority('wrong_stop'), 'assertive');
+assert.equal(cueAnnouncePriority('arrived'), 'assertive');
+assert.equal(cueAnnouncePriority('prepare'), 'polite');
+assert.equal(cueAnnouncePriority('imminent'), 'polite');
+
+// --- Directional haptic vocabulary passes through CueDispatcher with distinct vibration patterns ---
+{
+  const d = new CueDispatcher();
+  const kinds: HapticKind[] = [
+    'tick',
+    'double',
+    'warning',
+    'success',
+    'step_free_blocked',
+    'turn_left',
+    'turn_right',
+    'off_route',
+    'wrong_floor',
+    'arrival',
+  ];
+  const cues = kinds.map((haptic, idx) =>
+    makeCue(300 + idx, {
+      kind: haptic === 'off_route' || haptic === 'wrong_floor' ? haptic : haptic === 'arrival' ? 'arrived' : 'act',
+      haptic,
+    }),
+  );
+  const actions = d.dispatch(cues, 0, 'off');
+  assert.equal(actions.length, kinds.length);
+  for (let i = 0; i < kinds.length; i++) {
+    assert.equal(actions[i].haptic, kinds[i]);
+    const pat = hapticVibrationPattern(kinds[i]);
+    assert.ok(pat && pat.length > 0 && pat.every((ms) => ms > 0), `expected positive vibration pattern for ${kinds[i]}`);
+  }
+  assert.notDeepEqual(hapticVibrationPattern('turn_left'), hapticVibrationPattern('turn_right'));
+  assert.deepEqual(hapticVibrationPattern('off_route'), [350]);
+  assert.equal(vibrateCue(null), false);
 }
 
 console.log('OK: all cue dispatcher tests passed');

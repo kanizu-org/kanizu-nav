@@ -2700,6 +2700,20 @@ button.sn-step:active { background: var(--sn-color-fill); }
   align-items: center;
   gap: 6px;
 }
+.sn-nav-controls-3__sep {
+  width: 1px;
+  height: 22px;
+  margin-inline: 10px 6px;
+  background: var(--sn-color-hairline);
+  flex: none;
+}
+.sn-nav-demo-bar {
+  display: grid;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--sn-radius-md);
+  background: var(--sn-color-surface-sunken);
+}
 .sn-nav-controls-3 button {
   white-space: nowrap;
   min-width: 0;
@@ -3314,6 +3328,9 @@ button.sn-step:active { background: var(--sn-color-fill); }
   bottom: 24px;
 }
 .sn-toast-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   padding: 9px 16px;
   border-radius: 999px;
   background: rgb(21 24 28 / 0.88);
@@ -3323,6 +3340,28 @@ button.sn-step:active { background: var(--sn-color-fill); }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.sn-toast-pill--actionable {
+  pointer-events: auto;
+  padding-right: 10px;
+}
+.sn-toast-pill__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sn-toast-pill__action {
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: rgb(255 255 255 / 0.16);
+  color: var(--sn-color-on-accent);
+  font: var(--sn-text-callout);
+  font-weight: 700;
+  cursor: pointer;
+  flex: none;
+}
+.sn-toast-pill__action:hover {
+  background: rgb(255 255 255 / 0.24);
 }
 
 /* Blocking translucent overlay while loading or switching station packages.

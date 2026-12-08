@@ -87,6 +87,7 @@ fun MenuSheet(
     onPackage: (PackageEntry) -> Unit,
     onLang: (Lang) -> Unit,
     onAutoWalk: (Boolean) -> Unit,
+    onShowDemoControls: (Boolean) -> Unit = {},
     onSpeed: (Float) -> Unit,
     onPlaying: (Boolean) -> Unit,
     onTeleport: () -> Unit,
@@ -95,12 +96,15 @@ fun MenuSheet(
     onVoicePref: (VoicePreference) -> Unit = {},
     onHapticsEnabled: (Boolean) -> Unit = {},
     onPrepareHaptics: (Boolean) -> Unit = {},
+    onTestHaptic: (String) -> Unit = {},
     onLiveSensorsEnabled: (Boolean) -> Unit = {},
     onTripRecordingEnabled: (Boolean) -> Unit = {},
     onOpenTutorial: () -> Unit = {},
     onOpenMySpots: () -> Unit = {},
     onLoadPlaceContent: () -> Unit = {},
     onClearPlaceContent: () -> Unit = {},
+    isUsingGlesFallback: Boolean = false,
+    onResetGpuBackend: () -> Unit = {},
     appVersion: String = BuildConfig.VERSION_NAME,
     isDebugBuild: Boolean = BuildConfig.DEBUG,
 ) {
@@ -201,6 +205,7 @@ fun MenuSheet(
                 row { SwitchRow(Str.haptics.get(lang), state.hapticsEnabled, onHapticsEnabled) }
                 if (state.hapticsEnabled) {
                     row { SwitchRow(Str.prepareHaptics.get(lang), state.prepareHaptics, onPrepareHaptics) }
+                    row { FeelTurnPatternsRow(lang, onTestHaptic) }
                 }
             }
 
@@ -270,6 +275,7 @@ fun MenuSheet(
                 ) {
                     row { SubheaderRow(Str.demoWalkSimulator.get(lang)) }
                     row { SwitchRow(Str.autoDemoWalk.get(lang), state.autoWalk, onAutoWalk) }
+                    row { SwitchRow(Str.showDemoControls.get(lang), state.showDemoControls, onShowDemoControls, tag = "menu.showDemoControls") }
                     row { SpeedRow(state.walkSpeed, lang, onSpeed) }
                     if (nav != null) {
                         val label = when {
@@ -300,6 +306,14 @@ fun MenuSheet(
                             tag = "developer.q8Inspector",
                         ) {
                             q8InspectorOpen = true
+                        }
+                    }
+                    if (isUsingGlesFallback) {
+                        row {
+                            ButtonRow("Reset GPU fallback (GLES -> Auto)") {
+                                onResetGpuBackend()
+                                close()
+                            }
                         }
                     }
                 }
@@ -431,18 +445,55 @@ private fun SubheaderRow(title: String) {
 }
 
 @Composable
-private fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SwitchRow(text: String, checked: Boolean, onChange: (Boolean) -> Unit, tag: String? = null) {
     Row(
         Modifier
             .fillMaxWidth()
             .toggleable(checked, role = Role.Switch, onValueChange = onChange)
             .minimumInteractiveComponentSize()
-            .padding(horizontal = SnSpace.s4, vertical = 6.dp),
+            .padding(horizontal = SnSpace.s4, vertical = 6.dp)
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
     ) {
         Text(text, style = SnText.row, color = SnColor.ink, modifier = Modifier.weight(1f))
         SnSwitch(checked)
+    }
+}
+
+/** Compact Left / Right feel-test chips so riders can learn pocket turn rhythms in 5 seconds. */
+@Composable
+private fun FeelTurnPatternsRow(lang: Lang, onTestHaptic: (String) -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = SnSpace.s4, vertical = SnSpace.s2),
+        verticalArrangement = Arrangement.spacedBy(SnSpace.s2),
+    ) {
+        Text(Str.feelTurnPatterns.get(lang), style = SnText.caption, color = SnColor.ink3)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+        ) {
+            SnButton(
+                text = Str.testTurnLeft.get(lang),
+                kind = ButtonKind.Soft,
+                small = true,
+                icon = SnIcons.turnLeft,
+                maxLines = 1,
+                modifier = Modifier.weight(1f).testTag("menu.haptics.testLeft"),
+                onClick = { onTestHaptic("turn_left") },
+            )
+            SnButton(
+                text = Str.testTurnRight.get(lang),
+                kind = ButtonKind.Soft,
+                small = true,
+                icon = SnIcons.turnRight,
+                maxLines = 1,
+                modifier = Modifier.weight(1f).testTag("menu.haptics.testRight"),
+                onClick = { onTestHaptic("turn_right") },
+            )
+        }
     }
 }
 

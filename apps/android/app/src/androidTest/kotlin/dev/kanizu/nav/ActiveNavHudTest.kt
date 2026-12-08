@@ -306,4 +306,55 @@ class ActiveNavHudTest {
         rule.onNodeWithTag("nav.arrival.hero").assertDoesNotExist()
         rule.onNodeWithText("Saved").assertIsDisplayed()
     }
+
+    @Test
+    fun demo_walk_hides_scrubber_by_default_and_shows_when_toggled_on() {
+        val nav = NavState(
+            phase = TripPhase(kind = "guiding"),
+            hud = NavHudState(remainingM = 120.0, remainingS = 90.0, progress = 0.25f),
+        )
+
+        rule.setContent {
+            NavHud(
+                phase = navPhase(nav),
+                nowMs = 0L,
+                lang = Lang.En,
+                onOverview = {},
+                onEnd = {},
+                showDemoControls = false,
+                liveSensorsEnabled = false,
+            )
+        }
+
+        rule.onNodeWithTag("nav.hud.overview").assertIsDisplayed()
+        rule.onNodeWithTag("nav.hud.options").assertIsDisplayed()
+        rule.onNodeWithTag("nav.hud.end").assertIsDisplayed()
+        rule.onNodeWithTag("nav.demo.controls").assertDoesNotExist()
+        rule.onNodeWithTag("nav.demo.scrubber").assertDoesNotExist()
+        rule.onNodeWithTag("nav.hud.progress").assertDoesNotExist()
+    }
+
+    @Test
+    fun demo_controls_scrubber_appears_when_opted_in() {
+        val nav = NavState(
+            phase = TripPhase(kind = "guiding"),
+            hud = NavHudState(remainingM = 120.0, remainingS = 90.0, progress = 0.25f),
+        )
+
+        rule.setContent {
+            NavHud(
+                phase = navPhase(nav),
+                nowMs = 0L,
+                lang = Lang.En,
+                onOverview = {},
+                onEnd = {},
+                showDemoControls = true,
+                liveSensorsEnabled = false,
+            )
+        }
+
+        rule.onNodeWithTag("nav.demo.controls").assertIsDisplayed()
+        rule.onNodeWithTag("nav.demo.scrubber").assertIsDisplayed()
+        rule.onNodeWithTag("nav.hud.progress").assertIsDisplayed()
+    }
 }

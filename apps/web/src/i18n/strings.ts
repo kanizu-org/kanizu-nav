@@ -407,6 +407,9 @@ export const STR = {
   loadingStation: { ja: '駅データを読み込み中…', en: 'Loading station…', 'zh-Hant': '正在載入車站資料…', 'zh-Hans': '正在加载车站数据…', ko: '역 데이터를 불러오는 중…' },
   clearPosition: { ja: '現在地をクリア（未測位）', en: 'Clear location (no position)', 'zh-Hant': '清除目前位置（無定位）', 'zh-Hans': '清除当前位置（无定位）', ko: '현재 위치 지우기 (위치 없음)' },
   clearPositionConfirm: { ja: '現在地をクリアしますか？徒歩時間の表示が非表示になり、出発地の選択が必要になります。', en: 'Clear your current location? Walking times will be hidden and routes will ask for a starting point.', 'zh-Hant': '確定要清除目前位置嗎？清除後將隱藏步行時間，規劃路線時需手動選擇出發地。', 'zh-Hans': '确定要清除当前位置吗？清除后将隐藏步行时间，规划路线时需手动选择出发地。', ko: '현재 위치를 지우시겠습니까? 도보 시간이 숨겨지며 경로 탐색 시 출발지를 직접 선택해야 합니다.' },
+  showDemoControls: { ja: 'デモ操作を表示', en: 'Show demo controls', 'zh-Hant': '顯示模擬控制', 'zh-Hans': '显示模拟控制', ko: '데모 컨트롤 표시' },
+  showDemoControlsHint: { ja: '案内シートに再生バーとステップ操作を表示します', en: 'Show playback scrubber and step controls in the nav sheet', 'zh-Hant': '在導航面板顯示播放進度條與步驟控制', 'zh-Hans': '在导航面板显示播放进度条与步骤控制', ko: '안내 시트에 재생 막대와 단계 컨트롤을 표시합니다' },
+  routeEnded: { ja: '案内を終了しました', en: 'Route ended', 'zh-Hant': '已結束導航', 'zh-Hans': '已结束导航', ko: '안내가 종료되었습니다' },
 } as const satisfies Record<string, UiString>;
 
 export type StrKey = keyof typeof STR;
@@ -858,6 +861,9 @@ const _UNREVIEWED_STRINGS: Readonly<Record<string, readonly Lang[]>> = {
   'loadingStation': ['zh-Hant', 'zh-Hans', 'ko'],
   'clearPosition': ['zh-Hant', 'zh-Hans', 'ko'],
   'clearPositionConfirm': ['zh-Hant', 'zh-Hans', 'ko'],
+  'showDemoControls': ['zh-Hant', 'zh-Hans', 'ko'],
+  'showDemoControlsHint': ['zh-Hant', 'zh-Hans', 'ko'],
+  'routeEnded': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.restroom': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.locker': ['zh-Hant', 'zh-Hans', 'ko'],
   'category.elevator': ['zh-Hant', 'zh-Hans', 'ko'],

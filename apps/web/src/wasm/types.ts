@@ -531,7 +531,17 @@ export interface RustNavCue {
   cue_seq: number;
   kind: string;
   step_index?: number;
-  haptic?: 'tick' | 'double' | 'warning' | 'success' | 'step_free_blocked';
+  haptic?:
+    | 'tick'
+    | 'double'
+    | 'warning'
+    | 'success'
+    | 'step_free_blocked'
+    | 'turn_left'
+    | 'turn_right'
+    | 'off_route'
+    | 'wrong_floor'
+    | 'arrival';
   spoken?: RustBannerText;
   voice_level: 'alerts' | 'full';
   expires_at_m?: number;

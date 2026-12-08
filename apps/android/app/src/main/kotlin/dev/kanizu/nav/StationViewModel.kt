@@ -17,10 +17,13 @@ import dev.kanizu.nav.core.LabelInfo
 import dev.kanizu.nav.core.Lang
 import dev.kanizu.nav.core.PackageInfo
 import dev.kanizu.nav.core.Poi
+import dev.kanizu.nav.guidance.AnnouncePriority
 import dev.kanizu.nav.guidance.GuidanceHaptics
 import dev.kanizu.nav.guidance.GuidanceSpeaker
 import dev.kanizu.nav.guidance.VoicePreference
+import dev.kanizu.nav.map.GpuBackendPrefs
 import dev.kanizu.nav.map.MapHost
+import dev.kanizu.nav.map.ThermalMonitor
 import dev.kanizu.nav.sensors.LiveSensorCollector
 import dev.kanizu.nav.sensors.SensorCollecting
 import dev.kanizu.nav.sensors.SensorCollectorListener
@@ -32,14 +35,18 @@ import dev.kanizu.nav.state.GuidancePrefsStore
 import dev.kanizu.nav.state.InMemoryMySpotPersistence
 import dev.kanizu.nav.state.MySpotStore
 import dev.kanizu.nav.state.OnboardingCoordinator
+import dev.kanizu.nav.state.ScreenReaderCue
 import dev.kanizu.nav.state.SharedPrefsOnboardingStore
 import dev.kanizu.nav.state.Sidecars
 import dev.kanizu.nav.state.StationController
 import dev.kanizu.nav.ui.HeroPhotoCache
 import dev.kanizu.nav.ui.PackageEntry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -47,6 +54,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -66,6 +74,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private class Loaded(
         val entry: PackageEntry,
         val file: File,
+        val contentHash: String?,
+        val stationKey: String?,
+        val stationId: String,
         val pkg: KnzPackage,
         val session: KnzSession,
         val dispatcher: SessionDispatcher,
@@ -83,6 +94,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
 
     private var loaded: Loaded? = null
     private val verified = VerifiedPackages.of(app)
+    private val sideloadStore = SideloadStore(File(app.filesDir, SideloadStore.DIR))
+    private val gpuBackendPrefs = GpuBackendPrefs.of(app)
+    private val thermalMonitor = ThermalMonitor(app) { tier -> mapHost.setThermalTier(tier) }
     private val loads = LatestLoad<Loaded>(viewModelScope, Dispatchers.Default)
     private val guidancePrefs = SharedPrefsGuidanceStore(app)
     private val mySpotsStore = MySpotStore(FileMySpotPersistence(File(app.filesDir, "my_spots.json")))
@@ -125,6 +139,10 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private val _loading = MutableStateFlow(false)
     val loading: StateFlow<Boolean> = _loading
 
+    private val announceSeq = AtomicLong(0L)
+    private val _announcements = MutableSharedFlow<ScreenReaderCue>(extraBufferCapacity = 16)
+    val announcements: SharedFlow<ScreenReaderCue> = _announcements.asSharedFlow()
+
     val abiVersion: Int by lazy { KnzPackage.abiVersion }
 
     @Volatile private var lang = Lang.of(Locale.getDefault())
@@ -132,6 +150,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingAnchorUrl: String? = null
 
     init {
+        mapHost.backendPrefs = gpuBackendPrefs
+        thermalMonitor.start()
         mapHost.onError = { error, failed ->
             _error.value = error.message
             // The map could not draw the package: verify every byte of it on its next open. Only if that map is still the
@@ -191,6 +211,24 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Persists an offline `overlay.json` for the current station and applies it to the live session. */
+    fun applyOfflineOverlay(overlayJson: String): Boolean {
+        val active = loaded ?: return false
+        return runCatching {
+            active.dispatcher.call("overlay.apply", overlayJson)
+            sideloadStore.saveOverlay(active.stationId, overlayJson)
+            mapHost.requestRender()
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Debug reset for sticky Vulkan -> GLES fallback. */
+    fun resetGpuBackendFallback() {
+        mapHost.resetGpuBackendFallback()
+    }
+
+    val isUsingGlesFallback: Boolean
+        get() = gpuBackendPrefs.preferGles
     fun open(entry: PackageEntry) {
         _loading.value = true
         loads.start(
@@ -214,6 +252,16 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
         old?.let {
             it.dispatcher.closeSession(it.session)
             it.pkg.close()
+            // Deferred GC: only delete unreferenced bundle files AFTER the previous map/session/package is closed.
+            val oldKey = it.stationKey
+            if (oldKey != null) {
+                val inUse = if (next.stationKey == oldKey) setOfNotNull(next.contentHash) else emptySet()
+                viewModelScope.launch(Dispatchers.IO) { sideloadStore.gc(oldKey, inUseHashes = inUse) }
+            }
+        }
+        next.stationKey?.let { key ->
+            val inUse = setOfNotNull(next.contentHash)
+            viewModelScope.launch(Dispatchers.IO) { sideloadStore.gc(key, inUseHashes = inUse) }
         }
         heroPhotos.clear()
         _catalog.value = next.catalog
@@ -228,13 +276,33 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // Every byte the first time a file is opened, the index on later opens of the same file;
-    // the file is remembered only once its map was built too.
+    // the file is remembered only once its map was built too. Sideloaded packages go through
+    // the immutable content-addressed SideloadStore with 1-step rollback on corrupt bundles.
     private fun build(entry: PackageEntry): Loaded {
-        val file = Packages.openable(getApplication(), entry)
-        return verified.open(file, { KnzPackage.open(file, it) }) { pkg -> load(entry, file, pkg) }
+        if (entry.bundled) {
+            val file = entry.file
+            return verified.open(file, { KnzPackage.open(file, it) }) { pkg -> load(entry, file, null, null, pkg) }
+        }
+        val key = entry.file.name
+        // Stage atomically with fsync + manifest sanity check; never overwrites an mmap'd inode in place.
+        runCatching { sideloadStore.install(key, entry.file) }
+            .onFailure { err ->
+                // If an earlier healthy bundle is already installed, fall through to openWithRollback below.
+                if (sideloadStore.readPointer(key) == null) throw err
+                Log.w(TAG, "sideload install rejected for $key; keeping last healthy bundle", err)
+            }
+        val opened = sideloadStore.openWithRollback(key) { file ->
+            verified.open(file, { KnzPackage.open(file, it) }) { pkg ->
+                load(entry, file, file.nameWithoutExtension, key, pkg)
+            }
+        }
+        if (opened.rolledBack) {
+            Log.w(TAG, "rolled back corrupt sideload for $key to ${opened.hash}")
+        }
+        return opened.value
     }
 
-    private fun load(entry: PackageEntry, file: File, pkg: KnzPackage): Loaded {
+    private fun load(entry: PackageEntry, file: File, contentHash: String?, stationKey: String?, pkg: KnzPackage): Loaded {
         var session: KnzSession? = null
         var dispatcher: SessionDispatcher? = null
         var map: KnzMap? = null
@@ -243,6 +311,9 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             dispatcher = SessionDispatcher(session)
             map = KnzMap(pkg, session)
             val info = KnzJson.decodeFromString<PackageInfo>(pkg.describe("info"))
+            // Re-apply any persisted offline overlay.json (or newly sideloaded overlay) for this station_id.
+            sideloadStore.ingestSideloadedOverlay(info.stationId, entry.title, sidecarDirs())
+            sideloadStore.reapplyOverlay(info.stationId, session)
             val pois = KnzJson.decodeFromString<List<Poi>>(pkg.describe("pois"))
             val catalog = KnzJson.decodeFromString<LabelCatalog>(map.call("map.labels_catalog", "")).labels
             if (reducedMotion(getApplication())) map.call("map.set_reduced_motion", """{"reduced":true}""")
@@ -257,6 +328,12 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 onCancelSpeech = guidanceSpeaker::cancel,
                 onHaptic = guidanceHaptics::pulse,
                 isHeadphonesConnected = ::isHeadphonesConnected,
+                isScreenReaderActive = { GuidanceSpeaker.isScreenReaderActive(getApplication()) },
+                onAnnounce = { text, _, priority ->
+                    if (text.isNotBlank()) {
+                        _announcements.tryEmit(ScreenReaderCue(announceSeq.incrementAndGet(), text, priority))
+                    }
+                },
                 sensorCollector = sensorCollector,
                 tripRecorder = tripRecorder,
                 mySpotsStore = mySpotsStore,
@@ -265,7 +342,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 it.load(info, pois, lang)
                 Sidecars.find(entry.title, sidecarDirs())?.let { sidecar -> it.loadSidecar(sidecar.path, announce = false) }
             }
-            return Loaded(entry, file, pkg, session, dispatcher, map, catalog, controller)
+            return Loaded(entry, file, contentHash, stationKey, info.stationId, pkg, session, dispatcher, map, catalog, controller)
         } catch (e: Throwable) {
             map?.close()
             if (dispatcher != null) {
@@ -339,6 +416,7 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        thermalMonitor.stop()
         _controller.value?.shutdownSensors()
         sensorCollector.stop()
         tripRecorder.stop()
@@ -387,12 +465,19 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             prefs.edit().putBoolean(KEY_TRIP_RECORDING_ENABLED, enabled).apply()
         }
 
+        override fun getShowDemoControls(): Boolean = prefs.getBoolean(KEY_SHOW_DEMO_CONTROLS, false)
+
+        override fun setShowDemoControls(enabled: Boolean) {
+            prefs.edit().putBoolean(KEY_SHOW_DEMO_CONTROLS, enabled).apply()
+        }
+
         private companion object {
             const val KEY_VOICE_PREF = "voice_pref"
             const val KEY_HAPTICS_ENABLED = "haptics_enabled"
             const val KEY_PREPARE_HAPTICS = "prepare_haptics"
             const val KEY_LIVE_SENSORS_ENABLED = "live_sensors_enabled"
             const val KEY_TRIP_RECORDING_ENABLED = "trip_recording_enabled"
+            const val KEY_SHOW_DEMO_CONTROLS = "show_demo_controls"
         }
     }
 
@@ -421,6 +506,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
             sensorCollector: SensorCollecting,
             tripRecorder: TripRecording,
             mySpotsStore: MySpotStore = MySpotStore(InMemoryMySpotPersistence()),
+            isScreenReaderActive: () -> Boolean = { false },
+            onAnnounce: (text: String, lang: String, priority: AnnouncePriority) -> Unit = { _, _, _ -> },
         ): StationController {
             val selfRef = AtomicReference<StationController?>(null)
             fun isInstalled(): Boolean {
@@ -469,6 +556,8 @@ class StationViewModel(app: Application) : AndroidViewModel(app) {
                 sensorCollector = gatedSensors,
                 tripRecorder = gatedRecorder,
                 mySpotsStore = mySpotsStore,
+                isScreenReaderActive = isScreenReaderActive,
+                onAnnounce = { text, lang, priority -> if (isInstalled()) onAnnounce(text, lang, priority) },
             ).also { selfRef.set(it) }
         }
     }

@@ -31,6 +31,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -1270,6 +1272,9 @@ fun NavHud(
     heroForPoi: @Composable (String) -> ImageBitmap? = { null },
     onToggleSaveDestination: (() -> Unit)? = null,
     onViewDetails: (() -> Unit)? = null,
+    showDemoControls: Boolean = false,
+    liveSensorsEnabled: Boolean = false,
+    onScrub: (Double) -> Unit = {},
 ) {
     val navState = phase.nav
     val hud = navState?.hud
@@ -1357,40 +1362,99 @@ fun NavHud(
                 )
             }
 
-            NavTripStrip(
-                segments = strip,
-                fraction = fraction,
-                arrived = false,
-                lang = lang,
-                onPeekFloor = onPeekFloor,
-                modifier = Modifier.padding(horizontal = SnSpace.s4),
-            )
+            val showProgressBar = liveSensorsEnabled || showDemoControls
+            if (showProgressBar || strip.isNotEmpty()) {
+                NavTripStrip(
+                    segments = strip,
+                    fraction = fraction,
+                    arrived = false,
+                    lang = lang,
+                    onPeekFloor = onPeekFloor,
+                    showProgressBar = showProgressBar,
+                    modifier = Modifier.padding(horizontal = SnSpace.s4),
+                )
+            }
+
+            if (showDemoControls) {
+                Column(
+                    Modifier
+                        .padding(horizontal = SnSpace.s4)
+                        .fillMaxWidth()
+                        .testTag("nav.demo.controls")
+                        .clip(RoundedCornerShape(SnRadius.md))
+                        .background(SnColor.surfaceSunken)
+                        .padding(horizontal = SnSpace.s2, vertical = SnSpace.s1),
+                    verticalArrangement = Arrangement.spacedBy(SnSpace.s1),
+                ) {
+                    Slider(
+                        value = progressM.toFloat().coerceIn(0f, total.toFloat()),
+                        onValueChange = { onScrub(it.toDouble()) },
+                        valueRange = 0f..total.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = SnColor.surface,
+                            activeTrackColor = SnColor.route,
+                            inactiveTrackColor = SnColor.fillPress,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("nav.demo.scrubber")
+                            .semantics { contentDescription = Str.routeProgress.get(lang) },
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
+                        SnButton(Str.prevStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronLeft, onClick = onStepPrev)
+                        SnButton(
+                            (if (phase.walk.playing) Str.pause else Str.resume).get(lang),
+                            if (phase.walk.playing) ButtonKind.Tinted else ButtonKind.Soft,
+                            Modifier.weight(1f),
+                            small = true,
+                            icon = if (phase.walk.playing) SnIcons.pause else SnIcons.play,
+                            onClick = onTogglePlaying,
+                        )
+                        SnButton(Str.nextStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronRight, onClick = onStepNext)
+                    }
+                }
+            }
 
             Row(
                 Modifier
                     .padding(horizontal = SnSpace.s4)
                     .fillMaxWidth()
                     .height(IntrinsicSize.Min),
-                horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 val following = phase.following
-                SnButton(
-                    (if (following) Str.overview else Str.headingUp).get(lang),
-                    if (following) ButtonKind.Soft else ButtonKind.Tinted,
-                    Modifier.weight(1.25f).fillMaxHeight().testTag("nav.hud.overview"),
-                    small = true,
-                    icon = if (following) SnIcons.map else SnIcons.headingUp,
-                    maxLines = 1,
-                ) { onOverview(!following) }
-                SnButton(
-                    Str.options.get(lang),
-                    if (phase.optionsOpen) ButtonKind.Tinted else ButtonKind.Soft,
-                    Modifier.weight(1f).fillMaxHeight().testTag("nav.hud.options"),
-                    small = true,
-                    icon = SnIcons.sliders,
-                    maxLines = 1,
-                    onClick = onToggleOptions,
+                Row(
+                    Modifier.weight(1f).fillMaxHeight(),
+                    horizontalArrangement = Arrangement.spacedBy(SnSpace.s2),
+                ) {
+                    SnButton(
+                        (if (following) Str.overview else Str.headingUp).get(lang),
+                        if (following) ButtonKind.Soft else ButtonKind.Tinted,
+                        Modifier.weight(1.25f).fillMaxHeight().testTag("nav.hud.overview"),
+                        small = true,
+                        icon = if (following) SnIcons.map else SnIcons.headingUp,
+                        maxLines = 1,
+                    ) { onOverview(!following) }
+                    SnButton(
+                        Str.options.get(lang),
+                        if (phase.optionsOpen) ButtonKind.Tinted else ButtonKind.Soft,
+                        Modifier.weight(1f).fillMaxHeight().testTag("nav.hud.options"),
+                        small = true,
+                        icon = SnIcons.sliders,
+                        maxLines = 1,
+                        onClick = onToggleOptions,
+                    )
+                }
+                // 16 dp visual isolation + hairline divider so walking thumb taps never accidentally hit End.
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .padding(vertical = 4.dp)
+                        .background(SnColor.hairline),
                 )
+                Spacer(Modifier.width(7.dp))
                 SnButton(
                     Str.end.get(lang),
                     ButtonKind.Danger,
@@ -1447,6 +1511,7 @@ fun NavHud(
                 onVoicePref = onVoicePref,
                 onHapticsEnabled = onHapticsEnabled,
                 onPrepareHaptics = onPrepareHaptics,
+                showDemoControls = showDemoControls,
                 modifier = Modifier.padding(horizontal = SnSpace.s4),
             )
         }
@@ -1655,22 +1720,26 @@ private fun NavTripStrip(
     arrived: Boolean,
     lang: Lang,
     onPeekFloor: (Int, String) -> Unit,
+    showProgressBar: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val barColor = if (arrived) SnColor.ok else SnColor.route
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(SnSpace.s1)
-                .clip(CircleShape)
-                .background(SnColor.fill)
-                .semantics {
-                    contentDescription = Str.routeProgress.get(lang)
-                    progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
-                },
-        ) {
-            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(CircleShape).background(barColor))
+        if (showProgressBar) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(SnSpace.s1)
+                    .clip(CircleShape)
+                    .background(SnColor.fill)
+                    .testTag("nav.hud.progress")
+                    .semantics {
+                        contentDescription = Str.routeProgress.get(lang)
+                        progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+                    },
+            ) {
+                Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(CircleShape).background(barColor))
+            }
         }
         if (segments.isNotEmpty()) {
             Row(
@@ -1850,6 +1919,7 @@ private fun NavOptionsPanel(
     onVoicePref: (VoicePreference) -> Unit,
     onHapticsEnabled: (Boolean) -> Unit,
     onPrepareHaptics: (Boolean) -> Unit,
+    showDemoControls: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -1944,17 +2014,19 @@ private fun NavOptionsPanel(
                 SnSwitch(prepareHaptics)
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
-            SnButton(Str.prevStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronLeft, onClick = onStepPrev)
-            SnButton(
-                (if (playing) Str.pause else Str.resume).get(lang),
-                if (playing) ButtonKind.Tinted else ButtonKind.Soft,
-                Modifier.weight(1f),
-                small = true,
-                icon = if (playing) SnIcons.pause else SnIcons.play,
-                onClick = onTogglePlaying,
-            )
-            SnButton(Str.nextStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronRight, onClick = onStepNext)
+        if (showDemoControls) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(SnSpace.s1)) {
+                SnButton(Str.prevStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronLeft, onClick = onStepPrev)
+                SnButton(
+                    (if (playing) Str.pause else Str.resume).get(lang),
+                    if (playing) ButtonKind.Tinted else ButtonKind.Soft,
+                    Modifier.weight(1f),
+                    small = true,
+                    icon = if (playing) SnIcons.pause else SnIcons.play,
+                    onClick = onTogglePlaying,
+                )
+                SnButton(Str.nextStep.get(lang), ButtonKind.Soft, Modifier.weight(1f), small = true, icon = SnIcons.chevronRight, onClick = onStepNext)
+            }
         }
         SnButton(Str.fixMyLocation.get(lang), ButtonKind.Soft, Modifier.fillMaxWidth().testTag("nav.options.fixLocation"), small = true, onClick = onFixPosition)
         if (hasConnectorAhead) {

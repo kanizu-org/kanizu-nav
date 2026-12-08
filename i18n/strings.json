@@ -798,7 +798,7 @@
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
     "undo": {
-      "targets": ["web"],
+      "targets": ["web", "android", "ios"],
       "ja": "元に戻す",
       "en": "Undo",
       "zh-Hant": "復原",
@@ -3616,6 +3616,33 @@
       "ko": "사전 알림 햅틱",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     },
+    "feelTurnPatterns": {
+      "targets": ["android", "ios"],
+      "ja": "曲がる振動を試す",
+      "en": "Feel turn patterns",
+      "zh-Hant": "體驗轉彎震動",
+      "zh-Hans": "体验转弯震动",
+      "ko": "방향 진동 체험",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "testTurnLeft": {
+      "targets": ["android", "ios"],
+      "ja": "左折",
+      "en": "Left",
+      "zh-Hant": "左轉",
+      "zh-Hans": "左转",
+      "ko": "좌회전",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "testTurnRight": {
+      "targets": ["android", "ios"],
+      "ja": "右折",
+      "en": "Right",
+      "zh-Hant": "右轉",
+      "zh-Hans": "右转",
+      "ko": "우회전",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
     "arrivedOnFloor": {
       "targets": ["web", "android", "ios"],
       "params": [{ "name": "floor", "type": "string" }],
@@ -4224,6 +4251,60 @@
       "zh-Hant": "確定要清除目前位置嗎？清除後將隱藏步行時間，規劃路線時需手動選擇出發地。",
       "zh-Hans": "确定要清除当前位置吗？清除后将隐藏步行时间，规划路线时需手动选择出发地。",
       "ko": "현재 위치를 지우시겠습니까? 도보 시간이 숨겨지며 경로 탐색 시 출발지를 직접 선택해야 합니다.",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showDemoControls": {
+      "targets": ["web", "android", "ios"],
+      "ja": "デモ操作を表示",
+      "en": "Show demo controls",
+      "zh-Hant": "顯示模擬控制",
+      "zh-Hans": "显示模拟控制",
+      "ko": "데모 컨트롤 표시",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "showDemoControlsHint": {
+      "targets": ["web"],
+      "ja": "案内シートに再生バーとステップ操作を表示します",
+      "en": "Show playback scrubber and step controls in the nav sheet",
+      "zh-Hant": "在導航面板顯示播放進度條與步驟控制",
+      "zh-Hans": "在导航面板显示播放进度条与步骤控制",
+      "ko": "안내 시트에 재생 막대와 단계 컨트롤을 표시합니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "routeEnded": {
+      "targets": ["web", "android", "ios"],
+      "ja": "案内を終了しました",
+      "en": "Route ended",
+      "zh-Hant": "已結束導航",
+      "zh-Hans": "已结束导航",
+      "ko": "안내가 종료되었습니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "sensorPermissionDenied": {
+      "targets": ["android", "ios"],
+      "ja": "位置情報または身体活動の許可が必要です",
+      "en": "Location or motion permission is required for live sensors",
+      "zh-Hant": "啟用即時感測器需要位置或活動權限",
+      "zh-Hans": "启用实时传感器需要位置或活动权限",
+      "ko": "실시간 센서를 사용하려면 위치 또는 동작 권한이 필요합니다",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "openSettings": {
+      "targets": ["android", "ios"],
+      "ja": "設定を開く",
+      "en": "Open Settings",
+      "zh-Hant": "開啟設定",
+      "zh-Hans": "打开设置",
+      "ko": "설정 열기",
+      "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
+    },
+    "reducedAccuracyHint": {
+      "targets": ["ios"],
+      "ja": "おおよその位置情報のため、出入口付近の現在地補正の精度が低下します。設定で正確な位置情報をオンにしてください。",
+      "en": "Approximate location is active — entrance snapping will be coarse. Enable Precise Location in Settings.",
+      "zh-Hant": "目前為大約位置，出入口附近定位精準度會降低，請在設定中開啟精準位置。",
+      "zh-Hans": "当前为大致位置，出入口附近定位精度会降低，请在设置中开启精确位置。",
+      "ko": "대략적인 위치가 활성화되어 출입구 근처 위치 보정이 부정확할 수 있습니다. 설정에서 정확한 위치를 켜세요.",
       "_unreviewed": ["zh-Hant", "zh-Hans", "ko"]
     }
   },
