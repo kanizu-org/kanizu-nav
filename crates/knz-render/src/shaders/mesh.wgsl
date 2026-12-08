@@ -134,6 +134,13 @@ fn vs_mesh(in: VertexIn) -> Varyings {
     return finish(world, normal, in, world.y - draw.params.w);
 }
 
+fn dist_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let d2 = dot(ab, ab);
+    let t = select(0.0, clamp(dot(p - a, ab) / max(d2, 1e-6), 0.0, 1.0), d2 > 1e-6);
+    return length(p - (a + ab * t));
+}
+
 // Ray-vs-AABB projection along (u, v) -> (lat_gap, s_near, s_far).
 fn box_ray_span(e: vec2<f32>, u: vec2<f32>, v: vec2<f32>, c: vec2<f32>, h: vec2<f32>) -> vec3<f32> {
     let r = c - e;
@@ -152,8 +159,10 @@ fn box_ray_span(e: vec2<f32>, u: vec2<f32>, v: vec2<f32>, c: vec2<f32>, h: vec2<
     let tx1 = select(hi, (r.x + h.x) * ix, sx);
     let ty0 = select(lo, (r.y - h.y) * iy, sy);
     let ty1 = select(hi, (r.y + h.y) * iy, sy);
-    let sn0 = clamp(max(min(tx0, tx1), min(ty0, ty1)), lo, hi);
-    let sf0 = clamp(min(max(tx0, tx1), max(ty0, ty1)), lo, hi);
+    let rsn = max(min(tx0, tx1), min(ty0, ty1));
+    let rsf = min(max(tx0, tx1), max(ty0, ty1));
+    let sn0 = clamp(rsn, lo, hi);
+    let sf0 = clamp(rsf, lo, hi);
     let c0 = r - h;
     let c1 = r + vec2<f32>(h.x, -h.y);
     let c2 = r + vec2<f32>(-h.x, h.y);
@@ -166,7 +175,7 @@ fn box_ray_span(e: vec2<f32>, u: vec2<f32>, v: vec2<f32>, c: vec2<f32>, h: vec2<
     let sa = dot(wt, sc) / ws;
     let ds = sc - vec4<f32>(sa);
     let sp = sqrt(max(dot(wt, ds * ds) / ws, 0.0));
-    let ti = 1.0 - smoothstep(0.0, 2.0, lg);
+    let ti = select(0.0, 1.0 - smoothstep(0.0, 2.0, lg), rsn <= rsf);
     return vec3<f32>(lg, mix(clamp(sa - sp, lo, hi), sn0, ti), mix(clamp(sa + sp, lo, hi), sf0, ti));
 }
 
@@ -181,33 +190,67 @@ fn building_in_sightline(bc: vec3<f32>, fh: f32, rb: f32) -> bool {
     let hc = cr > 0.0;
     if (!hb && !hc) { return false; }
     let eye = globals.eye.xyz;
-    let tb = bc.xz - eye.xz;
+    let e = eye.xz;
+    let tb = bc.xz - e;
     let db = length(tb);
     let top = bc.y + fh;
-    let u = select(vec2<f32>(0.0, 1.0), tb / max(db, 1e-3), db > 1e-3);
-    let v = vec2<f32>(-u.y, u.x);
     if (hc) {
         let ro = cr + fm;
-        if (db <= rb + ro + 8.0) { return true; }
-        let r0 = globals.bldg_corridor.xy - eye.xz;
-        let r1 = globals.bldg_corridor.zw - eye.xz;
-        let q0 = dot(r0, v);
-        let dq = dot(r1, v) - q0;
-        let ok = abs(dq) > 1e-4;
-        let tl = select(0.5, clamp(-q0 / select(1.0, dq, ok), 0.0, 1.0), ok);
-        let sm = max(dot(r0, u), dot(r1, u));
-        if (abs(q0 + tl * dq) <= ro + rb + 8.0 && db - rb <= sm + 8.0 && sm > -rb) {
-            let rl = min(eye.y, mix(eye.y, yt, clamp((db + rb) / max(sm, 1.0), 0.0, 1.0)));
-            if (top + ro + cm + 12.0 >= rl) { return true; }
+        if (db <= rb + ro + 4.0) { return true; }
+        let r0 = globals.bldg_corridor.xy - e;
+        let r1 = globals.bldg_corridor.zw - e;
+        let l0 = length(r0);
+        let l1 = length(r1);
+        let in_f = dot(tb, r0) <= l0 * (l0 + rb + 4.0) || dot(tb, r1) <= l1 * (l1 + rb + 4.0);
+        if (in_f) {
+            let c0 = r0.x * tb.y - r0.y * tb.x;
+            let e1 = r1 - r0;
+            let t1 = tb - r0;
+            let c1 = e1.x * t1.y - e1.y * t1.x;
+            let c2 = r1.y * tb.x - r1.x * tb.y;
+            let in_t = abs(r0.x * r1.y - r0.y * r1.x) > 1e-4
+                && ((c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0));
+            let dt = select(min(min(dist_seg(tb, vec2<f32>(0.0), r0), dist_seg(tb, vec2<f32>(0.0), r1)), dist_seg(tb, r0, r1)), 0.0, in_t);
+            if (dt <= ro + rb + 4.0) {
+                let sm = dist_seg(vec2<f32>(0.0), r0, r1);
+                let rl = min(eye.y, mix(eye.y, yt, clamp((db + rb) / max(sm, 1.0), 0.0, 1.0)));
+                if (top + ro + cm + 12.0 >= rl) { return true; }
+            }
         }
     }
     if (hb) {
-        if (db <= rb + fm + 8.0) { return true; }
-        let sp = box_ray_span(eye.xz, u, v, globals.bldg_protect_box.xy, globals.bldg_protect_box.zw);
-        if (sp.x <= fm + rb + 8.0 && db - rb <= sp.z + 8.0 && sp.z > -rb) {
+        if (db <= rb + 1.0) { return true; }
+        let bcx = globals.bldg_protect_box.xy;
+        let bh = globals.bldg_protect_box.zw;
+        let u = tb / db;
+        let v = vec2<f32>(-u.y, u.x);
+        let sa = clamp(rb / db, 0.0, 0.999);
+        let ca = sqrt(max(1.0 - sa * sa, 0.0));
+        let ul = u * ca + v * sa;
+        let ur = u * ca - v * sa;
+        let sp = box_ray_span(e, u, v, bcx, bh);
+        let spl = box_ray_span(e, ul, vec2<f32>(-ul.y, ul.x), bcx, bh);
+        let spr = box_ray_span(e, ur, vec2<f32>(-ur.y, ur.x), bcx, bh);
+        var lg = min(sp.x, min(spl.x, spr.x));
+        var sn = min(sp.y, min(spl.y, spr.y));
+        var snx = max(sp.y, max(spl.y, spr.y));
+        var sf = max(sp.z, max(spl.z, spr.z));
+        var dmin = min(sp.z - sp.y, min(spl.z - spl.y, spr.z - spr.y));
+        let tc = bcx - e;
+        let lc = length(tc);
+        if (lc > 1e-3 && (ur.x * tc.y - ur.y * tc.x) >= 0.0 && (tc.x * ul.y - tc.y * ul.x) >= 0.0) {
+            let ub = tc / lc;
+            let spc = box_ray_span(e, ub, vec2<f32>(-ub.y, ub.x), bcx, bh);
+            lg = 0.0;
+            sn = min(sn, spc.y);
+            snx = max(snx, spc.y);
+            sf = max(sf, spc.z);
+            dmin = min(dmin, spc.z - spc.y);
+        }
+        if (lg <= fm + 4.0 && db - rb <= sf + 8.0 && sf > -rb) {
             let dm = db + rb;
-            let ng = clamp((sp.z - sp.y) * 0.25, 24.0, 125.0);
-            let so = max(sp.y, dm + ng * smoothstep(0.0, 24.0, max(db - rb, 0.0) - sp.y));
+            let ng = clamp(dmin * 0.25, 24.0, 125.0);
+            let so = max(sn, dm + ng * smoothstep(0.0, 24.0, max(db - rb, 0.0) - snx));
             let rl = min(eye.y, mix(eye.y, yt, clamp(dm / max(so, 1.0), 0.0, 1.0)));
             if (top + fm + cm + 12.0 >= rl) { return true; }
         }
