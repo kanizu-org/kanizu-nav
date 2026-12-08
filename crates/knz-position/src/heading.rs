@@ -189,7 +189,7 @@ impl HeadingFilter {
         let mag_rad = wrap_rad(deg_to_rad(step.heading_deg) + if step.heading_true { 0.0 } else { self.declination_rad });
         let yaw_rel = step.yaw_rel_deg.filter(|y| y.is_finite()).map(|y| wrap_rad(deg_to_rad(y)));
         let dt_s = self.last_step_ms.map_or(0.5, |prev| (step.timestamp_ms.saturating_sub(prev) as f32 / 1_000.0).clamp(0.0, 60.0));
-        self.last_step_ms = Some(step.timestamp_ms);
+        self.last_step_ms = Some(self.last_step_ms.map_or(step.timestamp_ms, |prev| prev.max(step.timestamp_ms)));
         let mag_vetoed = self.update_mag_veto(step.mag_field_ut);
         if !mag_vetoed {
             self.last_mag_rad = Some(mag_rad);

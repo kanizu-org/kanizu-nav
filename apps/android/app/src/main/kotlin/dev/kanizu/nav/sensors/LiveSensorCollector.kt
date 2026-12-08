@@ -140,9 +140,10 @@ class LiveSensorCollector(
         sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
         }
-        // Live ZARU gyro bias tracker (~50 Hz while active); prefer uncalibrated gyro with fallback to calibrated.
-        val gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        // Live ZARU gyro bias tracker (~50 Hz while active); prefer calibrated TYPE_GYROSCOPE
+        // (matching TYPE_GAME_ROTATION_VECTOR), falling back to TYPE_GYROSCOPE_UNCALIBRATED only if absent.
+        val gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE_UNCALIBRATED)
         gyroSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME, handler)
         }
@@ -170,6 +171,7 @@ class LiveSensorCollector(
             }
             traceAccelRegistered = false
             latestAccelG = null
+            latestGyroRadS = null
             lastImuEventNs = null
             pendingImuChunks.clear()
         }
@@ -309,13 +311,14 @@ class LiveSensorCollector(
                 }
             }
             Sensor.TYPE_GYROSCOPE_UNCALIBRATED -> {
-                if (event.values.size >= 3) {
-                    val bx = if (event.values.size >= 6 && event.values[3].isFinite()) event.values[3].toDouble() else 0.0
-                    val by = if (event.values.size >= 6 && event.values[4].isFinite()) event.values[4].toDouble() else 0.0
-                    val bz = if (event.values.size >= 6 && event.values[5].isFinite()) event.values[5].toDouble() else 0.0
-                    val gx = event.values[0].toDouble() - bx
-                    val gy = event.values[1].toDouble() - by
-                    val gz = event.values[2].toDouble() - bz
+                if (event.values.size >= 6 &&
+                    event.values[3].isFinite() &&
+                    event.values[4].isFinite() &&
+                    event.values[5].isFinite()
+                ) {
+                    val gx = event.values[0].toDouble() - event.values[3].toDouble()
+                    val gy = event.values[1].toDouble() - event.values[4].toDouble()
+                    val gz = event.values[2].toDouble() - event.values[5].toDouble()
                     handleGyroSample(event.timestamp, gx, gy, gz)
                 }
             }
@@ -353,7 +356,18 @@ class LiveSensorCollector(
         if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) return
         val ts = eventClock.eventEpochMs(eventTimestampNs, lastGyroTsMs)
         lastGyroTsMs = ts
-        zaruTracker.update(ts, gx, gy, gz)
+        val grav = currentGravity
+        if (grav != null && grav.size >= 3) {
+            zaruTracker.update(
+                timestampMs = ts,
+                gx = gx,
+                gy = gy,
+                gz = gz,
+                gravX = grav[0].toDouble(),
+                gravY = grav[1].toDouble(),
+                gravZ = grav[2].toDouble(),
+            )
+        }
         if (traceSink != null) {
             latestGyroRadS = listOf(gx, gy, gz)
         }
@@ -525,7 +539,8 @@ class LiveSensorCollector(
 
         /**
          * Validates Android `Location.bearing` for GNSS course fusion, returning a normalised angle
-         * in `[0, 360)` when `hasBearing` is true, `bearing` is finite in `[0, 360)`, and either
+         * in `[0, 360)` when `hasBearing` is true, `bearing` is finite in `[0, 360]` (normalising
+         * `360.0 -> 0.0` per Android `Location.getBearing()` `(0.0, 360.0]`), and either
          * `bearingAccuracyDeg` is available and `<= 45°` or walking speed `speedMps >= 0.5 m/s`.
          */
         fun validBearingDeg(
@@ -535,8 +550,9 @@ class LiveSensorCollector(
             speedMps: Float?,
         ): Double? {
             if (!hasBearing || !bearing.isFinite()) return null
-            val deg = bearing.toDouble()
-            if (deg < 0.0 || deg >= 360.0) return null
+            val rawDeg = bearing.toDouble()
+            if (rawDeg < 0.0 || rawDeg > 360.0) return null
+            val deg = if (rawDeg == 360.0) 0.0 else rawDeg
             val hasAcc = bearingAccuracyDeg != null && bearingAccuracyDeg.isFinite() && bearingAccuracyDeg >= 0f
             val qualityOk = if (hasAcc) {
                 bearingAccuracyDeg <= 45f
@@ -690,44 +706,110 @@ class LiveSensorCollector(
 }
 
 /**
- * Maps monotonic `SensorEvent.timestamp` nanoseconds (`elapsedRealtimeNanos`) into Unix epoch
- * milliseconds, preserving true hardware FIFO spacing across batched deliveries and re-anchoring
- * gently if the wall clock jumps by more than 5 seconds (e.g. NTP or timezone update).
+ * Maps `SensorEvent.timestamp` nanoseconds into Unix epoch milliseconds, preserving true hardware
+ * FIFO spacing across batched deliveries, re-anchoring on `> 5 s` wall jumps (NTP/timezone), and
+ * auto-detecting OEM HAL clock domains (`elapsedRealtimeNanos`, `CLOCK_MONOTONIC` / `System.nanoTime`,
+ * Unix epoch nanos, or arbitrary custom sensor-hub counters) whenever an offset diverges by `> 15 s`.
  */
 class EventTimestampMapper(
     private val nowWallMs: () -> Long = { System.currentTimeMillis() },
     private val nowElapsedNanos: () -> Long = { SystemClock.elapsedRealtimeNanos() },
+    private val nowMonoNanos: () -> Long = { System.nanoTime() },
 ) {
+    private enum class ClockDomain { ELAPSED_REALTIME, MONOTONIC, UNIX_EPOCH, CUSTOM }
+
+    private var domain: ClockDomain = ClockDomain.ELAPSED_REALTIME
     private var epochOffsetMs: Long? = null
 
     fun anchor() {
+        domain = ClockDomain.ELAPSED_REALTIME
         epochOffsetMs = nowWallMs() - (nowElapsedNanos() / 1_000_000L)
     }
 
     fun reset() {
+        domain = ClockDomain.ELAPSED_REALTIME
         epochOffsetMs = null
     }
 
     fun eventEpochMs(eventTimestampNanos: Long, lastStreamMs: Long? = null): Long {
         val wallMs = nowWallMs()
-        val nowElapsedMs = nowElapsedNanos() / 1_000_000L
-        val prevOffset = epochOffsetMs
-        val reanchored = prevOffset == null || abs(wallMs - (prevOffset + nowElapsedMs)) > REANCHOR_THRESHOLD_MS
-        val offset = if (reanchored) {
-            (wallMs - nowElapsedMs).also { epochOffsetMs = it }
-        } else {
-            prevOffset
+        if (eventTimestampNanos <= 0L) {
+            return if (lastStreamMs != null && wallMs < lastStreamMs) lastStreamMs else wallMs
         }
-        val rawMs = if (eventTimestampNanos > 0L) {
-            offset + (eventTimestampNanos / 1_000_000L)
-        } else {
-            wallMs
+        val eventMs = eventTimestampNanos / 1_000_000L
+        val elapsedMs = nowElapsedNanos() / 1_000_000L
+        val monoMs = nowMonoNanos() / 1_000_000L
+
+        var reanchored = false
+        var rawMs: Long = when (domain) {
+            ClockDomain.ELAPSED_REALTIME -> {
+                val prev = epochOffsetMs
+                val need = prev == null || abs(wallMs - (prev + elapsedMs)) > REANCHOR_THRESHOLD_MS
+                val off = if (need) {
+                    reanchored = true
+                    (wallMs - elapsedMs).also { epochOffsetMs = it }
+                } else {
+                    prev
+                }
+                off + eventMs
+            }
+            ClockDomain.MONOTONIC -> {
+                val prev = epochOffsetMs
+                val need = prev == null || abs(wallMs - (prev + monoMs)) > REANCHOR_THRESHOLD_MS
+                val off = if (need) {
+                    reanchored = true
+                    (wallMs - monoMs).also { epochOffsetMs = it }
+                } else {
+                    prev
+                }
+                off + eventMs
+            }
+            ClockDomain.UNIX_EPOCH -> eventMs
+            ClockDomain.CUSTOM -> {
+                val off = epochOffsetMs ?: run {
+                    reanchored = true
+                    (wallMs - eventMs).also { epochOffsetMs = it }
+                }
+                off + eventMs
+            }
         }
+
+        // OEM clock-domain guard: detect mismatched HAL timestamp bases (> 15 s from wall clock).
+        if (abs(rawMs - wallMs) > DOMAIN_MISMATCH_THRESHOLD_MS) {
+            reanchored = true
+            val monoOff = wallMs - monoMs
+            val elapsedOff = wallMs - elapsedMs
+            when {
+                abs(eventMs - wallMs) <= DOMAIN_MISMATCH_THRESHOLD_MS -> {
+                    domain = ClockDomain.UNIX_EPOCH
+                    epochOffsetMs = 0L
+                    rawMs = eventMs
+                }
+                abs((monoOff + eventMs) - wallMs) <= DOMAIN_MISMATCH_THRESHOLD_MS -> {
+                    domain = ClockDomain.MONOTONIC
+                    epochOffsetMs = monoOff
+                    rawMs = monoOff + eventMs
+                }
+                abs((elapsedOff + eventMs) - wallMs) <= DOMAIN_MISMATCH_THRESHOLD_MS -> {
+                    domain = ClockDomain.ELAPSED_REALTIME
+                    epochOffsetMs = elapsedOff
+                    rawMs = elapsedOff + eventMs
+                }
+                else -> {
+                    domain = ClockDomain.CUSTOM
+                    val customOff = wallMs - eventMs
+                    epochOffsetMs = customOff
+                    rawMs = wallMs
+                }
+            }
+        }
+
         return if (!reanchored && lastStreamMs != null && rawMs < lastStreamMs) lastStreamMs else rawMs
     }
 
     companion object {
         const val REANCHOR_THRESHOLD_MS = 5_000L
+        const val DOMAIN_MISMATCH_THRESHOLD_MS = 15_000L
     }
 }
 
@@ -741,11 +823,13 @@ class AccelPeakStepDetector {
     private enum class State { SEEKING_PEAK, IN_PEAK, SEEKING_VALLEY }
 
     private var state = State.SEEKING_PEAK
-    private var adaptiveThreshold = DEFAULT_THRESHOLD_MPS2
+    var adaptiveThreshold: Double = DEFAULT_THRESHOLD_MPS2
+        private set
     private var peakVal = 0.0
     private var peakTsMs = 0L
     private var valleyVal = 0.0
     private var lastStepTsMs: Long? = null
+    private var lastSampleTsMs: Long? = null
 
     fun reset() {
         state = State.SEEKING_PEAK
@@ -754,10 +838,23 @@ class AccelPeakStepDetector {
         peakTsMs = 0L
         valleyVal = 0.0
         lastStepTsMs = null
+        lastSampleTsMs = null
     }
 
     fun onSample(timestampMs: Long, verticalLinAccelMps2: Double): DetectedStep? {
         if (!verticalLinAccelMps2.isFinite()) return null
+        val prevSample = lastSampleTsMs
+        lastSampleTsMs = timestampMs
+        val prevStepForDecay = lastStepTsMs
+        if (prevStepForDecay != null &&
+            timestampMs - prevStepForDecay > THRESHOLD_DECAY_IDLE_MS &&
+            adaptiveThreshold > DEFAULT_THRESHOLD_MPS2
+        ) {
+            val dtMs = if (prevSample != null) (timestampMs - prevSample).coerceIn(0L, 1_000L) else 20L
+            val decay = (dtMs / THRESHOLD_DECAY_TAU_MS).coerceAtMost(1.0)
+            adaptiveThreshold = (adaptiveThreshold + decay * (DEFAULT_THRESHOLD_MPS2 - adaptiveThreshold))
+                .coerceAtLeast(DEFAULT_THRESHOLD_MPS2)
+        }
         val a = verticalLinAccelMps2
 
         when (state) {
@@ -829,6 +926,8 @@ class AccelPeakStepDetector {
         const val DEFAULT_THRESHOLD_MPS2 = 1.2
         const val MIN_STEP_INTERVAL_MS = 280L
         const val MAX_PEAK_VALLEY_WINDOW_MS = 750L
+        const val THRESHOLD_DECAY_IDLE_MS = 2_000L
+        private const val THRESHOLD_DECAY_TAU_MS = 500.0
         const val WEINBERG_K = 0.48
         const val MIN_STRIDE_M = 0.35
         const val MAX_STRIDE_M = 1.20
@@ -880,14 +979,19 @@ class StepSourceCoordinator(
 }
 
 /**
- * Zero-Angular-Rate Update (ZARU) tracker for stationary Z-axis gyro bias estimation.
+ * Zero-Angular-Rate Update (ZARU) tracker for stationary 3-axis body-frame gyro bias estimation.
  *
- * Tracks stationary windows (`|ω| < 0.03 rad/s` sustained for `>= 1.5 s` with zero steps in the
- * last `1.5 s`), learns deterministic Z-axis bias via gentle EMA clamped to `±0.02 rad/s`, and
- * integrates `cumulativeDriftRad` across motion updates.
+ * Tracks stationary windows (`||ω|| < 0.03 rad/s` sustained for `>= 1.5 s` with zero steps in the
+ * last `1.5 s` and no sample gaps `> 250 ms`), learns deterministic body-frame bias `(bx, by, bz)`
+ * via gentle EMA clamped to `±0.02 rad/s` per axis, and projects it onto Android's upward gravity
+ * vector (`u_up = +g_hat`) to integrate world-vertical CCW `cumulativeDriftRad`.
  */
 class ZaruBiasTracker {
-    var biasRadS: Double = 0.0
+    var biasXRadS: Double = 0.0
+        private set
+    var biasYRadS: Double = 0.0
+        private set
+    var biasZRadS: Double = 0.0
         private set
     var cumulativeDriftRad: Double = 0.0
         private set
@@ -897,7 +1001,9 @@ class ZaruBiasTracker {
     private var lastStepMs: Long? = null
 
     fun reset() {
-        biasRadS = 0.0
+        biasXRadS = 0.0
+        biasYRadS = 0.0
+        biasZRadS = 0.0
         cumulativeDriftRad = 0.0
         lastTimestampMs = null
         stationarySinceMs = null
@@ -910,30 +1016,56 @@ class ZaruBiasTracker {
         stationarySinceMs = null
     }
 
-    fun update(timestampMs: Long, gx: Double, gy: Double, gz: Double): Double {
-        if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite()) {
+    fun update(
+        timestampMs: Long,
+        gx: Double,
+        gy: Double,
+        gz: Double,
+        gravX: Double,
+        gravY: Double,
+        gravZ: Double,
+    ): Double {
+        if (!gx.isFinite() || !gy.isFinite() || !gz.isFinite() ||
+            !gravX.isFinite() || !gravY.isFinite() || !gravZ.isFinite()
+        ) {
             stationarySinceMs = null
             return cumulativeDriftRad
         }
+        val gNorm = sqrt(gravX * gravX + gravY * gravY + gravZ * gravZ)
+        if (!gNorm.isFinite() || gNorm <= 1e-6) {
+            stationarySinceMs = null
+            return cumulativeDriftRad
+        }
+
+        var gapOk = true
         val prev = lastTimestampMs
         if (prev != null) {
             val dtMs = timestampMs - prev
-            if (dtMs > 0L) {
-                val dtS = (dtMs / 1000.0).coerceAtMost(1.0)
-                cumulativeDriftRad += biasRadS * dtS
+            if (dtMs <= 0L) {
+                stationarySinceMs = null
+                return cumulativeDriftRad
             }
+            if (dtMs > MAX_SAMPLE_GAP_MS) {
+                stationarySinceMs = null
+                gapOk = false
+            }
+            val dtS = (dtMs / 1000.0).coerceAtMost(1.0)
+            // Android TYPE_GRAVITY points UP, so world-up unit vector is +g_hat.
+            val driftRateRadS = (biasXRadS * gravX + biasYRadS * gravY + biasZRadS * gravZ) / gNorm
+            cumulativeDriftRad += driftRateRadS * dtS
         }
         lastTimestampMs = timestampMs
 
         val omegaNorm = sqrt(gx * gx + gy * gy + gz * gz)
         val lastStep = lastStepMs
         val stepQuiet = lastStep == null || (timestampMs - lastStep) >= STEP_QUIET_WINDOW_MS
-        if (omegaNorm < STATIONARY_OMEGA_THRESHOLD_RAD_S && stepQuiet) {
+        if (gapOk && omegaNorm < STATIONARY_OMEGA_THRESHOLD_RAD_S && stepQuiet) {
             val since = stationarySinceMs
             if (since != null) {
                 if (timestampMs - since >= STATIONARY_MIN_DURATION_MS) {
-                    val nextBias = biasRadS + EMA_ALPHA * (gz - biasRadS)
-                    biasRadS = nextBias.coerceIn(-MAX_BIAS_RAD_S, MAX_BIAS_RAD_S)
+                    biasXRadS = (biasXRadS + EMA_ALPHA * (gx - biasXRadS)).coerceIn(-MAX_BIAS_RAD_S, MAX_BIAS_RAD_S)
+                    biasYRadS = (biasYRadS + EMA_ALPHA * (gy - biasYRadS)).coerceIn(-MAX_BIAS_RAD_S, MAX_BIAS_RAD_S)
+                    biasZRadS = (biasZRadS + EMA_ALPHA * (gz - biasZRadS)).coerceIn(-MAX_BIAS_RAD_S, MAX_BIAS_RAD_S)
                 }
             } else {
                 stationarySinceMs = timestampMs
@@ -948,6 +1080,7 @@ class ZaruBiasTracker {
         const val STATIONARY_OMEGA_THRESHOLD_RAD_S = 0.03
         const val STATIONARY_MIN_DURATION_MS = 1_500L
         const val STEP_QUIET_WINDOW_MS = 1_500L
+        const val MAX_SAMPLE_GAP_MS = 250L
         const val MAX_BIAS_RAD_S = 0.02
         const val EMA_ALPHA = 0.02
     }

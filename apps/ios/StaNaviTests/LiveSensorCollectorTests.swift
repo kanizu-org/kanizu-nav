@@ -503,8 +503,8 @@ final class TripRecorderTests: XCTestCase {
         let miss = LiveSensorCollector.lookupMotionSample(atMs: 5_000, in: ring, fallback: fallback)
         XCTAssertEqual(miss?.timestampMs, 13_000)
 
-        // Wrap-around past defaultCapacity (200) keeps newest 200 samples.
-        for k in 151...250 {
+        // Wrap-around past defaultCapacity (250) keeps newest 250 samples.
+        for k in 151...300 {
             let ts = Int64(10_000 + k * 20)
             ring.append(
                 LiveSensorCollector.MotionRingSample(
@@ -515,68 +515,113 @@ final class TripRecorderTests: XCTestCase {
             )
         }
         XCTAssertEqual(ring.count, LiveSensorCollector.MotionRingBuffer.defaultCapacity)
-        let latest = LiveSensorCollector.lookupMotionSample(atMs: 15_000, in: ring)
+        let latest = LiveSensorCollector.lookupMotionSample(atMs: 16_000, in: ring)
         XCTAssertEqual(latest?.yawRelDeg ?? -1.0, 180.0, accuracy: 0.01)
     }
 
-    func testZaruBiasTrackerLearnsStationaryBiasCancelsYawDriftAndIgnoresWalking() {
-        var tracker = LiveSensorCollector.ZaruBiasTracker()
-        let trueBias = 0.01 // +0.01 rad/s CCW gyro Z bias
-        var rawAttitudeYawRad = 0.0
+    func testZaruBiasTrackerLearns3AxisBiasAcrossOrientationsAndGuardsSampleGaps() {
+        // Verify all 4 carry orientations:
+        // 1) Flat face-up: g = (0, 0, -1), u_up = (0, 0, +1) -> bz = +0.01 causes +0.01 rad/s CCW yaw drift.
+        // 2) Upright portrait: g = (0, -1, 0), u_up = (0, +1, 0) -> by = +0.01 causes +0.01 rad/s CCW yaw drift (bz does not).
+        // 3) Tilted handheld (45 deg): g = (0, -s, -s), u_up = (0, +s, +s) -> b = (0, 0.01, 0.01) causes +0.01414 rad/s CCW yaw drift.
+        // 4) Flat face-down: g = (0, 0, +1), u_up = (0, 0, -1) -> bz = +0.01 causes -0.01 rad/s CCW yaw drift.
+        let s = sqrt(0.5)
+        let cases: [(
+            name: String,
+            gravity: (x: Double, y: Double, z: Double),
+            bias: (x: Double, y: Double, z: Double),
+            expectedWorldCcwDriftRadS: Double
+        )] = [
+            ("flat face-up", (0.0, 0.0, -1.0), (0.0, 0.0, 0.01), 0.01),
+            ("upright portrait", (0.0, -1.0, 0.0), (0.0, 0.01, 0.008), 0.01),
+            ("tilted handheld", (0.0, -s, -s), (0.0, 0.01, 0.01), 0.02 * s),
+            ("flat face-down", (0.0, 0.0, 1.0), (0.0, 0.0, 0.01), -0.01),
+        ]
 
-        // 1) Stationary for 6 seconds at 50 Hz: bias stays 0 before 1.5 s, then converges toward +0.01 rad/s.
+        for testCase in cases {
+            var tracker = LiveSensorCollector.ZaruBiasTracker()
+            var rawAttitudeYawRad = 0.0
+
+            // Stationary for 6 s at 50 Hz: bias stays 0 before 1.5 s, then converges toward true body bias.
+            for k in 0...300 {
+                let ts = Int64(k * 20)
+                if k > 0 {
+                    rawAttitudeYawRad += testCase.expectedWorldCcwDriftRadS * 0.02
+                }
+                tracker.update(
+                    timestampMs: ts,
+                    gx: testCase.bias.x,
+                    gy: testCase.bias.y,
+                    gz: testCase.bias.z,
+                    gravity: testCase.gravity
+                )
+                if ts < 1_500 {
+                    XCTAssertEqual(tracker.biasXRadS, 0.0, accuracy: 1e-9, "\(testCase.name): wait >= 1.5 s")
+                    XCTAssertEqual(tracker.biasYRadS, 0.0, accuracy: 1e-9, "\(testCase.name): wait >= 1.5 s")
+                    XCTAssertEqual(tracker.biasZRadS, 0.0, accuracy: 1e-9, "\(testCase.name): wait >= 1.5 s")
+                }
+            }
+            XCTAssertEqual(tracker.biasXRadS, testCase.bias.x, accuracy: 0.001, testCase.name)
+            XCTAssertEqual(tracker.biasYRadS, testCase.bias.y, accuracy: 0.001, testCase.name)
+            XCTAssertEqual(tracker.biasZRadS, testCase.bias.z, accuracy: 0.001, testCase.name)
+
+            // Next 10 s stationary: corrected clockwise yaw stays stable while raw yaw drifts > 5 deg.
+            let correctedBefore = LiveSensorCollector.clockwiseYawDeg(
+                fromAttitudeYawRad: rawAttitudeYawRad - tracker.cumulativeDriftRad
+            )
+            let rawBefore = LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: rawAttitudeYawRad)
+            for k in 301...800 {
+                let ts = Int64(k * 20)
+                rawAttitudeYawRad += testCase.expectedWorldCcwDriftRadS * 0.02
+                tracker.update(
+                    timestampMs: ts,
+                    gx: testCase.bias.x,
+                    gy: testCase.bias.y,
+                    gz: testCase.bias.z,
+                    gravity: testCase.gravity
+                )
+            }
+            let correctedAfter = LiveSensorCollector.clockwiseYawDeg(
+                fromAttitudeYawRad: rawAttitudeYawRad - tracker.cumulativeDriftRad
+            )
+            let rawAfter = LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: rawAttitudeYawRad)
+            let correctedDrift = abs(correctedAfter - correctedBefore)
+            let wrappedCorrectedDrift = min(correctedDrift, 360.0 - correctedDrift)
+            let rawDrift = abs(rawAfter - rawBefore)
+            let wrappedRawDrift = min(rawDrift, 360.0 - rawDrift)
+            XCTAssertGreaterThan(wrappedRawDrift, 5.0, "\(testCase.name): raw yaw should drift > 5 deg")
+            XCTAssertLessThan(wrappedCorrectedDrift, 0.3, "\(testCase.name): ZARU must cancel yaw drift")
+        }
+
+        // Walking suppresses ZARU bias updates even when |omega| < 0.03 rad/s.
+        var walkTracker = LiveSensorCollector.ZaruBiasTracker()
+        let flatUp = (x: 0.0, y: 0.0, z: -1.0)
         for k in 0...300 {
-            let ts = Int64(k * 20)
-            if k > 0 {
-                rawAttitudeYawRad += trueBias * 0.02
-            }
-            tracker.update(timestampMs: ts, gx: 0.0, gy: 0.0, gz: trueBias)
-            if ts < 1_500 {
-                XCTAssertEqual(tracker.biasRadS, 0.0, accuracy: 1e-9, "ZARU must wait >= 1.5 s stationary")
-            }
+            walkTracker.update(timestampMs: Int64(k * 20), gx: 0.0, gy: 0.0, gz: 0.01, gravity: flatUp)
         }
-        XCTAssertEqual(tracker.biasRadS, trueBias, accuracy: 0.001)
-
-        // 2) Continue stationary for 10 more seconds: verify corrected clockwise yaw stays nearly constant
-        // while raw uncorrected attitude yaw drifts CCW (clockwise deg decreases).
-        let correctedBefore = LiveSensorCollector.clockwiseYawDeg(
-            fromAttitudeYawRad: rawAttitudeYawRad - tracker.cumulativeDriftRad
-        )
-        let rawBefore = LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: rawAttitudeYawRad)
-        for k in 301...800 {
-            let ts = Int64(k * 20)
-            rawAttitudeYawRad += trueBias * 0.02
-            tracker.update(timestampMs: ts, gx: 0.0, gy: 0.0, gz: trueBias)
-        }
-        let correctedAfter = LiveSensorCollector.clockwiseYawDeg(
-            fromAttitudeYawRad: rawAttitudeYawRad - tracker.cumulativeDriftRad
-        )
-        let rawAfter = LiveSensorCollector.clockwiseYawDeg(fromAttitudeYawRad: rawAttitudeYawRad)
-        let correctedDrift = abs(correctedAfter - correctedBefore)
-        let wrappedCorrectedDrift = min(correctedDrift, 360.0 - correctedDrift)
-        let rawDrift = abs(rawAfter - rawBefore)
-        let wrappedRawDrift = min(rawDrift, 360.0 - rawDrift)
-        XCTAssertGreaterThan(wrappedRawDrift, 5.0, "Uncorrected yaw must drift ~5.7 deg in 10 s")
-        XCTAssertLessThan(wrappedCorrectedDrift, 0.3, "ZARU-corrected yaw must cancel deterministic bias drift")
-
-        // 3) Walking (step every 500 ms) must NOT let ZARU alter bias even when |omega| < 0.03 rad/s.
-        let biasBeforeWalk = tracker.biasRadS
-        tracker.noteStep(atMs: Int64(800 * 20))
-        for k in 801...1000 {
+        let biasBeforeWalk = walkTracker.biasZRadS
+        walkTracker.noteStep(atMs: Int64(300 * 20))
+        for k in 301...500 {
             let ts = Int64(k * 20)
             if ts % 500 == 0 {
-                tracker.noteStep(atMs: ts)
+                walkTracker.noteStep(atMs: ts)
             }
-            tracker.update(timestampMs: ts, gx: 0.0, gy: 0.0, gz: -0.02)
+            walkTracker.update(timestampMs: ts, gx: 0.0, gy: 0.0, gz: -0.02, gravity: flatUp)
         }
-        XCTAssertEqual(tracker.biasRadS, biasBeforeWalk, accuracy: 1e-9, "Steps must suppress ZARU bias updates")
+        XCTAssertEqual(walkTracker.biasZRadS, biasBeforeWalk, accuracy: 1e-9, "Steps must suppress ZARU bias updates")
 
-        // 4) Bias clamps to +/-0.02 rad/s even if stationary gz is 0.025 (< 0.03 norm threshold).
+        // A 1.6 s delivery stall (> 250 ms gap) must NOT fake a stationary window.
+        var gapTracker = LiveSensorCollector.ZaruBiasTracker()
+        gapTracker.update(timestampMs: 1_000, gx: 0.0, gy: 0.0, gz: 0.015, gravity: flatUp)
+        gapTracker.update(timestampMs: 2_600, gx: 0.0, gy: 0.0, gz: 0.015, gravity: flatUp)
+        XCTAssertEqual(gapTracker.biasZRadS, 0.0, accuracy: 1e-9, "Stalled delivery gap must reset stationary window")
+
+        // Bias clamps each axis to +/-0.02 rad/s even if stationary rate is 0.025 (< 0.03 norm threshold).
         var clampTracker = LiveSensorCollector.ZaruBiasTracker()
         for k in 0...500 {
-            clampTracker.update(timestampMs: Int64(k * 20), gx: 0.0, gy: 0.0, gz: 0.025)
+            clampTracker.update(timestampMs: Int64(k * 20), gx: 0.0, gy: 0.0, gz: 0.025, gravity: flatUp)
         }
-        XCTAssertLessThanOrEqual(clampTracker.biasRadS, 0.02 + 1e-9)
+        XCTAssertLessThanOrEqual(clampTracker.biasZRadS, 0.02 + 1e-9)
     }
 
     func testCalibratedMagneticFieldMagnitudeOmitsUncalibrated() {

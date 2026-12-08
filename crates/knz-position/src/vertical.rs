@@ -230,7 +230,7 @@ impl VerticalClassifier {
 
     pub fn on_step(&mut self, timestamp_ms: i64) {
         self.first_ms.get_or_insert(timestamp_ms);
-        self.last_step_ms = Some(timestamp_ms);
+        self.last_step_ms = Some(self.last_step_ms.map_or(timestamp_ms, |prev| prev.max(timestamp_ms)));
         self.step_times[self.step_head] = timestamp_ms;
         self.step_head = (self.step_head + 1) & STEP_MASK;
         if self.step_len < STEP_CAP {
@@ -360,7 +360,7 @@ impl VerticalClassifier {
         }
 
         let dt_s = self.last_z_ms.map_or(0.0, |prev| (now_ms.saturating_sub(prev) as f32 * 1e-3).clamp(0.0, 2.0));
-        self.last_z_ms = Some(now_ms);
+        self.last_z_ms = Some(self.last_z_ms.map_or(now_ms, |prev| prev.max(now_ms)));
 
         if matches!(self.mode, VerticalMode::Elevator | VerticalMode::Stopped) {
             if info.in_cab {

@@ -20,6 +20,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -374,6 +375,107 @@ class LiveSensorCollectorTest {
     }
 
     @Test
+    fun `event timestamp mapper detects CLOCK_MONOTONIC deep sleep skew and Unix epoch nanos`() {
+        // 1) OEM HAL stamping CLOCK_MONOTONIC (System.nanoTime) 3 hours behind elapsedRealtimeNanos after deep sleep.
+        val wallMs = 1_700_000_100_800L
+        val elapsedNs = (10_800_000L + 100_800L) * 1_000_000L // 3 h + 100.8 s
+        val monoNs = 100_800L * 1_000_000L // 100.8 s (deep sleep paused CLOCK_MONOTONIC)
+        val monoClock = EventTimestampMapper(
+            nowWallMs = { wallMs },
+            nowElapsedNanos = { elapsedNs },
+            nowMonoNanos = { monoNs },
+        )
+        monoClock.anchor()
+        val monoBatch = listOf(100_000L, 100_200L, 100_400L, 100_600L, 100_800L).map { it * 1_000_000L }
+        var lastMonoMs: Long? = null
+        val monoMapped = monoBatch.map { ns ->
+            val ts = monoClock.eventEpochMs(ns, lastMonoMs)
+            lastMonoMs = ts
+            ts
+        }
+        assertEquals(
+            listOf(
+                1_700_000_100_000L,
+                1_700_000_100_200L,
+                1_700_000_100_400L,
+                1_700_000_100_600L,
+                1_700_000_100_800L,
+            ),
+            monoMapped,
+        )
+
+        // 2) OEM HAL stamping Unix epoch nanoseconds (~1.7e18).
+        val unixClock = EventTimestampMapper(
+            nowWallMs = { wallMs },
+            nowElapsedNanos = { elapsedNs },
+            nowMonoNanos = { monoNs },
+        )
+        unixClock.anchor()
+        val unixBatch = listOf(
+            1_700_000_100_000L * 1_000_000L,
+            1_700_000_100_250L * 1_000_000L,
+            1_700_000_100_500L * 1_000_000L,
+        )
+        var lastUnixMs: Long? = null
+        val unixMapped = unixBatch.map { ns ->
+            val ts = unixClock.eventEpochMs(ns, lastUnixMs)
+            lastUnixMs = ts
+            ts
+        }
+        assertEquals(
+            listOf(1_700_000_100_000L, 1_700_000_100_250L, 1_700_000_100_500L),
+            unixMapped,
+        )
+
+        // 3) Arbitrary unknown sensor-hub counter anchors cleanly and preserves relative hardware spacing.
+        val customClock = EventTimestampMapper(
+            nowWallMs = { wallMs },
+            nowElapsedNanos = { elapsedNs },
+            nowMonoNanos = { monoNs },
+        )
+        customClock.anchor()
+        val c0 = customClock.eventEpochMs(42_000_000L * 1_000_000L, null)
+        val c1 = customClock.eventEpochMs(42_000_200L * 1_000_000L, c0)
+        assertEquals(wallMs, c0)
+        assertEquals(wallMs + 200L, c1)
+    }
+
+    @Test
+    fun `accel peak step detector decays adaptive threshold after idle so gentle walking resumes`() {
+        val detector = AccelPeakStepDetector()
+        var briskSteps = 0
+        // 1) Brisk walking / stairs at 4.5 m/s^2 for 12 s drives adaptiveThreshold up toward 2.0 m/s^2.
+        for (k in 0..600) {
+            val tMs = k * 20L
+            val a = 4.5 * sin(2.0 * PI * 2.0 * (tMs / 1000.0))
+            if (detector.onSample(tMs, a) != null) briskSteps++
+        }
+        assertTrue("Expected brisk steps, got $briskSteps", briskSteps >= 18)
+        assertTrue(
+            "Brisk walking should elevate adaptiveThreshold > 1.7, got ${detector.adaptiveThreshold}",
+            detector.adaptiveThreshold > 1.7,
+        )
+
+        // 2) Brief 3.5 s pause at rest (0 m/s^2) decays threshold back toward 1.2 m/s^2.
+        for (k in 601..775) {
+            detector.onSample(k * 20L, 0.0)
+        }
+        assertTrue(
+            "Idle decay must relax adaptiveThreshold below 1.4, got ${detector.adaptiveThreshold}",
+            detector.adaptiveThreshold < 1.4,
+        )
+
+        // 3) Gentle walking at 1.5 m/s^2 immediately resumes step detection!
+        var gentleSteps = 0
+        for (k in 776..976) {
+            val tMs = k * 20L
+            val a = 1.5 * sin(2.0 * PI * 1.6 * ((tMs - 776 * 20L) / 1000.0))
+            if (detector.onSample(tMs, a) != null) gentleSteps++
+        }
+        assertTrue("Gentle walking after pause must detect steps, got $gentleSteps", gentleSteps >= 5)
+    }
+
+    @Test
     fun `accel peak step detector computes Weinberg stride and rejects bounces and slow ramps`() {
         val detector = AccelPeakStepDetector()
         val steps = mutableListOf<AccelPeakStepDetector.DetectedStep>()
@@ -462,57 +564,114 @@ class LiveSensorCollectorTest {
     }
 
     @Test
-    fun `zaru bias tracker learns stationary bias cancels game azimuth drift and ignores walking`() {
-        val tracker = ZaruBiasTracker()
-        val trueBiasRadS = 0.01 // +0.01 rad/s CCW around +Z
-        // Android azimuth is clockwise about -Z, so a +0.01 rad/s CCW bias causes raw azimuth to decrease.
-        var rawAzimuthRad = 0.0
+    fun `zaru bias tracker learns 3 axis bias across orientations cancels game azimuth drift and guards gaps`() {
+        // Verify all 4 carry orientations (Android TYPE_GRAVITY points UP, u_up = +g_hat, azimuth is CW about -Z):
+        // 1) Flat face-up: g = (0, 0, +9.81), b = (0, 0, +0.01) -> +0.01 rad/s CCW -> raw azimuth decreases.
+        // 2) Upright portrait: g = (0, +9.81, 0), b = (0, +0.01, +0.008) -> +0.01 rad/s CCW (bz ignored).
+        // 3) Tilted handheld (45 deg): g = (0, +9.81*s, +9.81*s), b = (0, +0.01, +0.01) -> +0.01414 rad/s CCW.
+        // 4) Flat face-down: g = (0, 0, -9.81), b = (0, 0, +0.01) -> -0.01 rad/s CCW -> raw azimuth increases.
+        data class Case(
+            val name: String,
+            val grav: Triple<Double, Double, Double>,
+            val bias: Triple<Double, Double, Double>,
+            val expectedWorldCcwDriftRadS: Double,
+        )
+        val g = 9.81
+        val s = sqrt(0.5)
+        val cases = listOf(
+            Case("flat face-up", Triple(0.0, 0.0, g), Triple(0.0, 0.0, 0.01), 0.01),
+            Case("upright portrait", Triple(0.0, g, 0.0), Triple(0.0, 0.01, 0.008), 0.01),
+            Case("tilted handheld", Triple(0.0, g * s, g * s), Triple(0.0, 0.01, 0.01), 0.02 * s),
+            Case("flat face-down", Triple(0.0, 0.0, -g), Triple(0.0, 0.0, 0.01), -0.01),
+        )
 
+        for (c in cases) {
+            val tracker = ZaruBiasTracker()
+            var rawAzimuthRad = 0.0
+            for (k in 0..300) {
+                val tMs = k * 20L
+                if (k > 0) {
+                    rawAzimuthRad -= c.expectedWorldCcwDriftRadS * 0.02
+                }
+                tracker.update(
+                    timestampMs = tMs,
+                    gx = c.bias.first,
+                    gy = c.bias.second,
+                    gz = c.bias.third,
+                    gravX = c.grav.first,
+                    gravY = c.grav.second,
+                    gravZ = c.grav.third,
+                )
+                if (tMs < 1_500L) {
+                    assertEquals("${c.name}: ZARU must wait >= 1.5 s", 0.0, tracker.biasXRadS, 1e-9)
+                    assertEquals("${c.name}: ZARU must wait >= 1.5 s", 0.0, tracker.biasYRadS, 1e-9)
+                    assertEquals("${c.name}: ZARU must wait >= 1.5 s", 0.0, tracker.biasZRadS, 1e-9)
+                }
+            }
+            assertEquals(c.name, c.bias.first, tracker.biasXRadS, 0.001)
+            assertEquals(c.name, c.bias.second, tracker.biasYRadS, 0.001)
+            assertEquals(c.name, c.bias.third, tracker.biasZRadS, 0.001)
+
+            // Continue stationary for 10 more seconds: corrected game azimuth stays stable while raw drifts > 5 deg.
+            val correctedBefore = LiveSensorCollector.correctGameAzimuthDeg(rawAzimuthRad.toFloat(), tracker.cumulativeDriftRad)
+            val rawBefore = LiveSensorCollector.clockwiseDegFromAzimuthRad(rawAzimuthRad.toFloat())
+            for (k in 301..800) {
+                val tMs = k * 20L
+                rawAzimuthRad -= c.expectedWorldCcwDriftRadS * 0.02
+                tracker.update(
+                    timestampMs = tMs,
+                    gx = c.bias.first,
+                    gy = c.bias.second,
+                    gz = c.bias.third,
+                    gravX = c.grav.first,
+                    gravY = c.grav.second,
+                    gravZ = c.grav.third,
+                )
+            }
+            val correctedAfter = LiveSensorCollector.correctGameAzimuthDeg(rawAzimuthRad.toFloat(), tracker.cumulativeDriftRad)
+            val rawAfter = LiveSensorCollector.clockwiseDegFromAzimuthRad(rawAzimuthRad.toFloat())
+            val correctedDrift = abs(correctedAfter - correctedBefore).let { min(it, 360.0 - it) }
+            val rawDrift = abs(rawAfter - rawBefore).let { min(it, 360.0 - it) }
+            assertTrue("${c.name}: uncorrected azimuth must drift > 5 deg, got $rawDrift", rawDrift > 5.0)
+            assertTrue("${c.name}: ZARU-corrected azimuth must cancel drift (< 0.3 deg), got $correctedDrift", correctedDrift < 0.3)
+        }
+
+        // Walking suppresses ZARU bias updates even when ||omega|| < 0.03 rad/s.
+        val walkTracker = ZaruBiasTracker()
         for (k in 0..300) {
-            val tMs = k * 20L
-            if (k > 0) {
-                rawAzimuthRad -= trueBiasRadS * 0.02
-            }
-            tracker.update(tMs, 0.0, 0.0, trueBiasRadS)
-            if (tMs < 1_500L) {
-                assertEquals("ZARU must wait >= 1.5 s stationary", 0.0, tracker.biasRadS, 1e-9)
-            }
+            walkTracker.update(k * 20L, 0.0, 0.0, 0.01, 0.0, 0.0, g)
         }
-        assertEquals(trueBiasRadS, tracker.biasRadS, 0.001)
-
-        // Continue stationary for 10 more seconds: corrected game azimuth stays stable while raw drifts ~5.7 deg.
-        val correctedBefore = LiveSensorCollector.correctGameAzimuthDeg(rawAzimuthRad.toFloat(), tracker.cumulativeDriftRad)
-        val rawBefore = LiveSensorCollector.clockwiseDegFromAzimuthRad(rawAzimuthRad.toFloat())
-        for (k in 301..800) {
-            val tMs = k * 20L
-            rawAzimuthRad -= trueBiasRadS * 0.02
-            tracker.update(tMs, 0.0, 0.0, trueBiasRadS)
-        }
-        val correctedAfter = LiveSensorCollector.correctGameAzimuthDeg(rawAzimuthRad.toFloat(), tracker.cumulativeDriftRad)
-        val rawAfter = LiveSensorCollector.clockwiseDegFromAzimuthRad(rawAzimuthRad.toFloat())
-        val correctedDrift = abs(correctedAfter - correctedBefore).let { min(it, 360.0 - it) }
-        val rawDrift = abs(rawAfter - rawBefore).let { min(it, 360.0 - it) }
-        assertTrue("Uncorrected azimuth must drift > 5 deg in 10 s, got $rawDrift", rawDrift > 5.0)
-        assertTrue("ZARU-corrected azimuth must cancel drift (< 0.3 deg), got $correctedDrift", correctedDrift < 0.3)
-
-        // Walking suppresses ZARU bias updates even when |omega| < 0.03 rad/s.
-        val biasBeforeWalk = tracker.biasRadS
-        tracker.noteStep(800L * 20L)
-        for (k in 801..1000) {
+        val biasBeforeWalk = walkTracker.biasZRadS
+        walkTracker.noteStep(300L * 20L)
+        for (k in 301..500) {
             val tMs = k * 20L
             if (tMs % 500L == 0L) {
-                tracker.noteStep(tMs)
+                walkTracker.noteStep(tMs)
             }
-            tracker.update(tMs, 0.0, 0.0, -0.02)
+            walkTracker.update(tMs, 0.0, 0.0, -0.02, 0.0, 0.0, g)
         }
-        assertEquals(biasBeforeWalk, tracker.biasRadS, 1e-9)
+        assertEquals(biasBeforeWalk, walkTracker.biasZRadS, 1e-9)
 
-        // Clamps learned bias to +/-0.02 rad/s.
+        // A 1.6 s delivery stall (> 250 ms sample gap) must NOT fake a stationary window.
+        val gapTracker = ZaruBiasTracker()
+        gapTracker.update(1_000L, 0.0, 0.0, 0.015, 0.0, 0.0, g)
+        gapTracker.update(2_600L, 0.0, 0.0, 0.015, 0.0, 0.0, g)
+        assertEquals(0.0, gapTracker.biasZRadS, 1e-9)
+
+        // Zero gravity skips update safely.
+        val zeroGravTracker = ZaruBiasTracker()
+        for (k in 0..200) {
+            zeroGravTracker.update(k * 20L, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0)
+        }
+        assertEquals(0.0, zeroGravTracker.biasZRadS, 1e-9)
+        assertEquals(0.0, zeroGravTracker.cumulativeDriftRad, 1e-9)
+
+        // Clamps learned bias to +/-0.02 rad/s per axis.
         val clampTracker = ZaruBiasTracker()
         for (k in 0..500) {
-            clampTracker.update(k * 20L, 0.0, 0.0, 0.025)
+            clampTracker.update(k * 20L, 0.0, 0.0, 0.025, 0.0, 0.0, g)
         }
-        assertTrue(clampTracker.biasRadS <= ZaruBiasTracker.MAX_BIAS_RAD_S + 1e-9)
+        assertTrue(clampTracker.biasZRadS <= ZaruBiasTracker.MAX_BIAS_RAD_S + 1e-9)
     }
 
     @Test
@@ -556,9 +715,12 @@ class LiveSensorCollectorTest {
                 speedMps = 0.2f,
             ),
         )
+        // Bearing 360.0f normalises cleanly to 0.0 (Android Location.getBearing() is (0.0, 360.0]).
+        assertEquals(0.0, LiveSensorCollector.validBearingDeg(true, 360f, 10f, 1.0f)!!, 1e-6)
         // Out-of-range or missing bearing rejected.
         assertNull(LiveSensorCollector.validBearingDeg(false, 90f, 10f, 1.0f))
-        assertNull(LiveSensorCollector.validBearingDeg(true, 360f, 10f, 1.0f))
+        assertNull(LiveSensorCollector.validBearingDeg(true, 361f, 10f, 1.0f))
+        assertNull(LiveSensorCollector.validBearingDeg(true, -1f, 10f, 1.0f))
         assertNull(LiveSensorCollector.validBearingDeg(true, Float.NaN, 10f, 1.0f))
 
         // radioEntry populates heading_deg when valid and omits it when invalid.

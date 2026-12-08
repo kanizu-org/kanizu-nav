@@ -60,7 +60,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
     }
 
     struct MotionRingBuffer {
-        static let defaultCapacity = 200
+        static let defaultCapacity = 250
         private var storage: [MotionRingSample?]
         private var writeIndex: Int = 0
         private(set) var count: Int = 0
@@ -106,26 +106,33 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         }
     }
 
-    /// Zero-Angular-Rate Update (ZARU) tracker for stationary Z-axis gyro bias estimation.
+    /// Zero-Angular-Rate Update (ZARU) tracker for stationary 3-axis body-frame gyro bias estimation.
     ///
-    /// CoreMotion `CMAttitude.yaw` and `rotationRate.z` are both CCW around +Z, so integrating
-    /// stationary `rotationRate.z` bias produces `cumulativeDriftRad` that is subtracted directly
-    /// from `attitude.yaw` prior to clockwise degree conversion.
+    /// CoreMotion `CMAttitude.yaw` is CCW around world vertical (`+Z_world` = UP), whereas
+    /// `rotationRate` is in the device body frame and `dm.gravity` points DOWNWARD in the body frame
+    /// (`u_up = -g_hat`). Projecting the learned body-frame bias `(bx, by, bz)` onto `u_up` yields
+    /// `driftRateRadS = -(b · g_hat)` (CCW around world UP), whose integral `cumulativeDriftRad` is
+    /// subtracted directly from `attitude.yaw` prior to clockwise degree conversion.
     struct ZaruBiasTracker {
         static let stationaryOmegaThresholdRadS: Double = 0.03
         static let stationaryMinDurationMs: Int64 = 1_500
         static let stepQuietWindowMs: Int64 = 1_500
+        static let maxSampleGapMs: Int64 = 250
         static let maxBiasRadS: Double = 0.02
         static let emaAlpha: Double = 0.02
 
-        private(set) var biasRadS: Double = 0.0
+        private(set) var biasXRadS: Double = 0.0
+        private(set) var biasYRadS: Double = 0.0
+        private(set) var biasZRadS: Double = 0.0
         private(set) var cumulativeDriftRad: Double = 0.0
         private var lastTimestampMs: Int64?
         private var stationarySinceMs: Int64?
         private var lastStepMs: Int64?
 
         mutating func reset() {
-            biasRadS = 0.0
+            biasXRadS = 0.0
+            biasYRadS = 0.0
+            biasZRadS = 0.0
             cumulativeDriftRad = 0.0
             lastTimestampMs = nil
             stationarySinceMs = nil
@@ -142,17 +149,39 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         }
 
         @discardableResult
-        mutating func update(timestampMs: Int64, gx: Double, gy: Double, gz: Double) -> Double {
-            guard gx.isFinite, gy.isFinite, gz.isFinite else {
+        mutating func update(
+            timestampMs: Int64,
+            gx: Double,
+            gy: Double,
+            gz: Double,
+            gravity: (x: Double, y: Double, z: Double)
+        ) -> Double {
+            guard gx.isFinite, gy.isFinite, gz.isFinite,
+                  gravity.x.isFinite, gravity.y.isFinite, gravity.z.isFinite else {
                 stationarySinceMs = nil
                 return cumulativeDriftRad
             }
+            let gNorm = sqrt(gravity.x * gravity.x + gravity.y * gravity.y + gravity.z * gravity.z)
+            guard gNorm.isFinite, gNorm > 1e-6 else {
+                stationarySinceMs = nil
+                return cumulativeDriftRad
+            }
+
+            var gapOk = true
             if let prev = lastTimestampMs {
                 let dtMs = timestampMs - prev
-                if dtMs > 0 {
-                    let dtS = min(Double(dtMs) / 1000.0, 1.0)
-                    cumulativeDriftRad += biasRadS * dtS
+                if dtMs <= 0 {
+                    stationarySinceMs = nil
+                    return cumulativeDriftRad
                 }
+                if dtMs > Self.maxSampleGapMs {
+                    stationarySinceMs = nil
+                    gapOk = false
+                }
+                let dtS = min(Double(dtMs) / 1000.0, 1.0)
+                // CoreMotion gravity points DOWN, so world-up unit vector is -g_hat.
+                let driftRateRadS = -((biasXRadS * gravity.x + biasYRadS * gravity.y + biasZRadS * gravity.z) / gNorm)
+                cumulativeDriftRad += driftRateRadS * dtS
             }
             lastTimestampMs = timestampMs
 
@@ -163,11 +192,15 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
             } else {
                 stepQuiet = true
             }
-            if omegaNorm < Self.stationaryOmegaThresholdRadS && stepQuiet {
+            if gapOk && omegaNorm < Self.stationaryOmegaThresholdRadS && stepQuiet {
                 if let since = stationarySinceMs {
                     if (timestampMs - since) >= Self.stationaryMinDurationMs {
-                        let nextBias = biasRadS + Self.emaAlpha * (gz - biasRadS)
-                        biasRadS = min(max(nextBias, -Self.maxBiasRadS), Self.maxBiasRadS)
+                        let nextX = biasXRadS + Self.emaAlpha * (gx - biasXRadS)
+                        let nextY = biasYRadS + Self.emaAlpha * (gy - biasYRadS)
+                        let nextZ = biasZRadS + Self.emaAlpha * (gz - biasZRadS)
+                        biasXRadS = min(max(nextX, -Self.maxBiasRadS), Self.maxBiasRadS)
+                        biasYRadS = min(max(nextY, -Self.maxBiasRadS), Self.maxBiasRadS)
+                        biasZRadS = min(max(nextZ, -Self.maxBiasRadS), Self.maxBiasRadS)
                     }
                 } else {
                     stationarySinceMs = timestampMs
@@ -654,7 +687,13 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
         let epochMs = Self.bootTimeToEpochMs(ts)
 
         motionLock.lock()
-        let driftRad = zaruTracker.update(timestampMs: epochMs, gx: rx, gy: ry, gz: rz)
+        let driftRad = zaruTracker.update(
+            timestampMs: epochMs,
+            gx: rx,
+            gy: ry,
+            gz: rz,
+            gravity: (x: gx, y: gy, z: gz)
+        )
         let yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw - driftRad)
         let snap = MotionSnapshot(
             timestampMs: epochMs,
@@ -832,6 +871,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
 
         motionLock.lock()
         let motionSnap = latestMotionSnapshot
+        let zaruDriftRad = zaruTracker.cumulativeDriftRad
         let imuChunks = pendingImuChunks
         pendingImuChunks.removeAll(keepingCapacity: true)
         motionLock.unlock()
@@ -862,7 +902,7 @@ final class LiveSensorCollector: NSObject, SensorCollecting, CLLocationManagerDe
                 gyroRadS = motionSnap.gyroRadS
                 magAccuracy = motionSnap.magAccuracy
             } else if let dm = motionManager.deviceMotion {
-                yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw)
+                yawRelDeg = Self.clockwiseYawDeg(fromAttitudeYawRad: dm.attitude.yaw - zaruDriftRad)
                 gravityG = [dm.gravity.x, dm.gravity.y, dm.gravity.z]
                 accelG = [
                     dm.gravity.x + dm.userAcceleration.x,
